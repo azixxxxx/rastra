@@ -1,44 +1,33 @@
-# HANDOFF - 2026-12-23 - v0.1.1 G6 Approved (Ready to Commit)
+# HANDOFF - 2026-12-23 - Start v0.1.2 Daemon, IPC, ABI v2 & macOS Metal Opt
 
-Target: `v0.1.1` | Branch: `fix/BP-v011-baseline-hygiene` | Base: `main` @ `a4ee0b5` | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
+Target: `v0.1.2` | Base: `main` (post-`v0.1.1` merge `8e4c6b3`) | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19` | Spec: `docs/adr/0005-daemon-ipc-and-abi-v2.md`.
 
-Roadmap (`docs/wiki/model-routing-release.md`): `v0.1.1 -> v0.1.2 (Daemon/IPC/ABI v2) -> v0.1.3 (Win11 Real) -> v0.1.4 (ASCII Magic Studio) -> v0.1.5 (Open Content/WebView2) -> v0.2.0 (Alpha) -> v0.5.0 (Closed Beta) -> v1.0.0 (RC)`.
+Scope boundary: `v0.1.2` implements persistent daemon, `bp-ipc v1`, ABI v2, macOS native split, Metal/power optimizations, and GUI upgrade. Do NOT implement `v0.1.3` Windows DirectComposition/HLSL here (keep `bp_win11.c` compiling cleanly for x64 LLVM IR via ABI v2 stubs).
 
-## Implemented (`v0.1.1`)
+## Baseline Gates (`v0.1.1`, verified)
 
-- CI & Hygiene: pinned Blood installer commit + SHA-256, headless GUI PNG CI check, `empty_catch_swallow=0`, `silent_catch=0`, `warnings=0`.
-- `StopOutcome` & PID guards (X1/X3/W8): `StopOutcome` preserves `daemon.pid` on real errors; macOS/Windows reject self-kill, align `BP_OS_*` with `std.os.Os`, verify canonical paths; OS-scoped `is_foreign_pid_error` avoids macOS `-EIO` (`-5`) misclassification; Windows invalid/self-PID returns `-ERROR_BAD_ARGUMENTS`.
-- Parsers C1-C4: `.tex` preflight 256 MiB total / 16384px cap + `@derive(Copy)` `TexMipMeta` + per-mip LZ4 cap check; zero-copy `parse_pkg_index` + 512 MiB `parse_pkg` cap; `scene.json` read from `scene.pkg`; Steam `libraryfolders.vdf` parser strips trailing separators before appending suffix.
-- Native fixes: macOS M1 (1 Hz policy), M2 (display-bounds 95% overlap), M6 (validated/escaped JSON + transition-only WebView pause with retained fallback `NSScreen`); Windows W5 (desktop-class filter), W6 (checked HRESULTs + unified cleanup), W8 (`CommandLineToArgvW` backslash quoting + dynamic buffer).
-- GUI: `.Rescan` releases prior `ui.ImageId`s; `.StopActive` keeps `match outcome` inside `try` so catch status is preserved.
+| Gate | Status | Observed Output |
+|---|---|---|
+| G0 `blood check --all-errors` | PASS | `ok: check` |
+| G1 `blood test --all-errors` | PASS | `35/35` passed, `failed=0`, `refused=0` |
+| G2 `blood lint` | PASS | `exit 0`; `empty_catch_swallow=0`, `silent_catch=0`, `warnings=0`, `advice=92` |
+| G3 macOS build + smoke | PASS | `bloodpaper 0.1.1`; GPU `640x360` (326K), CPU `320x180` (66K), GUI `2160x1400` (1.2M, `2697 us`) |
+| G4 Windows x64 IR | PASS | `emit-ir: 127 shards` (Win11 native untested on macOS host) |
+| G5 Metal daemon baseline | MEASURED | `aurora` 60fps 1440p (3s): `43.22 MiB RSS`, `110.97 MiB peak footprint`, `0.10s user / 0.09s sys` |
 
-## G6 Review Fixes Applied (Gemini Neon)
+## v0.1.2 Checklist (`ADR-0005`)
 
-1. `bp_win11.c`: fixed `CommandLineToArgvW` escaping (`2*N+2` size, `2*N+1` backslashes before `"`) and non-colliding `-ERROR_BAD_ARGUMENTS`.
-2. `bp_macos.m`: WebView `policyTimer` now guards `win.screen ?: target_screens[i]` and fires `evaluateJavaScript:` / visibility calls only on pause transitions.
-3. `app/main.blood` + `app/app_tests.blood`: scoped foreign-PID mapping per OS via `is_foreign_pid_error`.
-4. `app/gui.blood`: moved `match outcome` inside `try` in `.StopActive`.
-5. `core/tex.blood`: added `@derive(Copy)` on `TexMipMeta` and per-mip `meta.expected_len > TEX_MAX_DECOMPRESSED` preflight check.
-6. `core/project.blood`: stripped trailing `/` and `\` in `steam_workshop_root`.
+1. **ABI v2 (`host/native/bp_host.h`, `host/abi_types.blood`)**: add `Dep { name: "abi", source: .Blood }` to `host/package.blood`; `@repr(C, nopad) @derive(abi.C)` structs (no `Copy` > 64B) + `_Static_assert`; `bp_host_caps()` bitmask (retire `-100`/`-101`); typed `BpErr` enum; `display_id[128]`; `[GUI-SAFE]` / `[DAEMON-MAIN-THREAD]` / `[DAEMON-RENDER-THREAD]` header tags; update `bp_win11.c` stubs so x64 IR stays green.
+2. **Pure-Blood `core/ipc.blood` (`bp-ipc v1`)**: NDJSON schema (`\n`, `1 MiB` max, `"v": 1`, commands: `apply`, `set_params`, `pause`, `status`, `metrics`, `reload_displays`, `stop`), `WallpaperConfig.display_id` migration from `monitor_index`, unit tests.
+3. **macOS native split (`<= 300-350` LOC/file)**: split `bp_macos.m` via `host/package.blood` `c_sources` into `bp_mac_internal.h`, `bp_mac_query.m`, `bp_mac_ipc.m`, `bp_mac_metal.m`, `bp_mac_media.m`, `bp_mac_daemon.m`.
+4. **Daemon & IPC (`bloodpaper daemon`)**: `flock` `~/Library/Application Support/Bloodpaper/daemon.lock` (JSON `pid`/`start_us`/`exe`), `$TMPDIR/bloodpaper-$UID/ctl.sock` (`0700`/`0600` + `LOCAL_PEERCRED`), `dispatch_source`, thin IPC CLI/GUI, `stop` via IPC only, `stop --force` validates canonical exe path + `proc_pidinfo(PROC_PIDTBSDINFO)` start time.
+5. **macOS GPU & power optimization**: `CAMetalDisplayLink` (macOS 15+), `maximumDrawableCount = 2`, `render_scale` (`0.5..1.0`), `MTLBinaryArchive` PSO cache (`~/Library/Caches/Bloodpaper/pso/`), hybrid event-driven pause (occlusion + Low Power Mode + sleep/wake + hotplug).
+6. **GUI upgrade**: split `app/gui_views.blood`, async/disk-cached thumbnails (`~/Library/Caches/Bloodpaper/thumbs/`), capability-driven controls via `bp_host_caps()`, live `set_params` / `apply` / `stop` over IPC.
+7. **Release hygiene**: bump `core/core.blood` `version()` to `"0.1.2"`, sync wiki + `HANDOFF.md` (`<= 80`L), run G0-G3 + G5 before/after comparison + Win x64 IR + `pgrep -fl bloodpaper`.
 
-## Verification Gates
+## Known Notes & Routing
 
-- G0 `blood check --all-errors`: PASS (see final run in session log; updated on close)
-- G1 `blood test --all-errors`: PASS `35/35`
-- G2 `blood lint`: PASS exit 0 (`empty_catch_swallow=0`, `silent_catch=0`, `warnings=0`)
-- G3 macOS build, `--version` (`0.1.1`), Metal/CPU smoke, headless GUI PNG (`2160x1400`): PASS
-- Windows x64 IR (`--emit ir --target x86_64-pc-windows-msvc`): PASS
-- Process hygiene (`pgrep -fl bloodpaper`): empty; `git diff --check`: clean
-
-## Review Status & Open Limits
-
-- **Gemini Neon Gate G6**: **APPROVED** (all 5 findings fixed and re-verified).
-- **DeepSeek V4.1 Flash 1214 G6**: skipped/deferred due to exhausted quota limit.
-- **Windows 11 native build/runtime**: not run on macOS host (Blood x64 IR verified only).
-- **Git state**: uncommitted on `fix/BP-v011-baseline-hygiene`; split into 2 commits (`chore(license): switch to MITNC-1.0` + `feat(v0.1.1): ...`) when committing.
-
-## Next Milestone (`v0.1.2`)
-
-1. Lock `ADR-0005` (Daemon process model, `bp-ipc v1`, PID start-time validation, ABI v2 `pkg/abi` + `BpErr` + `bp_host_caps` + `display_id` + thread affinity).
-2. Split `bp_macos.m` (`<= 350` LOC/file), implement `bp_mac_ipc.m`, `CAMetalDisplayLink`, `maximumDrawableCount=2`, `render_scale`, `MTLBinaryArchive`, hybrid pause, and async disk thumbnail cache.
-3. Active worktrees: none. StepFun clock last checked Wed 2026-12-23 23:47 CST (off-peak).
+- **Blood `blood test` worker quirk**: check `ps` after test runs for orphaned `blood --internal-arm64-test-worker` (`PPID=1`) and kill if present.
+- **License**: `MITNC-1.0` (NEVER route to Anthropic/Claude models; no `Co-Authored-By` trailers).
+- **Routing**: Step 5 off-peak ONLY (last checked Wed `23:52` CST = off-peak; re-check `TZ=Asia/Shanghai date "+%u %H:%M"` before starting); mandatory **Gemini Neon G6** review on `bp_host.h` and all `.m`/`.c` files.
+- **Concurrency & Git**: create branch `feat/BP-v012-daemon-ipc-abi-v2`; do NOT commit/push without explicit user ask; active worktrees: none.

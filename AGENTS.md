@@ -3,14 +3,15 @@
 Cross-platform live wallpaper engine written in **Blood `v0.0.19`** (`anomalyco/blood`), licensed under **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`).
 Strict feature parity across **macOS 15+ Apple Silicon (`arm64` only)** and **Windows 11 `22H2/24H2+` (`x86_64` only; no Windows ARM64)**.
 Core direction (`ADR-0004`): real-time **ASCII Magic-style GPU Effects Studio** over open 4K/8K images, videos, and shaders, plus basic Wallpaper Engine `.pkg`/`.tex`/2D-layer compatibility.
-Current baseline: `v0.1.0` prototype (~5,188 LOC, 21/21 tests passing, 3.3 MB arm64 binary).
+Current baseline, gate numbers, and active milestone live ONLY in `HANDOFF.md` (keep `AGENTS.md` stable for KV-cache reuse).
 
-## Read Order
+## Read Order (Stable-First -> Volatile-Last for KV Cache)
 
-1. `docs/wiki/README.md` (index & doc-sync rules)
-2. `docs/wiki/architecture.md` (3-package layout, process model, file map)
-3. `docs/wiki/blood-v0.0.19-quirks.md` (mandatory Blood syntax, FFI, and lock rules)
-4. Topic page for your task: `ffi-and-ipc.md`, `we-formats.md`, `platforms-and-shaders.md`, `performance-and-qa.md`, `content-sources.md`, or `model-routing-release.md`.
+1. `AGENTS.md` (stable invariants & routing)
+2. `docs/wiki/blood-v0.0.19-quirks.md` (stable Blood cheat sheet; pin early in prefix)
+3. `docs/wiki/architecture.md` (stable package/process map)
+4. 1-2 task-specific pages from `docs/wiki/` + relevant `docs/adr/`
+5. `HANDOFF.md` **LAST** (volatile milestone state; never read before stable docs)
 
 ## Hard Invariants
 
@@ -24,6 +25,7 @@ Current baseline: `v0.1.0` prototype (~5,188 LOC, 21/21 tests passing, 3.3 MB ar
 - **Error handling**: no empty `catch { _ => {} }`. Every `catch` must map to a typed error or log explicitly.
 - **Parallel agents & Blood store lock**: `.blood/store-main` uses exclusive locks during check/test/build. Enforce **1 agent = 1 `git worktree`** (separate `.blood/`), or serialize every `blood` command strictly one at a time.
 - **Daemon hygiene**: any live daemon invocation in tests MUST pass `--duration N`. Verify `pgrep -fl bloodpaper` returns empty afterwards.
+- **Context & KV-cache hygiene**: read stable docs before volatile `HANDOFF.md`; never read `.blood/` or `dist/` (use `blood map --sig` / `blood show`); filter verbose outputs (`blood lint`, logs) instead of dumping full stdout.
 - **No unasked commits/pushes**: leave changes uncommitted unless the user explicitly asks to commit or push.
 
 ## Commands
