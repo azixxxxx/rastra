@@ -72,17 +72,16 @@ pub fn pid_path_for(os_tag: u8, home: str, appdata: str) -> str {
 
 /// Load `WallpaperConfig` from disk, returning defaults if missing or invalid.
 pub fn load_config(path: str) -> WallpaperConfig needs { std.sys.Fs } {
-    let ok = try { std.sys.Fs.exists(path)? } catch { _ => false }
-    if !ok { return WallpaperConfig {} }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return WallpaperConfig {} }
-    try { std.json.decode<WallpaperConfig>(text)? } catch { _ => WallpaperConfig {} }
+    if !(std.sys.Fs.exists(path) ?? false) { return WallpaperConfig {} }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode<WallpaperConfig>(text) ?? WallpaperConfig {}
 }
 
 /// Save `WallpaperConfig` to disk, creating parent directories if needed.
 pub fn save_config(path: str, cfg: WallpaperConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent_opt: Option<str> = try { Option<str>.Some(std.path.parent(path)?) } catch { _ => Option<str>.None }
-    if parent_opt is .Some(dir) && !dir.is_empty() {
-        std.sys.Fs.make_dir_all(dir)?
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
     }
     let text = std.json.encode<WallpaperConfig>(cfg)
     std.sys.write_text(path, text)?
@@ -103,7 +102,7 @@ pub fn builtin_shader_items() -> Vec<WallpaperItem> {
         let name = id.clone()
         let about = "Built-in live GPU shader"
         let pcount: u64 = 0u64
-        let loaded: Option<shader.Shader> = try { Option<shader.Shader>.Some(shader.load(id)?) } catch { _ => Option<shader.Shader>.None }
+        let loaded: Option<shader.Shader> = try { Option<shader.Shader>.Some(shader.load(id)?) } catch { shader.Error { .. } => Option<shader.Shader>.None }
         if loaded is .Some(sh) {
             name = sh.schema.meta.name.clone()
             about = sh.schema.meta.about.clone()

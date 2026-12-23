@@ -417,7 +417,7 @@ priv fn load_catalog_items() -> Vec<bloodpaper.core.WallpaperItem> needs { std.s
     let os_tag = std.os.target_os()
     let cfg_path = bloodpaper.core.config_path_for(os_tag, home, appdata)
     let cfg = bloodpaper.core.load_config(cfg_path)
-    let roots = bloodpaper.core.default_workshop_roots(os_tag, home)
+    let roots = bloodpaper.core.discover_workshop_roots(os_tag, home)
     for d in cfg.custom_dirs { roots.push(d.clone()) }
     for root in roots {
         let found = bloodpaper.core.scan_directory(root)
@@ -433,7 +433,7 @@ priv fn upload_thumbnails(mut sh: ui.Window, items: Vec<bloodpaper.core.Wallpape
             let px = try {
                 bloodpaper.core.render_shader_thumbnail(item.entry_path, THUMB_W, THUMB_H, 2.0)?
             } catch {
-                _ => []
+                shader.Error { .. } => []
             }
             if px.len() == THUMB_W * THUMB_H * 4u64 {
                 ids.push(sh.upload_image(px.view_of(), THUMB_W, THUMB_H))
@@ -441,18 +441,22 @@ priv fn upload_thumbnails(mut sh: ui.Window, items: Vec<bloodpaper.core.Wallpape
                 ids.push(ui.ImageId.none())
             }
         } else if !item.preview_path.is_empty() {
-            let raw = try { std.sys.Fs.read(item.preview_path)? } catch { _ => [] }
+            let raw = std.sys.Fs.read(item.preview_path) ?? []
             if !raw.is_empty() {
                 let decoded = try {
                     Option<image.Image>.Some(image.decode(raw.view_of(), image.Caps {})?)
                 } catch {
-                    _ => Option<image.Image>.None
+                    image.Error.Malformed => Option<image.Image>.None
+                    image.Error.Unsupported => Option<image.Image>.None
+                    image.Error.PixelLimit { .. } => Option<image.Image>.None
                 }
                 if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
                     let resized = try {
                         image.resize(img, THUMB_W.to_u32(), THUMB_H.to_u32())?
                     } catch {
-                        _ => img
+                        image.Error.Malformed => img
+                        image.Error.Unsupported => img
+                        image.Error.PixelLimit { .. } => img
                     }
                     ids.push(sh.upload_image(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64()))
                 } else {
@@ -478,7 +482,14 @@ priv fn spawn_apply(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper
     let pid_path = bloodpaper.core.pid_path_for(os_tag, home, appdata)
 
     // Stop any previous daemon before starting the new wallpaper.
-    stop_daemon_file(pid_path)
+    let warnings: Vec<str> = []
+    let outcome = try { stop_daemon_file(pid_path)? } catch { e => { s.status = "Failed to stop previous daemon: $e"; return } }
+    match outcome {
+        .Failed { pid, code } => { s.status = "Failed to stop daemon PID $pid (code $code)"; return }
+        .ForeignPidCleared { pid, code } => { warnings.push("stale PID belonged to another process; pid file cleared (pid $pid, code $code)") }
+        .Stopped { .. } => {}
+        .NoDaemon => {}
+    }
 
     let target = if item.is_builtin { item.id.clone() } else { item.entry_path.clone() }
     let mon_arg = if s.cfg.monitor_index < 0 { "all" } else { "${s.cfg.monitor_index}" }
@@ -504,8 +515,15 @@ priv fn spawn_apply(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper
         s.active_pid = pid
         s.cfg.active_id = item.id.clone()
         s.status = "Applied ${item.title} (PID $pid)"
-        let _ = try { save_pid_file(pid_path, pid)? } catch { _ => {} }
-        let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch { _ => {} }
+        let _ = try { save_pid_file(pid_path, pid)? } catch { e => { warnings.push("pid file save failed: $e") } }
+        let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch { e => { warnings.push("config save failed: $e") } }
+        if !warnings.is_empty() {
+            s.status.push("; ")
+            for i in 0..warnings.len() {
+                if i > 0u64 { s.status.push("; ") }
+                s.status.push(warnings[i])
+            }
+        }
     } else {
         s.status = "Failed to launch (code $pid)"
     }
@@ -568,13 +586,24 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                 }
                 .StopActive => {
                     app.pending = .None
-                    stop_daemon_file(pid_path)
-                    app.active_pid = 0
-                    app.status = "Stopped wallpaper"
+                    try {
+                        let outcome = stop_daemon_file(pid_path)?
+                        match outcome {
+                            .Stopped { pid } => { app.active_pid = 0; app.status = "Stopped wallpaper (PID $pid)" }
+                            .NoDaemon => { app.active_pid = 0; app.status = "No running wallpaper daemon" }
+                            .ForeignPidCleared { pid, code } => { app.active_pid = 0; app.status = "Stale PID belonged to another process; pid file cleared (pid $pid, code $code)" }
+                            .Failed { pid, code } => { app.status = "Failed to stop daemon PID $pid (code $code)" }
+                        }
+                    } catch {
+                        e => { app.status = "Failed to stop daemon: $e" }
+                    }
                     w.invalidate()
                 }
                 .Rescan => {
                     app.pending = .None
+                    for id in app.thumbs {
+                        if !ui.ImageId.is_none(id) { sh.release_image(id) }
+                    }
                     app.items = load_catalog_items()
                     app.thumbs = upload_thumbnails(mut sh, app.items)
                     app.monitors = bloodpaper.host.WallpaperHost.list_monitors()

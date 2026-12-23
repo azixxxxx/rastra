@@ -98,17 +98,17 @@ pub struct WallpaperItem {
 priv fn parse_vec2_str(s: str, def_x: f32, def_y: f32) -> (f32, f32) {
     let parts = s.trim().split(" ")
     if parts.len() < 2u64 { return (def_x, def_y) }
-    let x = try { std.num.parse_f64(parts[0].trim())?.to_f32() } catch { _ => def_x }
-    let y = try { std.num.parse_f64(parts[1].trim())?.to_f32() } catch { _ => def_y }
+    let x = (std.num.parse_f64(parts[0].trim()) ?? def_x.to_f64()).to_f32()
+    let y = (std.num.parse_f64(parts[1].trim()) ?? def_y.to_f64()).to_f32()
     (x, y)
 }
 
 priv fn parse_vec3_str(s: str, def_r: f32, def_g: f32, def_b: f32) -> (f32, f32, f32) {
     let parts = s.trim().split(" ")
     if parts.len() < 3u64 { return (def_r, def_g, def_b) }
-    let r = try { std.num.parse_f64(parts[0].trim())?.to_f32() } catch { _ => def_r }
-    let g = try { std.num.parse_f64(parts[1].trim())?.to_f32() } catch { _ => def_g }
-    let b = try { std.num.parse_f64(parts[2].trim())?.to_f32() } catch { _ => def_b }
+    let r = (std.num.parse_f64(parts[0].trim()) ?? def_r.to_f64()).to_f32()
+    let g = (std.num.parse_f64(parts[1].trim()) ?? def_g.to_f64()).to_f32()
+    let b = (std.num.parse_f64(parts[2].trim()) ?? def_b.to_f64()).to_f32()
     (r, g, b)
 }
 
@@ -259,6 +259,13 @@ pub fn parse_scene_json(text: str) -> SceneData fails { ParseError } {
     SceneData { clear_r, clear_g, clear_b, ortho_w, ortho_h, objects }
 }
 
+/// Parse `scene.json` directly from a `scene.pkg` buffer without extracting the archive.
+pub fn parse_scene_pkg(data: [u8]) -> SceneData fails { PkgError, ParseError } {
+    let idx = parse_pkg_index(data)?
+    let .Some(payload) = pkg_index_read(idx, data, "scene.json") else { fail pkg_err("scene.pkg has no scene.json", 0u64) }
+    parse_scene_json(std.text.from_utf8_lossy(payload))?
+}
+
 /// Default Steam Workshop (app 431960) and local wallpaper folders for an OS tag (`std.os.target_os()`).
 /// `0 = Linux`, `1 = MacOs`, `2 = Windows`.
 pub fn default_workshop_roots(os_tag: u8, home: str) -> Vec<str> {
@@ -277,6 +284,89 @@ pub fn default_workshop_roots(os_tag: u8, home: str) -> Vec<str> {
         if !home.is_empty() {
             out.push(std.path.join(home, ".steam/steam/steamapps/workshop/content/431960"))
             out.push(std.path.join(home, "Pictures/Bloodpaper"))
+        }
+    }
+    out
+}
+
+priv fn vdf_read_quoted(vdf: str, mut pos: u64) -> Option<(str, u64)> {
+    if pos >= vdf.len() || vdf.byte(pos) != '"' { return .None }
+    pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while pos < vdf.len() {
+        let ch = vdf.byte(pos)
+        if ch == '"' {
+            let value = std.text.from_utf8_lossy(out.view_of())
+            return Option<(str, u64)>.Some((value, pos + 1u64))
+        }
+        if ch == '\\' && pos + 1u64 < vdf.len() {
+            let next = vdf.byte(pos + 1u64)
+            if next == '\\' || next == '"' {
+                out.push_byte(next)
+                pos += 2u64
+                continue
+            }
+        }
+        out.push_byte(ch)
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn steam_workshop_root(lib: str) -> str {
+    let end = lib.len()
+    while end > 0u64 && (lib.byte(end - 1u64) == '/' || lib.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    let clean = lib[0..end].clone()
+    let windows_style = clean.contains("\\") || (clean.len() >= 2u64 && clean.byte(1u64) == ':')
+    let sep = if windows_style { "\\" } else { "/" }
+    let suffix = if windows_style { "steamapps\\workshop\\content\\431960" } else { "steamapps/workshop/content/431960" }
+    let out = clean
+    out.push(sep)
+    out.push(suffix)
+    out
+}
+
+/// Parse every `"path" "..."` value from Steam `libraryfolders.vdf`.
+pub fn parse_steam_library_folders_vdf(vdf_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < vdf_text.len() {
+        if vdf_text.byte(pos) != '"' {
+            pos += 1u64
+            continue
+        }
+        let .Some((token, next)) = vdf_read_quoted(vdf_text, mut pos) else { break }
+        pos = next
+        if ascii_lower(token.trim()) != "path" { continue }
+        while pos < vdf_text.len() && (vdf_text.byte(pos) == ' ' || vdf_text.byte(pos) == '\t' || vdf_text.byte(pos) == '\r' || vdf_text.byte(pos) == '\n') {
+            pos += 1u64
+        }
+        let .Some((lib, after_value)) = vdf_read_quoted(vdf_text, mut pos) else { continue }
+        pos = after_value
+        let lib = lib.trim()
+        if lib.is_empty() { continue }
+        let root = steam_workshop_root(lib)
+        if !out.contains(root.clone()) { out.push(root.clone()) }
+    }
+    out
+}
+
+/// Discover default Workshop roots plus every Steam library folder.
+pub fn discover_workshop_roots(os_tag: u8, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = default_workshop_roots(os_tag, home)
+    let vdf_path = if os_tag == 1u8 {
+        if home.is_empty() { "" } else { std.path.join(home, "Library/Application Support/Steam/steamapps/libraryfolders.vdf") }
+    } else if os_tag == 2u8 {
+        "C:\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf"
+    } else {
+        if home.is_empty() { "" } else { std.path.join(home, ".steam/steam/steamapps/libraryfolders.vdf") }
+    }
+    if !vdf_path.is_empty() {
+        let text = std.sys.Fs.read_text(vdf_path) ?? ""
+        for root in parse_steam_library_folders_vdf(text) {
+            if !out.contains(root.clone()) { out.push(root.clone()) }
         }
     }
     out
@@ -316,11 +406,17 @@ priv fn file_stem(name: str) -> str {
 
 priv fn scan_project_folder(dir: str, mut out: Vec<WallpaperItem>) needs { std.sys.Fs } {
     let pj = std.path.join(dir, "project.json")
-    let has_pj = try { std.sys.Fs.exists(pj)? } catch { _ => false }
+    let has_pj = std.sys.Fs.exists(pj) ?? false
     if !has_pj { return }
-    let text = try { std.sys.Fs.read_text(pj)? } catch { _ => return }
-    let meta = try { parse_project_json(text)? } catch { _ => return }
+    let text = std.sys.Fs.read_text(pj) ?? return
+    let meta = try { parse_project_json(text)? } catch { ParseError { .. } => return }
     let entry = if meta.file.is_empty() { dir.clone() } else { std.path.join(dir, meta.file) }
+    if !(std.sys.Fs.exists(entry) ?? false) {
+        let scene_pkg = std.path.join(dir, "scene.pkg")
+        if meta.wallpaper_type is .Scene && (std.sys.Fs.exists(scene_pkg) ?? false) {
+            entry = scene_pkg
+        }
+    }
     let prev = if meta.preview.is_empty() { "" } else { std.path.join(dir, meta.preview) }
     let id = if !meta.workshop_id.is_empty() { "workshop:${meta.workshop_id}" } else { "dir:$dir" }
     out.push(WallpaperItem {
@@ -340,10 +436,10 @@ priv fn scan_project_folder(dir: str, mut out: Vec<WallpaperItem>) needs { std.s
 /// Scan a directory (1 level of subdirectories plus standalone files) for wallpapers.
 pub fn scan_directory(dir: str) -> Vec<WallpaperItem> needs { std.sys.Fs } {
     let out: Vec<WallpaperItem> = []
-    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    let exists = std.sys.Fs.exists(dir) ?? false
     if !exists { return out }
     scan_project_folder(dir, mut out)
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    let entries = std.sys.Fs.list(dir) ?? return out
     for e in entries {
         if e.name.starts_with(".") { continue }
         let full = std.path.join(dir, e.name)

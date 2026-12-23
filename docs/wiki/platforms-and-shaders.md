@@ -8,12 +8,12 @@
 - Offscreen Metal PNG render works via `MTLStorageModeShared` (**locked by `ADR-0004`**: macOS 15+ Apple Silicon `arm64` only, no Intel Mac support).
 
 ### Verified Defects & `v0.2` Target Architecture
-- **M1 (P0 perf)**: current 60 Hz shader timer calls `IOPSCopyPowerSourcesInfo()` + `CGWindowListCopyWindowInfo()` every frame per screen (~120-180 IPC calls/s). Fix: **hybrid pause policy** - combine `NSWindow.occlusionState` (instant pause on 100% occlusion) + 1 Hz cached check **only while visible** + `NSWorkspaceActiveSpaceDidChangeNotification`, `NSWorkspaceDidActivateApplicationNotification`, `IOPSNotificationCreateRunLoopSource`, `NSProcessInfoPowerStateDidChangeNotification`. Disable the 1 Hz check when in Low Power Mode.
-- **M2 (P1)**: fullscreen check compares window size without position (external 2560x1440 pauses laptop 1512x982) and mixes `kCGWindowBounds` (top-left) vs `NSScreen.frame` (bottom-left). Fix: intersect against `CGDisplayBounds(displayID)`.
+- **M1 (fixed in `v0.1.1`)**: shader playback caches battery and per-screen fullscreen state, refreshing policy at most once per second instead of every 60 Hz frame. Notification-driven hybrid policy remains later work.
+- **M2 (fixed in `v0.1.1`)**: fullscreen detection intersects `kCGWindowBounds` with `CGDisplayBounds(display_id)` and requires at least 95% display-area coverage.
 - **M3 (P1)**: replace `NSTimer` + default triple buffering with **`CAMetalDisplayLink`**, `maximumDrawableCount = 2`, configurable `render_scale` (`0.5`/`0.75`/`1.0`), and **`MTLBinaryArchive`** PSO disk cache (`~/Library/Caches/Bloodpaper/pso/`). Wrap per-frame render in `@autoreleasepool`.
 - **M4 (P1)**: subscribe to `NSApplicationDidChangeScreenParametersNotification` and update `drawableSize` / window frames dynamically on display hotplug/scale changes.
 - **M5 (video multi-monitor)**: keep **1 `AVQueuePlayer` + `AVPlayerLooper` per monitor** (sharing only `AVURLAsset` if desired). Sharing one `AVPlayer` across multiple `AVPlayerLayer`s causes VideoToolbox drops and breaks per-monitor fullscreen pause.
-- **M6 (P1 security & power)**: `props_json` is interpolated into JS with `stringWithFormat:` (JS injection risk once real Workshop props flow in) -> serialize safely with `NSJSONSerialization`. Replace/audit private KVC `allowFileAccessFromFileURLs`. Wire `pause_fs`/`pause_bat` for `WKWebView` instead of `(void)pause_fs; (void)pause_bat;`.
+- **M6 (fixed in `v0.1.1`)**: web props are validated and reserialized with `NSJSONSerialization`, then escaped before `JSON.parse`; a 1 Hz policy timer drives `wallpaperPropertyListener.setPaused` and window visibility for `pause_fs` / `pause_bat`.
 - **M8/M9 (P2)**: split `is_on_battery` from `low_power` (matches `core.should_pause`); preserve or reject empty args in `spawn_detached`.
 
 ## Windows 11 (`host/native/windows/`, `x86_64` only, experimental)
@@ -26,9 +26,10 @@ Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, 
 - **W2 (P0)**: `MFPlay` is deprecated and draws via EVR blt, which risks a black screen on `WS_EX_NOREDIRECTIONBITMAP`. Fix: replace with **`IMFMediaEngineEx`** (`SetLoop(TRUE)` + `TransferVideoFrame` into D3D11 texture).
 - **W2b (P0, D3D11 24H2)**: even `bp_host_run_rgba_image` creates a classic HWND swapchain on `WS_EX_NOREDIRECTIONBITMAP`. Fix: use **DirectComposition (`IDCompositionDevice::CreateTargetForHwnd` + `CreateSwapChainForComposition`, inbox `dcomp.lib`) as the single rendering path across Win11 22H2, 23H2, and 24H2+**.
 - **W3/W4 (P1 parity)**: implement true `Fill` (aspect-fill UV crop), `Fit`, and `Stretch` for both video and RGBA/shaders; loop over ALL monitors when `monitor_idx == -1` instead of picking monitor `0`.
-- **W5 (P1)**: desktop click makes `WorkerW` foreground; exclude classes `WorkerW`, `Progman`, `SHELLDLL_DefView` and check the specific wallpaper monitor instead of relying on `QUNS_BUSY`.
-- **W6/W7 (P1)**: check every `HRESULT` in `D3DCompile` (prevent `NULL` deref on `vsb`/`psb`); handle `WM_SIZE`, `WM_DPICHANGED`, and `DXGI_ERROR_DEVICE_REMOVED`. Remove `WS_EX_LAYERED` mismatch in pre-24H2 fallback.
-- **W8 (P2)**: fix `terminate_pid` returning `0` on `OpenProcess` failure; fix Windows command-line quoting in `spawn_detached` (quotes + trailing backslashes).
+- **W5 (fixed in `v0.1.1`)**: `QUNS_BUSY` no longer triggers pause; foreground windows with classes `WorkerW`, `Progman`, or `SHELLDLL_DefView` are ignored.
+- **W6 (fixed in `v0.1.1`)**: `bp_host_run_rgba_image` checks every D3D11/compile HRESULT and pointer-producing call, then uses one cleanup path for COM releases and `DestroyWindow`.
+- **W7 (P1)**: handle `WM_SIZE`, `WM_DPICHANGED`, and `DXGI_ERROR_DEVICE_REMOVED`. Remove `WS_EX_LAYERED` mismatch in pre-24H2 fallback.
+- **W8 (fixed in `v0.1.1`)**: `terminate_pid` has self-kill protection, consistent `QueryFullProcessImageNameW` paths, race-aware termination, and preserved OpenProcess errors; `spawn_detached` uses dynamic Win32 argument quoting without silent truncation.
 - **WebView2**: deferred to `v0.5` (avoids NuGet loader blob and ~300+ MiB Edge runtime overhead in `v0.3`).
 
 ## Shader Pipeline (WGSL -> MSL 3.x / HLSL SM 5.0)

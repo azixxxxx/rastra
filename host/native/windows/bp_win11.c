@@ -186,12 +186,20 @@ static bool bp_win_attach_desktop(HWND hwnd, int32_t x, int32_t y, int32_t w, in
 static bool bp_win_is_fullscreen(void) {
     QUERY_USER_NOTIFICATION_STATE qns = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(SHQueryUserNotificationState(&qns))) {
-        if (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE || qns == QUNS_BUSY) {
+        if (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE) {
             return true;
         }
     }
     HWND fg = GetForegroundWindow();
     if (!fg || fg == GetDesktopWindow() || fg == GetShellWindow()) return false;
+    wchar_t class_name[64];
+    if (GetClassNameW(fg, class_name, (DWORD)(sizeof(class_name) / sizeof(class_name[0]))) > 0) {
+        if (wcscmp(class_name, L"WorkerW") == 0 ||
+            wcscmp(class_name, L"Progman") == 0 ||
+            wcscmp(class_name, L"SHELLDLL_DefView") == 0) {
+            return false;
+        }
+    }
     RECT rc;
     if (!GetWindowRect(fg, &rc)) return false;
     HMONITOR hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -277,30 +285,73 @@ int32_t bp_host_save_rgba_png(const uint8_t *rgba, size_t rgba_len, int32_t widt
 // Process lifecycle
 // -----------------------------------------------------------------------------
 
+static size_t bp_win_quoted_arg_size(const char *arg, size_t len) {
+    size_t out = 2u;
+    size_t backslashes = 0u;
+    for (size_t i = 0; i < len; i++) {
+        if (arg[i] == '\\') {
+            backslashes += 1u;
+        } else {
+            if (arg[i] == '"') out += backslashes * 2u + 2u;
+            else out += backslashes + 1u;
+            backslashes = 0u;
+        }
+    }
+    out += backslashes * 2u;
+    return out;
+}
+
+static void bp_win_append_quoted_arg(char *dst, size_t cap, size_t *off, const char *arg, size_t len) {
+    size_t at = *off;
+    dst[at++] = '"';
+    size_t backslashes = 0u;
+    for (size_t i = 0; i < len; i++) {
+        if (arg[i] == '\\') {
+            backslashes += 1u;
+        } else {
+            if (arg[i] == '"') {
+                for (size_t k = 0; k < backslashes * 2u + 1u; k++) dst[at++] = '\\';
+                dst[at++] = '"';
+            } else {
+                for (size_t k = 0; k < backslashes; k++) dst[at++] = '\\';
+                dst[at++] = arg[i];
+            }
+            backslashes = 0u;
+        }
+    }
+    for (size_t k = 0; k < backslashes * 2u; k++) dst[at++] = '\\';
+    dst[at++] = '"';
+    dst[at] = '\0';
+    *off = at;
+    (void)cap;
+}
+
 int32_t bp_host_spawn_detached(const char *exe_path, const char *args_nul_sep, size_t args_len, int64_t *out_pid) {
     if (!exe_path || !out_pid) return -1;
     *out_pid = 0;
 
-    // Build quoted command line string for CreateProcessW.
-    size_t cmd_cap = strlen(exe_path) + args_len * 2u + 64u;
+    size_t exe_len = strlen(exe_path);
+    size_t cmd_cap = bp_win_quoted_arg_size(exe_path, exe_len) + 1u;
+    size_t pos = 0;
+    while (args_nul_sep && pos < args_len) {
+        size_t len = strnlen(args_nul_sep + pos, args_len - pos);
+        size_t quoted = bp_win_quoted_arg_size(args_nul_sep + pos, len);
+        if (quoted > SIZE_MAX - cmd_cap - 1u) return -2;
+        cmd_cap += 1u + quoted;
+        pos += len + 1u;
+    }
     char *cmd_utf8 = (char *)calloc(cmd_cap, 1);
     if (!cmd_utf8) return -2;
 
     size_t off = 0;
-    off += (size_t)snprintf(cmd_utf8 + off, cmd_cap - off, "\"%s\"", exe_path);
-    size_t pos = 0;
+    bp_win_append_quoted_arg(cmd_utf8, cmd_cap, &off, exe_path, exe_len);
+    pos = 0;
     while (args_nul_sep && pos < args_len) {
         size_t len = strnlen(args_nul_sep + pos, args_len - pos);
-        if (len > 0 && off + len + 4u < cmd_cap) {
-            cmd_utf8[off++] = ' ';
-            cmd_utf8[off++] = '"';
-            memcpy(cmd_utf8 + off, args_nul_sep + pos, len);
-            off += len;
-            cmd_utf8[off++] = '"';
-        }
-        pos += len + 1;
+        cmd_utf8[off++] = ' ';
+        bp_win_append_quoted_arg(cmd_utf8, cmd_cap, &off, args_nul_sep + pos, len);
+        pos += len + 1u;
     }
-    cmd_utf8[off] = '\0';
 
     wchar_t *cmd_wide = bp_utf8_to_wide(cmd_utf8);
     free(cmd_utf8);
@@ -327,12 +378,42 @@ int32_t bp_host_spawn_detached(const char *exe_path, const char *args_nul_sep, s
 }
 
 int32_t bp_host_terminate_pid(int64_t pid) {
-    if (pid <= 0) return -1;
-    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
-    if (!h) return 0;
+    if (pid <= 0 || pid > 0xffffffffLL || (DWORD)pid == GetCurrentProcessId()) return -(int32_t)ERROR_BAD_ARGUMENTS;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    if (!h) {
+        DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER) return 0;
+        return -(int32_t)err;
+    }
+
+    wchar_t current_path[MAX_PATH * 4];
+    DWORD current_len = (DWORD)(sizeof(current_path) / sizeof(current_path[0]));
+    if (!QueryFullProcessImageNameW(GetCurrentProcess(), 0, current_path, &current_len)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return -(int32_t)err;
+    }
+
+    wchar_t target_path[MAX_PATH * 4];
+    DWORD target_len = (DWORD)(sizeof(target_path) / sizeof(target_path[0]));
+    if (!QueryFullProcessImageNameW(h, 0, target_path, &target_len)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return -(int32_t)err;
+    }
+    if (CompareStringOrdinal(current_path, (int)current_len, target_path, (int)target_len, TRUE) != CSTR_EQUAL) {
+        CloseHandle(h);
+        return -(int32_t)ERROR_ACCESS_DENIED;
+    }
+
     BOOL ok = TerminateProcess(h, 0);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+        CloseHandle(h);
+        return 0;
+    }
     CloseHandle(h);
-    return ok ? 0 : -(int32_t)GetLastError();
+    return ok ? 0 : -(int32_t)err;
 }
 
 // -----------------------------------------------------------------------------
@@ -589,6 +670,7 @@ int32_t bp_host_run_rgba_image(
     HWND hwnd = bp_create_win_wallpaper_hwnd(&ctx, L"BloodpaperD3D11Host");
     if (!hwnd) return -3;
 
+    int32_t rc = 0;
     DXGI_SWAP_CHAIN_DESC sd;
     ZeroMemory(&sd, sizeof(sd));
     sd.BufferCount = 2;
@@ -604,18 +686,27 @@ int32_t bp_host_run_rgba_image(
     ID3D11Device *dev = NULL;
     ID3D11DeviceContext *dctx = NULL;
     IDXGISwapChain *sc = NULL;
-    D3D_FEATURE_LEVEL fl;
-    if (FAILED(D3D11CreateDeviceAndSwapChain(
-            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
-            D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &dctx))) {
-        return -4;
-    }
-
     ID3D11Texture2D *back = NULL;
-    IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&back);
     ID3D11RenderTargetView *rtv = NULL;
-    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)back, NULL, &rtv);
+    ID3D11Texture2D *tex = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11SamplerState *smp = NULL;
+    ID3DBlob *vsb = NULL, *psb = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    D3D_FEATURE_LEVEL fl;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
+        D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &dctx
+    );
+    if (FAILED(hr)) { rc = -4; goto cleanup; }
+
+    hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&back);
+    if (FAILED(hr)) { rc = -5; goto cleanup; }
+    hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)back, NULL, &rtv);
     ID3D11Texture2D_Release(back);
+    back = NULL;
+    if (FAILED(hr)) { rc = -6; goto cleanup; }
 
     D3D11_TEXTURE2D_DESC td;
     ZeroMemory(&td, sizeof(td));
@@ -628,10 +719,11 @@ int32_t bp_host_run_rgba_image(
     td.Usage = D3D11_USAGE_IMMUTABLE;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     D3D11_SUBRESOURCE_DATA init_data = { rgba, (UINT)(width * 4), 0 };
-    ID3D11Texture2D *tex = NULL;
-    ID3D11Device_CreateTexture2D(dev, &td, &init_data, &tex);
-    ID3D11ShaderResourceView *srv = NULL;
-    ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv);
+    hr = ID3D11Device_CreateTexture2D(dev, &td, &init_data, &tex);
+    if (FAILED(hr)) { rc = -7; goto cleanup; }
+
+    hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv);
+    if (FAILED(hr)) { rc = -8; goto cleanup; }
 
     D3D11_SAMPLER_DESC smpd;
     ZeroMemory(&smpd, sizeof(smpd));
@@ -639,16 +731,18 @@ int32_t bp_host_run_rgba_image(
     smpd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
     smpd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     smpd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    ID3D11SamplerState *smp = NULL;
-    ID3D11Device_CreateSamplerState(dev, &smpd, &smp);
+    hr = ID3D11Device_CreateSamplerState(dev, &smpd, &smp);
+    if (FAILED(hr)) { rc = -9; goto cleanup; }
 
-    ID3DBlob *vsb = NULL, *psb = NULL;
-    D3DCompile(BP_QUAD_HLSL, strlen(BP_QUAD_HLSL), NULL, NULL, NULL, "vs_main", "vs_5_0", 0, 0, &vsb, NULL);
-    D3DCompile(BP_QUAD_HLSL, strlen(BP_QUAD_HLSL), NULL, NULL, NULL, "ps_main", "ps_5_0", 0, 0, &psb, NULL);
-    ID3D11VertexShader *vs = NULL;
-    ID3D11PixelShader *ps = NULL;
-    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs);
-    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &ps);
+    hr = D3DCompile(BP_QUAD_HLSL, strlen(BP_QUAD_HLSL), NULL, NULL, NULL, "vs_main", "vs_5_0", 0, 0, &vsb, NULL);
+    if (FAILED(hr)) { rc = -10; goto cleanup; }
+    hr = D3DCompile(BP_QUAD_HLSL, strlen(BP_QUAD_HLSL), NULL, NULL, NULL, "ps_main", "ps_5_0", 0, 0, &psb, NULL);
+    if (FAILED(hr)) { rc = -11; goto cleanup; }
+
+    hr = ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs);
+    if (FAILED(hr)) { rc = -12; goto cleanup; }
+    hr = ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &ps);
+    if (FAILED(hr)) { rc = -13; goto cleanup; }
 
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)ctx.mon_w, (float)ctx.mon_h, 0.0f, 1.0f };
     ID3D11DeviceContext_RSSetViewports(dctx, 1, &vp);
@@ -659,7 +753,8 @@ int32_t bp_host_run_rgba_image(
     ID3D11DeviceContext_PSSetShaderResources(dctx, 0, 1, &srv);
     ID3D11DeviceContext_PSSetSamplers(dctx, 0, 1, &smp);
     ID3D11DeviceContext_Draw(dctx, 3, 0);
-    IDXGISwapChain_Present(sc, 1, 0);
+    hr = IDXGISwapChain_Present(sc, 1, 0);
+    if (FAILED(hr)) { rc = -14; goto cleanup; }
 
     if (duration_sec > 0) SetTimer(hwnd, BP_TIMER_EXIT, (UINT)(duration_sec * 1000), NULL);
     MSG msg;
@@ -668,6 +763,8 @@ int32_t bp_host_run_rgba_image(
         DispatchMessageW(&msg);
     }
 
+cleanup:
+    if (dctx) ID3D11DeviceContext_ClearState(dctx);
     if (vs) ID3D11VertexShader_Release(vs);
     if (ps) ID3D11PixelShader_Release(ps);
     if (vsb) ID3D10Blob_Release(vsb);
@@ -679,7 +776,8 @@ int32_t bp_host_run_rgba_image(
     if (sc) IDXGISwapChain_Release(sc);
     if (dctx) ID3D11DeviceContext_Release(dctx);
     if (dev) ID3D11Device_Release(dev);
-    return 0;
+    DestroyWindow(hwnd);
+    return rc;
 }
 
 int32_t bp_host_run_shader_msl(

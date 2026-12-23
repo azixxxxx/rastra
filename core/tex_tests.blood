@@ -70,5 +70,79 @@ test "tex TEXB0004 mp4 detection" {
 
 test "tex rejects bad magic and truncated header" {
     let bad: Vec<u8> = std.bytes.of_str("BAD\0")
-    assert (try { let _ = parse_tex(bad.view_of())?; false } catch { _ => true })
+    assert (try { let _ = parse_tex(bad.view_of())?; false } catch { ParseError { .. } => true })
+}
+
+test "tex rejects invalid raster dimensions before payload allocation" {
+    let empty: Vec<u8> = []
+    let zero_w = build_tex_v2(.Rgba8888, 0u32, 4u32, empty.view_of(), false)
+    assert (try { let _ = parse_tex(zero_w.view_of())?; false } catch { ParseError { .. } => true })
+    let too_wide = build_tex_v2(.Rgba8888, TEX_MAX_DIM + 1u32, 1u32, empty.view_of(), false)
+    assert (try { let _ = parse_tex(too_wide.view_of())?; false } catch { ParseError { .. } => true })
+}
+
+test "tex rejects total decompressed budget during preflight" {
+    let bin: Vec<u8> = []
+    push_nul_str(mut bin, "TEXV0005")
+    push_nul_str(mut bin, "TEXI0001")
+    push_i32_le(mut bin, TexFormat.Rgba8888.to_i32())
+    push_u32_le(mut bin, 0u32)
+    push_u32_le(mut bin, 1u32)
+    push_u32_le(mut bin, 1u32)
+    push_u32_le(mut bin, 1u32)
+    push_u32_le(mut bin, 1u32)
+    push_u32_le(mut bin, 0u32)
+    push_nul_str(mut bin, "TEXB0002")
+    push_i32_le(mut bin, 1)
+    push_i32_le(mut bin, 5)
+    for _m in 0..5u64 {
+        push_u32_le(mut bin, 1u32)
+        push_u32_le(mut bin, 1u32)
+        push_i32_le(mut bin, 1)
+        push_i32_le(mut bin, TEX_MAX_DECOMPRESSED.to_i32())
+        push_i32_le(mut bin, 1)
+        bin.push(0u8)
+    }
+    assert (try { let _ = parse_tex(bin.view_of())?; false } catch { ParseError { .. } => true })
+}
+
+test "tex decoders reject truncated raster and DXT blocks" {
+    let short_rgba: Vec<u8> = [1u8, 2u8, 3u8]
+    let rgba_bin = build_tex_v2(.Rgba8888, 2u32, 2u32, short_rgba.view_of(), false)
+    let rgba_tex = parse_tex(rgba_bin.view_of())?
+    assert (try { let _ = decode_tex_primary(rgba_tex)?; false } catch { ParseError { .. } => true })
+
+    let short_dxt: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let dxt_bin = build_tex_v2(.Dxt1, 4u32, 4u32, short_dxt.view_of(), false)
+    let dxt_tex = parse_tex(dxt_bin.view_of())?
+    assert (try { let _ = decode_tex_primary(dxt_tex)?; false } catch { ParseError { .. } => true })
+}
+
+test "tex RG88 and R8 decode to RGBA8" {
+    let rg: Vec<u8> = [10u8, 20u8, 30u8, 40u8]
+    let rg_bin = build_tex_v2(.Rg88, 2u32, 1u32, rg.view_of(), false)
+    match decode_tex_primary(parse_tex(rg_bin.view_of())?)? {
+        .Rgba { width, height, pixels } => {
+            assert width == 2u32 && height == 1u32
+            assert pixels[0] == 10u8 && pixels[1] == 20u8 && pixels[2] == 0u8 && pixels[3] == 255u8
+        }
+        _ => assert false
+    }
+
+    let r8: Vec<u8> = [77u8, 88u8]
+    let r8_bin = build_tex_v2(.R8, 2u32, 1u32, r8.view_of(), false)
+    match decode_tex_primary(parse_tex(r8_bin.view_of())?)? {
+        .Rgba { pixels, .. } => assert pixels[0] == 77u8 && pixels[4] == 88u8 && pixels[3] == 255u8
+        _ => assert false
+    }
+}
+
+test "tex MP4 metadata is not treated as raster dimensions" {
+    let fake: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let bin = build_tex_v4_mp4(0u32, 0u32, fake.view_of())
+    let tex = parse_tex(bin.view_of())?
+    match decode_tex_primary(tex)? {
+        .VideoMp4 { bytes } => assert bytes.len() == 4u64
+        _ => assert false
+    }
 }

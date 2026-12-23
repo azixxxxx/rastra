@@ -80,11 +80,55 @@ test "gui state reducer updates filters, settings, and pending actions" {
     assert gui_apply_msg(mut st, .Quit)
 }
 
-test "pid file save, read, and stop with MemFs and Mock host" {
+test "stop outcome maps foreign PID error codes per OS" {
+    assert is_foreign_pid_error(2, -5)
+    assert !is_foreign_pid_error(2, -1)
+    assert is_foreign_pid_error(1, -1)
+    assert !is_foreign_pid_error(1, -5)
     provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
+        save_pid_file("/cfg/daemon.pid", 4245)?
+        match stop_daemon_file("/cfg/daemon.pid")? {
+            .Failed { pid, code } => { assert pid == 4245; assert code == -5 }
+            _ => assert false
+        }
+        assert read_pid_file("/cfg/daemon.pid") == 4245
+    }
+}
+
+test "pid file stop outcomes cover success, stale, failure, and no daemon" {
+    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        match stop_daemon_file("/cfg/missing.pid")? {
+            .NoDaemon => {}
+            _ => assert false
+        }
+
+        std.sys.write_text("/cfg/bad.pid", "not-a-pid")?
+        match stop_daemon_file("/cfg/bad.pid")? {
+            .NoDaemon => {}
+            _ => assert false
+        }
+        assert !(std.sys.Fs.exists("/cfg/bad.pid") ?? false)
+
         save_pid_file("/cfg/daemon.pid", 4242)?
-        assert read_pid_file("/cfg/daemon.pid") == 4242
-        stop_daemon_file("/cfg/daemon.pid")
+        match stop_daemon_file("/cfg/daemon.pid")? {
+            .Stopped { pid } => assert pid == 4242
+            _ => assert false
+        }
         assert read_pid_file("/cfg/daemon.pid") == 0
+
+        save_pid_file("/cfg/daemon.pid", 4243)?
+        match stop_daemon_file("/cfg/daemon.pid")? {
+            .ForeignPidCleared { pid, code } => { assert pid == 4243; assert code == -1 }
+            _ => assert false
+        }
+        assert read_pid_file("/cfg/daemon.pid") == 0
+
+        save_pid_file("/cfg/daemon.pid", 4244)?
+        match stop_daemon_file("/cfg/daemon.pid")? {
+            .Failed { pid, code } => { assert pid == 4244; assert code == -13 }
+            _ => assert false
+        }
+        assert read_pid_file("/cfg/daemon.pid") == 4244
     }
 }

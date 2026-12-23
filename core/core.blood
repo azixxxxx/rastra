@@ -1,7 +1,7 @@
 namespace bloodpaper.core
 
 /// Bloodpaper version string.
-pub fn version() -> str { "0.1.0" }
+pub fn version() -> str { "0.1.1" }
 
 /// Error kind for binary parsing failures in `.pkg` and `.tex` files.
 @derive(Eq, Show)
@@ -120,5 +120,5 @@ pub fn ascii_lower(s: str) -> str {
             b.push_byte(ch)
         }
     }
-    try { b.to_str()? } catch { _ => s.clone() }
+    b.to_str() ?? s.clone()
 }

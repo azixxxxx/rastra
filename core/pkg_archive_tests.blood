@@ -24,11 +24,11 @@ test "pkg roundtrip PKGV0001 and PKGV0002" {
 }
 
 test "pkg sanitize rejects traversal and absolute paths" {
-    assert (try { let _ = sanitize_entry_path("../secret")?; false } catch { _ => true })
-    assert (try { let _ = sanitize_entry_path("a/../../b")?; false } catch { _ => true })
-    assert (try { let _ = sanitize_entry_path("/etc/passwd")?; false } catch { _ => true })
-    assert (try { let _ = sanitize_entry_path("C:\\Windows\\system.ini")?; false } catch { _ => true })
-    assert (try { let _ = sanitize_entry_path("")?; false } catch { _ => true })
+    assert (try { let _ = sanitize_entry_path("../secret")?; false } catch { PkgError { .. } => true })
+    assert (try { let _ = sanitize_entry_path("a/../../b")?; false } catch { PkgError { .. } => true })
+    assert (try { let _ = sanitize_entry_path("/etc/passwd")?; false } catch { PkgError { .. } => true })
+    assert (try { let _ = sanitize_entry_path("C:\\Windows\\system.ini")?; false } catch { PkgError { .. } => true })
+    assert (try { let _ = sanitize_entry_path("")?; false } catch { PkgError { .. } => true })
     assert sanitize_entry_path("textures\\sky.tex")? == "textures/sky.tex"
 }
 
@@ -36,7 +36,7 @@ test "pkg rejects corrupt magic and out of bounds entry" {
     let bad_magic: Vec<u8> = []
     push_i32_str(mut bad_magic, "NOTAPKG1")
     push_i32_le(mut bad_magic, 0)
-    assert (try { let _ = parse_pkg(bad_magic.view_of())?; false } catch { _ => true })
+    assert (try { let _ = parse_pkg(bad_magic.view_of())?; false } catch { PkgError { .. } => true })
 
     let oob: Vec<u8> = []
     push_i32_str(mut oob, "PKGV0002")
@@ -44,7 +44,49 @@ test "pkg rejects corrupt magic and out of bounds entry" {
     push_i32_str(mut oob, "a.bin")
     push_i32_le(mut oob, 0)
     push_i32_le(mut oob, 999)
-    assert (try { let _ = parse_pkg(oob.view_of())?; false } catch { _ => true })
+    assert (try { let _ = parse_pkg(oob.view_of())?; false } catch { PkgError { .. } => true })
+}
+
+test "pkg index retains zero-copy spans and reads payloads" {
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str("{\"objects\":[]}") },
+        PkgInput { path: "textures/sky.tex", data: [1u8, 2u8, 3u8, 4u8] },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    let idx = parse_pkg_index(bin.view_of())?
+    assert idx.magic == "PKGV0002"
+    assert idx.entries.len() == 2u64
+    let .Some(scene) = pkg_index_find(idx, "SCENE.JSON") else {
+        assert false
+        return
+    }
+    assert scene.abs_offset >= idx.header_size
+    assert scene.length == std.bytes.of_str("{\"objects\":[]}").len()
+    let .Some(payload) = pkg_index_read(idx, bin.view_of(), "textures/sky.tex") else {
+        assert false
+        return
+    }
+    assert payload.len() == 4u64
+    assert payload[3] == 4u8
+}
+
+test "pkg index normalizes lookup paths and reports missing entries" {
+    let inputs: Vec<PkgInput> = [PkgInput { path: "textures\\sky.tex", data: [9u8] }]
+    let bin = build_pkg("PKGV0001", inputs)?
+    let idx = parse_pkg_index(bin.view_of())?
+    assert pkg_index_find(idx, "TEXTURES/SKY.TEX").is_some()
+    assert pkg_index_find(idx, "missing.tex").is_none()
+    assert pkg_index_read(idx, bin.view_of(), "missing.tex").is_none()
+}
+
+test "pkg index rejects out-of-bounds spans" {
+    let bad: Vec<u8> = []
+    push_i32_str(mut bad, "PKGV0002")
+    push_i32_le(mut bad, 1)
+    push_i32_str(mut bad, "a.bin")
+    push_i32_le(mut bad, 0)
+    push_i32_le(mut bad, 99)
+    assert (try { let _ = parse_pkg_index(bad.view_of())?; false } catch { PkgError { .. } => true })
 }
 
 test "pkg extracts into MemFs" {

@@ -8,11 +8,12 @@
 extern "C" {
 #endif
 
-// Platform identifiers aligned with Bloodpaper's core/host ABI.
-#define BP_OS_UNKNOWN 0
-#define BP_OS_LINUX   1
-#define BP_OS_MACOS   2
-#define BP_OS_WINDOWS 3
+// Platform identifiers aligned with Blood std.os.Os.
+#define BP_OS_UNKNOWN (-1)
+#define BP_OS_LINUX   0
+#define BP_OS_MACOS   1
+#define BP_OS_WINDOWS 2
+#define BP_OS_WASM    3
 
 // Scale mode constants matching Bloodpaper's ScaleMode enum.
 #define BP_SCALE_FILL    0

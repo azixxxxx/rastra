@@ -18,6 +18,8 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
@@ -26,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/proc_info.h>
 #include <unistd.h>
 
 #include "bp_host.h"
@@ -117,7 +120,12 @@ static bool bp_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height
 
 static bool bp_screen_has_fullscreen_window(NSScreen *screen) {
     if (!screen) return false;
-    NSRect frame = screen.frame;
+    NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
+    if (!screen_number) return false;
+    CGDirectDisplayID display_id = [screen_number unsignedIntValue];
+    CGRect display_bounds = CGDisplayBounds(display_id);
+    CGFloat display_area = display_bounds.size.width * display_bounds.size.height;
+    if (display_area <= 0.0) return false;
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -147,9 +155,10 @@ static bool bp_screen_has_fullscreen_window(NSScreen *screen) {
         CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(dict, kCGWindowBounds);
         CGRect bounds = CGRectZero;
         if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) continue;
-        // Require a normal-layer window covering at least 98% of the display height and width.
-        if (bounds.size.width >= frame.size.width * 0.98 &&
-            bounds.size.height >= frame.size.height * 0.98) {
+        CGRect overlap = CGRectIntersection(bounds, display_bounds);
+        if (CGRectIsNull(overlap) || CGRectIsEmpty(overlap)) continue;
+        CGFloat overlap_area = overlap.size.width * overlap.size.height;
+        if (overlap_area >= display_area * 0.95) {
             found = true;
             break;
         }
@@ -415,7 +424,31 @@ int32_t bp_host_spawn_detached(const char *exe_path, const char *args_nul_sep, s
 }
 
 int32_t bp_host_terminate_pid(int64_t pid) {
-    if (pid <= 1) return -1;
+    if (pid <= 1 || pid > INT32_MAX || (pid_t)pid == getpid()) return -EINVAL;
+
+    char current_raw[PATH_MAX];
+    uint32_t current_size = (uint32_t)sizeof(current_raw);
+    if (_NSGetExecutablePath(current_raw, &current_size) != 0) return -ENAMETOOLONG;
+    char current_path[PATH_MAX];
+    if (!realpath(current_raw, current_path)) return -errno;
+
+    char target_raw[PROC_PIDPATHINFO_MAXSIZE];
+    errno = 0;
+    int target_len = proc_pidpath((pid_t)pid, target_raw, sizeof(target_raw));
+    if (target_len <= 0) {
+        if (errno == ESRCH) return 0;
+        return errno != 0 ? -errno : -EIO;
+    }
+    if ((size_t)target_len >= sizeof(target_raw)) return -ENAMETOOLONG;
+    target_raw[target_len] = '\0';
+    char target_path[PATH_MAX];
+    if (!realpath(target_raw, target_path)) {
+        int saved = errno;
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return 0;
+        return -saved;
+    }
+    if (strcmp(current_path, target_path) != 0) return -EPERM;
+
     if (kill((pid_t)pid, SIGTERM) == 0) return 0;
     if (errno == ESRCH) return 0;
     return -errno;
@@ -609,6 +642,7 @@ int32_t bp_host_run_video(
 @property (nonatomic, strong) CAMetalLayer *layer;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
+@property (nonatomic, assign) BOOL paused_fs;
 @end
 
 @implementation BpShaderViewState
@@ -683,16 +717,25 @@ int32_t bp_host_run_shader_msl(
 
         double fps = (fps_limit >= 15 && fps_limit <= 120) ? (double)fps_limit : 60.0;
         NSDate *start = [NSDate date];
+        __block bool cached_on_bat = false;
+        __block CFAbsoluteTime last_policy_check = 0.0;
         NSTimer *frameTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / fps)
                                                               repeats:YES
                                                                 block:^(__unused NSTimer *t) {
-            bool on_bat = pause_bat && bp_is_on_battery_internal();
-            if (on_bat) return;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - last_policy_check >= 1.0) {
+                cached_on_bat = pause_bat && bp_is_on_battery_internal();
+                for (BpShaderViewState *st in states) {
+                    st.paused_fs = pause_fs && bp_screen_has_fullscreen_window(st.window.screen);
+                }
+                last_policy_check = now;
+            }
+            if (cached_on_bat) return;
             float elapsed = (float)[[NSDate date] timeIntervalSinceDate:start];
             NSPoint mouse = [NSEvent mouseLocation];
 
             for (BpShaderViewState *st in states) {
-                if (pause_fs && bp_screen_has_fullscreen_window(st.window.screen)) continue;
+                if (st.paused_fs) continue;
                 id<CAMetalDrawable> drawable = [st.layer nextDrawable];
                 if (!drawable) continue;
 
@@ -748,8 +791,6 @@ int32_t bp_host_run_web(
     int32_t     pause_bat,
     int32_t     duration_sec
 ) {
-    (void)pause_fs;
-    (void)pause_bat;
     if (!url_or_path || url_or_path[0] == '\0') return -1;
     @autoreleasepool {
         bp_setup_app();
@@ -759,19 +800,39 @@ int32_t bp_host_run_web(
         NSURL *url = is_http ? [NSURL URLWithString:target] : [NSURL fileURLWithPath:target];
         if (!url) return -2;
 
-        NSString *props = (props_json && props_json[0] != '\0')
-            ? [NSString stringWithUTF8String:props_json]
-            : @"{}";
+        NSData *props_data = [(props_json && props_json[0] != '\0') ? [NSString stringWithUTF8String:props_json] : @"{}" dataUsingEncoding:NSUTF8StringEncoding];
+        NSError *json_error = nil;
+        id props_object = props_data ? [NSJSONSerialization JSONObjectWithData:props_data options:0 error:&json_error] : nil;
+        if (!props_object || (![props_object isKindOfClass:[NSDictionary class]] && ![props_object isKindOfClass:[NSArray class]])) {
+            fprintf(stderr, "bloodpaper: invalid web props JSON, using empty object\n");
+            props_object = @{};
+        }
+        NSData *safe_props_data = [NSJSONSerialization dataWithJSONObject:props_object options:0 error:&json_error];
+        if (!safe_props_data) {
+            fprintf(stderr, "bloodpaper: failed to serialize web props JSON, using empty object\n");
+            safe_props_data = [NSJSONSerialization dataWithJSONObject:@{} options:0 error:NULL];
+        }
+        NSString *safe_props = [[NSString alloc] initWithData:safe_props_data encoding:NSUTF8StringEncoding] ?: @"{}";
+        NSString *escaped_props = [safe_props stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%C", (unichar)0x2028] withString:@"\\u2028"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%C", (unichar)0x2029] withString:@"\\u2029"];
+        escaped_props = [escaped_props stringByReplacingOccurrencesOfString:@"</" withString:@"<\\/"];
         NSString *bridgeJs = [NSString stringWithFormat:
-            @"window.__bpProps = %@;"
+            @"window.__bpProps = JSON.parse('%@');"
             @"window.wallpaperPropertyListener = window.wallpaperPropertyListener || {};"
             @"window.addEventListener('DOMContentLoaded', function() {"
             @"  if (typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {"
             @"    window.wallpaperPropertyListener.applyUserProperties(window.__bpProps);"
             @"  }"
-            @"});", props];
+            @"});", escaped_props];
 
         NSMutableArray *windows = [NSMutableArray array];
+        NSMutableArray<WKWebView *> *webviews = [NSMutableArray array];
+        NSMutableArray<NSScreen *> *target_screens = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *paused_states = [NSMutableArray array];
         NSMutableArray *bag = [NSMutableArray array];
         for (NSScreen *screen in bp_target_screens(monitor_idx)) {
             BpWallpaperWindow *win = bp_create_desktop_window(screen);
@@ -782,7 +843,8 @@ int32_t bp_host_run_web(
             [cfg.userContentController addUserScript:script];
             @try {
                 [cfg.preferences setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
-            } @catch (__unused NSException *ex) {
+            } @catch (NSException *ex) {
+                fprintf(stderr, "bloodpaper: could not enable WKWebView file access: %s\n", ex.reason.UTF8String ?: "unknown");
             }
             WKWebView *web = [[WKWebView alloc] initWithFrame:win.contentView.bounds configuration:cfg];
             web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -794,6 +856,30 @@ int32_t bp_host_run_web(
             [win.contentView addSubview:web];
             [win orderFrontRegardless];
             [windows addObject:win];
+            [webviews addObject:web];
+            [target_screens addObject:screen];
+            [paused_states addObject:@NO];
+        }
+
+        if (pause_fs || pause_bat) {
+            NSTimer *policyTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
+                bool on_bat = pause_bat && bp_is_on_battery_internal();
+                for (NSUInteger i = 0; i < windows.count; i++) {
+                    BpWallpaperWindow *win = windows[i];
+                    WKWebView *web = webviews[i];
+                    NSScreen *scr = win.screen ?: target_screens[i];
+                    bool paused = on_bat || (pause_fs && bp_screen_has_fullscreen_window(scr));
+                    if (paused == paused_states[i].boolValue) continue;
+                    paused_states[i] = @(paused);
+                    [web evaluateJavaScript:paused ? @"window.wallpaperPropertyListener && window.wallpaperPropertyListener.setPaused && window.wallpaperPropertyListener.setPaused(true);" : @"window.wallpaperPropertyListener && window.wallpaperPropertyListener.setPaused && window.wallpaperPropertyListener.setPaused(false);" completionHandler:nil];
+                    if (paused) {
+                        [win orderOut:nil];
+                    } else {
+                        [win orderFrontRegardless];
+                    }
+                }
+            }];
+            [bag addObject:policyTimer];
         }
 
         bp_install_exit_handlers(duration_sec, bag);

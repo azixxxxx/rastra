@@ -21,11 +21,15 @@ Measured via `du -sh` and `/usr/bin/time -l` on `./dist/bloodpaper`:
 | Shader switch (warm PSO cache) | not measured | `<= 150 ms` | **`<= 100 ms`** | IPC metric |
 | Disk LRU cache | none | 2 GiB default | 0.5-20 GiB cfg | `cache/index.json` |
 
+### `v0.1.1` Live Measurement
+
+`/usr/bin/time -l ./dist/bloodpaper play aurora --duration 3` on macOS arm64 reported 43.22 MiB maximum RSS, 110.97 MiB peak footprint, 0.10 s user CPU, and 0.09 s sys CPU. Against the documented `v0.1.0` baseline this is -0.87% RSS and -6.12% peak footprint. This is not a same-session A/B test; the delta also includes other `v0.1.1` changes.
+
 ### Key Optimization Levers
 1. **Drawables & scale**: `maximumDrawableCount = 2` saves ~14 MiB at 1440p@1x (~56 MiB at 5K@2x); `render_scale = 0.5` drops one 1440p BGRA8 buffer from 14.1 MiB to 3.5 MiB with linear compositor upscale.
 2. **PSO caching**: `MTLBinaryArchive` (macOS) + DXBC cache by `sh.key` (Windows) removes the ~45-75 MiB startup JIT compile spike.
-3. **Zero-copy media & parsers**: `AVPlayerLayer` (`VT -> IOSurface -> CA`), `IMFMediaEngineEx -> D3D11`, zero-copy `.pkg` index, lazy primary-mip `.tex` (`<= 256 MiB` total).
-4. **GUI hygiene**: fix `Rescan` GPU texture leak (release old `ui.ImageId`s) and cache thumbnails on disk asynchronously instead of synchronous CPU rendering of all 12 shaders before first paint.
+3. **Zero-copy media & parsers**: `AVPlayerLayer` (`VT -> IOSurface -> CA`), `IMFMediaEngineEx -> D3D11`, zero-copy `.pkg` index, and 256 MiB `.tex` preflight budget are implemented; lazy primary-mip `.tex` decoding remains later work.
+4. **GUI hygiene**: `v0.1.1` releases old `ui.ImageId`s on `Rescan`; disk-cached asynchronous thumbnails remain `v0.2`.
 
 ## Verification Gates (G0-G7)
 
@@ -33,7 +37,7 @@ Measured via `du -sh` and `/usr/bin/time -l` on `./dist/bloodpaper`:
 |---|---|---|
 | **G0** | `blood check --all-errors` | All PRs |
 | **G1** | `blood test --all-errors` | All PRs |
-| **G2** | `blood lint` (0 `empty_catch_swallow` from v0.1.1; 0 `silent_catch` from v0.3) | All PRs (from v0.1.1) |
+| **G2** | `blood lint` (0 `empty_catch_swallow`, 0 `silent_catch`, 0 warnings) | All PRs (from `v0.1.1`) |
 | **G3** | `./scripts/build-macos.sh`, `smoke-render aurora` (GPU + `--cpu`), `--headless-render` PNG > 0 bytes | `host/`, `app/` PRs |
 | **G4** | `windows-2025` native build + `blood test` + offscreen D3D11 WARP smoke | `host/native/windows/` (from v0.3) |
 | **G5** | `scripts/soak-test.sh` `(planned)` verifying budgets above | `gate:perf` & releases |

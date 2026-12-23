@@ -15,7 +15,7 @@ test "mock host reports monitors and lifecycle" {
 test "live host detects platform os and monitor count" {
     provide { NativeBp, WallpaperHost.Live } {
         let os_id = WallpaperHost.platform_os()
-        assert os_id == 2 || os_id == 3
+        assert os_id == std.os.target_os().to_i32()
         let exe = WallpaperHost.current_exe_path()
         assert !exe.is_empty()
         let mons = WallpaperHost.list_monitors()

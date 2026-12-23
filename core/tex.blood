@@ -9,6 +9,12 @@ pub const TEX_MAX_IMAGES: u64 = 256u64
 /// Maximum decompressed mipmap byte count (64 MiB).
 pub const TEX_MAX_DECOMPRESSED: u64 = 67108864u64
 
+/// Maximum total decompressed bytes across one `.tex` file (256 MiB).
+pub const TEX_MAX_TOTAL_DECOMPRESSED: u64 = 268435456u64
+
+/// Maximum accepted width or height for a raster mipmap.
+pub const TEX_MAX_DIM: u32 = 16384u32
+
 /// TexFlags bitmask constants from Wallpaper Engine.
 pub const TEX_FLAG_NO_INTERPOLATION: u32 = 1u32
 pub const TEX_FLAG_CLAMP_UVS: u32 = 2u32
@@ -96,17 +102,131 @@ pub enum DecodedTex {
     VideoMp4 { bytes: Vec<u8> }
 }
 
-priv fn read_mipmap_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { ParseError } {
-    let n_pos = pos
+@derive(Copy)
+priv struct TexMipMeta {
+    width: u32
+    height: u32
+    is_lz4: bool
+    expected_len: u64
+    payload_len: u64
+    payload_pos: u64
+}
+
+priv fn tex_validate_raster_dims(w: u32, h: u32, offset: u64) fails { ParseError } {
+    if w == 0u32 || h == 0u32 || w > TEX_MAX_DIM || h > TEX_MAX_DIM {
+        fail parse_err("invalid raster mipmap dimensions: ${w}x${h}", offset)
+    }
+}
+
+priv fn tex_account_bytes(mut total: u64, n: u64, offset: u64) fails { ParseError } {
+    if n > TEX_MAX_TOTAL_DECOMPRESSED - total {
+        fail parse_err("total decompressed tex bytes exceed limit $TEX_MAX_TOTAL_DECOMPRESSED", offset)
+    }
+    total += n
+}
+
+priv fn tex_checked_bytes(w: u32, h: u32, bytes_per_pixel: u64, limit: u64, offset: u64) -> u64 fails { ParseError } {
+    tex_validate_raster_dims(w, h, offset)?
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu > limit / hu / bytes_per_pixel {
+        fail parse_err("decoded tex image exceeds byte limit", offset)
+    }
+    wu * hu * bytes_per_pixel
+}
+
+priv fn read_tex_mip_meta(data: [u8], mut pos: u64, version: u32) -> TexMipMeta fails { ParseError } {
+    if version == 1u32 {
+        let w = read_u32_le(data, pos)?
+        pos += 4u64
+        let h = read_u32_le(data, pos)?
+        pos += 4u64
+        let n_i = read_i32_le(data, pos)?
+        pos += 4u64
+        if n_i < 0 { fail parse_err("negative mipmap byte count", pos - 4u64) }
+        let n = n_i.to_u64()
+        if n > TEX_MAX_DECOMPRESSED { fail parse_err("mipmap byte count exceeds 64 MiB", pos - 4u64) }
+        return TexMipMeta { width: w, height: h, is_lz4: false, expected_len: n, payload_len: n, payload_pos: pos }
+    }
+    if version == 4u32 {
+        let p1 = read_i32_le(data, pos)?
+        pos += 4u64
+        if p1 != 1 { fail parse_err("TEXB0004 unexpected param1: $p1", pos - 4u64) }
+        let p2 = read_i32_le(data, pos)?
+        pos += 4u64
+        if p2 != 2 { fail parse_err("TEXB0004 unexpected param2: $p2", pos - 4u64) }
+        let _cond_json = read_nul_str(data, mut pos, 4096u64)?
+        let p3 = read_i32_le(data, pos)?
+        pos += 4u64
+        if p3 != 1 { fail parse_err("TEXB0004 unexpected param3: $p3", pos - 4u64) }
+        let w = read_u32_le(data, pos)?
+        pos += 4u64
+        let h = read_u32_le(data, pos)?
+        pos += 4u64
+        let is_lz4 = read_i32_le(data, pos)? == 1
+        pos += 4u64
+        let decomp_i = read_i32_le(data, pos)?
+        pos += 4u64
+        if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
+        let expected_len = decomp_i.to_u64()
+        let n_i = read_i32_le(data, pos)?
+        pos += 4u64
+        if n_i < 0 { fail parse_err("negative mipmap byte count", pos - 4u64) }
+        let n = n_i.to_u64()
+        if n > TEX_MAX_DECOMPRESSED { fail parse_err("mipmap byte count exceeds 64 MiB", pos - 4u64) }
+        return TexMipMeta { width: w, height: h, is_lz4, expected_len, payload_len: n, payload_pos: pos }
+    }
+    let w = read_u32_le(data, pos)?
+    pos += 4u64
+    let h = read_u32_le(data, pos)?
+    pos += 4u64
+    let is_lz4 = read_i32_le(data, pos)? == 1
+    pos += 4u64
+    let decomp_i = read_i32_le(data, pos)?
+    pos += 4u64
+    if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
+    let expected_len = decomp_i.to_u64()
     let n_i = read_i32_le(data, pos)?
     pos += 4u64
-    if n_i < 0 { fail parse_err("negative mipmap byte count", n_pos) }
+    if n_i < 0 { fail parse_err("negative mipmap byte count", pos - 4u64) }
     let n = n_i.to_u64()
-    if n > TEX_MAX_DECOMPRESSED { fail parse_err("mipmap byte count exceeds 64 MiB", n_pos) }
-    if pos + n > data.len() { fail parse_err("truncated mipmap payload", pos) }
-    let out: Vec<u8> = Vec.with_capacity(n)
-    push_slice(mut out, data[pos..pos + n])
-    pos += n
+    if n > TEX_MAX_DECOMPRESSED { fail parse_err("mipmap byte count exceeds 64 MiB", pos - 4u64) }
+    TexMipMeta { width: w, height: h, is_lz4, expected_len, payload_len: n, payload_pos: pos }
+}
+
+priv fn preflight_tex_mipmaps(data: [u8], mut pos: u64, version: u32, image_format: i32, image_count: u64) -> u64 fails { ParseError } {
+    let total: u64 = 0u64
+    for _img in 0..image_count {
+        let mip_count_i = read_i32_le(data, pos)?
+        pos += 4u64
+        if mip_count_i < 0 { fail parse_err("negative mipmap count", pos - 4u64) }
+        let mip_count = mip_count_i.to_u64()
+        if mip_count > TEX_MAX_MIPMAPS { fail parse_err("mipmap count $mip_count exceeds limit", pos - 4u64) }
+        for _m in 0..mip_count {
+            let meta = read_tex_mip_meta(data, mut pos, version)?
+            if version != 4u32 && image_format == FIF_UNKNOWN {
+                tex_validate_raster_dims(meta.width, meta.height, meta.payload_pos)?
+            }
+            if meta.is_lz4 && meta.expected_len > TEX_MAX_DECOMPRESSED {
+                fail parse_err("decompressed size ${meta.expected_len} exceeds limit", meta.payload_pos)
+            }
+            let accounted = if meta.is_lz4 { meta.expected_len } else { meta.payload_len }
+            tex_account_bytes(mut total, accounted, meta.payload_pos)?
+            if meta.payload_pos > data.len() || meta.payload_len > data.len() - meta.payload_pos {
+                fail parse_err("truncated mipmap payload", meta.payload_pos)
+            }
+            pos = meta.payload_pos + meta.payload_len
+        }
+    }
+    total
+}
+
+priv fn copy_tex_payload(data: [u8], meta: TexMipMeta) -> Vec<u8> fails { ParseError } {
+    if meta.payload_pos > data.len() || meta.payload_len > data.len() - meta.payload_pos {
+        fail parse_err("truncated mipmap payload", meta.payload_pos)
+    }
+    let out: Vec<u8> = Vec.with_capacity(meta.payload_len)
+    push_slice(mut out, data[meta.payload_pos..meta.payload_pos + meta.payload_len])
     out
 }
 
@@ -194,6 +314,10 @@ pub fn parse_tex(data: [u8]) -> TexFile fails { ParseError } {
         _ => fail parse_err("unsupported tex container magic: $container_magic", container_pos)
     }
 
+    let mipmaps_pos = pos
+    let _total_bytes = preflight_tex_mipmaps(data, mut pos, version, image_format, img_count)?
+    pos = mipmaps_pos
+
     let images: Vec<TexImage> = []
     for _img in 0..img_count {
         let mip_count_i = read_i32_le(data, pos)?
@@ -204,50 +328,11 @@ pub fn parse_tex(data: [u8]) -> TexFile fails { ParseError } {
 
         let mipmaps: Vec<TexMipmap> = []
         for _m in 0..mip_count {
-            if version == 1u32 {
-                let w = read_u32_le(data, pos)?
-                pos += 4u64
-                let h = read_u32_le(data, pos)?
-                pos += 4u64
-                let raw = read_mipmap_bytes(data, mut pos)?
-                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: false, bytes: move raw })
-            } else if version == 4u32 {
-                let p1 = read_i32_le(data, pos)?
-                pos += 4u64
-                if p1 != 1 { fail parse_err("TEXB0004 unexpected param1: $p1", pos - 4u64) }
-                let p2 = read_i32_le(data, pos)?
-                pos += 4u64
-                if p2 != 2 { fail parse_err("TEXB0004 unexpected param2: $p2", pos - 4u64) }
-                let _cond_json = read_nul_str(data, mut pos, 4096u64)?
-                let p3 = read_i32_le(data, pos)?
-                pos += 4u64
-                if p3 != 1 { fail parse_err("TEXB0004 unexpected param3: $p3", pos - 4u64) }
-                let w = read_u32_le(data, pos)?
-                pos += 4u64
-                let h = read_u32_le(data, pos)?
-                pos += 4u64
-                let is_lz4 = read_i32_le(data, pos)? == 1
-                pos += 4u64
-                let decomp_i = read_i32_le(data, pos)?
-                pos += 4u64
-                if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
-                let raw = read_mipmap_bytes(data, mut pos)?
-                let bytes = maybe_decompress_lz4(move raw, is_lz4, decomp_i.to_u64())?
-                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: is_lz4, bytes: move bytes })
-            } else {
-                let w = read_u32_le(data, pos)?
-                pos += 4u64
-                let h = read_u32_le(data, pos)?
-                pos += 4u64
-                let is_lz4 = read_i32_le(data, pos)? == 1
-                pos += 4u64
-                let decomp_i = read_i32_le(data, pos)?
-                pos += 4u64
-                if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
-                let raw = read_mipmap_bytes(data, mut pos)?
-                let bytes = maybe_decompress_lz4(move raw, is_lz4, decomp_i.to_u64())?
-                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: is_lz4, bytes: move bytes })
-            }
+            let meta = read_tex_mip_meta(data, mut pos, version)?
+            let raw = copy_tex_payload(data, meta)?
+            pos = meta.payload_pos + meta.payload_len
+            let bytes = maybe_decompress_lz4(move raw, meta.is_lz4, meta.expected_len)?
+            mipmaps.push(TexMipmap { width: meta.width, height: meta.height, was_lz4: meta.is_lz4, bytes: move bytes })
         }
         images.push(TexImage { mipmaps: move mipmaps })
     }
@@ -320,16 +405,19 @@ priv fn build_bc3_alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
 }
 
 priv fn decode_dxt_blocks(src: [u8], w: u32, h: u32, format: TexFormat) -> Vec<u8> fails { ParseError } {
+    tex_validate_raster_dims(w, h, 0u64)?
     let wu = w.to_u64()
     let hu = h.to_u64()
     let bw = (wu + 3u64) / 4u64
     let bh = (hu + 3u64) / 4u64
     let block_bytes: u64 = if format is .Dxt1 { 8u64 } else { 16u64 }
+    if bw > TEX_MAX_DECOMPRESSED / bh / block_bytes {
+        fail parse_err("DXT block payload exceeds limit", 0u64)
+    }
     let need = bw * bh * block_bytes
     if src.len() < need { fail parse_err("DXT payload truncated: need $need, got ${src.len()}", 0u64) }
 
-    let out_len = wu * hu * 4u64
-    if out_len > TEX_MAX_DECOMPRESSED { fail parse_err("DXT decoded image exceeds 64 MiB", 0u64) }
+    let out_len = tex_checked_bytes(w, h, 4u64, TEX_MAX_DECOMPRESSED, 0u64)?
     let out: Vec<u8> = Vec.with_capacity(out_len)
     for _i in 0..out_len { out.push(0u8) }
 
@@ -405,16 +493,17 @@ pub fn decode_tex_primary(tex: TexFile) -> DecodedTex fails { ParseError } {
     let px_count = wu * hu
     match tex.header.format {
         .Rgba8888 => {
-            let need = px_count * 4u64
+            let need = tex_checked_bytes(w, h, 4u64, TEX_MAX_DECOMPRESSED, 0u64)?
             if mip_bytes.len() < need { fail parse_err("RGBA8888 payload truncated", 0u64) }
             let out: Vec<u8> = Vec.with_capacity(need)
             push_slice(mut out, mip_bytes[0..need])
             .Rgba { width: w, height: h, pixels: move out }
         }
         .Rg88 => {
-            let need = px_count * 2u64
+            let need = tex_checked_bytes(w, h, 2u64, TEX_MAX_DECOMPRESSED, 0u64)?
             if mip_bytes.len() < need { fail parse_err("RG88 payload truncated", 0u64) }
-            let out: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+            let out_len = tex_checked_bytes(w, h, 4u64, TEX_MAX_DECOMPRESSED, 0u64)?
+            let out: Vec<u8> = Vec.with_capacity(out_len)
             for i in 0..px_count {
                 out.push(mip_bytes[i * 2u64])
                 out.push(mip_bytes[i * 2u64 + 1u64])
@@ -424,8 +513,10 @@ pub fn decode_tex_primary(tex: TexFile) -> DecodedTex fails { ParseError } {
             .Rgba { width: w, height: h, pixels: move out }
         }
         .R8 => {
-            if mip_bytes.len() < px_count { fail parse_err("R8 payload truncated", 0u64) }
-            let out: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+            let need = tex_checked_bytes(w, h, 1u64, TEX_MAX_DECOMPRESSED, 0u64)?
+            if mip_bytes.len() < need { fail parse_err("R8 payload truncated", 0u64) }
+            let out_len = tex_checked_bytes(w, h, 4u64, TEX_MAX_DECOMPRESSED, 0u64)?
+            let out: Vec<u8> = Vec.with_capacity(out_len)
             for i in 0..px_count {
                 let g = mip_bytes[i]
                 out.push(g)
@@ -476,11 +567,7 @@ pub fn build_tex_v2(
     let stored: Vec<u8> = []
     let use_lz4 = false
     if compress_lz4 {
-        let comp = try {
-            lz4.compress_block(payload)?
-        } catch {
-            _ => []
-        }
+        let comp = lz4.compress_block(payload) ?? []
         if !comp.is_empty() {
             stored = move comp
             use_lz4 = true

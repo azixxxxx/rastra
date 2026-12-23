@@ -6,9 +6,9 @@ All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `host/package.b
 
 - **Query / helper calls** (safe inside `pkg/ui` GUI process; must NEVER touch `[NSApp delegate]` or call `[NSApp run]`): `platform_os`, `monitor_count`, `monitor_info`, `is_fullscreen_active`, `is_on_battery`, `current_exe_path`, `render_shader_png`, `save_rgba_png`, `spawn_detached`, `terminate_pid`.
 - **Daemon runner calls** (dedicated wallpaper process only): `run_video`, `run_shader_msl`, `run_web`, `run_rgba_image`.
-- **Known v1 flaws**:
-  - `X1` (P0): `terminate_pid` kills raw PID from `daemon.pid` without checking image path / start time (PID reuse risk; `TerminateProcess` skips COM/D3D11 cleanup).
-  - `X3` (P1): `BP_OS_*` (`1=Linux, 2=macOS, 3=Windows`) disagrees with `std.os.Os` (`0=Linux, 1=MacOs, 2=Windows`).
+- **Known v1 flaws and `v0.1.1` mitigations**:
+  - `X1` (P0, mitigated in `v0.1.1`): `terminate_pid` verifies the target executable path, rejects self-kill, and returns distinct mismatch/error codes. `StopOutcome` stops GUI/CLI from reporting false success and clears only benign stale PID files. PID start-time validation and IPC replacement remain later work.
+  - `X3` (P1, fixed in `v0.1.1`): `BP_OS_*` now matches `std.os.Os` (`-1=Unknown`, `0=Linux`, `1=MacOs`, `2=Windows`, `3=Wasm`).
   - `X4` (P1): `monitor_index` changes on hotplug/reboot.
   - `X5` (P1): magic return codes `-100` (non-Metal) / `-101` (no WebView2) instead of capability flags and typed errors.
 
@@ -17,7 +17,7 @@ All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `host/package.b
 Changes to `host/native/bp_host.h` require an ADR and **Gemini Neon** review.
 
 1. **Verified layouts via `pkg/abi`**: annotate shared C structs (`BpMonitorInfo`, `BpShaderFrame`, `BpHostStatus`) with `@derive(abi.C)` and assert sizes with `_Static_assert`.
-2. **Unified OS IDs**: align `BP_OS_*` directly with `std.os.Os` (`0=Linux, 1=MacOs, 2=Windows, 3=Wasm`).
+2. **Unified OS IDs** (implemented in `v0.1.1`): `BP_OS_*` matches `std.os.Os` (`-1=Unknown`, `0=Linux`, `1=MacOs`, `2=Windows`, `3=Wasm`).
 3. **Capability bitmask**: add `uint64_t bp_host_caps(void)` (`CAP_LIVE_SHADERS`, `CAP_VIDEO_LOOP`, `CAP_WEBVIEW`, `CAP_GPU_COMPOSITOR`, `CAP_DISPLAY_LINK`, `CAP_AUDIO_TAP`) so GUI disables unsupported controls up front instead of reacting to `-100`/`-101`.
 4. **Typed error enum (`BpErr`)**: `OK = 0`, `ERR_INVALID_ARG`, `ERR_UNSUPPORTED`, `ERR_DEVICE_LOST`, `ERR_COMPILE_FAILED`, `ERR_IO`, `ERR_IPC_BUSY`.
 5. **Stable `display_id[128]`**: `CGDisplayCreateUUIDFromDisplayID` string on macOS; `DisplayConfigGetDeviceInfo` monitor device path on Windows.
@@ -57,4 +57,4 @@ Blood's `std.sys.Net` lacks Unix sockets and Named Pipes (`unix_listen` is `ENOS
   - Single-instance lock via Named Mutex `Local\BloodpaperDaemon`.
   - Overlapped Named Pipe `\\.\pipe\bloodpaper-<SID>` created with a **DACL granting access ONLY to the current user's SID** and **`PIPE_REJECT_REMOTE_CLIENTS`**.
   - Wait handle integrated into the Win32 supervisor loop via `MsgWaitForMultipleObjectsEx` (graceful shutdown unregisters windows and releases D3D11/COM cleanly).
-- **Short-term `v0.1.1` interim guard (before IPC lands)**: before `kill`/`TerminateProcess` in `terminate_pid`, verify target executable path (`proc_pidpath` / `QueryFullProcessImageNameW`) and treat missing PID as benign only after confirming no matching process exists.
+- **`v0.1.1` interim guard (implemented)**: before `kill`/`TerminateProcess` in `terminate_pid`, verify the target executable path (`proc_pidpath` / `QueryFullProcessImageNameW`) and treat missing PID as benign only after confirming no matching process exists.

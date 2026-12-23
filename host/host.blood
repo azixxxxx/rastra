@@ -103,7 +103,7 @@ priv fn decode_fixed_cstr(buf: [u8; 128]) -> str {
     for i in 0..n {
         bytes.push_byte(buf[i])
     }
-    try { bytes.to_str()? } catch { _ => "Display" }
+    bytes.to_str() ?? "Display"
 }
 
 /// Capability-safe wallpaper host service so tests can mock desktop operations.
@@ -163,23 +163,23 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
         for _i in 0..4096u64 { buf_v.push(0u8) }
         let n = NativeBp.current_exe_path(mut buf_v.slice_mut(0u64, 4096u64))
         if n <= 0 { return "" }
-        try { std.text.from_utf8_slice(buf_v.view_of()[0..n.to_u64()])? } catch { _ => "" }
+        std.text.from_utf8_lossy(buf_v.view_of()[0..n.to_u64()])
     }
     fn render_shader_png(msl_src: str, params: [u8], width: i32, height: i32, time_sec: f32, out_png_path: str) -> i32 {
         provide { std.mem.Arena } {
-            let c_out = try { std.ffi.CStr.from_str(out_png_path)? } catch { _ => return -1 }
+            let c_out = std.ffi.CStr.from_str(out_png_path) ?? return -1
             NativeBp.render_shader_png(std.bytes.of_str(msl_src).view_of(), params, width, height, time_sec, c_out)
         }
     }
     fn save_rgba_png(rgba: [u8], width: i32, height: i32, out_png_path: str) -> i32 {
         provide { std.mem.Arena } {
-            let c_out = try { std.ffi.CStr.from_str(out_png_path)? } catch { _ => return -1 }
+            let c_out = std.ffi.CStr.from_str(out_png_path) ?? return -1
             NativeBp.save_rgba_png(rgba, width, height, c_out)
         }
     }
     fn spawn_detached(exe_path: str, args: Vec<str>) -> i64 {
         provide { std.mem.Arena } {
-            let c_exe = try { std.ffi.CStr.from_str(exe_path)? } catch { _ => return -1 }
+            let c_exe = std.ffi.CStr.from_str(exe_path) ?? return -1
             let packed = std.bytes.Bytes.new()
             for a in args {
                 packed.push_str(a)
@@ -196,7 +196,7 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
     }
     fn run_video(path: str, monitor_idx: i32, scale_mode: i32, volume: i32, muted: bool, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32 {
         provide { std.mem.Arena } {
-            let c_path = try { std.ffi.CStr.from_str(path)? } catch { _ => return -1 }
+            let c_path = std.ffi.CStr.from_str(path) ?? return -1
             NativeBp.run_video(
                 c_path,
                 monitor_idx,
@@ -222,8 +222,8 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
     }
     fn run_web(url_or_path: str, props_json: str, monitor_idx: i32, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32 {
         provide { std.mem.Arena } {
-            let c_url = try { std.ffi.CStr.from_str(url_or_path)? } catch { _ => return -1 }
-            let c_props = try { std.ffi.CStr.from_str(props_json)? } catch { _ => return -1 }
+            let c_url = std.ffi.CStr.from_str(url_or_path) ?? return -1
+            let c_props = std.ffi.CStr.from_str(props_json) ?? return -1
             NativeBp.run_web(
                 c_url,
                 c_props,
@@ -241,7 +241,7 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
 
 /// Deterministic mock host layer for unit testing CLI & GUI logic without touching OS windows.
 pub layer WallpaperHost.Mock: WallpaperHost {
-    fn platform_os() -> i32 { 2 }
+    fn platform_os() -> i32 { 1 }
     fn list_monitors() -> Vec<MonitorInfo> {
         [
             MonitorInfo {
@@ -258,7 +258,12 @@ pub layer WallpaperHost.Mock: WallpaperHost {
     fn render_shader_png(_msl_src: str, _params: [u8], _width: i32, _height: i32, _time_sec: f32, _out_png_path: str) -> i32 { 0 }
     fn save_rgba_png(_rgba: [u8], _width: i32, _height: i32, _out_png_path: str) -> i32 { 0 }
     fn spawn_detached(_exe_path: str, _args: Vec<str>) -> i64 { 4242 }
-    fn terminate_pid(_pid: i64) -> i32 { 0 }
+    fn terminate_pid(pid: i64) -> i32 {
+        if pid == 4243 { return -1 }
+        if pid == 4244 { return -13 }
+        if pid == 4245 { return -5 }
+        0
+    }
     fn run_video(_path: str, _monitor_idx: i32, _scale_mode: i32, _volume: i32, _muted: bool, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
     fn run_shader_msl(_msl_src: str, _params: [u8], _monitor_idx: i32, _fps_limit: i32, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
     fn run_web(_url_or_path: str, _props_json: str, _monitor_idx: i32, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
