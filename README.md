@@ -2,7 +2,7 @@
 
 # Bloodpaper
 
-Open-source (**MIT**), ultra-lightweight live wallpaper engine written in **Blood** (`v0.0.19`, `anomalyco/blood`), targeting strict feature parity on **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
+Source-available (**MITNC-1.0**), ultra-lightweight live wallpaper engine written in **Blood** (`v0.0.19`, `anomalyco/blood`), targeting strict feature parity on **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
 Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome).
 
@@ -41,7 +41,7 @@ See [docs/wiki/README.md](docs/wiki/README.md) and [docs/adr/0004-product-vision
 bloodpaper/
 ├── AGENTS.md                 # Agent invariants, gates, model routing
 ├── HANDOFF.md                # Rolling session handoff snapshot
-├── LICENSE                   # MIT License
+├── LICENSE                   # MITNC-1.0 (LicenseRef-MITNC-1.0)
 ├── workspace.blood           # Blood 0.0.19 workspace manifest
 ├── package.lock              # Locked official Blood packages (lz4, shader, image, ui)
 ├── core/                     # Pure-Blood zero-FFI parsers, decoders, catalog, config
@@ -101,4 +101,4 @@ bloodpaper smoke-render aurora out.png --width 640 --height 360 --time 2.5 [--cp
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Blood (`anomalyco/blood` `v0.0.19`) is early pre-alpha software and may change before 1.0.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, source-available MIT-style terms excluding Anthropic, PBC). Upstream Blood packages retain their original licenses. Blood (`anomalyco/blood` `v0.0.19`) is early pre-alpha software and may change before 1.0.

@@ -1,6 +1,6 @@
 # Bloodpaper Agent Guide
 
-Cross-platform live wallpaper engine written in **Blood `v0.0.19`** (`anomalyco/blood`), licensed under **MIT** (`LICENSE`).
+Cross-platform live wallpaper engine written in **Blood `v0.0.19`** (`anomalyco/blood`), licensed under **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`).
 Strict feature parity across **macOS 15+ Apple Silicon (`arm64` only)** and **Windows 11 `22H2/24H2+` (`x86_64` only; no Windows ARM64)**.
 Core direction (`ADR-0004`): real-time **ASCII Magic-style GPU Effects Studio** over open 4K/8K images, videos, and shaders, plus basic Wallpaper Engine `.pkg`/`.tex`/2D-layer compatibility.
 Current baseline: `v0.1.0` prototype (~5,188 LOC, 21/21 tests passing, 3.3 MB arm64 binary).
@@ -14,7 +14,7 @@ Current baseline: `v0.1.0` prototype (~5,188 LOC, 21/21 tests passing, 3.3 MB ar
 
 ## Hard Invariants
 
-- **License & clean history**: **MIT** (`LICENSE`). No third-party AI vendor attribution, branding, or `Co-Authored-By` trailers anywhere in code, docs, or commits. Exclude `CC BY-NC-SA` assets from MIT-bundled packs.
+- **License & model boundary**: **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`, source-available with Anthropic/Claude exclusion). Do **not** route Bloodpaper tasks, reviews, or prompts to Anthropic/Claude models; no `Co-Authored-By` trailers or third-party AI vendor authorship attribution in commits/code. Exclude `CC BY-NC-SA` assets from bundled packs and preserve upstream dependency license notices.
 - **Distribution & scope**: open channels only (GitHub Releases, Homebrew Cask, WinGet/Scoop; no Mac App Store, no paid signing certs). No `SceneScript`/QuickJS, no Windows ARM64, no audio-capture/desktop-click forwarding in `v1.0`.
 - **Toolchain**: pinned to Blood `0.0.19` (`workspace.blood`). Never edit `.blood/` or `dist/`.
 - **Packages & binary**: keep 3 packages (`core`, `host`, `app`) and a single binary (`bloodpaper` with planned `daemon` subcommand). Keep split native `.m`/`.c` files `<= 300-350` LOC each.
