@@ -1,0 +1,90 @@
+namespace bloodpaper.app
+
+test "parse_cli parses core commands and flags" {
+    assert parse_cli([]) is .Gui
+    assert parse_cli(["gui"]) is .Gui
+    assert parse_cli(["--headless-render", "out.png", "--frames", "10"]) is .Gui
+    assert parse_cli(["--version"]) is .Version
+    assert parse_cli(["shaders"]) is .Shaders
+    assert parse_cli(["monitors"]) is .Monitors
+    assert parse_cli(["stop"]) is .Stop
+
+    match parse_cli(["play", "shader:aurora", "--monitor", "1", "--scale", "fit", "--fps", "30", "--volume", "80", "--unmuted", "--duration", "5", "--no-pause-fullscreen", "--daemon"]) {
+        .Play { args } => {
+            assert args.target == "shader:aurora"
+            assert args.monitor_idx == 1
+            assert args.scale_mode is .Fit
+            assert args.fps_limit == 30
+            assert args.volume == 80
+            assert !args.muted
+            assert args.duration_sec == 5
+            assert !args.pause_fs
+            assert args.pause_bat
+            assert args.daemon
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["smoke-render", "liquid_metal", "out.png", "--width", "320", "--height", "180", "--time", "1.5", "--cpu"]) {
+        .SmokeRender { args } => {
+            assert args.shader_id == "liquid_metal"
+            assert args.out_path == "out.png"
+            assert args.width == 320u64
+            assert args.height == 180u64
+            assert args.force_cpu
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["unpack", "scene.pkg", "out_dir", "--decode-tex"]) {
+        .Unpack { pkg_path, out_dir, decode_tex } => {
+            assert pkg_path == "scene.pkg"
+            assert out_dir == "out_dir"
+            assert decode_tex
+        }
+        _ => assert false
+    }
+}
+
+test "gui state reducer updates filters, settings, and pending actions" {
+    let items: Vec<bloodpaper.core.WallpaperItem> = [
+        bloodpaper.core.WallpaperItem {
+            id: "shader:aurora", title: "Aurora", description: "d", wallpaper_type: .Shader,
+            root_dir: "", entry_path: "aurora", preview_path: "", workshop_id: "", param_count: 8u64, is_builtin: true,
+        },
+        bloodpaper.core.WallpaperItem {
+            id: "file:/a.mp4", title: "Clip", description: "d", wallpaper_type: .Video,
+            root_dir: "/", entry_path: "/a.mp4", preview_path: "", workshop_id: "", param_count: 0u64, is_builtin: false,
+        },
+    ]
+    let st = GuiState {
+        items,
+        thumbs: [],
+        monitors: [],
+        cfg: bloodpaper.core.WallpaperConfig {},
+    }
+    assert filtered_indices(st.items, .All).len() == 2u64
+    assert filtered_indices(st.items, .Shaders).len() == 1u64
+    assert filtered_indices(st.items, .Local).len() == 1u64
+
+    assert !gui_apply_msg(mut st, .SetFilter(2u64))
+    assert st.selected_idx == 1u64
+    assert !gui_apply_msg(mut st, .SetScale(2u64))
+    assert st.cfg.scale_mode is .Stretch
+    assert !gui_apply_msg(mut st, .SetFps(0u64))
+    assert st.cfg.fps_limit == 30
+    assert !gui_apply_msg(mut st, .TogglePauseFs)
+    assert !st.cfg.pause_on_fullscreen
+    assert !gui_apply_msg(mut st, .RequestApply)
+    assert st.pending is .ApplySelected
+    assert gui_apply_msg(mut st, .Quit)
+}
+
+test "pid file save, read, and stop with MemFs and Mock host" {
+    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
+        save_pid_file("/cfg/daemon.pid", 4242)?
+        assert read_pid_file("/cfg/daemon.pid") == 4242
+        stop_daemon_file("/cfg/daemon.pid")
+        assert read_pid_file("/cfg/daemon.pid") == 0
+    }
+}

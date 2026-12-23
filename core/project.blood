@@ -1,0 +1,371 @@
+namespace bloodpaper.core
+
+/// Supported wallpaper media/project kinds.
+@derive(Eq, Show, Copy)
+pub enum WallpaperType {
+    Scene
+    Video
+    Web
+    Application
+    Shader
+    Image
+}
+
+pub fn WallpaperType.label(t: WallpaperType) -> str {
+    match t {
+        .Scene => "Scene"
+        .Video => "Video"
+        .Web => "Web"
+        .Application => "App"
+        .Shader => "Shader"
+        .Image => "Image"
+    }
+}
+
+pub fn wallpaper_type_from_str(s: str) -> WallpaperType {
+    let low = ascii_lower(s.trim())
+    match low {
+        "scene" => .Scene
+        "video" => .Video
+        "web" => .Web
+        "application" => .Application
+        "shader" => .Shader
+        "image" => .Image
+        _ => .Scene
+    }
+}
+
+/// A configurable property from Wallpaper Engine `project.json` (`general.properties`).
+pub struct ProjectProperty {
+    pub name: str
+    pub text: str
+    pub prop_type: str
+    pub value: str
+    pub min: f64
+    pub max: f64
+}
+
+/// Parsed metadata from a Wallpaper Engine `project.json`.
+pub struct ProjectMeta {
+    pub title: str
+    pub description: str
+    pub file: str
+    pub wallpaper_type: WallpaperType
+    pub preview: str
+    pub workshop_id: str
+    pub tags: Vec<str>
+    pub properties: Vec<ProjectProperty>
+}
+
+/// A single layer/object inside a Wallpaper Engine `scene.json`.
+pub struct SceneObject {
+    pub name: str
+    pub image: str
+    pub origin_x: f32
+    pub origin_y: f32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub alpha: f32
+    pub visible: bool
+    pub parallax_x: f32
+    pub parallax_y: f32
+}
+
+/// Parsed Wallpaper Engine `scene.json`.
+pub struct SceneData {
+    pub clear_r: f32
+    pub clear_g: f32
+    pub clear_b: f32
+    pub ortho_w: f32
+    pub ortho_h: f32
+    pub objects: Vec<SceneObject>
+}
+
+/// Catalog entry discovered from Steam Workshop, local folders, or built-in shaders.
+pub struct WallpaperItem {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub wallpaper_type: WallpaperType
+    pub root_dir: str
+    pub entry_path: str
+    pub preview_path: str
+    pub workshop_id: str
+    pub param_count: u64
+    pub is_builtin: bool
+}
+
+priv fn parse_vec2_str(s: str, def_x: f32, def_y: f32) -> (f32, f32) {
+    let parts = s.trim().split(" ")
+    if parts.len() < 2u64 { return (def_x, def_y) }
+    let x = try { std.num.parse_f64(parts[0].trim())?.to_f32() } catch { _ => def_x }
+    let y = try { std.num.parse_f64(parts[1].trim())?.to_f32() } catch { _ => def_y }
+    (x, y)
+}
+
+priv fn parse_vec3_str(s: str, def_r: f32, def_g: f32, def_b: f32) -> (f32, f32, f32) {
+    let parts = s.trim().split(" ")
+    if parts.len() < 3u64 { return (def_r, def_g, def_b) }
+    let r = try { std.num.parse_f64(parts[0].trim())?.to_f32() } catch { _ => def_r }
+    let g = try { std.num.parse_f64(parts[1].trim())?.to_f32() } catch { _ => def_g }
+    let b = try { std.num.parse_f64(parts[2].trim())?.to_f32() } catch { _ => def_b }
+    (r, g, b)
+}
+
+priv fn json_value_to_str(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.as_f64() is .Some(n) { return "$n" }
+    ""
+}
+
+/// Parse a Wallpaper Engine `project.json` string tolerantly (ignoring unknown fields).
+pub fn parse_project_json(text: str) -> ProjectMeta fails { ParseError } {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail parse_err("invalid project.json: $e", 0u64)
+    }
+    let title = if root.get_view("title") is .Some(v) { v.as_str() ?? "Untitled" } else { "Untitled" }
+    let description = if root.get_view("description") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let file = if root.get_view("file") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let type_s = if root.get_view("type") is .Some(v) { v.as_str() ?? "scene" } else { "scene" }
+    let preview = if root.get_view("preview") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let workshop_id = if root.get_view("workshopid") is .Some(v) { json_value_to_str(v) } else { "" }
+
+    let tags: Vec<str> = []
+    if root.get_view("tags") is .Some(tv) && tv.is_array() {
+        for i in 0..tv.len() {
+            if tv.at_view(i) is .Some(item) && item.as_str() is .Some(ts) {
+                tags.push(move ts)
+            }
+        }
+    }
+
+    let properties: Vec<ProjectProperty> = []
+    if root.get_view("general") is .Some(gen) {
+        if gen.get_view("properties") is .Some(props_val) {
+            match props_val {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        let prop_name = keys[i].clone()
+                        if i < values.len() {
+                            let pobj = values[i]
+                            if pobj.is_object() {
+                                let text_v = if pobj.get_view("text") is .Some(x) { x.as_str() ?? prop_name.clone() } else { prop_name.clone() }
+                                let ptype = if pobj.get_view("type") is .Some(x) { x.as_str() ?? "text" } else { "text" }
+                                let val_s = if pobj.get_view("value") is .Some(x) { json_value_to_str(x) } else { "" }
+                                let min_v = if pobj.get_view("min") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                                let max_v = if pobj.get_view("max") is .Some(x) { x.as_f64() ?? 1.0 } else { 1.0 }
+                                properties.push(ProjectProperty {
+                                    name: move prop_name,
+                                    text: move text_v,
+                                    prop_type: move ptype,
+                                    value: move val_s,
+                                    min: min_v,
+                                    max: max_v,
+                                })
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ProjectMeta {
+        title,
+        description,
+        file,
+        wallpaper_type: wallpaper_type_from_str(type_s),
+        preview,
+        workshop_id,
+        tags,
+        properties,
+    }
+}
+
+/// Parse a Wallpaper Engine `scene.json` string tolerantly.
+pub fn parse_scene_json(text: str) -> SceneData fails { ParseError } {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail parse_err("invalid scene.json: $e", 0u64)
+    }
+
+    let clear_r: f32 = 0.06
+    let clear_g: f32 = 0.07
+    let clear_b: f32 = 0.11
+    let ortho_w: f32 = 1920.0
+    let ortho_h: f32 = 1080.0
+
+    if root.get_view("general") is .Some(gen) {
+        if gen.get_view("clearcolor") is .Some(cc) && cc.as_str() is .Some(cs) {
+            let (r, g, b) = parse_vec3_str(cs, clear_r, clear_g, clear_b)
+            clear_r = r
+            clear_g = g
+            clear_b = b
+        }
+        if gen.get_view("orthogonalprojection") is .Some(op) {
+            if op.get_view("width") is .Some(wv) && wv.as_f64() is .Some(wn) && wn > 0.0 {
+                ortho_w = wn.to_f32()
+            }
+            if op.get_view("height") is .Some(hv) && hv.as_f64() is .Some(hn) && hn > 0.0 {
+                ortho_h = hn.to_f32()
+            }
+        }
+    }
+
+    let objects: Vec<SceneObject> = []
+    if root.get_view("objects") is .Some(objs) && objs.is_array() {
+        for i in 0..objs.len() {
+            if objs.at_view(i) is .Some(obj) && obj.is_object() {
+                let name = if obj.get_view("name") is .Some(x) { x.as_str() ?? "object_${i}" } else { "object_${i}" }
+                let img = if obj.get_view("image") is .Some(x) { x.as_str() ?? "" } else { "" }
+                let (ox, oy): (f32, f32) = if obj.get_view("origin") is .Some(x) && x.as_str() is .Some(s) {
+                    parse_vec2_str(s, ortho_w * 0.5, ortho_h * 0.5)
+                } else {
+                    (ortho_w * 0.5, ortho_h * 0.5)
+                }
+                let (sx, sy): (f32, f32) = if obj.get_view("scale") is .Some(x) && x.as_str() is .Some(s) {
+                    parse_vec2_str(s, 1.0, 1.0)
+                } else {
+                    (1.0, 1.0)
+                }
+                let alpha = if obj.get_view("alpha") is .Some(x) && x.as_f64() is .Some(a) { a.to_f32() } else { 1.0 }
+                let visible = if obj.get_view("visible") is .Some(x) && x.as_bool() is .Some(b) { b } else { true }
+                let (px, py): (f32, f32) = if obj.get_view("parallaxDepth") is .Some(x) && x.as_str() is .Some(s) {
+                    parse_vec2_str(s, 0.0, 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+                objects.push(SceneObject {
+                    name,
+                    image: img,
+                    origin_x: ox,
+                    origin_y: oy,
+                    scale_x: sx,
+                    scale_y: sy,
+                    alpha,
+                    visible,
+                    parallax_x: px,
+                    parallax_y: py,
+                })
+            }
+        }
+    }
+
+    SceneData { clear_r, clear_g, clear_b, ortho_w, ortho_h, objects }
+}
+
+/// Default Steam Workshop (app 431960) and local wallpaper folders for an OS tag (`std.os.target_os()`).
+/// `0 = Linux`, `1 = MacOs`, `2 = Windows`.
+pub fn default_workshop_roots(os_tag: u8, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if os_tag == 1u8 {
+        if !home.is_empty() {
+            out.push(std.path.join(home, "Library/Application Support/Steam/steamapps/workshop/content/431960"))
+            out.push(std.path.join(home, "Pictures/Bloodpaper"))
+        }
+    } else if os_tag == 2u8 {
+        out.push("C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960")
+        if !home.is_empty() {
+            out.push(std.path.join(home, "Pictures\\Bloodpaper"))
+        }
+    } else {
+        if !home.is_empty() {
+            out.push(std.path.join(home, ".steam/steam/steamapps/workshop/content/431960"))
+            out.push(std.path.join(home, "Pictures/Bloodpaper"))
+        }
+    }
+    out
+}
+
+/// Classify a standalone media/asset file by extension.
+pub fn classify_file_ext(path: str) -> Option<WallpaperType> {
+    let low = ascii_lower(path)
+    if low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".webm") || low.ends_with(".mkv") {
+        return .Some(.Video)
+    }
+    if low.ends_with(".wgsl") {
+        return .Some(.Shader)
+    }
+    if low.ends_with(".html") || low.ends_with(".htm") {
+        return .Some(.Web)
+    }
+    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".tex") {
+        return .Some(.Image)
+    }
+    if low.ends_with(".pkg") {
+        return .Some(.Scene)
+    }
+    .None
+}
+
+priv fn file_stem(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '.' {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn scan_project_folder(dir: str, mut out: Vec<WallpaperItem>) needs { std.sys.Fs } {
+    let pj = std.path.join(dir, "project.json")
+    let has_pj = try { std.sys.Fs.exists(pj)? } catch { _ => false }
+    if !has_pj { return }
+    let text = try { std.sys.Fs.read_text(pj)? } catch { _ => return }
+    let meta = try { parse_project_json(text)? } catch { _ => return }
+    let entry = if meta.file.is_empty() { dir.clone() } else { std.path.join(dir, meta.file) }
+    let prev = if meta.preview.is_empty() { "" } else { std.path.join(dir, meta.preview) }
+    let id = if !meta.workshop_id.is_empty() { "workshop:${meta.workshop_id}" } else { "dir:$dir" }
+    out.push(WallpaperItem {
+        id,
+        title: meta.title,
+        description: meta.description,
+        wallpaper_type: meta.wallpaper_type,
+        root_dir: dir.clone(),
+        entry_path: entry,
+        preview_path: prev,
+        workshop_id: meta.workshop_id,
+        param_count: meta.properties.len(),
+        is_builtin: false,
+    })
+}
+
+/// Scan a directory (1 level of subdirectories plus standalone files) for wallpapers.
+pub fn scan_directory(dir: str) -> Vec<WallpaperItem> needs { std.sys.Fs } {
+    let out: Vec<WallpaperItem> = []
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return out }
+    scan_project_folder(dir, mut out)
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            scan_project_folder(full, mut out)
+        } else if e.kind is .File {
+            if classify_file_ext(e.name) is .Some(wt) {
+                let prev = if wt is .Image { full.clone() } else { "" }
+                out.push(WallpaperItem {
+                    id: "file:$full",
+                    title: file_stem(e.name),
+                    description: "Local ${wt.label()} file",
+                    wallpaper_type: wt,
+                    root_dir: dir.clone(),
+                    entry_path: full.clone(),
+                    preview_path: prev,
+                    workshop_id: "",
+                    param_count: 0u64,
+                    is_builtin: false,
+                })
+            }
+        }
+    }
+    out
+}

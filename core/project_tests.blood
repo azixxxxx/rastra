@@ -1,0 +1,77 @@
+namespace bloodpaper.core
+
+test "project.json parses metadata and properties tolerantly" {
+    let sample = """
+{
+  "title": "Neon Rain",
+  "description": "Cyberpunk rainy skyline",
+  "file": "scene.json",
+  "type": "scene",
+  "preview": "preview.jpg",
+  "workshopid": "1234567890",
+  "tags": ["Cyberpunk", "Rain"],
+  "unknown_future_field": { "nested": [1, 2, 3] },
+  "general": {
+    "properties": {
+      "speed": { "text": "Rain Speed", "type": "slider", "value": 1.25, "min": 0.1, "max": 3.0 },
+      "mute": { "text": "Muted", "type": "bool", "value": false }
+    }
+  }
+}
+"""
+    let meta = parse_project_json(sample)?
+    assert meta.title == "Neon Rain"
+    assert meta.file == "scene.json"
+    assert meta.wallpaper_type is .Scene
+    assert meta.workshop_id == "1234567890"
+    assert meta.tags.len() == 2u64
+    assert meta.properties.len() == 2u64
+}
+
+test "scene.json parses clear color, ortho, and objects" {
+    let sample = """
+{
+  "general": {
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 2560, "height": 1440 }
+  },
+  "objects": [
+    {
+      "name": "Sky",
+      "image": "models/sky.json",
+      "origin": "1280 720 0",
+      "scale": "1.0 1.0 1.0",
+      "alpha": 0.9,
+      "visible": true,
+      "parallaxDepth": "0.2 0.1"
+    }
+  ]
+}
+"""
+    let sc = parse_scene_json(sample)?
+    assert sc.ortho_w == 2560.0
+    assert sc.ortho_h == 1440.0
+    assert sc.objects.len() == 1u64
+    assert sc.objects[0].name == "Sky"
+    assert sc.objects[0].origin_x == 1280.0
+    assert sc.objects[0].visible
+}
+
+test "scan_directory discovers workshop project and standalone files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/1001")?
+        std.sys.write_text("/ws/1001/project.json", "{\"title\":\"Loop\",\"type\":\"video\",\"file\":\"loop.mp4\",\"preview\":\"p.png\",\"workshopid\":\"1001\"}")?
+        std.sys.write_text("/ws/custom.wgsl", "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")?
+        let items = scan_directory("/ws")
+        assert items.len() == 2u64
+    }
+}
+
+test "default_workshop_roots covers macOS and Windows" {
+    let mac = default_workshop_roots(1u8, "/Users/demo")
+    assert mac.len() == 2u64
+    assert mac[0].contains("Library/Application Support/Steam")
+    let win = default_workshop_roots(2u8, "C:\\Users\\demo")
+    assert win.len() == 2u64
+    assert win[0].contains("431960")
+}

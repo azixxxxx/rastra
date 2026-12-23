@@ -1,0 +1,74 @@
+namespace bloodpaper.core
+
+test "tex RGBA8888 LZ4 roundtrip" {
+    let raw: Vec<u8> = []
+    for i in 0..64u64 {
+        raw.push((i * 3u64 % 256u64).to_u8())
+        raw.push(120u8)
+        raw.push(240u8)
+        raw.push(255u8)
+    }
+    let bin = build_tex_v2(.Rgba8888, 8u32, 8u32, raw.view_of(), true)
+    let tex = parse_tex(bin.view_of())?
+    assert tex.header.format is .Rgba8888
+    assert tex.images[0].mipmaps[0].was_lz4
+    let decoded = decode_tex_primary(tex)?
+    match decoded {
+        .Rgba { width, height, pixels } => {
+            assert width == 8u32
+            assert height == 8u32
+            assert pixels.len() == 256u64
+            assert pixels[0] == 0u8
+            assert pixels[1] == 120u8
+            assert pixels[2] == 240u8
+            assert pixels[3] == 255u8
+        }
+        _ => fail parse_err("expected Rgba payload", 0u64)
+    }
+}
+
+test "tex DXT1 and DXT5 decode solid block" {
+    // Pure red RGB565 = 0xF800, c0 = 0xF800, c1 = 0x0000, all indices = 0.
+    let dxt1: Vec<u8> = [0x00u8, 0xF8u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let bin1 = build_tex_v2(.Dxt1, 4u32, 4u32, dxt1.view_of(), false)
+    let t1 = decode_tex_primary(parse_tex(bin1.view_of())?)?
+    match t1 {
+        .Rgba { width, height, pixels } => {
+            assert width == 4u32 && height == 4u32
+            assert pixels[0] == 255u8 && pixels[1] == 0u8 && pixels[2] == 0u8 && pixels[3] == 255u8
+        }
+        _ => fail parse_err("expected Rgba from DXT1", 0u64)
+    }
+
+    // DXT5 alpha0 = 128, alpha1 = 0, indices = 0 -> alpha 128 everywhere.
+    let dxt5: Vec<u8> = [
+        128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x1Fu8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, // pure blue c0 = 0x001F
+    ]
+    let bin5 = build_tex_v2(.Dxt5, 4u32, 4u32, dxt5.view_of(), false)
+    let t5 = decode_tex_primary(parse_tex(bin5.view_of())?)?
+    match t5 {
+        .Rgba { pixels, .. } => {
+            assert pixels[0] == 0u8 && pixels[1] == 0u8 && pixels[2] == 255u8 && pixels[3] == 128u8
+        }
+        _ => fail parse_err("expected Rgba from DXT5", 0u64)
+    }
+}
+
+test "tex TEXB0004 mp4 detection" {
+    let fake_mp4: Vec<u8> = [0u8, 0u8, 0u8, 0x18u8, 'f', 't', 'y', 'p']
+    let bin = build_tex_v4_mp4(1920u32, 1080u32, fake_mp4.view_of())
+    let tex = parse_tex(bin.view_of())?
+    assert tex.container_version == 4u32
+    assert tex.image_format == FIF_MP4
+    let decoded = decode_tex_primary(tex)?
+    match decoded {
+        .VideoMp4 { bytes } => assert bytes.len() == 8u64
+        _ => fail parse_err("expected VideoMp4", 0u64)
+    }
+}
+
+test "tex rejects bad magic and truncated header" {
+    let bad: Vec<u8> = std.bytes.of_str("BAD\0")
+    assert (try { let _ = parse_tex(bad.view_of())?; false } catch { _ => true })
+}

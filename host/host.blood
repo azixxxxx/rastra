@@ -1,0 +1,272 @@
+namespace bloodpaper.host
+
+/// Host ABI version shared with `native/bp_host.h`.
+pub fn abi_version() -> u32 { 1u32 }
+
+/// C-compatible monitor descriptor matching `BpMonitorInfo` in `native/bp_host.h`.
+@repr(C)
+@derive(Copy)
+pub struct RawMonitorInfo {
+    pub index: i32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale_milli: i32
+    pub is_primary: i32
+    pub name: [u8; 128]
+}
+
+/// Safe Blood representation of a detected display monitor.
+pub struct MonitorInfo {
+    pub index: i32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale_factor: f32
+    pub is_primary: bool
+    pub name: str
+}
+
+pub extern service NativeBp {
+    fn platform_os() -> i32 = "bp_host_platform_os"
+    fn monitor_count() -> i32 = "bp_host_monitor_count"
+    fn monitor_info(index: i32, mut out: RawMonitorInfo) -> i32 = "bp_host_monitor_info"
+    fn is_fullscreen_active() -> i32 = "bp_host_is_fullscreen_active"
+    fn is_on_battery() -> i32 = "bp_host_is_on_battery"
+    fn current_exe_path(mut out_buf: [u8]) -> i32 = "bp_host_current_exe_path"
+    fn render_shader_png(
+        msl_src: [u8],
+        params: [u8],
+        width: i32,
+        height: i32,
+        time_sec: f32,
+        out_png_path: std.ffi.CStr,
+    ) -> i32 = "bp_host_render_shader_png"
+    fn save_rgba_png(
+        rgba: [u8],
+        width: i32,
+        height: i32,
+        out_png_path: std.ffi.CStr,
+    ) -> i32 = "bp_host_save_rgba_png"
+    fn spawn_detached(
+        exe_path: std.ffi.CStr,
+        args_nul_sep: [u8],
+        mut out_pid: i64,
+    ) -> i32 = "bp_host_spawn_detached"
+    fn terminate_pid(pid: i64) -> i32 = "bp_host_terminate_pid"
+    fn run_video(
+        path: std.ffi.CStr,
+        monitor_idx: i32,
+        scale_mode: i32,
+        volume: i32,
+        muted: i32,
+        pause_fs: i32,
+        pause_bat: i32,
+        duration_sec: i32,
+    ) -> i32 = "bp_host_run_video"
+    fn run_shader_msl(
+        msl_src: [u8],
+        params: [u8],
+        monitor_idx: i32,
+        fps_limit: i32,
+        pause_fs: i32,
+        pause_bat: i32,
+        duration_sec: i32,
+    ) -> i32 = "bp_host_run_shader_msl"
+    fn run_web(
+        url_or_path: std.ffi.CStr,
+        props_json: std.ffi.CStr,
+        monitor_idx: i32,
+        pause_fs: i32,
+        pause_bat: i32,
+        duration_sec: i32,
+    ) -> i32 = "bp_host_run_web"
+    fn run_rgba_image(
+        rgba: [u8],
+        width: i32,
+        height: i32,
+        monitor_idx: i32,
+        scale_mode: i32,
+        duration_sec: i32,
+    ) -> i32 = "bp_host_run_rgba_image"
+}
+
+priv fn decode_fixed_cstr(buf: [u8; 128]) -> str {
+    let n: u64 = 0u64
+    while n < 128u64 && buf[n] != 0u8 {
+        n += 1u64
+    }
+    if n == 0u64 { return "Display" }
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        bytes.push_byte(buf[i])
+    }
+    try { bytes.to_str()? } catch { _ => "Display" }
+}
+
+/// Capability-safe wallpaper host service so tests can mock desktop operations.
+pub service WallpaperHost {
+    fn platform_os() -> i32
+    fn list_monitors() -> Vec<MonitorInfo>
+    fn is_fullscreen_active() -> bool
+    fn is_on_battery() -> bool
+    fn current_exe_path() -> str
+    fn render_shader_png(msl_src: str, params: [u8], width: i32, height: i32, time_sec: f32, out_png_path: str) -> i32
+    fn save_rgba_png(rgba: [u8], width: i32, height: i32, out_png_path: str) -> i32
+    fn spawn_detached(exe_path: str, args: Vec<str>) -> i64
+    fn terminate_pid(pid: i64) -> i32
+    fn run_video(path: str, monitor_idx: i32, scale_mode: i32, volume: i32, muted: bool, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32
+    fn run_shader_msl(msl_src: str, params: [u8], monitor_idx: i32, fps_limit: i32, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32
+    fn run_web(url_or_path: str, props_json: str, monitor_idx: i32, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32
+    fn run_rgba_image(rgba: [u8], width: i32, height: i32, monitor_idx: i32, scale_mode: i32, duration_sec: i32) -> i32
+}
+
+/// Live OS implementation backed by `bp_macos.m` (macOS) and `bp_win11.c` (Windows 11).
+pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
+    fn platform_os() -> i32 {
+        NativeBp.platform_os()
+    }
+    fn list_monitors() -> Vec<MonitorInfo> {
+        let out: Vec<MonitorInfo> = []
+        let count = NativeBp.monitor_count()
+        let i: i32 = 0
+        while i < count {
+            let raw = RawMonitorInfo {
+                index: 0, x: 0, y: 0, width: 0, height: 0, scale_milli: 1000, is_primary: 0, name: [0u8; 128],
+            }
+            if NativeBp.monitor_info(i, mut raw) == 0 {
+                out.push(MonitorInfo {
+                    index: raw.index,
+                    x: raw.x,
+                    y: raw.y,
+                    width: raw.width,
+                    height: raw.height,
+                    scale_factor: raw.scale_milli.to_f32() / 1000.0,
+                    is_primary: raw.is_primary != 0,
+                    name: decode_fixed_cstr(raw.name),
+                })
+            }
+            i += 1
+        }
+        out
+    }
+    fn is_fullscreen_active() -> bool {
+        NativeBp.is_fullscreen_active() != 0
+    }
+    fn is_on_battery() -> bool {
+        NativeBp.is_on_battery() != 0
+    }
+    fn current_exe_path() -> str {
+        let buf_v: Vec<u8> = Vec.with_capacity(4096u64)
+        for _i in 0..4096u64 { buf_v.push(0u8) }
+        let n = NativeBp.current_exe_path(mut buf_v.slice_mut(0u64, 4096u64))
+        if n <= 0 { return "" }
+        try { std.text.from_utf8_slice(buf_v.view_of()[0..n.to_u64()])? } catch { _ => "" }
+    }
+    fn render_shader_png(msl_src: str, params: [u8], width: i32, height: i32, time_sec: f32, out_png_path: str) -> i32 {
+        provide { std.mem.Arena } {
+            let c_out = try { std.ffi.CStr.from_str(out_png_path)? } catch { _ => return -1 }
+            NativeBp.render_shader_png(std.bytes.of_str(msl_src).view_of(), params, width, height, time_sec, c_out)
+        }
+    }
+    fn save_rgba_png(rgba: [u8], width: i32, height: i32, out_png_path: str) -> i32 {
+        provide { std.mem.Arena } {
+            let c_out = try { std.ffi.CStr.from_str(out_png_path)? } catch { _ => return -1 }
+            NativeBp.save_rgba_png(rgba, width, height, c_out)
+        }
+    }
+    fn spawn_detached(exe_path: str, args: Vec<str>) -> i64 {
+        provide { std.mem.Arena } {
+            let c_exe = try { std.ffi.CStr.from_str(exe_path)? } catch { _ => return -1 }
+            let packed = std.bytes.Bytes.new()
+            for a in args {
+                packed.push_str(a)
+                packed.push_byte(0u8)
+            }
+            let pid: i64 = 0
+            let rc = NativeBp.spawn_detached(c_exe, packed.view_of(), mut pid)
+            if rc != 0 { return rc.to_i64() }
+            pid
+        }
+    }
+    fn terminate_pid(pid: i64) -> i32 {
+        NativeBp.terminate_pid(pid)
+    }
+    fn run_video(path: str, monitor_idx: i32, scale_mode: i32, volume: i32, muted: bool, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32 {
+        provide { std.mem.Arena } {
+            let c_path = try { std.ffi.CStr.from_str(path)? } catch { _ => return -1 }
+            NativeBp.run_video(
+                c_path,
+                monitor_idx,
+                scale_mode,
+                volume,
+                if muted { 1 } else { 0 },
+                if pause_fs { 1 } else { 0 },
+                if pause_bat { 1 } else { 0 },
+                duration_sec,
+            )
+        }
+    }
+    fn run_shader_msl(msl_src: str, params: [u8], monitor_idx: i32, fps_limit: i32, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32 {
+        NativeBp.run_shader_msl(
+            std.bytes.of_str(msl_src).view_of(),
+            params,
+            monitor_idx,
+            fps_limit,
+            if pause_fs { 1 } else { 0 },
+            if pause_bat { 1 } else { 0 },
+            duration_sec,
+        )
+    }
+    fn run_web(url_or_path: str, props_json: str, monitor_idx: i32, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32 {
+        provide { std.mem.Arena } {
+            let c_url = try { std.ffi.CStr.from_str(url_or_path)? } catch { _ => return -1 }
+            let c_props = try { std.ffi.CStr.from_str(props_json)? } catch { _ => return -1 }
+            NativeBp.run_web(
+                c_url,
+                c_props,
+                monitor_idx,
+                if pause_fs { 1 } else { 0 },
+                if pause_bat { 1 } else { 0 },
+                duration_sec,
+            )
+        }
+    }
+    fn run_rgba_image(rgba: [u8], width: i32, height: i32, monitor_idx: i32, scale_mode: i32, duration_sec: i32) -> i32 {
+        NativeBp.run_rgba_image(rgba, width, height, monitor_idx, scale_mode, duration_sec)
+    }
+}
+
+/// Deterministic mock host layer for unit testing CLI & GUI logic without touching OS windows.
+pub layer WallpaperHost.Mock: WallpaperHost {
+    fn platform_os() -> i32 { 2 }
+    fn list_monitors() -> Vec<MonitorInfo> {
+        [
+            MonitorInfo {
+                index: 0, x: 0, y: 0, width: 1512, height: 982, scale_factor: 2.0, is_primary: true, name: "Built-in Retina",
+            },
+            MonitorInfo {
+                index: 1, x: 1512, y: 0, width: 2560, height: 1440, scale_factor: 1.0, is_primary: false, name: "Studio Display",
+            },
+        ]
+    }
+    fn is_fullscreen_active() -> bool { false }
+    fn is_on_battery() -> bool { false }
+    fn current_exe_path() -> str { "/mock/bloodpaper" }
+    fn render_shader_png(_msl_src: str, _params: [u8], _width: i32, _height: i32, _time_sec: f32, _out_png_path: str) -> i32 { 0 }
+    fn save_rgba_png(_rgba: [u8], _width: i32, _height: i32, _out_png_path: str) -> i32 { 0 }
+    fn spawn_detached(_exe_path: str, _args: Vec<str>) -> i64 { 4242 }
+    fn terminate_pid(_pid: i64) -> i32 { 0 }
+    fn run_video(_path: str, _monitor_idx: i32, _scale_mode: i32, _volume: i32, _muted: bool, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
+    fn run_shader_msl(_msl_src: str, _params: [u8], _monitor_idx: i32, _fps_limit: i32, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
+    fn run_web(_url_or_path: str, _props_json: str, _monitor_idx: i32, _pause_fs: bool, _pause_bat: bool, _duration_sec: i32) -> i32 { 0 }
+    fn run_rgba_image(_rgba: [u8], _width: i32, _height: i32, _monitor_idx: i32, _scale_mode: i32, _duration_sec: i32) -> i32 { 0 }
+}
+
+/// Format a monitor descriptor concisely for CLI and UI status bars.
+pub fn format_monitor(m: MonitorInfo) -> str {
+    let prim = if m.is_primary { " [primary]" } else { "" }
+    "#${m.index} ${m.name} (${m.width}x${m.height} @ ${m.x},${m.y}, scale ${m.scale_factor}x)$prim"
+}

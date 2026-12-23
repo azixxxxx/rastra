@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.19
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test, build, and CPU smoke render
+        run: |
+          blood check --all-errors
+          blood test --all-errors
+          blood build bloodpaper.app.main -o dist/bloodpaper
+          ./dist/bloodpaper --version
+          ./dist/bloodpaper shaders
+          ./dist/bloodpaper smoke-render aurora /tmp/aurora.png --width 320 --height 180 --time 2.0 --cpu
+
+  windows-cross-ir:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.19
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify Windows x86-64 LLVM IR codegen
+        run: |
+          blood build bloodpaper.app.main --emit ir --target x86_64-pc-windows-msvc -o dist/win-ir

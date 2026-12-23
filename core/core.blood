@@ -1,0 +1,124 @@
+namespace bloodpaper.core
+
+/// Bloodpaper version string.
+pub fn version() -> str { "0.1.0" }
+
+/// Error kind for binary parsing failures in `.pkg` and `.tex` files.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub msg: str
+    pub offset: u64
+}
+
+pub fn parse_err(msg: str, offset: u64) -> ParseError {
+    ParseError { msg: msg.clone(), offset }
+}
+
+/// Read an unsigned 16-bit little-endian integer at `pos`.
+pub fn read_u16_le(data: [u8], pos: u64) -> u16 fails { ParseError } {
+    if pos + 2u64 > data.len() { fail parse_err("unexpected EOF reading u16", pos) }
+    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+}
+
+/// Read an unsigned 32-bit little-endian integer at `pos`.
+pub fn read_u32_le(data: [u8], pos: u64) -> u32 fails { ParseError } {
+    if pos + 4u64 > data.len() { fail parse_err("unexpected EOF reading u32", pos) }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32() << 8u32
+    let b2 = data[pos + 2u64].to_u32() << 16u32
+    let b3 = data[pos + 3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+/// Read a signed 32-bit little-endian integer at `pos`.
+pub fn read_i32_le(data: [u8], pos: u64) -> i32 fails { ParseError } {
+    let raw = read_u32_le(data, pos)?
+    raw.to_i32()
+}
+
+/// Read a length-prefixed (`i32` LE byte length) UTF-8 string, advancing `pos`.
+pub fn read_i32_str(data: [u8], mut pos: u64, max_len: u64) -> str fails { ParseError } {
+    let n_i = read_i32_le(data, pos)?
+    pos += 4u64
+    if n_i < 0 { fail parse_err("negative string length", pos - 4u64) }
+    let n = n_i.to_u64()
+    if n > max_len { fail parse_err("string length $n exceeds limit $max_len", pos - 4u64) }
+    if pos + n > data.len() { fail parse_err("unexpected EOF reading string", pos) }
+    let s = try {
+        std.text.from_utf8_slice(data[pos..pos + n])?
+    } catch {
+        _ => fail parse_err("invalid UTF-8 string", pos)
+    }
+    pos += n
+    s
+}
+
+/// Read a NUL-terminated UTF-8 string (up to `max_len` bytes), advancing `pos` past NUL.
+pub fn read_nul_str(data: [u8], mut pos: u64, max_len: u64) -> str fails { ParseError } {
+    let start = pos
+    let i: u64 = 0
+    while pos + i < data.len() && i <= max_len {
+        if data[pos + i] == 0u8 {
+            let s = try {
+                std.text.from_utf8_slice(data[start..start + i])?
+            } catch {
+                _ => fail parse_err("invalid UTF-8 NUL string", start)
+            }
+            pos = start + i + 1u64
+            return s
+        }
+        i += 1u64
+    }
+    if i > max_len { fail parse_err("NUL string exceeds limit $max_len", start) }
+    fail parse_err("unterminated NUL string", start)
+}
+
+/// Append a 32-bit unsigned integer in little-endian byte order.
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Append a 32-bit signed integer in little-endian byte order.
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+/// Append a length-prefixed (`i32` LE) UTF-8 string.
+pub fn push_i32_str(mut out: Vec<u8>, s: str) {
+    push_i32_le(mut out, s.len().to_i32())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+/// Append a NUL-terminated UTF-8 string.
+pub fn push_nul_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out.push(0u8)
+}
+
+/// Append raw bytes from a slice into `out`.
+pub fn push_slice(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+/// Lowercase ASCII characters in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { _ => s.clone() }
+}

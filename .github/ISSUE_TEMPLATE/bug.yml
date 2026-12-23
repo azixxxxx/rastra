@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a crash, rendering defect, parser error, or desktop embedding issue.
+labels: ["P1"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS 15+ (arm64)
+        - Windows 11 24H2+ (x86_64)
+        - Windows 11 22H2/23H2 (x86_64)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - area:core
+        - area:host-mac
+        - area:host-win
+        - area:gui
+        - area:shader
+        - area:library
+        - area:docs
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bloodpaper version & commit
+      placeholder: "0.1.0 (git rev-parse --short HEAD)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps & exact command
+      placeholder: "./dist/bloodpaper play ..."
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed vs expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Display / GPU / Wallpaper details
+      description: Monitor count, resolution/scale, wallpaper type (shader/video/scene/web), error output.

@@ -1,0 +1,10 @@
+.blood/
+dist/
+target/
+*.o
+*.dylib
+*.so
+*.dll
+*.exe
+.DS_Store
+/tmp_smoke_*

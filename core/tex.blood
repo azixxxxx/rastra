@@ -1,0 +1,527 @@
+namespace bloodpaper.core
+
+/// Maximum mipmap count accepted in a `.tex` image.
+pub const TEX_MAX_MIPMAPS: u64 = 32u64
+
+/// Maximum image count accepted in a `.tex` container.
+pub const TEX_MAX_IMAGES: u64 = 256u64
+
+/// Maximum decompressed mipmap byte count (64 MiB).
+pub const TEX_MAX_DECOMPRESSED: u64 = 67108864u64
+
+/// TexFlags bitmask constants from Wallpaper Engine.
+pub const TEX_FLAG_NO_INTERPOLATION: u32 = 1u32
+pub const TEX_FLAG_CLAMP_UVS: u32 = 2u32
+pub const TEX_FLAG_IS_GIF: u32 = 4u32
+pub const TEX_FLAG_IS_VIDEO_TEXTURE: u32 = 32u32
+
+/// FreeImageFormat numeric IDs relevant to Wallpaper Engine `TEXB0003`/`TEXB0004`.
+pub const FIF_UNKNOWN: i32 = -1
+pub const FIF_JPEG: i32 = 2
+pub const FIF_PNG: i32 = 13
+pub const FIF_GIF: i32 = 25
+pub const FIF_MP4: i32 = 35
+
+/// Pixel format stored inside a Wallpaper Engine `.tex` header.
+@derive(Eq, Show, Copy)
+pub enum TexFormat {
+    Rgba8888
+    Dxt5
+    Dxt3
+    Dxt1
+    Rg88
+    R8
+}
+
+pub fn tex_format_from_i32(v: i32) -> TexFormat fails { ParseError } {
+    match v {
+        0 => .Rgba8888
+        4 => .Dxt5
+        6 => .Dxt3
+        7 => .Dxt1
+        8 => .Rg88
+        9 => .R8
+        _ => fail parse_err("unsupported TexFormat id: $v", 0u64)
+    }
+}
+
+pub fn TexFormat.to_i32(f: TexFormat) -> i32 {
+    match f {
+        .Rgba8888 => 0
+        .Dxt5 => 4
+        .Dxt3 => 6
+        .Dxt1 => 7
+        .Rg88 => 8
+        .R8 => 9
+    }
+}
+
+/// Parsed `.tex` header (`TEXI0001` block).
+@derive(Eq, Show, Copy)
+pub struct TexHeader {
+    pub format: TexFormat
+    pub flags: u32
+    pub texture_width: u32
+    pub texture_height: u32
+    pub image_width: u32
+    pub image_height: u32
+    pub unk0: u32
+}
+
+/// One mipmap level decoded from disk (LZ4 already decompressed if flagged).
+pub struct TexMipmap {
+    pub width: u32
+    pub height: u32
+    pub was_lz4: bool
+    pub bytes: Vec<u8>
+}
+
+/// One image slot inside a `.tex` container.
+pub struct TexImage {
+    pub mipmaps: Vec<TexMipmap>
+}
+
+/// Full parsed `.tex` container (`TEXV0005` + `TEXI0001` + `TEXB0001..0004`).
+pub struct TexFile {
+    pub container_version: u32
+    pub image_format: i32
+    pub header: TexHeader
+    pub images: Vec<TexImage>
+}
+
+/// Ready-to-use decoded payload for the primary mipmap of a `.tex` file.
+pub enum DecodedTex {
+    Rgba { width: u32, height: u32, pixels: Vec<u8> }
+    EncodedImage { image_format: i32, bytes: Vec<u8> }
+    VideoMp4 { bytes: Vec<u8> }
+}
+
+priv fn read_mipmap_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { ParseError } {
+    let n_pos = pos
+    let n_i = read_i32_le(data, pos)?
+    pos += 4u64
+    if n_i < 0 { fail parse_err("negative mipmap byte count", n_pos) }
+    let n = n_i.to_u64()
+    if n > TEX_MAX_DECOMPRESSED { fail parse_err("mipmap byte count exceeds 64 MiB", n_pos) }
+    if pos + n > data.len() { fail parse_err("truncated mipmap payload", pos) }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    push_slice(mut out, data[pos..pos + n])
+    pos += n
+    out
+}
+
+priv fn maybe_decompress_lz4(move raw: Vec<u8>, is_lz4: bool, expected_len: u64) -> Vec<u8> fails { ParseError } {
+    if !is_lz4 { return raw }
+    if expected_len > TEX_MAX_DECOMPRESSED {
+        fail parse_err("decompressed size $expected_len exceeds limit", 0u64)
+    }
+    let decoded = try {
+        lz4.decompress_block(raw.view_of(), expected_len)?
+    } catch {
+        e => fail parse_err("LZ4 decompress failed: $e", 0u64)
+    }
+    if decoded.len() != expected_len {
+        fail parse_err("LZ4 output size mismatch: got ${decoded.len()}, expected $expected_len", 0u64)
+    }
+    decoded
+}
+
+/// Parse a Wallpaper Engine `.tex` binary buffer (`TEXV0005` / `TEXI0001` / `TEXB0001..0004`).
+pub fn parse_tex(data: [u8]) -> TexFile fails { ParseError } {
+    let pos: u64 = 0u64
+    let magic1 = read_nul_str(data, mut pos, 16u64)?
+    if magic1 != "TEXV0005" { fail parse_err("unsupported tex magic1: $magic1", 0u64) }
+    let magic2 = read_nul_str(data, mut pos, 16u64)?
+    if magic2 != "TEXI0001" { fail parse_err("unsupported tex magic2: $magic2", pos) }
+
+    let fmt_i = read_i32_le(data, pos)?
+    pos += 4u64
+    let flags = read_u32_le(data, pos)?
+    pos += 4u64
+    let tex_w = read_u32_le(data, pos)?
+    pos += 4u64
+    let tex_h = read_u32_le(data, pos)?
+    pos += 4u64
+    let img_w = read_u32_le(data, pos)?
+    pos += 4u64
+    let img_h = read_u32_le(data, pos)?
+    pos += 4u64
+    let unk0 = read_u32_le(data, pos)?
+    pos += 4u64
+    let format = tex_format_from_i32(fmt_i)?
+
+    let header = TexHeader {
+        format,
+        flags,
+        texture_width: tex_w,
+        texture_height: tex_h,
+        image_width: img_w,
+        image_height: img_h,
+        unk0,
+    }
+
+    let container_pos = pos
+    let container_magic = read_nul_str(data, mut pos, 16u64)?
+    let img_count_i = read_i32_le(data, pos)?
+    pos += 4u64
+    if img_count_i < 0 { fail parse_err("negative image count", pos - 4u64) }
+    let img_count = img_count_i.to_u64()
+    if img_count > TEX_MAX_IMAGES { fail parse_err("image count $img_count exceeds limit", pos - 4u64) }
+
+    let version: u32 = 0u32
+    let image_format: i32 = FIF_UNKNOWN
+    match container_magic {
+        "TEXB0001" => { version = 1u32 }
+        "TEXB0002" => { version = 2u32 }
+        "TEXB0003" => {
+            version = 3u32
+            image_format = read_i32_le(data, pos)?
+            pos += 4u64
+        }
+        "TEXB0004" => {
+            version = 4u32
+            image_format = read_i32_le(data, pos)?
+            pos += 4u64
+            let is_mp4 = read_i32_le(data, pos)?
+            pos += 4u64
+            if image_format == FIF_UNKNOWN && is_mp4 == 1 {
+                image_format = FIF_MP4
+            }
+            if image_format != FIF_MP4 {
+                version = 3u32
+            }
+        }
+        _ => fail parse_err("unsupported tex container magic: $container_magic", container_pos)
+    }
+
+    let images: Vec<TexImage> = []
+    for _img in 0..img_count {
+        let mip_count_i = read_i32_le(data, pos)?
+        pos += 4u64
+        if mip_count_i < 0 { fail parse_err("negative mipmap count", pos - 4u64) }
+        let mip_count = mip_count_i.to_u64()
+        if mip_count > TEX_MAX_MIPMAPS { fail parse_err("mipmap count $mip_count exceeds limit", pos - 4u64) }
+
+        let mipmaps: Vec<TexMipmap> = []
+        for _m in 0..mip_count {
+            if version == 1u32 {
+                let w = read_u32_le(data, pos)?
+                pos += 4u64
+                let h = read_u32_le(data, pos)?
+                pos += 4u64
+                let raw = read_mipmap_bytes(data, mut pos)?
+                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: false, bytes: move raw })
+            } else if version == 4u32 {
+                let p1 = read_i32_le(data, pos)?
+                pos += 4u64
+                if p1 != 1 { fail parse_err("TEXB0004 unexpected param1: $p1", pos - 4u64) }
+                let p2 = read_i32_le(data, pos)?
+                pos += 4u64
+                if p2 != 2 { fail parse_err("TEXB0004 unexpected param2: $p2", pos - 4u64) }
+                let _cond_json = read_nul_str(data, mut pos, 4096u64)?
+                let p3 = read_i32_le(data, pos)?
+                pos += 4u64
+                if p3 != 1 { fail parse_err("TEXB0004 unexpected param3: $p3", pos - 4u64) }
+                let w = read_u32_le(data, pos)?
+                pos += 4u64
+                let h = read_u32_le(data, pos)?
+                pos += 4u64
+                let is_lz4 = read_i32_le(data, pos)? == 1
+                pos += 4u64
+                let decomp_i = read_i32_le(data, pos)?
+                pos += 4u64
+                if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
+                let raw = read_mipmap_bytes(data, mut pos)?
+                let bytes = maybe_decompress_lz4(move raw, is_lz4, decomp_i.to_u64())?
+                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: is_lz4, bytes: move bytes })
+            } else {
+                let w = read_u32_le(data, pos)?
+                pos += 4u64
+                let h = read_u32_le(data, pos)?
+                pos += 4u64
+                let is_lz4 = read_i32_le(data, pos)? == 1
+                pos += 4u64
+                let decomp_i = read_i32_le(data, pos)?
+                pos += 4u64
+                if decomp_i < 0 { fail parse_err("negative decompressed size", pos - 4u64) }
+                let raw = read_mipmap_bytes(data, mut pos)?
+                let bytes = maybe_decompress_lz4(move raw, is_lz4, decomp_i.to_u64())?
+                mipmaps.push(TexMipmap { width: w, height: h, was_lz4: is_lz4, bytes: move bytes })
+            }
+        }
+        images.push(TexImage { mipmaps: move mipmaps })
+    }
+
+    TexFile { container_version: version, image_format, header, images }
+}
+
+/// Decode RGB565 into `(r, g, b)` 8-bit channels.
+priv fn rgb565_to_rgb8(c: u16) -> (u8, u8, u8) {
+    let r5 = ((c >> 11u16) & 0x1Fu16).to_u32()
+    let g6 = ((c >> 5u16) & 0x3Fu16).to_u32()
+    let b5 = (c & 0x1Fu16).to_u32()
+    let r = ((r5 * 255u32 + 15u32) / 31u32).to_u8()
+    let g = ((g6 * 255u32 + 31u32) / 63u32).to_u8()
+    let b = ((b5 * 255u32 + 15u32) / 31u32).to_u8()
+    (r, g, b)
+}
+
+priv fn build_bc1_palette(c0: u16, c1: u16, allow_transparent: bool) -> [u8; 16] {
+    let (r0, g0, b0) = rgb565_to_rgb8(c0)
+    let (r1, g1, b1) = rgb565_to_rgb8(c1)
+    let p: [u8; 16] = [
+        r0, g0, b0, 255u8,
+        r1, g1, b1, 255u8,
+        0u8, 0u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 255u8,
+    ]
+    if c0 > c1 || !allow_transparent {
+        p[8] = ((2u32 * r0.to_u32() + r1.to_u32()) / 3u32).to_u8()
+        p[9] = ((2u32 * g0.to_u32() + g1.to_u32()) / 3u32).to_u8()
+        p[10] = ((2u32 * b0.to_u32() + b1.to_u32()) / 3u32).to_u8()
+        p[11] = 255u8
+        p[12] = ((r0.to_u32() + 2u32 * r1.to_u32()) / 3u32).to_u8()
+        p[13] = ((g0.to_u32() + 2u32 * g1.to_u32()) / 3u32).to_u8()
+        p[14] = ((b0.to_u32() + 2u32 * b1.to_u32()) / 3u32).to_u8()
+        p[15] = 255u8
+    } else {
+        p[8] = ((r0.to_u32() + r1.to_u32()) / 2u32).to_u8()
+        p[9] = ((g0.to_u32() + g1.to_u32()) / 2u32).to_u8()
+        p[10] = ((b0.to_u32() + b1.to_u32()) / 2u32).to_u8()
+        p[11] = 255u8
+        p[12] = 0u8
+        p[13] = 0u8
+        p[14] = 0u8
+        p[15] = 0u8
+    }
+    p
+}
+
+priv fn build_bc3_alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
+    let a: [u8; 8] = [a0, a1, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let x0 = a0.to_u32()
+    let x1 = a1.to_u32()
+    if a0 > a1 {
+        a[2] = ((6u32 * x0 + 1u32 * x1) / 7u32).to_u8()
+        a[3] = ((5u32 * x0 + 2u32 * x1) / 7u32).to_u8()
+        a[4] = ((4u32 * x0 + 3u32 * x1) / 7u32).to_u8()
+        a[5] = ((3u32 * x0 + 4u32 * x1) / 7u32).to_u8()
+        a[6] = ((2u32 * x0 + 5u32 * x1) / 7u32).to_u8()
+        a[7] = ((1u32 * x0 + 6u32 * x1) / 7u32).to_u8()
+    } else {
+        a[2] = ((4u32 * x0 + 1u32 * x1) / 5u32).to_u8()
+        a[3] = ((3u32 * x0 + 2u32 * x1) / 5u32).to_u8()
+        a[4] = ((2u32 * x0 + 3u32 * x1) / 5u32).to_u8()
+        a[5] = ((1u32 * x0 + 4u32 * x1) / 5u32).to_u8()
+        a[6] = 0u8
+        a[7] = 255u8
+    }
+    a
+}
+
+priv fn decode_dxt_blocks(src: [u8], w: u32, h: u32, format: TexFormat) -> Vec<u8> fails { ParseError } {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let bw = (wu + 3u64) / 4u64
+    let bh = (hu + 3u64) / 4u64
+    let block_bytes: u64 = if format is .Dxt1 { 8u64 } else { 16u64 }
+    let need = bw * bh * block_bytes
+    if src.len() < need { fail parse_err("DXT payload truncated: need $need, got ${src.len()}", 0u64) }
+
+    let out_len = wu * hu * 4u64
+    if out_len > TEX_MAX_DECOMPRESSED { fail parse_err("DXT decoded image exceeds 64 MiB", 0u64) }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    for _i in 0..out_len { out.push(0u8) }
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let base = (by * bw + bx) * block_bytes
+            let color_off = if format is .Dxt1 { base } else { base + 8u64 }
+            let c0 = read_u16_le(src, color_off)?
+            let c1 = read_u16_le(src, color_off + 2u64)?
+            let bits = read_u32_le(src, color_off + 4u64)?
+            let pal = build_bc1_palette(c0, c1, format is .Dxt1)
+
+            let alpha_pal: [u8; 8] = [255u8; 8]
+            let alpha_bits: u64 = 0u64
+            if format is .Dxt5 {
+                alpha_pal = build_bc3_alpha_palette(src[base], src[base + 1u64])
+                for k in 0..6u64 {
+                    alpha_bits = alpha_bits | (src[base + 2u64 + k].to_u64() << (k * 8u64))
+                }
+            }
+
+            for py in 0..4u64 {
+                let y = by * 4u64 + py
+                if y >= hu { continue }
+                for px in 0..4u64 {
+                    let x = bx * 4u64 + px
+                    if x >= wu { continue }
+                    let p_idx = py * 4u64 + px
+                    let c_idx = ((bits >> (p_idx.to_u32() * 2u32)) & 3u32).to_u64() * 4u64
+                    let alpha: u8 = pal[c_idx + 3u64]
+                    if format is .Dxt3 {
+                        let a_byte = src[base + p_idx / 2u64]
+                        let nib = if (p_idx & 1u64) == 0u64 { a_byte & 0x0Fu8 } else { (a_byte >> 4u8) & 0x0Fu8 }
+                        alpha = (nib.to_u32() * 17u32).to_u8()
+                    } else if format is .Dxt5 {
+                        let a_idx = ((alpha_bits >> (p_idx * 3u64)) & 7u64)
+                        alpha = alpha_pal[a_idx]
+                    }
+                    let dst = (y * wu + x) * 4u64
+                    out[dst] = pal[c_idx]
+                    out[dst + 1u64] = pal[c_idx + 1u64]
+                    out[dst + 2u64] = pal[c_idx + 2u64]
+                    out[dst + 3u64] = alpha
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode the primary image/mipmap of a parsed `TexFile` into RGBA8, encoded image bytes, or MP4.
+pub fn decode_tex_primary(tex: TexFile) -> DecodedTex fails { ParseError } {
+    if tex.images.is_empty() || tex.images[0].mipmaps.is_empty() {
+        fail parse_err("tex file has no mipmaps", 0u64)
+    }
+    let mip_bytes = tex.images[0].mipmaps[0].bytes.view_of()
+    let w = tex.images[0].mipmaps[0].width
+    let h = tex.images[0].mipmaps[0].height
+
+    if tex.image_format == FIF_MP4 {
+        let out: Vec<u8> = Vec.with_capacity(mip_bytes.len())
+        push_slice(mut out, mip_bytes)
+        return .VideoMp4 { bytes: move out }
+    }
+    if tex.image_format != FIF_UNKNOWN {
+        let out: Vec<u8> = Vec.with_capacity(mip_bytes.len())
+        push_slice(mut out, mip_bytes)
+        return .EncodedImage { image_format: tex.image_format, bytes: move out }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let px_count = wu * hu
+    match tex.header.format {
+        .Rgba8888 => {
+            let need = px_count * 4u64
+            if mip_bytes.len() < need { fail parse_err("RGBA8888 payload truncated", 0u64) }
+            let out: Vec<u8> = Vec.with_capacity(need)
+            push_slice(mut out, mip_bytes[0..need])
+            .Rgba { width: w, height: h, pixels: move out }
+        }
+        .Rg88 => {
+            let need = px_count * 2u64
+            if mip_bytes.len() < need { fail parse_err("RG88 payload truncated", 0u64) }
+            let out: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+            for i in 0..px_count {
+                out.push(mip_bytes[i * 2u64])
+                out.push(mip_bytes[i * 2u64 + 1u64])
+                out.push(0u8)
+                out.push(255u8)
+            }
+            .Rgba { width: w, height: h, pixels: move out }
+        }
+        .R8 => {
+            if mip_bytes.len() < px_count { fail parse_err("R8 payload truncated", 0u64) }
+            let out: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+            for i in 0..px_count {
+                let g = mip_bytes[i]
+                out.push(g)
+                out.push(g)
+                out.push(g)
+                out.push(255u8)
+            }
+            .Rgba { width: w, height: h, pixels: move out }
+        }
+        .Dxt1 => {
+            let pixels = decode_dxt_blocks(mip_bytes, w, h, .Dxt1)?
+            .Rgba { width: w, height: h, pixels: move pixels }
+        }
+        .Dxt3 => {
+            let pixels = decode_dxt_blocks(mip_bytes, w, h, .Dxt3)?
+            .Rgba { width: w, height: h, pixels: move pixels }
+        }
+        .Dxt5 => {
+            let pixels = decode_dxt_blocks(mip_bytes, w, h, .Dxt5)?
+            .Rgba { width: w, height: h, pixels: move pixels }
+        }
+    }
+}
+
+/// Build a synthetic `.tex` file (used by unit tests and smoke tools).
+pub fn build_tex_v2(
+    format: TexFormat,
+    w: u32,
+    h: u32,
+    payload: [u8],
+    compress_lz4: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_nul_str(mut out, "TEXV0005")
+    push_nul_str(mut out, "TEXI0001")
+    push_i32_le(mut out, format.to_i32())
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_u32_le(mut out, 0u32)
+    push_nul_str(mut out, "TEXB0002")
+    push_i32_le(mut out, 1) // image_count
+    push_i32_le(mut out, 1) // mipmap_count
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    let stored: Vec<u8> = []
+    let use_lz4 = false
+    if compress_lz4 {
+        let comp = try {
+            lz4.compress_block(payload)?
+        } catch {
+            _ => []
+        }
+        if !comp.is_empty() {
+            stored = move comp
+            use_lz4 = true
+        }
+    }
+    if !use_lz4 {
+        push_slice(mut stored, payload)
+    }
+    push_i32_le(mut out, if use_lz4 { 1 } else { 0 })
+    push_i32_le(mut out, payload.len().to_i32())
+    push_i32_le(mut out, stored.len().to_i32())
+    push_slice(mut out, stored.view_of())
+    out
+}
+
+/// Build a synthetic `TEXB0004` MP4 container (used by tests).
+pub fn build_tex_v4_mp4(w: u32, h: u32, mp4_bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_nul_str(mut out, "TEXV0005")
+    push_nul_str(mut out, "TEXI0001")
+    push_i32_le(mut out, TexFormat.Rgba8888.to_i32())
+    push_u32_le(mut out, TEX_FLAG_IS_VIDEO_TEXTURE)
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_u32_le(mut out, 0u32)
+    push_nul_str(mut out, "TEXB0004")
+    push_i32_le(mut out, 1) // image_count
+    push_i32_le(mut out, FIF_UNKNOWN)
+    push_i32_le(mut out, 1) // is_video_mp4
+    push_i32_le(mut out, 1) // mipmap_count
+    push_i32_le(mut out, 1) // param1
+    push_i32_le(mut out, 2) // param2
+    push_nul_str(mut out, "") // condition_json
+    push_i32_le(mut out, 1) // param3
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_i32_le(mut out, 0) // uncompressed
+    push_i32_le(mut out, mp4_bytes.len().to_i32())
+    push_i32_le(mut out, mp4_bytes.len().to_i32())
+    push_slice(mut out, mp4_bytes)
+    out
+}

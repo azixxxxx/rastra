@@ -1,0 +1,20 @@
+Package {
+    name: "bloodpaper.host"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["bp_host_*"]
+        macos: Link {
+            c_sources: ["native/macos/bp_macos.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "AVFoundation", "CoreGraphics", "CoreMedia", "ImageIO", "IOKit", "Metal", "QuartzCore", "UniformTypeIdentifiers", "WebKit"]
+        }
+        windows: Link {
+            c_sources: ["native/windows/bp_win11.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "d3dcompiler", "mfplay", "mfplat", "ole32", "shell32", "dwmapi", "shcore", "kernel32", "advapi32"]
+        }
+    } }
+}

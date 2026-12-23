@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new feature, wallpaper source, shader, or platform capability.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Problem / Goal
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - area:core
+        - area:host-mac
+        - area:host-win
+        - area:gui
+        - area:shader
+        - area:library
+        - area:docs
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed scope & constraints
+      description: Note macOS / Windows 11 parity, external dependencies, and performance/memory budget impact.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria

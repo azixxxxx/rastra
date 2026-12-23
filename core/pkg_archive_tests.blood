@@ -1,0 +1,64 @@
+namespace bloodpaper.core
+
+test "pkg roundtrip PKGV0001 and PKGV0002" {
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str("{\"objects\":[]}") },
+        PkgInput { path: "materials/bg.json", data: std.bytes.of_str("{\"passes\":[]}") },
+    ]
+    let bin1 = build_pkg("PKGV0001", inputs)?
+    let p1 = parse_pkg(bin1.view_of())?
+    assert p1.magic == "PKGV0001"
+    assert p1.entries.len() == 2u64
+    assert find_entry(p1, "SCENE.JSON").is_some()
+    let .Some(mat) = find_entry(p1, "materials/bg.json") else { fail pkg_err("missing entry", 0u64) }
+    assert std.text.from_utf8_slice(mat.data.view_of())? == "{\"passes\":[]}"
+
+    let inputs2: Vec<PkgInput> = [
+        PkgInput { path: "shaders\\glow.frag", data: [1u8, 2u8, 3u8, 4u8] },
+    ]
+    let bin2 = build_pkg("PKGV0002", inputs2)?
+    let p2 = parse_pkg(bin2.view_of())?
+    assert p2.magic == "PKGV0002"
+    assert p2.entries[0].path == "shaders/glow.frag"
+    assert p2.entries[0].data.len() == 4u64
+}
+
+test "pkg sanitize rejects traversal and absolute paths" {
+    assert (try { let _ = sanitize_entry_path("../secret")?; false } catch { _ => true })
+    assert (try { let _ = sanitize_entry_path("a/../../b")?; false } catch { _ => true })
+    assert (try { let _ = sanitize_entry_path("/etc/passwd")?; false } catch { _ => true })
+    assert (try { let _ = sanitize_entry_path("C:\\Windows\\system.ini")?; false } catch { _ => true })
+    assert (try { let _ = sanitize_entry_path("")?; false } catch { _ => true })
+    assert sanitize_entry_path("textures\\sky.tex")? == "textures/sky.tex"
+}
+
+test "pkg rejects corrupt magic and out of bounds entry" {
+    let bad_magic: Vec<u8> = []
+    push_i32_str(mut bad_magic, "NOTAPKG1")
+    push_i32_le(mut bad_magic, 0)
+    assert (try { let _ = parse_pkg(bad_magic.view_of())?; false } catch { _ => true })
+
+    let oob: Vec<u8> = []
+    push_i32_str(mut oob, "PKGV0002")
+    push_i32_le(mut oob, 1)
+    push_i32_str(mut oob, "a.bin")
+    push_i32_le(mut oob, 0)
+    push_i32_le(mut oob, 999)
+    assert (try { let _ = parse_pkg(oob.view_of())?; false } catch { _ => true })
+}
+
+test "pkg extracts into MemFs" {
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str("{\"ok\":true}") },
+        PkgInput { path: "nested/dir/data.bin", data: [7u8, 8u8, 9u8] },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    provide { std.sys.MemFs } {
+        let count = extract_pkg(bin.view_of(), "/out")?
+        assert count == 2u64
+        assert std.sys.Fs.read_text("/out/scene.json")? == "{\"ok\":true}"
+        let raw = std.sys.Fs.read("/out/nested/dir/data.bin")?
+        assert raw.len() == 3u64
+        assert raw[2] == 9u8
+    }
+}

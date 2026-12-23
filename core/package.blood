@@ -1,0 +1,10 @@
+Package {
+    name: "bloodpaper.core"
+    src: "."
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_caps: [.Fs, .Env]
+}

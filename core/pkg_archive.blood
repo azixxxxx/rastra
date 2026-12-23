@@ -1,0 +1,213 @@
+namespace bloodpaper.core
+
+/// Maximum allowed entry count inside a single Wallpaper Engine `.pkg` archive.
+pub const PKG_MAX_ENTRIES: u64 = 65536u64
+
+/// Maximum allowed magic header string length.
+const PKG_MAX_MAGIC_LEN: u64 = 32u64
+
+/// Maximum allowed entry path length.
+const PKG_MAX_PATH_LEN: u64 = 255u64
+
+/// Error returned when parsing or extracting a Wallpaper Engine `.pkg` archive.
+@derive(Eq, Show)
+pub struct PkgError {
+    pub msg: str
+    pub offset: u64
+}
+
+priv fn pkg_err(msg: str, offset: u64) -> PkgError {
+    PkgError { msg: msg.clone(), offset }
+}
+
+priv fn from_parse_err(e: ParseError) -> PkgError {
+    PkgError { msg: e.msg.clone(), offset: e.offset }
+}
+
+/// One extracted entry inside a Wallpaper Engine `.pkg` archive.
+pub struct PkgEntry {
+    pub path: str
+    pub offset: u32
+    pub length: u32
+    pub data: Vec<u8>
+}
+
+/// Input entry used by `build_pkg` for roundtrip testing and archive creation.
+pub struct PkgInput {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// Parsed Wallpaper Engine `.pkg` archive (`PKGV0001` or `PKGV0002`).
+pub struct PkgArchive {
+    pub magic: str
+    pub header_size: u64
+    pub entries: Vec<PkgEntry>
+}
+
+/// Validate and normalize an archive entry path against directory traversal and NUL bytes.
+pub fn sanitize_entry_path(raw: str) -> str fails { PkgError } {
+    if raw.is_empty() { fail pkg_err("empty archive entry path", 0u64) }
+    if raw.starts_with("/") || raw.starts_with("\\") {
+        fail pkg_err("absolute path rejected: $raw", 0u64)
+    }
+    if raw.len() >= 2u64 && raw.byte(1u64) == ':' {
+        fail pkg_err("drive-qualified path rejected: $raw", 0u64)
+    }
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch == 0u8 { fail pkg_err("NUL byte in archive path", i) }
+        if ch == '\\' {
+            norm.push_byte('/')
+        } else {
+            norm.push_byte(ch)
+        }
+    }
+    let clean = try { norm.to_str()? } catch { _ => fail pkg_err("invalid UTF-8 in path", 0u64) }
+    let parts = clean.split("/")
+    let out_parts: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            // Skip redundant empty or current-dir segments.
+        } else if p == ".." {
+            fail pkg_err("path traversal segment rejected: $raw", 0u64)
+        } else {
+            out_parts.push(p.clone())
+        }
+    }
+    if out_parts.is_empty() { fail pkg_err("empty normalized archive path", 0u64) }
+    std.text.join(out_parts, "/")
+}
+
+/// Parse a Wallpaper Engine `.pkg` binary buffer (`PKGV0001` or `PKGV0002`).
+pub fn parse_pkg(data: [u8]) -> PkgArchive fails { PkgError } {
+    let pos: u64 = 0u64
+    let magic = try {
+        read_i32_str(data, mut pos, PKG_MAX_MAGIC_LEN)?
+    } catch {
+        e => fail from_parse_err(e)
+    }
+    if magic != "PKGV0001" && magic != "PKGV0002" {
+        fail pkg_err("unsupported pkg magic: $magic", 0u64)
+    }
+    let count_pos = pos
+    let count_i = try {
+        read_i32_le(data, pos)?
+    } catch {
+        e => fail from_parse_err(e)
+    }
+    pos += 4u64
+    if count_i < 0 { fail pkg_err("negative entry count", count_pos) }
+    let count = count_i.to_u64()
+    if count > PKG_MAX_ENTRIES {
+        fail pkg_err("entry count $count exceeds limit $PKG_MAX_ENTRIES", count_pos)
+    }
+
+    let meta_paths: Vec<str> = []
+    let meta_offsets: Vec<u64> = []
+    let meta_lengths: Vec<u64> = []
+
+    for _i in 0..count {
+        let entry_path = try {
+            read_i32_str(data, mut pos, PKG_MAX_PATH_LEN)?
+        } catch {
+            e => fail from_parse_err(e)
+        }
+        let off_pos = pos
+        let off_i = try { read_i32_le(data, pos)? } catch { e => fail from_parse_err(e) }
+        pos += 4u64
+        let len_pos = pos
+        let len_i = try { read_i32_le(data, pos)? } catch { e => fail from_parse_err(e) }
+        pos += 4u64
+        if off_i < 0 { fail pkg_err("negative entry offset for $entry_path", off_pos) }
+        if len_i < 0 { fail pkg_err("negative entry length for $entry_path", len_pos) }
+        let safe_path = sanitize_entry_path(entry_path)?
+        meta_paths.push(move safe_path)
+        meta_offsets.push(off_i.to_u64())
+        meta_lengths.push(len_i.to_u64())
+    }
+
+    let data_start = pos
+    let total_len = data.len()
+    let entries: Vec<PkgEntry> = []
+    for i in 0..count {
+        let off = meta_offsets[i]
+        let len = meta_lengths[i]
+        if off > total_len || data_start > total_len - off {
+            fail pkg_err("entry offset out of bounds: ${meta_paths[i]}", data_start)
+        }
+        let abs_start = data_start + off
+        if len > total_len - abs_start {
+            fail pkg_err("entry length out of bounds: ${meta_paths[i]}", abs_start)
+        }
+        let payload: Vec<u8> = Vec.with_capacity(len)
+        push_slice(mut payload, data[abs_start..abs_start + len])
+        entries.push(PkgEntry {
+            path: meta_paths[i].clone(),
+            offset: off.to_u32(),
+            length: len.to_u32(),
+            data: move payload,
+        })
+    }
+
+    PkgArchive { magic, header_size: data_start, entries }
+}
+
+/// Find an entry inside a parsed archive by normalized path (case-insensitive ASCII match).
+pub fn find_entry(pkg: PkgArchive, path: str) -> Option<view PkgEntry> {
+    let want = ascii_lower(path)
+    for i in 0..pkg.entries.len() {
+        if ascii_lower(pkg.entries[i].path) == want {
+            return pkg.entries.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Build a valid `.pkg` archive buffer (used by tests and tooling).
+pub fn build_pkg(magic: str, inputs: Vec<PkgInput>) -> Vec<u8> fails { PkgError } {
+    if magic != "PKGV0001" && magic != "PKGV0002" {
+        fail pkg_err("invalid magic for build_pkg: $magic", 0u64)
+    }
+    let out: Vec<u8> = []
+    push_i32_str(mut out, magic)
+    push_i32_le(mut out, inputs.len().to_i32())
+
+    let cursor: u64 = 0u64
+    for i in 0..inputs.len() {
+        let p = sanitize_entry_path(inputs[i].path)?
+        let len = inputs[i].data.len()
+        push_i32_str(mut out, p)
+        push_i32_le(mut out, cursor.to_i32())
+        push_i32_le(mut out, len.to_i32())
+        cursor += len
+    }
+    for i in 0..inputs.len() {
+        push_slice(mut out, inputs[i].data.view_of())
+    }
+    out
+}
+
+/// Extract all entries of a `.pkg` binary buffer into `out_dir`, creating subdirectories safely.
+/// Returns the number of extracted files.
+pub fn extract_pkg(data: [u8], out_dir: str) -> u64 needs { std.sys.Fs } fails { PkgError, std.sys.IoError } {
+    let pkg = parse_pkg(data)?
+    std.sys.Fs.make_dir_all(out_dir)?
+    let written: u64 = 0u64
+    for i in 0..pkg.entries.len() {
+        let rel = sanitize_entry_path(pkg.entries[i].path)?
+        let dest = std.path.join(out_dir, rel)
+        let parent_res: Option<str> = try {
+            Option<str>.Some(std.path.parent(dest)?)
+        } catch {
+            _ => Option<str>.None
+        }
+        if parent_res is .Some(dir) && !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write(dest, pkg.entries[i].data.clone())?
+        written += 1u64
+    }
+    written
+}

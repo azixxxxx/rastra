@@ -1,0 +1,13 @@
+Package {
+    name: "bloodpaper.app"
+    src: "."
+    entry: "bloodpaper.app.main"
+    deps: [
+        Dep { name: "bloodpaper.core", source: .Path { path: "../core" } }
+        Dep { name: "bloodpaper.host", source: .Path { path: "../host" }, allow_ffi: true }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    test_caps: [.Fs, .Env, .Process, .Stdio, .Clock]
+}

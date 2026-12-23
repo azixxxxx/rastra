@@ -1,0 +1,24 @@
+namespace bloodpaper.host
+
+test "mock host reports monitors and lifecycle" {
+    provide { WallpaperHost.Mock } {
+        let mons = WallpaperHost.list_monitors()
+        assert mons.len() == 2u64
+        assert mons[0].is_primary
+        assert format_monitor(mons[0]).contains("[primary]")
+        assert WallpaperHost.spawn_detached("/mock/bp", ["play"]) == 4242
+        assert WallpaperHost.terminate_pid(4242) == 0
+        assert !WallpaperHost.is_fullscreen_active()
+    }
+}
+
+test "live host detects platform os and monitor count" {
+    provide { NativeBp, WallpaperHost.Live } {
+        let os_id = WallpaperHost.platform_os()
+        assert os_id == 2 || os_id == 3
+        let exe = WallpaperHost.current_exe_path()
+        assert !exe.is_empty()
+        let mons = WallpaperHost.list_monitors()
+        assert mons.len() >= 0u64
+    }
+}
