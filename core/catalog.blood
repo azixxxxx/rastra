@@ -1,6 +1,7 @@
 namespace bloodpaper.core
 
 /// One curated open-license wallpaper or shader entry in the offline built-in catalog.
+@derive(std.Json)
 pub struct CatalogEntry {
     pub id: str
     pub title: str

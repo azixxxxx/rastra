@@ -406,8 +406,8 @@ test "disk thumbnail cache keys by id/version and bounds size" {
     }
 }
 
-test "core version is 0.1.5 and parse_gui_overrides_from validates and clamps all env selectors" {
-    assert bloodpaper.core.version() == "0.1.5"
+test "core version is 0.2.0 and parse_gui_overrides_from validates and clamps all env selectors" {
+    assert bloodpaper.core.version() == "0.2.0"
 
     let def = parse_gui_overrides_from("", "", "", "")
     assert !def.has_view
@@ -772,10 +772,10 @@ test "v0.2.0 scene catalog import and BP_GUI_ITEM zero precedence are locked" {
     assert !gui_apply_msg(mut locked, .ScrollIndex(1))
     assert locked.selected_idx == 0u64
     let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
-    let doc = bloodpaper.core.SceneDocument { clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, ortho_w: 1.0, ortho_h: 1.0, parallax_enabled: false,
-        layers: [bloodpaper.core.SceneLayer { file: "layer_00.png", width: 1u32, height: 1u32, pixels: px, origin_x: 0.5, origin_y: 0.5,
+    let doc = bloodpaper.core.SceneDocument { clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, ortho_w: 1.0, ortho_h: 1.0, parallax_enabled: false, parallax_amount: 0.0,
+        layers: [bloodpaper.core.SceneLayer { name: "layer_00", image_path: "layer_00.png", width: 1u32, height: 1u32, rgba: px, origin_x: 0.5, origin_y: 0.5,
             size_w: 1.0, size_h: 1.0, scale_x: 1.0, scale_y: 1.0, alpha: 1.0, color_r: 1.0, color_g: 1.0, color_b: 1.0,
-            parallax_x: 0.0, parallax_y: 0.0, blend: "normal" }] }
+            parallax_x: 0.0, parallax_y: 0.0, blend: "normal" }], total_tex_bytes: 4u64 }
     let rgba = bloodpaper.core.composite_scene_rgba_at(doc, 1u32, 1u32, 0.0)
     assert rgba.len() == 4u64 && rgba[0] == 255u8 && rgba[3] == 255u8
     assert bloodpaper.core.validate_web_target("javascript:alert(1)") is .Err
