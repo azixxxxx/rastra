@@ -499,15 +499,17 @@ priv fn prepare_apply_request(
         pause_fs,
         pause_bat,
     }
+    let os_tag = std.os.target_os()
     let shader_id = match_builtin_shader_id(target)
     if !shader_id.is_empty() {
         let payload = try {
-            bloodpaper.core.compile_library_shader_msl(shader_id)?
+            bloodpaper.core.compile_library_shader_for_os(shader_id, os_tag)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
         }
         req.target = "shader:$shader_id"
         req.msl = payload.msl
+        req.hlsl = payload.hlsl
         req.packed_params = payload.params_bytes
         return req
     }
@@ -520,11 +522,12 @@ priv fn prepare_apply_request(
             std.Malformed { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid UTF-8 in wgsl: $target" }
         }
         let payload = try {
-            bloodpaper.core.compile_custom_shader_msl(target, src)?
+            bloodpaper.core.compile_custom_shader_for_os(target, src, os_tag)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
         }
         req.msl = payload.msl
+        req.hlsl = payload.hlsl
         req.packed_params = payload.params_bytes
     }
     req
@@ -845,13 +848,15 @@ priv fn cmd_unpack(pkg_path: str, out_dir: str, decode_tex: bool) -> u8 needs { 
 priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost } {
     let caps = bloodpaper.host.WallpaperHost.host_caps()
     if !sa.force_cpu && has_cap(caps, BP_CAP_OFFSCREEN_GPU) {
+        let os_tag = std.os.target_os()
         let payload = try {
-            bloodpaper.core.compile_library_shader_msl(sa.shader_id)?
+            bloodpaper.core.compile_library_shader_for_os(sa.shader_id, os_tag)?
         } catch {
             e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
         }
+        let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
         let rc = bloodpaper.host.WallpaperHost.render_shader_png(
-            payload.msl,
+            shader_src,
             payload.params_bytes.view_of(),
             sa.width.to_i32(),
             sa.height.to_i32(),
@@ -998,13 +1003,15 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     let shader_id = match_builtin_shader_id(target)
     if !shader_id.is_empty() {
         let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let os_tag = std.os.target_os()
             let payload = try {
-                bloodpaper.core.compile_library_shader_msl(shader_id)?
+                bloodpaper.core.compile_library_shader_for_os(shader_id, os_tag)?
             } catch {
                 e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
             }
+            let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
             bloodpaper.host.WallpaperHost.run_shader_msl(
-                payload.msl,
+                shader_src,
                 payload.params_bytes.view_of(),
                 monitor_idx,
                 pa.fps_limit,
@@ -1052,13 +1059,15 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             std.Malformed { .. } => { print_err("read wgsl failed: invalid UTF-8"); return 1u8 }
         }
         let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let os_tag = std.os.target_os()
             let payload = try {
-                bloodpaper.core.compile_custom_shader_msl(target, src)?
+                bloodpaper.core.compile_custom_shader_for_os(target, src, os_tag)?
             } catch {
                 e => { print_err("wgsl compile failed: ${e.msg}"); return 1u8 }
             }
+            let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
             bloodpaper.host.WallpaperHost.run_shader_msl(
-                payload.msl,
+                shader_src,
                 payload.params_bytes.view_of(),
                 monitor_idx,
                 pa.fps_limit,

@@ -581,14 +581,16 @@ priv fn step_next_thumbnail(
     // 2. Built-in shader miss: prefer offscreen Metal GPU render, else 1-item CPU fallback.
     if item.is_builtin {
         if dir_ok && gui_has_cap(app.host_caps, GUI_CAP_OFFSCREEN_GPU) {
+            let os_tag = std.os.target_os()
             let compiled = try {
-                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_msl(item.entry_path)?)
+                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_for_os(item.entry_path, os_tag)?)
             } catch {
                 shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
             }
             if compiled is .Some(payload) {
+                let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
                 let rc = bloodpaper.host.WallpaperHost.render_shader_png(
-                    payload.msl,
+                    shader_src,
                     payload.params_bytes.view_of(),
                     THUMB_W.to_i32(),
                     THUMB_H.to_i32(),
@@ -758,13 +760,15 @@ pub fn gui_build_apply_request(
         pause_fs: cfg.pause_on_fullscreen,
         pause_bat: cfg.pause_on_battery,
     }
+    let os_tag = std.os.target_os()
     if item.is_builtin {
         let payload = try {
-            bloodpaper.core.compile_library_shader_msl_with_speed(item.entry_path, speed)?
+            bloodpaper.core.compile_library_shader_for_os_with_speed(item.entry_path, os_tag, speed)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
         }
         req.msl = payload.msl
+        req.hlsl = payload.hlsl
         req.packed_params = payload.params_bytes
         return req
     }
@@ -776,11 +780,12 @@ pub fn gui_build_apply_request(
             std.Malformed { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid UTF-8 in wgsl: $target" }
         }
         let payload = try {
-            bloodpaper.core.compile_custom_shader_msl_with_speed(target, src, speed)?
+            bloodpaper.core.compile_custom_shader_for_os_with_speed(target, src, os_tag, speed)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
         }
         req.msl = payload.msl
+        req.hlsl = payload.hlsl
         req.packed_params = payload.params_bytes
     }
     req

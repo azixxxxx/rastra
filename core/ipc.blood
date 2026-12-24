@@ -26,6 +26,7 @@ pub struct IpcRequest {
     pub pause_bat: bool = true
     pub paused: bool = false
     pub msl: str = ""
+    pub hlsl: str = ""
     pub params_json: str = "{}"
     pub packed_params: Vec<u8> = []
 }
@@ -56,6 +57,7 @@ struct IpcRequestWire {
     pub pause_bat: bool = true
     pub paused: bool = false
     pub msl: str = ""
+    pub hlsl: str = ""
     pub packed_params: Vec<u8> = []
 }
 
@@ -108,7 +110,7 @@ fn decode_ipc_request_inner(frame: [u8]) -> IpcRequest fails { IpcError, std.jso
         v: wire.v, id: wire.id, cmd: wire.cmd, target: wire.target, display: wire.display,
         scale: wire.scale, fps: wire.fps, render_scale: wire.render_scale, muted: wire.muted,
         volume: wire.volume, pause_fs: wire.pause_fs, pause_bat: wire.pause_bat,
-        paused: wire.paused, msl: wire.msl, params_json, packed_params: wire.packed_params,
+        paused: wire.paused, msl: wire.msl, hlsl: wire.hlsl, params_json, packed_params: wire.packed_params,
     }
 }
 
@@ -160,6 +162,7 @@ pub fn encode_ipc_request(r: IpcRequest) -> str fails { std.json.Bad } {
     w.field_bool("pause_bat", r.pause_bat)
     w.field_bool("paused", r.paused)
     if !r.msl.is_empty() { w.field_str("msl", r.msl) }
+    if !r.hlsl.is_empty() { w.field_str("hlsl", r.hlsl) }
     w.field_raw("params", r.params_json)?
     w.field("packed_params", r.packed_params)
     w.end_object()

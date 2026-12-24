@@ -2,7 +2,7 @@ namespace bloodpaper.core
 
 test "bp-ipc request roundtrip covers every command" {
     let requests: Vec<IpcRequest> = [
-        IpcRequest { id: 1u64, cmd: "apply", target: "shader:aurora", msl: "shader_vs\nshader_fs", params_json: "{\"speed\":0.8}", packed_params: [0u8, 1u8, 255u8], render_scale: 0.75 },
+        IpcRequest { id: 1u64, cmd: "apply", target: "shader:aurora", msl: "shader_vs\nshader_fs", hlsl: "float4 shader_fs(float4 pos : SV_Position) : SV_Target { return 1.0; }", params_json: "{\"speed\":0.8}", packed_params: [0u8, 1u8, 255u8], render_scale: 0.75 },
         IpcRequest { id: 2u64, cmd: "set_params", params_json: "{\"speed\":0.5}", packed_params: [3u8, 4u8] },
         IpcRequest { id: 3u64, cmd: "pause", paused: true },
         IpcRequest { id: 4u64, cmd: "status" },
@@ -23,6 +23,7 @@ test "bp-ipc request roundtrip covers every command" {
         if req.params_json.contains("speed") { assert decoded.params_json.contains("speed") }
         assert decoded.packed_params == req.packed_params
         assert decoded.msl == req.msl
+        assert decoded.hlsl == req.hlsl
         assert ipc_frame(line).ends_with("\n")
     }
 }
@@ -87,4 +88,39 @@ test "bp-ipc rejects broken JSON and unknown commands" {
     let unknown = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":1,\"cmd\":\"launch_missiles\"}").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_INVALID_ARG" }
     assert unknown
     assert IPC_CLIENT_TIMEOUT_MS == 2000u32
+}
+
+test "bp-ipc hlsl field escapes JSON and keeps real JSON booleans" {
+    let hlsl = "cbuffer Frame : register(b0) {\n  float res_x : packoffset(c0.x);\n};\n// \"quoted\" \\ slash\nfloat4 shader_fs(float4 pos : SV_Position) : SV_Target { return 0.0; }"
+    let req = IpcRequest {
+        id: 11u64,
+        cmd: "apply",
+        target: "shader:aurora",
+        msl: "vertex float4 shader_vs",
+        hlsl,
+        paused: true,
+        muted: false,
+        pause_fs: true,
+        pause_bat: false,
+    }
+    let line = encode_ipc_request(req)?
+    assert line.contains("\"hlsl\":")
+    assert line.contains("\"paused\":true")
+    assert line.contains("\"muted\":false")
+    assert line.contains("\"pause_fs\":true")
+    assert line.contains("\"pause_bat\":false")
+    assert line.contains("\\n")
+    assert line.contains("\\\"quoted\\\"")
+    assert !line.contains("\"paused\":\"true\"")
+    assert !line.contains("\"muted\":\"false\"")
+    let decoded = decode_ipc_request(std.bytes.of_str(line).view_of())?
+    assert decoded.hlsl == req.hlsl
+    assert decoded.paused
+    assert !decoded.muted
+    assert decoded.pause_fs
+    assert !decoded.pause_bat
+    let legacy = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":12,\"cmd\":\"status\"}").view_of())?
+    assert legacy.hlsl == ""
+    let no_hlsl = encode_ipc_request(IpcRequest { id: 13u64, cmd: "status" })?
+    assert !no_hlsl.contains("\"hlsl\"")
 }
