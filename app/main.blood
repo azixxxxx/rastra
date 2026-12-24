@@ -508,8 +508,7 @@ priv fn prepare_apply_request(
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
         }
         req.target = "shader:$shader_id"
-        req.msl = payload.msl
-        req.hlsl = payload.hlsl
+        if os_tag == 2u8 { req.hlsl = payload.hlsl } else { req.msl = payload.msl }
         req.packed_params = payload.params_bytes
         return req
     }
@@ -526,8 +525,7 @@ priv fn prepare_apply_request(
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
         }
-        req.msl = payload.msl
-        req.hlsl = payload.hlsl
+        if os_tag == 2u8 { req.hlsl = payload.hlsl } else { req.msl = payload.msl }
         req.packed_params = payload.params_bytes
     }
     req

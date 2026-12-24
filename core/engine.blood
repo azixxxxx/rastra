@@ -254,7 +254,7 @@ pub fn compile_custom_shader_for_os_with_speed(id: str, source: str, os_tag: u8,
 /// Pick the shader source to hand to the native host for a given OS tag.
 /// Windows (`2`) passes HLSL through the existing ABI v2 source slot; macOS (`1`) keeps MSL.
 pub fn shader_source_for_os(os_tag: u8, payload: MetalShaderPayload) -> str {
-    if os_tag == 2u8 && !payload.hlsl.is_empty() { payload.hlsl.clone() } else { payload.msl.clone() }
+    if os_tag == 2u8 { payload.hlsl.clone() } else { payload.msl.clone() }
 }
 
 /// Compile a custom shader with scaled speed controls for live `set_params`.
