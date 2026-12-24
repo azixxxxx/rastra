@@ -1,155 +1,5 @@
 #include "bp_win_internal.h"
-
-#include <ctype.h>
-#include <psapi.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-static const char *bp_json_value(const char *json, const char *key) {
-    size_t key_len = strlen(key);
-    int depth = 0;
-    bool expect_key = false;
-    for (const char *p = json; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"') {
-            const char *start = p + 1;
-            p++;
-            while (*p && *p != '"') {
-                if (*p == '\\' && p[1]) p++;
-                p++;
-            }
-            if (!*p) return NULL;
-            if (depth == 1 && expect_key) {
-                size_t len = (size_t)(p - start);
-                const char *after = p + 1;
-                while (isspace((unsigned char)*after)) after++;
-                if (*after == ':') {
-                    if (len == key_len && !memcmp(start, key, key_len)) return after + 1;
-                    expect_key = false;
-                }
-            }
-        } else if (c == '{') {
-            depth++;
-            if (depth == 1) expect_key = true;
-        } else if (c == '}') {
-            if (depth > 0) depth--;
-            expect_key = false;
-        } else if (c == ',' && depth == 1) {
-            expect_key = true;
-        }
-    }
-    return NULL;
-}
-
-static bool bp_json_string(const char *json, const char *key, char *out, size_t cap) {
-    const char *p = bp_json_value(json, key);
-    if (!p) return false;
-    while (isspace((unsigned char)*p)) p++;
-    if (*p++ != '"') return false;
-    size_t n = 0;
-    while (*p && *p != '"') {
-        unsigned char ch = (unsigned char)*p++;
-        if (ch == '\\' && *p) {
-            ch = (unsigned char)*p++;
-            switch (ch) {
-            case 'n': ch = '\n'; break;
-            case 'r': ch = '\r'; break;
-            case 't': ch = '\t'; break;
-            case 'b': ch = '\b'; break;
-            case 'f': ch = '\f'; break;
-            case 'u': {
-                unsigned value = 0;
-                for (int i = 0; i < 4 && isxdigit((unsigned char)*p); i++, p++) {
-                    value = value * 16u + (unsigned)(isdigit((unsigned char)*p) ? *p - '0' : tolower(*p) - 'a' + 10);
-                }
-                if (value == 0) return false;
-                if (value < 0x80 && n + 1 < cap) out[n++] = (char)value;
-                else if (value < 0x800 && n + 2 < cap) {
-                    out[n++] = (char)(0xc0 | (value >> 6)); out[n++] = (char)(0x80 | (value & 0x3f));
-                } else if (n + 3 < cap) {
-                    out[n++] = (char)(0xe0 | (value >> 12)); out[n++] = (char)(0x80 | ((value >> 6) & 0x3f));
-                    out[n++] = (char)(0x80 | (value & 0x3f));
-                }
-                continue;
-            }
-            default: break;
-            }
-        }
-        if (n + 1 >= cap) return false;
-        out[n++] = (char)ch;
-    }
-    out[n] = '\0';
-    return *p == '"';
-}
-
-static bool bp_json_delim(char c) {
-    return c == '\0' || c == ',' || c == '}' || isspace((unsigned char)c);
-}
-
-static bool bp_json_bool(const char *json, const char *key, bool *out) {
-    const char *p = bp_json_value(json, key);
-    if (!p) return false;
-    while (isspace((unsigned char)*p)) p++;
-    if (!strncmp(p, "true", 4) && bp_json_delim(p[4])) { *out = true; return true; }
-    if (!strncmp(p, "false", 5) && bp_json_delim(p[5])) { *out = false; return true; }
-    return false;
-}
-
-static int64_t bp_json_int(const char *json, const char *key, int64_t fallback) {
-    const char *p = bp_json_value(json, key);
-    return p ? strtoll(p, NULL, 10) : fallback;
-}
-
-static float bp_json_float(const char *json, const char *key, float fallback) {
-    const char *p = bp_json_value(json, key);
-    return p ? (float)strtod(p, NULL) : fallback;
-}
-
-static uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bool *invalid) {
-    *out_len = 0; *found = false; *invalid = false;
-    const char *p = bp_json_value(json, "packed_params");
-    if (!p) return NULL;
-    *found = true;
-    while (isspace((unsigned char)*p)) p++;
-    if (*p++ != '[') { *invalid = true; return NULL; }
-    while (isspace((unsigned char)*p)) p++;
-    if (*p == ']') return NULL;
-    size_t count = 0, cap = 256;
-    uint8_t *bytes = (uint8_t *)malloc(cap);
-    if (!bytes) { *invalid = true; return NULL; }
-    for (;;) {
-        while (isspace((unsigned char)*p)) p++;
-        if (*p == ']') break;
-        if (!*p) { free(bytes); *invalid = true; return NULL; }
-        char *end = NULL;
-        long value = strtol(p, &end, 10);
-        if (end == p || value < 0 || value > 255) { free(bytes); *invalid = true; return NULL; }
-        if (count == cap) {
-            if (cap >= 65536u) { free(bytes); *invalid = true; return NULL; }
-            cap *= 2u;
-            uint8_t *grown = (uint8_t *)realloc(bytes, cap);
-            if (!grown) { free(bytes); *invalid = true; return NULL; }
-            bytes = grown;
-        }
-        bytes[count++] = (uint8_t)value;
-        p = end;
-        while (isspace((unsigned char)*p)) p++;
-        if (*p == ',') p++;
-        else if (*p != ']') { free(bytes); *invalid = true; return NULL; }
-    }
-    *out_len = count;
-    return bytes;
-}
-
-static bool bp_json_scale(const char *json, int32_t *out) {
-    char scale[16];
-    if (!bp_json_string(json, "scale", scale, sizeof(scale))) return false;
-    if (!_stricmp(scale, "fit")) *out = BP_SCALE_FIT;
-    else if (!_stricmp(scale, "stretch")) *out = BP_SCALE_STRETCH;
-    else *out = BP_SCALE_FILL;
-    return true;
-}
+#include "bp_win_json_util.c"
 
 static BpErr bp_json_response(BpErr err, uint64_t id, const char *data, uint8_t *out, size_t cap, size_t *len) {
     int n;
@@ -160,6 +10,23 @@ static BpErr bp_json_response(BpErr err, uint64_t id, const char *data, uint8_t 
         (unsigned long long)id, bp_win_err_code(err), err == BP_ERR_UNSUPPORTED ? "unsupported on this host" : "request failed");
     if (n < 0 || (size_t)n >= cap) return BP_ERR_INVALID_ARG;
     *len = (size_t)n;
+    return BP_OK;
+}
+
+static BpErr bp_json_fx_fields(const char *json, char **src, size_t *src_len,
+    uint8_t **params, size_t *params_len, bool *has) {
+    *src = NULL; *src_len = 0; *params = NULL; *params_len = 0; *has = false;
+    char *source = malloc(BP_IPC_MAX_FRAME_BYTES);
+    if (!source) return BP_ERR_INTERNAL;
+    bool source_found = bp_json_string(json, "fx_hlsl", source, BP_IPC_MAX_FRAME_BYTES);
+    size_t plen = 0; bool pf = false, pi = false;
+    uint8_t *packed = bp_json_bytes_key(json, "packed_fx", &plen, &pf, &pi);
+    uint8_t *object = NULL;
+    if (!pf && !pi) object = bp_json_fx(json, &plen, &pf, &pi);
+    if (pi || (pf && plen != 64)) { free(source); free(packed); free(object); return BP_ERR_INVALID_ARG; }
+    if (!pf) { free(source); free(packed); free(object); return BP_OK; }
+    if (!source_found) { free(source); *params = packed ? packed : object; *params_len = plen; *has = true; return BP_OK; }
+    *src = source; *src_len = strlen(source); *params = packed ? packed : object; *params_len = plen; *has = true;
     return BP_OK;
 }
 
@@ -194,9 +61,14 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         bp_json_bool(json, "pause_bat", &pause_bat);
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
-        if (p_invalid || !ok || !display[0]) result = BP_ERR_INVALID_ARG;
+        char *fx_source = NULL; size_t fx_len = 0, fx_params_len = 0; uint8_t *fx_params = NULL; bool has_fx = false;
+        BpErr fx_err = bp_json_fx_fields(json, &fx_source, &fx_len, &fx_params, &fx_params_len, &has_fx);
+        if (fx_err != BP_OK) { free(fx_source); free(fx_params); free(hlsl); free(msl); free(json); return fx_err; }
+        if (p_invalid || !ok || !display[0]) { free(fx_source); free(fx_params); result = BP_ERR_INVALID_ARG; }
         else {
             char *old_source = daemon->shader_source; size_t old_source_len = daemon->shader_len;
+            char *old_fx_source = daemon->fx_source; size_t old_fx_len = daemon->fx_len;
+            uint8_t *old_fx_params = daemon->fx_params; size_t old_fx_params_len = daemon->fx_params_len;
             uint8_t *old_params = daemon->params; size_t old_params_len = daemon->params_len;
             char old_display[128], old_target[BP_WIN_MAX_PATH];
             bp_win_copy_cstr(old_display, sizeof(old_display), daemon->target_display);
@@ -206,6 +78,10 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             bool old_muted = daemon->muted, old_pause_fs = daemon->pause_fs, old_pause_bat = daemon->pause_bat;
             daemon->shader_source = NULL; daemon->shader_len = 0;
             daemon->params = params; daemon->params_len = params_len; params = NULL;
+            if (has_fx) {
+                if (fx_source) { daemon->fx_source = fx_source; daemon->fx_len = fx_len; fx_source = NULL; }
+                daemon->fx_params = fx_params; daemon->fx_params_len = fx_params_len; fx_params = NULL;
+            }
             if (shader_src[0]) {
                 daemon->shader_source = _strdup(shader_src);
                 daemon->shader_len = daemon->shader_source ? strlen(shader_src) : 0;
@@ -227,19 +103,55 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
                 free(daemon->shader_source); free(daemon->params);
                 daemon->shader_source = old_source; daemon->shader_len = old_source_len;
                 daemon->params = old_params; daemon->params_len = old_params_len;
+                if (has_fx && daemon->fx_source != old_fx_source) free(daemon->fx_source);
+                if (has_fx) free(daemon->fx_params);
+                daemon->fx_source = old_fx_source; daemon->fx_len = old_fx_len;
+                daemon->fx_params = old_fx_params; daemon->fx_params_len = old_fx_params_len;
+                for (int i = 0; i < daemon->display_count; i++) {
+                    if (old_fx_len) (void)bp_win_fx_attach(&daemon->displays[i], old_fx_source, old_fx_len, old_fx_params, old_fx_params_len);
+                    else bp_win_fx_clear(&daemon->displays[i]);
+                }
                 bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), old_display);
                 bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), old_target);
                 daemon->scale_mode = old_scale; daemon->fps_limit = old_fps; daemon->volume = old_volume;
                 daemon->render_scale = old_render_scale; daemon->muted = old_muted;
                 daemon->pause_fs = old_pause_fs; daemon->pause_bat = old_pause_bat;
-            } else { free(old_source); free(old_params); }
+            } else { free(old_source); free(old_params); if (has_fx && daemon->fx_source != old_fx_source) free(old_fx_source); if (has_fx) free(old_fx_params); }
         }
-        free(params); free(hlsl); free(msl);
-    } else if (result == BP_OK && !strcmp(cmd, "set_params")) {
+        free(params); free(fx_source); free(fx_params); free(hlsl); free(msl);
+    } else if (result == BP_OK && (!strcmp(cmd, "set_params") || !strcmp(cmd, "update_params"))) {
+        char *new_fx_source = NULL; size_t new_fx_len = 0, new_fx_params_len = 0; uint8_t *new_fx_params = NULL; bool has_fx = false;
+        BpErr fx_err = bp_json_fx_fields(json, &new_fx_source, &new_fx_len, &new_fx_params, &new_fx_params_len, &has_fx);
+        if (fx_err != BP_OK) result = fx_err;
+        if (result == BP_OK && has_fx) {
+            bool had_fx = daemon->fx_len != 0;
+            char *old_src = daemon->fx_source; size_t old_len = daemon->fx_len;
+            uint8_t *old_fx = daemon->fx_params; size_t old_fx_len = daemon->fx_params_len;
+            if (new_fx_source) { daemon->fx_source = new_fx_source; daemon->fx_len = new_fx_len; new_fx_source = NULL; }
+            daemon->fx_params = new_fx_params; daemon->fx_params_len = new_fx_params_len; new_fx_params = NULL;
+            for (int i = 0; i < daemon->display_count; i++) {
+                fx_err = bp_win_fx_attach(&daemon->displays[i], daemon->fx_source, daemon->fx_len, daemon->fx_params, daemon->fx_params_len);
+                if (fx_err != BP_OK) break;
+            }
+            if (fx_err == BP_OK) { if (daemon->fx_source != old_src) free(old_src); free(old_fx); }
+            else {
+                for (int i = 0; i < daemon->display_count; i++) {
+                    if (old_len) (void)bp_win_fx_attach(&daemon->displays[i], old_src, old_len, old_fx, old_fx_len);
+                    else bp_win_fx_clear(&daemon->displays[i]);
+                }
+                if (daemon->fx_source != old_src) free(daemon->fx_source);
+                free(daemon->fx_params);
+                daemon->fx_source = old_src; daemon->fx_len = old_len;
+                daemon->fx_params = old_fx; daemon->fx_params_len = old_fx_len;
+                result = fx_err;
+            }
+            if (result == BP_OK && daemon->mode == BP_MODE_VIDEO && !had_fx) result = bp_win_daemon_apply(daemon);
+        }
+        free(new_fx_source); free(new_fx_params);
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
         if (p_invalid) { free(params); result = BP_ERR_INVALID_ARG; }
-        else {
+        else if (result == BP_OK) {
             if (p_found && params_len > 0) {
                 free(daemon->params); daemon->params = params; daemon->params_len = params_len; params = NULL;
             }

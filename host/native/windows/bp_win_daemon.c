@@ -97,6 +97,16 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     if (!daemon || !daemon->active_target[0]) return BP_ERR_INVALID_ARG;
     BpErr err = bp_win_daemon_sync_displays(daemon);
     if (err != BP_OK || !daemon->display_count) return err;
+    if (daemon->fx_len) {
+        for (int i = 0; i < daemon->display_count; i++) {
+            err = bp_win_fx_attach(&daemon->displays[i], daemon->fx_source, daemon->fx_len,
+                daemon->fx_params, daemon->fx_params_len);
+            if (err != BP_OK) {
+                for (int j = 0; j < i; j++) bp_win_fx_clear(&daemon->displays[j]);
+                return err;
+            }
+        }
+    }
     const char *target = daemon->active_target;
     char lower[BP_WIN_MAX_PATH];
     bp_win_copy_cstr(lower, sizeof(lower), target);
@@ -160,6 +170,8 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     }
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
+        ID3D11ShaderResourceView *null_srv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &null_srv);
         if (old_shaders[i]) bp_win_shader_destroy(old_shaders[i]);
         if (old_media[i]) bp_win_media_destroy(old_media[i]);
         if (old_srv[i]) ID3D11ShaderResourceView_Release(old_srv[i]);
@@ -168,6 +180,7 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         d->scale_mode = daemon->scale_mode; d->paused = false; d->image_dirty = true;
     }
     daemon->mode = mode;
+    if (!daemon->fx_len) for (int i = 0; i < daemon->display_count; i++) bp_win_fx_clear(&daemon->displays[i]);
     bp_win_daemon_refresh_pause(daemon);
     return BP_OK;
 }
@@ -292,12 +305,12 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         for (int i = 0; i < daemon->display_count; i++) {
             BpWinDisplay *d = &daemon->displays[i];
             if (d->paused) continue;
-            if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty) continue;
+            if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty && !d->fx) continue;
             uint64_t render_start = bp_win_now_us();
             BpErr draw = BP_OK;
             if (daemon->mode == BP_MODE_SHADER && d->shader) draw = bp_win_shader_draw(d->shader, time_sec);
             else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media); }
-            else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw(d);
+            else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
             if (draw == BP_OK && daemon->mode != BP_MODE_VIDEO) draw = bp_win_display_present(d);
             if (draw == BP_OK && daemon->mode == BP_MODE_IMAGE) d->image_dirty = false;
             daemon->render_us += bp_win_now_us() - render_start;
@@ -312,7 +325,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (daemon->mutex) { ReleaseMutex(daemon->mutex); CloseHandle(daemon->mutex); }
     MFShutdown(); if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
-    free(daemon->shader_source); free(daemon->params); free(daemon->ipc);
+    free(daemon->shader_source); free(daemon->params);
+    free(daemon->fx_source); free(daemon->fx_params); free(daemon->ipc);
     if (lock_written) bp_win_delete_lock(daemon->lock_path);
     free(daemon);
     return result;

@@ -1,0 +1,239 @@
+#include "bp_win_internal.h"
+
+#include <ctype.h>
+#include <psapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *bp_json_value(const char *json, const char *key) {
+    size_t key_len = strlen(key);
+    int depth = 0;
+    bool expect_key = false;
+    for (const char *p = json; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            const char *start = p + 1;
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (!*p) return NULL;
+            if (depth == 1 && expect_key) {
+                size_t len = (size_t)(p - start);
+                const char *after = p + 1;
+                while (isspace((unsigned char)*after)) after++;
+                if (*after == ':') {
+                    if (len == key_len && !memcmp(start, key, key_len)) return after + 1;
+                    expect_key = false;
+                }
+            }
+        } else if (c == '{') {
+            depth++;
+            if (depth == 1) expect_key = true;
+        } else if (c == '}') {
+            if (depth > 0) depth--;
+            expect_key = false;
+        } else if (c == ',' && depth == 1) {
+            expect_key = true;
+        }
+    }
+    return NULL;
+}
+
+static bool bp_json_string(const char *json, const char *key, char *out, size_t cap) {
+    const char *p = bp_json_value(json, key);
+    if (!p) return false;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p++ != '"') return false;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == '\\' && *p) {
+            ch = (unsigned char)*p++;
+            switch (ch) {
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'u': {
+                unsigned value = 0;
+                for (int i = 0; i < 4 && isxdigit((unsigned char)*p); i++, p++) {
+                    value = value * 16u + (unsigned)(isdigit((unsigned char)*p) ? *p - '0' : tolower(*p) - 'a' + 10);
+                }
+                if (value == 0) return false;
+                if (value < 0x80 && n + 1 < cap) out[n++] = (char)value;
+                else if (value < 0x800 && n + 2 < cap) {
+                    out[n++] = (char)(0xc0 | (value >> 6)); out[n++] = (char)(0x80 | (value & 0x3f));
+                } else if (n + 3 < cap) {
+                    out[n++] = (char)(0xe0 | (value >> 12)); out[n++] = (char)(0x80 | ((value >> 6) & 0x3f));
+                    out[n++] = (char)(0x80 | (value & 0x3f));
+                }
+                continue;
+            }
+            default: break;
+            }
+        }
+        if (n + 1 >= cap) return false;
+        out[n++] = (char)ch;
+    }
+    out[n] = '\0';
+    return *p == '"';
+}
+
+static bool bp_json_delim(char c) {
+    return c == '\0' || c == ',' || c == '}' || isspace((unsigned char)c);
+}
+
+static bool bp_json_bool(const char *json, const char *key, bool *out) {
+    const char *p = bp_json_value(json, key);
+    if (!p) return false;
+    while (isspace((unsigned char)*p)) p++;
+    if (!strncmp(p, "true", 4) && bp_json_delim(p[4])) { *out = true; return true; }
+    if (!strncmp(p, "false", 5) && bp_json_delim(p[5])) { *out = false; return true; }
+    return false;
+}
+
+static int64_t bp_json_int(const char *json, const char *key, int64_t fallback) {
+    const char *p = bp_json_value(json, key);
+    return p ? strtoll(p, NULL, 10) : fallback;
+}
+
+static float bp_json_float(const char *json, const char *key, float fallback) {
+    const char *p = bp_json_value(json, key);
+    return p ? (float)strtod(p, NULL) : fallback;
+}
+
+static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out_len, bool *found, bool *invalid) {
+    *out_len = 0; *found = false; *invalid = false;
+    const char *p = bp_json_value(json, key);
+    if (!p) return NULL;
+    *found = true;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p++ != '[') { *invalid = true; return NULL; }
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == ']') return NULL;
+    size_t count = 0, cap = 256;
+    uint8_t *bytes = (uint8_t *)malloc(cap);
+    if (!bytes) { *invalid = true; return NULL; }
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == ']') break;
+        if (!*p) { free(bytes); *invalid = true; return NULL; }
+        char *end = NULL;
+        long value = strtol(p, &end, 10);
+        if (end == p || value < 0 || value > 255) { free(bytes); *invalid = true; return NULL; }
+        if (count == cap) {
+            if (cap >= 65536u) { free(bytes); *invalid = true; return NULL; }
+            cap *= 2u;
+            uint8_t *grown = (uint8_t *)realloc(bytes, cap);
+            if (!grown) { free(bytes); *invalid = true; return NULL; }
+            bytes = grown;
+        }
+        bytes[count++] = (uint8_t)value;
+        p = end;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == ',') p++;
+        else if (*p != ']') { free(bytes); *invalid = true; return NULL; }
+    }
+    *out_len = count;
+    return bytes;
+}
+
+static uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bool *invalid) {
+    return bp_json_bytes_key(json, "packed_params", out_len, found, invalid);
+}
+
+static float bp_fx_number(const char *json, const char *key, float fallback, bool *found) {
+    const char *p = bp_json_value(json, key);
+    *found = p != NULL;
+    return p ? (float)strtod(p, NULL) : fallback;
+}
+
+static float bp_fx_parse_mode(const char *json, float fallback) {
+    char s[32];
+    if (bp_json_string(json, "mode", s, sizeof(s)) || bp_json_string(json, "primary_mode", s, sizeof(s))) {
+        if (!_stricmp(s, "ascii")) return 1.0f;
+        if (!_stricmp(s, "halftone")) return 2.0f;
+        if (!_stricmp(s, "dither") || !_stricmp(s, "bayer_dither") || !_stricmp(s, "bayer")) return 3.0f;
+        if (!_stricmp(s, "quantize") || !_stricmp(s, "retro_quantize") || !_stricmp(s, "retro")) return 4.0f;
+        if (!_stricmp(s, "none")) return 0.0f;
+    }
+    bool f = false;
+    float v = bp_fx_number(json, "primary_mode", fallback, &f);
+    if (f) return v;
+    return bp_fx_number(json, "mode", fallback, &f);
+}
+
+static float bp_fx_parse_palette(const char *json, float fallback) {
+    char s[32];
+    if (bp_json_string(json, "palette", s, sizeof(s)) || bp_json_string(json, "palette_id", s, sizeof(s))) {
+        if (!_stricmp(s, "1bit") || !_stricmp(s, "1-bit") || !_stricmp(s, "mono")) return 1.0f;
+        if (!_stricmp(s, "gameboy") || !_stricmp(s, "gb")) return 2.0f;
+        if (!_stricmp(s, "cga")) return 3.0f;
+        if (!_stricmp(s, "pico8") || !_stricmp(s, "pico-8")) return 4.0f;
+        if (!_stricmp(s, "original")) return 0.0f;
+    }
+    bool f = false;
+    float v = bp_fx_number(json, "palette_id", fallback, &f);
+    if (f) return v;
+    return bp_fx_number(json, "palette", fallback, &f);
+}
+
+static uint8_t *bp_json_fx(const char *json, size_t *out_len, bool *found, bool *invalid) {
+    *out_len = 0; *found = false; *invalid = false;
+    const char *obj = bp_json_value(json, "fx");
+    if (!obj) return NULL;
+    while (isspace((unsigned char)*obj)) obj++;
+    if (*obj != '{') { *invalid = true; return NULL; }
+    const char *end = obj + 1; int depth = 1; bool quoted = false;
+    for (; *end && depth; end++) {
+        if (*end == '"' && (end == obj + 1 || end[-1] != '\\')) quoted = !quoted;
+        if (!quoted) { if (*end == '{') depth++; else if (*end == '}') depth--; }
+    }
+    if (depth) { *invalid = true; return NULL; }
+    size_t obj_len = (size_t)(end - obj);
+    char *fx_json = malloc(obj_len + 1);
+    if (!fx_json) { *invalid = true; return NULL; }
+    memcpy(fx_json, obj, obj_len); fx_json[obj_len] = '\0';
+    float mode = bp_fx_parse_mode(fx_json, 0.0f);
+    float palette = bp_fx_parse_palette(fx_json, 0.0f);
+    float density = bp_json_float(fx_json, "density", 64.0f);
+    float scale = bp_json_float(fx_json, "scale", 0.75f);
+    float bayer = bp_json_float(fx_json, "bayer_size", 4.0f);
+    bool f = false;
+    float crt = bp_fx_number(fx_json, "crt_amount", 0.0f, &f);
+    if (!f) crt = bp_json_float(fx_json, "crt", 0.0f);
+    float chroma = bp_fx_number(fx_json, "chroma_amount", 0.0f, &f);
+    if (!f) chroma = bp_json_float(fx_json, "chromatic", 0.0f);
+    float grain = bp_fx_number(fx_json, "grain_amount", 0.0f, &f);
+    if (!f) grain = bp_json_float(fx_json, "grain", 0.0f);
+    bool split_bool = false;
+    float split = bp_json_bool(fx_json, "split_enabled", &split_bool)
+        ? (split_bool ? 1.0f : 0.0f)
+        : (bp_json_float(fx_json, "split_enabled", 0.0f) >= 0.5f ? 1.0f : 0.0f);
+    float pos = bp_json_float(fx_json, "split_pos", 0.5f);
+    float mix = bp_json_float(fx_json, "color_mix", 0.85f);
+    float contrast = bp_json_float(fx_json, "contrast", 1.0f);
+    float tint[3] = {
+        bp_json_float(fx_json, "tint_r", 1.0f),
+        bp_json_float(fx_json, "tint_g", 1.0f),
+        bp_json_float(fx_json, "tint_b", 1.0f)
+    };
+    float vals[16] = { mode, density, scale, bayer, palette, crt, chroma, grain, split, pos, mix, contrast, tint[0], tint[1], tint[2], 0.0f };
+    uint8_t *bytes = malloc(64);
+    free(fx_json);
+    if (!bytes) { *invalid = true; return NULL; }
+    memcpy(bytes, vals, 64); *out_len = 64; *found = true; return bytes;
+}
+
+static bool bp_json_scale(const char *json, int32_t *out) {
+    char scale[16];
+    if (!bp_json_string(json, "scale", scale, sizeof(scale))) return false;
+    if (!_stricmp(scale, "fit")) *out = BP_SCALE_FIT;
+    else if (!_stricmp(scale, "stretch")) *out = BP_SCALE_STRETCH;
+    else *out = BP_SCALE_FILL;
+    return true;
+}
