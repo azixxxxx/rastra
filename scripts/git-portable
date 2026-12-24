@@ -1,0 +1,23 @@
+#!/bin/sh
+# Blood 0.0.19 exports packages with `git checkout-index`, which preserves
+# executable bits on POSIX but cannot on NTFS. Normalize only that export path
+# before Blood hashes the tree. All other Git commands pass through unchanged.
+set -eu
+: "${BLOOD_REAL_GIT:?BLOOD_REAL_GIT must point to the system Git}"
+"$BLOOD_REAL_GIT" "$@"
+work_tree=""
+previous=""
+for arg in "$@"; do
+    if [ "$previous" = "--work-tree" ]; then
+        work_tree=$arg
+        break
+    fi
+    previous=$arg
+done
+case " $* " in
+    *" checkout-index "*)
+        if [ -n "$work_tree" ] && [ -f "$work_tree/build-shaders.sh" ] && [ -f "$work_tree/package.blood" ]; then
+            chmod a-x "$work_tree/build-shaders.sh" "$work_tree/mac/build-metallib.sh" "$work_tree/win/build-dxil.sh"
+        fi
+        ;;
+esac

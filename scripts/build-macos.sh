@@ -2,6 +2,8 @@
 set -eu
 
 export PATH="$HOME/.blood/bin:$PATH"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+blood() { "$script_dir/blood" "$@"; }
 if command -v xcrun >/dev/null 2>&1; then
     export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 fi
