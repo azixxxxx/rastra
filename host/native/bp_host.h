@@ -167,6 +167,22 @@ BpErr bp_host_save_rgba_png(
     const char    *out_png_path
 );
 
+// [GUI-SAFE] Run the GPU Effects post-pass (MSL 3.x / HLSL SM 5.0 source `fx_src`) over a
+// straight-alpha RGBA8 image with the locked 64-byte `FxParams` uniform and write a PNG.
+// Additive ABI v2 helper (ADR-0006); never mutates AppKit state or [NSApp run].
+BpErr bp_host_render_image_fx_png(
+    const uint8_t *rgba,
+    size_t         rgba_len,
+    int32_t        width,
+    int32_t        height,
+    const char    *fx_src,
+    size_t         fx_len,
+    const uint8_t *fx_params,
+    size_t         fx_params_len,
+    float          time_sec,
+    const char    *out_png_path
+);
+
 // -----------------------------------------------------------------------------
 // IPC client & process lifecycle [GUI-SAFE]
 // -----------------------------------------------------------------------------

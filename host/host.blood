@@ -44,6 +44,15 @@ pub extern service NativeBp {
         height: i32,
         out_png_path: std.ffi.CStr,
     ) -> i32 = "bp_host_save_rgba_png"
+    fn render_image_fx_png(
+        rgba: [u8],
+        width: i32,
+        height: i32,
+        fx_src: [u8],
+        fx_params: [u8],
+        time_sec: f32,
+        out_png_path: std.ffi.CStr,
+    ) -> i32 = "bp_host_render_image_fx_png"
     fn spawn_detached(
         exe_path: std.ffi.CStr,
         args_nul_sep: [u8],
@@ -115,6 +124,7 @@ pub service WallpaperHost {
     fn current_exe_path() -> str
     fn render_shader_png(msl_src: str, params: [u8], width: i32, height: i32, time_sec: f32, out_png_path: str) -> i32
     fn save_rgba_png(rgba: [u8], width: i32, height: i32, out_png_path: str) -> i32
+    fn render_image_fx_png(rgba: [u8], width: i32, height: i32, fx_src: str, fx_params: [u8], time_sec: f32, out_png_path: str) -> i32
     fn spawn_detached(exe_path: str, args: Vec<str>) -> i64
     fn terminate_pid(pid: i64) -> i32
     fn run_video(path: str, monitor_idx: i32, scale_mode: i32, volume: i32, muted: bool, pause_fs: bool, pause_bat: bool, duration_sec: i32) -> i32
@@ -213,6 +223,12 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
             NativeBp.save_rgba_png(rgba, width, height, c_out)
         }
     }
+    fn render_image_fx_png(rgba: [u8], width: i32, height: i32, fx_src: str, fx_params: [u8], time_sec: f32, out_png_path: str) -> i32 {
+        provide { std.mem.Arena } {
+            let c_out = std.ffi.CStr.from_str(out_png_path) ?? return -1
+            NativeBp.render_image_fx_png(rgba, width, height, std.bytes.of_str(fx_src).view_of(), fx_params, time_sec, c_out)
+        }
+    }
     fn spawn_detached(exe_path: str, args: Vec<str>) -> i64 {
         provide { std.mem.Arena } {
             let c_exe = std.ffi.CStr.from_str(exe_path) ?? return -1
@@ -306,6 +322,7 @@ pub layer WallpaperHost.Mock: WallpaperHost {
     fn current_exe_path() -> str { "/mock/bloodpaper" }
     fn render_shader_png(_msl_src: str, _params: [u8], _width: i32, _height: i32, _time_sec: f32, _out_png_path: str) -> i32 { 0 }
     fn save_rgba_png(_rgba: [u8], _width: i32, _height: i32, _out_png_path: str) -> i32 { 0 }
+    fn render_image_fx_png(_rgba: [u8], _width: i32, _height: i32, _fx_src: str, _fx_params: [u8], _time_sec: f32, _out_png_path: str) -> i32 { 0 }
     fn spawn_detached(_exe_path: str, _args: Vec<str>) -> i64 { 4242 }
     fn terminate_pid(pid: i64) -> i32 {
         if pid == 4243 { return -1 }

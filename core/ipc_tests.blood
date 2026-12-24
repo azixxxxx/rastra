@@ -171,3 +171,83 @@ test "bp-ipc hlsl field escapes JSON and keeps real JSON booleans" {
     let no_hlsl = encode_ipc_request(IpcRequest { id: 13u64, cmd: "status" })?
     assert !no_hlsl.contains("\"hlsl\"")
 }
+
+test "bp-ipc accepts update_params and set_params with FX fields" {
+    let fx_cfg = fx_test_custom()
+    let fx_json = fx_config_to_json(fx_cfg)
+    let msl = generate_fx_msl()
+    let hlsl = generate_fx_hlsl()
+    let packed = pack_fx_params(fx_cfg)
+    let req = IpcRequest {
+        id: 21u64,
+        cmd: "update_params",
+        target: "shader:aurora",
+        fx_msl: msl.clone(),
+        fx_hlsl: hlsl.clone(),
+        packed_fx: packed.clone(),
+        fx_json: fx_json.clone(),
+        packed_params: [1u8, 2u8],
+    }
+    let line = encode_ipc_request(req)?
+    assert line.len() <= IPC_MAX_FRAME_BYTES
+    assert line.contains("\"cmd\":\"update_params\"")
+    assert line.contains("\"fx_msl\":")
+    assert line.contains("\"fx_hlsl\":")
+    assert line.contains("\"packed_fx\":[")
+    assert line.contains("\"fx\":{")
+    assert line.contains("\"split_enabled\":true")
+    assert !line.contains("\"split_enabled\":\"true\"")
+    let decoded = decode_ipc_request(std.bytes.of_str(line).view_of())?
+    assert decoded.v == 1u64
+    assert decoded.cmd == "update_params"
+    assert decoded.target == "shader:aurora"
+    assert decoded.fx_msl == req.fx_msl
+    assert decoded.fx_hlsl == req.fx_hlsl
+    assert decoded.packed_fx == packed
+    assert decoded.packed_fx.len() == 64u64
+    assert decoded.fx_json == fx_json
+    let parsed = fx_config_from_json(decoded.fx_json)?
+    assert parsed.mode is .Halftone
+    assert parsed.split_enabled
+    let set_req = IpcRequest { id: 22u64, cmd: "set_params", fx_json: "{\"mode\":\"ascii\",\"split_enabled\":false}" }
+    let set_line = encode_ipc_request(set_req)?
+    assert set_line.contains("\"cmd\":\"set_params\"")
+    assert set_line.contains("\"split_enabled\":false")
+    let set_dec = decode_ipc_request(std.bytes.of_str(set_line).view_of())?
+    assert set_dec.cmd == "set_params"
+    assert set_dec.fx_json == "{\"mode\":\"ascii\",\"split_enabled\":false}"
+    assert set_dec.fx_msl == ""
+    assert set_dec.fx_hlsl == ""
+    assert set_dec.packed_fx.is_empty()
+}
+
+test "bp-ipc legacy v1 frames without FX fields keep defaults and omit FX on encode" {
+    let legacy = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":31,\"cmd\":\"apply\",\"target\":\"shader:aurora\",\"msl\":\"vertex float4 shader_vs\",\"params\":{\"speed\":0.8},\"packed_params\":[1,2]}").view_of())?
+    assert legacy.v == 1u64
+    assert legacy.cmd == "apply"
+    assert legacy.fx_msl == ""
+    assert legacy.fx_hlsl == ""
+    assert legacy.packed_fx.is_empty()
+    assert legacy.fx_json == "{}"
+    let legacy_set = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":32,\"cmd\":\"set_params\",\"params\":{\"speed\":0.4},\"packed_params\":[9]}").view_of())?
+    assert legacy_set.cmd == "set_params"
+    assert legacy_set.fx_json == "{}"
+    assert legacy_set.fx_msl == ""
+    let line = encode_ipc_request(IpcRequest { id: 33u64, cmd: "status" })?
+    assert !line.contains("\"fx_msl\"")
+    assert !line.contains("\"fx_hlsl\"")
+    assert !line.contains("\"packed_fx\"")
+    assert !line.contains("\"fx\"")
+    assert line.contains("\"v\":1")
+    let empty_fx = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":34,\"cmd\":\"update_params\",\"fx\":{}}").view_of())?
+    assert empty_fx.fx_json == "{}"
+    let re = encode_ipc_request(empty_fx)?
+    assert !re.contains("\"fx\"")
+}
+
+test "bp-ipc rejects non-object fx payloads and keeps v1 version check" {
+    let bad_fx = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":41,\"cmd\":\"update_params\",\"fx\":[1,2]}").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_INVALID_ARG" }
+    assert bad_fx
+    let bad_ver = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":2,\"id\":42,\"cmd\":\"update_params\",\"fx\":{}}").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_UNSUPPORTED" }
+    assert bad_ver
+}
