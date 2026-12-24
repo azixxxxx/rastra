@@ -188,6 +188,8 @@ bool bp_win_display_recover(BpWinDisplay *display) {
     if (!display || !display->hwnd || !IsWindow(display->hwnd)) return false;
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
+    if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }
+    if (display->web) { bp_win_web_destroy(display->web); display->web = NULL; }
     bp_win_image_clear(display);
     bp_win_release_graphics(display);
     display->device_lost = false;
@@ -291,6 +293,8 @@ void bp_win_display_destroy(BpWinDisplay *display) {
     if (!display) return;
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
+    if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }
+    if (display->web) { bp_win_web_destroy(display->web); display->web = NULL; }
     bp_win_image_clear(display);
     bp_win_release_graphics(display);
     if (display->hwnd && IsWindow(display->hwnd)) DestroyWindow(display->hwnd);

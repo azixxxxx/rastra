@@ -222,6 +222,10 @@ static BpErr bp_win_write_png_atomic(const uint8_t *rgba, int32_t width, int32_t
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetSize(fr, (UINT)width, (UINT)height);
     WICPixelFormatGUID pf = GUID_WICPixelFormat32bppRGBA;
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(fr, &pf);
+    if (SUCCEEDED(hr) && !IsEqualGUID(&pf, &GUID_WICPixelFormat32bppRGBA) &&
+        !IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA)) {
+        hr = E_INVALIDARG; err = BP_ERR_UNSUPPORTED;
+    }
     uint8_t *conv = NULL; const uint8_t *src = rgba;
     if (SUCCEEDED(hr) && IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA)) {
         conv = (uint8_t *)malloc(bytes);

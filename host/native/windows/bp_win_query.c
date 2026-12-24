@@ -225,8 +225,10 @@ void bp_win_collect_monitors(BpWinMonitorList *out) {
 }
 
 uint64_t bp_host_caps(void) {
-    return BP_CAP_LIVE_SHADERS | BP_CAP_VIDEO_LOOP | BP_CAP_GPU_COMPOSITOR |
+    uint64_t caps = BP_CAP_LIVE_SHADERS | BP_CAP_VIDEO_LOOP | BP_CAP_GPU_COMPOSITOR |
            BP_CAP_IPC_NATIVE | BP_CAP_OFFSCREEN_GPU;
+    if (bp_win_web_available()) caps |= BP_CAP_WEBVIEW;
+    return caps;
 }
 int32_t bp_host_platform_os(void) { return BP_OS_WINDOWS; }
 int32_t bp_host_monitor_count(void) { BpWinMonitorList list; bp_win_collect_monitors(&list); return list.count; }

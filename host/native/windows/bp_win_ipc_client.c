@@ -22,7 +22,20 @@ wchar_t *bp_win_pipe_wide(const char *path) {
         if (bp_win_default_pipe_path(local, sizeof(local)) != BP_OK) return NULL;
         path = local;
     }
-    return bp_win_utf8_to_wide(path);
+    const char prefix[] = "\\\\.\\pipe\\";
+    const char *name = path;
+    if (strncmp(path, prefix, sizeof(prefix) - 1u) == 0) name = path + sizeof(prefix) - 1u;
+    if (!*name || strlen(name) > 200u || strstr(name, "..") || strchr(name, '/') ||
+        strchr(name, '\\') || strchr(name, ':')) return NULL;
+    wchar_t *wide = bp_win_utf8_to_wide(name);
+    if (!wide) return NULL;
+    size_t need = wcslen(wide) + 16u;
+    wchar_t *out = (wchar_t *)malloc(need * sizeof(wchar_t));
+    if (!out) { free(wide); return NULL; }
+    wcscpy(out, L"\\\\.\\pipe\\");
+    wcscat(out, wide);
+    free(wide);
+    return out;
 }
 
 BpWinIpcOp *bp_win_op_new(void) {

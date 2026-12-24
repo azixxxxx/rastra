@@ -148,6 +148,16 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     int32_t width, int32_t height, float time_sec, const char *out_png_path) {
     if (!msl_src || msl_len == 0 || !out_png_path || width <= 0 || height <= 0 ||
         (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM) return BP_ERR_INVALID_ARG;
+    if (msl_len >= 14u && msl_len < BP_WIN_MAX_PATH &&
+        _strnicmp(msl_src + msl_len - 14u, ".bp-scene.json", 14u) == 0) {
+        char scene_path[BP_WIN_MAX_PATH];
+        memcpy(scene_path, msl_src, msl_len); scene_path[msl_len] = '\0';
+        const uint8_t *fxp = (params && params_len >= 64u) ? params : NULL;
+        size_t fxpl = fxp ? 64u : 0u;
+        const char *fxs = (fxp && params_len > 64u) ? (const char *)(params + 64u) : NULL;
+        size_t fxsl = fxs ? (params_len - 64u) : 0u;
+        return bp_win_render_scene_png(scene_path, fxs, fxsl, fxp, fxpl, time_sec, width, height, out_png_path);
+    }
     size_t row = (size_t)width * 4u;
     if ((size_t)height > SIZE_MAX / row) return BP_ERR_INVALID_ARG;
     ID3D11Device *device = NULL; ID3D11DeviceContext *context = NULL;
