@@ -5,19 +5,33 @@
 set -eu
 : "${BLOOD_REAL_GIT:?BLOOD_REAL_GIT must point to the system Git}"
 "$BLOOD_REAL_GIT" "$@"
-work_tree=""
-previous=""
+work_tree=${GIT_WORK_TREE:-}
+prefix=""
+command_name=""
+expect=""
 for arg in "$@"; do
-    if [ "$previous" = "--work-tree" ]; then
-        work_tree=$arg
-        break
+    if [ -n "$expect" ]; then
+        if [ "$expect" = "work-tree" ]; then work_tree=$arg; fi
+        expect=""
+        continue
     fi
-    previous=$arg
+    case "$arg" in
+        -c|-C|--git-dir|--namespace|--super-prefix|--config-env) expect=value ;;
+        --work-tree) expect=work-tree ;;
+        --git-dir=*|--namespace=*|--super-prefix=*|--config-env=*) ;;
+        --work-tree=*) work_tree=${arg#--work-tree=} ;;
+        --prefix=*) prefix=${arg#--prefix=} ;;
+        -*) ;;
+        *) command_name=$arg; break ;;
+    esac
 done
-case " $* " in
-    *" checkout-index "*)
-        if [ -n "$work_tree" ] && [ -f "$work_tree/build-shaders.sh" ] && [ -f "$work_tree/package.blood" ]; then
-            chmod a-x "$work_tree/build-shaders.sh" "$work_tree/mac/build-metallib.sh" "$work_tree/win/build-dxil.sh"
-        fi
-        ;;
-esac
+if [ "$command_name" = "checkout-index" ] && [ -n "$work_tree" ]; then
+    export_root=${work_tree%/}${prefix:+/$prefix}
+    if [ -f "$export_root/build-shaders.sh" ] && [ -f "$export_root/package.blood" ]; then
+        for rel in build-shaders.sh mac/build-metallib.sh win/build-dxil.sh; do
+            if [ -f "$export_root/$rel" ]; then
+                chmod a-x "$export_root/$rel"
+            fi
+        done
+    fi
+fi

@@ -13,29 +13,35 @@ function Assert-Png([string]$Path) {
     Write-Host "PNG verified: $Path ($((Get-Item -LiteralPath $Path).Length) bytes)"
 }
 
+function Test-KnownOffscreenStub {
+    foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot "..\host\native\windows") -Filter *.c) {
+        $text = Get-Content -LiteralPath $file.FullName -Raw
+        $body = [regex]::Match($text, 'bp_host_render_shader_png\s*\([\s\S]*?\n\}').Value
+        if ($body) {
+            $returns = [regex]::Matches($body, 'return\s+[^;]+;')
+            if ($returns.Count -eq 1 -and $returns[0].Value -match 'BP_ERR_UNSUPPORTED') { return $true }
+        }
+    }
+    return $false
+}
+
 $cpuPng = Join-Path $outDir "aurora-cpu.png"
 & $exe smoke-render aurora $cpuPng --width 320 --height 180 --time 2.0 --cpu
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Assert-Png $cpuPng
 
 $gpuPng = Join-Path $outDir "aurora-warp.png"
-$gpuOutput = & $exe smoke-render aurora $gpuPng --width 320 --height 180 --time 2.0 2>&1
+$gpuOutput = (& $exe smoke-render aurora $gpuPng --width 320 --height 180 --time 2.0 2>&1 | Out-String)
 $gpuExit = $LASTEXITCODE
-if ($gpuExit -eq 0) {
+$knownStub = Test-KnownOffscreenStub
+if ($gpuExit -eq 0 -and $gpuOutput -match "via GPU") {
     Assert-Png $gpuPng
     Write-Host "D3D11 offscreen WARP path passed"
-} else {
-    $stub = $false
-    foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot "..\host\native\windows") -Filter *.c) {
-        $text = Get-Content -LiteralPath $file.FullName -Raw
-        $body = [regex]::Match($text, 'bp_host_render_shader_png\s*\([\s\S]*?\n\}').Value
-        if ($body -and $body.Contains("return BP_ERR_UNSUPPORTED;")) { $stub = $true }
-    }
-    if (!$stub -or !($gpuOutput -match "BP_ERR_UNSUPPORTED")) {
-        $gpuOutput
-        throw "Offscreen GPU smoke failed with exit $gpuExit and no known pre-L2-1B stub"
-    }
+} elseif ($knownStub -and ($gpuOutput -match "BP_ERR_UNSUPPORTED" -or $gpuOutput -match "GPU offscreen render failed \(code -2\)" -or $gpuOutput -match "via pure-Blood CPU")) {
     Write-Host "Pre-L2-1B offscreen GPU stub detected; CPU smoke remains mandatory"
+} else {
+    $gpuOutput
+    throw "Offscreen GPU smoke did not exercise the GPU path (exit $gpuExit)"
 }
 
 $guiPng = Join-Path $outDir "gui.png"

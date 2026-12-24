@@ -4,19 +4,23 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-mkdir -p "$tmp/repo/pkg/ui/mac" "$tmp/repo/pkg/ui/win" "$tmp/export"
-printf 'Package { name: "ui" }\n' > "$tmp/repo/pkg/ui/package.blood"
-printf '#!/bin/sh\n' > "$tmp/repo/pkg/ui/build-shaders.sh"
-printf '#!/bin/sh\n' > "$tmp/repo/pkg/ui/mac/build-metallib.sh"
-printf '#!/bin/sh\n' > "$tmp/repo/pkg/ui/win/build-dxil.sh"
-chmod 755 "$tmp/repo/pkg/ui/build-shaders.sh" "$tmp/repo/pkg/ui/mac/build-metallib.sh" "$tmp/repo/pkg/ui/win/build-dxil.sh"
+mkdir -p "$tmp/repo/mac" "$tmp/repo/win" "$tmp/export"
+printf 'Package { name: "ui" }\n' > "$tmp/repo/package.blood"
+printf '#!/bin/sh\n' > "$tmp/repo/build-shaders.sh"
+printf '#!/bin/sh\n' > "$tmp/repo/mac/build-metallib.sh"
+printf '#!/bin/sh\n' > "$tmp/repo/win/build-dxil.sh"
+chmod 755 "$tmp/repo/build-shaders.sh" "$tmp/repo/mac/build-metallib.sh" "$tmp/repo/win/build-dxil.sh"
 git -C "$tmp/repo" init -q
 git -C "$tmp/repo" add .
 git -C "$tmp/repo" -c user.name=test -c user.email=test@example.invalid commit -qm fixture
-BLOOD_REAL_GIT=$(command -v git) "$root/scripts/git-portable" --git-dir "$tmp/repo/.git" --work-tree "$tmp/export" checkout-index -a -f
+export BLOOD_REAL_GIT=$(command -v git)
+"$root/scripts/git-portable" --git-dir "$tmp/repo/.git" --work-tree "$tmp/export" checkout-index -a -f
 for path in build-shaders.sh mac/build-metallib.sh win/build-dxil.sh; do
     test -f "$tmp/export/$path"
     test ! -x "$tmp/export/$path"
 done
 "$root/scripts/git-portable" --version >/dev/null
+mkdir -p "$tmp/export-prefixed/pkg"
+"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" --prefix=pkg checkout-index -a -f
+test ! -x "$tmp/export-prefixed/pkg/build-shaders.sh"
 printf 'portable checkout-index: ok\n'

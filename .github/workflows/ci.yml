@@ -76,10 +76,11 @@ jobs:
           cd "$RUNNER_TEMP/blood-source"
           "$HOME/.blood/bin/blood" load .
           "$HOME/.blood/bin/blood" build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/blood-win-ir"
+          tar -czf "$RUNNER_TEMP/blood-win-ir.tar.gz" -C "$RUNNER_TEMP" blood-win-ir
       - uses: actions/upload-artifact@v4
         with:
           name: blood-0.0.19-win-seed-ir
-          path: ${{ runner.temp }}/blood-win-ir
+          path: ${{ runner.temp }}/blood-win-ir.tar.gz
           retention-days: 1
           if-no-files-found: error
 
@@ -95,11 +96,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: blood-0.0.19-win-seed-ir
-          path: blood-win-ir
+          path: ${{ runner.temp }}/blood-seed
       - name: Bootstrap pinned Blood v0.0.19 from verified source
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          tar -xzf "$env:RUNNER_TEMP\blood-seed\blood-win-ir.tar.gz" -C "$env:RUNNER_TEMP"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Invoke-WebRequest "https://codeload.github.com/anomalyco/blood/tar.gz/$env:BLOOD_COMMIT" -OutFile "$env:RUNNER_TEMP/blood-source.tar.gz"
           $actual = (Get-FileHash "$env:RUNNER_TEMP/blood-source.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $env:BLOOD_SOURCE_SHA256) { throw "Blood source SHA-256 mismatch: $actual" }
@@ -136,8 +139,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\blood.cmd test --all-errors
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $lint = & .\scripts\blood.cmd lint --json | ConvertFrom-Json
+          $lintRaw = & .\scripts\blood.cmd lint --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lint = $lintRaw | ConvertFrom-Json
           if ($lint.warnings -ne 0) { throw "blood lint warnings=$($lint.warnings)" }
           .\scripts\build-windows.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -154,5 +158,5 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $left = Get-Process -Name "bloodpaper", "blood" -ErrorAction SilentlyContinue
+          $left = Get-Process -Name "bloodpaper", "blood", "blood0" -ErrorAction SilentlyContinue
           if ($left) { $left | Format-Table Id, ProcessName; exit 1 }
