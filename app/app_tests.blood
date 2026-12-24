@@ -317,6 +317,30 @@ test "gui state reducer updates filters, stable display_id, render_scale, caps, 
 
     assert !gui_apply_msg(mut st, .SetFilter(2u64))
     assert st.selected_idx == 1u64
+    assert !gui_apply_msg(mut st, .SetFilter(4u64))
+    assert st.filter is .Scenes
+    assert !gui_apply_msg(mut st, .SetFilter(5u64))
+    assert st.filter is .Local
+    assert !gui_apply_msg(mut st, .SetFilter(3u64))
+    assert st.selected_idx == 0u64
+    assert !gui_apply_msg(mut st, .SetFilter(0u64))
+    // ScrollIndex respects active filter and SetTheme preserves auto-adapt hysteresis.
+    assert !gui_apply_msg(mut st, .SetFilter(5u64))
+    assert !gui_apply_msg(mut st, .ScrollIndex(-10))
+    assert st.selected_idx == 1u64
+    assert !gui_apply_msg(mut st, .ScrollIndex(10))
+    assert st.selected_idx == 2u64
+    assert !gui_apply_msg(mut st, .SetFilter(0u64))
+    assert !gui_apply_msg(mut st, .SetAutoAdapt(true))
+    assert st.pending is .SaveConfig
+    st.auto_adapt_dark = true
+    assert !gui_apply_msg(mut st, .SetTheme(.CeladonSage))
+    assert st.cfg.theme_id == "celadon_sage"
+    assert st.auto_adapt_dark
+    assert !gui_apply_msg(mut st, .SetAutoAdapt(false))
+    assert !gui_apply_msg(mut st, .SetTheme(.CeladonSage))
+    assert !st.auto_adapt_dark
+    // Clear back to clean state for remaining assertions.
     assert !gui_apply_msg(mut st, .SelectDisplayIndex(0))
     assert st.cfg.display_id == "uuid-builtin"
     assert !gui_apply_msg(mut st, .SelectDisplayIndex(-1))
@@ -378,5 +402,318 @@ test "disk thumbnail cache keys by id/version and bounds size" {
         assert !(std.sys.Fs.exists("/thumbs/a.png") ?? false)
         assert (std.sys.Fs.exists("/thumbs/b.png") ?? false)
         assert (std.sys.Fs.exists("/thumbs/c.png") ?? false)
+    }
+}
+
+test "core version is 0.1.4 and parse_gui_overrides_from validates and clamps all env selectors" {
+    assert bloodpaper.core.version() == "0.1.4"
+
+    let def = parse_gui_overrides_from("", "", "", "")
+    assert !def.has_view
+    assert def.view_name == ""
+    assert !def.has_theme
+    assert def.theme_id == ""
+    assert def.width == 1280.0
+    assert def.height == 760.0
+
+    let v1 = parse_gui_overrides_from("  STUDIO ", " Twilight_Slate ", "1600", "900")
+    assert v1.has_view && v1.view_name == "studio"
+    assert v1.has_theme && v1.theme_id == "twilight_slate"
+    assert v1.width == 1600.0 && v1.height == 900.0
+
+    let v2 = parse_gui_overrides_from("Library", "MORNING_MIST", "1440.5", "810.5")
+    assert v2.has_view && v2.view_name == "library"
+    assert v2.has_theme && v2.theme_id == "morning_mist"
+    assert v2.width == 1440.5 && v2.height == 810.5
+
+    let v3 = parse_gui_overrides_from("DISPLAYS", "limestone_braun", "800", "400")
+    assert v3.has_view && v3.view_name == "displays"
+    assert v3.has_theme && v3.theme_id == "limestone_braun"
+    assert v3.width == 1120.0 && v3.height == 680.0
+
+    let v4 = parse_gui_overrides_from("unknown", "blueprint_fog", "5000", "3000")
+    assert !v4.has_view && v4.view_name == ""
+    assert v4.has_theme && v4.theme_id == "blueprint_fog"
+    assert v4.width == 3840.0 && v4.height == 2160.0
+
+    let v5 = parse_gui_overrides_from("studio", "CELADON_SAGE", "not-a-num", "-200")
+    assert v5.has_view && v5.view_name == "studio"
+    assert v5.has_theme && v5.theme_id == "celadon_sage"
+    assert v5.width == 1280.0 && v5.height == 760.0
+
+    let v6 = parse_gui_overrides_from("bad", "neon_cyber", "NaN", "inf")
+    assert !v6.has_view && !v6.has_theme
+    assert v6.width == 1280.0 && v6.height == 760.0
+
+    let v7 = parse_gui_overrides_from("studio", "twilight_slate", "0", "-0.0")
+    assert v7.width == 1280.0 && v7.height == 760.0
+
+    let v8 = parse_gui_overrides_from("studio", "twilight_slate", "1120", "2160")
+    assert v8.width == 1120.0 && v8.height == 2160.0
+
+    let v9 = parse_gui_overrides_from("studio", "twilight_slate", "3840", "680")
+    assert v9.width == 3840.0 && v9.height == 680.0
+}
+
+test "preview_sample_luma_8x8 computes Rec.709 luminance and guards invalid buffers" {
+    let black: Vec<u8> = []
+    let white: Vec<u8> = []
+    let gray: Vec<u8> = []
+    let green: Vec<u8> = []
+    let red: Vec<u8> = []
+    let blue: Vec<u8> = []
+    for _i in 0..(16u64 * 16u64) {
+        black.push(0u8)
+        black.push(0u8)
+        black.push(0u8)
+        black.push(255u8)
+
+        white.push(255u8)
+        white.push(255u8)
+        white.push(255u8)
+        white.push(255u8)
+
+        gray.push(128u8)
+        gray.push(128u8)
+        gray.push(128u8)
+        gray.push(255u8)
+
+        green.push(0u8)
+        green.push(255u8)
+        green.push(0u8)
+        green.push(255u8)
+
+        red.push(255u8)
+        red.push(0u8)
+        red.push(0u8)
+        red.push(255u8)
+
+        blue.push(0u8)
+        blue.push(0u8)
+        blue.push(255u8)
+        blue.push(255u8)
+    }
+
+    let lb = preview_sample_luma_8x8(black.view_of(), 16u64, 16u64)
+    let lw = preview_sample_luma_8x8(white.view_of(), 16u64, 16u64)
+    let lg = preview_sample_luma_8x8(gray.view_of(), 16u64, 16u64)
+    let l_green = preview_sample_luma_8x8(green.view_of(), 16u64, 16u64)
+    let l_red = preview_sample_luma_8x8(red.view_of(), 16u64, 16u64)
+    let l_blue = preview_sample_luma_8x8(blue.view_of(), 16u64, 16u64)
+
+    assert lb >= 0.0 && lb < 0.001
+    assert lw > 0.999 && lw <= 1.0
+    assert lg > 0.49 && lg < 0.52
+    assert l_green > l_red && l_red > l_blue
+
+    let empty: Vec<u8> = []
+    assert preview_sample_luma_8x8(empty.view_of(), 0u64, 0u64) == 0.25
+    assert preview_sample_luma_8x8(empty.view_of(), 16u64, 16u64) == 0.25
+    assert preview_sample_luma_8x8(black.view_of(), 32u64, 32u64) == 0.25
+    assert preview_sample_luma_8x8(black.view_of(), 100000u64, 100000u64) == 0.25
+}
+
+test "preview_dimensions stays 16-aligned within 480x270..800x450 across render_scale" {
+    let (w50, h50) = preview_dimensions(0.5)
+    let (w75, h75) = preview_dimensions(0.75)
+    let (w100, h100) = preview_dimensions(1.0)
+    let (wlo, hlo) = preview_dimensions(0.1)
+    let (whi, hhi) = preview_dimensions(2.5)
+
+    assert w50 == 480u64 && h50 >= 270u64 && h50 <= 450u64
+    assert w75 == 640u64 && h75 >= 270u64 && h75 <= 450u64
+    assert w100 == 800u64 && h100 >= 270u64 && h100 <= 450u64
+    assert (w50 % 16u64) == 0u64 && (h50 % 16u64) == 0u64
+    assert (w75 % 16u64) == 0u64 && (h75 % 16u64) == 0u64
+    assert (w100 % 16u64) == 0u64 && (h100 % 16u64) == 0u64
+    assert w50 < w75 && w75 < w100
+    assert h50 < h75 && h75 < h100
+    assert wlo == w50 && hlo == h50
+    assert whi == w100 && hhi == h100
+}
+
+test "gui view navigation, FX controls, and theme switching update state cleanly" {
+    let items: Vec<bloodpaper.core.WallpaperItem> = [
+        bloodpaper.core.WallpaperItem {
+            id: "shader:aurora", title: "Aurora", description: "d", wallpaper_type: .Shader,
+            root_dir: "", entry_path: "aurora", preview_path: "", workshop_id: "", param_count: 8u64, is_builtin: true,
+        },
+        bloodpaper.core.WallpaperItem {
+            id: "shader:plasma", title: "Plasma", description: "d", wallpaper_type: .Shader,
+            root_dir: "", entry_path: "plasma", preview_path: "", workshop_id: "", param_count: 6u64, is_builtin: true,
+        },
+    ]
+    let st = GuiState {
+        items,
+        thumbs: [ui.ImageId.none(), ui.ImageId.none()],
+        monitors: [],
+        cfg: bloodpaper.core.WallpaperConfig {},
+        daemon_running: true,
+    }
+    assert st.view is .Studio
+    assert !gui_apply_msg(mut st, .SetView(.Library))
+    assert st.view is .Library
+    assert !gui_apply_msg(mut st, .OpenItemInStudio(1u64))
+    assert st.view is .Studio
+    assert st.selected_idx == 1u64
+    assert !gui_apply_msg(mut st, .SetView(.Displays))
+    assert st.view is .Displays
+    assert !gui_apply_msg(mut st, .SetTheme(.BlueprintFog))
+    assert st.cfg.theme_id == "blueprint_fog"
+    assert st.pending is .SaveConfig
+    assert !gui_apply_msg(mut st, .ToggleAutoAdapt)
+    assert st.cfg.theme_auto_adapt
+    assert !gui_apply_msg(mut st, .SetFxMode(.Halftone))
+    assert st.fx_mode is .Halftone
+    assert !gui_apply_msg(mut st, .SetFxDensity(96.0))
+    assert st.fx_density == 96.0
+    assert !gui_apply_msg(mut st, .SetFxGrain(24.0))
+    assert st.fx_grain == 24.0
+    assert !gui_apply_msg(mut st, .SetRenderScalePreview(0.65))
+    assert st.render_scale > 0.64 && st.render_scale < 0.66
+    assert !gui_apply_msg(mut st, .SetShaderSpeedPreview(1.25))
+    assert st.shader_speed > 1.24 && st.shader_speed < 1.26
+    assert !gui_apply_msg(mut st, .Noop)
+    assert !gui_apply_msg(mut st, .SetRenderScaleValue(0.85))
+    assert st.render_scale > 0.84 && st.render_scale < 0.86
+    assert st.pending is .UpdateParams
+    assert !gui_apply_msg(mut st, .SetShaderSpeedValue(1.5))
+    assert st.shader_speed > 1.49 && st.shader_speed < 1.51
+    assert !gui_apply_msg(mut st, .ApplyItemDirect(0u64))
+    assert st.selected_idx == 0u64
+    assert st.pending is .ApplySelected
+
+    // Transient QA theme override changes rendered theme without mutating persisted cfg.
+    st.qa_theme_override = .Some(.CeladonSage)
+    st.qa_override_active = true
+    let (ov_t, ov_auto) = gui_effective_theme_input(st)
+    assert ov_t is .CeladonSage
+    assert !ov_auto
+    assert st.cfg.theme_id == "blueprint_fog"
+    assert !gui_apply_msg(mut st, .SetTheme(.MorningMist))
+    assert !st.qa_override_active
+    assert st.cfg.theme_id == "morning_mist"
+}
+
+test "studio preview switches media types, releases temp PNG, and persists GUI config" {
+    let env_map = std.sys.EnvMap.from([
+        ("HOME", "/home/test"),
+        ("BP_GUI_VIEW", "library"),
+        ("BP_GUI_THEME", "celadon_sage"),
+        ("BP_GUI_WIDTH", "1120"),
+        ("BP_GUI_HEIGHT", "680"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Clock.Fixed, bloodpaper.host.WallpaperHost.Mock, ui.WindowHost } {
+        let ov = read_gui_env_overrides()
+        assert ov.has_view && ov.view_name == "library"
+        assert ov.has_theme && ov.theme_id == "celadon_sage"
+        assert ov.width == 1120.0 && ov.height == 680.0
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.make_dir_all("/img")?
+        let px: Vec<u8> = []
+        for _i in 0..(16u64 * 16u64) {
+            px.push(240u8)
+            px.push(240u8)
+            px.push(240u8)
+            px.push(255u8)
+        }
+        let white_png = image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: move px })?
+        let live_png_path = std.path.join("/cache", STUDIO_PREVIEW_FILENAME)
+        std.sys.Fs.write(live_png_path, white_png)?
+        std.sys.Fs.write("/img/bright.png", white_png)?
+
+        let sh = ui.Window.open(640.0, 360.0, "PreviewTest", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        let preview = StudioPreview {}
+
+        let shader_item = bloodpaper.core.WallpaperItem {
+            id: "shader:aurora", title: "Aurora", description: "d", wallpaper_type: .Shader,
+            root_dir: "", entry_path: "aurora", preview_path: "", workshop_id: "", param_count: 8u64, is_builtin: true,
+        }
+        let plasma_item = bloodpaper.core.WallpaperItem {
+            id: "shader:plasma", title: "Plasma", description: "d", wallpaper_type: .Shader,
+            root_dir: "", entry_path: "plasma", preview_path: "", workshop_id: "", param_count: 6u64, is_builtin: true,
+        }
+        let img_item = bloodpaper.core.WallpaperItem {
+            id: "file:/img/bright.png", title: "Bright", description: "d", wallpaper_type: .Image,
+            root_dir: "/img", entry_path: "/img/bright.png", preview_path: "/img/bright.png", workshop_id: "", param_count: 0u64, is_builtin: false,
+        }
+        let broken_img_item = bloodpaper.core.WallpaperItem {
+            id: "file:/img/missing.png", title: "Missing", description: "d", wallpaper_type: .Image,
+            root_dir: "/img", entry_path: "/img/missing.png", preview_path: "/img/missing.png", workshop_id: "", param_count: 0u64, is_builtin: false,
+        }
+        let video_item = bloodpaper.core.WallpaperItem {
+            id: "file:/vid/clip.mp4", title: "Clip", description: "d", wallpaper_type: .Video,
+            root_dir: "/vid", entry_path: "/vid/clip.mp4", preview_path: "", workshop_id: "", param_count: 0u64, is_builtin: false,
+        }
+
+        let changed1 = step_studio_preview(mut preview, mut sh, shader_item, 127u64, 0.75, 1.0, false, "/cache")
+        assert preview.active_item_id == "shader:aurora"
+        assert preview.cached_shader_id == "shader:aurora"
+        assert !preview.cached_shader_src.is_empty()
+        assert preview.cached_params.len() >= 16u64
+        if sh.is_open() {
+            assert changed1
+            assert !preview.gpu_failed
+            assert !ui.ImageId.is_none(preview.image_id)
+            assert preview.luma > 0.9
+        }
+        let shader_items: Vec<bloodpaper.core.WallpaperItem> = [shader_item]
+        assert !studio_preview_wants_tick(preview, shader_items, 0u64, 127u64, true)
+        assert !studio_preview_wants_tick(preview, shader_items, 5u64, 127u64, false)
+        assert !studio_preview_wants_tick(preview, shader_items, 0u64, 0u64, false)
+
+        let changed2 = step_studio_preview(mut preview, mut sh, img_item, 127u64, 0.75, 1.0, false, "/cache")
+        assert preview.active_item_id == "file:/img/bright.png"
+        assert preview.cached_shader_id == ""
+        if sh.is_open() {
+            assert changed2
+            assert !ui.ImageId.is_none(preview.image_id)
+            assert preview.luma > 0.9
+        }
+        let changed2_repeat = step_studio_preview(mut preview, mut sh, img_item, 127u64, 0.75, 1.0, false, "/cache")
+        assert !changed2_repeat
+
+        let _ = step_studio_preview(mut preview, mut sh, broken_img_item, 127u64, 0.75, 1.0, false, "/cache")
+        assert ui.ImageId.is_none(preview.image_id)
+        assert preview.luma == 0.25
+
+        let _ = step_studio_preview(mut preview, mut sh, video_item, 127u64, 0.75, 1.0, false, "/cache")
+        assert preview.active_item_id == "file:/vid/clip.mp4"
+        assert ui.ImageId.is_none(preview.image_id)
+
+        release_studio_preview(mut preview, mut sh, "/cache")
+        release_studio_preview(mut preview, mut sh, "")
+        assert ui.ImageId.is_none(preview.image_id)
+        assert preview.luma == 0.25
+        assert !(std.sys.Fs.exists(live_png_path) ?? false)
+
+        let plasma_items: Vec<bloodpaper.core.WallpaperItem> = [plasma_item]
+        let _ = step_studio_preview(mut preview, mut sh, plasma_items[0], 127u64, 0.75, 1.0, false, "/cache")
+        assert preview.gpu_failed
+        assert !studio_preview_wants_tick(preview, plasma_items, 0u64, 127u64, false)
+        release_studio_preview(mut preview, mut sh, "/cache")
+
+        if sh.is_open() {
+            sh.close()
+        }
+
+        let st = GuiState {
+            items: move plasma_items,
+            thumbs: [ui.ImageId.none()],
+            monitors: bloodpaper.host.WallpaperHost.list_monitors(),
+            cfg: bloodpaper.core.WallpaperConfig {},
+            host_caps: 127u64,
+            selected_idx: 0u64,
+        }
+        gui_apply_selected(mut st)
+        assert st.daemon_running
+        assert !st.status.contains("config save failed")
+        assert st.cfg.active_id == "shader:plasma"
+        let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+        assert (std.sys.Fs.exists(cfg_path) ?? false)
+        let saved = bloodpaper.core.load_config(cfg_path)
+        assert saved.active_id == "shader:plasma"
     }
 }

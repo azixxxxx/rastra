@@ -1,0 +1,336 @@
+namespace bloodpaper.app
+
+/// Built-in architectural themes matching `docs/DESIGN.md`.
+@derive(Eq, Show, Copy)
+pub enum ThemeId {
+    TwilightSlate
+    MorningMist
+    LimestoneBraun
+    BlueprintFog
+    CeladonSage
+}
+
+/// Complete resolved theme token set for Bloodpaper's 0px Bauhaus + Morning-Dew Liquid Glass UI.
+pub struct ThemePalette {
+    pub id: ThemeId
+    pub index_tag: str
+    pub display_name: str
+    pub is_dark: bool
+    pub ground: ui.Color
+    pub glass_fill: ui.Color
+    pub hairline: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    pub accent_ink: ui.Color
+    pub swatch_0: ui.Color
+    pub swatch_1: ui.Color
+    pub swatch_2: ui.Color
+    pub glass_rim: ui.GlassRim
+    pub frost: f32
+    pub grain_ink: ui.Color
+    pub tick_ink: ui.Color
+    pub scrim_dark: ui.Color
+}
+
+/// Parse a persisted theme identifier string into `ThemeId`, defaulting to `TwilightSlate`.
+pub fn theme_from_id(id: str) -> ThemeId {
+    match bloodpaper.core.ascii_lower(id.trim()) {
+        "morning_mist" => .MorningMist
+        "limestone_braun" => .LimestoneBraun
+        "blueprint_fog" => .BlueprintFog
+        "celadon_sage" => .CeladonSage
+        _ => .TwilightSlate
+    }
+}
+
+/// Serialize a `ThemeId` to its canonical persisted string key.
+pub fn theme_to_id(t: ThemeId) -> str {
+    match t {
+        .TwilightSlate => "twilight_slate"
+        .MorningMist => "morning_mist"
+        .LimestoneBraun => "limestone_braun"
+        .BlueprintFog => "blueprint_fog"
+        .CeladonSage => "celadon_sage"
+    }
+}
+
+/// Return true when the theme uses dark polarity.
+pub fn theme_is_dark(t: ThemeId) -> bool {
+    t is .TwilightSlate
+}
+
+/// Return all 5 built-in themes in canonical display order (`01`..`05`).
+pub fn all_themes() -> Vec<ThemeId> {
+    [
+        .TwilightSlate,
+        .MorningMist,
+        .LimestoneBraun,
+        .BlueprintFog,
+        .CeladonSage,
+    ]
+}
+
+/// Sample an 8x8 downsampled Rec.709 perceptual luminance (`0.0..1.0`) from an RGBA8 buffer.
+/// Returns `0.25` (dark default) when the buffer is empty, oversized, or smaller than `w * h * 4`.
+pub fn sample_luma_8x8(rgba: [u8], w: u64, h: u64) -> f32 {
+    if w == 0u64 || h == 0u64 || w > 65536u64 || h > 65536u64 { return 0.25 }
+    let needed = w * h * 4u64
+    if rgba.len() < needed { return 0.25 }
+    let nx: u64 = if w < 8u64 { w } else { 8u64 }
+    let ny: u64 = if h < 8u64 { h } else { 8u64 }
+    let sum: f32 = 0.0
+    let count: u64 = 0u64
+    for gy in 0..ny {
+        let sy = (gy * h + h / 2u64) / ny
+        let cy = if sy >= h { h - 1u64 } else { sy }
+        for gx in 0..nx {
+            let sx = (gx * w + w / 2u64) / nx
+            let cx = if sx >= w { w - 1u64 } else { sx }
+            let off = (cy * w + cx) * 4u64
+            let r = rgba[off].to_f32() / 255.0
+            let g = rgba[off + 1u64].to_f32() / 255.0
+            let b = rgba[off + 2u64].to_f32() / 255.0
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return 0.25 }
+    std.num.clamp(sum / count.to_f32(), 0.0, 1.0)
+}
+
+/// Apply hysteresis (`0.48 / 0.56`) to auto-adapt theme polarity to wallpaper luminance.
+pub fn auto_adapt_step(prev_dark: bool, luma: f32) -> bool {
+    if luma <= 0.48 { return true }
+    if luma >= 0.56 { return false }
+    prev_dark
+}
+
+/// Snap a logical stroke width (typically `1.0`) to physical pixels (`px / max(ui_scale, 1.0)`).
+pub fn snap_hairline(px: f32, ui_scale: f32) -> f32 {
+    let scale = if ui_scale > 1.0 { ui_scale } else { 1.0 }
+    let width = if px > 0.0 { px } else { 1.0 }
+    width / scale
+}
+
+/// Alpha-composite `fg` over opaque `bg` in linear sRGB space (matching `ui.Color`).
+pub fn composite_over(fg: ui.Color, bg: ui.Color) -> ui.Color {
+    let a = std.num.clamp(fg.a, 0.0, 1.0)
+    let inv = 1.0 - a
+    ui.Color {
+        r: fg.r * a + bg.r * inv,
+        g: fg.g * a + bg.g * inv,
+        b: fg.b * a + bg.b * inv,
+        a: 1.0,
+    }
+}
+
+priv fn relative_luminance_linear(c: ui.Color) -> f32 {
+    std.num.clamp(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b, 0.0, 1.0)
+}
+
+/// Compute WCAG 2.x contrast ratio (`1.0..21.0`) between two linear sRGB `ui.Color` values.
+/// If `fg` or `bg` is translucent, callers should composite against the underlying surface first.
+pub fn wcag_contrast_ratio(fg: ui.Color, bg: ui.Color) -> f32 {
+    let l1 = relative_luminance_linear(fg)
+    let l2 = relative_luminance_linear(bg)
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Construct the canonical `ThemePalette` for a given `ThemeId` matching `docs/DESIGN.md`.
+pub fn theme_palette(id: ThemeId) -> ThemePalette {
+    match id {
+        .TwilightSlate => ThemePalette {
+            id: .TwilightSlate,
+            index_tag: "01",
+            display_name: "TWILIGHT SLATE",
+            is_dark: true,
+            ground: ui.Color.srgb(38u8, 42u8, 48u8, 1.0),
+            glass_fill: ui.Color.srgb(52u8, 58u8, 67u8, 0.62),
+            hairline: ui.Color.srgb(62u8, 68u8, 78u8, 1.0),
+            ink: ui.Color.srgb(234u8, 236u8, 239u8, 1.0),
+            muted: ui.Color.srgb(142u8, 151u8, 164u8, 1.0),
+            accent: ui.Color.srgb(217u8, 95u8, 67u8, 1.0),
+            accent_ink: ui.Color.srgb(250u8, 248u8, 246u8, 1.0),
+            swatch_0: ui.Color.srgb(38u8, 42u8, 48u8, 1.0),
+            swatch_1: ui.Color.srgb(62u8, 68u8, 78u8, 1.0),
+            swatch_2: ui.Color.srgb(217u8, 95u8, 67u8, 1.0),
+            glass_rim: ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.22, sheen: 0.32, corner: 0.45, wash: 0.10 },
+            frost: 0.85,
+            grain_ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.032),
+            tick_ink: ui.Color.srgb(234u8, 236u8, 239u8, 0.52),
+            scrim_dark: ui.Color.srgb(20u8, 23u8, 28u8, 0.28),
+        }
+        .MorningMist => ThemePalette {
+            id: .MorningMist,
+            index_tag: "02",
+            display_name: "MORNING MIST",
+            is_dark: false,
+            ground: ui.Color.srgb(236u8, 238u8, 240u8, 1.0),
+            glass_fill: ui.Color.srgb(247u8, 249u8, 250u8, 0.68),
+            hairline: ui.Color.srgb(207u8, 213u8, 218u8, 1.0),
+            ink: ui.Color.srgb(22u8, 24u8, 26u8, 1.0),
+            muted: ui.Color.srgb(93u8, 101u8, 110u8, 1.0),
+            accent: ui.Color.srgb(224u8, 74u8, 47u8, 1.0),
+            accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            swatch_0: ui.Color.srgb(236u8, 238u8, 240u8, 1.0),
+            swatch_1: ui.Color.srgb(207u8, 213u8, 218u8, 1.0),
+            swatch_2: ui.Color.srgb(224u8, 74u8, 47u8, 1.0),
+            glass_rim: ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.20, sheen: 0.32, corner: 0.45, wash: 0.10 },
+            frost: 0.85,
+            grain_ink: ui.Color.srgb(22u8, 24u8, 26u8, 0.028),
+            tick_ink: ui.Color.srgb(22u8, 24u8, 26u8, 0.45),
+            scrim_dark: ui.Color.srgb(236u8, 238u8, 240u8, 0.72),
+        }
+        .LimestoneBraun => ThemePalette {
+            id: .LimestoneBraun,
+            index_tag: "03",
+            display_name: "LIMESTONE BRAUN",
+            is_dark: false,
+            ground: ui.Color.srgb(232u8, 227u8, 218u8, 1.0),
+            glass_fill: ui.Color.srgb(244u8, 239u8, 230u8, 0.72),
+            hairline: ui.Color.srgb(207u8, 199u8, 186u8, 1.0),
+            ink: ui.Color.srgb(29u8, 27u8, 24u8, 1.0),
+            muted: ui.Color.srgb(110u8, 103u8, 94u8, 1.0),
+            accent: ui.Color.srgb(200u8, 100u8, 40u8, 1.0),
+            accent_ink: ui.Color.srgb(252u8, 249u8, 244u8, 1.0),
+            swatch_0: ui.Color.srgb(232u8, 227u8, 218u8, 1.0),
+            swatch_1: ui.Color.srgb(190u8, 174u8, 148u8, 1.0),
+            swatch_2: ui.Color.srgb(200u8, 100u8, 40u8, 1.0),
+            glass_rim: ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.20, sheen: 0.32, corner: 0.45, wash: 0.10 },
+            frost: 0.85,
+            grain_ink: ui.Color.srgb(29u8, 27u8, 24u8, 0.030),
+            tick_ink: ui.Color.srgb(29u8, 27u8, 24u8, 0.46),
+            scrim_dark: ui.Color.srgb(232u8, 227u8, 218u8, 0.74),
+        }
+        .BlueprintFog => ThemePalette {
+            id: .BlueprintFog,
+            index_tag: "04",
+            display_name: "BLUEPRINT FOG",
+            is_dark: false,
+            ground: ui.Color.srgb(221u8, 228u8, 236u8, 1.0),
+            glass_fill: ui.Color.srgb(234u8, 240u8, 246u8, 0.66),
+            hairline: ui.Color.srgb(180u8, 194u8, 209u8, 1.0),
+            ink: ui.Color.srgb(20u8, 29u8, 40u8, 1.0),
+            muted: ui.Color.srgb(82u8, 100u8, 120u8, 1.0),
+            accent: ui.Color.srgb(38u8, 83u8, 184u8, 1.0),
+            accent_ink: ui.Color.srgb(245u8, 248u8, 252u8, 1.0),
+            swatch_0: ui.Color.srgb(221u8, 228u8, 236u8, 1.0),
+            swatch_1: ui.Color.srgb(160u8, 179u8, 204u8, 1.0),
+            swatch_2: ui.Color.srgb(38u8, 83u8, 184u8, 1.0),
+            glass_rim: ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.24, sheen: 0.32, corner: 0.45, wash: 0.10 },
+            frost: 0.84,
+            grain_ink: ui.Color.srgb(20u8, 29u8, 40u8, 0.028),
+            tick_ink: ui.Color.srgb(38u8, 83u8, 184u8, 0.42),
+            scrim_dark: ui.Color.srgb(221u8, 228u8, 236u8, 0.72),
+        }
+        .CeladonSage => ThemePalette {
+            id: .CeladonSage,
+            index_tag: "05",
+            display_name: "CELADON SAGE",
+            is_dark: false,
+            ground: ui.Color.srgb(223u8, 229u8, 223u8, 1.0),
+            glass_fill: ui.Color.srgb(239u8, 243u8, 239u8, 0.68),
+            hairline: ui.Color.srgb(186u8, 197u8, 187u8, 1.0),
+            ink: ui.Color.srgb(24u8, 32u8, 27u8, 1.0),
+            muted: ui.Color.srgb(87u8, 102u8, 92u8, 1.0),
+            accent: ui.Color.srgb(184u8, 162u8, 54u8, 1.0),
+            accent_ink: ui.Color.srgb(24u8, 32u8, 27u8, 1.0),
+            swatch_0: ui.Color.srgb(168u8, 184u8, 170u8, 1.0),
+            swatch_1: ui.Color.srgb(206u8, 214u8, 200u8, 1.0),
+            swatch_2: ui.Color.srgb(184u8, 162u8, 54u8, 1.0),
+            glass_rim: ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.20, sheen: 0.32, corner: 0.45, wash: 0.10 },
+            frost: 0.85,
+            grain_ink: ui.Color.srgb(24u8, 32u8, 27u8, 0.028),
+            tick_ink: ui.Color.srgb(24u8, 32u8, 27u8, 0.46),
+            scrim_dark: ui.Color.srgb(223u8, 229u8, 223u8, 0.72),
+        }
+    }
+}
+
+/// Resolve the active `ThemePalette` applying optional auto-adapt hysteresis and the `>= 7:1`
+/// contrast guardrail by modulating `glass_fill.a` (`0.60..0.78`, stepping higher on extreme
+/// opposite-polarity wallpapers to guarantee `>= 7:1`) and `glass_rim.wash` (`0.08..0.16`).
+pub fn resolve_theme_palette(
+    selected: ThemeId,
+    auto_adapt: bool,
+    wallpaper_luma: f32,
+    prev_dark: bool,
+) -> (ThemePalette, bool) {
+    let finite_luma = if (wallpaper_luma - wallpaper_luma) != 0.0 { 0.25 } else { wallpaper_luma }
+    let luma = std.num.clamp(finite_luma, 0.0, 1.0)
+    let next_dark = prev_dark
+    let effective_id = selected
+    let preserve_accent = false
+    let chosen_accent = ui.Color.clear()
+    let chosen_accent_ink = ui.Color.clear()
+
+    if auto_adapt {
+        next_dark = auto_adapt_step(prev_dark, luma)
+        if next_dark {
+            if !theme_is_dark(selected) {
+                let sel_pal = theme_palette(selected)
+                preserve_accent = true
+                chosen_accent = sel_pal.accent
+                chosen_accent_ink = sel_pal.accent_ink
+            }
+            effective_id = .TwilightSlate
+        } else if theme_is_dark(selected) {
+            effective_id = .MorningMist
+        }
+    } else {
+        next_dark = theme_is_dark(selected)
+    }
+
+    let pal = theme_palette(effective_id)
+    if preserve_accent {
+        pal.accent = chosen_accent
+        pal.accent_ink = chosen_accent_ink
+    }
+
+    // Contrast guardrail: boost glass alpha and rim wash when wallpaper opposes theme polarity.
+    let base_alpha = pal.glass_fill.a
+    let opposing = if pal.is_dark {
+        std.num.clamp((luma - 0.35) / 0.65, 0.0, 1.0)
+    } else {
+        std.num.clamp((0.65 - luma) / 0.65, 0.0, 1.0)
+    }
+    let tuned_alpha = std.num.clamp(base_alpha + opposing * 0.14, 0.60, 0.78)
+    let tuned_wash = std.num.clamp(0.10 + opposing * 0.06, 0.08, 0.16)
+
+    // Verify composited contrast against representative wallpaper backing of `luma`.
+    // Stay within `0.60..0.78` normally, stepping higher (up to `0.98`) only when needed to hit `>= 7:1`.
+    let w_u8 = (luma * 255.0 + 0.5).to_u8()
+    let wall_bg = ui.Color.srgb(w_u8, w_u8, w_u8, 1.0)
+    let candidate = ui.Color.with_alpha(pal.glass_fill, tuned_alpha)
+    let ratio = wcag_contrast_ratio(pal.ink, composite_over(candidate, wall_bg))
+    if ratio < 7.0 {
+        tuned_wash = 0.16
+        while ratio < 7.0 && tuned_alpha < 0.98 {
+            tuned_alpha = std.num.clamp(tuned_alpha + 0.02, 0.60, 0.98)
+            candidate = ui.Color.with_alpha(pal.glass_fill, tuned_alpha)
+            ratio = wcag_contrast_ratio(pal.ink, composite_over(candidate, wall_bg))
+        }
+    }
+
+    pal.glass_fill = ui.Color.with_alpha(pal.glass_fill, tuned_alpha)
+    // Scale local Studio index scrim alpha so unboxed Swiss index stays legible over opposite-polarity wallpapers.
+    let scrim_alpha = if pal.is_dark {
+        std.num.clamp(0.45 + opposing * 0.45, 0.45, 0.90)
+    } else {
+        std.num.clamp(0.68 + opposing * 0.22, 0.68, 0.90)
+    }
+    pal.scrim_dark = ui.Color.with_alpha(pal.scrim_dark, scrim_alpha)
+    pal.glass_rim = ui.GlassRim {
+        width: pal.glass_rim.width,
+        glow_spread: pal.glass_rim.glow_spread,
+        glow: pal.glass_rim.glow,
+        prism: std.num.clamp(pal.glass_rim.prism, 0.0, 0.30),
+        sheen: pal.glass_rim.sheen,
+        corner: pal.glass_rim.corner,
+        wash: tuned_wash,
+    }
+    (pal, next_dark)
+}

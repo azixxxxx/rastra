@@ -1,0 +1,576 @@
+namespace bloodpaper.app
+
+pub const GUI_MIN_W: f32 = 1120.0
+pub const GUI_MAX_W: f32 = 3840.0
+pub const GUI_MIN_H: f32 = 680.0
+pub const GUI_MAX_H: f32 = 2160.0
+pub const STUDIO_PREVIEW_FILENAME: str = "studio_preview_live.png"
+pub const STUDIO_IMAGE_MAX_W: u32 = 960u32
+pub const STUDIO_IMAGE_MAX_H: u32 = 540u32
+pub const STUDIO_CPU_FALLBACK_W: u64 = 256u64
+pub const STUDIO_CPU_FALLBACK_H: u64 = 144u64
+pub const PREVIEW_MAX_IMAGE_BYTES: u64 = 67108864u64
+pub const PREVIEW_MAX_WGSL_BYTES: u64 = 1048576u64
+pub const PREVIEW_MIN_INTERVAL_NS: u64 = 80000000u64
+pub const PREVIEW_SLOW_RENDER_NS: u64 = 250000000u64
+
+/// Return the per-instance temporary preview PNG filename (`STUDIO_PREVIEW_FILENAME` when `nonce == 0`).
+pub fn studio_preview_temp_filename(nonce: u64) -> str {
+    if nonce == 0u64 { return STUDIO_PREVIEW_FILENAME }
+    "studio_preview_live_${nonce}.png"
+}
+
+/// Preflight-check that `path` is a regular file (not a directory, symlink, or special node) within `max_bytes`.
+pub fn fs_is_regular_file_within(path: str, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None
+    }
+    let .Some(meta) = st else { return false }
+    if !(meta.kind is std.sys.FileKind.File) { return false }
+    meta.len <= max_bytes
+}
+
+/// Deterministic launch overrides parsed from `BP_GUI_*` environment variables for headless QA.
+@derive(Eq, Show)
+pub struct GuiLaunchOverrides {
+    pub view_name: str = ""
+    pub theme_id: str = ""
+    pub width: f32 = GUI_W
+    pub height: f32 = GUI_H
+    pub has_view: bool = false
+    pub has_theme: bool = false
+}
+
+priv fn parse_dim_clamped(raw: str, fallback: f32, lo: f32, hi: f32) -> f32 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return fallback }
+    let parsed = try {
+        Option<f64>.Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option<f64>.None
+    }
+    let .Some(v) = parsed else { return fallback }
+    // Reject NaN, +/-Infinity, and non-positive values.
+    if (v - v) != 0.0 || v <= 0.0 {
+        return fallback
+    }
+    let lo64 = lo.to_f64()
+    let hi64 = hi.to_f64()
+    let clamped = if v < lo64 {
+        lo64
+    } else if v > hi64 {
+        hi64
+    } else {
+        v
+    }
+    clamped.to_f32()
+}
+
+/// Pure parser for `BP_GUI_VIEW`, `BP_GUI_THEME`, `BP_GUI_WIDTH`, and `BP_GUI_HEIGHT`.
+pub fn parse_gui_overrides_from(
+    view_raw: str,
+    theme_raw: str,
+    w_raw: str,
+    h_raw: str,
+) -> GuiLaunchOverrides {
+    let v_norm = bloodpaper.core.ascii_lower(view_raw.trim())
+    let (view_name, has_view) = match v_norm {
+        "studio" => ("studio", true)
+        "library" => ("library", true)
+        "displays" => ("displays", true)
+        _ => ("", false)
+    }
+
+    let t_norm = bloodpaper.core.ascii_lower(theme_raw.trim())
+    let (theme_id, has_theme) = match t_norm {
+        "twilight_slate" => ("twilight_slate", true)
+        "morning_mist" => ("morning_mist", true)
+        "limestone_braun" => ("limestone_braun", true)
+        "blueprint_fog" => ("blueprint_fog", true)
+        "celadon_sage" => ("celadon_sage", true)
+        _ => ("", false)
+    }
+
+    let width = parse_dim_clamped(w_raw, GUI_W, GUI_MIN_W, GUI_MAX_W)
+    let height = parse_dim_clamped(h_raw, GUI_H, GUI_MIN_H, GUI_MAX_H)
+    GuiLaunchOverrides { view_name, theme_id, width, height, has_view, has_theme }
+}
+
+/// Read deterministic QA launch overrides from `BP_GUI_*` environment variables.
+pub fn read_gui_env_overrides() -> GuiLaunchOverrides needs { std.sys.Env } {
+    let view_raw = std.sys.Env.var("BP_GUI_VIEW") ?? ""
+    let theme_raw = std.sys.Env.var("BP_GUI_THEME") ?? ""
+    let w_raw = std.sys.Env.var("BP_GUI_WIDTH") ?? ""
+    let h_raw = std.sys.Env.var("BP_GUI_HEIGHT") ?? ""
+    parse_gui_overrides_from(view_raw, theme_raw, w_raw, h_raw)
+}
+
+/// Sample average Rec.709 luminance (`0.0..1.0`) across an 8x8 uniform grid of an RGBA8 buffer.
+/// Delegates to `sample_luma_8x8` to avoid duplicating luminance math.
+pub fn preview_sample_luma_8x8(rgba: [u8], w: u64, h: u64) -> f32 {
+    sample_luma_8x8(rgba, w, h)
+}
+
+/// Compute 16-aligned live preview dimensions within `480x270..800x450` (`480x272..800x448`) from `render_scale` (`0.5..1.0`).
+pub fn preview_dimensions(render_scale: f32) -> (u64, u64) {
+    let rs = if (render_scale - render_scale) != 0.0 {
+        0.75
+    } else {
+        gui_clamp_render_scale(render_scale)
+    }
+    let t = (rs - 0.5) / 0.5
+    let raw_w = 480.0 + t * (800.0 - 480.0)
+    let w = ((raw_w + 8.0) / 16.0).to_u64() * 16u64
+    if w < 480u64 { w = 480u64 }
+    if w > 800u64 { w = 800u64 }
+
+    let raw_h = (w.to_f32() * 9.0) / 16.0
+    let h = ((raw_h + 8.0) / 16.0).to_u64() * 16u64
+    if h < 272u64 { h = 272u64 }
+    if h > 448u64 { h = 448u64 }
+    (w, h)
+}
+
+/// Live STUDIO preview state managing cached compiled shaders, GPU texture lifecycle, and luminance.
+pub struct StudioPreview {
+    pub image_id: ui.ImageId = ui.ImageId.none()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub luma: f32 = 0.25
+    pub active_item_id: str = ""
+    pub cached_shader_id: str = ""
+    pub cached_shader_src: str = ""
+    pub cached_params: Vec<u8> = []
+    pub cached_speed: f32 = 1.0
+    pub last_render_scale: f32 = 0.75
+    pub time_sec: f32 = 2.0
+    pub tick: u64 = 0u64
+    pub has_first_frame: bool = false
+    pub gpu_failed: bool = false
+    pub static_only: bool = false
+    pub instance_nonce: u64 = 0u64
+    pub last_render_ns: u64 = 0u64
+    pub last_render_dur_ns: u64 = 0u64
+}
+
+priv fn preview_item_is_shader(item: bloodpaper.core.WallpaperItem) -> bool {
+    if item.is_builtin { return true }
+    if item.wallpaper_type is .Shader {
+        return bloodpaper.core.ascii_lower(item.entry_path).ends_with(".wgsl")
+    }
+    false
+}
+
+/// Return whether the main GUI loop should remain active to animate or bootstrap the STUDIO preview.
+pub fn studio_preview_wants_tick(
+    p: StudioPreview,
+    items: Vec<bloodpaper.core.WallpaperItem>,
+    selected_idx: u64,
+    host_caps: u64,
+    paused: bool,
+) -> bool {
+    if selected_idx >= items.len() { return false }
+    let item = items[selected_idx]
+    if p.active_item_id != item.id || !p.has_first_frame {
+        return true
+    }
+    if paused || p.gpu_failed || p.static_only || !gui_has_cap(host_caps, GUI_CAP_OFFSCREEN_GPU) {
+        return false
+    }
+    if preview_item_is_shader(item) {
+        return !p.cached_shader_src.is_empty()
+    }
+    false
+}
+
+priv fn clear_preview_texture(mut p: StudioPreview, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let had = !ui.ImageId.is_none(p.image_id)
+    if had {
+        sh.release_image(p.image_id)
+        p.image_id = ui.ImageId.none()
+    }
+    p.width = 0u64
+    p.height = 0u64
+    p.luma = 0.25
+    had
+}
+
+priv fn upload_or_replace_preview(
+    mut p: StudioPreview,
+    mut sh: ui.Window,
+    rgba: [u8],
+    w: u64,
+    h: u64,
+) -> bool needs { ui.WindowHost } {
+    if w == 0u64 || h == 0u64 || w > 65536u64 || h > 65536u64 {
+        return false
+    }
+    if rgba.len() < w * h * 4u64 {
+        return false
+    }
+    let next_luma = preview_sample_luma_8x8(rgba, w, h)
+    let old_id = p.image_id
+    let used_replace = !ui.ImageId.is_none(old_id) && p.width == w && p.height == h
+    let next_id = if used_replace {
+        sh.replace_image(old_id, rgba, w, h)
+    } else {
+        if !ui.ImageId.is_none(old_id) {
+            sh.release_image(old_id)
+            p.image_id = ui.ImageId.none()
+        }
+        sh.upload_image(rgba, w, h)
+    }
+    if ui.ImageId.is_none(next_id) {
+        if used_replace && !ui.ImageId.is_none(old_id) {
+            sh.release_image(old_id)
+        }
+        p.image_id = ui.ImageId.none()
+        p.width = 0u64
+        p.height = 0u64
+        p.luma = 0.25
+        return false
+    }
+    p.image_id = next_id
+    p.width = w
+    p.height = h
+    p.luma = next_luma
+    p.has_first_frame = true
+    true
+}
+
+priv fn decode_preview_image_bytes(bytes: [u8]) -> Option<image.Image> {
+    if bytes.is_empty() { return Option<image.Image>.None }
+    try {
+        Option<image.Image>.Some(image.decode(bytes, image.Caps {})?)
+    } catch {
+        image.Error.Malformed => Option<image.Image>.None
+        image.Error.Unsupported => Option<image.Image>.None
+        image.Error.PixelLimit { .. } => Option<image.Image>.None
+    }
+}
+
+priv fn resize_preview_image_bounded(move img: image.Image) -> image.Image {
+    if img.w <= STUDIO_IMAGE_MAX_W && img.h <= STUDIO_IMAGE_MAX_H {
+        return img
+    }
+    let scale_w = STUDIO_IMAGE_MAX_W.to_f32() / img.w.to_f32()
+    let scale_h = STUDIO_IMAGE_MAX_H.to_f32() / img.h.to_f32()
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let tw = (img.w.to_f32() * scale + 0.5).to_u32()
+    let th = (img.h.to_f32() * scale + 0.5).to_u32()
+    if tw < 1u32 { tw = 1u32 }
+    if tw > STUDIO_IMAGE_MAX_W { tw = STUDIO_IMAGE_MAX_W }
+    if th < 1u32 { th = 1u32 }
+    if th > STUDIO_IMAGE_MAX_H { th = STUDIO_IMAGE_MAX_H }
+    try {
+        image.resize(img, tw, th)?
+    } catch {
+        image.Error.Malformed => img
+        image.Error.Unsupported => img
+        image.Error.PixelLimit { .. } => img
+    }
+}
+
+priv fn load_static_preview_file(
+    mut p: StudioPreview,
+    mut sh: ui.Window,
+    path: str,
+) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !fs_is_regular_file_within(path, PREVIEW_MAX_IMAGE_BYTES) {
+        return clear_preview_texture(mut p, mut sh)
+    }
+    let raw = std.sys.Fs.read(path) ?? []
+    let decoded = decode_preview_image_bytes(raw.view_of())
+    let .Some(img) = decoded else {
+        return clear_preview_texture(mut p, mut sh)
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        return clear_preview_texture(mut p, mut sh)
+    }
+    let bounded = resize_preview_image_bounded(move img)
+    upload_or_replace_preview(mut p, mut sh, bounded.pixels.view_of(), bounded.w.to_u64(), bounded.h.to_u64())
+}
+
+priv fn render_custom_wgsl_cpu_fallback(
+    path: str,
+    width: u64,
+    height: u64,
+    time_sec: f32,
+    speed: f32,
+) -> Vec<u8> needs { std.sys.Fs } {
+    if !fs_is_regular_file_within(path, PREVIEW_MAX_WGSL_BYTES) { return [] }
+    let src = std.sys.Fs.read_text(path) ?? ""
+    if src.is_empty() { return [] }
+    try {
+        let sh = shader.load_source(path, src)?
+        let vals = shader.default_values(sh.schema)
+        for i in 0..vals.len() {
+            let pname = bloodpaper.core.ascii_lower(sh.schema.params[i].name)
+            if pname.contains("speed") || pname.contains("time_scale") {
+                vals[i].f0 = vals[i].f0 * speed
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+        sh.render_cpu(vals, width, height, time_sec, mut out)?
+        out
+    } catch {
+        shader.Error { .. } => []
+    }
+}
+
+priv fn ensure_compiled_preview_shader(
+    mut p: StudioPreview,
+    item: bloodpaper.core.WallpaperItem,
+    clamped_speed: f32,
+    speed_changed: bool,
+) -> bool needs { std.sys.Fs } {
+    if p.cached_shader_id == item.id && !speed_changed {
+        return !p.cached_shader_src.is_empty()
+    }
+    let os_tag = std.os.target_os()
+    let compiled = if item.is_builtin {
+        try {
+            Option<bloodpaper.core.MetalShaderPayload>.Some(
+                bloodpaper.core.compile_library_shader_for_os_with_speed(item.entry_path, os_tag, clamped_speed)?
+            )
+        } catch {
+            shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+        }
+    } else {
+        let src = if fs_is_regular_file_within(item.entry_path, PREVIEW_MAX_WGSL_BYTES) {
+            std.sys.Fs.read_text(item.entry_path) ?? ""
+        } else {
+            ""
+        }
+        if src.is_empty() {
+            Option<bloodpaper.core.MetalShaderPayload>.None
+        } else {
+            try {
+                Option<bloodpaper.core.MetalShaderPayload>.Some(
+                    bloodpaper.core.compile_custom_shader_for_os_with_speed(item.entry_path, src, os_tag, clamped_speed)?
+                )
+            } catch {
+                shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+            }
+        }
+    }
+    p.cached_speed = clamped_speed
+    if compiled is .Some(payload) {
+        let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
+        if !shader_src.is_empty() {
+            p.cached_shader_id = item.id.clone()
+            p.cached_shader_src = shader_src
+            p.cached_params = payload.params_bytes
+            return true
+        }
+    }
+    p.cached_shader_id = ""
+    p.cached_shader_src = ""
+    p.cached_params = []
+    false
+}
+
+/// Step the live STUDIO preview after the initial window frame has been presented.
+/// Returns `true` when the preview texture or luminance changed and the scene should invalidate.
+pub fn step_studio_preview(
+    mut p: StudioPreview,
+    mut sh: ui.Window,
+    item: bloodpaper.core.WallpaperItem,
+    host_caps: u64,
+    render_scale: f32,
+    speed: f32,
+    paused: bool,
+    cache_dir: str,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, bloodpaper.host.WallpaperHost } {
+    let item_changed = p.active_item_id != item.id
+    let clamped_speed = std.num.clamp(speed, 0.25, 2.0)
+    let clamped_rs = gui_clamp_render_scale(render_scale)
+
+    if !preview_item_is_shader(item) {
+        if !item_changed && p.has_first_frame {
+            return false
+        }
+        p.active_item_id = item.id.clone()
+        p.cached_shader_id = ""
+        p.cached_shader_src = ""
+        p.cached_params = []
+        p.has_first_frame = true
+        p.gpu_failed = false
+        p.static_only = false
+        p.tick = 0u64
+
+        if item.wallpaper_type is .Image {
+            let img_path = if !item.entry_path.is_empty() { item.entry_path.clone() } else { item.preview_path.clone() }
+            return load_static_preview_file(mut p, mut sh, img_path)
+        }
+        if !item.preview_path.is_empty() {
+            return load_static_preview_file(mut p, mut sh, item.preview_path)
+        }
+        return clear_preview_texture(mut p, mut sh)
+    }
+
+    let speed_diff = clamped_speed - p.cached_speed
+    let speed_changed = speed_diff > 0.001 || speed_diff < -0.001
+    let rs_diff = clamped_rs - p.last_render_scale
+    let rs_changed = rs_diff > 0.001 || rs_diff < -0.001
+
+    if item_changed {
+        p.active_item_id = item.id.clone()
+        p.has_first_frame = false
+        p.gpu_failed = false
+        p.static_only = false
+        p.tick = 0u64
+        p.time_sec = 2.0
+        p.last_render_ns = 0u64
+        p.last_render_dur_ns = 0u64
+    } else if speed_changed || rs_changed {
+        p.gpu_failed = false
+    }
+
+    let has_shader = ensure_compiled_preview_shader(mut p, item, clamped_speed, speed_changed)
+    if !has_shader {
+        p.has_first_frame = true
+        p.last_render_scale = clamped_rs
+        return clear_preview_texture(mut p, mut sh)
+    }
+
+    p.tick += 1u64
+    let force_frame = !p.has_first_frame || item_changed || speed_changed || rs_changed
+    let has_gpu = gui_has_cap(host_caps, GUI_CAP_OFFSCREEN_GPU) && !p.gpu_failed
+    let now_ns = std.sys.Clock.now()
+
+    if !force_frame {
+        if paused || !has_gpu || p.static_only {
+            return false
+        }
+        // Time-gate live GPU updates using monotonic clock so mouse/UI events never flood GPU or accelerate animation.
+        let min_gap = if p.last_render_dur_ns * 2u64 > PREVIEW_MIN_INTERVAL_NS {
+            p.last_render_dur_ns * 2u64
+        } else {
+            PREVIEW_MIN_INTERVAL_NS
+        }
+        if p.last_render_ns > 0u64 && now_ns >= p.last_render_ns && (now_ns - p.last_render_ns) < min_gap {
+            return false
+        }
+        let dt_sec = if p.last_render_ns > 0u64 && now_ns > p.last_render_ns {
+            std.num.clamp((now_ns - p.last_render_ns).to_f32() / 1000000000.0, 0.016, 0.12)
+        } else {
+            0.05
+        }
+        p.time_sec += dt_sec * clamped_speed
+    }
+    p.last_render_scale = clamped_rs
+
+    if has_gpu && !cache_dir.is_empty() {
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all(cache_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if dir_ok {
+            let (pw, ph) = preview_dimensions(clamped_rs)
+            let tmp_png = std.path.join(cache_dir, studio_preview_temp_filename(p.instance_nonce))
+            // Refuse to overwrite or follow a pre-existing symlink.
+            let target_safe = if std.sys.Fs.exists(tmp_png) ?? false {
+                fs_is_regular_file_within(tmp_png, PREVIEW_MAX_IMAGE_BYTES)
+            } else {
+                true
+            }
+            if target_safe {
+                let t0 = std.sys.Clock.now()
+                let rc = bloodpaper.host.WallpaperHost.render_shader_png(
+                    p.cached_shader_src,
+                    p.cached_params.view_of(),
+                    pw.to_i32(),
+                    ph.to_i32(),
+                    p.time_sec,
+                    tmp_png,
+                )
+                let t1 = std.sys.Clock.now()
+                let dur = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                p.last_render_ns = t1
+                p.last_render_dur_ns = dur
+                if dur > PREVIEW_SLOW_RENDER_NS {
+                    // On slow offscreen backends (e.g. one-shot D3D11/WARP), keep crisp static frame until param/item changes.
+                    p.static_only = true
+                }
+                if rc == GUI_BP_OK && fs_is_regular_file_within(tmp_png, PREVIEW_MAX_IMAGE_BYTES) {
+                    let png_bytes = std.sys.Fs.read(tmp_png) ?? []
+                    let decoded = decode_preview_image_bytes(png_bytes.view_of())
+                    if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
+                        if upload_or_replace_preview(mut p, mut sh, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        // Stop retrying offscreen GPU render on every tick until item/speed/scale changes.
+        p.gpu_failed = true
+    }
+
+    // Careful one-shot CPU fallback at 256x144 when offscreen GPU rendering is unavailable or failed.
+    if !p.has_first_frame || item_changed || speed_changed {
+        let px = if item.is_builtin {
+            try {
+                bloodpaper.core.render_shader_thumbnail(item.entry_path, STUDIO_CPU_FALLBACK_W, STUDIO_CPU_FALLBACK_H, p.time_sec)?
+            } catch {
+                shader.Error { .. } => []
+            }
+        } else {
+            render_custom_wgsl_cpu_fallback(item.entry_path, STUDIO_CPU_FALLBACK_W, STUDIO_CPU_FALLBACK_H, p.time_sec, clamped_speed)
+        }
+        p.has_first_frame = true
+        if px.len() == STUDIO_CPU_FALLBACK_W * STUDIO_CPU_FALLBACK_H * 4u64 {
+            return upload_or_replace_preview(mut p, mut sh, px.view_of(), STUDIO_CPU_FALLBACK_W, STUDIO_CPU_FALLBACK_H)
+        }
+        return clear_preview_texture(mut p, mut sh)
+    }
+
+    false
+}
+
+/// Release the live STUDIO preview GPU texture and remove the temporary PNG file from `cache_dir`.
+pub fn release_studio_preview(
+    mut p: StudioPreview,
+    mut sh: ui.Window,
+    cache_dir: str,
+) needs { ui.WindowHost, std.sys.Fs } {
+    if !ui.ImageId.is_none(p.image_id) {
+        sh.release_image(p.image_id)
+        p.image_id = ui.ImageId.none()
+    }
+    p.width = 0u64
+    p.height = 0u64
+    p.luma = 0.25
+    p.active_item_id = ""
+    p.cached_shader_id = ""
+    p.cached_shader_src = ""
+    p.cached_params = []
+    p.cached_speed = 1.0
+    p.last_render_scale = 0.75
+    p.time_sec = 2.0
+    p.tick = 0u64
+    p.has_first_frame = false
+    p.gpu_failed = false
+    p.static_only = false
+    p.last_render_ns = 0u64
+    p.last_render_dur_ns = 0u64
+
+    if !cache_dir.is_empty() {
+        let tmp_png = std.path.join(cache_dir, studio_preview_temp_filename(p.instance_nonce))
+        if fs_is_regular_file_within(tmp_png, PREVIEW_MAX_IMAGE_BYTES) {
+            let removed = try {
+                std.sys.Fs.remove(tmp_png)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = removed
+        }
+    }
+}
