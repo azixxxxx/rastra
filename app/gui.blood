@@ -1324,24 +1324,31 @@ pub fn gui_update_live_params(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, 
     let req = gui_build_set_params_request(id, active_target, s.cfg, s.render_scale, s.shader_speed)
     let resp = gui_ipc_send_raw(s.socket_path, req)
     if resp.ok {
+        s.status_is_error = false
         s.status = "Updated live params (scale=${s.render_scale})"
     } else if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
         s.daemon_running = false
+        s.status_is_error = true
         s.status = "Daemon disconnected"
     } else {
+        s.status_is_error = true
         s.status = "set_params failed (${resp.error_code})"
     }
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
     let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch {
-        std.sys.IoError { .. } => { s.status.push(" (config save failed)") }
+        std.sys.IoError { .. } => {
+            s.status_is_error = true
+            s.status.push(" (config save failed)")
+        }
     }
 }
 
 /// Toggle daemon pause over IPC.
 pub fn gui_toggle_pause(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
     if s.direct_pid > 0 {
+        s.status_is_error = true
         s.status = "Pause requires daemon mode"
         return
     }
@@ -1352,8 +1359,10 @@ pub fn gui_toggle_pause(mut s: GuiState) needs { bloodpaper.host.WallpaperHost }
     let resp = gui_ipc_send_raw(s.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id, cmd: "pause", paused: next_paused })
     if resp.ok {
         s.daemon_paused = next_paused
+        s.status_is_error = false
         s.status = if next_paused { "Daemon paused" } else { "Daemon resumed" }
     } else {
+        s.status_is_error = true
         s.status = "Pause failed (${resp.error_code})"
     }
 }
@@ -1367,13 +1376,16 @@ pub fn gui_stop_daemon(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } 
             s.direct_pid = 0
             s.daemon_running = false
             s.daemon_paused = false
+            s.status_is_error = false
             s.status = "Stopped direct wallpaper (PID $pid)"
         } else {
+            s.status_is_error = true
             s.status = "Stop failed (code $rc)"
         }
         return
     }
     if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
+        s.status_is_error = false
         s.status = "No wallpaper process is running"
         return
     }
@@ -1383,12 +1395,15 @@ pub fn gui_stop_daemon(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } 
     if resp.ok {
         s.daemon_running = false
         s.daemon_paused = false
+        s.status_is_error = false
         s.status = "Stopped wallpaper daemon"
     } else if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
         s.daemon_running = false
         s.daemon_paused = false
+        s.status_is_error = false
         s.status = "No running wallpaper daemon"
     } else {
+        s.status_is_error = true
         s.status = "Stop failed (${resp.error_code}): ${resp.error_msg}"
     }
 }

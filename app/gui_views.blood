@@ -827,33 +827,44 @@ priv fn draw_studio_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette,
             draw_architectural_backdrop(mut v, "studio_backdrop", vw, vh, pal, s.ui_scale, s.fx_mode, false)
         }
 
-        // Layer 1: Local smooth quarter-ellipse radial scrim behind bottom-left Swiss index only
-        // (zero box edges, zero horizontal band, 36 triangles <= CTX_TRIS=128).
+        // Layer 1: Ultra-smooth multi-ring cubic-eased scrim behind bottom-left Swiss index only
+        // (zero Mach-band edge, zero box/horizontal line, 56 triangles <= CTX_TRIS=128).
         v.col("studio_scrim_wrap", ui.Box { w: .Fill, h: .Fill, align: .Start, style: pass_st }) { mut v =>
             v.space()
-            let sw: f32 = 520.0
-            let sh: f32 = 300.0
+            let sw: f32 = 700.0
+            let sh: f32 = 380.0
             v.canvas_static_styled("studio_local_scrim", ui.Size { w: sw, h: sh }, pass_st) { mut c =>
-                let dense = pal.scrim_dark
-                let mid = ui.Color.with_alpha(pal.scrim_dark, pal.scrim_dark.a * 0.62)
-                let zero = ui.Color.with_alpha(pal.scrim_dark, 0.0)
+                let peak = if pal.is_dark { pal.scrim_dark.a * 0.85 } else { pal.scrim_dark.a * 0.84 }
+                let c_0 = ui.Color.with_alpha(pal.scrim_dark, peak)
+                let c_1 = ui.Color.with_alpha(pal.scrim_dark, peak * 0.72)
+                let c_2 = ui.Color.with_alpha(pal.scrim_dark, peak * 0.30)
+                let c_3 = ui.Color.with_alpha(pal.scrim_dark, peak * 0.06)
+                let c_4 = ui.Color.with_alpha(pal.scrim_dark, 0.0)
                 let origin = ui.canvas.Pt.new(0.0, sh)
-                let segs: u64 = 12u64
+                let segs: u64 = 8u64
                 let pi_half: f32 = 1.5707963
                 for i in 0..segs {
                     let a0 = (i.to_f32() / segs.to_f32()) * pi_half
                     let a1 = ((i + 1u64).to_f32() / segs.to_f32()) * pi_half
-                    let c0 = std.f32.cos(a0)
-                    let s0 = std.f32.sin(a0)
-                    let c1 = std.f32.cos(a1)
-                    let s1 = std.f32.sin(a1)
-                    let m0 = ui.canvas.Pt.new(c0 * sw * 0.56, sh - s0 * sh * 0.56)
-                    let m1 = ui.canvas.Pt.new(c1 * sw * 0.56, sh - s1 * sh * 0.56)
-                    let o0 = ui.canvas.Pt.new(c0 * sw, sh - s0 * sh)
-                    let o1 = ui.canvas.Pt.new(c1 * sw, sh - s1 * sh)
-                    c.tri(origin, m0, m1, dense, mid, mid, 0u32)
-                    c.tri(m0, o0, o1, mid, zero, zero, 0u32)
-                    c.tri(m0, o1, m1, mid, zero, mid, 0u32)
+                    let ca0 = std.f32.cos(a0)
+                    let sa0 = std.f32.sin(a0)
+                    let ca1 = std.f32.cos(a1)
+                    let sa1 = std.f32.sin(a1)
+                    let p1a = ui.canvas.Pt.new(ca0 * sw * 0.42, sh - sa0 * sh * 0.42)
+                    let p1b = ui.canvas.Pt.new(ca1 * sw * 0.42, sh - sa1 * sh * 0.42)
+                    let p2a = ui.canvas.Pt.new(ca0 * sw * 0.66, sh - sa0 * sh * 0.66)
+                    let p2b = ui.canvas.Pt.new(ca1 * sw * 0.66, sh - sa1 * sh * 0.66)
+                    let p3a = ui.canvas.Pt.new(ca0 * sw * 0.85, sh - sa0 * sh * 0.85)
+                    let p3b = ui.canvas.Pt.new(ca1 * sw * 0.85, sh - sa1 * sh * 0.85)
+                    let p4a = ui.canvas.Pt.new(ca0 * sw, sh - sa0 * sh)
+                    let p4b = ui.canvas.Pt.new(ca1 * sw, sh - sa1 * sh)
+                    c.tri(origin, p1a, p1b, c_0, c_1, c_1, 0u32)
+                    c.tri(p1a, p2a, p2b, c_1, c_2, c_2, 0u32)
+                    c.tri(p1a, p2b, p1b, c_1, c_2, c_1, 0u32)
+                    c.tri(p2a, p3a, p3b, c_2, c_3, c_3, 0u32)
+                    c.tri(p2a, p3b, p2b, c_2, c_3, c_2, 0u32)
+                    c.tri(p3a, p4a, p4b, c_3, c_4, c_4, 0u32)
+                    c.tri(p3a, p4b, p3b, c_3, c_4, c_3, 0u32)
                 }
             }
         }
@@ -1524,9 +1535,9 @@ priv fn draw_themes_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette)
                     v.text("th_auto_lbl", "AUTO ADAPT TO WALLPAPER:", lbl_st)
                     v.space()
                     v.row("th_auto_seg", ui.Box { w: .Fixed(98.0), h: .Fixed(24.0), style: seg_frame_st }) { mut v =>
-                        draw_sharp_seg_option(mut v, "aa_on", "ON", s.cfg.theme_auto_adapt, pal, move GuiMsg.SetAutoAdapt(true))
+                        draw_sharp_seg_option(mut v, "aa_on", "ON", eff_auto, pal, move GuiMsg.SetAutoAdapt(true))
                         v.rect("aa_dv", ui.Box { w: .Fixed(lw), h: .Fill, style: rule_st })
-                        draw_sharp_seg_option(mut v, "aa_off", "OFF", !s.cfg.theme_auto_adapt, pal, move GuiMsg.SetAutoAdapt(false))
+                        draw_sharp_seg_option(mut v, "aa_off", "OFF", !eff_auto, pal, move GuiMsg.SetAutoAdapt(false))
                     }
                 }
             }
