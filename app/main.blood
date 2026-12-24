@@ -949,7 +949,7 @@ priv fn cmd_catalog(as_json: bool) -> u8 needs { std.sys.Stdio } {
     if as_json {
         print_out("${std.json.encode<Vec<bloodpaper.core.CatalogEntry>>(entries)}\n")
     } else {
-        print_out(bloodpaper.core.format_catalog_table(entries))
+        print_out("${bloodpaper.core.format_catalog_table(entries)}\n")
     }
     0u8
 }

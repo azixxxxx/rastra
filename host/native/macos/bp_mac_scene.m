@@ -117,7 +117,7 @@ static const char *bp_scene_msl =
     "vertex VOut scene_vs(uint i [[vertex_id]], constant Layer &l [[buffer(0)]]) {\n"
     " float2 corners[6]={float2(-1,-1),float2(1,-1),float2(1,1),float2(-1,-1),float2(1,1),float2(-1,1)};\n"
     " float2 p=(corners[i]+1.0)*0.5; VOut o;\n"
-    " o.pos=float4(l.rect.xy+((p*2.0)-1.0)*l.rect.zw,0,1); o.uv=p; return o; }\n"
+    " o.pos=float4(l.rect.xy+((p*2.0)-1.0)*l.rect.zw,0,1); o.uv=float2(p.x,1.0-p.y); return o; }\n"
     "fragment float4 scene_fs(VOut in [[stage_in]], constant Layer &l [[buffer(0)]], texture2d<float> tx [[texture(0)]], sampler sm [[sampler(0)]]) {\n"
     " float4 c=tx.sample(sm,in.uv); return float4(c.rgb*l.color.rgb,c.a*l.color.a); }\n";
 
@@ -125,7 +125,7 @@ static id<MTLRenderPipelineState> bp_scene_pso(BpMacScene *scene, id<MTLLibrary>
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = [lib newFunctionWithName:@"scene_vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"scene_fs"];
     pd.colorAttachments[0].pixelFormat = format; pd.colorAttachments[0].blendingEnabled = YES;
-    pd.colorAttachments[0].sourceRGBBlendFactor = additive ? MTLBlendFactorOne : MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = additive ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
     pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
