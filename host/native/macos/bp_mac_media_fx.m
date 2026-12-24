@@ -94,8 +94,6 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
         if (size.width != bounds.size.width * scale || size.height != bounds.size.height * scale) {
             self.metalLayer.drawableSize = CGSizeMake(fmax(1, round(bounds.size.width * scale)), fmax(1, round(bounds.size.height * scale)));
         }
-        id<CAMetalDrawable> drawable = self.metalLayer.nextDrawable;
-        if (!drawable) return;
         id<MTLTexture> source = nil;
         id cvHold = nil;
         if (self.videoMode) {
@@ -117,7 +115,10 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
             source = CVMetalTextureGetTexture(cvTex);
             cvHold = CFBridgingRelease(cvTex);
             if (!source) return;
-        } else {
+        }
+        id<CAMetalDrawable> drawable = self.metalLayer.nextDrawable;
+        if (!drawable) return;
+        if (!self.videoMode) {
             source = [self ensureImageTexture:drawable.texture];
             if (!source) return;
         }

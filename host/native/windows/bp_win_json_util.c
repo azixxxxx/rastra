@@ -149,8 +149,13 @@ static uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bo
 
 static float bp_fx_number(const char *json, const char *key, float fallback, bool *found) {
     const char *p = bp_json_value(json, key);
-    *found = p != NULL;
-    return p ? (float)strtod(p, NULL) : fallback;
+    if (!p) { *found = false; return fallback; }
+    while (isspace((unsigned char)*p)) p++;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || !bp_json_delim(*end) || !isfinite(v)) { *found = false; return fallback; }
+    *found = true;
+    return (float)v;
 }
 
 static float bp_fx_clampf(float v, float lo, float hi, float def) {

@@ -1,8 +1,10 @@
 #include "bp_win_internal.h"
 #include <math.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wincodec.h>
 
 typedef struct BpFxFrame { float res_x, res_y, time, dt, mouse_x, mouse_y, speed, pad; } BpFxFrame;
 _Static_assert(sizeof(BpFxFrame) == 32, "FX Frame must be 32 bytes");
@@ -203,6 +205,63 @@ static HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
     return hr;
 }
 
+static BpErr bp_win_write_png_atomic(const uint8_t *rgba, int32_t width, int32_t height, const char *out_png_path) {
+    size_t row = (size_t)width * 4u, bytes = row * (size_t)height;
+    HRESULT ci = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool uninit = SUCCEEDED(ci);
+    if (FAILED(ci) && ci != RPC_E_CHANGED_MODE) return BP_ERR_IO;
+    IWICImagingFactory *fac = NULL; IStream *mem = NULL;
+    IWICBitmapEncoder *enc = NULL; IWICBitmapFrameEncode *fr = NULL;
+    BpErr err = BP_ERR_IO;
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&fac);
+    if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(NULL, TRUE, &mem);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Initialize(enc, mem, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_CreateNewFrame(enc, &fr, NULL);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Initialize(fr, NULL);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetSize(fr, (UINT)width, (UINT)height);
+    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppRGBA;
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(fr, &pf);
+    uint8_t *conv = NULL; const uint8_t *src = rgba;
+    if (SUCCEEDED(hr) && IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA)) {
+        conv = (uint8_t *)malloc(bytes);
+        if (!conv) { hr = E_OUTOFMEMORY; err = BP_ERR_INTERNAL; }
+        else { for (size_t i = 0; i < bytes; i += 4u) { conv[i] = rgba[i+2]; conv[i+1] = rgba[i+1]; conv[i+2] = rgba[i]; conv[i+3] = rgba[i+3]; } src = conv; }
+    }
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_WritePixels(fr, (UINT)height, (UINT)row, (UINT)bytes, (BYTE *)src);
+    free(conv);
+    if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Commit(fr);
+    if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Commit(enc);
+    STATSTG st = {0}; HGLOBAL hg = NULL;
+    if (SUCCEEDED(hr)) hr = IStream_Stat(mem, &st, STATFLAG_NONAME);
+    if (SUCCEEDED(hr)) hr = GetHGlobalFromStream(mem, &hg);
+    if (SUCCEEDED(hr) && hg && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart <= 256ULL * 1024ULL * 1024ULL) {
+        size_t n = strlen(out_png_path); char *tmp = (char *)malloc(n + 64);
+        wchar_t *a = NULL, *b = bp_win_utf8_to_wide(out_png_path);
+        if (tmp && b) {
+            LONG seq = InterlockedIncrement(&g_fx_tmp_seq);
+            snprintf(tmp, n + 64, "%s.%lu.%llu.%ld.tmp", out_png_path, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64(), (long)seq);
+            a = bp_win_utf8_to_wide(tmp);
+            HANDLE h = a ? CreateFileW(a, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
+            void *ptr = h != INVALID_HANDLE_VALUE ? GlobalLock(hg) : NULL;
+            if (ptr) {
+                DWORD total = (DWORD)st.cbSize.QuadPart, off = 0, w = 0; bool wok = true;
+                while (off < total) { if (!WriteFile(h, (const uint8_t *)ptr + off, total - off, &w, NULL) || !w) { wok = false; break; } off += w; }
+                GlobalUnlock(hg); CloseHandle(h); h = INVALID_HANDLE_VALUE;
+                if (wok && MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) err = BP_OK;
+                else DeleteFileW(a);
+            } else if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); DeleteFileW(a); }
+        }
+        free(a); free(b); free(tmp);
+    }
+    if (fr) IWICBitmapFrameEncode_Release(fr);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (mem) IStream_Release(mem);
+    if (fac) IWICImagingFactory_Release(fac);
+    if (uninit) CoUninitialize();
+    return err;
+}
+
 BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t width, int32_t height,
     const char *fx_src, size_t fx_len, const uint8_t *fx_params, size_t fx_params_len, float time_sec, const char *out_png_path) {
     if (!rgba || !out_png_path || !out_png_path[0] || (!fx_src && fx_len) || width <= 0 || height <= 0 ||
@@ -210,7 +269,7 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
     size_t row = (size_t)width * 4u;
     if ((size_t)height > SIZE_MAX / row || rgba_len < row * (size_t)height || row * (size_t)height > 256u * 1024u * 1024u) return BP_ERR_INVALID_ARG;
-    if (!fx_len || !fx_params) return bp_win_write_png_rgba(rgba, width, height, out_png_path) ? BP_OK : BP_ERR_IO;
+    if (!fx_len) return bp_win_write_png_atomic(rgba, width, height, out_png_path);
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     if (FAILED(bp_fx_device(&dev, &ctx))) return BP_ERR_DEVICE_LOST;
     BpWinDisplay d = {0}; d.device = dev; d.context = ctx; d.width = (UINT)width; d.height = (UINT)height;
@@ -243,27 +302,7 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
             } else err = BP_ERR_IO;
         } else err = BP_ERR_IO;
     } else if (err == BP_OK) err = bp_fx_hr(hr);
-    if (err == BP_OK) {
-        size_t n = strlen(out_png_path); char *tmp = malloc(n + 64);
-        if (!tmp) err = BP_ERR_INTERNAL;
-        else {
-            LONG seq = InterlockedIncrement(&g_fx_tmp_seq);
-            snprintf(tmp, n + 64, "%s.%lu.%llu.%ld.tmp", out_png_path, (unsigned long)GetCurrentProcessId(),
-                (unsigned long long)GetTickCount64(), (long)seq);
-            wchar_t *a = bp_win_utf8_to_wide(tmp), *b = bp_win_utf8_to_wide(out_png_path);
-            HANDLE h = a ? CreateFileW(a, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
-            if (h == INVALID_HANDLE_VALUE || !b) err = BP_ERR_IO;
-            else {
-                CloseHandle(h);
-                if (!bp_win_write_png_rgba(pixels, width, height, tmp) ||
-                    !MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    DeleteFileW(a);
-                    err = BP_ERR_IO;
-                }
-            }
-            free(a); free(b); free(tmp);
-        }
-    }
+    if (err == BP_OK) err = bp_win_write_png_atomic(pixels, width, height, out_png_path);
     free(pixels); bp_win_fx_clear(&d);
     if (d.rtv) ID3D11RenderTargetView_Release(d.rtv);
     if (d.fx_rt) ID3D11RenderTargetView_Release(d.fx_rt);

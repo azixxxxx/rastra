@@ -310,10 +310,11 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
             if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty && !bp_win_fx_has_grain(d->fx)) continue;
             uint64_t render_start = bp_win_now_us();
             BpErr draw = BP_OK;
+            bool video_drawn = false;
             if (daemon->mode == BP_MODE_SHADER && d->shader) draw = bp_win_shader_draw(d->shader, time_sec);
-            else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media, time_sec); }
+            else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media, time_sec, &video_drawn); }
             else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
-            if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || (d->media && bp_win_media_frame_server(d->media)))) draw = bp_win_display_present(d);
+            if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || video_drawn)) draw = bp_win_display_present(d);
             if (draw == BP_OK && daemon->mode == BP_MODE_IMAGE) d->image_dirty = false;
             daemon->render_us += bp_win_now_us() - render_start;
             daemon->frames++;

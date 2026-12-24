@@ -262,7 +262,7 @@ BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool 
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused);
 BpErr bp_win_media_update_layout(BpWinMediaRenderer *renderer, int32_t scale_mode);
 bool bp_win_media_frame_server(const BpWinMediaRenderer *renderer);
-BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec);
+BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec, bool *out_drawn);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
 void bp_win_media_bind_root(BpWinMediaRenderer *renderer);

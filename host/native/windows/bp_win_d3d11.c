@@ -232,7 +232,7 @@ BpErr bp_win_image_draw(BpWinDisplay *display) {
 
 BpErr bp_win_display_tick(BpWinDisplay *display, float time_sec) {
     if (!display) return BP_ERR_INVALID_ARG;
-    if (display->media) return bp_win_media_draw(display->media, time_sec);
+    if (display->media) return bp_win_media_draw(display->media, time_sec, NULL);
     if (display->shader) return bp_win_shader_draw(display->shader, time_sec);
     if (display->image) return bp_win_image_draw(display);
     return BP_OK;

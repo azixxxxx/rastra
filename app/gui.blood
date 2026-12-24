@@ -988,7 +988,8 @@ pub fn gui_fx_config(s: GuiState) -> bloodpaper.core.FxConfig {
     let chroma_v = if clean { 0.0 } else { s.fx_chroma }
     let grain_v = if clean { 0.0 } else { s.fx_grain / 40.0 }
     let split_v = if clean { 0.0 } else { s.fx_split }
-    build_fx_config(mode_s, s.fx_density, s.fx_scale, s.fx_bayer, s.fx_palette, crt_v, chroma_v, grain_v, split_v)
+    let pal_v = if clean { 0.0 } else { s.fx_palette }
+    build_fx_config(mode_s, s.fx_density, s.fx_scale, s.fx_bayer, pal_v, crt_v, chroma_v, grain_v, split_v)
 }
 
 pub fn gui_fx_json(s: GuiState) -> str {

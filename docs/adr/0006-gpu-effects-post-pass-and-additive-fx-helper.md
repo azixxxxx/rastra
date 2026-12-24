@@ -34,7 +34,7 @@ Bindings are identical on both targets: `Frame` (`resolution.xy, time, dt, mouse
 - **Bayer Dither**: exact 8x8 ordered matrix (`FX_BAYER8[64]`) strided by `8 / bayer_size` so 2x2, 4x4, and 8x8 thresholds are exact normalized values; quantization levels from `density`; nearest-color palette mapping.
 - **Retro Quantize**: 4-step posterize for `Original`; nearest-color mapping for `1-bit`, `GameBoy` (`#0f380f/#306230/#8bac0f/#9bbc0f`), `CGA` (cyan/magenta/white/black), and authentic 16-color `PICO-8`.
 - **Post-FX stack**: radial chromatic RGB offset, CRT barrel curvature + scanlines + phosphor triad mask + vignette, deterministic 24 fps film grain hash from `Frame.time`, contrast around `0.5`, tint modulation. Composable over any primary mode or standalone (`primary_mode == 0`).
-- **A/B split wipe**: `split_enabled >= 0.5` shows raw `source_tex` for `uv.x < split_pos`, FX output for `uv.x >= split_pos`, and a crisp white divider when `abs(uv.x - split_pos) * resolution.x < 1.0`.
+- **A/B split wipe**: `split_enabled >= 0.5` shows raw `source_tex` for `uv.x < split_pos`, FX output for `uv.x >= split_pos`, and a crisp 1px white divider when `(uint)floor(uv.x * f.resolution.x) == (uint)floor(clamp(split_pos, 0.0, 0.9999) * f.resolution.x)`.
 
 ### 3. `bp-ipc v1` Additive FX Extension (`core/ipc.blood`)
 
