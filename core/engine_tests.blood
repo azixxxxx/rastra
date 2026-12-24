@@ -59,6 +59,17 @@ test "config JSON roundtrip and pause policy" {
         assert loaded.custom_dirs.len() == 1u64
         assert loaded.theme_id == "celadon_sage"
         assert loaded.theme_auto_adapt
+
+        let win_path = config_path_for(2u8, "/winhome", "")
+        save_config(win_path, cfg)?
+        let win_loaded = load_config(win_path)
+        assert win_loaded.active_id == "shader:liquid_metal"
+        assert win_loaded.theme_id == "celadon_sage"
+
+        let appdata_path = config_path_for(2u8, "/winhome", "/winappdata")
+        save_config(appdata_path, cfg)?
+        let appdata_loaded = load_config(appdata_path)
+        assert appdata_loaded.active_id == "shader:liquid_metal"
     }
 
     let c = WallpaperConfig {}

@@ -10,7 +10,7 @@ Bloodpaper fuses **Swiss / Bauhaus Architectural Modernism** with **Morning-Dew 
 2. **Strict `0px` Architectural Geometry (`CornerShape.Sharp`)**: Zero pills, zero capsules, zero circular buttons, zero rounded card corners (`radius: 0.0`, `corners: ui.CornerShape.Sharp`). Every floating command blade, effects slab, masonry tile, button, segmented toggle, slider thumb, and status marker uses sharp 90-degree Bauhaus geometry.
 3. **Drafting Registration & Hairlines**: Floating glass slabs carry delicate `1px` borders snapped to physical pixels and minimal `+` drafting corner registration ticks drawn via `View.canvas`. Dividers are `1px` hairlines, never heavy card-in-card nesting.
 4. **Grainy Morning-Dew Liquid Glass**: Every floating surface uses a 3-layer GPU recipe built directly on Blood `pkg/ui`:
-   - Layer 1 (Backdrop Blur): `overlay: true`, `glass: ui.Glass.Surface`, `frost: 16.0..24.0` (consistent budget on Metal & D3D12).
+   - Layer 1 (Backdrop Blur): `overlay: true`, `blocks_input: false`, `glass: ui.Glass.Surface`, `frost: 0.84..0.85` (`pkg/ui` backdrop blur opacity `0.0..1.0`, consistent budget on Metal & D3D12).
    - Layer 2 (Condensation Grain + Hairlines): `View.canvas` subtle `2.5-3.5%` monochrome fine grain + `1px` crisp architectural rules and `+` corner ticks.
    - Layer 3 (Specular Dew Rim): `ui.GlassRim { width: 1.0, glow_spread: 8.0, glow: 0.08, prism: 0.18..0.28, sheen: 0.32, corner: 0.45, wash: 0.10 }`. Keep `prism <= 0.30` so edges read as subtle physical optics, never neon borders.
 5. **Restrained Single Accent Rule**: Each theme permits exactly **one** architectural Bauhaus accent color (`<= 3%` viewport area): active square `5x5px` status dot, active `2px` tab underline, active segmented fill, and `[ APPLY ]` action block.
@@ -41,7 +41,7 @@ Users switch themes instantaneously via the **5 micro-square theme swatches (`10
 ### Adaptive Contrast Guardrail (`AUTO ADAPT TO WALLPAPER`)
 
 - When `theme_auto_adapt == true`: compute average luminance `L` (8x8 downsampled thumbnail/frame proxy with hysteresis `0.48 / 0.56`). If `L <= 0.48`, switch glass polarity to `twilight_slate` while preserving the user's chosen accent if desired; if `L >= 0.56`, switch to the user's chosen light pastel theme (`morning_mist` / `limestone_braun` / `blueprint_fog` / `celadon_sage`).
-- When `theme_auto_adapt == false`: strictly obey the user's selected theme; ensure minimum `>= 7:1` ink-to-glass legibility by modulating `GlassRim.wash` (`0.08..0.16`) and backdrop fill alpha (`0.60..0.78`) when wallpaper luminance opposes the theme polarity.
+- When `theme_auto_adapt == false`: strictly obey the user's selected theme; ensure minimum `>= 7:1` ink-to-glass legibility by modulating `GlassRim.wash` (`0.08..0.16`) and backdrop fill alpha (`0.60..0.78`, stepping up to `0.98` only when extreme opposite-polarity wallpapers require it to preserve `>= 7:1`).
 
 ## 4. Persistent Shell & Three Views
 
@@ -75,7 +75,7 @@ Users switch themes instantaneously via the **5 micro-square theme swatches (`10
 ### View 3: `DISPLAYS` (Displays, Engine & Themes Overlay)
 
 - Centered pair of floating sharp `0px` frosted glass slabs over the live blurred canvas (`gap: 24px`, `+` corner ticks):
-  - **Left Slab (`DISPLAYS / TOPOLOGY`)**: Proportional architectural wireframe of connected monitors (`D1 · MAIN · WxH · ACTIVE`, `D2 · EXT · WxH`), clicking a monitor selects target; segmented sharp toggles for `TARGET: D1 | D2 | ALL`, `FIT: FILL | FIT | STRETCH`, `RENDER SCALE: 0.50 | 0.75 | 1.00`, `FPS: 30 | 60`, `PAUSE FULLSCREEN`, `PAUSE BATTERY`, plus live monospace daemon telemetry (`IPC V2 · RSS MiB · GPU ms`).
+  - **Left Slab (`DISPLAYS / TOPOLOGY`)**: Proportional architectural wireframe of connected monitors (`D1 · MAIN · WxH · ACTIVE`, `D2 · EXT · WxH`), clicking a monitor selects target; segmented sharp toggles for `TARGET: D1 | D2 | ALL`, `FIT: FILL | FIT | STRETCH`, `RENDER SCALE: 0.50 | 0.75 | 1.00`, `FPS: 30 | 60`, `PAUSE FULLSCREEN`, `PAUSE BATTERY`, plus live monospace daemon telemetry (`IPC V1 · RSS MiB · GPU ms`).
   - **Right Slab (`APPEARANCE / THEMES`)**: Vertical stack of all 5 themes, each row showing a 3-swatch miniature Bauhaus square color strip + monospace label (`01 TWILIGHT SLATE` .. `05 CELADON SAGE`), active row framed with `1.5px` accent border and `ACTIVE` tag; footer sharp toggle `AUTO ADAPT TO WALLPAPER: ON | OFF`.
 
 ## 5. Typography, Motion & Cross-OS Parity

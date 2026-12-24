@@ -569,13 +569,30 @@ test "gui view navigation, FX controls, and theme switching update state cleanly
     assert st.fx_density == 96.0
     assert !gui_apply_msg(mut st, .SetFxGrain(24.0))
     assert st.fx_grain == 24.0
+    assert !gui_apply_msg(mut st, .SetRenderScalePreview(0.65))
+    assert st.render_scale > 0.64 && st.render_scale < 0.66
+    assert !gui_apply_msg(mut st, .SetShaderSpeedPreview(1.25))
+    assert st.shader_speed > 1.24 && st.shader_speed < 1.26
+    assert !gui_apply_msg(mut st, .Noop)
     assert !gui_apply_msg(mut st, .SetRenderScaleValue(0.85))
     assert st.render_scale > 0.84 && st.render_scale < 0.86
+    assert st.pending is .UpdateParams
     assert !gui_apply_msg(mut st, .SetShaderSpeedValue(1.5))
     assert st.shader_speed > 1.49 && st.shader_speed < 1.51
     assert !gui_apply_msg(mut st, .ApplyItemDirect(0u64))
     assert st.selected_idx == 0u64
     assert st.pending is .ApplySelected
+
+    // Transient QA theme override changes rendered theme without mutating persisted cfg.
+    st.qa_theme_override = .Some(.CeladonSage)
+    st.qa_override_active = true
+    let (ov_t, ov_auto) = gui_effective_theme_input(st)
+    assert ov_t is .CeladonSage
+    assert !ov_auto
+    assert st.cfg.theme_id == "blueprint_fog"
+    assert !gui_apply_msg(mut st, .SetTheme(.MorningMist))
+    assert !st.qa_override_active
+    assert st.cfg.theme_id == "morning_mist"
 }
 
 test "studio preview switches media types, releases temp PNG, and persists GUI config" {
@@ -586,7 +603,7 @@ test "studio preview switches media types, releases temp PNG, and persists GUI c
         ("BP_GUI_WIDTH", "1120"),
         ("BP_GUI_HEIGHT", "680"),
     ])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), bloodpaper.host.WallpaperHost.Mock, ui.WindowHost } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Clock.Fixed, bloodpaper.host.WallpaperHost.Mock, ui.WindowHost } {
         let ov = read_gui_env_overrides()
         assert ov.has_view && ov.view_name == "library"
         assert ov.has_theme && ov.theme_id == "celadon_sage"
@@ -602,7 +619,7 @@ test "studio preview switches media types, releases temp PNG, and persists GUI c
         }
         let white_png = image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: move px })?
         let live_png_path = std.path.join("/cache", STUDIO_PREVIEW_FILENAME)
-        std.sys.Fs.write(live_png_path, white_png.clone())?
+        std.sys.Fs.write(live_png_path, white_png)?
         std.sys.Fs.write("/img/bright.png", white_png)?
 
         let sh = ui.Window.open(640.0, 360.0, "PreviewTest", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})

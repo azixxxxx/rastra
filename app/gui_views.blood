@@ -15,17 +15,6 @@ priv fn fx_mode_label(m: FxMode) -> str {
     }
 }
 
-priv fn fx_mode_short(m: FxMode) -> str {
-    match m {
-        .None => "NONE"
-        .Ascii => "ASCII"
-        .Halftone => "HALFTONE"
-        .Dither => "DITHER"
-        .Crt => "CRT"
-        .Grain => "GRAIN"
-    }
-}
-
 priv fn item_type_code(wt: bloodpaper.core.WallpaperType) -> str {
     match wt {
         .Shader => "SHDR"
@@ -126,6 +115,7 @@ priv fn lcg_next(seed: u32) -> u32 {
 }
 
 /// Draw crisp 4-corner `+` registration marks around a slab of `(w, h)` plus subtle grain.
+/// Stays strictly within `ui.canvas.CTX_STROKES` (256) with high-contrast halos for `+` ticks.
 priv fn draw_slab_drafting_overlay(
     mut v: ui.View<GuiMsg>,
     key: str,
@@ -139,17 +129,23 @@ priv fn draw_slab_drafting_overlay(
     let total_w = w + pad_out * 2.0
     let total_h = h + pad_out * 2.0
     v.canvas_static_styled(key, ui.Size { w: total_w, h: total_h }, v.style(ui.Style { overlay: true, blocks_input: false })) { mut c =>
-        let tick = 5.0
-        draw_plus_tick(mut c, pad_out, pad_out, tick, lw, pal.tick_ink)
-        draw_plus_tick(mut c, pad_out + w, pad_out, tick, lw, pal.tick_ink)
-        draw_plus_tick(mut c, pad_out, pad_out + h, tick, lw, pal.tick_ink)
-        draw_plus_tick(mut c, pad_out + w, pad_out + h, tick, lw, pal.tick_ink)
+        let tick = 5.5
+        let halo = ui.Color.with_alpha(pal.ground, if pal.is_dark { 0.55 } else { 0.78 })
+        let crisp = ui.Color.with_alpha(pal.ink, if pal.is_dark { 0.72 } else { 0.68 })
+        draw_plus_tick(mut c, pad_out, pad_out, tick + 0.5, lw + 1.2, halo)
+        draw_plus_tick(mut c, pad_out + w, pad_out, tick + 0.5, lw + 1.2, halo)
+        draw_plus_tick(mut c, pad_out, pad_out + h, tick + 0.5, lw + 1.2, halo)
+        draw_plus_tick(mut c, pad_out + w, pad_out + h, tick + 0.5, lw + 1.2, halo)
+        draw_plus_tick(mut c, pad_out, pad_out, tick, lw, crisp)
+        draw_plus_tick(mut c, pad_out + w, pad_out, tick, lw, crisp)
+        draw_plus_tick(mut c, pad_out, pad_out + h, tick, lw, crisp)
+        draw_plus_tick(mut c, pad_out + w, pad_out + h, tick, lw, crisp)
 
-        // Subtle monochrome morning-dew condensation grain (2.5-3.5% opacity).
+        // Subtle monochrome morning-dew condensation grain (2.5-3.5% opacity; <= 90 strokes).
         let grain_st = ui.canvas.StrokeStyle { width: lw, ink: pal.grain_ink }
         let seed: u32 = 17u32
-        let cols: u32 = if w > 500.0 { 16u32 } else { 10u32 }
-        let rows: u32 = if h > 160.0 { 9u32 } else { 3u32 }
+        let cols: u32 = if w > 500.0 { 14u32 } else { 10u32 }
+        let rows: u32 = if h > 160.0 { 8u32 } else { 3u32 }
         for ry in 0..rows {
             for rx in 0..cols {
                 seed = lcg_next(seed)
@@ -247,7 +243,7 @@ priv fn draw_architectural_backdrop(
             v.rect("${key}_mono", ui.Box { w: .Fixed(vw * 0.56), h: .Fixed(vh), style: panel_st })
         }
 
-        // Architectural drafting grid / dot-matrix light shaft echo.
+        // Architectural drafting grid / dot-matrix light shaft echo (strictly <= 220 strokes for CTX_STROKES=256).
         v.canvas_static("${key}_grid", ui.Size { w: vw, h: vh }) { mut c =>
             let line_ink = if blueprint_mode {
                 ui.Color.with_alpha(pal.hairline, 0.55)
@@ -255,49 +251,54 @@ priv fn draw_architectural_backdrop(
                 ui.Color.with_alpha(pal.hairline, if pal.is_dark { 0.30 } else { 0.38 })
             }
             let gst = ui.canvas.StrokeStyle { width: lw, ink: line_ink }
-            let step = if blueprint_mode { 112.0 } else { 220.0 }
-            let x = step
+            let cols_n = if blueprint_mode { 11.0 } else { 6.0 }
+            let rows_n = if blueprint_mode { 7.0 } else { 4.0 }
+            let step_x = if vw / cols_n > 100.0 { vw / cols_n } else { 100.0 }
+            let step_y = if vh / rows_n > 100.0 { vh / rows_n } else { 100.0 }
+            let x = step_x
             while x < vw {
                 c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, vh), gst)
-                x += step
+                x += step_x
             }
-            let y = step
+            let y = step_y
             while y < vh {
                 c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(vw, y), gst)
-                y += step
+                y += step_y
             }
             if blueprint_mode {
-                // Fine `+` registration crosses at grid intersections like 04-displays-blueprint.jpg.
+                // Fine `+` registration crosses at grid intersections (<= 11*7*2 = 154 strokes; total <= 172).
                 let tick_ink = ui.Color.with_alpha(pal.muted, 0.42)
-                let gx = step
+                let gx = step_x
                 while gx < vw {
-                    let gy = step
+                    let gy = step_y
                     while gy < vh {
                         draw_plus_tick(mut c, gx, gy, 4.0, lw, tick_ink)
-                        gy += step
+                        gy += step_y
                     }
-                    gx += step
+                    gx += step_x
                 }
             } else if !(fx_mode is .None) {
-                // Diagonal ASCII/Halftone dot-matrix shaft across the monolith.
+                // Diagonal ASCII/Halftone dot-matrix shaft capped strictly to <= 160 strokes across any viewport.
                 let dot_ink = if pal.is_dark {
                     ui.Color.srgb(234u8, 236u8, 239u8, 0.14)
                 } else {
                     ui.Color.with_alpha(pal.accent, 0.12)
                 }
                 let dst = ui.canvas.StrokeStyle { width: 1.5, ink: dot_ink }
-                let pitch = 14.0
-                let dy = 0.0
-                while dy < vh {
-                    let band_cx = vw * (0.28 + 0.46 * (dy / vh))
-                    let dx = band_cx - 190.0
-                    while dx < band_cx + 190.0 {
+                let rows_d = 16u64
+                let cols_d = 10u64
+                for ry in 0..rows_d {
+                    let t = (ry.to_f32() + 0.5) / rows_d.to_f32()
+                    let dy = t * vh
+                    let band_cx = vw * (0.28 + 0.46 * t)
+                    let band_w = vw * 0.28
+                    for rx in 0..cols_d {
+                        let u = (rx.to_f32() + 0.5) / cols_d.to_f32() - 0.5
+                        let dx = band_cx + u * band_w
                         if dx >= 0.0 && dx < vw {
-                            c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 1.5, dy), dst)
+                            c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 2.0, dy), dst)
                         }
-                        dx += pitch
                     }
-                    dy += pitch
                 }
             }
         }
@@ -305,6 +306,7 @@ priv fn draw_architectural_backdrop(
 }
 
 /// Subtle FX overlay echo rendered above the Studio live image when an effect mode is active.
+/// Bounded strictly below `ui.canvas.CTX_STROKES` (256) and `CTX_TRIS` (128) at every viewport size.
 priv fn draw_fx_preview_overlay(
     mut v: ui.View<GuiMsg>,
     key: str,
@@ -317,7 +319,7 @@ priv fn draw_fx_preview_overlay(
 ) {
     if fx_mode is .None { return }
     v.canvas_static_styled(key, ui.Size { w: vw, h: vh }, v.style(ui.Style { overlay: true, blocks_input: false })) { mut c =>
-        let step = std.num.clamp(28.0 - (density - 16.0) * 0.14, 10.0, 26.0)
+        let density_t = std.num.clamp((density - 16.0) / 112.0, 0.0, 1.0)
         let alpha = std.num.clamp(0.06 + (grain / 40.0) * 0.09, 0.04, 0.16)
         let ink = if pal.is_dark {
             ui.Color.srgb(234u8, 236u8, 239u8, alpha)
@@ -327,58 +329,67 @@ priv fn draw_fx_preview_overlay(
         let st = ui.canvas.StrokeStyle { width: 1.0, ink }
         match fx_mode {
             .Ascii => {
-                let y = step * 0.5
-                while y < vh {
-                    let x = step * 0.5
-                    while x < vw {
-                        let diag = ((x / vw) - (y / vh) + 0.18)
-                        if diag > -0.22 && diag < 0.22 {
+                let rows = (10.0 + density_t * 8.0).to_u64()
+                let cols = 10u64
+                for ry in 0..rows {
+                    let ty = (ry.to_f32() + 0.5) / rows.to_f32()
+                    let y = ty * vh
+                    let cx = vw * (0.24 + 0.52 * ty)
+                    let span = vw * 0.34
+                    for rx in 0..cols {
+                        let u = (rx.to_f32() + 0.5) / cols.to_f32() - 0.5
+                        let x = cx + u * span
+                        if x >= 4.0 && x < vw - 4.0 {
                             c.line(ui.canvas.Pt.new(x - 1.5, y), ui.canvas.Pt.new(x + 1.5, y), st)
                         }
-                        x += step
                     }
-                    y += step
                 }
             }
             .Halftone => {
-                let y = step * 0.5
-                while y < vh {
-                    let x = step * 0.5
-                    while x < vw {
+                // Strictly <= 100 triangles (CTX_TRIS = 128).
+                let cols = 10u64
+                let rows = 10u64
+                let r = 1.1 + density_t * 0.8
+                for ry in 0..rows {
+                    let y = ((ry.to_f32() + 0.5) / rows.to_f32()) * vh
+                    for rx in 0..cols {
+                        let x = ((rx.to_f32() + 0.5) / cols.to_f32()) * vw
                         c.tri_solid(
-                            ui.canvas.Pt.new(x - 1.2, y - 1.2),
-                            ui.canvas.Pt.new(x + 1.2, y - 1.2),
-                            ui.canvas.Pt.new(x, y + 1.2),
+                            ui.canvas.Pt.new(x - r, y - r),
+                            ui.canvas.Pt.new(x + r, y - r),
+                            ui.canvas.Pt.new(x, y + r),
                             ink,
                             0u32,
                         )
-                        x += step * 1.4
                     }
-                    y += step * 1.4
                 }
             }
             .Dither => {
-                let y = 0.0
-                while y < vh {
-                    let x = ((y.to_i32() / 16) % 2).to_f32() * step * 0.5
-                    while x < vw {
-                        c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 1.0, y + 1.0), st)
-                        x += step * 1.3
+                let cols = 16u64
+                let rows = 12u64
+                for ry in 0..rows {
+                    let y = ((ry.to_f32() + 0.5) / rows.to_f32()) * vh
+                    let shift = if (ry % 2u64) == 1u64 { vw / (cols.to_f32() * 2.0) } else { 0.0 }
+                    for rx in 0..cols {
+                        let x = ((rx.to_f32() + 0.25) / cols.to_f32()) * vw + shift
+                        if x < vw - 2.0 {
+                            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 1.2, y + 1.2), st)
+                        }
                     }
-                    y += step * 1.3
                 }
             }
             .Crt => {
-                let y = 0.0
+                // Strictly <= 140 horizontal scanlines across full viewport height.
+                let lines = (72.0 + density_t * 68.0).to_u64()
                 let scan_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.with_alpha(ink, alpha * 1.35) }
-                while y < vh {
+                for i in 0..lines {
+                    let y = ((i.to_f32() + 0.5) / lines.to_f32()) * vh
                     c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(vw, y), scan_st)
-                    y += 4.0
                 }
             }
             .Grain => {
                 let seed: u32 = 42u32
-                let count = 240u32
+                let count = 180u32
                 for _i in 0..count {
                     seed = lcg_next(seed)
                     let px = ((seed >> 8u32) & 1023u32).to_f32() / 1023.0 * vw
@@ -437,8 +448,6 @@ priv fn draw_top_command_blade(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePa
     let blade_w: f32 = 760.0
     let blade_h: f32 = 40.0
     let lw = snap_hairline(1.0, s.ui_scale)
-    let active_theme = theme_from_id(s.cfg.theme_id)
-    let _ = active_theme
     let div_st = v.style(ui.Style { bg: .Some(pal.hairline), radius: 0.0, corners: .Sharp })
     let brand_st = v.style(ui.Style {
         font: ui.Font.sized(11.5, ui.FACE_BOLD)
@@ -460,6 +469,7 @@ priv fn draw_top_command_blade(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePa
         v.stack("top_blade", ui.Box { w: .Fixed(blade_w + tick_pad * 2.0), h: .Fixed(blade_h + tick_pad * 2.0), style: layer_st }) { mut v =>
             v.col("top_blade_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: layer_st }) { mut v =>
                 v.row("tb_row", ui.Box { w: .Fixed(blade_w), h: .Fixed(blade_h), pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 10.0, style: slab_st }) { mut v =>
+                    v.on_click(.Noop)
                     // Brand block: 8x8 accent square + BLOODPAPER.
                     draw_square_marker(mut v, "tb_logo", 8.0, pal.accent)
                     v.text("tb_brand", "BLOODPAPER", brand_st)
@@ -538,6 +548,30 @@ priv fn draw_top_command_blade(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePa
             }
             draw_slab_drafting_overlay(mut v, "top_blade_ticks", blade_w, blade_h, pal, s.ui_scale, tick_pad)
         }
+        if s.status_is_error && !s.status.is_empty() {
+            let err_st = v.style(ui.Style {
+                bg: .Some(pal.glass_fill)
+                border: .Some(pal.accent)
+                border_w: lw
+                radius: 0.0
+                corners: .Sharp
+                pad: ui.Insets.xy(12.0, 5.0)
+                overlay: true
+                blocks_input: false
+                frost: pal.frost
+            })
+            let err_txt = v.style(ui.Style {
+                font: ui.Font.sized(10.0, ui.FACE_TABULAR_MONO)
+                color: .Some(pal.ink)
+                text_trim: .Cap
+            })
+            v.spacer("tb_err_sp", .Fixed(1.0), .Fixed(6.0))
+            v.row("tb_err_bar", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, style: err_st }) { mut v =>
+                v.on_click(.Noop)
+                draw_square_marker(mut v, "tb_err_dot", 5.0, pal.accent)
+                v.text("tb_err_txt", truncate_upper(s.status, 72u64), err_txt)
+            }
+        }
     }
 }
 
@@ -553,7 +587,7 @@ priv fn draw_bauhaus_slider(
     ratio: f32,
     pal: ThemePalette,
     ui_scale: f32,
-    to_msg: |f32| -> GuiMsg,
+    to_msg: |f32, bool| -> GuiMsg,
 ) {
     let lw = snap_hairline(1.0, ui_scale)
     let clamped = std.num.clamp(ratio, 0.0, 1.0)
@@ -581,8 +615,12 @@ priv fn draw_bauhaus_slider(
         v.text_box("${key}_lbl", label, .Fixed(64.0), .Hug, lbl_st)
         v.row("${key}_track", ui.Box { w: .Fixed(track_w), h: .Fixed(18.0), align: .Center, style: track_wrap_st }) { mut v =>
             v.on_drag { ev =>
+                if ev.kind is ui.DragKind.Cancel {
+                    return Option<GuiMsg>.None
+                }
                 let r = drag_ratio(ev)
-                Option<GuiMsg>.Some(to_msg(r))
+                let commit = ev.kind is ui.DragKind.End
+                Option<GuiMsg>.Some(to_msg(r, commit))
             }
             v.canvas_static("${key}_draw", ui.Size { w: track_w, h: 18.0 }) { mut c =>
                 let cy = 9.0
@@ -728,6 +766,7 @@ priv fn draw_studio_fx_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalet
     v.stack("fx_slab", ui.Box { w: .Fixed(fx_w + tick_pad * 2.0), h: .Fixed(fx_h + tick_pad * 2.0), style: outer_st }) { mut v =>
         v.col("fx_slab_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
             v.col("fx_slab_glass", ui.Box { w: .Fixed(fx_w), h: .Fixed(fx_h), pad: ui.Insets.xy(16.0, 14.0), style: slab_st }) { mut v =>
+                v.on_click(.Noop)
                 v.row("fx_head", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center }) { mut v =>
                     v.text("fx_title", "${fx_mode_label(s.fx_mode)} / FX", hdr_st)
                     v.space()
@@ -737,16 +776,18 @@ priv fn draw_studio_fx_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalet
                 v.rect("fx_r1", ui.Box { w: .Fill, h: .Fixed(lw), style: rule_st })
                 v.spacer("fx_sp1", .Fixed(1.0), .Fixed(8.0))
 
-                draw_bauhaus_slider(mut v, "sl_scale", "SCALE", fmt_fixed2(s.render_scale), (s.render_scale - 0.5) / 0.5, pal, s.ui_scale) { r =>
-                    GuiMsg.SetRenderScaleValue(0.5 + r * 0.5)
+                draw_bauhaus_slider(mut v, "sl_scale", "SCALE", fmt_fixed2(s.render_scale), (s.render_scale - 0.5) / 0.5, pal, s.ui_scale) { r, commit =>
+                    let val = 0.5 + r * 0.5
+                    if commit { GuiMsg.SetRenderScaleValue(val) } else { GuiMsg.SetRenderScalePreview(val) }
                 }
-                draw_bauhaus_slider(mut v, "sl_density", "DENSITY", fmt_int(s.fx_density), (s.fx_density - 16.0) / 112.0, pal, s.ui_scale) { r =>
+                draw_bauhaus_slider(mut v, "sl_density", "DENSITY", fmt_int(s.fx_density), (s.fx_density - 16.0) / 112.0, pal, s.ui_scale) { r, _commit =>
                     GuiMsg.SetFxDensity(16.0 + r * 112.0)
                 }
-                draw_bauhaus_slider(mut v, "sl_speed", "SPEED", fmt_fixed1(s.shader_speed), (s.shader_speed - 0.25) / 1.75, pal, s.ui_scale) { r =>
-                    GuiMsg.SetShaderSpeedValue(0.25 + r * 1.75)
+                draw_bauhaus_slider(mut v, "sl_speed", "SPEED", fmt_fixed1(s.shader_speed), (s.shader_speed - 0.25) / 1.75, pal, s.ui_scale) { r, commit =>
+                    let val = 0.25 + r * 1.75
+                    if commit { GuiMsg.SetShaderSpeedValue(val) } else { GuiMsg.SetShaderSpeedPreview(val) }
                 }
-                draw_bauhaus_slider(mut v, "sl_grain", "GRAIN", fmt_int(s.fx_grain), s.fx_grain / 40.0, pal, s.ui_scale) { r =>
+                draw_bauhaus_slider(mut v, "sl_grain", "GRAIN", fmt_int(s.fx_grain), s.fx_grain / 40.0, pal, s.ui_scale) { r, _commit =>
                     GuiMsg.SetFxGrain(r * 40.0)
                 }
 
@@ -786,23 +827,35 @@ priv fn draw_studio_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette,
             draw_architectural_backdrop(mut v, "studio_backdrop", vw, vh, pal, s.ui_scale, s.fx_mode, false)
         }
 
-        // Layer 1: Floating bottom-left unboxed Swiss index + bottom-right frosted FX slab.
-        // Add a soft full-width bottom gradient scrim for effortless index legibility without box edges.
-        let bottom_scrim = v.style(ui.Style {
-            gradient: .Some(ui.Gradient {
-                from: ui.Color.with_alpha(pal.scrim_dark, 0.0)
-                to: ui.Color.with_alpha(pal.scrim_dark, if pal.is_dark { 0.42 } else { 0.76 })
-                vertical: true
-                rim_alpha: 0.0
-            })
-            overlay: true
-            blocks_input: false
-            radius: 0.0
-            corners: .Sharp
-        })
-        v.col("studio_scrim_wrap", ui.Box { w: .Fill, h: .Fill, style: pass_st }) { mut v =>
+        // Layer 1: Local smooth quarter-ellipse radial scrim behind bottom-left Swiss index only
+        // (zero box edges, zero horizontal band, 36 triangles <= CTX_TRIS=128).
+        v.col("studio_scrim_wrap", ui.Box { w: .Fill, h: .Fill, align: .Start, style: pass_st }) { mut v =>
             v.space()
-            v.rect("studio_scrim", ui.Box { w: .Fill, h: .Fixed(260.0), style: bottom_scrim })
+            let sw: f32 = 520.0
+            let sh: f32 = 300.0
+            v.canvas_static_styled("studio_local_scrim", ui.Size { w: sw, h: sh }, pass_st) { mut c =>
+                let dense = pal.scrim_dark
+                let mid = ui.Color.with_alpha(pal.scrim_dark, pal.scrim_dark.a * 0.62)
+                let zero = ui.Color.with_alpha(pal.scrim_dark, 0.0)
+                let origin = ui.canvas.Pt.new(0.0, sh)
+                let segs: u64 = 12u64
+                let pi_half: f32 = 1.5707963
+                for i in 0..segs {
+                    let a0 = (i.to_f32() / segs.to_f32()) * pi_half
+                    let a1 = ((i + 1u64).to_f32() / segs.to_f32()) * pi_half
+                    let c0 = std.f32.cos(a0)
+                    let s0 = std.f32.sin(a0)
+                    let c1 = std.f32.cos(a1)
+                    let s1 = std.f32.sin(a1)
+                    let m0 = ui.canvas.Pt.new(c0 * sw * 0.56, sh - s0 * sh * 0.56)
+                    let m1 = ui.canvas.Pt.new(c1 * sw * 0.56, sh - s1 * sh * 0.56)
+                    let o0 = ui.canvas.Pt.new(c0 * sw, sh - s0 * sh)
+                    let o1 = ui.canvas.Pt.new(c1 * sw, sh - s1 * sh)
+                    c.tri(origin, m0, m1, dense, mid, mid, 0u32)
+                    c.tri(m0, o0, o1, mid, zero, zero, 0u32)
+                    c.tri(m0, o1, m1, mid, zero, mid, 0u32)
+                }
+            }
         }
         v.col("studio_overlays", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 32.0, top: 0.0, right: 32.0, bottom: 28.0 }, style: pass_st }) { mut v =>
             v.space()
@@ -1020,6 +1073,7 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                 v.stack("lib_search_blade", ui.Box { w: .Fixed(480.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
                     v.col("ls_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
                         v.row("ls_row", ui.Box { w: .Fixed(480.0), h: .Fixed(40.0), pad: ui.Insets.xy(12.0, 3.0), align: .Center, gap: 8.0, style: slab_st }) { mut v =>
+                            v.on_click(.Noop)
                             let field_st = v.style(ui.Style {
                                 font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
                                 color: .Some(pal.ink)
@@ -1034,9 +1088,10 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                 }
             }
             if s.import_open {
-                v.stack("lib_import_blade", ui.Box { w: .Fixed(540.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
+                v.stack("lib_import_blade", ui.Box { w: .Fixed(610.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
                     v.col("li_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
-                        v.row("li_row", ui.Box { w: .Fixed(540.0), h: .Fixed(40.0), pad: ui.Insets.xy(12.0, 3.0), align: .Center, gap: 8.0, style: slab_st }) { mut v =>
+                        v.row("li_row", ui.Box { w: .Fixed(610.0), h: .Fixed(40.0), pad: ui.Insets.xy(12.0, 3.0), align: .Center, gap: 8.0, style: slab_st }) { mut v =>
+                            v.on_click(.Noop)
                             let field_st = v.style(ui.Style {
                                 font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
                                 color: .Some(pal.ink)
@@ -1045,6 +1100,24 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                                 corners: .Sharp
                             })
                             v.field("lib_path_field", "PATH: /path/to/file.png|.mp4|.wgsl", s.path_field.value, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field_st }, { move txt => GuiMsg.SetPathText(txt) })
+                            let rescan_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.with_alpha(pal.ground, 0.25))
+                                hover_bg: .Some(ui.Color.with_alpha(pal.ink, 0.08))
+                                border: .Some(pal.hairline)
+                                border_w: lw
+                                radius: 0.0
+                                corners: .Sharp
+                                pad: ui.Insets.xy(9.0, 0.0)
+                            })
+                            let rescan_lbl = v.style(ui.Style {
+                                font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+                                color: .Some(pal.ink)
+                                text_trim: .Cap
+                            })
+                            v.row("li_rescan", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: rescan_st }) { mut v =>
+                                v.on_click(.RequestRescan)
+                                v.text("li_rescan_t", "RESCAN", rescan_lbl)
+                            }
                             let go_st = v.style(ui.Style {
                                 bg: .Some(pal.accent)
                                 radius: 0.0
@@ -1062,7 +1135,7 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                             }
                         }
                     }
-                    draw_slab_drafting_overlay(mut v, "li_ticks", 540.0, 40.0, pal, s.ui_scale, tick_pad)
+                    draw_slab_drafting_overlay(mut v, "li_ticks", 610.0, 40.0, pal, s.ui_scale, tick_pad)
                 }
             }
 
@@ -1084,6 +1157,7 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
             v.stack("lib_filter_blade", ui.Box { w: .Fixed(610.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
                 v.col("lf_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
                     v.row("lf_row", ui.Box { w: .Fixed(610.0), h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 4.0, style: slab_st }) { mut v =>
+                        v.on_click(.Noop)
                         draw_filter_tab_btn(mut v, "flt_all", "ALL", s.filter is .All, pal, 0u64)
                         draw_filter_tab_btn(mut v, "flt_shd", "SHADERS", s.filter is .Shaders, pal, 3u64)
                         draw_filter_tab_btn(mut v, "flt_vid", "VIDEO", s.filter is .Videos, pal, 2u64)
@@ -1324,7 +1398,31 @@ priv fn draw_displays_topology_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: Th
                 let rss_str = if s.daemon_rss_mb > 0.0 { "${fmt_fixed1(s.daemon_rss_mb)} MB" } else { "-- MB" }
                 let gpu_str = if s.daemon_gpu_ms > 0.0 { "${fmt_fixed1(s.daemon_gpu_ms)} MS" } else { "-- MS" }
                 let mode_str = if s.daemon_running { "IPC V1" } else { "IPC V1 · STANDBY" }
-                v.text("ds_tele", "$mode_str · $rss_str · GPU $gpu_str", caption_st)
+                v.row("ds_foot", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("ds_tele", "$mode_str · $rss_str · GPU $gpu_str", caption_st)
+                    v.space()
+                    if s.daemon_running {
+                        let stop_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.with_alpha(pal.accent, 0.14))
+                            hover_bg: .Some(pal.accent)
+                            border: .Some(pal.accent)
+                            border_w: lw
+                            radius: 0.0
+                            corners: .Sharp
+                            pad: ui.Insets.xy(8.0, 0.0)
+                        })
+                        let stop_lbl = v.style(ui.Style {
+                            font: ui.Font.sized(9.5, ui.FACE_BOLD)
+                            color: .Some(pal.ink)
+                            hover_color: .Some(pal.accent_ink)
+                            text_trim: .Cap
+                        })
+                        v.row("ds_stop", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: stop_st }) { mut v =>
+                            v.on_click(.RequestStop)
+                            v.text("ds_stop_t", "STOP", stop_lbl)
+                        }
+                    }
+                }
             }
         }
         draw_slab_drafting_overlay(mut v, "disp_slab_ticks", 440.0, 424.0, pal, s.ui_scale, tick_pad)
@@ -1333,7 +1431,7 @@ priv fn draw_displays_topology_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: Th
 
 priv fn draw_themes_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette) {
     let lw = snap_hairline(1.0, s.ui_scale)
-    let selected_theme = theme_from_id(s.cfg.theme_id)
+    let (selected_theme, eff_auto) = gui_effective_theme_input(s)
     let hdr_st = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_BOLD)
         color: .Some(pal.ink)
@@ -1411,8 +1509,8 @@ priv fn draw_themes_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette)
                         v.text("th_nm_${i}", tp.display_name, name_st)
                         v.space()
                         if active {
-                            v.text("th_act_${i}", if s.cfg.theme_auto_adapt && !selected_by_user { "AUTO" } else { "ACTIVE" }, act_st)
-                        } else if s.cfg.theme_auto_adapt && selected_by_user {
+                            v.text("th_act_${i}", if eff_auto && !selected_by_user { "AUTO" } else { "ACTIVE" }, act_st)
+                        } else if eff_auto && selected_by_user {
                             v.text("th_act_${i}", "PINNED", idx_st)
                         }
                     }
@@ -1463,10 +1561,10 @@ pub fn draw_gui_root(s: GuiState, mut v: ui.View<GuiMsg>) {
     let vw = if vp.w > 0.0 { vp.w } else { GUI_W }
     let vh = if vp.h > 0.0 { vp.h } else { GUI_H }
 
-    let selected_theme = theme_from_id(s.cfg.theme_id)
+    let (selected_theme, eff_auto) = gui_effective_theme_input(s)
     let (pal, _next_dark) = resolve_theme_palette(
         selected_theme,
-        s.cfg.theme_auto_adapt,
+        eff_auto,
         s.wallpaper_luma,
         s.auto_adapt_dark,
     )
@@ -1478,8 +1576,10 @@ pub fn draw_gui_root(s: GuiState, mut v: ui.View<GuiMsg>) {
     })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.Quit)
-        v.key(ui.KeyIn.Up, ui.Mods {}, GuiMsg.ScrollIndex(-1))
-        v.key(ui.KeyIn.Down, ui.Mods {}, GuiMsg.ScrollIndex(1))
+        if !s.search_open && !s.import_open {
+            v.key(ui.KeyIn.Up, ui.Mods {}, GuiMsg.ScrollIndex(-1))
+            v.key(ui.KeyIn.Down, ui.Mods {}, GuiMsg.ScrollIndex(1))
+        }
 
         match s.view {
             .Studio => draw_studio_view(s, mut v, pal, vw, vh)

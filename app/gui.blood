@@ -74,13 +74,16 @@ pub enum PendingAction {
 
 @derive(Eq, Show)
 pub enum GuiMsg {
+    Noop
     SetView(GuiView)
     SetTheme(ThemeId)
     ToggleAutoAdapt
     SetAutoAdapt(bool)
     SetFxMode(FxMode)
+    SetRenderScalePreview(f32)
     SetRenderScaleValue(f32)
     SetFxDensity(f32)
+    SetShaderSpeedPreview(f32)
     SetShaderSpeedValue(f32)
     SetFxGrain(f32)
     ApplyItemDirect(u64)
@@ -122,10 +125,11 @@ pub struct GuiState {
     pub fx_density: f32 = 64.0
     pub fx_grain: f32 = 16.0
     pub preview_img: ui.ImageId = ui.ImageId.none()
-    pub preview_w: u64 = 0u64
-    pub preview_h: u64 = 0u64
     pub wallpaper_luma: f32 = 0.25
     pub auto_adapt_dark: bool = true
+    pub qa_theme_override: Option<ThemeId> = Option.None
+    pub qa_override_active: bool = false
+    pub status_is_error: bool = false
     pub ui_scale: f32 = 1.0
     pub search_open: bool = false
     pub import_open: bool = false
@@ -295,10 +299,10 @@ pub fn thumb_cache_dir_for(os_tag: u8, home: str, local_appdata: str) -> str {
         return std.path.join(home, "Library/Caches/Bloodpaper/thumbs")
     }
     if os_tag == 2u8 && !local_appdata.is_empty() {
-        return std.path.join(local_appdata, "Bloodpaper\\thumbs")
+        return std.path.join(local_appdata, "Bloodpaper/thumbs")
     }
     if os_tag == 2u8 {
-        return std.path.join(home, "AppData\\Local\\Bloodpaper\\thumbs")
+        return std.path.join(home, "AppData/Local/Bloodpaper/thumbs")
     }
     std.path.join(home, ".cache/bloodpaper/thumbs")
 }
@@ -430,34 +434,55 @@ pub fn filtered_indices(items: Vec<bloodpaper.core.WallpaperItem>, filter: Filte
     filtered_indices_query(items, filter, "")
 }
 
+/// Return the effective selected theme and auto-adapt flag, honoring any transient QA override
+/// without mutating persisted `WallpaperConfig`.
+pub fn gui_effective_theme_input(s: GuiState) -> (ThemeId, bool) {
+    if s.qa_override_active {
+        if s.qa_theme_override is .Some(tid) {
+            return (tid, false)
+        }
+    }
+    (theme_from_id(s.cfg.theme_id), s.cfg.theme_auto_adapt)
+}
+
 /// Pure state reducer for unit testing and `ui.App.on`.
 pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
     match msg {
+        .Noop => {}
         .SetView(view) => {
             s.view = view
         }
         .SetTheme(theme) => {
+            s.qa_override_active = false
+            s.qa_theme_override = .None
             s.cfg.theme_id = theme_to_id(theme)
             if !s.cfg.theme_auto_adapt {
                 s.auto_adapt_dark = theme_is_dark(theme)
             }
             s.pending = .SaveConfig
+            s.status_is_error = false
             s.status = "Theme: ${theme_palette(theme).display_name}"
         }
         .ToggleAutoAdapt => {
+            s.qa_override_active = false
+            s.qa_theme_override = .None
             s.cfg.theme_auto_adapt = !s.cfg.theme_auto_adapt
             if s.cfg.theme_auto_adapt {
                 s.auto_adapt_dark = auto_adapt_step(s.auto_adapt_dark, s.wallpaper_luma)
             }
             s.pending = .SaveConfig
+            s.status_is_error = false
             s.status = if s.cfg.theme_auto_adapt { "Auto adapt: ON" } else { "Auto adapt: OFF" }
         }
         .SetAutoAdapt(enabled) => {
+            s.qa_override_active = false
+            s.qa_theme_override = .None
             s.cfg.theme_auto_adapt = enabled
             if enabled {
                 s.auto_adapt_dark = auto_adapt_step(s.auto_adapt_dark, s.wallpaper_luma)
             }
             s.pending = .SaveConfig
+            s.status_is_error = false
             s.status = if enabled { "Auto adapt: ON" } else { "Auto adapt: OFF" }
         }
         .SetFxMode(mode) => {
@@ -467,6 +492,10 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
                 s.fx_mode = mode
             }
         }
+        .SetRenderScalePreview(v) => {
+            s.render_scale = gui_clamp_render_scale(v)
+            s.cfg.render_scale = s.render_scale
+        }
         .SetRenderScaleValue(v) => {
             s.render_scale = gui_clamp_render_scale(v)
             s.cfg.render_scale = s.render_scale
@@ -474,6 +503,9 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
         }
         .SetFxDensity(v) => {
             s.fx_density = std.num.clamp(v, 16.0, 128.0)
+        }
+        .SetShaderSpeedPreview(v) => {
+            s.shader_speed = std.num.clamp(v, 0.25, 2.0)
         }
         .SetShaderSpeedValue(v) => {
             s.shader_speed = std.num.clamp(v, 0.25, 2.0)
@@ -706,8 +738,22 @@ priv fn decode_and_upload_png(mut sh: ui.Window, png_bytes: [u8]) -> ui.ImageId 
     id
 }
 
+priv fn store_thumb_slot(mut sh: ui.Window, mut app: GuiState, idx: u64, img_id: ui.ImageId) needs { ui.WindowHost } {
+    if ui.ImageId.is_none(img_id) { return }
+    if idx < app.thumbs.len() {
+        let old = app.thumbs[idx]
+        if !ui.ImageId.is_none(old) && old != img_id {
+            sh.release_image(old)
+        }
+        app.thumbs[idx] = img_id
+    } else {
+        sh.release_image(img_id)
+    }
+}
+
 priv fn update_luma_for_item(mut app: GuiState, idx: u64, luma: f32) {
-    if idx == app.selected_idx && luma >= 0.0 {
+    // Only fall back to thumbnail luminance when no active Studio preview owns wallpaper_luma.
+    if idx == app.selected_idx && luma >= 0.0 && app.preview_img.is_none() {
         app.wallpaper_luma = luma
         app.auto_adapt_dark = auto_adapt_step(app.auto_adapt_dark, luma)
     }
@@ -728,15 +774,12 @@ priv fn step_next_thumbnail(
     let cache_path = std.path.join(cache_dir, fname)
 
     // 1. Fast disk cache hit.
-    if std.sys.Fs.exists(cache_path) ?? false {
+    if fs_is_regular_file_within(cache_path, PREVIEW_MAX_IMAGE_BYTES) {
         let cached = std.sys.Fs.read(cache_path) ?? []
         let (img_id, _iw, _ih, luma) = decode_and_upload_png_luma(mut sh, cached.view_of())
         if !img_id.is_none() {
-            if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
-            if idx == app.selected_idx && luma >= 0.0 {
-                app.wallpaper_luma = luma
-                app.auto_adapt_dark = auto_adapt_step(app.auto_adapt_dark, luma)
-            }
+            store_thumb_slot(mut sh, mut app, idx, img_id)
+            update_luma_for_item(mut app, idx, luma)
             return true
         }
     }
@@ -772,7 +815,7 @@ priv fn step_next_thumbnail(
                     if !png_bytes.is_empty() {
                         let _ = thumb_cache_record_and_prune(cache_dir, fname, png_bytes.len(), THUMB_CACHE_MAX_FILES, THUMB_CACHE_MAX_BYTES)
                         let (img_id, _iw, _ih, luma) = decode_and_upload_png_luma(mut sh, png_bytes.view_of())
-                        if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+                        store_thumb_slot(mut sh, mut app, idx, img_id)
                         update_luma_for_item(mut app, idx, luma)
                         return true
                     }
@@ -787,7 +830,7 @@ priv fn step_next_thumbnail(
         if px.len() == THUMB_W * THUMB_H * 4u64 {
             let luma = sample_luma_8x8(px.view_of(), THUMB_W, THUMB_H)
             let img_id = sh.upload_image(px.view_of(), THUMB_W, THUMB_H)
-            if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+            store_thumb_slot(mut sh, mut app, idx, img_id)
             update_luma_for_item(mut app, idx, luma)
             if dir_ok {
                 let img = image.Image { w: THUMB_W.to_u32(), h: THUMB_H.to_u32(), pixels: move px }
@@ -815,7 +858,7 @@ priv fn step_next_thumbnail(
     }
 
     // 3. Local wallpaper with preview image.
-    if !item.preview_path.is_empty() {
+    if fs_is_regular_file_within(item.preview_path, PREVIEW_MAX_IMAGE_BYTES) {
         let raw = std.sys.Fs.read(item.preview_path) ?? []
         if !raw.is_empty() {
             let decoded = try {
@@ -835,7 +878,7 @@ priv fn step_next_thumbnail(
                 }
                 let luma = sample_luma_8x8(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
                 let img_id = sh.upload_image(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
-                if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+                store_thumb_slot(mut sh, mut app, idx, img_id)
                 update_luma_for_item(mut app, idx, luma)
                 if dir_ok {
                     let png_bytes = try { image.png_encode(resized)? } catch {
@@ -947,6 +990,9 @@ pub fn gui_build_apply_request(
         return req
     }
     if bloodpaper.core.ascii_lower(target).ends_with(".wgsl") {
+        if !fs_is_regular_file_within(target, PREVIEW_MAX_WGSL_BYTES) {
+            fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "wgsl path is not a regular file within 1 MiB: $target" }
+        }
         let src = try {
             std.sys.Fs.read_text(target)?
         } catch {
@@ -986,11 +1032,12 @@ pub fn gui_build_set_params_request(
     w.end_object()
     let params_json = w.finish()
 
+    let os_tag = std.os.target_os()
     let packed: Vec<u8> = []
     if active_target.starts_with("shader:") {
         let shader_id = active_target[7..active_target.len()].clone()
         let compiled = try {
-            Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_msl_with_speed(shader_id, speed)?)
+            Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_for_os_with_speed(shader_id, os_tag, speed)?)
         } catch {
             shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
         }
@@ -998,10 +1045,14 @@ pub fn gui_build_set_params_request(
             packed = p.params_bytes
         }
     } else if bloodpaper.core.ascii_lower(active_target).ends_with(".wgsl") {
-        let src = std.sys.Fs.read_text(active_target) ?? ""
+        let src = if fs_is_regular_file_within(active_target, PREVIEW_MAX_WGSL_BYTES) {
+            std.sys.Fs.read_text(active_target) ?? ""
+        } else {
+            ""
+        }
         if !src.is_empty() {
             let compiled = try {
-                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_custom_shader_msl_with_speed(active_target, src, speed)?)
+                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_custom_shader_for_os_with_speed(active_target, src, os_tag, speed)?)
             } catch {
                 shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
             }
@@ -1037,26 +1088,29 @@ priv fn json_extract_u64(json: str, key: str) -> Option<u64> {
         start += 1u64
     }
     let val: u64 = 0u64
-    let seen = false
+    let digits: u64 = 0u64
     while start < json.len() {
         let ch = json.byte(start)
         if ch >= '0' && ch <= '9' {
+            if digits >= 18u64 { return Option.None }
             val = val * 10u64 + (ch - '0').to_u64()
-            seen = true
+            digits += 1u64
             start += 1u64
         } else {
             break
         }
     }
-    if seen { Option.Some(val) } else { Option.None }
+    if digits > 0u64 { Option.Some(val) } else { Option.None }
 }
 
-/// Poll daemon status and live metrics over IPC without spawning a daemon.
-pub fn gui_poll_daemon_status(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+priv fn gui_poll_daemon_internal(mut s: GuiState, preserve_status: bool) needs { bloodpaper.host.WallpaperHost } {
     if s.direct_pid > 0 {
         s.daemon_running = true
         s.daemon_paused = false
-        s.status = "Direct wallpaper process active (PID ${s.direct_pid})"
+        if !preserve_status {
+            s.status_is_error = false
+            s.status = "Direct wallpaper process active (PID ${s.direct_pid})"
+        }
         return
     }
     if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
@@ -1083,7 +1137,10 @@ pub fn gui_poll_daemon_status(mut s: GuiState) needs { bloodpaper.host.Wallpaper
         if json_extract_u64(resp.data_json, "fps") is .Some(fps_v) {
             if fps_v > 0u64 && fps_v <= 240u64 { s.daemon_fps = fps_v.to_i32() }
         }
-        s.status = if s.daemon_paused { "Daemon active (paused)" } else { "Daemon active (IPC)" }
+        if !preserve_status {
+            s.status_is_error = false
+            s.status = if s.daemon_paused { "Daemon active (paused)" } else { "Daemon active (IPC)" }
+        }
         let mid = s.ipc_seq
         s.ipc_seq += 1u64
         let mresp = gui_ipc_send_raw(s.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: mid, cmd: "metrics" })
@@ -1106,11 +1163,22 @@ pub fn gui_poll_daemon_status(mut s: GuiState) needs { bloodpaper.host.Wallpaper
     }
 }
 
+/// Poll daemon status and live metrics over IPC without spawning a daemon.
+pub fn gui_poll_daemon_status(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+    gui_poll_daemon_internal(mut s, false)
+}
+
+/// Refresh daemon live metrics without overwriting the user-facing action/error status.
+pub fn gui_refresh_daemon_metrics(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+    gui_poll_daemon_internal(mut s, true)
+}
+
 /// Apply the selected wallpaper over IPC, or launch image/video directly when IPC is unavailable.
 pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
     if s.selected_idx >= s.items.len() { return }
     let item = s.items[s.selected_idx]
     if !item_supported_by_caps(item.wallpaper_type, s.host_caps) {
+        s.status_is_error = true
         s.status = "Unsupported on this host: ${item.wallpaper_type.label()}"
         return
     }
@@ -1122,17 +1190,20 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
     }
     if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
         if !direct_kind {
+            s.status_is_error = true
             s.status = "This wallpaper needs daemon mode"
             return
         }
         let exe = bloodpaper.host.WallpaperHost.current_exe_path()
         if exe.is_empty() {
+            s.status_is_error = true
             s.status = "Could not locate the Bloodpaper executable"
             return
         }
         let args = gui_build_direct_args(item, s.cfg)
         let pid = bloodpaper.host.WallpaperHost.spawn_detached(exe, args)
         if pid <= 0 {
+            s.status_is_error = true
             s.status = "Direct launch failed (code $pid)"
             return
         }
@@ -1141,6 +1212,7 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
         s.daemon_running = true
         s.daemon_paused = false
         s.cfg.active_id = item.id.clone()
+        s.status_is_error = false
         s.status = "Applied ${item.title} directly (PID $pid)"
         if old_pid > 0 {
             let _ = bloodpaper.host.WallpaperHost.terminate_pid(old_pid)
@@ -1152,6 +1224,7 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
             gui_build_apply_request(id, item, s.cfg, s.render_scale, s.shader_speed)?
         } catch {
             bloodpaper.core.IpcError { code, msg } => {
+                s.status_is_error = true
                 s.status = "Apply error ($code): $msg"
                 return
             }
@@ -1159,12 +1232,14 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
         let exe = bloodpaper.host.WallpaperHost.current_exe_path()
         let resp = gui_ipc_send_with_autospawn(s.socket_path, exe, req)
         if !resp.ok {
+            s.status_is_error = true
             s.status = "IPC apply failed (${resp.error_code}): ${resp.error_msg}"
             return
         }
         s.daemon_running = true
         s.daemon_paused = false
         s.cfg.active_id = item.id.clone()
+        s.status_is_error = false
         s.status = "Applied ${item.title} (${s.cfg.display_id})"
     }
 
@@ -1172,7 +1247,10 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
     let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch {
-        std.sys.IoError { .. } => { s.status.push(" (config save failed)") }
+        std.sys.IoError { .. } => {
+            s.status_is_error = true
+            s.status.push(" (config save failed)")
+        }
     }
 }
 
@@ -1180,14 +1258,27 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
 pub fn gui_apply_path(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
     let path = gui_clean_path(s.path_field.value)
     if path.is_empty() {
+        s.status_is_error = true
         s.status = "Paste an image or video path first"
         return
     }
-    if !(std.sys.Fs.exists(path) ?? false) {
+    let meta_opt = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None
+    }
+    let .Some(meta) = meta_opt else {
+        s.status_is_error = true
         s.status = "File not found: $path"
         return
     }
+    if !(meta.kind is std.sys.FileKind.File) {
+        s.status_is_error = true
+        s.status = "Path must be a regular file: $path"
+        return
+    }
     let item = gui_item_from_path(path) ?? {
+        s.status_is_error = true
         s.status = "Unsupported file type. Use PNG, JPG, WebP, MP4, WebM, HTML, or WGSL."
         return
     }
@@ -1303,7 +1394,7 @@ pub fn gui_stop_daemon(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } 
 }
 
 /// Launch Bloodpaper's native GPU Control Center window.
-pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
+pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, bloodpaper.host.WallpaperHost } {
     let ov = read_gui_env_overrides()
     let init_win_theme = if ov.has_theme && !theme_is_dark(theme_from_id(ov.theme_id)) {
         ui.tokens.Theme.Light
@@ -1332,10 +1423,6 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
     for m in monitors { display_ids.push(m.display_id.clone()) }
     let raw_cfg = bloodpaper.core.load_config(cfg_path)
     let cfg = bloodpaper.core.migrate_config_display(raw_cfg, display_ids)
-    if ov.has_theme {
-        cfg.theme_id = ov.theme_id.clone()
-        cfg.theme_auto_adapt = false
-    }
     let items = load_catalog_items()
     let thumbs = empty_thumbs(items.len())
 
@@ -1358,9 +1445,19 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
     }
     let initial_render_scale = cfg.render_scale
     let initial_fps = cfg.fps_limit
-    let initial_theme = theme_from_id(cfg.theme_id)
-    let initial_dark = theme_is_dark(initial_theme)
-    let host_scale = sh.ui_scale()
+    let qa_override: Option<ThemeId> = if ov.has_theme {
+        Option<ThemeId>.Some(theme_from_id(ov.theme_id))
+    } else {
+        Option<ThemeId>.None
+    }
+    let eff_theme = if ov.has_theme { theme_from_id(ov.theme_id) } else { theme_from_id(cfg.theme_id) }
+    let eff_auto = if ov.has_theme { false } else { cfg.theme_auto_adapt }
+    let (init_pal, init_adapt_dark) = resolve_theme_palette(eff_theme, eff_auto, 0.25, theme_is_dark(eff_theme))
+    let disp_scale = if sh.window_display() is .Some(dm) {
+        if dm.scale > 0.0 { dm.scale } else { sh.ui_scale() }
+    } else {
+        sh.ui_scale()
+    }
     let app = GuiState {
         items,
         thumbs,
@@ -1370,17 +1467,20 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
         view: initial_view,
         render_scale: initial_render_scale,
         selected_idx,
-        auto_adapt_dark: initial_dark,
-        ui_scale: if host_scale > 0.0 { host_scale } else { 1.0 },
+        auto_adapt_dark: init_adapt_dark,
+        qa_theme_override: qa_override,
+        qa_override_active: ov.has_theme,
+        ui_scale: if disp_scale > 0.0 { disp_scale } else { 1.0 },
         daemon_fps: initial_fps,
         thumb_cursor: 0u64,
         status: "Choose a wallpaper or open a local image/video",
     }
-    let _ = sh.set_theme(if initial_dark { .Dark } else { .Light })
+    let _ = sh.set_theme(if init_pal.is_dark { .Dark } else { .Light })
     gui_poll_daemon_status(mut app)
-    let last_dark = initial_dark
+    let last_dark = init_pal.is_dark
 
-    let preview = StudioPreview {}
+    let inst_nonce = std.sys.Clock.now()
+    let preview = StudioPreview { instance_nonce: if inst_nonce == 0u64 { 1u64 } else { inst_nonce } }
     let w = ui.Scene.open<GuiMsg>(256u64, ov.width, ov.height)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
@@ -1390,9 +1490,9 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
     w.input(mut app, ui.Input.Tick { now_ns: 500000000u64 })
     let init_kind = w.step_host(app, mut sh)
     if !(init_kind is ui.engine.FrameKind.Idle) {
-        let init_active = w.wants_frame()
-            || app.thumb_cursor < app.items.len()
-            || studio_preview_wants_tick(preview, app.items, app.selected_idx, app.host_caps, app.daemon_paused)
+        let init_preview_wants = (app.view is .Studio)
+            && studio_preview_wants_tick(preview, app.items, app.selected_idx, app.host_caps, app.daemon_paused)
+        let init_active = w.wants_frame() || app.thumb_cursor < app.items.len() || init_preview_wants
         let _ = sh.present(mut w, init_kind, init_active)
         last_present_active = init_active
     }
@@ -1404,35 +1504,42 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
             sh.poll_inputs(16u64, mut into, mut w, mut app, text)
         }
         if open {
+            if sh.window_display() is .Some(dm) {
+                if dm.scale > 0.0 && dm.scale != app.ui_scale {
+                    app.ui_scale = dm.scale
+                    w.invalidate()
+                }
+            }
+
             match app.pending {
                 .ApplySelected => {
                     app.pending = .None
                     gui_apply_selected(mut app)
-                    gui_poll_daemon_status(mut app)
+                    gui_refresh_daemon_metrics(mut app)
                     w.invalidate()
                 }
                 .ApplyPath => {
                     app.pending = .None
                     gui_apply_path(mut app)
-                    gui_poll_daemon_status(mut app)
+                    gui_refresh_daemon_metrics(mut app)
                     w.invalidate()
                 }
                 .UpdateParams => {
                     app.pending = .None
                     gui_update_live_params(mut app)
-                    gui_poll_daemon_status(mut app)
+                    gui_refresh_daemon_metrics(mut app)
                     w.invalidate()
                 }
                 .TogglePause => {
                     app.pending = .None
                     gui_toggle_pause(mut app)
-                    gui_poll_daemon_status(mut app)
+                    gui_refresh_daemon_metrics(mut app)
                     w.invalidate()
                 }
                 .StopActive => {
                     app.pending = .None
                     gui_stop_daemon(mut app)
-                    gui_poll_daemon_status(mut app)
+                    gui_refresh_daemon_metrics(mut app)
                     w.invalidate()
                 }
                 .Rescan => {
@@ -1442,8 +1549,6 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                     }
                     release_studio_preview(mut preview, mut sh, cache_dir)
                     app.preview_img = ui.ImageId.none()
-                    app.preview_w = 0u64
-                    app.preview_h = 0u64
                     app.wallpaper_luma = 0.25
                     let active_id = app.cfg.active_id.clone()
                     app.items = load_catalog_items()
@@ -1457,6 +1562,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                             break
                         }
                     }
+                    app.status_is_error = false
                     app.status = "Found ${app.items.len()} item(s)"
                     w.invalidate()
                 }
@@ -1466,15 +1572,12 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                         bloodpaper.core.save_config(cfg_path, app.cfg)?
                     } catch {
                         std.sys.IoError { .. } => {
+                            app.status_is_error = true
                             app.status.push(" (config save failed)")
                         }
                     }
-                    let (pal, next_dark) = resolve_theme_palette(
-                        theme_from_id(app.cfg.theme_id),
-                        app.cfg.theme_auto_adapt,
-                        app.wallpaper_luma,
-                        app.auto_adapt_dark,
-                    )
+                    let (t_id, t_auto) = gui_effective_theme_input(app)
+                    let (pal, next_dark) = resolve_theme_palette(t_id, t_auto, app.wallpaper_luma, app.auto_adapt_dark)
                     app.auto_adapt_dark = next_dark
                     if pal.is_dark != last_dark {
                         last_dark = pal.is_dark
@@ -1485,10 +1588,8 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                 .None => {}
             }
 
-            // Step live GPU preview for Studio & Displays views after the first frame is presented.
-            let preview_needed = (app.view is .Studio) || (app.view is .Displays)
-            if preview_needed && app.selected_idx < app.items.len() {
-                let preview_paused = app.daemon_paused || (app.view is .Displays)
+            // Step live GPU preview in STUDIO view after the first frame is presented.
+            if (app.view is .Studio) && app.selected_idx < app.items.len() {
                 let preview_changed = step_studio_preview(
                     mut preview,
                     mut sh,
@@ -1496,21 +1597,17 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                     app.host_caps,
                     app.render_scale,
                     app.shader_speed,
-                    preview_paused,
+                    app.daemon_paused,
                     cache_dir,
                 )
                 let handle_changed = app.preview_img != preview.image_id
+                let luma_diff = app.wallpaper_luma - preview.luma
+                let luma_changed = luma_diff > 0.0005 || luma_diff < -0.0005
                 app.preview_img = preview.image_id
-                app.preview_w = preview.width
-                app.preview_h = preview.height
-                if preview_changed || handle_changed {
+                if preview_changed || handle_changed || luma_changed {
                     app.wallpaper_luma = preview.luma
-                    let (pal, next_dark) = resolve_theme_palette(
-                        theme_from_id(app.cfg.theme_id),
-                        app.cfg.theme_auto_adapt,
-                        app.wallpaper_luma,
-                        app.auto_adapt_dark,
-                    )
+                    let (t_id, t_auto) = gui_effective_theme_input(app)
+                    let (pal, next_dark) = resolve_theme_palette(t_id, t_auto, app.wallpaper_luma, app.auto_adapt_dark)
                     app.auto_adapt_dark = next_dark
                     if pal.is_dark != last_dark {
                         last_dark = pal.is_dark
@@ -1523,12 +1620,8 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
             // Progressively load/cache at most 1 thumbnail per frame after first frame.
             if app.thumb_cursor < app.items.len() {
                 if step_next_thumbnail(mut sh, mut app, cache_dir) {
-                    let (pal, next_dark) = resolve_theme_palette(
-                        theme_from_id(app.cfg.theme_id),
-                        app.cfg.theme_auto_adapt,
-                        app.wallpaper_luma,
-                        app.auto_adapt_dark,
-                    )
+                    let (t_id, t_auto) = gui_effective_theme_input(app)
+                    let (pal, next_dark) = resolve_theme_palette(t_id, t_auto, app.wallpaper_luma, app.auto_adapt_dark)
                     app.auto_adapt_dark = next_dark
                     if pal.is_dark != last_dark {
                         last_dark = pal.is_dark
@@ -1541,8 +1634,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
             let kind = w.step_host(app, mut sh)
             let preview_wants = (app.view is .Studio)
                 && studio_preview_wants_tick(preview, app.items, app.selected_idx, app.host_caps, app.daemon_paused)
-            let display_boot = (app.view is .Displays) && !preview.has_first_frame && app.selected_idx < app.items.len()
-            let keep_active = w.wants_frame() || app.thumb_cursor < app.items.len() || preview_wants || display_boot
+            let keep_active = w.wants_frame() || app.thumb_cursor < app.items.len() || preview_wants
             let need_disarm = last_present_active && !keep_active
             if !(kind is ui.engine.FrameKind.Idle) || need_disarm {
                 let _ = sh.present(mut w, kind, keep_active)

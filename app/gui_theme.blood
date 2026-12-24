@@ -72,9 +72,9 @@ pub fn all_themes() -> Vec<ThemeId> {
 }
 
 /// Sample an 8x8 downsampled Rec.709 perceptual luminance (`0.0..1.0`) from an RGBA8 buffer.
-/// Returns `0.25` (dark default) when the buffer is empty or smaller than `w * h * 4`.
+/// Returns `0.25` (dark default) when the buffer is empty, oversized, or smaller than `w * h * 4`.
 pub fn sample_luma_8x8(rgba: [u8], w: u64, h: u64) -> f32 {
-    if w == 0u64 || h == 0u64 { return 0.25 }
+    if w == 0u64 || h == 0u64 || w > 65536u64 || h > 65536u64 { return 0.25 }
     let needed = w * h * 4u64
     if rgba.len() < needed { return 0.25 }
     let nx: u64 = if w < 8u64 { w } else { 8u64 }
@@ -251,14 +251,16 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
 }
 
 /// Resolve the active `ThemePalette` applying optional auto-adapt hysteresis and the `>= 7:1`
-/// contrast guardrail by modulating `glass_fill.a` (`0.60..0.78`) and `glass_rim.wash` (`0.08..0.16`).
+/// contrast guardrail by modulating `glass_fill.a` (`0.60..0.78`, stepping higher on extreme
+/// opposite-polarity wallpapers to guarantee `>= 7:1`) and `glass_rim.wash` (`0.08..0.16`).
 pub fn resolve_theme_palette(
     selected: ThemeId,
     auto_adapt: bool,
     wallpaper_luma: f32,
     prev_dark: bool,
 ) -> (ThemePalette, bool) {
-    let luma = std.num.clamp(wallpaper_luma, 0.0, 1.0)
+    let finite_luma = if (wallpaper_luma - wallpaper_luma) != 0.0 { 0.25 } else { wallpaper_luma }
+    let luma = std.num.clamp(finite_luma, 0.0, 1.0)
     let next_dark = prev_dark
     let effective_id = selected
     let preserve_accent = false
@@ -314,6 +316,13 @@ pub fn resolve_theme_palette(
     }
 
     pal.glass_fill = ui.Color.with_alpha(pal.glass_fill, tuned_alpha)
+    // Scale local Studio index scrim alpha so unboxed Swiss index stays legible over opposite-polarity wallpapers.
+    let scrim_alpha = if pal.is_dark {
+        std.num.clamp(0.45 + opposing * 0.45, 0.45, 0.90)
+    } else {
+        std.num.clamp(0.68 + opposing * 0.22, 0.68, 0.90)
+    }
+    pal.scrim_dark = ui.Color.with_alpha(pal.scrim_dark, scrim_alpha)
     pal.glass_rim = ui.GlassRim {
         width: pal.glass_rim.width,
         glow_spread: pal.glass_rim.glow_spread,

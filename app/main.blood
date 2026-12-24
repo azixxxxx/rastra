@@ -1052,7 +1052,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             bloodpaper.core.PkgError { msg, .. } => { print_err("scene.pkg parse failed: $msg"); return 1u8 }
             bloodpaper.core.ParseError { msg, .. } => { print_err("scene.json parse failed: $msg"); return 1u8 }
         }
-        print_err("scene wallpaper playback is not implemented in v0.1.3")
+        print_err("scene wallpaper playback is not implemented in v0.1.4")
         return 1u8
     }
     if low.ends_with(".wgsl") {
