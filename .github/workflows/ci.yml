@@ -109,7 +109,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/blood-source" | Out-Null
           tar -xzf "$env:RUNNER_TEMP/blood-source.tar.gz" -C "$env:RUNNER_TEMP/blood-source" --strip-components=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Push-Location blood-win-ir
+          Push-Location (Join-Path $env:RUNNER_TEMP "blood-win-ir")
           try {
             powershell -ExecutionPolicy Bypass -File bootstrap.ps1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -127,6 +127,7 @@ jobs:
               "BLOOD_BIN=$env:BLOOD_BIN" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
               "BLOOD_STD_STORE=$env:BLOOD_STD_STORE" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
               & $env:BLOOD_BIN --version
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally { Pop-Location }
           } finally { Pop-Location }
       - name: Check, test, lint, and native build (G4)
@@ -141,7 +142,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $lintRaw = & .\scripts\blood.cmd lint --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $lint = $lintRaw | ConvertFrom-Json
+          $lint = ($lintRaw -join [Environment]::NewLine) | ConvertFrom-Json
           if ($lint.warnings -ne 0) { throw "blood lint warnings=$($lint.warnings)" }
           .\scripts\build-windows.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -16,7 +16,7 @@ function Assert-Png([string]$Path) {
 function Test-KnownOffscreenStub {
     foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot "..\host\native\windows") -Filter *.c) {
         $text = Get-Content -LiteralPath $file.FullName -Raw
-        $body = [regex]::Match($text, 'bp_host_render_shader_png\s*\([\s\S]*?\n\}').Value
+        $body = [regex]::Match($text, '(?m)^[ \t]*(?:BpErr|int32_t)\s+bp_host_render_shader_png\s*\([\s\S]*?\n\}').Value
         if ($body) {
             $returns = [regex]::Matches($body, 'return\s+[^;]+;')
             if ($returns.Count -eq 1 -and $returns[0].Value -match 'BP_ERR_UNSUPPORTED') { return $true }
@@ -37,7 +37,11 @@ $knownStub = Test-KnownOffscreenStub
 if ($gpuExit -eq 0 -and $gpuOutput -match "via GPU") {
     Assert-Png $gpuPng
     Write-Host "D3D11 offscreen WARP path passed"
-} elseif ($knownStub -and ($gpuOutput -match "BP_ERR_UNSUPPORTED" -or $gpuOutput -match "GPU offscreen render failed \(code -2\)" -or $gpuOutput -match "via pure-Blood CPU")) {
+} elseif ($knownStub -and $gpuOutput -match "via pure-Blood CPU") {
+    if ($gpuExit -ne 0) { throw "CPU fallback exited with $gpuExit" }
+    Assert-Png $gpuPng
+    Write-Host "Pre-L2-1B offscreen GPU stub detected; CPU smoke remains mandatory"
+} elseif ($knownStub -and $gpuExit -ne 0 -and ($gpuOutput -match "BP_ERR_UNSUPPORTED" -or $gpuOutput -match "GPU offscreen render failed \(code -2\)")) {
     Write-Host "Pre-L2-1B offscreen GPU stub detected; CPU smoke remains mandatory"
 } else {
     $gpuOutput

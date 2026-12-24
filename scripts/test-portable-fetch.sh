@@ -23,4 +23,16 @@ done
 mkdir -p "$tmp/export-prefixed/pkg"
 "$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" checkout-index --prefix=pkg/ -a -f
 test ! -x "$tmp/export-prefixed/pkg/build-shaders.sh"
+mkdir -p "$tmp/export-c/sub"
+"$root/scripts/git-portable" -C "$tmp/export-c" --git-dir="$tmp/repo/.git" --work-tree=sub checkout-index -a -f
+test ! -x "$tmp/export-c/sub/build-shaders.sh"
+"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" checkout-index --prefix pkg/ -a -f
+test ! -x "$tmp/export-prefixed/pkg/build-shaders.sh"
+mkdir -p "$tmp/absolute"
+"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" checkout-index --prefix="$tmp/absolute/" -a -f
+test ! -x "$tmp/absolute/build-shaders.sh"
+printf '#!/bin/sh\n' > "$tmp/export-prefixed/pkg/build-shaders.sh"
+chmod 755 "$tmp/export-prefixed/pkg/build-shaders.sh"
+"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" checkout-index --prefix=pkg -a -f
+test -x "$tmp/export-prefixed/pkg/build-shaders.sh"
 printf 'portable checkout-index: ok\n'
