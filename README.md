@@ -24,7 +24,7 @@ See [docs/wiki/README.md](docs/wiki/README.md) and [docs/adr/0004-product-vision
   - All 12 curated WGSL/Metal shaders from `pkg/shader` (`aurora`, `chromatic_glass`, `dithering`, `god_rays`, `grain_gradient`, `halftone`, `liquid_metal`, `mesh_gradient`, `noise_warp`, `plasma`, `starfield`, `voronoi`).
 - **Native host (`bloodpaper.host`)**:
   - **macOS (`native/macos/bp_mac_*.m`)**: persistent daemon, secure Unix-socket IPC, `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, per-monitor `AVQueuePlayer`/`AVPlayerLooper`, `CAMetalDisplayLink` live shaders with two drawables and binary PSO cache, safe `WKWebView`, offscreen Metal PNG, and event-driven pause policies.
-  - **Windows 11 (`native/windows/bp_win11.c`)**: dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-24H2 `WorkerW` fallback, Media Foundation `MFPlay`, D3D11 presenter (zero external DLLs). DirectComposition + `IMFMediaEngineEx` + live HLSL emitter are tracked for `v0.3` ([ADR-0002](docs/adr/0002-windows-directcomposition-and-media-engine.md), [ADR-0003](docs/adr/0003-blood-hlsl-emitter-for-windows-shaders.md)).
+  - **Windows 11 (`native/windows/bp_win_*.c`)**: dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-24H2 `WorkerW` fallback, DirectComposition + `IMFMediaEngineEx` looping video, D3D11 + inbox `d3dcompiler_47.dll` HLSL SM 5.0 shaders with DXBC disk cache, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL), zero external DLLs ([ADR-0002](docs/adr/0002-windows-directcomposition-and-media-engine.md), [ADR-0003](docs/adr/0003-blood-hlsl-emitter-for-windows-shaders.md), [ADR-0005](docs/adr/0005-daemon-ipc-and-resilience.md)).
 - **Native GPU Control Center & CLI (`bloodpaper.app`)**:
   - Dark-mode desktop Control Center (`pkg/ui` + `ui.kit` + CoreText/DirectWrite via `w.step_host`) with bounded asynchronous disk-cached thumbnails, stable display targeting, render-scale/FPS controls, capability-driven controls, pause switches, and IPC daemon launch/stop.
   - CLI for listing shaders/monitors, scanning folders, inspecting/unpacking `.pkg` & `.tex`, playing wallpapers, daemon/status/metrics/pause/stop control, and GPU/CPU smoke rendering.
@@ -58,16 +58,17 @@ bloodpaper/
 Install Blood `v0.0.19`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
 sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Verify and build:
+Verify and build through the portable wrapper (see [reproducible fetches](docs/wiki/reproducible-builds.md)):
 
 ```sh
-blood check --all-errors
-blood test --all-errors
+./scripts/blood pkg fetch
+./scripts/blood check --all-errors
+./scripts/blood test --all-errors
 ./scripts/build-macos.sh            # outputs ./dist/bloodpaper
 ./scripts/build-macos.sh --bundle   # outputs ./dist/Bloodpaper.app
 ```
@@ -79,6 +80,10 @@ blood test --all-errors
 Blood's Windows target is marked experimental in `0.x`. Requires PowerShell 7, Clang 16+, `lld-link.exe`, MSVC Build Tools, and Windows 10/11 SDK (see [Blood Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md)).
 
 ```powershell
+$env:BLOOD_BIN = "C:\absolute\path\to\blood.exe" # if Blood is not on PATH
+.\scripts\blood.cmd pkg fetch
+.\scripts\blood.cmd check --all-errors
+.\scripts\blood.cmd test --all-errors
 .\scripts\build-windows.ps1
 ```
 

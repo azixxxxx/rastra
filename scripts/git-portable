@@ -1,0 +1,62 @@
+#!/bin/sh
+# Blood 0.0.19 exports packages with `git checkout-index`, which preserves
+# executable bits on POSIX but cannot on NTFS. Normalize only that export path
+# before Blood hashes the tree. All other Git commands pass through unchanged.
+set -eu
+: "${BLOOD_REAL_GIT:?BLOOD_REAL_GIT must point to the system Git}"
+"$BLOOD_REAL_GIT" "$@"
+base=$PWD
+work_tree=""
+prefix=""
+command_name=""
+before_command=true
+expect=""
+for arg in "$@"; do
+    if [ -n "$expect" ]; then
+        case "$expect" in
+            work-tree) work_tree=$arg ;;
+            prefix) prefix=$arg ;;
+            change-dir)
+                case "$arg" in /*) base=$arg ;; *) base=$base/$arg ;; esac
+                ;;
+        esac
+        expect=""
+        continue
+    fi
+    if [ "$before_command" = true ]; then
+        case "$arg" in
+            -C) expect=change-dir ;;
+            --work-tree) expect=work-tree ;;
+            -c|--git-dir|--namespace|--super-prefix|--config-env) expect=value ;;
+            --work-tree=*) work_tree=${arg#--work-tree=} ;;
+            --git-dir=*|--namespace=*|--super-prefix=*|--config-env=*) ;;
+            --) ;;
+            -*) ;;
+            *) command_name=$arg; before_command=false ;;
+        esac
+    else
+        case "$arg" in
+            --prefix) expect=prefix ;;
+            --prefix=*) prefix=${arg#--prefix=} ;;
+        esac
+    fi
+done
+if [ "$command_name" = "checkout-index" ]; then
+    case "$prefix" in
+        ""|*/) ;;
+        *) exit 0 ;;
+    esac
+    if [ -z "$work_tree" ]; then work_tree=$base; fi
+    case "$work_tree" in /*) ;; *) work_tree=$base/$work_tree ;; esac
+    case "$prefix" in
+        /*) export_root=$prefix ;;
+        *) export_root=${work_tree%/}/$prefix ;;
+    esac
+    if [ -f "$export_root/build-shaders.sh" ] && [ -f "$export_root/package.blood" ]; then
+        for rel in build-shaders.sh mac/build-metallib.sh win/build-dxil.sh; do
+            if [ -f "$export_root/$rel" ] && [ ! -L "$export_root/$rel" ]; then
+                chmod a-x "$export_root/$rel"
+            fi
+        done
+    fi
+fi

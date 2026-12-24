@@ -1,45 +1,36 @@
-# HANDOFF - 2026-12-24 - v0.1.2 Merged & Design System Locked
+# HANDOFF - 2026-12-24 - v0.1.3 Windows 11 Real Engine + HLSL Emitter Complete
 
-Target: `v0.1.3 -> v1.0.0` (`/goal` autonomous Mac + Predator Windows 11 run) | Base: `main` (`v0.1.2` PR #1 merged at `259f526`) | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
-Status: `v0.1.2` is merged on `origin/main` with P2 `"paused"` JSON boolean fix verified live. Unified `0px`-sharp Bauhaus + Morning-Dew Liquid Glass design system (`docs/DESIGN.md` + 4 approved reference screens in `docs/design/*.jpg`) is locked. Ready to launch the multi-tier `/goal` run in a fresh clean thread.
+Target: `v0.1.4 -> v1.0.0` (Phase 2: Floating `0px` Bauhaus + Morning-Dew Liquid Glass Studio UI) | Base: `main` (PR #2 `v0.1.3` ready/merged) | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
+Status: `v0.1.3` is complete with full macOS Metal + Windows 11 D3D11/DirectComposition/MediaEngine/Named Pipe parity, pure-Blood HLSL SM 5.0 emitter, cross-OS reproducible `package.lock`, and green GitHub Actions `windows-2025` Gate G4.
 
-## Verified Baseline on `main` (`v0.1.2`)
+## Verified Baseline (`v0.1.3`)
 
 | Gate | Status | Observed Output |
 |---|---|---|
-| G0 `blood check --all-errors` | PASS | `ok: check` (macOS & Windows 11 Predator) |
-| G1 `blood test --all-errors` | PASS | `46/46` passed, `0` failed, `0` refused |
-| G2 `blood lint --json` | PASS | exit 0, `warnings=0`, `advice=91` |
-| G3 macOS build + live IPC | PASS | `dist/bloodpaper` built; `"paused":false` -> `"paused":true` verified in `status` & `metrics`; `0` stray processes |
-| G3/G4 Windows 11 Predator | PASS (v0.1.2) | Native `dist\bloodpaper.exe` (`3.71 MB`), PNG `8.48s`, MP4 `8.56s`, D3D12 GUI `0.36s` (`63 us` p50, `1.77 MB` PNG) |
-| G5 macOS memory | PASS | default `render_scale=0.75`: `98.31 MiB` peak (`< 100 MiB`), GPU `2.75 ms` |
-| G6 Review | PASS | Gemini Neon reviewed PR #1 (`#1` merged `259f526`) |
-| G7 Design Lock | APPROVED | `docs/DESIGN.md` + `docs/design/01-studio-twilight.jpg`..`04-displays-blueprint.jpg` |
+| G0 `blood check --all-errors` | PASS | `ok: check` (Mac, Predator, CI `macos-arm64` & `windows-2025`) |
+| G1 `blood test --all-errors` | PASS | `58/58` passed, `0` failed, `0` refused (Mac, Predator, CI `windows-2025`) |
+| G2 `blood lint --json` | PASS | exit 0, `warnings=0`, `advice=91` (Mac) / `92` (Win) |
+| G3 macOS build + live IPC | PASS | `dist/bloodpaper` built; `smoke-render aurora` GPU+CPU & GUI (`p50=17-43 us`); live IPC `--duration 4`; `0` stray processes |
+| G4 Windows 11 CI & Predator | PASS | CI `windows-2025` (pinned Blood `0.0.19`, clean `package.lock`, native exe, D3D11 WARP `aurora` + `dithering` + GUI); Predator `dist\bloodpaper.exe` (`3.72 MiB`), `12/12` shaders GPU PASS, `aurora` GPU `514 ms` warm / `949 ms` cold vs `206.82s` CPU (`218x-402x`), MP4 `3/3` PASS (`0` DXVA crashes), live Named Pipe `aurora`/`PNG`/`MP4`/`pause`/`stop` RC=0, `0` processes |
+| G5 Performance & LOC | PASS | Live Win11 shader switch `16 ms`, `79 MiB` RSS; all 12 `host/native/windows/*` `<= 330` LOC, all 11 `host/native/macos/*` `<= 335` LOC |
+| G6 Independent Review | PASS | DeepSeek V4.1 Flash (`0 P0, 0 P1`) + Gemini Neon xhigh (`0 P0, 0 P1`); `host/native/bp_host.h` ABI v2 untouched |
+| G7 Visual QA & Parity | PASS | Bit-exact `4/4` RGB parity (`Delta=(0,0,0)`) Mac Metal vs Predator D3D11 `aurora` (`640x360 @ t=2.5s`); headless GUI PNG verified on both OSes (`v0.1.3`) |
 
-## Linked Environments (T3 Code)
+## Key Changes Landed in `v0.1.3`
 
-- **Mac (`arm64`, macOS 15+)**: local host `873a16f3-9a1f-41f5-a81b-83ffc6061aba`.
-- **Windows 11 (`x86_64`, Predator, Win11 `26H2` `26300.10253`, Arc 140V + RTX 5070 Laptop)**: linked `environmentId: 80dc4d8e-de31-4bdc-ac09-24f0dd3bf0d7` (`reachable`, `full-access`).
+- **HLSL SM 5.0 Emitter (`core/shader_hlsl.blood`)**: `cbuffer Frame : register(b0)` (32B), `cbuffer Params : register(b1)` with `: packoffset(...)`, `shader_vs`/`shader_fs`, top-left `SV_Position` (no UV Y-flip), single-arg vector splat casts `((uint3)(16u))`, token-boundary builtins, optional `hlsl` in `core/ipc.blood` (`v:1`), Windows-only routing (`target_os() == 2`).
+- **Windows 11 Modular Engine (`host/native/windows/bp_win_*.c`)**: replaced `bp_win11.c` (843 LOC) with 12 modular files (`<= 330` LOC each): DirectComposition + D3D11 (`ID3D10Multithread`, `d3dcompiler_47.dll`, DXBC cache, WARP fallback) + `IMFMediaEngineEx` (`UpdateVideoStream` Fill/Fit/Stretch) + Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`, user-SID DACL, heap-refcounted `BpWinIpcCall` main-loop queue) + `TaskbarCreated`/`WM_DISPLAYCHANGE`/`DEVICE_REMOVED` recovery.
+- **Portable `package.lock` & CI Gate G4**: normalized NTFS/POSIX execute bits on `pkg/ui` via `scripts/blood`, `scripts/blood.cmd`, `scripts/git-portable`; added pinned `windows-seed-ir` + cached `windows-2025` G4 job in `.github/workflows/ci.yml`.
 
-## Roadmap Queue for `/goal`
+## Residual Risks & Notes
 
-1. **`v0.1.3` — Windows 11 Real Engine + HLSL Emitter (Parity Catch-Up)**:
-   - Split `host/native/windows/bp_win11.c` (`843` LOC) into modular files `<= 350` LOC each (`bp_win_daemon.c`, `bp_win_ipc.c`, `bp_win_dcomp.c`, `bp_win_media.c`, `bp_win_d3d11.c`, `bp_win_query.c`).
-   - DirectComposition + `IMFMediaEngineEx` looping video + Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + current-user SID DACL) + `TaskbarCreated` Explorer recovery + proper Fill/Fit/Stretch + multi-monitor (`D1/D2/All`) per `ADR-0002` & `ADR-0005`.
-   - Blood -> HLSL SM 5.0 emitter (`core/shader_hlsl.blood`) + `d3dcompiler_47.dll` DXBC cache + golden parity tests per `ADR-0003` (eliminates `206.82s` CPU `aurora` fallback).
-   - Resolve `package.lock` NTFS/POSIX mode hash divergence on `pkg/ui` cleanly (keep CI & both OSes reproducible).
-2. **`v0.1.4` — Floating `0px` Bauhaus + Morning-Dew Liquid Glass Studio UI (`docs/DESIGN.md`)**:
-   - Rebuild `app/gui_theme.blood`, `app/gui_views.blood`, `app/gui.blood` to match `docs/design/01..04.jpg`: persistent top Command Blade + 5 switchable architectural themes + Auto-Adapt luminance + `STUDIO` (unboxed Swiss index + floating `0px` FX slab + live GPU preview), `LIBRARY` (full-bleed 4-col `0px` masonry wall + floating Filter Blade), `DISPLAYS` (dual-monitor wireframe + 5-theme selector).
-   - Live Metal / D3D12 GPU shader preview inside the GUI canvas (replacing static CPU thumbnail fallback).
-3. **`v0.1.5` — Real-Time ASCII Magic GPU Effects Studio (`ADR-0004`)**:
-   - Stackable WGSL -> MSL / HLSL SM 5.0 effects pipeline over any image, video, or shader: `ASCII Matrix` (glyph atlas), `Halftone`, `Ordered Bayer Dither` (`2x2/4x4/8x8`), `Retro Quantize`, `CRT/Scanlines`, `Chromatic Lens`, `Animated Grain`, live `A/B Split Wipe` hairline.
-4. **`v0.2.0` — Wallpaper Engine 2D Scenes, Web & Open 4K Sources**:
-   - Full `scene.pkg` -> `scene.json` -> `.tex` 2D parallax layer renderer (within `256 MiB` total `.tex` cap), hardened `WKWebView` / WebView2 web wallpapers, open curated 4K feed & Workshop scanner polish.
-5. **`v1.0.0-rc1` — Hardening, Packaging & Release Sign-Off**:
-   - G0-G7 green on BOTH macOS and Predator Windows 11, perf budgets (`G5`) verified, Homebrew Cask / WinGet / Scoop manifests, release scripts (`DMG`/`.zip`/`SHA256SUMS.txt`), clean `README.md` + wiki sync.
+- Always use `./scripts/blood` (macOS/Linux) or `.\scripts\blood.cmd` (Windows) for `pkg fetch`/`check`/`test` so `package.lock` stays clean across NTFS and POSIX.
+- Multi-monitor hot-plug (`D1/D2`) and live Explorer restart soak were audited statically and code-reviewed, not soak-tested on dual physical monitors (Predator currently has 1 active panel).
+- Matrix types remain outside `pkg/shader v0.0.19` subset (covered by golden test).
+- `TS-Bridge-Daemon` scheduled task on Predator points to a missing `pythonw.exe` (external host config, outside Bloodpaper repo).
 
-## Active Model Stack & Peak-Hour Status
+## Next Milestone: `v0.1.4` — Floating `0px` Bauhaus + Morning-Dew Liquid Glass Studio UI
 
-- **Allowed**: `gemini-4-neon`, `gemini-helium`, `stepfun-plan/step-5`, `stepfun-plan/deepseek-v4.1-flash` (plus `openkodo/deepseek-v4.1-flash-1214` when quota resets).
-- **Banned**: Anthropic/Claude (`MITNC-1.0`), Codex/Astra (no tokens).
-- **StepFun Peak Check**: Always run `TZ=Asia/Shanghai date "+%u %H:%M"` before invoking `stepfun-plan/*`. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK).
+- Assignee: Milestone Lead (`gemini-4-neon`) + UI workers (`gemini-helium`) against locked `docs/DESIGN.md` and `docs/design/01..04.jpg`.
+- Scope: rebuild `app/gui_theme.blood`, `app/gui_views.blood`, `app/gui.blood` (persistent Command Blade, 5 themes + Auto-Adapt luminance, `STUDIO`/`LIBRARY`/`DISPLAYS` views, live GPU shader preview canvas).
+- StepFun Peak Status (checked `TZ=Asia/Shanghai date "+%u %H:%M"`): **Fri `03:00 CST` (OFF-PEAK until `09:00 CST`)**. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK).

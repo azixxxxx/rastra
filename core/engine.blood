@@ -47,6 +47,7 @@ pub struct MetalShaderPayload {
     pub about: str
     pub param_count: u64
     pub msl: str
+    pub hlsl: str = ""
     pub params_bytes: Vec<u8>
 }
 
@@ -191,6 +192,69 @@ pub fn compile_custom_shader_msl(id: str, source: str) -> MetalShaderPayload fai
         msl,
         params_bytes,
     }
+}
+
+
+/// Build a shader payload for the target OS tag (`1 = MacOs` emits MSL, `2 = Windows` also emits HLSL).
+priv fn payload_for_os(sh: shader.Shader, id: str, vals: Vec<shader.V>, os_tag: u8) -> MetalShaderPayload fails { shader.Error } {
+    let msl = sh.msl()?
+    let hlsl = if os_tag == 2u8 { emit_hlsl_from_msl(sh, msl) } else { "" }
+    let params_bytes = shader.pack_params(sh.schema, vals.view_of())
+    MetalShaderPayload {
+        id: id.clone(),
+        name: sh.schema.meta.name.clone(),
+        about: sh.schema.meta.about.clone(),
+        param_count: sh.schema.params.len(),
+        msl,
+        hlsl,
+        params_bytes,
+    }
+}
+
+/// Compile a built-in shader for the target OS tag (`1 = MacOs`, `2 = Windows`).
+pub fn compile_library_shader_for_os(id: str, os_tag: u8) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load(id)?
+    let vals = shader.default_values(sh.schema)
+    payload_for_os(sh, id, vals, os_tag)?
+}
+
+/// Compile a built-in shader with scaled speed controls for the target OS tag.
+pub fn compile_library_shader_for_os_with_speed(id: str, os_tag: u8, speed: f32) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load(id)?
+    let vals = shader.default_values(sh.schema)
+    for i in 0..vals.len() {
+        let pname = bloodpaper.core.ascii_lower(sh.schema.params[i].name)
+        if pname.contains("speed") || pname.contains("time_scale") {
+            vals[i].f0 = vals[i].f0 * std.num.clamp(speed, 0.25, 2.0)
+        }
+    }
+    payload_for_os(sh, id, vals, os_tag)?
+}
+
+/// Compile a custom `.wgsl` source for the target OS tag (`1 = MacOs`, `2 = Windows`).
+pub fn compile_custom_shader_for_os(id: str, source: str, os_tag: u8) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load_source(id, source)?
+    let vals = shader.default_values(sh.schema)
+    payload_for_os(sh, id, vals, os_tag)?
+}
+
+/// Compile a custom `.wgsl` source with scaled speed controls for the target OS tag.
+pub fn compile_custom_shader_for_os_with_speed(id: str, source: str, os_tag: u8, speed: f32) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load_source(id, source)?
+    let vals = shader.default_values(sh.schema)
+    for i in 0..vals.len() {
+        let pname = bloodpaper.core.ascii_lower(sh.schema.params[i].name)
+        if pname.contains("speed") || pname.contains("time_scale") {
+            vals[i].f0 = vals[i].f0 * std.num.clamp(speed, 0.25, 2.0)
+        }
+    }
+    payload_for_os(sh, id, vals, os_tag)?
+}
+
+/// Pick the shader source to hand to the native host for a given OS tag.
+/// Windows (`2`) passes HLSL through the existing ABI v2 source slot; macOS (`1`) keeps MSL.
+pub fn shader_source_for_os(os_tag: u8, payload: MetalShaderPayload) -> str {
+    if os_tag == 2u8 { payload.hlsl.clone() } else { payload.msl.clone() }
 }
 
 /// Compile a custom shader with scaled speed controls for live `set_params`.

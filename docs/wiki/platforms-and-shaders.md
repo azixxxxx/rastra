@@ -37,11 +37,11 @@ Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, 
 ## Shader Pipeline (WGSL -> MSL 3.x / HLSL SM 5.0)
 
 - **macOS**: `pkg/shader` parses WGSL -> `Shader.msl()` -> Metal compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (`shader.pack_params`) bound at `[[buffer(1)]]`.
-- **Windows (`core/shader_hlsl.blood`, planned v0.3, see [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
-  - Current `v0.1.0` falls back to a **single static CPU frame** (`1280x720 @ t=1.5s`) and fails on custom `.wgsl` files (`app/main.blood` uses `BP_ERR_UNSUPPORTED` there). Fix README honesty until `v0.3` ships.
-  - Planned emitter (~500-900 LOC): validate with `shader.load_source` + `sh.msl()`, emit **HLSL SM 5.0** from `sh.prog` AST with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte.
-  - Compile via inbox `d3dcompiler_47.dll` and cache DXBC blobs on disk by `sh.key` (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`).
-  - Required tests: golden tests for `pack_params` alignment, negative `fmod`/`mod`, matrix row/column-major order, UV Y-flip, and an **AST canary test** pinning `sh.prog` shape to Blood `0.0.19`.
+- **Windows (`core/shader_hlsl.blood`, v0.1.3 emitter + L2-1B D3D11 host, see [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
+  - Emitter validates with `shader.load_source`/`shader.load` + `sh.msl()`, emits **HLSL SM 5.0** with `cbuffer Frame : register(b0)` (32 bytes) and `cbuffer Params : register(b1)` with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte; entry points `shader_vs` (`vs_5_0`) / `shader_fs` (`ps_5_0`) use top-left `SV_Position` with no UV Y-flip versus Metal.
+  - `pkg/shader` `v0.0.19` accepts only scalar/vector types (no matrices), so the matrix row/column-major golden test currently asserts that matrix sources are rejected by the front-end; revisit when matrices enter the subset.
+  - Windows host compiles emitted HLSL SM 5.0 via inbox `d3dcompiler_47.dll`, caches DXBC blobs on disk (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`), and exposes `BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU` (with automatic D3D11 WARP fallback on headless CI runners).
+  - Golden tests cover `pack_params` alignment, negative `%`/`mod`, UV orientation, all 12 built-in shaders, IPC `hlsl` JSON compatibility, and an **AST canary test** pinning `sh.prog` shape to Blood `0.0.19`.
 
 ## ASCII Magic-Style GPU Effects Studio `(planned v0.4, ADR-0004)`
 

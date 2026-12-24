@@ -1,0 +1,291 @@
+namespace bloodpaper.core
+
+priv fn packoffset_of_field(h: str, i: u64) -> u64 {
+    let needle = " f_${i} : packoffset(c"
+    let lines = h.split("\n")
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.contains(needle) {
+            let parts = line.split("packoffset(c")
+            if parts.len() > 1u64 {
+                let rest = parts[1]
+                let c: u64 = 0u64
+                let j: u64 = 0u64
+                while j < rest.len() && rest.byte(j) != '.' {
+                    let ch = rest.byte(j)
+                    if ch >= '0' && ch <= '9' {
+                        c = c * 10u64 + (ch - '0').to_u64()
+                    }
+                    j += 1u64
+                }
+                let comp: u8 = if j + 1u64 < rest.len() { rest.byte(j + 1u64) } else { 'x' }
+                let ci: u64 = if comp == 'x' { 0u64 } else if comp == 'y' { 1u64 } else if comp == 'z' { 2u64 } else { 3u64 }
+                return c * 16u64 + ci * 4u64
+            }
+        }
+    }
+    999999u64
+}
+
+priv fn mixed_params_source() -> str {
+    "// @shader name(\"Mix\")\nstruct Params {\n  // @range(-3, 3) step(0.01) default(-1.5)\n  a: f32,\n  b: vec2f,\n  c: vec3f,\n  // @range(0, 2) step(0.01) default(1.1)\n  g: f32,\n  d: vec4f,\n  e: i32,\n  f: u32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv, 0.0, 1.0);\n}\n"
+}
+
+priv fn tail_after(s: str, marker: str) -> str {
+    let parts = s.split(marker)
+    if parts.len() > 1u64 { return parts[parts.len() - 1u64].clone() }
+    ""
+}
+
+priv fn uv_probe_source() -> str {
+    "// @shader name(\"UvProbe\")\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv.x, uv.y, 0.0, 1.0);\n}\n"
+}
+
+test "AST canary pins pkg/shader v0.0.19 sh.prog shape for aurora" {
+    let sh = shader.load("aurora")?
+    let p = sh.prog
+    assert p.fields.len() == 8u64
+    assert p.exprs.len() == 1095u64
+    assert p.stmts.len() == 186u64
+    assert p.funcs.len() == 36u64
+    assert p.consts.len() == 2u64
+    assert p.entry == 32u32
+    assert sh.key == 1559069403773821470u64
+    assert sh.schema.params.len() == 8u64
+    assert sh.schema.size == 80u64
+    let want_names: [str; 8] = ["night", "horizon", "curtain", "fringe", "intensity", "layers", "speed", "stars"]
+    let want_tys: [u8; 8] = [3u8, 3u8, 3u8, 3u8, 1u8, 1u8, 1u8, 17u8]
+    let want_offs: [u64; 8] = [0u64, 16u64, 32u64, 48u64, 60u64, 64u64, 68u64, 72u64]
+    for i in 0..8u64 {
+        assert p.fields[i].name == want_names[i]
+        assert p.fields[i].ty == want_tys[i]
+        assert sh.schema.params[i].offset == want_offs[i]
+    }
+    let vals = shader.default_values(sh.schema)
+    let packed = shader.pack_params(sh.schema, vals.view_of())
+    assert packed.len() == 80u64
+}
+
+test "HLSL packoffset matches shader.pack_params byte layout for mixed fields" {
+    let payload = compile_custom_shader_for_os("mix", mixed_params_source(), 2u8)?
+    assert payload.hlsl.contains("cbuffer Frame : register(b0)")
+    assert payload.hlsl.contains("cbuffer Params : register(b1)")
+    let sh = shader.load_source("mix", mixed_params_source())?
+    let want: [u64; 7] = [0u64, 8u64, 16u64, 28u64, 32u64, 48u64, 52u64]
+    assert sh.schema.size == 64u64
+    assert payload.params_bytes.len() == 64u64
+    for i in 0..7u64 {
+        assert sh.schema.params[i].offset == want[i]
+        assert packoffset_of_field(payload.hlsl, i) == want[i]
+    }
+    assert payload.hlsl.contains("float f_0 : packoffset(c0.x);")
+    assert payload.hlsl.contains("float2 f_1 : packoffset(c0.z);")
+    assert payload.hlsl.contains("float3 f_2 : packoffset(c1.x);")
+    assert payload.hlsl.contains("float f_3 : packoffset(c1.w);")
+    assert payload.hlsl.contains("float4 f_4 : packoffset(c2.x);")
+    assert payload.hlsl.contains("int f_5 : packoffset(c3.x);")
+    assert payload.hlsl.contains("uint f_6 : packoffset(c3.y);")
+    let vals = shader.default_values(sh.schema)
+    assert vals[0].f0 == -1.5
+    assert vals[3].f0 == 1.1
+    let packed = shader.pack_params(sh.schema, vals.view_of())
+    assert packed.len() == 64u64
+    assert packed[0] == 0x00u8 && packed[1] == 0x00u8 && packed[2] == 0xC0u8 && packed[3] == 0xBFu8
+}
+
+test "HLSL empty Params emits a padded cbuffer slot" {
+    let src = "// @shader name(\"Empty\")\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv, 0.0, 1.0);\n}\n"
+    let payload = compile_custom_shader_for_os("empty", src, 2u8)?
+    assert payload.hlsl.contains("cbuffer Params : register(b1) {\n  float4 f_pad : packoffset(c0.x);\n};")
+    assert payload.params_bytes.len() == 16u64
+}
+
+test "HLSL packoffset matches aurora packed params offsets" {
+    let payload = compile_library_shader_for_os("aurora", 2u8)?
+    let want: [u64; 8] = [0u64, 16u64, 32u64, 48u64, 60u64, 64u64, 68u64, 72u64]
+    for i in 0..8u64 {
+        assert packoffset_of_field(payload.hlsl, i) == want[i]
+    }
+    assert payload.params_bytes.len() == 80u64
+    assert payload.hlsl.contains("cbuffer Frame : register(b0) {\n  float res_x : packoffset(c0.x);\n  float res_y : packoffset(c0.y);\n  float time : packoffset(c0.z);\n  float dpr : packoffset(c0.w);\n  float ptr_x : packoffset(c1.x);\n  float ptr_y : packoffset(c1.y);\n  float seed : packoffset(c1.z);\n  float pad : packoffset(c1.w);\n};")
+}
+
+test "HLSL negative remainder mirrors CPU/MSL trunc semantics" {
+    let src = "// @shader name(\"NegMod\")\nstruct Params {\n  // @range(-3, 3) step(0.01) default(-1.5)\n  a: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let r = params.a % 0.7;\n  let m = params.a - 0.7 * floor(params.a / 0.7);\n  return vec4f(fract(r), fract(m), 0.0, 1.0);\n}\n"
+    let payload = compile_custom_shader_for_os("negmod", src, 2u8)?
+    assert payload.hlsl.contains("_s_mod(float a, float b) { return a - b * trunc(a / b); }")
+    let body = tail_after(payload.hlsl, "static float4 _sf_")
+    assert body.contains("_s_mod(f_0, 0.699999988079071f)")
+    assert body.contains("frac(")
+    assert body.contains("floor(")
+    assert !body.contains(" % ")
+    assert !body.contains("fmod(")
+    let sh = shader.load_source("negmod", src)?
+    let vals = shader.default_values(sh.schema)
+    assert vals[0].f0 == -1.5
+    let px: Vec<u8> = Vec.with_capacity(8u64 * 8u64 * 4u64)
+    sh.render_cpu(vals, 8u64, 8u64, 0.0, mut px)?
+    assert px.len() == 8u64 * 8u64 * 4u64
+    let off = 0u64
+    let red = px[off].to_u64()
+    let green = px[off + 1u64].to_u64()
+    assert red >= 225u64 && red <= 232u64
+    assert green >= 148u64 && green <= 158u64
+}
+
+test "matrices are outside pkg/shader v0.0.19 subset" {
+    let mat2 = "// @shader name(\"Mat2\")\nstruct Params {\n  a: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  var m = mat2x2f(1.0, 2.0, 3.0, 4.0);\n  let v = m * uv;\n  return vec4f(v, 0.0, 1.0);\n}\n"
+    let mat3 = "// @shader name(\"Mat3\")\nstruct Params {\n  a: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  var m = mat3x3f(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);\n  return vec4f(m[0], 0.0, 1.0);\n}\n"
+    let mat4 = "// @shader name(\"Mat4\")\nstruct Params {\n  a: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  var m = mat4x4f(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0);\n  return m[0];\n}\n"
+    let m2 = try { let _ = compile_custom_shader_hlsl("mat2", mat2)?; "" } catch { e => e.text() }
+    let m3 = try { let _ = compile_custom_shader_hlsl("mat3", mat3)?; "" } catch { e => e.text() }
+    let m4 = try { let _ = compile_custom_shader_hlsl("mat4", mat4)?; "" } catch { e => e.text() }
+    assert m2.contains("mat2x2f")
+    assert m3.contains("mat3x3f")
+    assert m4.contains("mat4x4f")
+}
+
+test "UV orientation golden matches CPU pixel coordinates" {
+    let sh = shader.load_source("uvprobe", uv_probe_source())?
+    let vals = shader.default_values(sh.schema)
+    let px: Vec<u8> = Vec.with_capacity(8u64 * 8u64 * 4u64)
+    sh.render_cpu(vals, 8u64, 8u64, 0.0, mut px)?
+    assert px.len() == 8u64 * 8u64 * 4u64
+    assert px[0].to_u64() <= 20u64
+    assert px[1].to_u64() <= 20u64
+    let br = 63u64 * 4u64
+    assert px[br].to_u64() >= 235u64
+    assert px[br + 1u64].to_u64() >= 235u64
+    let h = compile_custom_shader_hlsl("uvprobe", uv_probe_source())?
+    assert h.contains("float4 shader_fs(float4 pos : SV_Position) : SV_Target")
+    assert h.contains("pos.xy / float2(res_x, res_y)")
+    assert !h.contains("1.0 - pos.y")
+    assert !h.contains("1.0 - uv.y")
+}
+
+test "HLSL entry points and UV orientation match Metal shader_vs/shader_fs" {
+    let h = compile_library_shader_hlsl("aurora")?
+    assert h.contains("float4 shader_vs(uint i : SV_VertexID) : SV_Position")
+    assert h.contains("float2 p = float2(float((i << 1u) & 2u), float(i & 2u));")
+    assert h.contains("return float4(p * 2.0f - 1.0f, 0.0f, 1.0f);")
+    assert h.contains("float4 shader_fs(float4 pos : SV_Position) : SV_Target")
+    assert h.contains("pos.xy / float2(res_x, res_y)")
+    assert !h.contains("shader_fs_pm")
+    assert !h.contains("1.0 - pos.y")
+    assert !h.contains("res_y - pos.y")
+    assert !h.contains("[[")
+    assert !h.contains("fragment ")
+    assert !h.contains("vertex ")
+}
+
+test "all 12 built-in shaders emit HLSL SM 5.0" {
+    let ids = shader.library_ids()
+    assert ids.len() == 12u64
+    let helpers_len = hlsl_helpers().len()
+    let seen: Vec<str> = []
+    for id in ids {
+        let sh = shader.load(id)?
+        let payload = compile_library_shader_for_os(id, 2u8)?
+        let h = payload.hlsl
+        assert h.len() > helpers_len + 200u64
+        assert !seen.contains(h)
+        seen.push(h.clone())
+        assert h.contains("cbuffer Frame : register(b0)")
+        assert h.contains("cbuffer Params : register(b1)")
+        assert h.contains("float4 shader_vs(uint i : SV_VertexID) : SV_Position")
+        assert h.contains("float4 shader_fs(float4 pos : SV_Position) : SV_Target")
+        assert h.contains("pos.xy / float2(res_x, res_y)")
+        for i in 0..sh.schema.params.len() {
+            assert packoffset_of_field(h, i) == sh.schema.params[i].offset
+        }
+        assert payload.params_bytes.len() == sh.schema.size
+        assert !h.contains("[[")
+        assert !h.contains("#define")
+        assert !h.contains("__attribute__")
+        assert !h.contains("thread ")
+        assert !h.contains("as_type")
+        assert !h.contains("constant ")
+        assert !h.contains("mix(")
+        assert !h.contains("fract(")
+        assert !h.contains("rint(")
+        assert !h.replace("_s_select(", "").contains("select(")
+        assert !h.contains("float{") && !h.contains("float2{") && !h.contains("float3{") && !h.contains("float4{")
+        assert !h.contains("int{") && !h.contains("int2{") && !h.contains("int3{") && !h.contains("int4{")
+        assert !h.contains("uint{") && !h.contains("uint2{") && !h.contains("uint3{") && !h.contains("uint4{")
+        assert !h.contains("bool{") && !h.contains("bool2{") && !h.contains("bool3{") && !h.contains("bool4{")
+    }
+    let dither = compile_library_shader_hlsl("dithering")?
+    assert dither.contains("float _bt0 = _sf_")
+    assert dither.contains("float _bt1 = _sf_")
+    assert dither.contains("float2(_bt0, _bt1)")
+}
+
+test "shader_for_os keeps macOS MSL byte-identical and emits HLSL only for Windows" {
+    let ids = shader.library_ids()
+    for id in ids {
+        let base = compile_library_shader_msl(id)?
+        let mac = compile_library_shader_for_os(id, 1u8)?
+        let win = compile_library_shader_for_os(id, 2u8)?
+        assert mac.hlsl.is_empty()
+        assert !win.hlsl.is_empty()
+        assert mac.msl == base.msl
+        assert win.msl == base.msl
+        assert mac.params_bytes == base.params_bytes
+        assert win.params_bytes == base.params_bytes
+        assert shader_source_for_os(1u8, win) == base.msl
+        assert shader_source_for_os(2u8, win) == win.hlsl
+        assert shader_source_for_os(0u8, win) == base.msl
+        assert compile_library_shader_for_os(id, 0u8)?.hlsl.is_empty()
+    }
+    let mac = compile_library_shader_for_os("aurora", 1u8)?
+    let win = compile_library_shader_for_os("aurora", 2u8)?
+    assert shader_source_for_os(2u8, mac) == ""
+    let base_fast = compile_library_shader_msl_with_speed("aurora", 1.5)?
+    let fast = compile_library_shader_for_os_with_speed("aurora", 2u8, 1.5)?
+    assert !fast.hlsl.is_empty()
+    assert fast.msl == base_fast.msl
+    assert fast.params_bytes == base_fast.params_bytes
+    assert fast.hlsl == win.hlsl
+    assert fast.params_bytes != win.params_bytes
+    let clamped = compile_library_shader_for_os_with_speed("aurora", 2u8, 5.0)?
+    let base_clamped = compile_library_shader_msl_with_speed("aurora", 2.0)?
+    assert clamped.params_bytes == base_clamped.params_bytes
+    let speed_src = "// @shader name(\"Speed\")\nstruct Params {\n  // @range(0, 2) step(0.01) default(1.0)\n  speed: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv, 0.5 * params.speed, 1.0);\n}\n"
+    let base_custom = compile_custom_shader_msl_with_speed("speed", speed_src, 1.5)?
+    let custom = compile_custom_shader_for_os_with_speed("speed", speed_src, 2u8, 1.5)?
+    assert !custom.hlsl.is_empty()
+    assert custom.msl == base_custom.msl
+    assert custom.params_bytes == base_custom.params_bytes
+    assert custom.hlsl.contains("shader_fs")
+}
+
+test "hlsl emitter preserves refract and mixed vector brace constructors" {
+    let src = "// @shader name(\"TokenSafety\")\nfn remix(a: f32, b: f32) -> f32 {\n  var s = a;\n  for (var i = 0; i < 2; i += 1) { s += b; }\n  return s;\n}\nfn pair_v(uv: vec2f) -> vec2f {\n  var v = uv;\n  for (var i = 0; i < 2; i += 1) { v = v * 0.9; }\n  return v;\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let pos_v = remix(uv.x, fract(uv.y));\n  let pv = pair_v(uv);\n  let c = vec4f(pv, remix(pos_v, 0.2), 1.0);\n  return c;\n}\n"
+    let h = compile_custom_shader_hlsl("token_safety", src)?
+    assert h.contains("frac(")
+    assert !h.contains("fract(")
+    assert !h.contains("lerp(")
+    let line = transform_msl_line("float3 r = refract(v, n, 0.75f); float y = remix(a, b); float x = _sf_foo(a, _pos, _flag, _f, _p);")
+    assert line.contains("refract(")
+    assert !line.contains("refrac(")
+    assert line.contains("remix(")
+    assert !line.contains("relerp(")
+    assert line.contains("_sf_foo(a, _pos, _flag);")
+    let p_mixed = ""
+    let ctr: u64 = 0u64
+    let mixed = hoist_brace_ctors("float4 c = float4{_sf_pair_v(uv), _sf_remix(x), 1.0f};", mut p_mixed, mut ctr)
+    assert p_mixed.is_empty()
+    assert mixed == "float4 c = float4(_sf_pair_v(uv), _sf_remix(x), 1.0f);"
+    let p_tern = ""
+    let tern = hoist_brace_ctors("float2 c = ok ? float2{_sf_a(x), _sf_b(y)} : float2(0.0f);", mut p_tern, mut ctr)
+    assert p_tern.is_empty()
+    assert tern == "float2 c = ok ? float2(_sf_a(x), _sf_b(y)) : float2(0.0f);"
+    let splat = rewrite_single_arg_vec_ctors("v1 = v1 ^ (v1 >> (uint3(16u) & 31u)); float3 a = float3(float2(0.5f), 1.0f); float3 z = float3(); bool2 b = bool2();")
+    assert splat.contains("((uint3)(16u))")
+    assert splat.contains("float3(((float2)(0.5f)), 1.0f)")
+    assert splat.contains("((float3)(0))")
+    assert splat.contains("((bool2)(false))")
+    let ah = compile_library_shader_hlsl("aurora")?
+    assert !ah.contains("uint3(16u)")
+    assert ah.contains("((uint3)(16u))")
+}

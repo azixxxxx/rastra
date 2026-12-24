@@ -2,6 +2,8 @@
 set -eu
 
 export PATH="$HOME/.blood/bin:$PATH"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+blood() { "$script_dir/blood" "$@"; }
 if command -v xcrun >/dev/null 2>&1; then
     export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 fi
@@ -33,9 +35,9 @@ if [ "${1:-}" = "--bundle" ]; then
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.2</string>
+  <string>0.1.3</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>LSMinimumSystemVersion</key>

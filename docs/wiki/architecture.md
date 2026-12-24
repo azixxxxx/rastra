@@ -39,7 +39,7 @@ flowchart LR
 ### Existing (`v0.1.2`, exact counters & gates in `HANDOFF.md`)
 
 - `core/`: `package.blood`, `core.blood`, `ipc.blood`, `pkg_archive.blood`, `tex.blood`, `project.blood`, `engine.blood`, `*_tests.blood`.
-- `host/`: `package.blood`, `host.blood`, `host_tests.blood`, `abi_types.blood`, `native/bp_host.h`, split `native/macos/bp_mac_*.m`, `native/windows/bp_win11.c`.
+- `host/`: `package.blood`, `host.blood`, `host_tests.blood`, `abi_types.blood`, `native/bp_host.h`, split `native/macos/bp_mac_*.m`, split `native/windows/bp_win_*.c`.
 - `app/`: `package.blood`, `main.blood`, `gui.blood`, `gui_views.blood`, `app_tests.blood`.
 - `scripts/`: `build-macos.sh`, `build-windows.ps1`.
 - `.github/workflows/ci.yml`.

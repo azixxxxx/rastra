@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_COMMIT: "2d107f137191b2c89b36998034017627a48fbf34"
+  # codeload archive for BLOOD_COMMIT; verified before either compiler bootstrap.
+  BLOOD_SOURCE_SHA256: "aac3f00958fc688548b9e7a66cdfa21f4eee339b04891795dd5c960d8e649b3d"
+
 jobs:
   macos-arm64:
     runs-on: macos-15
@@ -12,21 +21,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood v0.0.19
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh
           echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
-          sh install.sh --version 0.0.19
+          sh install.sh --version "$BLOOD_VERSION"
           rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check, test, build, and smoke render
+      - name: Check, test, lint, build, and smoke render
         run: |
-          blood pkg fetch
-          blood check --all-errors
-          blood test --all-errors
-          blood build bloodpaper.app.main -o dist/bloodpaper
+          ./scripts/test-portable-fetch.sh
+          ./scripts/blood pkg fetch
+          ./scripts/blood check --all-errors
+          ./scripts/blood test --all-errors
+          ./scripts/blood lint --json > /tmp/blood-lint.json
+          python3 -c 'import json; d=json.load(open("/tmp/blood-lint.json")); assert d["warnings"] == 0, d'
+          ./scripts/build-macos.sh
           ./dist/bloodpaper --version
           ./dist/bloodpaper shaders
-          ./dist/bloodpaper smoke-render aurora /tmp/aurora.png --width 320 --height 180 --time 2.0 --cpu
-          ./dist/bloodpaper gui --headless-render /tmp/gui.png --frames 15 && test -s /tmp/gui.png
+          ./dist/bloodpaper smoke-render aurora /tmp/aurora-gpu.png --width 320 --height 180 --time 2.0
+          ./dist/bloodpaper smoke-render aurora /tmp/aurora-cpu.png --width 320 --height 180 --time 2.0 --cpu
+          ./dist/bloodpaper gui --headless-render /tmp/gui.png --frames 15
+          test -s /tmp/aurora-gpu.png && test -s /tmp/aurora-cpu.png && test -s /tmp/gui.png
+          git diff --exit-code -- package.lock
+          test -z "$(git status --short)"
 
   windows-cross-ir:
     runs-on: macos-15
@@ -34,12 +49,145 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood v0.0.19
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh
           echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
-          sh install.sh --version 0.0.19
+          sh install.sh --version "$BLOOD_VERSION"
           rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify Windows x86-64 LLVM IR codegen
         run: |
-          blood pkg fetch
-          blood build bloodpaper.app.main --emit ir --target x86_64-pc-windows-msvc -o dist/win-ir
+          ./scripts/blood pkg fetch
+          ./scripts/blood build bloodpaper.app.main --emit ir --target x86_64-pc-windows-msvc -o dist/win-ir
+          git diff --exit-code -- package.lock
+          test -z "$(git status --short)"
+
+  windows-seed-ir:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.19
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh
+          echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
+          sh install.sh --version "$BLOOD_VERSION"
+          rm -f install.sh
+      - name: Emit pinned Windows compiler seed IR
+        run: |
+          curl -fsSL "https://codeload.github.com/anomalyco/blood/tar.gz/$BLOOD_COMMIT" -o "$RUNNER_TEMP/blood-source.tar.gz"
+          echo "$BLOOD_SOURCE_SHA256  $RUNNER_TEMP/blood-source.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-source" "$RUNNER_TEMP/blood-win-ir"
+          tar -xzf "$RUNNER_TEMP/blood-source.tar.gz" -C "$RUNNER_TEMP/blood-source" --strip-components=1
+          cd "$RUNNER_TEMP/blood-source"
+          "$HOME/.blood/bin/blood" load .
+          "$HOME/.blood/bin/blood" build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/blood-win-ir"
+          tar -czf "$RUNNER_TEMP/blood-win-ir.tar.gz" -C "$RUNNER_TEMP" blood-win-ir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-0.0.19-win-seed-ir
+          path: ${{ runner.temp }}/blood-win-ir.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-2025:
+    needs: windows-seed-ir
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Add Defender exclusions and expose LLVM on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolRoot = "C:\blood-ci-tools\blood-$($env:BLOOD_COMMIT)"
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $toolRoot)) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+          if ($env:llvmX64 -and (Test-Path -LiteralPath (Join-Path $env:llvmX64 "clang.exe"))) {
+            $env:llvmX64 | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+      - name: Cache pinned Windows Blood v0.0.19 toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\blood-ci-tools\blood-${{ env.BLOOD_COMMIT }}
+          key: win-blood-${{ env.BLOOD_COMMIT }}-v1
+      - uses: actions/download-artifact@v4
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        with:
+          name: blood-0.0.19-win-seed-ir
+          path: ${{ runner.temp }}/blood-seed
+      - name: Bootstrap pinned Blood v0.0.19 from verified source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolRoot = "C:\blood-ci-tools\blood-$($env:BLOOD_COMMIT)"
+          $bloodBin = Join-Path $toolRoot "blood.exe"
+          $stdStore = Join-Path $toolRoot "std-store"
+          if (!(Test-Path -LiteralPath $bloodBin) -or !(Test-Path -LiteralPath (Join-Path $stdStore "sysroot.k2"))) {
+            New-Item -ItemType Directory -Force -Path $toolRoot | Out-Null
+            tar -xzf "$env:RUNNER_TEMP\blood-seed\blood-win-ir.tar.gz" -C "$env:RUNNER_TEMP"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Invoke-WebRequest "https://codeload.github.com/anomalyco/blood/tar.gz/$env:BLOOD_COMMIT" -OutFile "$env:RUNNER_TEMP/blood-source.tar.gz"
+            $actual = (Get-FileHash "$env:RUNNER_TEMP/blood-source.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:BLOOD_SOURCE_SHA256) { throw "Blood source SHA-256 mismatch: $actual" }
+            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/blood-source" | Out-Null
+            tar -xzf "$env:RUNNER_TEMP/blood-source.tar.gz" -C "$env:RUNNER_TEMP/blood-source" --strip-components=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location (Join-Path $env:RUNNER_TEMP "blood-win-ir")
+            try {
+              powershell -ExecutionPolicy Bypass -File bootstrap.ps1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Copy-Item -LiteralPath .\blood0.exe -Destination $bloodBin -Force
+            } finally { Pop-Location }
+            # Stage a minimal std-only workspace so building std-store does not ingest apps/pkg and hit arena OOM.
+            $stdWs = Join-Path $env:RUNNER_TEMP "blood-std-ws"
+            if (Test-Path -LiteralPath $stdWs) { Remove-Item -LiteralPath $stdWs -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $stdWs | Out-Null
+            Copy-Item -LiteralPath (Join-Path "$env:RUNNER_TEMP/blood-source" "std") -Destination (Join-Path $stdWs "std") -Recurse
+            [System.IO.File]::WriteAllText((Join-Path $stdWs "workspace.blood"), ('Workspace { members: ["std"] }' + "`n"), [System.Text.UTF8Encoding]::new($false))
+            if (Test-Path -LiteralPath $stdStore) { Remove-Item -LiteralPath $stdStore -Recurse -Force }
+            Push-Location $stdWs
+            try {
+              & $bloodBin build --std-store $stdStore
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally { Pop-Location }
+          }
+          $toolRoot | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "BLOOD_BIN=$bloodBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_STD_STORE=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $bloodBin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check, test, lint, and native build (G4)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\scripts\blood.cmd pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.cmd check --all-errors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\blood.cmd test --all-errors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lintRaw = & .\scripts\blood.cmd lint --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lint = ($lintRaw -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($lint.warnings -ne 0) { throw "blood lint warnings=$($lint.warnings)" }
+          .\scripts\build-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- package.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $status = git status --short
+          if ($status) { $status; exit 1 }
+      - name: WARP offscreen and headless GUI smoke
+        shell: pwsh
+        run: |
+          .\scripts\windows-smoke.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify process hygiene
+        if: always()
+        shell: pwsh
+        run: |
+          $left = Get-Process -Name "bloodpaper", "blood", "blood0" -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, ProcessName; exit 1 }
