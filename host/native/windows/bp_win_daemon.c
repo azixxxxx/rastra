@@ -117,6 +117,7 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     BpWinMediaRenderer *old_media[BP_WIN_MAX_MONITORS] = { 0 };
     ID3D11Texture2D *old_img[BP_WIN_MAX_MONITORS] = { 0 };
     ID3D11ShaderResourceView *old_srv[BP_WIN_MAX_MONITORS] = { 0 };
+    int32_t old_scale[BP_WIN_MAX_MONITORS] = { 0 };
     uint8_t *pixels = NULL; int32_t width = 0, height = 0;
     if (mode == BP_MODE_IMAGE) {
         err = bp_win_load_image_rgba(target, &pixels, &width, &height);
@@ -126,7 +127,7 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
         old_shaders[i] = d->shader; old_media[i] = d->media;
-        old_img[i] = d->image; old_srv[i] = d->image_srv;
+        old_img[i] = d->image; old_srv[i] = d->image_srv; old_scale[i] = d->scale_mode;
         d->shader = NULL; d->media = NULL; d->image = NULL; d->image_srv = NULL;
         if (mode == BP_MODE_SHADER) {
             err = bp_win_shader_attach(d, daemon->shader_source, daemon->shader_len,
@@ -150,8 +151,9 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
             if (d->image_srv) { ID3D11ShaderResourceView_Release(d->image_srv); d->image_srv = NULL; }
             if (d->image) { ID3D11Texture2D_Release(d->image); d->image = NULL; }
             d->shader = old_shaders[i]; d->media = old_media[i];
-            d->image = old_img[i]; d->image_srv = old_srv[i];
-            if (!d->media) bp_win_display_bind_swapchain_root(d);
+            d->image = old_img[i]; d->image_srv = old_srv[i]; d->scale_mode = old_scale[i];
+            if (d->media) bp_win_media_bind_root(d->media);
+            else bp_win_display_bind_swapchain_root(d);
             d->image_dirty = true;
         }
         return err;
@@ -211,6 +213,18 @@ static void bp_win_delete_lock(const char *lock_path) {
     if (wlock) { DeleteFileW(wlock); free(wlock); }
 }
 
+static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
+    AcquireSRWLockExclusive(&daemon->lock);
+    BpWinIpcCall *call = daemon->pending_ipc;
+    daemon->pending_ipc = NULL;
+    ReleaseSRWLockExclusive(&daemon->lock);
+    if (!call) return;
+    call->result = bp_win_daemon_handle_request(daemon, call->line, call->line_len,
+        call->response, call->response_cap, &call->response_len);
+    SetEvent(call->done_event);
+    bp_win_ipc_call_release(call);
+}
+
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     BpWinDaemon *daemon = (BpWinDaemon *)calloc(1, sizeof(*daemon));
     if (!daemon) return BP_ERR_INTERNAL;
@@ -225,17 +239,24 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         free(daemon); return BP_ERR_IO;
     }
     if (socket_path && socket_path[0]) bp_win_copy_cstr(daemon->pipe_path, sizeof(daemon->pipe_path), socket_path);
+    DPI_AWARENESS_CONTEXT prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { free(daemon); return BP_ERR_IO; }
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
+        free(daemon); return BP_ERR_IO;
+    }
     bool com_init = SUCCEEDED(hr);
+    bool lock_written = false;
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
-    daemon->ipc_wake_msg = RegisterWindowMessageW(L"BloodpaperIpcCall");
     daemon->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     daemon->supervisor = bp_win_supervisor_create(daemon);
     daemon->ipc = (BpWinIpcServer *)calloc(1, sizeof(*daemon->ipc));
     BpErr result = daemon->wake_event && daemon->supervisor && daemon->ipc ?
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
-    if (result == BP_OK && !bp_win_write_lock(daemon)) result = BP_ERR_IO;
+    if (result == BP_OK) {
+        lock_written = bp_win_write_lock(daemon);
+        if (!lock_written) result = BP_ERR_IO;
+    }
     uint64_t started = bp_win_now_us(), last_policy = started, last_frame = started;
     while (result == BP_OK && !daemon->stopping) {
         DWORD timeout = (daemon->mode == BP_MODE_IDLE || daemon->mode == BP_MODE_IMAGE) ? 50u : 1u;
@@ -246,11 +267,16 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
             if (msg.message == WM_QUIT) { daemon->stopping = true; break; }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
+        bp_win_daemon_drain_ipc(daemon);
         if (daemon->stopping) break;
-        if (wait == WAIT_OBJECT_0 || daemon->need_reattach || daemon->need_sync) {
+        if (daemon->need_reattach || daemon->need_sync) {
             daemon->need_sync = false;
             if (daemon->mode != BP_MODE_IDLE) (void)bp_win_daemon_apply(daemon);
             else (void)bp_win_daemon_sync_displays(daemon);
+        }
+        if (daemon->need_policy) {
+            daemon->need_policy = false;
+            bp_win_daemon_refresh_pause(daemon);
         }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
@@ -285,8 +311,9 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (daemon->wake_event) CloseHandle(daemon->wake_event);
     if (daemon->mutex) { ReleaseMutex(daemon->mutex); CloseHandle(daemon->mutex); }
     MFShutdown(); if (com_init) CoUninitialize();
+    if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     free(daemon->shader_source); free(daemon->params); free(daemon->ipc);
-    bp_win_delete_lock(daemon->lock_path);
+    if (lock_written) bp_win_delete_lock(daemon->lock_path);
     free(daemon);
     return result;
 }

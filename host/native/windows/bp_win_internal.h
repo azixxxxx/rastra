@@ -101,7 +101,9 @@ typedef struct BpWinIpcServer BpWinIpcServer;
 typedef struct BpWinIpcOp { OVERLAPPED ov; } BpWinIpcOp;
 
 typedef struct BpWinIpcCall {
-    const uint8_t *line;
+    LONG refs;
+    HANDLE done_event;
+    uint8_t *line;
     size_t line_len;
     uint8_t *response;
     size_t response_cap;
@@ -167,11 +169,12 @@ struct BpWinDaemon {
     bool stopping;
     bool need_reattach;
     bool need_sync;
+    bool need_policy;
     HWND supervisor;
     HANDLE mutex;
     HANDLE wake_event;
     BpWinIpcServer *ipc;
-    UINT ipc_wake_msg;
+    BpWinIpcCall *pending_ipc;
     uint64_t start_us;
     uint64_t frames;
     uint64_t render_us;
@@ -242,6 +245,7 @@ BpErr bp_win_media_update_layout(BpWinMediaRenderer *renderer, int32_t scale_mod
 BpErr bp_win_media_draw(BpWinMediaRenderer *renderer);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
+void bp_win_media_bind_root(BpWinMediaRenderer *renderer);
 
 // IPC server, client helpers, and JSON request handler.
 BpErr bp_win_ipc_err(DWORD err);
@@ -254,6 +258,7 @@ BpErr bp_win_write_all(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, uint64_t deadli
     const uint8_t *data, size_t len);
 BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon);
 void bp_win_ipc_stop(BpWinIpcServer *server);
+void bp_win_ipc_call_release(BpWinIpcCall *call);
 BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, size_t line_len,
     uint8_t *response, size_t response_cap, size_t *response_len);
 

@@ -280,9 +280,11 @@ test "hlsl emitter preserves refract and mixed vector brace constructors" {
     let tern = hoist_brace_ctors("float2 c = ok ? float2{_sf_a(x), _sf_b(y)} : float2(0.0f);", mut p_tern, mut ctr)
     assert p_tern.is_empty()
     assert tern == "float2 c = ok ? float2(_sf_a(x), _sf_b(y)) : float2(0.0f);"
-    let splat = rewrite_single_arg_vec_ctors("v1 = v1 ^ (v1 >> (uint3(16u) & 31u)); float3 a = float3(float2(0.5f), 1.0f);")
+    let splat = rewrite_single_arg_vec_ctors("v1 = v1 ^ (v1 >> (uint3(16u) & 31u)); float3 a = float3(float2(0.5f), 1.0f); float3 z = float3(); bool2 b = bool2();")
     assert splat.contains("((uint3)(16u))")
     assert splat.contains("float3(((float2)(0.5f)), 1.0f)")
+    assert splat.contains("((float3)(0))")
+    assert splat.contains("((bool2)(false))")
     let ah = compile_library_shader_hlsl("aurora")?
     assert !ah.contains("uint3(16u)")
     assert ah.contains("((uint3)(16u))")

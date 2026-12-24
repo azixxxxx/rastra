@@ -9,17 +9,6 @@
 #define BP_WIN_MUTEX_NAME L"Local\\BloodpaperDaemon"
 #define BP_WIN_IO_CHUNK 65536u
 
-BpErr bp_win_ipc_err(DWORD err) {
-    switch (err) {
-    case ERROR_SUCCESS: return BP_OK;
-    case ERROR_ALREADY_EXISTS: case ERROR_PIPE_BUSY:
-    case ERROR_TIMEOUT: case ERROR_SEM_TIMEOUT: return BP_ERR_IPC_BUSY;
-    case ERROR_BROKEN_PIPE: case ERROR_PIPE_NOT_CONNECTED:
-    case ERROR_NO_DATA: case ERROR_OPERATION_ABORTED: return BP_ERR_IPC_DISCONNECT;
-    default: return bp_win_err_to_bp(err);
-    }
-}
-
 static PSECURITY_DESCRIPTOR bp_win_user_sd(void) {
     HANDLE token = NULL; TOKEN_USER *user = NULL; DWORD need = 0; LPWSTR sid = NULL;
     wchar_t sddl[320]; PSECURITY_DESCRIPTOR sd = NULL;
@@ -35,15 +24,6 @@ done:
     return sd;
 }
 
-wchar_t *bp_win_pipe_wide(const char *path) {
-    char local[256];
-    if (!path || path[0] == '\0') {
-        if (bp_win_default_pipe_path(local, sizeof(local)) != BP_OK) return NULL;
-        path = local;
-    }
-    return bp_win_utf8_to_wide(path);
-}
-
 static HANDLE bp_win_new_pipe(const wchar_t *path, PSECURITY_DESCRIPTOR sd) {
     DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
@@ -52,83 +32,80 @@ static HANDLE bp_win_new_pipe(const wchar_t *path, PSECURITY_DESCRIPTOR sd) {
         1u, BP_WIN_IO_CHUNK, BP_WIN_IO_CHUNK, 0u, &sa);
 }
 
-BpWinIpcOp *bp_win_op_new(void) {
-    BpWinIpcOp *op = (BpWinIpcOp *)calloc(1, sizeof(*op));
-    if (!op) return NULL;
-    op->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!op->ov.hEvent) { free(op); return NULL; }
-    return op;
-}
-
-void bp_win_op_reset(BpWinIpcOp *op) {
-    HANDLE event = op->ov.hEvent;
-    ZeroMemory(&op->ov, sizeof(op->ov)); op->ov.hEvent = event; ResetEvent(event);
-}
-
-void bp_win_op_free(BpWinIpcOp *op) {
-    if (!op) return;
-    CloseHandle(op->ov.hEvent); free(op);
-}
-
-BpErr bp_win_op_wait(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, DWORD timeout_ms, DWORD *bytes) {
-    HANDLE waits[2]; DWORD count = 1;
-    waits[0] = op->ov.hEvent;
-    if (stop) waits[count++] = stop;
-    DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
-    if (stop && wr == (DWORD)WAIT_OBJECT_0 + 1u) {
-        CancelIoEx(pipe, &op->ov); (void)GetOverlappedResult(pipe, &op->ov, bytes, TRUE);
-        return BP_ERR_IPC_DISCONNECT;
+void bp_win_ipc_call_release(BpWinIpcCall *call) {
+    if (!call) return;
+    if (InterlockedDecrement(&call->refs) == 0) {
+        if (call->done_event) CloseHandle(call->done_event);
+        free(call->line);
+        free(call->response);
+        free(call);
     }
-    if (wr == WAIT_TIMEOUT) {
-        CancelIoEx(pipe, &op->ov); (void)GetOverlappedResult(pipe, &op->ov, bytes, TRUE);
-        return BP_ERR_IPC_BUSY;
-    }
-    if (wr != WAIT_OBJECT_0) return bp_win_ipc_err(GetLastError());
-    if (!GetOverlappedResult(pipe, &op->ov, bytes, FALSE)) return bp_win_ipc_err(GetLastError());
-    return BP_OK;
 }
 
-BpErr bp_win_write_all(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, uint64_t deadline,
-    const uint8_t *data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        uint64_t now = GetTickCount64();
-        if (now >= deadline) return BP_ERR_IPC_BUSY;
-        DWORD wait_ms = (DWORD)(deadline - now);
-        DWORD part = (DWORD)((len - sent) > BP_WIN_IO_CHUNK ? BP_WIN_IO_CHUNK : (len - sent));
-        DWORD wrote = 0;
-        bp_win_op_reset(op);
-        BOOL ok = WriteFile(pipe, data + sent, part, NULL, &op->ov);
-        if (!ok && GetLastError() != ERROR_IO_PENDING) return bp_win_ipc_err(GetLastError());
-        BpErr err = bp_win_op_wait(pipe, op, stop, wait_ms, &wrote);
-        if (err != BP_OK) return err;
-        if (wrote == 0) return BP_ERR_IPC_DISCONNECT;
-        sent += wrote;
-    }
-    return BP_OK;
-}
-
-static void bp_win_send_error(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *op, BpErr err, const char *msg) {
+static void bp_win_send_error(HANDLE pipe, BpWinIpcOp *op, BpErr err, const char *msg) {
     char line[256];
     int n = snprintf(line, sizeof(line),
         "{\"v\":1,\"id\":0,\"ok\":false,\"error\":{\"code\":\"%s\",\"msg\":\"%s\"}}\n",
         bp_win_err_code(err), msg);
     if (n > 0 && (size_t)n < sizeof(line)) {
-        (void)bp_win_write_all(pipe, op, server->stop_event, GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS, (const uint8_t *)line, (size_t)n);
+        (void)bp_win_write_all(pipe, op, NULL, GetTickCount64() + 500u, (const uint8_t *)line, (size_t)n);
     }
 }
 
-static BpErr bp_win_dispatch_main(BpWinDaemon *daemon, const uint8_t *line, size_t line_len,
-    uint8_t *response, size_t response_cap, size_t *response_len) {
-    BpWinIpcCall call = { line, line_len, response, response_cap, 0, BP_ERR_INTERNAL };
-    DWORD_PTR res = 0;
-    if (!daemon->supervisor || !daemon->ipc_wake_msg) return BP_ERR_INTERNAL;
-    if (!SendMessageTimeoutW(daemon->supervisor, daemon->ipc_wake_msg, 0, (LPARAM)&call,
-            SMTO_ABORTIFHUNG, BP_WIN_IPC_TIMEOUT_MS, &res)) {
-        return BP_ERR_IPC_BUSY;
+static void bp_win_wait_client_close(HANDLE pipe, BpWinIpcOp *op) {
+    uint8_t sink = 0;
+    DWORD got = 0;
+    bp_win_op_reset(op);
+    BOOL ok = ReadFile(pipe, &sink, 1u, NULL, &op->ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        (void)bp_win_op_wait(pipe, op, NULL, 250u, &got);
     }
-    *response_len = call.response_len;
-    return call.result;
+}
+
+static BpErr bp_win_dispatch_main(BpWinIpcServer *server, const uint8_t *line, size_t line_len,
+    uint8_t *response_out, size_t response_cap, size_t *response_len) {
+    BpWinDaemon *daemon = server->daemon;
+    BpWinIpcCall *call = (BpWinIpcCall *)calloc(1, sizeof(*call));
+    if (!call) return BP_ERR_INTERNAL;
+    call->refs = 2;
+    call->done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    call->line = (uint8_t *)malloc(line_len + 1u);
+    call->response = (uint8_t *)malloc(response_cap + 1u);
+    if (!call->done_event || !call->line || !call->response) {
+        call->refs = 1; bp_win_ipc_call_release(call); return BP_ERR_INTERNAL;
+    }
+    memcpy(call->line, line, line_len);
+    call->line[line_len] = '\0';
+    call->line_len = line_len;
+    call->response_cap = response_cap;
+    call->result = BP_ERR_INTERNAL;
+    AcquireSRWLockExclusive(&daemon->lock);
+    if (daemon->pending_ipc) {
+        ReleaseSRWLockExclusive(&daemon->lock);
+        call->refs = 1; bp_win_ipc_call_release(call); return BP_ERR_IPC_BUSY;
+    }
+    daemon->pending_ipc = call;
+    ReleaseSRWLockExclusive(&daemon->lock);
+    SetEvent(daemon->wake_event);
+    HANDLE waits[2] = { call->done_event, server->stop_event };
+    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, BP_WIN_IPC_TIMEOUT_MS);
+    if (wr == WAIT_OBJECT_0) {
+        BpErr rc = call->result;
+        size_t len = call->response_len;
+        if (rc == BP_OK && len > 0 && len <= response_cap) {
+            memcpy(response_out, call->response, len);
+            *response_len = len;
+        }
+        bp_win_ipc_call_release(call);
+        return rc;
+    }
+    bool claimed = true;
+    AcquireSRWLockExclusive(&daemon->lock);
+    if (daemon->pending_ipc == call) { daemon->pending_ipc = NULL; claimed = false; }
+    ReleaseSRWLockExclusive(&daemon->lock);
+    if (!claimed) bp_win_ipc_call_release(call);
+    bp_win_ipc_call_release(call);
+    return wr == WAIT_TIMEOUT ? BP_ERR_IPC_BUSY : BP_ERR_IPC_DISCONNECT;
 }
 
 static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *op) {
@@ -139,7 +116,9 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
     if (!request || !response) { free(request); free(response); return; }
     while (WaitForSingleObject(server->stop_event, 0) == WAIT_TIMEOUT) {
         if (used == BP_IPC_MAX_FRAME_BYTES + 1u) {
-            bp_win_send_error(server, pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit"); break;
+            bp_win_send_error(pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit");
+            bp_win_wait_client_close(pipe, op);
+            break;
         }
         uint64_t now = GetTickCount64();
         if (now >= deadline) break;
@@ -155,16 +134,19 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         if (!nl) continue;
         size_t line_len = (size_t)(nl - request);
         if (line_len > BP_IPC_MAX_FRAME_BYTES) {
-            bp_win_send_error(server, pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit"); break;
+            bp_win_send_error(pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit");
+            bp_win_wait_client_close(pipe, op);
+            break;
         }
         size_t response_len = 0;
-        BpErr handled = bp_win_dispatch_main(server->daemon, request, line_len,
+        BpErr handled = bp_win_dispatch_main(server, request, line_len,
             response, BP_IPC_MAX_FRAME_BYTES, &response_len);
         if (handled != BP_OK || response_len == 0 || response_len > BP_IPC_MAX_FRAME_BYTES) {
-            bp_win_send_error(server, pipe, op, handled == BP_OK ? BP_ERR_INTERNAL : handled, "request failed");
+            bp_win_send_error(pipe, op, handled == BP_OK ? BP_ERR_INTERNAL : handled, "request failed");
         } else {
-            (void)bp_win_write_all(pipe, op, server->stop_event, GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS, response, response_len);
+            (void)bp_win_write_all(pipe, op, NULL, GetTickCount64() + 500u, response, response_len);
         }
+        bp_win_wait_client_close(pipe, op);
         break;
     }
     free(request); free(response);
@@ -271,17 +253,20 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
 void bp_win_ipc_stop(BpWinIpcServer *server) {
     if (!server) return;
     if (server->stop_event) SetEvent(server->stop_event);
-    AcquireSRWLockShared(&server->pipe_lock);
-    if (server->pipe) (void)CancelIoEx(server->pipe, NULL);
-    ReleaseSRWLockShared(&server->pipe_lock);
+    if (server->daemon) {
+        AcquireSRWLockExclusive(&server->daemon->lock);
+        BpWinIpcCall *call = server->daemon->pending_ipc;
+        server->daemon->pending_ipc = NULL;
+        ReleaseSRWLockExclusive(&server->daemon->lock);
+        if (call) bp_win_ipc_call_release(call);
+    }
     if (server->thread) {
-        while (true) {
-            DWORD w = MsgWaitForMultipleObjects(1, &server->thread, FALSE, 100, QS_ALLINPUT);
-            if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
-            MSG msg;
-            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg); DispatchMessageW(&msg);
-            }
+        (void)WaitForSingleObject(server->thread, 1500u);
+        if (WaitForSingleObject(server->thread, 0) != WAIT_OBJECT_0) {
+            AcquireSRWLockShared(&server->pipe_lock);
+            if (server->pipe) (void)CancelIoEx(server->pipe, NULL);
+            ReleaseSRWLockShared(&server->pipe_lock);
+            (void)WaitForSingleObject(server->thread, INFINITE);
         }
         CloseHandle(server->thread);
     }

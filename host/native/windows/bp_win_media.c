@@ -164,7 +164,7 @@ BpErr bp_win_media_update_layout(BpWinMediaRenderer *r, int32_t scale_mode) {
     MFARGB border = { 0, 0, 0, 255 };
     HRESULT hr = IMFMediaEngineEx_UpdateVideoStream(r->engine, &src, &dst, &border);
     if (SUCCEEDED(hr) && r->display->dcomp) IDCompositionDevice_Commit(r->display->dcomp);
-    return SUCCEEDED(hr) ? BP_OK : BP_OK;
+    return bp_media_hr(hr);
 }
 
 void bp_win_media_on_tick(BpWinMediaRenderer *r) {
@@ -181,6 +181,14 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r) {
 
 void bp_win_media_rebind(BpWinMediaRenderer *r, BpWinDisplay *display) {
     if (r) r->display = display;
+}
+
+void bp_win_media_bind_root(BpWinMediaRenderer *r) {
+    if (!r || !r->display || !r->display->dcomp_target || !r->display->dcomp || !r->container) return;
+    if (SUCCEEDED(IDCompositionTarget_SetRoot(r->display->dcomp_target, r->container))) {
+        r->root_bound = true;
+        IDCompositionDevice_Commit(r->display->dcomp);
+    }
 }
 
 void bp_win_media_destroy(BpWinMediaRenderer *r) {

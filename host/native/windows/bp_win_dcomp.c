@@ -12,14 +12,6 @@ static const wchar_t *BP_DISPLAY_CLASS = L"BloodpaperDisplayHost";
 
 static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (daemon && daemon->ipc_wake_msg && msg == daemon->ipc_wake_msg) {
-        BpWinIpcCall *call = (BpWinIpcCall *)lp;
-        if (call) {
-            call->result = bp_win_daemon_handle_request(daemon, call->line, call->line_len,
-                call->response, call->response_cap, &call->response_len);
-        }
-        return 1;
-    }
     if (daemon && g_taskbar_created && msg == g_taskbar_created) {
         daemon->need_reattach = true;
         SetEvent(daemon->wake_event);
@@ -31,6 +23,7 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
         return 0;
     }
     if (daemon && msg == WM_POWERBROADCAST) {
+        daemon->need_policy = true;
         SetEvent(daemon->wake_event);
         return TRUE;
     }

@@ -3,17 +3,28 @@
 #include <stdio.h>
 #include <string.h>
 
-static BpErr bp_win_direct_display(int32_t monitor_idx, float render_scale, int32_t scale_mode, BpWinDisplay *out, bool *com_init) {
+static BpErr bp_win_direct_display(int32_t monitor_idx, float render_scale, int32_t scale_mode,
+    BpWinDisplay *out, bool *com_init, DPI_AWARENESS_CONTEXT *prev_dpi) {
     *com_init = false;
+    *prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     BpWinMonitorList monitors;
     bp_win_collect_monitors(&monitors);
-    if (!monitors.count) return BP_ERR_NOT_FOUND;
+    if (!monitors.count) {
+        if (*prev_dpi) { SetThreadDpiAwarenessContext(*prev_dpi); *prev_dpi = NULL; }
+        return BP_ERR_NOT_FOUND;
+    }
     int32_t index = monitor_idx >= 0 && monitor_idx < monitors.count ? monitor_idx : 0;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return BP_ERR_IO;
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        if (*prev_dpi) { SetThreadDpiAwarenessContext(*prev_dpi); *prev_dpi = NULL; }
+        return BP_ERR_IO;
+    }
     *com_init = SUCCEEDED(hr);
     BpErr err = bp_win_display_create(out, &monitors.items[index], render_scale, scale_mode);
-    if (err != BP_OK && *com_init) { CoUninitialize(); *com_init = false; }
+    if (err != BP_OK) {
+        if (*com_init) { CoUninitialize(); *com_init = false; }
+        if (*prev_dpi) { SetThreadDpiAwarenessContext(*prev_dpi); *prev_dpi = NULL; }
+    }
     return err;
 }
 
@@ -59,7 +70,8 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
     if (!path || !path[0]) return BP_ERR_INVALID_ARG;
     BpWinDisplay display = {0};
     bool com_init = false;
-    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
+    DPI_AWARENESS_CONTEXT prev_dpi = NULL;
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init, &prev_dpi);
     if (err != BP_OK) return err;
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
     err = bp_win_media_attach(&display, path, scale_mode, volume, muted != 0, &display.media);
@@ -67,6 +79,7 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
         pause_fs != 0, pause_bat != 0, duration_sec);
     bp_win_display_destroy(&display);
     MFShutdown(); if (com_init) CoUninitialize();
+    if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }
 
@@ -80,7 +93,8 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     if (!strstr(text, "shader_vs") || !strstr(text, "shader_fs")) { free(text); return BP_ERR_UNSUPPORTED; }
     BpWinDisplay display = {0};
     bool com_init = false;
-    BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display, &com_init);
+    DPI_AWARENESS_CONTEXT prev_dpi = NULL;
+    BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display, &com_init, &prev_dpi);
     if (err != BP_OK) { free(text); return err; }
     err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_SHADER, 0.0f, fps_limit,
@@ -88,6 +102,7 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     free(text);
     bp_win_display_destroy(&display);
     if (com_init) CoUninitialize();
+    if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }
 
@@ -98,12 +113,14 @@ BpErr bp_host_run_rgba_image(const uint8_t *rgba, size_t rgba_len, int32_t width
         rgba_len < (size_t)width * (size_t)height * 4u) return BP_ERR_INVALID_ARG;
     BpWinDisplay display = {0};
     bool com_init = false;
-    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
+    DPI_AWARENESS_CONTEXT prev_dpi = NULL;
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init, &prev_dpi);
     if (err != BP_OK) return err;
     err = bp_win_image_attach(&display, rgba, rgba_len, width, height, scale_mode);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_IMAGE, 0.0f, 60, false, false, duration_sec);
     bp_win_display_destroy(&display);
     if (com_init) CoUninitialize();
+    if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }
 

@@ -3,6 +3,84 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BP_WIN_IO_CHUNK 65536u
+
+BpErr bp_win_ipc_err(DWORD err) {
+    switch (err) {
+    case ERROR_SUCCESS: return BP_OK;
+    case ERROR_ALREADY_EXISTS: case ERROR_PIPE_BUSY:
+    case ERROR_TIMEOUT: case ERROR_SEM_TIMEOUT: return BP_ERR_IPC_BUSY;
+    case ERROR_BROKEN_PIPE: case ERROR_PIPE_NOT_CONNECTED:
+    case ERROR_NO_DATA: case ERROR_OPERATION_ABORTED: return BP_ERR_IPC_DISCONNECT;
+    default: return bp_win_err_to_bp(err);
+    }
+}
+
+wchar_t *bp_win_pipe_wide(const char *path) {
+    char local[256];
+    if (!path || path[0] == '\0') {
+        if (bp_win_default_pipe_path(local, sizeof(local)) != BP_OK) return NULL;
+        path = local;
+    }
+    return bp_win_utf8_to_wide(path);
+}
+
+BpWinIpcOp *bp_win_op_new(void) {
+    BpWinIpcOp *op = (BpWinIpcOp *)calloc(1, sizeof(*op));
+    if (!op) return NULL;
+    op->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!op->ov.hEvent) { free(op); return NULL; }
+    return op;
+}
+
+void bp_win_op_reset(BpWinIpcOp *op) {
+    HANDLE event = op->ov.hEvent;
+    ZeroMemory(&op->ov, sizeof(op->ov)); op->ov.hEvent = event; ResetEvent(event);
+}
+
+void bp_win_op_free(BpWinIpcOp *op) {
+    if (!op) return;
+    CloseHandle(op->ov.hEvent); free(op);
+}
+
+BpErr bp_win_op_wait(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, DWORD timeout_ms, DWORD *bytes) {
+    HANDLE waits[2]; DWORD count = 1;
+    waits[0] = op->ov.hEvent;
+    if (stop) waits[count++] = stop;
+    DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
+    if (stop && wr == (DWORD)WAIT_OBJECT_0 + 1u) {
+        CancelIoEx(pipe, &op->ov); (void)GetOverlappedResult(pipe, &op->ov, bytes, TRUE);
+        return BP_ERR_IPC_DISCONNECT;
+    }
+    if (wr == WAIT_TIMEOUT) {
+        CancelIoEx(pipe, &op->ov); (void)GetOverlappedResult(pipe, &op->ov, bytes, TRUE);
+        return BP_ERR_IPC_BUSY;
+    }
+    if (wr != WAIT_OBJECT_0) return bp_win_ipc_err(GetLastError());
+    if (!GetOverlappedResult(pipe, &op->ov, bytes, FALSE)) return bp_win_ipc_err(GetLastError());
+    return BP_OK;
+}
+
+BpErr bp_win_write_all(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, uint64_t deadline,
+    const uint8_t *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) return BP_ERR_IPC_BUSY;
+        DWORD wait_ms = (DWORD)(deadline - now);
+        DWORD part = (DWORD)((len - sent) > BP_WIN_IO_CHUNK ? BP_WIN_IO_CHUNK : (len - sent));
+        DWORD wrote = 0;
+        bp_win_op_reset(op);
+        BOOL ok = WriteFile(pipe, data + sent, part, NULL, &op->ov);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) return bp_win_ipc_err(GetLastError());
+        BpErr err = bp_win_op_wait(pipe, op, stop, wait_ms, &wrote);
+        if (err != BP_OK) return err;
+        if (wrote == 0) return BP_ERR_IPC_DISCONNECT;
+        sent += wrote;
+    }
+    return BP_OK;
+}
+
 static HANDLE bp_win_open_pipe(const wchar_t *path, uint64_t deadline, DWORD *out_err) {
     while (true) {
         HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0u, NULL, OPEN_EXISTING,

@@ -168,11 +168,17 @@ priv fn rewrite_single_arg_vec_ctors(s: str) -> str {
                 }
                 if depth == 0u64 && k < slen {
                     let inner = rewrite_single_arg_vec_ctors(s[j + 1u64..k])
-                    if !has_comma && !inner.trim().is_empty() {
+                    if !has_comma {
+                        let trimmed = inner.trim()
+                        let val: str = if trimmed.is_empty() {
+                            if tok.starts_with("bool") { "false" } else { "0" }
+                        } else {
+                            inner
+                        }
                         out.push_str("((")
                         out.push_str(tok)
                         out.push_str(")(")
-                        out.push_str(inner)
+                        out.push_str(val)
                         out.push_str("))")
                     } else {
                         out.push_str(tok)
@@ -661,7 +667,7 @@ priv fn emit_hlsl_from_msl(sh: shader.Shader, msl: str) -> str {
         if is_ctrl {
             let conv = rewrite_single_arg_vec_ctors(replace_brace_ctors(tl))
             out.push("${conv}\n")
-            if !tt.ends_with("{") && !tt.starts_with("else if") { pending_body = true }
+            if !tt.ends_with("{") && !tt.ends_with(";") && !tt.starts_with("else if") { pending_body = true }
             continue
         }
         let prefix = ""
