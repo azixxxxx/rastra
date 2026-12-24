@@ -191,13 +191,28 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     BpMediaRenderer *oldMedia = state.mediaRenderer;
     BpMetalRenderer *newMetal = nil;
     BpMediaRenderer *newMedia = nil;
+    BpMacFxState *newFx = nil;
     BpErr err = BP_OK;
     int32_t newMode = BP_MODE_IDLE;
+    if (state.activeFxMsl.length > 0 || state.activeFxParams) {
+        newFx = bp_mac_fx_create(&err);
+        if (!newFx) return err;
+        err = bp_mac_fx_set_source(newFx, state.activeFxMsl);
+        if (err != BP_OK) return err;
+        if (state.activeFxParams) {
+            err = bp_mac_fx_set_params(newFx, state.activeFxParams);
+            if (err != BP_OK) return err;
+        }
+    }
 
     // Attach replacement layer/view before tearing down the previous renderer to avoid black flashes.
     NSString *low = state.activeTarget.lowercaseString ?: @"";
     if (state.activeMsl.length > 0) {
         newMetal = bp_mac_metal_attach(windows, state.activeMsl, state.activeParams, state.fpsLimit, state.renderScale, &err);
+        if (newMetal && newFx) {
+            err = bp_mac_metal_set_fx(newMetal, state.activeFxMsl, state.activeFxParams);
+            if (err != BP_OK) { bp_mac_metal_teardown(newMetal); newMetal = nil; }
+        }
         newMode = BP_MODE_SHADER;
     } else if ([low hasPrefix:@"shader:"] || [low hasSuffix:@".wgsl"]) {
         err = BP_ERR_INVALID_ARG;
@@ -205,10 +220,14 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
         newMedia = bp_mac_media_attach_web(windows, state.activeTarget, state.activeWebProps ?: @"{}", &err);
         newMode = BP_MODE_WEB;
     } else if ([low hasSuffix:@".mp4"] || [low hasSuffix:@".mov"] || [low hasSuffix:@".m4v"] || [low hasSuffix:@".webm"]) {
-        newMedia = bp_mac_media_attach_video(windows, state.activeTarget, state.scaleMode, state.volume, state.muted, &err);
+        newMedia = newFx
+            ? bp_mac_media_fx_attach_video(windows, state.activeTarget, state.scaleMode, state.volume, state.muted, newFx, &err)
+            : bp_mac_media_attach_video(windows, state.activeTarget, state.scaleMode, state.volume, state.muted, &err);
         newMode = BP_MODE_VIDEO;
     } else if ([low hasSuffix:@".png"] || [low hasSuffix:@".jpg"] || [low hasSuffix:@".jpeg"] || [low hasSuffix:@".webp"] || [low hasSuffix:@".bmp"] || [low hasSuffix:@".tiff"]) {
-        newMedia = bp_mac_media_attach_image_file(windows, state.activeTarget, state.scaleMode, &err);
+        newMedia = newFx
+            ? bp_mac_media_fx_attach_image_file(windows, state.activeTarget, state.scaleMode, newFx, &err)
+            : bp_mac_media_attach_image_file(windows, state.activeTarget, state.scaleMode, &err);
         newMode = BP_MODE_IMAGE;
     } else {
         err = BP_ERR_UNSUPPORTED;
@@ -217,6 +236,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     if (err == BP_OK && (newMetal || newMedia)) {
         state.metalRenderer = newMetal;
         state.mediaRenderer = newMedia;
+        state.fxState = newFx;
         state.mode = newMode;
         if (oldMetal) bp_mac_metal_teardown(oldMetal);
         if (oldMedia) bp_mac_media_teardown(oldMedia);

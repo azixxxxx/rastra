@@ -92,6 +92,88 @@ pub struct SmokeRenderArgs {
     pub height: u64 = 360u64
     pub time_sec: f32 = 2.0
     pub force_cpu: bool = false
+    pub fx_mode: str = "none"
+    pub fx_density: f32 = 64.0
+    pub fx_scale: f32 = 0.75
+    pub fx_bayer: f32 = 4.0
+    pub fx_palette: f32 = 0.0
+    pub fx_crt: f32 = 0.0
+    pub fx_chroma: f32 = 0.0
+    pub fx_grain: f32 = 0.0
+    pub fx_split: f32 = 0.0
+}
+
+pub struct FxIpcArgs {
+    pub cmd: str
+    pub target: str = ""
+    pub socket_path: str = ""
+    pub fx_mode: str = "ascii"
+    pub fx_density: f32 = 64.0
+    pub fx_scale: f32 = 0.75
+    pub fx_bayer: f32 = 4.0
+    pub fx_palette: f32 = 0.0
+    pub fx_crt: f32 = 0.0
+    pub fx_chroma: f32 = 0.0
+    pub fx_grain: f32 = 0.0
+    pub fx_split: f32 = 0.0
+}
+
+pub fn fx_mode_id(mode: str) -> f32 {
+    let m = bloodpaper.core.ascii_lower(mode)
+    if m == "ascii" { return 1.0 }
+    if m == "halftone" { return 2.0 }
+    if m == "dither" { return 3.0 }
+    if m == "quantize" { return 4.0 }
+    0.0
+}
+
+pub fn build_fx_config(
+    mode: str, density: f32, scale: f32, bayer: f32, palette: f32,
+    crt: f32, chroma: f32, grain: f32, split: f32,
+) -> bloodpaper.core.FxConfig {
+    let m = bloodpaper.core.ascii_lower(mode)
+    let pal_i = std.num.clamp(palette, 0.0, 4.0).to_i32()
+    let pal = if pal_i == 1 {
+        bloodpaper.core.FxPalette.OneBit
+    } else if pal_i == 2 {
+        bloodpaper.core.FxPalette.GameBoy
+    } else if pal_i == 3 {
+        bloodpaper.core.FxPalette.Cga
+    } else if pal_i == 4 {
+        bloodpaper.core.FxPalette.Pico8
+    } else {
+        bloodpaper.core.FxPalette.Original
+    }
+    let crt_v = if m == "crt" && crt <= 0.0 { 0.85 } else { crt }
+    let chroma_v = if m == "chromatic" && chroma <= 0.0 { 0.85 } else { chroma }
+    let grain_v = if m == "grain" && grain <= 0.0 { 0.75 } else { grain }
+    let split_v = if m == "split" && split <= 0.0 { 0.5 } else { split }
+    let cfg = bloodpaper.core.fx_config_default()
+    bloodpaper.core.FxConfig {
+        mode: bloodpaper.core.fx_mode_from_str(mode),
+        density: std.num.clamp(density, 16.0, 128.0),
+        scale: std.num.clamp(scale, 0.25, 2.0),
+        bayer_size: bayer.to_i32(),
+        palette: pal,
+        crt: std.num.clamp(crt_v, 0.0, 1.0),
+        chromatic: std.num.clamp(chroma_v, 0.0, 1.0),
+        grain: std.num.clamp(grain_v, 0.0, 1.0),
+        split_enabled: m == "split" || split_v > 0.0,
+        split_pos: std.num.clamp(if split_v > 0.0 { split_v } else { 0.5 }, 0.0, 1.0),
+        color_mix: cfg.color_mix,
+        contrast: cfg.contrast,
+        tint_r: cfg.tint_r,
+        tint_g: cfg.tint_g,
+        tint_b: cfg.tint_b,
+    }
+}
+
+pub fn pack_fx_args(
+    mode: str, density: f32, scale: f32, bayer: f32, palette: f32,
+    crt: f32, chroma: f32, grain: f32, split: f32,
+) -> Vec<u8> {
+    let cfg = build_fx_config(mode, density, scale, bayer, palette, crt, chroma, grain, split)
+    bloodpaper.core.pack_fx_params(cfg)
 }
 
 /// Parsed top-level CLI command.
@@ -111,6 +193,7 @@ pub enum CliCmd {
     Metrics { socket_path: str }
     Pause { paused: bool, socket_path: str }
     SmokeRender { args: SmokeRenderArgs }
+    FxIpc { args: FxIpcArgs }
     Error { msg: str }
 }
 
@@ -277,11 +360,85 @@ priv fn parse_smoke_args(args: Vec<str>, start: u64) -> CliCmd {
         } else if flag == "--cpu" {
             sa.force_cpu = true
             i += 1u64
+        } else if flag == "--fx" && i + 1u64 < args.len() {
+            sa.fx_mode = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--fx-density" && i + 1u64 < args.len() {
+            sa.fx_density = (std.num.parse_f64(args[i + 1u64]) ?? 64.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-scale" && i + 1u64 < args.len() {
+            sa.fx_scale = (std.num.parse_f64(args[i + 1u64]) ?? 0.75).to_f32()
+            i += 2u64
+        } else if flag == "--fx-bayer" && i + 1u64 < args.len() {
+            sa.fx_bayer = (std.num.parse_f64(args[i + 1u64]) ?? 4.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-palette" && i + 1u64 < args.len() {
+            sa.fx_palette = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-crt" && i + 1u64 < args.len() {
+            sa.fx_crt = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-chroma" && i + 1u64 < args.len() {
+            sa.fx_chroma = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-grain" && i + 1u64 < args.len() {
+            sa.fx_grain = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-split" && i + 1u64 < args.len() {
+            sa.fx_split = (std.num.parse_f64(args[i + 1u64]) ?? 0.5).to_f32()
+            i += 2u64
         } else {
             return .Error { msg: "unknown flag for smoke-render: $flag" }
         }
     }
     .SmokeRender { args: sa }
+}
+
+priv fn parse_fx_ipc_args(args: Vec<str>, start: u64, cmd: str) -> CliCmd {
+    let fa = FxIpcArgs { cmd: cmd.clone() }
+    let i = start
+    if cmd == "apply" {
+        if start >= args.len() { return .Error { msg: "usage: bloodpaper apply <target> [--fx <mode>] [--socket <path>]" } }
+        fa.target = args[start].clone()
+        i = start + 1u64
+    }
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--socket" && i + 1u64 < args.len() {
+            fa.socket_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--fx" && i + 1u64 < args.len() {
+            fa.fx_mode = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--fx-density" && i + 1u64 < args.len() {
+            fa.fx_density = (std.num.parse_f64(args[i + 1u64]) ?? 64.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-scale" && i + 1u64 < args.len() {
+            fa.fx_scale = (std.num.parse_f64(args[i + 1u64]) ?? 0.75).to_f32()
+            i += 2u64
+        } else if flag == "--fx-bayer" && i + 1u64 < args.len() {
+            fa.fx_bayer = (std.num.parse_f64(args[i + 1u64]) ?? 4.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-palette" && i + 1u64 < args.len() {
+            fa.fx_palette = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-crt" && i + 1u64 < args.len() {
+            fa.fx_crt = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-chroma" && i + 1u64 < args.len() {
+            fa.fx_chroma = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-grain" && i + 1u64 < args.len() {
+            fa.fx_grain = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if flag == "--fx-split" && i + 1u64 < args.len() {
+            fa.fx_split = (std.num.parse_f64(args[i + 1u64]) ?? 0.5).to_f32()
+            i += 2u64
+        } else {
+            return .Error { msg: "unknown flag for $cmd: $flag" }
+        }
+    }
+    .FxIpc { args: fa }
 }
 
 /// Parse user command-line arguments (note: `args[0]` is the first user arg in Blood).
@@ -331,6 +488,9 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
         }
         "play" => parse_play_args(args, 1u64)
         "smoke-render" => parse_smoke_args(args, 1u64)
+        "set" => parse_fx_ipc_args(args, 1u64, "set")
+        "apply" => parse_fx_ipc_args(args, 1u64, "apply")
+        "update-params" => parse_fx_ipc_args(args, 1u64, "update-params")
         _ => .Error { msg: "unknown command: $cmd (try 'bloodpaper help')" }
     }
 }
@@ -503,7 +663,7 @@ priv fn prepare_apply_request(
     let shader_id = match_builtin_shader_id(target)
     if !shader_id.is_empty() {
         let payload = try {
-            bloodpaper.core.compile_library_shader_for_os(shader_id, os_tag)?
+            bloodpaper.core.compile_library_shader_for_os_with_speed(shader_id, os_tag, 1.0)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
         }
@@ -521,7 +681,7 @@ priv fn prepare_apply_request(
             std.Malformed { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid UTF-8 in wgsl: $target" }
         }
         let payload = try {
-            bloodpaper.core.compile_custom_shader_for_os(target, src, os_tag)?
+            bloodpaper.core.compile_custom_shader_for_os_with_speed(target, src, os_tag, 1.0)?
         } catch {
             e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
         }
@@ -652,6 +812,20 @@ pub fn ipc_send_with_autospawn(
     decode_ipc_reply(req.id, second)
 }
 
+pub fn ipc_send_json_with_autospawn(
+    socket_path: str,
+    exe_path: str,
+    req_id: u64,
+    json: str,
+) -> bloodpaper.core.IpcResponse needs { IpcClient } {
+    let frame = bloodpaper.core.ipc_frame(json)
+    let first = IpcClient.request(socket_path, frame)
+    if !first.trim().is_empty() { return decode_ipc_reply(req_id, first) }
+    let spawn_rc = IpcClient.spawn_daemon(exe_path, socket_path)
+    if spawn_rc != BP_OK { return bloodpaper.core.ipc_failure(req_id, "BP_ERR_INTERNAL", "failed to spawn daemon (code $spawn_rc)") }
+    decode_ipc_reply(req_id, IpcClient.request(socket_path, frame))
+}
+
 priv fn print_help() needs { std.sys.Stdio } {
     print_out(
         "Bloodpaper ${bloodpaper.core.version()} - Live Wallpaper Engine in Blood (macOS + Windows 11)\n"
@@ -665,6 +839,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper inspect <path>\n")
     print_out("  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]\n")
     print_out("  bloodpaper play <target> [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]\n")
+    print_out("  bloodpaper set|update-params [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
+    print_out("  bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
     print_out("    render-scale default: 0.75\n")
     print_out("  bloodpaper stop [--force] [--socket <path>]\n")
     print_out("  bloodpaper status [--socket <path>]\n")
@@ -843,41 +1019,91 @@ priv fn cmd_unpack(pkg_path: str, out_dir: str, decode_tex: bool) -> u8 needs { 
     0u8
 }
 
+priv fn smoke_fx_enabled(sa: SmokeRenderArgs) -> bool {
+    let cfg = build_fx_config(sa.fx_mode, sa.fx_density, sa.fx_scale, sa.fx_bayer, sa.fx_palette, sa.fx_crt, sa.fx_chroma, sa.fx_grain, sa.fx_split)
+    bloodpaper.core.fx_is_active(cfg) || cfg.split_enabled
+}
+
+priv fn render_smoke_pixels(sa: SmokeRenderArgs, pixels: [u8], width: u32, height: u32) -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHost } {
+    let cfg = build_fx_config(sa.fx_mode, sa.fx_density, sa.fx_scale, sa.fx_bayer, sa.fx_palette, sa.fx_crt, sa.fx_chroma, sa.fx_grain, sa.fx_split)
+    if !bloodpaper.core.fx_is_active(cfg) && !cfg.split_enabled {
+        let rc = bloodpaper.host.WallpaperHost.save_rgba_png(pixels, width.to_i32(), height.to_i32(), sa.out_path)
+        if rc != BP_OK { print_err("PNG write failed (code $rc)"); return 1u8 }
+        return 0u8
+    }
+    let fx = bloodpaper.core.pack_fx_params(cfg)
+    let fx_src = bloodpaper.core.generate_fx_shader_for_os(std.os.target_os() == 2u8)
+    let rc = bloodpaper.host.WallpaperHost.render_image_fx_png(pixels, width.to_i32(), height.to_i32(), fx_src, fx.view_of(), sa.time_sec, sa.out_path)
+    if rc != BP_OK { print_err("FX offscreen render failed (code $rc)"); return 1u8 }
+    0u8
+}
+
 priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost } {
+    let low = bloodpaper.core.ascii_lower(sa.shader_id)
+    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".bmp") {
+        let data = try { std.sys.Fs.read(sa.shader_id)? } catch { e => { print_err("read image failed: $e"); return 1u8 } }
+        let img = try { image.decode(data.view_of(), image.Caps {})? } catch { e => { print_err("image decode failed: $e"); return 1u8 } }
+        let rc = render_smoke_pixels(sa, img.pixels.view_of(), img.w, img.h)
+        if rc == 0u8 { print_out("Rendered ${sa.shader_id} with FX ${sa.fx_mode} -> ${sa.out_path}\n") }
+        return rc
+    }
     let caps = bloodpaper.host.WallpaperHost.host_caps()
     if !sa.force_cpu && has_cap(caps, BP_CAP_OFFSCREEN_GPU) {
         let os_tag = std.os.target_os()
         let payload = try {
-            bloodpaper.core.compile_library_shader_for_os(sa.shader_id, os_tag)?
+            bloodpaper.core.compile_library_shader_for_os_with_speed(sa.shader_id, os_tag, 1.0)?
         } catch {
             e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
         }
         let shader_src = bloodpaper.core.shader_source_for_os(os_tag, payload)
-        let rc = bloodpaper.host.WallpaperHost.render_shader_png(
-            shader_src,
-            payload.params_bytes.view_of(),
-            sa.width.to_i32(),
-            sa.height.to_i32(),
-            sa.time_sec,
-            sa.out_path,
-        )
-        if rc != BP_OK {
-            print_err("GPU offscreen render failed (code $rc)")
-            return 1u8
+        let has_fx = smoke_fx_enabled(sa)
+        let base_path = if !has_fx { sa.out_path.clone() } else { "${sa.out_path}.base.png".clone() }
+        let rc = bloodpaper.host.WallpaperHost.render_shader_png(shader_src, payload.params_bytes.view_of(), sa.width.to_i32(), sa.height.to_i32(), sa.time_sec, base_path)
+        if rc != BP_OK { print_err("GPU offscreen render failed (code $rc)"); return 1u8 }
+        if has_fx {
+            let data = try { std.sys.Fs.read(base_path)? } catch { e => { print_err("read base render failed: $e"); return 1u8 } }
+            let img = try { image.decode(data.view_of(), image.Caps {})? } catch { e => { print_err("base render decode failed: $e"); return 1u8 } }
+            let frc = render_smoke_pixels(sa, img.pixels.view_of(), img.w, img.h)
+            let _ = try { std.sys.Fs.remove(base_path)? } catch { e => { print_err("warning: temp cleanup failed: $e") } }
+            if frc != 0u8 { return 1u8 }
         }
-        print_out("Rendered ${sa.shader_id} (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via GPU -> ${sa.out_path}\n")
+        print_out("Rendered ${sa.shader_id} (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via GPU FX=${sa.fx_mode} -> ${sa.out_path}\n")
         return 0u8
     }
-
     let pixels = try {
         bloodpaper.core.render_shader_thumbnail(sa.shader_id, sa.width, sa.height, sa.time_sec)?
     } catch {
         e => { print_err("CPU shader render failed: ${e.msg}"); return 1u8 }
     }
-    let img = image.Image { w: sa.width.to_u32(), h: sa.height.to_u32(), pixels }
-    let png_bytes = try { image.png_encode(img)? } catch { e => { print_err("png_encode failed: $e"); return 1u8 } }
-    try { std.sys.Fs.write(sa.out_path, png_bytes)? } catch { e => { print_err("write failed: $e"); return 1u8 } }
-    print_out("Rendered ${sa.shader_id} (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via pure-Blood CPU -> ${sa.out_path} (${png_bytes.len()} bytes)\n")
+    let rc = render_smoke_pixels(sa, pixels.view_of(), sa.width.to_u32(), sa.height.to_u32())
+    if rc == 0u8 { print_out("Rendered ${sa.shader_id} via CPU FX=${sa.fx_mode} -> ${sa.out_path}\n") }
+    rc
+}
+
+priv fn cmd_fx_ipc(fa: FxIpcArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost, IpcClient } {
+    let cfg = build_fx_config(fa.fx_mode, fa.fx_density, fa.fx_scale, fa.fx_bayer, fa.fx_palette, fa.fx_crt, fa.fx_chroma, fa.fx_grain, fa.fx_split)
+    let fx_msl = bloodpaper.core.generate_fx_msl()
+    let fx_hlsl = bloodpaper.core.generate_fx_hlsl()
+    let packed_fx = bloodpaper.core.pack_fx_params(cfg)
+    let fx_json = bloodpaper.core.fx_config_to_json(cfg)
+    let req = if fa.cmd == "apply" {
+        try {
+            prepare_apply_request(1u64, fa.target, "all", .Fill, 60, 0.75, 0, true, false, false)?
+        } catch {
+            bloodpaper.core.IpcError { code, msg } => { print_err("$code: $msg"); return 1u8 }
+        }
+    } else {
+        bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: if fa.cmd == "set" { "set_params" } else { "update_params" } }
+    }
+    req.fx_msl = fx_msl
+    req.fx_hlsl = fx_hlsl
+    req.packed_fx = packed_fx
+    req.fx_json = fx_json
+    let json = try { bloodpaper.core.encode_ipc_request(req)? } catch { e => { print_err("IPC encode failed: $e"); return 1u8 } }
+    let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+    let resp = ipc_send_json_with_autospawn(fa.socket_path, exe, 1u64, json)
+    if !resp.ok { print_err("${fa.cmd} failed (${resp.error_code}): ${resp.error_msg}"); return 1u8 }
+    print_out("${fa.cmd} ok: ${resp.data_json}\n")
     0u8
 }
 
@@ -1007,7 +1233,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
             let os_tag = std.os.target_os()
             let payload = try {
-                bloodpaper.core.compile_library_shader_for_os(shader_id, os_tag)?
+                bloodpaper.core.compile_library_shader_for_os_with_speed(shader_id, os_tag, 1.0)?
             } catch {
                 e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
             }
@@ -1052,7 +1278,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             bloodpaper.core.PkgError { msg, .. } => { print_err("scene.pkg parse failed: $msg"); return 1u8 }
             bloodpaper.core.ParseError { msg, .. } => { print_err("scene.json parse failed: $msg"); return 1u8 }
         }
-        print_err("scene wallpaper playback is not implemented in v0.1.4")
+        print_err("scene wallpaper playback is not implemented in v0.1.5")
         return 1u8
     }
     if low.ends_with(".wgsl") {
@@ -1063,7 +1289,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
             let os_tag = std.os.target_os()
             let payload = try {
-                bloodpaper.core.compile_custom_shader_for_os(target, src, os_tag)?
+                bloodpaper.core.compile_custom_shader_for_os_with_speed(target, src, os_tag, 1.0)?
             } catch {
                 e => { print_err("wgsl compile failed: ${e.msg}"); return 1u8 }
             }
@@ -1239,6 +1465,7 @@ pub fn main() -> u8 {
             .Metrics { socket_path } => cmd_metrics(socket_path)
             .Pause { paused, socket_path } => cmd_pause(paused, socket_path)
             .SmokeRender { args } => cmd_smoke_render(args)
+            .FxIpc { args } => cmd_fx_ipc(args)
             .Error { msg } => {
                 print_err(msg)
                 2u8

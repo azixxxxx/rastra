@@ -33,6 +33,19 @@ pub fn fs_is_regular_file_within(path: str, max_bytes: u64) -> bool needs { std.
     meta.len <= max_bytes
 }
 
+pub fn cleanup_stale_studio_previews(cache_dir: str) needs { std.sys.Fs } {
+    if cache_dir.is_empty() { return }
+    let entries = try { std.sys.Fs.list(cache_dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with("studio_preview_live_") && e.name.ends_with(".png") {
+            let path = std.path.join(cache_dir, e.name)
+            if fs_is_regular_file_within(path, PREVIEW_MAX_IMAGE_BYTES) {
+                let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+}
+
 /// Deterministic launch overrides parsed from `BP_GUI_*` environment variables for headless QA.
 @derive(Eq, Show)
 pub struct GuiLaunchOverrides {
@@ -42,6 +55,11 @@ pub struct GuiLaunchOverrides {
     pub height: f32 = GUI_H
     pub has_view: bool = false
     pub has_theme: bool = false
+    pub fx_mode: FxMode = .None
+    pub fx_split: f32 = 0.0
+    pub item_idx: u64 = 0u64
+    pub has_fx: bool = false
+    pub has_item: bool = false
 }
 
 priv fn parse_dim_clamped(raw: str, fallback: f32, lo: f32, hi: f32) -> f32 {
@@ -99,13 +117,27 @@ pub fn parse_gui_overrides_from(
     GuiLaunchOverrides { view_name, theme_id, width, height, has_view, has_theme }
 }
 
+pub fn parse_gui_fx_env_from(fx_raw: str, split_raw: str, item_raw: str, base: GuiLaunchOverrides) -> GuiLaunchOverrides {
+    let f = bloodpaper.core.ascii_lower(fx_raw.trim())
+    let mode = if f == "ascii" { FxMode.Ascii } else { if f == "halftone" { FxMode.Halftone } else { if f == "dither" { FxMode.Dither } else { if f == "quantize" { FxMode.Quantize } else { if f == "crt" { FxMode.Crt } else { if f == "grain" { FxMode.Grain } else { FxMode.None } } } } } }
+    let has_fx = f == "ascii" || f == "halftone" || f == "dither" || f == "quantize" || f == "crt" || f == "grain"
+    let split = (std.num.parse_f64(split_raw) ?? 0.0).to_f32()
+    let item = (std.num.parse_u64(item_raw) ?? 0u64)
+    GuiLaunchOverrides {
+        view_name: base.view_name.clone(), theme_id: base.theme_id.clone(), width: base.width, height: base.height,
+        has_view: base.has_view, has_theme: base.has_theme, fx_mode: mode,
+        fx_split: std.num.clamp(split, 0.0, 1.0), item_idx: item, has_fx, has_item: !item_raw.trim().is_empty(),
+    }
+}
+
 /// Read deterministic QA launch overrides from `BP_GUI_*` environment variables.
 pub fn read_gui_env_overrides() -> GuiLaunchOverrides needs { std.sys.Env } {
     let view_raw = std.sys.Env.var("BP_GUI_VIEW") ?? ""
     let theme_raw = std.sys.Env.var("BP_GUI_THEME") ?? ""
     let w_raw = std.sys.Env.var("BP_GUI_WIDTH") ?? ""
     let h_raw = std.sys.Env.var("BP_GUI_HEIGHT") ?? ""
-    parse_gui_overrides_from(view_raw, theme_raw, w_raw, h_raw)
+    let base = parse_gui_overrides_from(view_raw, theme_raw, w_raw, h_raw)
+    parse_gui_fx_env_from(std.sys.Env.var("BP_GUI_FX") ?? "", std.sys.Env.var("BP_GUI_SPLIT") ?? "", std.sys.Env.var("BP_GUI_ITEM") ?? "", base)
 }
 
 /// Sample average Rec.709 luminance (`0.0..1.0`) across an 8x8 uniform grid of an RGBA8 buffer.
@@ -154,6 +186,16 @@ pub struct StudioPreview {
     pub instance_nonce: u64 = 0u64
     pub last_render_ns: u64 = 0u64
     pub last_render_dur_ns: u64 = 0u64
+    pub fx_mode: FxMode = .None
+    pub fx_density: f32 = 64.0
+    pub fx_scale: f32 = 0.75
+    pub fx_bayer: f32 = 4.0
+    pub fx_palette: f32 = 0.0
+    pub fx_crt: f32 = 0.0
+    pub fx_chroma: f32 = 0.0
+    pub fx_grain: f32 = 16.0
+    pub fx_split: f32 = 0.0
+    pub cache_dir: str = ""
 }
 
 priv fn preview_item_is_shader(item: bloodpaper.core.WallpaperItem) -> bool {
@@ -274,11 +316,35 @@ priv fn resize_preview_image_bounded(move img: image.Image) -> image.Image {
     }
 }
 
+priv fn apply_preview_fx(mut p: StudioPreview, move img: image.Image) -> image.Image needs { std.sys.Fs, bloodpaper.host.WallpaperHost } {
+    if p.fx_mode is .None || p.cache_dir.is_empty() { return img }
+    let mode = match p.fx_mode {
+        .Ascii => "ascii"
+        .Halftone => "halftone"
+        .Dither => "dither"
+        .Quantize => "quantize"
+        .Crt => "crt"
+        .Grain => "grain"
+        .None => "none"
+    }
+    let fx = pack_fx_args(mode, p.fx_density, p.fx_scale, p.fx_bayer, p.fx_palette, p.fx_crt, p.fx_chroma, p.fx_grain / 40.0, p.fx_split)
+    let fx_src = bloodpaper.core.generate_fx_shader_for_os(std.os.target_os() == 2u8)
+    let out = std.path.join(p.cache_dir, "studio_preview_live_fx_${p.instance_nonce}.png")
+    let rc = bloodpaper.host.WallpaperHost.render_image_fx_png(img.pixels.view_of(), img.w.to_i32(), img.h.to_i32(), fx_src, fx.view_of(), p.time_sec, out)
+    if rc == GUI_BP_OK && fs_is_regular_file_within(out, PREVIEW_MAX_IMAGE_BYTES) {
+        let bytes = std.sys.Fs.read(out) ?? []
+        let decoded = decode_preview_image_bytes(bytes.view_of())
+        let _ = try { std.sys.Fs.remove(out)?; true } catch { std.sys.IoError { .. } => false }
+        if decoded is .Some(next) { return next }
+    }
+    img
+}
+
 priv fn load_static_preview_file(
     mut p: StudioPreview,
     mut sh: ui.Window,
     path: str,
-) -> bool needs { ui.WindowHost, std.sys.Fs } {
+) -> bool needs { ui.WindowHost, std.sys.Fs, bloodpaper.host.WallpaperHost } {
     if !fs_is_regular_file_within(path, PREVIEW_MAX_IMAGE_BYTES) {
         return clear_preview_texture(mut p, mut sh)
     }
@@ -291,7 +357,8 @@ priv fn load_static_preview_file(
         return clear_preview_texture(mut p, mut sh)
     }
     let bounded = resize_preview_image_bounded(move img)
-    upload_or_replace_preview(mut p, mut sh, bounded.pixels.view_of(), bounded.w.to_u64(), bounded.h.to_u64())
+    let framed = apply_preview_fx(mut p, move bounded)
+    upload_or_replace_preview(mut p, mut sh, framed.pixels.view_of(), framed.w.to_u64(), framed.h.to_u64())
 }
 
 priv fn render_custom_wgsl_cpu_fallback(
@@ -428,6 +495,7 @@ pub fn step_studio_preview(
         p.last_render_dur_ns = 0u64
     } else if speed_changed || rs_changed {
         p.gpu_failed = false
+        p.static_only = false
     }
 
     let has_shader = ensure_compiled_preview_shader(mut p, item, clamped_speed, speed_changed)
@@ -502,7 +570,8 @@ pub fn step_studio_preview(
                     let png_bytes = std.sys.Fs.read(tmp_png) ?? []
                     let decoded = decode_preview_image_bytes(png_bytes.view_of())
                     if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
-                        if upload_or_replace_preview(mut p, mut sh, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) {
+                        let framed = apply_preview_fx(mut p, move img)
+                        if upload_or_replace_preview(mut p, mut sh, framed.pixels.view_of(), framed.w.to_u64(), framed.h.to_u64()) {
                             return true
                         }
                     }
@@ -526,7 +595,9 @@ pub fn step_studio_preview(
         }
         p.has_first_frame = true
         if px.len() == STUDIO_CPU_FALLBACK_W * STUDIO_CPU_FALLBACK_H * 4u64 {
-            return upload_or_replace_preview(mut p, mut sh, px.view_of(), STUDIO_CPU_FALLBACK_W, STUDIO_CPU_FALLBACK_H)
+            let img = image.Image { w: STUDIO_CPU_FALLBACK_W.to_u32(), h: STUDIO_CPU_FALLBACK_H.to_u32(), pixels: px }
+            let framed = apply_preview_fx(mut p, move img)
+            return upload_or_replace_preview(mut p, mut sh, framed.pixels.view_of(), framed.w.to_u64(), framed.h.to_u64())
         }
         return clear_preview_texture(mut p, mut sh)
     }

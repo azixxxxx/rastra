@@ -3,30 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-@interface BpMediaTarget : NSObject
-@property (nonatomic, copy) NSString *displayId;
-@property (nonatomic, weak) BpWallpaperWindow *window;
-@property (nonatomic, strong) AVQueuePlayer *player;
-@property (nonatomic, strong) AVPlayerLooper *looper;
-@property (nonatomic, strong) AVPlayerLayer *playerLayer;
-@property (nonatomic, strong) WKWebView *webView;
-@property (nonatomic, strong) CALayer *imageLayer;
-@property (nonatomic, assign) BOOL displayPaused;
-@property (nonatomic, assign) BOOL globalPaused;
-@property (nonatomic, assign) BOOL effectivePaused;
-@end
-
-@implementation BpMediaTarget
-@end
-
-@interface BpMediaRenderer : NSObject
-@property (nonatomic, assign) int32_t kind;
-@property (nonatomic, strong) NSMutableArray<BpMediaTarget *> *targets;
-@end
-
-@implementation BpMediaRenderer
-@end
-
 static NSString *bp_mac_escape_json_for_js(NSString *props_json) {
     NSData *propsData = [(props_json.length > 0 ? props_json : @"{}") dataUsingEncoding:NSUTF8StringEncoding];
     id propsObj = propsData ? [NSJSONSerialization JSONObjectWithData:propsData options:0 error:NULL] : nil;
@@ -323,7 +299,9 @@ void bp_mac_media_teardown(BpMediaRenderer *renderer) {
     if (!renderer) return;
     for (BpMediaTarget *t in renderer.targets) {
         if (t.player) [t.player pause];
+        if (t.displayLink) [t.displayLink invalidate];
         if (t.playerLayer) [t.playerLayer removeFromSuperlayer];
+        if (t.metalLayer) [t.metalLayer removeFromSuperlayer];
         if (t.webView) {
             [t.webView stopLoading];
             [t.webView removeFromSuperview];

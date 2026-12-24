@@ -405,8 +405,8 @@ test "disk thumbnail cache keys by id/version and bounds size" {
     }
 }
 
-test "core version is 0.1.4 and parse_gui_overrides_from validates and clamps all env selectors" {
-    assert bloodpaper.core.version() == "0.1.4"
+test "core version is 0.1.5 and parse_gui_overrides_from validates and clamps all env selectors" {
+    assert bloodpaper.core.version() == "0.1.5"
 
     let def = parse_gui_overrides_from("", "", "", "")
     assert !def.has_view
@@ -716,4 +716,32 @@ test "studio preview switches media types, releases temp PNG, and persists GUI c
         let saved = bloodpaper.core.load_config(cfg_path)
         assert saved.active_id == "shader:plasma"
     }
+}
+
+test "v0.1.5 FX CLI and GUI QA selectors parse locked controls" {
+    match parse_cli(["smoke-render", "aurora", "out.png", "--fx", "quantize", "--fx-density", "96", "--fx-scale", "1.25", "--fx-split", "0.5"]) {
+        .SmokeRender { args } => {
+            assert args.fx_mode == "quantize"
+            assert args.fx_density == 96.0
+            assert args.fx_scale == 1.25
+            assert args.fx_split == 0.5
+        }
+        _ => assert false
+    }
+    match parse_cli(["update-params", "--fx", "crt", "--socket", "/tmp/bp.sock"]) {
+        .FxIpc { args } => {
+            assert args.cmd == "update-params"
+            assert args.fx_mode == "crt"
+            assert args.socket_path == "/tmp/bp.sock"
+        }
+        _ => assert false
+    }
+    let ov = parse_gui_fx_env_from("ascii", "0.5", "2", GuiLaunchOverrides {})
+    assert ov.has_fx
+    assert ov.fx_mode is .Ascii
+    assert ov.fx_split == 0.5
+    assert ov.has_item
+    assert ov.item_idx == 2u64
+    assert fx_mode_id("halftone") == 2.0
+    assert fx_mode_id("quantize") == 4.0
 }

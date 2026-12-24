@@ -50,6 +50,8 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 
 @class BpMetalRenderer;
 @class BpMediaRenderer;
+@class BpMediaTarget;
+@class BpMacFxState;
 @class BpIpcServer;
 
 // Persistent daemon state owned exclusively on [DAEMON-MAIN-THREAD].
@@ -58,11 +60,14 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 @property (nonatomic, strong) NSMutableArray<BpWallpaperWindow *> *retiredWindows;
 @property (nonatomic, strong) BpMetalRenderer *metalRenderer;
 @property (nonatomic, strong) BpMediaRenderer *mediaRenderer;
+@property (nonatomic, strong) BpMacFxState *fxState;
 @property (nonatomic, assign) int32_t mode;
 @property (nonatomic, copy) NSString *activeTarget;
 @property (nonatomic, copy) NSString *targetDisplay;
 @property (nonatomic, copy) NSString *activeMsl;
 @property (nonatomic, strong) NSData *activeParams;
+@property (nonatomic, copy) NSString *activeFxMsl;
+@property (nonatomic, strong) NSData *activeFxParams;
 @property (nonatomic, strong) NSDictionary *activeParamsMap;
 @property (nonatomic, copy) NSString *activeWebProps;
 @property (nonatomic, assign) int32_t scaleMode;
@@ -115,6 +120,8 @@ BpMetalRenderer *bp_mac_metal_attach(
     int32_t fps_limit, float render_scale, BpErr *out_err
 );
 void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params);
+BpErr bp_mac_metal_set_fx(BpMetalRenderer *renderer, NSString *source, NSData *params);
+BpErr bp_mac_metal_update_fx_params(BpMetalRenderer *renderer, NSData *params);
 void bp_mac_metal_set_fps(BpMetalRenderer *renderer, int32_t fps_limit);
 void bp_mac_metal_set_display_paused(BpMetalRenderer *renderer, NSString *display_id, bool paused);
 void bp_mac_metal_set_global_paused(BpMetalRenderer *renderer, bool paused);
@@ -122,7 +129,40 @@ void bp_mac_metal_resize(BpMetalRenderer *renderer, float render_scale);
 void bp_mac_metal_metrics(BpMetalRenderer *renderer, uint64_t *out_frames, uint32_t *out_gpu_us);
 void bp_mac_metal_teardown(BpMetalRenderer *renderer);
 
+// bp_mac_fx.m
+BpMacFxState *bp_mac_fx_create(BpErr *out_err);
+BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source);
+BpErr bp_mac_fx_set_params(BpMacFxState *fx, NSData *params);
+bool bp_mac_fx_is_active(BpMacFxState *fx);
+BpErr bp_mac_fx_validate_source(NSString *source);
+BpErr bp_mac_parse_fx_json_dict(NSDictionary *obj, NSData *base, NSData **out_params);
+void bp_mac_fx_encode(
+    BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture> source,
+    id<MTLTexture> destination, float time_sec, float dpr, float mouse_x, float mouse_y
+);
+void bp_mac_fx_teardown(BpMacFxState *fx);
+
 // bp_mac_media.m
+@interface BpMediaTarget : NSObject
+@property (nonatomic, copy) NSString *displayId;
+@property (nonatomic, weak) BpWallpaperWindow *window;
+@property (nonatomic, strong) AVQueuePlayer *player;
+@property (nonatomic, strong) AVPlayerLooper *looper;
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) CALayer *imageLayer;
+@property (nonatomic, strong) NSTimer *displayLink;
+@property (nonatomic, strong) CAMetalLayer *metalLayer;
+@property (nonatomic, assign) BOOL displayPaused;
+@property (nonatomic, assign) BOOL globalPaused;
+@property (nonatomic, assign) BOOL effectivePaused;
+@end
+
+@interface BpMediaRenderer : NSObject
+@property (nonatomic, assign) int32_t kind;
+@property (nonatomic, strong) NSMutableArray<BpMediaTarget *> *targets;
+@end
+
 BpMediaRenderer *bp_mac_media_attach_video(
     NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode,
     int32_t volume, bool muted, BpErr *out_err
@@ -137,6 +177,15 @@ BpMediaRenderer *bp_mac_media_attach_rgba(
 BpMediaRenderer *bp_mac_media_attach_image_file(
     NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode, BpErr *out_err
 );
+BpMediaRenderer *bp_mac_media_fx_attach_video(
+    NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode,
+    int32_t volume, bool muted, BpMacFxState *fx, BpErr *out_err
+);
+BpMediaRenderer *bp_mac_media_fx_attach_image_file(
+    NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode,
+    BpMacFxState *fx, BpErr *out_err
+);
+void bp_mac_media_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx);
 void bp_mac_media_set_audio(BpMediaRenderer *renderer, int32_t volume, bool muted);
 void bp_mac_media_set_web_props(BpMediaRenderer *renderer, NSString *props_json);
 void bp_mac_media_set_display_paused(BpMediaRenderer *renderer, NSString *display_id, bool paused);

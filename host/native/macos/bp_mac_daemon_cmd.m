@@ -1,13 +1,11 @@
 #include "bp_mac_internal.h"
-
+#include <string.h>
 #include <unistd.h>
-
 static NSData *bp_mac_json_ok(id req_id, NSDictionary *data) {
     NSDictionary *env = @{ @"v": @1, @"id": req_id ?: @0, @"ok": @YES, @"data": data ?: @{} };
     return [NSJSONSerialization dataWithJSONObject:env options:0 error:NULL]
         ?: [NSData dataWithBytes:"{\"v\":1,\"id\":0,\"ok\":true,\"data\":{}}" length:35];
 }
-
 static NSData *bp_mac_json_err(id req_id, BpErr err, NSString *msg) {
     NSString *code = [NSString stringWithUTF8String:bp_mac_err_code_str(err)] ?: @"BP_ERR_INTERNAL";
     NSDictionary *env = @{
@@ -48,6 +46,66 @@ static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
         dst[i] = (uint8_t)v;
     }
     return out;
+}
+
+static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString **out_source, NSData **out_params) {
+    if (out_source) *out_source = nil;
+    if (out_params) *out_params = nil;
+    NSString *source = [req[@"fx_msl"] isKindOfClass:[NSString class]] ? req[@"fx_msl"] : nil;
+    NSData *packed = nil;
+    if (req[@"packed_fx"] && req[@"packed_fx"] != [NSNull null]) {
+        BOOL ok = YES;
+        packed = bp_mac_decode_u8_array(req[@"packed_fx"], &ok);
+        if (!ok || packed.length != 64) return BP_ERR_INVALID_ARG;
+    }
+    id fx = req[@"fx"];
+    if (fx && fx != [NSNull null] && ![fx isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;
+    if (!packed && [fx isKindOfClass:[NSDictionary class]]) {
+        BpErr perr = bp_mac_parse_fx_json_dict((NSDictionary *)fx, base, &packed);
+        if (perr != BP_OK) return perr;
+    }
+    if (out_source) *out_source = source;
+    if (out_params) *out_params = packed;
+    return BP_OK;
+}
+
+static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *params) {
+    if (!source && !params) return BP_OK;
+    BOOL hadFx = state.fxState != nil;
+    NSString *prevSource = state.activeFxMsl;
+    NSData *prevParams = state.activeFxParams;
+    BpMacFxState *fx = state.fxState;
+    if (!fx) {
+        BpErr err = BP_OK;
+        fx = bp_mac_fx_create(&err);
+        if (!fx) return err;
+    }
+    if (source || !state.fxState) {
+        BpErr err = bp_mac_fx_set_source(fx, source ?: state.activeFxMsl);
+        if (err != BP_OK) return err;
+    }
+    if (params) {
+        BpErr err = bp_mac_fx_set_params(fx, params);
+        if (err != BP_OK) return err;
+    }
+    if (state.metalRenderer) {
+        BpErr err = bp_mac_metal_set_fx(state.metalRenderer, source ?: state.activeFxMsl, params);
+        if (err != BP_OK) return err;
+    }
+    if (state.mediaRenderer) bp_mac_media_set_fx(state.mediaRenderer, fx);
+    state.fxState = fx;
+    if (source) state.activeFxMsl = source;
+    if (params) state.activeFxParams = params;
+    if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
+        BpErr applyErr = bp_mac_daemon_apply_current(state);
+        if (applyErr != BP_OK) {
+            state.fxState = nil;
+            state.activeFxMsl = prevSource;
+            state.activeFxParams = prevParams;
+        }
+        return applyErr;
+    }
+    return BP_OK;
 }
 
 static int32_t bp_mac_parse_scale_mode(NSString *s) {
@@ -119,11 +177,18 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         paramsData = bp_mac_decode_u8_array(packedObj, &paramsOk);
         if (!paramsOk) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"packed_params must be an array of bytes (0..255)");
     }
+    NSString *fxSource = nil;
+    NSData *fxParams = nil;
+    BpErr fxErr = bp_mac_parse_fx_request(req, nil, &fxSource, &fxParams);
+    if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
+    if (fxSource && fxSource.length == 0) fxSource = nil;
 
     NSString *prevTarget = state.activeTarget;
     NSString *prevMsl = state.activeMsl;
     NSData *prevParams = state.activeParams;
     NSDictionary *prevParamsMap = state.activeParamsMap;
+    NSString *prevFxMsl = state.activeFxMsl;
+    NSData *prevFxParams = state.activeFxParams;
     NSString *prevDisplay = state.targetDisplay;
     NSString *prevWebProps = state.activeWebProps;
     int32_t prevScale = state.scaleMode;
@@ -137,6 +202,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     state.activeTarget = target;
     state.activeMsl = msl;
     state.activeParams = paramsData;
+    if (fxSource) state.activeFxMsl = fxSource;
+    if (fxParams) state.activeFxParams = fxParams;
     state.targetDisplay = [req[@"display"] isKindOfClass:[NSString class]] ? req[@"display"] : @"all";
     if ([req[@"scale"] isKindOfClass:[NSString class]]) state.scaleMode = bp_mac_parse_scale_mode(req[@"scale"]);
     if ([req[@"fps"] isKindOfClass:[NSNumber class]]) state.fpsLimit = [req[@"fps"] intValue];
@@ -160,6 +227,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         state.activeMsl = prevMsl;
         state.activeParams = prevParams;
         state.activeParamsMap = prevParamsMap;
+        state.activeFxMsl = prevFxMsl;
+        state.activeFxParams = prevFxParams;
         state.targetDisplay = prevDisplay;
         state.activeWebProps = prevWebProps;
         state.scaleMode = prevScale;
@@ -169,6 +238,7 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         state.muted = prevMuted;
         state.pauseFs = prevPauseFs;
         state.pauseBat = prevPauseBat;
+        if (err == BP_ERR_NOT_FOUND) err = BP_ERR_IO;
         NSString *msg = (err == BP_ERR_INVALID_ARG && msl.length == 0)
             ? @"shader target requires precompiled msl"
             : [NSString stringWithUTF8String:bp_mac_err_code_str(err)];
@@ -182,7 +252,14 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
 }
 
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
-    NSUInteger packedLen = 0;
+    NSString *fxSource = nil;
+    NSData *fxParams = nil;
+    BpErr fxErr = bp_mac_parse_fx_request(req, state.activeFxParams, &fxSource, &fxParams);
+    if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
+    if (fxSource && fxSource.length == 0) fxSource = nil;
+    fxErr = bp_mac_update_fx(state, fxSource, fxParams);
+    if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"FX update failed; previous state retained");
+    NSUInteger packedLen = fxParams ? fxParams.length : 0;
     if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
         BOOL ok = YES;
         NSData *packed = bp_mac_decode_u8_array(req[@"packed_params"], &ok);
@@ -240,7 +317,7 @@ NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
     if ([cmd isEqualToString:@"status"]) return bp_mac_cmd_status(state, reqId);
     if ([cmd isEqualToString:@"metrics"]) return bp_mac_cmd_metrics(state, reqId);
     if ([cmd isEqualToString:@"apply"]) return bp_mac_cmd_apply(state, req, reqId);
-    if ([cmd isEqualToString:@"set_params"]) return bp_mac_cmd_set_params(state, req, reqId);
+    if ([cmd isEqualToString:@"set_params"] || [cmd isEqualToString:@"update_params"]) return bp_mac_cmd_set_params(state, req, reqId);
     if ([cmd isEqualToString:@"pause"]) {
         BOOL paused = [req[@"paused"] isKindOfClass:[NSNumber class]] ? [req[@"paused"] boolValue] : YES;
         state.manualPaused = paused;

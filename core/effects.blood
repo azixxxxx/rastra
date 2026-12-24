@@ -552,8 +552,8 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
         }
         float3 fg_src = src * 1.25;
         float3 fg_tint = tint * (0.45 + 0.85 * lum);
-        float3 fg = fx_mix3(fg_src, fg_tint, mixv);
-        float3 bg = fx_mix3(src * 0.10, float3(0.02, 0.02, 0.02), mixv);
+        float3 fg = fx_mix3(fg_tint, fg_src, mixv);
+        float3 bg = fx_mix3(float3(0.02, 0.02, 0.02), src * 0.14, mixv);
         col = bit != 0u ? fg : bg;
     } else if (mode == 2) {
         // Halftone: 45-degree rotated circular dot screen with analytic anti-aliased edge.
@@ -571,8 +571,8 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
         float aa = 0.75 / cell;
         float d = length(l);
         float mask = 1.0 - smoothstep(rad - aa, rad + aa, d);
-        float3 ink = fx_mix3(src * 1.25, tint * (0.45 + 0.75 * lum), mixv);
-        float3 paper = fx_mix3(src * 0.08, float3(0.02, 0.02, 0.02), mixv);
+        float3 ink = fx_mix3(tint * (0.45 + 0.75 * lum), src * 1.25, mixv);
+        float3 paper = fx_mix3(float3(0.02, 0.02, 0.02), src * 0.10, mixv);
         col = fx_mix3(paper, ink, mask);
     } else if (mode == 3) {
         // Ordered Bayer dithering (2x2 / 4x4 / 8x8 thresholds) + quantized palette mapping.
@@ -590,7 +590,7 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
             float qv = clamp(floor(lum * levels + thr) / levels, 0.0, 1.0);
             float3 tinted = tint * qv;
             float3 hue = src * (qv / max(lum, 0.001));
-            col = clamp(fx_mix3(hue, tinted, mixv), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+            col = clamp(fx_mix3(tinted, hue, mixv), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
         } else {
             float3 dv = float3(thr - 0.5, thr - 0.5, thr - 0.5) / levels;
             float3 dith = clamp(src + dv, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));

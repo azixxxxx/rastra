@@ -9,6 +9,7 @@ if command -v xcrun >/dev/null 2>&1; then
 fi
 
 mkdir -p dist
+# host/package.blood links bp_mac_fx.m and bp_mac_media_fx.m into the macOS binary.
 blood build bloodpaper.app.main -o dist/bloodpaper
 
 if [ "${1:-}" = "--bundle" ]; then
@@ -35,9 +36,9 @@ if [ "${1:-}" = "--bundle" ]; then
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.4</string>
+  <string>0.1.5</string>
   <key>CFBundleVersion</key>
-  <string>4</string>
+  <string>5</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>LSMinimumSystemVersion</key>

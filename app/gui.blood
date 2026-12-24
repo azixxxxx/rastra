@@ -46,6 +46,7 @@ pub enum FxMode {
     Ascii
     Halftone
     Dither
+    Quantize
     Crt
     Grain
 }
@@ -83,6 +84,12 @@ pub enum GuiMsg {
     SetRenderScalePreview(f32)
     SetRenderScaleValue(f32)
     SetFxDensity(f32)
+    SetFxScale(f32)
+    SetFxBayer(f32)
+    SetFxPalette(f32)
+    SetFxCrt(f32)
+    SetFxChroma(f32)
+    SetFxSplit(f32)
     SetShaderSpeedPreview(f32)
     SetShaderSpeedValue(f32)
     SetFxGrain(f32)
@@ -123,6 +130,12 @@ pub struct GuiState {
     pub view: GuiView = .Studio
     pub fx_mode: FxMode = .Ascii
     pub fx_density: f32 = 64.0
+    pub fx_scale: f32 = 0.75
+    pub fx_bayer: f32 = 4.0
+    pub fx_palette: f32 = 0.0
+    pub fx_crt: f32 = 0.0
+    pub fx_chroma: f32 = 0.0
+    pub fx_split: f32 = 0.0
     pub fx_grain: f32 = 16.0
     pub preview_img: ui.ImageId = ui.ImageId.none()
     pub wallpaper_luma: f32 = 0.25
@@ -491,6 +504,7 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
             } else {
                 s.fx_mode = mode
             }
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .SetRenderScalePreview(v) => {
             s.render_scale = gui_clamp_render_scale(v)
@@ -503,6 +517,31 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
         }
         .SetFxDensity(v) => {
             s.fx_density = std.num.clamp(v, 16.0, 128.0)
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxScale(v) => {
+            s.fx_scale = std.num.clamp(v, 0.25, 2.0)
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxBayer(v) => {
+            s.fx_bayer = if v < 3.0 { 2.0 } else { if v < 6.0 { 4.0 } else { 8.0 } }
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxPalette(v) => {
+            s.fx_palette = std.num.clamp(v, 0.0, 4.0)
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxCrt(v) => {
+            s.fx_crt = std.num.clamp(v, 0.0, 1.0)
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxChroma(v) => {
+            s.fx_chroma = std.num.clamp(v, 0.0, 1.0)
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetFxSplit(v) => {
+            s.fx_split = std.num.clamp(v, 0.0, 1.0)
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .SetShaderSpeedPreview(v) => {
             s.shader_speed = std.num.clamp(v, 0.25, 2.0)
@@ -513,6 +552,7 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
         }
         .SetFxGrain(v) => {
             s.fx_grain = std.num.clamp(v, 0.0, 40.0)
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .ApplyItemDirect(idx) => {
             if idx < s.items.len() {
@@ -918,15 +958,49 @@ priv fn gui_decode_ipc_reply(req_id: u64, raw: str) -> bloodpaper.core.IpcRespon
     }
 }
 
+priv fn gui_ipc_send_json_raw(socket_path: str, req_id: u64, json: str) -> bloodpaper.core.IpcResponse needs { bloodpaper.host.WallpaperHost } {
+    let frame = bloodpaper.core.ipc_frame(json)
+    let raw = bloodpaper.host.WallpaperHost.ipc_request(socket_path, frame)
+    gui_decode_ipc_reply(req_id, raw)
+}
+
 priv fn gui_ipc_send_raw(socket_path: str, req: bloodpaper.core.IpcRequest) -> bloodpaper.core.IpcResponse needs { bloodpaper.host.WallpaperHost } {
     let json = try {
         bloodpaper.core.encode_ipc_request(req)?
     } catch {
         std.json.Bad { .. } => return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INVALID_ARG", "failed to encode bp-ipc request")
     }
-    let frame = bloodpaper.core.ipc_frame(json)
-    let raw = bloodpaper.host.WallpaperHost.ipc_request(socket_path, frame)
-    gui_decode_ipc_reply(req.id, raw)
+    gui_ipc_send_json_raw(socket_path, req.id, json)
+}
+
+pub fn gui_fx_config(s: GuiState) -> bloodpaper.core.FxConfig {
+    let clean = s.fx_mode is .None
+    let mode_s = match s.fx_mode {
+        .None => "none"
+        .Ascii => "ascii"
+        .Halftone => "halftone"
+        .Dither => "dither"
+        .Quantize => "quantize"
+        .Crt => "crt"
+        .Grain => "grain"
+    }
+    let crt_v = if clean { 0.0 } else { if s.fx_mode is .Crt { 0.85 } else { s.fx_crt } }
+    let chroma_v = if clean { 0.0 } else { s.fx_chroma }
+    let grain_v = if clean { 0.0 } else { s.fx_grain / 40.0 }
+    let split_v = if clean { 0.0 } else { s.fx_split }
+    build_fx_config(mode_s, s.fx_density, s.fx_scale, s.fx_bayer, s.fx_palette, crt_v, chroma_v, grain_v, split_v)
+}
+
+pub fn gui_fx_json(s: GuiState) -> str {
+    bloodpaper.core.fx_config_to_json(gui_fx_config(s))
+}
+
+priv fn gui_attach_fx(mut req: bloodpaper.core.IpcRequest, s: GuiState) {
+    let cfg = gui_fx_config(s)
+    req.fx_msl = bloodpaper.core.generate_fx_msl()
+    req.fx_hlsl = bloodpaper.core.generate_fx_hlsl()
+    req.packed_fx = bloodpaper.core.pack_fx_params(cfg)
+    req.fx_json = bloodpaper.core.fx_config_to_json(cfg)
 }
 
 priv fn gui_ipc_send_with_autospawn(
@@ -1230,6 +1304,7 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
             }
         }
         let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+        gui_attach_fx(mut req, s)
         let resp = gui_ipc_send_with_autospawn(s.socket_path, exe, req)
         if !resp.ok {
             s.status_is_error = true
@@ -1322,6 +1397,8 @@ pub fn gui_update_live_params(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, 
     let id = s.ipc_seq
     s.ipc_seq += 1u64
     let req = gui_build_set_params_request(id, active_target, s.cfg, s.render_scale, s.shader_speed)
+    gui_attach_fx(mut req, s)
+    req.cmd = "update_params"
     let resp = gui_ipc_send_raw(s.socket_path, req)
     if resp.ok {
         s.status_is_error = false
@@ -1431,6 +1508,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
     let os_tag = std.os.target_os()
     let cfg_path = bloodpaper.core.config_path_for(os_tag, home, appdata)
     let cache_dir = thumb_cache_dir_for(os_tag, home, local_appdata)
+    cleanup_stale_studio_previews(cache_dir)
     let host_caps = bloodpaper.host.WallpaperHost.host_caps()
     let monitors = bloodpaper.host.WallpaperHost.list_monitors()
 
@@ -1448,6 +1526,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
             break
         }
     }
+    if ov.has_item && ov.item_idx < items.len() { selected_idx = ov.item_idx }
 
     let initial_view: GuiView = if ov.has_view {
         match ov.view_name {
@@ -1480,6 +1559,8 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
         cfg,
         host_caps,
         view: initial_view,
+        fx_mode: if ov.has_fx { ov.fx_mode } else { .Ascii },
+        fx_split: ov.fx_split,
         render_scale: initial_render_scale,
         selected_idx,
         auto_adapt_dark: init_adapt_dark,
@@ -1495,7 +1576,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
     let last_dark = init_pal.is_dark
 
     let inst_nonce = std.sys.Clock.now()
-    let preview = StudioPreview { instance_nonce: if inst_nonce == 0u64 { 1u64 } else { inst_nonce } }
+    let preview = StudioPreview { instance_nonce: if inst_nonce == 0u64 { 1u64 } else { inst_nonce }, cache_dir: cache_dir.clone() }
     let w = ui.Scene.open<GuiMsg>(256u64, ov.width, ov.height)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
@@ -1605,6 +1686,17 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
 
             // Step live GPU preview in STUDIO view after the first frame is presented.
             if (app.view is .Studio) && app.selected_idx < app.items.len() {
+                let fx_changed = preview.fx_mode != app.fx_mode || preview.fx_density != app.fx_density || preview.fx_scale != app.fx_scale || preview.fx_bayer != app.fx_bayer || preview.fx_palette != app.fx_palette || preview.fx_crt != app.fx_crt || preview.fx_chroma != app.fx_chroma || preview.fx_grain != app.fx_grain || preview.fx_split != app.fx_split
+                if fx_changed { preview.has_first_frame = false; preview.static_only = false }
+                preview.fx_mode = app.fx_mode
+                preview.fx_density = app.fx_density
+                preview.fx_scale = app.fx_scale
+                preview.fx_bayer = app.fx_bayer
+                preview.fx_palette = app.fx_palette
+                preview.fx_crt = app.fx_crt
+                preview.fx_chroma = app.fx_chroma
+                preview.fx_grain = app.fx_grain
+                preview.fx_split = app.fx_split
                 let preview_changed = step_studio_preview(
                     mut preview,
                     mut sh,
