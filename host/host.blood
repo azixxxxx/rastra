@@ -1,22 +1,9 @@
 namespace bloodpaper.host
 
 /// Host ABI version shared with `native/bp_host.h`.
-pub fn abi_version() -> u32 { 1u32 }
+pub fn abi_version() -> u32 { 2u32 }
 
 /// C-compatible monitor descriptor matching `BpMonitorInfo` in `native/bp_host.h`.
-@repr(C)
-@derive(Copy)
-pub struct RawMonitorInfo {
-    pub index: i32
-    pub x: i32
-    pub y: i32
-    pub width: i32
-    pub height: i32
-    pub scale_milli: i32
-    pub is_primary: i32
-    pub name: [u8; 128]
-}
-
 /// Safe Blood representation of a detected display monitor.
 pub struct MonitorInfo {
     pub index: i32
@@ -27,14 +14,21 @@ pub struct MonitorInfo {
     pub scale_factor: f32
     pub is_primary: bool
     pub name: str
+    pub display_id: str
 }
 
 pub extern service NativeBp {
+    fn host_caps() -> u64 = "bp_host_caps"
+    fn ipc_request(socket_path: std.ffi.CStr, request: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "bp_host_ipc_request"
+    fn spawn_daemon(exe_path: std.ffi.CStr, socket_path: std.ffi.CStr) -> i32 = "bp_host_ipc_spawn_daemon"
+    fn run_daemon(socket_path: std.ffi.CStr, duration_sec: i32) -> i32 = "bp_host_run_daemon"
+    fn force_stop(pid: i64, expected_exe: std.ffi.CStr, expected_start_us: i64) -> i32 = "bp_host_force_stop"
     fn platform_os() -> i32 = "bp_host_platform_os"
     fn monitor_count() -> i32 = "bp_host_monitor_count"
-    fn monitor_info(index: i32, mut out: RawMonitorInfo) -> i32 = "bp_host_monitor_info"
+    fn monitor_info(index: i32, mut out: BpMonitorInfo) -> i32 = "bp_host_monitor_info"
     fn is_fullscreen_active() -> i32 = "bp_host_is_fullscreen_active"
     fn is_on_battery() -> i32 = "bp_host_is_on_battery"
+    fn is_low_power_mode() -> i32 = "bp_host_is_low_power_mode"
     fn current_exe_path(mut out_buf: [u8]) -> i32 = "bp_host_current_exe_path"
     fn render_shader_png(
         msl_src: [u8],
@@ -108,10 +102,16 @@ priv fn decode_fixed_cstr(buf: [u8; 128]) -> str {
 
 /// Capability-safe wallpaper host service so tests can mock desktop operations.
 pub service WallpaperHost {
+    fn host_caps() -> u64
+    fn ipc_request(socket_path: str, request: str) -> str
+    fn spawn_daemon(exe_path: str, socket_path: str) -> i32
+    fn run_daemon(socket_path: str, duration_sec: i32) -> i32
+    fn force_stop(pid: i64, expected_exe: str, expected_start_us: i64) -> i32
     fn platform_os() -> i32
     fn list_monitors() -> Vec<MonitorInfo>
     fn is_fullscreen_active() -> bool
     fn is_on_battery() -> bool
+    fn is_low_power_mode() -> bool
     fn current_exe_path() -> str
     fn render_shader_png(msl_src: str, params: [u8], width: i32, height: i32, time_sec: f32, out_png_path: str) -> i32
     fn save_rgba_png(rgba: [u8], width: i32, height: i32, out_png_path: str) -> i32
@@ -123,8 +123,40 @@ pub service WallpaperHost {
     fn run_rgba_image(rgba: [u8], width: i32, height: i32, monitor_idx: i32, scale_mode: i32, duration_sec: i32) -> i32
 }
 
-/// Live OS implementation backed by `bp_macos.m` (macOS) and `bp_win11.c` (Windows 11).
+/// Live OS implementation backed by the split native/macos sources and bp_win11.c.
 pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
+    fn host_caps() -> u64 {
+        NativeBp.host_caps()
+    }
+    fn ipc_request(socket_path: str, request: str) -> str {
+        provide { std.mem.Arena } {
+            let c_sock = std.ffi.CStr.from_str(socket_path) ?? return ""
+            let out_buf = std.buf.filled<u8>(1048577u64, 0u8)
+            let out_len: u64 = 0u64
+            let rc = NativeBp.ipc_request(c_sock, std.bytes.of_str(request).view_of(), mut std.buf.slice_mut<u8>(mut out_buf, 0u64, 1048577u64), mut out_len)
+            if rc != 0 || out_len == 0u64 { return "" }
+            std.text.from_utf8_lossy(std.buf.slice<u8>(out_buf, 0u64, out_len))
+        }
+    }
+    fn spawn_daemon(exe_path: str, socket_path: str) -> i32 {
+        provide { std.mem.Arena } {
+            let c_exe = std.ffi.CStr.from_str(exe_path) ?? return -1
+            let c_sock = std.ffi.CStr.from_str(socket_path) ?? return -1
+            NativeBp.spawn_daemon(c_exe, c_sock)
+        }
+    }
+    fn run_daemon(socket_path: str, duration_sec: i32) -> i32 {
+        provide { std.mem.Arena } {
+            let c_sock = std.ffi.CStr.from_str(socket_path) ?? return -1
+            NativeBp.run_daemon(c_sock, duration_sec)
+        }
+    }
+    fn force_stop(pid: i64, expected_exe: str, expected_start_us: i64) -> i32 {
+        provide { std.mem.Arena } {
+            let c_exe = std.ffi.CStr.from_str(expected_exe) ?? return -1
+            NativeBp.force_stop(pid, c_exe, expected_start_us)
+        }
+    }
     fn platform_os() -> i32 {
         NativeBp.platform_os()
     }
@@ -133,8 +165,8 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
         let count = NativeBp.monitor_count()
         let i: i32 = 0
         while i < count {
-            let raw = RawMonitorInfo {
-                index: 0, x: 0, y: 0, width: 0, height: 0, scale_milli: 1000, is_primary: 0, name: [0u8; 128],
+            let raw = BpMonitorInfo {
+                index: 0, x: 0, y: 0, width: 0, height: 0, scale_milli: 1000, is_primary: 0, name: [0u8; 128], display_id: [0u8; 128],
             }
             if NativeBp.monitor_info(i, mut raw) == 0 {
                 out.push(MonitorInfo {
@@ -146,6 +178,7 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
                     scale_factor: raw.scale_milli.to_f32() / 1000.0,
                     is_primary: raw.is_primary != 0,
                     name: decode_fixed_cstr(raw.name),
+                    display_id: decode_fixed_cstr(raw.display_id),
                 })
             }
             i += 1
@@ -157,6 +190,9 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
     }
     fn is_on_battery() -> bool {
         NativeBp.is_on_battery() != 0
+    }
+    fn is_low_power_mode() -> bool {
+        NativeBp.is_low_power_mode() != 0
     }
     fn current_exe_path() -> str {
         let buf_v: Vec<u8> = Vec.with_capacity(4096u64)
@@ -241,19 +277,32 @@ pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
 
 /// Deterministic mock host layer for unit testing CLI & GUI logic without touching OS windows.
 pub layer WallpaperHost.Mock: WallpaperHost {
+    fn host_caps() -> u64 { 127u64 }
+    fn ipc_request(_socket_path: str, request: str) -> str {
+        if request.contains("\"stop\"") { return "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{}}" }
+        "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"state\":\"mock\"}}"
+    }
+    fn spawn_daemon(_exe_path: str, _socket_path: str) -> i32 { 0 }
+    fn run_daemon(_socket_path: str, _duration_sec: i32) -> i32 { 0 }
+    fn force_stop(pid: i64, _expected_exe: str, _expected_start_us: i64) -> i32 {
+        if pid == 4243 { return -1 }
+        if pid == 4244 { return -4 }
+        0
+    }
     fn platform_os() -> i32 { 1 }
     fn list_monitors() -> Vec<MonitorInfo> {
         [
             MonitorInfo {
-                index: 0, x: 0, y: 0, width: 1512, height: 982, scale_factor: 2.0, is_primary: true, name: "Built-in Retina",
+                index: 0, x: 0, y: 0, width: 1512, height: 982, scale_factor: 2.0, is_primary: true, name: "Built-in Retina", display_id: "builtin",
             },
             MonitorInfo {
-                index: 1, x: 1512, y: 0, width: 2560, height: 1440, scale_factor: 1.0, is_primary: false, name: "Studio Display",
+                index: 1, x: 1512, y: 0, width: 2560, height: 1440, scale_factor: 1.0, is_primary: false, name: "Studio Display", display_id: "studio",
             },
         ]
     }
     fn is_fullscreen_active() -> bool { false }
     fn is_on_battery() -> bool { false }
+    fn is_low_power_mode() -> bool { false }
     fn current_exe_path() -> str { "/mock/bloodpaper" }
     fn render_shader_png(_msl_src: str, _params: [u8], _width: i32, _height: i32, _time_sec: f32, _out_png_path: str) -> i32 { 0 }
     fn save_rgba_png(_rgba: [u8], _width: i32, _height: i32, _out_png_path: str) -> i32 { 0 }
@@ -273,5 +322,5 @@ pub layer WallpaperHost.Mock: WallpaperHost {
 /// Format a monitor descriptor concisely for CLI and UI status bars.
 pub fn format_monitor(m: MonitorInfo) -> str {
     let prim = if m.is_primary { " [primary]" } else { "" }
-    "#${m.index} ${m.name} (${m.width}x${m.height} @ ${m.x},${m.y}, scale ${m.scale_factor}x)$prim"
+    "#${m.index} ${m.name} [${m.display_id}] (${m.width}x${m.height} @ ${m.x},${m.y}, scale ${m.scale_factor}x)$prim"
 }

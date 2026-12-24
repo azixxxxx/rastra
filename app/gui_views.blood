@@ -1,0 +1,559 @@
+namespace bloodpaper.app
+
+priv fn scale_choice_index(m: bloodpaper.core.ScaleMode) -> u64 {
+    match m {
+        .Fill => 0u64
+        .Fit => 1u64
+        .Stretch => 2u64
+    }
+}
+
+priv fn render_scale_index(rs: f32) -> u64 {
+    if rs <= 0.62 { return 0u64 }
+    if rs <= 0.87 { return 1u64 }
+    2u64
+}
+
+priv fn format_percent(v: f32) -> str {
+    let pct = (v * 100.0 + 0.5).to_i32()
+    "${pct}%"
+}
+
+priv fn badge_tone_for(wt: bloodpaper.core.WallpaperType) -> ui.kit.BadgeTone {
+    match wt {
+        .Shader => .Accent
+        .Video => .Ok
+        .Scene => .Warn
+        .Web => .Link
+        .Application => .Neutral
+        .Image => .Neutral
+    }
+}
+
+priv fn truncate_label(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = s.floor_char_boundary(max_len)
+    let out = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn filter_count(s: GuiState, filter: FilterTab) -> u64 {
+    filtered_indices(s.items, filter).len()
+}
+
+priv fn draw_preview(
+    s: GuiState,
+    idx: u64,
+    mut v: ui.View<GuiMsg>,
+    w: f32,
+    h: f32,
+    bg: ui.Color,
+    border: ui.Color,
+    muted: ui.StyleId,
+) {
+    let item = s.items[idx]
+    let thumb = if idx < s.thumbs.len() { s.thumbs[idx] } else { ui.ImageId.none() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 10.0
+        clip_children: true
+    })
+    v.col("preview_${idx}", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+        if !thumb.is_none() {
+            v.image("img", ui.Size { w, h }, thumb)
+        } else {
+            v.row("ph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let label = if idx >= s.thumb_cursor { "Loading preview..." } else { item.wallpaper_type.label() }
+                v.text("kind", label, muted)
+            }
+        }
+    }
+}
+
+priv fn draw_nav_button(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    filter: FilterTab,
+    tab: u64,
+    accent: ui.Color,
+    text: ui.Color,
+) {
+    let active = s.filter == filter
+    let kind: ui.kit.ButtonKind = if active { .Primary } else { .Ghost }
+    let style = ui.kit.ButtonStyle { kind, size: .Md, radius: 8.0, fill: active }
+    let count = filter_count(s, filter)
+    ui.kit.button(mut v, key, "$label  $count", style, .Dark, GuiMsg.SetFilter(tab))
+    if active {
+        let _ = accent
+        let _ = text
+    }
+}
+
+priv fn draw_card(
+    s: GuiState,
+    idx: u64,
+    mut v: ui.View<GuiMsg>,
+    card_bg: ui.Color,
+    card_sel_bg: ui.Color,
+    border_col: ui.Color,
+    accent_col: ui.Color,
+    text_col: ui.Color,
+    muted_col: ui.Color,
+) {
+    let item = s.items[idx]
+    let selected = idx == s.selected_idx
+    let is_active = item.id == s.cfg.active_id && s.daemon_running
+    let supported = item_supported_by_caps(item.wallpaper_type, s.host_caps)
+    let bg = if selected { card_sel_bg } else { card_bg }
+    let brd = if selected { accent_col } else { border_col }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(brd)
+        border_w: if selected { 1.5 } else { 1.0 }
+        radius: 12.0
+        pad: ui.Insets.all(10.0)
+        clip_children: true
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_col)
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, 0u8)
+        color: .Some(muted_col)
+    })
+    let thumb = if idx < s.thumbs.len() { s.thumbs[idx] } else { ui.ImageId.none() }
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
+        v.on_click(GuiMsg.SelectItem(idx))
+        if !thumb.is_none() {
+            v.image("thumb", ui.Size { w: 318.0, h: 179.0 }, thumb)
+        } else {
+            let ph_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(20u8, 25u8, 36u8, 1.0))
+                radius: 8.0
+            })
+            v.row("placeholder", ui.Box { w: .Fill, h: .Fixed(179.0), align: .Center, justify: .Center, style: ph_st }) { mut v =>
+                let ph_lbl = if idx >= s.thumb_cursor { "Loading preview..." } else { item.wallpaper_type.label() }
+                v.text("kind", ph_lbl, sub_st)
+            }
+        }
+        v.row("meta", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", truncate_label(item.title, 26u64), title_st)
+            v.space()
+            if is_active {
+                ui.kit.badge(mut v, "active", "ACTIVE", .Ok, .Dark)
+            } else if !supported {
+                ui.kit.badge(mut v, "unsup", "SOON", .Warn, .Dark)
+            }
+            ui.kit.badge(mut v, "type", item.wallpaper_type.label(), badge_tone_for(item.wallpaper_type), .Dark)
+        }
+        let status_line = if is_active {
+            if s.direct_pid > 0 { "Running in direct mode" } else { "Active wallpaper" }
+        } else if !supported {
+            "Not available on this host yet"
+        } else if item.param_count > 0u64 {
+            "${item.param_count} live controls"
+        } else {
+            truncate_label(item.description, 42u64)
+        }
+        v.text("sub", status_line, sub_st)
+    }
+}
+
+priv fn draw_hero(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    bg_card: ui.Color,
+    border_col: ui.Color,
+    accent_col: ui.Color,
+    text_col: ui.Color,
+    muted_col: ui.Color,
+) {
+    if s.selected_idx >= s.items.len() { return }
+    let item = s.items[s.selected_idx]
+    let supported = item_supported_by_caps(item.wallpaper_type, s.host_caps)
+    let direct = !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE)
+    let active = item.id == s.cfg.active_id && s.daemon_running
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg_card)
+        border: .Some(border_col)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(14.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_col)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, 0u8)
+        color: .Some(text_col)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, 0u8)
+        color: .Some(muted_col)
+    })
+    v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+        draw_preview(s, s.selected_idx, mut v, 396.0, 223.0, ui.Color.srgb(20u8, 25u8, 36u8, 1.0), border_col, muted_st)
+        v.col("hero_copy", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("hero_badges", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.badge(mut v, "type", item.wallpaper_type.label(), badge_tone_for(item.wallpaper_type), .Dark)
+                if active {
+                    ui.kit.badge(mut v, "active", "ACTIVE", .Ok, .Dark)
+                }
+                v.space()
+                v.text("target", s.cfg.display_id, muted_st)
+            }
+            v.text("hero_title", item.title, title_st)
+            v.text("hero_desc", if item.description.is_empty() { "No description available." } else { item.description }, body_st)
+            v.space()
+            if !supported {
+                ui.kit.callout(mut v, "hero_warn", .Warn, "Not available yet", "This host does not support ${item.wallpaper_type.label()} playback yet.", .Dark)
+                ui.kit.button(mut v, "hero_apply_disabled", "Unavailable on this host", ui.kit.ButtonStyle { kind: .Secondary, size: .Lg, radius: 10.0, fill: true, disabled: true }, .Dark, .RequestApply)
+            } else {
+                if direct {
+                    ui.kit.callout(mut v, "hero_direct", .Info, "Direct mode", "Image and video run in a separate process. Stop ends the current wallpaper.", .Dark)
+                } else {
+                    ui.kit.callout(mut v, "hero_ipc", .Info, "Daemon mode", "Apply swaps the renderer in place without a black flash.", .Dark)
+                }
+                ui.kit.button(mut v, "hero_apply", if active { "Reapply Wallpaper" } else { "Apply to Desktop" }, ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true }, .Dark, .RequestApply)
+            }
+            if s.daemon_running {
+                ui.kit.button(mut v, "hero_stop", "Stop Wallpaper", ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 8.0, fill: true }, .Dark, .RequestStop)
+            }
+        }
+    }
+    let _ = accent_col
+}
+
+priv fn draw_path_panel(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    bg_card: ui.Color,
+    border_col: ui.Color,
+    text_col: ui.Color,
+    muted_col: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg_card)
+        border: .Some(border_col)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.all(12.0)
+    })
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_col)
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, 0u8)
+        color: .Some(muted_col)
+    })
+    v.col("path_panel", ui.Box { w: .Fill, gap: 8.0, style: st }) { mut v =>
+        v.text("path_title", "Open a local image or video", label_st)
+        v.row("path_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.field("path_field", "Full path", s.path_field.value, ui.FieldSpec {}, { move text => GuiMsg.SetPathText(text) })
+            ui.kit.button(mut v, "path_apply", "Apply path", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0, fill: true }, .Dark, .RequestApplyPath)
+        }
+        v.text("path_hint", "Paste a file path, for example C:\\Wallpapers\\aurora.png", hint_st)
+    }
+}
+
+priv fn draw_sidebar(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    bg_panel: ui.Color,
+    border_col: ui.Color,
+    accent_col: ui.Color,
+    text_col: ui.Color,
+    muted_col: ui.Color,
+) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        border: .Some(border_col)
+        border_w: 1.0
+        pad: ui.Insets.all(16.0)
+    })
+    let section_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+        color: .Some(muted_col)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, 0u8)
+        color: .Some(text_col)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, 0u8)
+        color: .Some(muted_col)
+    })
+    v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+        v.text("nav_label", "LIBRARY", section_st)
+        draw_nav_button(s, mut v, "nav_all", "All wallpapers", .All, 0u64, accent_col, text_col)
+        draw_nav_button(s, mut v, "nav_images", "Images", .Images, 1u64, accent_col, text_col)
+        draw_nav_button(s, mut v, "nav_videos", "Videos", .Videos, 2u64, accent_col, text_col)
+        draw_nav_button(s, mut v, "nav_shaders", "Shaders", .Shaders, 3u64, accent_col, text_col)
+        draw_nav_button(s, mut v, "nav_local", "Local files", .Local, 4u64, accent_col, text_col)
+
+        ui.kit.divider_oriented(mut v, "d_target", .Horizontal, .Dark)
+        v.text("target_label", "DISPLAY TARGET", section_st)
+        let all_kind: ui.kit.ButtonKind = if s.cfg.display_id == "all" { .Primary } else { .Secondary }
+        ui.kit.button(mut v, "mon_all", "All displays", ui.kit.ButtonStyle { kind: all_kind, size: .Sm, fill: true }, .Dark, .SelectDisplayIndex(-1))
+        for i in 0..s.monitors.len() {
+            if i >= 4u64 { break }
+            let m = s.monitors[i]
+            let mk: ui.kit.ButtonKind = if s.cfg.display_id == m.display_id { .Primary } else { .Secondary }
+            ui.kit.button(mut v, "mon_${i}", "#${m.index} ${truncate_label(m.name, 16u64)}", ui.kit.ButtonStyle { kind: mk, size: .Sm, fill: true }, .Dark, .SelectDisplayIndex(i.to_i32()))
+        }
+
+        ui.kit.divider_oriented(mut v, "d_host", .Horizontal, .Dark)
+        v.text("host_label", "HOST", section_st)
+        let os_label = if gui_has_cap(s.host_caps, GUI_CAP_DISPLAY_LINK) { "macOS Metal" } else if std.os.target_os() == 1u8 { "macOS" } else { "Windows D3D11" }
+        v.text("host_os", os_label, body_st)
+        let mode_label = if gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) { "Persistent daemon" } else { "Direct process mode" }
+        v.text("host_mode", mode_label, muted_st)
+        if s.direct_pid > 0 {
+            v.text("host_pid", "Wallpaper PID: ${s.direct_pid}", muted_st)
+        }
+
+        v.space()
+        v.text("host_note", "Live shaders and native IPC arrive in v0.1.3 on Windows.", muted_st)
+    }
+}
+
+priv fn draw_inspector(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    bg_panel: ui.Color,
+    border_col: ui.Color,
+    text_col: ui.Color,
+    muted_col: ui.Color,
+) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        border: .Some(border_col)
+        border_w: 1.0
+        pad: ui.Insets.all(16.0)
+    })
+    let section_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+        color: .Some(muted_col)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_col)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, 0u8)
+        color: .Some(text_col)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, 0u8)
+        color: .Some(muted_col)
+    })
+    let can_ipc = gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE)
+    let can_shaders = gui_has_cap(s.host_caps, GUI_CAP_LIVE_SHADERS)
+    let can_scale = can_shaders || gui_has_cap(s.host_caps, GUI_CAP_GPU_COMPOSITOR)
+    let can_fps = can_shaders || gui_has_cap(s.host_caps, GUI_CAP_DISPLAY_LINK)
+    let can_audio = gui_has_cap(s.host_caps, GUI_CAP_VIDEO_LOOP) || gui_has_cap(s.host_caps, GUI_CAP_WEBVIEW)
+
+    v.col("inspector", ui.Box { w: .Fixed(304.0), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+        v.text("inspector_label", "PLAYBACK SETTINGS", section_st)
+        if s.selected_idx < s.items.len() {
+            let item = s.items[s.selected_idx]
+            v.text("inspector_title", truncate_label(item.title, 24u64), title_st)
+            v.text("inspector_meta", "${item.wallpaper_type.label()} / ${item.param_count} parameters", muted_st)
+        }
+
+        ui.kit.divider_oriented(mut v, "d_scale", .Horizontal, .Dark)
+        v.text("scale_label", "Scaling", body_st)
+        ui.kit.segments(mut v, "scale", ["Fill", "Fit", "Stretch"], scale_choice_index(s.cfg.scale_mode), 270.0, .Dark) { ch =>
+            GuiMsg.SetScale(ch)
+        }
+
+        if can_scale {
+            v.row("rs_head", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("rs_lbl", "Render scale", body_st)
+                v.space()
+                v.text("rs_val", format_percent(s.render_scale), muted_st)
+            }
+            ui.kit.segments(mut v, "rscale", ["0.5x", "0.75x", "1.0x"], render_scale_index(s.render_scale), 270.0, .Dark) { ch =>
+                GuiMsg.SetRenderScale(ch)
+            }
+        } else {
+            v.text("rs_na", "Render scale is fixed by the host.", muted_st)
+        }
+
+        if can_fps {
+            v.text("fps_lbl", "Frame rate cap", body_st)
+            let fps_idx: u64 = if s.cfg.fps_limit <= 30 { 0u64 } else { 1u64 }
+            ui.kit.segments(mut v, "fps", ["30 fps", "60 fps"], fps_idx, 270.0, .Dark) { ch =>
+                GuiMsg.SetFps(ch)
+            }
+        } else {
+            v.text("fps_na", "Frame rate is managed by the host.", muted_st)
+        }
+
+        ui.kit.divider_oriented(mut v, "d_pause", .Horizontal, .Dark)
+        v.text("pause_label", "PAUSE POLICY", section_st)
+        ui.kit.switch_compact(mut v, "sw_fs", "Pause fullscreen", s.cfg.pause_on_fullscreen, .TogglePauseFs, .Dark)
+        ui.kit.switch_compact(mut v, "sw_bat", "Pause on battery", s.cfg.pause_on_battery, .TogglePauseBat, .Dark)
+        if can_audio {
+            ui.kit.switch_compact(mut v, "sw_mute", "Mute audio", s.cfg.muted, .ToggleMute, .Dark)
+        }
+
+        if can_ipc && can_shaders && s.selected_idx < s.items.len() {
+            let item = s.items[s.selected_idx]
+            if item.wallpaper_type is .Shader {
+                ui.kit.divider_oriented(mut v, "d_speed", .Horizontal, .Dark)
+                v.text("speed_label", "Shader speed", body_st)
+                v.row("speed_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "spd_dec", "-", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSpeed(-1))
+                    v.text("spd_val", format_percent(s.shader_speed), body_st)
+                    ui.kit.button(mut v, "spd_inc", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSpeed(1))
+                }
+            }
+        }
+
+        v.space()
+        if s.selected_idx < s.items.len() {
+            let item = s.items[s.selected_idx]
+            let supported = item_supported_by_caps(item.wallpaper_type, s.host_caps)
+            if supported {
+                ui.kit.button(mut v, "apply_btn", "Apply to Desktop", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true }, .Dark, .RequestApply)
+            } else {
+                ui.kit.button(mut v, "apply_disabled", "Unavailable on this host", ui.kit.ButtonStyle { kind: .Secondary, size: .Lg, radius: 10.0, fill: true, disabled: true }, .Dark, .RequestApply)
+                v.text("unsup_reason", "Live ${item.wallpaper_type.label()} support is planned for a later release.", muted_st)
+            }
+        }
+        if s.daemon_running {
+            ui.kit.button(mut v, "stop_btn", "Stop Wallpaper", ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 8.0, fill: true }, .Dark, .RequestStop)
+        }
+    }
+}
+
+/// Top-level Bloodpaper GUI view tree.
+pub fn draw_gui_root(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let bg_app = ui.Color.srgb(9u8, 11u8, 14u8, 1.0)
+    let bg_panel = ui.Color.srgb(16u8, 19u8, 24u8, 1.0)
+    let bg_card = ui.Color.srgb(23u8, 27u8, 34u8, 1.0)
+    let bg_card_sel = ui.Color.srgb(31u8, 37u8, 46u8, 1.0)
+    let border_col = ui.Color.srgb(42u8, 49u8, 60u8, 1.0)
+    let accent_col = ui.Color.srgb(198u8, 244u8, 93u8, 1.0)
+    let text_col = ui.Color.srgb(241u8, 244u8, 248u8, 1.0)
+    let muted_col = ui.Color.srgb(151u8, 163u8, 179u8, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_app) })
+    let header_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        border: .Some(border_col)
+        border_w: 1.0
+        pad: ui.Insets.xy(20.0, 12.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_col)
+    })
+    let subtitle_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, 0u8)
+        color: .Some(muted_col)
+    })
+    let status_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        border: .Some(border_col)
+        border_w: 1.0
+        pad: ui.Insets.xy(16.0, 7.0)
+        font: ui.Font.sized(11.0, 0u8)
+        color: .Some(muted_col)
+    })
+    let mark_st = v.style(ui.Style {
+        bg: .Some(accent_col)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(ui.Color.srgb(12u8, 16u8, 10u8, 1.0))
+    })
+
+    let visible = filtered_indices_query(s.items, s.filter, s.query)
+    let can_ipc = gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE)
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.Quit)
+
+        v.row("header", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: header_st }) { mut v =>
+            v.text("mark", "B", mark_st)
+            v.col("brand", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                v.text("title", "Bloodpaper", title_st)
+                v.text("subtitle", "Wallpaper studio", subtitle_st)
+            }
+            ui.kit.badge(mut v, "ver", "v${bloodpaper.core.version()}", .Neutral, .Dark)
+            v.space()
+            ui.kit.badge(mut v, "mode", if can_ipc { "Daemon" } else { "Direct" }, if can_ipc { .Ok } else { .Warn }, .Dark)
+            ui.kit.button(mut v, "rescan", "Rescan library", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .RequestRescan)
+            if s.daemon_running {
+                ui.kit.button(mut v, "stop_top", "Stop", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .RequestStop)
+            }
+        }
+
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, mut v, bg_panel, border_col, accent_col, text_col, muted_col)
+
+            v.scroll("center", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0), gap: 14.0 }) { mut v =>
+                draw_hero(s, mut v, bg_card, border_col, accent_col, text_col, muted_col)
+                draw_path_panel(s, mut v, bg_card, border_col, text_col, muted_col)
+
+                v.row("gallery_head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("gallery_title", "${visible.len()} wallpaper(s)", title_st)
+                    v.space()
+                    v.field("search", "Search library", s.query, ui.FieldSpec {}, { move text => GuiMsg.SetQuery(text) })
+                }
+
+                if visible.is_empty() {
+                    let empty_st = v.style(ui.Style {
+                        bg: .Some(bg_card)
+                        border: .Some(border_col)
+                        border_w: 1.0
+                        radius: 12.0
+                        pad: ui.Insets.all(28.0)
+                    })
+                    v.col("empty", ui.Box { w: .Fill, gap: 8.0, style: empty_st }) { mut v =>
+                        v.text("empty_title", "No wallpapers found", title_st)
+                        v.text("empty_body", "Try another filter or open a local image/video path above.", subtitle_st)
+                    }
+                } else {
+                    let row_i: u64 = 0u64
+                    while row_i < visible.len() {
+                        let left = visible[row_i]
+                        let has_right = row_i + 1u64 < visible.len()
+                        v.row_ix(row_i / 2u64, ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                            draw_card(s, left, mut v, bg_card, bg_card_sel, border_col, accent_col, text_col, muted_col)
+                            if has_right {
+                                draw_card(s, visible[row_i + 1u64], mut v, bg_card, bg_card_sel, border_col, accent_col, text_col, muted_col)
+                            } else {
+                                v.col("empty_slot", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut _v => {} }
+                            }
+                        }
+                        row_i += 2u64
+                    }
+                }
+            }
+
+            draw_inspector(s, mut v, bg_panel, border_col, text_col, muted_col)
+        }
+
+        v.row("statusbar", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: status_st }) { mut v =>
+            v.text("status", truncate_label(s.status, 90u64), status_st)
+            v.space()
+            if s.thumb_cursor < s.items.len() {
+                v.text("thumb_count", "Previews ${s.thumb_cursor}/${s.items.len()}", status_st)
+                ui.kit.progress_bar(mut v, "thumb_progress", s.thumb_cursor.to_f32() / s.items.len().to_f32(), 140.0, .Dark)
+            } else {
+                v.text("thumb_done", "Previews ready", status_st)
+            }
+        }
+    }
+}

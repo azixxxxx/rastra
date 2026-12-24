@@ -1,17 +1,87 @@
 namespace bloodpaper.app
 
+// ABI v2 typed error codes matching `host/native/bp_host.h` (ADR-0005).
+pub const BP_OK: i32 = 0
+pub const BP_ERR_INVALID_ARG: i32 = -1
+pub const BP_ERR_UNSUPPORTED: i32 = -2
+pub const BP_ERR_NOT_FOUND: i32 = -3
+pub const BP_ERR_PERMISSION: i32 = -4
+pub const BP_ERR_IO: i32 = -5
+pub const BP_ERR_COMPILE_FAILED: i32 = -6
+pub const BP_ERR_DEVICE_LOST: i32 = -7
+pub const BP_ERR_IPC_BUSY: i32 = -8
+pub const BP_ERR_IPC_DISCONNECT: i32 = -9
+pub const BP_ERR_INTERNAL: i32 = -10
+
+// ABI v2 capability bitmask matching `bp_host_caps()` in `host/native/bp_host.h`.
+pub const BP_CAP_LIVE_SHADERS: u64 = 1u64
+pub const BP_CAP_VIDEO_LOOP: u64 = 2u64
+pub const BP_CAP_WEBVIEW: u64 = 4u64
+pub const BP_CAP_GPU_COMPOSITOR: u64 = 8u64
+pub const BP_CAP_DISPLAY_LINK: u64 = 16u64
+pub const BP_CAP_IPC_NATIVE: u64 = 32u64
+pub const BP_CAP_OFFSCREEN_GPU: u64 = 64u64
+
+pub fn has_cap(caps: u64, bit: u64) -> bool {
+    (caps & bit) != 0u64
+}
+
+pub fn clamp_render_scale(v: f32) -> f32 {
+    std.num.clamp(v, 0.5, 1.0)
+}
+
+pub fn scale_mode_to_str(m: bloodpaper.core.ScaleMode) -> str {
+    match m {
+        .Fill => "fill"
+        .Fit => "fit"
+        .Stretch => "stretch"
+    }
+}
+
+/// App-side IPC client service so CLI and GUI share one testable transport boundary.
+/// `IpcClient.Host` delegates directly to `bloodpaper.host.WallpaperHost`.
+pub service IpcClient {
+    fn request(socket_path: str, request_line: str) -> str
+    fn spawn_daemon(exe_path: str, socket_path: str) -> i32
+}
+
+pub layer IpcClient.Host: IpcClient needs { bloodpaper.host.WallpaperHost } {
+    fn request(socket_path: str, request_line: str) -> str {
+        bloodpaper.host.WallpaperHost.ipc_request(socket_path, request_line)
+    }
+    fn spawn_daemon(exe_path: str, socket_path: str) -> i32 {
+        bloodpaper.host.WallpaperHost.spawn_daemon(exe_path, socket_path)
+    }
+}
+
+/// Parsed command-line options for `daemon`.
+pub struct DaemonArgs {
+    pub foreground: bool = false
+    pub socket_path: str = ""
+    pub duration_sec: i32 = 0
+}
+
 /// Parsed command-line options for `play`.
 pub struct PlayArgs {
     pub target: str
     pub monitor_idx: i32 = -1
+    pub display_id: str = "all"
     pub scale_mode: bloodpaper.core.ScaleMode = .Fill
     pub fps_limit: i32 = 60
+    pub render_scale: f32 = 0.75
     pub volume: i32 = 50
     pub muted: bool = true
     pub pause_fs: bool = true
     pub pause_bat: bool = true
     pub duration_sec: i32 = 0
     pub daemon: bool = false
+    pub socket_path: str = ""
+}
+
+/// Parsed command-line options for `stop`.
+pub struct StopArgs {
+    pub force: bool = false
+    pub socket_path: str = ""
 }
 
 /// Parsed command-line options for `smoke-render`.
@@ -34,15 +104,101 @@ pub enum CliCmd {
     Scan { dir: str }
     Inspect { path: str }
     Unpack { pkg_path: str, out_dir: str, decode_tex: bool }
+    Daemon { args: DaemonArgs }
     Play { args: PlayArgs }
-    Stop
+    Stop { args: StopArgs }
+    Status { socket_path: str }
+    Metrics { socket_path: str }
+    Pause { paused: bool, socket_path: str }
     SmokeRender { args: SmokeRenderArgs }
     Error { msg: str }
+}
+
+/// Parsed daemon lock file metadata (`{"v":1,"pid":...,"start_us":...,"exe":"..."}`).
+pub struct DaemonLockMeta {
+    pub v: u64 = 1u64
+    pub pid: i64 = 0
+    pub start_us: i64 = 0
+    pub exe: str = ""
 }
 
 priv fn parse_monitor_arg(s: str) -> i32 {
     if bloodpaper.core.ascii_lower(s) == "all" { return -1 }
     (std.num.parse_i64(s) ?? -1).to_i32()
+}
+
+priv fn parse_socket_opt(args: Vec<str>, start: u64, usage: str) -> Option<str> {
+    let sock = ""
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--socket" && i + 1u64 < args.len() {
+            sock = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            let _ = usage
+            return Option<str>.None
+        }
+    }
+    Option<str>.Some(sock)
+}
+
+priv fn parse_daemon_args(args: Vec<str>, start: u64) -> CliCmd {
+    let da = DaemonArgs {}
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--foreground" {
+            da.foreground = true
+            i += 1u64
+        } else if flag == "--socket" && i + 1u64 < args.len() {
+            da.socket_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--duration" && i + 1u64 < args.len() {
+            da.duration_sec = (std.num.parse_i64(args[i + 1u64]) ?? 0).to_i32()
+            i += 2u64
+        } else {
+            return .Error { msg: "unknown flag for daemon: $flag" }
+        }
+    }
+    .Daemon { args: da }
+}
+
+priv fn parse_stop_args(args: Vec<str>, start: u64) -> CliCmd {
+    let sa = StopArgs {}
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--force" {
+            sa.force = true
+            i += 1u64
+        } else if flag == "--socket" && i + 1u64 < args.len() {
+            sa.socket_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Error { msg: "unknown flag for stop: $flag" }
+        }
+    }
+    .Stop { args: sa }
+}
+
+priv fn parse_pause_args(args: Vec<str>, start: u64) -> CliCmd {
+    if start >= args.len() {
+        return .Error { msg: "usage: bloodpaper pause on|off [--socket <path>]" }
+    }
+    let mode = bloodpaper.core.ascii_lower(args[start].trim())
+    let paused = if mode == "on" {
+        true
+    } else if mode == "off" {
+        false
+    } else {
+        return .Error { msg: "usage: bloodpaper pause on|off [--socket <path>]" }
+    }
+    let sock_opt = parse_socket_opt(args, start + 1u64, "usage: bloodpaper pause on|off [--socket <path>]")
+    if sock_opt is .Some(socket_path) {
+        return .Pause { paused, socket_path }
+    }
+    .Error { msg: "usage: bloodpaper pause on|off [--socket <path>]" }
 }
 
 priv fn parse_play_args(args: Vec<str>, start: u64) -> CliCmd {
@@ -55,11 +211,19 @@ priv fn parse_play_args(args: Vec<str>, start: u64) -> CliCmd {
         if flag == "--monitor" && i + 1u64 < args.len() {
             pa.monitor_idx = parse_monitor_arg(args[i + 1u64])
             i += 2u64
+        } else if flag == "--display" && i + 1u64 < args.len() {
+            let d = args[i + 1u64].trim()
+            pa.display_id = if d.is_empty() { "all" } else { d.clone() }
+            i += 2u64
         } else if flag == "--scale" && i + 1u64 < args.len() {
             pa.scale_mode = bloodpaper.core.scale_mode_from_str(args[i + 1u64])
             i += 2u64
         } else if flag == "--fps" && i + 1u64 < args.len() {
             pa.fps_limit = (std.num.parse_i64(args[i + 1u64]) ?? 60).to_i32()
+            i += 2u64
+        } else if flag == "--render-scale" && i + 1u64 < args.len() {
+            let raw = (std.num.parse_f64(args[i + 1u64]) ?? 1.0).to_f32()
+            pa.render_scale = clamp_render_scale(raw)
             i += 2u64
         } else if flag == "--volume" && i + 1u64 < args.len() {
             let v = (std.num.parse_i64(args[i + 1u64]) ?? 50).to_i32()
@@ -67,6 +231,9 @@ priv fn parse_play_args(args: Vec<str>, start: u64) -> CliCmd {
             i += 2u64
         } else if flag == "--duration" && i + 1u64 < args.len() {
             pa.duration_sec = (std.num.parse_i64(args[i + 1u64]) ?? 0).to_i32()
+            i += 2u64
+        } else if flag == "--socket" && i + 1u64 < args.len() {
+            pa.socket_path = args[i + 1u64].clone()
             i += 2u64
         } else if flag == "--muted" {
             pa.muted = true
@@ -132,7 +299,23 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
         "--help" => .Help
         "shaders" => .Shaders
         "monitors" => .Monitors
-        "stop" => .Stop
+        "daemon" => parse_daemon_args(args, 1u64)
+        "stop" => parse_stop_args(args, 1u64)
+        "status" => {
+            if parse_socket_opt(args, 1u64, "usage: bloodpaper status [--socket <path>]") is .Some(socket_path) {
+                .Status { socket_path }
+            } else {
+                .Error { msg: "usage: bloodpaper status [--socket <path>]" }
+            }
+        }
+        "metrics" => {
+            if parse_socket_opt(args, 1u64, "usage: bloodpaper metrics [--socket <path>]") is .Some(socket_path) {
+                .Metrics { socket_path }
+            } else {
+                .Error { msg: "usage: bloodpaper metrics [--socket <path>]" }
+            }
+        }
+        "pause" => parse_pause_args(args, 1u64)
         "scan" => .Scan { dir: if args.len() >= 2u64 { args[1].clone() } else { "" } }
         "inspect" => {
             if args.len() < 2u64 { .Error { msg: "usage: bloodpaper inspect <path>" } }
@@ -160,69 +343,332 @@ priv fn print_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-@derive(Eq, Show, Copy)
-pub enum StopOutcome {
-    NoDaemon
-    Stopped { pid: i64 }
-    ForeignPidCleared { pid: i64, code: i32 }
-    Failed { pid: i64, code: i32 }
+/// Return the single-instance daemon lock file path (ADR-0005).
+pub fn daemon_lock_path_for(os_tag: u8, home: str, appdata: str) -> str {
+    if os_tag == 1u8 {
+        return std.path.join(home, "Library/Application Support/Bloodpaper/daemon.lock")
+    }
+    if os_tag == 2u8 && !appdata.is_empty() {
+        return std.path.join(appdata, "Bloodpaper\\daemon.lock")
+    }
+    if os_tag == 2u8 {
+        return std.path.join(home, "AppData\\Roaming\\Bloodpaper\\daemon.lock")
+    }
+    std.path.join(home, ".config/bloodpaper/daemon.lock")
 }
 
-pub fn save_pid_file(path: str, pid: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
-        std.sys.Fs.make_dir_all(parent)?
+/// Parse daemon lock JSON metadata (`{"v":1,"pid":...,"start_us":...,"exe":"..."}`).
+pub fn parse_daemon_lock_meta(text: str) -> Option<DaemonLockMeta> {
+    let root = try {
+        std.json.Value.parse(text.trim())?
+    } catch {
+        std.json.Bad { .. } => return Option<DaemonLockMeta>.None
     }
-    std.sys.write_text(path, "$pid\n")?
+    if !root.is_object() { return Option<DaemonLockMeta>.None }
+    let v_f = if root.get_view("v") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let pid_f = if root.get_view("pid") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let start_f = if root.get_view("start_us") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let exe = if root.get_view("exe") is .Some(x) { x.as_str() ?? "" } else { "" }
+    let v = v_f.to_u64()
+    let pid = pid_f.to_i64()
+    let start_us = start_f.to_i64()
+    if v != 1u64 || pid <= 0 || start_us <= 0 || exe.is_empty() {
+        return Option<DaemonLockMeta>.None
+    }
+    Option<DaemonLockMeta>.Some(DaemonLockMeta { v, pid, start_us, exe })
 }
 
-pub fn read_pid_file(path: str) -> i64 needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(path) ?? false) { return 0 }
-    let text = std.sys.Fs.read_text(path) ?? ""
-    std.num.parse_i64(text.trim()) ?? 0
+/// Emergency `stop --force` using verified executable path AND process start time.
+pub fn force_stop_from_lock(lock_path: str) -> (u8, str) needs { std.sys.Fs, bloodpaper.host.WallpaperHost } {
+    if !(std.sys.Fs.exists(lock_path) ?? false) {
+        return (0u8, "No daemon lock file found at $lock_path.")
+    }
+    let text = try {
+        std.sys.Fs.read_text(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => return (1u8, "failed to read daemon lock file: $lock_path")
+        std.Malformed { .. } => return (1u8, "daemon lock file is not valid UTF-8: $lock_path")
+    }
+    let .Some(meta) = parse_daemon_lock_meta(text) else {
+        return (1u8, "invalid daemon lock metadata in $lock_path")
+    }
+    let rc = bloodpaper.host.WallpaperHost.force_stop(meta.pid, meta.exe, meta.start_us)
+    if rc == BP_OK {
+        return (0u8, "Force-stopped Bloodpaper daemon PID ${meta.pid}")
+    }
+    if rc == BP_ERR_NOT_FOUND {
+        return (0u8, "Daemon PID ${meta.pid} is not running.")
+    }
+    if rc == BP_ERR_PERMISSION {
+        return (1u8, "refused force-stop: PID ${meta.pid} did not match exe/start time or permission denied")
+    }
+    if rc == BP_ERR_UNSUPPORTED {
+        return (1u8, "force-stop is not supported on this host (BP_ERR_UNSUPPORTED)")
+    }
+    (1u8, "force-stop failed for PID ${meta.pid} (code $rc)")
 }
 
-priv fn remove_pid_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(path) ?? false {
-        std.sys.Fs.remove(path)?
+/// Resolve a stable `display_id` from explicit `--display` or legacy `--monitor`.
+pub fn resolve_display_id(display_id: str, monitor_idx: i32, monitors: Vec<bloodpaper.host.MonitorInfo>) -> str {
+    if !display_id.is_empty() && display_id != "all" {
+        return display_id.clone()
+    }
+    if monitor_idx >= 0 {
+        for m in monitors {
+            if m.index == monitor_idx && !m.display_id.is_empty() {
+                return m.display_id.clone()
+            }
+        }
+    }
+    "all"
+}
+
+/// Resolve a legacy monitor index from a stable `display_id` for direct foreground `play`.
+pub fn resolve_monitor_idx(display_id: str, monitor_idx: i32, monitors: Vec<bloodpaper.host.MonitorInfo>) -> i32 {
+    if !display_id.is_empty() && display_id != "all" {
+        for m in monitors {
+            if m.display_id == display_id {
+                return m.index
+            }
+        }
+    }
+    monitor_idx
+}
+
+priv fn resolve_project_entry(target: str) -> str needs { std.sys.Fs } {
+    let pj = std.path.join(target, "project.json")
+    if !(std.sys.Fs.exists(pj) ?? false) { return target.clone() }
+    let txt = std.sys.Fs.read_text(pj) ?? return target.clone()
+    let meta = try {
+        Option<bloodpaper.core.ProjectMeta>.Some(bloodpaper.core.parse_project_json(txt)?)
+    } catch {
+        bloodpaper.core.ParseError { .. } => Option<bloodpaper.core.ProjectMeta>.None
+    }
+    if meta is .Some(m) && !m.file.is_empty() {
+        let candidate = std.path.join(target, m.file)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return candidate
+        }
+        let scene_pkg = std.path.join(target, "scene.pkg")
+        if m.wallpaper_type is .Scene && (std.sys.Fs.exists(scene_pkg) ?? false) {
+            return scene_pkg
+        }
+    }
+    target.clone()
+}
+
+priv fn match_builtin_shader_id(target: str) -> str {
+    if target.starts_with("shader:") {
+        return target[7..target.len()].clone()
+    }
+    let lib_ids = shader.library_ids()
+    if lib_ids.contains(target) {
+        return target.clone()
+    }
+    ""
+}
+
+/// Build an `apply` IPC request, pre-compiling WGSL -> MSL + packed uniform defaults on the client
+/// because the native daemon does not embed Blood's WGSL compiler.
+priv fn prepare_apply_request(
+    id: u64,
+    raw_target: str,
+    display_id: str,
+    scale_mode: bloodpaper.core.ScaleMode,
+    fps_limit: i32,
+    render_scale: f32,
+    volume: i32,
+    muted: bool,
+    pause_fs: bool,
+    pause_bat: bool,
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } fails { bloodpaper.core.IpcError } {
+    let target = resolve_project_entry(raw_target)
+    let clamped_rs = clamp_render_scale(render_scale)
+    let disp = if display_id.is_empty() { "all" } else { display_id.clone() }
+    let req = bloodpaper.core.IpcRequest {
+        v: 1u64,
+        id,
+        cmd: "apply",
+        target: target.clone(),
+        display: disp,
+        scale: scale_mode_to_str(scale_mode),
+        fps: fps_limit,
+        render_scale: clamped_rs,
+        muted,
+        volume: std.num.clamp(volume, 0, 100),
+        pause_fs,
+        pause_bat,
+    }
+    let shader_id = match_builtin_shader_id(target)
+    if !shader_id.is_empty() {
+        let payload = try {
+            bloodpaper.core.compile_library_shader_msl(shader_id)?
+        } catch {
+            e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
+        }
+        req.target = "shader:$shader_id"
+        req.msl = payload.msl
+        req.packed_params = payload.params_bytes
+        return req
+    }
+    let low = bloodpaper.core.ascii_lower(target)
+    if low.ends_with(".wgsl") {
+        let src = try {
+            std.sys.Fs.read_text(target)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_IO", msg: "failed to read wgsl: $target" }
+            std.Malformed { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid UTF-8 in wgsl: $target" }
+        }
+        let payload = try {
+            bloodpaper.core.compile_custom_shader_msl(target, src)?
+        } catch {
+            e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
+        }
+        req.msl = payload.msl
+        req.packed_params = payload.params_bytes
+    }
+    req
+}
+
+/// Build a `set_params` IPC request with both named JSON params and client-packed shader bytes
+/// (so native handlers can update GPU uniform buffers without a WGSL schema map).
+priv fn prepare_set_params_request(
+    id: u64,
+    active_target: str,
+    display_id: str,
+    scale_mode: bloodpaper.core.ScaleMode,
+    fps_limit: i32,
+    render_scale: f32,
+    volume: i32,
+    muted: bool,
+    pause_fs: bool,
+    pause_bat: bool,
+    speed: f32,
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } {
+    let clamped_rs = clamp_render_scale(render_scale)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f32("speed", std.num.clamp(speed, 0.25, 2.0))
+    w.field_f32("render_scale", clamped_rs)
+    w.field_i64("fps", fps_limit.to_i64())
+    w.field_str("scale", scale_mode_to_str(scale_mode))
+    w.field_i64("volume", std.num.clamp(volume, 0, 100).to_i64())
+    w.field_bool("muted", muted)
+    w.field_bool("pause_fs", pause_fs)
+    w.field_bool("pause_bat", pause_bat)
+    w.end_object()
+    let params_json = w.finish()
+
+    let packed: Vec<u8> = []
+    let shader_id = match_builtin_shader_id(active_target)
+    if !shader_id.is_empty() {
+        let compiled = try {
+            Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_msl_with_speed(shader_id, speed)?)
+        } catch {
+            shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+        }
+        if compiled is .Some(p) {
+            packed = p.params_bytes
+        }
+    } else if bloodpaper.core.ascii_lower(active_target).ends_with(".wgsl") {
+        let src = std.sys.Fs.read_text(active_target) ?? ""
+        if !src.is_empty() {
+            let compiled = try {
+                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_custom_shader_msl_with_speed(active_target, src, speed)?)
+            } catch {
+                shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+            }
+            if compiled is .Some(p) {
+                packed = p.params_bytes
+            }
+        }
+    }
+
+    bloodpaper.core.IpcRequest {
+        v: 1u64,
+        id,
+        cmd: "set_params",
+        target: active_target.clone(),
+        display: if display_id.is_empty() { "all" } else { display_id.clone() },
+        scale: scale_mode_to_str(scale_mode),
+        fps: fps_limit,
+        render_scale: clamped_rs,
+        muted,
+        volume: std.num.clamp(volume, 0, 100),
+        pause_fs,
+        pause_bat,
+        params_json,
+        packed_params: packed,
     }
 }
 
-pub fn is_foreign_pid_error(os_id: i32, rc: i32) -> bool {
-    (os_id == 1 && rc == -1) || (os_id == 2 && rc == -5)
+priv fn decode_ipc_reply(req_id: u64, raw: str) -> bloodpaper.core.IpcResponse {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return bloodpaper.core.ipc_failure(req_id, "BP_ERR_IPC_DISCONNECT", "daemon not reachable over IPC")
+    }
+    try {
+        bloodpaper.core.decode_ipc_response(std.bytes.of_str(trimmed).view_of())?
+    } catch {
+        bloodpaper.core.IpcError { code, msg } => bloodpaper.core.ipc_failure(req_id, code, msg)
+    }
 }
 
-pub fn stop_daemon_file(path: str) -> StopOutcome needs { std.sys.Fs, bloodpaper.host.WallpaperHost } fails { std.sys.IoError } {
-    let pid = read_pid_file(path)
-    if pid <= 0 {
-        remove_pid_path(path)?
-        return .NoDaemon
+/// Send one `bp-ipc v1` request without spawning a daemon.
+pub fn ipc_send_raw(socket_path: str, req: bloodpaper.core.IpcRequest) -> bloodpaper.core.IpcResponse needs { IpcClient } {
+    let json = try {
+        bloodpaper.core.encode_ipc_request(req)?
+    } catch {
+        std.json.Bad { .. } => return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INVALID_ARG", "failed to encode bp-ipc request")
     }
-    let rc = bloodpaper.host.WallpaperHost.terminate_pid(pid)
-    if rc == 0 {
-        remove_pid_path(path)?
-        return .Stopped { pid }
+    let frame = bloodpaper.core.ipc_frame(json)
+    let raw = IpcClient.request(socket_path, frame)
+    decode_ipc_reply(req.id, raw)
+}
+
+/// Send one `bp-ipc v1` request; if the daemon is not running, spawn it
+/// (`bp_host_ipc_spawn_daemon` waits up to 2s for readiness) and send the request directly.
+pub fn ipc_send_with_autospawn(
+    socket_path: str,
+    exe_path: str,
+    req: bloodpaper.core.IpcRequest,
+) -> bloodpaper.core.IpcResponse needs { IpcClient } {
+    let json = try {
+        bloodpaper.core.encode_ipc_request(req)?
+    } catch {
+        std.json.Bad { .. } => return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INVALID_ARG", "failed to encode bp-ipc request")
     }
-    if is_foreign_pid_error(bloodpaper.host.WallpaperHost.platform_os(), rc) {
-        remove_pid_path(path)?
-        return .ForeignPidCleared { pid, code: rc }
+    let frame = bloodpaper.core.ipc_frame(json)
+    let first = IpcClient.request(socket_path, frame)
+    if !first.trim().is_empty() {
+        return decode_ipc_reply(req.id, first)
     }
-    .Failed { pid, code: rc }
+    let spawn_rc = IpcClient.spawn_daemon(exe_path, socket_path)
+    if spawn_rc != BP_OK {
+        return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INTERNAL", "failed to spawn daemon (code $spawn_rc)")
+    }
+    let second = IpcClient.request(socket_path, frame)
+    decode_ipc_reply(req.id, second)
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
     print_out(
-        "Bloodpaper ${bloodpaper.core.version()} - Wallpaper Engine port in Blood (macOS + Windows 11)\n"
+        "Bloodpaper ${bloodpaper.core.version()} - Live Wallpaper Engine in Blood (macOS + Windows 11)\n"
     )
     print_out("Usage:\n")
     print_out("  bloodpaper [gui] [--headless-render <out.png> --frames N]\n")
+    print_out("  bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]\n")
     print_out("  bloodpaper shaders\n")
     print_out("  bloodpaper monitors\n")
     print_out("  bloodpaper scan [dir]\n")
     print_out("  bloodpaper inspect <path>\n")
     print_out("  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]\n")
-    print_out("  bloodpaper play <target> [--monitor N|all] [--scale fill|fit|stretch] [--fps 30|60] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon]\n")
-    print_out("  bloodpaper stop\n")
+    print_out("  bloodpaper play <target> [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]\n")
+    print_out("    render-scale default: 0.75\n")
+    print_out("  bloodpaper stop [--force] [--socket <path>]\n")
+    print_out("  bloodpaper status [--socket <path>]\n")
+    print_out("  bloodpaper metrics [--socket <path>]\n")
+    print_out("  bloodpaper pause on|off [--socket <path>]\n")
     print_out("  bloodpaper smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]\n")
     print_out("  bloodpaper --version | help\n")
 }
@@ -242,7 +688,7 @@ priv fn cmd_monitors() -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHos
         return 0u8
     }
     for m in mons {
-        print_out("${bloodpaper.host.format_monitor(m)}\n")
+        print_out("${bloodpaper.host.format_monitor(m)}\tid=${m.display_id}\n")
     }
     0u8
 }
@@ -318,7 +764,6 @@ priv fn inspect_file(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return 0u8
     }
-    // Check if path is a directory holding project.json / scene.json / scene.pkg.
     let pj = std.path.join(path, "project.json")
     if std.sys.Fs.exists(pj) ?? false {
         let rc = inspect_file(pj)
@@ -398,7 +843,8 @@ priv fn cmd_unpack(pkg_path: str, out_dir: str, decode_tex: bool) -> u8 needs { 
 }
 
 priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost } {
-    if !sa.force_cpu && std.os.target_os() == 1u8 {
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    if !sa.force_cpu && has_cap(caps, BP_CAP_OFFSCREEN_GPU) {
         let payload = try {
             bloodpaper.core.compile_library_shader_msl(sa.shader_id)?
         } catch {
@@ -412,11 +858,11 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
             sa.time_sec,
             sa.out_path,
         )
-        if rc != 0 {
-            print_err("Metal GPU render failed (code $rc)")
+        if rc != BP_OK {
+            print_err("GPU offscreen render failed (code $rc)")
             return 1u8
         }
-        print_out("Rendered ${sa.shader_id} (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via Metal GPU -> ${sa.out_path}\n")
+        print_out("Rendered ${sa.shader_id} (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via GPU -> ${sa.out_path}\n")
         return 0u8
     }
 
@@ -432,67 +878,144 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
     0u8
 }
 
-priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
-    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
-    let appdata = std.sys.Env.var("APPDATA") ?? ""
-    let pid_path = bloodpaper.core.pid_path_for(std.os.target_os(), home, appdata)
-
-    if pa.daemon {
-        let outcome = try { stop_daemon_file(pid_path)? } catch { e => { print_err("stop daemon failed: $e"); return 1u8 } }
-        match outcome {
-            .Failed { pid, code } => { print_err("failed to stop daemon PID $pid (code $code)"); return 1u8 }
-            .ForeignPidCleared { pid, code } => { print_err("stale PID belonged to another process; pid file cleared (pid $pid, code $code)") }
-            .Stopped { .. } => {}
-            .NoDaemon => {}
-        }
-        let args: Vec<str> = [
-            "play", pa.target.clone(),
-            "--monitor", if pa.monitor_idx < 0 { "all" } else { "${pa.monitor_idx}" },
-            "--scale", match pa.scale_mode { .Fill => "fill", .Fit => "fit", .Stretch => "stretch" },
-            "--fps", "${pa.fps_limit}",
-            "--volume", "${pa.volume}",
-        ]
-        if pa.muted { args.push("--muted") } else { args.push("--unmuted") }
-        if !pa.pause_fs { args.push("--no-pause-fullscreen") }
-        if !pa.pause_bat { args.push("--no-pause-battery") }
-        if pa.duration_sec > 0 { args.push("--duration"); args.push("${pa.duration_sec}") }
-        let exe = bloodpaper.host.WallpaperHost.current_exe_path()
-        let pid = bloodpaper.host.WallpaperHost.spawn_detached(exe, args)
-        if pid <= 0 {
-            print_err("failed to launch daemon (code $pid)")
+priv fn cmd_daemon(da: DaemonArgs) -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHost, IpcClient } {
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    if !has_cap(caps, BP_CAP_IPC_NATIVE) {
+        print_err("BP_ERR_UNSUPPORTED: persistent native daemon is not supported on this platform yet")
+        return 1u8
+    }
+    if da.foreground || da.duration_sec > 0 {
+        let rc = bloodpaper.host.WallpaperHost.run_daemon(da.socket_path, da.duration_sec)
+        if rc != BP_OK {
+            print_err("daemon exited with error code $rc")
             return 1u8
         }
-        let _ = try { save_pid_file(pid_path, pid)? } catch { e => { print_err("save pid file failed: $e") } }
-        print_out("Started Bloodpaper daemon PID $pid\n")
         return 0u8
     }
-
-    let target = pa.target.clone()
-    let lib_ids = shader.library_ids()
-    let shader_id = if target.starts_with("shader:") {
-        target[7..target.len()].clone()
-    } else if lib_ids.contains(target) {
-        target.clone()
-    } else {
-        ""
+    // Check if already running on socket before spawning.
+    let probe = ipc_send_raw(da.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "status" })
+    if probe.ok {
+        print_out("Bloodpaper daemon already running.\n")
+        return 0u8
     }
-    if !shader_id.is_empty() {
-        let payload = try {
-            bloodpaper.core.compile_library_shader_msl(shader_id)?
-        } catch {
-            e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
-        }
-        let rc = bloodpaper.host.WallpaperHost.run_shader_msl(
-            payload.msl,
-            payload.params_bytes.view_of(),
-            pa.monitor_idx,
+    let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+    let rc = IpcClient.spawn_daemon(exe, da.socket_path)
+    if rc != BP_OK {
+        print_err("failed to launch Bloodpaper daemon (code $rc)")
+        return 1u8
+    }
+    print_out("Started Bloodpaper daemon.\n")
+    0u8
+}
+
+priv fn cmd_play_daemon(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost, IpcClient } {
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    if !has_cap(caps, BP_CAP_IPC_NATIVE) {
+        print_err("BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host")
+        return 1u8
+    }
+    let mons = bloodpaper.host.WallpaperHost.list_monitors()
+    let disp = resolve_display_id(pa.display_id, pa.monitor_idx, mons)
+    let req = try {
+        prepare_apply_request(
+            1u64,
+            pa.target,
+            disp,
+            pa.scale_mode,
             pa.fps_limit,
+            pa.render_scale,
+            pa.volume,
+            pa.muted,
             pa.pause_fs,
             pa.pause_bat,
-            pa.duration_sec,
-        )
-        if rc == -100 {
-            // Non-Metal fallback (e.g. Windows 11): render frame via pure-Blood CPU interpreter and present via D3D11.
+        )?
+    } catch {
+        bloodpaper.core.IpcError { code, msg } => {
+            print_err("$code: $msg")
+            return 1u8
+        }
+    }
+    let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+    let resp = ipc_send_with_autospawn(pa.socket_path, exe, req)
+    if !resp.ok {
+        print_err("apply failed (${resp.error_code}): ${resp.error_msg}")
+        return 1u8
+    }
+    print_out("Applied ${req.target} on display ${req.display} (render_scale=${req.render_scale})\n")
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let cfg = bloodpaper.core.WallpaperConfig {
+        active_id: req.target.clone(), monitor_index: -1, display_id: req.display.clone(),
+        scale_mode: bloodpaper.core.scale_mode_from_str(req.scale), fps_limit: req.fps,
+        render_scale: req.render_scale, volume: req.volume, muted: req.muted,
+        pause_on_fullscreen: req.pause_fs, pause_on_battery: req.pause_bat,
+    }
+    let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+    let _ = try { bloodpaper.core.save_config(cfg_path, cfg)? } catch { std.sys.IoError { .. } => { print_err("warning: config save failed") } }
+    0u8
+}
+
+priv fn run_custom_wgsl_cpu_fallback(
+    target: str,
+    src: str,
+    monitor_idx: i32,
+    scale_mode: bloodpaper.core.ScaleMode,
+    duration_sec: i32,
+) -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHost } {
+    let sh = try {
+        shader.load_source(target, src)?
+    } catch {
+        e => { print_err("CPU custom wgsl fallback load failed: ${e.msg}"); return 1u8 }
+    }
+    let vals = shader.default_values(sh.schema)
+    let pixels: Vec<u8> = Vec.with_capacity(1280u64 * 720u64 * 4u64)
+    try {
+        sh.render_cpu(vals, 1280u64, 720u64, 1.5, mut pixels)?
+    } catch {
+        e => { print_err("CPU custom wgsl fallback render failed: ${e.msg}"); return 1u8 }
+    }
+    let r2 = bloodpaper.host.WallpaperHost.run_rgba_image(
+        pixels.view_of(),
+        1280,
+        720,
+        monitor_idx,
+        scale_mode.to_i32(),
+        duration_sec,
+    )
+    if r2 == BP_OK { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost, IpcClient } {
+    if pa.daemon {
+        return cmd_play_daemon(pa)
+    }
+
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    let mons = bloodpaper.host.WallpaperHost.list_monitors()
+    let monitor_idx = resolve_monitor_idx(pa.display_id, pa.monitor_idx, mons)
+    let target = pa.target.clone()
+
+    let shader_id = match_builtin_shader_id(target)
+    if !shader_id.is_empty() {
+        let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let payload = try {
+                bloodpaper.core.compile_library_shader_msl(shader_id)?
+            } catch {
+                e => { print_err("shader compile failed: ${e.msg}"); return 1u8 }
+            }
+            bloodpaper.host.WallpaperHost.run_shader_msl(
+                payload.msl,
+                payload.params_bytes.view_of(),
+                monitor_idx,
+                pa.fps_limit,
+                pa.pause_fs,
+                pa.pause_bat,
+                pa.duration_sec,
+            )
+        } else {
+            BP_ERR_UNSUPPORTED
+        }
+        if rc == BP_ERR_UNSUPPORTED {
             let pixels = try {
                 bloodpaper.core.render_shader_thumbnail(shader_id, 1280u64, 720u64, 1.5)?
             } catch {
@@ -502,39 +1025,16 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
                 pixels.view_of(),
                 1280,
                 720,
-                pa.monitor_idx,
+                monitor_idx,
                 pa.scale_mode.to_i32(),
                 pa.duration_sec,
             )
-            return if r2 == 0 { 0u8 } else { 1u8 }
+            return if r2 == BP_OK { 0u8 } else { 1u8 }
         }
-        return if rc == 0 { 0u8 } else { 1u8 }
+        return if rc == BP_OK { 0u8 } else { 1u8 }
     }
 
-    // If directory with project.json, resolve entry file.
-    let pj = std.path.join(target, "project.json")
-    if (std.sys.Fs.exists(pj) ?? false) {
-        let txt = try { std.sys.Fs.read_text(pj)? } catch {
-            std.sys.IoError { path, .. } => { print_err("read $pj failed: $path"); return 1u8 }
-            std.Malformed { at } => { print_err("read $pj failed: invalid UTF-8 at $at"); return 1u8 }
-        }
-        let meta = try {
-            Option<bloodpaper.core.ProjectMeta>.Some(bloodpaper.core.parse_project_json(txt)?)
-        } catch {
-            bloodpaper.core.ParseError { .. } => Option<bloodpaper.core.ProjectMeta>.None
-        }
-        if meta is .Some(m) && !m.file.is_empty() {
-            let candidate = std.path.join(target, m.file)
-            if std.sys.Fs.exists(candidate) ?? false {
-                target = candidate
-            } else {
-                let scene_pkg = std.path.join(target, "scene.pkg")
-                if m.wallpaper_type is .Scene && (std.sys.Fs.exists(scene_pkg) ?? false) {
-                    target = scene_pkg
-                }
-            }
-        }
-    }
+    target = resolve_project_entry(target)
 
     let low = bloodpaper.core.ascii_lower(target)
     if low.ends_with(".pkg") {
@@ -543,7 +1043,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             bloodpaper.core.PkgError { msg, .. } => { print_err("scene.pkg parse failed: $msg"); return 1u8 }
             bloodpaper.core.ParseError { msg, .. } => { print_err("scene.json parse failed: $msg"); return 1u8 }
         }
-        print_err("scene wallpaper playback is not implemented in v0.1.1")
+        print_err("scene wallpaper playback is not implemented in v0.1.2")
         return 1u8
     }
     if low.ends_with(".wgsl") {
@@ -551,30 +1051,45 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             std.sys.IoError { .. } => { print_err("read wgsl failed: IO error"); return 1u8 }
             std.Malformed { .. } => { print_err("read wgsl failed: invalid UTF-8"); return 1u8 }
         }
-        let payload = try {
-            bloodpaper.core.compile_custom_shader_msl(target, src)?
-        } catch {
-            e => { print_err("wgsl compile failed: ${e.msg}"); return 1u8 }
+        let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let payload = try {
+                bloodpaper.core.compile_custom_shader_msl(target, src)?
+            } catch {
+                e => { print_err("wgsl compile failed: ${e.msg}"); return 1u8 }
+            }
+            bloodpaper.host.WallpaperHost.run_shader_msl(
+                payload.msl,
+                payload.params_bytes.view_of(),
+                monitor_idx,
+                pa.fps_limit,
+                pa.pause_fs,
+                pa.pause_bat,
+                pa.duration_sec,
+            )
+        } else {
+            BP_ERR_UNSUPPORTED
         }
-        let rc = bloodpaper.host.WallpaperHost.run_shader_msl(
-            payload.msl,
-            payload.params_bytes.view_of(),
-            pa.monitor_idx,
-            pa.fps_limit,
-            pa.pause_fs,
-            pa.pause_bat,
-            pa.duration_sec,
-        )
-        return if rc == 0 { 0u8 } else { 1u8 }
+        if rc == BP_ERR_UNSUPPORTED {
+            return run_custom_wgsl_cpu_fallback(target, src, monitor_idx, pa.scale_mode, pa.duration_sec)
+        }
+        return if rc == BP_OK { 0u8 } else { 1u8 }
     }
     if low.ends_with(".html") || low.ends_with(".htm") || low.starts_with("http://") || low.starts_with("https://") {
-        let rc = bloodpaper.host.WallpaperHost.run_web(target, "{}", pa.monitor_idx, pa.pause_fs, pa.pause_bat, pa.duration_sec)
-        return if rc == 0 { 0u8 } else { 1u8 }
+        if !has_cap(caps, BP_CAP_WEBVIEW) {
+            print_err("BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host")
+            return 1u8
+        }
+        let rc = bloodpaper.host.WallpaperHost.run_web(target, "{}", monitor_idx, pa.pause_fs, pa.pause_bat, pa.duration_sec)
+        if rc == BP_ERR_UNSUPPORTED {
+            print_err("BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host")
+            return 1u8
+        }
+        return if rc == BP_OK { 0u8 } else { 1u8 }
     }
     if low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".webm") || low.ends_with(".mkv") {
         let rc = bloodpaper.host.WallpaperHost.run_video(
             target,
-            pa.monitor_idx,
+            monitor_idx,
             pa.scale_mode.to_i32(),
             pa.volume,
             pa.muted,
@@ -582,7 +1097,7 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             pa.pause_bat,
             pa.duration_sec,
         )
-        return if rc == 0 { 0u8 } else { 1u8 }
+        return if rc == BP_OK { 0u8 } else { 1u8 }
     }
     if low.ends_with(".tex") {
         let data = try { std.sys.Fs.read(target)? } catch { e => { print_err("read tex failed: $e"); return 1u8 } }
@@ -594,11 +1109,11 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
                     pixels.view_of(),
                     width.to_i32(),
                     height.to_i32(),
-                    pa.monitor_idx,
+                    monitor_idx,
                     pa.scale_mode.to_i32(),
                     pa.duration_sec,
                 )
-                return if rc == 0 { 0u8 } else { 1u8 }
+                return if rc == BP_OK { 0u8 } else { 1u8 }
             }
             _ => {
                 print_err("tex contains embedded video or encoded image; unpack it first")
@@ -613,34 +1128,73 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             img.pixels.view_of(),
             img.w.to_i32(),
             img.h.to_i32(),
-            pa.monitor_idx,
+            monitor_idx,
             pa.scale_mode.to_i32(),
             pa.duration_sec,
         )
-        return if rc == 0 { 0u8 } else { 1u8 }
+        return if rc == BP_OK { 0u8 } else { 1u8 }
     }
 
     print_err("unsupported wallpaper target: $target")
     1u8
 }
 
-priv fn cmd_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
-    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
-    let appdata = std.sys.Env.var("APPDATA") ?? ""
-    let pid_path = bloodpaper.core.pid_path_for(std.os.target_os(), home, appdata)
-    let outcome = try { stop_daemon_file(pid_path)? } catch { e => { print_err("stop daemon failed: $e"); return 1u8 } }
-    match outcome {
-        .Stopped { pid } => { print_out("Stopped Bloodpaper daemon PID $pid\n"); 0u8 }
-        .NoDaemon => { print_out("No running Bloodpaper daemon recorded.\n"); 0u8 }
-        .ForeignPidCleared { pid, code } => {
-            print_err("stale PID belonged to another process; pid file cleared (pid $pid, code $code)")
-            0u8
+priv fn cmd_stop(sa: StopArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost, IpcClient } {
+    if sa.force {
+        let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let lock_path = daemon_lock_path_for(std.os.target_os(), home, appdata)
+        let (code, msg) = force_stop_from_lock(lock_path)
+        if code == 0u8 {
+            print_out("$msg\n")
+        } else {
+            print_err(msg)
         }
-        .Failed { pid, code } => {
-            print_err("failed to stop daemon PID $pid (code $code)")
-            1u8
-        }
+        return code
     }
+    // Normal `stop` uses IPC ONLY (zero OS signals).
+    let resp = ipc_send_raw(sa.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "stop" })
+    if resp.ok {
+        print_out("Stopped Bloodpaper daemon.\n")
+        return 0u8
+    }
+    if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
+        print_out("No running Bloodpaper daemon reachable over IPC.\n")
+        return 0u8
+    }
+    print_err("stop failed (${resp.error_code}): ${resp.error_msg}")
+    1u8
+}
+
+priv fn cmd_status(socket_path: str) -> u8 needs { std.sys.Stdio, IpcClient } {
+    let resp = ipc_send_raw(socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "status" })
+    if !resp.ok {
+        print_err("status failed (${resp.error_code}): ${resp.error_msg}")
+        return 1u8
+    }
+    print_out("${resp.data_json}\n")
+    0u8
+}
+
+priv fn cmd_metrics(socket_path: str) -> u8 needs { std.sys.Stdio, IpcClient } {
+    let resp = ipc_send_raw(socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "metrics" })
+    if !resp.ok {
+        print_err("metrics failed (${resp.error_code}): ${resp.error_msg}")
+        return 1u8
+    }
+    print_out("${resp.data_json}\n")
+    0u8
+}
+
+priv fn cmd_pause(paused: bool, socket_path: str) -> u8 needs { std.sys.Stdio, IpcClient } {
+    let resp = ipc_send_raw(socket_path, bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "pause", paused })
+    if !resp.ok {
+        print_err("pause failed (${resp.error_code}): ${resp.error_msg}")
+        return 1u8
+    }
+    let state = if paused { "paused" } else { "resumed" }
+    print_out("Daemon $state.\n")
+    0u8
 }
 
 pub fn main() -> u8 {
@@ -648,6 +1202,7 @@ pub fn main() -> u8 {
         std.sys.Host,
         bloodpaper.host.NativeBp,
         bloodpaper.host.WallpaperHost.Live,
+        IpcClient.Host,
         ui.WindowHost,
     } {
         let args = std.os.args()
@@ -666,8 +1221,12 @@ pub fn main() -> u8 {
             .Scan { dir } => cmd_scan(dir)
             .Inspect { path } => inspect_file(path)
             .Unpack { pkg_path, out_dir, decode_tex } => cmd_unpack(pkg_path, out_dir, decode_tex)
+            .Daemon { args } => cmd_daemon(args)
             .Play { args } => cmd_play(args)
-            .Stop => cmd_stop()
+            .Stop { args } => cmd_stop(args)
+            .Status { socket_path } => cmd_status(socket_path)
+            .Metrics { socket_path } => cmd_metrics(socket_path)
+            .Pause { paused, socket_path } => cmd_pause(paused, socket_path)
             .SmokeRender { args } => cmd_smoke_render(args)
             .Error { msg } => {
                 print_err(msg)

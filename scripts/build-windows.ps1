@@ -4,4 +4,5 @@ $ErrorActionPreference = "Stop"
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 blood build bloodpaper.app.main -o dist\bloodpaper.exe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Built dist\bloodpaper.exe"

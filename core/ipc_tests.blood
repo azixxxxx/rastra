@@ -1,0 +1,90 @@
+namespace bloodpaper.core
+
+test "bp-ipc request roundtrip covers every command" {
+    let requests: Vec<IpcRequest> = [
+        IpcRequest { id: 1u64, cmd: "apply", target: "shader:aurora", msl: "shader_vs\nshader_fs", params_json: "{\"speed\":0.8}", packed_params: [0u8, 1u8, 255u8], render_scale: 0.75 },
+        IpcRequest { id: 2u64, cmd: "set_params", params_json: "{\"speed\":0.5}", packed_params: [3u8, 4u8] },
+        IpcRequest { id: 3u64, cmd: "pause", paused: true },
+        IpcRequest { id: 4u64, cmd: "status" },
+        IpcRequest { id: 5u64, cmd: "metrics" },
+        IpcRequest { id: 6u64, cmd: "reload_displays" },
+        IpcRequest { id: 7u64, cmd: "stop" },
+    ]
+    for req in requests {
+        let line = encode_ipc_request(req)?
+        assert line.len() <= IPC_MAX_FRAME_BYTES
+        let decoded = decode_ipc_request(std.bytes.of_str(line).view_of())?
+        assert decoded.v == req.v
+        assert decoded.id == req.id
+        assert decoded.cmd == req.cmd
+        assert decoded.target == req.target
+        assert decoded.display == req.display
+        assert decoded.render_scale == req.render_scale
+        if req.params_json.contains("speed") { assert decoded.params_json.contains("speed") }
+        assert decoded.packed_params == req.packed_params
+        assert decoded.msl == req.msl
+        assert ipc_frame(line).ends_with("\n")
+    }
+}
+
+test "bp-ipc accepts minimal command frames with defaults" {
+    let req = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":4,\"cmd\":\"status\"}").view_of())?
+    assert req.id == 4u64
+    assert req.display == "all"
+    assert req.render_scale == 0.75
+    assert req.packed_params.is_empty()
+}
+
+test "bp-ipc apply keeps params as an object and packed bytes separate" {
+    let req = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":8,\"cmd\":\"apply\",\"target\":\"/tmp/a.png\",\"params\":{}}").view_of())?
+    assert req.params_json == "{}"
+    assert req.packed_params.is_empty()
+    assert req.render_scale == 0.75
+    let line = encode_ipc_request(req)?
+    assert line.contains("\"params\":{}")
+    assert line.contains("\"packed_params\":[]")
+    let legacy_array = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":9,\"cmd\":\"apply\",\"target\":\"/tmp/a.png\",\"params\":[1,2]}").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_INVALID_ARG" }
+    assert legacy_array
+}
+
+test "bp-ipc response roundtrip preserves success data and typed errors" {
+    let ok = ipc_success(9u64, "{\"renderer\":\"shader:aurora\",\"paused\":false}")
+    let ok_line = encode_ipc_response(ok)?
+    let ok_decoded = decode_ipc_response(std.bytes.of_str(ok_line).view_of())?
+    assert ok_decoded.ok
+    assert ok_decoded.id == 9u64
+    assert ok_decoded.data_json.contains("shader:aurora")
+    let err = ipc_failure(10u64, "BP_ERR_IPC_BUSY", "daemon busy")
+    let err_line = encode_ipc_response(err)?
+    let err_decoded = decode_ipc_response(std.bytes.of_str(err_line).view_of())?
+    assert !err_decoded.ok
+    assert err_decoded.id == 10u64
+    assert err_decoded.error_code == "BP_ERR_IPC_BUSY"
+    assert err_line.contains("BP_ERR_IPC_BUSY")
+}
+
+test "bp-ipc rejects unsupported versions in requests and responses" {
+    let req = IpcRequest { v: 2u64, cmd: "status" }
+    let req_line = encode_ipc_request(req)?
+    let req_unsupported = try { let _ = decode_ipc_request(std.bytes.of_str(req_line).view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_UNSUPPORTED" }
+    assert req_unsupported
+    let resp = IpcResponse { v: 2u64, ok: true }
+    let resp_line = encode_ipc_response(resp)?
+    let resp_unsupported = try { let _ = decode_ipc_response(std.bytes.of_str(resp_line).view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_UNSUPPORTED" }
+    assert resp_unsupported
+}
+
+test "bp-ipc enforces the one MiB frame limit" {
+    let frame: Vec<u8> = Vec.with_capacity(IPC_MAX_FRAME_BYTES + 1u64)
+    for _i in 0..(IPC_MAX_FRAME_BYTES + 1u64) { frame.push(32u8) }
+    let too_large = try { let _ = decode_ipc_request(frame.view_of())?; false } catch { IpcError { code, msg } => code == "BP_ERR_INVALID_ARG" && msg.contains("1 MiB") }
+    assert too_large
+}
+
+test "bp-ipc rejects broken JSON and unknown commands" {
+    let broken = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":1,").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_INVALID_ARG" }
+    assert broken
+    let unknown = try { let _ = decode_ipc_request(std.bytes.of_str("{\"v\":1,\"id\":1,\"cmd\":\"launch_missiles\"}").view_of())?; false } catch { IpcError { code, .. } => code == "BP_ERR_INVALID_ARG" }
+    assert unknown
+    assert IPC_CLIENT_TIMEOUT_MS == 2000u32
+}

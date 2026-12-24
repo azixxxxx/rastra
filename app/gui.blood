@@ -1,13 +1,43 @@
 namespace bloodpaper.app
 
-const GUI_W: f32 = 1080.0
-const GUI_H: f32 = 700.0
-const THUMB_W: u64 = 128u64
-const THUMB_H: u64 = 72u64
+const GUI_W: f32 = 1280.0
+const GUI_H: f32 = 760.0
+pub const THUMB_W: u64 = 128u64
+pub const THUMB_H: u64 = 72u64
+pub const THUMB_CACHE_MAX_FILES: u64 = 256u64
+pub const THUMB_CACHE_MAX_BYTES: u64 = 16777216u64
+
+// Local ABI v2 constants (kept self-contained in GUI module to avoid collisions with main.blood).
+const GUI_BP_OK: i32 = 0
+const GUI_CAP_LIVE_SHADERS: u64 = 1u64
+const GUI_CAP_VIDEO_LOOP: u64 = 2u64
+const GUI_CAP_WEBVIEW: u64 = 4u64
+const GUI_CAP_GPU_COMPOSITOR: u64 = 8u64
+const GUI_CAP_DISPLAY_LINK: u64 = 16u64
+const GUI_CAP_IPC_NATIVE: u64 = 32u64
+const GUI_CAP_OFFSCREEN_GPU: u64 = 64u64
+
+pub fn gui_has_cap(caps: u64, bit: u64) -> bool {
+    (caps & bit) != 0u64
+}
+
+pub fn gui_clamp_render_scale(v: f32) -> f32 {
+    std.num.clamp(v, 0.5, 1.0)
+}
+
+priv fn gui_scale_mode_str(m: bloodpaper.core.ScaleMode) -> str {
+    match m {
+        .Fill => "fill"
+        .Fit => "fit"
+        .Stretch => "stretch"
+    }
+}
 
 @derive(Eq, Show, Copy)
 pub enum FilterTab {
     All
+    Images
+    Videos
     Shaders
     Local
 }
@@ -16,21 +46,32 @@ pub enum FilterTab {
 pub enum PendingAction {
     None
     ApplySelected
+    ApplyPath
+    UpdateParams
+    TogglePause
     StopActive
     Rescan
 }
 
-@derive(Eq, Show, Copy)
+@derive(Eq, Show)
 pub enum GuiMsg {
     SetFilter(u64)
+    SetQuery(str)
     SelectItem(u64)
-    SelectMonitor(i32)
+    SelectDisplayIndex(i32)
     SetScale(u64)
+    SetRenderScale(u64)
+    StepRenderScale(i32)
     SetFps(u64)
+    StepSpeed(i32)
     TogglePauseFs
     TogglePauseBat
     ToggleMute
+    SetPathText(str)
     RequestApply
+    RequestApplyPath
+    RequestUpdateParams
+    RequestTogglePause
     RequestStop
     RequestRescan
     Quit
@@ -42,25 +83,302 @@ pub struct GuiState {
     pub thumbs: Vec<ui.ImageId>
     pub monitors: Vec<bloodpaper.host.MonitorInfo>
     pub cfg: bloodpaper.core.WallpaperConfig
+    pub host_caps: u64 = 127u64
     pub filter: FilterTab = .All
+    pub query: str = ""
+    pub query_field: ui.TextField = ui.TextField {}
     pub selected_idx: u64 = 0u64
-    pub active_pid: i64 = 0
+    pub render_scale: f32 = 0.75
+    pub shader_speed: f32 = 1.0
+    pub daemon_running: bool = false
+    pub daemon_paused: bool = false
+    pub direct_pid: i64 = 0
+    pub socket_path: str = ""
+    pub ipc_seq: u64 = 1u64
+    pub thumb_cursor: u64 = 0u64
+    pub path_field: ui.TextField = ui.TextField {}
     pub status: str = "Ready"
     pub pending: PendingAction = .None
 }
 
-/// Returns indices of `state.items` visible under the active `FilterTab`.
-pub fn filtered_indices(items: Vec<bloodpaper.core.WallpaperItem>, filter: FilterTab) -> Vec<u64> {
+/// Disk thumbnail cache entry for bounded eviction.
+@derive(Eq, Show, std.Json)
+pub struct ThumbCacheEntry {
+    pub file: str
+    pub bytes: u64
+    pub seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ThumbCacheIndex {
+    pub next_seq: u64 = 1u64
+    pub entries: Vec<ThumbCacheEntry> = []
+}
+
+/// Return whether the host capabilities support running the given wallpaper type.
+pub fn item_supported_by_caps(wt: bloodpaper.core.WallpaperType, caps: u64) -> bool {
+    match wt {
+        .Shader => gui_has_cap(caps, GUI_CAP_LIVE_SHADERS)
+        .Video => gui_has_cap(caps, GUI_CAP_VIDEO_LOOP)
+        .Web => gui_has_cap(caps, GUI_CAP_WEBVIEW)
+        .Image => gui_has_cap(caps, GUI_CAP_GPU_COMPOSITOR)
+        .Scene => false
+        .Application => false
+    }
+}
+
+/// Normalize a pasted path and remove one pair of surrounding quotes.
+pub fn gui_clean_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1u64) == '"' {
+        return trimmed[1..trimmed.len() - 1u64].clone()
+    }
+    trimmed.clone()
+}
+
+priv fn gui_path_flavor(path: str) -> std.path.PathFlavor {
+    let windows_style = path.contains("\\") || (path.len() >= 2u64 && path.byte(1u64) == ':')
+    if windows_style { return std.path.PathFlavor.Windows }
+    std.path.host_flavor()
+}
+
+/// Build a catalog item for a standalone image, video, web page, or WGSL file.
+pub fn gui_item_from_path(path: str) -> Option<bloodpaper.core.WallpaperItem> {
+    let clean = gui_clean_path(path)
+    if clean.is_empty() { return Option.None }
+    let wt = bloodpaper.core.classify_file_ext(clean) ?? return Option.None
+    let flavor = gui_path_flavor(clean)
+    let name = std.path.file_name_in(flavor, clean) ?? clean.clone()
+    let title = name.clone()
+    for i in 0..title.len() {
+        if title.byte(i) == '.' {
+            title = title[0..i].clone()
+            break
+        }
+    }
+    if title.is_empty() { title = name }
+    let parent = std.path.parent_in(flavor, clean) ?? ""
+    let preview = if wt is .Image { clean.clone() } else { "" }
+    Option.Some(bloodpaper.core.WallpaperItem {
+        id: "file:$clean",
+        title,
+        description: "Local ${wt.label()} file",
+        wallpaper_type: wt,
+        root_dir: parent.clone(),
+        entry_path: clean,
+        preview_path: preview,
+        workshop_id: "",
+        param_count: 0u64,
+        is_builtin: false,
+    })
+}
+
+/// Return whether a catalog item matches the current search query.
+pub fn gui_matches_query(item: bloodpaper.core.WallpaperItem, query: str) -> bool {
+    let q = bloodpaper.core.ascii_lower(query.trim())
+    if q.is_empty() { return true }
+    bloodpaper.core.ascii_lower(item.title).contains(q)
+        || bloodpaper.core.ascii_lower(item.id).contains(q)
+        || bloodpaper.core.ascii_lower(item.description).contains(q)
+}
+
+/// Return indices visible under the active filter and search query.
+pub fn filtered_indices_query(items: Vec<bloodpaper.core.WallpaperItem>, filter: FilterTab, query: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..items.len() {
         let keep = match filter {
             .All => true
-            .Shaders => items[i].is_builtin
+            .Images => items[i].wallpaper_type is .Image
+            .Videos => items[i].wallpaper_type is .Video
+            .Shaders => items[i].wallpaper_type is .Shader
             .Local => !items[i].is_builtin
         }
-        if keep { out.push(i) }
+        if keep && gui_matches_query(items[i], query) { out.push(i) }
     }
     out
+}
+
+priv fn gui_path_key(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        out.push_byte(if ch == '\\' { '/' } else { ch })
+    }
+    bloodpaper.core.ascii_lower(out.to_str() ?? "")
+}
+
+/// Return whether a catalog item matches the persisted active id, including normalized file paths.
+pub fn gui_item_matches_active(item: bloodpaper.core.WallpaperItem, active_id: str) -> bool {
+    if item.id == active_id { return true }
+    if active_id.starts_with("file:") {
+        let wanted = active_id[5..active_id.len()].clone()
+        return gui_path_key(item.entry_path) == gui_path_key(wanted)
+    }
+    false
+}
+
+/// Build direct-mode CLI arguments for image/video playback when native IPC is unavailable.
+pub fn gui_build_direct_args(item: bloodpaper.core.WallpaperItem, cfg: bloodpaper.core.WallpaperConfig) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("play")
+    args.push(item.entry_path.clone())
+    args.push("--monitor")
+    args.push("${cfg.monitor_index}")
+    args.push("--scale")
+    args.push(gui_scale_mode_str(cfg.scale_mode))
+    args.push("--duration")
+    args.push("0")
+    if item.wallpaper_type is .Video {
+        args.push("--volume")
+        args.push("${std.num.clamp(cfg.volume, 0, 100)}")
+        if cfg.muted {
+            args.push("--muted")
+        } else {
+            args.push("--unmuted")
+        }
+    }
+    args
+}
+
+/// Return the disk thumbnail cache directory for the given OS tag (`1 = MacOs`, `2 = Windows`, `0 = Linux`).
+pub fn thumb_cache_dir_for(os_tag: u8, home: str, local_appdata: str) -> str {
+    if os_tag == 1u8 {
+        return std.path.join(home, "Library/Caches/Bloodpaper/thumbs")
+    }
+    if os_tag == 2u8 && !local_appdata.is_empty() {
+        return std.path.join(local_appdata, "Bloodpaper\\thumbs")
+    }
+    if os_tag == 2u8 {
+        return std.path.join(home, "AppData\\Local\\Bloodpaper\\thumbs")
+    }
+    std.path.join(home, ".cache/bloodpaper/thumbs")
+}
+
+@overflow(wrap)
+priv fn fnv1a_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 1099511628211u64
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _k in 0..16u64 {
+        let nibble = (h >> shift) & 15u64
+        out.push_byte(hex.byte(nibble))
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn sanitize_key_prefix(s: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let count: u64 = 0u64
+    for i in 0..s.len() {
+        if count >= max_len { break }
+        let ch = s.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+        out.push_byte(if ok { ch } else { '_' })
+        count += 1u64
+    }
+    if count == 0u64 { return "item" }
+    out.to_str() ?? "item"
+}
+
+/// Deterministic disk cache filename keyed by wallpaper `id` and Bloodpaper `version`.
+pub fn thumb_cache_filename(item_id: str, ver: str) -> str {
+    let pref = sanitize_key_prefix(item_id, 28u64)
+    let vclean = sanitize_key_prefix(ver, 16u64)
+    let digest = fnv1a_hex(item_id)
+    "${pref}-${digest}-v${vclean}-${THUMB_W}x${THUMB_H}.png"
+}
+
+/// Record a newly cached thumbnail PNG and evict oldest entries to enforce file count and byte budgets.
+pub fn thumb_cache_record_and_prune(
+    cache_dir: str,
+    file: str,
+    bytes_len: u64,
+    max_files: u64,
+    max_bytes: u64,
+) -> bool needs { std.sys.Fs } {
+    let idx_path = std.path.join(cache_dir, "index.json")
+    let raw = std.sys.Fs.read_text(idx_path) ?? ""
+    let idx = if raw.is_empty() {
+        ThumbCacheIndex {}
+    } else {
+        std.json.decode<ThumbCacheIndex>(raw) ?? ThumbCacheIndex {}
+    }
+    let kept: Vec<ThumbCacheEntry> = []
+    for e in idx.entries {
+        if e.file != file {
+            kept.push(ThumbCacheEntry {
+                file: e.file.clone(),
+                bytes: e.bytes,
+                seq: e.seq,
+            })
+        }
+    }
+    let seq = idx.next_seq
+    idx.next_seq = seq + 1u64
+    kept.push(ThumbCacheEntry { file: file.clone(), bytes: bytes_len, seq })
+
+    let total_bytes: u64 = 0u64
+    for e in kept {
+        total_bytes += e.bytes
+    }
+    let all_ok = true
+    while kept.len() > 1u64 && (kept.len() > max_files || total_bytes > max_bytes) {
+        let oldest_i: u64 = 0u64
+        for i in 1..kept.len() {
+            if kept[i].seq < kept[oldest_i].seq {
+                oldest_i = i
+            }
+        }
+        let victim_file = kept[oldest_i].file.clone()
+        let victim_bytes = kept[oldest_i].bytes
+        let victim_path = std.path.join(cache_dir, victim_file)
+        if std.sys.Fs.exists(victim_path) ?? false {
+            let rm_ok = try {
+                std.sys.Fs.remove(victim_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !rm_ok { all_ok = false }
+        }
+        if total_bytes >= victim_bytes {
+            total_bytes -= victim_bytes
+        } else {
+            total_bytes = 0u64
+        }
+        let next_kept: Vec<ThumbCacheEntry> = []
+        for i in 0..kept.len() {
+            if i != oldest_i {
+                next_kept.push(ThumbCacheEntry {
+                    file: kept[i].file.clone(),
+                    bytes: kept[i].bytes,
+                    seq: kept[i].seq,
+                })
+            }
+        }
+        kept = move next_kept
+    }
+
+    idx.entries = move kept
+    let encoded = std.json.encode<ThumbCacheIndex>(idx)
+    let write_ok = try {
+        std.sys.write_text(idx_path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    all_ok && write_ok
+}
+
+/// Returns indices of `state.items` visible under the active `FilterTab`.
+pub fn filtered_indices(items: Vec<bloodpaper.core.WallpaperItem>, filter: FilterTab) -> Vec<u64> {
+    filtered_indices_query(items, filter, "")
 }
 
 /// Pure state reducer for unit testing and `ui.App.on`.
@@ -68,23 +386,47 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
     match msg {
         .SetFilter(tab) => {
             s.filter = match tab {
-                1u64 => .Shaders
-                2u64 => .Local
+                1u64 => .Images
+                2u64 => .Videos
+                3u64 => .Shaders
+                4u64 => .Local
                 _ => .All
             }
-            let vis = filtered_indices(s.items, s.filter)
+            let vis = filtered_indices_query(s.items, s.filter, s.query)
             if !vis.is_empty() && !vis.contains(s.selected_idx) {
                 s.selected_idx = vis[0]
             }
+        }
+        .SetQuery(query) => {
+            s.query = query.clone()
+            s.query_field.set(query)
+            let vis = filtered_indices_query(s.items, s.filter, s.query)
+            if !vis.is_empty() && !vis.contains(s.selected_idx) {
+                s.selected_idx = vis[0]
+            }
+        }
+        .SetPathText(text) => {
+            s.path_field.set(text.clone())
         }
         .SelectItem(idx) => {
             if idx < s.items.len() {
                 s.selected_idx = idx
             }
         }
-        .SelectMonitor(mon) => {
-            s.cfg.monitor_index = mon
-            s.status = if mon < 0 { "Target: All displays" } else { "Target: Display #$mon" }
+        .SelectDisplayIndex(mon) => {
+            if mon < 0 {
+                s.cfg.display_id = "all"
+                s.cfg.monitor_index = -1
+                s.status = "Target: All displays"
+            } else {
+                let ui_idx = mon.to_u64()
+                if ui_idx < s.monitors.len() {
+                    let m = s.monitors[ui_idx]
+                    s.cfg.display_id = if m.display_id.is_empty() { "all" } else { m.display_id.clone() }
+                    s.cfg.monitor_index = m.index
+                    s.status = "Target: ${m.name} (${s.cfg.display_id})"
+                }
+            }
         }
         .SetScale(choice) => {
             s.cfg.scale_mode = match choice {
@@ -92,21 +434,54 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
                 2u64 => .Stretch
                 _ => .Fill
             }
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .SetRenderScale(choice) => {
+            s.render_scale = match choice {
+                0u64 => 0.5
+                1u64 => 0.75
+                _ => 1.0
+            }
+            s.cfg.render_scale = s.render_scale
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .StepRenderScale(delta) => {
+            let next = s.render_scale + delta.to_f32() * 0.05
+            s.render_scale = gui_clamp_render_scale(next)
+            s.cfg.render_scale = s.render_scale
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .SetFps(choice) => {
             s.cfg.fps_limit = if choice == 0u64 { 30 } else { 60 }
+            if s.daemon_running { s.pending = .UpdateParams }
+        }
+        .StepSpeed(delta) => {
+            s.shader_speed = std.num.clamp(s.shader_speed + delta.to_f32() * 0.1, 0.25, 2.0)
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .TogglePauseFs => {
             s.cfg.pause_on_fullscreen = !s.cfg.pause_on_fullscreen
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .TogglePauseBat => {
             s.cfg.pause_on_battery = !s.cfg.pause_on_battery
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .ToggleMute => {
             s.cfg.muted = !s.cfg.muted
+            if s.daemon_running { s.pending = .UpdateParams }
         }
         .RequestApply => {
             s.pending = .ApplySelected
+        }
+        .RequestApplyPath => {
+            s.pending = .ApplyPath
+        }
+        .RequestUpdateParams => {
+            s.pending = .UpdateParams
+        }
+        .RequestTogglePause => {
+            s.pending = .TogglePause
         }
         .RequestStop => {
             s.pending = .StopActive
@@ -121,286 +496,9 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
     false
 }
 
-priv fn scale_choice_index(m: bloodpaper.core.ScaleMode) -> u64 {
-    match m {
-        .Fill => 0u64
-        .Fit => 1u64
-        .Stretch => 2u64
-    }
-}
-
-priv fn filter_tab_index(f: FilterTab) -> u64 {
-    match f {
-        .All => 0u64
-        .Shaders => 1u64
-        .Local => 2u64
-    }
-}
-
-priv fn badge_tone_for(wt: bloodpaper.core.WallpaperType) -> ui.kit.BadgeTone {
-    match wt {
-        .Shader => .Accent
-        .Video => .Ok
-        .Scene => .Warn
-        .Web => .Link
-        .Application => .Neutral
-        .Image => .Neutral
-    }
-}
-
-priv fn truncate_label(s: str, max_len: u64) -> str {
-    if s.len() <= max_len { return s.clone() }
-    let cut = s.floor_char_boundary(max_len)
-    let out = s[0..cut].clone()
-    out.push("...")
-    out
-}
-
-priv fn draw_card(
-    s: GuiState,
-    idx: u64,
-    mut v: ui.View<GuiMsg>,
-    card_bg: ui.Color,
-    card_sel_bg: ui.Color,
-    border_col: ui.Color,
-    accent_col: ui.Color,
-    text_col: ui.Color,
-    muted_col: ui.Color,
-) {
-    let item = s.items[idx]
-    let selected = idx == s.selected_idx
-    let is_active = item.id == s.cfg.active_id
-    let bg = if selected { card_sel_bg } else { card_bg }
-    let brd = if selected { accent_col } else { border_col }
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        border: .Some(brd)
-        border_w: if selected { 1.5 } else { 1.0 }
-        radius: 10.0
-        pad: ui.Insets.all(8.0)
-        clip_children: true
-    })
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
-        color: .Some(text_col)
-    })
-    let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(10.5, 0u8)
-        color: .Some(muted_col)
-    })
-    let thumb = if idx < s.thumbs.len() { s.thumbs[idx] } else { ui.ImageId.none() }
-    v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
-        v.on_click(GuiMsg.SelectItem(idx))
-        if !thumb.is_none() {
-            v.image("thumb", ui.Size { w: 236.0, h: 133.0 }, thumb)
-        } else {
-            let ph_st = v.style(ui.Style {
-                bg: .Some(ui.Color.srgb(20u8, 25u8, 36u8, 1.0))
-                radius: 6.0
-            })
-            v.row("placeholder", ui.Box { w: .Fill, h: .Fixed(133.0), align: .Center, justify: .Center, style: ph_st }) { mut v =>
-                v.text("kind", item.wallpaper_type.label(), sub_st)
-            }
-        }
-        v.row("meta", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-            v.text("title", truncate_label(item.title, 20u64), title_st)
-            v.space()
-            ui.kit.badge(mut v, "type", item.wallpaper_type.label(), badge_tone_for(item.wallpaper_type), .Dark)
-        }
-        let status_line = if is_active {
-            "Active wallpaper"
-        } else if item.param_count > 0u64 {
-            "${item.param_count} live controls"
-        } else {
-            truncate_label(item.description, 32u64)
-        }
-        v.text("sub", status_line, sub_st)
-    }
-}
-
 impl ui.App<GuiMsg> for GuiState {
     fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
-        let bg_app = ui.Color.srgb(11u8, 14u8, 20u8, 1.0)
-        let bg_panel = ui.Color.srgb(17u8, 22u8, 32u8, 1.0)
-        let bg_card = ui.Color.srgb(23u8, 29u8, 42u8, 1.0)
-        let bg_card_sel = ui.Color.srgb(32u8, 36u8, 56u8, 1.0)
-        let border_col = ui.Color.srgb(38u8, 47u8, 66u8, 1.0)
-        let accent_col = ui.Color.srgb(219u8, 39u8, 119u8, 1.0)
-        let text_col = ui.Color.srgb(238u8, 241u8, 247u8, 1.0)
-        let muted_col = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
-
-        let root_st = v.style(ui.Style { bg: .Some(bg_app) })
-        let header_st = v.style(ui.Style {
-            bg: .Some(bg_panel)
-            border: .Some(border_col)
-            border_w: 1.0
-            pad: ui.Insets.xy(18.0, 12.0)
-        })
-        let side_st = v.style(ui.Style {
-            bg: .Some(bg_panel)
-            border: .Some(border_col)
-            border_w: 1.0
-            pad: ui.Insets.all(14.0)
-        })
-        let section_st = v.style(ui.Style {
-            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-            color: .Some(muted_col)
-        })
-        let title_st = v.style(ui.Style {
-            font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
-            color: .Some(text_col)
-        })
-        let body_st = v.style(ui.Style {
-            font: ui.Font.sized(12.5, 0u8)
-            color: .Some(text_col)
-        })
-        let muted_st = v.style(ui.Style {
-            font: ui.Font.sized(11.5, 0u8)
-            color: .Some(muted_col)
-        })
-
-        v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-            v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.Quit)
-
-            // Top bar
-            v.row("header", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: header_st }) { mut v =>
-                let mark_st = v.style(ui.Style {
-                    bg: .Some(accent_col)
-                    radius: 7.0
-                    pad: ui.Insets.xy(9.0, 4.0)
-                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
-                    color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
-                })
-                v.text("mark", "B", mark_st)
-                v.text("brand", "Bloodpaper", title_st)
-                ui.kit.badge(mut v, "ver", "v${bloodpaper.core.version()}", .Neutral, .Dark)
-                let os_label = if std.os.target_os() == 1u8 { "macOS Metal" } else { "Windows D3D11" }
-                ui.kit.badge(mut v, "plat", os_label, .Accent, .Dark)
-                v.space()
-                v.text("mon_summary", "${s.monitors.len()} display(s)", muted_st)
-                ui.kit.button(mut v, "rescan", "Rescan", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .RequestRescan)
-                ui.kit.button(mut v, "stop_top", "Stop", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .RequestStop)
-            }
-
-            // Main 3-column body
-            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                // Left sidebar
-                v.col("sidebar", ui.Box { w: .Fixed(242.0), h: .Fill, gap: 14.0, style: side_st }) { mut v =>
-                    v.col("filter_sec", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        v.text("lbl", "LIBRARY", section_st)
-                        ui.kit.tabs(mut v, "tabs", ["All", "Shaders", "Local"], filter_tab_index(s.filter), .Pill, .Dark) { tab =>
-                            GuiMsg.SetFilter(tab)
-                        }
-                    }
-
-                    ui.kit.divider_oriented(mut v, "d1", .Horizontal, .Dark)
-
-                    v.col("mon_sec", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        v.text("lbl", "DISPLAY TARGET", section_st)
-                        let all_kind: ui.kit.ButtonKind = if s.cfg.monitor_index < 0 { .Primary } else { .Secondary }
-                        ui.kit.button(mut v, "mon_all", "All Displays", ui.kit.ButtonStyle { kind: all_kind, size: .Sm, fill: true }, .Dark, .SelectMonitor(-1))
-                        for i in 0..s.monitors.len() {
-                            if i >= 3u64 { break }
-                            let m = s.monitors[i]
-                            let mk: ui.kit.ButtonKind = if s.cfg.monitor_index == m.index { .Primary } else { .Secondary }
-                            ui.kit.button(mut v, "mon_${i}", "#${m.index} ${truncate_label(m.name, 14u64)}", ui.kit.ButtonStyle { kind: mk, size: .Sm, fill: true }, .Dark, .SelectMonitor(m.index))
-                        }
-                    }
-
-                    ui.kit.divider_oriented(mut v, "d2", .Horizontal, .Dark)
-
-                    v.col("play_sec", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                        v.text("lbl", "PLAYBACK", section_st)
-                        v.text("sc_lbl", "Scaling", muted_st)
-                        ui.kit.segments(mut v, "scale", ["Fill", "Fit", "Stretch"], scale_choice_index(s.cfg.scale_mode), 210.0, .Dark) { ch =>
-                            GuiMsg.SetScale(ch)
-                        }
-                        v.text("fps_lbl", "Frame Rate Cap", muted_st)
-                        let fps_idx: u64 = if s.cfg.fps_limit <= 30 { 0u64 } else { 1u64 }
-                        ui.kit.segments(mut v, "fps", ["30 fps", "60 fps"], fps_idx, 210.0, .Dark) { ch =>
-                            GuiMsg.SetFps(ch)
-                        }
-                        ui.kit.switch_compact(mut v, "sw_fs", "Pause fullscreen", s.cfg.pause_on_fullscreen, .TogglePauseFs, .Dark)
-                        ui.kit.switch_compact(mut v, "sw_bat", "Pause on battery", s.cfg.pause_on_battery, .TogglePauseBat, .Dark)
-                        ui.kit.switch_compact(mut v, "sw_mute", "Mute audio", s.cfg.muted, .ToggleMute, .Dark)
-                    }
-
-                    v.space()
-                    v.text("status_side", truncate_label(s.status, 28u64), muted_st)
-                }
-
-                // Center gallery (2 columns inside scrollable container)
-                let visible = filtered_indices(s.items, s.filter)
-                v.scroll("gallery", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 12.0 }) { mut v =>
-                    v.row("gal_head", ui.Box { w: .Fill, align: .Center }) { mut v =>
-                        v.text("count", "${visible.len()} wallpaper(s)", muted_st)
-                        v.space()
-                        v.text("hint", "Click a card to inspect", muted_st)
-                    }
-                    let row_i: u64 = 0u64
-                    while row_i < visible.len() {
-                        let left = visible[row_i]
-                        let has_right = row_i + 1u64 < visible.len()
-                        v.row_ix(row_i / 2u64, ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-                            draw_card(s, left, mut v, bg_card, bg_card_sel, border_col, accent_col, text_col, muted_col)
-                            if has_right {
-                                draw_card(s, visible[row_i + 1u64], mut v, bg_card, bg_card_sel, border_col, accent_col, text_col, muted_col)
-                            } else {
-                                v.col("empty_slot", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut _v => {} }
-                            }
-                        }
-                        row_i += 2u64
-                    }
-                }
-
-                // Right inspector
-                v.col("inspector", ui.Box { w: .Fixed(292.0), h: .Fill, gap: 14.0, style: side_st }) { mut v =>
-                    v.text("lbl", "INSPECTOR", section_st)
-                    if s.selected_idx < s.items.len() {
-                        let item = s.items[s.selected_idx]
-                        let thumb = if s.selected_idx < s.thumbs.len() { s.thumbs[s.selected_idx] } else { ui.ImageId.none() }
-                        let prev_wrap = v.style(ui.Style {
-                            bg: .Some(bg_card)
-                            border: .Some(border_col)
-                            border_w: 1.0
-                            radius: 10.0
-                            clip_children: true
-                        })
-                        v.col("preview_box", ui.Box { w: .Fill, style: prev_wrap }) { mut v =>
-                            if !thumb.is_none() {
-                                v.image("preview", ui.Size { w: 262.0, h: 147.0 }, thumb)
-                            } else {
-                                v.row("prev_ph", ui.Box { w: .Fill, h: .Fixed(147.0), align: .Center, justify: .Center }) { mut v =>
-                                    v.text("ph", item.wallpaper_type.label(), muted_st)
-                                }
-                            }
-                        }
-                        v.row("insp_title_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                            v.text("insp_title", truncate_label(item.title, 20u64), title_st)
-                            v.space()
-                            ui.kit.badge(mut v, "insp_badge", item.wallpaper_type.label(), badge_tone_for(item.wallpaper_type), .Dark)
-                        }
-                        v.text("insp_desc", if item.description.is_empty() { "No description available." } else { item.description }, body_st)
-                        ui.kit.divider_oriented(mut v, "d_insp", .Horizontal, .Dark)
-                        v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                            v.text("d_id", "ID: ${truncate_label(item.id, 30u64)}", muted_st)
-                            v.text("d_entry", "Source: ${truncate_label(item.entry_path, 28u64)}", muted_st)
-                            v.text("d_params", "Parameters: ${item.param_count}", muted_st)
-                            if !item.workshop_id.is_empty() {
-                                v.text("d_ws", "Workshop: ${item.workshop_id}", muted_st)
-                            }
-                            let act = if s.active_pid > 0 { "Running (PID ${s.active_pid})" } else { "Not running" }
-                            v.text("d_pid", "Daemon: $act", muted_st)
-                        }
-                        v.space()
-                        ui.kit.button(mut v, "apply_btn", "Apply to Desktop", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true }, .Dark, .RequestApply)
-                        ui.kit.button(mut v, "stop_btn", "Stop Wallpaper", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 8.0, fill: true }, .Dark, .RequestStop)
-                    } else {
-                        v.text("none", "No wallpapers discovered.", muted_st)
-                    }
-                }
-            }
-        }
+        draw_gui_root(s, mut v)
     }
 
     fn on(mut s: GuiState, msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
@@ -426,149 +524,606 @@ priv fn load_catalog_items() -> Vec<bloodpaper.core.WallpaperItem> needs { std.s
     items
 }
 
-priv fn upload_thumbnails(mut sh: ui.Window, items: Vec<bloodpaper.core.WallpaperItem>) -> Vec<ui.ImageId> needs { ui.WindowHost, std.sys.Fs } {
-    let ids: Vec<ui.ImageId> = []
-    for item in items {
-        if item.is_builtin {
-            let px = try {
-                bloodpaper.core.render_shader_thumbnail(item.entry_path, THUMB_W, THUMB_H, 2.0)?
-            } catch {
-                shader.Error { .. } => []
-            }
-            if px.len() == THUMB_W * THUMB_H * 4u64 {
-                ids.push(sh.upload_image(px.view_of(), THUMB_W, THUMB_H))
-            } else {
-                ids.push(ui.ImageId.none())
-            }
-        } else if !item.preview_path.is_empty() {
-            let raw = std.sys.Fs.read(item.preview_path) ?? []
-            if !raw.is_empty() {
-                let decoded = try {
-                    Option<image.Image>.Some(image.decode(raw.view_of(), image.Caps {})?)
-                } catch {
-                    image.Error.Malformed => Option<image.Image>.None
-                    image.Error.Unsupported => Option<image.Image>.None
-                    image.Error.PixelLimit { .. } => Option<image.Image>.None
-                }
-                if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
-                    let resized = try {
-                        image.resize(img, THUMB_W.to_u32(), THUMB_H.to_u32())?
-                    } catch {
-                        image.Error.Malformed => img
-                        image.Error.Unsupported => img
-                        image.Error.PixelLimit { .. } => img
-                    }
-                    ids.push(sh.upload_image(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64()))
-                } else {
-                    ids.push(ui.ImageId.none())
-                }
-            } else {
-                ids.push(ui.ImageId.none())
-            }
-        } else {
-            ids.push(ui.ImageId.none())
-        }
+priv fn empty_thumbs(count: u64) -> Vec<ui.ImageId> {
+    let out: Vec<ui.ImageId> = Vec.with_capacity(count)
+    for _i in 0..count {
+        out.push(ui.ImageId.none())
     }
-    ids
+    out
 }
 
-priv fn spawn_apply(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
-    if s.selected_idx >= s.items.len() { return }
-    let item = s.items[s.selected_idx]
-    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
-    let appdata = std.sys.Env.var("APPDATA") ?? ""
-    let os_tag = std.os.target_os()
-    let cfg_path = bloodpaper.core.config_path_for(os_tag, home, appdata)
-    let pid_path = bloodpaper.core.pid_path_for(os_tag, home, appdata)
+priv fn decode_and_upload_png(mut sh: ui.Window, png_bytes: [u8]) -> ui.ImageId needs { ui.WindowHost } {
+    if png_bytes.is_empty() { return ui.ImageId.none() }
+    let decoded = try {
+        Option<image.Image>.Some(image.decode(png_bytes, image.Caps {})?)
+    } catch {
+        image.Error.Malformed => Option<image.Image>.None
+        image.Error.Unsupported => Option<image.Image>.None
+        image.Error.PixelLimit { .. } => Option<image.Image>.None
+    }
+    if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
+        return sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    }
+    ui.ImageId.none()
+}
 
-    // Stop any previous daemon before starting the new wallpaper.
-    let warnings: Vec<str> = []
-    let outcome = try { stop_daemon_file(pid_path)? } catch { e => { s.status = "Failed to stop previous daemon: $e"; return } }
-    match outcome {
-        .Failed { pid, code } => { s.status = "Failed to stop daemon PID $pid (code $code)"; return }
-        .ForeignPidCleared { pid, code } => { warnings.push("stale PID belonged to another process; pid file cleared (pid $pid, code $code)") }
-        .Stopped { .. } => {}
-        .NoDaemon => {}
+/// Load or generate at most ONE thumbnail per frame tick using the bounded disk cache.
+/// Never blocks before the first frame.
+priv fn step_next_thumbnail(
+    mut sh: ui.Window,
+    mut app: GuiState,
+    cache_dir: str,
+) -> bool needs { ui.WindowHost, std.sys.Fs, bloodpaper.host.WallpaperHost } {
+    if app.thumb_cursor >= app.items.len() { return false }
+    let idx = app.thumb_cursor
+    app.thumb_cursor += 1u64
+    let item = app.items[idx]
+    let fname = thumb_cache_filename(item.id, bloodpaper.core.version())
+    let cache_path = std.path.join(cache_dir, fname)
+
+    // 1. Fast disk cache hit.
+    if std.sys.Fs.exists(cache_path) ?? false {
+        let cached = std.sys.Fs.read(cache_path) ?? []
+        let img_id = decode_and_upload_png(mut sh, cached.view_of())
+        if !img_id.is_none() {
+            if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+            return true
+        }
     }
 
-    let target = if item.is_builtin { item.id.clone() } else { item.entry_path.clone() }
-    let mon_arg = if s.cfg.monitor_index < 0 { "all" } else { "${s.cfg.monitor_index}" }
-    let scale_arg = match s.cfg.scale_mode {
-        .Fill => "fill"
-        .Fit => "fit"
-        .Stretch => "stretch"
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
-    let args: Vec<str> = [
-        "play", target,
-        "--monitor", mon_arg,
-        "--scale", scale_arg,
-        "--fps", "${s.cfg.fps_limit}",
-        "--volume", "${s.cfg.volume}",
-    ]
-    if s.cfg.muted { args.push("--muted") } else { args.push("--unmuted") }
-    if !s.cfg.pause_on_fullscreen { args.push("--no-pause-fullscreen") }
-    if !s.cfg.pause_on_battery { args.push("--no-pause-battery") }
 
-    let exe = bloodpaper.host.WallpaperHost.current_exe_path()
-    let pid = bloodpaper.host.WallpaperHost.spawn_detached(exe, args)
-    if pid > 0 {
-        s.active_pid = pid
-        s.cfg.active_id = item.id.clone()
-        s.status = "Applied ${item.title} (PID $pid)"
-        let _ = try { save_pid_file(pid_path, pid)? } catch { e => { warnings.push("pid file save failed: $e") } }
-        let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch { e => { warnings.push("config save failed: $e") } }
-        if !warnings.is_empty() {
-            s.status.push("; ")
-            for i in 0..warnings.len() {
-                if i > 0u64 { s.status.push("; ") }
-                s.status.push(warnings[i])
+    // 2. Built-in shader miss: prefer offscreen Metal GPU render, else 1-item CPU fallback.
+    if item.is_builtin {
+        if dir_ok && gui_has_cap(app.host_caps, GUI_CAP_OFFSCREEN_GPU) {
+            let compiled = try {
+                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_msl(item.entry_path)?)
+            } catch {
+                shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+            }
+            if compiled is .Some(payload) {
+                let rc = bloodpaper.host.WallpaperHost.render_shader_png(
+                    payload.msl,
+                    payload.params_bytes.view_of(),
+                    THUMB_W.to_i32(),
+                    THUMB_H.to_i32(),
+                    2.0,
+                    cache_path,
+                )
+                if rc == GUI_BP_OK {
+                    let png_bytes = std.sys.Fs.read(cache_path) ?? []
+                    if !png_bytes.is_empty() {
+                        let _ = thumb_cache_record_and_prune(cache_dir, fname, png_bytes.len(), THUMB_CACHE_MAX_FILES, THUMB_CACHE_MAX_BYTES)
+                        let img_id = decode_and_upload_png(mut sh, png_bytes.view_of())
+                        if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+                        return true
+                    }
+                }
             }
         }
+        let px = try {
+            bloodpaper.core.render_shader_thumbnail(item.entry_path, THUMB_W, THUMB_H, 2.0)?
+        } catch {
+            shader.Error { .. } => []
+        }
+        if px.len() == THUMB_W * THUMB_H * 4u64 {
+            let img_id = sh.upload_image(px.view_of(), THUMB_W, THUMB_H)
+            if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+            if dir_ok {
+                let img = image.Image { w: THUMB_W.to_u32(), h: THUMB_H.to_u32(), pixels: move px }
+                let png_bytes = try { image.png_encode(img)? } catch {
+                    image.Error.Malformed => []
+                    image.Error.Unsupported => []
+                    image.Error.PixelLimit { .. } => []
+                }
+                let png_len = png_bytes.len()
+                if png_len > 0u64 {
+                    let wrote = try {
+                        std.sys.Fs.write(cache_path, png_bytes)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if wrote {
+                        let _ = thumb_cache_record_and_prune(cache_dir, fname, png_len, THUMB_CACHE_MAX_FILES, THUMB_CACHE_MAX_BYTES)
+                    }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    // 3. Local wallpaper with preview image.
+    if !item.preview_path.is_empty() {
+        let raw = std.sys.Fs.read(item.preview_path) ?? []
+        if !raw.is_empty() {
+            let decoded = try {
+                Option<image.Image>.Some(image.decode(raw.view_of(), image.Caps {})?)
+            } catch {
+                image.Error.Malformed => Option<image.Image>.None
+                image.Error.Unsupported => Option<image.Image>.None
+                image.Error.PixelLimit { .. } => Option<image.Image>.None
+            }
+            if decoded is .Some(img) && img.w > 0u32 && img.h > 0u32 {
+                let resized = try {
+                    image.resize(img, THUMB_W.to_u32(), THUMB_H.to_u32())?
+                } catch {
+                    image.Error.Malformed => img
+                    image.Error.Unsupported => img
+                    image.Error.PixelLimit { .. } => img
+                }
+                let img_id = sh.upload_image(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
+                if idx < app.thumbs.len() { app.thumbs[idx] = img_id }
+                if dir_ok {
+                    let png_bytes = try { image.png_encode(resized)? } catch {
+                        image.Error.Malformed => []
+                        image.Error.Unsupported => []
+                        image.Error.PixelLimit { .. } => []
+                    }
+                    let png_len = png_bytes.len()
+                    if png_len > 0u64 {
+                        let wrote = try {
+                            std.sys.Fs.write(cache_path, png_bytes)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if wrote {
+                            let _ = thumb_cache_record_and_prune(cache_dir, fname, png_len, THUMB_CACHE_MAX_FILES, THUMB_CACHE_MAX_BYTES)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn gui_decode_ipc_reply(req_id: u64, raw: str) -> bloodpaper.core.IpcResponse {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return bloodpaper.core.ipc_failure(req_id, "BP_ERR_IPC_DISCONNECT", "daemon not reachable over IPC")
+    }
+    try {
+        bloodpaper.core.decode_ipc_response(std.bytes.of_str(trimmed).view_of())?
+    } catch {
+        bloodpaper.core.IpcError { code, msg } => bloodpaper.core.ipc_failure(req_id, code, msg)
+    }
+}
+
+priv fn gui_ipc_send_raw(socket_path: str, req: bloodpaper.core.IpcRequest) -> bloodpaper.core.IpcResponse needs { bloodpaper.host.WallpaperHost } {
+    let json = try {
+        bloodpaper.core.encode_ipc_request(req)?
+    } catch {
+        std.json.Bad { .. } => return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INVALID_ARG", "failed to encode bp-ipc request")
+    }
+    let frame = bloodpaper.core.ipc_frame(json)
+    let raw = bloodpaper.host.WallpaperHost.ipc_request(socket_path, frame)
+    gui_decode_ipc_reply(req.id, raw)
+}
+
+priv fn gui_ipc_send_with_autospawn(
+    socket_path: str,
+    exe_path: str,
+    req: bloodpaper.core.IpcRequest,
+) -> bloodpaper.core.IpcResponse needs { bloodpaper.host.WallpaperHost } {
+    let json = try {
+        bloodpaper.core.encode_ipc_request(req)?
+    } catch {
+        std.json.Bad { .. } => return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INVALID_ARG", "failed to encode bp-ipc request")
+    }
+    let frame = bloodpaper.core.ipc_frame(json)
+    let first = bloodpaper.host.WallpaperHost.ipc_request(socket_path, frame)
+    if !first.trim().is_empty() {
+        return gui_decode_ipc_reply(req.id, first)
+    }
+    let spawn_rc = bloodpaper.host.WallpaperHost.spawn_daemon(exe_path, socket_path)
+    if spawn_rc != GUI_BP_OK {
+        return bloodpaper.core.ipc_failure(req.id, "BP_ERR_INTERNAL", "failed to spawn daemon (code $spawn_rc)")
+    }
+    let second = bloodpaper.host.WallpaperHost.ipc_request(socket_path, frame)
+    gui_decode_ipc_reply(req.id, second)
+}
+
+/// Build an `apply` `IpcRequest` for a selected GUI wallpaper item, pre-compiling WGSL shaders
+/// into `msl` + `packed_params`; `params_json` remains a named JSON object.
+pub fn gui_build_apply_request(
+    id: u64,
+    item: bloodpaper.core.WallpaperItem,
+    cfg: bloodpaper.core.WallpaperConfig,
+    render_scale: f32,
+    speed: f32,
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } fails { bloodpaper.core.IpcError } {
+    let target = if item.is_builtin { item.id.clone() } else { item.entry_path.clone() }
+    let clamped_rs = gui_clamp_render_scale(render_scale)
+    let disp = if cfg.display_id.is_empty() { "all" } else { cfg.display_id.clone() }
+    let req = bloodpaper.core.IpcRequest {
+        v: 1u64,
+        id,
+        cmd: "apply",
+        target: target.clone(),
+        display: disp,
+        scale: gui_scale_mode_str(cfg.scale_mode),
+        fps: cfg.fps_limit,
+        render_scale: clamped_rs,
+        muted: cfg.muted,
+        volume: std.num.clamp(cfg.volume, 0, 100),
+        pause_fs: cfg.pause_on_fullscreen,
+        pause_bat: cfg.pause_on_battery,
+    }
+    if item.is_builtin {
+        let payload = try {
+            bloodpaper.core.compile_library_shader_msl_with_speed(item.entry_path, speed)?
+        } catch {
+            e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "shader compile failed: ${e.msg}" }
+        }
+        req.msl = payload.msl
+        req.packed_params = payload.params_bytes
+        return req
+    }
+    if bloodpaper.core.ascii_lower(target).ends_with(".wgsl") {
+        let src = try {
+            std.sys.Fs.read_text(target)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_IO", msg: "failed to read wgsl: $target" }
+            std.Malformed { .. } => fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid UTF-8 in wgsl: $target" }
+        }
+        let payload = try {
+            bloodpaper.core.compile_custom_shader_msl_with_speed(target, src, speed)?
+        } catch {
+            e => fail bloodpaper.core.IpcError { code: "BP_ERR_COMPILE_FAILED", msg: "wgsl compile failed: ${e.msg}" }
+        }
+        req.msl = payload.msl
+        req.packed_params = payload.params_bytes
+    }
+    req
+}
+
+/// Build a `set_params` `IpcRequest` carrying named JSON params and packed shader bytes when applicable.
+pub fn gui_build_set_params_request(
+    id: u64,
+    active_target: str,
+    cfg: bloodpaper.core.WallpaperConfig,
+    render_scale: f32,
+    speed: f32,
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } {
+    let clamped_rs = gui_clamp_render_scale(render_scale)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f32("speed", std.num.clamp(speed, 0.25, 2.0))
+    w.field_f32("render_scale", clamped_rs)
+    w.field_i64("fps", cfg.fps_limit.to_i64())
+    w.field_str("scale", gui_scale_mode_str(cfg.scale_mode))
+    w.field_i64("volume", std.num.clamp(cfg.volume, 0, 100).to_i64())
+    w.field_bool("muted", cfg.muted)
+    w.field_bool("pause_fs", cfg.pause_on_fullscreen)
+    w.field_bool("pause_bat", cfg.pause_on_battery)
+    w.end_object()
+    let params_json = w.finish()
+
+    let packed: Vec<u8> = []
+    if active_target.starts_with("shader:") {
+        let shader_id = active_target[7..active_target.len()].clone()
+        let compiled = try {
+            Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_msl_with_speed(shader_id, speed)?)
+        } catch {
+            shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+        }
+        if compiled is .Some(p) {
+            packed = p.params_bytes
+        }
+    } else if bloodpaper.core.ascii_lower(active_target).ends_with(".wgsl") {
+        let src = std.sys.Fs.read_text(active_target) ?? ""
+        if !src.is_empty() {
+            let compiled = try {
+                Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_custom_shader_msl_with_speed(active_target, src, speed)?)
+            } catch {
+                shader.Error { .. } => Option<bloodpaper.core.MetalShaderPayload>.None
+            }
+            if compiled is .Some(p) {
+                packed = p.params_bytes
+            }
+        }
+    }
+
+    bloodpaper.core.IpcRequest {
+        v: 1u64,
+        id,
+        cmd: "set_params",
+        target: active_target.clone(),
+        display: if cfg.display_id.is_empty() { "all" } else { cfg.display_id.clone() },
+        scale: gui_scale_mode_str(cfg.scale_mode),
+        fps: cfg.fps_limit,
+        render_scale: clamped_rs,
+        muted: cfg.muted,
+        volume: std.num.clamp(cfg.volume, 0, 100),
+        pause_fs: cfg.pause_on_fullscreen,
+        pause_bat: cfg.pause_on_battery,
+        params_json,
+        packed_params: packed,
+    }
+}
+
+/// Poll daemon status over IPC without spawning a daemon.
+pub fn gui_poll_daemon_status(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+    if s.direct_pid > 0 {
+        s.daemon_running = true
+        s.daemon_paused = false
+        s.status = "Direct wallpaper process active (PID ${s.direct_pid})"
+        return
+    }
+    if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
+        s.daemon_running = false
+        s.daemon_paused = false
+        return
+    }
+    let id = s.ipc_seq
+    s.ipc_seq += 1u64
+    let resp = gui_ipc_send_raw(s.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id, cmd: "status" })
+    if resp.ok {
+        s.daemon_running = true
+        s.daemon_paused = resp.data_json.contains("\"paused\":true")
+        s.status = if s.daemon_paused { "Daemon active (paused)" } else { "Daemon active (IPC)" }
     } else {
-        s.status = "Failed to launch (code $pid)"
+        s.daemon_running = false
+        s.daemon_paused = false
+    }
+}
+
+/// Apply the selected wallpaper over IPC, or launch image/video directly when IPC is unavailable.
+pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
+    if s.selected_idx >= s.items.len() { return }
+    let item = s.items[s.selected_idx]
+    if !item_supported_by_caps(item.wallpaper_type, s.host_caps) {
+        s.status = "Unsupported on this host: ${item.wallpaper_type.label()}"
+        return
+    }
+
+    let direct_kind = match item.wallpaper_type {
+        .Image => true
+        .Video => true
+        _ => false
+    }
+    if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
+        if !direct_kind {
+            s.status = "This wallpaper needs daemon mode, available in v0.1.3"
+            return
+        }
+        let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+        if exe.is_empty() {
+            s.status = "Could not locate the Bloodpaper executable"
+            return
+        }
+        let args = gui_build_direct_args(item, s.cfg)
+        let pid = bloodpaper.host.WallpaperHost.spawn_detached(exe, args)
+        if pid <= 0 {
+            s.status = "Direct launch failed (code $pid)"
+            return
+        }
+        let old_pid = s.direct_pid
+        s.direct_pid = pid
+        s.daemon_running = true
+        s.daemon_paused = false
+        s.cfg.active_id = item.id.clone()
+        s.status = "Applied ${item.title} directly (PID $pid)"
+        if old_pid > 0 {
+            let _ = bloodpaper.host.WallpaperHost.terminate_pid(old_pid)
+        }
+    } else {
+        let id = s.ipc_seq
+        s.ipc_seq += 1u64
+        let req = try {
+            gui_build_apply_request(id, item, s.cfg, s.render_scale, s.shader_speed)?
+        } catch {
+            bloodpaper.core.IpcError { code, msg } => {
+                s.status = "Apply error ($code): $msg"
+                return
+            }
+        }
+        let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+        let resp = gui_ipc_send_with_autospawn(s.socket_path, exe, req)
+        if !resp.ok {
+            s.status = "IPC apply failed (${resp.error_code}): ${resp.error_msg}"
+            return
+        }
+        s.daemon_running = true
+        s.daemon_paused = false
+        s.cfg.active_id = item.id.clone()
+        s.status = "Applied ${item.title} (${s.cfg.display_id})"
+    }
+
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+    let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch {
+        std.sys.IoError { .. } => { s.status.push(" (config save failed)") }
+    }
+}
+
+/// Add a standalone file from the path field to the catalog and apply it.
+pub fn gui_apply_path(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
+    let path = gui_clean_path(s.path_field.value)
+    if path.is_empty() {
+        s.status = "Paste an image or video path first"
+        return
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        s.status = "File not found: $path"
+        return
+    }
+    let item = gui_item_from_path(path) ?? {
+        s.status = "Unsupported file type. Use PNG, JPG, WebP, MP4, WebM, HTML, or WGSL."
+        return
+    }
+    let id = item.id.clone()
+    let parent = item.root_dir.clone()
+    if !parent.is_empty() && !s.cfg.custom_dirs.contains(parent.clone()) {
+        s.cfg.custom_dirs.push(parent)
+    }
+    let selected = s.items.len()
+    for i in 0..s.items.len() {
+        if s.items[i].id == id {
+            selected = i
+            break
+        }
+    }
+    if selected == s.items.len() {
+        s.items.push(item)
+        s.thumbs.push(ui.ImageId.none())
+    }
+    s.selected_idx = selected
+    s.filter = .All
+    s.query = ""
+    gui_apply_selected(mut s)
+}
+
+/// Push live playback/shader parameter updates to the running daemon over IPC.
+pub fn gui_update_live_params(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
+    if s.direct_pid > 0 {
+        s.status = "Live parameters require daemon mode"
+        return
+    }
+    if !s.daemon_running || !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) { return }
+    let active_target = s.cfg.active_id.clone()
+    if s.selected_idx < s.items.len() {
+        let sel = s.items[s.selected_idx]
+        if sel.id == s.cfg.active_id && !sel.is_builtin {
+            active_target = sel.entry_path.clone()
+        }
+    }
+    let id = s.ipc_seq
+    s.ipc_seq += 1u64
+    let req = gui_build_set_params_request(id, active_target, s.cfg, s.render_scale, s.shader_speed)
+    let resp = gui_ipc_send_raw(s.socket_path, req)
+    if resp.ok {
+        s.status = "Updated live params (scale=${s.render_scale})"
+    } else if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
+        s.daemon_running = false
+        s.status = "Daemon disconnected"
+    } else {
+        s.status = "set_params failed (${resp.error_code})"
+    }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+    let _ = try { bloodpaper.core.save_config(cfg_path, s.cfg)? } catch {
+        std.sys.IoError { .. } => { s.status.push(" (config save failed)") }
+    }
+}
+
+/// Toggle daemon pause over IPC.
+pub fn gui_toggle_pause(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+    if s.direct_pid > 0 {
+        s.status = "Pause requires daemon mode"
+        return
+    }
+    if !s.daemon_running || !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) { return }
+    let next_paused = !s.daemon_paused
+    let id = s.ipc_seq
+    s.ipc_seq += 1u64
+    let resp = gui_ipc_send_raw(s.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id, cmd: "pause", paused: next_paused })
+    if resp.ok {
+        s.daemon_paused = next_paused
+        s.status = if next_paused { "Daemon paused" } else { "Daemon resumed" }
+    } else {
+        s.status = "Pause failed (${resp.error_code})"
+    }
+}
+
+/// Gracefully stop the running daemon over IPC ONLY (zero OS signals).
+pub fn gui_stop_daemon(mut s: GuiState) needs { bloodpaper.host.WallpaperHost } {
+    if s.direct_pid > 0 {
+        let pid = s.direct_pid
+        let rc = bloodpaper.host.WallpaperHost.terminate_pid(pid)
+        if rc == 0 {
+            s.direct_pid = 0
+            s.daemon_running = false
+            s.daemon_paused = false
+            s.status = "Stopped direct wallpaper (PID $pid)"
+        } else {
+            s.status = "Stop failed (code $rc)"
+        }
+        return
+    }
+    if !gui_has_cap(s.host_caps, GUI_CAP_IPC_NATIVE) {
+        s.status = "No wallpaper process is running"
+        return
+    }
+    let id = s.ipc_seq
+    s.ipc_seq += 1u64
+    let resp = gui_ipc_send_raw(s.socket_path, bloodpaper.core.IpcRequest { v: 1u64, id, cmd: "stop" })
+    if resp.ok {
+        s.daemon_running = false
+        s.daemon_paused = false
+        s.status = "Stopped wallpaper daemon"
+    } else if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
+        s.daemon_running = false
+        s.daemon_paused = false
+        s.status = "No running wallpaper daemon"
+    } else {
+        s.status = "Stop failed (${resp.error_code}): ${resp.error_msg}"
     }
 }
 
 /// Launch Bloodpaper's native GPU Control Center window.
 pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
-    let sh = ui.Window.open(GUI_W, GUI_H, "Bloodpaper", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(GUI_W, GUI_H, "Bloodpaper", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 1120.0, min_h_pt: 680.0 })
     if !sh.is_open() { return 2u8 }
 
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let local_appdata = std.sys.Env.var("LOCALAPPDATA") ?? ""
     let os_tag = std.os.target_os()
     let cfg_path = bloodpaper.core.config_path_for(os_tag, home, appdata)
-    let pid_path = bloodpaper.core.pid_path_for(os_tag, home, appdata)
-    let cfg = bloodpaper.core.load_config(cfg_path)
-    let items = load_catalog_items()
-    let thumbs = upload_thumbnails(mut sh, items)
+    let cache_dir = thumb_cache_dir_for(os_tag, home, local_appdata)
+    let host_caps = bloodpaper.host.WallpaperHost.host_caps()
     let monitors = bloodpaper.host.WallpaperHost.list_monitors()
-    let active_pid = read_pid_file(pid_path)
+
+    let display_ids: Vec<str> = []
+    for m in monitors { display_ids.push(m.display_id.clone()) }
+    let raw_cfg = bloodpaper.core.load_config(cfg_path)
+    let cfg = bloodpaper.core.migrate_config_display(raw_cfg, display_ids)
+    let items = load_catalog_items()
+    let thumbs = empty_thumbs(items.len())
+
     let selected_idx: u64 = 0u64
     for i in 0..items.len() {
-        if items[i].id == cfg.active_id {
+        if gui_item_matches_active(items[i], cfg.active_id) {
             selected_idx = i
             break
         }
     }
 
+    let initial_render_scale = cfg.render_scale
     let app = GuiState {
         items,
         thumbs,
         monitors,
         cfg,
+        host_caps,
+        render_scale: initial_render_scale,
         selected_idx,
-        active_pid,
-        status: if active_pid > 0 { "Daemon active (PID $active_pid)" } else { "Ready" },
+        thumb_cursor: 0u64,
+        status: "Choose a wallpaper or open a local image/video",
     }
+    gui_poll_daemon_status(mut app)
+
     let w = ui.Scene.open<GuiMsg>(256u64, GUI_W, GUI_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
 
+    // Present the first frame immediately without synchronously rendering thumbnails.
     w.input(mut app, ui.Input.Tick { now_ns: 500000000u64 })
     let init_kind = w.step_host(app, mut sh)
     if !(init_kind is ui.engine.FrameKind.Idle) {
-        let _ = sh.present(mut w, init_kind, w.wants_frame())
+        let _ = sh.present(mut w, init_kind, w.wants_frame() || app.thumb_cursor < app.items.len())
     }
 
     let open = true
@@ -581,22 +1136,27 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
             match app.pending {
                 .ApplySelected => {
                     app.pending = .None
-                    spawn_apply(mut app)
+                    gui_apply_selected(mut app)
+                    w.invalidate()
+                }
+                .ApplyPath => {
+                    app.pending = .None
+                    gui_apply_path(mut app)
+                    w.invalidate()
+                }
+                .UpdateParams => {
+                    app.pending = .None
+                    gui_update_live_params(mut app)
+                    w.invalidate()
+                }
+                .TogglePause => {
+                    app.pending = .None
+                    gui_toggle_pause(mut app)
                     w.invalidate()
                 }
                 .StopActive => {
                     app.pending = .None
-                    try {
-                        let outcome = stop_daemon_file(pid_path)?
-                        match outcome {
-                            .Stopped { pid } => { app.active_pid = 0; app.status = "Stopped wallpaper (PID $pid)" }
-                            .NoDaemon => { app.active_pid = 0; app.status = "No running wallpaper daemon" }
-                            .ForeignPidCleared { pid, code } => { app.active_pid = 0; app.status = "Stale PID belonged to another process; pid file cleared (pid $pid, code $code)" }
-                            .Failed { pid, code } => { app.status = "Failed to stop daemon PID $pid (code $code)" }
-                        }
-                    } catch {
-                        e => { app.status = "Failed to stop daemon: $e" }
-                    }
+                    gui_stop_daemon(mut app)
                     w.invalidate()
                 }
                 .Rescan => {
@@ -604,18 +1164,34 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, bloodpape
                     for id in app.thumbs {
                         if !ui.ImageId.is_none(id) { sh.release_image(id) }
                     }
+                    let active_id = app.cfg.active_id.clone()
                     app.items = load_catalog_items()
-                    app.thumbs = upload_thumbnails(mut sh, app.items)
+                    app.thumbs = empty_thumbs(app.items.len())
+                    app.thumb_cursor = 0u64
                     app.monitors = bloodpaper.host.WallpaperHost.list_monitors()
                     app.selected_idx = 0u64
+                    for i in 0..app.items.len() {
+                        if gui_item_matches_active(app.items[i], active_id) {
+                            app.selected_idx = i
+                            break
+                        }
+                    }
                     app.status = "Found ${app.items.len()} item(s)"
                     w.invalidate()
                 }
                 .None => {}
             }
+
+            // Progressively load/cache at most 1 thumbnail per frame after first frame.
+            if app.thumb_cursor < app.items.len() {
+                if step_next_thumbnail(mut sh, mut app, cache_dir) {
+                    w.invalidate()
+                }
+            }
+
             let kind = w.step_host(app, mut sh)
             if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut w, kind, w.wants_frame())
+                let _ = sh.present(mut w, kind, w.wants_frame() || app.thumb_cursor < app.items.len())
             }
         }
     }
