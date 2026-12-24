@@ -10,7 +10,7 @@ Current baseline, gate numbers, and active milestone live ONLY in `HANDOFF.md` (
 1. `AGENTS.md` (stable invariants & routing)
 2. `docs/wiki/blood-v0.0.19-quirks.md` (stable Blood cheat sheet; pin early in prefix)
 3. `docs/wiki/architecture.md` (stable package/process map)
-4. 1-2 task-specific pages from `docs/wiki/` + relevant `docs/adr/`
+4. 1-2 task-specific pages from `docs/wiki/` + `docs/DESIGN.md` (for GUI/Effects/QA) + relevant `docs/adr/`
 5. `HANDOFF.md` **LAST** (volatile milestone state; never read before stable docs)
 
 ## Hard Invariants
@@ -59,10 +59,11 @@ blood build bloodpaper.app.main --emit ir --target x86_64-pc-windows-msvc -o /tm
 
 | Model | Owns | Escalation / Constraints |
 |---|---|---|
-| **Gemini Neon** (`gemini-4-neon`, `high`/`xhigh`) | `host/native/bp_host.h`, `host/host.blood`, `docs/adr/*`, architecture & security reviews | Architectural forks, Blood compiler/FFI bugs, ABI changes, release sign-off. |
-| **DeepSeek V4.1 Flash 1214** (`openkodo/deepseek-v4.1-flash-1214`) | `core/*` (formats, IPC schema, `shader_hlsl.blood`), catch cleanup, unit/property tests, **all PR bug reviews** | Keep chunks **`<= 250k` tokens** (hard ceiling 400k; avoid >400k drift). Always prefix `docs/wiki/blood-v0.0.19-quirks.md` + 1 reference `.blood` file. Never pass `.blood/` or `dist/`. |
-| **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*`, `scripts/*`, `.github/workflows/*`, video/frame QA | **OFF-PEAK ONLY (2x credits during peak)**. Run `TZ=Asia/Shanghai date "+%u %H:%M"` before every auto-selection. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK). In peak hours, route C/scripts/CI to DeepSeek V4.1 1214 or complex ObjC/Win32/QA to Gemini Neon `high`. |
-| **Mistral 5 Flash** (`low`/`high`/`max`) | `app/gui.blood` (`pkg/ui` views, live controls), WGSL shaders, Shadertoy/ISF importers, visual polish | **Not yet configured in local T3 Code catalog.** Explicit fallback: GUI/visual QA/shader math -> Gemini Neon (`medium`/`high`); ISF/Shadertoy parsers -> DeepSeek V4.1 1214. |
+| **Gemini Neon** (`gemini-4-neon`, `high`/`xhigh`) | Root/Milestone orchestration, `host/native/bp_host.h`, `host/host.blood`, `docs/adr/*`, `docs/DESIGN.md`, architecture/security/G7 visual reviews | Architectural forks, Blood compiler/FFI bugs, ABI changes, release sign-off, StepFun peak-hour heavy fallback. |
+| **Gemini Helium** (`gemini-helium`, `medium`/`high`) | Fast Tier-2/3 workers: `app/gui*.blood` (`pkg/ui` views/themes), WGSL effects shaders, tests, docs/wiki sync, StepFun peak-hour surge capacity | Always verify against `docs/DESIGN.md` and `docs/design/*.jpg`. |
+| **DeepSeek V4.1 Flash** (`stepfun-plan/deepseek-v4.1-flash`; fallback `openkodo/deepseek-v4.1-flash-1214` when OpenKodo quota available) | `core/*` (formats, IPC schema, `shader_hlsl.blood`, WGSL/ASCII/Halftone/Dither passes), unit/property/golden tests, **all PR bug reviews (G6)** | Keep chunks **`<= 250k` tokens** (hard ceiling 400k). Prefix `docs/wiki/blood-v0.0.19-quirks.md` + 1 reference `.blood` file. Never pass `.blood/` or `dist/`. **StepFun plan (`stepfun-plan/*`) is OFF-PEAK ONLY** (check `TZ=Asia/Shanghai date "+%u %H:%M"`). |
+| **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*` (DirectComposition, `IMFMediaEngineEx`, Named Pipe IPC), `scripts/*`, `.github/workflows/*`, video/frame QA | **OFF-PEAK ONLY (2x credits during peak)**. Run `TZ=Asia/Shanghai date "+%u %H:%M"` before every auto-selection. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK). In peak hours, route to **Gemini Neon** / **Gemini Helium** (or `openkodo/deepseek-v4.1-flash-1214` once available). |
+| **Excluded models** | — | Never route to Anthropic/Claude (`MITNC-1.0`) or Codex/Astra (no active token budget). |
 
 ## Escalation Rules
 
