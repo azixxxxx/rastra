@@ -35,6 +35,7 @@ Blood is NOT in the pretraining set of any current model. Prefix this file when 
    - `ui.run` / `ui.Window.run_with` cannot expand cross-package closures that use ambient `needs` services; handle side effects (`Apply`/`Stop`/`Rescan`) in the custom loop outside `App.on`.
 10. **Store locks & parallel agents**: `.blood/store-main` acquires exclusive locks during builds/tests (e.g., `k2-staged-checkout.lock`, `pkg-mutation.lock`). Parallel agents MUST use separate `git worktree` checkouts (each with its own `.blood/`), or serialize `blood` commands.
 11. **Multi-module `src: "."`**: Blood supports nested subdirectories inside a package's `src: "."` (confirmed in `pkg/image`).
+12. **Direct edge on a transitive locked package (`v0.1.2`)**: `pkg/abi` was already present in `package.lock` through `ui`, but its lock entry lacked `ref`. Adding a direct `Dep { name: "abi", source: .Blood }` made `blood check` reject the lock until `ref: "refs/tags/v0.0.19"` was added with the same pinned commit/hash. No package version or content changed.
 
 ## Fast Inspection Commands (never guess signatures)
 

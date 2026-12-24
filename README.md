@@ -17,17 +17,17 @@ See [docs/wiki/README.md](docs/wiki/README.md) and [docs/adr/0004-product-vision
 
 ## Features in `v0.1.0`
 
-- **Pure-Blood core (`bloodpaper.core`)** - zero FFI, 16/16 unit tests:
+- **Pure-Blood core (`bloodpaper.core`)** - zero FFI, unit-tested:
   - `.pkg` (`PKGV0001` / `PKGV0002`) parser, lookup, builder, and traversal-safe extractor.
   - `.tex` (`TEXV0005` / `TEXI0001` / `TEXB0001..0004`) parser with `lz4` decompression, `RGBA8888`, `RG88`, `R8`, `DXT1`, `DXT3`, `DXT5` decoders, and embedded image / MP4 detection.
-  - Tolerant `project.json` and `scene.json` parsers, Steam Workshop (`431960`) & local folder scanner, `WallpaperConfig` JSON, pause policy, and `composite_scene_rgba`.
+  - Tolerant `project.json` and `scene.json` parsers, Steam Workshop (`431960`) & local folder scanner, `WallpaperConfig` JSON with stable `display_id` migration, pause policy, `composite_scene_rgba`, and the `bp-ipc v1` NDJSON schema.
   - All 12 curated WGSL/Metal shaders from `pkg/shader` (`aurora`, `chromatic_glass`, `dithering`, `god_rays`, `grain_gradient`, `halftone`, `liquid_metal`, `mesh_gradient`, `noise_warp`, `plasma`, `starfield`, `voronoi`).
 - **Native host (`bloodpaper.host`)**:
-  - **macOS (`native/macos/bp_macos.m`)**: `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `AVQueuePlayer`/`AVPlayerLooper` looping video, `CAMetalLayer` live shaders (`MTLMathModeSafe`), `WKWebView` bridge, offscreen Metal PNG render, fullscreen/battery pause, detached `posix_spawn`.
+  - **macOS (`native/macos/bp_mac_*.m`)**: persistent daemon, secure Unix-socket IPC, `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, per-monitor `AVQueuePlayer`/`AVPlayerLooper`, `CAMetalDisplayLink` live shaders with two drawables and binary PSO cache, safe `WKWebView`, offscreen Metal PNG, and event-driven pause policies.
   - **Windows 11 (`native/windows/bp_win11.c`)**: dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-24H2 `WorkerW` fallback, Media Foundation `MFPlay`, D3D11 presenter (zero external DLLs). DirectComposition + `IMFMediaEngineEx` + live HLSL emitter are tracked for `v0.3` ([ADR-0002](docs/adr/0002-windows-directcomposition-and-media-engine.md), [ADR-0003](docs/adr/0003-blood-hlsl-emitter-for-windows-shaders.md)).
 - **Native GPU Control Center & CLI (`bloodpaper.app`)**:
-  - Dark-mode desktop Control Center (`pkg/ui` + `ui.kit` + CoreText/DirectWrite via `w.step_host`) with CPU-rendered shader thumbnails uploaded as GPU textures, display targeting, scale/FPS controls, pause switches, and daemon launch/stop.
-  - CLI for listing shaders/monitors, scanning folders, inspecting/unpacking `.pkg` & `.tex`, playing wallpapers, and GPU/CPU smoke rendering.
+  - Dark-mode desktop Control Center (`pkg/ui` + `ui.kit` + CoreText/DirectWrite via `w.step_host`) with bounded asynchronous disk-cached thumbnails, stable display targeting, render-scale/FPS controls, capability-driven controls, pause switches, and IPC daemon launch/stop.
+  - CLI for listing shaders/monitors, scanning folders, inspecting/unpacking `.pkg` & `.tex`, playing wallpapers, daemon/status/metrics/pause/stop control, and GPU/CPU smoke rendering.
 
 ## Measured Baseline (`v0.1.0`, macOS arm64, 2560x1440)
 
@@ -47,7 +47,7 @@ bloodpaper/
 ├── core/                     # Pure-Blood zero-FFI parsers, decoders, catalog, config
 ├── host/                     # WallpaperHost service + macOS/Windows native shims
 ├── app/                      # CLI and native pkg/ui Control Center
-├── docs/                     # Project wiki (8 pages) and ADRs (0001..0004)
+├── docs/                     # Project wiki (8 pages) and ADRs (0001..0005)
 └── scripts/                  # build-macos.sh, build-windows.ps1
 ```
 
@@ -82,7 +82,7 @@ Blood's Windows target is marked experimental in `0.x`. Requires PowerShell 7, C
 .\scripts\build-windows.ps1
 ```
 
-> **Status (`v0.1.0`)**: Windows 11 runtime execution has not yet been tested on real Windows hardware; macOS CI verifies Blood-side `x86_64-pc-windows-msvc` LLVM IR emission only. In `v0.1.0`, Windows shader playback renders a single static CPU frame (`1280x720 @ t=1.5s`) and `bp_host_run_web` returns `-101`. Live D3D11 HLSL shaders (`core/shader_hlsl.blood`) and DirectComposition + `IMFMediaEngineEx` land in `v0.3`. Release binaries are unsigned; verify `SHA256SUMS.txt` before bypassing SmartScreen.
+> **Status (`v0.1.2`)**: Native Windows 11 build and bounded runtime smoke passed on Windows 11 `26H2` build `26300.10253` (`bloodpaper 0.1.2`, PNG/MP4/GUI/CPU-render smoke). Windows shader playback still renders a single static CPU frame (`1280x720 @ t=1.5s`); an 8s `aurora` run took `206.82s` because the fallback renders before the timer starts. Unsupported features are reported through `BpErr` and capability bits. Live D3D11 HLSL shaders (`core/shader_hlsl.blood`), native IPC, DirectComposition, and `IMFMediaEngineEx` land in `v0.1.3`/`v0.3`. Release binaries are unsigned; verify `SHA256SUMS.txt` before bypassing SmartScreen.
 
 ## CLI Usage
 
@@ -94,8 +94,14 @@ bloodpaper monitors                                # List detected displays
 bloodpaper scan [dir]                              # Scan Steam Workshop or a custom folder
 bloodpaper inspect <file.pkg|.tex|project.json|scene.json|dir>
 bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]
-bloodpaper play <target> [--monitor N|all] [--scale fill|fit|stretch] [--fps 30|60] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon]
-bloodpaper stop                                    # Stop detached daemon
+bloodpaper play <target> [--monitor N|id|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon]
+# render-scale default: 0.75
+bloodpaper daemon [--foreground] [--socket PATH] [--duration SEC]
+bloodpaper status
+bloodpaper metrics
+bloodpaper pause on|off
+bloodpaper stop                                    # IPC-only graceful stop
+bloodpaper stop --force                            # Guarded emergency stop
 bloodpaper smoke-render aurora out.png --width 640 --height 360 --time 2.5 [--cpu]
 ```
 

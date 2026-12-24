@@ -1,0 +1,123 @@
+#include "bp_mac_internal.h"
+
+static NSMutableArray<BpWallpaperWindow *> *bp_mac_create_legacy_windows(int32_t monitor_idx) {
+    NSMutableArray<BpWallpaperWindow *> *windows = [NSMutableArray array];
+    for (NSScreen *scr in bp_mac_target_screens_by_index(monitor_idx)) {
+        BpWallpaperWindow *w = bp_mac_create_desktop_window(scr, bp_mac_screen_display_id(scr));
+        [w orderFrontRegardless];
+        [windows addObject:w];
+    }
+    return windows;
+}
+
+static BpErr bp_mac_run_legacy_media_loop(
+    NSArray<BpWallpaperWindow *> *windows, BpMediaRenderer *renderer,
+    int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
+) {
+    NSMutableArray *bag = [NSMutableArray array];
+    if (pause_fs || pause_bat) {
+        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *tm) {
+            bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
+            bp_mac_media_set_global_paused(renderer, g);
+            if (!g && pause_fs) {
+                for (BpWallpaperWindow *w in windows) {
+                    bp_mac_media_set_display_paused(renderer, w.bpDisplayId, bp_mac_screen_has_fullscreen_window(w.screen));
+                }
+            }
+        }];
+        [bag addObject:t];
+    }
+    bp_mac_install_exit_handlers(duration_sec, bag);
+    [NSApp run];
+    bp_mac_cleanup_exit_handlers(bag);
+    bp_mac_media_teardown(renderer);
+    for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }
+    return BP_OK;
+}
+
+BpErr bp_host_run_shader_msl(
+    const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
+    int32_t monitor_idx, int32_t fps_limit, int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
+) {
+    if (!msl_src || msl_len == 0) return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bp_mac_setup_app();
+        NSString *source = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
+        if (!source) return BP_ERR_INVALID_ARG;
+        NSData *paramData = (params && params_len > 0) ? [NSData dataWithBytes:params length:params_len] : nil;
+
+        NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
+        BpErr err = BP_OK;
+        BpMetalRenderer *renderer = bp_mac_metal_attach(windows, source, paramData, fps_limit, 1.0f, &err);
+        if (!renderer) return err;
+
+        NSMutableArray *bag = [NSMutableArray array];
+        if (pause_fs || pause_bat) {
+            NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *tm) {
+                bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
+                bp_mac_metal_set_global_paused(renderer, g);
+                if (!g && pause_fs) {
+                    for (BpWallpaperWindow *w in windows) {
+                        BOOL vis = (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+                        if (vis) w.bpEverVisible = YES;
+                        BOOL occ = w.bpEverVisible && !vis;
+                        bp_mac_metal_set_display_paused(renderer, w.bpDisplayId, occ || bp_mac_screen_has_fullscreen_window(w.screen));
+                    }
+                }
+            }];
+            [bag addObject:t];
+        }
+        bp_mac_install_exit_handlers(duration_sec, bag);
+        [NSApp run];
+        bp_mac_cleanup_exit_handlers(bag);
+        bp_mac_metal_teardown(renderer);
+        for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }
+        return BP_OK;
+    }
+}
+
+BpErr bp_host_run_video(
+    const char *path, int32_t monitor_idx, int32_t scale_mode, int32_t volume,
+    int32_t muted, int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
+) {
+    if (!path || path[0] == '\0') return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bp_mac_setup_app();
+        NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
+        BpErr err = BP_OK;
+        BpMediaRenderer *r = bp_mac_media_attach_video(windows, [NSString stringWithUTF8String:path], scale_mode, volume, muted != 0, &err);
+        if (!r) return err;
+        return bp_mac_run_legacy_media_loop(windows, r, pause_fs, pause_bat, duration_sec);
+    }
+}
+
+BpErr bp_host_run_web(
+    const char *url_or_path, const char *props_json, int32_t monitor_idx,
+    int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
+) {
+    if (!url_or_path || url_or_path[0] == '\0') return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bp_mac_setup_app();
+        NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
+        NSString *props = (props_json && props_json[0] != '\0') ? [NSString stringWithUTF8String:props_json] : @"{}";
+        BpErr err = BP_OK;
+        BpMediaRenderer *r = bp_mac_media_attach_web(windows, [NSString stringWithUTF8String:url_or_path], props, &err);
+        if (!r) return err;
+        return bp_mac_run_legacy_media_loop(windows, r, pause_fs, pause_bat, duration_sec);
+    }
+}
+
+BpErr bp_host_run_rgba_image(
+    const uint8_t *rgba, size_t rgba_len, int32_t width, int32_t height,
+    int32_t monitor_idx, int32_t scale_mode, int32_t duration_sec
+) {
+    if (!rgba || width <= 0 || height <= 0) return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bp_mac_setup_app();
+        NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
+        BpErr err = BP_OK;
+        BpMediaRenderer *r = bp_mac_media_attach_rgba(windows, rgba, rgba_len, width, height, scale_mode, &err);
+        if (!r) return err;
+        return bp_mac_run_legacy_media_loop(windows, r, 0, 0, duration_sec);
+    }
+}

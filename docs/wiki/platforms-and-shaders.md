@@ -2,24 +2,26 @@
 
 ## macOS (`host/native/macos/`, arm64, macOS 15+)
 
-### Current (`bp_macos.m`, 853L)
+### Current (`v0.1.2`, split `bp_mac_*.m`, each file `<= 350` LOC)
 - Window: borderless non-activating `BpWallpaperWindow` at `CGWindowLevelForKey(kCGDesktopWindowLevelKey) + 1`, `canJoinAllSpaces | stationary | ignoresCycle`, `ignoresMouseEvents = YES`.
-- Media: `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` (video), `CAMetalLayer` compiling MSL with `MTLMathModeSafe` (shaders), `WKWebView` with `wallpaperPropertyListener` (web), `CALayer` `CGImageRef` (image).
+- Media: per-monitor `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` (video), `CAMetalDisplayLink` + `CAMetalLayer` compiling MSL with `MTLMathModeSafe` (shaders), `WKWebView` with `wallpaperPropertyListener` (web), `CALayer` `CGImageRef` (image).
+- Lifecycle: one persistent daemon owns windows and renderers. Thin CLI/GUI clients use `bp-ipc v1`; `apply` swaps renderers in place.
+- Metal: `maximumDrawableCount = 2`, configurable `render_scale` in `0.5..1.0` (default `0.75`), `MTLBinaryArchive` PSO cache under `~/Library/Caches/Bloodpaper/pso/`.
 - Offscreen Metal PNG render works via `MTLStorageModeShared` (**locked by `ADR-0004`**: macOS 15+ Apple Silicon `arm64` only, no Intel Mac support).
 
 ### Verified Defects & `v0.2` Target Architecture
-- **M1 (fixed in `v0.1.1`)**: shader playback caches battery and per-screen fullscreen state, refreshing policy at most once per second instead of every 60 Hz frame. Notification-driven hybrid policy remains later work.
+- **M1 (hybrid in `v0.1.2`)**: occlusion, Low Power Mode, sleep/wake, and screen-parameter notifications drive pause decisions immediately; a 1 Hz fallback checks fullscreen overlap. Battery and per-screen fullscreen state are not queried every 60 Hz frame.
 - **M2 (fixed in `v0.1.1`)**: fullscreen detection intersects `kCGWindowBounds` with `CGDisplayBounds(display_id)` and requires at least 95% display-area coverage.
-- **M3 (P1)**: replace `NSTimer` + default triple buffering with **`CAMetalDisplayLink`**, `maximumDrawableCount = 2`, configurable `render_scale` (`0.5`/`0.75`/`1.0`), and **`MTLBinaryArchive`** PSO disk cache (`~/Library/Caches/Bloodpaper/pso/`). Wrap per-frame render in `@autoreleasepool`.
-- **M4 (P1)**: subscribe to `NSApplicationDidChangeScreenParametersNotification` and update `drawableSize` / window frames dynamically on display hotplug/scale changes.
+- **M3 (fixed in `v0.1.2`)**: `NSTimer` replaced by **`CAMetalDisplayLink`** on macOS 15+, `maximumDrawableCount = 2`, configurable `render_scale` (`0.5..1.0`), and **`MTLBinaryArchive`** PSO disk cache (`~/Library/Caches/Bloodpaper/pso/`). Per-frame render uses `@autoreleasepool`.
+- **M4 (fixed in `v0.1.2`)**: `NSApplicationDidChangeScreenParametersNotification` updates `drawableSize` and window frames on display hotplug/scale changes; `reload_displays` performs the same refresh over IPC.
 - **M5 (video multi-monitor)**: keep **1 `AVQueuePlayer` + `AVPlayerLooper` per monitor** (sharing only `AVURLAsset` if desired). Sharing one `AVPlayer` across multiple `AVPlayerLayer`s causes VideoToolbox drops and breaks per-monitor fullscreen pause.
 - **M6 (fixed in `v0.1.1`)**: web props are validated and reserialized with `NSJSONSerialization`, then escaped before `JSON.parse`; a 1 Hz policy timer drives `wallpaperPropertyListener.setPaused` and window visibility for `pause_fs` / `pause_bat`.
-- **M8/M9 (P2)**: split `is_on_battery` from `low_power` (matches `core.should_pause`); preserve or reject empty args in `spawn_detached`.
+- **M8/M9 (fixed in `v0.1.2`)**: low-power state is distinct from battery state (matches `core.should_pause`); empty detached-spawn arguments are rejected or preserved explicitly.
 
 ## Windows 11 (`host/native/windows/`, `x86_64` only, experimental)
 
 Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, no Windows ARM64 - community forks/PRs welcome).
-**Not yet compiled or tested on real Windows 11 hardware** (macOS verified Blood-side LLVM IR emission only: 128 shards). See [ADR-0002](../adr/0002-windows-directcomposition-and-media-engine.md).
+**Native build and bounded runtime smoke verified on Windows 11 `26H2` build `26300.10253`** (Predator, 2026-12-23): `bloodpaper 0.1.2`, PNG/MP4 playback, CPU `smoke-render`, and headless GUI PNG. Persistent daemon/IPC and live WGSL remain `v0.1.3`; current shader playback is a static CPU fallback. See [ADR-0002](../adr/0002-windows-directcomposition-and-media-engine.md).
 
 ### Verified Defects & `v0.3` Target Architecture
 - **W1 (P0)**: `TaskbarCreated` only reaches top-level windows, never a `WS_CHILD` of `Progman`. Explorer restart destroys `Progman`, triggers `WM_DESTROY` -> `PostQuitMessage`, and kills the daemon. Fix: create a **hidden top-level supervisor HWND** owning message handling and `TaskbarCreated`, and recreate render child HWNDs without quitting.
@@ -36,7 +38,7 @@ Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, 
 
 - **macOS**: `pkg/shader` parses WGSL -> `Shader.msl()` -> Metal compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (`shader.pack_params`) bound at `[[buffer(1)]]`.
 - **Windows (`core/shader_hlsl.blood`, planned v0.3, see [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
-  - Current `v0.1.0` falls back to a **single static CPU frame** (`1280x720 @ t=1.5s`) and fails on custom `.wgsl` files (`app/main.blood` does not handle `-100` there). Fix README honesty until `v0.3` ships.
+  - Current `v0.1.0` falls back to a **single static CPU frame** (`1280x720 @ t=1.5s`) and fails on custom `.wgsl` files (`app/main.blood` uses `BP_ERR_UNSUPPORTED` there). Fix README honesty until `v0.3` ships.
   - Planned emitter (~500-900 LOC): validate with `shader.load_source` + `sh.msl()`, emit **HLSL SM 5.0** from `sh.prog` AST with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte.
   - Compile via inbox `d3dcompiler_47.dll` and cache DXBC blobs on disk by `sh.key` (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`).
   - Required tests: golden tests for `pack_params` alignment, negative `fmod`/`mod`, matrix row/column-major order, UV Y-flip, and an **AST canary test** pinning `sh.prog` shape to Blood `0.0.19`.

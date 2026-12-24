@@ -19,6 +19,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check, test, build, and smoke render
         run: |
+          blood pkg fetch
           blood check --all-errors
           blood test --all-errors
           blood build bloodpaper.app.main -o dist/bloodpaper
@@ -40,4 +41,5 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify Windows x86-64 LLVM IR codegen
         run: |
+          blood pkg fetch
           blood build bloodpaper.app.main --emit ir --target x86_64-pc-windows-msvc -o dist/win-ir

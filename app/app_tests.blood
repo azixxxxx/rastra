@@ -1,27 +1,146 @@
 namespace bloodpaper.app
 
-test "parse_cli parses core commands and flags" {
+/// Mock IPC client that starts offline, spawns daemon once via MemFs marker, then records frames.
+layer MockIpcAutoSpawn: IpcClient needs { std.sys.Fs } {
+    fn request(socket_path: str, request_line: str) -> str {
+        if !(std.sys.Fs.exists("/mock/daemon.ready") ?? false) {
+            return ""
+        }
+        let _ = try { std.sys.write_text("/mock/last_socket", socket_path)? } catch { std.sys.IoError { .. } => return "" }
+        let _ = try { std.sys.write_text("/mock/last_req.json", request_line)? } catch { std.sys.IoError { .. } => return "" }
+        if request_line.contains("\"cmd\":\"status\"") {
+            return "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"paused\":false,\"target\":\"shader:aurora\"}}\n"
+        }
+        if request_line.contains("\"cmd\":\"metrics\"") {
+            return "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"fps\":60,\"gpu_frame_us\":950}}\n"
+        }
+        if request_line.contains("\"cmd\":\"stop\"") {
+            let _ = try { std.sys.Fs.remove("/mock/daemon.ready")? } catch { std.sys.IoError { .. } => return "" }
+            return "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{}}\n"
+        }
+        "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"applied\":true}}\n"
+    }
+    fn spawn_daemon(exe_path: str, socket_path: str) -> i32 {
+        let _ = try { std.sys.Fs.make_dir_all("/mock")? } catch { std.sys.IoError { .. } => return -5 }
+        let _ = try { std.sys.write_text("/mock/daemon.ready", "$exe_path|$socket_path")? } catch { std.sys.IoError { .. } => return -5 }
+        BP_OK
+    }
+}
+
+/// Mock IPC client that returns an unsupported version/command error envelope.
+layer MockIpcUnsupported: IpcClient {
+    fn request(_socket_path: str, _request_line: str) -> str {
+        "{\"v\":1,\"id\":1,\"ok\":false,\"error\":{\"code\":\"BP_ERR_UNSUPPORTED\",\"msg\":\"unsupported op\"}}\n"
+    }
+    fn spawn_daemon(_exe_path: str, _socket_path: str) -> i32 {
+        BP_ERR_UNSUPPORTED
+    }
+}
+
+test "parse_cli parses v0.1.2 daemon, play, stop, status, metrics, pause, and legacy commands" {
     assert parse_cli([]) is .Gui
     assert parse_cli(["gui"]) is .Gui
     assert parse_cli(["--headless-render", "out.png", "--frames", "10"]) is .Gui
     assert parse_cli(["--version"]) is .Version
     assert parse_cli(["shaders"]) is .Shaders
     assert parse_cli(["monitors"]) is .Monitors
-    assert parse_cli(["stop"]) is .Stop
 
-    match parse_cli(["play", "shader:aurora", "--monitor", "1", "--scale", "fit", "--fps", "30", "--volume", "80", "--unmuted", "--duration", "5", "--no-pause-fullscreen", "--daemon"]) {
+    match parse_cli(["daemon", "--foreground", "--socket", "/tmp/bp.sock", "--duration", "5"]) {
+        .Daemon { args } => {
+            assert args.foreground
+            assert args.socket_path == "/tmp/bp.sock"
+            assert args.duration_sec == 5
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["stop"]) {
+        .Stop { args } => {
+            assert !args.force
+            assert args.socket_path == ""
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["stop", "--force", "--socket", "/tmp/bp.sock"]) {
+        .Stop { args } => {
+            assert args.force
+            assert args.socket_path == "/tmp/bp.sock"
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["status", "--socket", "/tmp/bp.sock"]) {
+        .Status { socket_path } => assert socket_path == "/tmp/bp.sock"
+        _ => assert false
+    }
+
+    match parse_cli(["metrics", "--socket", "/tmp/bp.sock"]) {
+        .Metrics { socket_path } => assert socket_path == "/tmp/bp.sock"
+        _ => assert false
+    }
+
+    match parse_cli(["pause", "on", "--socket", "/tmp/bp.sock"]) {
+        .Pause { paused, socket_path } => {
+            assert paused
+            assert socket_path == "/tmp/bp.sock"
+        }
+        _ => assert false
+    }
+
+    match parse_cli(["pause", "off"]) {
+        .Pause { paused, socket_path } => {
+            assert !paused
+            assert socket_path == ""
+        }
+        _ => assert false
+    }
+
+    assert parse_cli(["pause", "maybe"]) is .Error { .. }
+
+    match parse_cli([
+        "play", "shader:aurora",
+        "--monitor", "1",
+        "--display", "studio-uuid",
+        "--scale", "fit",
+        "--fps", "30",
+        "--render-scale", "0.75",
+        "--volume", "80",
+        "--unmuted",
+        "--duration", "5",
+        "--no-pause-fullscreen",
+        "--daemon",
+        "--socket", "/tmp/test.sock",
+    ]) {
         .Play { args } => {
             assert args.target == "shader:aurora"
             assert args.monitor_idx == 1
+            assert args.display_id == "studio-uuid"
             assert args.scale_mode is .Fit
             assert args.fps_limit == 30
+            assert args.render_scale == 0.75
             assert args.volume == 80
             assert !args.muted
             assert args.duration_sec == 5
             assert !args.pause_fs
             assert args.pause_bat
             assert args.daemon
+            assert args.socket_path == "/tmp/test.sock"
         }
+        _ => assert false
+    }
+
+    match parse_cli(["play", "aurora"]) {
+        .Play { args } => assert args.render_scale == 0.75
+        _ => assert false
+    }
+    // Clamp out-of-range render_scale into 0.5..1.0.
+    match parse_cli(["play", "aurora", "--render-scale", "0.2"]) {
+        .Play { args } => assert args.render_scale == 0.5
+        _ => assert false
+    }
+    match parse_cli(["play", "aurora", "--render-scale", "1.8"]) {
+        .Play { args } => assert args.render_scale == 1.0
         _ => assert false
     }
 
@@ -46,7 +165,112 @@ test "parse_cli parses core commands and flags" {
     }
 }
 
-test "gui state reducer updates filters, settings, and pending actions" {
+test "ipc client auto-spawns daemon, compiles shader MSL+params, and supports set_params and stop" {
+    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock, MockIpcAutoSpawn } {
+        let req = prepare_apply_request(
+            1u64,
+            "shader:aurora",
+            "builtin",
+            .Fill,
+            60,
+            0.75,
+            50,
+            true,
+            true,
+            true,
+        )?
+        assert req.cmd == "apply"
+        assert req.display == "builtin"
+        assert req.render_scale == 0.75
+        assert req.msl.contains("shader_fs")
+        assert req.packed_params.len() >= 16u64
+        assert req.params_json == "{}"
+        let image_req = prepare_apply_request(
+            9u64,
+            "/tmp/a.png",
+            "all",
+            .Fill,
+            60,
+            0.75,
+            50,
+            true,
+            true,
+            true,
+        )?
+        assert image_req.params_json == "{}"
+        assert image_req.packed_params.is_empty()
+        let image_line = try { bloodpaper.core.encode_ipc_request(image_req)? } catch { std.json.Bad { .. } => return }
+        assert image_line.contains("\"params\":{}")
+
+        let resp = ipc_send_with_autospawn("/tmp/bp-test.sock", "/mock/bloodpaper", req)
+        assert resp.ok
+        assert (std.sys.Fs.read_text("/mock/last_socket") ?? "") == "/tmp/bp-test.sock"
+        let sent_apply = std.sys.Fs.read_text("/mock/last_req.json") ?? ""
+        assert sent_apply.contains("\"cmd\":\"apply\"")
+        assert sent_apply.contains("\"msl\":")
+        assert sent_apply.contains("\"packed_params\":")
+        let decoded_apply = bloodpaper.core.decode_ipc_request(std.bytes.of_str(sent_apply.trim()).view_of())?
+        assert decoded_apply.cmd == "apply"
+        assert decoded_apply.packed_params.len() >= 16u64
+
+        let sp = prepare_set_params_request(
+            2u64,
+            "shader:aurora",
+            "builtin",
+            .Fill,
+            30,
+            0.5,
+            50,
+            true,
+            true,
+            true,
+            1.2,
+        )
+        assert sp.cmd == "set_params"
+        assert sp.packed_params.len() >= 16u64
+        let sp_resp = ipc_send_raw("/tmp/bp-test.sock", sp)
+        assert sp_resp.ok
+        let sent_sp = std.sys.Fs.read_text("/mock/last_req.json") ?? ""
+        assert sent_sp.contains("\"cmd\":\"set_params\"")
+        assert sent_sp.contains("\"packed_params\":")
+
+        let stop_resp = ipc_send_raw("/tmp/bp-test.sock", bloodpaper.core.IpcRequest { v: 1u64, id: 3u64, cmd: "stop" })
+        assert stop_resp.ok
+        assert !(std.sys.Fs.exists("/mock/daemon.ready") ?? false)
+    }
+
+    provide { MockIpcUnsupported } {
+        let resp = ipc_send_raw("/tmp/bp-test.sock", bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: "status" })
+        assert !resp.ok
+        assert resp.error_code == "BP_ERR_UNSUPPORTED"
+    }
+}
+
+test "force stop parses daemon lock metadata and handles typed BpErr codes" {
+    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
+        std.sys.Fs.make_dir_all("/lock")?
+        std.sys.write_text("/lock/ok.lock", "{\"v\":1,\"pid\":4242,\"start_us\":1700000000,\"exe\":\"/mock/bloodpaper\"}")?
+        let (rc_ok, msg_ok) = force_stop_from_lock("/lock/ok.lock")
+        assert rc_ok == 0u8
+        assert msg_ok.contains("4242")
+
+        std.sys.write_text("/lock/perm.lock", "{\"v\":1,\"pid\":4244,\"start_us\":1700000000,\"exe\":\"/mock/bloodpaper\"}")?
+        let (rc_perm, msg_perm) = force_stop_from_lock("/lock/perm.lock")
+        assert rc_perm == 1u8
+        assert msg_perm.contains("refused")
+
+        std.sys.write_text("/lock/bad.lock", "not-json")?
+        let (rc_bad, _msg_bad) = force_stop_from_lock("/lock/bad.lock")
+        assert rc_bad == 1u8
+    }
+}
+
+test "gui state reducer updates filters, stable display_id, render_scale, caps, and live actions" {
+    assert item_supported_by_caps(.Shader, BP_CAP_LIVE_SHADERS)
+    assert !item_supported_by_caps(.Shader, BP_CAP_VIDEO_LOOP)
+    assert item_supported_by_caps(.Web, BP_CAP_WEBVIEW)
+    assert !item_supported_by_caps(.Web, BP_CAP_VIDEO_LOOP | BP_CAP_GPU_COMPOSITOR)
+
     let items: Vec<bloodpaper.core.WallpaperItem> = [
         bloodpaper.core.WallpaperItem {
             id: "shader:aurora", title: "Aurora", description: "d", wallpaper_type: .Shader,
@@ -56,19 +280,42 @@ test "gui state reducer updates filters, settings, and pending actions" {
             id: "file:/a.mp4", title: "Clip", description: "d", wallpaper_type: .Video,
             root_dir: "/", entry_path: "/a.mp4", preview_path: "", workshop_id: "", param_count: 0u64, is_builtin: false,
         },
+        bloodpaper.core.WallpaperItem {
+            id: "file:/b.png", title: "Still", description: "d", wallpaper_type: .Image,
+            root_dir: "/", entry_path: "/b.png", preview_path: "/b.png", workshop_id: "", param_count: 0u64, is_builtin: false,
+        },
+    ]
+    let monitors: Vec<bloodpaper.host.MonitorInfo> = [
+        bloodpaper.host.MonitorInfo {
+            index: 0, x: 0, y: 0, width: 1512, height: 982, scale_factor: 2.0, is_primary: true, name: "Built-in", display_id: "uuid-builtin",
+        },
     ]
     let st = GuiState {
         items,
         thumbs: [],
-        monitors: [],
+        monitors,
         cfg: bloodpaper.core.WallpaperConfig {},
+        daemon_running: true,
     }
-    assert filtered_indices(st.items, .All).len() == 2u64
+    assert filtered_indices(st.items, .All).len() == 3u64
     assert filtered_indices(st.items, .Shaders).len() == 1u64
-    assert filtered_indices(st.items, .Local).len() == 1u64
+    assert filtered_indices(st.items, .Local).len() == 2u64
+    assert filtered_indices(st.items, .Images).len() == 1u64
+    assert filtered_indices(st.items, .Videos).len() == 1u64
+    assert filtered_indices_query(st.items, .All, "clip").len() == 1u64
+    assert filtered_indices_query(st.items, .All, "missing").len() == 0u64
 
     assert !gui_apply_msg(mut st, .SetFilter(2u64))
     assert st.selected_idx == 1u64
+    assert !gui_apply_msg(mut st, .SelectDisplayIndex(0))
+    assert st.cfg.display_id == "uuid-builtin"
+    assert !gui_apply_msg(mut st, .SelectDisplayIndex(-1))
+    assert st.cfg.display_id == "all"
+    assert !gui_apply_msg(mut st, .SetRenderScale(0u64))
+    assert st.render_scale == 0.5
+    assert st.pending is .UpdateParams
+    assert !gui_apply_msg(mut st, .StepRenderScale(-5))
+    assert st.render_scale == 0.5
     assert !gui_apply_msg(mut st, .SetScale(2u64))
     assert st.cfg.scale_mode is .Stretch
     assert !gui_apply_msg(mut st, .SetFps(0u64))
@@ -80,55 +327,46 @@ test "gui state reducer updates filters, settings, and pending actions" {
     assert gui_apply_msg(mut st, .Quit)
 }
 
-test "stop outcome maps foreign PID error codes per OS" {
-    assert is_foreign_pid_error(2, -5)
-    assert !is_foreign_pid_error(2, -1)
-    assert is_foreign_pid_error(1, -1)
-    assert !is_foreign_pid_error(1, -5)
-    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
-        save_pid_file("/cfg/daemon.pid", 4245)?
-        match stop_daemon_file("/cfg/daemon.pid")? {
-            .Failed { pid, code } => { assert pid == 4245; assert code == -5 }
-            _ => assert false
-        }
-        assert read_pid_file("/cfg/daemon.pid") == 4245
-    }
+test "gui path helpers and direct mode args stay explicit" {
+    assert gui_clean_path("  \"C:\\Wallpapers\\aurora.png\"  ") == "C:\\Wallpapers\\aurora.png"
+    let .Some(item) = gui_item_from_path("C:\\Wallpapers\\aurora.png") else { return }
+    assert item.wallpaper_type is .Image
+    assert item.title == "aurora"
+    assert item.preview_path == "C:\\Wallpapers\\aurora.png"
+    assert gui_item_matches_active(item, "file:C:/Wallpapers/aurora.png")
+
+    let cfg = bloodpaper.core.WallpaperConfig { monitor_index: 0, scale_mode: .Fit, volume: 40, muted: true }
+    let args = gui_build_direct_args(item, cfg)
+    assert args.len() >= 8u64
+    assert args[0] == "play"
+    assert args[1] == "C:\\Wallpapers\\aurora.png"
+    assert args.contains("--duration")
+    assert args.contains("0")
+    assert args.contains("--monitor")
+    assert args.contains("--scale")
+    assert args.contains("fit")
 }
 
-test "pid file stop outcomes cover success, stale, failure, and no daemon" {
-    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock } {
-        std.sys.Fs.make_dir_all("/cfg")?
-        match stop_daemon_file("/cfg/missing.pid")? {
-            .NoDaemon => {}
-            _ => assert false
-        }
+test "disk thumbnail cache keys by id/version and bounds size" {
+    assert thumb_cache_dir_for(1u8, "/Users/test", "") == "/Users/test/Library/Caches/Bloodpaper/thumbs"
+    let f1 = thumb_cache_filename("shader:aurora", "0.1.2")
+    let f2 = thumb_cache_filename("shader:aurora", "0.1.3")
+    let f3 = thumb_cache_filename("file:/a/b.mp4", "0.1.2")
+    assert f1 != f2
+    assert f1 != f3
+    assert f1.ends_with(".png")
 
-        std.sys.write_text("/cfg/bad.pid", "not-a-pid")?
-        match stop_daemon_file("/cfg/bad.pid")? {
-            .NoDaemon => {}
-            _ => assert false
-        }
-        assert !(std.sys.Fs.exists("/cfg/bad.pid") ?? false)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/thumbs")?
+        std.sys.write_text("/thumbs/a.png", "aaaa")?
+        thumb_cache_record_and_prune("/thumbs", "a.png", 100u64, 2u64, 250u64)
+        std.sys.write_text("/thumbs/b.png", "bbbb")?
+        thumb_cache_record_and_prune("/thumbs", "b.png", 100u64, 2u64, 250u64)
+        std.sys.write_text("/thumbs/c.png", "cccc")?
+        thumb_cache_record_and_prune("/thumbs", "c.png", 100u64, 2u64, 250u64)
 
-        save_pid_file("/cfg/daemon.pid", 4242)?
-        match stop_daemon_file("/cfg/daemon.pid")? {
-            .Stopped { pid } => assert pid == 4242
-            _ => assert false
-        }
-        assert read_pid_file("/cfg/daemon.pid") == 0
-
-        save_pid_file("/cfg/daemon.pid", 4243)?
-        match stop_daemon_file("/cfg/daemon.pid")? {
-            .ForeignPidCleared { pid, code } => { assert pid == 4243; assert code == -1 }
-            _ => assert false
-        }
-        assert read_pid_file("/cfg/daemon.pid") == 0
-
-        save_pid_file("/cfg/daemon.pid", 4244)?
-        match stop_daemon_file("/cfg/daemon.pid")? {
-            .Failed { pid, code } => { assert pid == 4244; assert code == -13 }
-            _ => assert false
-        }
-        assert read_pid_file("/cfg/daemon.pid") == 4244
+        assert !(std.sys.Fs.exists("/thumbs/a.png") ?? false)
+        assert (std.sys.Fs.exists("/thumbs/b.png") ?? false)
+        assert (std.sys.Fs.exists("/thumbs/c.png") ?? false)
     }
 }

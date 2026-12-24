@@ -1,0 +1,199 @@
+namespace bloodpaper.core
+
+/// Pure-Blood bp-ipc v1 wire schema. Transport is provided by the native host.
+pub const IPC_MAX_FRAME_BYTES: u64 = 1048576u64
+pub const IPC_CLIENT_TIMEOUT_MS: u32 = 2000u32
+
+@derive(Eq, Show, std.Json)
+pub struct IpcError {
+    pub code: str
+    pub msg: str
+}
+
+@derive(Eq, Show)
+pub struct IpcRequest {
+    pub v: u64 = 1u64
+    pub id: u64 = 1u64
+    pub cmd: str = "status"
+    pub target: str = ""
+    pub display: str = "all"
+    pub scale: str = "fill"
+    pub fps: i32 = 60
+    pub render_scale: f32 = 0.75
+    pub muted: bool = true
+    pub volume: i32 = 50
+    pub pause_fs: bool = true
+    pub pause_bat: bool = true
+    pub paused: bool = false
+    pub msl: str = ""
+    pub params_json: str = "{}"
+    pub packed_params: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct IpcResponse {
+    pub v: u64 = 1u64
+    pub id: u64 = 1u64
+    pub ok: bool = true
+    pub data_json: str = "{}"
+    pub error_code: str = ""
+    pub error_msg: str = ""
+}
+
+@derive(std.Json)
+struct IpcRequestWire {
+    pub v: u64
+    pub id: u64
+    pub cmd: str
+    pub target: str = ""
+    pub display: str = "all"
+    pub scale: str = "fill"
+    pub fps: i32 = 60
+    pub render_scale: f32 = 0.75
+    pub muted: bool = true
+    pub volume: i32 = 50
+    pub pause_fs: bool = true
+    pub pause_bat: bool = true
+    pub paused: bool = false
+    pub msl: str = ""
+    pub packed_params: Vec<u8> = []
+}
+
+@derive(Copy, std.Json)
+struct IpcResponseWire {
+    pub v: u64
+    pub id: u64
+    pub ok: bool
+}
+
+pub fn ipc_invalid(msg: str) -> IpcError {
+    IpcError { code: "BP_ERR_INVALID_ARG", msg: msg.clone() }
+}
+
+pub fn ipc_unsupported(msg: str) -> IpcError {
+    IpcError { code: "BP_ERR_UNSUPPORTED", msg: msg.clone() }
+}
+
+fn ipc_bad_json() -> IpcError {
+    ipc_invalid("malformed bp-ipc JSON frame")
+}
+
+pub fn validate_ipc_frame(frame: [u8]) -> Option<IpcError> {
+    if frame.len() > IPC_MAX_FRAME_BYTES {
+        return Option<IpcError>.Some(ipc_invalid("bp-ipc frame exceeds 1 MiB"))
+    }
+    if frame.is_empty() {
+        return Option<IpcError>.Some(ipc_invalid("empty bp-ipc frame"))
+    }
+    Option<IpcError>.None
+}
+
+fn ipc_command_known(cmd: str) -> bool {
+    cmd == "apply" || cmd == "set_params" || cmd == "pause" || cmd == "status" || cmd == "metrics" || cmd == "reload_displays" || cmd == "stop"
+}
+
+fn decode_ipc_request_inner(frame: [u8]) -> IpcRequest fails { IpcError, std.json.Bad } {
+    if validate_ipc_frame(frame) is .Some(e) { fail e }
+    let wire = std.json.decode_bytes<IpcRequestWire>(frame)?
+    if wire.v != 1u64 { fail ipc_unsupported("unsupported bp-ipc protocol version") }
+    if !ipc_command_known(wire.cmd) { fail ipc_invalid("unknown bp-ipc command") }
+    if wire.cmd == "apply" && wire.target.is_empty() { fail ipc_invalid("apply requires target") }
+    if wire.render_scale < 0.5 || wire.render_scale > 1.0 { fail ipc_invalid("render_scale must be in 0.5..1.0") }
+    let c = std.json.Cursor.new(frame)
+    let params_field = c.opt_field("params")?
+    let params_json = if params_field is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "{}" }
+    let params_doc = std.json.Doc.parse(params_json)?
+    if !params_doc.root().is_object() { fail ipc_invalid("params must be a JSON object") }
+    IpcRequest {
+        v: wire.v, id: wire.id, cmd: wire.cmd, target: wire.target, display: wire.display,
+        scale: wire.scale, fps: wire.fps, render_scale: wire.render_scale, muted: wire.muted,
+        volume: wire.volume, pause_fs: wire.pause_fs, pause_bat: wire.pause_bat,
+        paused: wire.paused, msl: wire.msl, params_json, packed_params: wire.packed_params,
+    }
+}
+
+fn decode_ipc_response_inner(frame: [u8]) -> IpcResponse fails { IpcError, std.json.Bad } {
+    if validate_ipc_frame(frame) is .Some(e) { fail e }
+    let wire = std.json.decode_bytes<IpcResponseWire>(frame)?
+    if wire.v != 1u64 { fail ipc_unsupported("unsupported bp-ipc protocol version") }
+    let c = std.json.Cursor.new(frame)
+    let data_field = c.opt_field("data")?
+    let data_json = if data_field is .Some(d) { std.text.from_utf8_lossy(d.raw()?) } else { "{}" }
+    let error_field = c.opt_field("error")?
+    let error_code = if error_field is .Some(e) { e.str_or("code", "BP_ERR_INTERNAL")? } else { "" }
+    let error_msg = if error_field is .Some(e) { e.str_or("msg", "")? } else { "" }
+    if !wire.ok && error_code.is_empty() { fail ipc_bad_json() }
+    IpcResponse { v: wire.v, id: wire.id, ok: wire.ok, data_json, error_code, error_msg }
+}
+
+/// Decode one NDJSON frame without its trailing newline.
+pub fn decode_ipc_request(frame: [u8]) -> IpcRequest fails { IpcError } {
+    try { decode_ipc_request_inner(frame)? } catch {
+        IpcError { code, msg } => fail IpcError { code: code.clone(), msg: msg.clone() }
+        std.json.Bad { .. } => fail ipc_bad_json()
+    }
+}
+
+/// Decode a response envelope. Data stays as raw JSON for command-specific callers.
+pub fn decode_ipc_response(frame: [u8]) -> IpcResponse fails { IpcError } {
+    try { decode_ipc_response_inner(frame)? } catch {
+        IpcError { code, msg } => fail IpcError { code: code.clone(), msg: msg.clone() }
+        std.json.Bad { .. } => fail ipc_bad_json()
+    }
+}
+
+/// Encode one request. `params_json` must already be a valid JSON object.
+pub fn encode_ipc_request(r: IpcRequest) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("v", r.v)
+    w.field_u64("id", r.id)
+    w.field_str("cmd", r.cmd)
+    if !r.target.is_empty() { w.field_str("target", r.target) }
+    w.field_str("display", r.display)
+    w.field_str("scale", r.scale)
+    w.field_i64("fps", r.fps.to_i64())
+    w.field_f32("render_scale", r.render_scale)
+    w.field_bool("muted", r.muted)
+    w.field_i64("volume", r.volume.to_i64())
+    w.field_bool("pause_fs", r.pause_fs)
+    w.field_bool("pause_bat", r.pause_bat)
+    w.field_bool("paused", r.paused)
+    if !r.msl.is_empty() { w.field_str("msl", r.msl) }
+    w.field_raw("params", r.params_json)?
+    w.field("packed_params", r.packed_params)
+    w.end_object()
+    w.finish()
+}
+
+pub fn ipc_success(id: u64, data_json: str) -> IpcResponse {
+    IpcResponse { id, ok: true, data_json: data_json.clone() }
+}
+
+pub fn ipc_failure(id: u64, code: str, msg: str) -> IpcResponse {
+    IpcResponse { id, ok: false, error_code: code.clone(), error_msg: msg.clone() }
+}
+
+/// Encode one response envelope. `data_json` must already be valid JSON.
+pub fn encode_ipc_response(r: IpcResponse) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("v", r.v)
+    w.field_u64("id", r.id)
+    w.field_bool("ok", r.ok)
+    if r.ok {
+        w.field_raw("data", r.data_json)?
+    } else {
+        let err = IpcError { code: r.error_code.clone(), msg: r.error_msg.clone() }
+        w.field("error", err)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Append the NDJSON terminator to an already encoded frame.
+pub fn ipc_frame(json: str) -> str {
+    let out = json.clone()
+    out.push("\n")
+    out
+}

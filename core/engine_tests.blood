@@ -11,6 +11,12 @@ test "all 12 library shaders load and emit MSL 3.x" {
     }
 }
 
+test "live speed helper changes packed shader uniforms" {
+    let normal = compile_library_shader_msl("aurora")?
+    let fast = compile_library_shader_msl_with_speed("aurora", 1.5)?
+    assert normal.params_bytes != fast.params_bytes
+}
+
 test "shader thumbnail renders non-empty non-black RGBA8" {
     let px = render_shader_thumbnail("aurora", 64u64, 36u64, 1.5)?
     assert px.len() == 64u64 * 36u64 * 4u64
@@ -29,8 +35,10 @@ test "config JSON roundtrip and pause policy" {
         let cfg = WallpaperConfig {
             active_id: "shader:liquid_metal",
             monitor_index: 0,
+            display_id: "builtin",
             scale_mode: .Fit,
             fps_limit: 30,
+            render_scale: 0.75,
             volume: 25,
             muted: false,
             pause_on_fullscreen: true,
@@ -41,19 +49,35 @@ test "config JSON roundtrip and pause policy" {
         let loaded = load_config("/cfg/bloodpaper/config.json")
         assert loaded.active_id == "shader:liquid_metal"
         assert loaded.monitor_index == 0
+        assert loaded.display_id == "builtin"
         assert loaded.scale_mode is .Fit
         assert loaded.fps_limit == 30
+        assert loaded.render_scale == 0.75
         assert !loaded.muted
         assert loaded.custom_dirs.len() == 1u64
     }
 
     let c = WallpaperConfig {}
+    assert c.render_scale == 0.75
     assert !should_pause(c, false, false, false)
     assert should_pause(c, true, false, false)
     assert should_pause(c, false, true, false)
     assert should_pause(c, false, false, true)
     let c2 = WallpaperConfig { pause_on_fullscreen: false, pause_on_battery: false }
     assert !should_pause(c2, true, true, true)
+}
+
+test "legacy monitor index migrates to stable display id" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/old.json", "{\"active_id\":\"shader:aurora\",\"monitor_index\":1,\"fps_limit\":30}")?
+        let old = load_config("/old.json")
+        assert old.monitor_index == 1
+        assert old.display_id == "all"
+        let migrated = migrate_config_display(old, ["builtin", "studio"])
+        assert migrated.display_id == "studio"
+        let explicit = WallpaperConfig { monitor_index: 1, display_id: "all" }
+        assert migrate_config_display(explicit, ["builtin", "studio"]).display_id == "studio"
+    }
 }
 
 test "composite_scene_rgba blends layer over clear color" {

@@ -1,0 +1,161 @@
+#ifndef BLOODPAPER_MAC_INTERNAL_H
+#define BLOODPAPER_MAC_INTERNAL_H
+
+#if !__has_feature(objc_arc)
+#error "macOS native sources require -fobjc-arc"
+#endif
+
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <ImageIO/ImageIO.h>
+#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAMetalDisplayLink.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <WebKit/WebKit.h>
+
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "bp_host.h"
+
+#define BP_IPC_TIMEOUT_MS 2000
+
+// 32-byte Frame uniform layout matching pkg/shader (`[[buffer(0)]]`).
+typedef struct BpShaderFrame {
+    float res_x;
+    float res_y;
+    float time;
+    float dpr;
+    float ptr_x;
+    float ptr_y;
+    float seed;
+    float pad;
+} BpShaderFrame;
+
+_Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 32-byte Frame");
+
+@interface BpWallpaperWindow : NSWindow
+@property (nonatomic, copy) NSString *bpDisplayId;
+@property (nonatomic, assign) BOOL bpEverVisible;
+@end
+
+@class BpMetalRenderer;
+@class BpMediaRenderer;
+@class BpIpcServer;
+
+// Persistent daemon state owned exclusively on [DAEMON-MAIN-THREAD].
+@interface BpDaemonState : NSObject
+@property (nonatomic, strong) NSMutableDictionary<NSString *, BpWallpaperWindow *> *windowsByDisplay;
+@property (nonatomic, strong) NSMutableArray<BpWallpaperWindow *> *retiredWindows;
+@property (nonatomic, strong) BpMetalRenderer *metalRenderer;
+@property (nonatomic, strong) BpMediaRenderer *mediaRenderer;
+@property (nonatomic, assign) int32_t mode;
+@property (nonatomic, copy) NSString *activeTarget;
+@property (nonatomic, copy) NSString *targetDisplay;
+@property (nonatomic, copy) NSString *activeMsl;
+@property (nonatomic, strong) NSData *activeParams;
+@property (nonatomic, strong) NSDictionary *activeParamsMap;
+@property (nonatomic, copy) NSString *activeWebProps;
+@property (nonatomic, assign) int32_t scaleMode;
+@property (nonatomic, assign) int32_t fpsLimit;
+@property (nonatomic, assign) float renderScale;
+@property (nonatomic, assign) int32_t volume;
+@property (nonatomic, assign) BOOL muted;
+@property (nonatomic, assign) BOOL pauseFs;
+@property (nonatomic, assign) BOOL pauseBat;
+@property (nonatomic, assign) BOOL manualPaused;
+@property (nonatomic, assign) BOOL systemSleeping;
+@property (nonatomic, assign) uint64_t startTimeNs;
+@property (nonatomic, assign) uint32_t lastSwitchMs;
+@property (nonatomic, assign) BOOL stopping;
+@end
+
+// bp_mac_query.m
+BpErr bp_mac_errno_to_err(int err_num);
+const char *bp_mac_err_code_str(BpErr err);
+void bp_mac_copy_cstr(char *dst, size_t cap, const char *src);
+uint64_t bp_mac_monotonic_ns(void);
+uint64_t bp_mac_current_rss_bytes(void);
+NSString *bp_mac_screen_display_id(NSScreen *screen);
+bool bp_mac_screen_has_fullscreen_window(NSScreen *screen);
+bool bp_mac_is_on_battery_only(void);
+bool bp_mac_is_low_power_mode(void);
+bool bp_mac_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height, const char *out_path);
+
+// bp_mac_process.m
+int64_t bp_mac_proc_start_time_us(pid_t pid);
+bool bp_mac_canonical_self_exe(char *out, size_t cap);
+
+// bp_mac_ipc.m & bp_mac_ipc_client.m
+NSString *bp_mac_default_socket_path(void);
+NSString *bp_mac_resolve_socket_path(const char *socket_path);
+NSString *bp_mac_default_lock_path(void);
+bool bp_mac_write_all_bounded(int fd, const uint8_t *buf, size_t len, uint64_t deadline_ns);
+BpErr bp_mac_lock_acquire(NSString *socket_path, int *out_fd);
+void bp_mac_lock_release(int fd);
+BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *state, BpErr *out_err);
+void bp_mac_ipc_server_stop(BpIpcServer *server);
+
+// bp_mac_metal_pso.m & bp_mac_metal.m
+MTLCompileOptions *bp_mac_mtl_compile_options(void);
+id<MTLRenderPipelineState> bp_mac_compile_pso(
+    id<MTLDevice> device, NSString *msl_src, MTLPixelFormat pixel_format, BpErr *out_err
+);
+BpMetalRenderer *bp_mac_metal_attach(
+    NSArray<BpWallpaperWindow *> *windows, NSString *msl_src, NSData *params,
+    int32_t fps_limit, float render_scale, BpErr *out_err
+);
+void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params);
+void bp_mac_metal_set_fps(BpMetalRenderer *renderer, int32_t fps_limit);
+void bp_mac_metal_set_display_paused(BpMetalRenderer *renderer, NSString *display_id, bool paused);
+void bp_mac_metal_set_global_paused(BpMetalRenderer *renderer, bool paused);
+void bp_mac_metal_resize(BpMetalRenderer *renderer, float render_scale);
+void bp_mac_metal_metrics(BpMetalRenderer *renderer, uint64_t *out_frames, uint32_t *out_gpu_us);
+void bp_mac_metal_teardown(BpMetalRenderer *renderer);
+
+// bp_mac_media.m
+BpMediaRenderer *bp_mac_media_attach_video(
+    NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode,
+    int32_t volume, bool muted, BpErr *out_err
+);
+BpMediaRenderer *bp_mac_media_attach_web(
+    NSArray<BpWallpaperWindow *> *windows, NSString *url_or_path, NSString *props_json, BpErr *out_err
+);
+BpMediaRenderer *bp_mac_media_attach_rgba(
+    NSArray<BpWallpaperWindow *> *windows, const uint8_t *rgba, size_t rgba_len,
+    int32_t width, int32_t height, int32_t scale_mode, BpErr *out_err
+);
+BpMediaRenderer *bp_mac_media_attach_image_file(
+    NSArray<BpWallpaperWindow *> *windows, NSString *path, int32_t scale_mode, BpErr *out_err
+);
+void bp_mac_media_set_audio(BpMediaRenderer *renderer, int32_t volume, bool muted);
+void bp_mac_media_set_web_props(BpMediaRenderer *renderer, NSString *props_json);
+void bp_mac_media_set_display_paused(BpMediaRenderer *renderer, NSString *display_id, bool paused);
+void bp_mac_media_set_global_paused(BpMediaRenderer *renderer, bool paused);
+void bp_mac_media_teardown(BpMediaRenderer *renderer);
+
+// bp_mac_daemon.m & bp_mac_daemon_cmd.m
+void bp_mac_setup_app(void);
+BpWallpaperWindow *bp_mac_create_desktop_window(NSScreen *screen, NSString *display_id);
+NSArray<NSScreen *> *bp_mac_target_screens_by_index(int32_t monitor_idx);
+NSArray<NSScreen *> *bp_mac_target_screens_by_id(NSString *display_id);
+void bp_mac_post_stop_event(void);
+void bp_mac_install_exit_handlers(int32_t duration_sec, NSMutableArray *retain_bag);
+void bp_mac_cleanup_exit_handlers(NSMutableArray *retain_bag);
+NSArray<BpWallpaperWindow *> *bp_mac_daemon_sync_windows(BpDaemonState *state, NSString *target_display, BOOL *out_topology_changed);
+void bp_mac_daemon_refresh_pause(BpDaemonState *state);
+void bp_mac_daemon_close_retired_windows(BpDaemonState *state);
+BpErr bp_mac_daemon_apply_current(BpDaemonState *state);
+NSString *bp_mac_mode_name(int32_t mode);
+NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data);
+
+#endif // BLOODPAPER_MAC_INTERNAL_H

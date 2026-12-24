@@ -1,0 +1,178 @@
+#include "bp_mac_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+MTLCompileOptions *bp_mac_mtl_compile_options(void) {
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
+
+static uint64_t bp_fnv1a64(uint64_t seed, const void *data, size_t len) {
+    uint64_t h = seed;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static NSURL *bp_mac_pso_cache_url(id<MTLDevice> device, NSString *msl_src, MTLPixelFormat fmt) {
+    NSString *home = NSHomeDirectory() ?: @"/tmp";
+    NSString *dir = [home stringByAppendingPathComponent:@"Library/Caches/Bloodpaper/pso"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:@{ NSFilePosixPermissions : @(0700) }
+                                                    error:NULL];
+    const char *devName = device.name.UTF8String ?: "metal";
+    const char *srcUtf8 = msl_src.UTF8String ?: "";
+    const char *osVersion = NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String ?: "unknown";
+    uint32_t fmtTag = (uint32_t)fmt;
+    uint64_t h1 = bp_fnv1a64(14695981039346656037ULL, devName, strlen(devName));
+    h1 = bp_fnv1a64(h1, osVersion, strlen(osVersion));
+    h1 = bp_fnv1a64(h1, &fmtTag, sizeof(fmtTag));
+    h1 = bp_fnv1a64(h1, srcUtf8, strlen(srcUtf8));
+    uint64_t h2 = bp_fnv1a64(0x9e3779b97f4a7c15ULL, srcUtf8, strlen(srcUtf8));
+    h2 = bp_fnv1a64(h2, devName, strlen(devName));
+    h2 = bp_fnv1a64(h2, osVersion, strlen(osVersion));
+    NSString *fname = [NSString stringWithFormat:@"pso_%016llx%016llx.bin", h1, h2];
+    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:fname]];
+}
+
+id<MTLRenderPipelineState> bp_mac_compile_pso(
+    id<MTLDevice> device, NSString *msl_src, MTLPixelFormat pixel_format, BpErr *out_err
+) {
+    if (out_err) *out_err = BP_OK;
+    if (!device || msl_src.length == 0) {
+        if (out_err) *out_err = BP_ERR_INVALID_ARG;
+        return nil;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:msl_src options:bp_mac_mtl_compile_options() error:&err];
+    if (!lib) {
+        fprintf(stderr, "bloodpaper: MSL compile error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
+        if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
+        return nil;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"shader_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"shader_fs"];
+    if (!vs || !fs) {
+        fprintf(stderr, "bloodpaper: missing shader_vs or shader_fs entry points\n");
+        if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor *pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+    pdesc.vertexFunction = vs;
+    pdesc.fragmentFunction = fs;
+    pdesc.colorAttachments[0].pixelFormat = pixel_format;
+
+    NSURL *cacheURL = bp_mac_pso_cache_url(device, msl_src, pixel_format);
+    BOOL cacheHit = NO;
+    if (cacheURL && [[NSFileManager defaultManager] fileExistsAtPath:cacheURL.path]) {
+        MTLBinaryArchiveDescriptor *bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        bdesc.url = cacheURL;
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:bdesc error:NULL];
+        if (archive) {
+            pdesc.binaryArchives = @[ archive ];
+            cacheHit = YES;
+        }
+    }
+
+    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:pdesc error:&err];
+    if (!pso && cacheHit) {
+        pdesc.binaryArchives = nil;
+        err = nil;
+        pso = [device newRenderPipelineStateWithDescriptor:pdesc error:&err];
+        cacheHit = NO;
+    }
+    if (!pso) {
+        fprintf(stderr, "bloodpaper: Metal pipeline error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
+        if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
+        return nil;
+    }
+
+    if (!cacheHit && cacheURL) {
+        MTLBinaryArchiveDescriptor *wdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        wdesc.url = nil;
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:wdesc error:NULL];
+        if (archive && [archive addRenderPipelineFunctionsWithDescriptor:pdesc error:NULL]) {
+            NSString *tmpPath = [cacheURL.path stringByAppendingFormat:@".tmp.%d", (int)getpid()];
+            NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+            if ([archive serializeToURL:tmpURL error:NULL]) {
+                (void)rename(tmpPath.UTF8String, cacheURL.path.UTF8String);
+            } else {
+                (void)unlink(tmpPath.UTF8String);
+            }
+        }
+    }
+    return pso;
+}
+
+BpErr bp_host_render_shader_png(
+    const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
+    int32_t width, int32_t height, float time_sec, const char *out_png_path
+) {
+    if (!msl_src || msl_len == 0 || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return BP_ERR_UNSUPPORTED;
+        NSString *source = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
+        if (!source) return BP_ERR_INVALID_ARG;
+        BpErr cerr = BP_OK;
+        id<MTLRenderPipelineState> pso = bp_mac_compile_pso(device, source, MTLPixelFormatRGBA8Unorm, &cerr);
+        if (!pso) return cerr;
+
+        MTLTextureDescriptor *tdesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:(NSUInteger)width
+                                                                                        height:(NSUInteger)height
+                                                                                     mipmapped:NO];
+        tdesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        tdesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:tdesc];
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!tex || !queue) return BP_ERR_DEVICE_LOST;
+
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        BpShaderFrame frame = { (float)width, (float)height, time_sec, 1.0f, 0.5f, 0.5f, 0.0f, 0.0f };
+        [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
+        [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
+        uint8_t zero_params[16] = {0};
+        const void *pbytes = (params && params_len > 0) ? (const void *)params : (const void *)zero_params;
+        NSUInteger plen = (params && params_len > 0) ? (NSUInteger)params_len : sizeof(zero_params);
+        [enc setFragmentBytes:pbytes length:plen atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return BP_ERR_DEVICE_LOST;
+
+        size_t row_bytes = (size_t)width * 4u;
+        uint8_t *rgba = (uint8_t *)malloc(row_bytes * (size_t)height);
+        if (!rgba) return BP_ERR_INTERNAL;
+        [tex getBytes:rgba bytesPerRow:row_bytes
+           fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)width, (NSUInteger)height) mipmapLevel:0];
+        bool ok = bp_mac_write_png_rgba(rgba, width, height, out_png_path);
+        free(rgba);
+        return ok ? BP_OK : BP_ERR_IO;
+    }
+}

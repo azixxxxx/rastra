@@ -29,8 +29,10 @@ pub fn scale_mode_from_str(s: str) -> ScaleMode {
 pub struct WallpaperConfig {
     pub active_id: str = "shader:aurora"
     pub monitor_index: i32 = -1
+    pub display_id: str = "all"
     pub scale_mode: ScaleMode = .Fill
     pub fps_limit: i32 = 60
+    pub render_scale: f32 = 0.75
     pub volume: i32 = 50
     pub muted: bool = true
     pub pause_on_fullscreen: bool = true
@@ -68,6 +70,19 @@ pub fn pid_path_for(os_tag: u8, home: str, appdata: str) -> str {
         return std.path.join(home, "AppData\\Roaming\\Bloodpaper\\daemon.pid")
     }
     std.path.join(home, ".config/bloodpaper/daemon.pid")
+}
+
+/// Resolve a legacy monitor index against the current stable display IDs.
+/// New configs already carrying a non-default display_id are left unchanged.
+pub fn migrate_config_display(cfg: WallpaperConfig, display_ids: Vec<str>) -> WallpaperConfig {
+    let out = cfg.clone()
+    if out.display_id == "all" && out.monitor_index >= 0 {
+        let idx = out.monitor_index.to_u64()
+        if idx < display_ids.len() {
+            out.display_id = display_ids[idx].clone()
+        }
+    }
+    move out
 }
 
 /// Load `WallpaperConfig` from disk, returning defaults if missing or invalid.
@@ -140,10 +155,54 @@ pub fn compile_library_shader_msl(id: str) -> MetalShaderPayload fails { shader.
     }
 }
 
+/// Compile a built-in shader while scaling controls named `speed` / `time_scale`.
+pub fn compile_library_shader_msl_with_speed(id: str, speed: f32) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load(id)?
+    let vals = shader.default_values(sh.schema)
+    for i in 0..vals.len() {
+        let pname = bloodpaper.core.ascii_lower(sh.schema.params[i].name)
+        if pname.contains("speed") || pname.contains("time_scale") {
+            vals[i].f0 = vals[i].f0 * std.num.clamp(speed, 0.25, 2.0)
+        }
+    }
+    let msl = sh.msl()?
+    let params_bytes = shader.pack_params(sh.schema, vals.view_of())
+    MetalShaderPayload {
+        id: id.clone(),
+        name: sh.schema.meta.name.clone(),
+        about: sh.schema.meta.about.clone(),
+        param_count: sh.schema.params.len(),
+        msl,
+        params_bytes,
+    }
+}
+
 /// Load a custom `.wgsl` file source and emit its MSL 3.x code + packed default uniform bytes.
 pub fn compile_custom_shader_msl(id: str, source: str) -> MetalShaderPayload fails { shader.Error } {
     let sh = shader.load_source(id, source)?
     let vals = shader.default_values(sh.schema)
+    let msl = sh.msl()?
+    let params_bytes = shader.pack_params(sh.schema, vals.view_of())
+    MetalShaderPayload {
+        id: id.clone(),
+        name: sh.schema.meta.name.clone(),
+        about: sh.schema.meta.about.clone(),
+        param_count: sh.schema.params.len(),
+        msl,
+        params_bytes,
+    }
+}
+
+/// Compile a custom shader with scaled speed controls for live `set_params`.
+pub fn compile_custom_shader_msl_with_speed(id: str, source: str, speed: f32) -> MetalShaderPayload fails { shader.Error } {
+    let sh = shader.load_source(id, source)?
+    let vals = shader.default_values(sh.schema)
+    for i in 0..vals.len() {
+        let pname = bloodpaper.core.ascii_lower(sh.schema.params[i].name)
+        if pname.contains("speed") || pname.contains("time_scale") {
+            vals[i].f0 = vals[i].f0 * std.num.clamp(speed, 0.25, 2.0)
+        }
+    }
     let msl = sh.msl()?
     let params_bytes = shader.pack_params(sh.schema, vals.view_of())
     MetalShaderPayload {
