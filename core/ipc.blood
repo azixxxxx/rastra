@@ -15,6 +15,7 @@ pub struct IpcRequest {
     pub v: u64 = 1u64
     pub id: u64 = 1u64
     pub cmd: str = "status"
+    pub mode: str = ""
     pub target: str = ""
     pub display: str = "all"
     pub scale: str = "fill"
@@ -50,6 +51,7 @@ struct IpcRequestWire {
     pub v: u64
     pub id: u64
     pub cmd: str
+    pub mode: str = ""
     pub target: str = ""
     pub display: str = "all"
     pub scale: str = "fill"
@@ -118,7 +120,7 @@ fn decode_ipc_request_inner(frame: [u8]) -> IpcRequest fails { IpcError, std.jso
     let fx_doc = std.json.Doc.parse(fx_json)?
     if !fx_doc.root().is_object() { fail ipc_invalid("fx must be a JSON object") }
     IpcRequest {
-        v: wire.v, id: wire.id, cmd: wire.cmd, target: wire.target, display: wire.display,
+        v: wire.v, id: wire.id, cmd: wire.cmd, mode: wire.mode, target: wire.target, display: wire.display,
         scale: wire.scale, fps: wire.fps, render_scale: wire.render_scale, muted: wire.muted,
         volume: wire.volume, pause_fs: wire.pause_fs, pause_bat: wire.pause_bat,
         paused: wire.paused, msl: wire.msl, hlsl: wire.hlsl, params_json, packed_params: wire.packed_params,
@@ -163,6 +165,7 @@ pub fn encode_ipc_request(r: IpcRequest) -> str fails { std.json.Bad } {
     w.field_u64("v", r.v)
     w.field_u64("id", r.id)
     w.field_str("cmd", r.cmd)
+    if !r.mode.is_empty() { w.field_str("mode", r.mode) }
     if !r.target.is_empty() { w.field_str("target", r.target) }
     w.field_str("display", r.display)
     w.field_str("scale", r.scale)
