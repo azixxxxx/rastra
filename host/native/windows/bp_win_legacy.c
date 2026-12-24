@@ -55,7 +55,7 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
         if (mode == BP_MODE_SHADER && display->shader) err = bp_win_shader_draw(display->shader, time_sec);
         else if (mode == BP_MODE_VIDEO && display->media) {
             bp_win_media_on_tick(display->media);
-            err = bp_win_media_draw(display->media);
+            err = bp_win_media_draw(display->media, time_sec, NULL);
         } else if (mode == BP_MODE_IMAGE) err = bp_win_image_draw(display);
         if (err == BP_OK && mode != BP_MODE_VIDEO) err = bp_win_display_present(display);
         time_sec = (float)((now - started) / 1000000.0);
