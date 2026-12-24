@@ -40,7 +40,7 @@ Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, 
 - **Windows (`core/shader_hlsl.blood`, v0.1.3 emitter + L2-1B D3D11 host, see [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
   - Emitter validates with `shader.load_source`/`shader.load` + `sh.msl()`, emits **HLSL SM 5.0** with `cbuffer Frame : register(b0)` (32 bytes) and `cbuffer Params : register(b1)` with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte; entry points `shader_vs` (`vs_5_0`) / `shader_fs` (`ps_5_0`) use top-left `SV_Position` with no UV Y-flip versus Metal.
   - `pkg/shader` `v0.0.19` accepts only scalar/vector types (no matrices), so the matrix row/column-major golden test currently asserts that matrix sources are rejected by the front-end; revisit when matrices enter the subset.
-  - Windows host still compiles HLSL via inbox `d3dcompiler_47.dll` and caches DXBC blobs on disk by `sh.key` (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`) in L2-1B; until caps land, Windows shader playback keeps the CPU fallback.
+  - Windows host compiles emitted HLSL SM 5.0 via inbox `d3dcompiler_47.dll`, caches DXBC blobs on disk (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`), and exposes `BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU` (with automatic D3D11 WARP fallback on headless CI runners).
   - Golden tests cover `pack_params` alignment, negative `%`/`mod`, UV orientation, all 12 built-in shaders, IPC `hlsl` JSON compatibility, and an **AST canary test** pinning `sh.prog` shape to Blood `0.0.19`.
 
 ## ASCII Magic-Style GPU Effects Studio `(planned v0.4, ADR-0004)`

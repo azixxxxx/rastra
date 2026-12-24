@@ -12,11 +12,21 @@ static const wchar_t *BP_DISPLAY_CLASS = L"BloodpaperDisplayHost";
 
 static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (daemon && msg == g_taskbar_created) {
+    if (daemon && daemon->ipc_wake_msg && msg == daemon->ipc_wake_msg) {
+        BpWinIpcCall *call = (BpWinIpcCall *)lp;
+        if (call) {
+            call->result = bp_win_daemon_handle_request(daemon, call->line, call->line_len,
+                call->response, call->response_cap, &call->response_len);
+        }
+        return 1;
+    }
+    if (daemon && g_taskbar_created && msg == g_taskbar_created) {
+        daemon->need_reattach = true;
         SetEvent(daemon->wake_event);
         return 0;
     }
     if (daemon && msg == WM_DISPLAYCHANGE) {
+        daemon->need_sync = true;
         SetEvent(daemon->wake_event);
         return 0;
     }
@@ -109,6 +119,7 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
 }
 
 static void bp_win_release_graphics(BpWinDisplay *display) {
+    if (display->context) ID3D11DeviceContext_OMSetRenderTargets(display->context, 0, NULL, NULL);
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     if (display->rasterizer) ID3D11RasterizerState_Release(display->rasterizer);
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);
@@ -121,13 +132,20 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->context) ID3D11DeviceContext_ClearState(display->context);
     if (display->context) ID3D11DeviceContext_Release(display->context);
     if (display->device) ID3D11Device_Release(display->device);
-    display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL; display->image = NULL; display->sampler = NULL;
-    display->visual = NULL; display->dcomp_target = NULL; display->dcomp = NULL;
-    display->swapchain = NULL; display->context = NULL; display->device = NULL;
+    display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
+    display->image = NULL; display->sampler = NULL; display->visual = NULL;
+    display->dcomp_target = NULL; display->dcomp = NULL; display->swapchain = NULL;
+    display->context = NULL; display->device = NULL;
+}
+
+void bp_win_display_bind_swapchain_root(BpWinDisplay *display) {
+    if (!display || !display->dcomp_target || !display->visual || !display->dcomp) return;
+    IDCompositionTarget_SetRoot(display->dcomp_target, display->visual);
+    IDCompositionDevice_Commit(display->dcomp);
 }
 
 BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
-    if (!display || !display->swapchain) return BP_ERR_INVALID_ARG;
+    if (!display || !display->swapchain || !display->context) return BP_ERR_INVALID_ARG;
     if (render_scale < 0.5f) render_scale = 0.5f;
     if (render_scale > 1.0f) render_scale = 1.0f;
     display->render_scale = render_scale;
@@ -136,38 +154,48 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
     if (!display->width || !display->height) return BP_ERR_INVALID_ARG;
     SetWindowPos(display->hwnd, NULL, 0, 0, display->monitor.width, display->monitor.height,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ID3D11DeviceContext_OMSetRenderTargets(display->context, 0, NULL, NULL);
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     display->rtv = NULL;
     HRESULT hr = IDXGISwapChain_ResizeBuffers(display->swapchain, 0, display->width, display->height,
         DXGI_FORMAT_UNKNOWN, 0);
-    if (FAILED(hr)) return BP_ERR_DEVICE_LOST;
+    if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) display->device_lost = true;
+        return BP_ERR_DEVICE_LOST;
+    }
     ID3D11Texture2D *back = NULL;
     hr = IDXGISwapChain_GetBuffer(display->swapchain, 0, &IID_ID3D11Texture2D, (void **)&back);
     if (SUCCEEDED(hr)) {
         hr = ID3D11Device_CreateRenderTargetView(display->device, (ID3D11Resource *)back, NULL, &display->rtv);
         ID3D11Texture2D_Release(back);
     }
+    if (SUCCEEDED(hr) && display->visual && display->dcomp) {
+        BpD2DMatrix3x2 mat = {
+            .m11 = (float)display->monitor.width / (float)display->width,
+            .m22 = (float)display->monitor.height / (float)display->height,
+        };
+        IDCompositionVisual_SetTransform(display->visual, &mat);
+        IDCompositionDevice_Commit(display->dcomp);
+    }
+    if (SUCCEEDED(hr) && display->media) bp_win_media_update_layout(display->media, display->scale_mode);
+    display->image_dirty = true;
     return SUCCEEDED(hr) ? BP_OK : BP_ERR_DEVICE_LOST;
 }
 
 bool bp_win_display_recover(BpWinDisplay *display) {
-    if (!display || !display->hwnd) return false;
+    if (!display || !display->hwnd || !IsWindow(display->hwnd)) return false;
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     bp_win_image_clear(display);
     bp_win_release_graphics(display);
     display->device_lost = false;
-    HRESULT hr = bp_win_create_graphics(display);
-    if (FAILED(hr)) return false;
+    if (FAILED(bp_win_create_graphics(display))) return false;
     return bp_win_display_resize(display, display->render_scale) == BP_OK;
 }
 
 BpErr bp_win_display_present(BpWinDisplay *display) {
     if (!display || !display->swapchain) return BP_ERR_INVALID_ARG;
-    if (display->device_lost) {
-        if (!bp_win_display_recover(display)) return BP_ERR_DEVICE_LOST;
-        return BP_ERR_DEVICE_LOST;
-    }
+    if (display->device_lost) return BP_ERR_DEVICE_LOST;
     HRESULT hr = IDXGISwapChain_Present(display->swapchain, 1, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         display->device_lost = true;
@@ -193,7 +221,9 @@ static bool bp_win_attach(HWND hwnd, const BpMonitorInfo *monitor) {
     if (raised) {
         HWND worker = FindWindowExW(progman, NULL, L"WorkerW", NULL);
         SetParent(hwnd, progman);
-        SetWindowPos(hwnd, defview, 0, 0, monitor->width, monitor->height,
+        POINT pt = { monitor->x, monitor->y };
+        ScreenToClient(progman, &pt);
+        SetWindowPos(hwnd, defview, pt.x, pt.y, monitor->width, monitor->height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if (worker) SetWindowPos(worker, hwnd, 0, 0, 0, 0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -203,13 +233,15 @@ static bool bp_win_attach(HWND hwnd, const BpMonitorInfo *monitor) {
     EnumWindows(bp_win_find_worker, (LPARAM)&worker);
     if (worker) parent = worker;
     SetParent(hwnd, parent);
-    SetWindowPos(hwnd, NULL, 0, 0, monitor->width, monitor->height,
+    POINT pt = { monitor->x, monitor->y };
+    ScreenToClient(parent, &pt);
+    SetWindowPos(hwnd, NULL, pt.x, pt.y, monitor->width, monitor->height,
         SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
     return true;
 }
 
 bool bp_win_display_attach_desktop(BpWinDisplay *display) {
-    return display && display->hwnd && bp_win_attach(display->hwnd, &display->monitor);
+    return display && display->hwnd && IsWindow(display->hwnd) && bp_win_attach(display->hwnd, &display->monitor);
 }
 
 LRESULT CALLBACK bp_win_display_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -246,8 +278,7 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
     if (!display->hwnd) return BP_ERR_IO;
     SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, (LONG_PTR)display);
     SetLayeredWindowAttributes(display->hwnd, 0, 255, LWA_ALPHA);
-    HRESULT graphics_hr = bp_win_create_graphics(display);
-    if (FAILED(graphics_hr)) { bp_win_display_destroy(display); return BP_ERR_DEVICE_LOST; }
+    if (FAILED(bp_win_create_graphics(display))) { bp_win_display_destroy(display); return BP_ERR_DEVICE_LOST; }
     BpErr rc = bp_win_display_resize(display, display->render_scale);
     if (rc != BP_OK) { bp_win_display_destroy(display); return rc; }
     bp_win_display_attach_desktop(display);
@@ -260,6 +291,6 @@ void bp_win_display_destroy(BpWinDisplay *display) {
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     bp_win_image_clear(display);
     bp_win_release_graphics(display);
-    if (display->hwnd) DestroyWindow(display->hwnd);
+    if (display->hwnd && IsWindow(display->hwnd)) DestroyWindow(display->hwnd);
     display->hwnd = NULL;
 }

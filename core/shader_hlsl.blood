@@ -77,18 +77,124 @@ priv fn replace_as_type(s: str) -> str {
     b.to_str() ?? ""
 }
 
-/// Translate MSL builtin spellings that differ in HLSL SM 5.0.
+/// Replace a function call identifier only on a word boundary (`!is_ident_byte(prev)`).
+priv fn replace_call_ident(s: str, from_name: str, to_name: str) -> str {
+    if from_name.is_empty() { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let flen: u64 = from_name.len()
+    let slen: u64 = s.len()
+    let i: u64 = 0u64
+    while i < slen {
+        let boundary = i == 0u64 || !is_ident_byte(s.byte(i - 1u64))
+        if boundary && i + flen < slen && match_at(s, from_name, i) && s.byte(i + flen) == '(' {
+            b.push_str(to_name)
+            b.push_byte('(')
+            i += flen + 1u64
+        } else {
+            b.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Strip `, _f` or `, _p` only when followed by `,` or `)` (not `, _flag` / `, _pos`).
+priv fn strip_trailing_arg(s: str, pat: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let plen: u64 = pat.len()
+    let slen: u64 = s.len()
+    let i: u64 = 0u64
+    while i < slen {
+        if i + plen < slen && match_at(s, pat, i) {
+            let nxt = s.byte(i + plen)
+            if nxt == ',' || nxt == ')' {
+                i += plen
+                continue
+            }
+        }
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Translate MSL builtin spellings that differ in HLSL SM 5.0 (token-boundary safe).
 priv fn replace_builtins(s: str) -> str {
-    let out = replace_all(s, "mix(", "lerp(")
-    out = replace_all(out, "fract(", "frac(")
-    out = replace_all(out, "inverseSqrt(", "rsqrt(")
-    out = replace_all(out, "rint(", "round(")
-    out = replace_all(out, "popcount(", "countbits(")
-    out = replace_all(out, "reverse_bits(", "reversebits(")
-    out = replace_all(out, "select(", "_s_select(")
+    let out = replace_call_ident(s, "mix", "lerp")
+    out = replace_call_ident(out, "fract", "frac")
+    out = replace_call_ident(out, "inverseSqrt", "rsqrt")
+    out = replace_call_ident(out, "rint", "round")
+    out = replace_call_ident(out, "popcount", "countbits")
+    out = replace_call_ident(out, "reverse_bits", "reversebits")
+    out = replace_call_ident(out, "select", "_s_select")
     // HLSL SM 5.0 has no fused fma intrinsic; mad is the closest compiler primitive.
-    out = replace_all(out, "fma(", "mad(")
+    out = replace_call_ident(out, "fma", "mad")
     out
+}
+
+priv fn is_hlsl_vec_name(t: str) -> bool {
+    if t == "float2" || t == "float3" || t == "float4" { return true }
+    if t == "int2" || t == "int3" || t == "int4" { return true }
+    if t == "uint2" || t == "uint3" || t == "uint4" { return true }
+    if t == "bool2" || t == "bool3" || t == "bool4" { return true }
+    false
+}
+
+/// Rewrite single-argument vector constructors `float3(x)` / `uint3(16u)` into HLSL SM 5.0
+/// cast syntax `((float3)(x))` / `((uint3)(16u))`, avoiding FXC error X3014 while keeping
+/// multi-argument constructors (`float3(a, b, c)`) intact.
+priv fn rewrite_single_arg_vec_ctors(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let slen: u64 = s.len()
+    let i: u64 = 0u64
+    while i < slen {
+        let ch = s.byte(i)
+        if is_ident_byte(ch) && (i == 0u64 || !is_ident_byte(s.byte(i - 1u64))) {
+            let j: u64 = i
+            while j < slen && is_ident_byte(s.byte(j)) {
+                j += 1u64
+            }
+            let tok = s[i..j]
+            if is_hlsl_vec_name(tok) && j < slen && s.byte(j) == '(' {
+                let depth: u64 = 1u64
+                let k: u64 = j + 1u64
+                let has_comma = false
+                while k < slen && depth > 0u64 {
+                    let ck = s.byte(k)
+                    if ck == '(' { depth += 1u64 }
+                    else if ck == ')' { depth -= 1u64 }
+                    else if ck == ',' && depth == 1u64 { has_comma = true }
+                    if depth > 0u64 { k += 1u64 }
+                }
+                if depth == 0u64 && k < slen {
+                    let inner = rewrite_single_arg_vec_ctors(s[j + 1u64..k])
+                    if !has_comma && !inner.trim().is_empty() {
+                        out.push_str("((")
+                        out.push_str(tok)
+                        out.push_str(")(")
+                        out.push_str(inner)
+                        out.push_str("))")
+                    } else {
+                        out.push_str(tok)
+                        out.push_byte('(')
+                        out.push_str(inner)
+                        out.push_byte(')')
+                    }
+                    i = k + 1u64
+                } else {
+                    out.push_str(tok)
+                    i = j
+                }
+            } else {
+                out.push_str(tok)
+                i = j
+            }
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
 }
 
 priv fn is_hlsl_type_name(t: str) -> bool {
@@ -143,11 +249,31 @@ priv fn replace_brace_ctors(s: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Hoist MSL brace-constructor arguments into temporaries in left-to-right order.
-/// `pkg/shader` emits `T{a, b}` only when both arguments may consume the shared loop
-/// budget (`seq_ctor`); HLSL argument evaluation order is unspecified, so sequencing via
-/// temporaries preserves CPU/MSL parity.
+priv fn hlsl_type_lanes(t: str) -> u64 {
+    if t.ends_with("2") { return 2u64 }
+    if t.ends_with("3") { return 3u64 }
+    if t.ends_with("4") { return 4u64 }
+    1u64
+}
+
+priv fn has_short_circuit(s: str) -> bool {
+    let slen: u64 = s.len()
+    let i: u64 = 0u64
+    while i < slen {
+        let c = s.byte(i)
+        if c == '?' { return true }
+        if i + 1u64 < slen && ((c == '&' && s.byte(i + 1u64) == '&') || (c == '|' && s.byte(i + 1u64) == '|')) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Hoist MSL brace-constructor arguments into temporaries in left-to-right order when every
+/// argument is guaranteed scalar (`args.len() == lanes`) and outside short-circuit expressions.
 priv fn hoist_brace_ctors(s: str, mut prefix: str, mut counter: u64) -> str {
+    if has_short_circuit(s) { return replace_brace_ctors(s) }
     let out = std.bytes.Bytes.with_capacity(s.len())
     let slen: u64 = s.len()
     let i: u64 = 0u64
@@ -171,7 +297,7 @@ priv fn hoist_brace_ctors(s: str, mut prefix: str, mut counter: u64) -> str {
                 if depth == 0u64 && k < slen {
                     let content = s[j + 1u64..k]
                     let scalar: str = if tok.starts_with("float") { "float" } else if tok.starts_with("uint") { "uint" } else if tok.starts_with("int") { "int" } else { "bool" }
-                    let temps = ""
+                    let args: Vec<str> = []
                     let m: u64 = 0u64
                     let arg_start: u64 = 0u64
                     let pd: u64 = 0u64
@@ -192,16 +318,28 @@ priv fn hoist_brace_ctors(s: str, mut prefix: str, mut counter: u64) -> str {
                             else if mc == ',' && pd == 0u64 && bd == 0u64 && sd == 0u64 { split = true }
                         }
                         if split {
-                            let arg = content[arg_start..m].trim()
-                            let processed = hoist_brace_ctors(arg, mut prefix, mut counter)
+                            args.push(content[arg_start..m].trim())
+                            arg_start = m + 1u64
+                        }
+                        m += 1u64
+                    }
+                    let lanes = hlsl_type_lanes(tok)
+                    let temps = ""
+                    if args.len() == lanes {
+                        for ai in 0..args.len() {
+                            let processed = hoist_brace_ctors(args[ai], mut prefix, mut counter)
                             let tmp = "_bt${counter}"
                             counter += 1u64
                             prefix.push("${scalar} ${tmp} = ${processed};\n")
                             if temps.len() > 0u64 { temps.push(", ") }
                             temps.push(tmp)
-                            arg_start = m + 1u64
                         }
-                        m += 1u64
+                    } else {
+                        for ai in 0..args.len() {
+                            let processed = hoist_brace_ctors(args[ai], mut prefix, mut counter)
+                            if temps.len() > 0u64 { temps.push(", ") }
+                            temps.push(processed)
+                        }
                     }
                     out.push_str(tok)
                     out.push_byte('(')
@@ -253,8 +391,8 @@ priv fn transform_msl_line(line: str) -> str {
     out = replace_all(out, "_f.seed", "seed")
     out = replace_all(out, "_f.pad0", "pad")
     out = replace_all(out, "_p.f_", "f_")
-    out = replace_all(out, ", _f", "")
-    out = replace_all(out, ", _p", "")
+    out = strip_trailing_arg(out, ", _f")
+    out = strip_trailing_arg(out, ", _p")
     out = replace_all(out, "(_f)", "()")
     out = replace_all(out, "(_f, ", "(")
     out = replace_all(out, "(_p)", "()")
@@ -451,13 +589,6 @@ pub fn hlsl_helpers() -> str {
             let t: str = allv[vi]
             let n: u64 = vns[vi]
             out.push("static ${t} _s_select(${t} a, ${t} b, bool c) { return c ? b : a; }\n")
-            let call = "_s_select("
-            for k in 0..n {
-                if k > 0u64 { call.push(", ") }
-                call.push("a${comps[k]}, b${comps[k]}")
-            }
-            call.push(")")
-            let cond = "bool"
             let ct: str = if n == 2u64 { "bool2" } else if n == 3u64 { "bool3" } else { "bool4" }
             let call_v = ""
             for k in 0..n {
@@ -465,8 +596,6 @@ pub fn hlsl_helpers() -> str {
                 call_v.push("c${comps[k]} ? b${comps[k]} : a${comps[k]}")
             }
             out.push("static ${t} _s_select(${t} a, ${t} b, ${ct} c) { return ${t}(${call_v}); }\n")
-            let _ = call
-            let _ = cond
         }
     }
     out
@@ -530,22 +659,23 @@ priv fn emit_hlsl_from_msl(sh: shader.Shader, msl: str) -> str {
         let tt = tl.trim()
         let is_ctrl = tt.starts_with("if (") || tt.starts_with("for (") || tt.starts_with("while ") || tt.starts_with("else")
         if is_ctrl {
-            let conv = replace_brace_ctors(tl)
+            let conv = rewrite_single_arg_vec_ctors(replace_brace_ctors(tl))
             out.push("${conv}\n")
             if !tt.ends_with("{") && !tt.starts_with("else if") { pending_body = true }
             continue
         }
         let prefix = ""
-        let hoisted = hoist_brace_ctors(tl, mut prefix, mut temp_counter)
+        let hoisted = rewrite_single_arg_vec_ctors(hoist_brace_ctors(tl, mut prefix, mut temp_counter))
+        let fixed_prefix = rewrite_single_arg_vec_ctors(prefix)
         if pending_body {
-            if !prefix.is_empty() {
-                out.push("{\n${prefix}${hoisted}\n}\n")
+            if !fixed_prefix.is_empty() {
+                out.push("{\n${fixed_prefix}${hoisted}\n}\n")
             } else {
                 out.push("${hoisted}\n")
             }
             pending_body = false
         } else {
-            if !prefix.is_empty() { out.push(prefix) }
+            if !fixed_prefix.is_empty() { out.push(fixed_prefix) }
             out.push("${hoisted}\n")
         }
     }

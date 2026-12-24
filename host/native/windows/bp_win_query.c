@@ -78,18 +78,24 @@ void bp_win_json_escape(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static LARGE_INTEGER g_qpc_freq;
+static LARGE_INTEGER g_qpc_start;
+
+static BOOL CALLBACK bp_win_qpc_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    QueryPerformanceFrequency(&g_qpc_freq);
+    QueryPerformanceCounter(&g_qpc_start);
+    return TRUE;
+}
+
 uint64_t bp_win_now_us(void) {
-    static LARGE_INTEGER freq;
-    static LARGE_INTEGER start;
-    static bool initialized;
-    if (!initialized) {
-        QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&start);
-        initialized = true;
-    }
+    InitOnceExecuteOnce(&g_qpc_once, bp_win_qpc_init, NULL, NULL);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (uint64_t)((now.QuadPart - start.QuadPart) * 1000000LL / freq.QuadPart);
+    uint64_t freq = g_qpc_freq.QuadPart > 0 ? (uint64_t)g_qpc_freq.QuadPart : 1u;
+    uint64_t delta = now.QuadPart >= g_qpc_start.QuadPart ? (uint64_t)(now.QuadPart - g_qpc_start.QuadPart) : 0u;
+    return (delta / freq) * 1000000ULL + ((delta % freq) * 1000000ULL) / freq;
 }
 
 uint64_t bp_win_process_start_us(HANDLE process) {
@@ -132,10 +138,13 @@ BpErr bp_win_default_pipe_path(char *out, size_t cap) {
 
 BpErr bp_win_default_lock_path(char *out, size_t cap) {
     if (!out || cap == 0) return BP_ERR_INVALID_ARG;
-    const char *roaming = getenv("APPDATA");
-    if (!roaming || !roaming[0]) return BP_ERR_NOT_FOUND;
-    int n = snprintf(out, cap, "%s\\Bloodpaper\\daemon.lock", roaming);
-    return n > 0 && (size_t)n < cap ? BP_OK : BP_ERR_INVALID_ARG;
+    wchar_t wide[BP_WIN_MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", wide, BP_WIN_MAX_PATH);
+    if (!n || n >= BP_WIN_MAX_PATH) return BP_ERR_NOT_FOUND;
+    wchar_t full[BP_WIN_MAX_PATH];
+    if (swprintf(full, BP_WIN_MAX_PATH, L"%ls\\Bloodpaper\\daemon.lock", wide) < 0) return BP_ERR_INVALID_ARG;
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap, NULL, NULL);
+    return bytes > 0 ? BP_OK : BP_ERR_INVALID_ARG;
 }
 
 static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
@@ -150,8 +159,9 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
         if (!paths || !modes) { free(paths); free(modes); return; }
         LONG qr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
         for (UINT p = 0; qr == ERROR_SUCCESS && p < path_count; p++) {
-            if (paths[p].sourceInfo.modeInfoIdx >= mode_count) continue;
-            DISPLAYCONFIG_SOURCE_MODE source_mode = modes[paths[p].sourceInfo.modeInfoIdx].sourceMode;
+            UINT idx = paths[p].sourceInfo.modeInfoIdx;
+            if (idx >= mode_count || modes[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            DISPLAYCONFIG_SOURCE_MODE source_mode = modes[idx].sourceMode;
             POINTL pos = source_mode.position;
             if (pos.x != list->items[i].x || pos.y != list->items[i].y) continue;
             DISPLAYCONFIG_TARGET_DEVICE_NAME name = { .header = {
@@ -204,13 +214,14 @@ static BOOL CALLBACK bp_win_enum_monitor(HMONITOR hmon, HDC hdc, LPRECT rect, LP
 void bp_win_collect_monitors(BpWinMonitorList *out) {
     if (!out) return;
     ZeroMemory(out, sizeof(*out));
-    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     EnumDisplayMonitors(NULL, NULL, bp_win_enum_monitor, (LPARAM)out);
     for (int32_t i = 0; i < out->count; i++) {
         wchar_t device[32];
         MultiByteToWideChar(CP_UTF8, 0, out->items[i].name, -1, device, 32);
         bp_win_monitor_path(out, device);
     }
+    if (prev) SetThreadDpiAwarenessContext(prev);
 }
 
 uint64_t bp_host_caps(void) {
@@ -263,7 +274,10 @@ int32_t bp_host_current_exe_path(uint8_t *out, size_t cap) {
 }
 
 BpErr bp_host_save_rgba_png(const uint8_t *rgba, size_t len, int32_t width, int32_t height, const char *path) {
-    if (!rgba || !path || width <= 0 || height <= 0 || len < (size_t)width * height * 4u) return BP_ERR_INVALID_ARG;
+    if (!rgba || !path || width <= 0 || height <= 0 ||
+        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM) return BP_ERR_INVALID_ARG;
+    size_t row = (size_t)width * 4u;
+    if ((size_t)height > SIZE_MAX / row || len < row * (size_t)height) return BP_ERR_INVALID_ARG;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool uninit = SUCCEEDED(hr);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return BP_ERR_IO;
@@ -280,27 +294,25 @@ BpErr bp_host_save_rgba_png(const uint8_t *rgba, size_t len, int32_t width, int3
         SUCCEEDED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) &&
         SUCCEEDED(IWICBitmapFrameEncode_Initialize(frame, NULL)) &&
         SUCCEEDED(IWICBitmapFrameEncode_SetSize(frame, (UINT)width, (UINT)height))) {
-        WICPixelFormatGUID format = GUID_WICPixelFormat32bppRGBA;
-        WICPixelFormatGUID actual = format;
+        WICPixelFormatGUID actual = GUID_WICPixelFormat32bppRGBA;
         uint8_t *converted = NULL;
         const uint8_t *pixels = rgba;
         bool format_ok = SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(frame, &actual));
-        if (format_ok) {
-            if (IsEqualGUID(&actual, &GUID_WICPixelFormat32bppBGRA)) {
-                size_t bytes = (size_t)width * (size_t)height * 4u;
-                converted = (uint8_t *)malloc(bytes);
-                if (converted) {
-                    for (size_t i = 0; i < bytes; i += 4u) {
-                        converted[i] = rgba[i + 2u]; converted[i + 1u] = rgba[i + 1u];
-                        converted[i + 2u] = rgba[i]; converted[i + 3u] = rgba[i + 3u];
-                    }
-                    pixels = converted;
+        if (format_ok && IsEqualGUID(&actual, &GUID_WICPixelFormat32bppBGRA)) {
+            size_t bytes = row * (size_t)height;
+            converted = (uint8_t *)malloc(bytes);
+            if (!converted) { result = BP_ERR_INTERNAL; pixels = NULL; }
+            else {
+                for (size_t i = 0; i < bytes; i += 4u) {
+                    converted[i] = rgba[i + 2u]; converted[i + 1u] = rgba[i + 1u];
+                    converted[i + 2u] = rgba[i]; converted[i + 3u] = rgba[i + 3u];
                 }
+                pixels = converted;
             }
         }
         bool wrote = format_ok && pixels &&
-            SUCCEEDED(IWICBitmapFrameEncode_WritePixels(frame, (UINT)height, (UINT)width * 4u,
-                (UINT)width * 4u * (UINT)height, (BYTE *)pixels));
+            SUCCEEDED(IWICBitmapFrameEncode_WritePixels(frame, (UINT)height, (UINT)row,
+                (UINT)(row * (size_t)height), (BYTE *)pixels));
         free(converted);
         if (wrote && SUCCEEDED(IWICBitmapFrameEncode_Commit(frame)) &&
             SUCCEEDED(IWICBitmapEncoder_Commit(encoder))) result = BP_OK;

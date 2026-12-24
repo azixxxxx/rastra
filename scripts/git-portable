@@ -54,7 +54,7 @@ if [ "$command_name" = "checkout-index" ]; then
     esac
     if [ -f "$export_root/build-shaders.sh" ] && [ -f "$export_root/package.blood" ]; then
         for rel in build-shaders.sh mac/build-metallib.sh win/build-dxil.sh; do
-            if [ -f "$export_root/$rel" ]; then
+            if [ -f "$export_root/$rel" ] && [ ! -L "$export_root/$rel" ]; then
                 chmod a-x "$export_root/$rel"
             fi
         done

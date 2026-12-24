@@ -71,30 +71,33 @@ BpErr bp_host_spawn_detached(const char *exe, const char *args, size_t args_len,
     return BP_OK;
 }
 
-static bool bp_win_open_verified(int64_t pid, const char *expected, int64_t start_us, HANDLE *out) {
-    if (pid <= 0 || pid > 0xffffffffLL || (DWORD)pid == GetCurrentProcessId()) return false;
+static BpErr bp_win_open_verified(int64_t pid, const char *expected, int64_t start_us, HANDLE *out) {
+    if (pid <= 0 || pid > 0xffffffffLL || (DWORD)pid == GetCurrentProcessId()) return BP_ERR_INVALID_ARG;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
         FALSE, (DWORD)pid);
-    if (!process) return false;
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER ? BP_ERR_NOT_FOUND : bp_win_err_to_bp(GetLastError());
     wchar_t target[BP_WIN_MAX_PATH], wanted[BP_WIN_MAX_PATH];
     DWORD target_len = BP_WIN_MAX_PATH;
-    if (!QueryFullProcessImageNameW(process, 0, target, &target_len)) { CloseHandle(process); return false; }
+    if (!QueryFullProcessImageNameW(process, 0, target, &target_len)) {
+        DWORD err = GetLastError();
+        CloseHandle(process);
+        return bp_win_err_to_bp(err);
+    }
     if (!expected || MultiByteToWideChar(CP_UTF8, 0, expected, -1, wanted, BP_WIN_MAX_PATH) <= 0 ||
         CompareStringOrdinal(wanted, -1, target, (int)target_len, TRUE) != CSTR_EQUAL ||
         bp_win_process_start_us(process) != (uint64_t)start_us) {
         CloseHandle(process);
-        return false;
+        return BP_ERR_PERMISSION;
     }
     *out = process;
-    return true;
+    return BP_OK;
 }
 
 BpErr bp_host_force_stop(int64_t pid, const char *expected_exe, int64_t expected_start_us) {
     if (!expected_exe || !expected_exe[0] || expected_start_us <= 0) return BP_ERR_INVALID_ARG;
     HANDLE process = NULL;
-    if (!bp_win_open_verified(pid, expected_exe, expected_start_us, &process)) {
-        return GetLastError() == ERROR_INVALID_PARAMETER ? BP_ERR_NOT_FOUND : BP_ERR_PERMISSION;
-    }
+    BpErr open_err = bp_win_open_verified(pid, expected_exe, expected_start_us, &process);
+    if (open_err != BP_OK) return open_err;
     BOOL ok = TerminateProcess(process, 0);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     if (!ok && WaitForSingleObject(process, 0) == WAIT_OBJECT_0) ok = TRUE;

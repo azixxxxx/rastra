@@ -36,7 +36,15 @@ $gpuExit = $LASTEXITCODE
 $knownStub = Test-KnownOffscreenStub
 if ($gpuExit -eq 0 -and $gpuOutput -match "via GPU") {
     Assert-Png $gpuPng
-    Write-Host "D3D11 offscreen WARP path passed"
+    Write-Host "D3D11 offscreen WARP path passed (aurora)"
+    $ditherPng = Join-Path $outDir "dithering-warp.png"
+    $ditherOutput = (& $exe smoke-render dithering $ditherPng --width 320 --height 180 --time 2.0 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $ditherOutput -notmatch "via GPU") {
+        $ditherOutput
+        throw "Offscreen GPU smoke failed for dithering (exit $LASTEXITCODE)"
+    }
+    Assert-Png $ditherPng
+    Write-Host "D3D11 offscreen WARP path passed (dithering)"
 } elseif ($knownStub -and $gpuOutput -match "via pure-Blood CPU") {
     if ($gpuExit -ne 0) { throw "CPU fallback exited with $gpuExit" }
     Assert-Png $gpuPng

@@ -57,7 +57,7 @@ done:
 BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mode, int32_t volume,
     int32_t muted, int32_t pause_fs, int32_t pause_bat, int32_t duration_sec) {
     if (!path || !path[0]) return BP_ERR_INVALID_ARG;
-    BpWinDisplay display;
+    BpWinDisplay display = {0};
     bool com_init = false;
     BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
     if (err != BP_OK) return err;
@@ -78,10 +78,11 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     if (!text) return BP_ERR_INTERNAL;
     memcpy(text, source, source_len); text[source_len] = '\0';
     if (!strstr(text, "shader_vs") || !strstr(text, "shader_fs")) { free(text); return BP_ERR_UNSUPPORTED; }
-    BpWinDisplay display;
+    BpWinDisplay display = {0};
     bool com_init = false;
     BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display, &com_init);
-    if (err == BP_OK) err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);
+    if (err != BP_OK) { free(text); return err; }
+    err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_SHADER, 0.0f, fps_limit,
         pause_fs != 0, pause_bat != 0, duration_sec);
     free(text);
@@ -92,11 +93,14 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
 
 BpErr bp_host_run_rgba_image(const uint8_t *rgba, size_t rgba_len, int32_t width, int32_t height,
     int32_t monitor_idx, int32_t scale_mode, int32_t duration_sec) {
-    if (!rgba || width <= 0 || height <= 0 || rgba_len < (size_t)width * height * 4u) return BP_ERR_INVALID_ARG;
-    BpWinDisplay display;
+    if (!rgba || width <= 0 || height <= 0 || (UINT)width > BP_WIN_MAX_TEXTURE_DIM ||
+        (UINT)height > BP_WIN_MAX_TEXTURE_DIM || (size_t)height > SIZE_MAX / ((size_t)width * 4u) ||
+        rgba_len < (size_t)width * (size_t)height * 4u) return BP_ERR_INVALID_ARG;
+    BpWinDisplay display = {0};
     bool com_init = false;
     BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
-    if (err == BP_OK) err = bp_win_image_attach(&display, rgba, rgba_len, width, height, scale_mode);
+    if (err != BP_OK) return err;
+    err = bp_win_image_attach(&display, rgba, rgba_len, width, height, scale_mode);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_IMAGE, 0.0f, 60, false, false, duration_sec);
     bp_win_display_destroy(&display);
     if (com_init) CoUninitialize();

@@ -182,7 +182,13 @@ test "ipc client auto-spawns daemon, compiles shader MSL+params, and supports se
         assert req.cmd == "apply"
         assert req.display == "builtin"
         assert req.render_scale == 0.75
-        assert req.msl.contains("shader_fs")
+        if std.os.target_os() == 2u8 {
+            assert req.hlsl.contains("shader_fs")
+            assert req.msl.is_empty()
+        } else {
+            assert req.msl.contains("shader_fs")
+            assert req.hlsl.is_empty()
+        }
         assert req.packed_params.len() >= 16u64
         assert req.params_json == "{}"
         let image_req = prepare_apply_request(
@@ -207,7 +213,11 @@ test "ipc client auto-spawns daemon, compiles shader MSL+params, and supports se
         assert (std.sys.Fs.read_text("/mock/last_socket") ?? "") == "/tmp/bp-test.sock"
         let sent_apply = std.sys.Fs.read_text("/mock/last_req.json") ?? ""
         assert sent_apply.contains("\"cmd\":\"apply\"")
-        assert sent_apply.contains("\"msl\":")
+        if std.os.target_os() == 2u8 {
+            assert sent_apply.contains("\"hlsl\":")
+        } else {
+            assert sent_apply.contains("\"msl\":")
+        }
         assert sent_apply.contains("\"packed_params\":")
         let decoded_apply = bloodpaper.core.decode_ipc_request(std.bytes.of_str(sent_apply.trim()).view_of())?
         assert decoded_apply.cmd == "apply"

@@ -258,3 +258,32 @@ test "shader_for_os keeps macOS MSL byte-identical and emits HLSL only for Windo
     assert custom.params_bytes == base_custom.params_bytes
     assert custom.hlsl.contains("shader_fs")
 }
+
+test "hlsl emitter preserves refract and mixed vector brace constructors" {
+    let src = "// @shader name(\"TokenSafety\")\nfn remix(a: f32, b: f32) -> f32 {\n  var s = a;\n  for (var i = 0; i < 2; i += 1) { s += b; }\n  return s;\n}\nfn pair_v(uv: vec2f) -> vec2f {\n  var v = uv;\n  for (var i = 0; i < 2; i += 1) { v = v * 0.9; }\n  return v;\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let pos_v = remix(uv.x, fract(uv.y));\n  let pv = pair_v(uv);\n  let c = vec4f(pv, remix(pos_v, 0.2), 1.0);\n  return c;\n}\n"
+    let h = compile_custom_shader_hlsl("token_safety", src)?
+    assert h.contains("frac(")
+    assert !h.contains("fract(")
+    assert !h.contains("lerp(")
+    let line = transform_msl_line("float3 r = refract(v, n, 0.75f); float y = remix(a, b); float x = _sf_foo(a, _pos, _flag, _f, _p);")
+    assert line.contains("refract(")
+    assert !line.contains("refrac(")
+    assert line.contains("remix(")
+    assert !line.contains("relerp(")
+    assert line.contains("_sf_foo(a, _pos, _flag);")
+    let p_mixed = ""
+    let ctr: u64 = 0u64
+    let mixed = hoist_brace_ctors("float4 c = float4{_sf_pair_v(uv), _sf_remix(x), 1.0f};", mut p_mixed, mut ctr)
+    assert p_mixed.is_empty()
+    assert mixed == "float4 c = float4(_sf_pair_v(uv), _sf_remix(x), 1.0f);"
+    let p_tern = ""
+    let tern = hoist_brace_ctors("float2 c = ok ? float2{_sf_a(x), _sf_b(y)} : float2(0.0f);", mut p_tern, mut ctr)
+    assert p_tern.is_empty()
+    assert tern == "float2 c = ok ? float2(_sf_a(x), _sf_b(y)) : float2(0.0f);"
+    let splat = rewrite_single_arg_vec_ctors("v1 = v1 ^ (v1 >> (uint3(16u) & 31u)); float3 a = float3(float2(0.5f), 1.0f);")
+    assert splat.contains("((uint3)(16u))")
+    assert splat.contains("float3(((float2)(0.5f)), 1.0f)")
+    let ah = compile_library_shader_hlsl("aurora")?
+    assert !ah.contains("uint3(16u)")
+    assert ah.contains("((uint3)(16u))")
+}

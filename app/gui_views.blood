@@ -321,7 +321,7 @@ priv fn draw_sidebar(
         }
 
         v.space()
-        v.text("host_note", "Live shaders and native IPC arrive in v0.1.3 on Windows.", muted_st)
+        v.text("host_note", "Live GPU shaders and native IPC active on macOS & Windows.", muted_st)
     }
 }
 

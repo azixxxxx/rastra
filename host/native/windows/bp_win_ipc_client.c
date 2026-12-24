@@ -3,6 +3,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+static HANDLE bp_win_open_pipe(const wchar_t *path, uint64_t deadline, DWORD *out_err) {
+    while (true) {
+        HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0u, NULL, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) { *out_err = ERROR_SUCCESS; return pipe; }
+        DWORD err = GetLastError();
+        if (err != ERROR_PIPE_BUSY) { *out_err = err; return INVALID_HANDLE_VALUE; }
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) { *out_err = ERROR_TIMEOUT; return INVALID_HANDLE_VALUE; }
+        if (!WaitNamedPipeW(path, (DWORD)(deadline - now))) {
+            err = GetLastError();
+            if (err != ERROR_SEM_TIMEOUT && err != ERROR_PIPE_BUSY) { *out_err = err; return INVALID_HANDLE_VALUE; }
+        }
+    }
+}
+
 BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, size_t req_len,
     uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
     if (out_resp_len) *out_resp_len = 0;
@@ -11,13 +27,10 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
     wchar_t *path = bp_win_pipe_wide(socket_path);
     if (!path) return BP_ERR_INVALID_ARG;
     uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
-    if (!WaitNamedPipeW(path, BP_WIN_IPC_TIMEOUT_MS)) {
-        DWORD err = GetLastError(); free(path); return bp_win_ipc_err(err);
-    }
-    HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0u, NULL, OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED, NULL);
+    DWORD open_err = ERROR_SUCCESS;
+    HANDLE pipe = bp_win_open_pipe(path, deadline, &open_err);
     free(path);
-    if (pipe == INVALID_HANDLE_VALUE) return bp_win_ipc_err(GetLastError());
+    if (pipe == INVALID_HANDLE_VALUE) return bp_win_ipc_err(open_err);
     BpWinIpcOp *op = bp_win_op_new();
     uint8_t *wire = (uint8_t *)malloc(req_len + 1u);
     if (!op || !wire) {
@@ -28,6 +41,7 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
     BpErr err = bp_win_write_all(pipe, op, NULL, deadline, wire, req_len);
     free(wire);
     size_t got = 0;
+    bool complete = false;
     while (err == BP_OK) {
         uint64_t now = GetTickCount64();
         if (now >= deadline) { err = BP_ERR_IPC_BUSY; break; }
@@ -37,7 +51,8 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
         BOOL ok = ReadFile(pipe, chunk, sizeof(chunk), NULL, &op->ov);
         if (!ok && GetLastError() != ERROR_IO_PENDING) { err = bp_win_ipc_err(GetLastError()); break; }
         err = bp_win_op_wait(pipe, op, NULL, (DWORD)(deadline - now), &read);
-        if (err != BP_OK || read == 0) break;
+        if (err != BP_OK) break;
+        if (read == 0) { err = BP_ERR_IPC_DISCONNECT; break; }
         uint8_t *nl = (uint8_t *)memchr(chunk, '\n', read);
         size_t take = nl ? (size_t)(nl - chunk) : read;
         if (got + take > resp_cap || got + take > BP_IPC_MAX_FRAME_BYTES) {
@@ -45,12 +60,12 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
         }
         memcpy(resp_buf + got, chunk, take);
         got += take;
-        if (nl) { err = BP_OK; goto done; }
+        if (nl) { complete = true; break; }
     }
-    if (err == BP_OK && got == 0) err = BP_ERR_IPC_DISCONNECT;
-done:
+    if (err == BP_OK && (!complete || got == 0)) err = BP_ERR_IPC_DISCONNECT;
     if (got < resp_cap) resp_buf[got] = '\0';
-    *out_resp_len = got; bp_win_op_free(op); CloseHandle(pipe);
+    *out_resp_len = complete ? got : 0;
+    bp_win_op_free(op); CloseHandle(pipe);
     return err;
 }
 

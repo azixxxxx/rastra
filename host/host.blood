@@ -123,7 +123,7 @@ pub service WallpaperHost {
     fn run_rgba_image(rgba: [u8], width: i32, height: i32, monitor_idx: i32, scale_mode: i32, duration_sec: i32) -> i32
 }
 
-/// Live OS implementation backed by the split native/macos sources and bp_win11.c.
+/// Live OS implementation backed by the split native/macos and native/windows sources.
 pub layer WallpaperHost.Live: WallpaperHost needs { NativeBp } {
     fn host_caps() -> u64 {
         NativeBp.host_caps()
