@@ -1,0 +1,95 @@
+namespace bloodpaper.app
+
+test "all 5 themes serialize cleanly and satisfy >= 7:1 primary ink contrast" {
+    let themes = all_themes()
+    assert themes.len() == 5u64
+    for t in themes {
+        let id = theme_to_id(t)
+        assert theme_from_id(id) == t
+        let pal = theme_palette(t)
+        assert pal.glass_rim.prism <= 0.30
+        assert pal.frost >= 0.0 && pal.frost <= 1.0
+        let ground_ratio = wcag_contrast_ratio(pal.ink, pal.ground)
+        assert ground_ratio >= 7.0
+        let glass_over_ground = composite_over(pal.glass_fill, pal.ground)
+        let glass_ratio = wcag_contrast_ratio(pal.ink, glass_over_ground)
+        assert glass_ratio >= 7.0
+    }
+    assert theme_from_id("unknown_theme") == .TwilightSlate
+    assert theme_is_dark(.TwilightSlate)
+    assert !theme_is_dark(.MorningMist)
+    assert !theme_is_dark(.LimestoneBraun)
+    assert !theme_is_dark(.BlueprintFog)
+    assert !theme_is_dark(.CeladonSage)
+}
+
+test "sample_luma_8x8 handles empty, dark, bright, and undersized buffers safely" {
+    let empty: [u8] = []
+    assert sample_luma_8x8(empty, 0u64, 0u64) == 0.25
+    assert sample_luma_8x8(empty, 16u64, 16u64) == 0.25
+
+    let black: Vec<u8> = []
+    let white: Vec<u8> = []
+    for _i in 0..64u64 {
+        black.push(0u8)
+        black.push(0u8)
+        black.push(0u8)
+        black.push(255u8)
+        white.push(255u8)
+        white.push(255u8)
+        white.push(255u8)
+        white.push(255u8)
+    }
+    assert sample_luma_8x8(black.view_of(), 8u64, 8u64) < 0.01
+    assert sample_luma_8x8(white.view_of(), 8u64, 8u64) > 0.99
+}
+
+test "auto_adapt_step enforces 0.48 / 0.56 hysteresis and resolve_theme_palette guardrail" {
+    assert auto_adapt_step(false, 0.48)
+    assert auto_adapt_step(false, 0.20)
+    assert !auto_adapt_step(true, 0.56)
+    assert !auto_adapt_step(true, 0.90)
+    // Inside hysteresis deadband: preserve previous state.
+    assert auto_adapt_step(true, 0.52)
+    assert !auto_adapt_step(false, 0.52)
+
+    // Auto-adapt switches dark -> TwilightSlate and light -> selected light (or MorningMist).
+    let (p_dark, d1) = resolve_theme_palette(.CeladonSage, true, 0.20, false)
+    assert d1
+    assert p_dark.id == .TwilightSlate
+    assert p_dark.is_dark
+    // Preserves selected accent when auto-adapting a light theme into dark polarity.
+    assert p_dark.accent == theme_palette(.CeladonSage).accent
+
+    let (p_light, d2) = resolve_theme_palette(.TwilightSlate, true, 0.80, true)
+    assert !d2
+    assert p_light.id == .MorningMist
+    assert !p_light.is_dark
+
+    // Manual override strictly obeys chosen theme and guarantees >= 7:1 even on extreme opposing luma.
+    let (p_manual_aligned, _a) = resolve_theme_palette(.TwilightSlate, false, 0.15, true)
+    let (p_manual_opposed, _b) = resolve_theme_palette(.TwilightSlate, false, 0.95, true)
+    assert p_manual_opposed.id == .TwilightSlate
+    assert p_manual_aligned.glass_fill.a >= 0.60 && p_manual_aligned.glass_fill.a <= 0.78
+    assert p_manual_opposed.glass_fill.a >= p_manual_aligned.glass_fill.a
+    assert p_manual_opposed.glass_rim.wash >= 0.08 && p_manual_opposed.glass_rim.wash <= 0.16
+    assert p_manual_opposed.glass_rim.wash >= p_manual_aligned.glass_rim.wash
+
+    let white_bg = ui.Color.srgb(242u8, 242u8, 242u8, 1.0)
+    let black_bg = ui.Color.srgb(13u8, 13u8, 13u8, 1.0)
+    for t in all_themes() {
+        let (pw, _dw) = resolve_theme_palette(t, false, 0.95, theme_is_dark(t))
+        assert wcag_contrast_ratio(pw.ink, composite_over(pw.glass_fill, white_bg)) >= 7.0
+        let (pb, _db) = resolve_theme_palette(t, false, 0.05, theme_is_dark(t))
+        assert wcag_contrast_ratio(pb.ink, composite_over(pb.glass_fill, black_bg)) >= 7.0
+    }
+}
+
+test "snap_hairline snaps cleanly across 1x, 1.5x, and 2x DPI scales" {
+    assert snap_hairline(1.0, 1.0) == 1.0
+    assert snap_hairline(1.0, 0.0) == 1.0
+    let s2 = snap_hairline(1.0, 2.0)
+    assert s2 >= 0.49 && s2 <= 0.51
+    let s15 = snap_hairline(1.0, 1.5)
+    assert s15 >= 0.65 && s15 <= 0.68
+}

@@ -38,6 +38,8 @@ pub struct WallpaperConfig {
     pub pause_on_fullscreen: bool = true
     pub pause_on_battery: bool = true
     pub custom_dirs: Vec<str> = []
+    pub theme_id: str = "twilight_slate"
+    pub theme_auto_adapt: bool = false
 }
 
 /// Compiled MSL shader plus packed WGSL uniform buffer ready for Metal execution.

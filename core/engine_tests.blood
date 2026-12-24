@@ -44,6 +44,8 @@ test "config JSON roundtrip and pause policy" {
             pause_on_fullscreen: true,
             pause_on_battery: true,
             custom_dirs: ["/wallpapers"],
+            theme_id: "celadon_sage",
+            theme_auto_adapt: true,
         }
         save_config("/cfg/bloodpaper/config.json", cfg)?
         let loaded = load_config("/cfg/bloodpaper/config.json")
@@ -55,10 +57,14 @@ test "config JSON roundtrip and pause policy" {
         assert loaded.render_scale == 0.75
         assert !loaded.muted
         assert loaded.custom_dirs.len() == 1u64
+        assert loaded.theme_id == "celadon_sage"
+        assert loaded.theme_auto_adapt
     }
 
     let c = WallpaperConfig {}
     assert c.render_scale == 0.75
+    assert c.theme_id == "twilight_slate"
+    assert !c.theme_auto_adapt
     assert !should_pause(c, false, false, false)
     assert should_pause(c, true, false, false)
     assert should_pause(c, false, true, false)
@@ -73,6 +79,8 @@ test "legacy monitor index migrates to stable display id" {
         let old = load_config("/old.json")
         assert old.monitor_index == 1
         assert old.display_id == "all"
+        assert old.theme_id == "twilight_slate"
+        assert !old.theme_auto_adapt
         let migrated = migrate_config_display(old, ["builtin", "studio"])
         assert migrated.display_id == "studio"
         let explicit = WallpaperConfig { monitor_index: 1, display_id: "all" }

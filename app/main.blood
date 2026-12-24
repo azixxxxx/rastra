@@ -947,13 +947,17 @@ priv fn cmd_play_daemon(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
     print_out("Applied ${req.target} on display ${req.display} (render_scale=${req.render_scale})\n")
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+    let prev_cfg = bloodpaper.core.load_config(cfg_path)
     let cfg = bloodpaper.core.WallpaperConfig {
         active_id: req.target.clone(), monitor_index: -1, display_id: req.display.clone(),
         scale_mode: bloodpaper.core.scale_mode_from_str(req.scale), fps_limit: req.fps,
         render_scale: req.render_scale, volume: req.volume, muted: req.muted,
         pause_on_fullscreen: req.pause_fs, pause_on_battery: req.pause_bat,
+        custom_dirs: prev_cfg.custom_dirs,
+        theme_id: prev_cfg.theme_id,
+        theme_auto_adapt: prev_cfg.theme_auto_adapt,
     }
-    let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
     let _ = try { bloodpaper.core.save_config(cfg_path, cfg)? } catch { std.sys.IoError { .. } => { print_err("warning: config save failed") } }
     0u8
 }
