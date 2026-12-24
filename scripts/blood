@@ -1,0 +1,18 @@
+#!/bin/sh
+# Use the pinned Blood binary while making Git package checkouts mode-portable.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$root/.blood-pkg-cache}"
+if [ -z "${BLOOD_REAL_GIT:-}" ]; then
+    export BLOOD_REAL_GIT=$(command -v git)
+fi
+case "$BLOOD_REAL_GIT" in
+    /*) ;;
+    *) BLOOD_REAL_GIT="$PWD/$BLOOD_REAL_GIT" ;;
+esac
+if [ "$BLOOD_REAL_GIT" = "$root/scripts/git-portable" ] || [ "$BLOOD_REAL_GIT" -ef "$root/scripts/git-portable" ]; then
+    echo "BLOOD_REAL_GIT must not point to git-portable" >&2
+    exit 1
+fi
+export BLOOD_GIT="$root/scripts/git-portable"
+exec "${BLOOD_BIN:-$HOME/.blood/bin/blood}" "$@"

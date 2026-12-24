@@ -58,16 +58,17 @@ bloodpaper/
 Install Blood `v0.0.19`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
 sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Verify and build:
+Verify and build through the portable wrapper (see [reproducible fetches](docs/wiki/reproducible-builds.md)):
 
 ```sh
-blood check --all-errors
-blood test --all-errors
+./scripts/blood pkg fetch
+./scripts/blood check --all-errors
+./scripts/blood test --all-errors
 ./scripts/build-macos.sh            # outputs ./dist/bloodpaper
 ./scripts/build-macos.sh --bundle   # outputs ./dist/Bloodpaper.app
 ```
@@ -79,6 +80,10 @@ blood test --all-errors
 Blood's Windows target is marked experimental in `0.x`. Requires PowerShell 7, Clang 16+, `lld-link.exe`, MSVC Build Tools, and Windows 10/11 SDK (see [Blood Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md)).
 
 ```powershell
+$env:BLOOD_BIN = "C:\absolute\path\to\blood.exe" # if Blood is not on PATH
+.\scripts\blood.cmd pkg fetch
+.\scripts\blood.cmd check --all-errors
+.\scripts\blood.cmd test --all-errors
 .\scripts\build-windows.ps1
 ```
 

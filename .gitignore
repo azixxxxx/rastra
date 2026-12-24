@@ -1,4 +1,5 @@
 .blood/
+.blood-pkg-cache/
 dist/
 target/
 *.o
