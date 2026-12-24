@@ -100,7 +100,7 @@ test "web target validation allows local https and localhost only" {
         assert ok
     }
 
-    let bad: [str; 22] = [
+    let bad: [str; 23] = [
         "",
         "   ",
         "javascript:alert(1)",
@@ -121,6 +121,7 @@ test "web target validation allows local https and localhost only" {
         "http://localhost:80@evil.com/a.html",
         "http://127.0.0.1:8080@evil.com/",
         "\\\\attacker\\share\\evil.html",
+        "\\rooted.html",
         "ftp://example.com/a.html",
         "mailto:a.html",
     ]

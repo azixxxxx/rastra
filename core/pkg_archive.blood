@@ -90,6 +90,8 @@ pub fn sanitize_entry_path(raw: str) -> str fails { PkgError } {
             // Skip redundant empty or current-dir segments.
         } else if p == ".." {
             fail pkg_err("path traversal segment rejected: $raw", 0u64)
+        } else if p.contains(":") {
+            fail pkg_err("drive-qualified segment rejected: $raw", 0u64)
         } else {
             out_parts.push(p.clone())
         }

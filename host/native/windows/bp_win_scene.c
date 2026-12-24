@@ -241,7 +241,6 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
         }
     }
     free(json); free(dir);
-    if (!r->count && !err) err = BP_ERR_INVALID_ARG;
     if (err == BP_OK) err = bp_scene_gpu(r);
     if (err != BP_OK) { bp_win_scene_destroy(r); return err; }
     *out = r; return BP_OK;
@@ -276,6 +275,7 @@ BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
         ID3D11Texture2D_GetDesc(tex, &desc);
         float qw = (l->sw > 0 ? l->sw : (float)desc.Width) * l->sx * sx;
         float qh = (l->sh > 0 ? l->sh : (float)desc.Height) * l->sy * sy;
+        if (qw <= 0.0f || qh <= 0.0f) continue;
         float cx = (l->ox + px * l->px) * sx, cy = (r->oh - (l->oy + py * l->py)) * sy;
         BpSceneCb cb = { .rect = { cx * 2.0f / (float)d->width - 1.0f, 1.0f - cy * 2.0f / (float)d->height,
             qw / (float)d->width, qh / (float)d->height }, .color = { l->rgb[0], l->rgb[1], l->rgb[2], l->alpha } };

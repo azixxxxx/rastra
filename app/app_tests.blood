@@ -782,4 +782,20 @@ test "v0.2.0 scene catalog import and BP_GUI_ITEM zero precedence are locked" {
     assert bloodpaper.core.validate_web_target("javascript:alert(1)") is .Err
     assert bloodpaper.core.validate_web_target("http://example.com/a") is .Err
     assert bloodpaper.core.validate_web_target("https://example.com/a") is .Ok
+    assert !is_scene_target("obscene.json")
+    assert is_scene_target("scene.json")
+    assert is_scene_target("/tmp/pack/scene.json")
+    assert (try { let _ = bloodpaper.core.sanitize_entry_path("./C:/Windows/win.ini")?; false } catch { bloodpaper.core.PkgError { .. } => true })
+    let open_items: Vec<bloodpaper.core.WallpaperItem> = []
+    for entry in bloodpaper.core.builtin_open_catalog() {
+        let is_sh = entry.kind == "shader" && entry.url.starts_with("builtin://")
+        open_items.push(bloodpaper.core.WallpaperItem {
+            id: "open:${entry.id}", title: entry.title.clone(), description: entry.source.clone(),
+            wallpaper_type: if is_sh { .Shader } else { .Web }, root_dir: "",
+            entry_path: if is_sh { entry.url[10u64..entry.url.len()].clone() } else { entry.url.clone() },
+            preview_path: "", workshop_id: "", param_count: 0u64, is_builtin: is_sh,
+        })
+    }
+    assert filtered_indices_query(open_items, .Open4K, "").len() == 12u64
+    assert filtered_indices_query(open_items, .Local, "").len() == 0u64
 }

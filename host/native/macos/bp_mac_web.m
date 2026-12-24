@@ -43,7 +43,7 @@ static NSString *bp_web_props_script(NSString *props) {
     NSString *safe = safeData ? [[NSString alloc] initWithData:safeData encoding:NSUTF8StringEncoding] : @"{}";
     return [NSString stringWithFormat:
         @"(function(){try{var p=JSON.parse('%@');"
-        "window.__BP_PROPS__=p;window.__BLOODPAPER_PROPS__=p;"
+        "window.__BP_PROPS__=p;window.__BLOODPAPER_PROPS__=p;window.__bpProps=p;"
         "var l=window.wallpaperPropertyListener;"
         "if(l&&typeof l.applyUserProperties==='function')l.applyUserProperties(p);"
         "}catch(_){}})();",

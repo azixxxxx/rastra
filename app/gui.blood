@@ -755,10 +755,13 @@ impl ui.App<GuiMsg> for GuiState {
 priv fn load_catalog_items() -> Vec<bloodpaper.core.WallpaperItem> needs { std.sys.Fs, std.sys.Env } {
     let items = bloodpaper.core.builtin_shader_items()
     for entry in bloodpaper.core.builtin_open_catalog() {
+        let is_shader = entry.kind == "shader" && entry.url.starts_with("builtin://")
+        let entry_path = if is_shader { entry.url[10u64..entry.url.len()].clone() } else { entry.url.clone() }
+        let wtype = if is_shader { bloodpaper.core.WallpaperType.Shader } else { bloodpaper.core.WallpaperType.Web }
         items.push(bloodpaper.core.WallpaperItem {
-            id: entry.id.clone(), title: entry.title.clone(), description: "${entry.source} · ${entry.license}",
-            wallpaper_type: .Image, root_dir: "", entry_path: entry.url.clone(), preview_path: "",
-            workshop_id: "", param_count: 0u64, is_builtin: false,
+            id: "open:${entry.id}", title: entry.title.clone(), description: "${entry.source} · ${entry.license}",
+            wallpaper_type: wtype, root_dir: "", entry_path, preview_path: "",
+            workshop_id: "", param_count: 0u64, is_builtin: is_shader,
         })
     }
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
@@ -1072,6 +1075,11 @@ pub fn gui_build_apply_request(
 ) -> bloodpaper.core.IpcRequest needs { std.sys.Fs, std.sys.Env } fails { bloodpaper.core.IpcError } {
     if item.wallpaper_type is .Scene {
         return prepare_apply_request(id, item.entry_path, cfg.display_id, cfg.scale_mode, cfg.fps_limit, render_scale, cfg.volume, cfg.muted, cfg.pause_on_fullscreen, cfg.pause_on_battery)?
+    }
+    if item.wallpaper_type is .Web {
+        if bloodpaper.core.validate_web_target(item.entry_path) is .Err {
+            fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid web target: ${item.entry_path}" }
+        }
     }
     let target = if item.is_builtin { item.id.clone() } else { item.entry_path.clone() }
     let clamped_rs = gui_clamp_render_scale(render_scale)

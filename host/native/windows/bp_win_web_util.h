@@ -64,7 +64,7 @@ static wchar_t *bp_web_build_props_js(const char *json) {
         else if (c < 0x20) { wchar_t esc[7]; swprintf(esc, 7, L"\\u%04x", (unsigned)c); BP_PUT(esc); }
         else js[n++] = c;
     }
-    BP_PUT(L"');window.__BP_PROPS__=p;window.__BLOODPAPER_PROPS__=p;var l=window.wallpaperPropertyListener;if(l&&typeof l.applyUserProperties==='function'){l.applyUserProperties(p);}}catch(_){}})();");
+    BP_PUT(L"');window.__BP_PROPS__=p;window.__BLOODPAPER_PROPS__=p;window.__bpProps=p;var l=window.wallpaperPropertyListener;if(l&&typeof l.applyUserProperties==='function'){l.applyUserProperties(p);}}catch(_){}})();");
     js[n] = 0; free(wsrc); return js;
     #undef BP_PUT
 }

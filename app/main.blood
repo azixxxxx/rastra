@@ -640,7 +640,7 @@ priv fn match_builtin_shader_id(target: str) -> str {
 
 priv fn is_scene_target(target: str) -> bool {
     let low = bloodpaper.core.ascii_lower(target)
-    low.ends_with(".pkg") || low.ends_with("scene.json") || low.ends_with(".bp-scene.json")
+    low.ends_with(".pkg") || low == "scene.json" || low.ends_with("/scene.json") || low.ends_with("\\scene.json") || low.ends_with(".bp-scene.json")
 }
 
 @overflow(wrap)
@@ -660,9 +660,14 @@ priv fn scene_cache_key(target: str) -> str {
     out.to_str() ?? "0000000000000000"
 }
 
+priv fn is_abs_target_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\')
+}
+
 priv fn prepare_scene_target(target: str) -> Result<str, bloodpaper.core.IpcError> needs { std.sys.Fs, std.sys.Env } {
     let low = bloodpaper.core.ascii_lower(target)
-    if low.ends_with(".bp-scene.json") {
+    if low.ends_with(".bp-scene.json") && is_abs_target_path(target) {
         let text = try { std.sys.Fs.read_text(target)? } catch {
             std.sys.IoError { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_IO", msg: "failed to read scene bundle" })
             std.Malformed { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid scene bundle UTF-8" })
@@ -994,8 +999,12 @@ priv fn cmd_scan(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env 
         roots.push(dir.clone())
     } else {
         let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
-        let defaults = bloodpaper.core.discover_workshop_roots(std.os.target_os(), home)
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let os_tag = std.os.target_os()
+        let defaults = bloodpaper.core.discover_workshop_roots(os_tag, home)
         roots.append_move(move defaults)
+        let cfg = bloodpaper.core.load_config(bloodpaper.core.config_path_for(os_tag, home, appdata))
+        for d in cfg.custom_dirs { if !roots.contains(d.clone()) { roots.push(d.clone()) } }
     }
     let total: u64 = 0u64
     for r in roots {
@@ -1354,13 +1363,14 @@ priv fn cmd_play_daemon(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
         print_err("apply failed (${resp.error_code}): ${resp.error_msg}")
         return 1u8
     }
-    print_out("Applied ${req.target} on display ${req.display} (render_scale=${req.render_scale})\n")
+    let persisted_target = if req.mode == "scene" { resolve_project_entry(pa.target) } else { req.target.clone() }
+    print_out("Applied $persisted_target on display ${req.display} (render_scale=${req.render_scale})\n")
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
     let prev_cfg = bloodpaper.core.load_config(cfg_path)
     let cfg = bloodpaper.core.WallpaperConfig {
-        active_id: req.target.clone(), monitor_index: -1, display_id: req.display.clone(),
+        active_id: persisted_target, monitor_index: -1, display_id: req.display.clone(),
         scale_mode: bloodpaper.core.scale_mode_from_str(req.scale), fps_limit: req.fps,
         render_scale: req.render_scale, volume: req.volume, muted: req.muted,
         pause_on_fullscreen: req.pause_fs, pause_on_battery: req.pause_bat,
@@ -1495,6 +1505,10 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         return if rc == BP_OK { 0u8 } else { 1u8 }
     }
     if low.ends_with(".html") || low.ends_with(".htm") || low.starts_with("http://") || low.starts_with("https://") {
+        if bloodpaper.core.validate_web_target(target) is .Err {
+            print_err("BP_ERR_INVALID_ARG: invalid web target")
+            return 1u8
+        }
         if !has_cap(caps, BP_CAP_WEBVIEW) {
             print_err("BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host")
             return 1u8

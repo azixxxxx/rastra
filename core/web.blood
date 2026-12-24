@@ -164,8 +164,8 @@ pub fn validate_web_target(target: str) -> Result<str, str> {
     if low.starts_with("http://") {
         return validate_local_http_target(t)
     }
-    if low.starts_with("//") || low.starts_with("\\\\") {
-        return .Err("protocol-relative or UNC web target rejected")
+    if low.starts_with("//") || low.starts_with("\\") {
+        return .Err("protocol-relative, UNC, or rooted-backslash web target rejected")
     }
     if low.ends_with(".html") || low.ends_with(".htm") {
         if t.contains("://") { return .Err("scheme-like local web target rejected") }
@@ -182,7 +182,7 @@ pub fn build_web_props_js(sanitized_props_json: str) -> str {
     let trimmed = sanitized_props_json.trim()
     let json = if trimmed.is_empty() { "{}" } else { trimmed.clone() }
     let escaped = escape_json_for_js_string(json)
-    "window.__BP_PROPS__ = JSON.parse('$escaped'); window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__;"
+    "window.__BP_PROPS__ = JSON.parse('$escaped'); window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__; window.__bpProps = window.__BP_PROPS__;"
 }
 
 /// Build the JS snippet setting the shared Web pause flag.

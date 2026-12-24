@@ -387,7 +387,7 @@ pub fn classify_file_ext(path: str) -> Option<WallpaperType> {
     if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".tex") {
         return .Some(.Image)
     }
-    if low.ends_with(".pkg") || low.ends_with("scene.json") || low.ends_with(".bp-scene.json") {
+    if low.ends_with(".pkg") || low == "scene.json" || low.ends_with("/scene.json") || low.ends_with("\\scene.json") || low.ends_with(".bp-scene.json") {
         return .Some(.Scene)
     }
     .None
