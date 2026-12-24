@@ -1,0 +1,151 @@
+namespace bloodpaper.core
+
+test "web props sanitize accepts objects and rejects non-objects oversized and NUL" {
+    let .Ok(ok1) = sanitize_web_props_json("{\"a\":1,\"b\":\"ok\"}") else {
+        assert false
+        return
+    }
+    assert ok1 == "{\"a\":1,\"b\":\"ok\"}"
+    let .Ok(ok2) = sanitize_web_props_json("  { \"nested\": { \"x\": true } }  ") else {
+        assert false
+        return
+    }
+    assert ok2 == "{ \"nested\": { \"x\": true } }"
+
+    let bads: [str; 9] = [
+        "[1,2]",
+        "123",
+        "\"text\"",
+        "null",
+        "true",
+        "{",
+        "",
+        "   ",
+        "{\"a\":\"x\0y\"}",
+    ]
+    for b in bads {
+        let is_err = match sanitize_web_props_json(b) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert is_err
+    }
+
+    let big = "{\"a\":\""
+    for _i in 0..70000u64 { big.push("x") }
+    big.push("\"}")
+    let big_msg = match sanitize_web_props_json(big) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert big_msg.contains("65536")
+}
+
+test "web JS string escaping neutralizes XSS quotes backslashes and separators" {
+    let props = "{\"x\":\"</script><script>alert('x')</script> & \\\"q\\\" \\\\ end\"}"
+    let .Ok(clean) = sanitize_web_props_json(props) else {
+        assert false
+        return
+    }
+    let esc = escape_json_for_js_string(clean)
+    assert !esc.contains("</script>")
+    assert esc.contains("\\u003c/script\\u003e")
+    assert esc.contains("\\u0026")
+    assert esc.contains("\\'")
+    assert esc.contains("\\\"")
+    assert esc.contains("\\\\")
+    let js = build_web_props_js(clean)
+    assert js.contains("window.__BP_PROPS__ = JSON.parse('")
+    assert js.contains("window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__;")
+    assert !js.contains("</script>")
+
+    let sep_bytes: Vec<u8> = [0xE2u8, 0x80u8, 0xA8u8]
+    let para_bytes: Vec<u8> = [0xE2u8, 0x80u8, 0xA9u8]
+    let ctl_bytes: Vec<u8> = [0x01u8]
+    let s = "a"
+    s.push(std.text.from_utf8_lossy(sep_bytes.view_of()))
+    s.push("b")
+    s.push(std.text.from_utf8_lossy(para_bytes.view_of()))
+    s.push(std.text.from_utf8_lossy(ctl_bytes.view_of()))
+    s.push("\n\r\t")
+    let e2 = escape_json_for_js_string(s)
+    assert e2.contains("\\u2028")
+    assert e2.contains("\\u2029")
+    assert e2.contains("\\u0001")
+    assert e2.contains("\\n")
+    assert e2.contains("\\r")
+    assert e2.contains("\\t")
+}
+
+test "web target validation allows local https and localhost only" {
+    let good: [str; 12] = [
+        "index.html",
+        "web/page.htm",
+        "/Users/demo/wallpaper/index.html",
+        "C:\\Wallpapers\\page.html",
+        "https://example.com/wallpaper.html",
+        "https://example.com",
+        "https://sub.example.com:8443/a/b?x=1#y",
+        "http://localhost",
+        "http://localhost:8080/index.html",
+        "http://localhost/?a=1",
+        "http://127.0.0.1/test.html",
+        "http://127.0.0.1:3000/",
+    ]
+    for t in good {
+        let ok = match validate_web_target(t) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert ok
+    }
+
+    let bad: [str; 19] = [
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "javascript:alert(1).html",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "blob:https://example.com/abc",
+        "file:///etc/passwd",
+        "file:///etc/passwd.html",
+        "http://example.com/index.html",
+        "https://",
+        "https:///path",
+        "//evil.com/index.html",
+        "http://localhost.evil.com/a.html",
+        "http://127.0.0.1.evil/a.html",
+        "http://localhost@evil.com/a.html",
+        "ftp://example.com/a.html",
+        "mailto:a.html",
+    ]
+    for t in bad {
+        let is_err = match validate_web_target(t) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert is_err
+    }
+
+    let nul_err = match validate_web_target("index.html\0") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert nul_err
+    let ctl_err = match validate_web_target("\tindex.html") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert ctl_err
+}
+
+test "web pause JS toggles shared flag" {
+    let p = build_web_pause_js(true)
+    assert p.contains("window.__BP_PAUSED__ = true;")
+    assert p.contains("window.__BLOODPAPER_PAUSED__ = true;")
+    let r = build_web_pause_js(false)
+    assert r.contains("window.__BP_PAUSED__ = false;")
+    assert r.contains("window.__BLOODPAPER_PAUSED__ = false;")
+}

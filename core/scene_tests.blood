@@ -1,0 +1,592 @@
+namespace bloodpaper.core
+
+priv fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..(w.to_u64() * h.to_u64()) {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    out
+}
+
+priv fn px_at(buf: [u8], w: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * w + x) * 4u64
+    (buf[o], buf[o + 1u64], buf[o + 2u64], buf[o + 3u64])
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001
+}
+
+priv fn motion_scene(enabled: bool) -> SceneDocument {
+    let layers: Vec<SceneLayer> = []
+    layers.push(SceneLayer {
+        name: "mover",
+        image_path: "mover.tex",
+        width: 4u32,
+        height: 4u32,
+        rgba: solid_rgba(4u32, 4u32, 255u8, 255u8, 255u8, 255u8),
+        origin_x: 50.0,
+        origin_y: 25.0,
+        size_w: 0.0,
+        size_h: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        alpha: 1.0,
+        color_r: 1.0,
+        color_g: 1.0,
+        color_b: 1.0,
+        parallax_x: 1.0,
+        parallax_y: 1.0,
+        blend: "normal",
+    })
+    SceneDocument {
+        clear_r: 0.0,
+        clear_g: 0.0,
+        clear_b: 0.0,
+        ortho_w: 100.0,
+        ortho_h: 50.0,
+        parallax_enabled: enabled,
+        parallax_amount: 0.5,
+        layers,
+        total_tex_bytes: 64u64,
+    }
+}
+
+priv fn blend_scene(blend: str, clear_b: f64, tex_rgba: [u8; 4], color_r: f64, color_g: f64, color_b: f64) -> SceneDocument {
+    let tex: Vec<u8> = []
+    for i in 0..4u64 {
+        tex.push(tex_rgba[i])
+    }
+    let layers: Vec<SceneLayer> = []
+    layers.push(SceneLayer {
+        name: "pixel",
+        image_path: "pixel.tex",
+        width: 1u32,
+        height: 1u32,
+        rgba: tex,
+        origin_x: 1.0,
+        origin_y: 1.0,
+        size_w: 2.0,
+        size_h: 2.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        alpha: 1.0,
+        color_r,
+        color_g,
+        color_b,
+        parallax_x: 0.0,
+        parallax_y: 0.0,
+        blend: blend.clone(),
+    })
+    SceneDocument {
+        clear_r: 0.0,
+        clear_g: 0.0,
+        clear_b: clear_b,
+        ortho_w: 2.0,
+        ortho_h: 2.0,
+        parallax_enabled: false,
+        parallax_amount: 0.0,
+        layers,
+        total_tex_bytes: 4u64,
+    }
+}
+
+test "scene pkg loads model material tex and direct png layers" {
+    let sky_tex = build_tex_v2(.Rgba8888, 2u32, 2u32, solid_rgba(2u32, 2u32, 0u8, 0u8, 255u8, 255u8).view_of(), true)
+    let sun_tex = build_tex_v2(.Rgba8888, 2u32, 2u32, solid_rgba(2u32, 2u32, 255u8, 0u8, 0u8, 255u8).view_of(), false)
+    let icon_png = image.png_encode(image.Image {
+        w: 2u32,
+        h: 2u32,
+        pixels: solid_rgba(2u32, 2u32, 0u8, 255u8, 0u8, 255u8),
+    })?
+    let scene_json = """
+{
+  "general": {
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 100, "height": 50 },
+    "parallax": { "enabled": true, "amount": 0.5 }
+  },
+  "objects": [
+    { "name": "Sky", "image": "models/sky.json", "origin": "50 25 0", "size": "100 50 0",
+      "scale": "1 1 1", "alpha": 1.0, "color": "1 1 1", "parallaxDepth": "0.5 0.5" },
+    { "name": "Sun", "image": "textures/sun.tex", "origin": "50 25 0", "scale": "2 2 1",
+      "alpha": 0.5, "color": "1 0.5 0.25", "parallaxDepth": "1.0 0.5", "blending": "additive" },
+    { "name": "Icon", "image": "textures/icon.png", "origin": "10 20", "scale": "1 1",
+      "alpha": 1.0, "color": "1 1 1", "parallaxDepth": "0 0" },
+    { "name": "Hidden", "image": "../nope.tex", "visible": false },
+    { "name": "Empty", "image": "", "visible": true }
+  ]
+}
+"""
+    let model_json = "{\"material\":\"materials/sky.json\",\"width\":2,\"height\":2}"
+    let material_json = "{\"passes\":[{\"textures\":[\"textures/sky.tex\"],\"blending\":\"normal\"}]}"
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(scene_json) },
+        PkgInput { path: "models/sky.json", data: std.bytes.of_str(model_json) },
+        PkgInput { path: "materials/sky.json", data: std.bytes.of_str(material_json) },
+        PkgInput { path: "textures/sky.tex", data: sky_tex },
+        PkgInput { path: "textures/sun.tex", data: sun_tex },
+        PkgInput { path: "textures/icon.png", data: icon_png },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    let .Ok(scene) = load_scene_from_pkg(bin.view_of()) else {
+        assert false
+        return
+    }
+    assert approx(scene.clear_r, 0.1)
+    assert approx(scene.clear_g, 0.2)
+    assert approx(scene.clear_b, 0.3)
+    assert approx(scene.ortho_w, 100.0)
+    assert approx(scene.ortho_h, 50.0)
+    assert scene.parallax_enabled
+    assert approx(scene.parallax_amount, 0.5)
+    assert scene.layers.len() == 3u64
+    assert scene.total_tex_bytes == 48u64
+
+    let l0 = scene.layers[0]
+    assert l0.name == "Sky"
+    assert l0.image_path == "textures/sky.tex"
+    assert l0.width == 2u32 && l0.height == 2u32
+    assert l0.blend == "normal"
+    assert approx(l0.origin_x, 50.0) && approx(l0.origin_y, 25.0)
+    assert approx(l0.size_w, 100.0) && approx(l0.size_h, 50.0)
+    assert approx(l0.scale_x, 1.0) && approx(l0.scale_y, 1.0)
+    assert approx(l0.parallax_x, 0.5) && approx(l0.parallax_y, 0.5)
+    assert l0.rgba.len() == 16u64
+    assert l0.rgba[0] == 0u8 && l0.rgba[2] == 255u8
+
+    let l1 = scene.layers[1]
+    assert l1.name == "Sun"
+    assert l1.image_path == "textures/sun.tex"
+    assert l1.blend == "additive"
+    assert approx(l1.alpha, 0.5)
+    assert approx(l1.color_r, 1.0) && approx(l1.color_g, 0.5) && approx(l1.color_b, 0.25)
+    assert approx(l1.scale_x, 2.0) && approx(l1.scale_y, 2.0)
+    assert approx(l1.parallax_x, 1.0) && approx(l1.parallax_y, 0.5)
+    assert l1.rgba[0] == 255u8 && l1.rgba[1] == 0u8
+
+    let l2 = scene.layers[2]
+    assert l2.name == "Icon"
+    assert l2.image_path == "textures/icon.png"
+    assert l2.blend == "normal"
+    assert l2.rgba[0] == 0u8 && l2.rgba[1] == 255u8 && l2.rgba[2] == 0u8
+}
+
+test "scene parallax moves layers between t=0 and t=2.5 and disables cleanly" {
+    let scene = motion_scene(true)
+    let f0 = composite_scene_rgba_at(scene, 100u32, 50u32, 0.0)
+    let f1 = composite_scene_rgba_at(scene, 100u32, 50u32, 2.5)
+    assert f0.len() == 20000u64
+    assert f1.len() == 20000u64
+
+    let (r0, g0, b0, a0) = px_at(f0.view_of(), 100u64, 49u64, 24u64)
+    assert r0 == 255u8 && g0 == 255u8 && b0 == 255u8 && a0 == 255u8
+    let (r1, g1, b1, a1) = px_at(f1.view_of(), 100u64, 49u64, 24u64)
+    assert r1 == 0u8 && g1 == 0u8 && b1 == 0u8 && a1 == 255u8
+    let (r2, g2, b2, a2) = px_at(f1.view_of(), 100u64, 53u64, 26u64)
+    assert r2 == 255u8 && g2 == 255u8 && b2 == 255u8 && a2 == 255u8
+    let (r3, g3, b3, a3) = px_at(f0.view_of(), 100u64, 53u64, 26u64)
+    assert r3 == 0u8 && g3 == 0u8 && b3 == 0u8 && a3 == 255u8
+
+    let diff: u64 = 0u64
+    for i in 0..f0.len() {
+        if f0[i] != f1[i] { diff += 1u64 }
+    }
+    assert diff > 0u64
+
+    let still = motion_scene(false)
+    let s0 = composite_scene_rgba_at(still, 100u32, 50u32, 0.0)
+    let s1 = composite_scene_rgba_at(still, 100u32, 50u32, 2.5)
+    let mut_same = true
+    for i in 0..s0.len() {
+        if s0[i] != s1[i] {
+            mut_same = false
+            break
+        }
+    }
+    assert mut_same
+}
+
+test "scene normal and additive blend with color tint" {
+    let normal = blend_scene("normal", 1.0, [255u8, 0u8, 0u8, 128u8], 1.0, 1.0, 1.0)
+    let n = composite_scene_rgba_at(normal, 2u32, 2u32, 0.0)
+    let (nr, ng, nb, na) = px_at(n.view_of(), 2u64, 0u64, 0u64)
+    assert nr > 120u8 && nr < 135u8
+    assert ng == 0u8
+    assert nb > 120u8 && nb < 135u8
+    assert na == 255u8
+
+    let add = blend_scene("additive", 1.0, [255u8, 0u8, 0u8, 128u8], 1.0, 1.0, 1.0)
+    let a = composite_scene_rgba_at(add, 2u32, 2u32, 0.0)
+    let (ar, ag, ab, aa) = px_at(a.view_of(), 2u64, 1u64, 1u64)
+    assert ar > 120u8 && ar < 135u8
+    assert ag == 0u8
+    assert ab == 255u8
+    assert aa == 255u8
+
+    let tinted = blend_scene("normal", 0.0, [255u8, 255u8, 255u8, 255u8], 0.5, 1.0, 0.0)
+    let t = composite_scene_rgba_at(tinted, 2u32, 2u32, 0.0)
+    let (tr, tg, tb, ta) = px_at(t.view_of(), 2u64, 0u64, 0u64)
+    assert tr == 127u8
+    assert tg == 255u8
+    assert tb == 0u8
+    assert ta == 255u8
+}
+
+test "scene rejects more than 64 layers" {
+    let json = "{\"general\":{\"orthogonalprojection\":{\"width\":10,\"height\":10}},\"objects\":["
+    for i in 0..65u64 {
+        if i > 0u64 { json.push(",") }
+        json.push("{\"name\":\"L$i\",\"image\":\"textures/px.tex\",\"origin\":\"5 5\",\"scale\":\"1 1\"}")
+    }
+    json.push("]}")
+    let tex = build_tex_v2(.Rgba8888, 1u32, 1u32, solid_rgba(1u32, 1u32, 255u8, 255u8, 255u8, 255u8).view_of(), false)
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(json) },
+        PkgInput { path: "textures/px.tex", data: tex },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    let msg = match load_scene_from_pkg(bin.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg.contains("64")
+}
+
+test "scene rejects oversized texture budget before decoding" {
+    let huge: Vec<u8> = []
+    push_nul_str(mut huge, "TEXV0005")
+    push_nul_str(mut huge, "TEXI0001")
+    push_i32_le(mut huge, 0)
+    push_u32_le(mut huge, 0u32)
+    push_u32_le(mut huge, 16384u32)
+    push_u32_le(mut huge, 16384u32)
+    push_u32_le(mut huge, 16384u32)
+    push_u32_le(mut huge, 16384u32)
+    push_u32_le(mut huge, 0u32)
+    assert huge.len() == 46u64
+    let json = "{\"general\":{\"orthogonalprojection\":{\"width\":10,\"height\":10}},\"objects\":[{\"name\":\"Huge\",\"image\":\"textures/huge.tex\",\"origin\":\"5 5\",\"scale\":\"1 1\"}]}"
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(json) },
+        PkgInput { path: "textures/huge.tex", data: huge },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    let msg = match load_scene_from_pkg(bin.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg.contains("budget")
+
+    let two_big = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":8192,\"height\":8192},{\"file\":\"layer_01.png\",\"width\":8192,\"height\":8192}]}"
+    let msg2 = match parse_scene_bundle_json(two_big) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg2.contains("budget")
+    let one_big = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":8192,\"height\":8192}]}"
+    let .Ok(one) = parse_scene_bundle_json(one_big) else {
+        assert false
+        return
+    }
+    assert one.total_tex_bytes == SCENE_MAX_TEX_BYTES
+}
+
+test "scene rejects path traversal NUL and unsafe model material paths" {
+    let tex = build_tex_v2(.Rgba8888, 1u32, 1u32, solid_rgba(1u32, 1u32, 255u8, 0u8, 0u8, 255u8).view_of(), false)
+    let direct_json = "{\"objects\":[{\"name\":\"Bad\",\"image\":\"../secret.tex\"}]}"
+    let inputs1: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(direct_json) },
+        PkgInput { path: "textures/px.tex", data: tex.clone() },
+    ]
+    let bin1 = build_pkg("PKGV0002", inputs1)?
+    let msg1 = match load_scene_from_pkg(bin1.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg1.contains("unsafe")
+
+    let model_json = "{\"material\":\"../secret.json\"}"
+    let scene_json = "{\"objects\":[{\"name\":\"M\",\"image\":\"models/m.json\"}]}"
+    let inputs2: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(scene_json) },
+        PkgInput { path: "models/m.json", data: std.bytes.of_str(model_json) },
+    ]
+    let bin2 = build_pkg("PKGV0002", inputs2)?
+    let msg2 = match load_scene_from_pkg(bin2.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg2.contains("unsafe")
+
+    let mat_json = "{\"passes\":[{\"textures\":[\"../secret.tex\"]}]}"
+    let model_ok = "{\"material\":\"materials/m.json\"}"
+    let inputs3: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(scene_json) },
+        PkgInput { path: "models/m.json", data: std.bytes.of_str(model_ok) },
+        PkgInput { path: "materials/m.json", data: std.bytes.of_str(mat_json) },
+    ]
+    let bin3 = build_pkg("PKGV0002", inputs3)?
+    let msg3 = match load_scene_from_pkg(bin3.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg3.contains("unsafe")
+
+    let nul_json = "{\"objects\":[{\"name\":\"N\",\"image\":\"textures/\\u0000sky.tex\"}]}"
+    let inputs4: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(nul_json) },
+        PkgInput { path: "textures/px.tex", data: tex.clone() },
+    ]
+    let bin4 = build_pkg("PKGV0002", inputs4)?
+    let msg4 = match load_scene_from_pkg(bin4.view_of()) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert msg4.contains("unsafe")
+}
+
+test "scene bundle serializes parses exports and reloads roundtrip" {
+    let layers: Vec<SceneLayer> = []
+    layers.push(SceneLayer {
+        name: "bg",
+        image_path: "bg.tex",
+        width: 2u32,
+        height: 2u32,
+        rgba: solid_rgba(2u32, 2u32, 10u8, 20u8, 30u8, 255u8),
+        origin_x: 32.0,
+        origin_y: 16.0,
+        size_w: 64.0,
+        size_h: 32.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        alpha: 1.0,
+        color_r: 1.0,
+        color_g: 1.0,
+        color_b: 1.0,
+        parallax_x: 0.5,
+        parallax_y: 0.25,
+        blend: "normal",
+    })
+    layers.push(SceneLayer {
+        name: "glow",
+        image_path: "glow.tex",
+        width: 1u32,
+        height: 2u32,
+        rgba: solid_rgba(1u32, 2u32, 200u8, 100u8, 50u8, 128u8),
+        origin_x: 10.0,
+        origin_y: 8.0,
+        size_w: 0.0,
+        size_h: 0.0,
+        scale_x: 2.0,
+        scale_y: 2.0,
+        alpha: 0.5,
+        color_r: 1.0,
+        color_g: 0.5,
+        color_b: 0.25,
+        parallax_x: 1.0,
+        parallax_y: 0.0,
+        blend: "additive",
+    })
+    let scene = SceneDocument {
+        clear_r: 0.25,
+        clear_g: 0.5,
+        clear_b: 0.75,
+        ortho_w: 64.0,
+        ortho_h: 32.0,
+        parallax_enabled: true,
+        parallax_amount: 0.4,
+        layers,
+        total_tex_bytes: 24u64,
+    }
+    let json = serialize_scene_bundle_json(scene)
+    assert json.contains("\"v\":1")
+    assert json.contains("\"file\":\"layer_00.png\"")
+    assert json.contains("\"file\":\"layer_01.png\"")
+    assert json.contains("\"blend\":\"additive\"")
+    assert json.contains("\"parallax_enabled\":true")
+
+    let .Ok(parsed) = parse_scene_bundle_json(json) else {
+        assert false
+        return
+    }
+    assert parsed.layers.len() == 2u64
+    assert parsed.total_tex_bytes == 24u64
+    assert parsed.parallax_enabled
+    assert approx(parsed.clear_r, 0.25) && approx(parsed.clear_b, 0.75)
+    assert approx(parsed.ortho_w, 64.0) && approx(parsed.ortho_h, 32.0)
+    let p0 = parsed.layers[0]
+    assert p0.image_path == "layer_00.png"
+    assert p0.width == 2u32 && p0.height == 2u32
+    assert approx(p0.origin_x, 32.0) && approx(p0.origin_y, 16.0)
+    assert approx(p0.size_w, 64.0) && approx(p0.size_h, 32.0)
+    assert approx(p0.scale_x, 1.0) && approx(p0.scale_y, 1.0)
+    assert approx(p0.alpha, 1.0)
+    assert approx(p0.parallax_x, 0.5) && approx(p0.parallax_y, 0.25)
+    assert p0.blend == "normal"
+    assert p0.rgba.len() == 0u64
+    let p1 = parsed.layers[1]
+    assert p1.image_path == "layer_01.png"
+    assert p1.width == 1u32 && p1.height == 2u32
+    assert approx(p1.scale_x, 2.0) && approx(p1.scale_y, 2.0)
+    assert approx(p1.alpha, 0.5)
+    assert approx(p1.color_g, 0.5) && approx(p1.color_b, 0.25)
+    assert p1.blend == "additive"
+
+    provide { std.sys.MemFs } {
+        let .Ok(path) = export_scene_bundle(scene, "/cache/scene1") else {
+            assert false
+            return
+        }
+        assert path == "/cache/scene1/scene.bp-scene.json"
+        assert std.sys.Fs.exists("/cache/scene1/layer_00.png")?
+        assert std.sys.Fs.exists("/cache/scene1/layer_01.png")?
+        let written_json = std.sys.Fs.read_text(path.clone())?
+        assert written_json == json
+        let png_bytes = std.sys.Fs.read("/cache/scene1/layer_00.png")?
+        let img = image.decode(png_bytes.view_of(), image.Caps {})?
+        assert img.w == 2u32 && img.h == 2u32
+        assert img.pixels.len() == 16u64
+        assert img.pixels[0] == 10u8 && img.pixels[1] == 20u8 && img.pixels[2] == 30u8
+
+        let .Ok(reloaded) = load_scene_from_path(path.clone()) else {
+            assert false
+            return
+        }
+        assert reloaded.layers.len() == 2u64
+        assert reloaded.total_tex_bytes == 24u64
+        assert reloaded.layers[0].rgba.len() == 16u64
+        assert reloaded.layers[0].rgba[0] == 10u8
+        assert reloaded.layers[1].rgba.len() == 8u64
+        assert reloaded.layers[1].rgba[3] == 128u8
+        assert reloaded.layers[1].blend == "additive"
+
+        let .Ok(dir_loaded) = load_scene_from_path("/cache/scene1") else {
+            assert false
+            return
+        }
+        assert dir_loaded.layers.len() == 2u64
+    }
+}
+
+test "scene bundle validation rejects bad version paths layers and blends" {
+    let bad_v = "{\"v\":2,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[]}"
+    let v_msg = match parse_scene_bundle_json(bad_v) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert v_msg.contains("version")
+
+    let bad_paths: [str; 6] = [
+        "../layer_00.png",
+        "layer_00.PNG",
+        "layer_aa.png",
+        "layer_00.png/evil",
+        "layer_.png",
+        "sub/layer_00.png",
+    ]
+    for bp in bad_paths {
+        let j = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"$bp\",\"width\":1,\"height\":1}]}"
+        let is_err = match parse_scene_bundle_json(j) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert is_err
+    }
+
+    let bad_blend = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":1,\"height\":1,\"blend\":\"multiply\"}]}"
+    let b_msg = match parse_scene_bundle_json(bad_blend) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert b_msg.contains("blend")
+
+    let zero_w = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":0,\"height\":1}]}"
+    let z_msg = match parse_scene_bundle_json(zero_w) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert z_msg.contains("dimensions")
+
+    let bad_json = "{\"v\":1"
+    let j_err = match parse_scene_bundle_json(bad_json) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert j_err
+
+    let many = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":["
+    for i in 0..65u64 {
+        if i > 0u64 { many.push(",") }
+        let fname = if i < 10u64 { "layer_0$i.png" } else { "layer_$i.png" }
+        many.push("{\"file\":\"$fname\",\"width\":1,\"height\":1}")
+    }
+    many.push("]}")
+    let m_msg = match parse_scene_bundle_json(many) {
+        .Ok(_) => ""
+        .Err(e) => e
+    }
+    assert m_msg.contains("64")
+
+    let minimal = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[100,50],\"parallax_enabled\":false,\"parallax_amount\":0.0,\"layers\":[]}"
+    let .Ok(min_scene) = parse_scene_bundle_json(minimal) else {
+        assert false
+        return
+    }
+    assert min_scene.layers.is_empty()
+    assert !min_scene.parallax_enabled
+    assert approx(min_scene.ortho_w, 100.0)
+}
+
+test "load_scene_from_path reads pkg files loose directories and scene json" {
+    let tex = build_tex_v2(.Rgba8888, 1u32, 1u32, solid_rgba(1u32, 1u32, 9u8, 8u8, 7u8, 255u8).view_of(), false)
+    let scene_json = "{\"general\":{\"orthogonalprojection\":{\"width\":10,\"height\":10}},\"objects\":[{\"name\":\"Sky\",\"image\":\"models/sky.json\",\"origin\":\"5 5\",\"scale\":\"1 1\"}]}"
+    let model_json = "{\"material\":\"materials/sky.json\"}"
+    let material_json = "{\"passes\":[{\"textures\":[\"textures/sky.tex\"]}]}"
+    let inputs: Vec<PkgInput> = [
+        PkgInput { path: "scene.json", data: std.bytes.of_str(scene_json) },
+        PkgInput { path: "models/sky.json", data: std.bytes.of_str(model_json) },
+        PkgInput { path: "materials/sky.json", data: std.bytes.of_str(material_json) },
+        PkgInput { path: "textures/sky.tex", data: tex.clone() },
+    ]
+    let bin = build_pkg("PKGV0002", inputs)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkgdir")?
+        std.sys.Fs.write("/pkgdir/scene.pkg", bin)?
+        let .Ok(from_pkg) = load_scene_from_path("/pkgdir/scene.pkg") else {
+            assert false
+            return
+        }
+        assert from_pkg.layers.len() == 1u64
+        assert from_pkg.layers[0].rgba[0] == 9u8
+
+        std.sys.Fs.make_dir_all("/pkgdir2")?
+        std.sys.Fs.write("/pkgdir2/scene.pkg", bin)?
+        let .Ok(from_dir_pkg) = load_scene_from_path("/pkgdir2") else {
+            assert false
+            return
+        }
+        assert from_dir_pkg.layers.len() == 1u64
+
+        std.sys.Fs.make_dir_all("/loose/models")?
+        std.sys.Fs.make_dir_all("/loose/materials")?
+        std.sys.Fs.make_dir_all("/loose/textures")?
+        std.sys.write_text("/loose/scene.json", scene_json)?
+        std.sys.write_text("/loose/models/sky.json", model_json)?
+        std.sys.write_text("/loose/materials/sky.json", material_json)?
+        std.sys.Fs.write("/loose/textures/sky.tex", tex)?
+        let .Ok(from_loose_dir) = load_scene_from_path("/loose") else {
+            assert false
+            return
+        }
+        assert from_loose_dir.layers.len() == 1u64
+        assert from_loose_dir.layers[0].rgba[2] == 7u8
+        let .Ok(from_scene_json) = load_scene_from_path("/loose/scene.json") else {
+            assert false
+            return
+        }
+        assert from_scene_json.layers.len() == 1u64
+    }
+}

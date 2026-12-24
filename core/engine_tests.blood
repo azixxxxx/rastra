@@ -108,7 +108,7 @@ test "composite_scene_rgba blends layer over clear color" {
         img.push(0u8)
         img.push(255u8)
     }
-    let layer = SceneLayer { width: 4u32, height: 4u32, pixels: move img, origin_x: 50.0, origin_y: 50.0, scale_x: 10.0, scale_y: 10.0, alpha: 1.0 }
+    let layer = LegacySceneLayer { width: 4u32, height: 4u32, pixels: move img, origin_x: 50.0, origin_y: 50.0, scale_x: 10.0, scale_y: 10.0, alpha: 1.0 }
     let out = composite_scene_rgba(sc, [move layer], 100u64, 100u64)
     let center_off = (50u64 * 100u64 + 50u64) * 4u64
     assert out[center_off] == 255u8

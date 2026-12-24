@@ -41,6 +41,7 @@ extern "C" {
 #define BP_MODE_VIDEO  2
 #define BP_MODE_WEB    3
 #define BP_MODE_IMAGE  4
+#define BP_MODE_SCENE  5
 
 // Capability bitmask returned by bp_host_caps().
 #define BP_CAP_LIVE_SHADERS   (1ULL << 0)
