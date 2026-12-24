@@ -981,6 +981,7 @@ pub fn gui_apply_path(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloodpap
     s.selected_idx = selected
     s.filter = .All
     s.query = ""
+    s.query_field.set("")
     gui_apply_selected(mut s)
 }
 

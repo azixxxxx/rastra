@@ -80,7 +80,7 @@ static NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId) {
         @"renderer": bp_mac_mode_name(state.mode),
         @"target": state.activeTarget ?: @"",
         @"display": state.targetDisplay ?: @"all",
-        @"paused": @(state.manualPaused || state.systemSleeping),
+        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
         @"manual_paused": @(state.manualPaused),
         @"fps": @(state.fpsLimit),
         @"render_scale": @(state.renderScale),
@@ -99,7 +99,7 @@ static NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId) {
         @"frame_count": @(frames),
         @"gpu_frame_us": @(gpuUs),
         @"active_displays": @(state.windowsByDisplay.count),
-        @"paused": @(state.manualPaused || state.systemSleeping),
+        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
         @"rss_bytes": @(bp_mac_current_rss_bytes()),
         @"last_switch_ms": @(state.lastSwitchMs),
     });

@@ -1,7 +1,7 @@
 # HANDOFF - 2026-12-24 - v0.1.2 Windows Native Smoke
 
 Target: `v0.1.2` | Base: `main` `d17821e` | Branch: `feat/BP-v012-daemon-ipc-abi-v2` | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
-Status: macOS gates remain green. Windows 11 native build and bounded runtime smoke passed on Predator. No commit or push.
+Status: macOS gates and Windows 11 native build + bounded runtime smoke on Predator are green. PR #1 (`v0.1.2`) reviewed (Gemini Neon G6 PASS) with P2 `"paused"` boolean fix applied.
 
 ## Gates
 
