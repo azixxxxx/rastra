@@ -25,10 +25,21 @@ Package {
             frameworks: ["AppKit", "AVFoundation", "CoreGraphics", "CoreMedia", "ImageIO", "IOKit", "Metal", "QuartzCore", "UniformTypeIdentifiers", "WebKit"]
         }
         windows: Link {
-            c_sources: ["native/windows/bp_win11.c"]
-            include_dirs: ["native"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["user32", "gdi32", "d3d11", "dxgi", "dxguid", "d3dcompiler", "mfplay", "mfplat", "mfuuid", "ole32", "uuid", "shell32", "dwmapi", "shcore", "kernel32", "advapi32"]
+            c_sources: [
+                "native/windows/bp_win_query.c",
+                "native/windows/bp_win_process.c",
+                "native/windows/bp_win_image.c",
+                "native/windows/bp_win_dcomp.c",
+                "native/windows/bp_win_d3d11.c",
+                "native/windows/bp_win_media.c",
+                "native/windows/bp_win_ipc.c",
+                "native/windows/bp_win_json.c",
+                "native/windows/bp_win_daemon.c",
+                "native/windows/bp_win_legacy.c",
+            ]
+            include_dirs: ["native", "native/windows"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "dxguid", "d3dcompiler", "dcomp", "mfplat", "mfuuid", "ole32", "oleaut32", "uuid", "shell32", "dwmapi", "shcore", "kernel32", "advapi32", "bcrypt", "windowscodecs", "psapi"]
         }
     } }
 }
