@@ -65,6 +65,7 @@ struct BpWinDisplay {
     HWND hwnd;
     IDCompositionDevice *dcomp;
     IDCompositionTarget *dcomp_target;
+    IDCompositionVisual *visual;
     IDXGISwapChain1 *swapchain;
     ID3D11Device *device;
     ID3D11DeviceContext *context;
@@ -134,8 +135,11 @@ BpErr bp_win_default_pipe_path(char *out, size_t cap);
 BpErr bp_win_default_lock_path(char *out, size_t cap);
 void bp_win_collect_monitors(BpWinMonitorList *out);
 bool bp_win_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height, const char *path);
+BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height);
 
 // DirectComposition surface lifecycle and desktop attachment.
+HWND bp_win_supervisor_create(BpWinDaemon *daemon);
+void bp_win_supervisor_destroy(HWND supervisor);
 BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor, float render_scale, int32_t scale_mode);
 void bp_win_display_destroy(BpWinDisplay *display);
 BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale);
@@ -150,6 +154,7 @@ BpErr bp_win_shader_attach(BpWinDisplay *display, const char *source, size_t sou
 void bp_win_shader_destroy(BpWinShaderRenderer *renderer);
 BpErr bp_win_shader_update_params(BpWinShaderRenderer *renderer, const uint8_t *params, size_t params_len);
 BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec);
+void bp_win_shader_set_paused(BpWinShaderRenderer *renderer, bool paused);
 BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgba_len,
     int32_t width, int32_t height, int32_t scale_mode);
 BpErr bp_win_image_draw(BpWinDisplay *display);
@@ -163,6 +168,7 @@ void bp_win_media_destroy(BpWinMediaRenderer *renderer);
 BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool muted);
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused);
 BpErr bp_win_media_draw(BpWinMediaRenderer *renderer);
+void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 
 // IPC server and JSON request handler.
 BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon);
