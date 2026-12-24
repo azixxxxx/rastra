@@ -10,6 +10,7 @@ priv fn fx_mode_label(m: FxMode) -> str {
         .Ascii => "ASCII MATRIX"
         .Halftone => "HALFTONE"
         .Dither => "DITHER"
+        .Quantize => "QUANTIZE"
         .Crt => "CRT"
         .Grain => "GRAIN"
     }
@@ -329,8 +330,8 @@ priv fn draw_fx_preview_overlay(
         let st = ui.canvas.StrokeStyle { width: 1.0, ink }
         match fx_mode {
             .Ascii => {
-                let rows = (10.0 + density_t * 8.0).to_u64()
-                let cols = 10u64
+                let rows = (8.0 + density_t * 4.0).to_u64()
+                let cols = 6u64
                 for ry in 0..rows {
                     let ty = (ry.to_f32() + 0.5) / rows.to_f32()
                     let y = ty * vh
@@ -365,8 +366,8 @@ priv fn draw_fx_preview_overlay(
                 }
             }
             .Dither => {
-                let cols = 16u64
-                let rows = 12u64
+                let cols = 12u64
+                let rows = 8u64
                 for ry in 0..rows {
                     let y = ((ry.to_f32() + 0.5) / rows.to_f32()) * vh
                     let shift = if (ry % 2u64) == 1u64 { vw / (cols.to_f32() * 2.0) } else { 0.0 }
@@ -378,9 +379,22 @@ priv fn draw_fx_preview_overlay(
                     }
                 }
             }
+            .Quantize => {
+                let cols = 8u64
+                let rows = 8u64
+                for ry in 0..rows {
+                    for rx in 0..cols {
+                        if ((rx + ry) % 2u64) == 0u64 {
+                            let x = (rx.to_f32() + 0.5) / cols.to_f32() * vw
+                            let y = (ry.to_f32() + 0.5) / rows.to_f32() * vh
+                            c.tri_solid(ui.canvas.Pt.new(x - 2.0, y - 2.0), ui.canvas.Pt.new(x + 2.0, y - 2.0), ui.canvas.Pt.new(x, y + 2.0), ink, 0u32)
+                        }
+                    }
+                }
+            }
             .Crt => {
                 // Strictly <= 140 horizontal scanlines across full viewport height.
-                let lines = (72.0 + density_t * 68.0).to_u64()
+                let lines = (56.0 + density_t * 40.0).to_u64()
                 let scan_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.with_alpha(ink, alpha * 1.35) }
                 for i in 0..lines {
                     let y = ((i.to_f32() + 0.5) / lines.to_f32()) * vh
@@ -389,7 +403,7 @@ priv fn draw_fx_preview_overlay(
             }
             .Grain => {
                 let seed: u32 = 42u32
-                let count = 180u32
+                let count = 64u32
                 for _i in 0..count {
                     seed = lcg_next(seed)
                     let px = ((seed >> 8u32) & 1023u32).to_f32() / 1023.0 * vw
@@ -762,7 +776,7 @@ priv fn draw_studio_fx_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalet
     let slab_st = dew_slab_style(mut v, pal, s.ui_scale)
     let tick_pad = 6.0
     let fx_w: f32 = 364.0
-    let fx_h: f32 = 200.0
+    let fx_h: f32 = 272.0
     v.stack("fx_slab", ui.Box { w: .Fixed(fx_w + tick_pad * 2.0), h: .Fixed(fx_h + tick_pad * 2.0), style: outer_st }) { mut v =>
         v.col("fx_slab_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
             v.col("fx_slab_glass", ui.Box { w: .Fixed(fx_w), h: .Fixed(fx_h), pad: ui.Insets.xy(16.0, 14.0), style: slab_st }) { mut v =>
@@ -776,19 +790,35 @@ priv fn draw_studio_fx_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalet
                 v.rect("fx_r1", ui.Box { w: .Fill, h: .Fixed(lw), style: rule_st })
                 v.spacer("fx_sp1", .Fixed(1.0), .Fixed(8.0))
 
-                draw_bauhaus_slider(mut v, "sl_scale", "SCALE", fmt_fixed2(s.render_scale), (s.render_scale - 0.5) / 0.5, pal, s.ui_scale) { r, commit =>
-                    let val = 0.5 + r * 0.5
-                    if commit { GuiMsg.SetRenderScaleValue(val) } else { GuiMsg.SetRenderScalePreview(val) }
+                draw_bauhaus_slider(mut v, "sl_scale", "SCALE", fmt_fixed2(s.fx_scale), (s.fx_scale - 0.25) / 1.75, pal, s.ui_scale) { r, _commit =>
+                    GuiMsg.SetFxScale(0.25 + r * 1.75)
                 }
                 draw_bauhaus_slider(mut v, "sl_density", "DENSITY", fmt_int(s.fx_density), (s.fx_density - 16.0) / 112.0, pal, s.ui_scale) { r, _commit =>
                     GuiMsg.SetFxDensity(16.0 + r * 112.0)
                 }
-                draw_bauhaus_slider(mut v, "sl_speed", "SPEED", fmt_fixed1(s.shader_speed), (s.shader_speed - 0.25) / 1.75, pal, s.ui_scale) { r, commit =>
-                    let val = 0.25 + r * 1.75
-                    if commit { GuiMsg.SetShaderSpeedValue(val) } else { GuiMsg.SetShaderSpeedPreview(val) }
+                draw_bauhaus_slider(mut v, "sl_split", "SPLIT", fmt_fixed2(s.fx_split), s.fx_split, pal, s.ui_scale) { r, _commit =>
+                    GuiMsg.SetFxSplit(r)
                 }
                 draw_bauhaus_slider(mut v, "sl_grain", "GRAIN", fmt_int(s.fx_grain), s.fx_grain / 40.0, pal, s.ui_scale) { r, _commit =>
                     GuiMsg.SetFxGrain(r * 40.0)
+                }
+                v.row("fx_cycles", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 4.0 }) { mut v =>
+                    v.row("fx_bayer_cycle", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: seg_box_st }) { mut v =>
+                        v.on_click(.SetFxBayer(if s.fx_bayer == 2.0 { 4.0 } else { if s.fx_bayer == 4.0 { 8.0 } else { 2.0 } }))
+                        v.text("fx_bayer_v", "BAYER ${fmt_int(s.fx_bayer)}", tag_st)
+                    }
+                    v.row("fx_pal_cycle", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: seg_box_st }) { mut v =>
+                        v.on_click(.SetFxPalette(if s.fx_palette >= 4.0 { 0.0 } else { s.fx_palette + 1.0 }))
+                        v.text("fx_pal_v", "PAL ${fmt_int(s.fx_palette)}", tag_st)
+                    }
+                    v.row("fx_crt_cycle", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: seg_box_st }) { mut v =>
+                        v.on_click(.SetFxCrt(if s.fx_crt > 0.5 { 0.0 } else { 1.0 }))
+                        v.text("fx_crt_v", "CRT ${fmt_int(s.fx_crt * 100.0)}", tag_st)
+                    }
+                    v.row("fx_chroma_cycle", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, style: seg_box_st }) { mut v =>
+                        v.on_click(.SetFxChroma(if s.fx_chroma > 0.5 { 0.0 } else { 1.0 }))
+                        v.text("fx_chroma_v", "CHR ${fmt_int(s.fx_chroma * 100.0)}", tag_st)
+                    }
                 }
 
                 v.space()
@@ -799,8 +829,10 @@ priv fn draw_studio_fx_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalet
                     v.rect("fx_d2", ui.Box { w: .Fixed(lw), h: .Fixed(16.0), style: rule_st })
                     draw_fx_mode_segment(mut v, "fx_dith", "DITHER", s.fx_mode is .Dither, pal, .Dither)
                     v.rect("fx_d3", ui.Box { w: .Fixed(lw), h: .Fixed(16.0), style: rule_st })
-                    draw_fx_mode_segment(mut v, "fx_crt", "CRT", s.fx_mode is .Crt, pal, .Crt)
+                    draw_fx_mode_segment(mut v, "fx_quant", "QUANT", s.fx_mode is .Quantize, pal, .Quantize)
                     v.rect("fx_d4", ui.Box { w: .Fixed(lw), h: .Fixed(16.0), style: rule_st })
+                    draw_fx_mode_segment(mut v, "fx_crt", "CRT", s.fx_mode is .Crt, pal, .Crt)
+                    v.rect("fx_d5", ui.Box { w: .Fixed(lw), h: .Fixed(16.0), style: rule_st })
                     draw_fx_mode_segment(mut v, "fx_grn", "GRAIN", s.fx_mode is .Grain, pal, .Grain)
                 }
             }
@@ -822,7 +854,6 @@ priv fn draw_studio_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette,
         }
         if !hero_img.is_none() {
             v.image("studio_canvas_img", ui.Size { w: vw, h: vh }, hero_img)
-            draw_fx_preview_overlay(mut v, "studio_fx_echo", vw, vh, pal, s.fx_mode, s.fx_density, s.fx_grain)
         } else {
             draw_architectural_backdrop(mut v, "studio_backdrop", vw, vh, pal, s.ui_scale, s.fx_mode, false)
         }
@@ -1254,6 +1285,7 @@ priv fn draw_displays_topology_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: Th
     v.stack("disp_slab", ui.Box { w: .Fixed(440.0 + tick_pad * 2.0), h: .Fixed(slab_h + tick_pad * 2.0), style: outer_st }) { mut v =>
         v.col("disp_slab_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
             v.col("disp_slab_glass", ui.Box { w: .Fixed(440.0), h: .Fixed(slab_h), pad: ui.Insets.xy(22.0, 18.0), style: slab_st }) { mut v =>
+                v.on_click(.Noop)
                 v.text("ds_title", "DISPLAYS / TOPOLOGY", hdr_st)
                 v.spacer("ds_s0", .Fixed(1.0), .Fixed(14.0))
 
@@ -1468,6 +1500,7 @@ priv fn draw_themes_slab(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette)
     v.stack("themes_slab", ui.Box { w: .Fixed(440.0 + tick_pad * 2.0), h: .Fixed(slab_h + tick_pad * 2.0), style: outer_st }) { mut v =>
         v.col("themes_slab_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
             v.col("themes_slab_glass", ui.Box { w: .Fixed(440.0), h: .Fixed(slab_h), pad: ui.Insets.xy(22.0, 18.0), style: slab_st }) { mut v =>
+                v.on_click(.Noop)
                 v.text("th_title", "APPEARANCE / THEMES", hdr_st)
                 v.spacer("th_s0", .Fixed(1.0), .Fixed(14.0))
 

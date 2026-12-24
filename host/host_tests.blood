@@ -15,6 +15,7 @@ test "mock host reports monitors and lifecycle" {
         assert WallpaperHost.spawn_detached("/mock/bp", ["play"]) == 4242
         assert WallpaperHost.terminate_pid(4242) == 0
         assert !WallpaperHost.is_fullscreen_active()
+        assert WallpaperHost.render_image_fx_png([0u8, 0u8, 0u8, 255u8], 1, 1, "fx_vs", [0u8, 0u8], 1.5, "/mock/fx.png") == 0
     }
 }
 

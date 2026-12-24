@@ -97,6 +97,7 @@ typedef struct BpWinDaemon BpWinDaemon;
 typedef struct BpWinDisplay BpWinDisplay;
 typedef struct BpWinShaderRenderer BpWinShaderRenderer;
 typedef struct BpWinMediaRenderer BpWinMediaRenderer;
+typedef struct BpWinFx BpWinFx;
 typedef struct BpWinIpcServer BpWinIpcServer;
 typedef struct BpWinIpcOp { OVERLAPPED ov; } BpWinIpcOp;
 
@@ -136,6 +137,10 @@ struct BpWinDisplay {
     ID3D11Texture2D *image;
     ID3D11ShaderResourceView *image_srv;
     ID3D11SamplerState *sampler;
+    ID3D11Texture2D *fx_rt_tex;
+    ID3D11RenderTargetView *fx_rt;
+    ID3D11ShaderResourceView *fx_rt_srv;
+    BpWinFx *fx;
     UINT width;
     UINT height;
     int32_t scale_mode;
@@ -158,6 +163,10 @@ struct BpWinDaemon {
     size_t shader_len;
     uint8_t *params;
     size_t params_len;
+    char *fx_source;
+    size_t fx_len;
+    uint8_t *fx_params;
+    size_t fx_params_len;
     int32_t scale_mode;
     int32_t fps_limit;
     float render_scale;
@@ -231,9 +240,19 @@ void bp_win_shader_rebind(BpWinShaderRenderer *renderer, BpWinDisplay *display);
 BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgba_len,
     int32_t width, int32_t height, int32_t scale_mode);
 BpErr bp_win_image_draw(BpWinDisplay *display);
+BpErr bp_win_image_draw_time(BpWinDisplay *display, float time_sec);
 void bp_win_image_clear(BpWinDisplay *display);
 BpErr bp_win_display_tick(BpWinDisplay *display, float time_sec);
 ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry, const char *profile);
+
+BpErr bp_win_fx_attach(BpWinDisplay *display, const char *source, size_t len,
+    const uint8_t *params, size_t params_len);
+BpErr bp_win_fx_update_params(BpWinDisplay *display, const uint8_t *params, size_t params_len);
+bool bp_win_fx_is_active(const BpWinFx *fx);
+bool bp_win_fx_has_grain(const BpWinFx *fx);
+BpErr bp_win_fx_draw(BpWinDisplay *display, ID3D11ShaderResourceView *input, float time_sec);
+BpErr bp_win_fx_ensure_rt(BpWinDisplay *display);
+void bp_win_fx_clear(BpWinDisplay *display);
 
 // IMFMediaEngineEx renderer.
 BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale_mode,
@@ -242,7 +261,8 @@ void bp_win_media_destroy(BpWinMediaRenderer *renderer);
 BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool muted);
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused);
 BpErr bp_win_media_update_layout(BpWinMediaRenderer *renderer, int32_t scale_mode);
-BpErr bp_win_media_draw(BpWinMediaRenderer *renderer);
+bool bp_win_media_frame_server(const BpWinMediaRenderer *renderer);
+BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec, bool *out_drawn);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
 void bp_win_media_bind_root(BpWinMediaRenderer *renderer);

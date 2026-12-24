@@ -1,20 +1,19 @@
 #include "bp_mac_internal.h"
+#define BP_MAX_SHADER_PARAMS 4096u
 #include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
-#define BP_MAX_SHADER_PARAMS 4096u
-// Per-display Metal target; render callback executes on [DAEMON-RENDER-THREAD] and never touches AppKit.
 @interface BpMetalTarget : NSObject <CAMetalDisplayLinkDelegate> {
 @public
     os_unfair_lock _lock;
     uint8_t _params[BP_MAX_SHADER_PARAMS];
     size_t _paramsLen;
     float _dpr;
-    BOOL _displayPaused;
-    BOOL _globalPaused;
+    BOOL _displayPaused, _globalPaused;
     uint64_t _startTimeNs;
+    BpMacFxState *_fxState;
     _Atomic uint64_t _frameCount;
     _Atomic uint32_t _lastGpuUs;
 }
@@ -22,9 +21,9 @@
 @property (nonatomic, weak) BpWallpaperWindow *window;
 @property (nonatomic, strong) CAMetalLayer *layer;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
+@property (nonatomic, strong) id<MTLTexture> sourceTexture;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic, strong) CAMetalDisplayLink *displayLink API_AVAILABLE(macos(14.0));
-@end
+@property (nonatomic, strong) CAMetalDisplayLink *displayLink API_AVAILABLE(macos(14.0));@end
 @implementation BpMetalTarget
 - (instancetype)init {
     if ((self = [super init])) {
@@ -44,14 +43,13 @@
         if (self.displayLink) self.displayLink.paused = paused;
     }
 }
-// [DAEMON-RENDER-THREAD] Never touches AppKit; reads only locked parameter snapshot.
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update API_AVAILABLE(macos(14.0)) {
-    (void)link;
     @autoreleasepool {
         uint8_t localParams[BP_MAX_SHADER_PARAMS];
         size_t localLen = 16;
         float dpr = 1.0f;
         uint64_t startNs = 0;
+        BpMacFxState *localFx = nil;
         os_unfair_lock_lock(&_lock);
         BOOL paused = _displayPaused || _globalPaused;
         if (!paused) {
@@ -59,6 +57,7 @@
             memcpy(localParams, _params, localLen);
             dpr = _dpr;
             startNs = _startTimeNs;
+            localFx = _fxState;
         }
         os_unfair_lock_unlock(&_lock);
         if (paused) return;
@@ -68,8 +67,21 @@
         BpShaderFrame fr = { (float)drawable.texture.width, (float)drawable.texture.height, elapsed, dpr, 0.5f, 0.5f, 0.0f, 0.0f };
         id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
         if (!cmd) return;
+        BOOL fxActive = bp_mac_fx_is_active(localFx);
+        id<MTLTexture> destination = drawable.texture;
+        if (fxActive) {
+            NSUInteger w = destination.width, h = destination.height;
+            if (!self.sourceTexture || self.sourceTexture.width != w || self.sourceTexture.height != h) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:destination.pixelFormat width:w height:h mipmapped:NO];
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModePrivate;
+                self.sourceTexture = [self.queue.device newTextureWithDescriptor:td];
+            }
+            if (self.sourceTexture) destination = self.sourceTexture;
+            else fxActive = NO;
+        }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = drawable.texture;
+        rpd.colorAttachments[0].texture = destination;
         rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
@@ -79,6 +91,7 @@
         [enc setFragmentBytes:localParams length:localLen atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        if (fxActive) bp_mac_fx_encode(localFx, cmd, self.sourceTexture, drawable.texture, elapsed, dpr, 0.5f, 0.5f);
         __weak BpMetalTarget *weakSelf = self;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             BpMetalTarget *strong = weakSelf;
@@ -109,13 +122,10 @@
 - (instancetype)init {
     if ((self = [super init])) {
         _rlLock = OS_UNFAIR_LOCK_INIT;
-        _renderRunLoop = NULL;
-        atomic_init(&_stopRequested, NO);
-    }
+        _renderRunLoop = NULL; atomic_init(&_stopRequested, NO);    }
     return self;
 }
 - (void)renderThreadEntry:(id)unused {
-    (void)unused;
     @autoreleasepool {
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
         CFRunLoopRef cfRl = [rl getCFRunLoop];
@@ -176,10 +186,7 @@ static void bp_configure_metal_layer_size(BpMetalTarget *t, float render_scale) 
     NSRect bounds = win.contentView.bounds;
     t.layer.frame = bounds;
     t.layer.contentsScale = backing;
-    t.layer.drawableSize = CGSizeMake(
-        fmax(1.0, round(bounds.size.width * backing * (CGFloat)render_scale)),
-        fmax(1.0, round(bounds.size.height * backing * (CGFloat)render_scale))
-    );
+    t.layer.drawableSize = CGSizeMake(fmax(1.0, round(bounds.size.width * backing * (CGFloat)render_scale)), fmax(1.0, round(bounds.size.height * backing * (CGFloat)render_scale)));
     os_unfair_lock_lock(&t->_lock);
     t->_dpr = (float)(backing * (CGFloat)render_scale);
     os_unfair_lock_unlock(&t->_lock);
@@ -209,8 +216,7 @@ BpMetalRenderer *bp_mac_metal_attach(
     renderer.targets = [NSMutableArray arrayWithCapacity:windows.count];
     renderer.fpsLimit = (fps_limit >= 15 && fps_limit <= 120) ? fps_limit : 60;
     renderer.renderScale = rscale;
-    renderer.readySem = dispatch_semaphore_create(0);
-    [CATransaction begin];
+    renderer.readySem = dispatch_semaphore_create(0);    [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (BpWallpaperWindow *win in windows) {
         CAMetalLayer *ml = [CAMetalLayer layer];
@@ -237,7 +243,6 @@ BpMetalRenderer *bp_mac_metal_attach(
         [renderer.targets addObject:t];
     }
     [CATransaction commit];
-    // Commit layer tree before creating CAMetalDisplayLink so CoreAnimation binds the layer context.
     [CATransaction flush];
     NSThread *thr = [[NSThread alloc] initWithTarget:renderer selector:@selector(renderThreadEntry:) object:nil];
     thr.name = @"dev.bloodpaper.metal-render";
@@ -254,6 +259,14 @@ void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params) {
         os_unfair_lock_lock(&t->_lock);
         memcpy(t->_params, params.bytes, n);
         t->_paramsLen = n;
+        os_unfair_lock_unlock(&t->_lock);
+    }
+}
+void bp_mac_metal_set_fx_state(BpMetalRenderer *renderer, BpMacFxState *fx) {
+    if (!renderer) return;
+    for (BpMetalTarget *t in renderer.targets) {
+        os_unfair_lock_lock(&t->_lock);
+        t->_fxState = fx;
         os_unfair_lock_unlock(&t->_lock);
     }
 }

@@ -1,0 +1,371 @@
+namespace bloodpaper.core
+
+fn fx_test_custom() -> FxConfig {
+    FxConfig {
+        mode: .Halftone,
+        density: 100.0,
+        scale: 1.5,
+        bayer_size: 8,
+        palette: .Pico8,
+        crt: 0.25,
+        chromatic: 0.5,
+        grain: 0.75,
+        split_enabled: true,
+        split_pos: 0.4,
+        color_mix: 0.6,
+        contrast: 1.25,
+        tint_r: 0.9,
+        tint_g: 0.8,
+        tint_b: 0.7,
+    }
+}
+
+fn fx_test_clamped() -> FxConfig {
+    FxConfig {
+        mode: .Ascii,
+        density: 5.0,
+        scale: 99.0,
+        bayer_size: 1,
+        palette: .Cga,
+        crt: 5.0,
+        chromatic: -2.0,
+        grain: 2.0,
+        split_enabled: false,
+        split_pos: -1.0,
+        color_mix: 2.0,
+        contrast: 0.1,
+        tint_r: -1.0,
+        tint_g: 2.0,
+        tint_b: 0.0,
+    }
+}
+
+test "fx params golden layout is exactly 64 bytes little-endian IEEE-754" {
+    let def = fx_config_default()
+    let b = pack_fx_params(def)
+    assert b.len() == 64u64
+    assert FX_PARAMS_BYTES == 64u64
+    assert FX_FRAME_BYTES == 32u64
+    let expected: [u8; 64] = [
+        0, 0, 0, 0, 0, 0, 128, 66, 0, 0, 64, 63, 0, 0, 128, 64,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 63, 154, 153, 89, 63, 0, 0, 128, 63,
+        0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 0, 0,
+    ]
+    for i in 0..64u64 {
+        assert b[i] == expected[i]
+    }
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 0u64)?) == 0.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 4u64)?) == 64.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 8u64)?) == 0.75
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 12u64)?) == 4.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 32u64)?) == 0.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 36u64)?) == 0.5
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 40u64)?) == 0.85
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 44u64)?) == 1.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 48u64)?) == 1.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 60u64)?) == 0.0
+}
+
+test "fx params custom packing matches golden bytes for c0..c3" {
+    let b = pack_fx_params(fx_test_custom())
+    assert b.len() == 64u64
+    let expected: [u8; 64] = [
+        0, 0, 0, 64, 0, 0, 200, 66, 0, 0, 192, 63, 0, 0, 0, 65,
+        0, 0, 128, 64, 0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 64, 63,
+        0, 0, 128, 63, 205, 204, 204, 62, 154, 153, 25, 63, 0, 0, 160, 63,
+        102, 102, 102, 63, 205, 204, 76, 63, 51, 51, 51, 63, 0, 0, 0, 0,
+    ]
+    for i in 0..64u64 {
+        assert b[i] == expected[i]
+    }
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 0u64)?) == 2.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 4u64)?) == 100.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 8u64)?) == 1.5
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 12u64)?) == 8.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 16u64)?) == 4.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 32u64)?) == 1.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 44u64)?) == 1.25
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 60u64)?) == 0.0
+}
+
+test "fx params clamp out-of-range values to locked bounds" {
+    let b = pack_fx_params(fx_test_clamped())
+    assert b.len() == 64u64
+    let expected: [u8; 64] = [
+        0, 0, 128, 63, 0, 0, 128, 65, 0, 0, 0, 64, 0, 0, 0, 64,
+        0, 0, 64, 64, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 128, 63,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 63,
+        0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    for i in 0..64u64 {
+        assert b[i] == expected[i]
+    }
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 4u64)?) == 16.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 8u64)?) == 2.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 12u64)?) == 2.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 20u64)?) == 1.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 24u64)?) == 0.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 28u64)?) == 1.0
+    assert std.f32.from_bits(read_u32_le(b.view_of(), 44u64)?) == 0.5
+    let nan_cfg = fx_config_default()
+    nan_cfg.density = std.f32.NAN
+    nan_cfg.contrast = std.f32.NAN
+    nan_cfg.crt = std.f32.NAN
+    let nb = pack_fx_params(nan_cfg)
+    assert std.f32.from_bits(read_u32_le(nb.view_of(), 4u64)?) == 16.0
+    assert std.f32.from_bits(read_u32_le(nb.view_of(), 20u64)?) == 0.0
+    assert std.f32.from_bits(read_u32_le(nb.view_of(), 44u64)?) == 0.5
+    let bayer_cfg = fx_config_default()
+    bayer_cfg.bayer_size = 3
+    assert std.f32.from_bits(read_u32_le(pack_fx_params(bayer_cfg).view_of(), 12u64)?) == 4.0
+    let bayer_cfg8 = fx_config_default()
+    bayer_cfg8.bayer_size = 7
+    assert std.f32.from_bits(read_u32_le(pack_fx_params(bayer_cfg8).view_of(), 12u64)?) == 8.0
+}
+
+test "fx mode and palette string/code mappings cover all variants" {
+    assert fx_mode_code(.None) == 0
+    assert fx_mode_code(.Ascii) == 1
+    assert fx_mode_code(.Halftone) == 2
+    assert fx_mode_code(.BayerDither) == 3
+    assert fx_mode_code(.RetroQuantize) == 4
+    assert fx_mode_from_str("none") is .None
+    assert fx_mode_from_str("") is .None
+    assert fx_mode_from_str("ASCII") is .Ascii
+    assert fx_mode_from_str("halftone") is .Halftone
+    assert fx_mode_from_str("bayer") is .BayerDither
+    assert fx_mode_from_str("bayer_dither") is .BayerDither
+    assert fx_mode_from_str("dither") is .BayerDither
+    assert fx_mode_from_str("retro") is .RetroQuantize
+    assert fx_mode_from_str("retro_quantize") is .RetroQuantize
+    assert fx_mode_from_str("unknown") is .None
+    assert fx_mode_to_str(.None) == "none"
+    assert fx_mode_to_str(.Ascii) == "ascii"
+    assert fx_mode_to_str(.Halftone) == "halftone"
+    assert fx_mode_to_str(.BayerDither) == "bayer_dither"
+    assert fx_mode_to_str(.RetroQuantize) == "retro_quantize"
+    assert fx_palette_code(.Original) == 0
+    assert fx_palette_code(.OneBit) == 1
+    assert fx_palette_code(.GameBoy) == 2
+    assert fx_palette_code(.Cga) == 3
+    assert fx_palette_code(.Pico8) == 4
+    assert fx_palette_from_str("original") is .Original
+    assert fx_palette_from_str("") is .Original
+    assert fx_palette_from_str("1bit") is .OneBit
+    assert fx_palette_from_str("1-bit") is .OneBit
+    assert fx_palette_from_str("onebit") is .OneBit
+    assert fx_palette_from_str("GameBoy") is .GameBoy
+    assert fx_palette_from_str("CGA") is .Cga
+    assert fx_palette_from_str("pico-8") is .Pico8
+    assert fx_palette_from_str("pico8") is .Pico8
+    assert fx_palette_from_str("unknown") is .Original
+    assert fx_palette_to_str(.Original) == "original"
+    assert fx_palette_to_str(.OneBit) == "1bit"
+    assert fx_palette_to_str(.GameBoy) == "gameboy"
+    assert fx_palette_to_str(.Cga) == "cga"
+    assert fx_palette_to_str(.Pico8) == "pico8"
+}
+
+test "fx_is_active tracks modes, palettes and post-FX stack" {
+    let d = fx_config_default()
+    assert !fx_is_active(d)
+    let c = fx_config_default()
+    c.split_enabled = true
+    assert !fx_is_active(c)
+    let m1 = fx_config_default()
+    m1.mode = .Ascii
+    assert fx_is_active(m1)
+    let m2 = fx_config_default()
+    m2.mode = .Halftone
+    assert fx_is_active(m2)
+    let m3 = fx_config_default()
+    m3.mode = .BayerDither
+    assert fx_is_active(m3)
+    let m4 = fx_config_default()
+    m4.mode = .RetroQuantize
+    assert fx_is_active(m4)
+    let p1 = fx_config_default()
+    p1.palette = .OneBit
+    assert fx_is_active(p1)
+    let p2 = fx_config_default()
+    p2.palette = .GameBoy
+    assert fx_is_active(p2)
+    let p3 = fx_config_default()
+    p3.palette = .Cga
+    assert fx_is_active(p3)
+    let p4 = fx_config_default()
+    p4.palette = .Pico8
+    assert fx_is_active(p4)
+    let q1 = fx_config_default()
+    q1.crt = 0.2
+    assert fx_is_active(q1)
+    let q2 = fx_config_default()
+    q2.chromatic = 0.2
+    assert fx_is_active(q2)
+    let q3 = fx_config_default()
+    q3.grain = 0.2
+    assert fx_is_active(q3)
+    let q4 = fx_config_default()
+    q4.contrast = 1.2
+    assert fx_is_active(q4)
+    let q5 = fx_config_default()
+    q5.tint_r = 0.9
+    assert fx_is_active(q5)
+    let q6 = fx_config_default()
+    q6.tint_g = 0.9
+    assert fx_is_active(q6)
+    let q7 = fx_config_default()
+    q7.tint_b = 0.9
+    assert fx_is_active(q7)
+    let q8 = fx_config_default()
+    q8.color_mix = 0.1
+    q8.split_pos = 0.2
+    assert !fx_is_active(q8)
+}
+
+test "fx config JSON roundtrip preserves real booleans and defaults" {
+    let c = fx_test_custom()
+    let js = fx_config_to_json(c)
+    assert js.contains("\"mode\":\"halftone\"")
+    assert js.contains("\"palette\":\"pico8\"")
+    assert js.contains("\"split_enabled\":true")
+    assert !js.contains("\"split_enabled\":\"true\"")
+    let parsed = fx_config_from_json(js)?
+    assert parsed.mode is .Halftone
+    assert parsed.palette is .Pico8
+    assert parsed.density == 100.0
+    assert parsed.scale == 1.5
+    assert parsed.bayer_size == 8
+    assert parsed.crt == 0.25
+    assert parsed.chromatic == 0.5
+    assert parsed.grain == 0.75
+    assert parsed.split_enabled
+    assert parsed.split_pos == 0.4
+    assert parsed.color_mix == 0.6
+    assert parsed.contrast == 1.25
+    assert parsed.tint_r == 0.9
+    assert parsed.tint_g == 0.8
+    assert parsed.tint_b == 0.7
+    let off = fx_config_from_json("{\"split_enabled\":false}")?
+    assert !off.split_enabled
+    assert off.mode is .None
+    assert off.density == 64.0
+    assert off.bayer_size == 4
+    let bad_bool = try { let _ = fx_config_from_json("{\"split_enabled\":\"true\"}")?; false } catch { std.json.Bad { .. } => true }
+    assert bad_bool
+}
+
+fn fx_assert_common(glsl: str) {
+    assert glsl.contains("FX_GLYPH[70]")
+    assert glsl.contains("FX_BAYER8[64]")
+    assert glsl.contains("FX_GB[4]")
+    assert glsl.contains("FX_CGA[4]")
+    assert glsl.contains("FX_PICO8[16]")
+    assert glsl.contains("fx_vs")
+    assert glsl.contains("fx_fs")
+    assert glsl.contains("Frame")
+    assert glsl.contains("FxParams")
+    assert glsl.contains("source_tex")
+    assert glsl.contains("source_samp")
+    assert glsl.contains("mode == 1")
+    assert glsl.contains("mode == 2")
+    assert glsl.contains("mode == 3")
+    assert glsl.contains("mode == 4")
+    assert glsl.contains("pal_id == 1")
+    assert glsl.contains("pal_id == 2")
+    assert glsl.contains("pal_id == 3")
+    assert glsl.contains("pal_id == 4")
+    assert glsl.contains("bsize = 2")
+    assert glsl.contains("bsize = 4")
+    assert glsl.contains("bsize = 8")
+    assert glsl.contains("bstep = 8u / ubsize")
+    assert glsl.contains("smoothstep(rad - aa, rad + aa, d)")
+    assert glsl.contains("s45 = 0.70710678")
+    assert glsl.contains("sin(suv.y * f.resolution.y * 2.0943951)")
+    assert glsl.contains("0.025 * chroma")
+    assert glsl.contains("fx_hash(gp, f.time)")
+    assert glsl.contains("floor(t * 24.0)")
+    assert glsl.contains("split_on >= 0.5")
+    assert glsl.contains("uv.x < split_pos")
+    assert glsl.contains("(uint)floor(uv.x * f.resolution.x) == (uint)floor(clamp(split_pos, 0.0, 0.9999) * f.resolution.x)")
+    assert glsl.contains("(col - float3(0.5, 0.5, 0.5)) * contrast + float3(0.5, 0.5, 0.5)")
+    assert glsl.contains("col = col * tint")
+    assert glsl.contains("float((i << 1u) & 2u), float(i & 2u)")
+    assert glsl.contains("p * 2.0 - 1.0")
+    assert glsl.contains("fx_sample_rgb")
+    assert !glsl.is_empty()
+}
+
+test "fx MSL 3.x emitter exposes Metal bindings and all effects" {
+    let m = generate_fx_msl()
+    fx_assert_common(m)
+    assert m.contains("#include <metal_stdlib>")
+    assert m.contains("using namespace metal;")
+    assert m.contains("struct Frame")
+    assert m.contains("struct FxParams")
+    assert m.contains("vertex float4 fx_vs(uint i [[vertex_id]])")
+    assert m.contains("fragment float4 fx_fs(")
+    assert m.contains("float4 pos [[position]]")
+    assert m.contains("constant Frame &f [[buffer(0)]]")
+    assert m.contains("constant FxParams &p [[buffer(1)]]")
+    assert m.contains("texture2d<float> source_tex [[texture(0)]]")
+    assert m.contains("sampler source_samp [[sampler(0)]]")
+    assert m.contains("tex.sample(smp, clamp(uv, float2(0.0, 0.0), float2(1.0, 1.0)))")
+    assert !m.contains("register(b0)")
+    assert !m.contains("register(b1)")
+    assert !m.contains("register(t0)")
+    assert !m.contains("register(s0)")
+    assert !m.contains("cbuffer")
+    assert !m.contains("SV_Position")
+    assert !m.contains("SV_Target")
+    assert !m.contains("Texture2D")
+    assert !m.contains("SamplerState")
+    assert !m.contains(".Sample(")
+    assert !m.contains("packoffset")
+}
+
+test "fx HLSL SM 5.0 emitter exposes D3D11 bindings and all effects" {
+    let h = generate_fx_hlsl()
+    fx_assert_common(h)
+    assert h.contains("cbuffer Frame : register(b0)")
+    assert h.contains("cbuffer FxParams : register(b1)")
+    assert h.contains("float4 c0 : packoffset(c0);")
+    assert h.contains("float4 c1 : packoffset(c1);")
+    assert h.contains("float4 c2 : packoffset(c2);")
+    assert h.contains("float4 c3 : packoffset(c3);")
+    assert h.contains("Texture2D source_tex : register(t0);")
+    assert h.contains("SamplerState source_samp : register(s0);")
+    assert h.contains("float4 fx_vs(uint i : SV_VertexID) : SV_Position")
+    assert h.contains("float4 fx_fs(float4 pos : SV_Position) : SV_Target")
+    assert h.contains("tex.Sample(smp, clamp(uv, float2(0.0, 0.0), float2(1.0, 1.0)))")
+    assert !h.contains("[[")
+    assert !h.contains("metal_stdlib")
+    assert !h.contains("using namespace metal")
+    assert !h.contains("vertex float4")
+    assert !h.contains("fragment float4")
+    assert !h.contains("constant Frame")
+    assert !h.contains("texture2d<")
+    assert !h.contains("sampler source_samp")
+    assert !h.contains("tex.sample(")
+}
+
+test "fx shader selection and shared body match across MSL and HLSL" {
+    let m = generate_fx_msl()
+    let h = generate_fx_hlsl()
+    assert generate_fx_shader_for_os(false) == m
+    assert generate_fx_shader_for_os(true) == h
+    assert m != h
+    let marker = "static float3 fx_fs_main("
+    let m_body = m.split(marker)
+    let h_body = h.split(marker)
+    assert m_body.len() == 2u64
+    assert h_body.len() == 2u64
+    let mb = m_body[1].split("    return col;\n}")[0]
+    let hb = h_body[1].split("    return col;\n}")[0]
+    assert mb == hb
+    assert mb.len() > 4000u64
+    assert m.contains("fx_fs_main(f, p, source_tex, source_samp, uv)")
+    assert h.contains("fx_fs_main(f, p, source_tex, source_samp, uv)")
+}
+

@@ -29,6 +29,10 @@ pub struct IpcRequest {
     pub hlsl: str = ""
     pub params_json: str = "{}"
     pub packed_params: Vec<u8> = []
+    pub fx_msl: str = ""
+    pub fx_hlsl: str = ""
+    pub packed_fx: Vec<u8> = []
+    pub fx_json: str = "{}"
 }
 
 @derive(Eq, Show)
@@ -59,6 +63,9 @@ struct IpcRequestWire {
     pub msl: str = ""
     pub hlsl: str = ""
     pub packed_params: Vec<u8> = []
+    pub fx_msl: str = ""
+    pub fx_hlsl: str = ""
+    pub packed_fx: Vec<u8> = []
 }
 
 @derive(Copy, std.Json)
@@ -91,7 +98,7 @@ pub fn validate_ipc_frame(frame: [u8]) -> Option<IpcError> {
 }
 
 fn ipc_command_known(cmd: str) -> bool {
-    cmd == "apply" || cmd == "set_params" || cmd == "pause" || cmd == "status" || cmd == "metrics" || cmd == "reload_displays" || cmd == "stop"
+    cmd == "apply" || cmd == "set_params" || cmd == "update_params" || cmd == "pause" || cmd == "status" || cmd == "metrics" || cmd == "reload_displays" || cmd == "stop"
 }
 
 fn decode_ipc_request_inner(frame: [u8]) -> IpcRequest fails { IpcError, std.json.Bad } {
@@ -106,11 +113,16 @@ fn decode_ipc_request_inner(frame: [u8]) -> IpcRequest fails { IpcError, std.jso
     let params_json = if params_field is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "{}" }
     let params_doc = std.json.Doc.parse(params_json)?
     if !params_doc.root().is_object() { fail ipc_invalid("params must be a JSON object") }
+    let fx_field = c.opt_field("fx")?
+    let fx_json = if fx_field is .Some(f) { std.text.from_utf8_lossy(f.raw()?) } else { "{}" }
+    let fx_doc = std.json.Doc.parse(fx_json)?
+    if !fx_doc.root().is_object() { fail ipc_invalid("fx must be a JSON object") }
     IpcRequest {
         v: wire.v, id: wire.id, cmd: wire.cmd, target: wire.target, display: wire.display,
         scale: wire.scale, fps: wire.fps, render_scale: wire.render_scale, muted: wire.muted,
         volume: wire.volume, pause_fs: wire.pause_fs, pause_bat: wire.pause_bat,
         paused: wire.paused, msl: wire.msl, hlsl: wire.hlsl, params_json, packed_params: wire.packed_params,
+        fx_msl: wire.fx_msl, fx_hlsl: wire.fx_hlsl, packed_fx: wire.packed_fx, fx_json,
     }
 }
 
@@ -165,6 +177,10 @@ pub fn encode_ipc_request(r: IpcRequest) -> str fails { std.json.Bad } {
     if !r.hlsl.is_empty() { w.field_str("hlsl", r.hlsl) }
     w.field_raw("params", r.params_json)?
     w.field("packed_params", r.packed_params)
+    if !r.fx_msl.is_empty() { w.field_str("fx_msl", r.fx_msl) }
+    if !r.fx_hlsl.is_empty() { w.field_str("fx_hlsl", r.fx_hlsl) }
+    if !r.packed_fx.is_empty() { w.field("packed_fx", r.packed_fx) }
+    if !r.fx_json.is_empty() && r.fx_json != "{}" { w.field_raw("fx", r.fx_json)? }
     w.end_object()
     w.finish()
 }
