@@ -3,25 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static NSString *bp_mac_escape_json_for_js(NSString *props_json) {
-    NSData *propsData = [(props_json.length > 0 ? props_json : @"{}") dataUsingEncoding:NSUTF8StringEncoding];
-    id propsObj = propsData ? [NSJSONSerialization JSONObjectWithData:propsData options:0 error:NULL] : nil;
-    if (!propsObj || (![propsObj isKindOfClass:[NSDictionary class]] && ![propsObj isKindOfClass:[NSArray class]])) {
-        propsObj = @{};
-    }
-    NSData *safeData = [NSJSONSerialization dataWithJSONObject:propsObj options:0 error:NULL];
-    NSString *safe = safeData ? [[NSString alloc] initWithData:safeData encoding:NSUTF8StringEncoding] : @"{}";
-    if (!safe) safe = @"{}";
-    NSString *esc = [safe stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
-    esc = [esc stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
-    esc = [esc stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
-    esc = [esc stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"];
-    esc = [esc stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%C", (unichar)0x2028] withString:@"\\u2028"];
-    esc = [esc stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%C", (unichar)0x2029] withString:@"\\u2029"];
-    esc = [esc stringByReplacingOccurrencesOfString:@"</" withString:@"<\\/"];
-    return esc;
-}
-
 static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTarget *t) {
     BOOL wantPaused = t.displayPaused || t.globalPaused;
     if (renderer.kind == BP_MODE_VIDEO && t.player) {
@@ -33,10 +14,7 @@ static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTar
     if (renderer.kind == BP_MODE_WEB && t.webView) {
         if (wantPaused == t.effectivePaused) return;
         t.effectivePaused = wantPaused;
-        NSString *js = wantPaused
-            ? @"window.wallpaperPropertyListener && window.wallpaperPropertyListener.setPaused && window.wallpaperPropertyListener.setPaused(true);"
-            : @"window.wallpaperPropertyListener && window.wallpaperPropertyListener.setPaused && window.wallpaperPropertyListener.setPaused(false);";
-        [t.webView evaluateJavaScript:js completionHandler:nil];
+        bp_mac_web_set_paused(t.webView, wantPaused);
         if (wantPaused) [t.window orderOut:nil];
         else [t.window orderFrontRegardless];
     }
@@ -107,63 +85,7 @@ BpMediaRenderer *bp_mac_media_attach_video(
 BpMediaRenderer *bp_mac_media_attach_web(
     NSArray<BpWallpaperWindow *> *windows, NSString *url_or_path, NSString *props_json, BpErr *out_err
 ) {
-    if (out_err) *out_err = BP_OK;
-    if (windows.count == 0 || url_or_path.length == 0) {
-        if (out_err) *out_err = BP_ERR_INVALID_ARG;
-        return nil;
-    }
-    bool is_http = [url_or_path hasPrefix:@"http://"] || [url_or_path hasPrefix:@"https://"];
-    if (!is_http && ![[NSFileManager defaultManager] fileExistsAtPath:url_or_path]) {
-        if (out_err) *out_err = BP_ERR_NOT_FOUND;
-        return nil;
-    }
-    NSURL *url = is_http ? [NSURL URLWithString:url_or_path] : [NSURL fileURLWithPath:url_or_path];
-    if (!url) {
-        if (out_err) *out_err = BP_ERR_INVALID_ARG;
-        return nil;
-    }
-    NSString *escProps = bp_mac_escape_json_for_js(props_json);
-    NSString *bridgeJs = [NSString stringWithFormat:
-        @"window.__bpProps = JSON.parse('%@');"
-        @"window.wallpaperPropertyListener = window.wallpaperPropertyListener || {};"
-        @"window.addEventListener('DOMContentLoaded', function() {"
-        @"  if (typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {"
-        @"    window.wallpaperPropertyListener.applyUserProperties(window.__bpProps);"
-        @"  }"
-        @"});", escProps];
-
-    BpMediaRenderer *renderer = [[BpMediaRenderer alloc] init];
-    renderer.kind = BP_MODE_WEB;
-    renderer.targets = [NSMutableArray arrayWithCapacity:windows.count];
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    for (BpWallpaperWindow *win in windows) {
-        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-        WKUserScript *script = [[WKUserScript alloc] initWithSource:bridgeJs
-                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                   forMainFrameOnly:YES];
-        [cfg.userContentController addUserScript:script];
-        @try {
-            [cfg.preferences setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
-        } @catch (NSException *ex) {
-            fprintf(stderr, "bloodpaper: WKWebView file access warning: %s\n", ex.reason.UTF8String ?: "unknown");
-        }
-        WKWebView *web = [[WKWebView alloc] initWithFrame:win.contentView.bounds configuration:cfg];
-        web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        if (is_http) [web loadRequest:[NSURLRequest requestWithURL:url]];
-        else [web loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
-        [win.contentView addSubview:web];
-
-        BpMediaTarget *t = [[BpMediaTarget alloc] init];
-        t.displayId = win.bpDisplayId ?: @"cg-0";
-        t.window = win;
-        t.webView = web;
-        [renderer.targets addObject:t];
-    }
-    [CATransaction commit];
-    [CATransaction flush];
-    return renderer;
+    return bp_mac_web_attach(windows, url_or_path, props_json, out_err);
 }
 
 static BpMediaRenderer *bp_mac_media_attach_cgimage(
@@ -265,16 +187,7 @@ void bp_mac_media_set_audio(BpMediaRenderer *renderer, int32_t volume, bool mute
 }
 
 void bp_mac_media_set_web_props(BpMediaRenderer *renderer, NSString *props_json) {
-    if (!renderer || renderer.kind != BP_MODE_WEB) return;
-    NSString *esc = bp_mac_escape_json_for_js(props_json);
-    NSString *js = [NSString stringWithFormat:
-        @"window.__bpProps = JSON.parse('%@');"
-        @"if (window.wallpaperPropertyListener && typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {"
-        @"  window.wallpaperPropertyListener.applyUserProperties(window.__bpProps);"
-        @"}", esc];
-    for (BpMediaTarget *t in renderer.targets) {
-        if (t.webView) [t.webView evaluateJavaScript:js completionHandler:nil];
-    }
+    bp_mac_web_set_props(renderer, props_json);
 }
 
 void bp_mac_media_set_display_paused(BpMediaRenderer *renderer, NSString *display_id, bool paused) {

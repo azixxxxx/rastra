@@ -116,6 +116,7 @@ NSString *bp_mac_mode_name(int32_t mode) {
         case BP_MODE_VIDEO: return @"video";
         case BP_MODE_WEB: return @"web";
         case BP_MODE_IMAGE: return @"image";
+        case BP_MODE_SCENE: return @"scene";
         default: return @"idle";
     }
 }
@@ -216,6 +217,9 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     } else if ([low hasPrefix:@"http://"] || [low hasPrefix:@"https://"] || [low hasSuffix:@".html"] || [low hasSuffix:@".htm"]) {
         newMedia = bp_mac_media_attach_web(windows, state.activeTarget, state.activeWebProps ?: @"{}", &err);
         newMode = BP_MODE_WEB;
+    } else if ([low hasSuffix:@".bp-scene.json"]) {
+        newMedia = bp_mac_scene_attach(windows, state.activeTarget, newFx, &err);
+        newMode = BP_MODE_SCENE;
     } else if ([low hasSuffix:@".mp4"] || [low hasSuffix:@".mov"] || [low hasSuffix:@".m4v"] || [low hasSuffix:@".webm"]) {
         newMedia = newFx
             ? bp_mac_media_fx_attach_video(windows, state.activeTarget, state.scaleMode, state.volume, state.muted, newFx, &err)

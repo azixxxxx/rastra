@@ -125,6 +125,24 @@ BpErr bp_host_render_shader_png(
     int32_t width, int32_t height, float time_sec, const char *out_png_path
 ) {
     if (!msl_src || msl_len == 0 || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
+    NSString *incoming = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
+    if ([incoming hasSuffix:@".bp-scene.json"]) {
+        // Scene-only overload of the existing ABI: 64-byte FxParams followed by UTF-8 FX MSL.
+        BpMacFxState *fx = nil;
+        if (params && (params_len == 64u || params_len > 64u)) {
+            BpErr fxErr = BP_OK;
+            fx = bp_mac_fx_create(&fxErr);
+            if (!fx) return fxErr;
+            if (params_len > 64u) {
+                NSString *fxSource = [[NSString alloc] initWithBytes:params + 64u length:params_len - 64u encoding:NSUTF8StringEncoding];
+                if (!fxSource || bp_mac_fx_set_source(fx, fxSource) != BP_OK) return BP_ERR_COMPILE_FAILED;
+            }
+            if (bp_mac_fx_set_params(fx, [NSData dataWithBytes:params length:64u]) != BP_OK) return BP_ERR_INVALID_ARG;
+        }
+        BpErr sceneErr = bp_mac_scene_render_png(incoming, width, height, time_sec, fx, out_png_path);
+        if (fx) bp_mac_fx_teardown(fx);
+        return sceneErr;
+    }
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return BP_ERR_UNSUPPORTED;
