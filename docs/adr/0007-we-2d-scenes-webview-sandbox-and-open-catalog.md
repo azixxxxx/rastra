@@ -64,6 +64,7 @@ Each layer is a quad centered at `(cx, cy)` with top-left `(cx - qw*0.5, cy - qh
 - **Targets**: `validate_web_target` allows local `.html`/`.htm` paths, `https://` with a non-empty host, and `http://localhost` / `http://127.0.0.1` with a strict boundary. It rejects `javascript:`, `data:`, `vbscript:`, `blob:`, any `file:` URL, non-local `http://`, protocol-relative `//`, NUL/control characters, and scheme-like local paths.
 - **macOS (`WKWebView`, owned by L2-4B)**: use a non-persistent `WKWebsiteDataStore.nonPersistent()` configuration and a navigation sandbox restricted to the wallpaper root directory (rejecting navigation outside the root and non-local schemes); inject props/pause through `build_web_props_js` / `build_web_pause_js`.
 - **Windows 11 (owned by L2-4C)**: pure-C COM dynamic loader with zero new external DLL dependencies. Try `WebView2Loader.dll` first, then the Windows 11 inbox `EmbeddedBrowserWebView.dll`, resolving the WebView2 Runtime via the `ClientState` registry key `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`. Run WebView2 on an STA helper thread; if the loader/runtime is absent, return `BP_ERR_UNSUPPORTED` cleanly without failing the daemon.
+- **Predator verification (2026-12-25)**: Windows 11 `26H2` build `26300.10253` reports WebView2 Runtime `159.0.4402.78` at `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\EBWebView\x64\EmbeddedBrowserWebView.dll`. `llvm-objdump -p` confirms ordinal `7` exports `CreateWebViewEnvironmentWithOptionsInternal`; the full export list is `CreateSharedWebViewEnvironmentInternal` (6), `CreateWebViewEnvironmentWithOptionsInternal` (7), `DllCanUnloadNow` (8), `GetHandleVerifier` (9), plus the two decorated `IDataFieldVisitor@telemetry_client` constructors (1, 2). Live `file://` apply, props updates, pause/resume, outside-root navigation cancellation, bad-path rollback, and clean daemon shutdown pass on this runtime. `bloodpaper doctor` reports `BP_CAP_WEBVIEW=1`.
 
 ### 6. Curated Open 4K/8K Catalog (`core/catalog.blood`)
 
@@ -76,5 +77,5 @@ Each layer is a quad centered at `(cx, cy)` with top-left `(cx - qw*0.5, cy - qh
 ## Consequences
 
 - `core/scene.blood`, `core/web.blood`, and `core/catalog.blood` are pure Blood with unit tests covering pkg/model/material/tex/PNG loading, parallax motion, normal/additive blends, 64-layer and 256 MiB rejections, path traversal/NUL rejection, bundle roundtrip/export, XSS escaping, target validation, and catalog policy.
-- `core.version()` is `"0.2.0"`; `app/app_tests.blood` still asserts `"0.1.5"` on this branch and is updated by L2-4B/L2-4C during integration.
+- `core.version()` is `"0.2.0"`; `app/app_tests.blood` asserts `"0.2.0"` and covers `BP_GUI_ITEM=0` precedence on this branch.
 - Native scene/WebView implementations land in L2-4B (macOS) and L2-4C (Windows) against these locked contracts; no ABI v2 struct or existing function changes.

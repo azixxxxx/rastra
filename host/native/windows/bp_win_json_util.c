@@ -84,6 +84,32 @@ static bool bp_json_string(const char *json, const char *key, char *out, size_t 
     return *p == '"';
 }
 
+static char *bp_json_raw_object(const char *json, const char *key, size_t *out_len) {
+    *out_len = 0;
+    const char *p = bp_json_value(json, key);
+    if (!p) return NULL;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p != '{') return NULL;
+    const char *start = p;
+    int depth = 0;
+    bool quoted = false;
+    for (; *p; p++) {
+        if (quoted && *p == '\\' && p[1]) { p++; continue; }
+        if (*p == '"') { quoted = !quoted; continue; }
+        if (quoted) continue;
+        if (*p == '{') depth++;
+        else if (*p == '}' && --depth == 0) {
+            size_t len = (size_t)(p - start + 1);
+            if (len > 65536u) return NULL;
+            char *out = (char *)malloc(len + 1u);
+            if (!out) return NULL;
+            memcpy(out, start, len); out[len] = '\0'; *out_len = len;
+            return out;
+        }
+    }
+    return NULL;
+}
+
 static bool bp_json_delim(char c) {
     return c == '\0' || c == ',' || c == '}' || isspace((unsigned char)c);
 }

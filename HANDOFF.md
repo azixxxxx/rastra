@@ -1,36 +1,52 @@
-# HANDOFF - 2026-12-24 - v0.1.5 Real-Time ASCII Magic GPU Effects Studio Complete
+# HANDOFF - 2026-12-25 - v0.2.0 Windows 11 Predator Verification
 
-Target: `v0.1.6 -> v1.0.0` (Phase 4: Wallpaper Engine `.pkg`/`.tex`/2D-layer parity & Web/Scene polish) | Base: `main` (PR #4 `v0.1.5` verified & merging) | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
-Status: `v0.1.5` delivers the cross-platform Real-Time ASCII Magic GPU Effects Studio (Metal MSL 3.x + D3D11 HLSL SM 5.0) over shaders, images, and videos, additive ABI v2 helper `bp_host_render_image_fx_png` (`ADR-0006`), `bp-ipc v1` `update_params` + FX fields, and full Studio GUI/CLI wiring. All 26 native `.c`/`.m` files stay `<= 348` LOC.
+Target: `v0.2.0` Phase 4 WebView2 / 2D scene / catalog parity | Base: `a46ef6d` | Branch: `feat/v0.2.0-win11-verify` | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
+Status: Requested Predator verification complete. WebView2 live E2E, scene GPU/CPU parity, FX, CLI, GUI selection, and process hygiene pass. Fixes are uncommitted at handoff write time.
 
-## Verified Baseline (`v0.1.5`)
+## Verified Gates
 
 | Gate | Status | Observed Output |
 |---|---|---|
-| G0 `blood check --all-errors` | PASS | `ok: check` (Mac, Predator, CI `macos-arm64` & `windows-2025`) |
-| G1 `blood test --all-errors` | PASS | `80/80` passed, `0` failed, `0` refused (Mac, Predator, CI) |
-| G2 `blood lint --json` | PASS | exit 0, `warnings=0`, `advice=94` (Mac & Predator) |
-| G3 macOS build + live IPC | PASS | `dist/bloodpaper` (`3.76 MiB`); GPU+CPU `smoke-render aurora` + all 6 FX modes + PNG input PASS; Metal `xcrun` 0 warnings; live daemon `--duration 5` (`apply` `switch_ms=16-36`, `update-params` `packed_bytes=64`, missing PNG `BP_ERR_IO`, `gpu_frame_us=2967`, `RSS=43.0 MiB`); `0` stray processes |
-| G4 Windows 11 CI & Predator | PASS | Predator clean HEAD `143bf56`: `dist\bloodpaper.exe` (`3.88 MiB`), `80/80` tests, `warnings=0`, 0 HLSL warnings, hardware + `BP_FX_FORCE_WARP=1` PASS, Named Pipe IPC (`apply`/`update-params`/plain PNG/missing PNG `BP_ERR_IO`/`metrics`/`stop`, `DAEMON_EXIT=0`, `0` stray processes), clean `package.lock`; CI 4/4 green |
-| G5 Performance & Footprint | PASS* | Mac GUI headless `1280x760@2x`: Metal `p50=42 us` (`178` strokes, `33` quads); Mac daemon `RSS=43.0 MiB`, `gpu_frame_us=2967`. Predator daemon `RSS=84.3 MiB` (`88,395,776 B`), `render_us=10491`, `last_switch_ms=0` |
-| G6 Independent Review | PASS | Final signoff on `143bf56`: DeepSeek V4.1 Flash (`0 P0, 0 P1, APPROVE`) + Gemini Neon xhigh (`0 P0, 0 P1, APPROVE`); 26/26 native files `<= 348` LOC, `0` empty catches |
-| G7 Visual QA & Parity | PASS* | Mac Metal vs Predator D3D11 verified across `ASCII`, `Halftone`, `Bayer Dither` (exact 4 GameBoy colors), `Retro Quantize` (exact 7 PICO-8 colors), `CRT`, exact `1px` `A/B Split Wipe` (`x=480: 540/540`, `x=479/481: 0/540`), and headless GUI `STUDIO` (`twilight_slate` + active ASCII split). Mac PNGs: `/tmp/bp_v015_mac_{fx_ascii,fx_halftone,fx_dither,fx_quantize,fx_crt,fx_split,gui_studio_fx}.png`; Predator PNGs: `C:\Temp\bp_v015_win_*.png` |
+| G0 `blood check --all-errors` | PASS | `ok: check` |
+| G1 `blood test --all-errors` | PASS | `listed=0 picked=98 executed=34 passed=98 failed=0 skipped=0 refused=0 cached=64` |
+| G2 `blood lint --json` | PASS | exit 0, `warnings=0`, `advice=125` |
+| G4 `scripts/build-windows.ps1` | PASS | `dist\bloodpaper.exe`, `4,206,592` bytes |
+| WebView2 runtime export | PASS | Runtime `159.0.4402.78`; ordinal 7 `CreateWebViewEnvironmentWithOptionsInternal` |
+| `bloodpaper doctor` | PASS | `caps=111`, `BP_CAP_WEBVIEW=1`, `BP_CAP_IPC_NATIVE=1`, `BP_CAP_OFFSCREEN_GPU=1` |
+| WebView2 live E2E | PASS | apply/set_params/update_params/pause true/false all `ok=true`; bad path `BP_ERR_NOT_FOUND`; rollback keeps `renderer=web`; daemon exit 0 |
+| Web navigation sandbox | PASS | outside navigation attempted; no outside page event; `still-root` received |
+| Scene smoke renders | PASS | GPU + CPU `320x180`, ASCII FX `640x360`, all exit 0 |
+| Scene GPU/CPU parity | PASS | mean RGB abs diff `0.01273`; max channel diff `1`; `0` pixels over 1 LSB |
+| Scene daemon plain | PASS | `frames=35`, `render_us=76`, `rss_bytes=61,317,120`, `last_switch_ms=98` |
+| Scene daemon ASCII FX | PASS | `frames=70`, `render_us=120`, `rss_bytes=78,831,616`, `last_switch_ms=5` |
+| Catalog / import | PASS | 12 entries; `catalog --json` 12; import found 7 wallpapers |
+| GUI headless | PASS | Studio `01 AURORA` selected; Library `OPEN 4K / WORKSHOP / LOCAL`; sharp 0px corners |
+| Process hygiene | PASS | `Get-Process bloodpaper,blood` count 0 |
+| Source limits | PASS | all Windows `.c`/`.h` <= 350 LOC; `bp_win_web_com.h` 124 LOC; `package.lock` unchanged |
 
-## Key Changes Landed in `v0.1.5`
+## Fixes Landed In Working Tree
 
-- **Core FX & IPC (`core/effects.blood`, `core/effects_tests.blood`, `core/ipc.blood`, `core/core.blood`)**: locked 64-byte `FxParams` (`c0..c3`) + 32-byte `Frame` golden layout; unified MSL 3.x / HLSL SM 5.0 shader emitter (procedural 5x7 ASCII atlas, rotated Halftone, Ordered Bayer `2x2/4x4/8x8`, Retro Quantize 5 palettes, CRT/Scanlines, Chromatic Lens, Animated Grain, exact 1px `A/B Split Wipe`); backward-compatible `bp-ipc v1` `update_params` + `fx_msl`/`fx_hlsl`/`packed_fx`/`fx` JSON; `core.version() == "0.1.5"`.
-- **Additive ABI v2 (`docs/adr/0006-gpu-effects-post-pass-and-additive-fx-helper.md`, `host/native/bp_host.h`, `host/host.blood`)**: kept `BP_HOST_ABI_VERSION == 2u` and all existing signatures untouched; added single `[GUI-SAFE]` helper `bp_host_render_image_fx_png` (`NativeBp` + `WallpaperHost.Live`/`Mock`).
-- **Native GPU FX Engines (`host/native/macos/bp_mac_fx.m`, `bp_mac_media_fx.m`, `host/native/windows/bp_win_fx.c`, `bp_win_d3d11.c`, `bp_win_media.c`, `bp_win_json*.c`)**: cached Metal PSOs & D3D11 HLSL SM 5.0 shaders (+ WARP fallback), shader/image/video (`AVPlayerItemVideoOutput`+`CVMetalTextureCache` / `IMFMediaEngineEx::TransferVideoFrame` with `MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT` + conditional `Present`), aspect-preserving `scale_mode`, partial FX JSON merge, atomic secure PNG export (`mkstemp` / WIC `CreateStreamOnHGlobal` + `CREATE_NEW`).
-- **GUI Studio & CLI (`app/gui*.blood`, `app/main.blood`, `app/app_tests.blood`)**: wired all Studio FX controls + `A/B Split Wipe` to live GPU preview & IPC `update_params`, added CLI `--fx*` flags & PNG input + `BP_GUI_FX`/`BP_GUI_SPLIT`/`BP_GUI_ITEM`, closed all `v0.1.4` P2 polish items.
+- Fixed `bp_win_scene.c` local-variable shadowing that blocked 19 tests.
+- Fixed `bp_win_web.c` parent HWND access and added missing local-file validation for rollback.
+- Added exact WebView2 handler IIDs and per-handler `QueryInterface` support; environment creation now succeeds.
+- Percent-encoded local `file://` URIs and decoded them in the navigation sandbox, including Cyrillic paths.
+- Passed web props from IPC `params` objects through `set_params` / `update_params`.
+- Fixed Windows scene parent-path resolution in `core/scene.blood`.
+- Switched D3D11 scene sampling to point filtering to match the deterministic CPU reference within 1 LSB.
+- Added `bloodpaper doctor`; improved scene load errors; recorded runtime/export facts in ADR-0007.
 
-## Residual Risks & Follow-Ups
+## Artifacts
 
-- **Predator Headless GUI Selection**: On Predator Windows 11 `--headless-render`, Studio still highlights `02 CHROMATIC GLASS` even when `BP_GUI_ITEM=0` is set (macOS highlights `01 AURORA` correctly). Track `pkg/ui` Windows headless init/input dispatch in `v0.1.6`.
-- **Windows Short Pipe Name Normalization**: Passing a bare name like `--socket bloodpaper-foo` on Windows requires full `\\.\pipe\...` prefix (`bp_win_ipc.c:211`); normalize bare names automatically in `v0.1.6`.
-- **Non-blocking G6 P2s**: reset `video_w`/`video_h`/`last_draw_us` on Windows video resize (`bp_win_media.c:197`); reject unexpected WIC pixel format in `bp_win_write_png_atomic`; keep `OnVideoStreamTick` active if FX is turned off mid-frame-server session; optimize Mac GUI peak footprint (`< 100 MiB`) in Phase 5 (`v1.0.0-rc1`).
+- Root: `C:\Users\Азим\AppData\Local\Temp\bp_v020_win_e2e`
+- Web events: `web_events_unicode2.log`
+- Scene: `scene_gpu.png`, `scene_cpu.png`, `scene_fx_ascii.png`
+- GUI: `gui_studio_win.png`, `gui_library_win.png`
+- Comparison: `compare_scene.py`
 
-## Next Milestone: `v0.1.6` — Phase 4 Open Content & Compatibility Polish
+## Residual Risks / Next Steps
 
-- Assignee: Milestone Lead (`gemini-4-neon`) + `core/` workers (`deepseek-v4.1-flash` off-peak / `gemini-helium`).
-- Scope: `.pkg`/`.tex`/2D-layer Wallpaper Engine compatibility polish, Windows bare-pipe normalization + headless selection fix, and G5 perf/soak pass toward `v1.0.0-rc1`.
-- StepFun Peak Status (checked `TZ=Asia/Shanghai date "+%u %H:%M"`): **Fri `06:16 CST` (OFF-PEAK until `09:00 CST`)**. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK).
+- G6 independent review was not run in this verifier pass; route final diff to Gemini Neon for native/security sign-off.
+- WebView2 internal export and handler IIDs are runtime-version sensitive; re-run export inspection after major Edge WebView2 updates.
+- Point sampling guarantees CPU parity but may alias when large scene layers are scaled down; revisit only with a matching bilinear CPU reference.
+- Active worktree: `C:\Users\Азим\.t3\worktrees\bloodpaper\feat-v0.2.0-win11-verif-c9a82ca85a3f619d`.
+- StepFun peak status: Fri `07:33 CST` OFF-PEAK until `09:00 CST`. Peak windows remain Mon-Fri `09:00-12:00` and `14:00-18:00` CST.

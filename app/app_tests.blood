@@ -42,6 +42,7 @@ test "parse_cli parses v0.1.2 daemon, play, stop, status, metrics, pause, and le
     assert parse_cli(["gui"]) is .Gui
     assert parse_cli(["--headless-render", "out.png", "--frames", "10"]) is .Gui
     assert parse_cli(["--version"]) is .Version
+    assert parse_cli(["doctor"]) is .Doctor
     assert parse_cli(["shaders"]) is .Shaders
     assert parse_cli(["monitors"]) is .Monitors
 

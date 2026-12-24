@@ -173,6 +173,7 @@ pub enum CliCmd {
     Gui
     Version
     Help
+    Doctor
     Shaders
     Monitors
     Scan { dir: str }
@@ -455,6 +456,7 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
         "version" => .Version
         "-v" => .Version
         "help" => .Help
+        "doctor" => .Doctor
         "-h" => .Help
         "--help" => .Help
         "shaders" => .Shaders
@@ -907,6 +909,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]\n")
     print_out("  bloodpaper shaders\n")
     print_out("  bloodpaper monitors\n")
+    print_out("  bloodpaper doctor\n")
     print_out("  bloodpaper scan [dir]\n")
     print_out("  bloodpaper catalog [--json]\n")
     print_out("  bloodpaper import <dir>\n")
@@ -922,6 +925,20 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper pause on|off [--socket <path>]\n")
     print_out("  bloodpaper smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]\n")
     print_out("  bloodpaper --version | help\n")
+}
+
+priv fn cmd_doctor() -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHost } {
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    print_out("Bloodpaper ${bloodpaper.core.version()} host capabilities\n")
+    print_out("caps=$caps\n")
+    print_out("BP_CAP_LIVE_SHADERS=${if has_cap(caps, BP_CAP_LIVE_SHADERS) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_VIDEO_LOOP=${if has_cap(caps, BP_CAP_VIDEO_LOOP) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_WEBVIEW=${if has_cap(caps, BP_CAP_WEBVIEW) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_GPU_COMPOSITOR=${if has_cap(caps, BP_CAP_GPU_COMPOSITOR) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_DISPLAY_LINK=${if has_cap(caps, BP_CAP_DISPLAY_LINK) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_IPC_NATIVE=${if has_cap(caps, BP_CAP_IPC_NATIVE) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_OFFSCREEN_GPU=${if has_cap(caps, BP_CAP_OFFSCREEN_GPU) { 1u8 } else { 0u8 }}\n")
+    0u8
 }
 
 priv fn cmd_shaders() -> u8 needs { std.sys.Stdio } {
@@ -1145,7 +1162,7 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
         if sa.force_cpu {
             let doc = match bloodpaper.core.load_scene_from_path(sa.shader_id) {
                 .Ok(doc) => doc
-                .Err { .. } => { print_err("scene load failed"); return 1u8 }
+                .Err(e) => { print_err("scene load failed: $e"); return 1u8 }
             }
             if sa.width == 0u64 || sa.height == 0u64 || sa.width > 16384u64 || sa.height > 16384u64 { return 1u8 }
             let pixels = bloodpaper.core.composite_scene_rgba_at(doc, sa.width.to_u32(), sa.height.to_u32(), sa.time_sec.to_f64())
@@ -1619,6 +1636,7 @@ pub fn main() -> u8 {
                 print_help()
                 0u8
             }
+            .Doctor => cmd_doctor()
             .Shaders => cmd_shaders()
             .Monitors => cmd_monitors()
             .Scan { dir } => cmd_scan(dir)

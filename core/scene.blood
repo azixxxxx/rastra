@@ -9,6 +9,12 @@ pub const SCENE_MAX_LAYERS: u64 = 64u64
 /// Maximum accepted layer width or height.
 priv const SCENE_MAX_DIM: u32 = 16384u32
 
+priv fn scene_path_parent(path: str) -> str {
+    let win_style = path.contains("\\") || (path.len() >= 2u64 && path.byte(1u64) == ':')
+    let flavor = if win_style { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    std.path.parent_in(flavor, path) ?? ""
+}
+
 /// One decoded visible 2D scene layer shared by CPU, Metal, and D3D11 renderers.
 pub struct SceneLayer {
     pub name: str
@@ -935,7 +941,7 @@ pub fn export_scene_bundle(scene: SceneDocument, cache_dir: str) -> Result<str, 
         std.sys.IoError { .. } => return .Err("failed to inspect scene cache dir: $dir")
     }
     if !exists {
-        let parent = std.path.parent(dir) ?? ""
+        let parent = scene_path_parent(dir)
         if !parent.is_empty() {
             try {
                 std.sys.Fs.make_dir_all(parent)?
@@ -1005,7 +1011,7 @@ priv fn load_scene_bundle_from_path(path: str) -> Result<SceneDocument, str> nee
         std.Malformed { .. } => return .Err("scene bundle is not valid UTF-8: $path")
     }
     let scene = parse_scene_bundle_json(text)?
-    let base = std.path.parent(path) ?? ""
+    let base = scene_path_parent(path)
     let layers: Vec<SceneLayer> = []
     let total: u64 = 0u64
     for i in 0..scene.layers.len() {
@@ -1015,7 +1021,7 @@ priv fn load_scene_bundle_from_path(path: str) -> Result<SceneDocument, str> nee
         let bytes = try {
             std.sys.Fs.read(full)?
         } catch {
-            std.sys.IoError { .. } => return .Err("scene bundle layer missing: $file")
+            std.sys.IoError { .. } => return .Err("scene bundle layer missing: $full")
         }
         let (w, h, rgba) = decode_scene_texture(bytes.view_of(), file.clone(), total)?
         if w != layer.width || h != layer.height {
@@ -1071,7 +1077,7 @@ pub fn load_scene_from_path(path: str) -> Result<SceneDocument, str> needs { std
             std.sys.IoError { .. } => return .Err("failed to read scene json: $p")
             std.Malformed { .. } => return .Err("scene json is not valid UTF-8: $p")
         }
-        let base = std.path.parent(p) ?? ""
+        let base = scene_path_parent(p)
         return load_scene_from_dir_text(text, base)
     }
     let pkg_path = std.path.join(p, "scene.pkg")

@@ -160,7 +160,7 @@ static BpErr bp_scene_gpu(BpWinSceneRenderer *r) {
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBlendState(d->device, &blend, &r->normal);
     blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA; blend.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBlendState(d->device, &blend, &r->add);
-    D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
         .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
         .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .MaxAnisotropy = 1 };
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(d->device, &sd, &r->sampler);
@@ -172,8 +172,8 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     if (!d || !d->device || !d->context || !d->rasterizer || !path) return BP_ERR_INVALID_ARG;
     wchar_t *wide = bp_win_utf8_to_wide(path);
     if (!wide) return BP_ERR_INVALID_ARG;
-    wchar_t *bs = wcsrchr(wide, L'\\'), *fs = wcsrchr(wide, L'/');
-    wchar_t *slash = (bs && fs) ? (bs > fs ? bs : fs) : (bs ? bs : fs);
+    wchar_t *bs = wcsrchr(wide, L'\\'), *fwd_slash = wcsrchr(wide, L'/');
+    wchar_t *slash = (bs && fwd_slash) ? (bs > fwd_slash ? bs : fwd_slash) : (bs ? bs : fwd_slash);
     if (!slash) { free(wide); return BP_ERR_INVALID_ARG; }
     *slash = 0;
     int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);

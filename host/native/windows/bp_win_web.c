@@ -114,10 +114,7 @@ static bool bp_web_allowed(BpWinWeb *w, const wchar_t *uri) {
     if (!_wcsnicmp(uri, L"file:", 5)) {
         if (!w->local || wcsstr(uri, L"..")) return false;
         wchar_t cand[BP_WIN_MAX_PATH], canonical[BP_WIN_MAX_PATH];
-        wcsncpy(cand, uri + 5, BP_WIN_MAX_PATH - 1u); cand[BP_WIN_MAX_PATH - 1u] = 0;
-        for (wchar_t *p = cand; *p; p++) if (*p == L'/') *p = L'\\';
-        size_t lead = 0; while (cand[lead] == L'\\') lead++;
-        if (lead) memmove(cand, cand + lead, (wcslen(cand) - lead + 1u) * sizeof(wchar_t));
+        if (!bp_web_file_path_from_uri(uri, cand, BP_WIN_MAX_PATH)) return false;
         DWORD n = GetFullPathNameW(cand, BP_WIN_MAX_PATH, canonical, NULL);
         if (!n || n >= BP_WIN_MAX_PATH) return false;
         size_t rn = wcslen(w->root);
@@ -202,7 +199,7 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     RegisterClassExW(&wc);
     int ww = w->display->monitor.width > 0 ? w->display->monitor.width : 640;
     int wh = w->display->monitor.height > 0 ? w->display->monitor.height : 360;
-    HWND parent = w->display->host_hwnd;
+    HWND parent = w->display->hwnd;
     if (!parent) {
         parent = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Bloodpaper Web Host",
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, ww, wh, NULL, NULL, wc.hInstance, NULL);
@@ -213,15 +210,18 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     wchar_t dll[BP_WIN_MAX_PATH], runtime[BP_WIN_MAX_PATH], data[BP_WIN_MAX_PATH];
     if (w->hwnd && bp_web_locate(dll, BP_WIN_MAX_PATH, runtime, BP_WIN_MAX_PATH))
         w->module = bp_web_load_module(dll, runtime, &w->create_loader, &w->create_internal);
+    if (!w->module || (!w->create_loader && !w->create_internal)) {
+        w->failed = true; SetEvent(w->init_done); CoUninitialize(); return 1;
+    }
     DWORD dn = GetEnvironmentVariableW(L"LOCALAPPDATA", data, BP_WIN_MAX_PATH - 48u);
     if (!dn || dn >= BP_WIN_MAX_PATH - 48u) { w->failed = true; SetEvent(w->init_done); CoUninitialize(); return 1; }
     swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Bloodpaper"); CreateDirectoryW(data, NULL);
     swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Bloodpaper\\WebView2"); CreateDirectoryW(data, NULL);
-    BpWebHandler eh = { .vtbl = (const BpWebEventVtbl *)&g_env_done, .refs = 1, .owner = w };
+    BpWebHandler eh = { .vtbl = (const BpWebEventVtbl *)&g_env_done, .refs = 1, .owner = w, .iid = &bp_web_iid_env_done };
     HRESULT ehr = w->create_loader ? w->create_loader(NULL, data, NULL, &eh)
         : (w->create_internal ? w->create_internal(false, 0, data, NULL, &eh) : E_FAIL);
     if (SUCCEEDED(ehr) && bp_web_pump_wait(w->step_ready, 10000) && w->env && !w->failed) {
-        BpWebHandler ch = { .vtbl = (const BpWebEventVtbl *)&g_ctrl_done, .refs = 1, .owner = w };
+        BpWebHandler ch = { .vtbl = (const BpWebEventVtbl *)&g_ctrl_done, .refs = 1, .owner = w, .iid = &bp_web_iid_ctrl_done };
         ResetEvent(w->step_ready);
         HRESULT chr = (*(const BpWebEnvironmentVtbl **)w->env)->CreateController(w->env, w->hwnd, &ch);
         if (SUCCEEDED(chr) && bp_web_pump_wait(w->step_ready, 10000) && w->controller && !w->failed) {
@@ -236,8 +236,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
                     sv->put_AreDevToolsEnabled(w->settings, FALSE);
                     sv->put_AreDefaultContextMenusEnabled(w->settings, FALSE);
                 }
-                w->nav_handler = (BpWebHandler){ .vtbl = &g_nav_vtbl, .refs = 1, .owner = w };
-                w->window_handler = (BpWebHandler){ .vtbl = &g_window_vtbl, .refs = 1, .owner = w };
+                w->nav_handler = (BpWebHandler){ .vtbl = &g_nav_vtbl, .refs = 1, .owner = w, .iid = &bp_web_iid_nav };
+                w->window_handler = (BpWebHandler){ .vtbl = &g_window_vtbl, .refs = 1, .owner = w, .iid = &bp_web_iid_window };
                 BpWebToken token = {0};
                 core->add_NavigationStarting(w->core, &w->nav_handler, &token);
                 core->add_NewWindowRequested(w->core, &w->window_handler, &token);
@@ -272,7 +272,12 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     if (!d || !url || !*url || strlen(props ? props : "{}") > 65536u) return BP_ERR_INVALID_ARG;
     bool local = _strnicmp(url, "http://", 7) != 0 && _strnicmp(url, "https://", 8) != 0;
     wchar_t full[BP_WIN_MAX_PATH] = L"";
-    if (local && !bp_web_canon_local(url, full, BP_WIN_MAX_PATH)) return BP_ERR_INVALID_ARG;
+    if (local) {
+        if (!bp_web_canon_local(url, full, BP_WIN_MAX_PATH)) return BP_ERR_INVALID_ARG;
+        DWORD attrs = GetFileAttributesW(full);
+        if (attrs == INVALID_FILE_ATTRIBUTES) return BP_ERR_NOT_FOUND;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) return BP_ERR_INVALID_ARG;
+    }
     BpWinWeb *w = (BpWinWeb *)calloc(1, sizeof(*w));
     if (!w) return BP_ERR_INTERNAL;
     w->display = d; w->local = local;
@@ -282,8 +287,18 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
         char utf8[BP_WIN_MAX_PATH];
         int n = WideCharToMultiByte(CP_UTF8, 0, full, -1, utf8, (int)sizeof(utf8), NULL, NULL);
         if (n <= 0) { free(w); return BP_ERR_INVALID_ARG; }
-        for (int i = 0; utf8[i]; i++) if (utf8[i] == '\\') utf8[i] = '/';
-        char uri[BP_WIN_MAX_PATH + 9]; snprintf(uri, sizeof(uri), "file:///%s", utf8[0] == '/' ? utf8 + 1 : utf8);
+        static const char hex[] = "0123456789ABCDEF";
+        char uri[BP_WIN_MAX_PATH * 3u + 16u]; size_t k = 8u; memcpy(uri, "file:///", 8u);
+        int i = utf8[0] == '/' ? 1 : 0;
+        for (; utf8[i] && k + 4u < sizeof(uri); i++) {
+            unsigned char c = (unsigned char)utf8[i]; if (c == '\\') c = '/';
+            bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~';
+            if (safe) uri[k++] = (char)c;
+            else { uri[k++] = '%'; uri[k++] = hex[c >> 4]; uri[k++] = hex[c & 15u]; }
+        }
+        uri[k] = 0;
+        if (utf8[i] || k >= BP_WIN_MAX_PATH) { free(w); return BP_ERR_INVALID_ARG; }
         bp_win_copy_cstr(d->web_url, sizeof(d->web_url), uri);
     } else bp_win_copy_cstr(d->web_url, sizeof(d->web_url), url);
     bp_win_copy_cstr(w->props, sizeof(w->props), props && *props ? props : "{}");
