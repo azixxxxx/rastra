@@ -20,9 +20,16 @@ static const char k_image_hlsl[] = "cbuffer Frame : register(b0) { float res_x; 
     "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VOut shader_vs(uint id : SV_VertexID) { float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0); VOut o; o.pos = float4(p, 0, 1); o.uv = p * 0.5 + 0.5; return o; }\n"
     "float4 shader_fs(VOut i) : SV_Target0 { float2 uv = i.uv; float r = (res_x / res_y) / (width / height); "
-    "if (mode < 0.5) { float s = min(1.0, 1.0 / r); uv.x = (uv.x - 0.5) / s + 0.5; s = min(1.0, r); uv.y = (uv.y - 0.5) / s + 0.5; } "
+    "if (mode < 0.5) { if (r > 1.0) uv.y = (uv.y - 0.5) / r + 0.5; else uv.x = (uv.x - 0.5) / r + 0.5; } "
     "else if (mode < 1.5) { if (r > 1.0) { float s = 1.0 / r; if (uv.y < 0.5 - s * 0.5 || uv.y > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.y = (uv.y - 0.5) / s + 0.5; } "
     "else { float s = r; if (uv.x < 0.5 - s * 0.5 || uv.x > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.x = (uv.x - 0.5) / s + 0.5; } } return tex.Sample(samp, uv); }\n";
+static bool bp_win_has_frame(const char *src, size_t len) {
+    const char needle[] = "cbuffer Frame";
+    if (len < sizeof(needle) - 1u) return false;
+    for (size_t i = 0; i + sizeof(needle) - 1u <= len; i++)
+        if (!memcmp(src + i, needle, sizeof(needle) - 1u)) return true;
+    return false;
+}
 static BpErr bp_win_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return BP_ERR_DEVICE_LOST; if (hr == E_INVALIDARG) return BP_ERR_INVALID_ARG; if (hr == E_OUTOFMEMORY) return BP_ERR_INTERNAL;
@@ -32,32 +39,25 @@ static BpErr bp_win_check_device(BpWinDisplay *d) {
     if (d->device_lost) return BP_ERR_DEVICE_LOST;
     ID3D11Device *dev = NULL; ID3D11DeviceContext_GetDevice(d->context, &dev);
     HRESULT hr = dev ? ID3D11Device_GetDeviceRemovedReason(dev) : E_POINTER;
-    if (dev) ID3D11Device_Release(dev); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) d->device_lost = true;
-    return bp_win_hr(hr);
+    if (dev) ID3D11Device_Release(dev); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) d->device_lost = true;    return bp_win_hr(hr);
 }
 static ID3D11Buffer *bp_win_cbuffer(ID3D11Device *dev, size_t bytes) {
     size_t size = (bytes + 15u) & ~(size_t)15u;
     if (size < 16u) size = 16u; if (size > BP_MAX_CB_BYTES) return NULL;
     D3D11_BUFFER_DESC desc = { (UINT)size, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
-    ID3D11Buffer *buffer = NULL;
-    return SUCCEEDED(ID3D11Device_CreateBuffer(dev, &desc, NULL, &buffer)) ? buffer : NULL;
+    ID3D11Buffer *buffer = NULL; return SUCCEEDED(ID3D11Device_CreateBuffer(dev, &desc, NULL, &buffer)) ? buffer : NULL;
 }
 static BpErr bp_win_set_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *buffer, const void *data, size_t bytes) {
     D3D11_MAPPED_SUBRESOURCE mapped;
     HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (FAILED(hr)) return bp_win_hr(hr);
     size_t zero = (bytes + 15u) & ~(size_t)15u; memset(mapped.pData, 0, zero);
-    memcpy(mapped.pData, data, bytes);
-    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)buffer, 0);
+    memcpy(mapped.pData, data, bytes); ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)buffer, 0);
     return BP_OK;
 }
 static bool bp_win_sha256_hex(const void *data, size_t len, const char *target, char out[65]) {
-    BCRYPT_ALG_HANDLE alg = NULL;
-    BCRYPT_HASH_HANDLE hash = NULL;
-    PUCHAR object = NULL;
-    DWORD object_len = 0, written = 0;
-    UCHAR digest[32];
-    bool ok = false;
+    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL; PUCHAR object = NULL;
+    DWORD object_len = 0, written = 0; UCHAR digest[32]; bool ok = false;
     if (len > ULONG_MAX || BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return false;
     if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&object_len, sizeof(object_len), &written, 0) < 0) goto done;
     object = (PUCHAR)malloc(object_len);
@@ -66,8 +66,7 @@ static bool bp_win_sha256_hex(const void *data, size_t len, const char *target, 
     for (DWORD i = 0; i < sizeof(digest); i++) snprintf(out + i * 2u, 3u, "%02x", digest[i]);
     ok = true;
 done:
-    if (hash) BCryptDestroyHash(hash); if (alg) BCryptCloseAlgorithmProvider(alg, 0); free(object);
-    return ok;
+    if (hash) BCryptDestroyHash(hash); if (alg) BCryptCloseAlgorithmProvider(alg, 0); free(object); return ok;
 }
 static bool bp_win_cache_path(const char *source, size_t len, const char *target, wchar_t path[BP_WIN_MAX_PATH]) {
     char hex[65];
@@ -84,8 +83,7 @@ static ID3DBlob *bp_win_cache_load(const char *source, size_t len, const char *t
     if (!bp_win_cache_path(source, len, target, path)) return NULL;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
-    ID3DBlob *blob = NULL;
+    LARGE_INTEGER size; ID3DBlob *blob = NULL;
     if (GetFileSizeEx(file, &size) && size.QuadPart > 4 && size.QuadPart <= BP_MAX_CACHE_BYTES &&
         SUCCEEDED(D3DCreateBlob((SIZE_T)size.QuadPart, &blob))) {
         DWORD read = 0;
@@ -95,8 +93,7 @@ static ID3DBlob *bp_win_cache_load(const char *source, size_t len, const char *t
             blob = NULL;
         }
     }
-    CloseHandle(file);
-    return blob;
+    CloseHandle(file); return blob;
 }
 static void bp_win_cache_store(const char *source, size_t len, const char *target, ID3DBlob *blob) {
     wchar_t path[BP_WIN_MAX_PATH], temp[BP_WIN_MAX_PATH];
@@ -123,6 +120,7 @@ static ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char 
     else { if (blob) ID3D10Blob_Release(blob); blob = NULL; }
     return blob;
 }
+void bp_win_shader_set_paused(BpWinShaderRenderer *renderer, bool paused) { (void)renderer; (void)paused; }
 void bp_win_shader_destroy(BpWinShaderRenderer *renderer) {
     if (!renderer) return;
     if (renderer->vs) ID3D11VertexShader_Release(renderer->vs); if (renderer->fs) ID3D11PixelShader_Release(renderer->fs);
@@ -139,7 +137,7 @@ BpErr bp_win_shader_attach(BpWinDisplay *display, const char *source, size_t sou
     bp_win_image_clear(display);
     if (display->shader) bp_win_shader_destroy(display->shader);
     display->shader = NULL;
-    size_t prefix = sizeof(k_frame_hlsl) - 1u;
+    size_t prefix = bp_win_has_frame(source, source_len) ? 0u : sizeof(k_frame_hlsl) - 1u;
     if (source_len > SIZE_MAX - prefix - 1u) return BP_ERR_INVALID_ARG;
     char *full = (char *)malloc(prefix + source_len + 1u);
     if (!full) return BP_ERR_INTERNAL;
@@ -162,10 +160,8 @@ BpErr bp_win_shader_attach(BpWinDisplay *display, const char *source, size_t sou
         vs_blob->lpVtbl->GetBufferSize(vs_blob), NULL, &r->vs);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(display->device, fs_blob->lpVtbl->GetBufferPointer(fs_blob),
         fs_blob->lpVtbl->GetBufferSize(fs_blob), NULL, &r->fs);
-    ID3D10Blob_Release(vs_blob);
-    ID3D10Blob_Release(fs_blob);
-    r->frame_cb = bp_win_cbuffer(display->device, sizeof(BpShaderFrame));
-    r->params_cb = bp_win_cbuffer(display->device, params_len ? params_len : 16u);
+    ID3D10Blob_Release(vs_blob); ID3D10Blob_Release(fs_blob);
+    r->frame_cb = bp_win_cbuffer(display->device, sizeof(BpShaderFrame)); r->params_cb = bp_win_cbuffer(display->device, params_len ? params_len : 16u);
     if (FAILED(hr) || !r->frame_cb || !r->params_cb) {
         bp_win_shader_destroy(r);
         return bp_win_hr(hr);
@@ -201,7 +197,8 @@ BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
     ID3D11ShaderResourceView *srv = renderer->kind == BP_MODE_IMAGE ? d->image_srv : NULL;
     ID3D11SamplerState *sampler = renderer->kind == BP_MODE_IMAGE ? d->sampler : NULL;
     ID3D11DeviceContext_OMSetRenderTargets(d->context, 1, &rtv, NULL); ID3D11DeviceContext_RSSetViewports(d->context, 1, &vp);
-    ID3D11DeviceContext_IASetInputLayout(d->context, NULL); ID3D11DeviceContext_IASetPrimitiveTopology(d->context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_RSSetState(d->context, d->rasterizer);
+    ID3D11DeviceContext_IASetPrimitiveTopology(d->context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(d->context, renderer->vs, NULL, 0); ID3D11DeviceContext_PSSetShader(d->context, renderer->fs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(d->context, 0, 1, &renderer->frame_cb); ID3D11DeviceContext_PSSetConstantBuffers(d->context, 0, 1, &renderer->frame_cb);
     ID3D11DeviceContext_PSSetConstantBuffers(d->context, 1, 1, &renderer->params_cb); ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &srv);
@@ -236,8 +233,8 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
     HRESULT hr = ID3D11Device_CreateTexture2D(display->device, &td, &init, &display->image);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(display->device, (ID3D11Resource *)display->image, NULL, &display->image_srv);
     if (SUCCEEDED(hr) && !display->sampler) {
-        D3D11_SAMPLER_DESC sd = { D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
-            D3D11_TEXTURE_ADDRESS_CLAMP, 0.0f, 1, D3D11_COMPARISON_NEVER, 0, 0, 0, 0, 0.0f, D3D11_FLOAT32_MAX };
+        D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+            .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxAnisotropy = 1 };
         hr = ID3D11Device_CreateSamplerState(display->device, &sd, &display->sampler);
     }
     ID3DBlob *vs_blob = NULL, *fs_blob = NULL;
@@ -310,13 +307,20 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     display.height = (UINT)height;
     display.render_scale = 1.0f;
     display.monitor.scale_milli = 1000;
+    D3D11_RASTERIZER_DESC raster = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE };
+    hr = ID3D11Device_CreateRasterizerState(device, &raster, &display.rasterizer);
+    if (FAILED(hr)) { ID3D11DeviceContext_Release(context); ID3D11Device_Release(device); return bp_win_hr(hr); }
     D3D11_TEXTURE2D_DESC td = { (UINT)width, (UINT)height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
     hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &target);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)target, NULL, &rtv);
     display.rtv = rtv;
     if (SUCCEEDED(hr)) err = bp_win_shader_attach(&display, msl_src, msl_len, params, params_len, NULL);
-    if (err == BP_OK) err = bp_win_shader_draw(display.shader, time_sec);
+    if (err == BP_OK) {
+        float clear[4] = { 0, 0, 1, 1 };
+        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, clear);
+        err = bp_win_shader_draw(display.shader, time_sec);
+    }
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -338,6 +342,7 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     if (display.shader) bp_win_shader_destroy(display.shader);
     if (staging) ID3D11Texture2D_Release(staging);
     if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (display.rasterizer) ID3D11RasterizerState_Release(display.rasterizer);
     if (target) ID3D11Texture2D_Release(target);
     if (context) ID3D11DeviceContext_Release(context);
     if (device) ID3D11Device_Release(device);

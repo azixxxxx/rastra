@@ -1,13 +1,15 @@
 #include "bp_win_internal.h"
 
 #include <bcrypt.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-#include <wic.h>
+#include <wincodec.h>
 
 BpErr bp_win_err_to_bp(DWORD err) {
     switch (err) {
@@ -132,13 +134,15 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
         if (!paths || !modes) { free(paths); free(modes); return; }
         LONG qr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
         for (UINT p = 0; qr == ERROR_SUCCESS && p < path_count; p++) {
-            POINTL pos = paths[p].sourceInfo.modeInfo.sourceMode.position;
+            if (paths[p].sourceInfo.modeInfoIdx >= mode_count) continue;
+            DISPLAYCONFIG_SOURCE_MODE source_mode = modes[paths[p].sourceInfo.modeInfoIdx].sourceMode;
+            POINTL pos = source_mode.position;
             if (pos.x != list->items[i].x || pos.y != list->items[i].y) continue;
             DISPLAYCONFIG_TARGET_DEVICE_NAME name = { .header = {
                 .type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
                 .size = sizeof(name), .adapterId = paths[p].targetInfo.adapterId,
                 .id = paths[p].targetInfo.id } };
-            if (GetDisplayConfigDeviceInfo(&name.header) == ERROR_SUCCESS && name.monitorDevicePath[0]) {
+            if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS && name.monitorDevicePath[0]) {
                 int bytes = WideCharToMultiByte(CP_UTF8, 0, name.monitorDevicePath, -1, NULL, 0, NULL, NULL);
                 if (bytes > 0 && bytes < 128) {
                     WideCharToMultiByte(CP_UTF8, 0, name.monitorDevicePath, -1,
@@ -261,10 +265,28 @@ BpErr bp_host_save_rgba_png(const uint8_t *rgba, size_t len, int32_t width, int3
         SUCCEEDED(IWICBitmapFrameEncode_Initialize(frame, NULL)) &&
         SUCCEEDED(IWICBitmapFrameEncode_SetSize(frame, (UINT)width, (UINT)height))) {
         WICPixelFormatGUID format = GUID_WICPixelFormat32bppRGBA;
-        if (SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(frame, &format)) &&
+        WICPixelFormatGUID actual = format;
+        uint8_t *converted = NULL;
+        const uint8_t *pixels = rgba;
+        bool format_ok = SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(frame, &actual));
+        if (format_ok) {
+            if (IsEqualGUID(&actual, &GUID_WICPixelFormat32bppBGRA)) {
+                size_t bytes = (size_t)width * (size_t)height * 4u;
+                converted = (uint8_t *)malloc(bytes);
+                if (converted) {
+                    for (size_t i = 0; i < bytes; i += 4u) {
+                        converted[i] = rgba[i + 2u]; converted[i + 1u] = rgba[i + 1u];
+                        converted[i + 2u] = rgba[i]; converted[i + 3u] = rgba[i + 3u];
+                    }
+                    pixels = converted;
+                }
+            }
+        }
+        bool wrote = format_ok && pixels &&
             SUCCEEDED(IWICBitmapFrameEncode_WritePixels(frame, (UINT)height, (UINT)width * 4u,
-                (UINT)width * 4u * (UINT)height, (BYTE *)rgba)) &&
-            SUCCEEDED(IWICBitmapFrameEncode_Commit(frame)) &&
+                (UINT)width * 4u * (UINT)height, (BYTE *)pixels));
+        free(converted);
+        if (wrote && SUCCEEDED(IWICBitmapFrameEncode_Commit(frame)) &&
             SUCCEEDED(IWICBitmapEncoder_Commit(encoder))) result = BP_OK;
     }
     if (frame) IWICBitmapFrameEncode_Release(frame);

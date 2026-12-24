@@ -101,6 +101,8 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         BpWinDisplay *display = &daemon->displays[i];
         old_shaders[i] = display->shader;
         old_media[i] = display->media;
+        display->shader = NULL;
+        display->media = NULL;
         if (mode == BP_MODE_SHADER) {
             BpWinShaderRenderer *renderer = NULL;
             err = bp_win_shader_attach(display, daemon->shader_source, daemon->shader_len,
@@ -123,10 +125,12 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     free(pixels);
     if (err == BP_OK && changed != daemon->display_count) err = BP_ERR_INTERNAL;
     if (err != BP_OK) {
-        for (int i = 0; i < changed; i++) {
+        for (int i = 0; i <= changed && i < daemon->display_count; i++) {
             BpWinDisplay *display = &daemon->displays[i];
-            if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = old_shaders[i]; }
-            if (display->media) { bp_win_media_destroy(display->media); display->media = old_media[i]; }
+            if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
+            if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
+            display->shader = old_shaders[i];
+            display->media = old_media[i];
         }
         return err;
     }
@@ -190,21 +194,11 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         free(daemon); return BP_ERR_IO;
     }
     if (socket_path && socket_path[0]) bp_win_copy_cstr(daemon->pipe_path, sizeof(daemon->pipe_path), socket_path);
-    daemon->mutex = CreateMutexW(NULL, FALSE, L"Local\\BloodpaperDaemon");
-    if (!daemon->mutex) {
-        free(daemon); return BP_ERR_IPC_BUSY;
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS || WaitForSingleObject(daemon->mutex, 0) != WAIT_OBJECT_0) {
-        CloseHandle(daemon->mutex); free(daemon); return BP_ERR_IPC_BUSY;
-    }
     char directory[BP_WIN_MAX_PATH];
     bp_win_copy_cstr(directory, sizeof(directory), daemon->lock_path);
     char *slash = strrchr(directory, '\\');
     if (slash) { *slash = 0; CreateDirectoryA(directory, NULL); }
-    if (!bp_win_write_lock(daemon)) {
-        CloseHandle(daemon->mutex); free(daemon); return BP_ERR_IO;
-    }
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) { CloseHandle(daemon->mutex); free(daemon); return BP_ERR_IO; }
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
     daemon->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -212,6 +206,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     daemon->ipc = (BpWinIpcServer *)calloc(1, sizeof(*daemon->ipc));
     BpErr result = daemon->wake_event && daemon->supervisor && daemon->ipc ?
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
+    if (result == BP_OK && !bp_win_write_lock(daemon)) result = BP_ERR_IO;
     uint64_t started = bp_win_now_us(), last_policy = started, last_frame = started;
     while (result == BP_OK && !daemon->stopping) {
         DWORD wait = MsgWaitForMultipleObjectsEx(1, &daemon->wake_event,
@@ -255,7 +250,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
                 bp_win_media_on_tick(display->media);
                 draw = bp_win_media_draw(display->media);
             } else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw(display);
-            if (draw == BP_OK) draw = bp_win_display_present(display);
+            if (draw == BP_OK && daemon->mode != BP_MODE_VIDEO) draw = bp_win_display_present(display);
             daemon->render_us += bp_win_now_us() - render_start;
             daemon->frames++;
             if (draw == BP_ERR_DEVICE_LOST) result = bp_win_daemon_apply(daemon);

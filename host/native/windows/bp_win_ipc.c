@@ -23,21 +23,18 @@ static BpErr bp_win_ipc_err(DWORD err) {
 }
 
 static PSECURITY_DESCRIPTOR bp_win_user_sd(void) {
-    HANDLE token = NULL; TOKEN_USER *user = NULL; DWORD need = 0;
-    LPWSTR sid = NULL; wchar_t sddl[320]; PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE token = NULL; TOKEN_USER *user = NULL; DWORD need = 0; LPWSTR sid = NULL;
+    wchar_t sddl[320]; PSECURITY_DESCRIPTOR sd = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
     if (!GetTokenInformation(token, TokenUser, NULL, 0, &need) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
-    user = (TOKEN_USER *)malloc(need);
-    if (!user) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    user = (TOKEN_USER *)malloc(need); if (!user) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
     if (!GetTokenInformation(token, TokenUser, user, need, &need)) goto done;
     if (!ConvertSidToStringSidW(user->User.Sid, &sid)) goto done;
     if (swprintf(sddl, 320, L"D:P(A;;GA;;;%s)", sid) < 0) { SetLastError(ERROR_INVALID_PARAMETER); goto done; }
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, &sd, NULL)) sd = NULL;
 done:
-    if (sid) LocalFree(sid);
-    free(user);
-    CloseHandle(token);
+    if (sid) LocalFree(sid); free(user); CloseHandle(token);
     return sd;
 }
 
@@ -121,8 +118,10 @@ static void bp_win_send_error(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *o
     int n = snprintf(line, sizeof(line),
         "{\"v\":1,\"id\":0,\"ok\":false,\"error\":{\"code\":\"%s\",\"msg\":\"%s\"}}\n",
         bp_win_err_code(err), msg);
-    if (n > 0 && (size_t)n < sizeof(line))
+    if (n > 0 && (size_t)n < sizeof(line)) {
         (void)bp_win_write_all(pipe, op, server->stop_event, GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS, (const uint8_t *)line, (size_t)n);
+        (void)FlushFileBuffers(pipe);
+    }
 }
 
 static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *op) {
@@ -148,15 +147,13 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
             bp_win_send_error(server, pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit"); break;
         }
         size_t response_len = 0;
-        AcquireSRWLockExclusive(&server->daemon->lock);
         BpErr handled = bp_win_daemon_handle_request(server->daemon, request, line_len,
             response, BP_IPC_MAX_FRAME_BYTES, &response_len);
-        ReleaseSRWLockExclusive(&server->daemon->lock);
         if (handled != BP_OK || response_len == 0 || response_len > BP_IPC_MAX_FRAME_BYTES) {
             bp_win_send_error(server, pipe, op, handled == BP_OK ? BP_ERR_INTERNAL : handled, "request failed");
         } else {
-            response[response_len++] = '\n';
             (void)bp_win_write_all(pipe, op, server->stop_event, GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS, response, response_len);
+            (void)FlushFileBuffers(pipe);
         }
         break;
     }
@@ -182,6 +179,7 @@ static DWORD WINAPI bp_win_ipc_thread(void *arg) {
         if (!pipe) { Sleep(25); continue; }
         bp_win_op_reset(op);
         BOOL connected = ConnectNamedPipe(pipe, &op->ov);
+        if (server->ready_event) SetEvent(server->ready_event);
         if (!connected && GetLastError() == ERROR_IO_PENDING) {
             DWORD ignored = 0;
             if (bp_win_op_wait(pipe, op, server->stop_event, INFINITE, &ignored) != BP_OK) break;
@@ -217,12 +215,11 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
         LocalFree(sd); free(path); return mutex ? BP_ERR_IPC_BUSY : bp_win_ipc_err(mutex_err);
     }
     daemon->mutex = mutex;
-    server->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    server->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL); server->ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE pipe = server->stop_event ? bp_win_new_pipe(path, sd, true) : NULL; DWORD pipe_err = GetLastError();
-    LocalFree(sd);
-    free(path);
+    LocalFree(sd); free(path);
     if (pipe == INVALID_HANDLE_VALUE || !pipe) {
-        if (server->stop_event) CloseHandle(server->stop_event);
+        if (server->stop_event) CloseHandle(server->stop_event); if (server->ready_event) CloseHandle(server->ready_event); server->ready_event = NULL;
         (void)ReleaseMutex(mutex); CloseHandle(mutex); daemon->mutex = NULL;
         return bp_win_ipc_err(pipe_err);
     }
@@ -230,11 +227,17 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     server->thread = CreateThread(NULL, 0u, bp_win_ipc_thread, server, 0u, NULL);
     if (!server->thread) {
         DWORD err = GetLastError();
-        CloseHandle(pipe); CloseHandle(server->stop_event);
+        CloseHandle(pipe); CloseHandle(server->stop_event); if (server->ready_event) CloseHandle(server->ready_event); server->ready_event = NULL;
         (void)ReleaseMutex(mutex); CloseHandle(mutex); daemon->mutex = NULL;
         return bp_win_ipc_err(err);
     }
     server->running = true;
+    if (server->ready_event) {
+        DWORD ready = WaitForSingleObject(server->ready_event, BP_WIN_IPC_TIMEOUT_MS);
+        CloseHandle(server->ready_event);
+        server->ready_event = NULL;
+        if (ready != WAIT_OBJECT_0) return BP_ERR_IPC_DISCONNECT;
+    }
     return BP_OK;
 }
 
@@ -247,13 +250,11 @@ void bp_win_ipc_stop(BpWinIpcServer *server) {
         (void)WaitForSingleObject(server->thread, INFINITE);
         CloseHandle(server->thread);
     }
-    if (server->stop_event) CloseHandle(server->stop_event);
+    if (server->stop_event) CloseHandle(server->stop_event); if (server->ready_event) CloseHandle(server->ready_event);
     if (server->daemon && server->daemon->mutex) {
-        (void)ReleaseMutex(server->daemon->mutex);
-        CloseHandle(server->daemon->mutex);
-        server->daemon->mutex = NULL;
+        (void)ReleaseMutex(server->daemon->mutex); CloseHandle(server->daemon->mutex); server->daemon->mutex = NULL;
     }
-    server->pipe = NULL; server->thread = NULL; server->stop_event = NULL; server->running = false;
+    server->pipe = NULL; server->thread = NULL; server->stop_event = NULL; server->ready_event = NULL; server->running = false;
 }
 
 BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, size_t req_len,

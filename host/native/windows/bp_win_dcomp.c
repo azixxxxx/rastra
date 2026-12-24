@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+const IID IID_IDCompositionDevice = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
+
 static UINT g_taskbar_created;
 static const wchar_t *BP_SUPERVISOR_CLASS = L"BloodpaperSupervisor";
 static const wchar_t *BP_DISPLAY_CLASS = L"BloodpaperDisplayHost";
@@ -47,20 +49,24 @@ static HRESULT bp_win_create_device(BpWinDisplay *display) {
     static const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
     };
+    const D3D_DRIVER_TYPE drivers[] = { D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP };
+    const UINT flags[] = { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT };
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-        &display->device, &level, &display->context);
-    if (FAILED(hr)) {
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-            &display->device, &level, &display->context);
+    HRESULT hr = E_FAIL;
+    for (int i = 0; i < 4 && FAILED(hr); i++) {
+        hr = D3D11CreateDevice(NULL, drivers[i / 2], NULL, flags[i % 2], levels,
+            ARRAYSIZE(levels), D3D11_SDK_VERSION, &display->device, &level, &display->context);
     }
     return hr;
 }
 
 static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
     HRESULT hr = bp_win_create_device(display);
+    if (FAILED(hr)) return hr;
+    D3D11_RASTERIZER_DESC raster = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE,
+        .DepthClipEnable = TRUE };
+    hr = ID3D11Device_CreateRasterizerState(display->device, &raster, &display->rasterizer);
     if (FAILED(hr)) return hr;
     IDXGIDevice *dxgi = NULL;
     hr = ID3D11Device_QueryInterface(display->device, &IID_IDXGIDevice, (void **)&dxgi);
@@ -96,6 +102,7 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
 
 static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
+    if (display->rasterizer) ID3D11RasterizerState_Release(display->rasterizer);
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);
     if (display->image) ID3D11Texture2D_Release(display->image);
     if (display->sampler) ID3D11SamplerState_Release(display->sampler);
@@ -106,7 +113,7 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->context) ID3D11DeviceContext_ClearState(display->context);
     if (display->context) ID3D11DeviceContext_Release(display->context);
     if (display->device) ID3D11Device_Release(display->device);
-    display->rtv = NULL; display->image_srv = NULL; display->image = NULL; display->sampler = NULL;
+    display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL; display->image = NULL; display->sampler = NULL;
     display->visual = NULL; display->dcomp_target = NULL; display->dcomp = NULL;
     display->swapchain = NULL; display->context = NULL; display->device = NULL;
 }
@@ -121,7 +128,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
     if (!display->width || !display->height) return BP_ERR_INVALID_ARG;
     SetWindowPos(display->hwnd, NULL, 0, 0, display->monitor.width, display->monitor.height,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    ID3D11RenderTargetView_Release(display->rtv);
+    if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     display->rtv = NULL;
     HRESULT hr = IDXGISwapChain_ResizeBuffers(display->swapchain, 0, display->width, display->height,
         DXGI_FORMAT_UNKNOWN, 0);
@@ -231,7 +238,8 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
     if (!display->hwnd) return BP_ERR_IO;
     SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, (LONG_PTR)display);
     SetLayeredWindowAttributes(display->hwnd, 0, 255, LWA_ALPHA);
-    if (FAILED(bp_win_create_graphics(display))) { bp_win_display_destroy(display); return BP_ERR_DEVICE_LOST; }
+    HRESULT graphics_hr = bp_win_create_graphics(display);
+    if (FAILED(graphics_hr)) { bp_win_display_destroy(display); return BP_ERR_DEVICE_LOST; }
     BpErr rc = bp_win_display_resize(display, display->render_scale);
     if (rc != BP_OK) { bp_win_display_destroy(display); return rc; }
     bp_win_display_attach_desktop(display);

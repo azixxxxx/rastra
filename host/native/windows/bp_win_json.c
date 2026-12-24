@@ -156,7 +156,7 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         bool has_hlsl = bp_json_string(json, "hlsl", hlsl, BP_IPC_MAX_FRAME_BYTES);
         bool has_msl = bp_json_string(json, "msl", msl, BP_IPC_MAX_FRAME_BYTES);
         const char *shader_src = has_hlsl ? hlsl : has_msl ? msl : "";
-        if (shader_src[0]) bp_win_copy_cstr(source, sizeof(source), shader_src);
+        if (shader_src[0]) bp_win_copy_cstr(source, BP_IPC_MAX_FRAME_BYTES, shader_src);
         else source[0] = '\0';
         bp_json_string(json, "display", display, sizeof(display));
         bool muted = true, pause_fs = true, pause_bat = true;
@@ -169,12 +169,20 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         if (!ok || !params || !display[0]) result = BP_ERR_INVALID_ARG;
         else {
             AcquireSRWLockExclusive(&daemon->lock);
-            free(daemon->shader_source); free(daemon->params);
+            char *old_source = daemon->shader_source; size_t old_source_len = daemon->shader_len;
+            uint8_t *old_params = daemon->params; size_t old_params_len = daemon->params_len;
+            char old_display[128], old_target[BP_WIN_MAX_PATH];
+            bp_win_copy_cstr(old_display, sizeof(old_display), daemon->target_display);
+            bp_win_copy_cstr(old_target, sizeof(old_target), daemon->active_target);
+            int32_t old_scale = daemon->scale_mode, old_fps = daemon->fps_limit, old_volume = daemon->volume;
+            float old_render_scale = daemon->render_scale;
+            bool old_muted = daemon->muted, old_pause_fs = daemon->pause_fs, old_pause_bat = daemon->pause_bat;
             daemon->shader_source = NULL; daemon->shader_len = 0;
             daemon->params = params; daemon->params_len = params_len; params = NULL;
             if (source[0]) {
                 daemon->shader_source = _strdup(source);
-                daemon->shader_len = strlen(source);
+                daemon->shader_len = daemon->shader_source ? strlen(source) : 0;
+                if (!daemon->shader_source) result = BP_ERR_INTERNAL;
             }
             bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), display);
             bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), target);
@@ -184,8 +192,18 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             daemon->volume = (int32_t)bp_json_int(json, "volume", 50);
             daemon->muted = muted; daemon->pause_fs = pause_fs; daemon->pause_bat = pause_bat;
             uint64_t started = bp_win_now_us();
-            result = bp_win_daemon_apply(daemon);
+            if (result == BP_OK) result = bp_win_daemon_apply(daemon);
             daemon->last_switch_ms = (uint32_t)((bp_win_now_us() - started) / 1000u);
+            if (result != BP_OK) {
+                free(daemon->shader_source); free(daemon->params);
+                daemon->shader_source = old_source; daemon->shader_len = old_source_len;
+                daemon->params = old_params; daemon->params_len = old_params_len;
+                bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), old_display);
+                bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), old_target);
+                daemon->scale_mode = old_scale; daemon->fps_limit = old_fps; daemon->volume = old_volume;
+                daemon->render_scale = old_render_scale; daemon->muted = old_muted;
+                daemon->pause_fs = old_pause_fs; daemon->pause_bat = old_pause_bat;
+            } else { free(old_source); free(old_params); }
             ReleaseSRWLockExclusive(&daemon->lock);
         }
         free(params); free(source); free(hlsl); free(msl);
@@ -241,7 +259,9 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         ReleaseSRWLockExclusive(&daemon->lock);
     } else if (result == BP_OK && !strcmp(cmd, "status")) {
         AcquireSRWLockShared(&daemon->lock);
-        bool paused = false;
+        bool paused = daemon->manual_paused ||
+            (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
+            (daemon->pause_fs && bp_host_is_fullscreen_active());
         for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
         snprintf(data, sizeof(data), "{\"pid\":%ld,\"start_us\":%llu,\"abi_version\":%u,\"paused\":%s,"
             "\"render_scale\":%.3f,\"monitor_count\":%d,\"renderer\":\"%s\",\"display\":\"%s\"}",

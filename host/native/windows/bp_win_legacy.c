@@ -10,7 +10,7 @@ static BpErr bp_win_direct_display(int32_t monitor_idx, float render_scale, int3
     int32_t index = monitor_idx >= 0 && monitor_idx < monitors.count ? monitor_idx : 0;
     BpErr err = bp_win_display_create(out, &monitors.items[index], render_scale, scale_mode);
     if (err != BP_OK) return err;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE ? BP_OK : BP_ERR_IO;
 }
 
@@ -43,7 +43,7 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
             bp_win_media_on_tick(display->media);
             err = bp_win_media_draw(display->media);
         } else if (mode == BP_MODE_IMAGE) err = bp_win_image_draw(display);
-        if (err == BP_OK) err = bp_win_display_present(display);
+        if (err == BP_OK && mode != BP_MODE_VIDEO) err = bp_win_display_present(display);
         time_sec = (float)((now - started) / 1000000.0);
         if (err != BP_OK) return err;
     }
@@ -77,7 +77,7 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     BpWinDisplay display;
     BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display);
     if (err == BP_OK) {
-        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
         if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) err = BP_ERR_IO;
     }
     if (err == BP_OK) err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);

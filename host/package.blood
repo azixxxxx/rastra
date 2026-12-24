@@ -38,8 +38,8 @@ Package {
                 "native/windows/bp_win_legacy.c",
             ]
             include_dirs: ["native", "native/windows"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["user32", "gdi32", "d3d11", "dxgi", "dxguid", "d3dcompiler", "dcomp", "mfplat", "mfuuid", "ole32", "uuid", "shell32", "dwmapi", "shcore", "kernel32", "advapi32", "bcrypt", "windowscodecs", "psapi"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "dxguid", "d3dcompiler", "dcomp", "mfplat", "mfuuid", "ole32", "oleaut32", "uuid", "shell32", "dwmapi", "shcore", "kernel32", "advapi32", "bcrypt", "windowscodecs", "psapi"]
         }
     } }
 }

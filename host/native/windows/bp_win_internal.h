@@ -18,8 +18,8 @@
 #endif
 
 #include <windows.h>
+#include <d2d1.h>
 #include <d3d11.h>
-#include <dcomp.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -28,6 +28,54 @@
 #include <stdint.h>
 
 #include "bp_host.h"
+
+// Minimal C ABI for the inbox DirectComposition interfaces used here.
+// The SDK dcomp.h is C++-only because IDCompositionVisual overloads methods.
+typedef struct IDCompositionDevice IDCompositionDevice;
+typedef struct IDCompositionTarget IDCompositionTarget;
+typedef struct IDCompositionVisual IDCompositionVisual;
+typedef struct IDCompositionDeviceVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDCompositionDevice *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionDevice *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDCompositionDevice *);
+    HRESULT (STDMETHODCALLTYPE *Commit)(IDCompositionDevice *);
+    void *WaitForCommitCompletion;
+    void *GetFrameStatistics;
+    HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(IDCompositionDevice *, HWND, BOOL, IDCompositionTarget **);
+    HRESULT (STDMETHODCALLTYPE *CreateVisual)(IDCompositionDevice *, IDCompositionVisual **);
+} IDCompositionDeviceVtbl;
+struct IDCompositionDevice { const IDCompositionDeviceVtbl *lpVtbl; };
+typedef struct IDCompositionTargetVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDCompositionTarget *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionTarget *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDCompositionTarget *);
+    HRESULT (STDMETHODCALLTYPE *SetRoot)(IDCompositionTarget *, IDCompositionVisual *);
+} IDCompositionTargetVtbl;
+struct IDCompositionTarget { const IDCompositionTargetVtbl *lpVtbl; };
+typedef struct IDCompositionVisualVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDCompositionVisual *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionVisual *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDCompositionVisual *);
+    HRESULT (STDMETHODCALLTYPE *SetOffsetX_float)(IDCompositionVisual *, float);
+    void *SetOffsetX_animation, *SetOffsetY_float, *SetOffsetY_animation;
+    HRESULT (STDMETHODCALLTYPE *SetTransform_matrix)(IDCompositionVisual *, const D2D_MATRIX_3X2_F *);
+    void *SetTransform_transform, *SetTransformParent, *SetEffect;
+    void *SetBitmapInterpolationMode, *SetBorderMode, *SetClip_rect, *SetClip_clip;
+    HRESULT (STDMETHODCALLTYPE *SetContent)(IDCompositionVisual *, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *AddVisual)(IDCompositionVisual *, IDCompositionVisual *, BOOL, IDCompositionVisual *);
+} IDCompositionVisualVtbl;
+struct IDCompositionVisual { const IDCompositionVisualVtbl *lpVtbl; };
+extern const IID IID_IDCompositionDevice;
+HRESULT WINAPI DCompositionCreateDevice(IUnknown *dxgi_device, REFIID iid, void **device);
+#define IDCompositionDevice_Commit(d) ((d)->lpVtbl->Commit((d)))
+#define IDCompositionDevice_CreateTargetForHwnd(d, h, t, out) ((d)->lpVtbl->CreateTargetForHwnd((d), (h), (t), (out)))
+#define IDCompositionDevice_CreateVisual(d, out) ((d)->lpVtbl->CreateVisual((d), (out)))
+#define IDCompositionTarget_SetRoot(t, v) ((t)->lpVtbl->SetRoot((t), (v)))
+#define IDCompositionVisual_SetContent(v, c) ((v)->lpVtbl->SetContent((v), (c)))
+#define IDCompositionVisual_AddVisual(p, c, above, ref) ((p)->lpVtbl->AddVisual((p), (c), (above), (ref)))
+#define IDCompositionTarget_Release(t) IUnknown_Release((IUnknown *)(t))
+#define IDCompositionVisual_Release(v) IUnknown_Release((IUnknown *)(v))
+#define IDCompositionDevice_Release(d) IUnknown_Release((IUnknown *)(d))
 
 #define BP_WIN_MAX_MONITORS 16
 #define BP_WIN_MAX_PATH 1024
@@ -70,6 +118,7 @@ struct BpWinDisplay {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     ID3D11RenderTargetView *rtv;
+    ID3D11RasterizerState *rasterizer;
     ID3D11Texture2D *image;
     ID3D11ShaderResourceView *image_srv;
     ID3D11SamplerState *sampler;
@@ -121,6 +170,7 @@ struct BpWinIpcServer {
     HANDLE pipe;
     HANDLE thread;
     HANDLE stop_event;
+    HANDLE ready_event;
     bool running;
 };
 
