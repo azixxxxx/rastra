@@ -21,6 +21,6 @@ for path in build-shaders.sh mac/build-metallib.sh win/build-dxil.sh; do
 done
 "$root/scripts/git-portable" --version >/dev/null
 mkdir -p "$tmp/export-prefixed/pkg"
-"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" --prefix=pkg checkout-index -a -f
+"$root/scripts/git-portable" --git-dir="$tmp/repo/.git" --work-tree="$tmp/export-prefixed" checkout-index --prefix=pkg/ -a -f
 test ! -x "$tmp/export-prefixed/pkg/build-shaders.sh"
 printf 'portable checkout-index: ok\n'

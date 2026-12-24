@@ -22,7 +22,7 @@ for arg in "$@"; do
         --work-tree=*) work_tree=${arg#--work-tree=} ;;
         --prefix=*) prefix=${arg#--prefix=} ;;
         -*) ;;
-        *) command_name=$arg; break ;;
+        *) if [ -z "$command_name" ]; then command_name=$arg; fi ;;
     esac
 done
 if [ "$command_name" = "checkout-index" ] && [ -n "$work_tree" ]; then

@@ -1,6 +1,7 @@
 @echo off
 setlocal
-if not defined BLOOD_PKG_CACHE set "BLOOD_PKG_CACHE=%~dp0..\.blood-pkg-cache"
+for %%I in ("%~dp0..") do set "BLOOD_ROOT=%%~fI"
+if not defined BLOOD_PKG_CACHE set "BLOOD_PKG_CACHE=%BLOOD_ROOT%\.blood-pkg-cache"
 if defined BLOOD_BIN goto run_blood
 set "BLOOD_EXE="
 for /f "delims=" %%P in ('where blood.exe 2^>nul') do if not defined BLOOD_EXE set "BLOOD_EXE=%%P"
