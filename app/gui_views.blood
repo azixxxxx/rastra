@@ -1196,11 +1196,14 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                 color: .Some(pal.ink)
                 text_trim: .Cap
             })
-            v.stack("lib_filter_blade", ui.Box { w: .Fixed(610.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
+            v.stack("lib_filter_blade", ui.Box { w: .Fixed(760.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
                 v.col("lf_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
-                    v.row("lf_row", ui.Box { w: .Fixed(610.0), h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 4.0, style: slab_st }) { mut v =>
+                    v.row("lf_row", ui.Box { w: .Fixed(760.0), h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 4.0, style: slab_st }) { mut v =>
                         v.on_click(.Noop)
                         draw_filter_tab_btn(mut v, "flt_all", "ALL", s.filter is .All, pal, 0u64)
+                        draw_filter_tab_btn(mut v, "flt_open", "OPEN 4K", s.filter is .Open4K, pal, 5u64)
+                        draw_filter_tab_btn(mut v, "flt_work", "WORKSHOP", s.filter is .Workshop, pal, 6u64)
+                        draw_filter_tab_btn(mut v, "flt_local", "LOCAL", s.filter is .Local, pal, 7u64)
                         draw_filter_tab_btn(mut v, "flt_shd", "SHADERS", s.filter is .Shaders, pal, 3u64)
                         draw_filter_tab_btn(mut v, "flt_vid", "VIDEO", s.filter is .Videos, pal, 2u64)
                         draw_filter_tab_btn(mut v, "flt_img", "IMAGES", s.filter is .Images, pal, 1u64)
@@ -1217,7 +1220,7 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                         }
                     }
                 }
-                draw_slab_drafting_overlay(mut v, "lf_ticks", 610.0, 40.0, pal, s.ui_scale, tick_pad)
+                draw_slab_drafting_overlay(mut v, "lf_ticks", 760.0, 40.0, pal, s.ui_scale, tick_pad)
             }
         }
     }

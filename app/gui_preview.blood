@@ -469,6 +469,18 @@ pub fn step_studio_preview(
         p.static_only = false
         p.tick = 0u64
 
+        if item.wallpaper_type is .Scene {
+            let doc = match bloodpaper.core.load_scene_from_path(item.entry_path) {
+                .Ok(doc) => doc
+                .Err { .. } => return clear_preview_texture(mut p, mut sh)
+            }
+            let (w, h) = preview_dimensions(clamped_rs)
+            let px = bloodpaper.core.composite_scene_rgba_at(doc, w.to_u32(), h.to_u32(), p.time_sec.to_f64())
+            let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+            let framed = apply_preview_fx(mut p, move img)
+            p.static_only = true
+            return upload_or_replace_preview(mut p, mut sh, framed.pixels.view_of(), framed.w.to_u64(), framed.h.to_u64())
+        }
         if item.wallpaper_type is .Image {
             let img_path = if !item.entry_path.is_empty() { item.entry_path.clone() } else { item.preview_path.clone() }
             return load_static_preview_file(mut p, mut sh, img_path)
