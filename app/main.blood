@@ -118,15 +118,6 @@ pub struct FxIpcArgs {
     pub fx_split: f32 = 0.0
 }
 
-pub fn fx_mode_id(mode: str) -> f32 {
-    let m = bloodpaper.core.ascii_lower(mode)
-    if m == "ascii" { return 1.0 }
-    if m == "halftone" { return 2.0 }
-    if m == "dither" { return 3.0 }
-    if m == "quantize" { return 4.0 }
-    0.0
-}
-
 pub fn build_fx_config(
     mode: str, density: f32, scale: f32, bayer: f32, palette: f32,
     crt: f32, chroma: f32, grain: f32, split: f32,
@@ -1061,8 +1052,20 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
         let rc = bloodpaper.host.WallpaperHost.render_shader_png(shader_src, payload.params_bytes.view_of(), sa.width.to_i32(), sa.height.to_i32(), sa.time_sec, base_path)
         if rc != BP_OK { print_err("GPU offscreen render failed (code $rc)"); return 1u8 }
         if has_fx {
-            let data = try { std.sys.Fs.read(base_path)? } catch { e => { print_err("read base render failed: $e"); return 1u8 } }
-            let img = try { image.decode(data.view_of(), image.Caps {})? } catch { e => { print_err("base render decode failed: $e"); return 1u8 } }
+            let data = try { std.sys.Fs.read(base_path)? } catch {
+                e => {
+                    let _ = try { std.sys.Fs.remove(base_path)? } catch { rm_err => { print_err("warning: temp cleanup failed: $rm_err") } }
+                    print_err("read base render failed: $e")
+                    return 1u8
+                }
+            }
+            let img = try { image.decode(data.view_of(), image.Caps {})? } catch {
+                e => {
+                    let _ = try { std.sys.Fs.remove(base_path)? } catch { rm_err => { print_err("warning: temp cleanup failed: $rm_err") } }
+                    print_err("base render decode failed: $e")
+                    return 1u8
+                }
+            }
             let frc = render_smoke_pixels(sa, img.pixels.view_of(), img.w, img.h)
             let _ = try { std.sys.Fs.remove(base_path)? } catch { e => { print_err("warning: temp cleanup failed: $e") } }
             if frc != 0u8 { return 1u8 }
@@ -1082,24 +1085,39 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
 
 priv fn cmd_fx_ipc(fa: FxIpcArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost, IpcClient } {
     let cfg = build_fx_config(fa.fx_mode, fa.fx_density, fa.fx_scale, fa.fx_bayer, fa.fx_palette, fa.fx_crt, fa.fx_chroma, fa.fx_grain, fa.fx_split)
-    let fx_msl = bloodpaper.core.generate_fx_msl()
-    let fx_hlsl = bloodpaper.core.generate_fx_hlsl()
+    let is_win = std.os.target_os() == 2u8
     let packed_fx = bloodpaper.core.pack_fx_params(cfg)
     let fx_json = bloodpaper.core.fx_config_to_json(cfg)
-    let req = if fa.cmd == "apply" {
-        try {
-            prepare_apply_request(1u64, fa.target, "all", .Fill, 60, 0.75, 0, true, false, false)?
+    let fx_active = bloodpaper.core.fx_is_active(cfg) || cfg.split_enabled
+    let json = if fa.cmd == "apply" {
+        let req = try {
+            prepare_apply_request(1u64, fa.target, "all", .Fill, 60, 0.75, 0, true, true, true)?
         } catch {
             bloodpaper.core.IpcError { code, msg } => { print_err("$code: $msg"); return 1u8 }
         }
+        if fx_active {
+            if is_win { req.fx_hlsl = bloodpaper.core.generate_fx_hlsl() } else { req.fx_msl = bloodpaper.core.generate_fx_msl() }
+            req.packed_fx = packed_fx
+            req.fx_json = fx_json
+        }
+        try { bloodpaper.core.encode_ipc_request(req)? } catch { e => { print_err("IPC encode failed: $e"); return 1u8 } }
     } else {
-        bloodpaper.core.IpcRequest { v: 1u64, id: 1u64, cmd: if fa.cmd == "set" { "set_params" } else { "update_params" } }
+        let cmd_name = if fa.cmd == "set" { "set_params" } else { "update_params" }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("v", 1u64)
+        w.field_u64("id", 1u64)
+        w.field_str("cmd", cmd_name)
+        if is_win {
+            w.field_str("fx_hlsl", bloodpaper.core.generate_fx_hlsl())
+        } else {
+            w.field_str("fx_msl", bloodpaper.core.generate_fx_msl())
+        }
+        w.field("packed_fx", packed_fx)
+        let _ = try { w.field_raw("fx", fx_json)?; true } catch { std.json.Bad { .. } => false }
+        w.end_object()
+        w.finish()
     }
-    req.fx_msl = fx_msl
-    req.fx_hlsl = fx_hlsl
-    req.packed_fx = packed_fx
-    req.fx_json = fx_json
-    let json = try { bloodpaper.core.encode_ipc_request(req)? } catch { e => { print_err("IPC encode failed: $e"); return 1u8 } }
     let exe = bloodpaper.host.WallpaperHost.current_exe_path()
     let resp = ipc_send_json_with_autospawn(fa.socket_path, exe, 1u64, json)
     if !resp.ok { print_err("${fa.cmd} failed (${resp.error_code}): ${resp.error_msg}"); return 1u8 }

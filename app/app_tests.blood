@@ -742,6 +742,6 @@ test "v0.1.5 FX CLI and GUI QA selectors parse locked controls" {
     assert ov.fx_split == 0.5
     assert ov.has_item
     assert ov.item_idx == 2u64
-    assert fx_mode_id("halftone") == 2.0
-    assert fx_mode_id("quantize") == 4.0
+    assert bloodpaper.core.fx_mode_code(bloodpaper.core.fx_mode_from_str("halftone")) == 2
+    assert bloodpaper.core.fx_mode_code(bloodpaper.core.fx_mode_from_str("quantize")) == 4
 }

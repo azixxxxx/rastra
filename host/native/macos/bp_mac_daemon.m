@@ -209,10 +209,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     NSString *low = state.activeTarget.lowercaseString ?: @"";
     if (state.activeMsl.length > 0) {
         newMetal = bp_mac_metal_attach(windows, state.activeMsl, state.activeParams, state.fpsLimit, state.renderScale, &err);
-        if (newMetal && newFx) {
-            err = bp_mac_metal_set_fx(newMetal, state.activeFxMsl, state.activeFxParams);
-            if (err != BP_OK) { bp_mac_metal_teardown(newMetal); newMetal = nil; }
-        }
+        if (newMetal && newFx) bp_mac_metal_set_fx_state(newMetal, newFx);
         newMode = BP_MODE_SHADER;
     } else if ([low hasPrefix:@"shader:"] || [low hasSuffix:@".wgsl"]) {
         err = BP_ERR_INVALID_ARG;

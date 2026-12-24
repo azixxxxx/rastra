@@ -120,8 +120,7 @@ BpMetalRenderer *bp_mac_metal_attach(
     int32_t fps_limit, float render_scale, BpErr *out_err
 );
 void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params);
-BpErr bp_mac_metal_set_fx(BpMetalRenderer *renderer, NSString *source, NSData *params);
-BpErr bp_mac_metal_update_fx_params(BpMetalRenderer *renderer, NSData *params);
+void bp_mac_metal_set_fx_state(BpMetalRenderer *renderer, BpMacFxState *fx);
 void bp_mac_metal_set_fps(BpMetalRenderer *renderer, int32_t fps_limit);
 void bp_mac_metal_set_display_paused(BpMetalRenderer *renderer, NSString *display_id, bool paused);
 void bp_mac_metal_set_global_paused(BpMetalRenderer *renderer, bool paused);
@@ -134,7 +133,6 @@ BpMacFxState *bp_mac_fx_create(BpErr *out_err);
 BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source);
 BpErr bp_mac_fx_set_params(BpMacFxState *fx, NSData *params);
 bool bp_mac_fx_is_active(BpMacFxState *fx);
-BpErr bp_mac_fx_validate_source(NSString *source);
 BpErr bp_mac_parse_fx_json_dict(NSDictionary *obj, NSData *base, NSData **out_params);
 void bp_mac_fx_encode(
     BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture> source,

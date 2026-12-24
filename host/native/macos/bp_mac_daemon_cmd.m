@@ -55,8 +55,9 @@ static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString *
     NSData *packed = nil;
     if (req[@"packed_fx"] && req[@"packed_fx"] != [NSNull null]) {
         BOOL ok = YES;
-        packed = bp_mac_decode_u8_array(req[@"packed_fx"], &ok);
-        if (!ok || packed.length != 64) return BP_ERR_INVALID_ARG;
+        NSData *dec = bp_mac_decode_u8_array(req[@"packed_fx"], &ok);
+        if (!ok || (dec.length != 0 && dec.length != 64)) return BP_ERR_INVALID_ARG;
+        if (dec.length == 64) packed = dec;
     }
     id fx = req[@"fx"];
     if (fx && fx != [NSNull null] && ![fx isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;
@@ -88,15 +89,11 @@ static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *pa
         BpErr err = bp_mac_fx_set_params(fx, params);
         if (err != BP_OK) return err;
     }
-    if (state.metalRenderer) {
-        BpErr err = bp_mac_metal_set_fx(state.metalRenderer, source ?: state.activeFxMsl, params);
-        if (err != BP_OK) return err;
-    }
-    if (state.mediaRenderer) bp_mac_media_set_fx(state.mediaRenderer, fx);
-    state.fxState = fx;
-    if (source) state.activeFxMsl = source;
-    if (params) state.activeFxParams = params;
+    if (state.metalRenderer) bp_mac_metal_set_fx_state(state.metalRenderer, fx);
     if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
+        state.fxState = fx;
+        if (source) state.activeFxMsl = source;
+        if (params) state.activeFxParams = params;
         BpErr applyErr = bp_mac_daemon_apply_current(state);
         if (applyErr != BP_OK) {
             state.fxState = nil;
@@ -105,6 +102,10 @@ static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *pa
         }
         return applyErr;
     }
+    if (state.mediaRenderer) bp_mac_media_set_fx(state.mediaRenderer, fx);
+    state.fxState = fx;
+    if (source) state.activeFxMsl = source;
+    if (params) state.activeFxParams = params;
     return BP_OK;
 }
 
@@ -202,8 +203,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     state.activeTarget = target;
     state.activeMsl = msl;
     state.activeParams = paramsData;
-    if (fxSource) state.activeFxMsl = fxSource;
-    if (fxParams) state.activeFxParams = fxParams;
+    state.activeFxMsl = fxSource;
+    state.activeFxParams = fxParams;
     state.targetDisplay = [req[@"display"] isKindOfClass:[NSString class]] ? req[@"display"] : @"all";
     if ([req[@"scale"] isKindOfClass:[NSString class]]) state.scaleMode = bp_mac_parse_scale_mode(req[@"scale"]);
     if ([req[@"fps"] isKindOfClass:[NSNumber class]]) state.fpsLimit = [req[@"fps"] intValue];
@@ -252,6 +253,12 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
 }
 
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
+    NSData *packed = nil;
+    if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
+        BOOL ok = YES;
+        packed = bp_mac_decode_u8_array(req[@"packed_params"], &ok);
+        if (!ok) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"packed_params must be an array of bytes (0..255)");
+    }
     NSString *fxSource = nil;
     NSData *fxParams = nil;
     BpErr fxErr = bp_mac_parse_fx_request(req, state.activeFxParams, &fxSource, &fxParams);
@@ -260,15 +267,10 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
     fxErr = bp_mac_update_fx(state, fxSource, fxParams);
     if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"FX update failed; previous state retained");
     NSUInteger packedLen = fxParams ? fxParams.length : 0;
-    if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
-        BOOL ok = YES;
-        NSData *packed = bp_mac_decode_u8_array(req[@"packed_params"], &ok);
-        if (!ok) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"packed_params must be an array of bytes (0..255)");
-        if (packed.length > 0) {
-            state.activeParams = packed;
-            packedLen = packed.length;
-            if (state.metalRenderer) bp_mac_metal_update_params(state.metalRenderer, packed);
-        }
+    if (packed.length > 0) {
+        state.activeParams = packed;
+        packedLen = packed.length;
+        if (state.metalRenderer) bp_mac_metal_update_params(state.metalRenderer, packed);
     }
     if ([req[@"params"] isKindOfClass:[NSDictionary class]]) {
         state.activeParamsMap = req[@"params"];

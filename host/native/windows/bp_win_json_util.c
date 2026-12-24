@@ -1,6 +1,7 @@
 #include "bp_win_internal.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,45 +153,57 @@ static float bp_fx_number(const char *json, const char *key, float fallback, boo
     return p ? (float)strtod(p, NULL) : fallback;
 }
 
+static float bp_fx_clampf(float v, float lo, float hi, float def) {
+    if (!isfinite(v)) return def;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static float bp_fx_parse_mode(const char *json, float fallback) {
     char s[32];
     if (bp_json_string(json, "mode", s, sizeof(s)) || bp_json_string(json, "primary_mode", s, sizeof(s))) {
         if (!_stricmp(s, "ascii")) return 1.0f;
-        if (!_stricmp(s, "halftone")) return 2.0f;
-        if (!_stricmp(s, "dither") || !_stricmp(s, "bayer_dither") || !_stricmp(s, "bayer")) return 3.0f;
-        if (!_stricmp(s, "quantize") || !_stricmp(s, "retro_quantize") || !_stricmp(s, "retro")) return 4.0f;
+        if (!_stricmp(s, "halftone") || !_stricmp(s, "half_tone")) return 2.0f;
+        if (!_stricmp(s, "dither") || !_stricmp(s, "bayer_dither") || !_stricmp(s, "bayerdither") || !_stricmp(s, "bayer")) return 3.0f;
+        if (!_stricmp(s, "quantize") || !_stricmp(s, "retro_quantize") || !_stricmp(s, "retroquantize") || !_stricmp(s, "retro")) return 4.0f;
         if (!_stricmp(s, "none")) return 0.0f;
     }
     bool f = false;
     float v = bp_fx_number(json, "primary_mode", fallback, &f);
-    if (f) return v;
-    return bp_fx_number(json, "mode", fallback, &f);
+    if (f) return bp_fx_clampf(v, 0.0f, 4.0f, fallback);
+    v = bp_fx_number(json, "mode", fallback, &f);
+    return f ? bp_fx_clampf(v, 0.0f, 4.0f, fallback) : fallback;
 }
 
 static float bp_fx_parse_palette(const char *json, float fallback) {
     char s[32];
     if (bp_json_string(json, "palette", s, sizeof(s)) || bp_json_string(json, "palette_id", s, sizeof(s))) {
-        if (!_stricmp(s, "1bit") || !_stricmp(s, "1-bit") || !_stricmp(s, "mono")) return 1.0f;
-        if (!_stricmp(s, "gameboy") || !_stricmp(s, "gb")) return 2.0f;
+        if (!_stricmp(s, "1bit") || !_stricmp(s, "1-bit") || !_stricmp(s, "onebit") || !_stricmp(s, "one_bit") || !_stricmp(s, "mono")) return 1.0f;
+        if (!_stricmp(s, "gameboy") || !_stricmp(s, "game_boy") || !_stricmp(s, "gb")) return 2.0f;
         if (!_stricmp(s, "cga")) return 3.0f;
-        if (!_stricmp(s, "pico8") || !_stricmp(s, "pico-8")) return 4.0f;
+        if (!_stricmp(s, "pico8") || !_stricmp(s, "pico-8") || !_stricmp(s, "pico_8")) return 4.0f;
         if (!_stricmp(s, "original")) return 0.0f;
     }
     bool f = false;
     float v = bp_fx_number(json, "palette_id", fallback, &f);
-    if (f) return v;
-    return bp_fx_number(json, "palette", fallback, &f);
+    if (f) return bp_fx_clampf(v, 0.0f, 4.0f, fallback);
+    v = bp_fx_number(json, "palette", fallback, &f);
+    return f ? bp_fx_clampf(v, 0.0f, 4.0f, fallback) : fallback;
 }
 
-static uint8_t *bp_json_fx(const char *json, size_t *out_len, bool *found, bool *invalid) {
+static uint8_t *bp_json_fx(const char *json, const uint8_t *base, size_t base_len, size_t *out_len, bool *found, bool *invalid) {
     *out_len = 0; *found = false; *invalid = false;
     const char *obj = bp_json_value(json, "fx");
     if (!obj) return NULL;
     while (isspace((unsigned char)*obj)) obj++;
+    if (!strncmp(obj, "null", 4) && bp_json_delim(obj[4])) return NULL;
     if (*obj != '{') { *invalid = true; return NULL; }
     const char *end = obj + 1; int depth = 1; bool quoted = false;
     for (; *end && depth; end++) {
-        if (*end == '"' && (end == obj + 1 || end[-1] != '\\')) quoted = !quoted;
+        if (*end == '"') {
+            size_t bs = 0;
+            for (const char *q = end - 1; q >= obj && *q == '\\'; q--) bs++;
+            if ((bs & 1u) == 0u) quoted = !quoted;
+        }
         if (!quoted) { if (*end == '{') depth++; else if (*end == '}') depth--; }
     }
     if (depth) { *invalid = true; return NULL; }
@@ -198,31 +211,35 @@ static uint8_t *bp_json_fx(const char *json, size_t *out_len, bool *found, bool 
     char *fx_json = malloc(obj_len + 1);
     if (!fx_json) { *invalid = true; return NULL; }
     memcpy(fx_json, obj, obj_len); fx_json[obj_len] = '\0';
-    float mode = bp_fx_parse_mode(fx_json, 0.0f);
-    float palette = bp_fx_parse_palette(fx_json, 0.0f);
-    float density = bp_json_float(fx_json, "density", 64.0f);
-    float scale = bp_json_float(fx_json, "scale", 0.75f);
-    float bayer = bp_json_float(fx_json, "bayer_size", 4.0f);
-    bool f = false;
-    float crt = bp_fx_number(fx_json, "crt_amount", 0.0f, &f);
-    if (!f) crt = bp_json_float(fx_json, "crt", 0.0f);
-    float chroma = bp_fx_number(fx_json, "chroma_amount", 0.0f, &f);
-    if (!f) chroma = bp_json_float(fx_json, "chromatic", 0.0f);
-    float grain = bp_fx_number(fx_json, "grain_amount", 0.0f, &f);
-    if (!f) grain = bp_json_float(fx_json, "grain", 0.0f);
-    bool split_bool = false;
-    float split = bp_json_bool(fx_json, "split_enabled", &split_bool)
-        ? (split_bool ? 1.0f : 0.0f)
-        : (bp_json_float(fx_json, "split_enabled", 0.0f) >= 0.5f ? 1.0f : 0.0f);
-    float pos = bp_json_float(fx_json, "split_pos", 0.5f);
-    float mix = bp_json_float(fx_json, "color_mix", 0.85f);
-    float contrast = bp_json_float(fx_json, "contrast", 1.0f);
-    float tint[3] = {
-        bp_json_float(fx_json, "tint_r", 1.0f),
-        bp_json_float(fx_json, "tint_g", 1.0f),
-        bp_json_float(fx_json, "tint_b", 1.0f)
-    };
-    float vals[16] = { mode, density, scale, bayer, palette, crt, chroma, grain, split, pos, mix, contrast, tint[0], tint[1], tint[2], 0.0f };
+    float vals[16] = { 0.0f, 64.0f, 0.75f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.85f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f };
+    if (base && base_len == 64u) memcpy(vals, base, 64u);
+    vals[0] = bp_fx_parse_mode(fx_json, vals[0]);
+    vals[4] = bp_fx_parse_palette(fx_json, vals[4]);
+    bool f = false; float v = 0.0f;
+    v = bp_fx_number(fx_json, "density", vals[1], &f); if (f) vals[1] = bp_fx_clampf(v, 16.0f, 128.0f, vals[1]);
+    v = bp_fx_number(fx_json, "scale", vals[2], &f); if (f) vals[2] = bp_fx_clampf(v, 0.25f, 2.0f, vals[2]);
+    v = bp_fx_number(fx_json, "bayer_size", vals[3], &f);
+    if (f) vals[3] = (!isfinite(v) || v <= 2.5f) ? 2.0f : (v <= 6.0f ? 4.0f : 8.0f);
+    v = bp_fx_number(fx_json, "crt_amount", vals[5], &f);
+    if (!f) v = bp_fx_number(fx_json, "crt", vals[5], &f);
+    if (f) vals[5] = bp_fx_clampf(v, 0.0f, 1.0f, vals[5]);
+    v = bp_fx_number(fx_json, "chroma_amount", vals[6], &f);
+    if (!f) v = bp_fx_number(fx_json, "chromatic", vals[6], &f);
+    if (f) vals[6] = bp_fx_clampf(v, 0.0f, 1.0f, vals[6]);
+    v = bp_fx_number(fx_json, "grain_amount", vals[7], &f);
+    if (!f) v = bp_fx_number(fx_json, "grain", vals[7], &f);
+    if (f) vals[7] = bp_fx_clampf(v, 0.0f, 1.0f, vals[7]);
+    if (bp_json_value(fx_json, "split_enabled")) {
+        bool sb = false;
+        if (!bp_json_bool(fx_json, "split_enabled", &sb)) { free(fx_json); *invalid = true; return NULL; }
+        vals[8] = sb ? 1.0f : 0.0f;
+    }
+    v = bp_fx_number(fx_json, "split_pos", vals[9], &f); if (f) vals[9] = bp_fx_clampf(v, 0.0f, 1.0f, vals[9]);
+    v = bp_fx_number(fx_json, "color_mix", vals[10], &f); if (f) vals[10] = bp_fx_clampf(v, 0.0f, 1.0f, vals[10]);
+    v = bp_fx_number(fx_json, "contrast", vals[11], &f); if (f) vals[11] = bp_fx_clampf(v, 0.5f, 2.0f, vals[11]);
+    v = bp_fx_number(fx_json, "tint_r", vals[12], &f); if (f) vals[12] = bp_fx_clampf(v, 0.0f, 1.0f, vals[12]);
+    v = bp_fx_number(fx_json, "tint_g", vals[13], &f); if (f) vals[13] = bp_fx_clampf(v, 0.0f, 1.0f, vals[13]);
+    v = bp_fx_number(fx_json, "tint_b", vals[14], &f); if (f) vals[14] = bp_fx_clampf(v, 0.0f, 1.0f, vals[14]);
     uint8_t *bytes = malloc(64);
     free(fx_json);
     if (!bytes) { *invalid = true; return NULL; }

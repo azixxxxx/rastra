@@ -1,5 +1,6 @@
 #include "bp_mac_internal.h"
 #include <CoreVideo/CoreVideo.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -13,6 +14,9 @@
 @property (nonatomic, strong) AVPlayerItem *item;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLTexture> imageTexture;
+@property (nonatomic, strong) id<MTLTexture> scaledTex;
+@property (nonatomic, strong) id<MTLRenderPipelineState> scalePso;
+@property (nonatomic, strong) id<MTLSamplerState> scaleSamp;
 @property (nonatomic, strong) BpMacFxState *fxState;
 @property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
 @property (nonatomic, assign) CGImageRef image;
@@ -20,6 +24,61 @@
 @property (nonatomic, assign) int32_t scaleMode;
 @property (nonatomic, assign) BOOL videoMode;
 @end
+
+static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> cmd, id<MTLTexture> src, id<MTLTexture> dst) {
+    NSUInteger w = dst.width, h = dst.height;
+    if (w == 0 || h == 0 || src.width == 0 || src.height == 0) return src;
+    if (t.scaleMode == BP_SCALE_STRETCH && src.width == w && src.height == h) return src;
+    if (!t.scaledTex || t.scaledTex.width != w || t.scaledTex.height != h) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        t.scaledTex = [t.queue.device newTextureWithDescriptor:td];
+    }
+    if (!t.scalePso) {
+        static const char *kScaleMsl =
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 v_vs(uint i[[vertex_id]]){float2 p=float2(float((i<<1u)&2u),float(i&2u));return float4(p*2.0-1.0,0,1);}\n"
+            "fragment float4 v_fs(float4 pos[[position]],constant float4 &u[[buffer(0)]],constant float2 &r[[buffer(1)]],texture2d<float> tx[[texture(0)]],sampler sm[[sampler(0)]]){\n"
+            "float2 uv=pos.xy/r; float2 s=(uv-u.xy)/u.zw;\n"
+            "if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0)return float4(0,0,0,1);\n"
+            "return tx.sample(sm,s);}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [t.queue.device newLibraryWithSource:[NSString stringWithUTF8String:kScaleMsl] options:bp_mac_mtl_compile_options() error:&err];
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:@"v_vs"];
+        d.fragmentFunction = [lib newFunctionWithName:@"v_fs"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (d.vertexFunction && d.fragmentFunction) t.scalePso = [t.queue.device newRenderPipelineStateWithDescriptor:d error:&err];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear; sd.magFilter = MTLSamplerMinMagFilterLinear;
+        t.scaleSamp = [t.queue.device newSamplerStateWithDescriptor:sd];
+    }
+    if (!t.scaledTex || !t.scalePso || !t.scaleSamp) return src;
+    float vr = (float)src.width / (float)src.height, tr = (float)w / (float)h;
+    float rect[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    if (t.scaleMode == BP_SCALE_FILL) {
+        if (vr > tr) { float sw = vr / tr; rect[0] = (1.0f - sw) * 0.5f; rect[2] = sw; }
+        else { float sh = tr / vr; rect[1] = (1.0f - sh) * 0.5f; rect[3] = sh; }
+    } else if (t.scaleMode == BP_SCALE_FIT) {
+        if (vr > tr) { float sh = tr / vr; rect[1] = (1.0f - sh) * 0.5f; rect[3] = sh; }
+        else { float sw = vr / tr; rect[0] = (1.0f - sw) * 0.5f; rect[2] = sw; }
+    }
+    float res[2] = { (float)w, (float)h };
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = t.scaledTex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    [enc setRenderPipelineState:t.scalePso];
+    [enc setFragmentBytes:rect length:sizeof(rect) atIndex:0];
+    [enc setFragmentBytes:res length:sizeof(res) atIndex:1];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc setFragmentSamplerState:t.scaleSamp atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return t.scaledTex;
+}
 @implementation BpMediaFxTarget
 - (void)dealloc {
     if (_textureCache) CFRelease(_textureCache);
@@ -38,8 +97,16 @@
         id<CAMetalDrawable> drawable = self.metalLayer.nextDrawable;
         if (!drawable) return;
         id<MTLTexture> source = nil;
+        id cvHold = nil;
         if (self.videoMode) {
-            CMTime itemTime = [self.item currentTime];
+            AVPlayerItem *cur = self.player.currentItem;
+            if (!cur) return;
+            if (cur != self.item) {
+                if (self.item) [self.item removeOutput:self.videoOutput];
+                [cur addOutput:self.videoOutput];
+                self.item = cur;
+            }
+            CMTime itemTime = [cur currentTime];
             if (![self.videoOutput hasNewPixelBufferForItemTime:itemTime]) return;
             CVPixelBufferRef pb = [self.videoOutput copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
             if (!pb) return;
@@ -48,24 +115,29 @@
             CFRelease(pb);
             if (cv != kCVReturnSuccess || !cvTex) return;
             source = CVMetalTextureGetTexture(cvTex);
-            CFRelease(cvTex);
+            cvHold = CFBridgingRelease(cvTex);
             if (!source) return;
         } else {
             source = [self ensureImageTexture:drawable.texture];
             if (!source) return;
         }
         id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
+        if (!cmd) return;
+        id<MTLTexture> fxInput = self.videoMode ? bp_mac_scale_video_tex(self, cmd, source, drawable.texture) : source;
         __attribute__((objc_precise_lifetime)) id<MTLTexture> sourceHold = source;
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)sourceHold; }];
-        bp_mac_fx_encode(self.fxState, cmd, source, drawable.texture, (float)CACurrentMediaTime(), (float)scale, 0.5f, 0.5f);
+        __attribute__((objc_precise_lifetime)) id cvKeep = cvHold;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)sourceHold; (void)cvKeep; }];
+        bp_mac_fx_encode(self.fxState, cmd, fxInput, drawable.texture, (float)CACurrentMediaTime(), (float)scale, 0.5f, 0.5f);
         [cmd presentDrawable:drawable];
         [cmd commit];
+        if (self.videoMode && self.textureCache) CVMetalTextureCacheFlush(self.textureCache, 0);
     }
 }
 - (id<MTLTexture>)ensureImageTexture:(id<MTLTexture>)destination {
     NSUInteger w = destination.width, h = destination.height;
+    if (w == 0 || h == 0 || self.imageSize.width <= 0.0 || self.imageSize.height <= 0.0) return nil;
     if (self.imageTexture && self.imageTexture.width == w && self.imageTexture.height == h) return self.imageTexture;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [self.queue.device newTextureWithDescriptor:td];
     if (!tex) return nil;
@@ -74,7 +146,7 @@
     if (!pixels) return nil;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) { free(pixels); return nil; }
-    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, row, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, row, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     if (!ctx) { CGColorSpaceRelease(cs); free(pixels); return nil; }
     CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
     CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
@@ -138,27 +210,32 @@ BpMediaRenderer *bp_mac_media_fx_attach_video(
         BpMediaFxTarget *t = bp_media_fx_target(win, fx, YES);
         if (!t) { if (out_err) *out_err = BP_ERR_DEVICE_LOST; bp_mac_media_teardown(r); return nil; }
         t.scaleMode = scale_mode;
-        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        AVPlayerItem *tmplItem = [AVPlayerItem playerItemWithAsset:asset];
         AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferMetalCompatibilityKey : @YES,
         }];
-        [item addOutput:output];
         AVQueuePlayer *player = [[AVQueuePlayer alloc] init];
-        AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
+        AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:tmplItem];
+        AVPlayerItem *activeItem = player.currentItem ?: looper.loopingPlayerItems.firstObject;
+        if (activeItem) [activeItem addOutput:output];
         player.muted = muted || i > 0;
         player.volume = fmax(0.0f, fmin(1.0f, vol));
         AVPlayerLayer *pl = [AVPlayerLayer playerLayerWithPlayer:player];
         pl.videoGravity = scale_mode == BP_SCALE_FIT ? AVLayerVideoGravityResizeAspect : (scale_mode == BP_SCALE_STRETCH ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspectFill);
         pl.frame = win.contentView.bounds;
+        pl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         pl.hidden = bp_mac_fx_is_active(fx);
         t.player = player;
         t.looper = looper;
         t.playerLayer = pl;
         t.videoOutput = output;
-        t.item = item;
+        t.item = activeItem;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         [win.contentView.layer addSublayer:pl];
         [win.contentView.layer addSublayer:t.metalLayer];
+        [CATransaction commit];
         [player play];
         [r.targets addObject:t];
     }

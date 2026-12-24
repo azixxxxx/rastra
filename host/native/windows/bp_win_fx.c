@@ -1,4 +1,5 @@
 #include "bp_win_internal.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,6 @@ typedef struct BpFxFrame { float res_x, res_y, time, dt, mouse_x, mouse_y, speed
 _Static_assert(sizeof(BpFxFrame) == 32, "FX Frame must be 32 bytes");
 
 struct BpWinFx {
-    BpWinDisplay *display;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *fs;
     ID3D11Buffer *frame_cb;
@@ -18,8 +18,15 @@ struct BpWinFx {
     SRWLOCK lock;
 };
 
+static volatile LONG g_fx_tmp_seq = 0;
+
+static void bp_fx_default_params(uint8_t out[64]) {
+    const float v[16] = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 };
+    memcpy(out, v, 64);
+}
+
 static uint64_t bp_fx_hash(const char *src, size_t len) {
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; i++) { h ^= (uint8_t)src[i]; h *= 1099511628211ULL; }
     return h ^ len;
 }
@@ -68,9 +75,28 @@ static BpErr bp_fx_compile(BpWinDisplay *d, BpWinFx *fx, const char *src, size_t
         if (fx->vs) ID3D11VertexShader_Release(fx->vs);
         if (fx->fs) ID3D11PixelShader_Release(fx->fs);
         fx->vs = vs; fx->fs = fs; fx->hash = hash; err = BP_OK;
+    } else {
+        if (vs) ID3D11VertexShader_Release(vs);
+        if (fs) ID3D11PixelShader_Release(fs);
     }
     ReleaseSRWLockExclusive(&fx->lock);
     return err;
+}
+
+bool bp_win_fx_is_active(const BpWinFx *fx) {
+    if (!fx) return false;
+    float v[16];
+    memcpy(v, fx->params, 64);
+    return v[0] > 0.5f || v[4] > 0.5f || v[5] > 0.0001f || v[6] > 0.0001f || v[7] > 0.0001f
+        || fabsf(v[11] - 1.0f) > 0.0001f || fabsf(v[12] - 1.0f) > 0.0001f
+        || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f;
+}
+
+bool bp_win_fx_has_grain(const BpWinFx *fx) {
+    if (!fx) return false;
+    float v[16];
+    memcpy(v, fx->params, 64);
+    return v[7] > 0.0001f;
 }
 
 void bp_win_fx_clear(BpWinDisplay *d) {
@@ -86,39 +112,35 @@ void bp_win_fx_clear(BpWinDisplay *d) {
 }
 
 BpErr bp_win_fx_attach(BpWinDisplay *d, const char *src, size_t len, const uint8_t *params, size_t plen) {
-    if (!d || !d->device || !d->context || !src || !len || len > 1024u * 1024u || (!params && plen)) return BP_ERR_INVALID_ARG;
-    if (plen > 64) plen = 64;
-    if (!d->fx) { d->fx = calloc(1, sizeof(*d->fx)); if (d->fx) InitializeSRWLock(&d->fx->lock); }
+    if (!d || !d->device || !d->context || !src || !len || len > 1024u * 1024u) return BP_ERR_INVALID_ARG;
+    if (params ? plen != 64u : plen != 0u) return BP_ERR_INVALID_ARG;
+    bool created_new = d->fx == NULL;
+    if (created_new) { d->fx = calloc(1, sizeof(*d->fx)); if (d->fx) { InitializeSRWLock(&d->fx->lock); bp_fx_default_params(d->fx->params); } }
     BpWinFx *fx = d->fx;
     if (!fx) return BP_ERR_INTERNAL;
-    fx->display = d;
-    AcquireSRWLockExclusive(&fx->lock);
-    memset(fx->params, 0, 64);
-    if (params && plen) memcpy(fx->params, params, plen);
-    ReleaseSRWLockExclusive(&fx->lock);
     BpErr err = bp_fx_compile(d, fx, src, len);
-    if (err != BP_OK) { bp_win_fx_clear(d); return err; }
+    if (err != BP_OK) { if (created_new) bp_win_fx_clear(d); return err; }
     if (!fx->frame_cb || !fx->params_cb) {
         err = bp_fx_cb(d->device, d->context, &fx->frame_cb, fx->params, 64);
         BpErr pe = bp_fx_cb(d->device, d->context, &fx->params_cb, fx->params, 64);
         if (err == BP_OK) err = pe;
+        if (err != BP_OK) { if (created_new) bp_win_fx_clear(d); return err; }
     }
     if (!fx->sampler) {
         D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
             .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxAnisotropy = 1 };
         HRESULT hr = ID3D11Device_CreateSamplerState(d->device, &sd, &fx->sampler);
-        if (FAILED(hr)) { bp_win_fx_clear(d); return bp_fx_hr(hr); }
+        if (FAILED(hr)) { if (created_new) bp_win_fx_clear(d); return bp_fx_hr(hr); }
     }
-    return bp_win_fx_update_params(d, params, plen);
+    return params ? bp_win_fx_update_params(d, params, plen) : bp_win_fx_update_params(d, NULL, 0);
 }
 
 BpErr bp_win_fx_update_params(BpWinDisplay *d, const uint8_t *params, size_t len) {
-    if (!d || !d->fx || (!params && len)) return BP_ERR_INVALID_ARG;
-    if (len > 64) len = 64;
+    if (!d || !d->fx || (params ? len != 64u : len != 0u)) return BP_ERR_INVALID_ARG;
     BpWinFx *fx = d->fx;
     AcquireSRWLockExclusive(&fx->lock);
-    if (params && len) memcpy(fx->params, params, len);
-    else memset(fx->params, 0, 64);
+    if (params) memcpy(fx->params, params, 64);
+    else if (!fx->hash) bp_fx_default_params(fx->params);
     BpErr err = bp_fx_cb(d->device, d->context, &fx->params_cb, fx->params, 64);
     ReleaseSRWLockExclusive(&fx->lock);
     return err;
@@ -126,19 +148,27 @@ BpErr bp_win_fx_update_params(BpWinDisplay *d, const uint8_t *params, size_t len
 
 BpErr bp_win_fx_ensure_rt(BpWinDisplay *d) {
     if (!d || !d->device || !d->width || !d->height) return BP_ERR_INVALID_ARG;
-    if (d->fx_rt_tex) return BP_OK;
+    if (d->fx_rt_tex && d->fx_rt && d->fx_rt_srv) return BP_OK;
+    if (d->fx_rt) { ID3D11RenderTargetView_Release(d->fx_rt); d->fx_rt = NULL; }
+    if (d->fx_rt_srv) { ID3D11ShaderResourceView_Release(d->fx_rt_srv); d->fx_rt_srv = NULL; }
+    if (d->fx_rt_tex) { ID3D11Texture2D_Release(d->fx_rt_tex); d->fx_rt_tex = NULL; }
     D3D11_TEXTURE2D_DESC td = { d->width, d->height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &td, NULL, &d->fx_rt_tex);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(d->device, (ID3D11Resource *)d->fx_rt_tex, NULL, &d->fx_rt);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device, (ID3D11Resource *)d->fx_rt_tex, NULL, &d->fx_rt_srv);
+    if (FAILED(hr)) {
+        if (d->fx_rt) { ID3D11RenderTargetView_Release(d->fx_rt); d->fx_rt = NULL; }
+        if (d->fx_rt_srv) { ID3D11ShaderResourceView_Release(d->fx_rt_srv); d->fx_rt_srv = NULL; }
+        if (d->fx_rt_tex) { ID3D11Texture2D_Release(d->fx_rt_tex); d->fx_rt_tex = NULL; }
+    }
     return bp_fx_hr(hr);
 }
 
-static void bp_fx_bind_pass(BpWinDisplay *d, BpWinFx *fx, ID3D11VertexShader *vs, ID3D11PixelShader *fs,
+static BpErr bp_fx_bind_pass(BpWinDisplay *d, BpWinFx *fx, ID3D11VertexShader *vs, ID3D11PixelShader *fs,
     ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *srv, float time_sec) {
     BpFxFrame frame = { (float)d->width, (float)d->height, time_sec, 0, .5f, .5f, 1, 0 };
     BpErr err = bp_fx_cb(d->device, d->context, &fx->frame_cb, &frame, sizeof(frame));
-    (void)err;
+    if (err != BP_OK) return err;
     D3D11_VIEWPORT vp = { 0, 0, (float)d->width, (float)d->height, 0, 1 };
     ID3D11DeviceContext_OMSetRenderTargets(d->context, 1, &rtv, NULL);
     ID3D11DeviceContext_RSSetViewports(d->context, 1, &vp);
@@ -155,13 +185,12 @@ static void bp_fx_bind_pass(BpWinDisplay *d, BpWinFx *fx, ID3D11VertexShader *vs
     ID3D11DeviceContext_Draw(d->context, 3, 0);
     ID3D11ShaderResourceView *null_srv = NULL;
     ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &null_srv);
+    return BP_OK;
 }
 
 BpErr bp_win_fx_draw(BpWinDisplay *d, ID3D11ShaderResourceView *input, float time_sec) {
     if (!d || !d->fx || !input || !d->rtv) return BP_ERR_INVALID_ARG;
-    BpWinFx *fx = d->fx;
-    bp_fx_bind_pass(d, fx, fx->vs, fx->fs, d->rtv, input, time_sec);
-    return BP_OK;
+    return bp_fx_bind_pass(d, d->fx, d->fx->vs, d->fx->fs, d->rtv, input, time_sec);
 }
 
 static HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
@@ -176,11 +205,12 @@ static HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
 
 BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t width, int32_t height,
     const char *fx_src, size_t fx_len, const uint8_t *fx_params, size_t fx_params_len, float time_sec, const char *out_png_path) {
-    if (!rgba || !out_png_path || (!fx_src && fx_len) || width <= 0 || height <= 0 ||
-        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM || (!fx_params && fx_params_len)) return BP_ERR_INVALID_ARG;
+    if (!rgba || !out_png_path || !out_png_path[0] || (!fx_src && fx_len) || width <= 0 || height <= 0 ||
+        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM ||
+        (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
     size_t row = (size_t)width * 4u;
     if ((size_t)height > SIZE_MAX / row || rgba_len < row * (size_t)height || row * (size_t)height > 256u * 1024u * 1024u) return BP_ERR_INVALID_ARG;
-    if (!fx_len) return bp_win_write_png_rgba(rgba, width, height, out_png_path) ? BP_OK : BP_ERR_IO;
+    if (!fx_len || !fx_params) return bp_win_write_png_rgba(rgba, width, height, out_png_path) ? BP_OK : BP_ERR_IO;
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     if (FAILED(bp_fx_device(&dev, &ctx))) return BP_ERR_DEVICE_LOST;
     BpWinDisplay d = {0}; d.device = dev; d.context = ctx; d.width = (UINT)width; d.height = (UINT)height;
@@ -214,15 +244,24 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         } else err = BP_ERR_IO;
     } else if (err == BP_OK) err = bp_fx_hr(hr);
     if (err == BP_OK) {
-        size_t n = strlen(out_png_path); char *tmp = malloc(n + 16);
+        size_t n = strlen(out_png_path); char *tmp = malloc(n + 64);
         if (!tmp) err = BP_ERR_INTERNAL;
         else {
-            memcpy(tmp, out_png_path, n); memcpy(tmp + n, ".fx-tmp", 8);
-            if (!bp_win_write_png_rgba(pixels, width, height, tmp)) err = BP_ERR_IO;
-            else { wchar_t *a = bp_win_utf8_to_wide(tmp), *b = bp_win_utf8_to_wide(out_png_path);
-                if (!a || !b || !MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) err = BP_ERR_IO;
-                free(a); free(b); }
-            free(tmp);
+            LONG seq = InterlockedIncrement(&g_fx_tmp_seq);
+            snprintf(tmp, n + 64, "%s.%lu.%llu.%ld.tmp", out_png_path, (unsigned long)GetCurrentProcessId(),
+                (unsigned long long)GetTickCount64(), (long)seq);
+            wchar_t *a = bp_win_utf8_to_wide(tmp), *b = bp_win_utf8_to_wide(out_png_path);
+            HANDLE h = a ? CreateFileW(a, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
+            if (h == INVALID_HANDLE_VALUE || !b) err = BP_ERR_IO;
+            else {
+                CloseHandle(h);
+                if (!bp_win_write_png_rgba(pixels, width, height, tmp) ||
+                    !MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    DeleteFileW(a);
+                    err = BP_ERR_IO;
+                }
+            }
+            free(a); free(b); free(tmp);
         }
     }
     free(pixels); bp_win_fx_clear(&d);

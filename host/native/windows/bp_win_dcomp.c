@@ -114,6 +114,10 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
 static void bp_win_release_graphics(BpWinDisplay *display) {
     bp_win_fx_clear(display);
     if (display->context) ID3D11DeviceContext_OMSetRenderTargets(display->context, 0, NULL, NULL);
+    if (display->fx_rt) ID3D11RenderTargetView_Release(display->fx_rt);
+    if (display->fx_rt_srv) ID3D11ShaderResourceView_Release(display->fx_rt_srv);
+    if (display->fx_rt_tex) ID3D11Texture2D_Release(display->fx_rt_tex);
+    display->fx_rt = NULL; display->fx_rt_srv = NULL; display->fx_rt_tex = NULL;
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     if (display->rasterizer) ID3D11RasterizerState_Release(display->rasterizer);
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);

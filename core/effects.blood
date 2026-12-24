@@ -491,15 +491,16 @@ static float3 fx_palette_map(float3 c, int pal_id) {
 
 // Chromatic lens: radial RGB channel offset from screen center.
 static float3 fx_sample_rgb(FX_TEX, float2 uv, float chroma) {
+    float3 out_c = FX_SAMPLE(tex, smp, uv).rgb;
     if (chroma > 0.0001) {
         float2 cc = uv - float2(0.5, 0.5);
         float2 off = cc * (0.025 * chroma);
         float r = FX_SAMPLE(tex, smp, uv + off).r;
-        float g = FX_SAMPLE(tex, smp, uv).g;
+        float g = out_c.g;
         float b = FX_SAMPLE(tex, smp, uv - off).b;
-        return float3(r, g, b);
+        out_c = float3(r, g, b);
     }
-    return FX_SAMPLE(tex, smp, uv).rgb;
+    return out_c;
 }
 
 static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
@@ -529,6 +530,7 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
         inb = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);
     }
 
+    float3 raw_col = FX_SAMPLE(tex, smp, uv).rgb;
     float3 col = fx_sample_rgb(tex, smp, suv, chroma);
     float2 cuv = clamp(suv, float2(0.0, 0.0), float2(1.0, 1.0));
 
@@ -577,11 +579,12 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
     } else if (mode == 3) {
         // Ordered Bayer dithering (2x2 / 4x4 / 8x8 thresholds) + quantized palette mapping.
         float px_scale = max(1.0, floor(scale * 2.0));
-        float2 px = cuv * f.resolution / px_scale;
-        int bx = ((int)floor(px.x)) % bsize;
-        int by = ((int)floor(px.y)) % bsize;
-        int bstep = 8 / bsize;
-        int bidx = (by * bstep) * 8 + bx * bstep;
+        float2 px = max(cuv * f.resolution / px_scale, float2(0.0, 0.0));
+        uint ubsize = (uint)bsize;
+        uint bx = ((uint)floor(px.x)) % ubsize;
+        uint by = ((uint)floor(px.y)) % ubsize;
+        uint bstep = 8u / ubsize;
+        uint bidx = (by * bstep) * 8u + bx * bstep;
         float thr = ((float)FX_BAYER8[bidx] + 0.5) / (float)(bsize * bsize);
         float levels = clamp(floor(density / 16.0), 2.0, 8.0);
         float3 src = fx_sample_rgb(tex, smp, suv, chroma);
@@ -618,9 +621,9 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
         // Horizontal scanlines, RGB phosphor triad mask, vignette and curved-edge mask.
         float scan = 0.5 + 0.5 * sin(suv.y * f.resolution.y * 2.0943951);
         col = col * (1.0 - crt * 0.28 * (1.0 - scan));
-        int pxi = (int)floor(clamp(suv.x, 0.0, 1.0) * f.resolution.x);
-        int pm = pxi - (pxi / 3) * 3;
-        float3 pmask = float3(pm == 0 ? 1.06 : 0.96, pm == 1 ? 1.06 : 0.96, pm == 2 ? 1.06 : 0.96);
+        uint pxi = (uint)floor(clamp(suv.x, 0.0, 1.0) * f.resolution.x);
+        uint pm = pxi - (pxi / 3u) * 3u;
+        float3 pmask = float3(pm == 0u ? 1.06 : 0.96, pm == 1u ? 1.06 : 0.96, pm == 2u ? 1.06 : 0.96);
         col = col * fx_mix3(float3(1.0, 1.0, 1.0), pmask, crt * 0.6);
         col = col * clamp(1.0 - crt * 0.5 * r2, 0.0, 1.0);
         col = col * inb;
@@ -637,12 +640,12 @@ static float3 fx_fs_main(FX_F_VIEW f, FX_P_VIEW p, FX_TEX, float2 uv) {
     col = col * tint;
     col = clamp(col, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
 
-    // A/B split wipe: left of split_pos is raw source, right is FX, 1px high-contrast divider.
+    // A/B split wipe: left of split_pos is raw source, right is FX, exact 1px high-contrast divider.
     if (split_on >= 0.5) {
         if (uv.x < split_pos) {
-            col = FX_SAMPLE(tex, smp, uv).rgb;
+            col = raw_col;
         }
-        if (abs(uv.x - split_pos) * f.resolution.x < 1.0) {
+        if ((uint)floor(uv.x * f.resolution.x) == (uint)floor(clamp(split_pos, 0.0, 0.9999) * f.resolution.x)) {
             col = float3(1.0, 1.0, 1.0);
         }
     }

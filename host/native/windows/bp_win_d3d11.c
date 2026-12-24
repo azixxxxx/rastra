@@ -208,7 +208,7 @@ BpErr bp_win_shader_draw_to(BpWinShaderRenderer *renderer, float time_sec, ID3D1
 BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
     if (!renderer || !renderer->display) return BP_ERR_INVALID_ARG;
     BpWinDisplay *d = renderer->display;
-    if (d->fx) {
+    if (d->fx && bp_win_fx_is_active(d->fx)) {
         BpErr err = bp_win_fx_ensure_rt(d);
         if (err != BP_OK) return err;
         err = bp_win_shader_draw_to(renderer, time_sec, d->fx_rt);
@@ -232,7 +232,7 @@ BpErr bp_win_image_draw(BpWinDisplay *display) {
 
 BpErr bp_win_display_tick(BpWinDisplay *display, float time_sec) {
     if (!display) return BP_ERR_INVALID_ARG;
-    if (display->media) return bp_win_media_draw(display->media);
+    if (display->media) return bp_win_media_draw(display->media, time_sec);
     if (display->shader) return bp_win_shader_draw(display->shader, time_sec);
     if (display->image) return bp_win_image_draw(display);
     return BP_OK;

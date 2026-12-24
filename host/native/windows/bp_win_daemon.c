@@ -102,10 +102,12 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
             err = bp_win_fx_attach(&daemon->displays[i], daemon->fx_source, daemon->fx_len,
                 daemon->fx_params, daemon->fx_params_len);
             if (err != BP_OK) {
-                for (int j = 0; j < i; j++) bp_win_fx_clear(&daemon->displays[j]);
+                for (int j = 0; j < daemon->display_count; j++) bp_win_fx_clear(&daemon->displays[j]);
                 return err;
             }
         }
+    } else {
+        for (int i = 0; i < daemon->display_count; i++) bp_win_fx_clear(&daemon->displays[i]);
     }
     const char *target = daemon->active_target;
     char lower[BP_WIN_MAX_PATH];
@@ -180,7 +182,6 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         d->scale_mode = daemon->scale_mode; d->paused = false; d->image_dirty = true;
     }
     daemon->mode = mode;
-    if (!daemon->fx_len) for (int i = 0; i < daemon->display_count; i++) bp_win_fx_clear(&daemon->displays[i]);
     bp_win_daemon_refresh_pause(daemon);
     return BP_OK;
 }
@@ -272,7 +273,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     }
     uint64_t started = bp_win_now_us(), last_policy = started, last_frame = started;
     while (result == BP_OK && !daemon->stopping) {
-        DWORD timeout = (daemon->mode == BP_MODE_IDLE || daemon->mode == BP_MODE_IMAGE) ? 50u : 1u;
+        bool img_anim = daemon->mode == BP_MODE_IMAGE && daemon->display_count > 0 && bp_win_fx_has_grain(daemon->displays[0].fx);
+        DWORD timeout = (daemon->mode == BP_MODE_IDLE || (daemon->mode == BP_MODE_IMAGE && !img_anim)) ? 50u : 1u;
         DWORD wait = MsgWaitForMultipleObjectsEx(1, &daemon->wake_event, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_FAILED) { result = BP_ERR_IO; break; }
         MSG msg;
@@ -299,19 +301,19 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         }
         if (daemon->mode == BP_MODE_IDLE) continue;
         uint64_t interval = daemon->fps_limit > 0 ? 1000000ULL / (uint64_t)daemon->fps_limit : 0;
-        if (daemon->mode != BP_MODE_IMAGE && interval && now - last_frame < interval) continue;
+        if ((daemon->mode != BP_MODE_IMAGE || img_anim) && interval && now - last_frame < interval) continue;
         last_frame = now;
         float time_sec = (float)((now - started) / 1000000.0);
         for (int i = 0; i < daemon->display_count; i++) {
             BpWinDisplay *d = &daemon->displays[i];
             if (d->paused) continue;
-            if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty && !d->fx) continue;
+            if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty && !bp_win_fx_has_grain(d->fx)) continue;
             uint64_t render_start = bp_win_now_us();
             BpErr draw = BP_OK;
             if (daemon->mode == BP_MODE_SHADER && d->shader) draw = bp_win_shader_draw(d->shader, time_sec);
-            else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media); }
+            else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media, time_sec); }
             else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
-            if (draw == BP_OK && daemon->mode != BP_MODE_VIDEO) draw = bp_win_display_present(d);
+            if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || (d->media && bp_win_media_frame_server(d->media)))) draw = bp_win_display_present(d);
             if (draw == BP_OK && daemon->mode == BP_MODE_IMAGE) d->image_dirty = false;
             daemon->render_us += bp_win_now_us() - render_start;
             daemon->frames++;

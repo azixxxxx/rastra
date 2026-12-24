@@ -1,7 +1,10 @@
 #include "bp_mac_internal.h"
+#include <fcntl.h>
+#include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -42,9 +45,14 @@ static const char *bp_fx_default_msl =
     if ((self = [super init])) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _device = MTLCreateSystemDefaultDevice();
-        _sampler = [_device newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        _sampler = [_device newSamplerStateWithDescriptor:sd];
         _cache = [NSMutableDictionary dictionary];
-        _params = (BpFxParams){ .v = { 1, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 } };
+        _params = (BpFxParams){ .v = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 } };
     }
     return self;
 }
@@ -83,15 +91,15 @@ static id<MTLRenderPipelineState> bp_fx_compile_locked(BpMacFxState *fx, MTLPixe
 BpMacFxState *bp_mac_fx_create(BpErr *out_err) {
     if (out_err) *out_err = BP_OK;
     BpMacFxState *fx = [[BpMacFxState alloc] init];
-    if (!fx->_device) { if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil; }
+    if (!fx->_device || !fx->_sampler) { if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil; }
     return fx;
 }
 
 static BOOL bp_fx_params_effect(BpFxParams p) {
-    return p.v[0] > 0.5f || p.v[4] > 0.5f || p.v[5] > 0.001f || p.v[6] > 0.001f
-        || p.v[7] > 0.001f || p.v[8] > 0.5f
-        || fabsf(p.v[11] - 1.0f) > 0.001f || fabsf(p.v[12] - 1.0f) > 0.001f
-        || fabsf(p.v[13] - 1.0f) > 0.001f || fabsf(p.v[14] - 1.0f) > 0.001f;
+    return p.v[0] > 0.5f || p.v[4] > 0.5f || p.v[5] > 0.0001f || p.v[6] > 0.0001f
+        || p.v[7] > 0.0001f || fabsf(p.v[11] - 1.0f) > 0.0001f
+        || fabsf(p.v[12] - 1.0f) > 0.0001f || fabsf(p.v[13] - 1.0f) > 0.0001f
+        || fabsf(p.v[14] - 1.0f) > 0.0001f;
 }
 
 BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source) {
@@ -132,43 +140,17 @@ bool bp_mac_fx_is_active(BpMacFxState *fx) {
     return active;
 }
 
-BpErr bp_mac_fx_validate_source(NSString *source) {
-    BpErr err = BP_OK;
-    BpMacFxState *fx = bp_mac_fx_create(&err);
-    if (!fx) return err;
-    err = bp_mac_fx_set_source(fx, source);
-    return err;
-}
-
-void bp_mac_fx_encode(
-    BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture> source,
-    id<MTLTexture> destination, float time_sec, float dpr, float mouse_x, float mouse_y
+static void bp_fx_draw_pass(
+    BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pso,
+    id<MTLTexture> source, id<MTLTexture> destination, BpFxParams params,
+    float time_sec, float dpr, float mouse_x, float mouse_y
 ) {
-    if (!fx || !cmd || !source || !destination) return;
-    os_unfair_lock_lock(&fx->_lock);
-    if (!fx->_active || !fx->_source) {
-        os_unfair_lock_unlock(&fx->_lock);
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(source.width,source.height,1)
-                   toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-        [blit endEncoding];
-        return;
-    }
-    id<MTLRenderPipelineState> pso = bp_fx_compile_locked(fx, destination.pixelFormat);
-    BpFxParams params = fx->_params;
-    os_unfair_lock_unlock(&fx->_lock);
-    if (!pso) {
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(source.width,source.height,1) toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-        [blit endEncoding];
-        return;
-    }
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = destination;
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    BpShaderFrame frame = { (float)destination.width, (float)destination.height, time_sec, dpr, mouse_x, mouse_y, 0, 0 };
+    BpShaderFrame frame = { (float)destination.width, (float)destination.height, time_sec, dpr, mouse_x, mouse_y, 1.0f, 0.0f };
     [enc setRenderPipelineState:pso];
     [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
     [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
@@ -177,6 +159,38 @@ void bp_mac_fx_encode(
     [enc setFragmentSamplerState:fx->_sampler atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
+}
+
+void bp_mac_fx_encode(
+    BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture> source,
+    id<MTLTexture> destination, float time_sec, float dpr, float mouse_x, float mouse_y
+) {
+    if (!fx || !cmd || !source || !destination) return;
+    os_unfair_lock_lock(&fx->_lock);
+    BOOL active = fx->_active && fx->_source != nil;
+    id<MTLRenderPipelineState> pso = active ? bp_fx_compile_locked(fx, destination.pixelFormat) : nil;
+    BpFxParams params = fx->_params;
+    os_unfair_lock_unlock(&fx->_lock);
+    if (!pso) {
+        if (source.width == destination.width && source.height == destination.height && source.pixelFormat == destination.pixelFormat) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                       sourceSize:MTLSizeMake(source.width,source.height,1)
+                        toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+            [blit endEncoding];
+            return;
+        }
+        BpErr perr = BP_OK;
+        BpMacFxState *pass = bp_mac_fx_create(&perr);
+        if (pass && bp_mac_fx_set_source(pass, @"") == BP_OK) {
+            os_unfair_lock_lock(&pass->_lock);
+            id<MTLRenderPipelineState> ppso = bp_fx_compile_locked(pass, destination.pixelFormat);
+            os_unfair_lock_unlock(&pass->_lock);
+            if (ppso) bp_fx_draw_pass(pass, cmd, ppso, source, destination, params, time_sec, dpr, mouse_x, mouse_y);
+        }
+        return;
+    }
+    bp_fx_draw_pass(fx, cmd, pso, source, destination, params, time_sec, dpr, mouse_x, mouse_y);
 }
 
 void bp_mac_fx_teardown(BpMacFxState *fx) {
@@ -188,27 +202,32 @@ void bp_mac_fx_teardown(BpMacFxState *fx) {
     os_unfair_lock_unlock(&fx->_lock);
 }
 
+static float bp_fx_clampf(float v, float lo, float hi, float def) {
+    if (!isfinite(v)) return def;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static float bp_fx_parse_mode_val(id obj, float fallback) {
-    if ([obj isKindOfClass:[NSNumber class]]) return [obj floatValue];
+    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 4.0f, fallback);
     if ([obj isKindOfClass:[NSString class]]) {
         NSString *s = ((NSString *)obj).lowercaseString;
         if ([s isEqualToString:@"ascii"]) return 1.0f;
-        if ([s isEqualToString:@"halftone"]) return 2.0f;
-        if ([s isEqualToString:@"dither"] || [s isEqualToString:@"bayer_dither"] || [s isEqualToString:@"bayer"]) return 3.0f;
-        if ([s isEqualToString:@"quantize"] || [s isEqualToString:@"retro_quantize"] || [s isEqualToString:@"retro"]) return 4.0f;
+        if ([s isEqualToString:@"halftone"] || [s isEqualToString:@"half_tone"]) return 2.0f;
+        if ([s isEqualToString:@"dither"] || [s isEqualToString:@"bayer_dither"] || [s isEqualToString:@"bayerdither"] || [s isEqualToString:@"bayer"]) return 3.0f;
+        if ([s isEqualToString:@"quantize"] || [s isEqualToString:@"retro_quantize"] || [s isEqualToString:@"retroquantize"] || [s isEqualToString:@"retro"]) return 4.0f;
         if ([s isEqualToString:@"none"]) return 0.0f;
     }
     return fallback;
 }
 
 static float bp_fx_parse_palette_val(id obj, float fallback) {
-    if ([obj isKindOfClass:[NSNumber class]]) return [obj floatValue];
+    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 4.0f, fallback);
     if ([obj isKindOfClass:[NSString class]]) {
         NSString *s = ((NSString *)obj).lowercaseString;
-        if ([s isEqualToString:@"1bit"] || [s isEqualToString:@"1-bit"] || [s isEqualToString:@"mono"]) return 1.0f;
-        if ([s isEqualToString:@"gameboy"] || [s isEqualToString:@"gb"]) return 2.0f;
+        if ([s isEqualToString:@"1bit"] || [s isEqualToString:@"1-bit"] || [s isEqualToString:@"onebit"] || [s isEqualToString:@"one_bit"] || [s isEqualToString:@"mono"]) return 1.0f;
+        if ([s isEqualToString:@"gameboy"] || [s isEqualToString:@"game_boy"] || [s isEqualToString:@"gb"]) return 2.0f;
         if ([s isEqualToString:@"cga"]) return 3.0f;
-        if ([s isEqualToString:@"pico8"] || [s isEqualToString:@"pico-8"]) return 4.0f;
+        if ([s isEqualToString:@"pico8"] || [s isEqualToString:@"pico-8"] || [s isEqualToString:@"pico_8"]) return 4.0f;
         if ([s isEqualToString:@"original"]) return 0.0f;
     }
     return fallback;
@@ -220,26 +239,70 @@ BpErr bp_mac_parse_fx_json_dict(NSDictionary *obj, NSData *base, NSData **out_pa
     if (base.length == sizeof(v)) memcpy(v, base.bytes, sizeof(v));
     if (obj[@"mode"]) v[0] = bp_fx_parse_mode_val(obj[@"mode"], v[0]);
     if (obj[@"primary_mode"]) v[0] = bp_fx_parse_mode_val(obj[@"primary_mode"], v[0]);
-    if ([obj[@"density"] isKindOfClass:[NSNumber class]]) v[1] = [obj[@"density"] floatValue];
-    if ([obj[@"scale"] isKindOfClass:[NSNumber class]]) v[2] = [obj[@"scale"] floatValue];
-    if ([obj[@"bayer_size"] isKindOfClass:[NSNumber class]]) v[3] = [obj[@"bayer_size"] floatValue];
+    if ([obj[@"density"] isKindOfClass:[NSNumber class]]) v[1] = bp_fx_clampf([obj[@"density"] floatValue], 16.0f, 128.0f, v[1]);
+    if ([obj[@"scale"] isKindOfClass:[NSNumber class]]) v[2] = bp_fx_clampf([obj[@"scale"] floatValue], 0.25f, 2.0f, v[2]);
+    if ([obj[@"bayer_size"] isKindOfClass:[NSNumber class]]) {
+        float b = [obj[@"bayer_size"] floatValue];
+        v[3] = (!isfinite(b) || b <= 2.5f) ? 2.0f : (b <= 6.0f ? 4.0f : 8.0f);
+    }
     if (obj[@"palette"]) v[4] = bp_fx_parse_palette_val(obj[@"palette"], v[4]);
     if (obj[@"palette_id"]) v[4] = bp_fx_parse_palette_val(obj[@"palette_id"], v[4]);
-    if ([obj[@"crt"] isKindOfClass:[NSNumber class]]) v[5] = [obj[@"crt"] floatValue];
-    if ([obj[@"crt_amount"] isKindOfClass:[NSNumber class]]) v[5] = [obj[@"crt_amount"] floatValue];
-    if ([obj[@"chromatic"] isKindOfClass:[NSNumber class]]) v[6] = [obj[@"chromatic"] floatValue];
-    if ([obj[@"chroma_amount"] isKindOfClass:[NSNumber class]]) v[6] = [obj[@"chroma_amount"] floatValue];
-    if ([obj[@"grain"] isKindOfClass:[NSNumber class]]) v[7] = [obj[@"grain"] floatValue];
-    if ([obj[@"grain_amount"] isKindOfClass:[NSNumber class]]) v[7] = [obj[@"grain_amount"] floatValue];
-    if ([obj[@"split_enabled"] isKindOfClass:[NSNumber class]]) v[8] = [obj[@"split_enabled"] boolValue] ? 1.0f : 0.0f;
-    if ([obj[@"split_pos"] isKindOfClass:[NSNumber class]]) v[9] = [obj[@"split_pos"] floatValue];
-    if ([obj[@"color_mix"] isKindOfClass:[NSNumber class]]) v[10] = [obj[@"color_mix"] floatValue];
-    if ([obj[@"contrast"] isKindOfClass:[NSNumber class]]) v[11] = [obj[@"contrast"] floatValue];
-    if ([obj[@"tint_r"] isKindOfClass:[NSNumber class]]) v[12] = [obj[@"tint_r"] floatValue];
-    if ([obj[@"tint_g"] isKindOfClass:[NSNumber class]]) v[13] = [obj[@"tint_g"] floatValue];
-    if ([obj[@"tint_b"] isKindOfClass:[NSNumber class]]) v[14] = [obj[@"tint_b"] floatValue];
+    if ([obj[@"crt"] isKindOfClass:[NSNumber class]]) v[5] = bp_fx_clampf([obj[@"crt"] floatValue], 0.0f, 1.0f, v[5]);
+    if ([obj[@"crt_amount"] isKindOfClass:[NSNumber class]]) v[5] = bp_fx_clampf([obj[@"crt_amount"] floatValue], 0.0f, 1.0f, v[5]);
+    if ([obj[@"chromatic"] isKindOfClass:[NSNumber class]]) v[6] = bp_fx_clampf([obj[@"chromatic"] floatValue], 0.0f, 1.0f, v[6]);
+    if ([obj[@"chroma_amount"] isKindOfClass:[NSNumber class]]) v[6] = bp_fx_clampf([obj[@"chroma_amount"] floatValue], 0.0f, 1.0f, v[6]);
+    if ([obj[@"grain"] isKindOfClass:[NSNumber class]]) v[7] = bp_fx_clampf([obj[@"grain"] floatValue], 0.0f, 1.0f, v[7]);
+    if ([obj[@"grain_amount"] isKindOfClass:[NSNumber class]]) v[7] = bp_fx_clampf([obj[@"grain_amount"] floatValue], 0.0f, 1.0f, v[7]);
+    if (obj[@"split_enabled"] && obj[@"split_enabled"] != [NSNull null]) {
+        if (CFGetTypeID((__bridge CFTypeRef)obj[@"split_enabled"]) != CFBooleanGetTypeID()) return BP_ERR_INVALID_ARG;
+        v[8] = [obj[@"split_enabled"] boolValue] ? 1.0f : 0.0f;
+    }
+    if ([obj[@"split_pos"] isKindOfClass:[NSNumber class]]) v[9] = bp_fx_clampf([obj[@"split_pos"] floatValue], 0.0f, 1.0f, v[9]);
+    if ([obj[@"color_mix"] isKindOfClass:[NSNumber class]]) v[10] = bp_fx_clampf([obj[@"color_mix"] floatValue], 0.0f, 1.0f, v[10]);
+    if ([obj[@"contrast"] isKindOfClass:[NSNumber class]]) v[11] = bp_fx_clampf([obj[@"contrast"] floatValue], 0.5f, 2.0f, v[11]);
+    if ([obj[@"tint_r"] isKindOfClass:[NSNumber class]]) v[12] = bp_fx_clampf([obj[@"tint_r"] floatValue], 0.0f, 1.0f, v[12]);
+    if ([obj[@"tint_g"] isKindOfClass:[NSNumber class]]) v[13] = bp_fx_clampf([obj[@"tint_g"] floatValue], 0.0f, 1.0f, v[13]);
+    if ([obj[@"tint_b"] isKindOfClass:[NSNumber class]]) v[14] = bp_fx_clampf([obj[@"tint_b"] floatValue], 0.0f, 1.0f, v[14]);
     *out_params = [NSData dataWithBytes:v length:sizeof(v)];
     return BP_OK;
+}
+
+static bool bp_mac_write_png_atomic_fd(const uint8_t *rgba, int32_t width, int32_t height, const char *out_path) {
+    size_t row = (size_t)width * 4u;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef prov = cs ? CGDataProviderCreateWithData(NULL, rgba, row * (size_t)height, NULL) : NULL;
+    CGImageRef img = prov ? CGImageCreate((size_t)width, (size_t)height, 8, 32, row, cs,
+        kCGImageAlphaLast | kCGBitmapByteOrderDefault, prov, NULL, false, kCGRenderingIntentDefault) : NULL;
+    CFMutableDataRef png = img ? CFDataCreateMutable(kCFAllocatorDefault, 0) : NULL;
+    CGImageDestinationRef dst = png ? CGImageDestinationCreateWithData(png, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    bool encOk = false;
+    if (dst) { CGImageDestinationAddImage(dst, img, NULL); encOk = CGImageDestinationFinalize(dst); CFRelease(dst); }
+    if (img) CGImageRelease(img);
+    if (prov) CGDataProviderRelease(prov);
+    if (cs) CGColorSpaceRelease(cs);
+    if (!encOk || !png) { if (png) CFRelease(png); return false; }
+    size_t plen = strlen(out_path);
+    char *tmpl = (char *)malloc(plen + 16u);
+    if (!tmpl) { CFRelease(png); return false; }
+    snprintf(tmpl, plen + 16u, "%s.XXXXXX", out_path);
+    int fd = mkstemp(tmpl);
+    bool ok = false;
+    if (fd >= 0) {
+        const uint8_t *p = CFDataGetBytePtr(png);
+        size_t rem = (size_t)CFDataGetLength(png), off = 0;
+        ok = true;
+        while (off < rem) {
+            ssize_t w = write(fd, p + off, rem - off);
+            if (w <= 0) { ok = false; break; }
+            off += (size_t)w;
+        }
+        if (close(fd) != 0) ok = false;
+        if (ok && rename(tmpl, out_path) != 0) ok = false;
+        if (!ok) (void)unlink(tmpl);
+    }
+    free(tmpl);
+    CFRelease(png);
+    return ok;
 }
 
 BpErr bp_host_render_image_fx_png(
@@ -247,10 +310,10 @@ BpErr bp_host_render_image_fx_png(
     const char *fx_src, size_t fx_len, const uint8_t *fx_params, size_t fx_params_len,
     float time_sec, const char *out_png_path
 ) {
-    if (!rgba || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
+    if (!rgba || width <= 0 || height <= 0 || !out_png_path || out_png_path[0] == '\0') return BP_ERR_INVALID_ARG;
+    if ((!fx_src && fx_len > 0) || (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
     if ((size_t)width > 16384 || (size_t)height > 16384 || (size_t)width * (size_t)height > 67108864u) return BP_ERR_INVALID_ARG;
     if (rgba_len < (size_t)width * (size_t)height * 4u) return BP_ERR_INVALID_ARG;
-    if (fx_params && fx_params_len != 64) return BP_ERR_INVALID_ARG;
     @autoreleasepool {
         BpErr err = BP_OK;
         BpMacFxState *fx = bp_mac_fx_create(&err);
@@ -278,14 +341,7 @@ BpErr bp_host_render_image_fx_png(
         uint8_t *out = malloc(row * (size_t)height);
         if (!out) return BP_ERR_INTERNAL;
         [dst getBytes:out bytesPerRow:row fromRegion:MTLRegionMake2D(0,0,(NSUInteger)width,(NSUInteger)height) mipmapLevel:0];
-        size_t tmp_cap = strlen(out_png_path) + 32u;
-        char *tmp_path = (char *)malloc(tmp_cap);
-        if (!tmp_path) { free(out); return BP_ERR_INTERNAL; }
-        snprintf(tmp_path, tmp_cap, "%s.tmp.%d", out_png_path, (int)getpid());
-        bool ok = bp_mac_write_png_rgba(out, width, height, tmp_path);
-        if (ok && rename(tmp_path, out_png_path) != 0) ok = false;
-        if (!ok) (void)unlink(tmp_path);
-        free(tmp_path);
+        bool ok = bp_mac_write_png_atomic_fd(out, width, height, out_png_path);
         free(out);
         return ok ? BP_OK : BP_ERR_IO;
     }

@@ -13,20 +13,23 @@ static BpErr bp_json_response(BpErr err, uint64_t id, const char *data, uint8_t 
     return BP_OK;
 }
 
-static BpErr bp_json_fx_fields(const char *json, char **src, size_t *src_len,
-    uint8_t **params, size_t *params_len, bool *has) {
+static BpErr bp_json_fx_fields(const char *json, const uint8_t *base, size_t base_len,
+    char **src, size_t *src_len, uint8_t **params, size_t *params_len, bool *has) {
     *src = NULL; *src_len = 0; *params = NULL; *params_len = 0; *has = false;
     char *source = malloc(BP_IPC_MAX_FRAME_BYTES);
     if (!source) return BP_ERR_INTERNAL;
-    bool source_found = bp_json_string(json, "fx_hlsl", source, BP_IPC_MAX_FRAME_BYTES);
-    size_t plen = 0; bool pf = false, pi = false;
+    bool source_found = bp_json_string(json, "fx_hlsl", source, BP_IPC_MAX_FRAME_BYTES) && source[0] != '\0';
+    size_t plen = 0, olen = 0; bool pf = false, pi = false, of = false, oi = false;
     uint8_t *packed = bp_json_bytes_key(json, "packed_fx", &plen, &pf, &pi);
-    uint8_t *object = NULL;
-    if (!pf && !pi) object = bp_json_fx(json, &plen, &pf, &pi);
-    if (pi || (pf && plen != 64)) { free(source); free(packed); free(object); return BP_ERR_INVALID_ARG; }
-    if (!pf) { free(source); free(packed); free(object); return BP_OK; }
-    if (!source_found) { free(source); *params = packed ? packed : object; *params_len = plen; *has = true; return BP_OK; }
-    *src = source; *src_len = strlen(source); *params = packed ? packed : object; *params_len = plen; *has = true;
+    if (pf && plen == 0) { free(packed); packed = NULL; pf = false; }
+    uint8_t *object = bp_json_fx(json, base, base_len, &olen, &of, &oi);
+    if (pi || oi || (pf && plen != 64u)) { free(source); free(packed); free(object); return BP_ERR_INVALID_ARG; }
+    uint8_t *chosen = pf ? packed : (of ? object : NULL);
+    size_t clen = pf ? plen : (of ? olen : 0u);
+    if (pf) free(object); else free(packed);
+    if (!source_found && !chosen) { free(source); return BP_OK; }
+    if (source_found) { *src = source; *src_len = strlen(source); } else { free(source); }
+    *params = chosen; *params_len = clen; *has = true;
     return BP_OK;
 }
 
@@ -62,10 +65,11 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
         char *fx_source = NULL; size_t fx_len = 0, fx_params_len = 0; uint8_t *fx_params = NULL; bool has_fx = false;
-        BpErr fx_err = bp_json_fx_fields(json, &fx_source, &fx_len, &fx_params, &fx_params_len, &has_fx);
-        if (fx_err != BP_OK) { free(fx_source); free(fx_params); free(hlsl); free(msl); free(json); return fx_err; }
-        if (p_invalid || !ok || !display[0]) { free(fx_source); free(fx_params); result = BP_ERR_INVALID_ARG; }
-        else {
+        BpErr fx_err = bp_json_fx_fields(json, NULL, 0, &fx_source, &fx_len, &fx_params, &fx_params_len, &has_fx);
+        if (fx_err != BP_OK || p_invalid || !ok || !display[0]) {
+            free(fx_source); free(fx_params);
+            result = fx_err != BP_OK ? fx_err : BP_ERR_INVALID_ARG;
+        } else {
             char *old_source = daemon->shader_source; size_t old_source_len = daemon->shader_len;
             char *old_fx_source = daemon->fx_source; size_t old_fx_len = daemon->fx_len;
             uint8_t *old_fx_params = daemon->fx_params; size_t old_fx_params_len = daemon->fx_params_len;
@@ -78,10 +82,8 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             bool old_muted = daemon->muted, old_pause_fs = daemon->pause_fs, old_pause_bat = daemon->pause_bat;
             daemon->shader_source = NULL; daemon->shader_len = 0;
             daemon->params = params; daemon->params_len = params_len; params = NULL;
-            if (has_fx) {
-                if (fx_source) { daemon->fx_source = fx_source; daemon->fx_len = fx_len; fx_source = NULL; }
-                daemon->fx_params = fx_params; daemon->fx_params_len = fx_params_len; fx_params = NULL;
-            }
+            daemon->fx_source = has_fx ? fx_source : NULL; daemon->fx_len = has_fx ? fx_len : 0; fx_source = NULL;
+            daemon->fx_params = has_fx ? fx_params : NULL; daemon->fx_params_len = has_fx ? fx_params_len : 0; fx_params = NULL;
             if (shader_src[0]) {
                 daemon->shader_source = _strdup(shader_src);
                 daemon->shader_len = daemon->shader_source ? strlen(shader_src) : 0;
@@ -101,10 +103,9 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             daemon->last_switch_ms = (uint32_t)((bp_win_now_us() - started) / 1000u);
             if (result != BP_OK) {
                 free(daemon->shader_source); free(daemon->params);
+                free(daemon->fx_source); free(daemon->fx_params);
                 daemon->shader_source = old_source; daemon->shader_len = old_source_len;
                 daemon->params = old_params; daemon->params_len = old_params_len;
-                if (has_fx && daemon->fx_source != old_fx_source) free(daemon->fx_source);
-                if (has_fx) free(daemon->fx_params);
                 daemon->fx_source = old_fx_source; daemon->fx_len = old_fx_len;
                 daemon->fx_params = old_fx_params; daemon->fx_params_len = old_fx_params_len;
                 for (int i = 0; i < daemon->display_count; i++) {
@@ -116,42 +117,47 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
                 daemon->scale_mode = old_scale; daemon->fps_limit = old_fps; daemon->volume = old_volume;
                 daemon->render_scale = old_render_scale; daemon->muted = old_muted;
                 daemon->pause_fs = old_pause_fs; daemon->pause_bat = old_pause_bat;
-            } else { free(old_source); free(old_params); if (has_fx && daemon->fx_source != old_fx_source) free(old_fx_source); if (has_fx) free(old_fx_params); }
+            } else { free(old_source); free(old_params); free(old_fx_source); free(old_fx_params); }
         }
         free(params); free(fx_source); free(fx_params); free(hlsl); free(msl);
     } else if (result == BP_OK && (!strcmp(cmd, "set_params") || !strcmp(cmd, "update_params"))) {
+        size_t params_len = 0; bool p_found = false, p_invalid = false;
+        uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
         char *new_fx_source = NULL; size_t new_fx_len = 0, new_fx_params_len = 0; uint8_t *new_fx_params = NULL; bool has_fx = false;
-        BpErr fx_err = bp_json_fx_fields(json, &new_fx_source, &new_fx_len, &new_fx_params, &new_fx_params_len, &has_fx);
+        BpErr fx_err = p_invalid ? BP_ERR_INVALID_ARG :
+            bp_json_fx_fields(json, daemon->fx_params, daemon->fx_params_len, &new_fx_source, &new_fx_len, &new_fx_params, &new_fx_params_len, &has_fx);
         if (fx_err != BP_OK) result = fx_err;
         if (result == BP_OK && has_fx) {
-            bool had_fx = daemon->fx_len != 0;
+            bool had_active = daemon->display_count > 0 && bp_win_fx_is_active(daemon->displays[0].fx);
             char *old_src = daemon->fx_source; size_t old_len = daemon->fx_len;
             uint8_t *old_fx = daemon->fx_params; size_t old_fx_len = daemon->fx_params_len;
             if (new_fx_source) { daemon->fx_source = new_fx_source; daemon->fx_len = new_fx_len; new_fx_source = NULL; }
-            daemon->fx_params = new_fx_params; daemon->fx_params_len = new_fx_params_len; new_fx_params = NULL;
-            for (int i = 0; i < daemon->display_count; i++) {
+            if (new_fx_params) { daemon->fx_params = new_fx_params; daemon->fx_params_len = new_fx_params_len; new_fx_params = NULL; }
+            if (!daemon->fx_source || !daemon->fx_len) fx_err = BP_ERR_INVALID_ARG;
+            else for (int i = 0; i < daemon->display_count; i++) {
                 fx_err = bp_win_fx_attach(&daemon->displays[i], daemon->fx_source, daemon->fx_len, daemon->fx_params, daemon->fx_params_len);
                 if (fx_err != BP_OK) break;
             }
-            if (fx_err == BP_OK) { if (daemon->fx_source != old_src) free(old_src); free(old_fx); }
-            else {
+            bool now_active = fx_err == BP_OK && daemon->display_count > 0 && bp_win_fx_is_active(daemon->displays[0].fx);
+            if (fx_err == BP_OK && daemon->mode == BP_MODE_VIDEO && had_active != now_active) fx_err = bp_win_daemon_apply(daemon);
+            if (fx_err == BP_OK) {
+                if (daemon->fx_source != old_src) free(old_src);
+                if (daemon->fx_params != old_fx) free(old_fx);
+            } else {
+                if (daemon->fx_source != old_src) free(daemon->fx_source);
+                if (daemon->fx_params != old_fx) free(daemon->fx_params);
+                daemon->fx_source = old_src; daemon->fx_len = old_len;
+                daemon->fx_params = old_fx; daemon->fx_params_len = old_fx_len;
                 for (int i = 0; i < daemon->display_count; i++) {
                     if (old_len) (void)bp_win_fx_attach(&daemon->displays[i], old_src, old_len, old_fx, old_fx_len);
                     else bp_win_fx_clear(&daemon->displays[i]);
                 }
-                if (daemon->fx_source != old_src) free(daemon->fx_source);
-                free(daemon->fx_params);
-                daemon->fx_source = old_src; daemon->fx_len = old_len;
-                daemon->fx_params = old_fx; daemon->fx_params_len = old_fx_len;
                 result = fx_err;
             }
-            if (result == BP_OK && daemon->mode == BP_MODE_VIDEO && !had_fx) result = bp_win_daemon_apply(daemon);
         }
         free(new_fx_source); free(new_fx_params);
-        size_t params_len = 0; bool p_found = false, p_invalid = false;
-        uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
-        if (p_invalid) { free(params); result = BP_ERR_INVALID_ARG; }
-        else if (result == BP_OK) {
+        if (result != BP_OK) { free(params); }
+        else {
             if (p_found && params_len > 0) {
                 free(daemon->params); daemon->params = params; daemon->params_len = params_len; params = NULL;
             }

@@ -248,6 +248,8 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
 BpErr bp_win_fx_attach(BpWinDisplay *display, const char *source, size_t len,
     const uint8_t *params, size_t params_len);
 BpErr bp_win_fx_update_params(BpWinDisplay *display, const uint8_t *params, size_t params_len);
+bool bp_win_fx_is_active(const BpWinFx *fx);
+bool bp_win_fx_has_grain(const BpWinFx *fx);
 BpErr bp_win_fx_draw(BpWinDisplay *display, ID3D11ShaderResourceView *input, float time_sec);
 BpErr bp_win_fx_ensure_rt(BpWinDisplay *display);
 void bp_win_fx_clear(BpWinDisplay *display);
@@ -259,7 +261,8 @@ void bp_win_media_destroy(BpWinMediaRenderer *renderer);
 BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool muted);
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused);
 BpErr bp_win_media_update_layout(BpWinMediaRenderer *renderer, int32_t scale_mode);
-BpErr bp_win_media_draw(BpWinMediaRenderer *renderer);
+bool bp_win_media_frame_server(const BpWinMediaRenderer *renderer);
+BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
 void bp_win_media_bind_root(BpWinMediaRenderer *renderer);

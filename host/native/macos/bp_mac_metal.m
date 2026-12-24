@@ -13,6 +13,7 @@
     float _dpr;
     BOOL _displayPaused, _globalPaused;
     uint64_t _startTimeNs;
+    BpMacFxState *_fxState;
     _Atomic uint64_t _frameCount;
     _Atomic uint32_t _lastGpuUs;
 }
@@ -21,7 +22,6 @@
 @property (nonatomic, strong) CAMetalLayer *layer;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLTexture> sourceTexture;
-@property (nonatomic, strong) BpMacFxState *fxState;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) CAMetalDisplayLink *displayLink API_AVAILABLE(macos(14.0));@end
 @implementation BpMetalTarget
@@ -49,6 +49,7 @@
         size_t localLen = 16;
         float dpr = 1.0f;
         uint64_t startNs = 0;
+        BpMacFxState *localFx = nil;
         os_unfair_lock_lock(&_lock);
         BOOL paused = _displayPaused || _globalPaused;
         if (!paused) {
@@ -56,6 +57,7 @@
             memcpy(localParams, _params, localLen);
             dpr = _dpr;
             startNs = _startTimeNs;
+            localFx = _fxState;
         }
         os_unfair_lock_unlock(&_lock);
         if (paused) return;
@@ -65,7 +67,7 @@
         BpShaderFrame fr = { (float)drawable.texture.width, (float)drawable.texture.height, elapsed, dpr, 0.5f, 0.5f, 0.0f, 0.0f };
         id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
         if (!cmd) return;
-        BOOL fxActive = bp_mac_fx_is_active(self.fxState);
+        BOOL fxActive = bp_mac_fx_is_active(localFx);
         id<MTLTexture> destination = drawable.texture;
         if (fxActive) {
             NSUInteger w = destination.width, h = destination.height;
@@ -75,7 +77,8 @@
                 td.storageMode = MTLStorageModePrivate;
                 self.sourceTexture = [self.queue.device newTextureWithDescriptor:td];
             }
-            destination = self.sourceTexture;
+            if (self.sourceTexture) destination = self.sourceTexture;
+            else fxActive = NO;
         }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = destination;
@@ -88,7 +91,7 @@
         [enc setFragmentBytes:localParams length:localLen atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
-        if (fxActive) bp_mac_fx_encode(self.fxState, cmd, self.sourceTexture, drawable.texture, elapsed, dpr, 0.5f, 0.5f);
+        if (fxActive) bp_mac_fx_encode(localFx, cmd, self.sourceTexture, drawable.texture, elapsed, dpr, 0.5f, 0.5f);
         __weak BpMetalTarget *weakSelf = self;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             BpMetalTarget *strong = weakSelf;
@@ -259,21 +262,13 @@ void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params) {
         os_unfair_lock_unlock(&t->_lock);
     }
 }
-BpErr bp_mac_metal_set_fx(BpMetalRenderer *renderer, NSString *source, NSData *params) {
-    if (!renderer) return BP_ERR_INVALID_ARG;
-    BpErr createErr = BP_OK;
-    BpMacFxState *fx = renderer.targets.firstObject.fxState ?: bp_mac_fx_create(&createErr);
-    if (!fx) return createErr;
-    BpErr err = bp_mac_fx_set_source(fx, source);
-    if (err != BP_OK) return err;
-    if (params) { err = bp_mac_fx_set_params(fx, params); if (err != BP_OK) return err; }
-    for (BpMetalTarget *t in renderer.targets) t.fxState = fx;
-    return BP_OK;
-}
-BpErr bp_mac_metal_update_fx_params(BpMetalRenderer *renderer, NSData *params) {
-    if (!renderer || !params || params.length != 64) return BP_ERR_INVALID_ARG;
-    BpMacFxState *fx = renderer.targets.firstObject.fxState;
-    return fx ? bp_mac_fx_set_params(fx, params) : BP_ERR_INVALID_ARG;
+void bp_mac_metal_set_fx_state(BpMetalRenderer *renderer, BpMacFxState *fx) {
+    if (!renderer) return;
+    for (BpMetalTarget *t in renderer.targets) {
+        os_unfair_lock_lock(&t->_lock);
+        t->_fxState = fx;
+        os_unfair_lock_unlock(&t->_lock);
+    }
 }
 void bp_mac_metal_set_fps(BpMetalRenderer *renderer, int32_t fps_limit) {
     if (!renderer) return;

@@ -984,7 +984,7 @@ pub fn gui_fx_config(s: GuiState) -> bloodpaper.core.FxConfig {
         .Crt => "crt"
         .Grain => "grain"
     }
-    let crt_v = if clean { 0.0 } else { if s.fx_mode is .Crt { 0.85 } else { s.fx_crt } }
+    let crt_v = if clean { 0.0 } else { if s.fx_mode is .Crt && s.fx_crt <= 0.0 { 0.85 } else { s.fx_crt } }
     let chroma_v = if clean { 0.0 } else { s.fx_chroma }
     let grain_v = if clean { 0.0 } else { s.fx_grain / 40.0 }
     let split_v = if clean { 0.0 } else { s.fx_split }
@@ -995,10 +995,15 @@ pub fn gui_fx_json(s: GuiState) -> str {
     bloodpaper.core.fx_config_to_json(gui_fx_config(s))
 }
 
-priv fn gui_attach_fx(mut req: bloodpaper.core.IpcRequest, s: GuiState) {
+priv fn gui_attach_fx(mut req: bloodpaper.core.IpcRequest, s: GuiState, include_inactive: bool) {
     let cfg = gui_fx_config(s)
-    req.fx_msl = bloodpaper.core.generate_fx_msl()
-    req.fx_hlsl = bloodpaper.core.generate_fx_hlsl()
+    let active = bloodpaper.core.fx_is_active(cfg) || cfg.split_enabled
+    if !active && !include_inactive { return }
+    if std.os.target_os() == 2u8 {
+        req.fx_hlsl = bloodpaper.core.generate_fx_hlsl()
+    } else {
+        req.fx_msl = bloodpaper.core.generate_fx_msl()
+    }
     req.packed_fx = bloodpaper.core.pack_fx_params(cfg)
     req.fx_json = bloodpaper.core.fx_config_to_json(cfg)
 }
@@ -1304,7 +1309,7 @@ pub fn gui_apply_selected(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bloo
             }
         }
         let exe = bloodpaper.host.WallpaperHost.current_exe_path()
-        gui_attach_fx(mut req, s)
+        gui_attach_fx(mut req, s, false)
         let resp = gui_ipc_send_with_autospawn(s.socket_path, exe, req)
         if !resp.ok {
             s.status_is_error = true
@@ -1397,7 +1402,7 @@ pub fn gui_update_live_params(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, 
     let id = s.ipc_seq
     s.ipc_seq += 1u64
     let req = gui_build_set_params_request(id, active_target, s.cfg, s.render_scale, s.shader_speed)
-    gui_attach_fx(mut req, s)
+    gui_attach_fx(mut req, s, true)
     req.cmd = "update_params"
     let resp = gui_ipc_send_raw(s.socket_path, req)
     if resp.ok {
