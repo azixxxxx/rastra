@@ -9,7 +9,7 @@ BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *ou
     wchar_t *wide = bp_win_utf8_to_wide(path);
     if (!wide) return BP_ERR_INVALID_ARG;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    bool uninit = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+    bool uninit = SUCCEEDED(hr);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { free(wide); return BP_ERR_IO; }
     IWICImagingFactory *factory = NULL;
     IWICBitmapDecoder *decoder = NULL;

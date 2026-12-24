@@ -18,7 +18,7 @@ static const char k_image_hlsl[] = "cbuffer Frame : register(b0) { float res_x; 
     "cbuffer Image : register(b1) { float width; float height; float mode; float image_pad; };\n"
     "Texture2D tex : register(t0); SamplerState samp : register(s0);\n"
     "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
-    "VOut shader_vs(uint id : SV_VertexID) { float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0); VOut o; o.pos = float4(p, 0, 1); o.uv = p * 0.5 + 0.5; return o; }\n"
+    "VOut shader_vs(uint id : SV_VertexID) { float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0); VOut o; o.pos = float4(p, 0, 1); o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return o; }\n"
     "float4 shader_fs(VOut i) : SV_Target0 { float2 uv = i.uv; float r = (res_x / res_y) / (width / height); "
     "if (mode < 0.5) { if (r > 1.0) uv.y = (uv.y - 0.5) / r + 0.5; else uv.x = (uv.x - 0.5) / r + 0.5; } "
     "else if (mode < 1.5) { if (r > 1.0) { float s = 1.0 / r; if (uv.y < 0.5 - s * 0.5 || uv.y > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.y = (uv.y - 0.5) / s + 0.5; } "
@@ -121,6 +121,7 @@ static ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char 
     return blob;
 }
 void bp_win_shader_set_paused(BpWinShaderRenderer *renderer, bool paused) { (void)renderer; (void)paused; }
+void bp_win_shader_rebind(BpWinShaderRenderer *r, BpWinDisplay *d) { if (r) r->display = d; }
 void bp_win_shader_destroy(BpWinShaderRenderer *renderer) {
     if (!renderer) return;
     if (renderer->vs) ID3D11VertexShader_Release(renderer->vs); if (renderer->fs) ID3D11PixelShader_Release(renderer->fs);
@@ -244,8 +245,7 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
         fs_blob = bp_win_compile_blob(k_image_hlsl, sizeof(k_image_hlsl) - 1u, "shader_fs", "ps_5_0");
         r = (BpWinShaderRenderer *)calloc(1, sizeof(*r));
         if (vs_blob && fs_blob && r) {
-            r->kind = BP_MODE_IMAGE;
-            r->display = display;
+            r->kind = BP_MODE_IMAGE; r->display = display; r->context = display->context;
             hr = ID3D11Device_CreateVertexShader(display->device, vs_blob->lpVtbl->GetBufferPointer(vs_blob), vs_blob->lpVtbl->GetBufferSize(vs_blob), NULL, &r->vs);
             if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(display->device, fs_blob->lpVtbl->GetBufferPointer(fs_blob), fs_blob->lpVtbl->GetBufferSize(fs_blob), NULL, &r->fs);
         } else hr = E_OUTOFMEMORY;
@@ -317,7 +317,7 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     display.rtv = rtv;
     if (SUCCEEDED(hr)) err = bp_win_shader_attach(&display, msl_src, msl_len, params, params_len, NULL);
     if (err == BP_OK) {
-        float clear[4] = { 0, 0, 1, 1 };
+        float clear[4] = { 0, 0, 0, 1 };
         ID3D11DeviceContext_ClearRenderTargetView(context, rtv, clear);
         err = bp_win_shader_draw(display.shader, time_sec);
     }

@@ -48,7 +48,16 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
     }
     int32_t count = 0;
     for (int i = 0; i < daemon->display_count; i++) {
-        if (daemon->displays[i].hwnd) daemon->displays[count++] = daemon->displays[i];
+        if (daemon->displays[i].hwnd) {
+            if (count != i) {
+                daemon->displays[count] = daemon->displays[i];
+                BpWinDisplay *moved = &daemon->displays[count];
+                SetWindowLongPtrW(moved->hwnd, GWLP_USERDATA, (LONG_PTR)moved);
+                if (moved->shader) bp_win_shader_rebind(moved->shader, moved);
+                if (moved->media) bp_win_media_rebind(moved->media, moved);
+            }
+            count++;
+        }
     }
     daemon->display_count = count;
     for (int m = 0; m < monitors.count; m++) {
@@ -138,7 +147,7 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         BpWinDisplay *display = &daemon->displays[i];
         if (old_shaders[i]) bp_win_shader_destroy(old_shaders[i]);
         if (old_media[i]) bp_win_media_destroy(old_media[i]);
-        if (mode != BP_MODE_SHADER && display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
+        if (mode != BP_MODE_SHADER && mode != BP_MODE_IMAGE && display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
         if (mode != BP_MODE_VIDEO && display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
         display->scale_mode = daemon->scale_mode;
         display->paused = false;
@@ -162,17 +171,14 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
     char exe[BP_WIN_MAX_PATH] = "";
     bp_host_current_exe_path((uint8_t *)exe, sizeof(exe));
-    char escaped[BP_WIN_MAX_PATH * 2] = "";
-    size_t n = 0;
-    for (size_t i = 0; exe[i] && n + 3 < sizeof(escaped); i++) {
-        if (exe[i] == '\\' || exe[i] == '"') escaped[n++] = '\\';
-        escaped[n++] = exe[i];
-    }
+    char esc_exe[BP_WIN_MAX_PATH * 2], esc_pipe[512];
+    bp_win_json_escape(esc_exe, sizeof(esc_exe), exe);
+    bp_win_json_escape(esc_pipe, sizeof(esc_pipe), daemon->pipe_path);
     FILE *file = fopen(daemon->lock_path, "wb");
     if (!file) return false;
     fprintf(file, "{\"v\":1,\"pid\":%lu,\"start_us\":%llu,\"exe\":\"%s\",\"socket\":\"%s\"}\n",
         GetCurrentProcessId(), (unsigned long long)bp_win_process_start_us(GetCurrentProcess()),
-        escaped, daemon->pipe_path);
+        esc_exe, esc_pipe);
     return fclose(file) == 0;
 }
 
@@ -199,7 +205,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     char *slash = strrchr(directory, '\\');
     if (slash) { *slash = 0; CreateDirectoryA(directory, NULL); }
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr)) { CloseHandle(daemon->mutex); free(daemon); return BP_ERR_IO; }
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { free(daemon); return BP_ERR_IO; }
+    bool com_init = SUCCEEDED(hr);
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
     daemon->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     daemon->supervisor = bp_win_supervisor_create(daemon);
@@ -263,7 +270,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (daemon->wake_event) CloseHandle(daemon->wake_event);
     if (daemon->mutex) ReleaseMutex(daemon->mutex);
     if (daemon->mutex) CloseHandle(daemon->mutex);
-    MFShutdown(); CoUninitialize();
+    MFShutdown(); if (com_init) CoUninitialize();
     free(daemon->shader_source); free(daemon->params); free(daemon->ipc);
     DeleteFileA(daemon->lock_path);
     free(daemon);

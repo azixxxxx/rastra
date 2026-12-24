@@ -1,5 +1,6 @@
 #include "bp_win_internal.h"
 
+#include <d3d10.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -58,6 +59,13 @@ static HRESULT bp_win_create_device(BpWinDisplay *display) {
         hr = D3D11CreateDevice(NULL, drivers[i / 2], NULL, flags[i % 2], levels,
             ARRAYSIZE(levels), D3D11_SDK_VERSION, &display->device, &level, &display->context);
     }
+    if (SUCCEEDED(hr) && display->device) {
+        ID3D10Multithread *mt = NULL;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(display->device, &IID_ID3D10Multithread, (void **)&mt))) {
+            ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
+            ID3D10Multithread_Release(mt);
+        }
+    }
     return hr;
 }
 
@@ -87,10 +95,10 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
             }
             IDXGIAdapter_Release(adapter);
         }
+        if (SUCCEEDED(hr)) hr = DCompositionCreateDevice((IUnknown *)dxgi,
+            &IID_IDCompositionDevice, (void **)&display->dcomp);
         IDXGIDevice_Release(dxgi);
     }
-    if (SUCCEEDED(hr)) hr = DCompositionCreateDevice((IUnknown *)display->device,
-        &IID_IDCompositionDevice, (void **)&display->dcomp);
     if (SUCCEEDED(hr)) hr = IDCompositionDevice_CreateTargetForHwnd(display->dcomp,
         display->hwnd, TRUE, &display->dcomp_target);
     if (SUCCEEDED(hr)) hr = IDCompositionDevice_CreateVisual(display->dcomp, &display->visual);

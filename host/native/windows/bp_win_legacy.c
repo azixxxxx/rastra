@@ -3,15 +3,18 @@
 #include <stdio.h>
 #include <string.h>
 
-static BpErr bp_win_direct_display(int32_t monitor_idx, float render_scale, int32_t scale_mode, BpWinDisplay *out) {
+static BpErr bp_win_direct_display(int32_t monitor_idx, float render_scale, int32_t scale_mode, BpWinDisplay *out, bool *com_init) {
+    *com_init = false;
     BpWinMonitorList monitors;
     bp_win_collect_monitors(&monitors);
     if (!monitors.count) return BP_ERR_NOT_FOUND;
     int32_t index = monitor_idx >= 0 && monitor_idx < monitors.count ? monitor_idx : 0;
-    BpErr err = bp_win_display_create(out, &monitors.items[index], render_scale, scale_mode);
-    if (err != BP_OK) return err;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE ? BP_OK : BP_ERR_IO;
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return BP_ERR_IO;
+    *com_init = SUCCEEDED(hr);
+    BpErr err = bp_win_display_create(out, &monitors.items[index], render_scale, scale_mode);
+    if (err != BP_OK && *com_init) { CoUninitialize(); *com_init = false; }
+    return err;
 }
 
 static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_sec,
@@ -55,14 +58,15 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
     int32_t muted, int32_t pause_fs, int32_t pause_bat, int32_t duration_sec) {
     if (!path || !path[0]) return BP_ERR_INVALID_ARG;
     BpWinDisplay display;
-    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display);
+    bool com_init = false;
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
     if (err != BP_OK) return err;
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
     err = bp_win_media_attach(&display, path, scale_mode, volume, muted != 0, &display.media);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_VIDEO, 0.0f, 60,
         pause_fs != 0, pause_bat != 0, duration_sec);
     bp_win_display_destroy(&display);
-    MFShutdown(); CoUninitialize();
+    MFShutdown(); if (com_init) CoUninitialize();
     return err;
 }
 
@@ -75,15 +79,14 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     memcpy(text, source, source_len); text[source_len] = '\0';
     if (!strstr(text, "shader_vs") || !strstr(text, "shader_fs")) { free(text); return BP_ERR_UNSUPPORTED; }
     BpWinDisplay display;
-    BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display);
-    if (err == BP_OK) {
-        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) err = BP_ERR_IO;
-    }
+    bool com_init = false;
+    BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display, &com_init);
     if (err == BP_OK) err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_SHADER, 0.0f, fps_limit,
         pause_fs != 0, pause_bat != 0, duration_sec);
-    free(text); CoUninitialize(); bp_win_display_destroy(&display);
+    free(text);
+    bp_win_display_destroy(&display);
+    if (com_init) CoUninitialize();
     return err;
 }
 
@@ -91,10 +94,12 @@ BpErr bp_host_run_rgba_image(const uint8_t *rgba, size_t rgba_len, int32_t width
     int32_t monitor_idx, int32_t scale_mode, int32_t duration_sec) {
     if (!rgba || width <= 0 || height <= 0 || rgba_len < (size_t)width * height * 4u) return BP_ERR_INVALID_ARG;
     BpWinDisplay display;
-    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display);
+    bool com_init = false;
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init);
     if (err == BP_OK) err = bp_win_image_attach(&display, rgba, rgba_len, width, height, scale_mode);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_IMAGE, 0.0f, 60, false, false, duration_sec);
-    CoUninitialize(); bp_win_display_destroy(&display);
+    bp_win_display_destroy(&display);
+    if (com_init) CoUninitialize();
     return err;
 }
 

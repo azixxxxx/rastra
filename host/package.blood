@@ -33,6 +33,7 @@ Package {
                 "native/windows/bp_win_d3d11.c",
                 "native/windows/bp_win_media.c",
                 "native/windows/bp_win_ipc.c",
+                "native/windows/bp_win_ipc_client.c",
                 "native/windows/bp_win_json.c",
                 "native/windows/bp_win_daemon.c",
                 "native/windows/bp_win_legacy.c",

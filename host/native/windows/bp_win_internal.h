@@ -89,6 +89,7 @@ typedef struct BpWinDisplay BpWinDisplay;
 typedef struct BpWinShaderRenderer BpWinShaderRenderer;
 typedef struct BpWinMediaRenderer BpWinMediaRenderer;
 typedef struct BpWinIpcServer BpWinIpcServer;
+typedef struct BpWinIpcOp { OVERLAPPED ov; } BpWinIpcOp;
 
 typedef struct BpWinMonitorList {
     BpMonitorInfo items[BP_WIN_MAX_MONITORS];
@@ -179,6 +180,7 @@ BpErr bp_win_err_to_bp(DWORD err);
 const char *bp_win_err_code(BpErr err);
 wchar_t *bp_win_utf8_to_wide(const char *src);
 void bp_win_copy_cstr(char *dst, size_t cap, const char *src);
+void bp_win_json_escape(char *dst, size_t cap, const char *src);
 uint64_t bp_win_now_us(void);
 uint64_t bp_win_process_start_us(HANDLE process);
 BpErr bp_win_default_pipe_path(char *out, size_t cap);
@@ -205,6 +207,7 @@ void bp_win_shader_destroy(BpWinShaderRenderer *renderer);
 BpErr bp_win_shader_update_params(BpWinShaderRenderer *renderer, const uint8_t *params, size_t params_len);
 BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec);
 void bp_win_shader_set_paused(BpWinShaderRenderer *renderer, bool paused);
+void bp_win_shader_rebind(BpWinShaderRenderer *renderer, BpWinDisplay *display);
 BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgba_len,
     int32_t width, int32_t height, int32_t scale_mode);
 BpErr bp_win_image_draw(BpWinDisplay *display);
@@ -219,8 +222,17 @@ BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool 
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused);
 BpErr bp_win_media_draw(BpWinMediaRenderer *renderer);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
+void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
 
-// IPC server and JSON request handler.
+// IPC server, client helpers, and JSON request handler.
+BpErr bp_win_ipc_err(DWORD err);
+wchar_t *bp_win_pipe_wide(const char *path);
+BpWinIpcOp *bp_win_op_new(void);
+void bp_win_op_reset(BpWinIpcOp *op);
+void bp_win_op_free(BpWinIpcOp *op);
+BpErr bp_win_op_wait(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, DWORD timeout_ms, DWORD *bytes);
+BpErr bp_win_write_all(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, uint64_t deadline,
+    const uint8_t *data, size_t len);
 BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon);
 void bp_win_ipc_stop(BpWinIpcServer *server);
 BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, size_t line_len,

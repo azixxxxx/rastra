@@ -8,16 +8,36 @@
 
 static const char *bp_json_value(const char *json, const char *key) {
     size_t key_len = strlen(key);
-    const char *p = json;
-    while ((p = strchr(p, '"')) != NULL) {
-        const char *end = strchr(p + 1, '"');
-        if (!end) return NULL;
-        if ((size_t)(end - p - 1) == key_len && !memcmp(p + 1, key, key_len)) {
-            p = end + 1;
-            while (isspace((unsigned char)*p)) p++;
-            return *p == ':' ? p + 1 : NULL;
+    int depth = 0;
+    bool expect_key = false;
+    for (const char *p = json; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            const char *start = p + 1;
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (!*p) return NULL;
+            if (depth == 1 && expect_key) {
+                size_t len = (size_t)(p - start);
+                const char *after = p + 1;
+                while (isspace((unsigned char)*after)) after++;
+                if (*after == ':') {
+                    if (len == key_len && !memcmp(start, key, key_len)) return after + 1;
+                    expect_key = false;
+                }
+            }
+        } else if (c == '{') {
+            depth++;
+            if (depth == 1) expect_key = true;
+        } else if (c == '}') {
+            if (depth > 0) depth--;
+            expect_key = false;
+        } else if (c == ',' && depth == 1) {
+            expect_key = true;
         }
-        p = end + 1;
     }
     return NULL;
 }
@@ -153,8 +173,8 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         char *hlsl = (char *)malloc(BP_IPC_MAX_FRAME_BYTES);
         char *msl = (char *)malloc(BP_IPC_MAX_FRAME_BYTES);
         if (!source || !hlsl || !msl) { free(source); free(hlsl); free(msl); free(json); return BP_ERR_INTERNAL; }
-        bool has_hlsl = bp_json_string(json, "hlsl", hlsl, BP_IPC_MAX_FRAME_BYTES);
-        bool has_msl = bp_json_string(json, "msl", msl, BP_IPC_MAX_FRAME_BYTES);
+        bool has_hlsl = bp_json_string(json, "hlsl", hlsl, BP_IPC_MAX_FRAME_BYTES) && hlsl[0] != '\0';
+        bool has_msl = bp_json_string(json, "msl", msl, BP_IPC_MAX_FRAME_BYTES) && msl[0] != '\0';
         const char *shader_src = has_hlsl ? hlsl : has_msl ? msl : "";
         if (shader_src[0]) bp_win_copy_cstr(source, BP_IPC_MAX_FRAME_BYTES, shader_src);
         else source[0] = '\0';
@@ -263,11 +283,13 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
             (daemon->pause_fs && bp_host_is_fullscreen_active());
         for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
+        char esc_disp[256];
+        bp_win_json_escape(esc_disp, sizeof(esc_disp), daemon->target_display);
         snprintf(data, sizeof(data), "{\"pid\":%ld,\"start_us\":%llu,\"abi_version\":%u,\"paused\":%s,"
             "\"render_scale\":%.3f,\"monitor_count\":%d,\"renderer\":\"%s\",\"display\":\"%s\"}",
             GetCurrentProcessId(), (unsigned long long)bp_win_process_start_us(GetCurrentProcess()),
             BP_HOST_ABI_VERSION, paused ? "true" : "false", daemon->render_scale,
-            daemon->display_count, bp_win_mode_name(daemon->mode), daemon->target_display);
+            daemon->display_count, bp_win_mode_name(daemon->mode), esc_disp);
         ReleaseSRWLockShared(&daemon->lock);
     } else if (result == BP_OK && !strcmp(cmd, "metrics")) {
         PROCESS_MEMORY_COUNTERS pmc = { .cb = sizeof(pmc) };

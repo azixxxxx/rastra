@@ -62,6 +62,22 @@ void bp_win_copy_cstr(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+void bp_win_json_escape(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) src = "";
+    size_t n = 0;
+    for (size_t i = 0; src[i] && n + 2u < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '\\' || ch == '"') {
+            if (n + 2u >= cap) break;
+            dst[n++] = '\\'; dst[n++] = (char)ch;
+        } else if (ch >= 0x20u) {
+            dst[n++] = (char)ch;
+        }
+    }
+    dst[n] = '\0';
+}
+
 uint64_t bp_win_now_us(void) {
     static LARGE_INTEGER freq;
     static LARGE_INTEGER start;
@@ -249,7 +265,7 @@ int32_t bp_host_current_exe_path(uint8_t *out, size_t cap) {
 BpErr bp_host_save_rgba_png(const uint8_t *rgba, size_t len, int32_t width, int32_t height, const char *path) {
     if (!rgba || !path || width <= 0 || height <= 0 || len < (size_t)width * height * 4u) return BP_ERR_INVALID_ARG;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    bool uninit = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+    bool uninit = SUCCEEDED(hr);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return BP_ERR_IO;
     IWICImagingFactory *factory = NULL;
     hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,

@@ -126,11 +126,16 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *renderer) {
     return InterlockedCompareExchange(&renderer->failed, 0, 0) ? BP_ERR_INTERNAL : BP_OK;
 }
 
+void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display) {
+    if (renderer) renderer->display = display;
+}
+
 void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (!r) return;
-    if (r->display && r->display->media == r) r->display->media = NULL;
+    bool was_active = r->display && r->display->media == r;
+    if (was_active) r->display->media = NULL;
     if (r->engine) IMFMediaEngineEx_Pause(r->engine);
-    if (r->display && r->display->dcomp_target && r->display->visual) {
+    if (was_active && r->display && r->display->dcomp_target && r->display->visual) {
         IDCompositionTarget_SetRoot(r->display->dcomp_target, r->display->visual);
         if (r->display->dcomp) IDCompositionDevice_Commit(r->display->dcomp);
     }
@@ -158,9 +163,11 @@ BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale
     BSTR url = bp_media_url(path, &missing);
     if (!url) return missing ? BP_ERR_NOT_FOUND : BP_ERR_INVALID_ARG;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com_init = SUCCEEDED(hr);
+    if (hr == RPC_E_CHANGED_MODE) hr = S_OK;
     BpWinMediaRenderer *r = (BpWinMediaRenderer *)calloc(1, sizeof(*r));
-    if (!r) { SysFreeString(url); if (SUCCEEDED(hr)) CoUninitialize(); return BP_ERR_INTERNAL; }
-    r->display = display; r->scale_mode = scale_mode; r->com_initialized = SUCCEEDED(hr);
+    if (!r) { SysFreeString(url); if (com_init) CoUninitialize(); return BP_ERR_INTERNAL; }
+    r->display = display; r->scale_mode = scale_mode; r->com_initialized = com_init;
     IMFAttributes *attrs = NULL;
     IMFMediaEngineClassFactory *factory = NULL;
     IMFMediaEngine *engine = NULL;
