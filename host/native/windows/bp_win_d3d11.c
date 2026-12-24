@@ -226,7 +226,8 @@ BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_le
     const uint8_t *fx_params, size_t fx_params_len, float time_sec, int32_t width, int32_t height,
     const char *out_png_path) {
     if (!path || !out_png_path || width <= 0 || height <= 0 || width > BP_WIN_MAX_TEXTURE_DIM ||
-        height > BP_WIN_MAX_TEXTURE_DIM || (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
+        height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > 256u * 1024u * 1024u ||
+        (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     if (FAILED(bp_fx_device(&dev, &ctx))) return BP_ERR_DEVICE_LOST;
     BpWinDisplay d = {0}; d.device = dev; d.context = ctx; d.width = (UINT)width; d.height = (UINT)height;
@@ -240,9 +241,9 @@ BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_le
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &target);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)target, NULL, &d.rtv);
     if (SUCCEEDED(hr)) err = bp_win_scene_attach(&d, path, &scene);
-    if (err == BP_OK && fx_len) err = bp_win_fx_attach(&d, fx_src, fx_len, fx_params, fx_params_len);
-    if (err == BP_OK && fx_len) err = bp_win_fx_ensure_rt(&d);
-    if (err == BP_OK) err = bp_win_scene_draw(scene, time_sec);
+    if (SUCCEEDED(hr) && err == BP_OK && fx_len) err = bp_win_fx_attach(&d, fx_src, fx_len, fx_params, fx_params_len);
+    if (SUCCEEDED(hr) && err == BP_OK && fx_len) err = bp_win_fx_ensure_rt(&d);
+    if (SUCCEEDED(hr) && err == BP_OK) err = bp_win_scene_draw(scene, time_sec);
     ID3D11Texture2D *read_tex = target;
     if (err == BP_OK && SUCCEEDED(hr)) {
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;

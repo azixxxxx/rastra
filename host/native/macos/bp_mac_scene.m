@@ -76,13 +76,20 @@ static bool bp_scene_vec(id value, float *x, float *y, float dx, float dy) {
     return bp_scene_number(((NSArray *)value)[0], x) && bp_scene_number(((NSArray *)value)[1], y);
 }
 
-static id<MTLTexture> bp_scene_texture(id<MTLDevice> device, NSString *path, uint32_t *out_w, uint32_t *out_h) {
+static id<MTLTexture> bp_scene_texture(id<MTLDevice> device, NSString *path, uint64_t remaining, uint32_t *out_w, uint32_t *out_h) {
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
-    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
-    if (source) CFRelease(source);
+    if (!source) return nil;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    NSNumber *pw = props ? (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth) : nil;
+    NSNumber *ph = props ? (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight) : nil;
+    uint64_t preW = pw ? pw.unsignedLongLongValue : 0u, preH = ph ? ph.unsignedLongLongValue : 0u;
+    if (props) CFRelease(props);
+    if (preW == 0u || preH == 0u || preW > 16384u || preH > 16384u || preW * preH * 4u > remaining) { CFRelease(source); return nil; }
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
     if (!image) return nil;
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-    if (w == 0u || h == 0u || w > 16384u || h > 16384u || w * h > 67108864u) { CGImageRelease(image); return nil; }
+    if (w == 0u || h == 0u || w > 16384u || h > 16384u || (uint64_t)w * h * 4u > remaining) { CGImageRelease(image); return nil; }
     size_t row = w * 4u;
     uint8_t *bgra = calloc(row * h, 1u);
     if (!bgra) { CGImageRelease(image); return nil; }
@@ -136,6 +143,8 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
     if (out) *out = nil;
     if (!path.length) return BP_ERR_INVALID_ARG;
     NSString *root = [path stringByDeletingLastPathComponent];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+    if (!attrs || [attrs fileSize] == 0u || [attrs fileSize] > 1048576u) return BP_ERR_INVALID_ARG;
     NSData *json = [NSData dataWithContentsOfFile:path];
     id doc = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
     if (![doc isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;
@@ -180,8 +189,8 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
         uint32_t tw = 0u, th = 0u;
         NSString *assetPath = bp_scene_asset_path(root, file);
         if (!assetPath) return BP_ERR_INVALID_ARG;
-        id<MTLTexture> texture = bp_scene_texture(scene.device, assetPath, &tw, &th);
-        if (!texture || tw == 0u || th == 0u || total + (uint64_t)tw * th * 4u > 268435456u) return BP_ERR_INVALID_ARG;
+        id<MTLTexture> texture = bp_scene_texture(scene.device, assetPath, 268435456u - total, &tw, &th);
+        if (!texture || tw == 0u || th == 0u || (uint64_t)tw * th * 4u > 268435456u - total) return BP_ERR_INVALID_ARG;
         total += (uint64_t)tw * th * 4u;
         BpMacSceneLayer *layer = [[BpMacSceneLayer alloc] init];
         float ox = tw * 0.5f, oy = th * 0.5f, sw = (float)tw, sh = (float)th, sx = 1, sy = 1, alpha = 1, px = 0, py = 0;
@@ -206,20 +215,30 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
     return BP_OK;
 }
 
-void bp_mac_scene_encode(BpMacScene *scene, id<MTLCommandBuffer> cmd, id<MTLTexture> destination, BpMacFxState *fx, float time_sec, float dpr) {
+static void bp_mac_scene_encode_with_base(BpMacScene *scene, id<MTLCommandBuffer> cmd, id<MTLTexture> destination, id<MTLTexture> __strong *cached_base, BpMacFxState *fx, float time_sec, float dpr) {
     if (!scene || !cmd || !destination) return;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:destination.pixelFormat width:destination.width height:destination.height mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> base = [scene.device newTextureWithDescriptor:td];
-    if (!base) return;
+    BOOL useFx = fx && bp_mac_fx_is_active(fx);
+    id<MTLTexture> target = destination;
+    if (useFx) {
+        id<MTLTexture> base = cached_base ? *cached_base : nil;
+        if (!base || base.width != destination.width || base.height != destination.height || base.pixelFormat != destination.pixelFormat) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:destination.pixelFormat width:destination.width height:destination.height mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+            base = [scene.device newTextureWithDescriptor:td];
+            if (cached_base) *cached_base = base;
+        }
+        if (!base) return;
+        target = base;
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = base; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].texture = target; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = scene.clear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
     float sx = (float)destination.width / scene.orthoW, sy = (float)destination.height / scene.orthoH;
     float px = scene.parallaxEnabled ? sinf(time_sec * 0.65f) * 0.035f * scene.orthoW * scene.parallaxAmount : 0.0f;
     float py = scene.parallaxEnabled ? cosf(time_sec * 0.45f) * 0.025f * scene.orthoH * scene.parallaxAmount : 0.0f;
     for (BpMacSceneLayer *l in scene.layers) {
+        if (l.rect.size.width <= 0.0f || l.rect.size.height <= 0.0f) continue;
         float cx = (l.rect.origin.x + px * l.parallaxX) * sx;
         float cy = (scene.orthoH - (l.rect.origin.y + py * l.parallaxY)) * sy;
         float hw = l.rect.size.width * sx / (float)destination.width, hh = l.rect.size.height * sy / (float)destination.height;
@@ -234,12 +253,11 @@ void bp_mac_scene_encode(BpMacScene *scene, id<MTLCommandBuffer> cmd, id<MTLText
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }
     [enc endEncoding];
-    if (fx && bp_mac_fx_is_active(fx)) bp_mac_fx_encode(fx, cmd, base, destination, time_sec, dpr, 0.5f, 0.5f);
-    else {
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        [blit copyFromTexture:base sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(base.width,base.height,1) toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-        [blit endEncoding];
-    }
+    if (useFx) bp_mac_fx_encode(fx, cmd, target, destination, time_sec, dpr, 0.5f, 0.5f);
+}
+
+void bp_mac_scene_encode(BpMacScene *scene, id<MTLCommandBuffer> cmd, id<MTLTexture> destination, BpMacFxState *fx, float time_sec, float dpr) {
+    bp_mac_scene_encode_with_base(scene, cmd, destination, NULL, fx, time_sec, dpr);
 }
 
 BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, float time_sec, BpMacFxState *fx, const char *out_path) {
@@ -260,6 +278,7 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
 @property (nonatomic, strong) BpMacScene *scene;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) BpMacFxState *fxState;
+@property (nonatomic, strong) id<MTLTexture> baseTexture;
 @end
 @implementation BpMacSceneTarget
 - (void)step:(NSTimer *)timer {
@@ -272,7 +291,10 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
             self.metalLayer.drawableSize = CGSizeMake(fmax(1, round(bounds.size.width * scale)), fmax(1, round(bounds.size.height * scale)));
         }
         id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable]; if (!drawable) return;
-        id<MTLCommandBuffer> cmd = [self.queue commandBuffer]; bp_mac_scene_encode(self.scene, cmd, drawable.texture, self.fxState, (float)CACurrentMediaTime(), (float)self.metalLayer.contentsScale);
+        id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
+        id<MTLTexture> base = self.baseTexture;
+        bp_mac_scene_encode_with_base(self.scene, cmd, drawable.texture, &base, self.fxState, (float)CACurrentMediaTime(), (float)self.metalLayer.contentsScale);
+        self.baseTexture = base;
         [cmd presentDrawable:drawable]; [cmd commit];
     }
 }

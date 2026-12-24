@@ -216,9 +216,12 @@ void bp_mac_media_teardown(BpMediaRenderer *renderer) {
         if (t.playerLayer) [t.playerLayer removeFromSuperlayer];
         if (t.metalLayer) [t.metalLayer removeFromSuperlayer];
         if (t.webView) {
+            t.webView.navigationDelegate = nil;
+            t.webView.UIDelegate = nil;
             [t.webView stopLoading];
             [t.webView removeFromSuperview];
         }
+        t.webDelegate = nil;
         if (t.imageLayer) [t.imageLayer removeFromSuperlayer];
         if (t.effectivePaused && t.window) [t.window orderFrontRegardless];
     }

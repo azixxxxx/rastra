@@ -88,7 +88,7 @@ static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *pa
     }
     if (state.metalRenderer) bp_mac_metal_set_fx_state(state.metalRenderer, fx);
     if (state.mediaRenderer && state.mode == BP_MODE_SCENE) bp_mac_scene_set_fx(state.mediaRenderer, fx);
-    if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE || state.mode == BP_MODE_SCENE)) {
+    if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
         state.fxState = fx;
         if (source) state.activeFxMsl = source;
         if (params) state.activeFxParams = params;

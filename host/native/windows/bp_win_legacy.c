@@ -139,9 +139,9 @@ BpErr bp_host_run_web(const char *url, const char *props, int32_t monitor_idx,
                 if (msg.message == WM_QUIT) goto done;
                 TranslateMessage(&msg); DispatchMessageW(&msg);
             }
-            if (pause_fs && bp_host_is_fullscreen_active()) (void)bp_win_web_update(display.web, props, true);
-            else if (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()))
-                (void)bp_win_web_update(display.web, props, true);
+            bool paused = (pause_fs && bp_host_is_fullscreen_active()) ||
+                (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
+            (void)bp_win_web_update(display.web, props ? props : "{}", paused);
             Sleep(16);
         }
     }

@@ -1,6 +1,7 @@
 #ifndef BLOODPAPER_WIN_WEB_COM_H
 #define BLOODPAPER_WIN_WEB_COM_H
 #include "bp_win_internal.h"
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct BpWebIUnknown { const void **vtbl; } BpWebIUnknown;
@@ -13,49 +14,14 @@ typedef HRESULT (STDMETHODCALLTYPE *BpWebProc)(void);
 typedef struct BpWebCompletionVtbl { BpWebUnknownVtbl base; BpWebProc Invoke; } BpWebCompletionVtbl;
 typedef struct BpWebEventVtbl { BpWebUnknownVtbl base; BpWebProc Invoke; } BpWebEventVtbl;
 typedef struct BpWebToken { int64_t value; } BpWebToken;
-typedef struct BpWebHandler { const BpWebEventVtbl *vtbl; LONG refs; void *owner; const GUID *iid; } BpWebHandler;
+typedef struct BpWebHandler {
+    const void *vtbl; LONG refs; SRWLOCK lock; void *owner; const GUID *iid;
+} BpWebHandler;
 
 static const GUID bp_web_iid_env_done = { 0x4e8a3389, 0xc9d8, 0x4bd2, { 0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d } };
 static const GUID bp_web_iid_ctrl_done = { 0x6c4819f3, 0xc9b7, 0x4260, { 0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c } };
 static const GUID bp_web_iid_nav = { 0x9adbe429, 0xf36d, 0x432b, { 0x9d, 0xdc, 0xf8, 0x88, 0x1f, 0xbd, 0x76, 0xe3 } };
 static const GUID bp_web_iid_window = { 0xd4c185fe, 0xc81c, 0x4989, { 0x97, 0xaf, 0x2d, 0x3f, 0xa7, 0xab, 0x56, 0x51 } };
-
-static int bp_web_hex(unsigned char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static bool bp_web_file_path_from_uri(const wchar_t *uri, wchar_t *out, size_t cap) {
-    if (_wcsnicmp(uri, L"file:", 5)) return false;
-    const wchar_t *p = uri + 5; while (*p == '/' || *p == '\\') p++;
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, p, -1, NULL, 0, NULL, NULL);
-    if (bytes <= 0) return false;
-    char *encoded = (char *)malloc((size_t)bytes);
-    char *decoded = (char *)malloc((size_t)bytes);
-    if (!encoded || !decoded) { free(encoded); free(decoded); return false; }
-    WideCharToMultiByte(CP_UTF8, 0, p, -1, encoded, bytes, NULL, NULL);
-    size_t n = 0;
-    for (int i = 0; encoded[i]; i++) {
-        unsigned char c = (unsigned char)encoded[i];
-        if (c == '%' && encoded[i + 1] && encoded[i + 2]) {
-            int hi = bp_web_hex((unsigned char)encoded[i + 1]);
-            int lo = bp_web_hex((unsigned char)encoded[i + 2]);
-            if (hi >= 0 && lo >= 0) { decoded[n++] = (char)((hi << 4) | lo); i += 2; continue; }
-        }
-        decoded[n++] = c == '\\' ? '/' : (char)c;
-    }
-    decoded[n] = 0;
-    int wide = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, decoded, -1, NULL, 0);
-    bool ok = wide > 0 && (size_t)wide < cap;
-    if (ok) {
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, decoded, -1, out, wide);
-        for (int i = 0; out[i]; i++) if (out[i] == '/') out[i] = '\\';
-    }
-    free(encoded); free(decoded);
-    return ok;
-}
 
 typedef struct BpWebEnvironmentVtbl {
     BpWebUnknownVtbl base;
@@ -77,7 +43,9 @@ typedef struct BpWebControllerVtbl {
 } BpWebControllerVtbl;
 typedef struct BpWebSettingsVtbl {
     BpWebUnknownVtbl base;
-    BpWebProc slots[5];
+    BpWebProc slots[3];
+    HRESULT (STDMETHODCALLTYPE *put_IsWebMessageEnabled)(void *, BOOL);
+    BpWebProc slot_dlg_get;
     HRESULT (STDMETHODCALLTYPE *put_AreDefaultScriptDialogsEnabled)(void *, BOOL);
     BpWebProc slots2[3];
     HRESULT (STDMETHODCALLTYPE *put_AreDevToolsEnabled)(void *, BOOL);
@@ -91,11 +59,17 @@ typedef struct BpWebCoreVtbl {
     HRESULT (STDMETHODCALLTYPE *Navigate)(void *, const wchar_t *);
     BpWebProc NavigateToString;
     HRESULT (STDMETHODCALLTYPE *add_NavigationStarting)(void *, BpWebHandler *, BpWebToken *);
-    BpWebProc slots2[21];
+    HRESULT (STDMETHODCALLTYPE *remove_NavigationStarting)(void *, BpWebToken);
+    BpWebProc slots_mid[8];
+    HRESULT (STDMETHODCALLTYPE *add_FrameNavigationStarting)(void *, BpWebHandler *, BpWebToken *);
+    HRESULT (STDMETHODCALLTYPE *remove_FrameNavigationStarting)(void *, BpWebToken);
+    BpWebProc slots_mid2[8];
+    HRESULT (STDMETHODCALLTYPE *AddScriptToExecuteOnDocumentCreated)(void *, const wchar_t *, void *);
+    BpWebProc RemoveScriptToExecuteOnDocumentCreated;
     HRESULT (STDMETHODCALLTYPE *ExecuteScript)(void *, const wchar_t *, void *);
     BpWebProc slots3[14];
     HRESULT (STDMETHODCALLTYPE *add_NewWindowRequested)(void *, BpWebHandler *, BpWebToken *);
-    BpWebProc slots4[13];
+    HRESULT (STDMETHODCALLTYPE *remove_NewWindowRequested)(void *, BpWebToken);
 } BpWebCoreVtbl;
 typedef struct BpWebNavArgsVtbl {
     BpWebUnknownVtbl base;
@@ -109,16 +83,73 @@ typedef struct BpWebNewWindowArgsVtbl {
     HRESULT (STDMETHODCALLTYPE *put_Handled)(void *, BOOL);
 } BpWebNewWindowArgsVtbl;
 
-static HRESULT STDMETHODCALLTYPE bp_web_qi(BpWebIUnknown *This, REFIID riid, void **out) {
-    if (!out) return E_POINTER;
-    const GUID *iid = ((const BpWebHandler *)This)->iid;
-    *out = IsEqualIID(riid, &IID_IUnknown) || (iid && IsEqualIID(riid, iid)) ? (void *)This : NULL;
-    return *out ? S_OK : E_NOINTERFACE;
-}
 static ULONG STDMETHODCALLTYPE bp_web_addref(BpWebIUnknown *This) {
     return (ULONG)InterlockedIncrement(&((BpWebHandler *)This)->refs);
 }
 static ULONG STDMETHODCALLTYPE bp_web_release(BpWebIUnknown *This) {
-    return (ULONG)InterlockedDecrement(&((BpWebHandler *)This)->refs);
+    ULONG n = (ULONG)InterlockedDecrement(&((BpWebHandler *)This)->refs);
+    if (n == 0u) free(This);
+    return n;
+}
+static HRESULT STDMETHODCALLTYPE bp_web_qi(BpWebIUnknown *This, REFIID riid, void **out) {
+    if (!out) return E_POINTER;
+    const GUID *iid = ((const BpWebHandler *)This)->iid;
+    if (IsEqualIID(riid, &IID_IUnknown) || (iid && IsEqualIID(riid, iid))) {
+        *out = This; bp_web_addref(This); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static BpWebHandler *bp_web_handler_new(const void *vtbl, void *owner, const GUID *iid) {
+    BpWebHandler *h = (BpWebHandler *)calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    h->vtbl = vtbl; h->refs = 1; h->owner = owner; h->iid = iid;
+    InitializeSRWLock(&h->lock); return h;
+}
+static void bp_web_handler_detach(BpWebHandler **slot) {
+    if (!slot || !*slot) return;
+    BpWebHandler *h = *slot; *slot = NULL;
+    AcquireSRWLockExclusive(&h->lock); h->owner = NULL; ReleaseSRWLockExclusive(&h->lock);
+    bp_web_release((BpWebIUnknown *)h);
+}
+static bool bp_web_final_path(const wchar_t *path, wchar_t *out, size_t cap) {
+    HANDLE f = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = GetFinalPathNameByHandleW(f, out, (DWORD)cap, FILE_NAME_NORMALIZED);
+    CloseHandle(f);
+    return n > 0 && n < cap;
+}
+static bool bp_web_file_path_from_uri(const wchar_t *uri, wchar_t *out, size_t cap) {
+    if (!uri || _wcsnicmp(uri, L"file:///", 8)) return false;
+    const wchar_t *p = uri + 8, *end = p;
+    while (*end && *end != L'?' && *end != L'#') end++;
+    if (end == p) return false;
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, p, (int)(end - p), NULL, 0, NULL, NULL);
+    if (bytes <= 0) return false;
+    char *enc = (char *)malloc((size_t)bytes + 1u), *dec = (char *)malloc((size_t)bytes + 1u);
+    if (!enc || !dec) { free(enc); free(dec); return false; }
+    WideCharToMultiByte(CP_UTF8, 0, p, (int)(end - p), enc, bytes, NULL, NULL); enc[bytes] = 0;
+    size_t n = 0; bool bad = false;
+    for (int i = 0; enc[i]; i++) {
+        unsigned char c = (unsigned char)enc[i];
+        if (c == '%' && enc[i + 1] && enc[i + 2]) {
+            int hi = (enc[i+1]>='0'&&enc[i+1]<='9')?enc[i+1]-'0':((enc[i+1]|32)>='a'&&(enc[i+1]|32)<='f'?(enc[i+1]|32)-'a'+10:-1);
+            int lo = (enc[i+2]>='0'&&enc[i+2]<='9')?enc[i+2]-'0':((enc[i+2]|32)>='a'&&(enc[i+2]|32)<='f'?(enc[i+2]|32)-'a'+10:-1);
+            if (hi >= 0 && lo >= 0) {
+                unsigned char v = (unsigned char)((hi << 4) | lo);
+                if (v == 0) { bad = true; break; }
+                dec[n++] = v == '\\' ? '/' : (char)v; i += 2; continue;
+            }
+        }
+        dec[n++] = c == '\\' ? '/' : (char)c;
+    }
+    dec[n] = 0;
+    int wide = bad ? 0 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dec, -1, NULL, 0);
+    bool ok = !bad && wide > 0 && (size_t)wide < cap;
+    if (ok) {
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dec, -1, out, wide);
+        for (int i = 0; out[i]; i++) if (out[i] == L'/') out[i] = L'\\';
+    }
+    free(enc); free(dec); return ok;
 }
 #endif

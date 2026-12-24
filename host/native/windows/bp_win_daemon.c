@@ -62,8 +62,8 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
                 daemon->displays[count] = daemon->displays[i];
                 BpWinDisplay *moved = &daemon->displays[count];
                 SetWindowLongPtrW(moved->hwnd, GWLP_USERDATA, (LONG_PTR)moved);
-                if (moved->shader) bp_win_shader_rebind(moved->shader, moved);
-                if (moved->media) bp_win_media_rebind(moved->media, moved);
+                if (moved->shader) bp_win_shader_rebind(moved->shader, moved); if (moved->media) bp_win_media_rebind(moved->media, moved);
+                if (moved->scene) bp_win_scene_rebind(moved->scene, moved); if (moved->web) bp_win_web_rebind(moved->web, moved);
             }
             count++;
         }
@@ -115,7 +115,8 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
              bp_ends_with(lower, target_len, ".mkv") || bp_ends_with(lower, target_len, ".webm"))
         mode = BP_MODE_VIDEO;
     else if (bp_ends_with(lower, target_len, ".bp-scene.json")) mode = BP_MODE_SCENE;
-    else if (bp_ends_with(lower, target_len, ".html") || bp_ends_with(lower, target_len, ".htm")) mode = BP_MODE_WEB;
+    else if (bp_ends_with(lower, target_len, ".html") || bp_ends_with(lower, target_len, ".htm") ||
+             !strncmp(lower, "https://", 8) || !strncmp(lower, "http://", 7)) mode = BP_MODE_WEB;
     else if (bp_ends_with(lower, target_len, ".png") || bp_ends_with(lower, target_len, ".jpg") ||
              bp_ends_with(lower, target_len, ".jpeg") || bp_ends_with(lower, target_len, ".bmp") ||
              bp_ends_with(lower, target_len, ".webp"))
@@ -330,9 +331,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
             else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
             if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || video_drawn)) draw = bp_win_display_present(d);
             if (draw == BP_OK && daemon->mode == BP_MODE_IMAGE) d->image_dirty = false;
-            daemon->render_us += bp_win_now_us() - render_start;
-            daemon->frames++;
-            if (draw == BP_ERR_DEVICE_LOST) { d->device_lost = true; (void)bp_win_daemon_apply(daemon); break; }
+            if (draw == BP_OK) { daemon->render_us += bp_win_now_us() - render_start; daemon->frames++; }
+            else if (draw == BP_ERR_DEVICE_LOST) { d->device_lost = true; (void)bp_win_daemon_apply(daemon); break; }
         }
     }
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);

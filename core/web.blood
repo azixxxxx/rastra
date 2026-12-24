@@ -118,16 +118,31 @@ priv fn validate_https_target(t: str) -> Result<str, str> {
 
 priv fn validate_local_http_target(t: str) -> Result<str, str> {
     let rest = ascii_lower(t[7u64..t.len()].clone())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+        if b == '@' || b == '\\' || b == ' ' || b == '\t' {
+            return .Err("unsafe character in local http web target")
+        }
+    }
+    let auth = rest[0u64..end].clone()
     let prefixes: [str; 2] = ["localhost", "127.0.0.1"]
     for p in prefixes {
-        if rest.starts_with(p.clone()) {
-            let after = p.len()
-            if rest.len() == after { return .Ok(t.clone()) }
-            let next = rest.byte(after)
-            if next == '/' || next == ':' || next == '?' || next == '#' {
-                return .Ok(t.clone())
+        if auth == p { return .Ok(t.clone()) }
+        if auth.starts_with(p.clone()) && auth.len() > p.len() && auth.byte(p.len()) == ':' {
+            let port_str = auth[(p.len() + 1u64)..auth.len()].clone()
+            if port_str.is_empty() || port_str.len() > 5u64 {
+                return .Err("invalid port in local http web target")
             }
-            return .Err("non-local http web target rejected")
+            let pv: u64 = 0u64
+            for k in 0..port_str.len() {
+                let d = port_str.byte(k)
+                if d < '0' || d > '9' { return .Err("invalid port in local http web target") }
+                pv = pv * 10u64 + (d - '0').to_u64()
+            }
+            if pv < 1u64 || pv > 65535u64 { return .Err("invalid port in local http web target") }
+            return .Ok(t.clone())
         }
     }
     .Err("non-local http web target rejected")
@@ -149,7 +164,9 @@ pub fn validate_web_target(target: str) -> Result<str, str> {
     if low.starts_with("http://") {
         return validate_local_http_target(t)
     }
-    if low.starts_with("//") { return .Err("protocol-relative web target rejected") }
+    if low.starts_with("//") || low.starts_with("\\\\") {
+        return .Err("protocol-relative or UNC web target rejected")
+    }
     if low.ends_with(".html") || low.ends_with(".htm") {
         if t.contains("://") { return .Err("scheme-like local web target rejected") }
         if t.contains(":") && !is_windows_drive_path(t) {

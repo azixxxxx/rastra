@@ -4,7 +4,8 @@
 static bool bp_json_web_target(const char *target) {
     size_t n = strlen(target);
     return (n >= 5 && !_stricmp(target + n - 5, ".html")) ||
-        (n >= 4 && !_stricmp(target + n - 4, ".htm"));
+        (n >= 4 && !_stricmp(target + n - 4, ".htm")) ||
+        !_strnicmp(target, "https://", 8) || !_strnicmp(target, "http://", 7);
 }
 
 static BpErr bp_json_response(BpErr err, uint64_t id, const char *data, uint8_t *out, size_t cap, size_t *len) {
@@ -148,9 +149,14 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         char props[65537] = "";
         bool has_props = bp_json_string(json, "props_json", props, sizeof(props));
         if (has_props) {
-            free(params); params = NULL; p_found = true; p_invalid = false; params_len = strlen(props);
-            params = (uint8_t *)malloc(params_len + 1u);
-            if (params) memcpy(params, props, params_len + 1u); else result = BP_ERR_INTERNAL;
+            const char *s = props; while (isspace((unsigned char)*s)) s++;
+            size_t sl = strlen(s); while (sl && isspace((unsigned char)s[sl - 1u])) sl--;
+            if (sl < 2u || s[0] != '{' || s[sl - 1u] != '}') { result = BP_ERR_INVALID_ARG; }
+            else {
+                free(params); params = NULL; p_found = true; p_invalid = false; params_len = sl;
+                params = (uint8_t *)malloc(params_len + 1u);
+                if (params) { memcpy(params, s, params_len); params[params_len] = 0; } else result = BP_ERR_INTERNAL;
+            }
         }
         char *new_fx_source = NULL; size_t new_fx_len = 0, new_fx_params_len = 0; uint8_t *new_fx_params = NULL; bool has_fx = false;
         BpErr fx_err = p_invalid ? BP_ERR_INVALID_ARG :

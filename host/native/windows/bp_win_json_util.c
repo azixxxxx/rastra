@@ -143,7 +143,7 @@ static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out
     while (isspace((unsigned char)*p)) p++;
     if (*p == ']') return NULL;
     size_t count = 0, cap = 256;
-    uint8_t *bytes = (uint8_t *)malloc(cap);
+    uint8_t *bytes = (uint8_t *)malloc(cap + 1u);
     if (!bytes) { *invalid = true; return NULL; }
     for (;;) {
         while (isspace((unsigned char)*p)) p++;
@@ -155,7 +155,7 @@ static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out
         if (count == cap) {
             if (cap >= 65536u) { free(bytes); *invalid = true; return NULL; }
             cap *= 2u;
-            uint8_t *grown = (uint8_t *)realloc(bytes, cap);
+            uint8_t *grown = (uint8_t *)realloc(bytes, cap + 1u);
             if (!grown) { free(bytes); *invalid = true; return NULL; }
             bytes = grown;
         }
@@ -165,6 +165,7 @@ static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out
         if (*p == ',') p++;
         else if (*p != ']') { free(bytes); *invalid = true; return NULL; }
     }
+    bytes[count] = 0;
     *out_len = count;
     return bytes;
 }

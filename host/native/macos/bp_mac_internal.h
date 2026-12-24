@@ -165,6 +165,7 @@ void bp_mac_web_set_paused(WKWebView *web, bool paused);
 @property (nonatomic, strong) AVPlayerLooper *looper;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) id<WKNavigationDelegate, WKUIDelegate> webDelegate;
 @property (nonatomic, strong) CALayer *imageLayer;
 @property (nonatomic, strong) NSTimer *displayLink;
 @property (nonatomic, strong) CAMetalLayer *metalLayer;

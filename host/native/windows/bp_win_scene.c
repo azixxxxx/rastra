@@ -33,8 +33,9 @@ typedef struct { float x, y, u, v; } BpSceneVertex;
 typedef struct { float rect[4]; float color[4]; float pad[4]; } BpSceneCb;
 
 static bool bp_scene_file(const char *s) {
+    if (!s) return false;
     size_t n = strlen(s);
-    if (!s || strncmp(s, "layer_", 6) || n < 11 || strcmp(s + n - 4, ".png")) return false;
+    if (strncmp(s, "layer_", 6) || n < 11 || strcmp(s + n - 4, ".png")) return false;
     for (size_t i = 6; i < n - 4; i++) if (s[i] < '0' || s[i] > '9') return false;
     return true;
 }
@@ -64,27 +65,30 @@ static bool bp_scene_vec(const char *json, const char *key, float *v, int n) {
     return *p == ']';
 }
 
-static const char *bp_scene_next(const char *p) {
-    int depth = 1; bool q = false;
-    for (; *p; p++) {
-        if (*p == '"') { q = !q; continue; }
-        if (q) continue;
-        if (*p == '{' || *p == '[') depth++;
-        if (*p == '}' || *p == ']') depth--;
-        if (!depth && *p == ',') return p + 1;
-    }
-    return p;
+static bool bp_scene_final(const wchar_t *p, wchar_t *out, size_t cap) {
+    HANDLE f = CreateFileW(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = GetFinalPathNameByHandleW(f, out, (DWORD)cap, FILE_NAME_NORMALIZED);
+    CloseHandle(f);
+    return n > 0 && n < cap;
 }
 
-static BpErr bp_scene_layer(BpWinDisplay *d, const char *dir, const char *obj, uint64_t *total, BpSceneLayer *l) {
+static BpErr bp_scene_layer(BpWinDisplay *d, const char *dir, const wchar_t *dir_final, const char *obj, uint64_t *total, BpSceneLayer *l) {
     char name[128] = "";
     if (!bp_json_string(obj, "file", name, sizeof(name)) || !bp_scene_file(name)) return BP_ERR_INVALID_ARG;
     size_t dn = strlen(dir), nn = strlen(name);
     char *path = (char *)malloc(dn + nn + 2u);
     if (!path) return BP_ERR_INTERNAL;
     memcpy(path, dir, dn); path[dn] = '\\'; memcpy(path + dn + 1u, name, nn + 1u);
+    wchar_t *wpath = bp_win_utf8_to_wide(path);
+    wchar_t pfinal[BP_WIN_MAX_PATH];
+    bool inside = wpath && bp_scene_final(wpath, pfinal, BP_WIN_MAX_PATH);
+    free(wpath);
+    size_t dfn = wcslen(dir_final);
+    if (!inside || _wcsnicmp(pfinal, dir_final, dfn) != 0 || pfinal[dfn] != L'\\') { free(path); return BP_ERR_INVALID_ARG; }
     uint8_t *rgba = NULL; int32_t w = 0, h = 0;
-    BpErr err = bp_win_load_image_rgba(path, &rgba, &w, &h);
+    BpErr err = bp_win_load_image_rgba_bounded(path, BP_SCENE_MAX_BYTES - *total, &rgba, &w, &h);
     free(path);
     if (err != BP_OK) return err;
     uint64_t bytes = (uint64_t)w * (uint64_t)h * 4u;
@@ -107,9 +111,12 @@ static BpErr bp_scene_layer(BpWinDisplay *d, const char *dir, const char *obj, u
     HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &td, &init, &l->tex);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device,
         (ID3D11Resource *)l->tex, NULL, &l->srv);
+    if (FAILED(hr) && l->tex) { ID3D11Texture2D_Release(l->tex); l->tex = NULL; }
     free(rgba);
     return SUCCEEDED(hr) ? BP_OK : BP_ERR_IO;
 }
+
+void bp_win_scene_rebind(BpWinSceneRenderer *r, BpWinDisplay *d) { if (r) r->display = d; }
 
 void bp_win_scene_destroy(BpWinSceneRenderer *r) {
     if (!r) return;
@@ -176,6 +183,8 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     wchar_t *slash = (bs && fwd_slash) ? (bs > fwd_slash ? bs : fwd_slash) : (bs ? bs : fwd_slash);
     if (!slash) { free(wide); return BP_ERR_INVALID_ARG; }
     *slash = 0;
+    wchar_t dir_final[BP_WIN_MAX_PATH];
+    if (!bp_scene_final(wide, dir_final, BP_WIN_MAX_PATH)) { free(wide); return BP_ERR_NOT_FOUND; }
     int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
     char *dir = (char *)malloc((size_t)n);
     if (!dir) { free(wide); return BP_ERR_INTERNAL; }
@@ -199,8 +208,9 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     float v[4] = {0}; if (bp_scene_vec(json, "clear", v, 3)) { for (int ci = 0; ci < 3; ci++) r->clear[ci] = fmaxf(0.0f, fminf(1.0f, v[ci])); }
     if (bp_scene_vec(json, "ortho", v, 2) && v[0] > 0 && v[1] > 0) { r->ow = v[0]; r->oh = v[1]; }
     bp_json_bool(json, "parallax_enabled", &r->parallax); bp_scene_num(json, "parallax_amount", &r->amount);
-    const char *layers = strstr(json, "\"layers\"");
-    const char *p = layers ? strchr(layers, '[') : NULL;
+    const char *layers = bp_json_value(json, "layers");
+    const char *p = layers; while (p && isspace((unsigned char)*p)) p++;
+    if (p && *p != '[') p = NULL;
     uint64_t total = 0; BpErr err = BP_OK;
     if (p) {
         p++;
@@ -211,16 +221,17 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
             if (*p++ != '{') { err = BP_ERR_INVALID_ARG; break; }
             const char *end = p; int depth = 1; bool quote = false;
             for (; *end && depth; end++) {
-                if (*end == '"') quote = !quote;
-                else if (!quote && *end == '{') depth++;
-                else if (!quote && *end == '}') depth--;
+                if (quote) { if (*end == '\\' && end[1]) end++; else if (*end == '"') quote = false; }
+                else if (*end == '"') quote = true;
+                else if (*end == '{') depth++;
+                else if (*end == '}') depth--;
             }
             if (depth) { err = BP_ERR_INVALID_ARG; break; }
             size_t len = (size_t)(end - p - 1);
             char *obj = (char *)malloc(len + 3u);
             if (!obj) { err = BP_ERR_INTERNAL; break; }
             obj[0] = '{'; memcpy(obj + 1, p, len); obj[len + 1] = '}'; obj[len + 2] = 0;
-            err = bp_scene_layer(d, dir, obj, &total, &r->layers[r->count]);
+            err = bp_scene_layer(d, dir, dir_final, obj, &total, &r->layers[r->count]);
             free(obj);
             if (err != BP_OK) break;
             r->count++;
@@ -240,6 +251,7 @@ BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
     if (!r || !r->display) return BP_ERR_INVALID_ARG;
     BpWinDisplay *d = r->display;
     bool active = d->fx && bp_win_fx_is_active(d->fx);
+    if (active) { BpErr fe = bp_win_fx_ensure_rt(d); if (fe != BP_OK) return fe; }
     ID3D11RenderTargetView *target = active ? d->fx_rt : d->rtv;
     if (!target) return BP_ERR_INVALID_ARG;
     float clear[4] = { r->clear[0], r->clear[1], r->clear[2], 1 };
