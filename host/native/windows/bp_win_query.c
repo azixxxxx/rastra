@@ -40,6 +40,10 @@ const char *bp_win_err_code(BpErr err) {
     case BP_ERR_DEVICE_LOST: return "BP_ERR_DEVICE_LOST";
     case BP_ERR_IPC_BUSY: return "BP_ERR_IPC_BUSY";
     case BP_ERR_IPC_DISCONNECT: return "BP_ERR_IPC_DISCONNECT";
+    case BP_ERR_CANCELLED: return "BP_ERR_CANCELLED";
+    case BP_ERR_TOO_LARGE: return "BP_ERR_TOO_LARGE";
+    case BP_ERR_TIMEOUT: return "BP_ERR_TIMEOUT";
+    case BP_ERR_INTEGRITY: return "BP_ERR_INTEGRITY";
     default: return "BP_ERR_INTERNAL";
     }
 }
@@ -226,7 +230,8 @@ void bp_win_collect_monitors(BpWinMonitorList *out) {
 
 uint64_t bp_host_caps(void) {
     uint64_t caps = BP_CAP_LIVE_SHADERS | BP_CAP_VIDEO_LOOP | BP_CAP_GPU_COMPOSITOR |
-           BP_CAP_IPC_NATIVE | BP_CAP_OFFSCREEN_GPU;
+           BP_CAP_IPC_NATIVE | BP_CAP_OFFSCREEN_GPU | BP_CAP_PREVIEW_RGBA |
+           BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM | BP_CAP_FILE_DIALOG | BP_CAP_TRAY | BP_CAP_TRANSITION;
     if (bp_win_web_available()) caps |= BP_CAP_WEBVIEW;
     return caps;
 }
