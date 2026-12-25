@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bp-core",
+    "crates/bp-host",
+    "crates/bp-app",
+    # Ready for Mega-Branch 3 & 4 integration:
+    # "crates/bp-ui",
+    # "crates/bp-catalog",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "LicenseRef-MITNC-1.0"
+authors = ["Azim Sukhanov"]
+repository = "https://github.com/azimsukhanov/bloodpaper"
+
+[workspace.dependencies]
+bp-core = { path = "crates/bp-core" }
+bp-host = { path = "crates/bp-host" }
+cc = "1.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lz4_flex = { version = "0.11", default-features = false }
+naga = { version = "24", default-features = false, features = ["wgsl-in", "msl-out", "hlsl-out"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
