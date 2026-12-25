@@ -5,7 +5,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 cd "$repo_root"
 
-VERSION="${BP_VERSION:-${1:-1.0.0-rc1}}"
+VERSION="${BP_VERSION:-${BLOODPAPER_VERSION:-${1:-1.0.0-rc1}}}"
 BUILD_VERSION="${BP_BUILD_VERSION:-1.0.0}"
 export COPYFILE_DISABLE=1
 

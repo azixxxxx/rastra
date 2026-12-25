@@ -1,25 +1,29 @@
 # Content Sources & Caching
 
-> **Status: Locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md) (MITNC-1.0, open high-quality sources only).**
+> **Status: Locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md) and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md) (MITNC-1.0, open high-quality sources only).**
 
-## Supported Open Sources
+## Supported Sources (`v1.0.0-rc1`)
 
-Bloodpaper aims to give users instant access to **open, permissive, ultra-high-resolution (4K-8K) imagery and looping video** to pair with Bloodpaper's real-time GPU Effects Studio:
+Bloodpaper ships with a built-in curated offline catalog (`core/catalog.blood`, 12 entries) plus local folder/Workshop scanning and direct `import <dir>` CLI support:
 
-| Source | How It Integrates | Footprint | Licensing / Technical Notes |
+| Source | How It Integrates | Status | Licensing / Technical Notes |
 |---|---|---|---|
-| **NASA SVS / Webb / Hubble** | Curated open JSON catalog pointing directly to official Public Domain 4K-8K images and loops | 5-150 MB per asset | Public Domain (US gov works, check individual credit notices for partner agencies). |
-| **Wikimedia Commons Featured Pictures** | Curated static GitHub JSON index with direct URLs and license tags | 2-20 MB per image | CC0 / Public Domain / CC BY / CC BY-SA (preserve attribution metadata in `index.json`). |
-| **Unsplash / Wallhaven / Pexels / Pixabay** | Open feeds via user-supplied API keys or curated static permissive GitHub JSON manifest (no baked secret keys in binary) | 2-100 MB per asset | Follow each source's API attribution terms; never embed private API keys in the distributed binary. |
-| **Open WGSL / ISF Shader Packs** | 12 built-in shaders (`pkg/shader`) + MIT/CC0 community packs & `core/importers.blood` `(planned v0.5)` for ISF and permissive shaders | 2-10 KB per shader | **Do NOT bundle `CC BY-NC-SA` Shadertoy shaders** inside the repository; user-side local import only. |
-| **User Local Files & Steam Workshop (`431960`)** | Local `.mp4`/`.mov`/`.png`/`.jpg`/`.wgsl`/`.pkg`/`.tex` + `libraryfolders.vdf` scanner (or user's own `steamcmd` login) | User-managed | Never redistribute third-party `.pkg` files. Basic 2D layers/`.tex` supported; no `SceneScript`/QuickJS. |
-| **Apple Aerial (macOS local cache)** | Reference locally cached macOS 14+ `.mov` assets in `/Library/Application Support/com.apple.idleassetsd/Customer/` without copying | 0 MB extra disk | Copyrighted Apple media; local macOS reference only, never bundled or redistributed. |
+| **NASA SVS / Webb / Hubble** | 5 curated entries in `core/catalog.blood` (`https://` allowlisted hosts) | Shipped (`v1.0.0-rc1`) | Public Domain / `US-PD` (US gov works; preserve partner credits). |
+| **Wikimedia Commons Featured Pictures** | 5 curated entries in `core/catalog.blood` with license & attribution fields | Shipped (`v1.0.0-rc1`) | `CC0-1.0` / `CC-BY-4.0` (preserve attribution metadata). |
+| **Built-in Open WGSL Shaders** | 12 built-in shaders (`pkg/shader`) + 2 catalog shader entries (`builtin://`) | Shipped (`v1.0.0-rc1`) | `MIT`. Never bundle `CC BY-NC-SA` Shadertoy shaders inside the repository. |
+| **User Local Files & Steam Workshop (`431960`)** | Local `.mp4`/`.mov`/`.png`/`.jpg`/`.wgsl`/`.pkg`/`.tex`/`.json` + `libraryfolders.vdf` scanner + `bloodpaper import <dir>` | Shipped (`v1.0.0-rc1`) | Never redistribute third-party `.pkg` files. Basic 2D layers/`.tex` supported; no `SceneScript`/QuickJS. |
+| **External feeds (Unsplash / Wallhaven / Pexels / Pixabay)** | Optional user-supplied API keys or static permissive manifests | `(post-v1.0)` | Follow each source's API attribution terms; never embed private API keys in the binary. |
+| **ISF / Shadertoy importers (`core/importers.blood`)** | User-side local import adapters | `(post-v1.0)` | Local import only; no bundled `CC BY-NC-SA` assets. |
+| **Apple Aerial (macOS local cache)** | Reference locally cached macOS 14+ `.mov` assets without copying | `(post-v1.0)` | Copyrighted Apple media; local reference only, never redistributed. |
 
-## Disk LRU Cache Design `(planned v0.5)`
+### Strict License & Host Whitelists (`core/catalog.blood`)
 
-- **Paths**:
-  - macOS: `~/Library/Caches/Bloodpaper/` (config/state in `~/Library/Application Support/Bloodpaper/`).
-  - Windows: `%LOCALAPPDATA%\Bloodpaper\cache\` (config in `%APPDATA%\Bloodpaper\`).
-  - Linux: `~/.cache/bloodpaper/` (config in `~/.config/bloodpaper/`).
-- **Subdirectories**: `thumbs/` (256x144 PNG/JPEG, `<= 40 KiB`), `pso/` (compiled `MTLBinaryArchive` / DXBC keyed by `sh.key`), `downloads/` (content-addressed media), `index.json` (content hash, source URL, **license & attribution**, byte size, `atime`).
-- **Quota & eviction**: default 2 GiB (configurable 0.5-20 GiB), evict oldest `atime` entries on write, never evict active wallpaper. Expose `bloodpaper cache gc` CLI command.
+- `is_license_allowed` allows only: `Public Domain`, `US-PD`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0`. All `CC BY-NC-SA`, `NC`, `ND`, proprietary, unknown, or empty tags are rejected.
+- `is_open_host_allowed` restricts catalog URLs to `builtin://` (no slashes/traversal) or `https://` on official NASA/STScI/ESA Hubble/Wikimedia Commons hosts (rejects control bytes, userinfo `@`, backslashes, and spaces).
+
+## Caching
+
+- **Shipped (`v1.0.0-rc1`)**:
+  - macOS: `~/Library/Caches/Bloodpaper/thumbs/` (async GUI thumbnails), `pso/` (`MTLBinaryArchive`); config in `~/Library/Application Support/Bloodpaper/`.
+  - Windows: `%LOCALAPPDATA%\Bloodpaper\thumbs\`, `shader-cache\` (DXBC); config in `%APPDATA%\Bloodpaper\`.
+- **Optional downloader & LRU `cache gc` `(post-v1.0)`**: pinned SHA-256 verification for remote catalog downloads, configurable 0.5–20 GiB quota (default 2 GiB), `index.json` tracking content hash, license, attribution, size, and `atime`.

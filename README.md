@@ -2,38 +2,54 @@
 
 # Bloodpaper
 
-Source-available (**MITNC-1.0**), ultra-lightweight live wallpaper engine written in **Blood** (`v0.0.19`, `anomalyco/blood`), targeting strict feature parity on **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
+Source-available (**MITNC-1.0**), lightweight live wallpaper engine written in **Blood** (`v0.0.19`, `anomalyco/blood`), with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
-Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome).
+Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome). Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding are out of scope for `v1.0`.
 
-## Vision & Planned Roadmap
+## Features in `v1.0.0-rc1`
 
-- **ASCII Magic-style real-time GPU Effects Studio (`v0.4`)**: stackable WGSL -> MSL / HLSL SM 5.0 effects running over any 4K/8K image, looping 4K video, or procedural shader - ASCII character grid, Braille/LED matrix, Halftone/CMYK dots, Bayer/blue-noise dithering, retro palettes (`1-bit Mono`, `Game Boy`, `CGA`, `C64`, `PICO-8`), Pixel/Cross-hatch, CRT curvature & scanlines, chromatic aberration, bloom, film grain, vignette, and glitch.
-- **Open ultra-HD content sources (`v0.5`)**: curated open catalogs and loaders for Public Domain / permissive high-resolution media (NASA SVS / Webb / Hubble, Wikimedia Commons Featured Pictures, open/user-key Unsplash / Wallhaven / Pexels / Pixabay feeds, MIT/CC0 WGSL/ISF shader packs) plus your own local files and local Steam Workshop (`431960`) folders.
-- **Basic Wallpaper Engine compatibility**: `.pkg` (`PKGV0001`/`PKGV0002`), `.tex` (`TEXV0005`, LZ4, DXT1/3/5, MP4), `project.json`, `scene.json`, and 2D layer compositing. Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding are out of scope for `v1.0`.
-- **Open distribution only (`v0.6`)**: GitHub Releases (`DMG`/`.tar.gz`/`.zip` + `SHA256SUMS.txt`), Homebrew Cask (macOS), and WinGet / Scoop (Windows 11). No Mac App Store and no paid code-signing certificates.
+- **Pure-Blood core (`bloodpaper.core`)** — zero FFI, unit-tested:
+  - `.pkg` (`PKGV0001` / `PKGV0002`) zero-copy index parser, lookup, builder, and traversal-safe extractor.
+  - `.tex` (`TEXV0005` / `TEXI0001` / `TEXB0001..0004`) parser with `lz4` decompression, `RGBA8888`, `RG88`, `R8`, `DXT1`, `DXT3`, `DXT5` decoders, embedded image / MP4 detection, and 256 MiB preflight memory budget.
+  - Tolerant `project.json` and `scene.json` parsers, Steam Workshop (`431960` via `libraryfolders.vdf`) & local folder scanner, `WallpaperConfig` JSON with stable `display_id` migration, pause policy, and the `bp-ipc v1` NDJSON schema.
+  - All 12 built-in curated WGSL shaders from `pkg/shader` (`aurora`, `chromatic_glass`, `dithering`, `god_rays`, `grain_gradient`, `halftone`, `liquid_metal`, `mesh_gradient`, `noise_warp`, `plasma`, `starfield`, `voronoi`) compiled to MSL 3.x (macOS) and HLSL SM 5.0 (`core/shader_hlsl.blood`, Windows 11).
+- **Real-time ASCII Magic GPU Effects Studio (`core/effects.blood`)**:
+  - Stackable GPU post-processing over shaders, images, looping video, and 2D parallax scenes on both Metal and D3D11.
+  - Core stylization modes: `none`, `ascii`, `halftone`, `bayer_dither` (`dither`), and `retro_quantize` (`quantize`).
+  - Retro palettes: `original`, `1bit` (`mono`), `gameboy` (`gb`), `cga`, and `pico8`.
+  - Post-processing controls: `density`, `scale`, `bayer_size`, `crt`, `chromatic`, `grain`, `color_mix`, `contrast`, RGB tint, and live A/B split wipe (`split_enabled` / `split_pos`).
+- **2D Parallax Scenes (`core/scene.blood`, `bp_mac_scene.m`, `bp_win_scene.c`)**:
+  - Parses Wallpaper Engine `.pkg` archives and loose `scene.json` / `.bp-scene.json` v1 bundles with `SCENE_MAX_LAYERS = 64` and `256 MiB` cumulative texture caps enforced pre-decode.
+  - Normal and additive layer blending with shared parallax math across CPU, Metal, and D3D11, plus live FX chaining.
+- **Hardened WebView Sandbox (`core/web.blood`, `bp_mac_web.m`, `bp_win_web.c`)**:
+  - `sanitize_web_props_json` (64 KiB JSON object cap), `escape_json_for_js_string`, and strict `validate_web_target` (blocks `javascript:`, `data:`, `file://`, credential tricks, UNC/rooted paths).
+  - macOS `WKWebView` with non-persistent store and exact `(scheme, host, port)` + `realpath` root containment.
+  - Windows 11 zero-external-DLL pure-C WebView2 COM loader (`EmbeddedBrowserWebView.dll`) on a dedicated STA thread with `FrameNavigationStarting` and `GetFinalPathNameByHandleW` containment.
+- **Curated Open 4K/8K Catalog (`core/catalog.blood`)**:
+  - 12 offline curated entries (NASA JWST/Hubble/SVS, Wikimedia Commons Featured Pictures, MIT shaders) filtered by a strict permissive license whitelist (`Public Domain`, `US-PD`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0`; zero `CC BY-NC-SA` / `NC` / `ND`).
+- **Floating Studio Control Center (`bloodpaper.app`, `pkg/ui`)**:
+  - Sharp `0px` Bauhaus geometry with morning-dew liquid glass (`docs/DESIGN.md`) and 5 switchable themes: `01 TWILIGHT SLATE`, `02 MORNING MIST`, `03 LIMESTONE BRAUN`, `04 BLUEPRINT FOG`, `05 CELADON SAGE` (plus `AUTO ADAPT TO WALLPAPER`).
+  - Three floating views: **STUDIO** (live preview canvas, Swiss index, FX slab with `ASCII`, `HALFTONE`, `DITHER`, `QUANTIZE`, `CRT`, `GRAIN` selectors), **LIBRARY** (4-column masonry wall with `ALL`, `OPEN 4K`, `WORKSHOP`, `LOCAL`, `SHADERS`, `VIDEO`, `IMAGES`, `SCENES` filter blade, search, and import), and **DISPLAYS** (monitor topology wireframe, target/fit/render-scale/FPS/pause toggles, theme switcher).
+  - Bounded asynchronous disk-cached thumbnails and `open:shader-*-builtin` alias resolution for live `set_params` / `update_params` IPC updates.
+- **Native Hosts (`bloodpaper.host`, `BP_HOST_ABI_VERSION == 2u`)**:
+  - **macOS 15+ `arm64` (`native/macos/bp_mac_*.m`)**: persistent daemon, `flock` + `0600` Unix socket IPC (`LOCAL_PEERCRED`), `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `AVQueuePlayer`/`AVPlayerLooper` video, `CAMetalDisplayLink` shaders (`maximumDrawableCount = 2`, `MTLBinaryArchive` PSO cache), Metal FX & scene compositor, hardened `WKWebView`, event-driven pause policies (`caps = 127`).
+  - **Windows 11 `x86_64` (`native/windows/bp_win_*.c`)**: supervisor HWND + `TaskbarCreated` Explorer-restart resilience, dual-mode `24H2+` `Progman` / pre-`24H2` `WorkerW`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx` looping video, D3D11 + inbox `d3dcompiler_47.dll` HLSL SM 5.0 shaders with DXBC disk cache, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL), zero-DLL WebView2, zero external DLLs (`caps = 111`).
 
-See [docs/wiki/README.md](docs/wiki/README.md) and [docs/adr/0004-product-vision-ascii-magic-effects-and-open-sources.md](docs/adr/0004-product-vision-ascii-magic-effects-and-open-sources.md) for the full architecture, roadmap, and engineering budgets.
+## Performance Summary (`v1.0.0-rc1` Measured G5)
 
-## Features in `v0.1.0`
+Detailed platform breakdowns, historical baselines (`v0.1.0`–`v0.2.0`), and gate definitions live in [docs/wiki/performance-and-qa.md](docs/wiki/performance-and-qa.md).
 
-- **Pure-Blood core (`bloodpaper.core`)** - zero FFI, unit-tested:
-  - `.pkg` (`PKGV0001` / `PKGV0002`) parser, lookup, builder, and traversal-safe extractor.
-  - `.tex` (`TEXV0005` / `TEXI0001` / `TEXB0001..0004`) parser with `lz4` decompression, `RGBA8888`, `RG88`, `R8`, `DXT1`, `DXT3`, `DXT5` decoders, and embedded image / MP4 detection.
-  - Tolerant `project.json` and `scene.json` parsers, Steam Workshop (`431960`) & local folder scanner, `WallpaperConfig` JSON with stable `display_id` migration, pause policy, `composite_scene_rgba`, and the `bp-ipc v1` NDJSON schema.
-  - All 12 curated WGSL/Metal shaders from `pkg/shader` (`aurora`, `chromatic_glass`, `dithering`, `god_rays`, `grain_gradient`, `halftone`, `liquid_metal`, `mesh_gradient`, `noise_warp`, `plasma`, `starfield`, `voronoi`).
-- **Native host (`bloodpaper.host`)**:
-  - **macOS (`native/macos/bp_mac_*.m`)**: persistent daemon, secure Unix-socket IPC, `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, per-monitor `AVQueuePlayer`/`AVPlayerLooper`, `CAMetalDisplayLink` live shaders with two drawables and binary PSO cache, safe `WKWebView`, offscreen Metal PNG, and event-driven pause policies.
-  - **Windows 11 (`native/windows/bp_win_*.c`)**: dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-24H2 `WorkerW` fallback, DirectComposition + `IMFMediaEngineEx` looping video, D3D11 + inbox `d3dcompiler_47.dll` HLSL SM 5.0 shaders with DXBC disk cache, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL), zero external DLLs ([ADR-0002](docs/adr/0002-windows-directcomposition-and-media-engine.md), [ADR-0003](docs/adr/0003-blood-hlsl-emitter-for-windows-shaders.md), [ADR-0005](docs/adr/0005-daemon-ipc-and-resilience.md)).
-- **Native GPU Control Center & CLI (`bloodpaper.app`)**:
-  - Dark-mode desktop Control Center (`pkg/ui` + `ui.kit` + CoreText/DirectWrite via `w.step_host`) with bounded asynchronous disk-cached thumbnails, stable display targeting, render-scale/FPS controls, capability-driven controls, pause switches, and IPC daemon launch/stop.
-  - CLI for listing shaders/monitors, scanning folders, inspecting/unpacking `.pkg` & `.tex`, playing wallpapers, daemon/status/metrics/pause/stop control, and GPU/CPU smoke rendering.
-
-## Measured Baseline (`v0.1.0`, macOS arm64, 2560x1440)
-
-- Binary size (`./dist/bloodpaper`): **3.3 MB** (dev `.blood/` cache 294 MB, not shipped).
-- Live Metal shader daemon (`aurora`, 60 fps): **43.6 MiB RSS** / **118.2 MiB peak footprint**.
-- Native Control Center GUI (`1080x700@2x`): **60.2 MiB RSS** / **140.0 MiB peak footprint** (0 MB when closed).
+| Metric | Budget | macOS 15+ (`arm64`, `2560x1440`) | Windows 11 (`x86_64`, `2880x1800`) |
+|---|---:|---:|---:|
+| Binary size | `<= 6 MB` | `3.90 MiB` (`4,091,863` B) | `4.01 MiB` (`4,199,936` B) |
+| Shader daemon RSS (`aurora`, `render_scale=0.75`) | `<= 35-45 MiB` (Mac) / `<= 65 MiB` (Win) | `42.84 MiB` (warm) / `43.05 MiB` (cold) | `55.56 MiB` WS (`56.57 MiB` IPC RSS) |
+| Shader daemon peak footprint (`render_scale=0.75`) | `<= 100 MiB` | `98.45 MiB` (`79.56 MiB` at `0.50`) | `67.03 MiB` PeakWS (`61.33 MiB` at `0.50`) |
+| GPU frame time (`aurora`, `render_scale=0.75`) | `<= 4.0 ms` | `2.87 ms` (`2,868 us` warm) | `0.218 ms` submit (`6.44 ms` incl. 60 Hz VSync wait) |
+| Daemon CPU paused | `<= 0.5%` | `0.00–0.50%` | `0.000%` (`0` frames) |
+| Warm shader switch latency | `<= 100 ms` | `40 ms` (`61 ms` cold PSO) | `1 ms` (`58 ms` cold DXBC) |
+| GUI headless GPU submit p50 | `<= 2.0 ms` | `0.06 ms` (`~56 us` Metal) | `0.05–0.07 ms` (`52–73 us` D3D12) |
+| Live GUI peak footprint (`Studio` / `Displays`) | `pkg/ui` floor `~137 MB` | `157 MB` / `137 MB` (`-8/-9 MB` vs baseline) | `71.45 MiB` Scene+ASCII WS |
+| 2D Scene + ASCII FX daemon RSS | `<= 100 MiB` | `67.7 MiB` (`5 ms` switch) | `71.45 MiB` WS (`234 us`/f, `4 ms` switch) |
 
 ## Architecture
 
@@ -43,41 +59,69 @@ bloodpaper/
 ├── HANDOFF.md                # Rolling session handoff snapshot
 ├── LICENSE                   # MITNC-1.0 (LicenseRef-MITNC-1.0)
 ├── workspace.blood           # Blood 0.0.19 workspace manifest
-├── package.lock              # Locked official Blood packages (lz4, shader, image, ui)
-├── core/                     # Pure-Blood zero-FFI parsers, decoders, catalog, config
-├── host/                     # WallpaperHost service + macOS/Windows native shims
-├── app/                      # CLI and native pkg/ui Control Center
-├── docs/                     # Project wiki (8 pages) and ADRs (0001..0005)
-└── scripts/                  # build-macos.sh, build-windows.ps1
+├── package.lock              # Locked official Blood packages (lz4, shader, image, ui, abi)
+├── core/                     # Pure-Blood zero-FFI parsers, FX, HLSL emitter, scenes, web, catalog
+├── host/                     # WallpaperHost service + macOS/Windows native shims (<= 350 LOC/file)
+├── app/                      # CLI and floating 0px Bauhaus pkg/ui Control Center
+├── docs/                     # Design system, wiki (9 pages), and ADRs (0001..0007)
+├── packaging/                # Homebrew Cask, WinGet 1.6.0, and Scoop manifests
+├── scripts/                  # blood wrappers, build-*, package-*, windows-smoke.ps1
+└── .github/workflows/        # ci.yml (G0-G4) and release.yml (tag/dispatch releases)
 ```
 
-## Build & Install
+## Install & Verification (Open Distribution Only)
+
+Bloodpaper ships exclusively through open channels without Mac App Store or paid code-signing certificates.
+
+- **GitHub Releases**: download `.dmg` / `.tar.gz` (macOS `arm64`), `.zip` (Windows 11 `x64`), and unified `SHA256SUMS.txt`.
+- **Homebrew Cask (macOS)**: `packaging/homebrew/bloodpaper.rb`
+- **WinGet (Windows 11)**: `packaging/winget/`
+- **Scoop (Windows 11)**: `packaging/scoop/bloodpaper.json`
+
+Verify checksums before launching:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt   # macOS
+sha256sum -c SHA256SUMS.txt       # Linux
+```
+
+```powershell
+Get-FileHash .\bloodpaper-*-windows-x64.zip -Algorithm SHA256
+```
+
+- **macOS (ad-hoc signed, not notarized)**: if Gatekeeper blocks the downloaded app, clear quarantine after verifying `SHA256SUMS.txt`:
+  ```sh
+  xattr -d com.apple.quarantine /Applications/Bloodpaper.app
+  ```
+- **Windows 11 (unsigned)**: verify the ZIP SHA-256 against `SHA256SUMS.txt` before proceeding past Microsoft Defender SmartScreen.
+
+## Build From Source
 
 ### macOS 15+ (Apple Silicon `arm64`)
 
-Install Blood `v0.0.19`:
+Install pinned Blood `v0.0.19`:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
+echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
 sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Verify and build through the portable wrapper (see [reproducible fetches](docs/wiki/reproducible-builds.md)):
+Verify and build through the portable wrapper (see [reproducible builds](docs/wiki/reproducible-builds.md)):
 
 ```sh
 ./scripts/blood pkg fetch
 ./scripts/blood check --all-errors
 ./scripts/blood test --all-errors
+./scripts/blood lint --json
 ./scripts/build-macos.sh            # outputs ./dist/bloodpaper
 ./scripts/build-macos.sh --bundle   # outputs ./dist/Bloodpaper.app
 ```
 
-> **Unsigned / ad-hoc builds**: release builds use open distribution without paid Apple Developer ID notarization. If Gatekeeper blocks a downloaded binary, run `xattr -d com.apple.quarantine /Applications/Bloodpaper.app` after verifying `SHA256SUMS.txt`.
+### Windows 11 `22H2/24H2+` (`x86_64`)
 
-### Windows 11 `22H2/24H2+` (`x86_64`, Experimental)
-
-Blood's Windows target is marked experimental in `0.x`. Requires PowerShell 7, Clang 16+, `lld-link.exe`, MSVC Build Tools, and Windows 10/11 SDK (see [Blood Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md)).
+Requires PowerShell 7, Clang 16+, `lld-link.exe`, MSVC Build Tools, and Windows 10/11 SDK (see [Blood Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md)):
 
 ```powershell
 $env:BLOOD_BIN = "C:\absolute\path\to\blood.exe" # if Blood is not on PATH
@@ -85,30 +129,39 @@ $env:BLOOD_BIN = "C:\absolute\path\to\blood.exe" # if Blood is not on PATH
 .\scripts\blood.cmd check --all-errors
 .\scripts\blood.cmd test --all-errors
 .\scripts\build-windows.ps1
+.\scripts\windows-smoke.ps1
 ```
-
-> **Status (`v0.1.2`)**: Native Windows 11 build and bounded runtime smoke passed on Windows 11 `26H2` build `26300.10253` (`bloodpaper 0.1.2`, PNG/MP4/GUI/CPU-render smoke). Windows shader playback still renders a single static CPU frame (`1280x720 @ t=1.5s`); an 8s `aurora` run took `206.82s` because the fallback renders before the timer starts. Unsupported features are reported through `BpErr` and capability bits. Live D3D11 HLSL shaders (`core/shader_hlsl.blood`), native IPC, DirectComposition, and `IMFMediaEngineEx` land in `v0.1.3`/`v0.3`. Release binaries are unsigned; verify `SHA256SUMS.txt` before bypassing SmartScreen.
 
 ## CLI Usage
 
 ```sh
-bloodpaper                                         # Open native GPU Control Center
-bloodpaper --version                               # Print version
+bloodpaper [gui] [--headless-render <out.png> --frames N]
+bloodpaper --version | help
 bloodpaper shaders                                 # List all 12 built-in live shaders
 bloodpaper monitors                                # List detected displays
-bloodpaper scan [dir]                              # Scan Steam Workshop or a custom folder
+bloodpaper doctor                                  # Print host capabilities & environment
+bloodpaper scan [dir]                              # Scan Steam Workshop (431960) or a custom folder
+bloodpaper catalog [--json]                        # Show curated open 4K/8K catalog
+bloodpaper import <dir>                            # Add a local directory to catalog roots
 bloodpaper inspect <file.pkg|.tex|project.json|scene.json|dir>
 bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]
-bloodpaper play <target> [--monitor N|id|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon]
-# render-scale default: 0.75
-bloodpaper daemon [--foreground] [--socket PATH] [--duration SEC]
-bloodpaper status
-bloodpaper metrics
-bloodpaper pause on|off
-bloodpaper stop                                    # IPC-only graceful stop
-bloodpaper stop --force                            # Guarded emergency stop
-bloodpaper smoke-render aurora out.png --width 640 --height 360 --time 2.5 [--cpu]
+bloodpaper play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]
+bloodpaper set|update-params [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]
+bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]
+bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]
+bloodpaper status [--socket <path>]
+bloodpaper metrics [--socket <path>]
+bloodpaper pause on|off [--socket <path>]
+bloodpaper stop [--force] [--socket <path>]
+bloodpaper autostart enable|disable|status         # User-level LaunchAgent / HKCU Run (v1.0.0-rc1)
+bloodpaper smoke-render <shader-id|scene> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--cpu]
 ```
+
+> Default `render_scale` is `0.75`.
+
+## Documentation
+
+See [docs/wiki/README.md](docs/wiki/README.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/adr/](docs/adr/).
 
 ## License
 

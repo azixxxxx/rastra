@@ -1130,6 +1130,30 @@ pub fn gui_build_apply_request(
     req
 }
 
+/// Resolve `shader:<id>` and `open:shader-<id>-builtin` catalog aliases to a bare shader id.
+pub fn gui_resolve_builtin_shader_id(target: str) -> Option<str> {
+    if target.starts_with("shader:") {
+        let slug = target[7u64..target.len()].clone()
+        return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+    }
+    if target.starts_with("open:") {
+        let catalog = bloodpaper.core.builtin_open_catalog()
+        for entry in catalog {
+            if entry.kind == "shader" && entry.url.starts_with("builtin://") {
+                if "open:${entry.id}" == target {
+                    let slug = entry.url[10u64..entry.url.len()].clone()
+                    return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+                }
+            }
+        }
+        if target.starts_with("open:shader-") && target.ends_with("-builtin") && target.len() > 20u64 {
+            let slug = target[12u64..target.len() - 8u64].clone()
+            return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+        }
+    }
+    Option<str>.None
+}
+
 /// Build a `set_params` `IpcRequest` carrying named JSON params and packed shader bytes when applicable.
 pub fn gui_build_set_params_request(
     id: u64,
@@ -1154,8 +1178,7 @@ pub fn gui_build_set_params_request(
 
     let os_tag = std.os.target_os()
     let packed: Vec<u8> = []
-    if active_target.starts_with("shader:") {
-        let shader_id = active_target[7..active_target.len()].clone()
+    if gui_resolve_builtin_shader_id(active_target) is .Some(shader_id) {
         let compiled = try {
             Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_for_os_with_speed(shader_id, os_tag, speed)?)
         } catch {
