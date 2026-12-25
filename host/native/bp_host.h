@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 // =============================================================================
-// Bloodpaper Host FFI ABI v2 (ADR-0005)
+// Bloodpaper Host FFI ABI v3 (ADR-0006, ADR-0007)
 //
 // Thread-affinity contract (every declaration below carries one tag):
 //   [GUI-SAFE]             Safe to call from GUI / CLI process; MUST NEVER
@@ -21,7 +21,7 @@ extern "C" {
 //                          reads only atomic/locked parameter snapshots.
 // =============================================================================
 
-#define BP_HOST_ABI_VERSION 2u
+#define BP_HOST_ABI_VERSION 3u
 
 // Platform identifiers aligned with Blood std.os.Os.
 #define BP_OS_UNKNOWN (-1)
@@ -51,6 +51,22 @@ extern "C" {
 #define BP_CAP_DISPLAY_LINK   (1ULL << 4)
 #define BP_CAP_IPC_NATIVE     (1ULL << 5)
 #define BP_CAP_OFFSCREEN_GPU  (1ULL << 6)
+#define BP_CAP_PREVIEW_RGBA   (1ULL << 7)
+#define BP_CAP_SCALED_DECODE  (1ULL << 8)
+#define BP_CAP_HTTP_STREAM    (1ULL << 9)
+#define BP_CAP_FILE_DIALOG    (1ULL << 10)
+#define BP_CAP_HAPTIC         (1ULL << 11)
+#define BP_CAP_TRAY           (1ULL << 12)
+#define BP_CAP_TRANSITION     (1ULL << 13)
+
+// Desktop transition kinds for bp_host_daemon_set_transition().
+#define BP_TRANSITION_NONE 0u
+#define BP_TRANSITION_DEW  1u
+#define BP_TRANSITION_WIPE 2u
+#define BP_TRANSITION_BAYER 3u
+
+#define BP_PREVIEW_SLOTS 2u
+#define BP_HOST_MAX_ALLOC_BYTES (64u * 1024u * 1024u)
 
 // Typed error codes (int32_t); native layers map OS errors into BpErr.
 typedef int32_t BpErr;
@@ -184,6 +200,67 @@ BpErr bp_host_render_image_fx_png(
     const char    *out_png_path
 );
 
+// [GUI-SAFE] Render one platform-native shader frame (MSL on macOS, HLSL on Windows)
+// into a persistent two-slot zero-disk preview ring and copy straight-alpha RGBA8 to
+// out_rgba. slot must be 0 or 1. out_len receives width * height * 4 on success.
+BpErr bp_host_render_preview_rgba(
+    const char    *shader_src,
+    size_t         shader_len,
+    const uint8_t *params,
+    size_t         params_len,
+    int32_t        width,
+    int32_t        height,
+    float          time_sec,
+    uint32_t       slot,
+    uint8_t       *out_rgba,
+    size_t         out_cap,
+    size_t        *out_len
+);
+
+// [GUI-SAFE] Decode an image with the platform hardware scaler, preserving aspect
+// ratio within max_width/max_height. Allocates at most BP_HOST_MAX_ALLOC_BYTES.
+// Release the returned allocation with bp_host_free(). A NULL output pointer may
+// be used for size probing; no allocation is made in that case.
+BpErr bp_host_decode_scaled_rgba(
+    const char    *path,
+    uint32_t       max_width,
+    uint32_t       max_height,
+    uint8_t      **out_rgba,
+    size_t        *out_len,
+    int32_t       *out_width,
+    int32_t       *out_height
+);
+
+// [GUI-SAFE] Release memory returned by bp_host_decode_scaled_rgba().
+void bp_host_free(void *ptr);
+
+// [GUI-SAFE] Stream an HTTPS resource to dest_path with an enforced byte cap,
+// writing exactly 32 SHA-256 digest bytes to out_sha256. The destination is
+// replaced atomically only after a complete, verified transfer.
+BpErr bp_host_http_download(
+    const char *url,
+    const char *dest_path,
+    uint64_t    max_bytes,
+    uint32_t    timeout_ms,
+    uint8_t     out_sha256[32],
+    uint64_t   *out_downloaded
+);
+
+// [GUI-SAFE] Show the native open-file dialog. extensions_csv is a comma-separated
+// list without dots (for example "png,jpg,webp"). out_path is UTF-8.
+BpErr bp_host_open_file_dialog(
+    const char *title,
+    const char *extensions_csv,
+    char       *out_path,
+    size_t      out_cap
+);
+
+// [GUI-SAFE] Trigger one short platform haptic tick. Windows is a no-op.
+void bp_host_haptic_tick(void);
+
+// [GUI-SAFE] Return 1 when the OS requests reduced motion, else 0.
+int32_t bp_host_prefers_reduced_motion(void);
+
 // -----------------------------------------------------------------------------
 // IPC client & process lifecycle [GUI-SAFE]
 // -----------------------------------------------------------------------------
@@ -227,6 +304,18 @@ BpErr bp_host_terminate_pid(int64_t pid);
 // -----------------------------------------------------------------------------
 // Persistent daemon & desktop wallpaper runners [DAEMON-MAIN-THREAD]
 // -----------------------------------------------------------------------------
+
+// [DAEMON-MAIN-THREAD] Enable or disable the daemon-hosted system tray. The tray
+// owns no GUI window and remains available while Studio is closed.
+BpErr bp_host_daemon_set_tray_enabled(int32_t enabled);
+
+// [DAEMON-MAIN-THREAD] Configure the next desktop transition. duration_ms is
+// clamped to 0..350 and pause_flywheel_ms to 0..200. Reduced motion forces NONE.
+BpErr bp_host_daemon_set_transition(
+    uint32_t kind,
+    uint32_t duration_ms,
+    uint32_t pause_flywheel_ms
+);
 
 // [DAEMON-MAIN-THREAD] Run the persistent single-instance wallpaper daemon event loop.
 // Acquires flock lock, serves NDJSON IPC on socket_path (default if NULL/empty),
