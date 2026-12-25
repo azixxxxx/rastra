@@ -99,10 +99,10 @@ static BpErr bp_preview_render_locked(
     if (out_len) *out_len = 0;
     if (!shader_src || shader_len == 0 || shader_len > BP_HOST_MAX_SHADER_BYTES || !out_len || !out_rgba
         || slot >= BP_PREVIEW_SLOTS || width <= 0 || height <= 0
-        || width > BP_HOST_MAX_PREVIEW_DIM || height > BP_HOST_MAX_PREVIEW_DIM
-        || params_len > BP_HOST_MAX_PARAMS_BYTES || !isfinite(time_sec)) return BP_ERR_INVALID_ARG;
+        || (uint32_t)width > BP_HOST_MAX_PREVIEW_DIM || (uint32_t)height > BP_HOST_MAX_PREVIEW_DIM
+        || params_len > BP_HOST_MAX_PARAMS_BYTES || (!params && params_len) || !isfinite(time_sec)) return BP_ERR_INVALID_ARG;
     size_t needed = (size_t)width * (size_t)height * 4u;
-    if (needed > BP_HOST_MAX_ALLOC_BYTES) return BP_ERR_INVALID_ARG;
+    if (needed > BP_HOST_MAX_ALLOC_BYTES) return BP_ERR_TOO_LARGE;
     *out_len = needed;
     if (out_cap < needed) return BP_ERR_TOO_LARGE;
     @autoreleasepool {

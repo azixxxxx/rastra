@@ -51,7 +51,7 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions) {
     return types;
 }
 
-static void bp_tray_open_wallpaper(id sender) {
+static void __attribute__((unused)) bp_tray_open_wallpaper(id sender) {
     (void)sender;
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -69,21 +69,21 @@ static void bp_tray_open_wallpaper(id sender) {
     }
 }
 
-static void bp_tray_set_paused(BOOL paused) {
+static void __attribute__((unused)) bp_tray_set_paused(BOOL paused) {
     NSData *reply = bp_tray_ipc(@"pause", @{ @"paused": @(paused) });
     if (!reply) fprintf(stderr, "bloodpaper: tray pause command was not acknowledged\n");
 }
 
-static void bp_tray_pause(id sender) { (void)sender; bp_tray_set_paused(YES); }
-static void bp_tray_resume(id sender) { (void)sender; bp_tray_set_paused(NO); }
+static void __attribute__((unused)) bp_tray_pause(id sender) { (void)sender; bp_tray_set_paused(YES); }
+static void __attribute__((unused)) bp_tray_resume(id sender) { (void)sender; bp_tray_set_paused(NO); }
 
-static void bp_tray_quit(id sender) {
+static void __attribute__((unused)) bp_tray_quit(id sender) {
     (void)sender;
     NSData *reply = bp_tray_ipc(@"stop", @{});
     if (!reply) [NSApp terminate:nil];
 }
 
-static void bp_tray_open_studio(id sender) {
+static void __attribute__((unused)) bp_tray_open_studio(id sender) {
     (void)sender;
     char executable[4096];
     int32_t length = bp_host_current_exe_path((uint8_t *)executable, sizeof(executable) - 1u);
