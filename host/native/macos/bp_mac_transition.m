@@ -21,12 +21,19 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
 @property (nonatomic, assign) BOOL displayed;
 @property (nonatomic, assign) BOOL active;
 - (void)makeTextureVolatileIfIdle;
+- (void)releaseTextureUser;
 @end
 @implementation BpTransitionTarget
 - (instancetype)init { if ((self = [super init])) _textureLock = OS_UNFAIR_LOCK_INIT; return self; }
 - (void)makeTextureVolatileIfIdle {
     os_unfair_lock_lock(&_textureLock);
-    if (_textureUsers == 0 && _oldTexture) [_oldTexture setPurgeableState:MTLPurgeableStateVolatile];
+    if (_textureUsers == 0 && !_active && _oldTexture) [_oldTexture setPurgeableState:MTLPurgeableStateVolatile];
+    os_unfair_lock_unlock(&_textureLock);
+}
+- (void)releaseTextureUser {
+    os_unfair_lock_lock(&_textureLock);
+    if (_textureUsers > 0) _textureUsers -= 1;
+    if (_textureUsers == 0 && !_active && _oldTexture) [_oldTexture setPurgeableState:MTLPurgeableStateVolatile];
     os_unfair_lock_unlock(&_textureLock);
 }
 @end
@@ -46,6 +53,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
 - (void)beginWithState:(BpDaemonState *)state windows:(NSArray<BpWallpaperWindow *> *)windows;
 - (void)raiseWindows:(NSArray<BpWallpaperWindow *> *)windows;
 - (void)finish;
+- (BOOL)renderTarget:(BpTransitionTarget *)target progress:(float)progress wait:(BOOL)wait;
 - (void)step:(NSTimer *)timer;
 @end
 
@@ -84,12 +92,13 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct U { float progress; uint kind; float width; float height; };\n"
         "vertex float4 tr_vs(uint i[[vertex_id]]){float2 p=float2(float((i<<1u)&2u),float(i&2u));return float4(p*2.0-1.0,0,1);}\n"
+        "constant uint BP_BAYER8[64]={0,48,12,60,3,51,15,63,32,16,44,28,35,19,47,31,8,56,4,52,11,59,7,55,40,24,36,20,43,27,39,23,2,50,14,62,1,49,13,61,34,18,46,30,33,17,45,29,10,58,6,54,9,57,5,53,42,26,38,22,41,25,37,21};\n"
         "fragment float4 tr_fs(float4 pos[[position]],constant U &u[[buffer(0)]],texture2d<float> old[[texture(0)]],sampler sm[[sampler(0)]]){\n"
         "float2 uv=float2(pos.x/u.width,pos.y/u.height); float p=clamp(u.progress,0.0,1.0); float d=0.0;\n"
-        "if(p>=1.0){return float4(0.0);}\n"
-        "if(u.kind==2u){d=1.0-smoothstep(p-0.08,p,uv.x);}\n"
-        "else if(u.kind==3u){uint x=uint(pos.x)%8u; uint y=uint(pos.y)%8u; uint b=(x*3u+y*5u+((x^y)*2u))%64u; d=step(p,float(b)/64.0);}\n"
-        "else {float n=fract(sin(dot(floor(pos.xy/3.0),float2(12.9898,78.233)))*43758.5453); d=1.0-smoothstep(p-0.18,p+0.05,n+p*0.35);}\n"
+        "if(p>=1.0){return float4(0.0);} if(p<=0.0){return float4(old.sample(sm,uv).rgb,1.0);}\n"
+        "if(u.kind==2u){d=1.0-step(p,uv.x);}\n"
+        "else if(u.kind==3u){uint x=uint(pos.x)%8u; uint y=uint(pos.y)%8u; d=1.0-step(p,(float(BP_BAYER8[y*8u+x])+0.5)/64.0);}\n"
+        "else {float n=fract(sin(dot(floor(pos.xy/3.0),float2(12.9898,78.233)))*43758.5453); d=1.0-step(p,n);}\n"
         "return float4(old.sample(sm,uv).rgb,d);}\n";
     NSError *error = nil;
     id<MTLLibrary> library = [self.device newLibraryWithSource:[NSString stringWithUTF8String:source] options:bp_mac_mtl_compile_options() error:&error];
@@ -173,13 +182,25 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
         target.height = (NSUInteger)fmin(1080.0, fmax(1.0, round(window.frame.size.height * scale)));
         target.layer.frame = window.contentView.bounds;
         target.layer.drawableSize = CGSizeMake(target.width, target.height);
-        target.layer.hidden = YES; target.displayed = NO; target.active = YES;
+        target.layer.hidden = YES; target.displayed = NO;
+        os_unfair_lock_lock(&target->_textureLock); target.active = YES; os_unfair_lock_unlock(&target->_textureLock);
         BOOL captured = [self captureMetal:state window:window target:target] || [self captureImage:state window:window target:target];
-        if (!captured) { target.oldTexture = nil; target.layer.hidden = YES; continue; }
+        if (!captured) {
+            os_unfair_lock_lock(&target->_textureLock); target.active = NO; os_unfair_lock_unlock(&target->_textureLock);
+            target.oldTexture = nil; target.layer.hidden = YES; continue;
+        }
         [live addObject:target];
     }
     if (!live.count) return;
     self.running = YES; self.startNs = 0; self.generation += 1;
+    for (BpTransitionTarget *target in [live copy]) {
+        if (![self renderTarget:target progress:0.0f wait:YES]) {
+            os_unfair_lock_lock(&target->_textureLock); target.active = NO; os_unfair_lock_unlock(&target->_textureLock);
+            target.layer.hidden = YES;
+            [live removeObject:target];
+        }
+    }
+    if (!live.count) { [self finish]; return; }
     uint64_t generation = self.generation;
     if (self.flywheelMs) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (uint64_t)self.flywheelMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (!self.running || self.generation != generation) return;
@@ -194,6 +215,43 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
 - (void)raiseWindows:(NSArray<BpWallpaperWindow *> *)windows {
     for (BpTransitionTarget *target in self.targets) if ([windows containsObject:target.window]) target.layer.zPosition = 1000.0;
 }
+- (BOOL)renderTarget:(BpTransitionTarget *)target progress:(float)progress wait:(BOOL)wait {
+    if (!target.active || !target.window || !target.oldTexture) return NO;
+    os_unfair_lock_lock(&target->_textureLock);
+    if ([target.oldTexture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+        os_unfair_lock_unlock(&target->_textureLock);
+        return NO;
+    }
+    target.textureUsers += 1;
+    os_unfair_lock_unlock(&target->_textureLock);
+    id<CAMetalDrawable> drawable = [target.layer nextDrawable];
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    id<MTLCommandBuffer> cmd = drawable ? [target.queue commandBuffer] : nil;
+    id<MTLRenderCommandEncoder> enc = nil;
+    if (cmd) {
+        rpd.colorAttachments[0].texture = drawable.texture; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0); rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    }
+    if (!enc) {
+        [target releaseTextureUser];
+        return NO;
+    }
+    BpTransitionUniform uniform = { progress, self.kind, (float)drawable.texture.width, (float)drawable.texture.height };
+    [enc setRenderPipelineState:self.pso]; [enc setFragmentBytes:&uniform length:sizeof(uniform) atIndex:0];
+    [enc setFragmentTexture:target.oldTexture atIndex:0]; [enc setFragmentSamplerState:self.sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
+    [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+        [target releaseTextureUser];
+    }];
+    [cmd presentDrawable:drawable]; [cmd commit];
+    if (wait) {
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return NO;
+    }
+    if (!target.displayed) { target.displayed = YES; target.layer.hidden = NO; }
+    return YES;
+}
 - (void)step:(NSTimer *)timer {
     (void)timer;
     if (!self.running || !self.startNs) return;
@@ -201,37 +259,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     uint64_t duration = (uint64_t)self.durationMs * 1000000ULL;
     float progress = (float)((double)elapsed / (double)duration);
     for (BpTransitionTarget *target in self.targets) {
-        if (!target.active || !target.window || !target.oldTexture) continue;
-        os_unfair_lock_lock(&target->_textureLock);
-        if ([target.oldTexture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
-            os_unfair_lock_unlock(&target->_textureLock);
-            [self finish]; return;
-        }
-        target.textureUsers += 1;
-        os_unfair_lock_unlock(&target->_textureLock);
-        id<CAMetalDrawable> drawable = [target.layer nextDrawable];
-        if (!drawable) {
-            os_unfair_lock_lock(&target->_textureLock); target.textureUsers -= 1; os_unfair_lock_unlock(&target->_textureLock);
-            [target makeTextureVolatileIfIdle];
-            continue;
-        }
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = drawable.texture; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0); rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLCommandBuffer> cmd = [target.queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-        BpTransitionUniform uniform = { progress, self.kind, (float)drawable.texture.width, (float)drawable.texture.height };
-        [enc setRenderPipelineState:self.pso]; [enc setFragmentBytes:&uniform length:sizeof(uniform) atIndex:0];
-        [enc setFragmentTexture:target.oldTexture atIndex:0]; [enc setFragmentSamplerState:self.sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
-        [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
-            os_unfair_lock_lock(&target->_textureLock);
-            if (target.textureUsers > 0) target.textureUsers -= 1;
-            os_unfair_lock_unlock(&target->_textureLock);
-            [target makeTextureVolatileIfIdle];
-        }];
-        [cmd presentDrawable:drawable]; [cmd commit];
-        if (!target.displayed) { target.displayed = YES; target.layer.hidden = NO; }
+        if (target.active && ![self renderTarget:target progress:progress wait:NO]) { [self finish]; return; }
     }
     if (elapsed >= duration) [self finish];
 }
@@ -239,7 +267,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     self.generation += 1; self.running = NO;
     if (self.link) { [self.link invalidate]; self.link = nil; }
     for (BpTransitionTarget *target in self.targets) {
-        target.active = NO;
+        os_unfair_lock_lock(&target->_textureLock); target.active = NO; os_unfair_lock_unlock(&target->_textureLock);
         target.layer.hidden = YES;
         [target makeTextureVolatileIfIdle];
     }

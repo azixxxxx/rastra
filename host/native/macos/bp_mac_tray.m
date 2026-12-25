@@ -135,20 +135,32 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions) {
 
 static bool bp_tray_extensions_valid(const char *csv) {
     if (!csv || csv[0] == '\0') return true;
-    bool token = false;
-    for (const unsigned char *p = (const unsigned char *)csv; *p; p++) {
-        if (*p == ',') { if (!token) return false; token = false; continue; }
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))) return false;
-        token = true;
+    const char *token = csv;
+    for (;;) {
+        const char *end = strchr(token, ',');
+        size_t length = end ? (size_t)(end - token) : strlen(token);
+        if (length == 0) return false;
+        if (length == 13 && memcmp(token, "bp-scene.json", 13) == 0) {
+            // Validated multi-extension filename token used by the tray itself.
+        } else {
+            for (size_t i = 0; i < length; i++) {
+                unsigned char c = (unsigned char)token[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
+            }
+        }
+        if (!end) return true;
+        token = end + 1;
     }
-    return token;
 }
 
 BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv, char *out_path, size_t out_cap) {
     if (out_path && out_cap > 0) out_path[0] = '\0';
     if (!out_path || out_cap == 0 || !bp_tray_extensions_valid(extensions_csv)) return BP_ERR_INVALID_ARG;
-    NSString *decodedTitle = title ? [NSString stringWithUTF8String:title] : @"Open Wallpaper";
-    if (!decodedTitle) return BP_ERR_INVALID_ARG;
+    NSString *decodedTitle = @"Open Wallpaper";
+    if (title) {
+        @autoreleasepool { decodedTitle = [NSString stringWithUTF8String:title]; }
+        if (!decodedTitle) return BP_ERR_INVALID_ARG;
+    }
     if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];

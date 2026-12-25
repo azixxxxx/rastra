@@ -297,12 +297,12 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
         CGSize size = self.metalLayer.drawableSize;
         NSRect bounds = self.window.contentView.bounds;
         CGFloat scale = self.window.screen ? self.window.screen.backingScaleFactor : 1.0;
-        if (size.width != bounds.size.width * scale * self.renderScale || size.height != bounds.size.height * scale * self.renderScale) {
-            self.metalLayer.drawableSize = CGSizeMake(fmax(1, round(bounds.size.width * scale * self.renderScale)), fmax(1, round(bounds.size.height * scale * self.renderScale)));
+        CGSize targetSize = CGSizeMake(fmax(1, round(bounds.size.width * scale * self.renderScale)), fmax(1, round(bounds.size.height * scale * self.renderScale)));
+        if (size.width != targetSize.width || size.height != targetSize.height) {
+            self.metalLayer.drawableSize = targetSize;
         }
         id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable]; if (!drawable) return;
-        id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
-        id<MTLTexture> base = self.baseTexture;
+        id<MTLCommandBuffer> cmd = [self.queue commandBuffer]; id<MTLTexture> base = self.baseTexture;
         bp_mac_scene_encode_with_base(self.scene, cmd, drawable.texture, &base, self.fxState, (float)CACurrentMediaTime(), (float)self.metalLayer.contentsScale);
         self.baseTexture = base;
         [cmd presentDrawable:drawable]; [cmd commit];

@@ -316,7 +316,8 @@ void bp_mac_metal_teardown(BpMetalRenderer *renderer) {
     NSThread *thr = renderer.renderThread;
     for (int i = 0; thr && !thr.isFinished && i < 400; i++) usleep(5000);
     if (thr && !thr.isFinished) {
-        fprintf(stderr, "bloodpaper: Metal render thread did not stop; retaining layers for safety\n");
+        for (BpMetalTarget *t in renderer.targets) [t.layer removeFromSuperlayer];
+        fprintf(stderr, "bloodpaper: Metal render thread did not stop; layers detached, objects retained for safety\n");
         return;
     }
     for (BpMetalTarget *t in renderer.targets) { [t.layer removeFromSuperlayer]; t.layer = nil; }
