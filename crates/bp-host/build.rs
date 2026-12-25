@@ -1,5 +1,24 @@
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn discover_sources(dir: &Path, ext: &str, excluded: &[&str]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some(ext)
+                && path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                    !excluded.contains(&name)
+                        && !name.ends_with(&format!("_test.{ext}"))
+                        && !name.ends_with(&format!("_tests.{ext}"))
+                })
+        })
+        .collect();
+    files.sort();
+    files
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -9,30 +28,22 @@ fn main() {
         .expect("crates/bp-host must be two levels below workspace root");
     let native_dir = repo_root.join("host").join("native");
 
-    println!("cargo:rerun-if-changed={}", native_dir.join("bp_host.h").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        native_dir.join("bp_host.h").display()
+    );
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     if target_os == "macos" {
         let mac_dir = native_dir.join("macos");
-        println!("cargo:rerun-if-changed={}", mac_dir.join("bp_mac_internal.h").display());
+        println!("cargo:rerun-if-changed={}", mac_dir.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            mac_dir.join("bp_mac_internal.h").display()
+        );
 
-        let sources = [
-            "bp_mac_query.m",
-            "bp_mac_process.m",
-            "bp_mac_ipc.m",
-            "bp_mac_ipc_client.m",
-            "bp_mac_metal_pso.m",
-            "bp_mac_metal.m",
-            "bp_mac_fx.m",
-            "bp_mac_media.m",
-            "bp_mac_media_fx.m",
-            "bp_mac_scene.m",
-            "bp_mac_web.m",
-            "bp_mac_legacy.m",
-            "bp_mac_daemon.m",
-            "bp_mac_daemon_cmd.m",
-        ];
+        let sources = discover_sources(&mac_dir, "m", &[]);
 
         let mut build = cc::Build::new();
         build
@@ -42,8 +53,7 @@ fn main() {
             .flag("-fobjc-arc")
             .warnings(false);
 
-        for src in sources {
-            let p = mac_dir.join(src);
+        for p in &sources {
             println!("cargo:rerun-if-changed={}", p.display());
             build.file(p);
         }
@@ -71,33 +81,29 @@ fn main() {
         }
     } else if target_os == "windows" {
         let win_dir = native_dir.join("windows");
+        println!("cargo:rerun-if-changed={}", win_dir.display());
         for hdr in ["bp_win_internal.h", "bp_win_web_com.h", "bp_win_web_util.h"] {
-            println!("cargo:rerun-if-changed={}", win_dir.join(hdr).display());
+            let hp = win_dir.join(hdr);
+            if hp.exists() {
+                println!("cargo:rerun-if-changed={}", hp.display());
+            }
         }
-        // Included translation units (must trigger rebuild without double compilation)
-        for inc_c in [
+        // Translation units directly `#include`d by other .c files (must not be compiled twice).
+        let included_c = [
             "bp_win_fx.c",
             "bp_win_image_backend.c",
             "bp_win_scene.c",
             "bp_win_json_util.c",
             "bp_win_web.c",
-        ] {
-            println!("cargo:rerun-if-changed={}", win_dir.join(inc_c).display());
+        ];
+        for inc_c in included_c {
+            let ip = win_dir.join(inc_c);
+            if ip.exists() {
+                println!("cargo:rerun-if-changed={}", ip.display());
+            }
         }
 
-        let sources = [
-            "bp_win_query.c",
-            "bp_win_process.c",
-            "bp_win_image.c",
-            "bp_win_dcomp.c",
-            "bp_win_d3d11.c",
-            "bp_win_media.c",
-            "bp_win_ipc.c",
-            "bp_win_ipc_client.c",
-            "bp_win_json.c",
-            "bp_win_daemon.c",
-            "bp_win_legacy.c",
-        ];
+        let sources = discover_sources(&win_dir, "c", &included_c);
 
         let mut build = cc::Build::new();
         build
@@ -119,8 +125,7 @@ fn main() {
             build.flag("-std=c23");
         }
 
-        for src in sources {
-            let p = win_dir.join(src);
+        for p in &sources {
             println!("cargo:rerun-if-changed={}", p.display());
             build.file(p);
         }
@@ -148,6 +153,7 @@ fn main() {
             "bcrypt",
             "windowscodecs",
             "psapi",
+            "winhttp",
         ];
         for lib in libs {
             println!("cargo:rustc-link-lib={lib}");
