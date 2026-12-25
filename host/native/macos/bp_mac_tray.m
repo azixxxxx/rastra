@@ -28,7 +28,7 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
     request[@"v"] = @1; request[@"id"] = @1;
     NSError *error = nil;
     NSData *body = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
-    if (!body) { fprintf(stderr, "bloodpaper: tray request encode failed: %s\n", error.localizedDescription.UTF8String ?: "unknown"); return nil; }
+    if (!body) { fprintf(stderr, "rastra: tray request encode failed: %s\n", error.localizedDescription.UTF8String ?: "unknown"); return nil; }
     if (!self.state) return nil;
     return bp_mac_daemon_handle_request(self.state, body);
 }
@@ -37,7 +37,7 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
     if (![NSThread isMainThread]) return;
     char executable[4096];
     if (!bp_mac_canonical_self_exe(executable, sizeof(executable))) {
-        fprintf(stderr, "bloodpaper: tray could not resolve canonical executable\n");
+        fprintf(stderr, "rastra: tray could not resolve canonical executable\n");
         return;
     }
     char args[4096];
@@ -45,22 +45,22 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
     if (length < 0 || (size_t)length >= sizeof(args)) return;
     int64_t pid = 0;
     BpErr err = bp_host_spawn_detached(executable, args, (size_t)length + 1u, &pid);
-    if (err != BP_OK) fprintf(stderr, "bloodpaper: tray Studio launch failed: %s\n", bp_mac_err_code_str(err));
+    if (err != BP_OK) fprintf(stderr, "rastra: tray Studio launch failed: %s\n", bp_mac_err_code_str(err));
 }
 - (void)openWallpaper:(id)sender {
     (void)sender;
     if (![NSThread isMainThread]) return;
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = @"Open Bloodpaper Wallpaper";
+    panel.title = @"Open Rastra Wallpaper";
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
     panel.allowedContentTypes = bp_tray_types(@"png,jpg,jpeg,webp,bmp,tiff,mp4,mov,m4v,webm,bp-scene.json,html,htm");
     if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
     NSData *reply = [self request:@{ @"cmd": @"apply", @"target": panel.URL.path }];
-    if (!reply) fprintf(stderr, "bloodpaper: tray wallpaper apply failed\n");
+    if (!reply) fprintf(stderr, "rastra: tray wallpaper apply failed\n");
 }
-- (void)pause:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @YES }]; if (!reply) fprintf(stderr, "bloodpaper: tray pause failed\n"); }
-- (void)resume:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @NO }]; if (!reply) fprintf(stderr, "bloodpaper: tray resume failed\n"); }
+- (void)pause:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @YES }]; if (!reply) fprintf(stderr, "rastra: tray pause failed\n"); }
+- (void)resume:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @NO }]; if (!reply) fprintf(stderr, "rastra: tray resume failed\n"); }
 - (void)quit:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"stop" }]; if (!reply) [NSApp terminate:nil]; }
 @end
 
@@ -71,7 +71,7 @@ void bp_mac_tray_app_ready(BpDaemonState *state, NSString *socket_path) {
     g_bp_tray_target.state = state;
     g_bp_tray_target.socketPath = socket_path;
     if (g_bp_staged_tray >= 0 && bp_host_daemon_set_tray_enabled(g_bp_staged_tray) != BP_OK) {
-        fprintf(stderr, "bloodpaper: staged tray configuration failed\n");
+        fprintf(stderr, "rastra: staged tray configuration failed\n");
     }
 }
 
@@ -95,9 +95,9 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
     if (!g_bp_app_ready) return BP_OK;
     if (enabled && !g_bp_status_item) {
         g_bp_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
-        g_bp_status_item.button.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:@"Bloodpaper"];
+        g_bp_status_item.button.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:@"Rastra"];
         if (g_bp_status_item.button.image) g_bp_status_item.button.image.template = YES;
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Bloodpaper"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Rastra"];
         [menu addItemWithTitle:@"Open Studio" action:@selector(openStudio:) keyEquivalent:@"s"];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItemWithTitle:@"Open Wallpaper..." action:@selector(openWallpaper:) keyEquivalent:@"o"];
@@ -105,7 +105,7 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
         [menu addItemWithTitle:@"Pause" action:@selector(pause:) keyEquivalent:@"p"];
         [menu addItemWithTitle:@"Resume" action:@selector(resume:) keyEquivalent:@"r"];
         [menu addItem:[NSMenuItem separatorItem]];
-        [menu addItemWithTitle:@"Quit Bloodpaper" action:@selector(quit:) keyEquivalent:@"q"];
+        [menu addItemWithTitle:@"Quit Rastra" action:@selector(quit:) keyEquivalent:@"q"];
         for (NSMenuItem *item in menu.itemArray) item.target = g_bp_tray_target;
         g_bp_status_item.menu = menu;
     } else if (!enabled && g_bp_status_item) {

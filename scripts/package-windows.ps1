@@ -9,13 +9,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$exePath = Join-Path $repoRoot "dist\bloodpaper.exe"
+$exePath = Join-Path $repoRoot "dist\rastra.exe"
 $licensePath = Join-Path $repoRoot "LICENSE"
 $readmePath = Join-Path $repoRoot "README.md"
 $buildScript = Join-Path $PSScriptRoot "build-windows.ps1"
 
 if (-not $SkipBuild -or -not (Test-Path -LiteralPath $exePath)) {
-    Write-Host "Building dist\bloodpaper.exe..."
+    Write-Host "Building dist\rastra.exe..."
     Push-Location $repoRoot
     try {
         & $buildScript
@@ -36,12 +36,12 @@ foreach ($required in @($exePath, $licensePath, $readmePath)) {
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $verOut = (& $exePath --version 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to query bloodpaper.exe --version (exit $LASTEXITCODE): $verOut"
+        throw "Failed to query rastra.exe --version (exit $LASTEXITCODE): $verOut"
     }
-    if ($verOut -match '^bloodpaper\s+([0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.+-]+)?)\b') {
+    if ($verOut -match '^rastra\s+([0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.+-]+)?)\b') {
         $Version = $Matches[1]
     } else {
-        throw "Unable to parse semver from bloodpaper.exe --version: $verOut"
+        throw "Unable to parse semver from rastra.exe --version: $verOut"
     }
 }
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $Version.Contains("..")) {
@@ -55,17 +55,17 @@ $releaseDir = if ([System.IO.Path]::IsPathRooted($OutDir)) {
 }
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
-$zipName = "bloodpaper-$Version-windows-x64.zip"
+$zipName = "rastra-$Version-windows-x64.zip"
 $zipPath = Join-Path $releaseDir $zipName
 $sumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
 
 $runId = [System.Guid]::NewGuid().ToString("N")
-$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "bloodpaper-stage-$runId"
-$verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) "bloodpaper-verify-$runId"
+$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "rastra-stage-$runId"
+$verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) "rastra-verify-$runId"
 
 try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "bloodpaper.exe") -Force
+    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "rastra.exe") -Force
     Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageDir "LICENSE") -Force
     Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir "README.md") -Force
 
@@ -102,20 +102,20 @@ try {
     # Verify archive extraction and extracted executable smoke check.
     New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
     Expand-Archive -LiteralPath $zipPath -DestinationPath $verifyDir -Force
-    foreach ($expected in @("bloodpaper.exe", "LICENSE", "README.md")) {
+    foreach ($expected in @("rastra.exe", "LICENSE", "README.md")) {
         $extractedPath = Join-Path $verifyDir $expected
         if (-not (Test-Path -LiteralPath $extractedPath)) {
             throw "Extracted archive missing required file: $expected"
         }
     }
 
-    $extractedExe = Join-Path $verifyDir "bloodpaper.exe"
+    $extractedExe = Join-Path $verifyDir "rastra.exe"
     $extractedVer = (& $extractedExe --version 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($extractedVer)) {
-        throw "Extracted bloodpaper.exe --version failed (exit $LASTEXITCODE): $extractedVer"
+        throw "Extracted rastra.exe --version failed (exit $LASTEXITCODE): $extractedVer"
     }
-    if ($extractedVer -notmatch ("^bloodpaper\s+" + [regex]::Escape($Version) + "\b")) {
-        throw "Extracted bloodpaper.exe version mismatch: got '$extractedVer', expected 'bloodpaper $Version ...'"
+    if ($extractedVer -notmatch ("^rastra\s+" + [regex]::Escape($Version) + "\b")) {
+        throw "Extracted rastra.exe version mismatch: got '$extractedVer', expected 'rastra $Version ...'"
     }
 
     $zipInfo = Get-Item -LiteralPath $zipPath

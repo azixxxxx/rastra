@@ -99,7 +99,7 @@
 - (void)renderThreadEntry:(id)unused {
     @autoreleasepool {
         int qosResult = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-        if (qosResult != 0) fprintf(stderr, "bloodpaper: render thread QoS setup failed: %d\n", qosResult);
+        if (qosResult != 0) fprintf(stderr, "rastra: render thread QoS setup failed: %d\n", qosResult);
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
         CFRunLoopRef cfRl = [rl getCFRunLoop];
         CFRetain(cfRl);
@@ -218,7 +218,7 @@ BpMetalRenderer *bp_mac_metal_attach(
     [CATransaction commit];
     [CATransaction flush];
     NSThread *thr = [[NSThread alloc] initWithTarget:renderer selector:@selector(renderThreadEntry:) object:nil];
-    thr.name = @"dev.bloodpaper.metal-render";
+    thr.name = @"dev.rastra.metal-render";
     thr.qualityOfService = NSQualityOfServiceUtility;
     renderer.renderThread = thr;
     [thr start];
@@ -317,7 +317,7 @@ void bp_mac_metal_teardown(BpMetalRenderer *renderer) {
     for (int i = 0; thr && !thr.isFinished && i < 400; i++) usleep(5000);
     if (thr && !thr.isFinished) {
         for (BpMetalTarget *t in renderer.targets) [t.layer removeFromSuperlayer];
-        fprintf(stderr, "bloodpaper: Metal render thread did not stop; layers detached, objects retained for safety\n");
+        fprintf(stderr, "rastra: Metal render thread did not stop; layers detached, objects retained for safety\n");
         return;
     }
     for (BpMetalTarget *t in renderer.targets) { [t.layer removeFromSuperlayer]; t.layer = nil; }

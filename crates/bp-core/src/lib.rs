@@ -1,4 +1,4 @@
-//! Bloodpaper core library (Rust `v1.0.0`, `ADR-0006`).
+//! Rastra core library (Rust `v1.0.0`, `ADR-0006`).
 //!
 //! Pure-Rust parsers for Wallpaper Engine `.pkg`/`.tex`/`project.json`/`scene.json`,
 //! `WallpaperConfig` & `FxConfig` persistence, `bp-ipc` v1 wire protocol, `autostart`,

@@ -92,7 +92,7 @@ impl Default for PersistedFxConfig {
     }
 }
 
-/// Persisted Bloodpaper user configuration.
+/// Persisted Rastra user configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperConfig {
@@ -138,23 +138,23 @@ impl Default for WallpaperConfig {
 /// Return the config file path for the given OS tag (`1 = MacOs`, `2 = Windows`, `0 = Linux`).
 pub fn config_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
     if os_tag == 2 && !appdata.is_empty() {
-        return join_path_style(appdata, "Bloodpaper/config.json");
+        return join_path_style(appdata, "Rastra/config.json");
     }
     if os_tag == 2 {
-        return join_path_style(home, "AppData/Roaming/Bloodpaper/config.json");
+        return join_path_style(home, "AppData/Roaming/Rastra/config.json");
     }
-    join_path_style(home, ".config/bloodpaper/config.json")
+    join_path_style(home, ".config/rastra/config.json")
 }
 
 /// Return the PID file path for tracking the running wallpaper daemon.
 pub fn pid_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
     if os_tag == 2 && !appdata.is_empty() {
-        return join_path_style(appdata, "Bloodpaper/daemon.pid");
+        return join_path_style(appdata, "Rastra/daemon.pid");
     }
     if os_tag == 2 {
-        return join_path_style(home, "AppData/Roaming/Bloodpaper/daemon.pid");
+        return join_path_style(home, "AppData/Roaming/Rastra/daemon.pid");
     }
-    join_path_style(home, ".config/bloodpaper/daemon.pid")
+    join_path_style(home, ".config/rastra/daemon.pid")
 }
 
 fn parent_dir(path: &str) -> String {
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn config_json_roundtrip_persists_fx_speed_and_theme() {
         let tmp = TempDir::new("roundtrip");
-        let path = join_path_style(&tmp.path(), "nested/bloodpaper/config.json");
+        let path = join_path_style(&tmp.path(), "nested/rastra/config.json");
         let cfg = WallpaperConfig {
             active_id: "shader:liquid_metal".to_string(),
             monitor_index: 0,
@@ -472,35 +472,35 @@ mod tests {
     fn config_and_pid_paths_match_platform_rules() {
         assert_eq!(
             config_path_for(1, "/Users/demo", ""),
-            "/Users/demo/.config/bloodpaper/config.json"
+            "/Users/demo/.config/rastra/config.json"
         );
         assert_eq!(
             config_path_for(0, "/home/demo", ""),
-            "/home/demo/.config/bloodpaper/config.json"
+            "/home/demo/.config/rastra/config.json"
         );
         assert_eq!(
             config_path_for(2, "C:\\Users\\demo", ""),
-            "C:\\Users\\demo\\AppData\\Roaming\\Bloodpaper\\config.json"
+            "C:\\Users\\demo\\AppData\\Roaming\\Rastra\\config.json"
         );
         assert_eq!(
             config_path_for(2, "C:\\Users\\demo", "C:\\AppData\\Roaming"),
-            "C:\\AppData\\Roaming\\Bloodpaper\\config.json"
+            "C:\\AppData\\Roaming\\Rastra\\config.json"
         );
         assert_eq!(
             pid_path_for(1, "/Users/demo", ""),
-            "/Users/demo/.config/bloodpaper/daemon.pid"
+            "/Users/demo/.config/rastra/daemon.pid"
         );
         assert_eq!(
             pid_path_for(2, "C:\\Users\\demo", ""),
-            "C:\\Users\\demo\\AppData\\Roaming\\Bloodpaper\\daemon.pid"
+            "C:\\Users\\demo\\AppData\\Roaming\\Rastra\\daemon.pid"
         );
         assert_eq!(
             pid_path_for(2, "C:\\Users\\demo", "C:\\AppData\\Roaming"),
-            "C:\\AppData\\Roaming\\Bloodpaper\\daemon.pid"
+            "C:\\AppData\\Roaming\\Rastra\\daemon.pid"
         );
         assert_eq!(
             pid_path_for(0, "/home/demo", ""),
-            "/home/demo/.config/bloodpaper/daemon.pid"
+            "/home/demo/.config/rastra/daemon.pid"
         );
     }
 
@@ -508,7 +508,7 @@ mod tests {
     fn save_and_load_work_for_windows_style_paths_and_bad_files_fall_back() {
         let tmp = TempDir::new("winpaths");
         let root = tmp.path();
-        let cfg_path = join_path_style(&root, "Bloodpaper/config.json");
+        let cfg_path = join_path_style(&root, "Rastra/config.json");
         let cfg = WallpaperConfig {
             active_id: "shader:liquid_metal".to_string(),
             theme_id: "celadon_sage".to_string(),

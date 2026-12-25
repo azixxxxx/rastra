@@ -90,7 +90,7 @@ static BpUiErr bp_ensure(BpUiPresenter *p,UINT w,UINT h) {
 }
 static HRESULT bp_shader(BpUiPresenter *p,const char *entry,const char *profile,IUnknown **out,BOOL vertex) {
     ID3DBlob *blob=NULL,*err=NULL; HRESULT hr=D3DCompile(bp_ui_d3d11_hlsl,strlen(bp_ui_d3d11_hlsl),"bp_ui.hlsl",NULL,NULL,entry,profile,0,0,&blob,&err);
-    if (FAILED(hr) && err) fprintf(stderr,"bloodpaper UI HLSL: %s\n",(const char *)err->lpVtbl->GetBufferPointer(err)); REL(err);
+    if (FAILED(hr) && err) fprintf(stderr,"rastra UI HLSL: %s\n",(const char *)err->lpVtbl->GetBufferPointer(err)); REL(err);
     if (SUCCEEDED(hr) && vertex) hr=ID3D11Device_CreateVertexShader(p->dev,blob->lpVtbl->GetBufferPointer(blob),blob->lpVtbl->GetBufferSize(blob),NULL,(ID3D11VertexShader **)out);
     if (SUCCEEDED(hr) && !vertex) hr=ID3D11Device_CreatePixelShader(p->dev,blob->lpVtbl->GetBufferPointer(blob),blob->lpVtbl->GetBufferSize(blob),NULL,(ID3D11PixelShader **)out);
     REL(blob);return hr;
@@ -122,7 +122,7 @@ static BpUiErr bp_gpu_init(BpUiPresenter *p) {
     return bp_hr(hr);
 }
 static void bp_destroy(BpUiPresenter *p) {
-    if (!p) return; if (p->hwnd && !DestroyWindow(p->hwnd)) { fprintf(stderr,"bloodpaper UI: DestroyWindow failed: %lu\n",(unsigned long)GetLastError());SetWindowLongPtrW(p->hwnd,GWLP_USERDATA,0); } if (p->waitable) CloseHandle(p->waitable);
+    if (!p) return; if (p->hwnd && !DestroyWindow(p->hwnd)) { fprintf(stderr,"rastra UI: DestroyWindow failed: %lu\n",(unsigned long)GetLastError());SetWindowLongPtrW(p->hwnd,GWLP_USERDATA,0); } if (p->waitable) CloseHandle(p->waitable);
     for (uint32_t i=0;i<=BP_UI_MAX_IMAGES;i++){REL(p->images[i].tex);REL(p->images[i].srv);} bp_dw_destroy(&p->dw);
     REL(p->back);REL(p->swap);REL(p->target);REL(p->target_rt);REL(p->target_srv);REL(p->ba);REL(p->ba_rt);REL(p->ba_srv);REL(p->bb);REL(p->bb_rt);REL(p->bb_srv);
     REL(p->noise);REL(p->noise_srv);REL(p->atlas);REL(p->atlas_rt);REL(p->atlas_srv);REL(p->ui_vs);REL(p->blur_vs);REL(p->ui_ps);REL(p->blur_ps);
@@ -200,15 +200,15 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         case WM_CHAR:bp_char(p,(WCHAR)wp);return 0;case WM_SIZE:if(wp!=SIZE_MINIMIZED)bp_push(p,BP_EV_RESIZE,0,0,0,0,0);return 0;
         case WM_ERASEBKGND:return 1;
         case WM_CLOSE:bp_push(p,BP_EV_CLOSE,0,0,0,0,0);return 0;case WM_DESTROY:if(p->hwnd==hwnd)p->hwnd=NULL;return 0;
-        case WM_DROPFILES:{HDROP drop=(HDROP)wp;UINT count=DragQueryFileW(drop,0xFFFFFFFFu,NULL,0);for(UINT i=0;i<count&&p->drop_count<BP_UI_MAX_DROP_PATHS;i++){UINT n=DragQueryFileW(drop,i,NULL,0);WCHAR *wide=(WCHAR*)malloc(((size_t)n+1u)*sizeof(WCHAR));if(!wide){fprintf(stderr,"bloodpaper UI: drop path OOM\n");break;}if(DragQueryFileW(drop,i,wide,n+1u)==n){int need=WideCharToMultiByte(CP_UTF8,0,wide,-1,NULL,0,NULL,NULL);char path[BP_UI_DROP_PATH_CAP];if(need>0&&(UINT)need<BP_UI_DROP_PATH_CAP&&WideCharToMultiByte(CP_UTF8,0,wide,-1,path,BP_UI_DROP_PATH_CAP,NULL,NULL)==need)memcpy(p->drops[p->drop_count++],path,(size_t)need);else fprintf(stderr,"bloodpaper UI: dropped path conversion failed or exceeds %u bytes\n",BP_UI_DROP_PATH_CAP);}free(wide);}DragFinish(drop);if(p->drop_count)bp_push(p,BP_EV_DROP_FILES,0,0,0,0,0);return 0;}}
+        case WM_DROPFILES:{HDROP drop=(HDROP)wp;UINT count=DragQueryFileW(drop,0xFFFFFFFFu,NULL,0);for(UINT i=0;i<count&&p->drop_count<BP_UI_MAX_DROP_PATHS;i++){UINT n=DragQueryFileW(drop,i,NULL,0);WCHAR *wide=(WCHAR*)malloc(((size_t)n+1u)*sizeof(WCHAR));if(!wide){fprintf(stderr,"rastra UI: drop path OOM\n");break;}if(DragQueryFileW(drop,i,wide,n+1u)==n){int need=WideCharToMultiByte(CP_UTF8,0,wide,-1,NULL,0,NULL,NULL);char path[BP_UI_DROP_PATH_CAP];if(need>0&&(UINT)need<BP_UI_DROP_PATH_CAP&&WideCharToMultiByte(CP_UTF8,0,wide,-1,path,BP_UI_DROP_PATH_CAP,NULL,NULL)==need)memcpy(p->drops[p->drop_count++],path,(size_t)need);else fprintf(stderr,"rastra UI: dropped path conversion failed or exceeds %u bytes\n",BP_UI_DROP_PATH_CAP);}free(wide);}DragFinish(drop);if(p->drop_count)bp_push(p,BP_EV_DROP_FILES,0,0,0,0,0);return 0;}}
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 BpUiPresenter *bp_ui_presenter_create_headless(uint32_t width_px,uint32_t height_px,float scale) { BpUiPresenter *p=bp_new(scale);if(!p)return NULL;if(bp_ensure(p,width_px,height_px)!=BP_UI_OK){bp_destroy(p);return NULL;}return p; }
 BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt,uint32_t height_pt,const char *title) {
-    if(!width_pt||!height_pt||width_pt>16384u||height_pt>16384u)return NULL;BpUiPresenter *p=bp_new(1);if(!p)return NULL;p->headless=false;WNDCLASSEXW wc={0};wc.cbSize=sizeof(wc);wc.lpfnWndProc=bp_wndproc;wc.hInstance=GetModuleHandleW(NULL);wc.lpszClassName=L"BloodpaperUiWindow";if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){bp_destroy(p);return NULL;}
+    if(!width_pt||!height_pt||width_pt>16384u||height_pt>16384u)return NULL;BpUiPresenter *p=bp_new(1);if(!p)return NULL;p->headless=false;WNDCLASSEXW wc={0};wc.cbSize=sizeof(wc);wc.lpfnWndProc=bp_wndproc;wc.hInstance=GetModuleHandleW(NULL);wc.lpszClassName=L"RastraUiWindow";if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){bp_destroy(p);return NULL;}
     RECT r={0,0,(LONG)width_pt,(LONG)height_pt};AdjustWindowRectEx(&r,WS_OVERLAPPEDWINDOW,FALSE,0);int wchar_title=title?MultiByteToWideChar(CP_UTF8,0,title,-1,NULL,0):0;WCHAR *wide=title?(WCHAR*)malloc((size_t)wchar_title*sizeof(WCHAR)):NULL;if(title&&(!wide||!MultiByteToWideChar(CP_UTF8,0,title,-1,wide,wchar_title))){free(wide);bp_destroy(p);return NULL;}
-    p->hwnd=CreateWindowExW(0,wc.lpszClassName,wide?wide:L"Bloodpaper",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,NULL,NULL,wc.hInstance,p);free(wide);if(!p->hwnd){bp_destroy(p);return NULL;}
-    p->scale=(float)GetDpiForWindow(p->hwnd)/96.0f;if(FAILED(bp_swap_create(p))){fprintf(stderr,"bloodpaper UI: swapchain creation failed\n");bp_destroy(p);return NULL;}GetClientRect(p->hwnd,&r);if(bp_ensure(p,(UINT)(r.right-r.left),(UINT)(r.bottom-r.top))!=BP_UI_OK){bp_destroy(p);return NULL;}DragAcceptFiles(p->hwnd,TRUE);ShowWindow(p->hwnd,SW_SHOWNORMAL);return p;
+    p->hwnd=CreateWindowExW(0,wc.lpszClassName,wide?wide:L"Rastra",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,NULL,NULL,wc.hInstance,p);free(wide);if(!p->hwnd){bp_destroy(p);return NULL;}
+    p->scale=(float)GetDpiForWindow(p->hwnd)/96.0f;if(FAILED(bp_swap_create(p))){fprintf(stderr,"rastra UI: swapchain creation failed\n");bp_destroy(p);return NULL;}GetClientRect(p->hwnd,&r);if(bp_ensure(p,(UINT)(r.right-r.left),(UINT)(r.bottom-r.top))!=BP_UI_OK){bp_destroy(p);return NULL;}DragAcceptFiles(p->hwnd,TRUE);ShowWindow(p->hwnd,SW_SHOWNORMAL);return p;
 }
 void bp_ui_presenter_destroy(BpUiPresenter *p) { bp_destroy(p); }
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p,uint32_t image_id,const uint8_t *rgba,uint32_t width,uint32_t height) {
@@ -246,5 +246,5 @@ uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p,BpUiEvent *out,uint32_t ca
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p,char *out_buf,uint32_t cap) { if(!p||!out_buf||!cap||!p->drop_count)return 0;size_t n=strlen(p->drops[0]);if(n>=cap)n=cap-1;memcpy(out_buf,p->drops[0],n);out_buf[n]=0;for(uint32_t i=1;i<p->drop_count;i++)memcpy(p->drops[i-1],p->drops[i],BP_UI_DROP_PATH_CAP);p->drop_count--;return (uint32_t)n; }
 void bp_ui_presenter_window_size(BpUiPresenter *p,uint32_t *out_w_pt,uint32_t *out_h_pt,float *out_scale) { if(!p)return;if(out_w_pt)*out_w_pt=p->hwnd?(uint32_t)(p->width/(p->scale>0?p->scale:1)):p->width;if(out_h_pt)*out_h_pt=p->hwnd?(uint32_t)(p->height/(p->scale>0?p->scale:1)):p->height;if(out_scale)*out_scale=p->hwnd?(float)GetDpiForWindow(p->hwnd)/96.0f:p->scale; }
 uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *p) { return p?p->bytes:0; }
-bool bp_ui_presenter_prefers_reduced_motion(void) { BOOL anim=TRUE;if(!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&anim,0)){fprintf(stderr,"bloodpaper UI: reduced-motion query failed: %lu\n",(unsigned long)GetLastError());return false;}return !anim; }
-void bp_ui_presenter_set_title(BpUiPresenter *p,const char *title) { if(!p||!p->hwnd)return;const char *value=title?title:"Bloodpaper";int n=MultiByteToWideChar(CP_UTF8,0,value,-1,NULL,0);WCHAR *wide=n>0?(WCHAR*)malloc((size_t)n*sizeof(WCHAR)):NULL;if(wide){if(MultiByteToWideChar(CP_UTF8,0,value,-1,wide,n))SetWindowTextW(p->hwnd,wide);free(wide);} }
+bool bp_ui_presenter_prefers_reduced_motion(void) { BOOL anim=TRUE;if(!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&anim,0)){fprintf(stderr,"rastra UI: reduced-motion query failed: %lu\n",(unsigned long)GetLastError());return false;}return !anim; }
+void bp_ui_presenter_set_title(BpUiPresenter *p,const char *title) { if(!p||!p->hwnd)return;const char *value=title?title:"Rastra";int n=MultiByteToWideChar(CP_UTF8,0,value,-1,NULL,0);WCHAR *wide=n>0?(WCHAR*)malloc((size_t)n*sizeof(WCHAR)):NULL;if(wide){if(MultiByteToWideChar(CP_UTF8,0,value,-1,wide,n))SetWindowTextW(p->hwnd,wide);free(wide);} }

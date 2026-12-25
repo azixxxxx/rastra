@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Bloodpaper
+# Rastra
 
 Source-available (**MITNC-1.0**), lightweight live wallpaper engine written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
@@ -9,7 +9,7 @@ Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood
 ## Architecture (`v1.0.0` GA, ADR-0006)
 
 ```text
-bloodpaper/
+rastra/
 ├── AGENTS.md                 # Agent invariants, gates, model routing
 ├── HANDOFF.md                # Rolling session handoff snapshot
 ├── LICENSE                   # MITNC-1.0 (LicenseRef-MITNC-1.0)
@@ -20,7 +20,7 @@ bloodpaper/
 │   ├── bp-importers/         # ISF/Shadertoy -> WGSL converters, retro palette importer
 │   ├── bp-host/              # build.rs (cc) + safe FFI over host/native/bp_host.h (ABI v3)
 │   ├── bp-ui/                # clay.h layout engine, gui_motion 120Hz springs, 5 themes
-│   └── bp-app/               # Single release binary (bloodpaper / bloodpaper.exe)
+│   └── bp-app/               # Single release binary (rastra / rastra.exe)
 ├── shaders/
 │   ├── *.wgsl                # 16+ built-in architectural WGSL shaders
 │   └── community/*.wgsl      # 12 curated community architectural WGSL shaders
@@ -87,13 +87,13 @@ Detailed breakdowns and gate definitions live in [docs/wiki/performance-and-qa.m
 
 ## Install & Verification (Open Distribution Only)
 
-Bloodpaper ships exclusively through open channels without Mac App Store or paid code-signing certificates.
+Rastra ships exclusively through open channels without Mac App Store or paid code-signing certificates.
 
 - **GitHub Releases**: download `.dmg` / `.tar.gz` (macOS `arm64`), `.zip` (Windows 11 `x64`), and unified `SHA256SUMS.txt`.
 - **Package-manager release manifest templates**:
-  - **Homebrew Cask (macOS)**: `packaging/homebrew/bloodpaper.rb`
+  - **Homebrew Cask (macOS)**: `packaging/homebrew/rastra.rb`
   - **WinGet 1.6.0 (Windows 11)**: `packaging/winget/`
-  - **Scoop (Windows 11)**: `packaging/scoop/bloodpaper.json`
+  - **Scoop (Windows 11)**: `packaging/scoop/rastra.json`
 
 Verify checksums before launching:
 
@@ -103,12 +103,12 @@ sha256sum -c SHA256SUMS.txt       # Linux
 ```
 
 ```powershell
-Get-FileHash .\bloodpaper-*-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\rastra-*-windows-x64.zip -Algorithm SHA256
 ```
 
 - **macOS (ad-hoc signed, not notarized)**: if Gatekeeper blocks the downloaded app, clear quarantine after verifying `SHA256SUMS.txt`:
   ```sh
-  xattr -dr com.apple.quarantine /Applications/Bloodpaper.app
+  xattr -dr com.apple.quarantine /Applications/Rastra.app
   ```
 - **Windows 11 (unsigned)**: verify the ZIP SHA-256 against `SHA256SUMS.txt` before proceeding past Microsoft Defender SmartScreen.
 
@@ -141,28 +141,28 @@ cargo clippy --all-targets -- -D warnings
 ## CLI Usage
 
 ```sh
-bloodpaper [gui] [--headless-render <out.png> --frames N]
-bloodpaper --version | help
-bloodpaper shaders                                 # List all built-in + community shaders
-bloodpaper monitors                                # List detected displays
-bloodpaper doctor                                  # Print host capabilities & environment
-bloodpaper scan [dir]                              # Scan Steam Workshop (431960) or a custom folder
-bloodpaper catalog [--json]                        # Show curated open 4K/8K catalog
-bloodpaper import <dir>                            # Add a local directory to catalog roots
-bloodpaper import-shader <file.fs|file.glsl>       # Convert ISF/Shadertoy -> WGSL
-bloodpaper import-palette <file.hex|file.gpl|file.pal>  # Import retro palette
-bloodpaper inspect <file.pkg|.tex|project.json|scene.json|dir>
-bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]
-bloodpaper play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--duration SEC] [--daemon] [--socket <path>]
-bloodpaper set|update-params [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-palette P] [--socket <path>]
-bloodpaper apply <target> [--fx <mode>] [--socket <path>]
-bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]
-bloodpaper status [--socket <path>]
-bloodpaper metrics [--socket <path>]
-bloodpaper pause on|off [--socket <path>]
-bloodpaper stop [--force] [--socket <path>]
-bloodpaper autostart enable|disable|status         # User-level LaunchAgent / HKCU Run
-bloodpaper smoke-render <shader-id|image|scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--cpu]
+rastra [gui] [--headless-render <out.png> --frames N]
+rastra --version | help
+rastra shaders                                 # List all built-in + community shaders
+rastra monitors                                # List detected displays
+rastra doctor                                  # Print host capabilities & environment
+rastra scan [dir]                              # Scan Steam Workshop (431960) or a custom folder
+rastra catalog [--json]                        # Show curated open 4K/8K catalog
+rastra import <dir>                            # Add a local directory to catalog roots
+rastra import-shader <file.fs|file.glsl>       # Convert ISF/Shadertoy -> WGSL
+rastra import-palette <file.hex|file.gpl|file.pal>  # Import retro palette
+rastra inspect <file.pkg|.tex|project.json|scene.json|dir>
+rastra unpack <file.pkg> <out_dir> [--decode-tex]
+rastra play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--duration SEC] [--daemon] [--socket <path>]
+rastra set|update-params [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-palette P] [--socket <path>]
+rastra apply <target> [--fx <mode>] [--socket <path>]
+rastra daemon [--foreground] [--socket <path>] [--duration SEC]
+rastra status [--socket <path>]
+rastra metrics [--socket <path>]
+rastra pause on|off [--socket <path>]
+rastra stop [--force] [--socket <path>]
+rastra autostart enable|disable|status         # User-level LaunchAgent / HKCU Run
+rastra smoke-render <shader-id|image|scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--cpu]
 ```
 
 > Default `render_scale` is `0.75`.

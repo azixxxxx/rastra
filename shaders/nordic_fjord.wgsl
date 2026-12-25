@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Nordic Fjord
+// MITNC-1.0 — Rastra Curated Architectural Shader: Nordic Fjord
 // Still mirror-water fjord flanked by slate cliffs beneath cool polar twilight.
 
 struct Frame {

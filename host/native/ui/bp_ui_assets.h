@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_UI_ASSETS_H
-#define BLOODPAPER_UI_ASSETS_H
+#ifndef RASTRA_UI_ASSETS_H
+#define RASTRA_UI_ASSETS_H
 
 #include <stdint.h>
 #include <math.h>
@@ -123,4 +123,4 @@ static inline float bp_ui_clampf(float v, float lo, float hi) {
     return v;
 }
 
-#endif // BLOODPAPER_UI_ASSETS_H
+#endif // RASTRA_UI_ASSETS_H

@@ -125,7 +125,7 @@ BpErr bp_win_default_pipe_path(char *out, size_t cap) {
     LPWSTR sid = NULL;
     if (!ConvertSidToStringSidW(user->User.Sid, &sid)) { free(user); return bp_win_err_to_bp(GetLastError()); }
     wchar_t wide[256];
-    int n = swprintf(wide, 256, L"\\\\.\\pipe\\bloodpaper-%ls", sid);
+    int n = swprintf(wide, 256, L"\\\\.\\pipe\\rastra-%ls", sid);
     LocalFree(sid);
     free(user);
     if (n < 0) return BP_ERR_INVALID_ARG;
@@ -146,7 +146,7 @@ BpErr bp_win_default_lock_path(char *out, size_t cap) {
     DWORD n = GetEnvironmentVariableW(L"APPDATA", wide, BP_WIN_MAX_PATH);
     if (!n || n >= BP_WIN_MAX_PATH) return BP_ERR_NOT_FOUND;
     wchar_t full[BP_WIN_MAX_PATH];
-    if (swprintf(full, BP_WIN_MAX_PATH, L"%ls\\Bloodpaper\\daemon.lock", wide) < 0) return BP_ERR_INVALID_ARG;
+    if (swprintf(full, BP_WIN_MAX_PATH, L"%ls\\Rastra\\daemon.lock", wide) < 0) return BP_ERR_INVALID_ARG;
     int bytes = WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap, NULL, NULL);
     return bytes > 0 ? BP_OK : BP_ERR_INVALID_ARG;
 }

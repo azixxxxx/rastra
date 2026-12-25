@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_UI_D3D11_SHADERS_H
-#define BLOODPAPER_UI_D3D11_SHADERS_H
+#ifndef RASTRA_UI_D3D11_SHADERS_H
+#define RASTRA_UI_D3D11_SHADERS_H
 
 // HLSL SM 5.0. All geometry is sharp: no corner-radius path exists.
 static const char *bp_ui_d3d11_hlsl =

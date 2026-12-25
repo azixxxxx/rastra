@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Alpine Mist
+// MITNC-1.0 — Rastra Curated Architectural Shader: Alpine Mist
 // Layered alpine ridge silhouettes receding into pale Morning Mist fog.
 
 struct Frame {

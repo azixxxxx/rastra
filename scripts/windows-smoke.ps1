@@ -2,8 +2,8 @@
 # D3D11 WARP once L2-1B lands; before that merge the known native stub is
 # reported explicitly and the mandatory CPU/headless checks still run.
 $ErrorActionPreference = "Stop"
-$exe = Join-Path $PSScriptRoot "..\dist\bloodpaper.exe"
-$outDir = Join-Path $env:RUNNER_TEMP "bloodpaper-smoke"
+$exe = Join-Path $PSScriptRoot "..\dist\rastra.exe"
+$outDir = Join-Path $env:RUNNER_TEMP "rastra-smoke"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 function Assert-Png([string]$Path) {

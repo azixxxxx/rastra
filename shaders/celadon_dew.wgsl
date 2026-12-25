@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Celadon Dew
+// MITNC-1.0 — Rastra Curated Architectural Shader: Celadon Dew
 // Quiet Celadon Sage ceramic wash with refracted morning dew rings and brass glint.
 
 struct Frame {

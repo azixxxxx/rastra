@@ -80,7 +80,7 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     HRESULT hr = compile ? compile(source, len, NULL, NULL, NULL, entry, profile,
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors) : E_FAIL;
     if (errors) {
-        fprintf(stderr, "bloodpaper: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
+        fprintf(stderr, "rastra: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
         ID3D10Blob_Release(errors);
     }
     ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(blob) : NULL;

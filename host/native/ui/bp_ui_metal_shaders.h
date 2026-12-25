@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_UI_METAL_SHADERS_H
-#define BLOODPAPER_UI_METAL_SHADERS_H
+#ifndef RASTRA_UI_METAL_SHADERS_H
+#define RASTRA_UI_METAL_SHADERS_H
 
 static const char *bp_ui_metal_msl =
 "#include <metal_stdlib>\n"

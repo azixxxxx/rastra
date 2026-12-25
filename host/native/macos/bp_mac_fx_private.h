@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_MAC_FX_PRIVATE_H
-#define BLOODPAPER_MAC_FX_PRIVATE_H
+#ifndef RASTRA_MAC_FX_PRIVATE_H
+#define RASTRA_MAC_FX_PRIVATE_H
 #include "bp_mac_internal.h"
 #include <os/lock.h>
 

@@ -1,4 +1,4 @@
-# Bloodpaper Icon Assets
+# Rastra Icon Assets
 
 Sharp `0px` Bauhaus architectural application icon matching the `Twilight Slate` palette in `docs/DESIGN.md`:
 

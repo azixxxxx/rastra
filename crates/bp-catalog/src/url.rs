@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn pack_tap_url_rejects_local_and_private() {
-        assert!(validate_pack_tap_url("https://packs.example.org/bloodpaper-pack.json"));
+        assert!(validate_pack_tap_url("https://packs.example.org/rastra-pack.json"));
         assert!(!validate_pack_tap_url("https://localhost/pack.json"));
         assert!(!validate_pack_tap_url("https://127.0.0.1/pack.json"));
         assert!(!validate_pack_tap_url("https://192.168.1.5/pack.json"));

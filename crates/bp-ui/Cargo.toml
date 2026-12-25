@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Bloodpaper v1.0.0 zero-bloat clay.h + 120Hz Bauhaus Studio UI crate"
+description = "Rastra v1.0.0 zero-bloat clay.h + 120Hz Bauhaus Studio UI crate"
 
 [lib]
 name = "bp_ui"

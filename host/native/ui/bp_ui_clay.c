@@ -49,12 +49,12 @@ static float             s_tick_arm = 5.5f, s_tick_lw = 1.0f;
 static bool              s_inited, s_overflow_warned, s_in_frame;
 
 static void bp_warn_once(const char *msg) {
-    if (!s_overflow_warned) { s_overflow_warned = true; fprintf(stderr, "bloodpaper/clay: %s\n", msg); }
+    if (!s_overflow_warned) { s_overflow_warned = true; fprintf(stderr, "rastra/clay: %s\n", msg); }
 }
 
 static void bp_err_cb(Clay_ErrorData e) {
     if (e.errorText.chars && e.errorText.length > 0)
-        fprintf(stderr, "bloodpaper/clay: %.*s\n", (int)e.errorText.length, e.errorText.chars);
+        fprintf(stderr, "rastra/clay: %.*s\n", (int)e.errorText.length, e.errorText.chars);
 }
 
 static Clay_Dimensions bp_measure_cb(Clay_StringSlice s, Clay_TextElementConfig *cfg, void *u) {
@@ -109,7 +109,7 @@ BpUiErr bp_ui_clay_init(float w, float h, BpUiMeasureTextFn fn, void *ctx) {
     Clay_SetMaxMeasureTextCacheWordCount((int32_t)BP_MAX_WORDS);
     uint32_t need = Clay_MinMemorySize();
     if (need > BP_UI_CLAY_ARENA_BYTES) {
-        fprintf(stderr, "bloodpaper/clay: need %u > %u\n", need, BP_UI_CLAY_ARENA_BYTES);
+        fprintf(stderr, "rastra/clay: need %u > %u\n", need, BP_UI_CLAY_ARENA_BYTES);
         return BP_UI_ERR_OOM;
     }
     s_arena_min = need;

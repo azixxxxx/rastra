@@ -77,12 +77,12 @@ static double bp_advance(CTFontRef f,uint32_t cp) {
     if (needTarget) {
         MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
         d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead; d.storageMode=MTLStorageModeShared; t=[device newTextureWithDescriptor:d];
-        if (!t) { fprintf(stderr,"bloodpaper UI: Metal target allocation failed\n"); return BP_UI_ERR_DEVICE; }
+        if (!t) { fprintf(stderr,"rastra UI: Metal target allocation failed\n"); return BP_UI_ERR_DEVICE; }
     }
     MTLTextureDescriptor *bd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:bw height:bh mipmapped:NO];
     bd.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead; bd.storageMode=MTLStorageModeShared;
     a=[device newTextureWithDescriptor:bd]; b=[device newTextureWithDescriptor:bd];
-    if (!a || !b) { fprintf(stderr,"bloodpaper UI: Metal blur allocation failed\n"); return BP_UI_ERR_DEVICE; }
+    if (!a || !b) { fprintf(stderr,"rastra UI: Metal blur allocation failed\n"); return BP_UI_ERR_DEVICE; }
     target=t; blurA=a; blurB=b; width=w; height=h; [self recalcBytes]; return BP_UI_OK;
 }
 - (void)recalcBytes {
@@ -97,13 +97,13 @@ static double bp_advance(CTFontRef f,uint32_t cp) {
     for (uint32_t ci=0;ci<n;ci++) if (cmds[ci].kind==BP_UI_CMD_TEXT) drawCap += cmds[ci].text_len;
     id<MTLBuffer> db=[device newBufferWithLength:drawCap*sizeof(BpDraw) options:MTLResourceStorageModeShared]; if(!db)return BP_UI_ERR_OOM; BpDraw *ds=db.contents;
     uint32_t dn=0,batchStart=0,depth=0,rawDepth=0; MTLScissorRect clips[16],cur={0,0,width,height};
-    id<MTLCommandBuffer> cmd=[queue commandBuffer]; if (!cmd) { fprintf(stderr,"bloodpaper UI: commandBuffer nil\n"); return BP_UI_ERR_DEVICE; }
+    id<MTLCommandBuffer> cmd=[queue commandBuffer]; if (!cmd) { fprintf(stderr,"rastra UI: commandBuffer nil\n"); return BP_UI_ERR_DEVICE; }
     BpUiErr err=BP_UI_OK;
     MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture=rt;
     rp.colorAttachments[0].loadAction=MTLLoadActionClear; rp.colorAttachments[0].storeAction=MTLStoreActionStore;
     rp.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
     id<MTLRenderCommandEncoder> enc=[cmd renderCommandEncoderWithDescriptor:rp];
-    if (!enc) { fprintf(stderr,"bloodpaper UI: encoder nil\n"); return BP_UI_ERR_DEVICE; }
+    if (!enc) { fprintf(stderr,"rastra UI: encoder nil\n"); return BP_UI_ERR_DEVICE; }
     [enc setRenderPipelineState:pso];
     [enc setFragmentBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:0]; [enc setVertexBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:1];
     [enc setFragmentTexture:blurA atIndex:0]; [enc setFragmentTexture:noise atIndex:1]; [enc setFragmentTexture:atlas atIndex:3];
@@ -120,7 +120,7 @@ static double bp_advance(CTFontRef f,uint32_t cp) {
             continue;
         }
         if (c->kind==BP_UI_CMD_CLIP_POP) { bp_flush(enc,db,&batchStart,dn); if(rawDepth){rawDepth--; if(rawDepth<depth){depth=rawDepth; cur=depth?clips[depth-1]:(MTLScissorRect){0,0,width,height}; [enc setScissorRect:cur];}} continue; }
-        if (c->kind==BP_UI_CMD_BLUR_CAPTURE) { bp_flush(enc,db,&batchStart,dn); [enc endEncoding]; [self blur:cmd from:rt]; rp.colorAttachments[0].loadAction=MTLLoadActionLoad; enc=[cmd renderCommandEncoderWithDescriptor:rp]; if(!enc){fprintf(stderr,"bloodpaper UI: post-blur encoder nil\n");return BP_UI_ERR_DEVICE;} [enc setRenderPipelineState:pso]; [enc setFragmentBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:0]; [enc setVertexBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:1]; [enc setFragmentTexture:blurA atIndex:0]; [enc setFragmentTexture:noise atIndex:1]; [enc setFragmentTexture:atlas atIndex:3]; [enc setFragmentSamplerState:lin atIndex:0]; [enc setFragmentSamplerState:near atIndex:1]; [enc setScissorRect:cur]; continue; }
+        if (c->kind==BP_UI_CMD_BLUR_CAPTURE) { bp_flush(enc,db,&batchStart,dn); [enc endEncoding]; [self blur:cmd from:rt]; rp.colorAttachments[0].loadAction=MTLLoadActionLoad; enc=[cmd renderCommandEncoderWithDescriptor:rp]; if(!enc){fprintf(stderr,"rastra UI: post-blur encoder nil\n");return BP_UI_ERR_DEVICE;} [enc setRenderPipelineState:pso]; [enc setFragmentBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:0]; [enc setVertexBytes:(float[]){ (float)width,(float)height,sc,0 } length:16 atIndex:1]; [enc setFragmentTexture:blurA atIndex:0]; [enc setFragmentTexture:noise atIndex:1]; [enc setFragmentTexture:atlas atIndex:3]; [enc setFragmentSamplerState:lin atIndex:0]; [enc setFragmentSamplerState:near atIndex:1]; [enc setScissorRect:cur]; continue; }
         if (c->kind==BP_UI_CMD_TEXT) {
             if (!text || c->text_off>tl || c->text_len>tl-c->text_off) { err=BP_UI_ERR_INVALID_ARG; goto done; }
             float spacing=c->p1*sc,pen=0,total=0;
@@ -159,7 +159,7 @@ static double bp_advance(CTFontRef f,uint32_t cp) {
             bp_flush(enc,db,&batchStart,dn);
             ds[dn]=(BpDraw){{x,y,w,h},{c->color.r,c->color.g,c->color.b,c->color.a},{c->color2.r,c->color2.g,c->color2.b,c->color2.a},{c->p0,c->p1,c->p2,c->p3},c->kind,c->flags,0,0};
             uint32_t imgIdx=dn++; id<MTLTexture> img=images[@(c->image_id)];
-            if (!(c->flags&BP_UI_FLAG_IMAGE_BLUR) && !img) fprintf(stderr,"bloodpaper UI: missing image_id=%u\n",c->image_id);
+            if (!(c->flags&BP_UI_FLAG_IMAGE_BLUR) && !img) fprintf(stderr,"rastra UI: missing image_id=%u\n",c->image_id);
             [enc setFragmentTexture:img?:blurA atIndex:2]; bp_flush(enc,db,&batchStart,imgIdx+1); continue;
         }
         if(c->kind==BP_UI_CMD_GLASS && c->p3>0.0f){float pad=10.0f*sc;ds[dn++]=(BpDraw){{x-pad,y-pad+3*sc,w+pad*2,h+pad*2},{0},{0},{0,0,0,c->p3},21,0,0,0};}
@@ -176,7 +176,7 @@ done:
         [cmd presentDrawable:(id<MTLDrawable>)drawable]; [cmd commit]; return BP_UI_OK;
     }
     [cmd commit]; [cmd waitUntilCompleted];
-    if (cmd.status!=MTLCommandBufferStatusCompleted) { fprintf(stderr,"bloodpaper UI: render failed: %s\n",cmd.error.localizedDescription.UTF8String); return BP_UI_ERR_DEVICE; }
+    if (cmd.status!=MTLCommandBufferStatusCompleted) { fprintf(stderr,"rastra UI: render failed: %s\n",cmd.error.localizedDescription.UTF8String); return BP_UI_ERR_DEVICE; }
     return BP_UI_OK;
 }
 - (BpGlyphBox *)glyph:(uint32_t)cp font:(uint16_t)fid size:(float)fs sc:(float)sc {
@@ -186,10 +186,10 @@ done:
     NSUInteger gw=ceilf(advance)+4,gh=ceilf(ascent+descent)+4;
     if (gw>1024||gh>1024) return nil;
     if (atlasX+gw>1024u) { atlasX=0; atlasY+=atlasRowH; atlasRowH=0; }
-    if (atlasY+gh>1024u) { fprintf(stderr,"bloodpaper UI: glyph atlas full, resetting\n"); [glyphs removeAllObjects]; atlasX=atlasY=atlasRowH=0; }
-    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray(); if(!cs)return nil; CGContextRef ctx=CGBitmapContextCreate(NULL,gw,gh,8,gw,cs,(CGBitmapInfo)kCGImageAlphaNone); if(!ctx){CGColorSpaceRelease(cs);fprintf(stderr,"bloodpaper UI: glyph bitmap allocation failed\n");return nil;}
+    if (atlasY+gh>1024u) { fprintf(stderr,"rastra UI: glyph atlas full, resetting\n"); [glyphs removeAllObjects]; atlasX=atlasY=atlasRowH=0; }
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray(); if(!cs)return nil; CGContextRef ctx=CGBitmapContextCreate(NULL,gw,gh,8,gw,cs,(CGBitmapInfo)kCGImageAlphaNone); if(!ctx){CGColorSpaceRelease(cs);fprintf(stderr,"rastra UI: glyph bitmap allocation failed\n");return nil;}
     CGContextSetGrayFillColor(ctx,1,1); CGContextSetGrayStrokeColor(ctx,0,1); CGContextFillRect(ctx,CGRectMake(0,0,gw,gh)); CGContextSetGrayFillColor(ctx,0,1);
-    CTLineRef drawLine=bp_text_line(f,cp); if(!drawLine){CGContextRelease(ctx);CGColorSpaceRelease(cs);fprintf(stderr,"bloodpaper UI: CoreText line allocation failed\n");return nil;} CGContextSaveGState(ctx);CGContextTranslateCTM(ctx,2,2+descent);CTLineDraw(drawLine,ctx);CGContextRestoreGState(ctx);CFRelease(drawLine);
+    CTLineRef drawLine=bp_text_line(f,cp); if(!drawLine){CGContextRelease(ctx);CGColorSpaceRelease(cs);fprintf(stderr,"rastra UI: CoreText line allocation failed\n");return nil;} CGContextSaveGState(ctx);CGContextTranslateCTM(ctx,2,2+descent);CTLineDraw(drawLine,ctx);CGContextRestoreGState(ctx);CFRelease(drawLine);
     uint8_t *row=CGBitmapContextGetData(ctx); CGColorSpaceRelease(cs); for(uint32_t i=0;i<gw*gh;i++)row[i]=(uint8_t)(255u-row[i]);
     [atlas replaceRegion:MTLRegionMake2D(atlasX,atlasY,gw,gh) mipmapLevel:0 withBytes:row bytesPerRow:gw];
     g=[BpGlyphBox new]; g.region=MTLRegionMake2D(atlasX,atlasY,gw,gh); g.ax=0; g.ay=ascent+2; g.advance=(float)advance; glyphs[key]=g;
@@ -198,7 +198,7 @@ done:
 - (void)blur:(id<MTLCommandBuffer>)cmd from:(id<MTLTexture>)source {
     id<MTLTexture> src=source,dst=blurA; float dx=1.0f/blurA.width,dy=1.0f/blurA.height;
     for (uint32_t pass=0;pass<5;pass++) { MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture=dst; rp.colorAttachments[0].loadAction=MTLLoadActionDontCare; rp.colorAttachments[0].storeAction=MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp]; if(!e){fprintf(stderr,"bloodpaper UI: blur encoder nil\n");return;} [e setRenderPipelineState:blurPso]; [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:lin atIndex:0];
+        id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp]; if(!e){fprintf(stderr,"rastra UI: blur encoder nil\n");return;} [e setRenderPipelineState:blurPso]; [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:lin atIndex:0];
         float spread = (pass < 3) ? 1.0f : 2.0f;
         [e setFragmentBytes:(float[]){pass%2==0?dx*spread:0,pass%2==1?dy*spread:0,(float)dst.width,(float)dst.height} length:16 atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
         src=dst; dst=dst==blurA?blurB:blurA;
@@ -235,22 +235,22 @@ done:
 
 static BpUiPresenter *bp_create(uint32_t w,uint32_t h,float sc,BOOL headless) {
     BpUiPresenter *p=[BpUiPresenter new]; if (!p) return nil; MTLTextureDescriptor *td=nil; NSError *error=nil; MTLRenderPipelineDescriptor *pd=nil; MTLSamplerDescriptor *sd=nil;
-    p->device=MTLCreateSystemDefaultDevice(); if (!p->device) { fprintf(stderr,"bloodpaper UI: MTLCreateSystemDefaultDevice returned nil\n"); goto fail; }
+    p->device=MTLCreateSystemDefaultDevice(); if (!p->device) { fprintf(stderr,"rastra UI: MTLCreateSystemDefaultDevice returned nil\n"); goto fail; }
     p->inflight = dispatch_semaphore_create(2);
     p->queue=[p->device newCommandQueue];
     sd=[MTLSamplerDescriptor new]; sd.minFilter=MTLSamplerMinMagFilterLinear; sd.magFilter=sd.minFilter; p->lin=[p->device newSamplerStateWithDescriptor:sd];
     sd=[MTLSamplerDescriptor new]; sd.minFilter=MTLSamplerMinMagFilterNearest; sd.magFilter=sd.minFilter; sd.sAddressMode=MTLSamplerAddressModeRepeat; sd.tAddressMode=MTLSamplerAddressModeRepeat; p->near=[p->device newSamplerStateWithDescriptor:sd];
     p->library=[p->device newLibraryWithSource:[NSString stringWithUTF8String:bp_ui_metal_msl] options:nil error:&error];
-    if (!p->library) { fprintf(stderr,"bloodpaper UI: MSL compile: %s\n",error.localizedDescription.UTF8String); goto fail; }
+    if (!p->library) { fprintf(stderr,"rastra UI: MSL compile: %s\n",error.localizedDescription.UTF8String); goto fail; }
     pd=[MTLRenderPipelineDescriptor new]; pd.vertexFunction=[p->library newFunctionWithName:@"ui_vs"]; pd.fragmentFunction=[p->library newFunctionWithName:@"ui_fs"];
     pd.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm; pd.colorAttachments[0].blendingEnabled=YES; pd.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorSourceAlpha; pd.colorAttachments[0].destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha; pd.colorAttachments[0].sourceAlphaBlendFactor=MTLBlendFactorOne; pd.colorAttachments[0].destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
-    p->pso=[p->device newRenderPipelineStateWithDescriptor:pd error:&error]; if (!p->pso) { fprintf(stderr,"bloodpaper UI: pipeline: %s\n",error.localizedDescription.UTF8String); goto fail; }
+    p->pso=[p->device newRenderPipelineStateWithDescriptor:pd error:&error]; if (!p->pso) { fprintf(stderr,"rastra UI: pipeline: %s\n",error.localizedDescription.UTF8String); goto fail; }
     pd=[MTLRenderPipelineDescriptor new]; pd.vertexFunction=[p->library newFunctionWithName:@"blur_vs"]; pd.fragmentFunction=[p->library newFunctionWithName:@"blur_fs"]; pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
-    p->blurPso=[p->device newRenderPipelineStateWithDescriptor:pd error:&error]; if (!p->blurPso) { fprintf(stderr,"bloodpaper UI: blur pipeline: %s\n",error.localizedDescription.UTF8String); goto fail; }
+    p->blurPso=[p->device newRenderPipelineStateWithDescriptor:pd error:&error]; if (!p->blurPso) { fprintf(stderr,"rastra UI: blur pipeline: %s\n",error.localizedDescription.UTF8String); goto fail; }
     td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:64 height:64 mipmapped:NO]; td.usage=MTLTextureUsageShaderRead; td.storageMode=MTLStorageModeShared; p->noise=[p->device newTextureWithDescriptor:td];
     uint8_t n[4096]; bp_ui_generate_blue_noise_64(n); [p->noise replaceRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0 withBytes:n bytesPerRow:64];
     td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1024 height:1024 mipmapped:NO]; td.usage=MTLTextureUsageShaderRead; td.storageMode=MTLStorageModeShared; p->atlas=[p->device newTextureWithDescriptor:td];
-    if(!p->queue||!p->lin||!p->near||!p->noise||!p->atlas){fprintf(stderr,"bloodpaper UI: Metal resource allocation failed\n");goto fail;}
+    if(!p->queue||!p->lin||!p->near||!p->noise||!p->atlas){fprintf(stderr,"rastra UI: Metal resource allocation failed\n");goto fail;}
     p->images=[NSMutableDictionary dictionary]; p->fonts=[NSMutableDictionary dictionary]; p->glyphs=[NSMutableDictionary dictionary]; p->events=[NSMutableArray array]; p->drops=[NSMutableArray array];
     p->width=w; p->height=h; p->scale=sc>0?sc:1; p->headless=headless;
     if ([p ensure:w h:h]!=BP_UI_OK) goto fail; return p;
@@ -259,14 +259,14 @@ fail: return nil;
 #undef BpUiPresenter
 BpUiPresenter *bp_ui_presenter_create_headless(uint32_t w,uint32_t h,float sc) { @autoreleasepool { return (__bridge_retained BpUiPresenter *)bp_create(w,h,sc,YES); } }
 BpUiPresenter *bp_ui_presenter_create_window(uint32_t w,uint32_t h,const char *title) {
-    @autoreleasepool { if (!NSThread.isMainThread) { fprintf(stderr,"bloodpaper UI: window requires main thread\n"); return nil; }
+    @autoreleasepool { if (!NSThread.isMainThread) { fprintf(stderr,"rastra UI: window requires main thread\n"); return nil; }
         BpUiMetalPresenter *p=bp_create((uint32_t)(w*2),(uint32_t)(h*2),2,NO); if (!p) return nil;
         [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
         p->window=[[BpUiWindow alloc] initWithContentRect:NSMakeRect(0,0,w,h) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
         ((BpUiWindow *)p->window).presenter=p; p->scale=p->window.backingScaleFactor;
-        p->window.titleVisibility=NSWindowTitleHidden; p->window.titlebarAppearsTransparent=YES; p->window.movableByWindowBackground=YES;
-        p->window.delegate=p; p->window.acceptsMouseMovedEvents=YES; p->window.title=[NSString stringWithUTF8String:title?:""]?:@"Bloodpaper";
+        p->window.titleVisibility=NSWindowTitleHidden; p->window.titlebarAppearsTransparent=YES; p->window.movableByWindowBackground=NO;
+        p->window.delegate=p; p->window.acceptsMouseMovedEvents=YES; p->window.title=[NSString stringWithUTF8String:title?:""]?:@"Rastra";
         NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,w,h)]; v.wantsLayer=YES; p->window.contentView=v;
         p->layer=[CAMetalLayer layer]; p->layer.device=p->device; p->layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
         p->layer.framebufferOnly=NO; p->layer.maximumDrawableCount=2; p->layer.drawableSize=CGSizeMake(w*p->scale,h*p->scale); v.layer=p->layer;
@@ -298,7 +298,7 @@ BpUiErr bp_ui_presenter_render_headless_png(BpUiPresenter *opaque,const BpUiCmd 
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB(); CGDataProviderRef prov=CGDataProviderCreateWithData(NULL,rgba,row*h,NULL);
     CGImageRef img=CGImageCreate(w,h,8,32,row,cs,kCGImageAlphaLast|kCGBitmapByteOrderDefault,prov,NULL,false,kCGRenderingIntentDefault);
     CFMutableDataRef data=img?CFDataCreateMutable(kCFAllocatorDefault,0):NULL; CGImageDestinationRef dst=data?CGImageDestinationCreateWithData(data,(__bridge CFStringRef)UTTypePNG.identifier,1,NULL):NULL; BOOL ok=NO; if (dst) { CGImageDestinationAddImage(dst,img,NULL); ok=CGImageDestinationFinalize(dst); }
-    char *tmp=malloc(strlen(path)+8); int fd=-1; if (ok && tmp && data) { snprintf(tmp,strlen(path)+8,"%s.XXXXXX",path); fd=mkstemp(tmp); if(fd>=0){ size_t off=0,rem=CFDataGetLength(data); const uint8_t *bp=CFDataGetBytePtr(data); while(off<rem) { ssize_t wr=write(fd,bp+off,rem-off); if(wr<=0){ok=NO;break;} off+=wr; } if(close(fd)!=0)ok=NO; if(!ok||rename(tmp,path)!=0)ok=NO; if(!ok)unlink(tmp); } else { ok=NO; fprintf(stderr,"bloodpaper UI: PNG open: %s\n",strerror(errno)); } }
+    char *tmp=malloc(strlen(path)+8); int fd=-1; if (ok && tmp && data) { snprintf(tmp,strlen(path)+8,"%s.XXXXXX",path); fd=mkstemp(tmp); if(fd>=0){ size_t off=0,rem=CFDataGetLength(data); const uint8_t *bp=CFDataGetBytePtr(data); while(off<rem) { ssize_t wr=write(fd,bp+off,rem-off); if(wr<=0){ok=NO;break;} off+=wr; } if(close(fd)!=0)ok=NO; if(!ok||rename(tmp,path)!=0)ok=NO; if(!ok)unlink(tmp); } else { ok=NO; fprintf(stderr,"rastra UI: PNG open: %s\n",strerror(errno)); } }
     if(tmp)free(tmp); if(dst)CFRelease(dst); if(data)CFRelease(data); if(img)CFRelease(img); if(prov)CGDataProviderRelease(prov); CGColorSpaceRelease(cs); free(rgba); return ok?BP_UI_OK:BP_UI_ERR_IO;
 }
 BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque,const BpUiCmd *c,uint32_t n,const char *t,uint32_t tl,float sc) {
@@ -328,4 +328,4 @@ uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *opaque,char *out,uint3
 void bp_ui_presenter_window_size(BpUiPresenter *opaque,uint32_t *w,uint32_t *h,float *s) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!p->window)return; NSSize z=p->window.contentView.bounds.size; if(w)*w=(uint32_t)z.width; if(h)*h=(uint32_t)z.height; if(s)*s=p->window.backingScaleFactor; }
 uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; return p?p->bytes:0; }
 bool bp_ui_presenter_prefers_reduced_motion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
-void bp_ui_presenter_set_title(BpUiPresenter *opaque,const char *title) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(p&&p->window)p->window.title=[NSString stringWithUTF8String:title?:""]?:@"Bloodpaper"; }
+void bp_ui_presenter_set_title(BpUiPresenter *opaque,const char *title) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(p&&p->window)p->window.title=[NSString stringWithUTF8String:title?:""]?:@"Rastra"; }

@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Nebula
+// MITNC-1.0 — Rastra Curated Architectural Shader: Nebula
 // Deep cosmic dust veil with restrained slate-indigo, rose-copper, and soft starfield.
 
 struct Frame {

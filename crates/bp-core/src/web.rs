@@ -187,14 +187,14 @@ pub fn build_web_props_js(sanitized_props_json: &str) -> String {
     let json = if trimmed.is_empty() { "{}" } else { trimmed };
     let escaped = escape_json_for_js_string(json);
     format!(
-        "window.__BP_PROPS__ = JSON.parse('{escaped}'); window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__; window.__bpProps = window.__BP_PROPS__;"
+        "window.__BP_PROPS__ = JSON.parse('{escaped}'); window.__RASTRA_PROPS__ = window.__BP_PROPS__; window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__; window.__bpProps = window.__BP_PROPS__;"
     )
 }
 
 /// Build the JS snippet setting the shared Web pause flag.
 pub fn build_web_pause_js(paused: bool) -> String {
     let flag = if paused { "true" } else { "false" };
-    format!("window.__BP_PAUSED__ = {flag}; window.__BLOODPAPER_PAUSED__ = {flag};")
+    format!("window.__BP_PAUSED__ = {flag}; window.__RASTRA_PAUSED__ = {flag}; window.__BLOODPAPER_PAUSED__ = {flag};")
 }
 
 #[cfg(test)]
@@ -251,7 +251,7 @@ mod tests {
         assert!(esc.contains("\\\\"));
         let js = build_web_props_js(&clean);
         assert!(js.contains("window.__BP_PROPS__ = JSON.parse('"));
-        assert!(js.contains("window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__;"));
+        assert!(js.contains("window.__RASTRA_PROPS__ = window.__BP_PROPS__; window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__;"));
         assert!(!js.contains("</script>"));
 
         let s = "a\u{2028}b\u{2029}\u{0001}\n\r\t";

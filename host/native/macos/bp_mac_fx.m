@@ -43,7 +43,7 @@ static id<MTLRenderPipelineState> bp_fx_compile_locked(BpMacFxState *fx, MTLPixe
         id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"fx_vs"] : nil;
         id<MTLFunction> fs = lib ? [lib newFunctionWithName:@"fx_fs"] : nil;
         if (!vs || !fs) {
-            fprintf(stderr, "bloodpaper: FX MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing fx_vs/fx_fs");
+            fprintf(stderr, "rastra: FX MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing fx_vs/fx_fs");
             return nil;
         }
         MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -51,7 +51,7 @@ static id<MTLRenderPipelineState> bp_fx_compile_locked(BpMacFxState *fx, MTLPixe
         desc.fragmentFunction = fs;
         desc.colorAttachments[0].pixelFormat = format;
         pso = [fx->_device newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (!pso) fprintf(stderr, "bloodpaper: FX pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        if (!pso) fprintf(stderr, "rastra: FX pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
     }
     if (pso) fx->_cache[key] = pso;
     return pso;

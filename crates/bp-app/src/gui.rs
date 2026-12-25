@@ -742,7 +742,7 @@ fn persist_gui_config(
     let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_cfg);
     if let Err(e) = save_config(&cfg_path, &cfg) {
-        eprintln!("bloodpaper: GUI config save failed: {e}");
+        eprintln!("rastra: GUI config save failed: {e}");
     }
 }
 
@@ -930,7 +930,7 @@ fn import_dropped_or_picked_path(
     state.status = format!("IMPORTED {title}");
 }
 
-/// Entry point for `bloodpaper [gui] [--headless-render <out.png> --frames N --view ... --theme ...]`.
+/// Entry point for `rastra [gui] [--headless-render <out.png> --frames N --view ... --theme ...]`.
 pub fn run_gui(
     ga: &GuiArgs,
     host: &dyn WallpaperHost,
@@ -1009,14 +1009,14 @@ pub fn run_gui(
         return 0;
     }
 
-    // Live interactive window mode (`bloodpaper` / `bloodpaper gui`).
+    // Live interactive window mode (`rastra` / `rastra gui`).
     let w_pt = ga.width.max(1120);
     let h_pt = ga.height.max(680);
     if let Err(rc) = init_clay(w_pt as f32, h_pt as f32) {
         let _ = writeln!(err, "clay init failed (code {rc})");
         return 1;
     }
-    let mut pres = match Presenter::new_window(w_pt, h_pt, "Bloodpaper") {
+    let mut pres = match Presenter::new_window(w_pt, h_pt, "Rastra") {
         Ok(p) => p,
         Err(msg) => {
             let _ = writeln!(err, "GUI window init failed: {msg}");
@@ -1377,7 +1377,7 @@ pub fn run_gui(
         // Zero-disk-I/O GPU shader preview update (60 fps target, 0 B/s SSD writes) when in Studio view.
         if state.view == GuiView::Studio
             && !state.daemon_paused
-            && now.duration_since(last_preview_tick) >= Duration::from_millis(16)
+            && now.duration_since(last_preview_tick) >= Duration::from_millis(33)
         {
             last_preview_tick = now;
             if let Some(sid) = sources
@@ -1413,14 +1413,21 @@ pub fn run_gui(
             sync_daemon_telemetry(&ga.socket_path, host, &mut state);
         }
 
-        state.motion.step(dt, state.ipc_busy);
+        let motion_active = state.motion.step(dt, state.ipc_busy);
         let (frame, hits) = views::build_frame(&state, dt);
         last_hits = hits;
         if let Err(rc) = pres.present(&frame, state.ui_scale) {
             let _ = writeln!(err, "GUI present failed (code {rc})");
             break;
         }
-        std::thread::sleep(Duration::from_millis(8));
+        let sleep_ms = if motion_active || state.active_drag != ActiveDrag::None {
+            8
+        } else if state.view == GuiView::Studio && !state.daemon_paused {
+            16
+        } else {
+            33
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     host.preview_release();

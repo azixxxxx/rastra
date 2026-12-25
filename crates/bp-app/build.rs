@@ -28,7 +28,7 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_out = out_dir.join("bloodpaper_icon.res");
+    let res_out = out_dir.join("rastra_icon.res");
     let target = env::var("TARGET").expect("TARGET");
 
     let mut cmd = if let Some(rc_tool) = cc::windows_registry::find_tool(&target, "rc.exe") {
@@ -55,5 +55,5 @@ fn main() {
         status.success(),
         "rc.exe failed to compile assets/icon.rc (exit: {status})"
     );
-    println!("cargo:rustc-link-arg-bin=bloodpaper={}", res_out.display());
+    println!("cargo:rustc-link-arg-bin=rastra={}", res_out.display());
 }

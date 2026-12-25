@@ -1,6 +1,6 @@
 // travertine_caustics.wgsl — Travertine stone theme
 // Soft caustic light patterns over warm travertine stone.
-// MITNC-1.0 — Bloodpaper Curated Community Shader.
+// MITNC-1.0 — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

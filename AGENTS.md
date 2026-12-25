@@ -1,4 +1,4 @@
-# Bloodpaper Agent Guide
+# Rastra Agent Guide
 
 Cross-platform live wallpaper engine and real-time **ASCII Magic-style GPU Effects Studio** (`ADR-0004`, `ADR-0006`), licensed under **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`).
 Core stack (`ADR-0006`): **Rust (`core` + `catalog` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + `clay.h` (0px Bauhaus Morning-Dew Liquid Glass UI on Metal/D3D11) + native C23/ObjC (`host/native/{macos,windows}/*`)**. Legacy Blood `v0.0.19` baseline is archived on git tag `v1.0.0-blood-rc1`.
@@ -15,15 +15,15 @@ Current baseline, gate numbers, and active milestone live ONLY in `HANDOFF.md` (
 
 ## Hard Invariants
 
-- **License & model boundary**: **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`, source-available with Anthropic/Claude exclusion). Do **not** route Bloodpaper tasks, reviews, or prompts to Anthropic/Claude models; no `Co-Authored-By` trailers or third-party AI vendor authorship attribution in commits/code. Exclude `CC BY-NC-SA` and `CC-BY-SA` assets from bundled packs and preserve upstream dependency license notices.
+- **License & model boundary**: **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`, source-available with Anthropic/Claude exclusion). Do **not** route Rastra tasks, reviews, or prompts to Anthropic/Claude models; no `Co-Authored-By` trailers or third-party AI vendor authorship attribution in commits/code. Exclude `CC BY-NC-SA` and `CC-BY-SA` assets from bundled packs and preserve upstream dependency license notices.
 - **Distribution & scope**: open channels only (GitHub Releases, Homebrew Cask, WinGet/Scoop; no Mac App Store, no paid signing certs). No `SceneScript`/QuickJS, no Windows ARM64, no audio-capture/desktop-click forwarding in `v1.0`.
-- **Workspace & binary**: single Cargo workspace producing one release binary (`bloodpaper` / `bloodpaper.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed). Keep every native `.m`/`.c` file `<= 350` LOC.
+- **Workspace & binary**: single Cargo workspace producing one release binary (`rastra` / `rastra.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed). Keep every native `.m`/`.c` file `<= 350` LOC.
 - **FFI boundary**: C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI changes to `host/native/bp_host.h` require an ADR in `docs/adr/` and **Gemini Neon** review.
 - **Untrusted inputs**: `.pkg`, `.tex`, `project.json`, `scene.json`, catalog JSON, and Web props are parsed ONLY in Rust (`crates/bp-core`, `crates/bp-catalog`) with strict memory/size budgets (`256 MiB` total `.tex` cap, `64 MiB` image / `256 MiB` video download cap, streaming `SHA-256`, zero-copy `.pkg`, safe JSON escaping for `WKWebView`/WebView2).
 - **Zero bloat dependencies**: prefer inbox OS APIs (`NSURLSession`/`WinHTTP`, `ImageIO`/`WIC`, `CommonCrypto`/`BCrypt`, `NSStatusItem`/`Shell_NotifyIconW`, `NSOpenPanel`/`IFileOpenDialog`) over heavy Rust crates (`reqwest`/`tokio`/`wgpu`/`egui`/`iced` are banned).
 - **Error handling**: zero swallowed errors (`let _ = ...` on fallible I/O or empty error handlers must log or propagate typed `Result`).
 - **Parallel agents & isolation**: enforce **1 agent = 1 `git worktree`** (`workspaceStrategy: { type: "worktree" }` or `isolation: "worktree"`) so parallel Cargo builds run concurrently with zero conflicts.
-- **Daemon hygiene**: any live daemon invocation in tests MUST pass `--duration N`. Verify `pgrep -fl bloodpaper` / `Get-Process bloodpaper` returns empty afterwards.
+- **Daemon hygiene**: any live daemon invocation in tests MUST pass `--duration N`. Verify `pgrep -fl rastra` / `Get-Process rastra` returns empty afterwards.
 - **No unasked commits/pushes**: during autonomous `/goal` runs or when explicitly authorized by the user, push only working branches `feat/*` / `fix/*`; merge to `main` only after G0-G7 pass.
 
 ## Commands
@@ -33,8 +33,8 @@ cargo check --workspace --all-targets                                  # G0: typ
 cargo test --workspace                                                 # G1: all unit & golden tests
 cargo clippy --workspace --all-targets -- -D warnings                  # G2: zero-warning static lint
 cargo build --release -p bp-app                                        # G3 (Mac) / G4 (Win11)
-./target/release/bloodpaper smoke-render aurora /tmp/a.png --width 640 --height 360 --time 2.5
-./target/release/bloodpaper gui --headless-render /tmp/gui.png --frames 15
+./target/release/rastra smoke-render aurora /tmp/a.png --width 640 --height 360 --time 2.5
+./target/release/rastra gui --headless-render /tmp/gui.png --frames 15
 ```
 
 ## Gates (full details: `docs/wiki/performance-and-qa.md` & `ADR-0006`)

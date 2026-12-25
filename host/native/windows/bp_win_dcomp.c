@@ -9,14 +9,14 @@
 const IID IID_IDCompositionDevice = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
 
 static UINT g_taskbar_created;
-static const wchar_t *BP_SUPERVISOR_CLASS = L"BloodpaperSupervisor";
-static const wchar_t *BP_DISPLAY_CLASS = L"BloodpaperDisplayHost";
+static const wchar_t *BP_SUPERVISOR_CLASS = L"RastraSupervisor";
+static const wchar_t *BP_DISPLAY_CLASS = L"RastraDisplayHost";
 
 static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (daemon && g_taskbar_created && msg == g_taskbar_created) {
         APPBARDATA bar = { .cbSize = sizeof(bar) };
-        if (!SHAppBarMessage(ABM_GETTASKBARPOS, &bar)) fprintf(stderr, "bloodpaper: taskbar query failed: %lu\n", GetLastError());
+        if (!SHAppBarMessage(ABM_GETTASKBARPOS, &bar)) fprintf(stderr, "rastra: taskbar query failed: %lu\n", GetLastError());
         daemon->need_reattach = true;
         SetEvent(daemon->wake_event);
         return 0;
@@ -40,7 +40,7 @@ HWND bp_win_supervisor_create(BpWinDaemon *daemon) {
     WNDCLASSEXW wc = { .cbSize = sizeof(wc), .lpfnWndProc = bp_win_supervisor_proc,
         .hInstance = GetModuleHandleW(NULL), .lpszClassName = BP_SUPERVISOR_CLASS };
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowExW(0, BP_SUPERVISOR_CLASS, L"Bloodpaper", WS_OVERLAPPED,
+    HWND hwnd = CreateWindowExW(0, BP_SUPERVISOR_CLASS, L"Rastra", WS_OVERLAPPED,
         0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
     if (hwnd) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)daemon);
@@ -281,7 +281,7 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
         .hInstance = GetModuleHandleW(NULL), .lpszClassName = BP_DISPLAY_CLASS };
     RegisterClassExW(&wc);
     display->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, BP_DISPLAY_CLASS, L"Bloodpaper", WS_POPUP,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, BP_DISPLAY_CLASS, L"Rastra", WS_POPUP,
         monitor->x, monitor->y, monitor->width, monitor->height, NULL, NULL, wc.hInstance, NULL);
     if (!display->hwnd) return BP_ERR_IO;
     SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, (LONG_PTR)display);

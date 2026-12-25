@@ -1,4 +1,4 @@
-//! Bloodpaper `v1.0.0` GA zero-bloat `clay.h` + 120Hz Bauhaus Morning-Dew Liquid Glass UI crate.
+//! Rastra `v1.0.0` GA zero-bloat `clay.h` + 120Hz Bauhaus Morning-Dew Liquid Glass UI crate.
 
 pub mod artwork;
 pub mod clay;

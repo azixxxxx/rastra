@@ -1,4 +1,4 @@
-//! Community open JSON pack taps (`bloodpaper-pack.json` subscriber model).
+//! Community open JSON pack taps (`rastra-pack.json` subscriber model).
 
 use crate::error::CatalogError;
 use crate::index::{validate_entry, Entry, Index, INDEX_SCHEMA};
@@ -7,7 +7,7 @@ use crate::license::is_tos_excluded_source;
 use crate::url::validate_pack_tap_url;
 
 /// Pack tap schema identifier.
-pub const PACK_SCHEMA: &str = "bloodpaper.pack.v1";
+pub const PACK_SCHEMA: &str = "rastra.pack.v1";
 /// Maximum tap manifest size.
 pub const MAX_TAP_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -24,7 +24,7 @@ pub struct PackTap {
     pub entries: Vec<Entry>,
 }
 
-/// Parse and validate a `bloodpaper-pack.json` document.
+/// Parse and validate a `rastra-pack.json` document.
 /// Community packs obey the same strict license whitelist and host allowlist as the built-in index.
 pub fn parse_pack_tap(body: &[u8]) -> Result<PackTap, CatalogError> {
     let root = json::parse_with_limits(body, MAX_TAP_BYTES as usize, 16)?;
@@ -107,14 +107,14 @@ mod tests {
 
     #[test]
     fn parses_valid_pack_and_rejects_bad_license() {
-        let body = format!(r#"{{"schema":"bloodpaper.pack.v1","name":"Open Pack","version":2,"homepage":"https://packs.example.org/","entries":[{ENTRY}]}}"#);
+        let body = format!(r#"{{"schema":"rastra.pack.v1","name":"Open Pack","version":2,"homepage":"https://packs.example.org/","entries":[{ENTRY}]}}"#);
         let tap = parse_pack_tap(body.as_bytes()).unwrap();
         assert_eq!(tap.name, "Open Pack");
         assert_eq!(tap.version, 2);
         assert_eq!(tap.entries.len(), 1);
 
         // Unsorted community pack entries are accepted and normalized by id.
-        let unsorted = format!(r#"{{"schema":"bloodpaper.pack.v1","name":"Unsorted","entries":[{ENTRY_Z},{ENTRY}]}}"#);
+        let unsorted = format!(r#"{{"schema":"rastra.pack.v1","name":"Unsorted","entries":[{ENTRY_Z},{ENTRY}]}}"#);
         let tap = parse_pack_tap(unsorted.as_bytes()).unwrap();
         assert_eq!(tap.entries[0].id, "tap-sample-1");
         assert_eq!(tap.entries[1].id, "tap-sample-2");
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn subscriptions_validate_urls() {
-        let ok = br#"{"taps":["https://packs.example.org/bloodpaper-pack.json"]}"#;
+        let ok = br#"{"taps":["https://packs.example.org/rastra-pack.json"]}"#;
         assert_eq!(parse_subscriptions(ok).unwrap().len(), 1);
         let bad = br#"{"taps":["http://packs.example.org/x.json"]}"#;
         assert!(parse_subscriptions(bad).is_err());

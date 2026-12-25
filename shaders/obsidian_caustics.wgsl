@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Obsidian Caustics
+// MITNC-1.0 — Rastra Curated Architectural Shader: Obsidian Caustics
 // Dark volcanic stone basin laced with quiet refracted silver-teal water caustics.
 
 struct Frame {

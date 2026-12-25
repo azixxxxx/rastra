@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Cobalt Ripple
+// MITNC-1.0 — Rastra Curated Architectural Shader: Cobalt Ripple
 // Concentric Bauhaus cobalt water interference rings across a serene slate pool.
 
 struct Frame {

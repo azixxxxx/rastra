@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Curate and verify Bloodpaper catalog/v1/index.json (schema bloodpaper.catalog.v1).
+"""Curate and verify Rastra catalog/v1/index.json (schema rastra.catalog.v1).
 
 Usage (run via office-py, which provides Pillow + NumPy):
     office-py scripts/curate-catalog.py --refresh
@@ -44,7 +44,7 @@ from PIL import Image, UnidentifiedImageError
 # Allow very large museum/space JPEG masters while staying bounded.
 Image.MAX_IMAGE_PIXELS = 250_000_000
 
-SCHEMA = "bloodpaper.catalog.v1"
+SCHEMA = "rastra.catalog.v1"
 REVISION = 1
 DEFAULT_GENERATED_AT = "2026-12-25T00:00:00Z"
 SIGNATURE_ALG = "sha256-digest"
@@ -130,12 +130,12 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 
 HTTP_HEADERS = {
-    "User-Agent": "BloodpaperCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
+    "User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
     "Accept": "*/*",
 }
 AIC_HEADERS = {
     **HTTP_HEADERS,
-    "AIC-User-Agent": "BloodpaperCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
+    "AIC-User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
 }
 
 COLLECTION_FX_CYCLE = {
@@ -1183,7 +1183,7 @@ def run_refresh(index_path: Path, generated_at: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Curate and verify Bloodpaper catalog/v1/index.json")
+    parser = argparse.ArgumentParser(description="Curate and verify Rastra catalog/v1/index.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--refresh", action="store_true", help="Fetch, verify, hash, and write catalog/v1/index.json (default)")
     mode.add_argument("--verify", action="store_true", help="Offline validation of existing catalog/v1/index.json")

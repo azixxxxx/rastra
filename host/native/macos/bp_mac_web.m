@@ -45,7 +45,7 @@ static NSString *bp_web_props_script(NSString *props) {
     NSString *safe = safeData ? [[NSString alloc] initWithData:safeData encoding:NSUTF8StringEncoding] : @"{}";
     return [NSString stringWithFormat:
         @"(function(){try{var p=JSON.parse('%@');"
-        "window.__BP_PROPS__=p;window.__BLOODPAPER_PROPS__=p;window.__bpProps=p;"
+        "window.__BP_PROPS__=p;window.__RASTRA_PROPS__=p;window.__BLOODPAPER_PROPS__=p;window.__bpProps=p;"
         "var l=window.wallpaperPropertyListener;"
         "if(l&&typeof l.applyUserProperties==='function')l.applyUserProperties(p);"
         "}catch(_){}})();",
@@ -55,7 +55,7 @@ static NSString *bp_web_props_script(NSString *props) {
 static NSString *bp_web_pause_script(bool paused) {
     NSString *flag = paused ? @"true" : @"false";
     return [NSString stringWithFormat:
-        @"(function(){window.__BP_PAUSED__=%@;window.__BLOODPAPER_PAUSED__=%@;"
+        @"(function(){window.__BP_PAUSED__=%@;window.__RASTRA_PAUSED__=%@;window.__BLOODPAPER_PAUSED__=%@;"
         "var l=window.wallpaperPropertyListener;"
         "if(l&&typeof l.setPaused==='function')l.setPaused(%@);})();",
         flag, flag, flag];

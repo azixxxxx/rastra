@@ -10,7 +10,7 @@ use crate::sha256::{is_hex_lower, is_valid_base64, sha256_hex};
 use crate::url::{is_catalog_asset_url, is_catalog_url};
 
 /// Schema identifier for the v1 catalog index.
-pub const INDEX_SCHEMA: &str = "bloodpaper.catalog.v1";
+pub const INDEX_SCHEMA: &str = "rastra.catalog.v1";
 /// Five aesthetic collections.
 pub const COLLECTIONS: [&str; 5] = [
     "Swiss Concrete",
@@ -161,7 +161,7 @@ pub struct ManifestEndpoints {
 impl Default for ManifestEndpoints {
     fn default() -> Self {
         Self {
-            r2: option_env!("BLOODPAPER_CATALOG_R2_URL").map(str::to_string),
+            r2: option_env!("RASTRA_CATALOG_R2_URL").map(str::to_string),
             github_raw: GITHUB_RAW_MANIFEST_URL.to_string(),
         }
     }
@@ -729,7 +729,7 @@ mod tests {
         idx.entries.reverse();
         let text = idx.to_json();
         assert!(matches!(Index::parse(text.as_bytes()), Err(CatalogError::Invalid(_))));
-        let bad = r#"{"schema":"bloodpaper.catalog.v1","revision":1,"generated_at":"2026-12-25T00:00:00Z","extra":1,"entries":[]}"#;
+        let bad = r#"{"schema":"rastra.catalog.v1","revision":1,"generated_at":"2026-12-25T00:00:00Z","extra":1,"entries":[]}"#;
         assert!(Index::parse(bad.as_bytes()).is_err());
     }
 

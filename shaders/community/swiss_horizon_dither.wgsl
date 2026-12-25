@@ -1,6 +1,6 @@
 // swiss_horizon_dither.wgsl — Swiss International Style theme
 // Horizontal horizon bands with ordered Bayer dithering.
-// MITNC-1.0 — Bloodpaper Curated Community Shader.
+// MITNC-1.0 — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

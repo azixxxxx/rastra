@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Legally-clean 4K/8K open content catalog, connectors, and bounded LRU disk cache for Bloodpaper"
+description = "Legally-clean 4K/8K open content catalog, connectors, and bounded LRU disk cache for Rastra"
 publish = false
 
 [lib]

@@ -926,9 +926,9 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     b.raw_glass(bx, by, bw, CMD_BLADE_H, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
     b.raw_ticks(bx, by, bw, CMD_BLADE_H, pal.tick_ink, 5.5, 1.0, false);
 
-    // Brand block: 10x10 sharp accent square + BLOODPAPER bold grotesk
+    // Brand block: 10x10 sharp accent square + RASTRA bold grotesk
     b.raw_rect(bx + 16.0, by + 15.0, 10.0, 10.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("BLOODPAPER", bx + 34.0, by + 13.0, 112.0, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, 0);
+    b.raw_text("RASTRA", bx + 34.0, by + 13.0, 112.0, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, 0);
 
     // Nav tabs: LIBRARY | STUDIO | DISPLAYS + sliding 2px underline spring
     let nav_x = bx + 178.0;

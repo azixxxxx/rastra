@@ -1,7 +1,7 @@
 # HANDOFF - 2026-12-25 - v1.0.0 GA Integration Verified (macOS arm64 + Windows 11 x64)
 
 Target: `v1.0.0` GA (`ADR-0006`, `ADR-0008`) | Branch: `origin/feat/v100-ga-integration` (from `origin/main` `afa72b4`; legacy Blood archived on tag `v1.0.0-blood-rc1`) | License: `MITNC-1.0` | MSRV: `1.88`.
-Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) producing one release binary (`bloodpaper` / `bloodpaper.exe`). Legacy `.blood` sources retired. All MB1 G6 fixes, all 7 P0 + 7 P1 + P2 Windows ABI v3 fixes, and all DeepSeek/Predator review items resolved. **Ready for final PR merge to `main`** (NOT merged yet per instructions).
+Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) producing one release binary (`rastra` / `rastra.exe`). Legacy `.blood` sources retired. All MB1 G6 fixes, all 7 P0 + 7 P1 + P2 Windows ABI v3 fixes, and all DeepSeek/Predator review items resolved. **Ready for final PR merge to `main`** (NOT merged yet per instructions).
 
 ## Observed Gate Verification
 
@@ -26,7 +26,7 @@ Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-cor
 
 - Mac shader steady-state `phys_footprint` (`100.7 MiB`) reflects two Retina `3840x2160` Metal `CAMetalLayer` IOSurfaces + driver buffers (static image daemon `phys_footprint` is `13.4 MiB`, well under `28 MiB`). Windows steady-state WS is `59.5–63.2 MiB` (includes D3D11/DXGI/DComp runtime mappings; idle daemon `16.86 MiB`).
 - Interactive windowed `HWND`/AppKit GUI sessions were verified statically + headless; live pointer drag was not interactively clicked on screen.
-- Predator `C:\Users\Азим\.t3\projects\bloodpaper` main checkout still holds user's older uncommitted Blood edits (untouched); clean GA verification ran in detached worktree `C:\Temp\bp-v100-ga-verify`.
+- Predator `C:\Users\Азим\.t3\projects\rastra` main checkout still holds user's older uncommitted Blood edits (untouched); clean GA verification ran in detached worktree `C:\Temp\bp-v100-ga-verify`.
 
 ## Next Action
 

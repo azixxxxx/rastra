@@ -109,43 +109,43 @@ impl AppEnv {
 
     pub fn scene_cache_base(&self) -> String {
         if self.os_tag == 1 {
-            join_path_style(&self.home, "Library/Caches/Bloodpaper/scenes")
+            join_path_style(&self.home, "Library/Caches/Rastra/scenes")
         } else if self.os_tag == 2 {
             if !self.local_appdata.is_empty() {
-                join_path_style(&self.local_appdata, "Bloodpaper/scenes")
+                join_path_style(&self.local_appdata, "Rastra/scenes")
             } else {
-                join_path_style(&self.home, "AppData/Local/Bloodpaper/scenes")
+                join_path_style(&self.home, "AppData/Local/Rastra/scenes")
             }
         } else {
-            join_path_style(&self.home, ".cache/bloodpaper/scenes")
+            join_path_style(&self.home, ".cache/rastra/scenes")
         }
     }
 
     pub fn catalog_cache_dir(&self) -> String {
         if self.os_tag == 1 {
-            join_path_style(&self.home, "Library/Caches/Bloodpaper/catalog")
+            join_path_style(&self.home, "Library/Caches/Rastra/catalog")
         } else if self.os_tag == 2 {
             if !self.local_appdata.is_empty() {
-                join_path_style(&self.local_appdata, "Bloodpaper/catalog")
+                join_path_style(&self.local_appdata, "Rastra/catalog")
             } else {
-                join_path_style(&self.home, "AppData/Local/Bloodpaper/catalog")
+                join_path_style(&self.home, "AppData/Local/Rastra/catalog")
             }
         } else {
-            join_path_style(&self.home, ".cache/bloodpaper/catalog")
+            join_path_style(&self.home, ".cache/rastra/catalog")
         }
     }
 
     pub fn imported_shaders_dir(&self) -> String {
         if self.os_tag == 1 {
-            join_path_style(&self.home, "Library/Application Support/Bloodpaper/shaders")
+            join_path_style(&self.home, "Library/Application Support/Rastra/shaders")
         } else if self.os_tag == 2 {
             if !self.appdata.is_empty() {
-                join_path_style(&self.appdata, "Bloodpaper/shaders")
+                join_path_style(&self.appdata, "Rastra/shaders")
             } else {
-                join_path_style(&self.home, "AppData/Roaming/Bloodpaper/shaders")
+                join_path_style(&self.home, "AppData/Roaming/Rastra/shaders")
             }
         } else {
-            join_path_style(&self.home, ".config/bloodpaper/shaders")
+            join_path_style(&self.home, ".config/rastra/shaders")
         }
     }
 }
@@ -161,15 +161,15 @@ pub struct DaemonLockMeta {
 
 pub fn daemon_lock_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
     if os_tag == 1 {
-        return join_path_style(home, "Library/Application Support/Bloodpaper/daemon.lock");
+        return join_path_style(home, "Library/Application Support/Rastra/daemon.lock");
     }
     if os_tag == 2 && !appdata.is_empty() {
-        return join_path_style(appdata, "Bloodpaper/daemon.lock");
+        return join_path_style(appdata, "Rastra/daemon.lock");
     }
     if os_tag == 2 {
-        return join_path_style(home, "AppData/Roaming/Bloodpaper/daemon.lock");
+        return join_path_style(home, "AppData/Roaming/Rastra/daemon.lock");
     }
-    join_path_style(home, ".config/bloodpaper/daemon.lock")
+    join_path_style(home, ".config/rastra/daemon.lock")
 }
 
 pub fn parse_daemon_lock_meta(text: &str) -> Option<DaemonLockMeta> {
@@ -203,7 +203,7 @@ pub fn force_stop_from_lock(lock_path: &str, host: &dyn WallpaperHost) -> (u8, S
     };
     let rc = host.force_stop(meta.pid, &meta.exe, meta.start_us);
     match rc {
-        BP_OK => (0, format!("Force-stopped Bloodpaper daemon PID {}", meta.pid)),
+        BP_OK => (0, format!("Force-stopped Rastra daemon PID {}", meta.pid)),
         BP_ERR_NOT_FOUND => (0, format!("Daemon PID {} is not running.", meta.pid)),
         BP_ERR_PERMISSION => (
             1,
@@ -602,7 +602,7 @@ pub fn ipc_send_with_autospawn(
     decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame))
 }
 
-/// Collect ordered candidate wallpaper IDs for `bloodpaper next`.
+/// Collect ordered candidate wallpaper IDs for `rastra next`.
 pub fn collect_next_candidates(cfg: &WallpaperConfig, shader_only: bool) -> Vec<String> {
     let mut items: Vec<String> = library_ids()
         .iter()
@@ -643,53 +643,53 @@ pub fn pick_next_target(current_active: &str, candidates: &[String]) -> Option<S
 fn print_help(out: &mut dyn Write) {
     let _ = writeln!(
         out,
-        "Bloodpaper {} - Live Wallpaper Engine & GPU Effects Studio (Rust + Metal/D3D11)",
+        "Rastra {} - Live Wallpaper Engine & GPU Effects Studio (Rust + Metal/D3D11)",
         bp_core::VERSION
     );
     let _ = writeln!(out, "Usage:");
     let _ = writeln!(
         out,
-        "  bloodpaper [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --socket <path>]"
+        "  rastra [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --socket <path>]"
     );
     let _ = writeln!(
         out,
-        "  bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC] [--no-restore]"
+        "  rastra daemon [--foreground] [--socket <path>] [--duration SEC] [--no-restore]"
     );
-    let _ = writeln!(out, "  bloodpaper next [--display ID|all] [--shader-only] [--socket <path>]");
-    let _ = writeln!(out, "  bloodpaper shaders");
-    let _ = writeln!(out, "  bloodpaper monitors");
-    let _ = writeln!(out, "  bloodpaper doctor");
-    let _ = writeln!(out, "  bloodpaper scan [dir]");
-    let _ = writeln!(out, "  bloodpaper catalog [--json|--policy|--verify [index.json]]");
-    let _ = writeln!(out, "  bloodpaper cache status|gc [--root <dir>] [--quota-mib N]");
-    let _ = writeln!(out, "  bloodpaper import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
-    let _ = writeln!(out, "  bloodpaper inspect <path>");
-    let _ = writeln!(out, "  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]");
+    let _ = writeln!(out, "  rastra next [--display ID|all] [--shader-only] [--socket <path>]");
+    let _ = writeln!(out, "  rastra shaders");
+    let _ = writeln!(out, "  rastra monitors");
+    let _ = writeln!(out, "  rastra doctor");
+    let _ = writeln!(out, "  rastra scan [dir]");
+    let _ = writeln!(out, "  rastra catalog [--json|--policy|--verify [index.json]]");
+    let _ = writeln!(out, "  rastra cache status|gc [--root <dir>] [--quota-mib N]");
+    let _ = writeln!(out, "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
+    let _ = writeln!(out, "  rastra inspect <path>");
+    let _ = writeln!(out, "  rastra unpack <file.pkg> <out_dir> [--decode-tex]");
     let _ = writeln!(
         out,
-        "  bloodpaper play <target> [--fx <mode>] [--fx-palette <pal>] [--fx-bloom X] [--fx-glitch X] [--speed X] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]"
+        "  rastra play <target> [--fx <mode>] [--fx-palette <pal>] [--fx-bloom X] [--fx-glitch X] [--speed X] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]"
     );
     let _ = writeln!(
         out,
-        "  bloodpaper set|update-params|apply [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-bloom X] [--fx-glitch X] [--fx-split X] [--speed X] [--socket <path>]"
+        "  rastra set|update-params|apply [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-bloom X] [--fx-glitch X] [--fx-split X] [--speed X] [--socket <path>]"
     );
-    let _ = writeln!(out, "  bloodpaper stop [--force] [--socket <path>]");
-    let _ = writeln!(out, "  bloodpaper status [--socket <path>]");
-    let _ = writeln!(out, "  bloodpaper metrics [--socket <path>]");
-    let _ = writeln!(out, "  bloodpaper pause on|off [--socket <path>]");
-    let _ = writeln!(out, "  bloodpaper autostart enable|disable|status");
+    let _ = writeln!(out, "  rastra stop [--force] [--socket <path>]");
+    let _ = writeln!(out, "  rastra status [--socket <path>]");
+    let _ = writeln!(out, "  rastra metrics [--socket <path>]");
+    let _ = writeln!(out, "  rastra pause on|off [--socket <path>]");
+    let _ = writeln!(out, "  rastra autostart enable|disable|status");
     let _ = writeln!(
         out,
-        "  bloodpaper smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-palette P] [--fx-bloom X] [--fx-glitch X] [--cpu]"
+        "  rastra smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-palette P] [--fx-bloom X] [--fx-glitch X] [--cpu]"
     );
-    let _ = writeln!(out, "  bloodpaper --version | help");
+    let _ = writeln!(out, "  rastra --version | help");
 }
 
 fn cmd_doctor(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     let caps = host.host_caps();
     let _ = writeln!(
         out,
-        "Bloodpaper {} host capabilities (ABI v{BP_HOST_ABI_VERSION})",
+        "Rastra {} host capabilities (ABI v{BP_HOST_ABI_VERSION})",
         bp_core::VERSION
     );
     let _ = writeln!(out, "abi_version={BP_HOST_ABI_VERSION}");
@@ -1704,13 +1704,13 @@ fn spawn_daemon_restore_worker(
             {
                 match live.ipc_request(&socket_path, &apply_frame) {
                     Err(rc) => {
-                        eprintln!("bloodpaper: daemon autostart restore apply failed (code {rc})");
+                        eprintln!("rastra: daemon autostart restore apply failed (code {rc})");
                     }
                     Ok(apply_reply) => {
                         let parsed = decode_ipc_reply(req.id, Ok(apply_reply));
                         if !parsed.ok {
                             eprintln!(
-                                "bloodpaper: daemon autostart restore rejected ({}): {}",
+                                "rastra: daemon autostart restore rejected ({}): {}",
                                 parsed.error_code, parsed.error_msg
                             );
                         }
@@ -1782,7 +1782,7 @@ fn cmd_daemon(
         host,
     );
     if probe.ok {
-        let _ = writeln!(out, "Bloodpaper daemon already running.");
+        let _ = writeln!(out, "Rastra daemon already running.");
         return 0;
     }
     let exe = host.current_exe_path();
@@ -1793,7 +1793,7 @@ fn cmd_daemon(
             spawn_args.push(&da.socket_path);
         }
         if let Err(rc) = host.spawn_detached(&exe, &spawn_args) {
-            let _ = writeln!(err, "failed to launch Bloodpaper daemon with --no-restore (code {rc})");
+            let _ = writeln!(err, "failed to launch Rastra daemon with --no-restore (code {rc})");
             return 1;
         }
         let status_req = IpcRequest {
@@ -1804,7 +1804,7 @@ fn cmd_daemon(
         };
         for _ in 0..40 {
             if ipc_send_raw(&da.socket_path, &status_req, host).ok {
-                let _ = writeln!(out, "Started Bloodpaper daemon (--no-restore).");
+                let _ = writeln!(out, "Started Rastra daemon (--no-restore).");
                 return 0;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1814,10 +1814,10 @@ fn cmd_daemon(
     }
     let rc = host.spawn_daemon(&exe, &da.socket_path);
     if rc != BP_OK {
-        let _ = writeln!(err, "failed to launch Bloodpaper daemon (code {rc})");
+        let _ = writeln!(err, "failed to launch Rastra daemon (code {rc})");
         return 1;
     }
-    let _ = writeln!(out, "Started Bloodpaper daemon.");
+    let _ = writeln!(out, "Started Rastra daemon.");
     0
 }
 
@@ -2227,11 +2227,11 @@ fn cmd_stop(
         host,
     );
     if resp.ok {
-        let _ = writeln!(out, "Stopped Bloodpaper daemon.");
+        let _ = writeln!(out, "Stopped Rastra daemon.");
         return 0;
     }
     if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
-        let _ = writeln!(out, "No running Bloodpaper daemon reachable over IPC.");
+        let _ = writeln!(out, "No running Rastra daemon reachable over IPC.");
         return 0;
     }
     let _ = writeln!(err, "stop failed ({}): {}", resp.error_code, resp.error_msg);
@@ -2352,7 +2352,7 @@ fn cmd_autostart(
                 if !autostart_validate_exe_path(&exe) {
                     let _ = writeln!(
                         err,
-                        "autostart failed: could not resolve valid absolute Bloodpaper executable path"
+                        "autostart failed: could not resolve valid absolute Rastra executable path"
                     );
                     return 1;
                 }
@@ -2512,7 +2512,7 @@ pub fn dispatch_cli(
     match parse_cli(args) {
         CliCmd::Gui(ga) => crate::gui::run_gui(&ga, host, env, out, err),
         CliCmd::Version => {
-            let _ = writeln!(out, "bloodpaper {} (Rust + naga + clay.h)", bp_core::VERSION);
+            let _ = writeln!(out, "rastra {} (Rust + naga + clay.h)", bp_core::VERSION);
             0
         }
         CliCmd::Help => {

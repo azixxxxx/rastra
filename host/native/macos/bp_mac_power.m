@@ -12,7 +12,7 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
     if (!g_power_source) {
         g_power_source = IOPSNotificationCreateRunLoopSource(bp_mac_power_changed, (__bridge void *)state);
         if (g_power_source) CFRunLoopAddSource(CFRunLoopGetMain(), g_power_source, kCFRunLoopDefaultMode);
-        else fprintf(stderr, "bloodpaper: IOPS power notification setup failed\n");
+        else fprintf(stderr, "rastra: IOPS power notification setup failed\n");
     }
     [observers addObject:[nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { bp_mac_daemon_refresh_pause(state); }]];
@@ -25,7 +25,7 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
             if (topologyChanged && state.mode != BP_MODE_IDLE) {
                 BpErr error = bp_mac_daemon_apply_current(state);
                 if (error == BP_OK) bp_mac_daemon_close_retired_windows(state);
-                else fprintf(stderr, "bloodpaper: display reload failed: %s\n", bp_mac_err_code_str(error));
+                else fprintf(stderr, "rastra: display reload failed: %s\n", bp_mac_err_code_str(error));
             } else {
                 bp_mac_daemon_close_retired_windows(state);
                 if (state.metalRenderer) bp_mac_metal_resize(state.metalRenderer, state.renderScale);

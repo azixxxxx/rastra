@@ -1,4 +1,4 @@
-//! `bp-catalog`: legally-clean `MITNC-1.0` 4K/8K open content platform for Bloodpaper `v1.0.0`.
+//! `bp-catalog`: legally-clean `MITNC-1.0` 4K/8K open content platform for Rastra `v1.0.0`.
 //!
 //! Zero external crates: strict JSON, SHA-256, LRU disk cache, connectors, and the
 //! signed/verified `catalog/v1/index.json` schema are implemented in pure Rust over an
@@ -35,7 +35,7 @@ pub use license::{is_license_allowed, license_rejection_reason, Origin};
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Human-readable policy summary used by `bloodpaper catalog --policy`.
+/// Human-readable policy summary used by `rastra catalog --policy`.
 pub fn policy_summary() -> String {
     let mut out = String::from("license_whitelist:");
     for (i, lic) in license::WHITELIST.iter().enumerate() {

@@ -1,6 +1,6 @@
 // smoked_slate_aurora.wgsl — Smoked Slate Aurora theme
 // Soft aurora curtains over dark smoked slate.
-// MITNC-1.0 — Bloodpaper Curated Community Shader.
+// MITNC-1.0 — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

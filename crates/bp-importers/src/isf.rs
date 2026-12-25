@@ -1,7 +1,7 @@
 //! ISF (Interactive Shader Format) `.fs` -> WGSL converter.
 //!
 //! Parses the `/*{ ... }*/` JSON metadata block (INPUTS, PASSES, etc.) and
-//! translates the GLSL fragment body to WGSL targeting Bloodpaper's canonical
+//! translates the GLSL fragment body to WGSL targeting Rastra's canonical
 //! `Frame`/`Params` uniform ABI (ADR-0006). Every output is validated through
 //! naga with `Capabilities::empty()` before returning.
 //!

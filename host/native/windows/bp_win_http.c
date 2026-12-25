@@ -117,7 +117,7 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     if (sd) LocalFree(sd);
     if (file == INVALID_HANDLE_VALUE) { free(temp); free(dest); return bp_http_map(GetLastError()); }
     BpErr err = BP_ERR_IO;
-    HINTERNET session = WinHttpOpen(L"Bloodpaper/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET session = WinHttpOpen(L"Rastra/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET connect = session ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
     HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,

@@ -363,7 +363,7 @@ fn fx_msl_prologue() -> &'static str {
     r#"#include <metal_stdlib>
 using namespace metal;
 
-// Bloodpaper GPU Effects post-pass (MSL 3.x, ADR-0004 / ADR-0006).
+// Rastra GPU Effects post-pass (MSL 3.x, ADR-0004 / ADR-0006).
 struct Frame {
     float2 resolution;
     float time;
@@ -389,7 +389,7 @@ struct FxParams {
 }
 
 fn fx_hlsl_prologue() -> &'static str {
-    r#"// Bloodpaper GPU Effects post-pass (HLSL SM 5.0, ADR-0004 / ADR-0006).
+    r#"// Rastra GPU Effects post-pass (HLSL SM 5.0, ADR-0004 / ADR-0006).
 cbuffer Frame : register(b0) {
     float fx_res_x : packoffset(c0.x);
     float fx_res_y : packoffset(c0.y);

@@ -70,9 +70,9 @@ Commands are idempotent where possible. `apply` swaps the active renderer in pla
 
 ### macOS (`bp_mac_ipc.m`, `bp_mac_ipc_client.m`, `bp_mac_process.m`)
 
-- Single-instance lock: `flock(LOCK_EX | LOCK_NB)` on `~/Library/Application Support/Bloodpaper/daemon.lock`. OS releases it on crash.
+- Single-instance lock: `flock(LOCK_EX | LOCK_NB)` on `~/Library/Application Support/Rastra/daemon.lock`. OS releases it on crash.
 - Lock metadata: `{"v":1,"pid":...,"start_us":...,"exe":"..."}`.
-- Socket: `$TMPDIR/bloodpaper-$UID/ctl.sock`, directory `0700`, socket `0600`.
+- Socket: `$TMPDIR/rastra-$UID/ctl.sock`, directory `0700`, socket `0600`.
 - Accepted peers must pass `LOCAL_PEERCRED` with `cr_uid == geteuid()`.
 - Reads use `dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, ..., dispatch_get_main_queue())`; no polling loop.
 - `stop` sends IPC only. `stop --force` validates both the canonical executable path and `proc_pidinfo(PROC_PIDTBSDINFO)` start time before sending `SIGTERM`.

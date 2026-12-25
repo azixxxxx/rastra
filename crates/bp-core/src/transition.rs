@@ -91,7 +91,7 @@ pub fn pack_transition_params(params: &TransitionParams) -> Vec<u8> {
 
 /// Return the canonical WGSL source for the `350ms` transition pass (`trans_vs` / `trans_fs`).
 pub fn generate_transition_wgsl() -> String {
-    r#"// MITNC-1.0 — Bloodpaper 350ms Transition Pass (ADR-0006)
+    r#"// MITNC-1.0 — Rastra 350ms Transition Pass (ADR-0006)
 // Bindings: buffer(0)/b0 params, texture(0)/t0 from_tex, texture(1)/t1 to_tex, sampler(0)/s0 trans_samp.
 
 struct TransitionParams {

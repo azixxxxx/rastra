@@ -6,7 +6,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define BP_WIN_MUTEX_NAME L"Local\\BloodpaperDaemon"
+#define BP_WIN_MUTEX_NAME L"Local\\RastraDaemon"
 #define BP_WIN_IO_CHUNK 65536u
 #define BP_WIN_RESPONSE_CAP 65536u
 

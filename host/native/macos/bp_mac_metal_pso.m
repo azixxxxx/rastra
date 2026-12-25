@@ -63,7 +63,7 @@ static uint64_t bp_fnv1a64(uint64_t seed, const void *data, size_t len) {
 
 static NSURL *bp_mac_pso_cache_url(id<MTLDevice> device, NSString *msl_src, MTLPixelFormat fmt) {
     NSString *home = NSHomeDirectory() ?: @"/tmp";
-    NSString *dir = [home stringByAppendingPathComponent:@"Library/Caches/Bloodpaper/pso"];
+    NSString *dir = [home stringByAppendingPathComponent:@"Library/Caches/Rastra/pso"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
                                                attributes:@{ NSFilePosixPermissions : @(0700) }
@@ -96,14 +96,14 @@ id<MTLRenderPipelineState> bp_mac_compile_pso(
         NSError *err = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:msl_src options:bp_mac_mtl_compile_options() error:&err];
         if (!lib) {
-            fprintf(stderr, "bloodpaper: MSL compile error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
+            fprintf(stderr, "rastra: MSL compile error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
             if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
             return nil;
         }
         id<MTLFunction> vs = [lib newFunctionWithName:@"shader_vs"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"shader_fs"];
         if (!vs || !fs) {
-            fprintf(stderr, "bloodpaper: missing shader_vs or shader_fs entry points\n");
+            fprintf(stderr, "rastra: missing shader_vs or shader_fs entry points\n");
             if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
             return nil;
         }
@@ -133,7 +133,7 @@ id<MTLRenderPipelineState> bp_mac_compile_pso(
             cacheHit = NO;
         }
         if (!pso) {
-            fprintf(stderr, "bloodpaper: Metal pipeline error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
+            fprintf(stderr, "rastra: Metal pipeline error: %s\n", err.localizedDescription.UTF8String ?: "unknown");
             if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
             return nil;
         }

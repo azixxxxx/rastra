@@ -30,7 +30,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Bloodpaper version & commit
+      label: Rastra version & commit
       placeholder: "0.1.0 (git rev-parse --short HEAD)"
     validations:
       required: true
@@ -38,7 +38,7 @@ body:
     id: repro
     attributes:
       label: Reproduction steps & exact command
-      placeholder: "./dist/bloodpaper play ..."
+      placeholder: "./dist/rastra play ..."
     validations:
       required: true
   - type: textarea

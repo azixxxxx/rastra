@@ -1,4 +1,4 @@
-//! Command-line argument parser for the `bloodpaper` single binary (`ADR-0006`).
+//! Command-line argument parser for the `rastra` single binary (`ADR-0006`).
 
 use bp_core::binary::ascii_lower;
 use bp_core::config::{ScaleMode, scale_mode_from_str};
@@ -505,7 +505,7 @@ fn parse_gui_args(args: &[String], start: usize) -> CliCmd {
 }
 
 fn parse_cache_args(args: &[String], start: usize) -> CliCmd {
-    const USAGE: &str = "usage: bloodpaper cache status|gc [--root <dir>] [--quota-mib N]";
+    const USAGE: &str = "usage: rastra cache status|gc [--root <dir>] [--quota-mib N]";
     if start >= args.len() {
         return CliCmd::Error(USAGE.to_string());
     }
@@ -569,7 +569,7 @@ fn parse_catalog_args(args: &[String], start: usize) -> CliCmd {
 }
 
 fn parse_import_args(args: &[String], start: usize) -> CliCmd {
-    const USAGE: &str = "usage: bloodpaper import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]";
+    const USAGE: &str = "usage: rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]";
     if start >= args.len() {
         return CliCmd::Error(USAGE.to_string());
     }
@@ -658,7 +658,7 @@ fn parse_stop_args(args: &[String], start: usize) -> CliCmd {
 }
 
 fn parse_pause_args(args: &[String], start: usize) -> CliCmd {
-    const USAGE: &str = "usage: bloodpaper pause on|off [--socket <path>]";
+    const USAGE: &str = "usage: rastra pause on|off [--socket <path>]";
     if start >= args.len() {
         return CliCmd::Error(USAGE.to_string());
     }
@@ -674,7 +674,7 @@ fn parse_pause_args(args: &[String], start: usize) -> CliCmd {
 }
 
 fn parse_autostart_args(args: &[String], start: usize) -> CliCmd {
-    const USAGE: &str = "usage: bloodpaper autostart enable|disable|status";
+    const USAGE: &str = "usage: rastra autostart enable|disable|status";
     if start + 1 != args.len() {
         return CliCmd::Error(USAGE.to_string());
     }
@@ -688,7 +688,7 @@ fn parse_autostart_args(args: &[String], start: usize) -> CliCmd {
 
 fn parse_play_args(args: &[String], start: usize) -> CliCmd {
     if start >= args.len() {
-        return CliCmd::Error("usage: bloodpaper play <target> [options]".to_string());
+        return CliCmd::Error("usage: rastra play <target> [options]".to_string());
     }
     let mut pa = PlayArgs::new(args[start].clone());
     let mut i = start + 1;
@@ -769,7 +769,7 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
 fn parse_smoke_args(args: &[String], start: usize) -> CliCmd {
     if start + 1 >= args.len() {
         return CliCmd::Error(
-            "usage: bloodpaper smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]"
+            "usage: rastra smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]"
                 .to_string(),
         );
     }
@@ -821,7 +821,7 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
     if cmd == "apply" {
         if start >= args.len() {
             return CliCmd::Error(
-                "usage: bloodpaper apply <target> [--fx <mode>] [--socket <path>]".to_string(),
+                "usage: rastra apply <target> [--fx <mode>] [--socket <path>]".to_string(),
             );
         }
         fa.target = args[start].clone();
@@ -876,11 +876,11 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         "stop" => parse_stop_args(args, 1),
         "status" => match parse_socket_opt(args, 1) {
             Some(socket_path) => CliCmd::Status { socket_path },
-            None => CliCmd::Error("usage: bloodpaper status [--socket <path>]".to_string()),
+            None => CliCmd::Error("usage: rastra status [--socket <path>]".to_string()),
         },
         "metrics" => match parse_socket_opt(args, 1) {
             Some(socket_path) => CliCmd::Metrics { socket_path },
-            None => CliCmd::Error("usage: bloodpaper metrics [--socket <path>]".to_string()),
+            None => CliCmd::Error("usage: rastra metrics [--socket <path>]".to_string()),
         },
         "pause" => parse_pause_args(args, 1),
         "autostart" => parse_autostart_args(args, 1),
@@ -892,11 +892,11 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         "import" => parse_import_args(args, 1),
         "inspect" => match args.get(1) {
             Some(path) => CliCmd::Inspect { path: path.clone() },
-            None => CliCmd::Error("usage: bloodpaper inspect <path>".to_string()),
+            None => CliCmd::Error("usage: rastra inspect <path>".to_string()),
         },
         "unpack" => {
             if args.len() < 3 {
-                CliCmd::Error("usage: bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]".to_string())
+                CliCmd::Error("usage: rastra unpack <file.pkg> <out_dir> [--decode-tex]".to_string())
             } else {
                 CliCmd::Unpack {
                     pkg_path: args[1].clone(),
@@ -910,6 +910,6 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         "set" => parse_fx_ipc_args(args, 1, "set"),
         "apply" => parse_fx_ipc_args(args, 1, "apply"),
         "update-params" => parse_fx_ipc_args(args, 1, "update-params"),
-        other => CliCmd::Error(format!("unknown command: {other} (try 'bloodpaper help')")),
+        other => CliCmd::Error(format!("unknown command: {other} (try 'rastra help')")),
     }
 }

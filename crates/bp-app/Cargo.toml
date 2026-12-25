@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "bloodpaper"
+name = "rastra"
 path = "src/main.rs"
 
 [dependencies]

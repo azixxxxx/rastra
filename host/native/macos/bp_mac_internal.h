@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_MAC_INTERNAL_H
-#define BLOODPAPER_MAC_INTERNAL_H
+#ifndef RASTRA_MAC_INTERNAL_H
+#define RASTRA_MAC_INTERNAL_H
 
 #if !__has_feature(objc_arc)
 #error "macOS native sources require -fobjc-arc"
@@ -298,4 +298,4 @@ BpErr bp_mac_v3_update_fields(BpDaemonState *state, NSDictionary *req);
 void bp_mac_v3_restore_fields(BpDaemonState *state, BOOL tray, uint32_t kind, uint32_t duration, uint32_t flywheel);
 NSData *bp_mac_daemon_v3_handle(BpDaemonState *state, NSDictionary *req, id reqId, BOOL *handled);
 
-#endif // BLOODPAPER_MAC_INTERNAL_H
+#endif // RASTRA_MAC_INTERNAL_H

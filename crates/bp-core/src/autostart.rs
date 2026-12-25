@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::binary::ascii_lower;
 
 /// LaunchAgent bundle label and filename for macOS user autostart.
-pub const MACOS_LAUNCH_AGENT_LABEL: &str = "io.bloodpaper.daemon";
-pub const MACOS_LAUNCH_AGENT_FILENAME: &str = "io.bloodpaper.daemon.plist";
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "io.rastra.daemon";
+pub const MACOS_LAUNCH_AGENT_FILENAME: &str = "io.rastra.daemon.plist";
 
 /// Windows HKCU Run registry key and value name for user autostart.
 pub const WINDOWS_RUN_REG_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-pub const WINDOWS_RUN_VALUE_NAME: &str = "Bloodpaper";
+pub const WINDOWS_RUN_VALUE_NAME: &str = "Rastra";
 
 /// Maximum accepted executable path length in bytes.
 pub const AUTOSTART_MAX_EXE_BYTES: usize = 4096;
@@ -155,7 +155,7 @@ pub fn macos_launch_agent_path(home: &str) -> String {
     }
 }
 
-/// Generate a valid macOS LaunchAgent `.plist` for `bloodpaper daemon --foreground`.
+/// Generate a valid macOS LaunchAgent `.plist` for `rastra daemon --foreground`.
 pub fn generate_macos_launch_agent_plist(exe_path: &str) -> Result<String, AutostartError> {
     if !exe_path.starts_with('/') || !autostart_validate_exe_path(exe_path) {
         return Err(autostart_err(
@@ -418,7 +418,7 @@ pub fn win_quote_arg(arg: &str) -> String {
     out
 }
 
-/// Build the `REG_SZ` data value stored in `HKCU\...\Run` under `"Bloodpaper"`.
+/// Build the `REG_SZ` data value stored in `HKCU\...\Run` under `"Rastra"`.
 pub fn win_build_run_value(exe_path: &str) -> Result<String, AutostartError> {
     if !is_win_abs_path(exe_path) || !autostart_validate_exe_path(exe_path) {
         return Err(autostart_err(
@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn xml_escape_escapes_all_five_xml_special_characters_strictly() {
-        assert_eq!(xml_escape("plain/path/bloodpaper"), "plain/path/bloodpaper");
+        assert_eq!(xml_escape("plain/path/rastra"), "plain/path/rastra");
         assert_eq!(xml_escape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
         assert_eq!(
             xml_escape("/Users/O'Connor & Co/<bp>\"bin\""),
@@ -622,15 +622,15 @@ mod tests {
     #[test]
     fn macos_launch_agent_plist_generation_includes_expected_keys_and_escaping() {
         let plist = generate_macos_launch_agent_plist(
-            "/Applications/Bloodpaper & Studio's/Contents/MacOS/bloodpaper",
+            "/Applications/Rastra & Studio's/Contents/MacOS/rastra",
         )
         .expect("plist");
         assert!(plist.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(plist.contains("<key>Label</key>"));
-        assert!(plist.contains("<string>io.bloodpaper.daemon</string>"));
+        assert!(plist.contains("<string>io.rastra.daemon</string>"));
         assert!(plist.contains("<key>ProgramArguments</key>"));
         assert!(plist.contains(
-            "<string>/Applications/Bloodpaper &amp; Studio&apos;s/Contents/MacOS/bloodpaper</string>"
+            "<string>/Applications/Rastra &amp; Studio&apos;s/Contents/MacOS/rastra</string>"
         ));
         assert!(plist.contains("<string>daemon</string>"));
         assert!(plist.contains("<string>--foreground</string>"));
@@ -644,26 +644,26 @@ mod tests {
         assert!(plist.contains("<integer>10</integer>"));
         assert_eq!(
             macos_launch_agent_path("/Users/demo"),
-            "/Users/demo/Library/LaunchAgents/io.bloodpaper.daemon.plist"
+            "/Users/demo/Library/LaunchAgents/io.rastra.daemon.plist"
         );
 
         let bad_empty = generate_macos_launch_agent_plist("").expect_err("empty");
         assert_eq!(bad_empty.code, "BP_ERR_INVALID_ARG");
         let bad_nl = generate_macos_launch_agent_plist("/tmp/bp\n<evil/>").expect_err("nl");
         assert_eq!(bad_nl.code, "BP_ERR_INVALID_ARG");
-        let bad_win = generate_macos_launch_agent_plist("C:\\bp\\bloodpaper.exe").expect_err("win");
+        let bad_win = generate_macos_launch_agent_plist("C:\\bp\\rastra.exe").expect_err("win");
         assert_eq!(bad_win.code, "BP_ERR_INVALID_ARG");
     }
 
     #[test]
     fn autostart_validation_rejects_relative_traversal_control_and_quotes() {
-        assert!(!autostart_validate_exe_path("dist/bloodpaper"));
+        assert!(!autostart_validate_exe_path("dist/rastra"));
         assert!(!autostart_validate_exe_path("/Applications/../etc/evil"));
         assert!(!autostart_validate_exe_path("/Applications/bp\u{0007}"));
         assert!(!autostart_validate_exe_path("C:\\Program Files\\bad\"quote\\bp.exe"));
         assert!(!autostart_validate_exe_path(&format!("/{}", "a".repeat(AUTOSTART_MAX_EXE_BYTES))));
-        assert!(autostart_validate_exe_path("/Applications/Bloodpaper.app/Contents/MacOS/bloodpaper"));
-        assert!(autostart_validate_exe_path("C:\\Program Files\\Bloodpaper\\bloodpaper.exe"));
+        assert!(autostart_validate_exe_path("/Applications/Rastra.app/Contents/MacOS/rastra"));
+        assert!(autostart_validate_exe_path("C:\\Program Files\\Rastra\\rastra.exe"));
         assert!(macos_validate_home_dir("/Users/demo"));
         assert!(!macos_validate_home_dir("Users/demo"));
         assert!(!macos_validate_home_dir("/Users/../root"));
@@ -682,7 +682,7 @@ mod tests {
 
         let en = macos_autostart_enable_at(
             &plist_path,
-            "/Applications/Bloodpaper.app/Contents/MacOS/bloodpaper",
+            "/Applications/Rastra.app/Contents/MacOS/rastra",
         )
         .expect("enable");
         assert!(en.enabled);
@@ -691,7 +691,7 @@ mod tests {
 
         let s1 = macos_autostart_status_at(&plist_path);
         assert!(s1.enabled);
-        assert!(s1.detail.contains("io.bloodpaper.daemon"));
+        assert!(s1.detail.contains("io.rastra.daemon"));
 
         let dis = macos_autostart_disable_at(&plist_path).expect("disable");
         assert!(!dis.enabled);
@@ -770,8 +770,8 @@ mod tests {
     #[test]
     fn windows_run_command_builder_escaping_and_reg_parser() {
         assert_eq!(
-            win_quote_arg("C:\\Program Files\\Bloodpaper\\bloodpaper.exe"),
-            "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\""
+            win_quote_arg("C:\\Program Files\\Rastra\\rastra.exe"),
+            "\"C:\\Program Files\\Rastra\\rastra.exe\""
         );
         assert_eq!(
             win_quote_arg("C:\\Path With \"Quote\"\\bp.exe"),
@@ -782,74 +782,74 @@ mod tests {
             "\"C:\\TrailingSlash\\\\\""
         );
 
-        let run_val = win_build_run_value("C:\\Program Files\\Bloodpaper\\bloodpaper.exe")
+        let run_val = win_build_run_value("C:\\Program Files\\Rastra\\rastra.exe")
             .expect("run value");
         assert_eq!(
             run_val,
-            "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+            "\"C:\\Program Files\\Rastra\\rastra.exe\" daemon"
         );
 
         let add_args =
-            win_reg_add_args("C:\\Program Files\\Bloodpaper\\bloodpaper.exe").expect("add args");
+            win_reg_add_args("C:\\Program Files\\Rastra\\rastra.exe").expect("add args");
         assert_eq!(add_args.len(), 9);
         assert_eq!(add_args[0], "add");
         assert_eq!(add_args[1], WINDOWS_RUN_REG_KEY);
         assert_eq!(add_args[2], "/v");
-        assert_eq!(add_args[3], "Bloodpaper");
+        assert_eq!(add_args[3], "Rastra");
         assert_eq!(add_args[4], "/t");
         assert_eq!(add_args[5], "REG_SZ");
         assert_eq!(add_args[6], "/d");
         assert_eq!(
             add_args[7],
-            "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+            "\"C:\\Program Files\\Rastra\\rastra.exe\" daemon"
         );
         assert_eq!(add_args[8], "/f");
 
         let fmt_add = win_format_reg_command(&add_args);
         assert!(fmt_add.starts_with("reg.exe add "));
         assert!(fmt_add.contains(WINDOWS_RUN_REG_KEY));
-        assert!(fmt_add.contains("/v Bloodpaper"));
+        assert!(fmt_add.contains("/v Rastra"));
 
         let del_args = win_reg_delete_args();
         assert_eq!(del_args.len(), 5);
         assert_eq!(del_args[0], "delete");
-        assert_eq!(del_args[3], "Bloodpaper");
+        assert_eq!(del_args[3], "Rastra");
 
         let q_args = win_reg_query_args();
         assert_eq!(q_args.len(), 4);
         assert_eq!(q_args[0], "query");
-        assert_eq!(q_args[3], "Bloodpaper");
+        assert_eq!(q_args[3], "Rastra");
         assert_eq!(win_reg_query_run_key_args().len(), 2);
 
-        let sample_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Bloodpaper    REG_SZ    \"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon\r\n\r\n";
-        let parsed = win_parse_run_query_output(sample_stdout, "Bloodpaper").expect("parsed");
+        let sample_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Rastra    REG_SZ    \"C:\\Program Files\\Rastra\\rastra.exe\" daemon\r\n\r\n";
+        let parsed = win_parse_run_query_output(sample_stdout, "Rastra").expect("parsed");
         assert_eq!(
             parsed,
-            "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+            "\"C:\\Program Files\\Rastra\\rastra.exe\" daemon"
         );
 
-        let expand_stdout = "    Bloodpaper2    REG_SZ    \"C:\\Other\\bp.exe\"\r\n    Bloodpaper    REG_EXPAND_SZ    \"%LOCALAPPDATA%\\Bloodpaper\\bloodpaper.exe\" daemon\r\n";
+        let expand_stdout = "    Rastra2    REG_SZ    \"C:\\Other\\bp.exe\"\r\n    Rastra    REG_EXPAND_SZ    \"%LOCALAPPDATA%\\Rastra\\rastra.exe\" daemon\r\n";
         let parsed_exp =
-            win_parse_run_query_output(expand_stdout, "Bloodpaper").expect("parsed expand");
+            win_parse_run_query_output(expand_stdout, "Rastra").expect("parsed expand");
         assert_eq!(
             parsed_exp,
-            "\"%LOCALAPPDATA%\\Bloodpaper\\bloodpaper.exe\" daemon"
+            "\"%LOCALAPPDATA%\\Rastra\\rastra.exe\" daemon"
         );
 
         assert_eq!(
-            win_parse_run_query_output("    Bloodpaper    REG_SZ    \r\n", "Bloodpaper"),
+            win_parse_run_query_output("    Rastra    REG_SZ    \r\n", "Rastra"),
             None
         );
         assert_eq!(
             win_parse_run_query_output(
                 "ERROR: The system was unable to find the specified registry key or value.\r\n",
-                "Bloodpaper"
+                "Rastra"
             ),
             None
         );
-        assert_eq!(win_parse_run_query_output("", "Bloodpaper"), None);
+        assert_eq!(win_parse_run_query_output("", "Rastra"), None);
         assert_eq!(
-            win_parse_run_query_output("Bloodpaper REG_SZ x", ""),
+            win_parse_run_query_output("Rastra REG_SZ x", ""),
             None
         );
 

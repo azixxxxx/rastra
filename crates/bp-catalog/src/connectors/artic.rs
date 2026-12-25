@@ -8,7 +8,7 @@ use crate::json::{self, Value};
 use crate::url::encode_query;
 
 /// Required user agent for AIC API and IIIF requests.
-pub const AIC_USER_AGENT: &str = "BloodpaperCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)";
+pub const AIC_USER_AGENT: &str = "RastraCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)";
 
 /// Build a bounded request with the mandatory AIC headers.
 pub fn request(url: &str, max_bytes: u64) -> FetchRequest {

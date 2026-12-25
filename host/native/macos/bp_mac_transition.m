@@ -110,7 +110,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     if (vs && fs) self.pso = [self.device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!self.pso) fprintf(stderr, "bloodpaper: transition pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+    if (!self.pso) fprintf(stderr, "rastra: transition pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
     return self.pso != nil;
 }
 - (BOOL)captureMetal:(BpDaemonState *)state window:(BpWallpaperWindow *)window target:(BpTransitionTarget *)target {

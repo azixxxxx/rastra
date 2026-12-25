@@ -388,19 +388,19 @@ pub fn default_workshop_roots(os_tag: u8, home: &str) -> Vec<String> {
                 home,
                 "Library/Application Support/Steam/steamapps/workshop/content/431960",
             ));
-            out.push(join_path_style(home, "Pictures/Bloodpaper"));
+            out.push(join_path_style(home, "Pictures/Rastra"));
         }
     } else if os_tag == 2 {
         out.push("C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960".to_string());
         if !home.is_empty() {
-            out.push(join_path_style(home, "Pictures\\Bloodpaper"));
+            out.push(join_path_style(home, "Pictures\\Rastra"));
         }
     } else if !home.is_empty() {
         out.push(join_path_style(
             home,
             ".steam/steam/steamapps/workshop/content/431960",
         ));
-        out.push(join_path_style(home, "Pictures/Bloodpaper"));
+        out.push(join_path_style(home, "Pictures/Rastra"));
     }
     out
 }
@@ -886,11 +886,11 @@ mod tests {
         let mac = default_workshop_roots(1, "/Users/demo");
         assert_eq!(mac.len(), 2);
         assert!(mac[0].contains("Library/Application Support/Steam"));
-        assert_eq!(mac[1], "/Users/demo/Pictures/Bloodpaper");
+        assert_eq!(mac[1], "/Users/demo/Pictures/Rastra");
         let win = default_workshop_roots(2, "C:\\Users\\demo");
         assert_eq!(win.len(), 2);
         assert!(win[0].contains("431960"));
-        assert_eq!(win[1], "C:\\Users\\demo\\Pictures\\Bloodpaper");
+        assert_eq!(win[1], "C:\\Users\\demo\\Pictures\\Rastra");
         let linux = default_workshop_roots(0, "/home/demo");
         assert_eq!(linux.len(), 2);
         assert!(linux[0].contains(".steam/steam/steamapps"));

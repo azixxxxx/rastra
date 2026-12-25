@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Limestone Silk Wave
+// MITNC-1.0 — Rastra Curated Architectural Shader: Limestone Silk Wave
 // Warm Limestone Braun sculptural plaster folds catching raking morning light.
 
 struct Frame {

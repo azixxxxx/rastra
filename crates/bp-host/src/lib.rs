@@ -1061,7 +1061,7 @@ impl Default for MockHost {
                     display_id: "studio".to_string(),
                 },
             ],
-            exe_path: "/mock/bloodpaper".to_string(),
+            exe_path: "/mock/rastra".to_string(),
             ipc_connected: true,
         }
     }

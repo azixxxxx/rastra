@@ -2,7 +2,7 @@
 
 > **Status: v1.0.0 GA specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)). License: MITNC-1.0.**
 
-Bloodpaper separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
+Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
 
 ## 1. Source Matrix (`v1.0.0`)
 
@@ -13,7 +13,7 @@ Bloodpaper separates its built-in verified 4K/8K catalog (`catalog/v1/index.json
 | **The Met Open Access** | Keyless object endpoint (`collectionapi.metmuseum.org/public/collection/v1/objects/<id>`); requires `isPublicDomain == true` | Enabled (built-in) | `CC0-1.0` (`images.metmuseum.org` redirects followed and verified). |
 | **Wikimedia Commons** | MediaWiki API (`prop=imageinfo&iiprop=url|size|extmetadata&iiurlwidth=480`) with strict `extmetadata` license check and category curation | Enabled (built-in) | `CC0-1.0`, `Public Domain`, or `CC-BY-4.0` only; preserve author attribution. |
 | **macOS Apple Aerials** | Read-only local scanner reading macOS `entries.json` and local cached video assets | Local scan only | Copyrighted Apple media; zero copying, zero redistribution. |
-| **Community Open Pack Taps** | User-subscribed JSON manifests named `bloodpaper-pack.json` validated through the same schema & whitelist | Opt-in per tap | Whitelist enforced on import; untrusted remote JSON parsed in Rust only. |
+| **Community Open Pack Taps** | User-subscribed JSON manifests named `rastra-pack.json` validated through the same schema & whitelist | Opt-in per tap | Whitelist enforced on import; untrusted remote JSON parsed in Rust only. |
 | **Steam Workshop (`431960`)** | Local `libraryfolders.vdf` scanner reading item `project.json` and `scene.json` metadata only (no asset copying) | Local scan only | Never redistribute Workshop items; `SceneScript` items are tagged `SCRIPTED/UNSUPPORTED` (no QuickJS). |
 | **Pixabay (user-BYOK)** | Optional user-supplied API key stored locally by the user | Disabled by default | Excluded from built-in index; never embed API keys in binaries. |
 | **Wallhaven** | Optional opt-in community adapter labeled **Unverified Community Source** | Off by default | Excluded from built-in index; licenses are not guaranteed clean. |
@@ -37,13 +37,13 @@ Every catalog entry must carry one exact tag from the allowlist:
 
 Hard rejects: `CC-BY-SA*`, `CC BY-NC-SA*`, any `NC` (non-commercial), any `ND` (no-derivatives), proprietary, unknown, or empty license strings. All built-in entries use `https://` URLs only.
 
-## 3. Catalog Index v1 Schema (`bloodpaper.catalog.v1`)
+## 3. Catalog Index v1 Schema (`rastra.catalog.v1`)
 
 Built-in index path: `catalog/v1/index.json` (hard ceiling `300 KB`).
 
 ```json
 {
-  "schema": "bloodpaper.catalog.v1",
+  "schema": "rastra.catalog.v1",
   "revision": 1,
   "generated_at": "2026-12-25T00:00:00Z",
   "signature": {
@@ -118,8 +118,8 @@ Enforced quality and safety rules:
 Downloaded masters are managed by the Rust catalog cache (`crates/bp-catalog`):
 
 - **Locations**:
-  - macOS: `~/Library/Caches/Bloodpaper/catalog/` (content-addressed `objects/<sha256>` plus `index.json`).
-  - Windows: `%LOCALAPPDATA%\Bloodpaper\catalog\` (content-addressed `objects\<sha256>` plus `index.json`).
+  - macOS: `~/Library/Caches/Rastra/catalog/` (content-addressed `objects/<sha256>` plus `index.json`).
+  - Windows: `%LOCALAPPDATA%\Rastra\catalog\` (content-addressed `objects\<sha256>` plus `index.json`).
 - **Quota**: `2 GiB` default, user-configurable from `512 MiB` to `20 GiB`.
 - **Per-asset download caps**: `64 MiB` maximum for images, `256 MiB` maximum for videos.
 - **Integrity & durability**: stream downloads directly into a SHA-256 hasher and a `<hash>.part` temporary file; atomically rename to final path only after HTTP completion, size cap check, and exact `sha256` match. Any mismatch deletes the `.part` file (cleanup failures are attached to the error, never swallowed) and returns a typed error.

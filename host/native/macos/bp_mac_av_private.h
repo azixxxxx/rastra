@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_MAC_AV_PRIVATE_H
-#define BLOODPAPER_MAC_AV_PRIVATE_H
+#ifndef RASTRA_MAC_AV_PRIVATE_H
+#define RASTRA_MAC_AV_PRIVATE_H
 #include "bp_mac_internal.h"
 
 // Selector-only declarations. Classes are resolved with NSClassFromString after dlopen.

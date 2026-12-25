@@ -2,10 +2,10 @@
 
 ## Cargo Workspace (ADR-0006, `v1.0.0` GA)
 
-Bloodpaper is a **single Cargo workspace** compiling to **one release binary** (`bloodpaper` / `bloodpaper.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
+Rastra is a **single Cargo workspace** compiling to **one release binary** (`rastra` / `rastra.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
 
 ```text
-bloodpaper (bp-app, entry binary)
+rastra (bp-app, entry binary)
   ├── bp-core     (.pkg/.tex parsers, scene/project JSON, naga WGSL->MSL/HLSL,
   │                ADR-0004 FX shader generator, transition shaders, IPC v1 schema)
   ├── bp-catalog  (4K/8K open content platform, license whitelist, 2 GiB LRU cache)
@@ -19,7 +19,7 @@ Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood
 
 ## Process Model (ADR-0005, retained)
 
-- One persistent per-session daemon (`bloodpaper daemon`) owns all monitors, pause policies, renderers, and FX pipelines. Both the floating Control Center GUI and CLI act as thin `bp-ipc v1` clients.
+- One persistent per-session daemon (`rastra daemon`) owns all monitors, pause policies, renderers, and FX pipelines. Both the floating Control Center GUI and CLI act as thin `bp-ipc v1` clients.
 - `play --daemon` and GUI Apply spawn the daemon only when its Unix socket / Named Pipe is unavailable, wait up to 2 seconds for readiness, then send `apply`.
 - Normal `stop` sends IPC only. `stop --force` validates the canonical executable path and process start time before sending a signal.
 - Closing the GUI releases its process memory immediately while wallpapers keep running in the daemon.
@@ -27,8 +27,8 @@ Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood
 ```mermaid
 flowchart LR
   GUI["Control Center (clay.h, 0px Bauhaus, on-demand)"] -- "JSON-lines IPC v1" --> D
-  CLI["CLI bloodpaper"] -- "JSON-lines IPC v1" --> D
-  D["bloodpaper daemon (1 per session, all monitors)"] --> P["Event-driven Policy (occlusion, power, fullscreen, sleep)"]
+  CLI["CLI rastra"] -- "JSON-lines IPC v1" --> D
+  D["rastra daemon (1 per session, all monitors)"] --> P["Event-driven Policy (occlusion, power, fullscreen, sleep)"]
   D --> R["Per-monitor Renderers (Shader / Video / Web / Scene / Image) + FX Post-Pass"]
   R --> M["macOS: CAMetalDisplayLink, AVQueuePlayer, Metal FX/Scene, WKWebView"]
   R --> W["Win11: DirectComposition + D3D11, IMFMediaEngineEx, HLSL FX/Scene, WebView2"]
@@ -52,7 +52,7 @@ flowchart LR
 - Legally-clean `MITNC-1.0` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
 - NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured
 - macOS Apple Aerials (`entries.json`) scanner, Steam Workshop `431960` scanner
-- Open community JSON pack taps (`bloodpaper-pack.json`), optional BYOK (`Pixabay`, opt-in `Wallhaven`)
+- Open community JSON pack taps (`rastra-pack.json`), optional BYOK (`Pixabay`, opt-in `Wallhaven`)
 - `2 GiB` LRU disk cache with streaming `SHA-256`
 
 ### `crates/bp-importers/` — Importers (this branch)

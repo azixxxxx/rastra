@@ -39,7 +39,7 @@ static id<MTLRenderPipelineState> bp_preview_pipeline(id<MTLDevice> device, NSSt
     id<MTLFunction> vs = library ? [library newFunctionWithName:@"shader_vs"] : nil;
     id<MTLFunction> fs = library ? [library newFunctionWithName:@"shader_fs"] : nil;
     if (!vs || !fs) {
-        fprintf(stderr, "bloodpaper: preview MSL error: %s\n", error.localizedDescription.UTF8String ?: "missing entry points");
+        fprintf(stderr, "rastra: preview MSL error: %s\n", error.localizedDescription.UTF8String ?: "missing entry points");
         if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
         return nil;
     }
@@ -49,7 +49,7 @@ static id<MTLRenderPipelineState> bp_preview_pipeline(id<MTLDevice> device, NSSt
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     if (!pso) {
-        fprintf(stderr, "bloodpaper: preview pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        fprintf(stderr, "rastra: preview pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
         if (out_err) *out_err = BP_ERR_COMPILE_FAILED;
         return nil;
     }

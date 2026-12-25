@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_WIN_PRIVATE_H
-#define BLOODPAPER_WIN_PRIVATE_H
+#ifndef RASTRA_WIN_PRIVATE_H
+#define RASTRA_WIN_PRIVATE_H
 
 #include "bp_win_internal.h"
 

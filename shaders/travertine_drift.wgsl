@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Travertine Drift
+// MITNC-1.0 — Rastra Curated Architectural Shader: Travertine Drift
 // Sedimentary cut-stone bands drifting softly in warm sand and umber tones.
 
 struct Frame {

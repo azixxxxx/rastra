@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_WIN_WEB_COM_H
-#define BLOODPAPER_WIN_WEB_COM_H
+#ifndef RASTRA_WIN_WEB_COM_H
+#define RASTRA_WIN_WEB_COM_H
 #include "bp_win_internal.h"
 #include <stdlib.h>
 #include <string.h>

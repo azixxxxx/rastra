@@ -3,7 +3,7 @@
 //! Translates user-supplied local `.glsl` / paste files using the Shadertoy
 //! entry point `mainImage(out vec4 fragColor, in vec2 fragCoord)` and built-in
 //! uniforms (`iTime`, `iResolution`, `iFrame`, `iMouse`) to WGSL targeting
-//! Bloodpaper's canonical `Frame`/`Params` uniform ABI (ADR-0006).
+//! Rastra's canonical `Frame`/`Params` uniform ABI (ADR-0006).
 //!
 //! ZERO bundled `CC BY-NC-SA` shaders — this converter processes only
 //! user-supplied local files at runtime.

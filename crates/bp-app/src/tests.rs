@@ -221,8 +221,8 @@ fn display_resolution_maps_monitor_index_and_display_id() {
 #[test]
 fn daemon_lock_path_and_meta_parser() {
     assert!(daemon_lock_path_for(1, "/Users/test", "").ends_with("daemon.lock"));
-    assert!(daemon_lock_path_for(2, "C:\\Users\\t", "C:\\Users\\t\\AppData\\Roaming").contains("Bloodpaper"));
-    let meta = parse_daemon_lock_meta(r#"{"v":1,"pid":1234,"start_us":987654,"exe":"/usr/local/bin/bloodpaper"}"#)
+    assert!(daemon_lock_path_for(2, "C:\\Users\\t", "C:\\Users\\t\\AppData\\Roaming").contains("Rastra"));
+    let meta = parse_daemon_lock_meta(r#"{"v":1,"pid":1234,"start_us":987654,"exe":"/usr/local/bin/rastra"}"#)
         .expect("valid lock meta");
     assert_eq!(meta.pid, 1234);
     assert_eq!(meta.start_us, 987654);
@@ -239,13 +239,13 @@ fn force_stop_from_lock_verifies_pid_and_handles_missing_file() {
     assert_eq!(code, 0);
 
     let ok_lock = dir.join("ok.lock");
-    fs::write(&ok_lock, r#"{"v":1,"pid":4242,"start_us":1000,"exe":"/mock/bloodpaper"}"#).unwrap();
+    fs::write(&ok_lock, r#"{"v":1,"pid":4242,"start_us":1000,"exe":"/mock/rastra"}"#).unwrap();
     let (code, msg) = force_stop_from_lock(ok_lock.to_str().unwrap(), &host);
     assert_eq!(code, 0);
     assert!(msg.contains("4242"));
 
     let perm_lock = dir.join("perm.lock");
-    fs::write(&perm_lock, r#"{"v":1,"pid":4244,"start_us":1000,"exe":"/mock/bloodpaper"}"#).unwrap();
+    fs::write(&perm_lock, r#"{"v":1,"pid":4244,"start_us":1000,"exe":"/mock/rastra"}"#).unwrap();
     let (code, msg) = force_stop_from_lock(perm_lock.to_str().unwrap(), &host);
     assert_eq!(code, 1);
     assert!(msg.contains("refused"));
@@ -398,8 +398,8 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let host = MockHost::default();
 
     for (args, expected) in [
-        (vec_s(&["--version"]), "bloodpaper 1.0.0"),
-        (vec_s(&["help"]), "bloodpaper next"),
+        (vec_s(&["--version"]), "rastra 1.0.0"),
+        (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),
         (vec_s(&["monitors"]), "Studio Display"),
@@ -443,7 +443,7 @@ fn dispatch_ipc_status_metrics_pause_stop_and_disconnected_stop() {
     let mut err = Vec::new();
     let code = dispatch_cli(&vec_s(&["stop"]), &disconnected, &env, &mut out, &mut err);
     assert_eq!(code, 0);
-    assert!(String::from_utf8_lossy(&out).contains("No running Bloodpaper daemon"));
+    assert!(String::from_utf8_lossy(&out).contains("No running Rastra daemon"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -804,7 +804,7 @@ fn dispatch_cache_status_gc_and_catalog_verify_and_importers() {
     let host = MockHost::default();
     let cache_root = dir.join("cache");
 
-    // 1. bloodpaper cache status & gc
+    // 1. rastra cache status & gc
     for args in [
         vec_s(&["cache", "status", "--root", cache_root.to_str().unwrap()]),
         vec_s(&["cache", "gc", "--root", cache_root.to_str().unwrap(), "--quota-mib", "1024"]),
@@ -815,10 +815,10 @@ fn dispatch_cache_status_gc_and_catalog_verify_and_importers() {
         assert_eq!(rc, 0, "args {args:?} stderr: {}", String::from_utf8_lossy(&err));
     }
 
-    // 2. bloodpaper catalog --policy & --verify
+    // 2. rastra catalog --policy & --verify
     for (args, needle) in [
         (vec_s(&["catalog", "--policy"]), "CC0-1.0"),
-        (vec_s(&["catalog", "--verify"]), "OK schema=bloodpaper.catalog.v1"),
+        (vec_s(&["catalog", "--verify"]), "OK schema=rastra.catalog.v1"),
     ] {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -827,7 +827,7 @@ fn dispatch_cache_status_gc_and_catalog_verify_and_importers() {
         assert!(String::from_utf8_lossy(&out).contains(needle));
     }
 
-    // 3. bloodpaper import <.hex palette> & <.glsl Shadertoy> & <.fs ISF>
+    // 3. rastra import <.hex palette> & <.glsl Shadertoy> & <.fs ISF>
     let hex_file = dir.join("bauhaus.hex");
     fs::write(&hex_file, "262a30\nd95f43\neaecef\n2653b8\n").unwrap();
     let mut out = Vec::new();

@@ -1,6 +1,6 @@
 // celadon_dew_ripples.wgsl — Celadon Sage theme
 // Concentric dew ripples spreading across a celadon sage surface.
-// MITNC-1.0 — Bloodpaper Curated Community Shader.
+// MITNC-1.0 — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

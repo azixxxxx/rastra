@@ -6,7 +6,7 @@ Target budgets for the Rust + naga + clay.h architecture. Measured values are fi
 
 | Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`) |
 |---|---:|---:|---:|
-| Binary size (`bloodpaper` / `bloodpaper.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | target | target |
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | target | target |
 | GUI closed | `0.0 MiB` | target | target |
 | GUI live (`1280x760@2x`) | `<= 45 MiB` Mac / `<= 35 MiB` Win | target | target |
 | Daemon RSS (`aurora`, `render_scale=0.75`) | `<= 28 MiB` Mac / `<= 35 MiB` Win | target | target |
@@ -42,7 +42,7 @@ Target budgets for the Rust + naga + clay.h architecture. Measured values are fi
 | **G6** | Independent review: DeepSeek V4.1 Flash (all PRs) + Gemini Neon (all `.m`/`.c`, ABI, security, ADR) | All PRs |
 | **G7** | Visual QA of macOS + Win11 headless PNGs against `docs/DESIGN.md` & `docs/design/01..04.jpg` | GUI & renderer PRs |
 
-**Process hygiene**: every live daemon test passes `--duration N`; confirm `pgrep -fl bloodpaper` (macOS) and `Get-Process bloodpaper` (Windows) return nothing afterwards.
+**Process hygiene**: every live daemon test passes `--duration N`; confirm `pgrep -fl rastra` (macOS) and `Get-Process rastra` (Windows) return nothing afterwards.
 
 ### `bp-importers` Crate Gates (this branch)
 

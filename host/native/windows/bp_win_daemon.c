@@ -283,7 +283,7 @@ static void CALLBACK bp_win_foreground_event(HWINEVENTHOOK hook, DWORD event, HW
 
 static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param) {
     wchar_t name[64] = {0}; GetClassNameW(hwnd, name, 64);
-    if (wcscmp(name, L"BloodpaperSupervisor")) return TRUE;
+    if (wcscmp(name, L"RastraSupervisor")) return TRUE;
     *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     return FALSE;
 }

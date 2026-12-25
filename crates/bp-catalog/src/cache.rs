@@ -20,7 +20,7 @@ pub const MIN_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum quota: 20 GiB.
 pub const MAX_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// Cache index schema.
-pub const CACHE_SCHEMA: &str = "bloodpaper.cache.v1";
+pub const CACHE_SCHEMA: &str = "rastra.cache.v1";
 const MAX_CACHE_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Cache configuration.
@@ -322,7 +322,7 @@ impl DiskCache {
             }
         }
         if !have_valid {
-            let mut req = FetchRequest::get(&put.url, cap).with_header("User-Agent", "BloodpaperCatalog/1.0");
+            let mut req = FetchRequest::get(&put.url, cap).with_header("User-Agent", "RastraCatalog/1.0");
             for (name, value) in &put.headers {
                 req = req.with_header(name, value);
             }

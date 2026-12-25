@@ -54,18 +54,18 @@ jobs:
             exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          binary=target/release/bloodpaper
+          binary=target/release/rastra
           bytes=$(stat -f%z "$binary")
-          printf 'bloodpaper: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
+          printf 'rastra: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
           if [ "$bytes" -gt $((10 * 1024 * 1024)) ]; then
             echo "Release binary exceeds the 10 MiB ceiling" >&2
             exit 1
           fi
-          app=dist/Bloodpaper.app
+          app=dist/Rastra.app
           out=dist/release
           rm -rf "$app" "$out"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out"
-          cp "$binary" "$app/Contents/MacOS/bloodpaper"
+          cp "$binary" "$app/Contents/MacOS/rastra"
           cp LICENSE "$app/Contents/Resources/LICENSE"
           cp README.md "$app/Contents/Resources/README.md"
           icon_entry=""
@@ -78,10 +78,10 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-              <key>CFBundleExecutable</key><string>bloodpaper</string>
-              <key>CFBundleIdentifier</key><string>io.bloodpaper</string>
-              <key>CFBundleName</key><string>Bloodpaper</string>
-              <key>CFBundleDisplayName</key><string>Bloodpaper</string>
+              <key>CFBundleExecutable</key><string>rastra</string>
+              <key>CFBundleIdentifier</key><string>io.rastra</string>
+              <key>CFBundleName</key><string>Rastra</string>
+              <key>CFBundleDisplayName</key><string>Rastra</string>
               <key>CFBundlePackageType</key><string>APPL</string>
               <key>CFBundleVersion</key><string>$ver</string>
               <key>CFBundleShortVersionString</key><string>$ver</string>
@@ -93,19 +93,19 @@ jobs:
           PLIST
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          app_version=$("$app/Contents/MacOS/bloodpaper" --version | awk '{print $2}')
+          app_version=$("$app/Contents/MacOS/rastra" --version | awk '{print $2}')
           test "$app_version" = "$ver"
-          dmg="Bloodpaper-$ver-macos-arm64.dmg"
-          tarball="bloodpaper-$ver-macos-arm64.tar.gz"
-          hdiutil create -volname "Bloodpaper $ver" -srcfolder "$app" -ov -format UDZO "$out/$dmg"
-          tar -czf "$out/$tarball" -C dist Bloodpaper.app
-          verify_dir="$RUNNER_TEMP/bloodpaper-tar-verify"
+          dmg="Rastra-$ver-macos-arm64.dmg"
+          tarball="rastra-$ver-macos-arm64.tar.gz"
+          hdiutil create -volname "Rastra $ver" -srcfolder "$app" -ov -format UDZO "$out/$dmg"
+          tar -czf "$out/$tarball" -C dist Rastra.app
+          verify_dir="$RUNNER_TEMP/rastra-tar-verify"
           rm -rf "$verify_dir"
           mkdir -p "$verify_dir"
           tar -xzf "$out/$tarball" -C "$verify_dir"
-          test -x "$verify_dir/Bloodpaper.app/Contents/MacOS/bloodpaper"
-          codesign --verify --strict --verbose=2 "$verify_dir/Bloodpaper.app"
-          tar_version=$("$verify_dir/Bloodpaper.app/Contents/MacOS/bloodpaper" --version | awk '{print $2}')
+          test -x "$verify_dir/Rastra.app/Contents/MacOS/rastra"
+          codesign --verify --strict --verbose=2 "$verify_dir/Rastra.app"
+          tar_version=$("$verify_dir/Rastra.app/Contents/MacOS/rastra" --version | awk '{print $2}')
           test "$tar_version" = "$ver"
           rm -rf "$verify_dir"
           (
@@ -115,15 +115,15 @@ jobs:
           )
       - uses: actions/upload-artifact@v4
         with:
-          name: bloodpaper-macos-arm64
+          name: rastra-macos-arm64
           path: dist/release/*
           retention-days: 7
           if-no-files-found: error
       - name: Verify process hygiene
         if: always()
         run: |
-          if pgrep -fl bloodpaper; then
-            echo "::error::bloodpaper processes remain after packaging"
+          if pgrep -fl rastra; then
+            echo "::error::rastra processes remain after packaging"
             exit 1
           fi
 
@@ -161,21 +161,21 @@ jobs:
             throw "Invalid release version: $ver"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $binary = "target\release\bloodpaper.exe"
+          $binary = "target\release\rastra.exe"
           $bytes = (Get-Item -LiteralPath $binary).Length
-          Write-Host ("bloodpaper.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
+          Write-Host ("rastra.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
           if ($bytes -gt 10MB) { throw "Release binary exceeds the 10 MiB ceiling" }
           if ($bytes -gt 5.5MB) { Write-Warning "Release binary exceeds the 5.5 MiB target" }
-          $stage = Join-Path $env:RUNNER_TEMP "bloodpaper-win-package"
+          $stage = Join-Path $env:RUNNER_TEMP "rastra-win-package"
           $out = "dist\release"
           foreach ($path in @($stage, $out)) {
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
           }
           New-Item -ItemType Directory -Path $stage, $out -Force | Out-Null
-          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "bloodpaper.exe")
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "rastra.exe")
           Copy-Item -LiteralPath LICENSE -Destination $stage
           Copy-Item -LiteralPath README.md -Destination $stage
-          $zipName = "bloodpaper-$ver-windows-x64.zip"
+          $zipName = "rastra-$ver-windows-x64.zip"
           $zip = Join-Path $out $zipName
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -185,22 +185,22 @@ jobs:
           if ($expected -notmatch '^([0-9a-f]{64})\s+\*?(.+)$') { throw "Malformed checksum entry: $expected" }
           $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $matches[1]) { throw "Checksum mismatch for $zipName" }
-          $extractDir = Join-Path $env:RUNNER_TEMP "bloodpaper-win-verify"
+          $extractDir = Join-Path $env:RUNNER_TEMP "rastra-win-verify"
           if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
           Expand-Archive -LiteralPath $zip -DestinationPath $extractDir
-          foreach ($name in @("bloodpaper.exe", "LICENSE", "README.md")) {
+          foreach ($name in @("rastra.exe", "LICENSE", "README.md")) {
             if (!(Test-Path -LiteralPath (Join-Path $extractDir $name))) { throw "$name missing from $zipName" }
           }
-          $binVersion = (& (Join-Path $extractDir "bloodpaper.exe") --version | Out-String).Trim()
+          $binVersion = (& (Join-Path $extractDir "rastra.exe") --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Verified extracted Windows binary: $binVersion"
-          if ($binVersion -notmatch ("^bloodpaper\s+" + [regex]::Escape($ver) + "(?:\s|$)")) {
-            throw "Windows binary version mismatch: got '$binVersion', expected 'bloodpaper $ver'"
+          if ($binVersion -notmatch ("^rastra\s+" + [regex]::Escape($ver) + "(?:\s|$)")) {
+            throw "Windows binary version mismatch: got '$binVersion', expected 'rastra $ver'"
           }
-          Get-FileHash -LiteralPath (Join-Path $extractDir "bloodpaper.exe") -Algorithm SHA256 | Format-List
+          Get-FileHash -LiteralPath (Join-Path $extractDir "rastra.exe") -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
-          name: bloodpaper-windows-x64
+          name: rastra-windows-x64
           path: dist/release/*
           retention-days: 7
           if-no-files-found: error
@@ -208,8 +208,8 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $left = Get-Process -Name bloodpaper -ErrorAction SilentlyContinue
-          if ($left) { $left | Format-Table Id, ProcessName; throw "bloodpaper processes remain after packaging" }
+          $left = Get-Process -Name rastra -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, ProcessName; throw "rastra processes remain after packaging" }
 
   release:
     needs: [macos-arm64, windows-x64]
@@ -218,11 +218,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: bloodpaper-macos-arm64
+          name: rastra-macos-arm64
           path: stage-macos
       - uses: actions/download-artifact@v4
         with:
-          name: bloodpaper-windows-x64
+          name: rastra-windows-x64
           path: stage-windows
       - name: Verify platform checksums and merge unified SHA256SUMS.txt
         run: |
@@ -269,11 +269,11 @@ jobs:
             *-rc*|*-alpha*|*-beta*) prerelease=(--prerelease) ;;
           esac
           {
-            printf '## Bloodpaper `%s`\n\n' "$tag"
+            printf '## Rastra `%s`\n\n' "$tag"
             printf 'Live wallpaper engine and real-time clay.h GPU Effects Studio built in Rust. Native arm64 builds support macOS 15+ Apple Silicon; x64 builds support Windows 11 22H2 and newer.\n\n'
             printf '### Checksums\nVerify downloaded artifacts before installation:\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n\n'
             printf '### Unsigned, open-channel installation\n'
-            printf -- '- **macOS**: the app bundle is ad-hoc signed and not notarized. Verify the checksum, move `Bloodpaper.app` to `/Applications`, then clear quarantine if Gatekeeper blocks it:\n  ```sh\n  xattr -dr com.apple.quarantine /Applications/Bloodpaper.app\n  ```\n'
+            printf -- '- **macOS**: the app bundle is ad-hoc signed and not notarized. Verify the checksum, move `Rastra.app` to `/Applications`, then clear quarantine if Gatekeeper blocks it:\n  ```sh\n  xattr -dr com.apple.quarantine /Applications/Rastra.app\n  ```\n'
             printf -- '- **Windows 11**: the portable executable is unsigned. Verify the ZIP checksum before proceeding through Microsoft Defender SmartScreen.\n'
             printf -- '- **License**: `LicenseRef-MITNC-1.0`, source-available and noncommercial. Redistribution must preserve the license and dependency notices.\n\n'
             printf '### Package-manager publication\nUpdate the Homebrew, Scoop, and winget manifest checksums from `SHA256SUMS.txt` before submitting release packages upstream.\n\n'
@@ -283,11 +283,11 @@ jobs:
           } > "$RUNNER_TEMP/release-notes.md"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --title "Bloodpaper $tag" --notes-file "$RUNNER_TEMP/release-notes.md" "${prerelease[@]}" --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "Rastra $tag" --notes-file "$RUNNER_TEMP/release-notes.md" "${prerelease[@]}" --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$tag" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Bloodpaper $tag" \
+              --title "Rastra $tag" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               --target "$GITHUB_SHA" \
               "${prerelease[@]}"

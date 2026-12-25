@@ -273,8 +273,8 @@ mod tests {
 
     #[test]
     fn join_path_preserves_separator_style() {
-        assert_eq!(join_path_style("/Users/demo", "Pictures/Bloodpaper"), "/Users/demo/Pictures/Bloodpaper");
-        assert_eq!(join_path_style("C:\\Users\\demo", "Pictures/Bloodpaper"), "C:\\Users\\demo\\Pictures\\Bloodpaper");
+        assert_eq!(join_path_style("/Users/demo", "Pictures/Rastra"), "/Users/demo/Pictures/Rastra");
+        assert_eq!(join_path_style("C:\\Users\\demo", "Pictures/Rastra"), "C:\\Users\\demo\\Pictures\\Rastra");
         assert_eq!(join_path_style("/base/", "file"), "/base/file");
     }
 }

@@ -171,7 +171,7 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
     id<MTLLibrary> lib = [scene.device newLibraryWithSource:[NSString stringWithUTF8String:bp_scene_msl] options:bp_mac_mtl_compile_options() error:&error];
     id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"scene_vs"] : nil;
     id<MTLFunction> fs = lib ? [lib newFunctionWithName:@"scene_fs"] : nil;
-    if (!vs || !fs) { fprintf(stderr, "bloodpaper: scene MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing scene entry points"); return BP_ERR_COMPILE_FAILED; }
+    if (!vs || !fs) { fprintf(stderr, "rastra: scene MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing scene entry points"); return BP_ERR_COMPILE_FAILED; }
     scene.normalPso = bp_scene_pso(scene, lib, MTLPixelFormatRGBA8Unorm, NO);
     scene.additivePso = bp_scene_pso(scene, lib, MTLPixelFormatRGBA8Unorm, YES);
     scene.normalBgraPso = bp_scene_pso(scene, lib, MTLPixelFormatBGRA8Unorm, NO);

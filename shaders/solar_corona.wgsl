@@ -1,4 +1,4 @@
-// MITNC-1.0 — Bloodpaper Curated Architectural Shader: Solar Corona
+// MITNC-1.0 — Rastra Curated Architectural Shader: Solar Corona
 // Eclipse-lit architectural halo with restrained vermilion-gold corona plumes.
 
 struct Frame {

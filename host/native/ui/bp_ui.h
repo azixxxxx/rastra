@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_UI_H
-#define BLOODPAPER_UI_H
+#ifndef RASTRA_UI_H
+#define RASTRA_UI_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -329,4 +329,4 @@ void bp_ui_presenter_set_title(BpUiPresenter *p, const char *title);
 }
 #endif
 
-#endif // BLOODPAPER_UI_H
+#endif // RASTRA_UI_H

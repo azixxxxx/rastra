@@ -1,4 +1,4 @@
-//! Bloodpaper importers: ISF/Shadertoy -> WGSL converters and retro palette importer.
+//! Rastra importers: ISF/Shadertoy -> WGSL converters and retro palette importer.
 //!
 //! Part of the `v1.0.0` GA Rust workspace (ADR-0006). Zero `unsafe`, minimal deps
 //! (`naga` for WGSL validation + `serde_json` for ISF metadata parsing).

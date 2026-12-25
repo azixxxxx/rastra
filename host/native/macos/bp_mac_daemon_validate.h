@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_MAC_DAEMON_VALIDATE_H
-#define BLOODPAPER_MAC_DAEMON_VALIDATE_H
+#ifndef RASTRA_MAC_DAEMON_VALIDATE_H
+#define RASTRA_MAC_DAEMON_VALIDATE_H
 #include "bp_mac_internal.h"
 #include <math.h>
 

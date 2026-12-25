@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_UI_DWRITE_C_H
-#define BLOODPAPER_UI_DWRITE_C_H
+#ifndef RASTRA_UI_DWRITE_C_H
+#define RASTRA_UI_DWRITE_C_H
 
 // Pure ISO C11 DirectWrite COM ABI (dwrite.h / dwrite_3.h are C++-only in Windows SDK).
 // Slot indices verified against Microsoft Win32Metadata dwrite.h; IUnknown is slots 0..2.

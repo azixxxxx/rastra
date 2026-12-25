@@ -80,10 +80,10 @@ NSString *bp_mac_default_socket_path(void) {
     while (base.length > 1 && [base hasSuffix:@"/"]) {
         base = [base substringToIndex:base.length - 1];
     }
-    NSString *cand = [NSString stringWithFormat:@"%@/bloodpaper-%u/ctl.sock", base, (unsigned int)uid];
+    NSString *cand = [NSString stringWithFormat:@"%@/rastra-%u/ctl.sock", base, (unsigned int)uid];
     struct sockaddr_un probe;
     if (strlen(cand.UTF8String) >= sizeof(probe.sun_path)) {
-        cand = [NSString stringWithFormat:@"/tmp/bloodpaper-%u/ctl.sock", (unsigned int)uid];
+        cand = [NSString stringWithFormat:@"/tmp/rastra-%u/ctl.sock", (unsigned int)uid];
     }
     return cand;
 }
@@ -98,7 +98,7 @@ NSString *bp_mac_resolve_socket_path(const char *socket_path) {
 
 NSString *bp_mac_default_lock_path(void) {
     NSString *home = NSHomeDirectory() ?: @"/tmp";
-    return [home stringByAppendingPathComponent:@"Library/Application Support/Bloodpaper/daemon.lock"];
+    return [home stringByAppendingPathComponent:@"Library/Application Support/Rastra/daemon.lock"];
 }
 
 BpErr bp_mac_lock_acquire(NSString *socket_path, int *out_fd) {
@@ -335,7 +335,7 @@ void bp_mac_ipc_server_stop(BpIpcServer *server) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
     }
     if (server.listenFd >= 0 || server.clients.count != 0) {
-        fprintf(stderr, "bloodpaper: IPC cancellation handlers did not drain\n");
+        fprintf(stderr, "rastra: IPC cancellation handlers did not drain\n");
         return;
     }
     if (server.socketPath.length > 0) {

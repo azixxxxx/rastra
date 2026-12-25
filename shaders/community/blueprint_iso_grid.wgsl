@@ -1,6 +1,6 @@
 // blueprint_iso_grid.wgsl — Blueprint Fog theme
 // Isometric architectural blueprint grid on cool fog ground.
-// MITNC-1.0 — Bloodpaper Curated Community Shader.
+// MITNC-1.0 — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

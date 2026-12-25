@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Bloodpaper importers: ISF/Shadertoy -> WGSL converters and retro palette importer (ADR-0004, ADR-0006)"
+description = "Rastra importers: ISF/Shadertoy -> WGSL converters and retro palette importer (ADR-0004, ADR-0006)"
 
 [dependencies]
 naga.workspace = true

@@ -16,12 +16,12 @@ static void bp_tray_launch_studio(HWND hwnd) {
     BpErr launch = bp_host_current_exe_path(exe, sizeof(exe));
     const char args[] = "gui\0";
     if (launch >= 0) launch = bp_host_spawn_detached((char *)exe, args, sizeof(args), &pid);
-    if (launch != BP_OK) MessageBoxW(hwnd, L"Failed to launch Bloodpaper Studio.", L"Bloodpaper", MB_OK | MB_ICONERROR);
+    if (launch != BP_OK) MessageBoxW(hwnd, L"Failed to launch Rastra Studio.", L"Rastra", MB_OK | MB_ICONERROR);
 }
 
 static bool bp_tray_notify(UINT action, NOTIFYICONDATAW *data) {
     if (Shell_NotifyIconW(action, data)) return true;
-    fprintf(stderr, "bloodpaper: tray notification %u failed: %lu\n", action, GetLastError());
+    fprintf(stderr, "rastra: tray notification %u failed: %lu\n", action, GetLastError());
     return false;
 }
 
@@ -32,12 +32,12 @@ static bool bp_tray_add(HWND supervisor) {
     nid.uCallbackMessage = WM_APP + 1u;
     nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
     if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    wcscpy_s(nid.szTip, 128, L"Bloodpaper");
+    wcscpy_s(nid.szTip, 128, L"Rastra");
     if (!bp_tray_notify(NIM_ADD, &nid)) return false;
     nid.uVersion = NOTIFYICON_VERSION_4;
     if (bp_tray_notify(NIM_SETVERSION, &nid)) return true;
     nid.uVersion = 0;
-    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "bloodpaper: tray rollback failed: %lu\n", GetLastError());
+    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "rastra: tray rollback failed: %lu\n", GetLastError());
     return false;
 }
 
@@ -60,7 +60,7 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AppendMenuW(menu, MF_STRING, 1, L"Open Studio");
         AppendMenuW(menu, MF_STRING | (owner && owner->manual_paused ? MF_CHECKED : 0), 2, L"Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(menu, MF_STRING, 3, L"Quit Bloodpaper");
+        AppendMenuW(menu, MF_STRING, 3, L"Quit Rastra");
         POINT pt; GetCursorPos(&pt); SetForegroundWindow(hwnd);
         UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
         DestroyMenu(menu);
@@ -98,7 +98,7 @@ BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
 void bp_win_tray_destroy(BpWinDaemon *daemon) {
     if (!daemon || !daemon->supervisor || !daemon->tray_enabled) return;
     NOTIFYICONDATAW nid = {0}; nid.cbSize = sizeof(nid); nid.hWnd = daemon->supervisor; nid.uID = BP_TRAY_ID;
-    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "bloodpaper: tray cleanup failed: %lu\n", GetLastError());
+    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "rastra: tray cleanup failed: %lu\n", GetLastError());
 }
 
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
@@ -114,7 +114,7 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
 static BOOL CALLBACK bp_tray_find_daemon(HWND hwnd, LPARAM param) {
     wchar_t name[64] = {0};
     GetClassNameW(hwnd, name, 64);
-    if (wcscmp(name, L"BloodpaperSupervisor")) return TRUE;
+    if (wcscmp(name, L"RastraSupervisor")) return TRUE;
     *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     return FALSE;
 }
@@ -153,7 +153,7 @@ BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv,
         pattern[used] = 0; free(wide);
     }
     if (SUCCEEDED(hr)) {
-        COMDLG_FILTERSPEC spec[2] = {{L"Bloodpaper Files", pattern}, {L"All Files", L"*.*"}};
+        COMDLG_FILTERSPEC spec[2] = {{L"Rastra Files", pattern}, {L"All Files", L"*.*"}};
         hr = IFileOpenDialog_SetFileTypes(dialog, 2, spec);
         if (SUCCEEDED(hr)) hr = IFileOpenDialog_SetOptions(dialog, FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
         if (SUCCEEDED(hr) && title_wide) hr = IFileOpenDialog_SetTitle(dialog, title_wide);

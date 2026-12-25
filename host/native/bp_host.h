@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_HOST_H
-#define BLOODPAPER_HOST_H
+#ifndef RASTRA_HOST_H
+#define RASTRA_HOST_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 // =============================================================================
-// Bloodpaper Host FFI ABI v3 (ADR-0006, ADR-0008)
+// Rastra Host FFI ABI v3 (ADR-0006, ADR-0008)
 //
 // Thread-affinity contract (every declaration below carries one tag):
 //   [GUI-SAFE]             Safe to call from GUI / CLI worker threads; MUST NEVER
@@ -32,7 +32,7 @@ extern "C" {
 #define BP_OS_WINDOWS 2
 #define BP_OS_WASM    3
 
-// Scale mode constants matching Bloodpaper's ScaleMode enum.
+// Scale mode constants matching Rastra's ScaleMode enum.
 #define BP_SCALE_FILL    0
 #define BP_SCALE_FIT     1
 #define BP_SCALE_STRETCH 2
@@ -319,7 +319,7 @@ BpErr bp_host_ipc_request(
     size_t        *out_resp_len
 );
 
-// [GUI-SAFE] Spawn detached `bloodpaper daemon --socket <socket_path>` and wait up to 2s for readiness.
+// [GUI-SAFE] Spawn detached `rastra daemon --socket <socket_path>` and wait up to 2s for readiness.
 BpErr bp_host_ipc_spawn_daemon(
     const char *exe_path,
     const char *socket_path
@@ -428,4 +428,4 @@ BpErr bp_host_run_rgba_image(
 }
 #endif
 
-#endif // BLOODPAPER_HOST_H
+#endif // RASTRA_HOST_H

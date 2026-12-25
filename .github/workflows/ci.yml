@@ -35,8 +35,8 @@ jobs:
         run: cargo build --release -p bp-app
       - name: Check binary size
         run: |
-          bytes=$(stat -f%z target/release/bloodpaper)
-          printf 'bloodpaper: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
+          bytes=$(stat -f%z target/release/rastra)
+          printf 'rastra: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
           if [ "$bytes" -gt $((10 * 1024 * 1024)) ]; then
             echo "::error::Release binary exceeds the 10 MiB ceiling"
             exit 1
@@ -46,18 +46,18 @@ jobs:
           fi
       - name: Smoke test version, GPU, CPU, and headless GUI
         run: |
-          ./target/release/bloodpaper --version
-          ./target/release/bloodpaper smoke-render aurora "$RUNNER_TEMP/aurora-gpu.png" --width 320 --height 180 --time 2.0
-          ./target/release/bloodpaper smoke-render aurora "$RUNNER_TEMP/aurora-cpu.png" --width 320 --height 180 --time 2.0 --cpu
-          ./target/release/bloodpaper gui --headless-render "$RUNNER_TEMP/gui.png" --frames 15
+          ./target/release/rastra --version
+          ./target/release/rastra smoke-render aurora "$RUNNER_TEMP/aurora-gpu.png" --width 320 --height 180 --time 2.0
+          ./target/release/rastra smoke-render aurora "$RUNNER_TEMP/aurora-cpu.png" --width 320 --height 180 --time 2.0 --cpu
+          ./target/release/rastra gui --headless-render "$RUNNER_TEMP/gui.png" --frames 15
           test -s "$RUNNER_TEMP/aurora-gpu.png"
           test -s "$RUNNER_TEMP/aurora-cpu.png"
           test -s "$RUNNER_TEMP/gui.png"
       - name: Verify process hygiene
         if: always()
         run: |
-          if pgrep -fl bloodpaper; then
-            echo "::error::bloodpaper processes remain after smoke tests"
+          if pgrep -fl rastra; then
+            echo "::error::rastra processes remain after smoke tests"
             exit 1
           fi
 
@@ -84,21 +84,21 @@ jobs:
       - name: Check binary size
         shell: pwsh
         run: |
-          $bytes = (Get-Item -LiteralPath target\release\bloodpaper.exe).Length
-          Write-Host ("bloodpaper.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
+          $bytes = (Get-Item -LiteralPath target\release\rastra.exe).Length
+          Write-Host ("rastra.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
           if ($bytes -gt 10MB) { throw "Release binary exceeds the 10 MiB ceiling" }
           if ($bytes -gt 5.5MB) { Write-Warning "Release binary exceeds the 5.5 MiB target" }
       - name: Smoke test version, GPU, CPU, and headless GUI
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & .\target\release\bloodpaper.exe --version
+          & .\target\release\rastra.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\bloodpaper.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-gpu.png" --width 320 --height 180 --time 2.0
+          & .\target\release\rastra.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-gpu.png" --width 320 --height 180 --time 2.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\bloodpaper.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-cpu.png" --width 320 --height 180 --time 2.0 --cpu
+          & .\target\release\rastra.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-cpu.png" --width 320 --height 180 --time 2.0 --cpu
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\bloodpaper.exe gui --headless-render "$env:RUNNER_TEMP\gui.png" --frames 15
+          & .\target\release\rastra.exe gui --headless-render "$env:RUNNER_TEMP\gui.png" --frames 15
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @("aurora-gpu.png", "aurora-cpu.png", "gui.png")) {
             $path = Join-Path $env:RUNNER_TEMP $name
@@ -110,5 +110,5 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $left = Get-Process -Name bloodpaper -ErrorAction SilentlyContinue
-          if ($left) { $left | Format-Table Id, ProcessName; throw "bloodpaper processes remain after smoke tests" }
+          $left = Get-Process -Name rastra -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, ProcessName; throw "rastra processes remain after smoke tests" }

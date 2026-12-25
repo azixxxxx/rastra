@@ -1,4 +1,4 @@
-// IMFMediaEngineEx rendering-mode backend for Bloodpaper.
+// IMFMediaEngineEx rendering-mode backend for Rastra.
 #include "bp_win_internal.h"
 #include <mfmediaengine.h>
 #include <combaseapi.h>

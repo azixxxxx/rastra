@@ -259,7 +259,7 @@ BpErr bp_host_http_download(
         if (result != BP_OK) {
             @synchronized (state) {
                 if (state.tempPath.length && unlink(state.tempPath.fileSystemRepresentation) != 0 && errno != ENOENT) {
-                    fprintf(stderr, "bloodpaper: failed to remove partial download\n");
+                    fprintf(stderr, "rastra: failed to remove partial download\n");
                 }
             }
             return result;
