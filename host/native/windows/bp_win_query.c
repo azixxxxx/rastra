@@ -184,7 +184,7 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
                         if (BCryptHashData(hash, (PUCHAR)name.monitorDevicePath,
                             (ULONG)(wcslen(name.monitorDevicePath) * sizeof(wchar_t)), 0) >= 0 &&
                             BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
-                            for (int d = 0; d < 32; d++) sprintf(list->items[i].display_id + d * 2, "%02x", digest[d]);
+                            for (int d = 0; d < 32; d++) snprintf(list->items[i].display_id + d * 2, 3, "%02x", digest[d]);
                         }
                         BCryptDestroyHash(hash);
                     }

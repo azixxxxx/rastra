@@ -46,5 +46,6 @@ void bp_win_format_metrics_json(BpWinDaemon *daemon, char *out, size_t cap);
 // Daemon loop & transition lifecycle across separate translation units.
 BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t duration_sec);
 void bp_win_transition_shutdown(void);
+bool bp_win_scene_is_animated(const BpWinSceneRenderer *scene);
 
 #endif

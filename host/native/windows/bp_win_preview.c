@@ -149,6 +149,8 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
             if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, keys[k], &value))) {
                 if (value.vt == VT_UI2) orientation = value.uiVal;
                 else if (value.vt == VT_UI4) orientation = value.ulVal;
+                else if (value.vt == VT_LPSTR && value.pszVal) orientation = (UINT)strtoul(value.pszVal, NULL, 10);
+                else if (value.vt == VT_LPWSTR && value.pwszVal) orientation = (UINT)wcstoul(value.pwszVal, NULL, 10);
                 PropVariantClear(&value); break;
             }
             PropVariantClear(&value);

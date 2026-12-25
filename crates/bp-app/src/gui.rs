@@ -1,24 +1,30 @@
 //! Live & headless `clay.h` (`bp-ui`) Studio Control Center wired to `bp-core`, `bp-catalog`,
 //! `bp-importers`, and `bp-host` ABI v3 (`ADR-0006`, `ADR-0008`, `docs/DESIGN.md`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bp_catalog::{CatalogError, FetchRequest, FetchResponse, HttpFetcher, builtin_index};
+use bp_catalog::cache::{CachePut, unix_now};
+use bp_catalog::{
+    CacheConfig, CatalogError, DiskCache, Entry, FetchRequest, FetchResponse, HttpFetcher,
+    builtin_index,
+};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
 use bp_core::config::{PersistedFxConfig, ScaleMode, WallpaperConfig, load_config, save_config};
 use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalette};
 use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
 use bp_core::shader::{
-    builtin_shader_metas, compile_library_shader_for_os, shader_source_for_os,
+    ShaderPayload, builtin_shader_metas, compile_library_shader_for_os, pack_shader_params,
+    shader_source_for_os,
 };
 use bp_host::{
-    BP_CAP_IPC_NATIVE, BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE, BP_ERR_INTEGRITY,
-    BP_ERR_TIMEOUT, BP_ERR_TOO_LARGE, WallpaperHost, has_cap,
+    BP_CAP_HTTP_STREAM, BP_CAP_IPC_NATIVE, BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE,
+    BP_ERR_INTEGRITY, BP_ERR_TIMEOUT, BP_ERR_TOO_LARGE, WallpaperHost, has_cap,
 };
 use bp_ui::clay::{HitAction, HitRegion};
 use bp_ui::ffi::*;
@@ -123,48 +129,72 @@ fn core_fx_to_ui_mode(m: CoreFxMode) -> FxMode {
     }
 }
 
-fn ui_fx_to_core_config(s: &GuiState) -> FxConfig {
-    let mode = match s.fx_mode {
-        FxMode::Clean => CoreFxMode::None,
-        FxMode::Ascii => CoreFxMode::Ascii,
-        FxMode::Halftone => CoreFxMode::Halftone,
-        FxMode::Dither => CoreFxMode::BayerDither,
-        FxMode::Quantize => CoreFxMode::RetroQuantize,
+/// Convert native pixel pointer coordinates to logical UI points.
+pub(crate) fn scale_event_point(x: f32, y: f32, ui_scale: f32) -> (f32, f32) {
+    let s = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
     };
-    let palette = match s.fx_palette {
-        FxPalette::Orig => CoreFxPalette::Original,
-        FxPalette::OneBit => CoreFxPalette::OneBit,
-        FxPalette::GameBoy => CoreFxPalette::GameBoy,
-        FxPalette::Cga => CoreFxPalette::Cga,
-        FxPalette::Pico8 => CoreFxPalette::Pico8,
-    };
-    FxConfig {
-        mode,
-        density: s.fx_density.clamp(16.0, 128.0),
-        scale: s.fx_scale.clamp(0.25, 2.0),
-        bayer_size: i32::from(s.fx_bayer),
-        palette,
-        crt: if s.post_crt { s.fx_crt.clamp(0.0, 1.0) } else { 0.0 },
-        chromatic: if s.post_chroma {
-            s.fx_chroma.clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
-        grain: if s.post_grain {
-            (s.fx_grain / 40.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
-        bloom: 0.0,
-        glitch: 0.0,
-        split_enabled: s.split_enabled,
-        split_pos: s.split_pos.clamp(0.0, 1.0),
-        color_mix: 0.85,
-        contrast: 1.0,
-        tint_r: 1.0,
-        tint_g: 1.0,
-        tint_b: 1.0,
+    let lx = if x.is_finite() { x / s } else { 0.0 };
+    let ly = if y.is_finite() { y / s } else { 0.0 };
+    (lx, ly)
+}
+
+/// Merge GUI FX controls onto the persisted base FX config without clobbering
+/// CLI-configured fields (`bloom`, `glitch`, `color_mix`, `contrast`, `tint_*`,
+/// or advanced modes/palettes) unless the user modified FX inside the GUI.
+pub(crate) fn build_effective_fx_config(
+    s: &GuiState,
+    base: &PersistedFxConfig,
+    fx_touched: bool,
+) -> FxConfig {
+    let mut cfg = FxConfig::from(base);
+    if !fx_touched {
+        return cfg;
     }
+    if core_fx_to_ui_mode(cfg.mode) != s.fx_mode {
+        cfg.mode = match s.fx_mode {
+            FxMode::Clean => CoreFxMode::None,
+            FxMode::Ascii => CoreFxMode::Ascii,
+            FxMode::Halftone => CoreFxMode::Halftone,
+            FxMode::Dither => CoreFxMode::BayerDither,
+            FxMode::Quantize => CoreFxMode::RetroQuantize,
+        };
+    }
+    let mapped_pal = match cfg.palette {
+        CoreFxPalette::OneBit => FxPalette::OneBit,
+        CoreFxPalette::GameBoy => FxPalette::GameBoy,
+        CoreFxPalette::Cga => FxPalette::Cga,
+        CoreFxPalette::Pico8 => FxPalette::Pico8,
+        _ => FxPalette::Orig,
+    };
+    if mapped_pal != s.fx_palette {
+        cfg.palette = match s.fx_palette {
+            FxPalette::Orig => CoreFxPalette::Original,
+            FxPalette::OneBit => CoreFxPalette::OneBit,
+            FxPalette::GameBoy => CoreFxPalette::GameBoy,
+            FxPalette::Cga => CoreFxPalette::Cga,
+            FxPalette::Pico8 => CoreFxPalette::Pico8,
+        };
+    }
+    cfg.density = s.fx_density.clamp(16.0, 128.0);
+    cfg.scale = s.fx_scale.clamp(0.25, 2.0);
+    cfg.bayer_size = i32::from(s.fx_bayer);
+    cfg.crt = if s.post_crt { s.fx_crt.clamp(0.0, 1.0) } else { 0.0 };
+    cfg.chromatic = if s.post_chroma {
+        s.fx_chroma.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    cfg.grain = if s.post_grain {
+        (s.fx_grain / 40.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    cfg.split_enabled = s.split_enabled;
+    cfg.split_pos = s.split_pos.clamp(0.0, 1.0);
+    cfg
 }
 
 fn ui_fit_to_scale_mode(fit: FitMode) -> ScaleMode {
@@ -186,12 +216,14 @@ fn scale_mode_to_ui_fit(sm: ScaleMode) -> FitMode {
 struct LibrarySource {
     target: String,
     local_image: Option<String>,
+    catalog_entry: Option<Entry>,
 }
 
 fn build_gui_state_and_sources(
     ga: &GuiArgs,
     cfg: &WallpaperConfig,
     host: &dyn WallpaperHost,
+    env: &AppEnv,
 ) -> (GuiState, Vec<LibrarySource>) {
     let view = parse_view_arg(&ga.view);
     let theme_id = ga
@@ -294,7 +326,45 @@ fn build_gui_state_and_sources(
         sources.push(LibrarySource {
             target: format!("shader:{}", meta.id),
             local_image: None,
+            catalog_entry: None,
         });
+    }
+
+    // Include user-imported WGSL shaders saved under `env.imported_shaders_dir()`.
+    let imported_dir = env.imported_shaders_dir();
+    if let Ok(entries) = fs::read_dir(&imported_dir) {
+        let mut wgsl_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wgsl"))
+            })
+            .collect();
+        wgsl_paths.sort();
+        for wp in wgsl_paths {
+            let title = wp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("IMPORTED")
+                .to_ascii_uppercase();
+            let r = ratios[items.len() % ratios.len()];
+            items.push(LibraryItem {
+                title,
+                kind: ItemKind::Shader,
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: r,
+            });
+            sources.push(LibrarySource {
+                target: wp.to_string_lossy().into_owned(),
+                local_image: None,
+                catalog_entry: None,
+            });
+        }
     }
 
     for dir in &cfg.custom_dirs {
@@ -324,6 +394,7 @@ fn build_gui_state_and_sources(
             sources.push(LibrarySource {
                 target: local.entry_path,
                 local_image: img_opt,
+                catalog_entry: None,
             });
         }
     }
@@ -352,6 +423,7 @@ fn build_gui_state_and_sources(
             sources.push(LibrarySource {
                 target: entry.master_url.clone(),
                 local_image: None,
+                catalog_entry: Some(entry.clone()),
             });
         }
     }
@@ -370,7 +442,7 @@ fn build_gui_state_and_sources(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_gpu_shader_hero(
+fn render_gpu_shader_hero_cached(
     shader_id: &str,
     speed: f32,
     w: u32,
@@ -379,24 +451,29 @@ fn render_gpu_shader_hero(
     slot: u32,
     host: &dyn WallpaperHost,
     env: &AppEnv,
-) -> Option<Vec<u8>> {
+    shader_cache: &mut HashMap<String, ShaderPayload>,
+    buf: &mut Vec<u8>,
+) -> bool {
     if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
-        return None;
+        return false;
     }
-    let payload = compile_library_shader_for_os(shader_id, env.os_shader_tag(), speed).ok()?;
-    let src = shader_source_for_os(env.os_shader_tag(), &payload);
-    let mut buf = vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)];
-    host.render_preview_rgba(
-        src,
-        &payload.params_bytes,
-        w as i32,
-        h as i32,
-        time_sec,
-        slot,
-        &mut buf,
-    )
-    .ok()?;
-    Some(buf)
+    if !shader_cache.contains_key(shader_id) {
+        let Ok(payload) = compile_library_shader_for_os(shader_id, env.os_shader_tag(), 1.0) else {
+            return false;
+        };
+        shader_cache.insert(shader_id.to_string(), payload);
+    }
+    let Some(payload) = shader_cache.get(shader_id) else {
+        return false;
+    };
+    let src = shader_source_for_os(env.os_shader_tag(), payload);
+    let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
+    let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if buf.len() != needed {
+        buf.resize(needed, 0);
+    }
+    host.render_preview_rgba(src, &params, w as i32, h as i32, time_sec, slot, buf)
+        .is_ok()
 }
 
 fn upload_initial_textures(
@@ -405,6 +482,7 @@ fn upload_initial_textures(
     sources: &[LibrarySource],
     host: &dyn WallpaperHost,
     env: &AppEnv,
+    shader_cache: &mut HashMap<String, ShaderPayload>,
 ) {
     let w = state.viewport_w as u32;
     let h = state.viewport_h as u32;
@@ -426,14 +504,27 @@ fn upload_initial_textures(
         GuiView::Library => "celadon_dew",
     };
 
-    let hero_rgba = if state.view == GuiView::Studio {
-        render_gpu_shader_hero(hero_shader, state.fx_speed, w, h, 2.0, 0, host, env).unwrap_or_else(
-            || match state.theme_id {
-                ThemeId::LimestoneBraun => artwork::synth_limestone_silk(w, h),
-                ThemeId::BlueprintFog => artwork::synth_blueprint_wave(w, h),
-                _ => artwork::synth_twilight_concrete(w, h),
-            },
-        )
+    let mut preview_buf = Vec::new();
+    let hero_rgba = if state.view == GuiView::Studio
+        && render_gpu_shader_hero_cached(
+            hero_shader,
+            state.fx_speed,
+            w,
+            h,
+            2.0,
+            0,
+            host,
+            env,
+            shader_cache,
+            &mut preview_buf,
+        ) {
+        preview_buf
+    } else if state.view == GuiView::Studio {
+        match state.theme_id {
+            ThemeId::LimestoneBraun => artwork::synth_limestone_silk(w, h),
+            ThemeId::BlueprintFog => artwork::synth_blueprint_wave(w, h),
+            _ => artwork::synth_twilight_concrete(w, h),
+        }
     } else if state.view == GuiView::Displays {
         artwork::synth_blueprint_wave(w, h)
     } else {
@@ -545,7 +636,95 @@ fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mu
     }
 }
 
-fn persist_gui_config(state: &GuiState, target: Option<&str>, env: &AppEnv) {
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn catalog_media_ext(entry: &Entry) -> &'static str {
+    let base = entry
+        .master_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for ext in ["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm", "mkv"] {
+        if base.ends_with(&format!(".{ext}")) {
+            return ext;
+        }
+    }
+    if entry.kind == "video" { "mp4" } else { "jpg" }
+}
+
+fn resolve_catalog_entry_to_local_path(
+    entry: &Entry,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+) -> Result<String, String> {
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let mut cache = DiskCache::open(CacheConfig::default_at(&cache_root))
+        .map_err(|e| format!("cache open failed: {e}"))?;
+    let now = unix_now();
+    let obj_path = if let Some(existing) = cache.path_for(&entry.id) {
+        let _ = cache.touch(&entry.id, now);
+        existing
+    } else {
+        if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
+            return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
+        }
+        let cap = cache
+            .config()
+            .cap_for_kind(&entry.kind)
+            .map_err(|e| format!("invalid catalog kind: {e}"))?;
+        let expected = decode_sha256_hex(&entry.sha256)
+            .ok_or_else(|| "invalid catalog entry sha256".to_string())?;
+        let dest = cache_root.join("objects").join(&entry.sha256);
+        let dest_str = dest.to_string_lossy().into_owned();
+        // Stream directly to disk with OS TLS 1.3 + SHA-256 verification (0 MiB media buffered in RAM).
+        host.http_download(&entry.master_url, &dest_str, cap, 120_000, Some(&expected))
+            .map_err(|code| format!("download failed ({code})"))?;
+        let mut fetcher = HostHttpFetcher::new(host);
+        let outcome = cache
+            .put(&mut fetcher, &CachePut::from_entry(entry), now)
+            .map_err(|e| format!("cache index commit failed: {e}"))?;
+        outcome.path
+    };
+    let _ = cache.set_pinned(&entry.id, true);
+
+    let resolved_dir = cache_root.join("resolved");
+    fs::create_dir_all(&resolved_dir).map_err(|e| format!("cache resolved dir failed: {e}"))?;
+    let safe_id: String = entry
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let resolved_path = resolved_dir.join(format!("{safe_id}.{}", catalog_media_ext(entry)));
+    if !resolved_path.is_file() && fs::hard_link(&obj_path, &resolved_path).is_err() {
+        fs::copy(&obj_path, &resolved_path)
+            .map_err(|e| format!("cache link/copy failed: {e}"))?;
+    }
+    Ok(resolved_path.to_string_lossy().into_owned())
+}
+
+fn persist_gui_config(
+    state: &GuiState,
+    base_fx: &PersistedFxConfig,
+    fx_touched: bool,
+    target: Option<&str>,
+    env: &AppEnv,
+) {
     let cfg_path = env.config_path();
     let mut cfg = load_config(&cfg_path);
     if let Some(t) = target {
@@ -560,17 +739,20 @@ fn persist_gui_config(state: &GuiState, target: Option<&str>, env: &AppEnv) {
     cfg.pause_on_battery = state.pause_battery;
     cfg.theme_id = state.theme_id.as_id().to_string();
     cfg.theme_auto_adapt = state.auto_adapt;
-    let fx_cfg = ui_fx_to_core_config(state);
+    let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_cfg);
     if let Err(e) = save_config(&cfg_path, &cfg) {
         eprintln!("bloodpaper: GUI config save failed: {e}");
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_selected_over_ipc(
     state: &mut GuiState,
     sources: &[LibrarySource],
     idx: usize,
+    base_cfg: &WallpaperConfig,
+    fx_touched: bool,
     socket_path: &str,
     host: &dyn WallpaperHost,
     env: &AppEnv,
@@ -578,18 +760,31 @@ fn apply_selected_over_ipc(
     let Some(src) = sources.get(idx) else {
         return;
     };
-    let fx_cfg = ui_fx_to_core_config(state);
     state.ipc_busy = true;
+    let effective_target = if let Some(entry) = &src.catalog_entry {
+        state.status = format!("DOWNLOADING {}", state.items[idx].title);
+        match resolve_catalog_entry_to_local_path(entry, host, env) {
+            Ok(local) => local,
+            Err(e) => {
+                state.status = format!("CATALOG ERR: {e}");
+                state.ipc_busy = false;
+                return;
+            }
+        }
+    } else {
+        src.target.clone()
+    };
+    let fx_cfg = build_effective_fx_config(state, &base_cfg.fx, fx_touched);
     match prepare_apply_request(
         1,
-        &src.target,
+        &effective_target,
         &state.target_display,
         ui_fit_to_scale_mode(state.fit_mode),
         clamp_fps(state.fps_limit as i32),
         state.render_scale,
         state.fx_speed,
-        50,
-        true,
+        base_cfg.volume,
+        base_cfg.muted,
         state.pause_fullscreen,
         state.pause_battery,
         Some(&fx_cfg),
@@ -601,7 +796,13 @@ fn apply_selected_over_ipc(
             if resp.ok {
                 state.daemon_running = true;
                 state.status = format!("APPLIED {}", state.items[idx].title);
-                persist_gui_config(state, Some(&req.target), env);
+                persist_gui_config(
+                    state,
+                    &base_cfg.fx,
+                    fx_touched,
+                    Some(&effective_target),
+                    env,
+                );
             } else {
                 state.status = format!("APPLY ERR: {}", resp.error_code);
             }
@@ -723,6 +924,7 @@ fn import_dropped_or_picked_path(
         } else {
             None
         },
+        catalog_entry: None,
     });
     state.selected_idx = state.items.len() - 1;
     state.status = format!("IMPORTED {title}");
@@ -741,11 +943,11 @@ pub fn run_gui(
         return 1;
     }
 
-    // Ensure `HostHttpFetcher` stays linked & exercised with catalog metadata cleanly.
-    let _fetcher = HostHttpFetcher::new(host);
-
     let cfg = load_config(&env.config_path());
-    let (mut state, mut sources) = build_gui_state_and_sources(ga, &cfg, host);
+    let (mut state, mut sources) = build_gui_state_and_sources(ga, &cfg, host, env);
+    let mut shader_cache: HashMap<String, ShaderPayload> = HashMap::new();
+    let mut preview_buf: Vec<u8> = Vec::new();
+    let mut fx_touched = false;
 
     if let Some(out_png) = &ga.headless_out {
         let w_pt = ga.width.max(640);
@@ -769,7 +971,7 @@ pub fn run_gui(
             }
         };
 
-        upload_initial_textures(&mut pres, &mut state, &sources, host, env);
+        upload_initial_textures(&mut pres, &mut state, &sources, host, env, &mut shader_cache);
         if state.view == GuiView::Library && state.items.len() > 5 {
             state.selected_idx = 5;
         }
@@ -826,7 +1028,7 @@ pub fn run_gui(
     state.viewport_h = wh.max(420) as f32;
     state.ui_scale = ws.clamp(1.0, 3.0);
 
-    upload_initial_textures(&mut pres, &mut state, &sources, host, env);
+    upload_initial_textures(&mut pres, &mut state, &sources, host, env, &mut shader_cache);
     sync_daemon_telemetry(&ga.socket_path, host, &mut state);
 
     let mut detents = DetentTracker::default();
@@ -847,6 +1049,7 @@ pub fn run_gui(
         let n = pres.poll_events(&mut events);
         for ev in &events[..n] {
             let shift = (ev.mods & BP_MOD_SHIFT) != 0;
+            let (px, py) = scale_event_point(ev.x, ev.y, state.ui_scale);
             match ev.ev_type {
                 BP_EV_CLOSE => state.quit_requested = true,
                 BP_EV_RESIZE => {
@@ -893,6 +1096,8 @@ pub fn run_gui(
                                 &mut state,
                                 &sources,
                                 sel,
+                                &cfg,
+                                fx_touched,
                                 &ga.socket_path,
                                 host,
                                 env,
@@ -913,14 +1118,17 @@ pub fn run_gui(
                     }
                 }
                 BP_EV_MOUSE_MOVE => {
-                    unsafe { bp_ui_clay_set_pointer(ev.x, ev.y, state.active_drag != ActiveDrag::None) };
+                    unsafe { bp_ui_clay_set_pointer(px, py, state.active_drag != ActiveDrag::None) };
                     if state.active_drag != ActiveDrag::None {
+                        if state.active_drag != ActiveDrag::Speed {
+                            fx_touched = true;
+                        }
                         handle_slider_drag(
                             &mut state,
                             &mut detents,
                             active_slider_rect.0,
                             active_slider_rect.1,
-                            ev.x,
+                            px,
                             shift,
                             host,
                         );
@@ -928,7 +1136,7 @@ pub fn run_gui(
                         state.hovered_idx = last_hits
                             .iter()
                             .rev()
-                            .find(|h| ev.x >= h.x && ev.x <= h.x + h.w && ev.y >= h.y && ev.y <= h.y + h.h)
+                            .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
                             .and_then(|h| match h.action {
                                 HitAction::SelectItem(i) | HitAction::ApplyItem(i) | HitAction::OpenItemStudio(i) => Some(i),
                                 _ => None,
@@ -936,16 +1144,16 @@ pub fn run_gui(
                     }
                 }
                 BP_EV_MOUSE_UP => {
-                    unsafe { bp_ui_clay_set_pointer(ev.x, ev.y, false) };
+                    unsafe { bp_ui_clay_set_pointer(px, py, false) };
                     state.active_drag = ActiveDrag::None;
                 }
                 BP_EV_MOUSE_DOWN => {
-                    unsafe { bp_ui_clay_set_pointer(ev.x, ev.y, true) };
+                    unsafe { bp_ui_clay_set_pointer(px, py, true) };
                     let hit = last_hits
                         .iter()
                         .rev()
                         .copied()
-                        .find(|h| ev.x >= h.x && ev.x <= h.x + h.w && ev.y >= h.y && ev.y <= h.y + h.h);
+                        .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h);
                     if let Some(h) = hit {
                         match h.action {
                             HitAction::TabLibrary => {
@@ -957,12 +1165,12 @@ pub fn run_gui(
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
                                     state.set_theme(tid);
-                                    persist_gui_config(&state, None, env);
+                                    persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                                 }
                             }
                             HitAction::SetAutoAdapt(on) => {
                                 state.set_auto_adapt(on);
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::TogglePause => {
                                 let next_p = !state.daemon_paused;
@@ -987,6 +1195,8 @@ pub fn run_gui(
                                     &mut state,
                                     &sources,
                                     sel,
+                                    &cfg,
+                                    fx_touched,
                                     &ga.socket_path,
                                     host,
                                     env,
@@ -1004,6 +1214,8 @@ pub fn run_gui(
                                         &mut state,
                                         &sources,
                                         i,
+                                        &cfg,
+                                        fx_touched,
                                         &ga.socket_path,
                                         host,
                                         env,
@@ -1017,6 +1229,7 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SetFxMode(code) => {
+                                fx_touched = true;
                                 state.fx_mode = match code {
                                     1 => FxMode::Ascii,
                                     2 => FxMode::Halftone,
@@ -1027,49 +1240,71 @@ pub fn run_gui(
                             }
                             HitAction::SetFxPalette(pi) => {
                                 if let Some(&p) = ALL_FX_PALETTES.get(pi as usize) {
+                                    fx_touched = true;
                                     state.fx_palette = p;
                                 }
                             }
-                            HitAction::SetFxBayer(sz) => state.fx_bayer = sz,
-                            HitAction::TogglePostCrt => state.post_crt = !state.post_crt,
-                            HitAction::TogglePostChroma => state.post_chroma = !state.post_chroma,
-                            HitAction::TogglePostGrain => state.post_grain = !state.post_grain,
-                            HitAction::ToggleSplit => state.split_enabled = !state.split_enabled,
+                            HitAction::SetFxBayer(sz) => {
+                                fx_touched = true;
+                                state.fx_bayer = sz;
+                            }
+                            HitAction::TogglePostCrt => {
+                                fx_touched = true;
+                                state.post_crt = !state.post_crt;
+                            }
+                            HitAction::TogglePostChroma => {
+                                fx_touched = true;
+                                state.post_chroma = !state.post_chroma;
+                            }
+                            HitAction::TogglePostGrain => {
+                                fx_touched = true;
+                                state.post_grain = !state.post_grain;
+                            }
+                            HitAction::ToggleSplit => {
+                                fx_touched = true;
+                                state.split_enabled = !state.split_enabled;
+                            }
                             HitAction::DragScale => {
+                                fx_touched = true;
                                 state.active_drag = ActiveDrag::Scale;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragDensity => {
+                                fx_touched = true;
                                 state.active_drag = ActiveDrag::Density;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragSpeed => {
                                 state.active_drag = ActiveDrag::Speed;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragGrain => {
+                                fx_touched = true;
                                 state.active_drag = ActiveDrag::Grain;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragCrt => {
+                                fx_touched = true;
                                 state.active_drag = ActiveDrag::Crt;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragChroma => {
+                                fx_touched = true;
                                 state.active_drag = ActiveDrag::Chroma;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
                             }
                             HitAction::DragSplitWipe => {
+                                fx_touched = true;
                                 let vw = state.viewport_w;
                                 state.active_drag = ActiveDrag::SplitWipe;
                                 active_slider_rect = (0.0, vw);
-                                handle_slider_drag(&mut state, &mut detents, 0.0, vw, ev.x, shift, host);
+                                handle_slider_drag(&mut state, &mut detents, 0.0, vw, px, shift, host);
                             }
                             HitAction::SetFilter(fi) => {
                                 state.filter = match fi {
@@ -1096,12 +1331,12 @@ pub fn run_gui(
                             HitAction::SelectMonitor(idx) => {
                                 if let Some(m) = state.monitors.get(idx) {
                                     state.target_display = m.id.clone();
-                                    persist_gui_config(&state, None, env);
+                                    persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                                 }
                             }
                             HitAction::TargetAll => {
                                 state.target_display = "all".to_string();
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::SetFit(fi) => {
                                 state.fit_mode = match fi {
@@ -1109,7 +1344,7 @@ pub fn run_gui(
                                     2 => FitMode::Stretch,
                                     _ => FitMode::Fill,
                                 };
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::SetRenderScale(ri) => {
                                 state.render_scale = match ri {
@@ -1117,19 +1352,19 @@ pub fn run_gui(
                                     2 => 1.00,
                                     _ => 0.75,
                                 };
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::SetFps(fps) => {
                                 state.fps_limit = clamp_fps(fps as i32) as u32;
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::TogglePauseFs => {
                                 state.pause_fullscreen = !state.pause_fullscreen;
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                             HitAction::TogglePauseBat => {
                                 state.pause_battery = !state.pause_battery;
-                                persist_gui_config(&state, None, env);
+                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
                             }
                         }
                     }
@@ -1151,13 +1386,22 @@ pub fn run_gui(
                 let pw = 640u32;
                 let ph = 360u32;
                 let t = start_t.elapsed().as_secs_f32();
-                if let Some(rgba) =
-                    render_gpu_shader_hero(sid, state.fx_speed, pw, ph, t, preview_slot, host, env)
-                {
-                    let _ = pres.upload_image(1, &rgba, pw, ph);
+                if render_gpu_shader_hero_cached(
+                    sid,
+                    state.fx_speed,
+                    pw,
+                    ph,
+                    t,
+                    preview_slot,
+                    host,
+                    env,
+                    &mut shader_cache,
+                    &mut preview_buf,
+                ) {
+                    let _ = pres.upload_image(1, &preview_buf, pw, ph);
                     state.hero_image_id = 1;
-                    state.wallpaper_luma = sample_luma_8x8(&rgba, pw, ph);
-                    state.bottom_left_luma = sample_bottom_left_luma(&rgba, pw, ph);
+                    state.wallpaper_luma = sample_luma_8x8(&preview_buf, pw, ph);
+                    state.bottom_left_luma = sample_bottom_left_luma(&preview_buf, pw, ph);
                     preview_slot = (preview_slot + 1) % bp_host::BP_PREVIEW_SLOTS;
                 }
             }

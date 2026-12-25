@@ -119,8 +119,8 @@ fn validate_local_http_target(t: &str) -> Result<String, String> {
         if auth == p {
             return Ok(t.to_string());
         }
-        if let Some(port_str) = auth.strip_prefix(p) {
-            if let Some(port_str) = port_str.strip_prefix(':') {
+        if let Some(port_str) = auth.strip_prefix(p)
+            && let Some(port_str) = port_str.strip_prefix(':') {
                 if port_str.is_empty() || port_str.len() > 5 {
                     return Err("invalid port in local http web target".to_string());
                 }
@@ -136,7 +136,6 @@ fn validate_local_http_target(t: &str) -> Result<String, String> {
                 }
                 return Ok(t.to_string());
             }
-        }
     }
     Err("non-local http web target rejected".to_string())
 }

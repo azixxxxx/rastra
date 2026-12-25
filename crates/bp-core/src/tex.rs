@@ -754,8 +754,8 @@ pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
         .first()
         .and_then(|img| img.mipmaps.first())
         .ok_or_else(|| parse_err("tex file has no mipmaps", 0))?;
-    if tex.image_format == FIF_UNKNOWN {
-        if let Some(bc) = bc_format_for(tex.header.format) {
+    if tex.image_format == FIF_UNKNOWN
+        && let Some(bc) = bc_format_for(tex.header.format) {
             let need = validate_bc_blocks(bc, mip.width, mip.height, &mip.bytes)?;
             return Ok(DecodedTex::CompressedBc {
                 format: bc,
@@ -764,7 +764,6 @@ pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
                 blocks: mip.bytes[..need as usize].to_vec(),
             });
         }
-    }
     decode_tex_primary(tex)
 }
 

@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "LicenseRef-MITNC-1.0"
 authors = ["Azim Sukhanov"]
 repository = "https://github.com/azixxxxx/bloodpaper"

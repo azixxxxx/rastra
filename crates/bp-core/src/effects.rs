@@ -1228,6 +1228,10 @@ pub fn generate_fused_shader_fx_wgsl(source_wgsl: &str) -> Result<String, Shader
 /// Fuse a WGSL source shader with the GPU FX stack and compile it through `naga`
 /// to both MSL (`(0)`) and HLSL SM 5.0 (`(1)`), preserving live `Frame` (`b0`),
 /// live source `Params` (`b1`), and `FxParams` (`b2`).
+///
+/// Note: ABI v3 native wallpaper/preview runners currently execute FX via the universal
+/// two-pass post-FX pipeline (covering shaders, images, videos, and scenes uniformly);
+/// callers using fused single-pass output must bind `FxParams` at buffer slot 2 (`b2`).
 pub fn compile_fused_shader_fx(source_wgsl: &str) -> Result<(String, String), ShaderError> {
     use naga::back::{hlsl, msl};
     let fused_wgsl = generate_fused_shader_fx_wgsl(source_wgsl)?;

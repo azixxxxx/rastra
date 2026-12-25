@@ -272,11 +272,10 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            if self.0.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if self.0.exists()
+                && let Err(e) = std::fs::remove_dir_all(&self.0) {
                     eprintln!("temp cleanup failed: {e}");
                 }
-            }
         }
     }
 

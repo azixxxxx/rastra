@@ -161,7 +161,7 @@ pub fn is_hex_lower(s: &str, len: usize) -> bool {
 
 /// Validate standard base64 (RFC 4648 alphabet, correct padding, non-empty).
 pub fn is_valid_base64(s: &str) -> bool {
-    if s.is_empty() || s.len() % 4 != 0 {
+    if s.is_empty() || !s.len().is_multiple_of(4) {
         return false;
     }
     let bytes = s.as_bytes();

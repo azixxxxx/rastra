@@ -927,3 +927,74 @@ fn parse_cli_gui_headless_view_and_theme_flags() {
         other => panic!("expected Gui, got {other:?}"),
     }
 }
+
+#[test]
+fn gui_scales_hidpi_event_coordinates_and_preserves_unmodified_fx() {
+    assert_eq!(crate::gui::scale_event_point(400.0, 200.0, 2.0), (200.0, 100.0));
+    assert_eq!(crate::gui::scale_event_point(400.0, 200.0, 0.0), (400.0, 200.0));
+    assert_eq!(crate::gui::scale_event_point(f32::NAN, 10.0, 2.0), (0.0, 5.0));
+
+    let base_core = bp_core::effects::FxConfig {
+        mode: bp_core::effects::FxMode::BrailleLed,
+        palette: bp_core::effects::FxPalette::C64,
+        bloom: 0.45,
+        glitch: 0.30,
+        color_mix: 0.65,
+        contrast: 1.25,
+        tint_r: 0.9,
+        tint_g: 0.8,
+        tint_b: 0.7,
+        ..bp_core::effects::FxConfig::default()
+    };
+    let persisted = bp_core::config::PersistedFxConfig::from(&base_core);
+    let mut state = bp_ui::state::GuiState::new(
+        bp_ui::state::GuiView::Studio,
+        bp_ui::theme::ThemeId::TwilightSlate,
+        true,
+    );
+    state.fx_mode = bp_ui::state::FxMode::Ascii;
+    state.fx_palette = bp_ui::state::FxPalette::Orig;
+
+    // Untouched FX preserves BrailleLed, C64, bloom, glitch, tint without loss.
+    let untouched = crate::gui::build_effective_fx_config(&state, &persisted, false);
+    assert_eq!(untouched.mode, bp_core::effects::FxMode::BrailleLed);
+    assert_eq!(untouched.palette, bp_core::effects::FxPalette::C64);
+    assert!((untouched.bloom - 0.45).abs() < 1e-4);
+    assert!((untouched.glitch - 0.30).abs() < 1e-4);
+    assert!((untouched.contrast - 1.25).abs() < 1e-4);
+
+    // Touching only density still preserves bloom/glitch and unmapped BrailleLed/C64.
+    state.fx_density = 96.0;
+    let touched = crate::gui::build_effective_fx_config(&state, &persisted, true);
+    assert_eq!(touched.mode, bp_core::effects::FxMode::BrailleLed);
+    assert_eq!(touched.palette, bp_core::effects::FxPalette::C64);
+    assert!((touched.density - 96.0).abs() < 1e-4);
+    assert!((touched.bloom - 0.45).abs() < 1e-4);
+    assert!((touched.glitch - 0.30).abs() < 1e-4);
+}
+
+#[test]
+fn inspect_recognizes_bp_scene_bundle_before_legacy_scene_json() {
+    let dir = make_temp_dir("inspect_bundle");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let bundle = dir.join("demo.bp-scene.json");
+    fs::write(
+        &bundle,
+        r#"{"v":1,"ortho":[1920,1080],"clear":[0.1,0.2,0.3],"parallax_enabled":true,"parallax_amount":0.5,"layers":[]}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = dispatch_cli(
+        &vec_s(&["inspect", bundle.to_str().unwrap()]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("SCENE_BUNDLE ortho=1920x1080"), "got: {text}");
+    let _ = fs::remove_dir_all(&dir);
+}

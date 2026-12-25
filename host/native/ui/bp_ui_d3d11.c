@@ -112,7 +112,7 @@ static BpUiErr bp_gpu_init(BpUiPresenter *p) {
     sd.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
     if (SUCCEEDED(hr)) hr=ID3D11Device_CreateSamplerState(p->dev,&sd,&p->nearest);
     D3D11_RASTERIZER_DESC rd={0};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;if (SUCCEEDED(hr)) hr=ID3D11Device_CreateRasterizerState(p->dev,&rd,&p->raster);
-    D3D11_BLEND_DESC bl={0};D3D11_RENDER_TARGET_BLEND_DESC *rb=&bl.RenderTarget[0];rb->BlendEnable=TRUE;rb->SrcBlend=D3D11_BLEND_SRC_ALPHA;rb->DestBlend=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOp=D3D11_BLEND_OP_ADD;rb->SrcBlendAlpha=D3D11_BLEND_ONE;rb->DestBlendAlpha=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOpAlpha=D3D11_BLEND_OP_ADD;rb->RenderTargetWriteMask=D3D11_BLEND_ALL;
+    D3D11_BLEND_DESC bl={0};D3D11_RENDER_TARGET_BLEND_DESC *rb=&bl.RenderTarget[0];rb->BlendEnable=TRUE;rb->SrcBlend=D3D11_BLEND_SRC_ALPHA;rb->DestBlend=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOp=D3D11_BLEND_OP_ADD;rb->SrcBlendAlpha=D3D11_BLEND_ONE;rb->DestBlendAlpha=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOpAlpha=D3D11_BLEND_OP_ADD;rb->RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
     if (SUCCEEDED(hr)) hr=ID3D11Device_CreateBlendState(p->dev,&bl,&p->blend);
     uint8_t noise[4096];bp_ui_generate_blue_noise_64(noise);
     if (SUCCEEDED(hr)) hr=bp_rt(p,64,64,DXGI_FORMAT_R8_UNORM,D3D11_BIND_SHADER_RESOURCE,&p->noise,NULL,&p->noise_srv);
@@ -213,6 +213,7 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt,uint32_t height_p
 void bp_ui_presenter_destroy(BpUiPresenter *p) { bp_destroy(p); }
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p,uint32_t image_id,const uint8_t *rgba,uint32_t width,uint32_t height) {
     if(!p||!rgba||!image_id||image_id>BP_UI_MAX_IMAGES||!width||!height||width>16384u||height>16384u||(uint64_t)width*height>16777216u)return BP_UI_ERR_INVALID_ARG;
+    if(p->images[image_id].tex&&p->images[image_id].w==width&&p->images[image_id].h==height){D3D11_BOX box={0,0,0,width,height,1};ID3D11DeviceContext_UpdateSubresource(p->ctx,(ID3D11Resource*)p->images[image_id].tex,0,&box,rgba,width*4u,width*4u*height);return BP_UI_OK;}
     D3D11_TEXTURE2D_DESC d={width,height,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};D3D11_SUBRESOURCE_DATA init={rgba,width*4u,width*4u*height};ID3D11Texture2D *tex=NULL;ID3D11ShaderResourceView *srv=NULL;
     HRESULT hr=ID3D11Device_CreateTexture2D(p->dev,&d,&init,&tex);if(SUCCEEDED(hr))hr=ID3D11Device_CreateShaderResourceView(p->dev,(ID3D11Resource*)tex,NULL,&srv);if(FAILED(hr)){REL(tex);REL(srv);return bp_hr(hr);}
     REL(p->images[image_id].tex);REL(p->images[image_id].srv);p->images[image_id]=(BpImage){tex,srv,width,height};bp_account(p);return BP_UI_OK;
@@ -237,7 +238,11 @@ BpUiErr bp_ui_presenter_render_headless_png(BpUiPresenter *p,const BpUiCmd *cmds
 BpUiErr bp_ui_presenter_present(BpUiPresenter *p,const BpUiCmd *cmds,uint32_t cmd_count,const char *text_buf,uint32_t text_len,float scale) {
     if(!p||!p->hwnd||!p->swap)return BP_UI_ERR_UNSUPPORTED;RECT r;GetClientRect(p->hwnd,&r);UINT w=(UINT)(r.right-r.left),h=(UINT)(r.bottom-r.top);if(!w||!h)return BP_UI_OK;if(FAILED(bp_back_resize(p,w,h)))return BP_UI_ERR_DEVICE;BpUiErr e=bp_ensure(p,w,h);if(e)return e;bp_account(p);if(WaitForSingleObjectEx(p->waitable,1000,FALSE)!=WAIT_OBJECT_0)return BP_UI_ERR_DEVICE;e=bp_render(p,cmds,cmd_count,text_buf,text_len,scale);if(e)return e;ID3D11DeviceContext_CopyResource(p->ctx,(ID3D11Resource*)p->back,(ID3D11Resource*)p->target);HRESULT hr=IDXGISwapChain2_Present(p->swap,0,0);return bp_hr(hr);
 }
-uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p,BpUiEvent *out,uint32_t cap) { if(!p||!out||!cap)return 0;uint32_t n=p->ev_count<cap?p->ev_count:cap;for(uint32_t i=0;i<n;i++)out[i]=p->events[(p->ev_head+i)%EV_SLOTS];p->ev_head=(p->ev_head+n)%EV_SLOTS;p->ev_count-=n;return n; }
+uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p,BpUiEvent *out,uint32_t cap) {
+    if(!p||!out||!cap)return 0;
+    if(p->hwnd){MSG msg;while(PeekMessageW(&msg,NULL,0,0,PM_REMOVE)){if(msg.message==WM_QUIT)bp_push(p,BP_EV_CLOSE,0,0,0,0,0);else{TranslateMessage(&msg);DispatchMessageW(&msg);}}}
+    uint32_t n=p->ev_count<cap?p->ev_count:cap;for(uint32_t i=0;i<n;i++)out[i]=p->events[(p->ev_head+i)%EV_SLOTS];p->ev_head=(p->ev_head+n)%EV_SLOTS;p->ev_count-=n;return n;
+}
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p,char *out_buf,uint32_t cap) { if(!p||!out_buf||!cap||!p->drop_count)return 0;size_t n=strlen(p->drops[0]);if(n>=cap)n=cap-1;memcpy(out_buf,p->drops[0],n);out_buf[n]=0;for(uint32_t i=1;i<p->drop_count;i++)memcpy(p->drops[i-1],p->drops[i],BP_UI_DROP_PATH_CAP);p->drop_count--;return (uint32_t)n; }
 void bp_ui_presenter_window_size(BpUiPresenter *p,uint32_t *out_w_pt,uint32_t *out_h_pt,float *out_scale) { if(!p)return;if(out_w_pt)*out_w_pt=p->hwnd?(uint32_t)(p->width/(p->scale>0?p->scale:1)):p->width;if(out_h_pt)*out_h_pt=p->hwnd?(uint32_t)(p->height/(p->scale>0?p->scale:1)):p->height;if(out_scale)*out_scale=p->hwnd?(float)GetDpiForWindow(p->hwnd)/96.0f:p->scale; }
 uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *p) { return p?p->bytes:0; }

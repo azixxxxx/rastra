@@ -154,6 +154,7 @@ typedef struct BpDwGlyph { int x, y, w, h; float ax, ay, advance; } BpDwGlyph;
 typedef struct BpDwSystem {
     BpDwFactory *factory; BpDwFontCollection *collection;
     BpDwFontFace *face[BP_FONT_COUNT]; BpDwFontMetrics metrics[BP_FONT_COUNT];
+    BpDwFontFace *symbol_face; BpDwFontMetrics symbol_metrics;
     bool gdi_fallback;
 } BpDwSystem;
 
@@ -175,38 +176,63 @@ static inline HFONT bp_dw_gdi_font(uint16_t id, int px) {
 }
 static inline void bp_dw_destroy(BpDwSystem *s) {
     for (int i = 0; i < BP_FONT_COUNT; ++i) if (s->face[i]) IUnknown_Release((IUnknown *)s->face[i]);
+    if (s->symbol_face) IUnknown_Release((IUnknown *)s->symbol_face);
     if (s->collection) IUnknown_Release((IUnknown *)s->collection);
     if (s->factory) IUnknown_Release((IUnknown *)s->factory);
     memset(s, 0, sizeof(*s));
+}
+static inline void bp_dw_load_face(BpDwFontCollection *col, const WCHAR *name, BpDwFontWeight wt, BpDwFontFace **out_face, BpDwFontMetrics *out_m) {
+    *out_face = NULL;
+    BpDwFontFamily *family = NULL; BpDwFont *font = NULL; UINT32 index = 0; BOOL exists = FALSE;
+    HRESULT hr = col->lpVtbl->FindFamilyName(col, name, &index, &exists);
+    if (SUCCEEDED(hr) && exists) hr = col->lpVtbl->GetFontFamily(col, index, &family);
+    if (SUCCEEDED(hr) && family) hr = family->lpVtbl->GetFirstMatchingFont(family, wt, BP_DW_STRETCH_NORMAL, BP_DW_STYLE_NORMAL, &font);
+    if (SUCCEEDED(hr) && font) hr = font->lpVtbl->CreateFontFace(font, out_face);
+    if (font) IUnknown_Release((IUnknown *)font);
+    if (family) IUnknown_Release((IUnknown *)family);
+    if (SUCCEEDED(hr) && *out_face) (*out_face)->lpVtbl->GetMetrics(*out_face, out_m);
 }
 static inline HRESULT bp_dw_init(BpDwSystem *s) {
     memset(s, 0, sizeof(*s));
     HRESULT hr = DWriteCreateFactory(BP_DW_FACTORY_SHARED, &BP_UI_IID_IDWriteFactory, (IUnknown **)&s->factory);
     if (SUCCEEDED(hr) && s->factory) hr = s->factory->lpVtbl->GetSystemFontCollection(s->factory, &s->collection, FALSE);
     for (int id = 0; SUCCEEDED(hr) && id < BP_FONT_COUNT; ++id) {
-        for (int candidate = 0; SUCCEEDED(hr) && !s->face[id] && candidate < 2; ++candidate) {
-            BpDwFontFamily *family = NULL; BpDwFont *font = NULL; UINT32 index = 0; BOOL exists = FALSE;
-            hr = s->collection->lpVtbl->FindFamilyName(s->collection, bp_dw_family((uint16_t)id, candidate), &index, &exists);
-            if (SUCCEEDED(hr) && exists) hr = s->collection->lpVtbl->GetFontFamily(s->collection, index, &family);
-            if (SUCCEEDED(hr) && family) hr = family->lpVtbl->GetFirstMatchingFont(family, bp_dw_weight((uint16_t)id), BP_DW_STRETCH_NORMAL, BP_DW_STYLE_NORMAL, &font);
-            if (SUCCEEDED(hr) && font) hr = font->lpVtbl->CreateFontFace(font, &s->face[id]);
-            if (font) IUnknown_Release((IUnknown *)font);
-            if (family) IUnknown_Release((IUnknown *)family);
+        for (int candidate = 0; !s->face[id] && candidate < 2; ++candidate) {
+            bp_dw_load_face(s->collection, bp_dw_family((uint16_t)id, candidate), bp_dw_weight((uint16_t)id), &s->face[id], &s->metrics[id]);
         }
-        if (SUCCEEDED(hr) && !s->face[id]) hr = E_FAIL;
-        if (SUCCEEDED(hr)) s->face[id]->lpVtbl->GetMetrics(s->face[id], &s->metrics[id]);
+        if (!s->face[id]) hr = E_FAIL;
+    }
+    if (SUCCEEDED(hr) && s->collection) {
+        bp_dw_load_face(s->collection, L"Segoe UI Symbol", BP_DW_WEIGHT_NORMAL, &s->symbol_face, &s->symbol_metrics);
+        if (!s->symbol_face) bp_dw_load_face(s->collection, L"Arial", BP_DW_WEIGHT_NORMAL, &s->symbol_face, &s->symbol_metrics);
     }
     if (FAILED(hr)) { bp_dw_destroy(s); s->gdi_fallback = true; return S_OK; }
     return S_OK;
 }
+static inline bool bp_dw_resolve_glyph(BpDwSystem *s, uint16_t id, uint32_t cp, BpDwFontFace **out_face, const BpDwFontMetrics **out_m, UINT16 *out_glyph) {
+    BpDwFontFace *face = s->face[id];
+    const BpDwFontMetrics *m = &s->metrics[id];
+    if (!face || !m->designUnitsPerEm) return false;
+    UINT16 glyph = 0; UINT32 ucp = cp;
+    if (FAILED(face->lpVtbl->GetGlyphIndices(face, &ucp, 1, &glyph))) return false;
+    if (!glyph && cp != ' ' && cp != '\t') {
+        if (s->symbol_face && s->symbol_metrics.designUnitsPerEm) {
+            UINT16 sg = 0;
+            if (SUCCEEDED(s->symbol_face->lpVtbl->GetGlyphIndices(s->symbol_face, &ucp, 1, &sg)) && sg) {
+                *out_face = s->symbol_face; *out_m = &s->symbol_metrics; *out_glyph = sg; return true;
+            }
+        }
+        ucp = '?';
+        if (FAILED(face->lpVtbl->GetGlyphIndices(face, &ucp, 1, &glyph))) return false;
+    }
+    *out_face = face; *out_m = m; *out_glyph = glyph; return true;
+}
 static inline float bp_dw_advance(BpDwSystem *s, uint16_t id, uint32_t cp, float px) {
-    if (s->face[id] && s->metrics[id].designUnitsPerEm) {
-        UINT16 glyph = 0; UINT32 ucp = cp;
-        if (FAILED(s->face[id]->lpVtbl->GetGlyphIndices(s->face[id], &ucp, 1, &glyph))) return 0;
-        if (!glyph && cp != ' ' && cp != '\t') { ucp = '?'; if (FAILED(s->face[id]->lpVtbl->GetGlyphIndices(s->face[id], &ucp, 1, &glyph))) return 0; }
+    BpDwFontFace *face = NULL; const BpDwFontMetrics *m = NULL; UINT16 glyph = 0;
+    if (bp_dw_resolve_glyph(s, id, cp, &face, &m, &glyph)) {
         BpDwGlyphMetrics gm = {0};
-        if (FAILED(s->face[id]->lpVtbl->GetDesignGlyphMetrics(s->face[id], &glyph, 1, &gm, FALSE))) return 0;
-        return (float)gm.advanceWidth * px / (float)s->metrics[id].designUnitsPerEm;
+        if (FAILED(face->lpVtbl->GetDesignGlyphMetrics(face, &glyph, 1, &gm, FALSE))) return 0;
+        return (float)gm.advanceWidth * px / (float)m->designUnitsPerEm;
     }
     HDC dc = GetDC(NULL); if (!dc) return 0;
     HFONT font = bp_dw_gdi_font(id, (int)(px + 0.5f)); if (!font) { ReleaseDC(NULL, dc); return 0; }
@@ -227,15 +253,13 @@ static inline float bp_dw_line_height(BpDwSystem *s, uint16_t id, float size) {
 }
 static inline bool bp_dw_rasterize_one(BpDwSystem *s, uint16_t id, uint32_t cp, int px, BpDwGlyph *g, uint8_t *pixels) {
     memset(g, 0, sizeof(*g));
-    if (s->face[id] && s->factory && s->metrics[id].designUnitsPerEm) {
-        UINT16 glyph = 0; UINT32 ucp = cp;
-        if (FAILED(s->face[id]->lpVtbl->GetGlyphIndices(s->face[id], &ucp, 1, &glyph))) return false;
-        if (!glyph && cp != ' ' && cp != '\t') { ucp = '?'; if (FAILED(s->face[id]->lpVtbl->GetGlyphIndices(s->face[id], &ucp, 1, &glyph))) return false; }
+    BpDwFontFace *face = NULL; const BpDwFontMetrics *m = NULL; UINT16 glyph = 0;
+    if (s->factory && bp_dw_resolve_glyph(s, id, cp, &face, &m, &glyph)) {
         BpDwGlyphMetrics gm = {0};
-        if (FAILED(s->face[id]->lpVtbl->GetDesignGlyphMetrics(s->face[id], &glyph, 1, &gm, FALSE))) return false;
-        g->advance = (float)gm.advanceWidth * (float)px / (float)s->metrics[id].designUnitsPerEm;
+        if (FAILED(face->lpVtbl->GetDesignGlyphMetrics(face, &glyph, 1, &gm, FALSE))) return false;
+        g->advance = (float)gm.advanceWidth * (float)px / (float)m->designUnitsPerEm;
         float adv = g->advance; BpDwGlyphOffset go = {0, 0};
-        BpDwGlyphRun run = { s->face[id], (FLOAT)px, 1u, &glyph, &adv, &go, FALSE, 0u };
+        BpDwGlyphRun run = { face, (FLOAT)px, 1u, &glyph, &adv, &go, FALSE, 0u };
         BpDwGlyphRunAnalysis *analysis = NULL;
         HRESULT hr = s->factory->lpVtbl->CreateGlyphRunAnalysis(s->factory, &run, 1.0f, NULL,
             BP_DW_RENDER_NATURAL_SYMMETRIC, BP_DW_MEASURE_NATURAL, 0.0f, 0.0f, &analysis);

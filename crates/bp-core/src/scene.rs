@@ -372,6 +372,7 @@ fn resolve_contained_path(base_dir: &str, rel_path: &str) -> Result<String, Stri
         if !canon_full.starts_with(&canon_base) {
             return Err(format!("scene path escapes base directory: {path}"));
         }
+        return Ok(canon_full.to_string_lossy().into_owned());
     }
     Ok(full)
 }
@@ -386,11 +387,10 @@ fn texture_field(root: &Value) -> String {
     if let Some(s) = root.get("texture").and_then(Value::as_str) {
         return s.to_string();
     }
-    if let Some(arr) = root.get("textures").and_then(Value::as_array) {
-        if let Some(s) = arr.first().and_then(Value::as_str) {
+    if let Some(arr) = root.get("textures").and_then(Value::as_array)
+        && let Some(s) = arr.first().and_then(Value::as_str) {
             return s.to_string();
         }
-    }
     String::new()
 }
 
@@ -1616,11 +1616,10 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            if self.0.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if self.0.exists()
+                && let Err(e) = std::fs::remove_dir_all(&self.0) {
                     eprintln!("temp cleanup failed: {e}");
                 }
-            }
         }
     }
 

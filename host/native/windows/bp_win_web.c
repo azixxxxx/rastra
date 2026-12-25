@@ -295,10 +295,10 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     w->display = d; w->local = local; w->w_refs = 2;
     w->init_w = d->monitor.width; w->init_h = d->monitor.height; w->parent_hwnd = d->hwnd;
     if (local) {
-        wcscpy(w->root, root_final);
+        wcscpy_s(w->root, BP_WIN_MAX_PATH, root_final);
         if (!bp_web_encode_file_uri(full, d->web_url, sizeof(d->web_url))) { free(w); return BP_ERR_INVALID_ARG; }
     } else {
-        wcscpy(w->init_scheme, sch); wcscpy(w->init_host, host); w->init_port = port;
+        wcscpy_s(w->init_scheme, 12, sch); wcscpy_s(w->init_host, 256, host); w->init_port = port;
         bp_win_copy_cstr(d->web_url, sizeof(d->web_url), url);
     }
     bp_win_copy_cstr(w->init_url, sizeof(w->init_url), d->web_url);

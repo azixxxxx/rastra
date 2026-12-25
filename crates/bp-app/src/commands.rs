@@ -372,6 +372,21 @@ fn attach_fx_to_request(req: &mut IpcRequest, fx: &FxConfig, is_windows: bool) -
     Ok(())
 }
 
+fn decode_image_rgba8_bounded(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|img| img.to_rgba8())
+        .map_err(|e| e.to_string())
+}
+
 /// Build an `apply` `IpcRequest`, pre-compiling WGSL -> MSL / HLSL + packed params + optional FX.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_apply_request(
@@ -389,7 +404,16 @@ pub fn prepare_apply_request(
     fx: Option<&FxConfig>,
     env: &AppEnv,
 ) -> Result<IpcRequest, IpcError> {
-    let target = resolve_project_entry(raw_target);
+    let resolved = resolve_project_entry(raw_target);
+    let target = if !resolved.starts_with("shader:")
+        && !resolved.starts_with("http://")
+        && !resolved.starts_with("https://")
+        && Path::new(&resolved).exists()
+    {
+        absolutize_fs_path(&resolved)
+    } else {
+        resolved
+    };
     let clamped_rs = clamp_render_scale(render_scale);
     let clamped_speed = clamp_shader_speed(shader_speed);
     let clamped_fps = clamp_fps(fps_limit);
@@ -1165,6 +1189,35 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         );
         return 0;
     }
+    if low.ends_with(".bp-scene.json") {
+        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let bundle = match parse_scene_bundle_json(&txt) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "scene bundle parse failed: {e}");
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "SCENE_BUNDLE ortho={}x{} clear=({},{},{}) layers={} parallax={}({:.2})",
+            bundle.ortho_w,
+            bundle.ortho_h,
+            bundle.clear_r,
+            bundle.clear_g,
+            bundle.clear_b,
+            bundle.layers.len(),
+            bundle.parallax_enabled,
+            bundle.parallax_amount
+        );
+        return 0;
+    }
     if low.ends_with("scene.json") {
         let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
             Ok(t) => t,
@@ -1415,8 +1468,8 @@ fn cmd_smoke_render(
                 return 1;
             }
         };
-        let img = match image::load_from_memory(&img_bytes) {
-            Ok(i) => i.to_rgba8(),
+        let img = match decode_image_rgba8_bounded(&img_bytes) {
+            Ok(i) => i,
             Err(e) => {
                 let _ = writeln!(err, "image decode failed: {e}");
                 return 1;
@@ -2116,8 +2169,8 @@ fn cmd_play(
                 return 1;
             }
         };
-        let img = match image::load_from_memory(&img_bytes) {
-            Ok(i) => i.to_rgba8(),
+        let img = match decode_image_rgba8_bounded(&img_bytes) {
+            Ok(i) => i,
             Err(e) => {
                 let _ = writeln!(err, "image decode failed: {e}");
                 return 1;

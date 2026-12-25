@@ -117,7 +117,7 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         bp_win_shared_device_release();
         for (int i = 0; i < daemon->display_count; i++) daemon->displays[i].device_lost = true;
     }
-    bp_win_transition_begin(daemon);
+    if (mode != BP_MODE_VIDEO) bp_win_transition_begin(daemon);
     BpErr err = bp_win_daemon_sync_displays(daemon);
     if (err != BP_OK || !daemon->display_count) return err;
     if (daemon->fx_len) {

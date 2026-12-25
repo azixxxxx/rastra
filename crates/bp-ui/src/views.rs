@@ -769,7 +769,7 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.hit(act, ox, ry, half_w, 22.0);
     }
 
-    let tele = format!("IPC V1 · {:.1} MB · GPU {:.1} MS", state.daemon_rss_mb, state.daemon_gpu_ms);
+    let tele = format!("ABI V3 · {:.1} MB · GPU {:.1} MS", state.daemon_rss_mb, state.daemon_gpu_ms);
     b.raw_line(lx, sy + slab_h - 56.0, lx + lw, sy + slab_h - 56.0, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
     b.raw_text(&tele, lx, sy + slab_h - 39.0, lw, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.35, 0);
 

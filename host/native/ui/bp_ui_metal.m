@@ -259,7 +259,8 @@ BpUiPresenter *bp_ui_presenter_create_headless(uint32_t w,uint32_t h,float sc) {
 BpUiPresenter *bp_ui_presenter_create_window(uint32_t w,uint32_t h,const char *title) {
     @autoreleasepool { if (!NSThread.isMainThread) { fprintf(stderr,"bloodpaper UI: window requires main thread\n"); return nil; }
         BpUiMetalPresenter *p=bp_create((uint32_t)(w*2),(uint32_t)(h*2),2,NO); if (!p) return nil;
-        [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
         p->window=[[BpUiWindow alloc] initWithContentRect:NSMakeRect(0,0,w,h) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
         ((BpUiWindow *)p->window).presenter=p; p->scale=p->window.backingScaleFactor;
         p->window.titleVisibility=NSWindowTitleHidden; p->window.titlebarAppearsTransparent=YES; p->window.movableByWindowBackground=YES;
@@ -267,13 +268,18 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t w,uint32_t h,const char *t
         NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,w,h)]; v.wantsLayer=YES; p->window.contentView=v;
         p->layer=[CAMetalLayer layer]; p->layer.device=p->device; p->layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
         p->layer.framebufferOnly=NO; p->layer.maximumDrawableCount=2; p->layer.drawableSize=CGSizeMake(w*p->scale,h*p->scale); v.layer=p->layer;
-        [p->window registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; [p->window makeKeyAndOrderFront:nil]; [p recalcBytes]; return (__bridge_retained BpUiPresenter *)p; }
+        [p->window registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; [p->window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES]; [p recalcBytes]; return (__bridge_retained BpUiPresenter *)p; }
 }
 void bp_ui_presenter_destroy(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge_transfer BpUiMetalPresenter *)opaque; if (!p) return; if (p->window) { p->window.delegate=nil; [p->window unregisterDraggedTypes]; [p->window orderOut:nil]; } p->window=nil; p->layer=nil; p->images=nil; p->fonts=nil; p->glyphs=nil; p->events=nil; p->drops=nil; p->target=nil; p->blurA=nil; p->blurB=nil; p->noise=nil; p->atlas=nil; p->pso=nil; p->blurPso=nil; p->library=nil; p->queue=nil; p->device=nil; }
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque,uint32_t image_id,const uint8_t *rgba,uint32_t w,uint32_t h) {
     BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p||!rgba||!image_id||image_id>BP_UI_MAX_IMAGES||!w||!h||w>16384||h>16384||(uint64_t)w*h>16777216) return BP_UI_ERR_INVALID_ARG;
-    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; d.usage=MTLTextureUsageShaderRead; d.storageMode=MTLStorageModeShared; id<MTLTexture> t=[p->device newTextureWithDescriptor:d]; if (!t) return BP_UI_ERR_OOM;
-    [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rgba bytesPerRow:w*4u]; p->images[@(image_id)]=t; [p recalcBytes]; return BP_UI_OK;
+    id<MTLTexture> t=p->images[@(image_id)];
+    if (!t || t.width!=w || t.height!=h) {
+        MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; d.usage=MTLTextureUsageShaderRead; d.storageMode=MTLStorageModeShared; t=[p->device newTextureWithDescriptor:d]; if (!t) return BP_UI_ERR_OOM;
+        p->images[@(image_id)]=t; [p recalcBytes];
+    }
+    [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rgba bytesPerRow:w*4u]; return BP_UI_OK;
 }
 void bp_ui_presenter_free_image(BpUiPresenter *opaque,uint32_t image_id) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p) return; [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
 void bp_ui_presenter_measure_text(BpUiPresenter *opaque,const char *s,uint32_t len,uint16_t fid,float fs,float ls,float *ow,float *oh) {
@@ -303,7 +309,19 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque,const BpUiCmd *c,uint32_t 
     if(err!=BP_UI_OK) dispatch_semaphore_signal(p->inflight);
     [p recalcBytes]; return err;
 }
-uint32_t bp_ui_presenter_poll_events(BpUiPresenter *opaque,BpUiEvent *out,uint32_t cap) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!out||!cap)return 0; uint32_t n=MIN(cap,p->events.count); for(uint32_t i=0;i<n;i++){BpUiEvent e; [p->events[i] getValue:&e]; out[i]=e;} [p->events removeObjectsInRange:NSMakeRange(0,n)]; return n; }
+uint32_t bp_ui_presenter_poll_events(BpUiPresenter *opaque,BpUiEvent *out,uint32_t cap) {
+    BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!out||!cap)return 0;
+    @autoreleasepool {
+        if (p->window) {
+            NSEvent *ev = nil;
+            while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES]) != nil) {
+                [NSApp sendEvent:ev];
+            }
+            [NSApp updateWindows];
+        }
+    }
+    uint32_t n=MIN(cap,p->events.count); for(uint32_t i=0;i<n;i++){BpUiEvent e; [p->events[i] getValue:&e]; out[i]=e;} [p->events removeObjectsInRange:NSMakeRange(0,n)]; return n;
+}
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *opaque,char *out,uint32_t cap) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!out||!cap)return 0; NSString *s=p->drops.firstObject; if(!s)return 0; size_t n=MIN(cap-1,strlen(s.UTF8String)); memcpy(out,s.UTF8String,n); out[n]=0; [p->drops removeObjectAtIndex:0]; return (uint32_t)n; }
 void bp_ui_presenter_window_size(BpUiPresenter *opaque,uint32_t *w,uint32_t *h,float *s) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!p->window)return; NSSize z=p->window.contentView.bounds.size; if(w)*w=(uint32_t)z.width; if(h)*h=(uint32_t)z.height; if(s)*s=p->window.backingScaleFactor; }
 uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; return p?p->bytes:0; }

@@ -140,8 +140,20 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
                     0,
                 ));
             }
-            if part.contains(':') {
-                return Err(pkg_err(format!("drive-qualified segment rejected: {raw}"), 0));
+            if part.len() > 255 {
+                return Err(pkg_err(format!("segment exceeds 255 bytes: {raw}"), 0));
+            }
+            if part.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b':')) {
+                return Err(pkg_err(format!("unsafe or reserved character in segment: {raw}"), 0));
+            }
+            let stem = part.split('.').next().unwrap_or(part);
+            if matches!(
+                stem.to_ascii_uppercase().as_str(),
+                "CON" | "PRN" | "AUX" | "NUL"
+                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            ) {
+                return Err(pkg_err(format!("Win32 reserved device name rejected: {raw}"), 0));
             }
             out_parts.push(part);
         }
@@ -668,5 +680,21 @@ mod tests {
         let err = extract_pkg(&buf, &dir_str).expect_err("must reject overlapping 513 MiB archive");
         assert!(err.msg.contains("exceeds limit"));
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn sanitize_entry_path_rejects_win32_reserved_and_control_chars() {
+        for bad in [
+            "CON",
+            "dir/nul.txt",
+            "dir/COM1.png",
+            "dir/lpt9",
+            "dir/bad*name.png",
+            "dir/bad?name.png",
+            "dir/ctrl\x07.png",
+        ] {
+            assert!(sanitize_entry_path(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert_eq!(sanitize_entry_path("dir/console.png").unwrap(), "dir/console.png");
     }
 }

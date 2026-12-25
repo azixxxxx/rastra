@@ -1,5 +1,5 @@
 #define INITGUID
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 
 #include <d3d10.h>
 #include <shellapi.h>
@@ -126,8 +126,7 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->swapchain) IDXGISwapChain1_Release(display->swapchain);
     if (display->context) ID3D11DeviceContext_ClearState(display->context);
     if (display->context) ID3D11DeviceContext_Release(display->context);
-    if (display->device) ID3D11Device_Release(display->device);
-    bp_win_shared_device_release();
+    if (display->device) { ID3D11Device_Release(display->device); bp_win_shared_device_release(); }
     display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
     display->image = NULL; display->sampler = NULL; display->visual = NULL;
     display->dcomp_target = NULL; display->dcomp = NULL; display->swapchain = NULL;
@@ -184,6 +183,9 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
 
 bool bp_win_display_recover(BpWinDisplay *display) {
     if (!display || !display->hwnd || !IsWindow(display->hwnd)) return false;
+    if (display->transition_snapshot) { ID3D11Texture2D_Release(display->transition_snapshot); display->transition_snapshot = NULL; }
+    display->transition_capture = false; display->transition_progress = 0.0f;
+    bp_win_transition_shutdown();
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }
@@ -293,7 +295,12 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
 
 void bp_win_display_destroy(BpWinDisplay *display) {
     if (!display) return;
-    if (display->transition_snapshot) { ID3D11Texture2D_Release(display->transition_snapshot); display->transition_snapshot = NULL; }
+    if (display->transition_snapshot) {
+        ID3D11Texture2D_Release(display->transition_snapshot);
+        display->transition_snapshot = NULL;
+        bp_win_transition_shutdown();
+    }
+    display->transition_capture = false; display->transition_progress = 0.0f;
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }

@@ -43,7 +43,12 @@ static bool bp_http_safe_host(const wchar_t *host) {
                 safe = false; break;
             }
             if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
-                b[8] == 0 && b[9] == 0 && b[10] == 0xff && b[11] == 0xff && bp_http_private4(b + 12)) { safe = false; break; }
+                b[8] == 0 && b[9] == 0 && ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0)) &&
+                bp_http_private4(b + 12)) { safe = false; break; }
+            if ((b[0] == 0x20 && b[1] == 0x02 && bp_http_private4(b + 2)) ||
+                (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+                 b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 &&
+                 bp_http_private4(b + 12))) { safe = false; break; }
         }
     }
     FreeAddrInfoW(addresses);
@@ -124,23 +129,25 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     if (crypto) object = (PUCHAR)malloc(object_len);
     if (crypto) crypto = object && BCryptCreateHash(alg, &hash, object, object_len, NULL, 0, 0) >= 0;
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
-    if (request) {
-        WinHttpSetTimeouts(request, timeout, timeout, timeout, timeout);
+    bool opts_ok = false;
+    if (session && request) {
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
-        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-        WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
         DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #else
         DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #endif
-        WinHttpSetOption(request, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+        opts_ok = WinHttpSetTimeouts(request, timeout, timeout, timeout, timeout) &&
+            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
+            WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
+            WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
+        (void)WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     }
     DWORD status = 0, status_len = sizeof(status);
     uint8_t digest[32] = {0};
     uint64_t total = 0; uint8_t buffer[65536];
-    bool sent = request && WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+    bool sent = opts_ok && WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
     bool received = sent && WinHttpReceiveResponse(request, NULL);
     bool queried = received && WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
         NULL, &status, &status_len, (LPVOID)WINHTTP_NO_HEADER_INDEX);

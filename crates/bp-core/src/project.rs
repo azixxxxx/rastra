@@ -293,16 +293,14 @@ pub fn parse_scene_json(text: &str) -> Result<SceneData, ParseError> {
             clear_b = b;
         }
         if let Some(op) = general.get("orthogonalprojection") {
-            if let Some(wn) = op.get("width").and_then(Value::as_f64) {
-                if wn > 0.0 {
+            if let Some(wn) = op.get("width").and_then(Value::as_f64)
+                && wn > 0.0 {
                     ortho_w = wn as f32;
                 }
-            }
-            if let Some(hn) = op.get("height").and_then(Value::as_f64) {
-                if hn > 0.0 {
+            if let Some(hn) = op.get("height").and_then(Value::as_f64)
+                && hn > 0.0 {
                     ortho_h = hn as f32;
                 }
-            }
         }
     }
 
@@ -649,8 +647,8 @@ pub fn scan_directory(dir: &str) -> Vec<WallpaperItem> {
         };
         if meta.is_dir() {
             scan_project_folder(&full, &mut out);
-        } else if meta.is_file() {
-            if let Some(wt) = classify_file_ext(&name) {
+        } else if meta.is_file()
+            && let Some(wt) = classify_file_ext(&name) {
                 let prev = if wt == WallpaperType::Image {
                     full.clone()
                 } else {
@@ -669,7 +667,6 @@ pub fn scan_directory(dir: &str) -> Vec<WallpaperItem> {
                     is_builtin: false,
                 });
             }
-        }
     }
     out
 }
@@ -703,11 +700,10 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            if self.0.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if self.0.exists()
+                && let Err(e) = std::fs::remove_dir_all(&self.0) {
                     eprintln!("temp cleanup failed: {e}");
                 }
-            }
         }
     }
 

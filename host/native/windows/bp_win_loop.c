@@ -16,14 +16,20 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
     BpErr result = BP_OK;
     while (result == BP_OK && !daemon->stopping) {
         bool grain_anim = daemon->display_count > 0 && bp_win_fx_has_grain(daemon->displays[0].fx);
+        bool scene_anim = false;
+        if (daemon->mode == BP_MODE_SCENE) {
+            for (int i = 0; i < daemon->display_count; i++) {
+                if (bp_win_scene_is_animated(daemon->displays[i].scene)) { scene_anim = true; break; }
+            }
+        }
         bool img_anim = daemon->mode == BP_MODE_IMAGE && grain_anim;
         bool static_frame = (daemon->mode == BP_MODE_IMAGE && !img_anim) ||
-            (daemon->mode == BP_MODE_SCENE && !grain_anim);
+            (daemon->mode == BP_MODE_SCENE && !grain_anim && !scene_anim);
         bool render_frame = daemon->display_count > 0 && !static_frame &&
             (daemon->mode == BP_MODE_SHADER || daemon->mode == BP_MODE_VIDEO || daemon->mode == BP_MODE_SCENE ||
              img_anim || daemon->transition.started_us);
         int32_t clamped_fps = daemon->fps_limit < 15 ? 15 : (daemon->fps_limit > 120 ? 120 : daemon->fps_limit);
-        int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && grain_anim)) ? 24 : clamped_fps;
+        int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && grain_anim && !scene_anim)) ? 24 : clamped_fps;
         uint64_t interval = 1000000ULL / (uint64_t)fps;
         uint64_t now_wait = bp_win_now_us();
         bool has_deadline = false;
@@ -82,7 +88,8 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             BpWinDisplay *d = &daemon->displays[i];
             if (d->paused || daemon->mode == BP_MODE_WEB) continue;
             if ((daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) &&
-                !d->image_dirty && !bp_win_fx_has_grain(d->fx) && !d->transition_snapshot) continue;
+                !d->image_dirty && !bp_win_fx_has_grain(d->fx) && !d->transition_snapshot &&
+                !(daemon->mode == BP_MODE_SCENE && bp_win_scene_is_animated(d->scene))) continue;
             uint64_t render_start = bp_win_now_us();
             BpErr draw = BP_OK; bool video_drawn = false;
             if (daemon->mode == BP_MODE_SHADER && d->shader) draw = bp_win_shader_draw(d->shader, time_sec);
