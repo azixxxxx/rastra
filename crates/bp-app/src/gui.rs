@@ -1109,6 +1109,7 @@ pub fn run_gui(
                 BP_EV_TEXT_INPUT => {
                     if let Some(ch) = char::from_u32(ev.utf8_char)
                         && !ch.is_control()
+                        && !(0xF700..=0xF8FF).contains(&ev.utf8_char)
                     {
                         if state.search_open {
                             state.query.push(ch);

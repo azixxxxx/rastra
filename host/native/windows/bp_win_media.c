@@ -120,8 +120,9 @@ static BSTR bp_media_url(const char *path, bool *missing) {
     size_t cap = len * 3u + 16u;
     wchar_t *converted = (wchar_t *)malloc(cap * sizeof(wchar_t));
     if (!converted) { free(wide); return NULL; }
-    bool unc = wide[0] == L'\\' && wide[1] == L'\\';
-    size_t out = 0, i = unc ? 2u : 0u;
+    bool verb_unc = !wcsncmp(wide, L"\\\\?\\UNC\\", 8);
+    bool unc = verb_unc || (wide[0] == L'\\' && wide[1] == L'\\' && wcsncmp(wide, L"\\\\?\\", 4) != 0);
+    size_t out = 0, i = verb_unc ? 8u : (!wcsncmp(wide, L"\\\\?\\", 4) ? 4u : (unc ? 2u : 0u));
     const wchar_t *prefix = unc ? L"file://" : L"file:///";
     while (prefix[out]) { converted[out] = prefix[out]; out++; }
     for (; i < len && out + 4u < cap; i++) {

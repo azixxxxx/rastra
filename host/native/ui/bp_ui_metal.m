@@ -215,6 +215,7 @@ done:
 }
 - (void)keyDown:(NSEvent *)e { uint32_t k=BP_KEY_NONE; switch(e.keyCode) { case 53:k=BP_KEY_ESCAPE;break;case 36:case 76:k=BP_KEY_ENTER;break;case 48:k=BP_KEY_TAB;break;case 51:k=BP_KEY_BACKSP;break;case 126:k=BP_KEY_UP;break;case 125:k=BP_KEY_DOWN;break;case 123:k=BP_KEY_LEFT;break;case 124:k=BP_KEY_RIGHT;break;case 49:k=BP_KEY_SPACE;break; } [self push:BP_EV_KEY_DOWN key:k x:0 y:0 dx:0 dy:0]; NSString *s=e.characters; for (NSUInteger i=0;i<s.length&&events.count<256u;i++) { BpUiEvent v={BP_EV_TEXT_INPUT,BP_KEY_CHAR,bp_mods(),[s characterAtIndex:i],0,0,0,0}; [events addObject:[NSValue valueWithBytes:&v objCType:@encode(BpUiEvent)]]; } }
 - (void)mouseMoved:(NSEvent *)e { float y=(float)(window.contentView.bounds.size.height-e.locationInWindow.y)*scale; [self push:BP_EV_MOUSE_MOVE key:0 x:e.locationInWindow.x*scale y:y dx:e.deltaX dy:e.deltaY]; }
+- (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)mouseDown:(NSEvent *)e { float y=(float)(window.contentView.bounds.size.height-e.locationInWindow.y)*scale; [self push:BP_EV_MOUSE_DOWN key:0 x:e.locationInWindow.x*scale y:y dx:0 dy:0]; }
 - (void)mouseUp:(NSEvent *)e { float y=(float)(window.contentView.bounds.size.height-e.locationInWindow.y)*scale; [self push:BP_EV_MOUSE_UP key:0 x:e.locationInWindow.x*scale y:y dx:0 dy:0]; }
 - (void)scrollWheel:(NSEvent *)e { float y=(float)(window.contentView.bounds.size.height-e.locationInWindow.y)*scale; [self push:BP_EV_SCROLL key:0 x:e.locationInWindow.x*scale y:y dx:e.scrollingDeltaX dy:e.scrollingDeltaY]; }
@@ -223,6 +224,7 @@ done:
 @implementation BpUiWindow
 - (void)keyDown:(NSEvent *)e { [self.presenter keyDown:e]; }
 - (void)mouseMoved:(NSEvent *)e { [self.presenter mouseMoved:e]; }
+- (void)mouseDragged:(NSEvent *)e { [self.presenter mouseDragged:e]; }
 - (void)mouseDown:(NSEvent *)e { [self.presenter mouseDown:e]; }
 - (void)mouseUp:(NSEvent *)e { [self.presenter mouseUp:e]; }
 - (void)scrollWheel:(NSEvent *)e { [self.presenter scrollWheel:e]; }

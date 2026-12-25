@@ -110,6 +110,9 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
              bp_ends_with(lower, target_len, ".webp")) mode = BP_MODE_IMAGE;
     else return BP_ERR_UNSUPPORTED;
     if (mode == BP_MODE_VIDEO) {
+        wchar_t *wvid = bp_win_utf8_to_wide(target);
+        DWORD va = wvid ? GetFileAttributesW(wvid) : INVALID_FILE_ATTRIBUTES; free(wvid);
+        if (va == INVALID_FILE_ATTRIBUTES || (va & FILE_ATTRIBUTE_DIRECTORY)) return BP_ERR_NOT_FOUND;
         ID3D11Device *video_device = NULL; ID3D11DeviceContext *video_context = NULL;
         HRESULT vhr = bp_win_shared_device(&video_device, &video_context, true);
         if (FAILED(vhr)) return BP_ERR_UNSUPPORTED;

@@ -299,7 +299,14 @@ pub fn absolutize_fs_path(raw: &str) -> String {
     if p.exists()
         && let Ok(canon) = fs::canonicalize(p)
     {
-        return canon.to_string_lossy().into_owned();
+        let s = canon.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+        return s.into_owned();
     }
     if let Ok(cwd) = std::env::current_dir() {
         return cwd.join(p).to_string_lossy().into_owned();
