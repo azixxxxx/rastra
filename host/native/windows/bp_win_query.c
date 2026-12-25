@@ -99,7 +99,7 @@ uint64_t bp_win_now_us(void) {
     QueryPerformanceCounter(&now);
     uint64_t freq = g_qpc_freq.QuadPart > 0 ? (uint64_t)g_qpc_freq.QuadPart : 1u;
     uint64_t delta = now.QuadPart >= g_qpc_start.QuadPart ? (uint64_t)(now.QuadPart - g_qpc_start.QuadPart) : 0u;
-    return (delta / freq) * 1000000ULL + ((delta % freq) * 1000000ULL) / freq;
+    return 1ULL + (delta / freq) * 1000000ULL + ((delta % freq) * 1000000ULL) / freq;
 }
 
 uint64_t bp_win_process_start_us(HANDLE process) {

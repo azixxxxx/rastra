@@ -1,5 +1,8 @@
 #define CLAY_IMPLEMENTATION
-#if defined(__clang__) || defined(__GNUC__)
+#if defined(_MSC_VER)
+#pragma warning(push, 3)
+#pragma warning(disable: 4100 4189 4244 4305)
+#elif defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -7,7 +10,9 @@
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
 #include "clay.h"
-#if defined(__clang__) || defined(__GNUC__)
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
 

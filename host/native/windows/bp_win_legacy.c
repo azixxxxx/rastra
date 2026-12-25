@@ -48,7 +48,8 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
                 (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
             if (display->media) bp_win_media_set_paused(display->media, paused);
         }
-        uint64_t interval = fps_limit > 0 ? 1000000ULL / (uint64_t)fps_limit : 0;
+        int32_t clamped_fps = fps_limit <= 0 ? 60 : (fps_limit < 15 ? 15 : (fps_limit > 120 ? 120 : fps_limit));
+        uint64_t interval = 1000000ULL / (uint64_t)clamped_fps;
         if (paused || (interval && now - last < interval)) continue;
         last = now;
         BpErr err = BP_OK;

@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define BP_UI_ABI_VERSION 1u
-#define BP_UI_CLAY_ARENA_BYTES (248u * 1024u)
+#define BP_UI_CLAY_ARENA_BYTES (252u * 1024u)
 #define BP_UI_MAX_IMAGES 128u
 #define BP_UI_ATLAS_DIM 1024u
 #define BP_UI_BLUENOISE_DIM 64u

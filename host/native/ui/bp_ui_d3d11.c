@@ -1,6 +1,12 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef COBJMACROS
 #define COBJMACROS
+#endif
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -22,11 +28,17 @@
 #define GLYPH_SLOTS 4096u
 #define EV_SLOTS 256u
 
+static const IID BP_UI_IID_IDXGIDevice = { 0x54ec77fau, 0x1377u, 0x44e6u, { 0x8cu, 0x32u, 0x88u, 0xfdu, 0x5fu, 0x44u, 0xc8u, 0x4cu } };
+static const IID BP_UI_IID_IDXGIAdapter = { 0x2411e7e1u, 0x12acu, 0x4ccfu, { 0xbdu, 0x14u, 0x97u, 0x98u, 0xe8u, 0x53u, 0x4du, 0xc0u } };
+static const IID BP_UI_IID_IDXGIFactory2 = { 0x50c83a1cu, 0xe072u, 0x4c48u, { 0x87u, 0xb0u, 0x36u, 0x30u, 0xfau, 0x36u, 0xa6u, 0xd0u } };
+static const IID BP_UI_IID_IDXGISwapChain2 = { 0xa8be2ac4u, 0x199fu, 0x4946u, { 0xb3u, 0x31u, 0x79u, 0x59u, 0x9fu, 0xb9u, 0x8du, 0xe7u } };
+static const IID BP_UI_IID_ID3D11Texture2D = { 0x6f15aaf2u, 0xd208u, 0x4e89u, { 0x9au, 0xb4u, 0x48u, 0x95u, 0x35u, 0xd3u, 0x4fu, 0x9cu } };
+
 typedef struct { float x,y,w,h,r,g,b,a,r2,g2,b2,a2,p0,p1,p2,p3; uint32_t kind,flags,pad0,pad1; } BpDraw;
 typedef struct { ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; UINT w,h; } BpImage;
 typedef struct { uint32_t cp; uint16_t fid,px; int x,y,w,h; float ax,ay,adv; } BpGlyph;
 struct BpUiPresenter {
-    ID3D11Device *dev; ID3D11DeviceContext *ctx; IDXGISwapChain2 *swap; ID3D11RenderTargetView *back;
+    ID3D11Device *dev; ID3D11DeviceContext *ctx; IDXGISwapChain2 *swap; ID3D11Texture2D *back;
     ID3D11Texture2D *target,*ba,*bb; ID3D11RenderTargetView *target_rt,*ba_rt,*bb_rt; ID3D11ShaderResourceView *target_srv,*ba_srv,*bb_srv;
     ID3D11Texture2D *noise,*atlas; ID3D11RenderTargetView *atlas_rt; ID3D11ShaderResourceView *noise_srv,*atlas_srv;
     ID3D11VertexShader *ui_vs,*blur_vs; ID3D11PixelShader *ui_ps,*blur_ps; ID3D11Buffer *frame_cb,*draw_cb;
@@ -96,7 +108,8 @@ static BpUiErr bp_gpu_init(BpUiPresenter *p) {
     if (SUCCEEDED(hr)) hr=ID3D11Device_CreateBuffer(p->dev,&bd,NULL,&p->frame_cb); bd.ByteWidth=(UINT)sizeof(BpDraw);
     if (SUCCEEDED(hr)) hr=ID3D11Device_CreateBuffer(p->dev,&bd,NULL,&p->draw_cb);
     D3D11_SAMPLER_DESC sd={0};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
-    if (SUCCEEDED(hr)) hr=ID3D11Device_CreateSamplerState(p->dev,&sd,&p->lin); sd.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;
+    if (SUCCEEDED(hr)) hr=ID3D11Device_CreateSamplerState(p->dev,&sd,&p->lin);
+    sd.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
     if (SUCCEEDED(hr)) hr=ID3D11Device_CreateSamplerState(p->dev,&sd,&p->nearest);
     D3D11_RASTERIZER_DESC rd={0};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;if (SUCCEEDED(hr)) hr=ID3D11Device_CreateRasterizerState(p->dev,&rd,&p->raster);
     D3D11_BLEND_DESC bl={0};D3D11_RENDER_TARGET_BLEND_DESC *rb=&bl.RenderTarget[0];rb->BlendEnable=TRUE;rb->SrcBlend=D3D11_BLEND_SRC_ALPHA;rb->DestBlend=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOp=D3D11_BLEND_OP_ADD;rb->SrcBlendAlpha=D3D11_BLEND_ONE;rb->DestBlendAlpha=D3D11_BLEND_INV_SRC_ALPHA;rb->BlendOpAlpha=D3D11_BLEND_OP_ADD;rb->RenderTargetWriteMask=D3D11_BLEND_ALL;
@@ -105,7 +118,7 @@ static BpUiErr bp_gpu_init(BpUiPresenter *p) {
     if (SUCCEEDED(hr)) hr=bp_rt(p,64,64,DXGI_FORMAT_R8_UNORM,D3D11_BIND_SHADER_RESOURCE,&p->noise,NULL,&p->noise_srv);
     if (SUCCEEDED(hr)) { D3D11_BOX box={0,0,0,64,64,1};ID3D11DeviceContext_UpdateSubresource(p->ctx,(ID3D11Resource*)p->noise,0,&box,noise,64,64*64); }
     if (SUCCEEDED(hr)) hr=bp_rt(p,1024,1024,DXGI_FORMAT_R8_UNORM,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,&p->atlas,&p->atlas_rt,&p->atlas_srv);
-    if (SUCCEEDED(hr)) { float zero=0;ID3D11DeviceContext_ClearRenderTargetView(p->ctx,p->atlas_rt,&zero); }
+    if (SUCCEEDED(hr)) { float zero[4]={0,0,0,0};ID3D11DeviceContext_ClearRenderTargetView(p->ctx,p->atlas_rt,zero); }
     return bp_hr(hr);
 }
 static void bp_destroy(BpUiPresenter *p) {
@@ -120,8 +133,8 @@ static BpGlyph *bp_glyph(BpUiPresenter *p,uint32_t cp,uint16_t fid,int px) {
     uint32_t h=bp_ui_hash32(cp^(fid*2654435761u)^((uint32_t)px*2246822519u))&(GLYPH_SLOTS-1u);
     for(uint32_t n=0;n<GLYPH_SLOTS;n++){BpGlyph *g=&p->glyphs[(h+n)&(GLYPH_SLOTS-1u)];if(g->fid==fid&&g->px==(uint16_t)px&&g->cp==cp)return g;if(!g->cp){uint8_t pix[256*256];BpDwGlyph r;
         if(px<1)px=1;if(px>254)px=254;if(!bp_dw_rasterize(&p->dw,fid,cp,px,&r,pix))return NULL;
-        if(r.w>1024||r.h>1024)return NULL;if(p->atlas_x+(UINT)r.w>1024u){p->atlas_x=0;p->atlas_y+=p->atlas_row;p->atlas_row=0;}
-        if(p->atlas_y+(UINT)r.h>1024u){memset(p->glyphs,0,sizeof(p->glyphs));p->atlas_x=p->atlas_y=p->atlas_row=0;float z=0;ID3D11ShaderResourceView *null=NULL;ID3D11DeviceContext_PSSetShaderResources(p->ctx,3,1,&null);ID3D11DeviceContext_ClearRenderTargetView(p->ctx,p->atlas_rt,&z);ID3D11DeviceContext_PSSetShaderResources(p->ctx,3,1,&p->atlas_srv);return bp_glyph(p,cp,fid,px);}
+        if(r.w>1024||r.h>1024)return NULL;if(p->atlas_x+(UINT)r.w>1024u){p->atlas_x=0;p->atlas_y+=p->atlas_row+1u;p->atlas_row=0;}
+        if(p->atlas_y+(UINT)r.h>1024u){memset(p->glyphs,0,sizeof(p->glyphs));p->atlas_x=p->atlas_y=p->atlas_row=0;float z[4]={0,0,0,0};ID3D11ShaderResourceView *null=NULL;ID3D11DeviceContext_PSSetShaderResources(p->ctx,3,1,&null);ID3D11DeviceContext_ClearRenderTargetView(p->ctx,p->atlas_rt,z);ID3D11DeviceContext_PSSetShaderResources(p->ctx,3,1,&p->atlas_srv);return bp_glyph(p,cp,fid,px);}
         r.x=(int)p->atlas_x;r.y=(int)p->atlas_y;if(r.w&&r.h){D3D11_BOX box={(UINT)r.x,(UINT)r.y,0,(UINT)(r.x+r.w),(UINT)(r.y+r.h),1};ID3D11DeviceContext_UpdateSubresource(p->ctx,(ID3D11Resource*)p->atlas,0,&box,pix,(UINT)r.w,(UINT)r.w*(UINT)r.h);}
         *g=(BpGlyph){cp,fid,(uint16_t)px,r.x,r.y,r.w,r.h,r.ax,r.ay,r.advance};p->atlas_x+=(UINT)r.w+1u;p->atlas_row=(UINT)(r.h> (int)p->atlas_row?r.h:(int)p->atlas_row);return g;}}
     memset(p->glyphs,0,sizeof(p->glyphs));p->atlas_x=p->atlas_y=p->atlas_row=0;return bp_glyph(p,cp,fid,px);
@@ -144,9 +157,9 @@ static BpUiErr bp_blur(BpUiPresenter *p) {
     ID3D11DeviceContext_PSSetShaderResources(p->ctx,0,1,&null);return BP_UI_OK;
 }
 static BpUiErr bp_text(BpUiPresenter *p,const BpUiCmd *c,const char *text,uint32_t tl,float scale) {
-    if(!text||c->text_off>tl||c->text_len>tl-c->text_off||c->font_id>=BP_FONT_COUNT||!(c->p0>0))return BP_UI_ERR_INVALID_ARG;int px=(int)(c->p0*scale+0.5f);if(px<1)px=1;if(px>254)px=254;float spacing=c->p1*scale,line=bp_dw_line_height(&p->dw,c->font_id,c->p0)*scale,maxw=0,w=0;uint32_t lines=1;
-    for(uint32_t j=0;j<c->text_len;){uint32_t pos=c->text_off+j,cp=bp_ui_utf8_decode(text,tl,&pos);j=pos-c->text_off;if(cp=='\n'){if(w>maxw)maxw=w;w=0;lines++;}else{BpGlyph *g=bp_glyph(p,cp,c->font_id,px);if(!g)return BP_UI_ERR_DEVICE;w+=g->adv+spacing;}}
-    if(w>maxw)maxw=w;maxw=fmaxf(0,maxw-spacing);float pen_start=(c->flags&BP_UI_FLAG_TEXT_RIGHT)?(c->w*scale-maxw):(c->flags&BP_UI_FLAG_TEXT_CENTER)?((c->w*scale-maxw)*0.5f):0,pen=pen_start,baseline=(c->y+c->h)*scale-(float)(lines-1)*line;
+    if(!text||c->text_off>tl||c->text_len>tl-c->text_off||c->font_id>=BP_FONT_COUNT||!(c->p0>0))return BP_UI_ERR_INVALID_ARG;int px=(int)(c->p0*scale+0.5f);if(px<1)px=1;if(px>254)px=254;float spacing=c->p1*scale,line=bp_dw_line_height(&p->dw,c->font_id,c->p0)*scale,maxw=0,w=0;
+    for(uint32_t j=0;j<c->text_len;){uint32_t pos=c->text_off+j,cp=bp_ui_utf8_decode(text,tl,&pos);j=pos-c->text_off;if(cp=='\n'){if(w>maxw)maxw=w;w=0;}else{BpGlyph *g=bp_glyph(p,cp,c->font_id,px);if(!g)return BP_UI_ERR_DEVICE;w+=g->adv+spacing;}}
+    if(w>maxw)maxw=w;maxw=fmaxf(0,maxw-spacing);float pen_start=(c->flags&BP_UI_FLAG_TEXT_RIGHT)?(c->w*scale-maxw):(c->flags&BP_UI_FLAG_TEXT_CENTER)?((c->w*scale-maxw)*0.5f):0,pen=pen_start,baseline=c->y*scale+bp_dw_ascent(&p->dw,c->font_id,c->p0)*scale;
     for(uint32_t j=0;j<c->text_len;){uint32_t pos=c->text_off+j,cp=bp_ui_utf8_decode(text,tl,&pos);j=pos-c->text_off;if(cp=='\n'){pen=pen_start;baseline+=line;continue;}BpGlyph *g=bp_glyph(p,cp,c->font_id,px);if(!g)return BP_UI_ERR_DEVICE;if(g->w&&g->h){float inv=1.0f/1024.0f;BpDraw d={c->x*scale+pen+g->ax,baseline+g->ay,(float)g->w,(float)g->h,c->color.r,c->color.g,c->color.b,c->color.a,0,0,0,0,g->x*inv,g->y*inv,g->w*inv,g->h*inv,BP_UI_CMD_TEXT,0,0,0};BpUiErr e=bp_draw(p,&d);if(e)return e;}pen+=g->adv+spacing;}
     return BP_UI_OK;
 }
@@ -157,25 +170,25 @@ static BpUiErr bp_render(BpUiPresenter *p,const BpUiCmd *cmds,uint32_t n,const c
         if(c->kind==BP_UI_CMD_CLIP_POP){if(depth)depth--;cur=depth?clips[depth-1]:(D3D11_RECT){0,0,(LONG)p->width,(LONG)p->height};ID3D11DeviceContext_RSSetScissorRects(p->ctx,1,&cur);continue;}
         if(c->kind==BP_UI_CMD_BLUR_CAPTURE){e=bp_blur(p);if(e)return e;e=bp_ui_state(p,scale);if(e)return e;ID3D11DeviceContext_RSSetScissorRects(p->ctx,1,&cur);continue;}
         if(c->kind==BP_UI_CMD_TEXT){e=bp_text(p,c,text,tl,scale);if(e)return e;continue;}
-        float x=c->x*scale,y=c->y*scale,w=c->w*scale,h=c->h*scale,sw=fmaxf(1.0f,roundf(c->p0*scale));if(c->kind==BP_UI_CMD_LINE){float x1=x+w,y1=y+h;x=fminf(x,x1)-sw*0.5f;y=fminf(y,y1)-sw*0.5f;w=fabsf(w)+sw;h=fabsf(h)+sw;}if(c->kind==BP_UI_CMD_GLASS){x-=6*scale;y-=8*scale;w+=12*scale;h+=12*scale;}
+        float x=c->x*scale,y=c->y*scale,w=c->w*scale,h=c->h*scale,sw=fmaxf(1.0f,roundf(c->p0*scale));if(c->kind==BP_UI_CMD_LINE){float x1=x+w,y1=y+h;x=fminf(x,x1)-sw*0.5f;y=fminf(y,y1)-sw*0.5f;w=fabsf(w)+sw;h=fabsf(h)+sw;}if(c->kind==BP_UI_CMD_GLASS){float pad=10.0f*scale;x-=pad;y-=pad-3.0f*scale;w+=pad*2.0f;h+=pad*2.0f;}
         BpDraw d={x,y,w,h,c->color.r,c->color.g,c->color.b,c->color.a,c->color2.r,c->color2.g,c->color2.b,c->color2.a,c->p0*scale,c->p1*scale,c->p2*scale,c->p3,c->kind,c->flags,0,0};
         if(c->kind==BP_UI_CMD_IMAGE){d.p0=c->p0;d.p1=c->p1;}if(c->kind==BP_UI_CMD_GLASS){d.p1=c->p1;d.p2=c->p2;}if(c->kind==BP_UI_CMD_SCRIM_BL){d.p1=c->p1;d.p3=c->p3;}
-        if(c->kind==BP_UI_CMD_TICKS){d.p0=fmaxf(1,c->p0*scale);d.p1=fmaxf(1,roundf(c->p1*scale));}
-        if(c->kind==BP_UI_CMD_LINE)d.p0=sw;ID3D11ShaderResourceView *img=c->image_id&&c->image_id<=BP_UI_MAX_IMAGES?p->images[c->image_id].srv:p->bb_srv;ID3D11DeviceContext_PSSetShaderResources(p->ctx,2,1,&img);e=bp_draw(p,&d);if(e)return e;
-        if((c->flags&BP_UI_FLAG_TICKS_EXT)&&(c->kind==BP_UI_CMD_RECT||c->kind==BP_UI_CMD_GLASS)){d.kind=BP_UI_CMD_TICKS;d.flags=0;d.x=c->x*scale;d.y=c->y*scale;d.w=c->w*scale;d.h=c->h*scale;d.p0=6.0f*scale;d.p1=1.0f;e=bp_draw(p,&d);if(e)return e;}}
+        if(c->kind==BP_UI_CMD_TICKS){float arm=fmaxf(1.0f,c->p0*scale),tk=fmaxf(1.0f,roundf(c->p1*scale)),tpad=ceilf(arm*0.5f+tk);d.x-=tpad;d.y-=tpad;d.w+=tpad*2.0f;d.h+=tpad*2.0f;d.p0=arm;d.p1=tk;d.p2=tpad;}
+        if(c->kind==BP_UI_CMD_LINE){d.p0=sw;d.p1=c->p2*scale;}
+        ID3D11ShaderResourceView *img=c->image_id&&c->image_id<=BP_UI_MAX_IMAGES?p->images[c->image_id].srv:p->bb_srv;ID3D11DeviceContext_PSSetShaderResources(p->ctx,2,1,&img);e=bp_draw(p,&d);if(e)return e;}
     ID3D11ShaderResourceView *null=NULL;ID3D11DeviceContext_PSSetShaderResources(p->ctx,0,1,&null);ID3D11DeviceContext_PSSetShaderResources(p->ctx,2,1,&null);return BP_UI_OK;
 }
 static HRESULT bp_swap_create(BpUiPresenter *p) {
-    RECT r;GetClientRect(p->hwnd,&r);UINT w=(UINT)(r.right-r.left),h=(UINT)(r.bottom-r.top);IDXGIDevice *dx=NULL;IDXGIAdapter *ad=NULL;IDXGIFactory2 *fac=NULL;HRESULT hr=ID3D11Device_QueryInterface(p->dev,__uuidof(IDXGIDevice),(void**)&dx);
-    if(SUCCEEDED(hr))hr=IDXGIDevice_GetParent(dx,__uuidof(IDXGIAdapter),(void**)&ad);if(SUCCEEDED(hr))hr=IDXGIAdapter_GetParent(ad,__uuidof(IDXGIFactory2),(void**)&fac);
+    RECT r;GetClientRect(p->hwnd,&r);UINT w=(UINT)(r.right-r.left),h=(UINT)(r.bottom-r.top);IDXGIDevice *dx=NULL;IDXGIAdapter *ad=NULL;IDXGIFactory2 *fac=NULL;HRESULT hr=ID3D11Device_QueryInterface(p->dev,&BP_UI_IID_IDXGIDevice,(void**)&dx);
+    if(SUCCEEDED(hr))hr=IDXGIDevice_GetParent(dx,&BP_UI_IID_IDXGIAdapter,(void**)&ad);if(SUCCEEDED(hr))hr=IDXGIAdapter_GetParent(ad,&BP_UI_IID_IDXGIFactory2,(void**)&fac);
     IDXGISwapChain1 *sc1=NULL;DXGI_SWAP_CHAIN_DESC1 d={w,h,DXGI_FORMAT_B8G8R8A8_UNORM,FALSE,{1,0},DXGI_USAGE_RENDER_TARGET_OUTPUT,2,DXGI_SCALING_STRETCH,DXGI_SWAP_EFFECT_FLIP_DISCARD,0,DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
-    if(SUCCEEDED(hr))hr=IDXGIFactory2_CreateSwapChainForHwnd(fac,(IUnknown*)p->dev,p->hwnd,&d,NULL,NULL,&sc1);REL(fac);REL(ad);REL(dx);if(SUCCEEDED(hr))hr=IDXGISwapChain1_QueryInterface(sc1,__uuidof(IDXGISwapChain2),(void**)&p->swap);REL(sc1);if(FAILED(hr))return hr;
-    p->waitable=IDXGISwapChain2_GetFrameLatencyWaitableObject(p->swap);if(!p->waitable)return E_FAIL;ID3D11Texture2D *tex=NULL;hr=IDXGISwapChain2_GetBuffer(p->swap,0,__uuidof(ID3D11Texture2D),(void**)&tex);if(SUCCEEDED(hr))hr=ID3D11Device_CreateRenderTargetView(p->dev,(ID3D11Resource*)tex,NULL,&p->back);REL(tex);return hr;
+    if(SUCCEEDED(hr))hr=IDXGIFactory2_CreateSwapChainForHwnd(fac,(IUnknown*)p->dev,p->hwnd,&d,NULL,NULL,&sc1);REL(fac);REL(ad);REL(dx);if(SUCCEEDED(hr))hr=IDXGISwapChain1_QueryInterface(sc1,&BP_UI_IID_IDXGISwapChain2,(void**)&p->swap);REL(sc1);if(FAILED(hr))return hr;
+    p->waitable=IDXGISwapChain2_GetFrameLatencyWaitableObject(p->swap);if(!p->waitable)return E_FAIL;return IDXGISwapChain2_GetBuffer(p->swap,0,&BP_UI_IID_ID3D11Texture2D,(void**)&p->back);
 }
 static HRESULT bp_back_resize(BpUiPresenter *p,UINT w,UINT h) {
     DXGI_SWAP_CHAIN_DESC1 d;HRESULT hr=IDXGISwapChain2_GetDesc1(p->swap,&d);if(FAILED(hr))return hr;if(d.Width==w&&d.Height==h&&p->back)return S_OK;
     REL(p->back);hr=IDXGISwapChain2_ResizeBuffers(p->swap,0,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);if(FAILED(hr))return hr;
-    ID3D11Texture2D *tex=NULL;hr=IDXGISwapChain2_GetBuffer(p->swap,0,__uuidof(ID3D11Texture2D),(void**)&tex);if(SUCCEEDED(hr))hr=ID3D11Device_CreateRenderTargetView(p->dev,(ID3D11Resource*)tex,NULL,&p->back);REL(tex);if(SUCCEEDED(hr))bp_account(p);return hr;
+    hr=IDXGISwapChain2_GetBuffer(p->swap,0,&BP_UI_IID_ID3D11Texture2D,(void**)&p->back);if(SUCCEEDED(hr))bp_account(p);return hr;
 }
 static LRESULT CALLBACK bp_wndproc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     BpUiPresenter *p=(BpUiPresenter*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);if(msg==WM_NCCREATE){p=(BpUiPresenter*)((CREATESTRUCTW*)lp)->lpCreateParams;SetWindowLongPtrW(hwnd,GWLP_USERDATA,(LONG_PTR)p);}

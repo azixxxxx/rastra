@@ -317,6 +317,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         NULL, bp_win_foreground_event, 0, 0, WINEVENT_OUTOFCONTEXT);
     bp_win_transition_defaults(daemon);
     if (daemon->supervisor && bp_win_tray_should_enable()) daemon->tray_enabled = bp_win_tray_set(daemon, true) == BP_OK;
+    uint64_t started = bp_win_now_us();
+    daemon->start_us = started;
     daemon->ipc = (BpWinIpcServer *)calloc(1, sizeof(*daemon->ipc));
     BpErr result = daemon->wake_event && daemon->supervisor && daemon->ipc ?
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
@@ -324,8 +326,6 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         lock_written = bp_win_write_lock(daemon);
         if (!lock_written) result = BP_ERR_IO;
     }
-    uint64_t started = bp_win_now_us();
-    daemon->start_us = started;
     if (result == BP_OK) result = bp_win_daemon_run_loop(daemon, started, duration_sec);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);

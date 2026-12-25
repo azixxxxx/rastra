@@ -80,6 +80,7 @@ fn main() {
                 "dwrite",
                 "windowscodecs",
                 "ole32",
+                "uuid",
                 "user32",
                 "gdi32",
                 "shell32",

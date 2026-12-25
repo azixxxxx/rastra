@@ -297,7 +297,8 @@ void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap) {
         (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
         (daemon->pause_fs && bp_host_is_fullscreen_active());
     for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
-    uint64_t up_ms = daemon->start_us ? (bp_win_now_us() - daemon->start_us) / 1000ULL : 0ULL;
+    uint64_t now_us = bp_win_now_us();
+    uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
     BpWinMonitorList mons; bp_win_collect_monitors(&mons);
     char esc_disp[256], esc_target[BP_WIN_MAX_PATH * 2];
     bp_win_json_escape(esc_disp, sizeof(esc_disp), daemon->target_display);
@@ -332,7 +333,8 @@ void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap) {
 void bp_win_format_metrics_json(BpWinDaemon *daemon, char *out, size_t cap) {
     PROCESS_MEMORY_COUNTERS pmc = { .cb = sizeof(pmc) };
     GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
-    uint64_t up_ms = daemon->start_us ? (bp_win_now_us() - daemon->start_us) / 1000ULL : 0ULL;
+    uint64_t now_us = bp_win_now_us();
+    uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
     uint64_t avg_us = daemon->frames ? daemon->render_us / daemon->frames : 0ULL;
     bool paused = daemon->manual_paused ||
         (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-pub const BP_UI_CLAY_ARENA_BYTES: u32 = 248 * 1024;
+pub const BP_UI_CLAY_ARENA_BYTES: u32 = 252 * 1024;
 pub const BP_UI_MAX_IMAGES: u32 = 128;
 
 pub const BP_FONT_SANS_REG: u16 = 0;
