@@ -6,7 +6,11 @@ use std::io::Cursor;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::binary::{ascii_lower, join_path_style, read_u32_le};
+use crate::binary::{
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_SCENE_FILE_BYTES,
+    MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
+    read_u32_le,
+};
 use crate::pkg::{parse_pkg_index, pkg_index_read, sanitize_entry_path};
 use crate::tex::{DecodedTex, decode_tex_primary, decompress_bc_to_rgba, parse_tex};
 
@@ -353,16 +357,29 @@ fn pkg_read_text(idx: &crate::pkg::PkgIndex, data: &[u8], raw_path: &str) -> Res
     Ok(text.to_string())
 }
 
-fn dir_read_text(base_dir: &str, raw_path: &str) -> Result<String, String> {
-    let path = sanitize_scene_path(raw_path)?;
+fn resolve_contained_path(base_dir: &str, rel_path: &str) -> Result<String, String> {
+    let path = sanitize_scene_path(rel_path)?;
     let full = if base_dir.is_empty() {
         path.clone()
     } else {
         join_path_style(base_dir, &path)
     };
-    let bytes =
-        std::fs::read(&full).map_err(|_| format!("scene file missing or unreadable: {path}"))?;
-    String::from_utf8(bytes).map_err(|_| format!("scene file is not valid UTF-8: {path}"))
+    if !base_dir.is_empty() {
+        let canon_base = std::fs::canonicalize(base_dir)
+            .map_err(|_| format!("scene base directory unreadable: {base_dir}"))?;
+        let canon_full = std::fs::canonicalize(&full)
+            .map_err(|_| format!("scene file missing or unreadable: {path}"))?;
+        if !canon_full.starts_with(&canon_base) {
+            return Err(format!("scene path escapes base directory: {path}"));
+        }
+    }
+    Ok(full)
+}
+
+fn dir_read_text(base_dir: &str, raw_path: &str) -> Result<String, String> {
+    let full = resolve_contained_path(base_dir, raw_path)?;
+    read_to_string_capped(&full, MAX_JSON_FILE_BYTES)
+        .map_err(|e| format!("scene file unreadable ({raw_path}): {e}"))
 }
 
 fn texture_field(root: &Value) -> String {
@@ -827,14 +844,9 @@ fn load_scene_from_dir_text(scene_text: &str, base_dir: &str) -> Result<SceneDoc
                 "scene layer count exceeds limit {SCENE_MAX_LAYERS}"
             ));
         }
-        let tex_path = sanitize_scene_path(&res.path)?;
-        let full = if base_dir.is_empty() {
-            tex_path.clone()
-        } else {
-            join_path_style(base_dir, &tex_path)
-        };
-        let tex_bytes = std::fs::read(&full)
-            .map_err(|_| format!("scene texture missing or unreadable: {tex_path}"))?;
+        let full = resolve_contained_path(base_dir, &res.path)?;
+        let tex_bytes = read_file_capped(&full, MAX_TEX_FILE_BYTES)
+            .map_err(|e| format!("scene texture missing or unreadable ({}): {e}", res.path))?;
         let (w, h, rgba) = decode_scene_texture(&tex_bytes, &res.path, total)?;
         let need = w as u64 * h as u64 * 4;
         total += need;
@@ -1191,23 +1203,17 @@ pub fn export_scene_bundle(scene: &SceneDocument, cache_dir: &str) -> Result<Str
 }
 
 fn load_scene_bundle_from_path(path: &str) -> Result<SceneDocument, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|_| format!("failed to read scene bundle: {path}"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("scene bundle is not valid UTF-8: {path}"))?;
+    let text = read_to_string_capped(path, MAX_SCENE_FILE_BYTES)
+        .map_err(|e| format!("failed to read scene bundle {path}: {e}"))?;
     let mut scene = parse_scene_bundle_json(&text)?;
     let base = scene_path_parent(path);
     let mut layers: Vec<SceneLayer> = Vec::with_capacity(scene.layers.len());
     let mut total: u64 = 0;
     for layer in scene.layers {
-        let file = layer.image_path.clone();
-        let full = if base.is_empty() {
-            file.clone()
-        } else {
-            join_path_style(&base, &file)
-        };
-        let bytes = std::fs::read(&full)
-            .map_err(|_| format!("scene bundle layer missing: {full}"))?;
+        let file = sanitize_scene_path(&layer.image_path)?;
+        let full = resolve_contained_path(&base, &file)?;
+        let bytes = read_file_capped(&full, MAX_IMAGE_FILE_BYTES)
+            .map_err(|e| format!("scene bundle layer missing ({full}): {e}"))?;
         let (w, h, rgba) = decode_scene_texture(&bytes, &file, total)?;
         if w != layer.width || h != layer.height {
             return Err(format!("scene bundle layer dimensions mismatch: {file}"));
@@ -1250,30 +1256,26 @@ pub fn load_scene_from_path(path: &str) -> Result<SceneDocument, String> {
         return load_scene_bundle_from_path(p);
     }
     if low.ends_with(".pkg") {
-        let bytes =
-            std::fs::read(p).map_err(|_| format!("failed to read scene pkg: {p}"))?;
+        let bytes = read_file_capped(p, MAX_PKG_FILE_BYTES)
+            .map_err(|e| format!("failed to read scene pkg {p}: {e}"))?;
         return load_scene_from_pkg(&bytes);
     }
     if low.ends_with(".json") {
-        let bytes =
-            std::fs::read(p).map_err(|_| format!("failed to read scene json: {p}"))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| format!("scene json is not valid UTF-8: {p}"))?;
+        let text = read_to_string_capped(p, MAX_SCENE_FILE_BYTES)
+            .map_err(|e| format!("failed to read scene json {p}: {e}"))?;
         let base = scene_path_parent(p);
         return load_scene_from_dir_text(&text, &base);
     }
     let pkg_path = join_path_style(p, "scene.pkg");
     if std::fs::metadata(&pkg_path).is_ok() {
-        let bytes = std::fs::read(&pkg_path)
-            .map_err(|_| format!("failed to read scene pkg: {pkg_path}"))?;
+        let bytes = read_file_capped(&pkg_path, MAX_PKG_FILE_BYTES)
+            .map_err(|e| format!("failed to read scene pkg {pkg_path}: {e}"))?;
         return load_scene_from_pkg(&bytes);
     }
     let json_path = join_path_style(p, "scene.json");
     if std::fs::metadata(&json_path).is_ok() {
-        let bytes = std::fs::read(&json_path)
-            .map_err(|_| format!("failed to read scene json: {json_path}"))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| format!("scene json is not valid UTF-8: {json_path}"))?;
+        let text = read_to_string_capped(&json_path, MAX_SCENE_FILE_BYTES)
+            .map_err(|e| format!("failed to read scene json {json_path}: {e}"))?;
         return load_scene_from_dir_text(&text, p);
     }
     let bundle_path = join_path_style(p, "scene.bp-scene.json");
@@ -2329,5 +2331,19 @@ mod tests {
         let json = serialize_scene_bundle_json(&good);
         std::fs::write(join_path_style(&bad_png, "scene.bp-scene.json"), json).expect("write json");
         assert!(load_scene_from_path(&bad_png).is_err());
+    }
+
+    #[test]
+    fn scene_sanitize_rejects_win32_trailing_space_and_dot_traversal() {
+        assert!(sanitize_scene_path(".. ").is_err());
+        assert!(sanitize_scene_path(".. .").is_err());
+        assert!(sanitize_scene_path("materials/.. /bg.json").is_err());
+        assert!(sanitize_scene_path("materials/.. ./bg.json").is_err());
+        assert!(sanitize_scene_path("textures/sky.tex.").is_err());
+        assert!(sanitize_scene_path("textures/sky.tex ").is_err());
+        assert_eq!(
+            sanitize_scene_path("materials/bg.json").expect("valid"),
+            "materials/bg.json"
+        );
     }
 }

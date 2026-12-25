@@ -1,10 +1,7 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <dwmapi.h>
 #include <powrprof.h>
-#include "bp_win_loop.c"
 static const GUID BP_GUID_SYSTEM_AWAKEN = { 0x41853071, 0xa3fa, 0x4aab, { 0xbe, 0xc0, 0x60, 0x2e, 0xe1, 0xf0, 0x36, 0x1f } };
-#include "bp_win_tray.c"
-#include "bp_win_transition.c"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -319,7 +316,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     daemon->foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
         NULL, bp_win_foreground_event, 0, 0, WINEVENT_OUTOFCONTEXT);
     bp_win_transition_defaults(daemon);
-    if (daemon->supervisor) daemon->tray_enabled = bp_win_tray_set(daemon, true) == BP_OK;
+    if (daemon->supervisor && bp_win_tray_should_enable()) daemon->tray_enabled = bp_win_tray_set(daemon, true) == BP_OK;
     daemon->ipc = (BpWinIpcServer *)calloc(1, sizeof(*daemon->ipc));
     BpErr result = daemon->wake_event && daemon->supervisor && daemon->ipc ?
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
@@ -328,9 +325,11 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         if (!lock_written) result = BP_ERR_IO;
     }
     uint64_t started = bp_win_now_us();
-    result = bp_win_daemon_run_loop(daemon, started, duration_sec);
+    daemon->start_us = started;
+    if (result == BP_OK) result = bp_win_daemon_run_loop(daemon, started, duration_sec);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
+    bp_win_transition_shutdown();
     bp_win_tray_destroy(daemon);
     bp_win_supervisor_destroy(daemon->supervisor);
     if (daemon->foreground_hook) UnhookWinEvent(daemon->foreground_hook);

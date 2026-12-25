@@ -58,6 +58,8 @@ fn main() {
             build.file(p);
         }
 
+        // Preserve Objective-C category translation units (e.g. bp_mac_metal_source.m) in staticlib.
+        build.link_lib_modifier("+whole-archive");
         build.compile("bp_host_native");
 
         let mut frameworks = vec![
@@ -104,28 +106,19 @@ fn main() {
     } else if target_os == "windows" {
         let win_dir = native_dir.join("windows");
         println!("cargo:rerun-if-changed={}", win_dir.display());
-        for hdr in ["bp_win_internal.h", "bp_win_web_com.h", "bp_win_web_util.h"] {
+        for hdr in [
+            "bp_win_internal.h",
+            "bp_win_private.h",
+            "bp_win_web_com.h",
+            "bp_win_web_util.h",
+        ] {
             let hp = win_dir.join(hdr);
             if hp.exists() {
                 println!("cargo:rerun-if-changed={}", hp.display());
             }
         }
-        // Translation units directly `#include`d by other .c files (must not be compiled twice).
-        let included_c = [
-            "bp_win_fx.c",
-            "bp_win_image_backend.c",
-            "bp_win_scene.c",
-            "bp_win_json_util.c",
-            "bp_win_web.c",
-        ];
-        for inc_c in included_c {
-            let ip = win_dir.join(inc_c);
-            if ip.exists() {
-                println!("cargo:rerun-if-changed={}", ip.display());
-            }
-        }
-
-        let sources = discover_sources(&win_dir, "c", &included_c);
+        // Every Windows `.c` file is compiled as its own clean translation unit (no unity `.c` includes).
+        let sources = discover_sources(&win_dir, "c", &[]);
 
         let mut build = cc::Build::new();
         build
@@ -152,6 +145,8 @@ fn main() {
             build.file(p);
         }
 
+        // Preserve Objective-C category translation units (e.g. bp_mac_metal_source.m) in staticlib.
+        // (Removed from Windows branch; only macOS ObjC categories need +whole-archive.)
         build.compile("bp_host_native");
 
         let libs = [
@@ -176,6 +171,8 @@ fn main() {
             "windowscodecs",
             "psapi",
             "winhttp",
+            "ws2_32",
+            "powrprof",
         ];
         for lib in libs {
             println!("cargo:rustc-link-lib={lib}");

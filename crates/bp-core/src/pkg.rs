@@ -1,7 +1,6 @@
 //! Wallpaper Engine `.pkg` archive parser (`PKGV0001`/`PKGV0002`) with zero-copy index reads.
 
 use std::fmt;
-use std::path::Path;
 
 use crate::binary::{
     ParseError, ascii_lower, push_i32_le, push_i32_str, read_i32_le, read_i32_str,
@@ -124,12 +123,26 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
     let mut out_parts: Vec<&str> = Vec::new();
     for part in clean.split('/') {
         if part.is_empty() || part == "." {
-            // Skip redundant empty or current-dir segments.
+            // Skip redundant empty or exact current-dir segments.
         } else if part == ".." {
             return Err(pkg_err(format!("path traversal segment rejected: {raw}"), 0));
-        } else if part.contains(':') {
-            return Err(pkg_err(format!("drive-qualified segment rejected: {raw}"), 0));
         } else {
+            // Win32 silently strips trailing ASCII spaces and dots; reject any segment that
+            // ends with them or collapses to empty / "." / ".." after stripping.
+            let trimmed = part.trim_end_matches([' ', '.']);
+            if trimmed.is_empty()
+                || trimmed == "."
+                || trimmed == ".."
+                || trimmed.len() != part.len()
+            {
+                return Err(pkg_err(
+                    format!("path traversal or trailing dot/space segment rejected: {raw}"),
+                    0,
+                ));
+            }
+            if part.contains(':') {
+                return Err(pkg_err(format!("drive-qualified segment rejected: {raw}"), 0));
+            }
             out_parts.push(part);
         }
     }
@@ -346,19 +359,46 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
     }
     std::fs::create_dir_all(out_dir)
         .map_err(|e| pkg_err(format!("failed to create output directory {out_dir}: {e}"), 0))?;
+    let canon_root = std::fs::canonicalize(out_dir).map_err(|e| {
+        pkg_err(
+            format!("failed to canonicalize output directory {out_dir}: {e}"),
+            0,
+        )
+    })?;
     let mut written: u64 = 0;
     for span in &idx.entries {
         let rel = sanitize_entry_path(&span.path)?;
-        let dest = Path::new(out_dir).join(&rel);
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    pkg_err(
-                        format!("failed to create directory {}: {e}", parent.display()),
-                        span.abs_offset,
-                    )
-                })?;
-            }
+        let dest = canon_root.join(&rel);
+        let parent = dest
+            .parent()
+            .ok_or_else(|| pkg_err(format!("invalid output path for {rel}"), span.abs_offset))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                pkg_err(
+                    format!("failed to create directory {}: {e}", parent.display()),
+                    span.abs_offset,
+                )
+            })?;
+        }
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            pkg_err(
+                format!("failed to canonicalize directory {}: {e}", parent.display()),
+                span.abs_offset,
+            )
+        })?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(pkg_err(
+                format!("extracted entry escapes output directory: {rel}"),
+                span.abs_offset,
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(pkg_err(
+                format!("refusing to overwrite symlink during unpack: {rel}"),
+                span.abs_offset,
+            ));
         }
         let start = usize::try_from(span.abs_offset)
             .map_err(|_| pkg_err("entry offset overflow", span.abs_offset))?;
@@ -434,6 +474,16 @@ mod tests {
         assert!(sanitize_entry_path("a/b:c").is_err());
         assert!(sanitize_entry_path("a\0b").is_err());
         assert!(sanitize_entry_path("///").is_err());
+        // Win32 trailing space/dot traversal variants (G6 P1-1).
+        assert!(sanitize_entry_path(".. ").is_err());
+        assert!(sanitize_entry_path(".. .").is_err());
+        assert!(sanitize_entry_path("a/.. /b").is_err());
+        assert!(sanitize_entry_path("a/.. ./b").is_err());
+        assert!(sanitize_entry_path("a/..   /b").is_err());
+        assert!(sanitize_entry_path("a/. /b").is_err());
+        assert!(sanitize_entry_path("a/file. ").is_err());
+        assert!(sanitize_entry_path("a/file.").is_err());
+        assert!(sanitize_entry_path("a/.../b").is_err());
         assert_eq!(
             sanitize_entry_path("textures\\sky.tex").expect("normalized"),
             "textures/sky.tex"

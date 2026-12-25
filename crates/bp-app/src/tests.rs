@@ -8,7 +8,7 @@ use bp_core::pkg::{PkgInput, build_pkg};
 use bp_core::tex::{TexFormat, build_tex_v2};
 use bp_host::{BP_CAP_LIVE_SHADERS, MockHost, WallpaperHost};
 
-use crate::cli::{AutostartAction, CliCmd, parse_cli};
+use crate::cli::{AutostartAction, CacheAction, CatalogArgs, CliCmd, parse_cli};
 use crate::commands::{
     AppEnv, build_restore_request_from_config, collect_next_candidates, daemon_lock_path_for,
     dispatch_cli, force_stop_from_lock, match_builtin_shader_id, parse_daemon_lock_meta,
@@ -49,7 +49,22 @@ fn parse_cli_core_subcommands() {
     assert_eq!(parse_cli(&vec_s(&["doctor"])), CliCmd::Doctor);
     assert_eq!(parse_cli(&vec_s(&["shaders"])), CliCmd::Shaders);
     assert_eq!(parse_cli(&vec_s(&["monitors"])), CliCmd::Monitors);
-    assert_eq!(parse_cli(&vec_s(&["catalog", "--json"])), CliCmd::Catalog { json: true });
+    assert_eq!(
+        parse_cli(&vec_s(&["catalog", "--json"])),
+        CliCmd::Catalog(CatalogArgs {
+            json: true,
+            policy: false,
+            verify_path: None,
+        })
+    );
+    assert!(matches!(
+        parse_cli(&vec_s(&["cache", "status"])),
+        CliCmd::Cache(ref ca) if ca.action == CacheAction::Status
+    ));
+    assert!(matches!(
+        parse_cli(&vec_s(&["cache", "gc", "--quota-mib", "1024"])),
+        CliCmd::Cache(ref ca) if ca.action == CacheAction::Gc && ca.quota_mib == Some(1024)
+    ));
     assert_eq!(
         parse_cli(&vec_s(&["autostart", "enable"])),
         CliCmd::Autostart(AutostartAction::Enable)
@@ -305,12 +320,12 @@ fn prepare_apply_request_for_windows_emits_hlsl() {
 }
 
 #[test]
-fn next_cycles_across_16_shaders_and_wraps() {
+fn next_cycles_across_28_shaders_and_wraps() {
     let cfg = WallpaperConfig::default();
     let cands = collect_next_candidates(&cfg, true);
-    assert_eq!(cands.len(), 16);
+    assert_eq!(cands.len(), 28);
     assert_eq!(pick_next_target("shader:aurora", &cands), Some(cands[1].clone()));
-    assert_eq!(pick_next_target(&cands[15], &cands), Some(cands[0].clone()));
+    assert_eq!(pick_next_target(&cands[27], &cands), Some(cands[0].clone()));
     assert_eq!(pick_next_target("unknown", &cands), Some(cands[0].clone()));
 }
 
@@ -754,4 +769,161 @@ fn dispatch_smoke_render_cpu_scene_rejects_oversized_pixel_count() {
     assert_eq!(code, 1);
     assert!(String::from_utf8_lossy(&err).contains("max 16777216 pixels"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_apply_request_clamps_fps_to_15_120_and_defaults_zero_to_60() {
+    let dir = make_temp_dir("fps_clamp");
+    let env = mock_env(&dir);
+    for (raw, expected) in [(0, 60), (-10, 60), (5, 15), (30, 30), (60, 60), (240, 120), (9999, 120)] {
+        let req = prepare_apply_request(
+            1,
+            "aurora",
+            "all",
+            ScaleMode::Fill,
+            raw,
+            0.75,
+            1.0,
+            50,
+            true,
+            true,
+            true,
+            None,
+            &env,
+        )
+        .expect("apply request");
+        assert_eq!(req.fps, expected, "raw fps {raw}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dispatch_cache_status_gc_and_catalog_verify_and_importers() {
+    let dir = make_temp_dir("ga_cli_wiring");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let cache_root = dir.join("cache");
+
+    // 1. bloodpaper cache status & gc
+    for args in [
+        vec_s(&["cache", "status", "--root", cache_root.to_str().unwrap()]),
+        vec_s(&["cache", "gc", "--root", cache_root.to_str().unwrap(), "--quota-mib", "1024"]),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = dispatch_cli(&args, &host, &env, &mut out, &mut err);
+        assert_eq!(rc, 0, "args {args:?} stderr: {}", String::from_utf8_lossy(&err));
+    }
+
+    // 2. bloodpaper catalog --policy & --verify
+    for (args, needle) in [
+        (vec_s(&["catalog", "--policy"]), "CC0-1.0"),
+        (vec_s(&["catalog", "--verify"]), "OK schema=bloodpaper.catalog.v1"),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = dispatch_cli(&args, &host, &env, &mut out, &mut err);
+        assert_eq!(rc, 0, "args {args:?} stderr: {}", String::from_utf8_lossy(&err));
+        assert!(String::from_utf8_lossy(&out).contains(needle));
+    }
+
+    // 3. bloodpaper import <.hex palette> & <.glsl Shadertoy> & <.fs ISF>
+    let hex_file = dir.join("bauhaus.hex");
+    fs::write(&hex_file, "262a30\nd95f43\neaecef\n2653b8\n").unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        dispatch_cli(&vec_s(&["import", hex_file.to_str().unwrap()]), &host, &env, &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(String::from_utf8_lossy(&out).contains("4 colors"));
+
+    let glsl_file = dir.join("plasma.glsl");
+    fs::write(
+        &glsl_file,
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+         vec2 uv = fragCoord / iResolution.xy;\n\
+         fragColor = vec4(uv.x, uv.y, 0.5 + 0.5 * sin(iTime), 1.0);\n\
+         }\n",
+    )
+    .unwrap();
+    let wgsl_out = dir.join("plasma_out.wgsl");
+    out.clear();
+    err.clear();
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["import", glsl_file.to_str().unwrap(), "--out", wgsl_out.to_str().unwrap()]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(wgsl_out.exists());
+
+    let isf_file = dir.join("calm.fs");
+    fs::write(
+        &isf_file,
+        "/*{\n  \"DESCRIPTION\": \"Calm gradient\",\n  \"INPUTS\": []\n}*/\n\
+         void main() {\n\
+           vec2 uv = isf_FragNormCoord;\n\
+           gl_FragColor = vec4(uv.x, uv.y, 0.5, 1.0);\n\
+         }\n",
+    )
+    .unwrap();
+    let isf_out = dir.join("calm_out.wgsl");
+    out.clear();
+    err.clear();
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["import", isf_file.to_str().unwrap(), "--out", isf_out.to_str().unwrap()]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(isf_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_cli_gui_headless_view_and_theme_flags() {
+    match parse_cli(&vec_s(&[
+        "gui",
+        "--headless-render",
+        "/tmp/out.png",
+        "--frames",
+        "12",
+        "--view",
+        "library",
+        "--theme",
+        "celadon_sage",
+        "--width",
+        "1280",
+        "--height",
+        "760",
+        "--scale",
+        "2.0",
+        "--socket",
+        "/tmp/bp.sock",
+    ])) {
+        CliCmd::Gui(ga) => {
+            assert_eq!(ga.headless_out.as_deref(), Some("/tmp/out.png"));
+            assert_eq!(ga.frames, 12);
+            assert_eq!(ga.view, "library");
+            assert_eq!(ga.theme.as_deref(), Some("celadon_sage"));
+            assert_eq!(ga.socket_path, "/tmp/bp.sock");
+        }
+        other => panic!("expected Gui, got {other:?}"),
+    }
 }

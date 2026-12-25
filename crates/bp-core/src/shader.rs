@@ -76,7 +76,7 @@ pub struct ShaderPayload {
     pub params_bytes: Vec<u8>,
 }
 
-const BUILTIN_METAS: [ShaderMeta; 16] = [
+const BUILTIN_METAS: [ShaderMeta; 28] = [
     ShaderMeta {
         id: "aurora",
         name: "Aurora",
@@ -173,9 +173,81 @@ const BUILTIN_METAS: [ShaderMeta; 16] = [
         about: "Sumi-e ink wash diffusing slowly across handmade rice paper",
         param_count: 4,
     },
+    ShaderMeta {
+        id: "monolith_beam",
+        name: "Monolith Beam",
+        about: "Twilight slate architectural beam of calm raking light",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "limestone_silk",
+        name: "Limestone Silk",
+        about: "Flowing silk-like limestone waves in warm pastel tones",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "alpine_mist_layers",
+        name: "Alpine Mist Layers",
+        about: "Layered alpine mist drifting across cool morning tones",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "blueprint_iso_grid",
+        name: "Blueprint Iso Grid",
+        about: "Isometric architectural blueprint grid on cool fog ground",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "celadon_dew_ripples",
+        name: "Celadon Dew Ripples",
+        about: "Concentric dew ripples spreading across a celadon sage surface",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "bauhaus_kinetic_planes",
+        name: "Bauhaus Kinetic Planes",
+        about: "Kinetic geometric planes in primary Bauhaus architectural colors",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "swiss_horizon_dither",
+        name: "Swiss Horizon Dither",
+        about: "Horizontal Swiss horizon bands with ordered Bayer dithering",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "travertine_caustics",
+        name: "Travertine Caustics",
+        about: "Soft caustic light patterns over warm travertine stone",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "mineral_strata",
+        name: "Mineral Strata",
+        about: "Horizontal geological strata layers in muted mineral tones",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "paper_grain_field",
+        name: "Paper Grain Field",
+        about: "Fine paper grain fiber field with subtle tonal variation",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "orbital_arc_sweep",
+        name: "Orbital Arc Sweep",
+        about: "Sweeping orbital arcs with calm architectural light trails",
+        param_count: 4,
+    },
+    ShaderMeta {
+        id: "smoked_slate_aurora",
+        name: "Smoked Slate Aurora",
+        about: "Soft aurora curtains drifting over dark smoked slate",
+        param_count: 4,
+    },
 ];
 
-const BUILTIN_IDS: [&str; 16] = [
+const BUILTIN_IDS: [&str; 28] = [
     "aurora",
     "monolith_shaft",
     "limestone_silk_wave",
@@ -192,14 +264,26 @@ const BUILTIN_IDS: [&str; 16] = [
     "terracotta_dunes",
     "glass_prism",
     "zen_ink",
+    "monolith_beam",
+    "limestone_silk",
+    "alpine_mist_layers",
+    "blueprint_iso_grid",
+    "celadon_dew_ripples",
+    "bauhaus_kinetic_planes",
+    "swiss_horizon_dither",
+    "travertine_caustics",
+    "mineral_strata",
+    "paper_grain_field",
+    "orbital_arc_sweep",
+    "smoked_slate_aurora",
 ];
 
-/// Return metadata for all 16 curated built-in architectural shaders.
+/// Return metadata for all 28 curated built-in architectural shaders (16 core + 12 community).
 pub fn builtin_shader_metas() -> &'static [ShaderMeta] {
     &BUILTIN_METAS
 }
 
-/// Return the ordered IDs of all 16 curated built-in architectural shaders.
+/// Return the ordered IDs of all 28 curated built-in architectural shaders.
 pub fn library_ids() -> &'static [&'static str] {
     &BUILTIN_IDS
 }
@@ -223,6 +307,18 @@ pub fn builtin_wgsl_source(id: &str) -> Option<&'static str> {
         "terracotta_dunes" => Some(include_str!("../../../shaders/terracotta_dunes.wgsl")),
         "glass_prism" => Some(include_str!("../../../shaders/glass_prism.wgsl")),
         "zen_ink" => Some(include_str!("../../../shaders/zen_ink.wgsl")),
+        "monolith_beam" => Some(include_str!("../../../shaders/community/monolith_beam.wgsl")),
+        "limestone_silk" => Some(include_str!("../../../shaders/community/limestone_silk.wgsl")),
+        "alpine_mist_layers" => Some(include_str!("../../../shaders/community/alpine_mist_layers.wgsl")),
+        "blueprint_iso_grid" => Some(include_str!("../../../shaders/community/blueprint_iso_grid.wgsl")),
+        "celadon_dew_ripples" => Some(include_str!("../../../shaders/community/celadon_dew_ripples.wgsl")),
+        "bauhaus_kinetic_planes" => Some(include_str!("../../../shaders/community/bauhaus_kinetic_planes.wgsl")),
+        "swiss_horizon_dither" => Some(include_str!("../../../shaders/community/swiss_horizon_dither.wgsl")),
+        "travertine_caustics" => Some(include_str!("../../../shaders/community/travertine_caustics.wgsl")),
+        "mineral_strata" => Some(include_str!("../../../shaders/community/mineral_strata.wgsl")),
+        "paper_grain_field" => Some(include_str!("../../../shaders/community/paper_grain_field.wgsl")),
+        "orbital_arc_sweep" => Some(include_str!("../../../shaders/community/orbital_arc_sweep.wgsl")),
+        "smoked_slate_aurora" => Some(include_str!("../../../shaders/community/smoked_slate_aurora.wgsl")),
         _ => None,
     }
 }
@@ -696,6 +792,58 @@ fn sample_cpu_shader(id: &str, u: f32, v: f32, aspect: f32, t: f32) -> [f32; 3] 
             let ink = 1.0 - smoothstep(0.18, 0.56, d);
             lerp3([0.925, 0.918, 0.896], [0.11, 0.12, 0.13], ink * 0.82)
         }
+        "monolith_beam" => {
+            let beam = (-(px - 0.1 * (t * 0.2).sin()).abs() * 6.0).exp();
+            [0.14 + 0.52 * beam, 0.16 + 0.48 * beam, 0.19 + 0.42 * beam]
+        }
+        "limestone_silk" => {
+            let k = ((px * 4.2 + py * 1.5 + t * 0.25).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            lerp3([0.74, 0.70, 0.64], [0.93, 0.90, 0.85], k)
+        }
+        "alpine_mist_layers" => {
+            let n = value_noise(u * 4.0 + t * 0.05, v * 3.0);
+            lerp3([0.78, 0.82, 0.86], [0.92, 0.94, 0.96], (v * 0.6 + n * 0.4).clamp(0.0, 1.0))
+        }
+        "blueprint_iso_grid" => {
+            let gx = ((px * 10.0 + py * 6.0).fract().abs() - 0.5).abs();
+            let gy = ((px * 10.0 - py * 6.0).fract().abs() - 0.5).abs();
+            let line = 1.0 - smoothstep(0.02, 0.05, gx.min(gy));
+            lerp3([0.867, 0.894, 0.925], [0.149, 0.325, 0.722], line * 0.45)
+        }
+        "celadon_dew_ripples" => {
+            let r = (px * px + py * py).sqrt();
+            let rip = ((r * 18.0 - t * 1.2).sin() * 0.5 + 0.5) * (-r * 2.5).exp();
+            lerp3([0.82, 0.86, 0.82], [0.64, 0.72, 0.66], rip)
+        }
+        "bauhaus_kinetic_planes" => {
+            if u < 0.34 { [0.85, 0.37, 0.26] } else if u < 0.67 { [0.15, 0.33, 0.72] } else { [0.88, 0.78, 0.35] }
+        }
+        "swiss_horizon_dither" => {
+            let band = (v * 6.0 + t * 0.05).floor() / 6.0;
+            lerp3([0.16, 0.18, 0.21], [0.86, 0.87, 0.89], band.clamp(0.0, 1.0))
+        }
+        "travertine_caustics" => {
+            let c = ((px * 8.0 + t * 0.3).sin() * (py * 8.0 - t * 0.25).cos()).abs();
+            lerp3([0.78, 0.73, 0.65], [0.95, 0.91, 0.84], c)
+        }
+        "mineral_strata" => {
+            let s = (v * 14.0 + value_noise(u * 3.0, v * 8.0) * 1.5).sin() * 0.5 + 0.5;
+            lerp3([0.38, 0.41, 0.44], [0.76, 0.74, 0.70], s)
+        }
+        "paper_grain_field" => {
+            let g = value_noise(u * 32.0, v * 32.0);
+            lerp3([0.88, 0.86, 0.82], [0.94, 0.93, 0.90], g)
+        }
+        "orbital_arc_sweep" => {
+            let r = (px * px + py * py).sqrt();
+            let arc = (-(r - 0.32).abs() * 35.0).exp();
+            [0.10 + 0.65 * arc, 0.12 + 0.62 * arc, 0.16 + 0.58 * arc]
+        }
+        "smoked_slate_aurora" => {
+            let n = value_noise(v * 4.0 + t * 0.25, u * 3.0);
+            let glow = (-(u - 0.5 - (n - 0.5) * 0.2).abs() * 6.0).exp();
+            [0.10 + 0.22 * glow, 0.11 + 0.42 * glow, 0.13 + 0.40 * glow]
+        }
         _ => [u, v, 0.5],
     }
 }
@@ -752,11 +900,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curated_library_has_16_unique_shaders() {
+    fn curated_library_has_28_unique_shaders() {
         let metas = builtin_shader_metas();
         let ids = library_ids();
-        assert_eq!(metas.len(), 16);
-        assert_eq!(ids.len(), 16);
+        assert_eq!(metas.len(), 28);
+        assert_eq!(ids.len(), 28);
+        let uniq: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(uniq.len(), 28);
         for (meta, id) in metas.iter().zip(ids.iter()) {
             assert_eq!(meta.id, *id);
             assert!(builtin_wgsl_source(id).is_some(), "missing WGSL for {id}");

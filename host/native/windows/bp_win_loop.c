@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <stdio.h>
 
 static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
@@ -22,19 +22,40 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         bool render_frame = daemon->display_count > 0 && !static_frame &&
             (daemon->mode == BP_MODE_SHADER || daemon->mode == BP_MODE_VIDEO || daemon->mode == BP_MODE_SCENE ||
              img_anim || daemon->transition.started_us);
-        int64_t fps = grain_anim ? 24 : daemon->fps_limit;
-        uint64_t interval = fps > 0 ? 1000000ULL / (uint64_t)fps : 0;
-        DWORD timeout = render_frame && (!interval || bp_win_now_us() - last_frame >= interval) ? 0u : INFINITE;
-        if (daemon->frame_timer) {
-            LARGE_INTEGER due = {0};
-            if (duration_sec > 0) {
-                int64_t remain = (int64_t)((uint64_t)duration_sec * 10000000ULL) - (int64_t)((bp_win_now_us() - started) / 100u);
-                due.QuadPart = remain > 0 ? -remain : -1;
-            }
-            if (!SetWaitableTimer(daemon->frame_timer, &due, 0, NULL, NULL, 0)) result = BP_ERR_IO;
+        int32_t clamped_fps = daemon->fps_limit < 15 ? 15 : (daemon->fps_limit > 120 ? 120 : daemon->fps_limit);
+        int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && grain_anim)) ? 24 : clamped_fps;
+        uint64_t interval = 1000000ULL / (uint64_t)fps;
+        uint64_t now_wait = bp_win_now_us();
+        bool has_deadline = false;
+        uint64_t wait_us = 0;
+        if (render_frame) {
+            uint64_t elapsed_frame = now_wait >= last_frame ? now_wait - last_frame : 0;
+            wait_us = elapsed_frame >= interval ? 0 : (interval - elapsed_frame);
+            has_deadline = true;
         }
+        if (duration_sec > 0) {
+            uint64_t total_us = (uint64_t)duration_sec * 1000000ULL;
+            uint64_t elapsed_run = now_wait >= started ? now_wait - started : 0;
+            uint64_t remain_us = elapsed_run >= total_us ? 0 : (total_us - elapsed_run);
+            if (!has_deadline || remain_us < wait_us) wait_us = remain_us;
+            has_deadline = true;
+        }
+        DWORD timeout = (has_deadline && wait_us == 0) ? 0u : INFINITE;
+        DWORD wait_count = 1;
         HANDLE waits[2] = { daemon->wake_event, daemon->frame_timer };
-        DWORD wait = MsgWaitForMultipleObjectsEx(daemon->frame_timer ? 2 : 1, waits, timeout,
+        if (daemon->frame_timer) {
+            if (has_deadline && wait_us > 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(int64_t)(wait_us * 10ULL);
+                if (SetWaitableTimer(daemon->frame_timer, &due, 0, NULL, NULL, 0)) wait_count = 2;
+                else timeout = (DWORD)((wait_us + 999ULL) / 1000ULL);
+            } else {
+                CancelWaitableTimer(daemon->frame_timer);
+            }
+        } else if (has_deadline && wait_us > 0) {
+            timeout = (DWORD)((wait_us + 999ULL) / 1000ULL);
+        }
+        DWORD wait = MsgWaitForMultipleObjectsEx(wait_count, waits, timeout,
             QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_FAILED) { result = BP_ERR_IO; break; }
         MSG msg;

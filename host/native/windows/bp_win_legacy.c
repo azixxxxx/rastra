@@ -1,7 +1,4 @@
 #include "bp_win_internal.h"
-#include "bp_win_preview.c"
-#include "bp_win_http.c"
-#include "bp_win_web.c"
 
 #include <stdio.h>
 #include <string.h>

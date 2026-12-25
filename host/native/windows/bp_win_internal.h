@@ -240,6 +240,7 @@ BpErr bp_win_transition_draw(BpWinDisplay *display);
 bool bp_win_transition_ready(BpWinDaemon *daemon);
 void bp_win_transition_defaults(BpWinDaemon *daemon);
 BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled);
+bool bp_win_tray_should_enable(void);
 void bp_win_tray_destroy(BpWinDaemon *daemon);
 
 // Shared utilities and query APIs.

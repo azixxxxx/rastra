@@ -7,10 +7,16 @@
 
 #define BP_TRAY_ID 0x4250u
 static UINT g_taskbar_message;
+static volatile LONG g_tray_staged = 1;
 
-static LRESULT bp_tray_send(HWND supervisor, UINT msg, WPARAM wp, LPARAM lp) {
-    if (!supervisor || !IsWindow(supervisor)) return 0;
-    return SendMessageW(supervisor, msg, wp, lp);
+bool bp_win_tray_should_enable(void) { return InterlockedCompareExchange(&g_tray_staged, 0, 0) != 0; }
+
+static void bp_tray_launch_studio(HWND hwnd) {
+    uint8_t exe[BP_WIN_MAX_PATH]; int64_t pid = 0;
+    BpErr launch = bp_host_current_exe_path(exe, sizeof(exe));
+    const char args[] = "gui\0";
+    if (launch >= 0) launch = bp_host_spawn_detached((char *)exe, args, sizeof(args), &pid);
+    if (launch != BP_OK) MessageBoxW(hwnd, L"Failed to launch Bloodpaper Studio.", L"Bloodpaper", MB_OK | MB_ICONERROR);
 }
 
 static bool bp_tray_notify(UINT action, NOTIFYICONDATAW *data) {
@@ -24,7 +30,8 @@ static bool bp_tray_add(HWND supervisor) {
     nid.cbSize = sizeof(nid); nid.hWnd = supervisor; nid.uID = BP_TRAY_ID;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP + 1u;
-    nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     wcscpy_s(nid.szTip, 128, L"Bloodpaper");
     if (!bp_tray_notify(NIM_ADD, &nid)) return false;
     nid.uVersion = NOTIFYICON_VERSION_4;
@@ -37,36 +44,38 @@ static bool bp_tray_add(HWND supervisor) {
 static BOOL CALLBACK bp_tray_find_daemon(HWND hwnd, LPARAM param);
 
 static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == g_taskbar_message) { bp_tray_add(hwnd); return 0; }
+    BpWinDaemon *owner = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (g_taskbar_message && msg == g_taskbar_message) {
+        bp_tray_add(hwnd);
+        if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
+        return 0;
+    }
     if (msg != WM_APP + 1u) {
-        BpWinDaemon *owner = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
-        BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         HMENU menu = CreatePopupMenu();
         if (!menu) return 0;
-        AppendMenuW(menu, MF_STRING, 1, L"Открыть Studio");
-        AppendMenuW(menu, MF_STRING | (daemon && daemon->manual_paused ? MF_CHECKED : 0), 2, L"Пауза");
+        AppendMenuW(menu, MF_STRING, 1, L"Open Studio");
+        AppendMenuW(menu, MF_STRING | (owner && owner->manual_paused ? MF_CHECKED : 0), 2, L"Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(menu, MF_STRING, 3, L"Выход");
+        AppendMenuW(menu, MF_STRING, 3, L"Quit Bloodpaper");
         POINT pt; GetCursorPos(&pt); SetForegroundWindow(hwnd);
         UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
         DestroyMenu(menu);
-        if (command == 1) {
-            uint8_t exe[BP_WIN_MAX_PATH]; int64_t pid = 0;
-            BpErr launch = bp_host_current_exe_path(exe, sizeof(exe));
-            if (launch >= 0) launch = bp_host_spawn_detached((char *)exe, NULL, 0, &pid);
-            if (launch != BP_OK) MessageBoxW(hwnd, L"Не удалось запустить Studio.", L"Bloodpaper", MB_OK | MB_ICONERROR);
-        } else if (command == 2 && daemon) {
-            daemon->manual_paused = !daemon->manual_paused;
-            bp_win_daemon_refresh_pause(daemon);
-            SetEvent(daemon->wake_event);
-        } else if (command == 3) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (command == 1) bp_tray_launch_studio(hwnd);
+        else if (command == 2 && owner) {
+            owner->manual_paused = !owner->manual_paused;
+            bp_win_daemon_refresh_pause(owner);
+            SetEvent(owner->wake_event);
+        } else if (command == 3) {
+            if (owner) { owner->stopping = true; SetEvent(owner->wake_event); }
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
         return 0;
     }
-    if (LOWORD(lp) == WM_LBUTTONDBLCLK) bp_tray_send(hwnd, WM_COMMAND, 1, 0);
+    if (LOWORD(lp) == WM_LBUTTONDBLCLK) bp_tray_launch_studio(hwnd);
     return 0;
 }
 
@@ -93,10 +102,12 @@ void bp_win_tray_destroy(BpWinDaemon *daemon) {
 }
 
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
+    InterlockedExchange(&g_tray_staged, enabled ? 1 : 0);
     BpWinDaemon *daemon = NULL;
     EnumWindows(bp_tray_find_daemon, (LPARAM)&daemon);
-    BpErr err = daemon ? bp_win_tray_set(daemon, enabled != 0) : BP_ERR_NOT_FOUND;
-    if (daemon && err == BP_OK) daemon->tray_enabled = enabled != 0;
+    if (!daemon) return BP_OK;
+    BpErr err = bp_win_tray_set(daemon, enabled != 0);
+    if (err == BP_OK) daemon->tray_enabled = enabled != 0;
     return err;
 }
 
@@ -112,15 +123,20 @@ BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv,
     char *out_path, size_t out_cap) {
     if (!out_path || !out_cap) return BP_ERR_INVALID_ARG;
     out_path[0] = '\0';
-    if (extensions_csv) for (size_t i = 0; extensions_csv[i]; i++) {
-        unsigned char ch = (unsigned char)extensions_csv[i];
-        bool token = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
-        if (!token && ch != ',') return BP_ERR_INVALID_ARG;
-        if (ch == ',' && (!i || extensions_csv[i - 1] == ',')) return BP_ERR_INVALID_ARG;
+    if (extensions_csv && *extensions_csv) {
+        size_t len = strlen(extensions_csv);
+        if (extensions_csv[len - 1] == ',') return BP_ERR_INVALID_ARG;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)extensions_csv[i];
+            bool token = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+            if (!token && ch != ',') return BP_ERR_INVALID_ARG;
+            if (ch == ',' && (!i || extensions_csv[i - 1] == ',')) return BP_ERR_INVALID_ARG;
+        }
     }
     HRESULT ci = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool uninit = SUCCEEDED(ci);
-    if (FAILED(ci) && ci != RPC_E_CHANGED_MODE) return BP_ERR_IO;
+    if (ci == RPC_E_CHANGED_MODE) return BP_ERR_UNSUPPORTED;
+    if (FAILED(ci)) return BP_ERR_IO;
     IFileOpenDialog *dialog = NULL; IShellItem *item = NULL; PWSTR path = NULL;
     BpErr err = BP_ERR_IO;
     HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dialog);
@@ -130,14 +146,14 @@ BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv,
         wchar_t *wide = bp_win_utf8_to_wide(extensions_csv);
         if (!wide) { free(title_wide); IFileOpenDialog_Release(dialog); if (uninit) CoUninitialize(); return BP_ERR_INVALID_ARG; }
         size_t used = 2; pattern[0] = L'*'; pattern[1] = L'.';
-        for (size_t i = 0; wide[i] && used < 510u; i++) {
-            if (used > 2 && wide[i] == L',') { pattern[used++] = L';'; pattern[used++] = L'*'; pattern[used++] = L'.'; }
+        for (size_t i = 0; wide[i] && used < 507u; i++) {
+            if (wide[i] == L',') { pattern[used++] = L';'; pattern[used++] = L'*'; pattern[used++] = L'.'; }
             else pattern[used++] = wide[i];
         }
-        pattern[used++] = L'*'; pattern[used] = 0; free(wide);
+        pattern[used] = 0; free(wide);
     }
     if (SUCCEEDED(hr)) {
-        COMDLG_FILTERSPEC spec[2] = {{L"Файлы Bloodpaper", pattern}, {L"Все файлы", L"*.*"}};
+        COMDLG_FILTERSPEC spec[2] = {{L"Bloodpaper Files", pattern}, {L"All Files", L"*.*"}};
         hr = IFileOpenDialog_SetFileTypes(dialog, 2, spec);
         if (SUCCEEDED(hr)) hr = IFileOpenDialog_SetOptions(dialog, FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
         if (SUCCEEDED(hr) && title_wide) hr = IFileOpenDialog_SetTitle(dialog, title_wide);

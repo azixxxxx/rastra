@@ -174,7 +174,10 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     state.activeFxParams = fxParams;
     state.targetDisplay = [req[@"display"] isKindOfClass:[NSString class]] ? req[@"display"] : @"all";
     if ([req[@"scale"] isKindOfClass:[NSString class]]) state.scaleMode = bp_mac_parse_scale_mode(req[@"scale"]);
-    if ([req[@"fps"] isKindOfClass:[NSNumber class]]) state.fpsLimit = [req[@"fps"] intValue];
+    if ([req[@"fps"] isKindOfClass:[NSNumber class]]) {
+        int32_t fps = [req[@"fps"] intValue];
+        state.fpsLimit = fps < 15 ? 15 : (fps > 120 ? 120 : fps);
+    }
     if ([req[@"render_scale"] isKindOfClass:[NSNumber class]]) state.renderScale = [req[@"render_scale"] floatValue];
     if ([req[@"volume"] isKindOfClass:[NSNumber class]]) state.volume = [req[@"volume"] intValue];
     if ([req[@"muted"] isKindOfClass:[NSNumber class]]) state.muted = [req[@"muted"] boolValue];
@@ -264,7 +267,8 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
         }
     }
     if ([req[@"fps"] isKindOfClass:[NSNumber class]]) {
-        state.fpsLimit = [req[@"fps"] intValue];
+        int32_t fps = [req[@"fps"] intValue];
+        state.fpsLimit = fps < 15 ? 15 : (fps > 120 ? 120 : fps);
         if (state.metalRenderer) bp_mac_metal_set_fps(state.metalRenderer, state.fpsLimit);
     }
     if ([req[@"render_scale"] isKindOfClass:[NSNumber class]]) {

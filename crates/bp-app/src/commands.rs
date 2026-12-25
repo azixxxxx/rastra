@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use bp_catalog::cache::{format_status, unix_now};
+use bp_catalog::{CacheConfig, DiskCache, Index, builtin_index, policy_summary};
 use bp_core::autostart::{
     WINDOWS_RUN_REG_KEY, WINDOWS_RUN_VALUE_NAME, autostart_validate_exe_path,
     macos_autostart_disable_at, macos_autostart_enable_at, macos_autostart_status_at,
@@ -15,9 +17,12 @@ use bp_core::autostart::{
     win_reg_add_args, win_reg_delete_args, win_reg_query_args, win_reg_query_run_key_args,
     win_resolve_reg_exe,
 };
-use bp_core::binary::{ascii_lower, join_path_style};
+use bp_core::binary::{
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_SCENE_FILE_BYTES,
+    MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
+};
 use bp_core::builtin_shader_items;
-use bp_core::catalog_builtin::{builtin_open_catalog, format_catalog_table};
+use bp_core::catalog_builtin::{CatalogEntry, builtin_open_catalog, format_catalog_table};
 use bp_core::config::{
     PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config, save_config,
     scale_mode_from_str,
@@ -45,15 +50,18 @@ use bp_core::shader::{
 use bp_core::tex::{DecodedTex, decode_tex_primary, parse_tex};
 use bp_core::web::validate_web_target;
 use bp_host::{
-    BP_CAP_DISPLAY_LINK, BP_CAP_GPU_COMPOSITOR, BP_CAP_IPC_NATIVE, BP_CAP_LIVE_SHADERS,
-    BP_CAP_OFFSCREEN_GPU, BP_CAP_VIDEO_LOOP, BP_CAP_WEBVIEW, BP_ERR_NOT_FOUND, BP_ERR_PERMISSION,
-    BP_ERR_UNSUPPORTED, BP_OK, MonitorInfo, RenderImageFxOpts, RunShaderOpts, RunVideoOpts,
-    RunWebOpts, WallpaperHost, bp_err_code_str, current_os_tag, format_monitor, has_cap,
+    BP_CAP_DISPLAY_LINK, BP_CAP_FILE_DIALOG, BP_CAP_GPU_COMPOSITOR, BP_CAP_HAPTIC,
+    BP_CAP_HTTP_STREAM, BP_CAP_IPC_NATIVE, BP_CAP_LIVE_SHADERS, BP_CAP_OFFSCREEN_GPU,
+    BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE, BP_CAP_TRANSITION, BP_CAP_TRAY, BP_CAP_VIDEO_LOOP,
+    BP_CAP_WEBVIEW, BP_ERR_NOT_FOUND, BP_ERR_PERMISSION, BP_ERR_UNSUPPORTED, BP_HOST_ABI_VERSION,
+    BP_OK, MonitorInfo, RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts, WallpaperHost,
+    bp_err_code_str, current_os_tag, format_monitor, has_cap,
 };
 
 use crate::cli::{
-    AutostartAction, CliCmd, DaemonArgs, FxIpcArgs, NextArgs, PlayArgs, SmokeRenderArgs, StopArgs,
-    clamp_render_scale, clamp_shader_speed, parse_cli,
+    AutostartAction, CacheAction, CacheArgs, CatalogArgs, CliCmd, DaemonArgs, FxIpcArgs, NextArgs,
+    PlayArgs, SmokeRenderArgs, StopArgs, clamp_fps, clamp_render_scale, clamp_shader_speed,
+    parse_cli,
 };
 
 /// Environment configuration injected into command handlers for deterministic testing.
@@ -112,6 +120,34 @@ impl AppEnv {
             join_path_style(&self.home, ".cache/bloodpaper/scenes")
         }
     }
+
+    pub fn catalog_cache_dir(&self) -> String {
+        if self.os_tag == 1 {
+            join_path_style(&self.home, "Library/Caches/Bloodpaper/catalog")
+        } else if self.os_tag == 2 {
+            if !self.local_appdata.is_empty() {
+                join_path_style(&self.local_appdata, "Bloodpaper/catalog")
+            } else {
+                join_path_style(&self.home, "AppData/Local/Bloodpaper/catalog")
+            }
+        } else {
+            join_path_style(&self.home, ".cache/bloodpaper/catalog")
+        }
+    }
+
+    pub fn imported_shaders_dir(&self) -> String {
+        if self.os_tag == 1 {
+            join_path_style(&self.home, "Library/Application Support/Bloodpaper/shaders")
+        } else if self.os_tag == 2 {
+            if !self.appdata.is_empty() {
+                join_path_style(&self.appdata, "Bloodpaper/shaders")
+            } else {
+                join_path_style(&self.home, "AppData/Roaming/Bloodpaper/shaders")
+            }
+        } else {
+            join_path_style(&self.home, ".config/bloodpaper/shaders")
+        }
+    }
 }
 
 /// Parsed daemon lock metadata (`{"v":1,"pid":...,"start_us":...,"exe":"..."}`).
@@ -158,7 +194,7 @@ pub fn force_stop_from_lock(lock_path: &str, host: &dyn WallpaperHost) -> (u8, S
     if !Path::new(lock_path).exists() {
         return (0, format!("No daemon lock file found at {lock_path}."));
     }
-    let text = match fs::read_to_string(lock_path) {
+    let text = match read_to_string_capped(lock_path, MAX_JSON_FILE_BYTES) {
         Ok(t) => t,
         Err(e) => return (1, format!("failed to read daemon lock file {lock_path}: {e}")),
     };
@@ -276,7 +312,7 @@ fn resolve_project_entry(target: &str) -> String {
     if !Path::new(&pj).exists() {
         return target.to_string();
     }
-    let Ok(txt) = fs::read_to_string(&pj) else {
+    let Ok(txt) = read_to_string_capped(&pj, MAX_JSON_FILE_BYTES) else {
         return target.to_string();
     };
     let Ok(meta) = parse_project_json(&txt) else {
@@ -298,7 +334,7 @@ fn resolve_project_entry(target: &str) -> String {
 fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> {
     let low = ascii_lower(target);
     if low.ends_with(".bp-scene.json") && is_abs_target_path(target) {
-        let text = fs::read_to_string(target).map_err(|e| IpcError {
+        let text = read_to_string_capped(target, MAX_SCENE_FILE_BYTES).map_err(|e| IpcError {
             code: "BP_ERR_IO".to_string(),
             msg: format!("failed to read scene bundle: {e}"),
         })?;
@@ -356,6 +392,7 @@ pub fn prepare_apply_request(
     let target = resolve_project_entry(raw_target);
     let clamped_rs = clamp_render_scale(render_scale);
     let clamped_speed = clamp_shader_speed(shader_speed);
+    let clamped_fps = clamp_fps(fps_limit);
     let disp = if display_id.is_empty() {
         "all".to_string()
     } else {
@@ -368,7 +405,7 @@ pub fn prepare_apply_request(
         target: target.clone(),
         display: disp,
         scale: scale_mode.as_str().to_string(),
-        fps: fps_limit,
+        fps: clamped_fps,
         render_scale: clamped_rs,
         muted,
         volume: volume.clamp(0, 100),
@@ -424,7 +461,7 @@ pub fn prepare_apply_request(
     }
 
     if low.ends_with(".wgsl") {
-        let src = fs::read_to_string(&target).map_err(|e| IpcError {
+        let src = read_to_string_capped(&target, MAX_JSON_FILE_BYTES).map_err(|e| IpcError {
             code: "BP_ERR_IO".to_string(),
             msg: format!("failed to read wgsl {target}: {e}"),
         })?;
@@ -579,7 +616,10 @@ fn print_help(out: &mut dyn Write) {
         bp_core::VERSION
     );
     let _ = writeln!(out, "Usage:");
-    let _ = writeln!(out, "  bloodpaper [gui] [--headless-render <out.png> --frames N]");
+    let _ = writeln!(
+        out,
+        "  bloodpaper [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --socket <path>]"
+    );
     let _ = writeln!(
         out,
         "  bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC] [--no-restore]"
@@ -589,8 +629,9 @@ fn print_help(out: &mut dyn Write) {
     let _ = writeln!(out, "  bloodpaper monitors");
     let _ = writeln!(out, "  bloodpaper doctor");
     let _ = writeln!(out, "  bloodpaper scan [dir]");
-    let _ = writeln!(out, "  bloodpaper catalog [--json]");
-    let _ = writeln!(out, "  bloodpaper import <dir>");
+    let _ = writeln!(out, "  bloodpaper catalog [--json|--policy|--verify [index.json]]");
+    let _ = writeln!(out, "  bloodpaper cache status|gc [--root <dir>] [--quota-mib N]");
+    let _ = writeln!(out, "  bloodpaper import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
     let _ = writeln!(out, "  bloodpaper inspect <path>");
     let _ = writeln!(out, "  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]");
     let _ = writeln!(
@@ -615,7 +656,12 @@ fn print_help(out: &mut dyn Write) {
 
 fn cmd_doctor(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     let caps = host.host_caps();
-    let _ = writeln!(out, "Bloodpaper {} host capabilities", bp_core::VERSION);
+    let _ = writeln!(
+        out,
+        "Bloodpaper {} host capabilities (ABI v{BP_HOST_ABI_VERSION})",
+        bp_core::VERSION
+    );
+    let _ = writeln!(out, "abi_version={BP_HOST_ABI_VERSION}");
     let _ = writeln!(out, "caps={caps}");
     let _ = writeln!(out, "BP_CAP_LIVE_SHADERS={}", u8::from(has_cap(caps, BP_CAP_LIVE_SHADERS)));
     let _ = writeln!(out, "BP_CAP_VIDEO_LOOP={}", u8::from(has_cap(caps, BP_CAP_VIDEO_LOOP)));
@@ -636,6 +682,13 @@ fn cmd_doctor(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
         "BP_CAP_OFFSCREEN_GPU={}",
         u8::from(has_cap(caps, BP_CAP_OFFSCREEN_GPU))
     );
+    let _ = writeln!(out, "BP_CAP_PREVIEW_RGBA={}", u8::from(has_cap(caps, BP_CAP_PREVIEW_RGBA)));
+    let _ = writeln!(out, "BP_CAP_SCALED_DECODE={}", u8::from(has_cap(caps, BP_CAP_SCALED_DECODE)));
+    let _ = writeln!(out, "BP_CAP_HTTP_STREAM={}", u8::from(has_cap(caps, BP_CAP_HTTP_STREAM)));
+    let _ = writeln!(out, "BP_CAP_FILE_DIALOG={}", u8::from(has_cap(caps, BP_CAP_FILE_DIALOG)));
+    let _ = writeln!(out, "BP_CAP_HAPTIC={}", u8::from(has_cap(caps, BP_CAP_HAPTIC)));
+    let _ = writeln!(out, "BP_CAP_TRAY={}", u8::from(has_cap(caps, BP_CAP_TRAY)));
+    let _ = writeln!(out, "BP_CAP_TRANSITION={}", u8::from(has_cap(caps, BP_CAP_TRANSITION)));
     0
 }
 
@@ -662,9 +715,65 @@ fn cmd_monitors(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     0
 }
 
-fn cmd_catalog(as_json: bool, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let entries = builtin_open_catalog();
-    if as_json {
+fn cmd_catalog(ca: &CatalogArgs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    if ca.policy {
+        let _ = writeln!(out, "{}", policy_summary());
+        return 0;
+    }
+    if let Some(verify_path) = &ca.verify_path {
+        let index = if verify_path.is_empty() {
+            builtin_index()
+        } else {
+            match read_file_capped(verify_path, MAX_JSON_FILE_BYTES) {
+                Ok(bytes) => Index::parse(&bytes),
+                Err(e) => {
+                    let _ = writeln!(err, "catalog read failed: {e}");
+                    return 1;
+                }
+            }
+        };
+        let index = match index {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = writeln!(err, "catalog parse failed: {e}");
+                return 1;
+            }
+        };
+        let summary = match index.verify(None) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "catalog verify failed: {e}");
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "OK schema={} revision={} entries={} digest={}",
+            index.schema, index.revision, summary.entries, summary.digest
+        );
+        return 0;
+    }
+
+    let mut entries = builtin_open_catalog();
+    if let Ok(index) = builtin_index() {
+        for e in index.entries {
+            if !entries.iter().any(|x| x.id == e.id) {
+                entries.push(CatalogEntry {
+                    id: e.id,
+                    title: e.title,
+                    source: e.source,
+                    category: e.collection,
+                    resolution: format!("{}x{}", e.width, e.height),
+                    license: e.license,
+                    attribution: e.attribution,
+                    url: e.master_url,
+                    sha256: e.sha256,
+                    kind: e.kind,
+                });
+            }
+        }
+    }
+    if ca.json {
         match serde_json::to_string(&entries) {
             Ok(json) => {
                 let _ = writeln!(out, "{json}");
@@ -681,19 +790,217 @@ fn cmd_catalog(as_json: bool, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
 }
 
-fn cmd_import(dir: &str, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let meta = match fs::metadata(dir) {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = writeln!(err, "import directory not found: {dir}");
+fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let root_str = ca
+        .root
+        .clone()
+        .unwrap_or_else(|| env.catalog_cache_dir());
+    let root = Path::new(&root_str);
+    let config = match ca.quota_mib {
+        Some(mib) => CacheConfig::from_quota_mib(root, mib),
+        None => Ok(CacheConfig::default_at(root)),
+    };
+    let config = match config {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "cache config error: {e}");
             return 1;
         }
     };
-    if !meta.is_dir() {
-        let _ = writeln!(err, "import path must be a directory: {dir}");
+    let mut cache = match DiskCache::open(config) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "cache open failed: {e}");
+            return 1;
+        }
+    };
+    match ca.action {
+        CacheAction::Status => {
+            let _ = writeln!(out, "{}", format_status(&cache.status()));
+            0
+        }
+        CacheAction::Gc => match cache.gc(unix_now()) {
+            Ok(report) => {
+                let _ = writeln!(
+                    out,
+                    "gc removed_entries={} removed_objects={} removed_parts={} freed_bytes={} total_mib={:.2} quota_mib={:.2} pinned={}",
+                    report.removed_entries,
+                    report.removed_objects,
+                    report.removed_parts,
+                    report.freed_bytes,
+                    report.total_bytes as f64 / (1024.0 * 1024.0),
+                    report.quota_bytes as f64 / (1024.0 * 1024.0),
+                    report.pinned
+                );
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "cache gc failed: {e}");
+                1
+            }
+        },
+    }
+}
+
+pub fn import_single_file(
+    target: &str,
+    out_path: Option<&str>,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let low = ascii_lower(target);
+    let filename = Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("import");
+    let stem = Path::new(target)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported");
+
+    if low.ends_with(".hex") || low.ends_with(".gpl") || low.ends_with(".pal") {
+        let bytes = match read_file_capped(target, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "palette read failed: {e}");
+                return 1;
+            }
+        };
+        let pal = match bp_importers::palette::import_palette(&bytes, filename) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(err, "palette import failed: {e}");
+                return 1;
+            }
+        };
+        let hex_list: Vec<String> = pal
+            .colors
+            .iter()
+            .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+            .collect();
+        if let Some(dest) = out_path {
+            let json = serde_json::json!({
+                "name": pal.name,
+                "colors": hex_list,
+            });
+            if let Err(e) = fs::write(dest, json.to_string()) {
+                let _ = writeln!(err, "failed to write palette output {dest}: {e}");
+                return 1;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Imported palette \"{}\" ({} colors): {}",
+            pal.name,
+            pal.colors.len(),
+            hex_list.join(", ")
+        );
+        return 0;
+    }
+
+    let wgsl = if low.ends_with(".fs") {
+        let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "ISF read failed: {e}");
+                return 1;
+            }
+        };
+        match bp_importers::isf::convert_isf_to_wgsl(&src) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "ISF import failed: {e}");
+                return 1;
+            }
+        }
+    } else if low.ends_with(".glsl") || low.ends_with(".frag") || low.ends_with(".shadertoy") {
+        let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "GLSL read failed: {e}");
+                return 1;
+            }
+        };
+        match bp_importers::shadertoy::convert_shadertoy_to_wgsl(&src) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "Shadertoy/GLSL import failed: {e}");
+                return 1;
+            }
+        }
+    } else if low.ends_with(".wgsl") {
+        match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "WGSL read failed: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let _ = writeln!(
+            err,
+            "unsupported import file type: {target} (expected dir, .fs, .glsl, .wgsl, .hex, .gpl)"
+        );
+        return 1;
+    };
+
+    if let Err(e) = bp_importers::validate::check_wgsl(&wgsl) {
+        let _ = writeln!(err, "WGSL validation failed: {e}");
         return 1;
     }
-    let abs_dir = absolutize_fs_path(dir);
+    if let Err(e) = compile_custom_shader_for_os(stem, &wgsl, env.os_shader_tag(), 1.0) {
+        let _ = writeln!(err, "shader target compile failed: {e}");
+        return 1;
+    }
+
+    let dest = if let Some(p) = out_path {
+        p.to_string()
+    } else {
+        let base = env.imported_shaders_dir();
+        if let Err(e) = fs::create_dir_all(&base) {
+            let _ = writeln!(err, "failed to create imported shaders dir {base}: {e}");
+            return 1;
+        }
+        join_path_style(&base, &format!("{stem}.wgsl"))
+    };
+    if let Some(parent) = Path::new(&dest).parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        let _ = writeln!(err, "failed to create parent dir: {e}");
+        return 1;
+    }
+    if let Err(e) = fs::write(&dest, wgsl.as_bytes()) {
+        let _ = writeln!(err, "failed to write imported WGSL {dest}: {e}");
+        return 1;
+    }
+    let _ = writeln!(out, "Imported shader {target} -> {dest} (naga validated)");
+    0
+}
+
+fn cmd_import(
+    target: &str,
+    out_path: Option<&str>,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let meta = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = writeln!(err, "import path not found: {target}");
+            return 1;
+        }
+    };
+    if meta.is_file() {
+        return import_single_file(target, out_path, env, out, err);
+    }
+    if !meta.is_dir() {
+        let _ = writeln!(err, "import path must be a directory or supported file: {target}");
+        return 1;
+    }
+    let abs_dir = absolutize_fs_path(target);
     let items = scan_directory(&abs_dir);
     let cfg_path = env.config_path();
     let mut cfg = load_config(&cfg_path);
@@ -749,7 +1056,7 @@ fn cmd_scan(dir: &str, env: &AppEnv, out: &mut dyn Write) -> u8 {
 fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let low = ascii_lower(path);
     if low.ends_with(".pkg") {
-        let data = match fs::read(path) {
+        let data = match read_file_capped(path, MAX_PKG_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -803,7 +1110,7 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return 0;
     }
     if low.ends_with(".tex") {
-        let data = match fs::read(path) {
+        let data = match read_file_capped(path, MAX_TEX_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -833,7 +1140,7 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return 0;
     }
     if low.ends_with("project.json") {
-        let txt = match fs::read_to_string(path) {
+        let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -859,7 +1166,7 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return 0;
     }
     if low.ends_with("scene.json") {
-        let txt = match fs::read_to_string(path) {
+        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -925,7 +1232,7 @@ fn cmd_unpack(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let data = match fs::read(pkg_path) {
+    let data = match read_file_capped(pkg_path, MAX_PKG_FILE_BYTES) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(err, "read failed: {e}");
@@ -1101,7 +1408,14 @@ fn cmd_smoke_render(
     }
 
     if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
-        let img = match image::open(&sa.target) {
+        let img_bytes = match read_file_capped(&sa.target, MAX_IMAGE_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "image read failed: {e}");
+                return 1;
+            }
+        };
+        let img = match image::load_from_memory(&img_bytes) {
             Ok(i) => i.to_rgba8(),
             Err(e) => {
                 let _ = writeln!(err, "image decode failed: {e}");
@@ -1242,7 +1556,7 @@ fn cmd_fx_ipc(
             cmd: cmd_name.to_string(),
             display: saved_cfg.display_id.clone(),
             scale: saved_cfg.scale_mode.as_str().to_string(),
-            fps: saved_cfg.fps_limit,
+            fps: clamp_fps(saved_cfg.fps_limit),
             render_scale: clamp_render_scale(saved_cfg.render_scale),
             muted: saved_cfg.muted,
             volume: saved_cfg.volume,
@@ -1674,7 +1988,7 @@ fn cmd_play(
     }
 
     if low.ends_with(".wgsl") {
-        let src = match fs::read_to_string(&target) {
+        let src = match read_to_string_capped(&target, MAX_JSON_FILE_BYTES) {
             Ok(s) => s,
             Err(e) => {
                 let _ = writeln!(err, "read wgsl failed: {e}");
@@ -1750,7 +2064,7 @@ fn cmd_play(
     }
 
     if low.ends_with(".tex") {
-        let data = match fs::read(&target) {
+        let data = match read_file_capped(&target, MAX_TEX_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
                 let _ = writeln!(err, "read tex failed: {e}");
@@ -1795,7 +2109,14 @@ fn cmd_play(
     }
 
     if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
-        let img = match image::open(&target) {
+        let img_bytes = match read_file_capped(&target, MAX_IMAGE_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "image read failed: {e}");
+                return 1;
+            }
+        };
+        let img = match image::load_from_memory(&img_bytes) {
             Ok(i) => i.to_rgba8(),
             Err(e) => {
                 let _ = writeln!(err, "image decode failed: {e}");
@@ -2129,26 +2450,9 @@ pub fn dispatch_cli(
     err: &mut dyn Write,
 ) -> u8 {
     match parse_cli(args) {
-        CliCmd::Gui {
-            headless_out,
-            frames,
-        } => {
-            if let Some(path) = headless_out {
-                let _ = writeln!(
-                    err,
-                    "BP_ERR_UNSUPPORTED: clay.h GUI (`bp-ui`) is not linked on this branch yet (requested headless render to {path} for {frames} frames)"
-                );
-                1
-            } else {
-                let _ = writeln!(
-                    err,
-                    "BP_ERR_UNSUPPORTED: clay.h GUI (`bp-ui`) is not linked on this branch yet; run 'bloodpaper help' for CLI commands"
-                );
-                1
-            }
-        }
+        CliCmd::Gui(ga) => crate::gui::run_gui(&ga, host, env, out, err),
         CliCmd::Version => {
-            let _ = writeln!(out, "bloodpaper {} (Rust + naga)", bp_core::VERSION);
+            let _ = writeln!(out, "bloodpaper {} (Rust + naga + clay.h)", bp_core::VERSION);
             0
         }
         CliCmd::Help => {
@@ -2159,8 +2463,11 @@ pub fn dispatch_cli(
         CliCmd::Shaders => cmd_shaders(out),
         CliCmd::Monitors => cmd_monitors(host, out),
         CliCmd::Scan { dir } => cmd_scan(&dir, env, out),
-        CliCmd::Catalog { json } => cmd_catalog(json, out, err),
-        CliCmd::Import { dir } => cmd_import(&dir, env, out, err),
+        CliCmd::Catalog(ca) => cmd_catalog(&ca, out, err),
+        CliCmd::Cache(ca) => cmd_cache(&ca, env, out, err),
+        CliCmd::Import { target, out_path } => {
+            cmd_import(&target, out_path.as_deref(), env, out, err)
+        }
         CliCmd::Inspect { path } => cmd_inspect(&path, out, err),
         CliCmd::Unpack {
             pkg_path,

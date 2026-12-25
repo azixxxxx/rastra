@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 
 use serde::{Deserialize, Serialize};
 
-use crate::binary::{ascii_lower, join_path_style};
+use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style, read_file_capped};
 
 /// How a wallpaper scales onto a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -199,7 +199,7 @@ pub fn migrate_config_display<T: AsRef<str>>(
 
 /// Load `WallpaperConfig` from disk, returning defaults if missing or invalid.
 pub fn load_config(path: &str) -> WallpaperConfig {
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_capped(path, MAX_JSON_FILE_BYTES) {
         Ok(b) => b,
         Err(_) => return WallpaperConfig::default(),
     };
@@ -207,7 +207,13 @@ pub fn load_config(path: &str) -> WallpaperConfig {
         Ok(t) => t,
         Err(_) => return WallpaperConfig::default(),
     };
-    serde_json::from_str::<WallpaperConfig>(&text).unwrap_or_default()
+    let mut cfg = serde_json::from_str::<WallpaperConfig>(&text).unwrap_or_default();
+    cfg.fps_limit = if cfg.fps_limit <= 0 {
+        60
+    } else {
+        cfg.fps_limit.clamp(15, 120)
+    };
+    cfg
 }
 
 /// Save `WallpaperConfig` to disk, creating parent directories if needed.

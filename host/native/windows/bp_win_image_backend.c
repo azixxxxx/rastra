@@ -1,4 +1,5 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
+#include <stdlib.h>
 
 BpErr bp_win_upload_bc_immutable(BpWinDisplay *d, uint32_t format, const uint8_t *data,
     size_t len, int32_t width, int32_t height) {
@@ -61,8 +62,8 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
     }
     ID3DBlob *vs_blob = NULL, *fs_blob = NULL; BpWinShaderRenderer *r = NULL;
     if (SUCCEEDED(hr)) {
-        vs_blob = bp_win_compile_blob(k_image_hlsl, sizeof(k_image_hlsl) - 1u, "shader_vs", "vs_5_0");
-        fs_blob = bp_win_compile_blob(k_image_hlsl, sizeof(k_image_hlsl) - 1u, "shader_fs", "ps_5_0");
+        vs_blob = bp_win_compile_blob(bp_win_k_image_hlsl, bp_win_k_image_hlsl_len(), "shader_vs", "vs_5_0");
+        fs_blob = bp_win_compile_blob(bp_win_k_image_hlsl, bp_win_k_image_hlsl_len(), "shader_fs", "ps_5_0");
         r = (BpWinShaderRenderer *)calloc(1, sizeof(*r));
         if (vs_blob && fs_blob && r) {
             r->kind = BP_MODE_IMAGE; r->display = display; r->context = display->context;

@@ -1,5 +1,4 @@
-#include "bp_win_internal.h"
-#include "bp_win_json_util.c"
+#include "bp_win_private.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -12,8 +12,14 @@ name = "bloodpaper"
 path = "src/main.rs"
 
 [dependencies]
+bp-catalog.workspace = true
 bp-core.workspace = true
 bp-host.workspace = true
+bp-importers.workspace = true
+bp-ui.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[build-dependencies]
+cc.workspace = true

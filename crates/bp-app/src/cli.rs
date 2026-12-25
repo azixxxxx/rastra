@@ -21,6 +21,16 @@ pub fn clamp_shader_speed(v: f32) -> f32 {
     sanitize_f32(v, 1.0, 0.25, 2.0)
 }
 
+/// Clamp daemon/playback target FPS strictly to `15..=120` (default `60`) so
+/// `interval == 0` 100% CPU loops are impossible across Rust, macOS, and Windows.
+pub fn clamp_fps(v: i32) -> i32 {
+    if v <= 0 {
+        60
+    } else {
+        v.clamp(15, 120)
+    }
+}
+
 /// Shared FX CLI flags across `smoke-render`, `play`, `apply`, `set`, `update-params`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FxFlagSet {
@@ -255,18 +265,70 @@ pub enum AutostartAction {
     Status,
 }
 
+/// Parsed command-line options for `gui`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuiArgs {
+    pub headless_out: Option<String>,
+    pub frames: u32,
+    pub view: String,
+    pub theme: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub socket_path: String,
+}
+
+impl Default for GuiArgs {
+    fn default() -> Self {
+        Self {
+            headless_out: None,
+            frames: 15,
+            view: "studio".to_string(),
+            theme: None,
+            width: 1280,
+            height: 760,
+            scale: 2.0,
+            socket_path: String::new(),
+        }
+    }
+}
+
+/// Parsed action for `cache status|gc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheAction {
+    Status,
+    Gc,
+}
+
+/// Parsed command-line options for `cache`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheArgs {
+    pub action: CacheAction,
+    pub root: Option<String>,
+    pub quota_mib: Option<u64>,
+}
+
+/// Parsed command-line options for `catalog`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogArgs {
+    pub json: bool,
+    pub policy: bool,
+    pub verify_path: Option<String>,
+}
+
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CliCmd {
-    Gui { headless_out: Option<String>, frames: u32 },
+    Gui(GuiArgs),
     Version,
     Help,
     Doctor,
     Shaders,
     Monitors,
     Scan { dir: String },
-    Catalog { json: bool },
-    Import { dir: String },
+    Catalog(CatalogArgs),
+    Cache(CacheArgs),
+    Import { target: String, out_path: Option<String> },
     Inspect { path: String },
     Unpack { pkg_path: String, out_dir: String, decode_tex: bool },
     Daemon(DaemonArgs),
@@ -393,23 +455,137 @@ fn try_parse_fx_flag(args: &[String], i: &mut usize, fx: &mut FxFlagSet) -> bool
 }
 
 fn parse_gui_args(args: &[String], start: usize) -> CliCmd {
-    let mut headless_out = None;
-    let mut frames = 15u32;
+    let mut ga = GuiArgs::default();
     let mut i = start;
     while i < args.len() {
         match args[i].as_str() {
             "--headless-render" if i + 1 < args.len() => {
-                headless_out = Some(args[i + 1].clone());
+                ga.headless_out = Some(args[i + 1].clone());
                 i += 2;
             }
             "--frames" if i + 1 < args.len() => {
-                frames = args[i + 1].parse::<u32>().unwrap_or(15).max(1);
+                ga.frames = args[i + 1].parse::<u32>().unwrap_or(15).clamp(1, 600);
+                i += 2;
+            }
+            "--view" if i + 1 < args.len() => {
+                let v = ascii_lower(args[i + 1].trim());
+                if !matches!(v.as_str(), "studio" | "library" | "displays") {
+                    return CliCmd::Error(format!(
+                        "unknown --view '{v}' (expected studio|library|displays)"
+                    ));
+                }
+                ga.view = v;
+                i += 2;
+            }
+            "--theme" if i + 1 < args.len() => {
+                ga.theme = Some(args[i + 1].trim().to_string());
+                i += 2;
+            }
+            "--width" if i + 1 < args.len() => {
+                ga.width = args[i + 1].parse::<u32>().unwrap_or(1280).clamp(640, 4096);
+                i += 2;
+            }
+            "--height" if i + 1 < args.len() => {
+                ga.height = args[i + 1].parse::<u32>().unwrap_or(760).clamp(420, 2160);
+                i += 2;
+            }
+            "--scale" if i + 1 < args.len() => {
+                let s = args[i + 1].parse::<f32>().unwrap_or(2.0);
+                ga.scale = sanitize_f32(s, 2.0, 1.0, 3.0);
+                i += 2;
+            }
+            "--socket" if i + 1 < args.len() => {
+                ga.socket_path = args[i + 1].clone();
                 i += 2;
             }
             other => return CliCmd::Error(format!("unknown flag for gui: {other}")),
         }
     }
-    CliCmd::Gui { headless_out, frames }
+    CliCmd::Gui(ga)
+}
+
+fn parse_cache_args(args: &[String], start: usize) -> CliCmd {
+    const USAGE: &str = "usage: bloodpaper cache status|gc [--root <dir>] [--quota-mib N]";
+    if start >= args.len() {
+        return CliCmd::Error(USAGE.to_string());
+    }
+    let action = match ascii_lower(args[start].trim()).as_str() {
+        "status" => CacheAction::Status,
+        "gc" => CacheAction::Gc,
+        _ => return CliCmd::Error(USAGE.to_string()),
+    };
+    let mut root = None;
+    let mut quota_mib = None;
+    let mut i = start + 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                root = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--quota-mib" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<u64>() else {
+                    return CliCmd::Error(format!("invalid --quota-mib: {}", args[i + 1]));
+                };
+                quota_mib = Some(v);
+                i += 2;
+            }
+            other => return CliCmd::Error(format!("unknown flag for cache: {other}")),
+        }
+    }
+    CliCmd::Cache(CacheArgs {
+        action,
+        root,
+        quota_mib,
+    })
+}
+
+fn parse_catalog_args(args: &[String], start: usize) -> CliCmd {
+    let mut ca = CatalogArgs::default();
+    let mut i = start;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                ca.json = true;
+                i += 1;
+            }
+            "--policy" => {
+                ca.policy = true;
+                i += 1;
+            }
+            "--verify" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    ca.verify_path = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    ca.verify_path = Some(String::new());
+                    i += 1;
+                }
+            }
+            other => return CliCmd::Error(format!("unknown flag for catalog: {other}")),
+        }
+    }
+    CliCmd::Catalog(ca)
+}
+
+fn parse_import_args(args: &[String], start: usize) -> CliCmd {
+    const USAGE: &str = "usage: bloodpaper import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]";
+    if start >= args.len() {
+        return CliCmd::Error(USAGE.to_string());
+    }
+    let target = args[start].clone();
+    let mut out_path = None;
+    let mut i = start + 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return CliCmd::Error(format!("unknown flag for import: {other}")),
+        }
+    }
+    CliCmd::Import { target, out_path }
 }
 
 fn parse_daemon_args(args: &[String], start: usize) -> CliCmd {
@@ -539,7 +715,7 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
                 i += 2;
             }
             "--fps" if i + 1 < args.len() => {
-                pa.fps_limit = args[i + 1].parse::<i32>().unwrap_or(60).clamp(1, 240);
+                pa.fps_limit = clamp_fps(args[i + 1].parse::<i32>().unwrap_or(60));
                 i += 2;
             }
             "--render-scale" if i + 1 < args.len() => {
@@ -677,10 +853,7 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
 /// Parse user command-line arguments (`args` excludes argv[0]).
 pub fn parse_cli(args: &[String]) -> CliCmd {
     if args.is_empty() {
-        return CliCmd::Gui {
-            headless_out: None,
-            frames: 15,
-        };
+        return CliCmd::Gui(GuiArgs::default());
     }
     let first = &args[0];
     let first_low = ascii_lower(first);
@@ -714,13 +887,9 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         "scan" => CliCmd::Scan {
             dir: args.get(1).cloned().unwrap_or_default(),
         },
-        "catalog" => CliCmd::Catalog {
-            json: args.get(1).is_some_and(|s| s == "--json"),
-        },
-        "import" => match args.get(1) {
-            Some(dir) => CliCmd::Import { dir: dir.clone() },
-            None => CliCmd::Error("usage: bloodpaper import <dir>".to_string()),
-        },
+        "catalog" => parse_catalog_args(args, 1),
+        "cache" => parse_cache_args(args, 1),
+        "import" => parse_import_args(args, 1),
         "inspect" => match args.get(1) {
             Some(path) => CliCmd::Inspect { path: path.clone() },
             None => CliCmd::Error("usage: bloodpaper inspect <path>".to_string()),

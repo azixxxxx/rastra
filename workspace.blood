@@ -1,4 +1,0 @@
-Workspace {
-    members: ["core", "host", "app"]
-    toolchain: "0.0.19"
-}

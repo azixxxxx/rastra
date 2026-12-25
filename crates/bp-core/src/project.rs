@@ -4,7 +4,9 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::binary::{ParseError, ascii_lower, join_path_style, parse_err};
+use crate::binary::{
+    MAX_JSON_FILE_BYTES, ParseError, ascii_lower, join_path_style, parse_err, read_file_capped,
+};
 use crate::pkg::{PkgError, parse_pkg_index, pkg_index_read};
 
 /// Supported wallpaper media/project kinds.
@@ -508,7 +510,7 @@ pub fn discover_workshop_roots(os_tag: u8, home: &str) -> Vec<String> {
         join_path_style(home, ".steam/steam/steamapps/libraryfolders.vdf")
     };
     if !vdf_path.is_empty() {
-        let text = match std::fs::read(&vdf_path) {
+        let text = match read_file_capped(&vdf_path, MAX_JSON_FILE_BYTES) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => String::new(),
         };
@@ -571,7 +573,7 @@ fn scan_project_folder(dir: &str, out: &mut Vec<WallpaperItem>) {
     if !exists(&pj) {
         return;
     }
-    let bytes = match std::fs::read(&pj) {
+    let bytes = match read_file_capped(&pj, MAX_JSON_FILE_BYTES) {
         Ok(b) => b,
         Err(_) => return,
     };

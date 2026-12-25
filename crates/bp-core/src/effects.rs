@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::shader::{
-    ShaderError, compile_wgsl_to_hlsl, compile_wgsl_to_msl, validate_shader_entry_points,
+    ShaderError, compile_wgsl_to_hlsl_with_map, compile_wgsl_to_msl_with_map,
+    validate_shader_entry_points,
 };
 
 /// Locked `FxParams` uniform byte size (`4 x float4`).
@@ -930,16 +931,7 @@ struct FxParams {
     c3: vec4<f32>,
 };
 
-@group(0) @binding(1) var<uniform> fx_params: FxParams;
-
-struct FxDefaultSourceParams {
-    speed: f32,
-    intensity: f32,
-    scale: f32,
-    hue_shift: f32,
-};
-
-const params: FxDefaultSourceParams = FxDefaultSourceParams(1.0, 1.0, 1.0, 0.0);
+@group(0) @binding(2) var<uniform> fx_params: FxParams;
 
 fn fx_luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1073,7 +1065,7 @@ fn fx_shade_rgb(uv: vec2<f32>, t: f32, chroma: f32) -> vec3<f32> {
 fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let res = max(frame.resolution, vec2<f32>(1.0, 1.0));
     let uv = pos.xy / res;
-    let t = frame.time;
+    let t = frame.time * max(params.speed, 0.0) + frame.seed;
 
     let mode = i32(floor(fx_params.c0.x + 0.5));
     let density = max(fx_params.c0.y, 1.0);
@@ -1224,20 +1216,33 @@ pub fn generate_fused_shader_fx_wgsl(source_wgsl: &str) -> Result<String, Shader
         ));
     }
 
-    let cleaned_prefix = prefix.replace(binding_line, "");
-    let mut fused = String::with_capacity(cleaned_prefix.len() + FUSED_FX_WGSL_BLOCK.len() + 16);
-    fused.push_str(&cleaned_prefix);
+    // Preserve live `@group(0) @binding(1) var<uniform> params: Params;` so `params.speed`
+    // and all source shader uniforms remain live while `fx_params` binds at `@binding(2)`.
+    let mut fused = String::with_capacity(prefix.len() + FUSED_FX_WGSL_BLOCK.len() + 16);
+    fused.push_str(prefix);
     fused.push('\n');
     fused.push_str(FUSED_FX_WGSL_BLOCK);
     Ok(fused)
 }
 
 /// Fuse a WGSL source shader with the GPU FX stack and compile it through `naga`
-/// to both MSL (`(0)`) and HLSL SM 5.0 (`(1)`).
+/// to both MSL (`(0)`) and HLSL SM 5.0 (`(1)`), preserving live `Frame` (`b0`),
+/// live source `Params` (`b1`), and `FxParams` (`b2`).
 pub fn compile_fused_shader_fx(source_wgsl: &str) -> Result<(String, String), ShaderError> {
+    use naga::back::{hlsl, msl};
     let fused_wgsl = generate_fused_shader_fx_wgsl(source_wgsl)?;
-    let msl = compile_wgsl_to_msl(&fused_wgsl)?;
-    let hlsl = compile_wgsl_to_hlsl(&fused_wgsl)?;
+    let msl_bindings = [
+        (0, 0, msl::BindTarget { buffer: Some(0), ..msl::BindTarget::default() }),
+        (0, 1, msl::BindTarget { buffer: Some(1), ..msl::BindTarget::default() }),
+        (0, 2, msl::BindTarget { buffer: Some(2), ..msl::BindTarget::default() }),
+    ];
+    let hlsl_bindings = [
+        (0, 0, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
+        (0, 1, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
+        (0, 2, hlsl::BindTarget { space: 0, register: 2, binding_array_size: None }),
+    ];
+    let msl = compile_wgsl_to_msl_with_map(&fused_wgsl, &["shader_vs", "shader_fs"], &msl_bindings)?;
+    let hlsl = compile_wgsl_to_hlsl_with_map(&fused_wgsl, &hlsl_bindings, true)?;
     Ok((msl, hlsl))
 }
 
@@ -1567,14 +1572,31 @@ fn shade(uv: vec2<f32>, t: f32) -> vec3<f32> { return vec3<f32>(uv, t); }
     }
 
     #[test]
-    fn fused_source_plus_fx_compiles_for_all_16_shaders() {
+    fn fused_source_plus_fx_compiles_for_all_shaders() {
         for id in crate::shader::library_ids() {
             let src = builtin_wgsl_source(id).unwrap();
+            let fused_wgsl = generate_fused_shader_fx_wgsl(src).expect("fuse");
+            assert!(
+                !fused_wgsl.contains("FxDefaultSourceParams"),
+                "{id}: fused shader must not freeze params as constants"
+            );
+            assert!(
+                fused_wgsl.contains("@group(0) @binding(1) var<uniform> params: Params;"),
+                "{id}: fused shader must preserve live source Params at binding(1)"
+            );
+            assert!(
+                fused_wgsl.contains("@group(0) @binding(2) var<uniform> fx_params: FxParams;"),
+                "{id}: fused shader must bind FxParams at binding(2)"
+            );
+            assert!(
+                fused_wgsl.contains("params.speed"),
+                "{id}: fused shader must read live params.speed"
+            );
             let (msl, hlsl) = compile_fused_shader_fx(src)
                 .unwrap_or_else(|e| panic!("fused FX compile failed for {id}: {e}"));
             assert!(msl.contains("shader_vs") && msl.contains("shader_fs"));
-            assert!(msl.contains("buffer(0)") && msl.contains("buffer(1)"));
-            assert!(hlsl.contains("register(b0)") && hlsl.contains("register(b1)"));
+            assert!(msl.contains("buffer(0)") && msl.contains("buffer(1)") && msl.contains("buffer(2)"));
+            assert!(hlsl.contains("register(b0)") && hlsl.contains("register(b1)") && hlsl.contains("register(b2)"));
             assert!(hlsl.contains("cbuffer Frame"));
         }
     }

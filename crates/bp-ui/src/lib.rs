@@ -32,6 +32,11 @@ pub fn init_clay(width_pt: f32, height_pt: f32) -> Result<(u32, u32), i32> {
     }
 }
 
+/// Return whether this build includes a native GPU presenter (Metal on macOS / D3D11 on Windows).
+pub const fn has_native_presenter() -> bool {
+    cfg!(bp_ui_has_presenter)
+}
+
 /// Safe wrapper over native Metal (`bp_ui_metal.m`) / D3D11 (`bp_ui_d3d11.c`) GPU presenter.
 #[cfg(bp_ui_has_presenter)]
 pub struct Presenter {
@@ -80,6 +85,49 @@ impl Presenter {
         unsafe { ffi::bp_ui_presenter_prefers_reduced_motion() }
     }
 
+    pub fn present(&mut self, frame: &BpUiFrameOutput, scale: f32) -> Result<(), i32> {
+        let rc = unsafe {
+            ffi::bp_ui_presenter_present(
+                self.raw,
+                frame.cmds,
+                frame.cmd_count,
+                frame.text_buf,
+                frame.text_len,
+                scale,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn poll_events(&mut self, out: &mut [BpUiEvent]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        unsafe { ffi::bp_ui_presenter_poll_events(self.raw, out.as_mut_ptr(), out.len() as u32) as usize }
+    }
+
+    pub fn take_dropped_path(&mut self) -> Option<String> {
+        let mut buf = [0u8; 4096];
+        let n = unsafe { ffi::bp_ui_presenter_take_dropped_path(self.raw, buf.as_mut_ptr(), buf.len() as u32) as usize };
+        if n == 0 {
+            return None;
+        }
+        let len = n.min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
+
+    pub fn window_size(&self) -> (u32, u32, f32) {
+        let (mut w, mut h, mut s) = (1280u32, 760u32, 2.0f32);
+        unsafe { ffi::bp_ui_presenter_window_size(self.raw, &mut w, &mut h, &mut s) };
+        (w, h, s)
+    }
+
+    pub fn set_title(&mut self, title: &str) -> Result<(), i32> {
+        let ctitle = CString::new(title).map_err(|_| -1)?;
+        unsafe { ffi::bp_ui_presenter_set_title(self.raw, ctitle.as_ptr()) };
+        Ok(())
+    }
+
     pub fn render_headless_png(
         &mut self,
         frame: &BpUiFrameOutput,
@@ -114,6 +162,29 @@ impl Drop for Presenter {
             self.raw = std::ptr::null_mut();
         }
     }
+}
+
+#[cfg(not(bp_ui_has_presenter))]
+pub struct Presenter;
+
+#[cfg(not(bp_ui_has_presenter))]
+impl Presenter {
+    pub fn new_headless(_: u32, _: u32, _: f32) -> Result<Self, &'static str> {
+        Err("bp-ui built without native GPU presenter")
+    }
+    pub fn new_window(_: u32, _: u32, _: &str) -> Result<Self, &'static str> {
+        Err("bp-ui built without native GPU presenter")
+    }
+    pub fn upload_image(&mut self, _: u32, _: &[u8], _: u32, _: u32) -> Result<(), i32> { Err(-2) }
+    pub fn free_image(&mut self, _: u32) {}
+    pub fn gpu_bytes(&self) -> u64 { 0 }
+    pub fn prefers_reduced_motion() -> bool { false }
+    pub fn present(&mut self, _: &BpUiFrameOutput, _: f32) -> Result<(), i32> { Err(-2) }
+    pub fn poll_events(&mut self, _: &mut [BpUiEvent]) -> usize { 0 }
+    pub fn take_dropped_path(&mut self) -> Option<String> { None }
+    pub fn window_size(&self) -> (u32, u32, f32) { (1280, 760, 1.0) }
+    pub fn set_title(&mut self, _: &str) -> Result<(), i32> { Err(-2) }
+    pub fn render_headless_png(&mut self, _: &BpUiFrameOutput, _: u32, _: u32, _: f32, _: &std::path::Path) -> Result<(), i32> { Err(-2) }
 }
 
 #[cfg(test)]

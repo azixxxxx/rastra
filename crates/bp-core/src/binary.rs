@@ -1,6 +1,52 @@
-//! Shared little-endian binary helpers for `.pkg` and `.tex` parsers.
+//! Shared little-endian binary helpers and bounded file readers for `.pkg`, `.tex`, and scene parsers.
 
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+/// Strict pre-read file caps (ADR-0006, G6 P2-1) to prevent untrusted OOM before allocation.
+pub const MAX_PKG_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_TEX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SCENE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_JSON_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a file after checking `fs::metadata(path)?.len() <= max_bytes` and bounding the stream.
+pub fn read_file_capped(path: impl AsRef<Path>, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let p = path.as_ref();
+    let meta = std::fs::metadata(p).map_err(|e| format!("failed to stat {}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", p.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file {} exceeds size cap ({} > {max_bytes} bytes)",
+            p.display(),
+            meta.len()
+        ));
+    }
+    let file = File::open(p).map_err(|e| format!("failed to open {}: {e}", p.display()))?;
+    let mut buf = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    let cap_plus_one = max_bytes.saturating_add(1);
+    file.take(cap_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "file {} exceeded size cap while reading (> {max_bytes} bytes)",
+            p.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Read a UTF-8 text file after enforcing `max_bytes` before allocation.
+pub fn read_to_string_capped(path: impl AsRef<Path>, max_bytes: u64) -> Result<String, String> {
+    let p = path.as_ref();
+    let bytes = read_file_capped(p, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| format!("file is not valid UTF-8: {}", p.display()))
+}
 
 /// Error returned for binary parsing failures in `.pkg` and `.tex` files.
 #[derive(Debug, Clone, PartialEq, Eq)]

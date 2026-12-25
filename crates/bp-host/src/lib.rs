@@ -1,13 +1,13 @@
-//! Safe Rust FFI wrapper over `host/native/bp_host.h` (ABI v2, ready for v3).
+//! Safe Rust FFI wrapper over `host/native/bp_host.h` (ABI v3, ADR-0006 & ADR-0008).
 //!
 //! All native Objective-C (macOS) and C23 (Windows 11) code lives exclusively in
 //! `host/native/{macos,windows}/` and is statically linked by `build.rs`.
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::mem::{offset_of, size_of};
 
 /// Host ABI version aligned with `BP_HOST_ABI_VERSION` in `host/native/bp_host.h`.
-pub const BP_HOST_ABI_VERSION: u32 = 2;
+pub const BP_HOST_ABI_VERSION: u32 = 3;
 
 /// Platform identifiers matching `BP_OS_*` in `host/native/bp_host.h`.
 pub const BP_OS_UNKNOWN: i32 = -1;
@@ -37,6 +37,22 @@ pub const BP_CAP_GPU_COMPOSITOR: u64 = 1 << 3;
 pub const BP_CAP_DISPLAY_LINK: u64 = 1 << 4;
 pub const BP_CAP_IPC_NATIVE: u64 = 1 << 5;
 pub const BP_CAP_OFFSCREEN_GPU: u64 = 1 << 6;
+pub const BP_CAP_PREVIEW_RGBA: u64 = 1 << 7;
+pub const BP_CAP_SCALED_DECODE: u64 = 1 << 8;
+pub const BP_CAP_HTTP_STREAM: u64 = 1 << 9;
+pub const BP_CAP_FILE_DIALOG: u64 = 1 << 10;
+pub const BP_CAP_HAPTIC: u64 = 1 << 11;
+pub const BP_CAP_TRAY: u64 = 1 << 12;
+pub const BP_CAP_TRANSITION: u64 = 1 << 13;
+
+/// Desktop transition kinds matching `BP_TRANSITION_*`.
+pub const BP_TRANSITION_NONE: u32 = 0;
+pub const BP_TRANSITION_DEW: u32 = 1;
+pub const BP_TRANSITION_WIPE: u32 = 2;
+pub const BP_TRANSITION_BAYER: u32 = 3;
+
+/// Preview ring slot count matching `BP_PREVIEW_SLOTS`.
+pub const BP_PREVIEW_SLOTS: u32 = 2;
 
 /// Typed native error code matching `BpErr` (`int32_t`).
 pub type BpErr = i32;
@@ -52,6 +68,10 @@ pub const BP_ERR_DEVICE_LOST: BpErr = -7;
 pub const BP_ERR_IPC_BUSY: BpErr = -8;
 pub const BP_ERR_IPC_DISCONNECT: BpErr = -9;
 pub const BP_ERR_INTERNAL: BpErr = -10;
+pub const BP_ERR_CANCELLED: BpErr = -11;
+pub const BP_ERR_TOO_LARGE: BpErr = -12;
+pub const BP_ERR_TIMEOUT: BpErr = -13;
+pub const BP_ERR_INTEGRITY: BpErr = -14;
 
 /// Maximum NDJSON IPC wire frame payload (1 MiB excluding trailing `\n`).
 pub const BP_IPC_MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -160,6 +180,10 @@ pub const fn bp_err_code_str(err: BpErr) -> &'static str {
         BP_ERR_DEVICE_LOST => "BP_ERR_DEVICE_LOST",
         BP_ERR_IPC_BUSY => "BP_ERR_IPC_BUSY",
         BP_ERR_IPC_DISCONNECT => "BP_ERR_IPC_DISCONNECT",
+        BP_ERR_CANCELLED => "BP_ERR_CANCELLED",
+        BP_ERR_TOO_LARGE => "BP_ERR_TOO_LARGE",
+        BP_ERR_TIMEOUT => "BP_ERR_TIMEOUT",
+        BP_ERR_INTEGRITY => "BP_ERR_INTEGRITY",
         _ => "BP_ERR_INTERNAL",
     }
 }
@@ -273,6 +297,55 @@ unsafe extern "C" {
         scale_mode: i32,
         duration_sec: i32,
     ) -> BpErr;
+
+    // ABI v3 additive native helpers (ADR-0008).
+    fn bp_host_render_preview_rgba(
+        shader_src: *const c_char,
+        shader_len: usize,
+        params: *const u8,
+        params_len: usize,
+        width: i32,
+        height: i32,
+        time_sec: f32,
+        slot: u32,
+        out_rgba: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> BpErr;
+    fn bp_host_preview_release();
+    fn bp_host_decode_scaled_rgba(
+        path: *const c_char,
+        max_width: u32,
+        max_height: u32,
+        out_rgba: *mut *mut u8,
+        out_len: *mut usize,
+        out_width: *mut i32,
+        out_height: *mut i32,
+    ) -> BpErr;
+    fn bp_host_free(ptr: *mut c_void);
+    fn bp_host_http_download(
+        url: *const c_char,
+        dest_path: *const c_char,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: *const u8,
+        out_sha256: *mut u8,
+        out_downloaded: *mut u64,
+    ) -> BpErr;
+    fn bp_host_open_file_dialog(
+        title: *const c_char,
+        extensions_csv: *const c_char,
+        out_path: *mut c_char,
+        out_cap: usize,
+    ) -> BpErr;
+    fn bp_host_haptic_tick();
+    fn bp_host_prefers_reduced_motion() -> i32;
+    fn bp_host_daemon_set_tray_enabled(enabled: i32) -> BpErr;
+    fn bp_host_daemon_set_transition(
+        kind: u32,
+        duration_ms: u32,
+        pause_flywheel_ms: u32,
+    ) -> BpErr;
 }
 
 /// Parameters for `WallpaperHost::run_video`.
@@ -365,6 +438,68 @@ pub trait WallpaperHost {
         scale_mode: i32,
         duration_sec: i32,
     ) -> BpErr;
+
+    // ABI v3 additive helpers.
+    #[allow(clippy::too_many_arguments)]
+    fn render_preview_rgba(
+        &self,
+        shader_src: &str,
+        params: &[u8],
+        width: i32,
+        height: i32,
+        time_sec: f32,
+        slot: u32,
+        out_rgba: &mut [u8],
+    ) -> Result<usize, BpErr> {
+        let _ = (shader_src, params, width, height, time_sec, slot, out_rgba);
+        Err(BP_ERR_UNSUPPORTED)
+    }
+    fn preview_release(&self) {}
+    fn decode_scaled_rgba(
+        &self,
+        path: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(Vec<u8>, i32, i32), BpErr> {
+        let _ = (path, max_width, max_height);
+        Err(BP_ERR_UNSUPPORTED)
+    }
+    fn http_download(
+        &self,
+        url: &str,
+        dest_path: &str,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: Option<&[u8; 32]>,
+    ) -> Result<([u8; 32], u64), BpErr> {
+        let _ = (url, dest_path, max_bytes, timeout_ms, expected_sha256);
+        Err(BP_ERR_UNSUPPORTED)
+    }
+    fn open_file_dialog(
+        &self,
+        title: Option<&str>,
+        extensions_csv: Option<&str>,
+    ) -> Result<String, BpErr> {
+        let _ = (title, extensions_csv);
+        Err(BP_ERR_UNSUPPORTED)
+    }
+    fn haptic_tick(&self) {}
+    fn prefers_reduced_motion(&self) -> bool {
+        false
+    }
+    fn daemon_set_tray_enabled(&self, enabled: bool) -> BpErr {
+        let _ = enabled;
+        BP_ERR_UNSUPPORTED
+    }
+    fn daemon_set_transition(
+        &self,
+        kind: u32,
+        duration_ms: u32,
+        pause_flywheel_ms: u32,
+    ) -> BpErr {
+        let _ = (kind, duration_ms, pause_flywheel_ms);
+        BP_ERR_UNSUPPORTED
+    }
 }
 
 /// Live OS implementation backed by `host/native/{macos,windows}/*`.
@@ -662,6 +797,162 @@ impl WallpaperHost for LiveHost {
             )
         }
     }
+
+    fn render_preview_rgba(
+        &self,
+        shader_src: &str,
+        params: &[u8],
+        width: i32,
+        height: i32,
+        time_sec: f32,
+        slot: u32,
+        out_rgba: &mut [u8],
+    ) -> Result<usize, BpErr> {
+        let params_ptr = if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
+        };
+        let mut written: usize = 0;
+        let rc = unsafe {
+            bp_host_render_preview_rgba(
+                shader_src.as_ptr().cast::<c_char>(),
+                shader_src.len(),
+                params_ptr,
+                params.len(),
+                width,
+                height,
+                time_sec,
+                slot,
+                out_rgba.as_mut_ptr(),
+                out_rgba.len(),
+                &mut written,
+            )
+        };
+        if rc == BP_OK {
+            Ok(written)
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn preview_release(&self) {
+        unsafe { bp_host_preview_release() }
+    }
+
+    fn decode_scaled_rgba(
+        &self,
+        path: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(Vec<u8>, i32, i32), BpErr> {
+        let c_path = CString::new(path).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let mut w: i32 = 0;
+        let mut h: i32 = 0;
+        let rc = unsafe {
+            bp_host_decode_scaled_rgba(
+                c_path.as_ptr(),
+                max_width,
+                max_height,
+                &mut ptr,
+                &mut len,
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc != BP_OK || ptr.is_null() {
+            if !ptr.is_null() {
+                unsafe { bp_host_free(ptr.cast::<c_void>()) };
+            }
+            return Err(if rc != BP_OK { rc } else { BP_ERR_IO });
+        }
+        let pixels = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { bp_host_free(ptr.cast::<c_void>()) };
+        Ok((pixels, w, h))
+    }
+
+    fn http_download(
+        &self,
+        url: &str,
+        dest_path: &str,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: Option<&[u8; 32]>,
+    ) -> Result<([u8; 32], u64), BpErr> {
+        let c_url = CString::new(url).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let c_dest = CString::new(dest_path).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let exp_ptr = expected_sha256.map_or(std::ptr::null(), |h| h.as_ptr());
+        let mut out_sha = [0u8; 32];
+        let mut downloaded: u64 = 0;
+        let rc = unsafe {
+            bp_host_http_download(
+                c_url.as_ptr(),
+                c_dest.as_ptr(),
+                max_bytes,
+                timeout_ms,
+                exp_ptr,
+                out_sha.as_mut_ptr(),
+                &mut downloaded,
+            )
+        };
+        if rc == BP_OK {
+            Ok((out_sha, downloaded))
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn open_file_dialog(
+        &self,
+        title: Option<&str>,
+        extensions_csv: Option<&str>,
+    ) -> Result<String, BpErr> {
+        let c_title = match title {
+            Some(t) => Some(CString::new(t).map_err(|_| BP_ERR_INVALID_ARG)?),
+            None => None,
+        };
+        let c_ext = match extensions_csv {
+            Some(e) => Some(CString::new(e).map_err(|_| BP_ERR_INVALID_ARG)?),
+            None => None,
+        };
+        let mut buf = vec![0u8; 4096];
+        let rc = unsafe {
+            bp_host_open_file_dialog(
+                c_title.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_ext.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+            )
+        };
+        if rc != BP_OK {
+            return Err(rc);
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+
+    fn haptic_tick(&self) {
+        unsafe { bp_host_haptic_tick() }
+    }
+
+    fn prefers_reduced_motion(&self) -> bool {
+        unsafe { bp_host_prefers_reduced_motion() != 0 }
+    }
+
+    fn daemon_set_tray_enabled(&self, enabled: bool) -> BpErr {
+        unsafe { bp_host_daemon_set_tray_enabled(i32::from(enabled)) }
+    }
+
+    fn daemon_set_transition(
+        &self,
+        kind: u32,
+        duration_ms: u32,
+        pause_flywheel_ms: u32,
+    ) -> BpErr {
+        unsafe { bp_host_daemon_set_transition(kind, duration_ms, pause_flywheel_ms) }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -744,7 +1035,7 @@ pub struct MockHost {
 impl Default for MockHost {
     fn default() -> Self {
         Self {
-            caps: 127,
+            caps: (1 << 14) - 1,
             os_id: BP_OS_MACOS,
             monitors: vec![
                 MonitorInfo {
@@ -853,6 +1144,16 @@ impl WallpaperHost for MockHost {
     fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr {
         BP_OK
     }
+    fn daemon_set_tray_enabled(&self, _: bool) -> BpErr {
+        BP_OK
+    }
+    fn daemon_set_transition(&self, kind: u32, _: u32, _: u32) -> BpErr {
+        if kind > BP_TRANSITION_BAYER {
+            BP_ERR_INVALID_ARG
+        } else {
+            BP_OK
+        }
+    }
 }
 
 #[cfg(test)]
@@ -881,13 +1182,24 @@ mod tests {
     }
 
     #[test]
-    fn host_caps_and_err_strings_match_abi_v2() {
-        assert_eq!(BP_HOST_ABI_VERSION, 2);
-        assert!(has_cap(127, BP_CAP_LIVE_SHADERS));
-        assert!(has_cap(127, BP_CAP_OFFSCREEN_GPU));
+    fn host_caps_and_err_strings_match_abi_v3() {
+        assert_eq!(BP_HOST_ABI_VERSION, 3);
+        let all_caps = (1u64 << 14) - 1;
+        assert!(has_cap(all_caps, BP_CAP_LIVE_SHADERS));
+        assert!(has_cap(all_caps, BP_CAP_OFFSCREEN_GPU));
+        assert!(has_cap(all_caps, BP_CAP_PREVIEW_RGBA));
+        assert!(has_cap(all_caps, BP_CAP_SCALED_DECODE));
+        assert!(has_cap(all_caps, BP_CAP_HTTP_STREAM));
+        assert!(has_cap(all_caps, BP_CAP_FILE_DIALOG));
+        assert!(has_cap(all_caps, BP_CAP_TRAY));
+        assert!(has_cap(all_caps, BP_CAP_TRANSITION));
         assert_eq!(bp_err_code_str(BP_OK), "BP_OK");
         assert_eq!(bp_err_code_str(BP_ERR_COMPILE_FAILED), "BP_ERR_COMPILE_FAILED");
         assert_eq!(bp_err_code_str(BP_ERR_IPC_DISCONNECT), "BP_ERR_IPC_DISCONNECT");
+        assert_eq!(bp_err_code_str(BP_ERR_CANCELLED), "BP_ERR_CANCELLED");
+        assert_eq!(bp_err_code_str(BP_ERR_TOO_LARGE), "BP_ERR_TOO_LARGE");
+        assert_eq!(bp_err_code_str(BP_ERR_TIMEOUT), "BP_ERR_TIMEOUT");
+        assert_eq!(bp_err_code_str(BP_ERR_INTEGRITY), "BP_ERR_INTEGRITY");
     }
 
     #[test]
@@ -900,10 +1212,19 @@ mod tests {
         assert_eq!(os, BP_OS_WINDOWS);
         let caps = host.host_caps();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        assert!(has_cap(caps, BP_CAP_LIVE_SHADERS));
+        {
+            assert!(has_cap(caps, BP_CAP_LIVE_SHADERS));
+            assert!(has_cap(caps, BP_CAP_PREVIEW_RGBA));
+            assert!(has_cap(caps, BP_CAP_SCALED_DECODE));
+            assert!(has_cap(caps, BP_CAP_HTTP_STREAM));
+            assert!(has_cap(caps, BP_CAP_TRAY));
+            assert!(has_cap(caps, BP_CAP_TRANSITION));
+        }
         let _ = host.list_monitors();
         let _ = host.is_on_battery();
         let _ = host.is_low_power_mode();
+        let _ = host.prefers_reduced_motion();
+        host.preview_release();
         assert!(!host.current_exe_path().is_empty());
     }
 }

@@ -72,10 +72,10 @@ static BpErr bp_win_dispatch_main(BpWinIpcServer *server, const uint8_t *line, s
     call->refs = 2;
     call->done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     call->line = (uint8_t *)malloc(line_len + 1u);
-    call->response = response_out;
+    call->response = (uint8_t *)malloc(response_cap);
     call->response_cap = response_cap;
-    call->owns_response = false;
-    if (!call->done_event || !call->line) {
+    call->owns_response = true;
+    if (!call->done_event || !call->line || !call->response) {
         call->refs = 1; bp_win_ipc_call_release(call); return BP_ERR_INTERNAL;
     }
     memcpy(call->line, line, line_len);

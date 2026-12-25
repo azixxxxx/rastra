@@ -2,6 +2,7 @@
 
 mod cli;
 mod commands;
+mod gui;
 
 #[cfg(test)]
 mod tests;

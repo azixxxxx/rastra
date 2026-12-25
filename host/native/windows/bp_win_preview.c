@@ -95,18 +95,17 @@ static BpErr bp_preview_orient(uint8_t *pixels, UINT w, UINT h, UINT orientation
     size_t row = (size_t)w * 4u, bytes = row * h;
     uint8_t *out = (uint8_t *)malloc(bytes);
     if (!out) return BP_ERR_INTERNAL;
+    UINT dst_w = orientation >= 5 ? h : w;
     for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
-        UINT sx = x, sy = y;
-        if (orientation == 2) sx = w - 1u - x;
-        else if (orientation == 3) { sx = w - 1u - x; sy = h - 1u - y; }
-        else if (orientation == 4) sy = h - 1u - y;
-        else if (orientation == 5) { sx = y; sy = x; }
-        else if (orientation == 6) { sx = y; sy = h - 1u - x; }
-        else if (orientation == 7) { sx = w - 1u - y; sy = h - 1u - x; }
-        else if (orientation == 8) { sx = w - 1u - y; sy = x; }
-        UINT dx = orientation >= 5 ? y : x, dy = orientation >= 5 ? x : y;
-        memcpy(out + (size_t)dy * ((orientation >= 5 ? h : w) * 4u) + (size_t)dx * 4u,
-            pixels + (size_t)sy * row + (size_t)sx * 4u, 4);
+        UINT dx = x, dy = y;
+        if (orientation == 2) dx = w - 1u - x;
+        else if (orientation == 3) { dx = w - 1u - x; dy = h - 1u - y; }
+        else if (orientation == 4) dy = h - 1u - y;
+        else if (orientation == 5) { dx = y; dy = x; }
+        else if (orientation == 6) { dx = h - 1u - y; dy = x; }
+        else if (orientation == 7) { dx = h - 1u - y; dy = w - 1u - x; }
+        else if (orientation == 8) { dx = y; dy = w - 1u - x; }
+        memcpy(out + ((size_t)dy * dst_w + dx) * 4u, pixels + (size_t)y * row + (size_t)x * 4u, 4);
     }
     memcpy(pixels, out, bytes); free(out); return BP_OK;
 }
@@ -123,7 +122,6 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
     if (!wide || attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
         free(wide); return BP_ERR_NOT_FOUND;
     }
-    free(wide);
     HRESULT ci = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool uninit = SUCCEEDED(ci);
     if (FAILED(ci) && ci != RPC_E_CHANGED_MODE) { free(wide); return BP_ERR_IO; }
@@ -132,12 +130,13 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
     IWICMetadataQueryReader *reader = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory);
     UINT width = 0, height = 0;
+    bool too_large = false;
     if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateDecoderFromFilename(factory, wide, NULL,
         GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr)) hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameDecode_GetSize(frame, &width, &height);
-    if (SUCCEEDED(hr) && (!width || !height || width > BP_HOST_MAX_IMAGE_DIM || height > BP_HOST_MAX_IMAGE_DIM))
-        hr = E_INVALIDARG;
+    if (SUCCEEDED(hr) && (!width || !height)) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr) && (width > BP_HOST_MAX_IMAGE_DIM || height > BP_HOST_MAX_IMAGE_DIM)) { too_large = true; hr = E_FAIL; }
     UINT orientation = 1;
     if (SUCCEEDED(hr)) {
         hr = IWICBitmapFrameDecode_QueryInterface(frame, &IID_IWICMetadataQueryReader, (void **)&reader);
@@ -160,24 +159,29 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
     if (width > max_width) scale = (double)max_width / width;
     if (height > max_height && (double)max_height / height < scale) scale = (double)max_height / height;
     UINT sw = (UINT)(width * scale), sh = (UINT)(height * scale);
+    if (sw == 0 && width > 0) sw = 1;
+    if (sh == 0 && height > 0) sh = 1;
     UINT ow = (orientation >= 5 && orientation <= 8) ? sh : sw;
     UINT oh = (orientation >= 5 && orientation <= 8) ? sw : sh;
-    if (SUCCEEDED(hr) && (!sw || !sh || (uint64_t)ow * oh * 4u > BP_HOST_MAX_ALLOC_BYTES)) hr = E_INVALIDARG;
-    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
-    if (SUCCEEDED(hr)) hr = IWICBitmapScaler_Initialize(scaler, (IWICBitmapSource *)frame, sw, sh, WICBitmapInterpolationModeFant);
-    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
-    WICPixelFormatGUID rgba = GUID_WICPixelFormat32bppRGBA;
-    if (SUCCEEDED(hr)) hr = IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)scaler,
-        &rgba, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr) && (!sw || !sh)) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr) && (uint64_t)ow * oh * 4u > BP_HOST_MAX_ALLOC_BYTES) { too_large = true; hr = E_FAIL; }
     if (SUCCEEDED(hr) && !out_rgba) {
-        if (out_width) *out_width = (int32_t)ow; if (out_height) *out_height = (int32_t)oh;
+        if (out_len) *out_len = (size_t)ow * oh * 4u;
+        if (out_width) *out_width = (int32_t)ow;
+        if (out_height) *out_height = (int32_t)oh;
         hr = S_FALSE;
     }
+    if (SUCCEEDED(hr) && hr != S_FALSE) hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+    if (SUCCEEDED(hr) && hr != S_FALSE) hr = IWICBitmapScaler_Initialize(scaler, (IWICBitmapSource *)frame, sw, sh, WICBitmapInterpolationModeFant);
+    if (SUCCEEDED(hr) && hr != S_FALSE) hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
+    WICPixelFormatGUID rgba = GUID_WICPixelFormat32bppRGBA;
+    if (SUCCEEDED(hr) && hr != S_FALSE) hr = IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)scaler,
+        &rgba, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
     size_t row = (size_t)sw * 4u, bytes = row * sh;
-    uint8_t *pixels = SUCCEEDED(hr) && out_rgba ? (uint8_t *)malloc(bytes) : NULL;
-    if (SUCCEEDED(hr) && out_rgba && pixels) hr = IWICFormatConverter_CopyPixels(converter, NULL, (UINT)row, (UINT)bytes, pixels);
-    else if (SUCCEEDED(hr) && out_rgba) hr = E_OUTOFMEMORY;
-    if (SUCCEEDED(hr) && out_rgba && orientation > 1) {
+    uint8_t *pixels = (SUCCEEDED(hr) && hr != S_FALSE && out_rgba) ? (uint8_t *)malloc(bytes) : NULL;
+    if (SUCCEEDED(hr) && hr != S_FALSE && out_rgba && pixels) hr = IWICFormatConverter_CopyPixels(converter, NULL, (UINT)row, (UINT)bytes, pixels);
+    else if (SUCCEEDED(hr) && hr != S_FALSE && out_rgba) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr) && hr != S_FALSE && out_rgba && orientation > 1) {
         BpErr orient_err = bp_preview_orient(pixels, sw, sh, orientation);
         if (orient_err != BP_OK) hr = E_OUTOFMEMORY;
     }
@@ -186,7 +190,10 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
     if (frame) IWICBitmapFrameDecode_Release(frame); if (decoder) IWICBitmapDecoder_Release(decoder);
     if (factory) IWICImagingFactory_Release(factory); if (uninit) CoUninitialize(); free(wide);
     if (hr == S_FALSE) return BP_OK;
-    if (FAILED(hr) || (out_rgba && !pixels)) { free(pixels); return hr == E_INVALIDARG ? BP_ERR_INVALID_ARG : BP_ERR_IO; }
+    if (FAILED(hr) || (out_rgba && !pixels)) {
+        free(pixels);
+        return too_large ? BP_ERR_TOO_LARGE : (hr == E_INVALIDARG ? BP_ERR_INVALID_ARG : BP_ERR_IO);
+    }
     if (out_rgba) { *out_rgba = pixels; *out_len = (size_t)ow * oh * 4u; }
     *out_width = (int32_t)ow; *out_height = (int32_t)oh;
     return BP_OK;

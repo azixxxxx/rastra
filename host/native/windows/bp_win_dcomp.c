@@ -76,7 +76,8 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
                 DXGI_SWAP_CHAIN_DESC1 desc = { .Width = display->width, .Height = display->height,
                     .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
                     .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
-                    .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE };
+                    .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+                    .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT };
                 hr = IDXGIFactory2_CreateSwapChainForComposition(factory,
                     (IUnknown *)display->device, &desc, NULL, &display->swapchain);
                 if (SUCCEEDED(hr)) {
@@ -125,6 +126,7 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->swapchain) IDXGISwapChain1_Release(display->swapchain);
     if (display->context) ID3D11DeviceContext_ClearState(display->context);
     if (display->context) ID3D11DeviceContext_Release(display->context);
+    if (display->device) ID3D11Device_Release(display->device);
     bp_win_shared_device_release();
     display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
     display->image = NULL; display->sampler = NULL; display->visual = NULL;
@@ -156,7 +158,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     display->rtv = NULL;
     HRESULT hr = IDXGISwapChain_ResizeBuffers(display->swapchain, 0, display->width, display->height,
-        DXGI_FORMAT_UNKNOWN, 0);
+        DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if (FAILED(hr)) {
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) display->device_lost = true;
         return BP_ERR_DEVICE_LOST;
@@ -288,8 +290,6 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
     bp_win_display_attach_desktop(display);
     return BP_OK;
 }
-
-#include "bp_win_graphics.c"
 
 void bp_win_display_destroy(BpWinDisplay *display) {
     if (!display) return;
