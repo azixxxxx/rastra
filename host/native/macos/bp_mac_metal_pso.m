@@ -28,6 +28,16 @@ id<MTLCommandQueue> bp_mac_offscreen_queue(id<MTLDevice> device) {
     return q;
 }
 
+void bp_mac_offscreen_release(void) {
+    os_unfair_lock_lock(&g_offscreen_lock);
+    g_offscreen_pso = nil;
+    g_offscreen_pso_src = nil;
+    g_offscreen_pso_hash = 0;
+    g_offscreen_queue = nil;
+    g_offscreen_dev = nil;
+    os_unfair_lock_unlock(&g_offscreen_lock);
+}
+
 MTLCompileOptions *bp_mac_mtl_compile_options(void) {
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     if (@available(macOS 15.0, *)) {

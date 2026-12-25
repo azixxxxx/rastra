@@ -22,6 +22,10 @@
         _muted = YES;
         _pauseFs = YES;
         _pauseBat = YES;
+        _transitionKind = BP_TRANSITION_DEW;
+        _transitionMs = 350;
+        _pauseFlywheelMs = 200;
+        bp_mac_transition_get_policy(&_transitionKind, &_transitionMs, &_pauseFlywheelMs);
         _startTimeNs = bp_mac_monotonic_ns();
     }
     return self;
@@ -32,14 +36,19 @@ void bp_mac_setup_app(void) {
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app finishLaunching];
+    bp_mac_tray_app_ready();
 }
 
 BpWallpaperWindow *bp_mac_create_desktop_window(NSScreen *screen, NSString *display_id) {
+    // A layer-hosted desktop window: AppKit never owns a drawable backing buffer.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     BpWallpaperWindow *win = [[BpWallpaperWindow alloc]
         initWithContentRect:screen.frame
                   styleMask:NSWindowStyleMaskBorderless
-                    backing:NSBackingStoreBuffered
+                    backing:NSBackingStoreRetained
                       defer:NO];
+#pragma clang diagnostic pop
     // Required under ARC: default YES causes double-release SIGSEGV on [win close].
     win.releasedWhenClosed = NO;
     win.bpDisplayId = display_id ?: @"cg-0";
@@ -54,6 +63,18 @@ BpWallpaperWindow *bp_mac_create_desktop_window(NSScreen *screen, NSString *disp
     win.hasShadow = NO;
     win.backgroundColor = [NSColor blackColor];
     win.contentView.wantsLayer = YES;
+    CAMetalLayer *host = [CAMetalLayer layer];
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device) {
+        host.device = device;
+        host.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        host.framebufferOnly = YES;
+        host.maximumDrawableCount = 2;
+    }
+    host.frame = win.contentView.bounds;
+    host.contentsScale = screen.backingScaleFactor;
+    host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    win.contentView.layer = host;
     [win setFrame:screen.frame display:YES];
     return win;
 }
@@ -177,7 +198,8 @@ void bp_mac_daemon_refresh_pause(BpDaemonState *state) {
         if (visible) win.bpEverVisible = YES;
         // Only treat occlusion as pause after the window has been composited visible at least once.
         BOOL occluded = win.bpEverVisible && !visible;
-        BOOL fs = state.pauseFs && (occluded || bp_mac_screen_has_fullscreen_window(win.screen));
+        // Occlusion notifications are event-driven; no 1 Hz window-list polling.
+        BOOL fs = state.pauseFs && occluded;
         if (state.metalRenderer) bp_mac_metal_set_display_paused(state.metalRenderer, did, fs);
         if (state.mediaRenderer) bp_mac_media_set_display_paused(state.mediaRenderer, did, fs);
     }
@@ -187,6 +209,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     uint64_t t0 = bp_mac_monotonic_ns();
     NSArray<BpWallpaperWindow *> *windows = bp_mac_daemon_sync_windows(state, state.targetDisplay, NULL);
     if (windows.count == 0) return BP_ERR_NOT_FOUND;
+    bp_mac_transition_begin(windows);
 
     BpMetalRenderer *oldMetal = state.metalRenderer;
     BpMediaRenderer *oldMedia = state.mediaRenderer;
@@ -235,6 +258,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     }
 
     if (err == BP_OK && (newMetal || newMedia)) {
+        if (newMedia) bp_mac_media_set_render_scale(newMedia, state.renderScale);
         state.metalRenderer = newMetal;
         state.mediaRenderer = newMedia;
         state.fxState = newFx;
@@ -245,6 +269,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
         bp_mac_daemon_refresh_pause(state);
         state.lastSwitchMs = (uint32_t)((bp_mac_monotonic_ns() - t0) / 1000000ULL);
     } else {
+        bp_mac_transition_end();
         if (newMetal) bp_mac_metal_teardown(newMetal);
         if (newMedia) bp_mac_media_teardown(newMedia);
         if (err == BP_OK) err = BP_ERR_INTERNAL;
@@ -261,6 +286,11 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
 
         bp_mac_setup_app();
         BpDaemonState *state = [[BpDaemonState alloc] init];
+        state.trayEnabled = bp_mac_tray_should_enable() != 0;
+        if (bp_host_daemon_set_tray_enabled(state.trayEnabled) != BP_OK) {
+            bp_mac_lock_release(lockFd);
+            return BP_ERR_INTERNAL;
+        }
 
         BpErr ipcErr = BP_OK;
         BpIpcServer *server = bp_mac_ipc_server_start(resolvedSock.UTF8String, state, &ipcErr);
@@ -269,54 +299,16 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
             return ipcErr;
         }
 
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        NSMutableArray *ncObs = [NSMutableArray array];
-        NSMutableArray *wncObs = [NSMutableArray array];
-        [ncObs addObject:[nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-        [ncObs addObject:[nc addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-        [ncObs addObject:[nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            BOOL topoChanged = NO;
-            (void)bp_mac_daemon_sync_windows(state, state.targetDisplay, &topoChanged);
-            if (topoChanged && state.mode != BP_MODE_IDLE) {
-                BpErr applyErr = bp_mac_daemon_apply_current(state);
-                if (applyErr == BP_OK) bp_mac_daemon_close_retired_windows(state);
-            } else {
-                bp_mac_daemon_close_retired_windows(state);
-                if (state.metalRenderer) bp_mac_metal_resize(state.metalRenderer, state.renderScale);
-            }
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-        [wncObs addObject:[wnc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            state.systemSleeping = YES;
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-        [wncObs addObject:[wnc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            state.systemSleeping = NO;
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-        [wncObs addObject:[wnc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
-            bp_mac_daemon_refresh_pause(state);
-        }]];
-
+        NSMutableArray *policyObservers = bp_mac_install_policy_observers(state);
         NSMutableArray *bag = [NSMutableArray array];
-        NSTimer *policyFallback = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
-            if (state.mode != BP_MODE_IDLE && (state.pauseFs || state.pauseBat)) {
-                bp_mac_daemon_refresh_pause(state);
-            }
-        }];
-        [bag addObject:policyFallback];
         bp_mac_install_exit_handlers(duration_sec, bag);
 
         [NSApp run];
 
-        for (id o in ncObs) [nc removeObserver:o];
-        for (id o in wncObs) [wnc removeObserver:o];
+        bp_mac_remove_policy_observers(policyObservers);
         bp_mac_cleanup_exit_handlers(bag);
+        bp_mac_transition_end();
+        bp_host_daemon_set_tray_enabled(0);
         bp_mac_ipc_server_stop(server);
         if (state.metalRenderer) { bp_mac_metal_teardown(state.metalRenderer); state.metalRenderer = nil; }
         if (state.mediaRenderer) { bp_mac_media_teardown(state.mediaRenderer); state.mediaRenderer = nil; }

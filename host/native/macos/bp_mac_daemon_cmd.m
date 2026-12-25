@@ -1,22 +1,6 @@
 #include "bp_mac_internal.h"
 #include <string.h>
 #include <unistd.h>
-static NSData *bp_mac_json_ok(id req_id, NSDictionary *data) {
-    NSDictionary *env = @{ @"v": @1, @"id": req_id ?: @0, @"ok": @YES, @"data": data ?: @{} };
-    return [NSJSONSerialization dataWithJSONObject:env options:0 error:NULL]
-        ?: [NSData dataWithBytes:"{\"v\":1,\"id\":0,\"ok\":true,\"data\":{}}" length:35];
-}
-static NSData *bp_mac_json_err(id req_id, BpErr err, NSString *msg) {
-    NSString *code = [NSString stringWithUTF8String:bp_mac_err_code_str(err)] ?: @"BP_ERR_INTERNAL";
-    NSDictionary *env = @{
-        @"v": @1,
-        @"id": req_id ?: @0,
-        @"ok": @NO,
-        @"error": @{ @"code": code, @"msg": msg ?: code },
-    };
-    return [NSJSONSerialization dataWithJSONObject:env options:0 error:NULL]
-        ?: [NSData dataWithBytes:"{\"v\":1,\"id\":0,\"ok\":false}" length:25];
-}
 static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
     if (out_valid) *out_valid = YES;
     if (!obj || obj == [NSNull null]) return nil;
@@ -115,53 +99,10 @@ static int32_t bp_mac_parse_scale_mode(NSString *s) {
     if ([low isEqualToString:@"stretch"]) return BP_SCALE_STRETCH;
     return BP_SCALE_FILL;
 }
-static NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId) {
-    uint64_t upMs = (bp_mac_monotonic_ns() - state.startTimeNs) / 1000000ULL;
-    NSMutableArray *mons = [NSMutableArray array];
-    int32_t cnt = bp_host_monitor_count();
-    for (int32_t i = 0; i < cnt; i++) {
-        BpMonitorInfo mi;
-        if (bp_host_monitor_info(i, &mi) == BP_OK) {
-            [mons addObject:@{
-                @"index": @(mi.index), @"width": @(mi.width), @"height": @(mi.height),
-                @"name": [NSString stringWithUTF8String:mi.name] ?: @"",
-                @"display_id": [NSString stringWithUTF8String:mi.display_id] ?: @"",
-            }];
-        }
-    }
-    return bp_mac_json_ok(reqId, @{
-        @"abi_version": @(BP_HOST_ABI_VERSION),
-        @"pid": @(getpid()),
-        @"start_us": @(bp_mac_proc_start_time_us(getpid())),
-        @"uptime_ms": @(upMs),
-        @"mode": @(state.mode),
-        @"renderer": bp_mac_mode_name(state.mode),
-        @"target": state.activeTarget ?: @"",
-        @"display": state.targetDisplay ?: @"all",
-        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
-        @"manual_paused": @(state.manualPaused),
-        @"fps": @(state.fpsLimit),
-        @"render_scale": @(state.renderScale),
-        @"monitor_count": @(cnt),
-        @"monitors": mons,
-    });
-}
-static NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId) {
-    uint64_t frames = 0;
-    uint32_t gpuUs = 0;
-    bp_mac_metal_metrics(state.metalRenderer, &frames, &gpuUs);
-    uint64_t upMs = (bp_mac_monotonic_ns() - state.startTimeNs) / 1000000ULL;
-    return bp_mac_json_ok(reqId, @{
-        @"uptime_ms": @(upMs),
-        @"frame_count": @(frames),
-        @"gpu_frame_us": @(gpuUs),
-        @"active_displays": @(state.windowsByDisplay.count),
-        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
-        @"rss_bytes": @(bp_mac_current_rss_bytes()),
-        @"last_switch_ms": @(state.lastSwitchMs),
-    });
-}
-static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {    NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
+static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
+    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
+    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
+    NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
     id requestedMode = req[@"mode"];
     BOOL sceneRequested = ([requestedMode isKindOfClass:[NSString class]] && [requestedMode isEqualToString:@"scene"])
         || ([requestedMode isKindOfClass:[NSNumber class]] && [requestedMode intValue] == BP_MODE_SCENE);
@@ -251,6 +192,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     });
 }
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
+    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
+    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     NSData *packed = nil;
     if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
         BOOL ok = YES;
@@ -295,6 +238,7 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
     if ([req[@"render_scale"] isKindOfClass:[NSNumber class]]) {
         state.renderScale = [req[@"render_scale"] floatValue];
         if (state.metalRenderer) bp_mac_metal_resize(state.metalRenderer, state.renderScale);
+        if (state.mediaRenderer) bp_mac_media_set_render_scale(state.mediaRenderer, state.renderScale);
     }
     if ([req[@"volume"] isKindOfClass:[NSNumber class]] || [req[@"muted"] isKindOfClass:[NSNumber class]]) {
         if ([req[@"volume"] isKindOfClass:[NSNumber class]]) state.volume = [req[@"volume"] intValue];
@@ -321,6 +265,9 @@ NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
         return bp_mac_json_err(reqId, BP_ERR_UNSUPPORTED, @"unsupported protocol version (expected v=1)");
     }
     NSString *cmd = [req[@"cmd"] isKindOfClass:[NSString class]] ? req[@"cmd"] : @"";
+    BOOL handled = NO;
+    NSData *v3 = bp_mac_daemon_v3_handle(state, req, reqId, &handled);
+    if (handled) return v3;
     if ([cmd isEqualToString:@"status"]) return bp_mac_cmd_status(state, reqId);
     if ([cmd isEqualToString:@"metrics"]) return bp_mac_cmd_metrics(state, reqId);
     if ([cmd isEqualToString:@"apply"]) return bp_mac_cmd_apply(state, req, reqId);
