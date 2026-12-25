@@ -1056,7 +1056,7 @@ priv fn draw_filter_tab_btn(
     })
     let lbl_st = v.style(ui.Style {
         font: ui.Font.sized(10.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-        color: .Some(if active { pal.ink } else { pal.muted })
+        color: .Some(if active { pal.ink } else { ui.Color.with_alpha(pal.ink, 0.80) })
         text_trim: .Cap
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
@@ -1196,9 +1196,29 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                 color: .Some(pal.ink)
                 text_trim: .Cap
             })
+            let filter_backing = if pal.is_dark {
+                ui.Color.srgb(22u8, 26u8, 32u8, 0.84)
+            } else {
+                ui.Color.with_alpha(pal.glass_fill, 0.88)
+            }
+            let filter_slab_st = v.style(ui.Style {
+                bg: .Some(filter_backing)
+                border: .Some(pal.hairline)
+                border_w: lw
+                radius: 0.0
+                corners: .Sharp
+                overlay: true
+                blocks_input: false
+                frost: 0.90
+                glass: .Surface
+                glass_rim: .Some(pal.glass_rim)
+                shadow_blur: 18.0
+                shadow_dy: 8.0
+                shadow_alpha: if pal.is_dark { 0.42 } else { 0.16 }
+            })
             v.stack("lib_filter_blade", ui.Box { w: .Fixed(760.0 + tick_pad * 2.0), h: .Fixed(40.0 + tick_pad * 2.0), style: outer_st }) { mut v =>
                 v.col("lf_in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(tick_pad), style: outer_st }) { mut v =>
-                    v.row("lf_row", ui.Box { w: .Fixed(760.0), h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 4.0, style: slab_st }) { mut v =>
+                    v.row("lf_row", ui.Box { w: .Fixed(760.0), h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 4.0, style: filter_slab_st }) { mut v =>
                         v.on_click(.Noop)
                         draw_filter_tab_btn(mut v, "flt_all", "ALL", s.filter is .All, pal, 0u64)
                         draw_filter_tab_btn(mut v, "flt_open", "OPEN 4K", s.filter is .Open4K, pal, 5u64)

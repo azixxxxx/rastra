@@ -1,59 +1,46 @@
-# Platforms & Shader Pipeline
+# Platforms, Shaders & FX Pipeline
 
-## macOS (`host/native/macos/`, arm64, macOS 15+)
+## macOS 15+ (`host/native/macos/`, Apple Silicon `arm64`)
 
-### Current (`v0.1.2`, split `bp_mac_*.m`, each file `<= 350` LOC)
-- Window: borderless non-activating `BpWallpaperWindow` at `CGWindowLevelForKey(kCGDesktopWindowLevelKey) + 1`, `canJoinAllSpaces | stationary | ignoresCycle`, `ignoresMouseEvents = YES`.
-- Media: per-monitor `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` (video), `CAMetalDisplayLink` + `CAMetalLayer` compiling MSL with `MTLMathModeSafe` (shaders), `WKWebView` with `wallpaperPropertyListener` (web), `CALayer` `CGImageRef` (image).
-- Lifecycle: one persistent daemon owns windows and renderers. Thin CLI/GUI clients use `bp-ipc v1`; `apply` swaps renderers in place.
-- Metal: `maximumDrawableCount = 2`, configurable `render_scale` in `0.5..1.0` (default `0.75`), `MTLBinaryArchive` PSO cache under `~/Library/Caches/Bloodpaper/pso/`.
-- Offscreen Metal PNG render works via `MTLStorageModeShared` (**locked by `ADR-0004`**: macOS 15+ Apple Silicon `arm64` only, no Intel Mac support).
+All macOS native files are split to `<= 350` LOC each and advertise `caps = 127` (all 7 `BP_CAP_*` bits).
 
-### Verified Defects & `v0.2` Target Architecture
-- **M1 (hybrid in `v0.1.2`)**: occlusion, Low Power Mode, sleep/wake, and screen-parameter notifications drive pause decisions immediately; a 1 Hz fallback checks fullscreen overlap. Battery and per-screen fullscreen state are not queried every 60 Hz frame.
-- **M2 (fixed in `v0.1.1`)**: fullscreen detection intersects `kCGWindowBounds` with `CGDisplayBounds(display_id)` and requires at least 95% display-area coverage.
-- **M3 (fixed in `v0.1.2`)**: `NSTimer` replaced by **`CAMetalDisplayLink`** on macOS 15+, `maximumDrawableCount = 2`, configurable `render_scale` (`0.5..1.0`), and **`MTLBinaryArchive`** PSO disk cache (`~/Library/Caches/Bloodpaper/pso/`). Per-frame render uses `@autoreleasepool`.
-- **M4 (fixed in `v0.1.2`)**: `NSApplicationDidChangeScreenParametersNotification` updates `drawableSize` and window frames on display hotplug/scale changes; `reload_displays` performs the same refresh over IPC.
-- **M5 (video multi-monitor)**: keep **1 `AVQueuePlayer` + `AVPlayerLooper` per monitor** (sharing only `AVURLAsset` if desired). Sharing one `AVPlayer` across multiple `AVPlayerLayer`s causes VideoToolbox drops and breaks per-monitor fullscreen pause.
-- **M6 (fixed in `v0.1.1`)**: web props are validated and reserialized with `NSJSONSerialization`, then escaped before `JSON.parse`; a 1 Hz policy timer drives `wallpaperPropertyListener.setPaused` and window visibility for `pause_fs` / `pause_bat`.
-- **M8/M9 (fixed in `v0.1.2`)**: low-power state is distinct from battery state (matches `core.should_pause`); empty detached-spawn arguments are rejected or preserved explicitly.
+- **Window**: borderless non-activating `BpWallpaperWindow` at `CGWindowLevelForKey(kCGDesktopWindowLevelKey) + 1`, `canJoinAllSpaces | stationary | ignoresCycle`, `ignoresMouseEvents = YES`.
+- **Video (`bp_mac_media.m`, `bp_mac_media_fx.m`)**: per-monitor `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` with optional Metal FX frame routing.
+- **Shaders (`bp_mac_metal.m`, `bp_mac_metal_pso.m`)**: `CAMetalDisplayLink` + `CAMetalLayer`, `MTLMathModeSafe`, `maximumDrawableCount = 2`, configurable `render_scale` in `0.5..1.0` (default `0.75`), `MTLBinaryArchive` PSO cache under `~/Library/Caches/Bloodpaper/pso/`, offscreen Metal PNG via `MTLStorageModeShared`.
+- **2D Parallax Scenes (`bp_mac_scene.m`)**: normal/additive compositing with `CGImageSourceCopyPropertiesAtIndex` pre-decode caps (`SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB`) and cached `baseTexture` FX chaining.
+- **Hardened WebView (`bp_mac_web.m`)**: non-persistent `WKWebsiteDataStore`, strong `webDelegate` on `BpMediaTarget`, exact `(scheme, host, port)` + `realpath` root containment, separated `applyUserProperties` / `setPaused` callbacks with ADR-0007 globals, `NSJSONSerialization` sanitization + safe JS string escaping.
+- **Lifecycle & Pause Policy (`bp_mac_daemon.m`, `bp_mac_daemon_cmd.m`)**: hybrid event-driven pause (occlusion, Low Power Mode, sleep/wake, display hotplug) + 1 Hz fullscreen overlap check (`>= 95%` display area). Low Power Mode is tracked independently from battery state.
 
-## Windows 11 (`host/native/windows/`, `x86_64` only, experimental)
+## Windows 11 `22H2/24H2+` (`host/native/windows/`, `x86_64` only)
 
-Locked by `ADR-0004`: **Windows 11 `22H2/24H2+` `x86_64` only** (no Windows 10, no Windows ARM64 - community forks/PRs welcome).
-**Native build and bounded runtime smoke verified on Windows 11 `26H2` build `26300.10253`** (Predator, 2026-12-23): `bloodpaper 0.1.2`, PNG/MP4 playback, CPU `smoke-render`, and headless GUI PNG. Persistent daemon/IPC and live WGSL remain `v0.1.3`; current shader playback is a static CPU fallback. See [ADR-0002](../adr/0002-windows-directcomposition-and-media-engine.md).
+All Windows native files are split to `<= 350` LOC each, link only inbox Windows SDK libraries (zero external DLLs), and advertise `caps = 111` (all `BP_CAP_*` bits except macOS-specific `BP_CAP_DISPLAY_LINK`). Windows ARM64 and Windows 10 are outside maintained scope.
 
-### Verified Defects & `v0.3` Target Architecture
-- **W1 (P0)**: `TaskbarCreated` only reaches top-level windows, never a `WS_CHILD` of `Progman`. Explorer restart destroys `Progman`, triggers `WM_DESTROY` -> `PostQuitMessage`, and kills the daemon. Fix: create a **hidden top-level supervisor HWND** owning message handling and `TaskbarCreated`, and recreate render child HWNDs without quitting.
-- **W2 (P0)**: `MFPlay` is deprecated and draws via EVR blt, which risks a black screen on `WS_EX_NOREDIRECTIONBITMAP`. Fix: replace with **`IMFMediaEngineEx`** (`SetLoop(TRUE)` + `TransferVideoFrame` into D3D11 texture).
-- **W2b (P0, D3D11 24H2)**: even `bp_host_run_rgba_image` creates a classic HWND swapchain on `WS_EX_NOREDIRECTIONBITMAP`. Fix: use **DirectComposition (`IDCompositionDevice::CreateTargetForHwnd` + `CreateSwapChainForComposition`, inbox `dcomp.lib`) as the single rendering path across Win11 22H2, 23H2, and 24H2+**.
-- **W3/W4 (P1 parity)**: implement true `Fill` (aspect-fill UV crop), `Fit`, and `Stretch` for both video and RGBA/shaders; loop over ALL monitors when `monitor_idx == -1` instead of picking monitor `0`.
-- **W5 (fixed in `v0.1.1`)**: `QUNS_BUSY` no longer triggers pause; foreground windows with classes `WorkerW`, `Progman`, or `SHELLDLL_DefView` are ignored.
-- **W6 (fixed in `v0.1.1`)**: `bp_host_run_rgba_image` checks every D3D11/compile HRESULT and pointer-producing call, then uses one cleanup path for COM releases and `DestroyWindow`.
-- **W7 (P1)**: handle `WM_SIZE`, `WM_DPICHANGED`, and `DXGI_ERROR_DEVICE_REMOVED`. Remove `WS_EX_LAYERED` mismatch in pre-24H2 fallback.
-- **W8 (fixed in `v0.1.1`)**: `terminate_pid` has self-kill protection, consistent `QueryFullProcessImageNameW` paths, race-aware termination, and preserved OpenProcess errors; `spawn_detached` uses dynamic Win32 argument quoting without silent truncation.
-- **WebView2**: deferred to `v0.5` (avoids NuGet loader blob and ~300+ MiB Edge runtime overhead in `v0.3`).
+- **Supervisor & Desktop Embedding (`bp_win_dcomp.c`, `bp_win_daemon.c`)**: hidden top-level supervisor HWND handling `TaskbarCreated` for Explorer-restart resilience without exiting the daemon; dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-`24H2` `WorkerW` fallback; DirectComposition (`CreateTargetForHwnd` + `CreateSwapChainForComposition`) as the unified rendering path.
+- **Shaders (`bp_win_d3d11.c`)**: D3D11 flip swapchain compiling HLSL SM 5.0 via inbox `d3dcompiler_47.dll`, on-disk DXBC cache (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`), automatic D3D11 WARP fallback for headless CI offscreen renders.
+- **Video & Images (`bp_win_media.c`, `bp_win_image.c`, `bp_win_image_backend.c`)**: `IMFMediaEngineEx` looping video -> D3D11 texture with resize reset and `OnVideoStreamTick` FX-off continuity; true `Fill`/`Fit`/`Stretch` and multi-monitor (`-1`) coverage.
+- **2D Parallax Scenes (`bp_win_scene.c`)**: D3D11 layer compositor with WIC `GetSize` pre-decode caps (`SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB`) and FX chaining via `bp_win_fx_ensure_rt`.
+- **Hardened WebView2 (`bp_win_web.c`, `bp_win_web_com.h`, `bp_win_web_util.h`)**: zero-external-DLL pure-C COM loader using `LoadLibraryExW` + inbox `EmbeddedBrowserWebView.dll` (`CreateWebViewEnvironmentWithOptionsInternal`), dedicated STA thread, heap-refcounted `SRWLOCK` handlers, `add_FrameNavigationStarting`, `GetFinalPathNameByHandleW` drive-letter root containment, lossless UTF-8 props (`AddScriptToExecuteOnDocumentCreated` + live IPC).
+- **Pause Policy & Process Hygiene (`bp_win_query.c`, `bp_win_process.c`)**: ignores `QUNS_BUSY` and desktop shell classes (`WorkerW`, `Progman`, `SHELLDLL_DefView`); `terminate_pid` with self-kill protection and `QueryFullProcessImageNameW` checks; dynamic Win32 `spawn_detached` quoting.
 
 ## Shader Pipeline (WGSL -> MSL 3.x / HLSL SM 5.0)
 
 - **macOS**: `pkg/shader` parses WGSL -> `Shader.msl()` -> Metal compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (`shader.pack_params`) bound at `[[buffer(1)]]`.
-- **Windows (`core/shader_hlsl.blood`, v0.1.3 emitter + L2-1B D3D11 host, see [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
-  - Emitter validates with `shader.load_source`/`shader.load` + `sh.msl()`, emits **HLSL SM 5.0** with `cbuffer Frame : register(b0)` (32 bytes) and `cbuffer Params : register(b1)` with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte; entry points `shader_vs` (`vs_5_0`) / `shader_fs` (`ps_5_0`) use top-left `SV_Position` with no UV Y-flip versus Metal.
-  - `pkg/shader` `v0.0.19` accepts only scalar/vector types (no matrices), so the matrix row/column-major golden test currently asserts that matrix sources are rejected by the front-end; revisit when matrices enter the subset.
-  - Windows host compiles emitted HLSL SM 5.0 via inbox `d3dcompiler_47.dll`, caches DXBC blobs on disk (`%LOCALAPPDATA%\Bloodpaper\shader-cache\`), and exposes `BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU` (with automatic D3D11 WARP fallback on headless CI runners).
-  - Golden tests cover `pack_params` alignment, negative `%`/`mod`, UV orientation, all 12 built-in shaders, IPC `hlsl` JSON compatibility, and an **AST canary test** pinning `sh.prog` shape to Blood `0.0.19`.
+- **Windows (`core/shader_hlsl.blood`, [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md))**:
+  - Validates with `shader.load_source`/`shader.load` + `sh.msl()`, emits **HLSL SM 5.0** with `cbuffer Frame : register(b0)` (32 bytes) and `cbuffer Params : register(b1)` with explicit **`: packoffset(cK.x|y|z|w)`** from `sh.schema.params[i].offset` so `shader.pack_params` matches byte-for-byte.
+  - Entry points `shader_vs` (`vs_5_0`) / `shader_fs` (`ps_5_0`) use top-left `SV_Position` with no UV Y-flip versus Metal.
+  - `pkg/shader` `v0.0.19` accepts scalar/vector types only (no matrices). Golden tests cover `pack_params` alignment, negative `%`/`mod`, UV orientation, all 12 built-in shaders, IPC `hlsl` JSON compatibility, and an AST canary pinning `sh.prog` to Blood `0.0.19`.
 
-## ASCII Magic-Style GPU Effects Studio `(planned v0.4, ADR-0004)`
+## ASCII Magic-Style GPU Effects Studio (`v1.0.0-rc1`, [ADR-0006](../adr/0006-gpu-effects-post-pass-and-additive-fx-helper.md))
 
-Bloodpaper replaces proprietary Wallpaper Engine `SceneScript`/QuickJS/3D particles with its own **stackable, real-time GPU Effects Pipeline** inspired by `ascii-magic.com`, applied over any 4K/8K image, looping 4K video, or procedural WGSL shader with **strict macOS + Windows 11 parity**:
+Implemented in `core/effects.blood`, `host/native/macos/bp_mac_fx.m`, and `host/native/windows/bp_win_fx.c` over shaders, images, looping video, and 2D parallax scenes:
 
-1. **Core stylization passes**:
-   - **ASCII character grid**: baked monospace glyph atlas + luminance/color ramp mapping (configurable cell size, ramp, foreground/background tint).
-   - **Braille / LED matrix**: dot-matrix sub-cell luminance encoding.
-   - **Halftone dots / CMYK drops**: rotated dot screens with ink/paper color controls.
-   - **Dithering & retro palettes**: ordered Bayer (`2x2`, `4x4`, `8x8`), blue-noise, and palette quantization (`1-bit Mono`, `Game Boy`, `CGA`, `C64`, `PICO-8`, custom).
-   - **Pixel art & Cross-hatch**: grid downsampling and directional hatch shading.
-2. **Stackable post-processing passes**:
-   - CRT curvature + scanlines, chromatic aberration, bloom, animated film grain, vignette, subtle glitch, gentle ambient drift.
-3. **Architecture**: authored once in WGSL (`core/effects/`) and emitted identically through `pkg/shader` -> MSL 3.x (macOS) and `core/shader_hlsl.blood` -> HLSL SM 5.0 (Windows 11). Zero external DLLs.
-4. **Deferred past `v1.0`**: audio reactivity (`CoreAudio`/`ScreenCaptureKit`/`WASAPI`) and desktop mouse-click forwarding.
+1. **Core stylization modes (`FxMode`)**: `none`, `ascii`, `halftone`, `bayer_dither` (`dither`), and `retro_quantize` (`quantize`).
+2. **Retro palettes (`FxPalette`)**: `original`, `1bit` (`mono`), `gameboy` (`gb`), `cga`, and `pico8`.
+3. **Post-processing uniforms (64-byte `FxParams`)**: `density`, `scale`, `bayer_size`, `crt` (curvature/scanlines), `chromatic` (aberration), `grain` (animated film grain), `color_mix`, `contrast`, RGB `tint`, and live A/B split wipe (`split_enabled` / `split_pos`).
+4. **GUI Studio modes (`app/gui.blood`)**: `CLEAN`, `ASCII MATRIX`, `HALFTONE`, `DITHER`, `QUANTIZE`, `CRT`, `GRAIN`.
+5. **Single-source emission**: generated from `core/effects.blood` for both MSL (`generate_fx_msl`) and HLSL SM 5.0 (`generate_fx_hlsl`). Zero external DLLs.
+
+## Post-`v1.0` Scope
+
+- Audio reactivity (`CoreAudio` / `ScreenCaptureKit` / `WASAPI`) and desktop mouse-click forwarding remain outside `v1.0`.
+- `SceneScript`/QuickJS and proprietary 3D particles are out of scope.

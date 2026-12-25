@@ -36,9 +36,9 @@ if [ "${1:-}" = "--bundle" ]; then
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.5</string>
+  <string>1.0.0-rc1</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>10</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>LSMinimumSystemVersion</key>

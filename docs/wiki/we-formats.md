@@ -6,11 +6,11 @@ Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
 
 - **Magic**: `i32` LE length (max 32) + UTF-8 string (`PKGV0001` or `PKGV0002`).
 - **Entry table**: `i32` LE `entry_count` (`<= 65536`), followed by `entry_count` records:
-  - `i32` LE path length (max 255) + UTF-8 `full_path` (sanitized against empty paths, leading `/` or `\`, drive prefixes `C:`, `..` segments, and NUL bytes).
+  - `i32` LE path length (max 255) + UTF-8 `full_path` (sanitized against empty paths, leading `/` or `\`, drive prefixes `C:` including `./C:/...`, `..` segments, and NUL bytes).
   - `i32` LE `offset` (relative to `data_start`, immediately after the entry table).
   - `i32` LE `length`.
 - **Bounds check**: `data_start + offset + length <= data.len()` using overflow-safe subtraction.
-- **C2 fixed in `v0.1.1`**: `parse_pkg_index` validates the entry table and returns zero-copy `PkgEntrySpan`s. `parse_pkg` caps copied payloads at 512 MiB; inspection and `scene.json` reads use the index without copying archive payloads.
+- **Zero-copy index**: `parse_pkg_index` validates the entry table and returns zero-copy `PkgEntrySpan`s; `pkg_index_read` extracts individual entries without copying the whole archive. `parse_pkg` caps copied payloads at 512 MiB.
 
 ## `.tex` Texture (`core/tex.blood`)
 
@@ -24,17 +24,19 @@ Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
    - V2/V3: `w, h, is_lz4 (==1), decompressed_size, byte_count, bytes`.
    - V4 (MP4): `param1 (==1), param2 (==2), condition_json (NUL-str), param3 (==1), w, h, is_lz4, decompressed_size, byte_count, bytes`.
 5. **Decompression & decoding**: `lz4.decompress_block` (per-mip cap 64 MiB), pure-Blood decoders for `RGBA8888`, `RG88`, `R8`, `DXT1` (BC1), `DXT3` (BC2), `DXT5` (BC3). Encoded images and `FIF_MP4` pass through as `DecodedTex.EncodedImage` / `DecodedTex.VideoMp4`.
-- **C1 fixed in `v0.1.1`**: preflight accounts every image/mipmap before allocation, caps total decompressed bytes at 256 MiB, validates raster dimensions at 16384x16384, and uses checked byte-size math in DXT/RGBA/RG88/R8 decoders.
+6. **Hardening**: preflight accounts every image/mipmap before allocation, caps total decompressed bytes at `256 MiB`, validates raster dimensions at `16384x16384`, and uses checked byte-size math in DXT/RGBA/RG88/R8 decoders.
 
-## `project.json` & `scene.json` (`core/project.blood`)
+## `project.json` & `scene.json` (`core/project.blood`, `core/scene.blood`)
 
 - **`project.json`**: tolerant DOM parsing (`std.json.Value.parse`) ignoring unknown Workshop fields. Extracts `title`, `description`, `file`, `type`, `preview`, `workshopid`, `tags`, and `general.properties` (`name`, `text`, `type`, `value`, `min`, `max`).
-- **`scene.json`**: extracts `general.clearcolor`, `general.orthogonalprojection.{width,height}`, and `objects[]` (`name`, `image`, `origin`, `scale`, `alpha`, `visible`, `parallaxDepth`).
-- **C3/C4 status in `v0.1.1`**:
-  - `C3`: scanning falls back to `scene.pkg` when `scene.json` is absent; inspection and `cmd_play` parse `scene.json` directly from the archive. Scene compositor playback and unknown-type handling remain later work.
-  - `C4`: `parse_steam_library_folders_vdf` reads all Steam library `path` values with Windows unescaping and deduplication; CLI and GUI use `discover_workshop_roots`.
-- **Container caveat (C5)**: `.webm` and `.mkv` are currently forwarded to `AVFoundation` on macOS, which generally does not support them natively (verify on macOS 15+).
+- **`scene.json` & `.bp-scene.json` v1 (`v1.0.0-rc1`)**:
+  - `core/scene.blood` parses loose `scene.json` / `.bp-scene.json` bundles and `.pkg` archives directly via `parse_pkg_index` + `pkg_index_read`.
+  - Pre-decode caps enforced in `core/` and natively on both macOS (`CGImageSourceCopyPropertiesAtIndex`) and Windows (WIC `GetSize`): `SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative, `SCENE_MAX_DIM = 16384`.
+  - Shared parallax + normal/additive blend math runs identically across CPU (`composite_scene_rgba_at`), Metal (`bp_mac_scene.m`), and D3D11 (`bp_win_scene.c`) with live FX chaining.
+- **Workshop discovery**: `parse_steam_library_folders_vdf` reads all Steam library `path` values with Windows unescaping and deduplication; CLI and GUI use `discover_workshop_roots` plus `cfg.custom_dirs` (`bloodpaper import <dir>`).
+- **Container caveat**: `.webm` and `.mkv` are forwarded to `AVFoundation` on macOS, which generally does not support them natively; use `.mp4`/`.mov` (H.264/HEVC) for cross-platform looping video.
+- **Scope boundary**: `SceneScript`/QuickJS and proprietary 3D particle systems are out of scope for `v1.0`.
 
-## Golden Test Fixtures (`tests/fixtures/`, planned `v0.4`)
+## Synthetic Test Fixtures
 
-Keep tiny licensed synthetic fixtures (`<= 1 MB` total) in `tests/fixtures/` for `.pkg` (V1/V2), `.tex` (RGBA8+LZ4, DXT1/3/5, V4 MP4), `project.json`, `scene.json`, and `libraryfolders.vdf`. Never commit copyrighted Steam Workshop assets.
+Unit tests in `core/*_tests.blood` construct minimal synthetic `.pkg`, `.tex`, `project.json`, `scene.json`, and `libraryfolders.vdf` payloads inline. Never commit copyrighted Steam Workshop assets.
