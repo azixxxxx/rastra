@@ -15,6 +15,8 @@ const MAX_IDENT_LEN: usize = 128;
 const MAX_NESTING_DEPTH: usize = 64;
 /// Maximum number of translation passes over the source.
 const MAX_TRANSLATION_PASSES: usize = 8;
+/// Maximum output size after mod expansion (prevents exponential blowup DoS).
+const MAX_EXPANDED_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// A lexical token in GLSL source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +25,15 @@ enum Token {
     Number(String),
     Punct(char),
     Operator(String),
-    Whitespace,
+    Whitespace(String),
     Comment(String),
     Preprocessor(String),
 }
 
 /// Tokenize GLSL source into a token stream.
+///
+/// P1.4 fix: single-line `//` comments preserve their trailing newline as a
+/// separate `Whitespace` token so line structure survives rendering.
 fn tokenize(source: &str) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
@@ -39,19 +44,26 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
         let c = chars[i];
 
         if c.is_whitespace() {
+            let start = i;
             while i < n && chars[i].is_whitespace() {
                 i += 1;
             }
-            tokens.push(Token::Whitespace);
+            tokens.push(Token::Whitespace(chars[start..i].iter().collect()));
             continue;
         }
 
+        // P1.4: line comment — capture comment text, then emit newline separately
         if c == '/' && i + 1 < n && chars[i + 1] == '/' {
             let start = i;
             while i < n && chars[i] != '\n' {
                 i += 1;
             }
             tokens.push(Token::Comment(chars[start..i].iter().collect()));
+            // Preserve the newline that terminated the comment
+            if i < n && chars[i] == '\n' {
+                tokens.push(Token::Whitespace("\n".into()));
+                i += 1;
+            }
             continue;
         }
 
@@ -210,7 +222,7 @@ fn render(tokens: &[Token]) -> String {
         match tok {
             Token::Ident(s) | Token::Number(s) | Token::Operator(s) => out.push_str(s),
             Token::Punct(c) => out.push(*c),
-            Token::Whitespace => out.push(' '),
+            Token::Whitespace(s) => out.push_str(s),
             Token::Comment(s) | Token::Preprocessor(s) => out.push_str(s),
         }
     }
@@ -223,7 +235,7 @@ fn next_non_ws_idx(tokens: &[Token], from: usize) -> Option<usize> {
         .iter()
         .enumerate()
         .skip(from)
-        .find(|(_, t)| !matches!(t, Token::Whitespace | Token::Comment(_)))
+        .find(|(_, t)| !matches!(t, Token::Whitespace(_) | Token::Comment(_)))
         .map(|(idx, _)| idx)
 }
 
@@ -240,7 +252,7 @@ fn prev_non_ws(tokens: &[Token], from: usize) -> Option<&Token> {
     tokens[..from]
         .iter()
         .rev()
-        .find(|t| !matches!(t, Token::Whitespace | Token::Comment(_)))
+        .find(|t| !matches!(t, Token::Whitespace(_) | Token::Comment(_)))
 }
 
 /// Count arguments in a function call starting at the `(` token index.
@@ -271,7 +283,7 @@ fn count_call_args(tokens: &[Token], open_paren_idx: usize) -> usize {
                 args += 1;
                 has_content = false;
             }
-            Token::Whitespace | Token::Comment(_) => {}
+            Token::Whitespace(_) | Token::Comment(_) => {}
             _ => {
                 if depth >= 1 {
                     has_content = true;
@@ -281,6 +293,175 @@ fn count_call_args(tokens: &[Token], open_paren_idx: usize) -> usize {
         i += 1;
     }
     args
+}
+
+/// Convert GLSL function signatures to WGSL before token-level translation.
+///
+/// Handles patterns like:
+/// - `float foo(float x, vec2 uv) {` -> `fn foo(x: f32, uv: vec2<f32>) -> f32 {`
+/// - `vec3 bar(vec2 p) {` -> `fn bar(p: vec2<f32>) -> vec3<f32> {`
+/// - `void baz() {` -> `fn baz() {`
+///
+/// P1.6: Required for preserving top-level helper functions in ISF/Shadertoy imports.
+pub fn convert_function_signatures(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+
+    while i < n {
+        // Try to match a function definition at this position
+        if let Some((consumed, replacement)) = try_match_fn_signature(&chars[i..]) {
+            result.push_str(&replacement);
+            i += consumed;
+            continue;
+        }
+
+        result.push(chars[i]);
+        i += 1;
+    }
+
+    result
+}
+
+/// Try to match a GLSL function signature at the start of `chars`.
+/// Returns (chars_consumed, wgsl_replacement) on match.
+fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
+    let n = chars.len();
+    if n == 0 {
+        return None;
+    }
+
+    // Skip leading whitespace
+    let mut pos = 0;
+    while pos < n && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    let indent: String = chars[..pos].iter().collect();
+    if pos >= n {
+        return None;
+    }
+
+    // Read return type identifier
+    let type_start = pos;
+    while pos < n && (chars[pos].is_alphanumeric() || chars[pos] == '_') {
+        pos += 1;
+    }
+    if pos == type_start {
+        return None;
+    }
+    let ret_type: String = chars[type_start..pos].iter().collect();
+    let wgsl_ret = map_type(&ret_type)?;
+
+    // Skip whitespace
+    while pos < n && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+
+    // Read function name
+    let name_start = pos;
+    while pos < n && (chars[pos].is_alphanumeric() || chars[pos] == '_') {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    let fn_name: String = chars[name_start..pos].iter().collect();
+
+    // Skip whitespace, expect '('
+    while pos < n && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    if pos >= n || chars[pos] != '(' {
+        return None;
+    }
+    pos += 1;
+
+    // Parse parameter list until matching ')'
+    let mut params = Vec::new();
+    let mut depth = 1;
+    let mut param_start = pos;
+    while pos < n && depth > 0 {
+        match chars[pos] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let param_str: String = chars[param_start..pos].iter().collect();
+                    if !param_str.trim().is_empty() {
+                        params.push(param_str);
+                    }
+                    pos += 1;
+                    break;
+                }
+            }
+            ',' if depth == 1 => {
+                let param_str: String = chars[param_start..pos].iter().collect();
+                params.push(param_str);
+                param_start = pos + 1;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+
+    // Skip whitespace, expect '{'
+    while pos < n && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    if pos >= n || chars[pos] != '{' {
+        return None;
+    }
+
+    // Convert each parameter from "type name" to "name: wgsl_type"
+    let mut wgsl_params = Vec::new();
+    for param in &params {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        // Handle "const type name" or "in type name" or "out type name" prefixes
+        let cleaned = param
+            .trim_start_matches("const ")
+            .trim_start_matches("in ")
+            .trim_start_matches("out ")
+            .trim_start_matches("inout ");
+        let parts: Vec<&str> = cleaned.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let ptype = parts[0];
+            let pname = parts[1..].join("_");
+            if let Some(wtype) = map_type(ptype) {
+                wgsl_params.push(format!("{pname}: {wtype}"));
+            } else {
+                // Unknown type — keep as-is (will likely fail naga validation)
+                wgsl_params.push(cleaned.to_string());
+            }
+        } else if parts.len() == 1 {
+            // Just a type with no name (e.g., "void")
+            if parts[0] != "void" {
+                wgsl_params.push(parts[0].to_string());
+            }
+        }
+    }
+
+    // Build the WGSL signature
+    let mut sig = String::new();
+    sig.push_str(&indent);
+    sig.push_str("fn ");
+    sig.push_str(&fn_name);
+    sig.push('(');
+    sig.push_str(&wgsl_params.join(", "));
+    sig.push(')');
+    if !wgsl_ret.is_empty() {
+        sig.push_str(" -> ");
+        sig.push_str(wgsl_ret);
+    }
+    sig.push_str(" {");
+
+    Some((pos + 1, sig))
 }
 
 /// Transpile a GLSL expression/body to WGSL.
@@ -328,7 +509,7 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
     while i < n {
         let tok = &tokens[i];
 
-        if matches!(tok, Token::Whitespace | Token::Comment(_) | Token::Preprocessor(_)) {
+        if matches!(tok, Token::Whitespace(_) | Token::Comment(_) | Token::Preprocessor(_)) {
             out.push(tok.clone());
             i += 1;
             continue;
@@ -350,12 +531,12 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
                 {
                     if let Some(wgsl_ty) = map_type(ty_name) {
                         out.push(Token::Ident("const".into()));
-                        out.push(Token::Whitespace);
+                        out.push(Token::Whitespace(" ".into()));
                         out.push(Token::Ident(const_name.clone()));
                         out.push(Token::Punct(':'));
-                        out.push(Token::Whitespace);
+                        out.push(Token::Whitespace(" ".into()));
                         out.push(Token::Ident(wgsl_ty.into()));
-                        i = ni + 1; // skip past const, type, name
+                        i = ni + 1;
                         continue;
                     }
                 }
@@ -365,7 +546,7 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
             continue;
         }
 
-        // --- Priority 2: variable declarations (type ident followed by ident + = or ;) ---
+        // --- Priority 2: variable declarations ---
         if let Some(wgsl_ty) = map_type(name) {
             let next1_idx = next_non_ws_idx(tokens, i + 1);
             let next2_idx = next1_idx.and_then(|n1| next_non_ws_idx(tokens, n1 + 1));
@@ -386,10 +567,7 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
                 _ => false,
             };
 
-            // Make sure this is NOT a constructor (type followed directly by `(`)
             let is_constructor = matches!(next1, Some(Token::Punct('(')));
-
-            // Make sure this is NOT a function definition (type ident followed by ident + `(`)
             let is_fn_def = matches!(
                 (next1, next2),
                 (Some(Token::Ident(_)), Some(Token::Punct('(')))
@@ -398,17 +576,17 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
             if is_var_decl && !is_constructor && !is_fn_def {
                 if let (Some(Token::Ident(var_name)), Some(n1_idx)) = (next1, next1_idx) {
                     out.push(Token::Ident("var".into()));
-                    out.push(Token::Whitespace);
+                    out.push(Token::Whitespace(" ".into()));
                     out.push(Token::Ident(var_name.clone()));
                     out.push(Token::Punct(':'));
-                    out.push(Token::Whitespace);
+                    out.push(Token::Whitespace(" ".into()));
                     out.push(Token::Ident(wgsl_ty.into()));
-                    i = n1_idx + 1; // skip past type and var name
+                    i = n1_idx + 1;
                     continue;
                 }
             }
 
-            // --- Priority 3: constructors (type followed by `(`) ---
+            // --- Priority 3: constructors ---
             if is_constructor {
                 out.push(Token::Ident(wgsl_ty.into()));
                 i += 1;
@@ -423,13 +601,15 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
                     | Some(Token::Punct(';'))
             ) || matches!(prev, Some(Token::Operator(op)) if op == "->");
 
-            if is_type_position {
+            // Skip if already a WGSL generic type (followed by `<`)
+            let already_generic = matches!(next1, Some(Token::Punct('<')));
+
+            if is_type_position && !already_generic {
                 out.push(Token::Ident(wgsl_ty.into()));
                 i += 1;
                 continue;
             }
 
-            // Function return type: `vec3 foo(...)` — emit mapped type
             if matches!(next1, Some(Token::Ident(_))) && matches!(next2, Some(Token::Punct('('))) {
                 out.push(Token::Ident(wgsl_ty.into()));
                 i += 1;
@@ -456,7 +636,6 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
             }
         }
 
-        // Default: pass through
         out.push(tok.clone());
         i += 1;
     }
@@ -465,6 +644,7 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
 }
 
 /// Find the first top-level comma in a string (not inside parens).
+/// P0.2 fix: uses `char_indices` for UTF-8 safe iteration.
 fn find_top_level_comma(s: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, c) in s.char_indices() {
@@ -478,8 +658,11 @@ fn find_top_level_comma(s: &str) -> Option<usize> {
     None
 }
 
-/// Expand `bp_mod(x, y)` calls to `(x - y * floor(x / y))` in the source.
-/// Iterates to a fixpoint so nested `bp_mod(bp_mod(a, b), c)` calls fully expand.
+/// Expand `bp_mod(x, y)` calls to `((x) - (y) * floor((x) / (y)))` in the source.
+///
+/// P0.2 fix: UTF-8 safe — uses `char_indices` and `is_char_boundary` instead of
+/// raw byte indexing. P1.5 fix: parenthesizes arguments, caps output at 512 KiB,
+/// skips `//` and `/* */` comments during scanning.
 pub fn expand_mod_calls(wgsl_source: &str) -> String {
     let mut current = wgsl_source.to_string();
     for _ in 0..MAX_TRANSLATION_PASSES {
@@ -490,53 +673,95 @@ pub fn expand_mod_calls(wgsl_source: &str) -> String {
         if next == current {
             break;
         }
+        if next.len() > MAX_EXPANDED_OUTPUT_BYTES {
+            // P1.5: prevent exponential blowup DoS — stop expanding
+            break;
+        }
         current = next;
     }
     current
 }
 
-/// Single pass expanding the leftmost `bp_mod(` call.
+/// Single pass expanding the leftmost `bp_mod(` call outside comments.
+///
+/// P0.2 fix: UTF-8 safe byte scanning with `is_char_boundary` checks.
+/// P1.5 fix: skips comments, parenthesizes arguments.
 fn expand_mod_pass(wgsl_source: &str) -> String {
     let mut result = String::with_capacity(wgsl_source.len());
-    let bytes = wgsl_source.as_bytes();
     let mut i = 0;
+    let len = wgsl_source.len();
     let needle = "bp_mod(";
 
-    while i < bytes.len() {
+    while i < len {
+        // P1.5: skip line comments
+        if wgsl_source[i..].starts_with("//") {
+            let end = wgsl_source[i..]
+                .find('\n')
+                .map_or(len, |p| i + p);
+            result.push_str(&wgsl_source[i..end]);
+            i = end;
+            continue;
+        }
+
+        // P1.5: skip block comments
+        if wgsl_source[i..].starts_with("/*") {
+            let end = wgsl_source[i + 2..]
+                .find("*/")
+                .map_or(len, |p| i + 2 + p + 2);
+            result.push_str(&wgsl_source[i..end]);
+            i = end;
+            continue;
+        }
+
+        // P0.2: ensure char boundary before slicing
+        if !wgsl_source.is_char_boundary(i) {
+            let ch = wgsl_source[i..].chars().next().unwrap_or('\0');
+            result.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
         if wgsl_source[i..].starts_with(needle) {
             let start = i + needle.len();
             let mut depth = 1usize;
             let mut j = start;
-            let src_bytes = wgsl_source.as_bytes();
-            while j < src_bytes.len() && depth > 0 {
-                match src_bytes[j] {
+            while j < len && depth > 0 {
+                if !wgsl_source.is_char_boundary(j) {
+                    j += 1;
+                    continue;
+                }
+                match wgsl_source.as_bytes()[j] {
                     b'(' => depth += 1,
                     b')' => depth -= 1,
                     _ => {}
                 }
                 j += 1;
             }
-            if depth == 0 {
+            if depth == 0 && wgsl_source.is_char_boundary(j) {
                 let inner = &wgsl_source[start..j - 1];
                 if let Some(comma_pos) = find_top_level_comma(inner) {
                     let arg1 = inner[..comma_pos].trim();
                     let arg2 = inner[comma_pos + 1..].trim();
-                    result.push('(');
+                    // P1.5: parenthesize arguments for safety
+                    result.push_str("((");
                     result.push_str(arg1);
-                    result.push_str(" - ");
+                    result.push_str(") - (");
                     result.push_str(arg2);
-                    result.push_str(" * floor(");
+                    result.push_str(") * floor((");
                     result.push_str(arg1);
-                    result.push_str(" / ");
+                    result.push_str(") / (");
                     result.push_str(arg2);
-                    result.push_str("))");
+                    result.push_str(")))");
                     i = j;
                     continue;
                 }
             }
         }
-        result.push(bytes[i] as char);
-        i += 1;
+
+        // P0.2: push char-by-char for UTF-8 safety
+        let ch = wgsl_source[i..].chars().next().unwrap_or('\0');
+        result.push(ch);
+        i += ch.len_utf8();
     }
     result
 }
@@ -594,14 +819,71 @@ mod tests {
     fn expand_mod_simple() {
         let input = "var x = bp_mod(a, b);";
         let output = expand_mod_calls(input);
-        assert!(output.contains("a - b * floor(a / b)"));
+        assert!(output.contains("(a) - (b) * floor((a) / (b))"), "got: {output}");
     }
 
     #[test]
     fn expand_mod_nested() {
         let input = "var x = bp_mod(bp_mod(a, b), c);";
         let output = expand_mod_calls(input);
-        assert!(!output.contains("bp_mod"));
+        assert!(!output.contains("bp_mod"), "got: {output}");
+    }
+
+    // P0.2 regression: UTF-8 in comments must not panic
+    #[test]
+    fn expand_mod_utf8_comment() {
+        let input = "// привет\nbp_mod(a, b)";
+        let output = expand_mod_calls(input);
+        assert!(output.contains("привет"), "UTF-8 comment preserved: {output}");
+        assert!(!output.contains("bp_mod("), "bp_mod expanded: {output}");
+    }
+
+    // P0.2 regression: UTF-8 before bp_mod must not panic
+    #[test]
+    fn expand_mod_utf8_prefix() {
+        let input = "// €€€\nvar x = bp_mod(a, b);";
+        let output = expand_mod_calls(input);
+        assert!(output.contains("€€€"), "UTF-8 preserved: {output}");
+        assert!(!output.contains("bp_mod("), "bp_mod expanded: {output}");
+    }
+
+    // P1.5 regression: bp_mod inside comments must NOT be expanded
+    #[test]
+    fn expand_mod_skips_line_comment() {
+        let input = "// bp_mod(x, y) is a comment\nvar a = bp_mod(1.0, 2.0);";
+        let output = expand_mod_calls(input);
+        assert!(output.contains("// bp_mod(x, y) is a comment"), "comment preserved: {output}");
+        assert!(!output.contains("bp_mod(1.0"), "real bp_mod expanded: {output}");
+    }
+
+    #[test]
+    fn expand_mod_skips_block_comment() {
+        let input = "/* bp_mod(x, y) */ var a = bp_mod(1.0, 2.0);";
+        let output = expand_mod_calls(input);
+        assert!(output.contains("/* bp_mod(x, y) */"), "block comment preserved: {output}");
+        assert!(!output.contains("bp_mod(1.0"), "real bp_mod expanded: {output}");
+    }
+
+    // P1.5 regression: arguments are parenthesized
+    #[test]
+    fn expand_mod_parenthesized_args() {
+        let input = "bp_mod(a + b, c * d)";
+        let output = expand_mod_calls(input);
+        assert!(
+            output.contains("((a + b) - (c * d) * floor((a + b) / (c * d)))"),
+            "got: {output}"
+        );
+    }
+
+    // P1.4 regression: newline after // comment is preserved
+    #[test]
+    fn tokenize_preserves_newline_after_line_comment() {
+        let tokens = tokenize("// comment\nfloat x = 1.0;").unwrap();
+        let rendered = render(&tokens);
+        assert!(
+            rendered.contains("// comment\n") || rendered.contains("// comment \n"),
+            "newline preserved: {rendered:?}"
+        );
     }
 
     #[test]

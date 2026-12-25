@@ -29,30 +29,66 @@ All Windows native files are split to `<= 350` LOC each, link only inbox Windows
 All shader translation is performed by **naga** inside `crates/bp-core` and `crates/bp-importers`:
 
 - **Input**: WGSL source (built-in shaders, community shaders, or converted ISF/Shadertoy imports).
-- **Validation**: `naga::front::wgsl::parse_str` + `naga::valid::Validator` with all capabilities.
-- **macOS output**: `naga::back::msl::write_string` -> MSL 2.0+ compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` bound at `[[buffer(1)]]`.
-- **Windows output**: `naga::back::hlsl::Writer` with `ShaderModel::V5_0` -> HLSL SM 5.0. `cbuffer Frame : register(b0)` (32 bytes), `cbuffer Params : register(b1)`. Entry point `fs_main` -> `ps_5_0`.
+- **Validation**: `naga::front::wgsl::parse_str` + `naga::valid::Validator` with `Capabilities::empty()` (minimal capability set).
+- **macOS output**: `naga::back::msl::write_string` -> MSL 2.0+ compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (16 bytes) bound at `[[buffer(1)]]`.
+- **Windows output**: `naga::back::hlsl::Writer` with `ShaderModel::V5_0` -> HLSL SM 5.0. `cbuffer Frame : register(b0)` (32 bytes), `cbuffer Params : register(b1)` (16 bytes). Entry points `shader_vs` -> `vs_5_0`, `shader_fs` -> `ps_5_0`.
 
-### Standard `Frame` Uniform (32 bytes)
+### Canonical `Frame` Uniform (32 bytes, ADR-0006)
+
+Matches `host/native/{macos,windows}/bp_*_internal.h` (`BpShaderFrame`) and `crates/bp-core/src/shader.rs`:
 
 ```wgsl
 struct Frame {
     resolution: vec2<f32>,  // offset 0
     time: f32,              // offset 8
-    dt: f32,                // offset 12
-    mouse: vec2<f32>,       // offset 16
-    speed: f32,             // offset 24
+    dpr: f32,               // offset 12 (device pixel ratio)
+    pointer: vec2<f32>,     // offset 16 (normalized pointer position)
+    seed: f32,              // offset 24 (per-shader random seed)
     pad: f32,               // offset 28
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
 ```
 
+### Canonical `Params` Uniform (16 bytes)
+
+```wgsl
+struct Params {
+    speed: f32,       // animation speed multiplier
+    intensity: f32,   // effect intensity (0.0..2.5)
+    scale: f32,       // zoom/scale factor (>= 0.25)
+    hue_shift: f32,   // hue rotation (-1.0..1.0)
+};
+@group(0) @binding(1) var<uniform> params: Params;
+```
+
+### Canonical Entry Points
+
+Every shader (built-in, community, imported) exposes both:
+
+```wgsl
+@vertex
+fn shader_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy / max(frame.resolution, vec2<f32>(1.0, 1.0));
+    let t = frame.time * max(params.speed, 0.0) + frame.seed;
+    return vec4<f32>(shade(uv, t), 1.0);
+}
+```
+
+The vertex entry point generates a fullscreen triangle (3 vertices, no vertex buffer). ISF/Shadertoy imports apply a Y-flip (`frame.resolution.y - pos.y`) to match their bottom-left origin convention.
+
 ### `crates/bp-importers/` — ISF & Shadertoy Converters
 
-- **ISF (`.fs`)**: Parses `/*{ ... }*/` JSON metadata (`INPUTS` with `float`/`bool`/`color`/`point2D` types), extracts `void main()` body, replaces `TIME`->`frame.time`, `RENDERSIZE`->`frame.resolution`, `isf_FragNormCoord`->normalized uv, `gl_FragColor`->`frag_color`. Single-pass only; image/audio inputs rejected. Validates output through naga.
-- **Shadertoy (`mainImage`)**: Extracts `mainImage(out vec4 fragColor, in vec2 fragCoord)` body, replaces `iTime`->`frame.time`, `iResolution`->`frame.resolution`, `iFrame`->`u32(frame.time * 60.0)`, `iMouse`->`frame.mouse`. Rejects `iChannel*` texture inputs, `mainVR`/`mainCubemap`/`mainSound`. User-supplied local files only — ZERO bundled `CC BY-NC-SA` shaders.
-- **GLSL -> WGSL transpiler**: Handles `float`/`int`/`bool`/`vec2/3/4`/`ivec2/3/4`/`mat2/3/4` types, constructors, `mod`->`(x - y * floor(x/y))`, `atan(y,x)`->`atan2(y,x)`, variable declarations (`float x = 1.0` -> `var x: f32 = 1.0`), `const` declarations, and common built-ins (`mix`, `fract`, `floor`, `sin`, `cos`, `pow`, `sqrt`, `clamp`, `step`, `smoothstep`, `length`, `dot`, `cross`, `normalize`, etc.).
-- **Strict budgets**: `<= 512 KiB` shader source, `<= 64` nesting depth, `<= 128` identifier length, `<= 16` ISF inputs.
+- **ISF (`.fs`)**: Parses `/*{ ... }*/` JSON metadata (`INPUTS` with `float`/`bool`/`color`/`point2D` types), extracts `void main()` body, replaces `TIME`->`frame.time`, `RENDERSIZE`->`frame.resolution`, `isf_FragNormCoord`->normalized uv (with Y-flip), `gl_FragColor`->`frag_color`. ISF `INPUTS` become fields in a generated `Params` struct; `bool`/`event` map to `f32` (WGSL forbids `bool` in uniforms) with `>= 0.5` comparison at usage site; `color` maps to `vec4<f32>`. Top-level helper functions outside `void main()` are preserved. Single-pass only; image/audio inputs rejected. Validates output through naga with `Capabilities::empty()`.
+- **Shadertoy (`mainImage`)**: Extracts `mainImage(out vec4 fragColor, in vec2 fragCoord)` body, replaces `iTime`->`frame.time`, `iResolution`->`frame.resolution`, `iFrame`->`u32(frame.time * 60.0)`, `iMouse`->`frame.pointer`. Applies Y-flip for bottom-left origin. Top-level helper functions outside `mainImage` are preserved. Rejects `iChannel*` texture inputs, `mainVR`/`mainCubemap`/`mainSound`. User-supplied local files only — ZERO bundled `CC BY-NC-SA` shaders.
+- **GLSL -> WGSL transpiler**: Handles `float`/`int`/`bool`/`vec2/3/4`/`ivec2/3/4`/`mat2/3/4` types, constructors, function signatures (`float foo(vec2 p) {` -> `fn foo(p: vec2<f32>) -> f32 {`), `mod`->`((x) - (y) * floor((x) / (y)))` (parenthesized, 512 KiB output cap, skips comments), `atan(y,x)`->`atan2(y,x)`, variable declarations (`float x = 1.0` -> `var x: f32 = 1.0`), `const` declarations, and common built-ins (`mix`, `fract`, `floor`, `sin`, `cos`, `pow`, `sqrt`, `clamp`, `step`, `smoothstep`, `length`, `dot`, `cross`, `normalize`, etc.). UTF-8 safe (char-boundary-aware). Preserves newlines after `//` comments.
+- **Strict budgets**: `<= 512 KiB` shader source, `<= 64` nesting depth, `<= 128` identifier length, `<= 16` ISF inputs, `<= 512 KiB` mod-expansion output.
 
 ### Retro Palette Importer (ADR-0004)
 

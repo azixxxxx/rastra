@@ -64,12 +64,13 @@ fn detect_format(filename: &str) -> Result<PaletteFormat> {
 }
 
 /// Parse a hex string like `RRGGBB` or `#RRGGBB` into `[u8; 3]`.
+/// P0.2 fix: ASCII-only check before byte slicing prevents UTF-8 panics.
 fn parse_hex_color(s: &str, line: usize) -> Result<[u8; 3]> {
     let trimmed = s.trim().trim_start_matches('#');
-    if trimmed.len() != 6 {
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
         return Err(ImportError::PaletteEntryInvalid {
             line,
-            detail: format!("expected 6 hex digits, got {trimmed:?}"),
+            detail: format!("expected 6 ASCII hex digits, got {trimmed:?}"),
         });
     }
     let r = u8::from_str_radix(&trimmed[0..2], 16).map_err(|_| ImportError::PaletteEntryInvalid {
@@ -105,8 +106,12 @@ fn parse_hex_palette(content: &str, name: &str) -> Result<Palette> {
         if trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('#') && trimmed.len() > 1 && !trimmed[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-            continue;
+        // P0.2 fix: char-boundary-safe check for '#' comment lines
+        if trimmed.starts_with('#') {
+            let after_hash = trimmed.chars().skip(1).collect::<String>();
+            if !after_hash.is_empty() && !after_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
         }
 
         let color = parse_hex_color(trimmed, line_num)?;
@@ -173,7 +178,8 @@ fn parse_gpl_palette(content: &str, name: &str) -> Result<Palette> {
         }
 
         // Color line: "R G B\tName" or "R G B    Name"
-        let parts: Vec<&str> = trimmed.splitn(4, |c: char| c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+        // P1.7 fix: use split_whitespace() for clean parsing of varying whitespace
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() < 3 {
             return Err(ImportError::PaletteEntryInvalid {
                 line: line_num,
@@ -625,5 +631,45 @@ mod tests {
         };
         assert_eq!(pal.len(), 2);
         assert!(!pal.is_empty());
+    }
+
+    // P0.2 regression: UTF-8 in .hex file must not panic
+    #[test]
+    fn import_palette_utf8_hex_no_panic() {
+        let data = "€abc\nFF0000\n00FF00\n".as_bytes();
+        let result = import_palette(data, "x.hex");
+        // Should either parse the valid lines or return a clean error, never panic
+        match result {
+            Ok(pal) => assert!(pal.len() >= 2, "parsed valid colors: {:?}", pal.colors),
+            Err(ImportError::PaletteEntryInvalid { .. }) => {} // clean error is fine
+            Err(e) => panic!("unexpected error type: {e}"),
+        }
+    }
+
+    // P0.2 regression: UTF-8 hex color value must not panic
+    #[test]
+    fn parse_hex_color_utf8_no_panic() {
+        let result = parse_hex_color("€FFFFF", 1);
+        assert!(result.is_err(), "UTF-8 hex should error cleanly");
+    }
+
+    // P1.7 regression: GIMP .gpl with multiple spaces between channels
+    #[test]
+    fn parse_gpl_multiple_spaces() {
+        let content = "GIMP Palette\nName: Spaced\n255   0   0\n0   255   0\n";
+        let pal = parse_gpl_palette(content, "test").unwrap();
+        assert_eq!(pal.len(), 2);
+        assert_eq!(pal.colors[0], [255, 0, 0]);
+        assert_eq!(pal.colors[1], [0, 255, 0]);
+    }
+
+    // P1.7 regression: GIMP .gpl with tabs and mixed whitespace
+    #[test]
+    fn parse_gpl_mixed_whitespace() {
+        let content = "GIMP Palette\n255\t0\t0\tRed\n0\t255\t0\tGreen\n";
+        let pal = parse_gpl_palette(content, "test").unwrap();
+        assert_eq!(pal.len(), 2);
+        assert_eq!(pal.colors[0], [255, 0, 0]);
+        assert_eq!(pal.colors[1], [0, 255, 0]);
     }
 }

@@ -1,59 +1,59 @@
 // orbital_arc_sweep.wgsl — Orbital mechanics theme
 // Sweeping orbital arcs with trailing light trails.
-// Precise elliptical orbits with calm rotational motion.
+// MITNC-1.0 — Bloodpaper Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,
     time: f32,
-    dt: f32,
-    mouse: vec2<f32>,
-    speed: f32,
+    dpr: f32,
+    pointer: vec2<f32>,
+    seed: f32,
     pad: f32,
 };
 
+struct Params {
+    speed: f32,
+    intensity: f32,
+    scale: f32,
+    hue_shift: f32,
+};
+
 @group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> params: Params;
 
-@fragment
-fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let uv = position.xy / frame.resolution;
-    let aspect = frame.resolution.x / frame.resolution.y;
-    let t = frame.time * 0.25 * frame.speed;
+fn shade(uv: vec2<f32>, t: f32) -> vec3<f32> {
+    let res = max(frame.resolution, vec2<f32>(1.0, 1.0));
+    let aspect = res.x / res.y;
+    let sc = max(params.scale, 0.25);
+    let inten = clamp(params.intensity, 0.0, 2.5);
 
-    // Deep space slate ground
     var col = vec3<f32>(0.10, 0.11, 0.14);
 
-    let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
+    let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5) * sc;
 
-    // Three orbital arcs at different radii and speeds
     for (var i: i32 = 0; i < 3; i++) {
         let fi = f32(i);
-        let radius = 0.15 + fi * 0.12;
+        let radius = (0.15 + fi * 0.12) * sc;
         let speed = 0.5 + fi * 0.3;
-        let angle_offset = fi * 2.094; // 120 degrees apart
+        let angle_offset = fi * 2.094;
 
         let d = length(p);
         let angle = atan2(p.y, p.x);
 
-        // Orbital ring
-        let ring = smoothstep(0.003, 0.0, abs(d - radius));
+        let ring = 1.0 - smoothstep(0.0, 0.003, abs(d - radius));
 
-        // Sweeping arc: bright segment rotating around the ring
         let sweep_angle = t * speed + angle_offset;
         var angle_diff = angle - sweep_angle;
-        // Normalize to [-PI, PI]
         angle_diff = atan2(sin(angle_diff), cos(angle_diff));
-        let arc = smoothstep(0.8, 0.0, abs(angle_diff)) * ring;
+        let arc = (1.0 - smoothstep(0.0, 0.8, abs(angle_diff))) * ring;
 
-        // Trail: fading tail behind the sweep
         let trail_angle = angle_diff + 0.5;
-        let trail = smoothstep(1.2, 0.0, abs(trail_angle)) * ring * 0.4;
+        let trail = (1.0 - smoothstep(0.0, 1.2, abs(trail_angle))) * ring * 0.4;
 
-        // Orbital body: bright dot at the sweep position
         let body_pos = vec2<f32>(cos(sweep_angle), sin(sweep_angle)) * radius;
         let body_d = length(p - body_pos);
-        let body = smoothstep(0.02, 0.0, body_d);
+        let body = 1.0 - smoothstep(0.0, 0.02, body_d);
 
-        // Color per orbit: cool slate, warm sand, muted teal
         var orbit_col: vec3<f32>;
         if i == 0 {
             orbit_col = vec3<f32>(0.55, 0.62, 0.72);
@@ -63,13 +63,26 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             orbit_col = vec3<f32>(0.45, 0.65, 0.62);
         }
 
-        col = col + orbit_col * (ring * 0.15 + arc * 0.6 + trail * 0.3 + body * 0.9);
+        col = col + orbit_col * (ring * 0.15 + arc * 0.6 + trail * 0.3 + body * 0.9) * inten;
     }
 
-    // Central mass: soft radial gradient
     let center_d = length(p);
-    let center_glow = smoothstep(0.08, 0.0, center_d) * 0.3;
+    let center_glow = (1.0 - smoothstep(0.0, 0.08, center_d)) * 0.3;
     col = col + vec3<f32>(0.9, 0.85, 0.75) * center_glow;
 
-    return vec4<f32>(col, 1.0);
+    return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@vertex
+fn shader_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy / max(frame.resolution, vec2<f32>(1.0, 1.0));
+    let t = frame.time * max(params.speed, 0.0) + frame.seed;
+    return vec4<f32>(shade(uv, t), 1.0);
 }
