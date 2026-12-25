@@ -3,6 +3,7 @@
 
 BpErr bp_mac_metal_snapshot(BpMetalRenderer *renderer, NSString *display_id, id<MTLTexture> destination) {
     if (!renderer || !display_id || !destination) return BP_ERR_INVALID_ARG;
+    if ((destination.usage & MTLTextureUsageRenderTarget) == 0) return BP_ERR_INVALID_ARG;
     for (BpMetalTarget *target in renderer.targets) {
         if (![target.displayId isEqualToString:display_id]) continue;
         if (!target.queue || destination.device != target.queue.device) return BP_ERR_DEVICE_LOST;

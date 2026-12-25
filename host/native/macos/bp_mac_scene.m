@@ -211,10 +211,13 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
         layer.color = (BpSceneColor){ fmaxf(0.0f, fminf(1.0f, cr)), fmaxf(0.0f, fminf(1.0f, cg)), fmaxf(0.0f, fminf(1.0f, cb)), 1.0f };
         [scene.layers addObject:layer];
     }
-    scene.staticFrame = !scene.parallaxEnabled;
-    for (BpMacSceneLayer *layer in scene.layers) {
-        if (layer.parallaxX != 0.0f || layer.parallaxY != 0.0f) scene.staticFrame = NO;
+    BOOL animated = NO;
+    if (scene.parallaxEnabled && scene.parallaxAmount != 0.0f) {
+        for (BpMacSceneLayer *layer in scene.layers) {
+            if (layer.parallaxX != 0.0f || layer.parallaxY != 0.0f) { animated = YES; break; }
+        }
     }
+    scene.staticFrame = !animated;
     if (out) *out = scene;
     return BP_OK;
 }
@@ -303,7 +306,7 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
         bp_mac_scene_encode_with_base(self.scene, cmd, drawable.texture, &base, self.fxState, (float)CACurrentMediaTime(), (float)self.metalLayer.contentsScale);
         self.baseTexture = base;
         [cmd presentDrawable:drawable]; [cmd commit];
-        if (self.oneShot) { self.rendered = YES; [timer invalidate]; }
+        if (self.oneShot) { self.rendered = YES; [timer invalidate]; self.displayLink = nil; }
     }
 }
 - (void)requestRedraw {

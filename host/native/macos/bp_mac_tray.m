@@ -49,6 +49,8 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
 }
 - (void)openWallpaper:(id)sender {
     (void)sender;
+    if (![NSThread isMainThread]) return;
+    [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.title = @"Open Bloodpaper Wallpaper";
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
@@ -88,9 +90,9 @@ void bp_mac_tray_shutdown(void) {
 }
 
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
+    if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
     g_bp_staged_tray = enabled ? 1 : 0;
     if (!g_bp_app_ready) return BP_OK;
-    if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
     if (enabled && !g_bp_status_item) {
         g_bp_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
         g_bp_status_item.button.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:@"Bloodpaper"];
@@ -145,34 +147,47 @@ static bool bp_tray_extensions_valid(const char *csv) {
 BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv, char *out_path, size_t out_cap) {
     if (out_path && out_cap > 0) out_path[0] = '\0';
     if (!out_path || out_cap == 0 || !bp_tray_extensions_valid(extensions_csv)) return BP_ERR_INVALID_ARG;
+    NSString *decodedTitle = title ? [NSString stringWithUTF8String:title] : @"Open Wallpaper";
+    if (!decodedTitle) return BP_ERR_INVALID_ARG;
     if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = title ? [NSString stringWithUTF8String:title] : @"Open Wallpaper";
-    panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
-    if (extensions_csv && extensions_csv[0]) {
-        panel.allowedContentTypes = bp_tray_types([NSString stringWithUTF8String:extensions_csv]);
-        if (panel.allowedContentTypes.count == 0) return BP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = decodedTitle;
+        panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
+        if (extensions_csv && extensions_csv[0]) {
+            panel.allowedContentTypes = bp_tray_types([NSString stringWithUTF8String:extensions_csv]);
+            if (panel.allowedContentTypes.count == 0) return BP_ERR_INVALID_ARG;
+        }
+        if ([panel runModal] != NSModalResponseOK) return BP_ERR_CANCELLED;
+        if (!panel.URL) return BP_ERR_NOT_FOUND;
+        const char *path = panel.URL.path.fileSystemRepresentation;
+        if (!path) return BP_ERR_IO;
+        size_t length = strlen(path);
+        if (length >= out_cap) return BP_ERR_TOO_LARGE;
+        memcpy(out_path, path, length + 1u);
+        return BP_OK;
     }
-    if ([panel runModal] != NSModalResponseOK) return BP_ERR_CANCELLED;
-    if (!panel.URL) return BP_ERR_NOT_FOUND;
-    const char *path = panel.URL.path.fileSystemRepresentation;
-    if (!path) return BP_ERR_IO;
-    size_t length = strlen(path);
-    if (length >= out_cap) return BP_ERR_TOO_LARGE;
-    memcpy(out_path, path, length + 1u);
-    return BP_OK;
 }
 
 void bp_host_haptic_tick(void) {
     if (![NSThread isMainThread]) return;
-    [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric
-        performanceTime:NSHapticFeedbackPerformanceTimeDefault];
+    @autoreleasepool {
+        [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric
+            performanceTime:NSHapticFeedbackPerformanceTimeDefault];
+    }
 }
 
 int32_t bp_host_prefers_reduced_motion(void) {
-    CFBooleanRef value = CFPreferencesCopyValue(CFSTR("ReduceMotion"), CFSTR("com.apple.Accessibility"),
-        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    BOOL reduced = value && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
-    if (value) CFRelease(value);
-    return reduced ? 1 : 0;
+    @autoreleasepool {
+        CFTypeRef value = CFPreferencesCopyValue(CFSTR("ReduceMotionEnabled"), CFSTR("com.apple.Accessibility"),
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        BOOL reduced = NO;
+        if (value && CFGetTypeID(value) == CFBooleanGetTypeID()) reduced = CFBooleanGetValue(value);
+        else if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int flag = 0;
+            if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &flag)) reduced = flag != 0;
+        }
+        if (value) CFRelease(value);
+        return reduced ? 1 : 0;
+    }
 }

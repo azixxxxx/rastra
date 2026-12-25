@@ -99,6 +99,12 @@ static int32_t bp_mac_parse_scale_mode(NSString *s) {
     if ([low isEqualToString:@"stretch"]) return BP_SCALE_STRETCH;
     return BP_SCALE_FILL;
 }
+static NSString *bp_mac_validated_web_props(NSString *props) {
+    if ([props lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536u) return nil;
+    NSData *pd = [props dataUsingEncoding:NSUTF8StringEncoding];
+    id parsed = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:NULL] : nil;
+    return [parsed isKindOfClass:[NSDictionary class]] ? props : nil;
+}
 static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
     BOOL previousTray = bp_mac_tray_should_enable() != 0;
     uint32_t previousKind = 0, previousMs = 0, previousFlywheel = 0;
@@ -127,6 +133,13 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     BpErr fxErr = bp_mac_parse_fx_request(req, nil, &fxSource, &fxParams);
     if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
     if (fxSource && fxSource.length == 0) fxSource = nil;
+    id props = req[@"props"];
+    if (!props || props == [NSNull null]) props = req[@"params"];
+    NSString *validatedProps = nil;
+    if ([props isKindOfClass:[NSString class]]) {
+        validatedProps = bp_mac_validated_web_props(props);
+        if (!validatedProps) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
+    }
     BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
     if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     NSString *prevTarget = state.activeTarget;
@@ -157,10 +170,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     if ([req[@"muted"] isKindOfClass:[NSNumber class]]) state.muted = [req[@"muted"] boolValue];
     if ([req[@"pause_fs"] isKindOfClass:[NSNumber class]]) state.pauseFs = [req[@"pause_fs"] boolValue];
     if ([req[@"pause_bat"] isKindOfClass:[NSNumber class]]) state.pauseBat = [req[@"pause_bat"] boolValue];
-    id props = req[@"props"];
-    if (!props || props == [NSNull null]) props = req[@"params"];
-    if ([props isKindOfClass:[NSString class]]) {
-        state.activeWebProps = props;
+    if (validatedProps) {
+        state.activeWebProps = validatedProps;
     } else if ([props isKindOfClass:[NSDictionary class]]) {
         NSData *pd = [NSJSONSerialization dataWithJSONObject:props options:0 error:NULL];
         state.activeWebProps = pd ? [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding] : @"{}";
@@ -209,12 +220,8 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
     if (fxSource && fxSource.length == 0) fxSource = nil;
     NSString *validatedProps = nil;
     if ([req[@"params"] isKindOfClass:[NSString class]]) {
-        NSString *props = req[@"params"];
-        if ([props lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536u) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props exceed 65536 bytes");
-        NSData *pd = [props dataUsingEncoding:NSUTF8StringEncoding];
-        id parsed = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:NULL] : nil;
-        if (![parsed isKindOfClass:[NSDictionary class]]) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
-        validatedProps = props;
+        validatedProps = bp_mac_validated_web_props(req[@"params"]);
+        if (!validatedProps) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
     }
     BOOL previousTray = bp_mac_tray_should_enable() != 0;
     uint32_t previousKind = 0, previousMs = 0, previousFlywheel = 0;
@@ -275,7 +282,7 @@ NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
     NSDictionary *req = (NSDictionary *)obj;
     id reqId = req[@"id"] ?: @0;
     NSNumber *ver = [req[@"v"] isKindOfClass:[NSNumber class]] ? req[@"v"] : nil;
-    if (!ver || ver.intValue != 1) {
+    if (!ver || CFGetTypeID((__bridge CFTypeRef)ver) == CFBooleanGetTypeID() || [ver doubleValue] != 1.0) {
         return bp_mac_json_err(reqId, BP_ERR_UNSUPPORTED, @"unsupported protocol version (expected v=1)");
     }
     NSString *cmd = [req[@"cmd"] isKindOfClass:[NSString class]] ? req[@"cmd"] : @"";

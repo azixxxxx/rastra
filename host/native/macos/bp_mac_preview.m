@@ -62,7 +62,8 @@ static id<MTLRenderPipelineState> bp_preview_pipeline(id<MTLDevice> device, NSSt
 
 static BpErr bp_preview_prepare_slot(BpPreviewSlot *slot, id<MTLDevice> device, uint32_t width, uint32_t height) {
     if (slot->surface && slot->width == width && slot->height == height && slot->surfaceTexture && slot->privateTarget
-        && slot->surfaceTexture.device == device && slot->privateTarget.device == device) return BP_OK;
+        && slot->surfaceTexture.device == device && slot->privateTarget.device == device
+        && [slot->privateTarget setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty) return BP_OK;
     bp_preview_release_slot(slot);
     NSDictionary *properties = @{
         (__bridge NSString *)kIOSurfaceWidth: @(width),
@@ -192,7 +193,8 @@ BpErr bp_host_decode_scaled_rgba(
     if (out_len) *out_len = 0;
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
-    if (!path || path[0] == '\0' || !max_width || !max_height
+    if (!path || path[0] == '\0' || ![NSString stringWithUTF8String:path]
+        || !max_width || !max_height
         || max_width > BP_HOST_MAX_IMAGE_DIM || max_height > BP_HOST_MAX_IMAGE_DIM
         || (!out_rgba && !out_len && !out_width && !out_height)
         || (out_rgba && (!out_len || !out_width || !out_height))) return BP_ERR_INVALID_ARG;
@@ -243,7 +245,7 @@ BpErr bp_host_decode_scaled_rgba(
         CFRelease(source);
         if (!thumbnail) return BP_ERR_IO;
         size_t row = (size_t)w * 4u;
-        uint8_t *rgba = malloc(bytes);
+        uint8_t *rgba = calloc(bytes, 1u);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGContextRef ctx = (rgba && cs) ? CGBitmapContextCreate(rgba, w, h, 8, row, cs,
             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;

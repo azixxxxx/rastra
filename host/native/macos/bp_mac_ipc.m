@@ -15,9 +15,16 @@
 @property (nonatomic, assign) int fd;
 @property (nonatomic, strong) NSMutableData *buf;
 @property (nonatomic, strong) dispatch_source_t source;
+- (void)closeFD;
 @end
 
 @implementation BpIpcClient
+- (void)closeFD {
+    @synchronized (self) {
+        if (_fd >= 0) close(_fd);
+        _fd = -1;
+    }
+}
 @end
 
 @interface BpIpcServer : NSObject
@@ -25,9 +32,16 @@
 @property (nonatomic, strong) dispatch_source_t acceptSource;
 @property (nonatomic, copy) NSString *socketPath;
 @property (nonatomic, strong) NSMutableSet<BpIpcClient *> *clients;
+- (void)closeListenFD;
 @end
 
 @implementation BpIpcServer
+- (void)closeListenFD {
+    @synchronized (self) {
+        if (_listenFd >= 0) close(_listenFd);
+        _listenFd = -1;
+    }
+}
 @end
 
 static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
@@ -60,7 +74,8 @@ static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
 NSString *bp_mac_default_socket_path(void) {
     uid_t uid = geteuid();
     const char *tmp = getenv("TMPDIR");
-    NSString *base = (tmp && tmp[0] != '\0') ? [NSString stringWithUTF8String:tmp] : @"/tmp";
+    NSString *base = (tmp && tmp[0] != '\0') ? [NSString stringWithUTF8String:tmp] : nil;
+    if (!base.length) base = @"/tmp";
     while (base.length > 1 && [base hasSuffix:@"/"]) {
         base = [base substringToIndex:base.length - 1];
     }
@@ -156,8 +171,8 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
     __weak BpIpcServer *weakServer = server;
     __weak BpIpcClient *weakClient = client;
     dispatch_source_set_cancel_handler(src, ^{
-        close(cfd);
         BpIpcClient *c = weakClient;
+        [c closeFD];
         if (c) {
             c.source = nil;
             [weakServer.clients removeObject:c];
@@ -273,8 +288,8 @@ BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *sta
         DISPATCH_SOURCE_TYPE_READ, (uintptr_t)lfd, 0, dispatch_get_main_queue()
     );
     server.acceptSource = acceptSrc;
-    dispatch_source_set_cancel_handler(acceptSrc, ^{ close(lfd); });
     __weak BpIpcServer *weakServer = server;
+    dispatch_source_set_cancel_handler(acceptSrc, ^{ [weakServer closeListenFD]; });
     dispatch_source_set_event_handler(acceptSrc, ^{
         BpIpcServer *srv = weakServer;
         if (!srv) return;
@@ -306,16 +321,15 @@ BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *sta
 void bp_mac_ipc_server_stop(BpIpcServer *server) {
     if (!server) return;
     for (BpIpcClient *c in [server.clients copy]) {
+        [c closeFD];
         if (c.source) dispatch_source_cancel(c.source);
     }
     [server.clients removeAllObjects];
+    [server closeListenFD];
     if (server.acceptSource) {
         dispatch_source_cancel(server.acceptSource);
         server.acceptSource = nil;
-    } else if (server.listenFd >= 0) {
-        close(server.listenFd);
     }
-    server.listenFd = -1;
     if (server.socketPath.length > 0) {
         struct stat st;
         if (lstat(server.socketPath.UTF8String, &st) == 0 && S_ISSOCK(st.st_mode)) {

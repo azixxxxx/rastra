@@ -110,48 +110,71 @@ static bool bp_http_utf8(const char *text) {
     return value != nil && value.UTF8String != nil;
 }
 
+static bool bp_http_obvious_alternate(const char *text) {
+    if (strlen(text) > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        bool hex = true;
+        for (const char *p = text + 2; *p; p++) {
+            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) { hex = false; break; }
+        }
+        if (hex) return true;
+    }
+    bool numeric = true;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if ((*p < '0' || *p > '9') && *p != '.') { numeric = false; break; }
+    }
+    if (!numeric) return false;
+    const char *part = text;
+    for (;;) {
+        const char *dot = strchr(part, '.');
+        size_t length = dot ? (size_t)(dot - part) : strlen(part);
+        if (length > 1 && part[0] == '0') return true;
+        if (!dot) break;
+        part = dot + 1;
+    }
+    return false;
+}
+
 static bool bp_http_numeric_alternate(const char *text) {
-    if (!text || !*text) return false;
-    bool hex = strstr(text, "0x") != NULL || strstr(text, "0X") != NULL;
-    if (hex) return true;
+    struct in_addr address;
+    if (inet_aton(text, &address) == 1) return true;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
         if ((*p < '0' || *p > '9') && *p != '.') return false;
     }
     return true;
 }
 
+// Literal IP filtering only. DNS resolution and host allowlisting stay in bp-catalog.
 static bool bp_http_host_forbidden(NSString *host) {
     NSString *lower = host.lowercaseString;
     while (lower.length && [lower hasSuffix:@"."]) lower = [lower substringToIndex:lower.length - 1u];
+    if (lower.length == 0) return true;
     if ([lower isEqualToString:@"localhost"] || [lower hasSuffix:@".localhost"]) return true;
     if ([lower containsString:@"%"]) return true;
     NSString *literal = lower.length >= 2 && [lower hasPrefix:@"["] && [lower hasSuffix:@"]"]
         ? [lower substringWithRange:NSMakeRange(1, lower.length - 2u)] : lower;
     const char *text = literal.UTF8String;
-    if (strchr(text, '.')) {
-        char copy[256];
-        if (strlen(text) < sizeof(copy)) {
-            strcpy(copy, text);
-            char *save = NULL;
-            for (char *part = strtok_r(copy, ".", &save); part; part = strtok_r(NULL, ".", &save)) {
-                if (part[0] == '0' && part[1] != '\0') return true;
-            }
-        }
-    }
+    if (bp_http_obvious_alternate(text)) return true;
     struct in_addr ipv4;
     struct in6_addr ipv6;
     if (inet_pton(AF_INET, text, &ipv4) == 1) {
         uint32_t value = ntohl(ipv4.s_addr);
-        if (value == 0 || (value >> 24) == 0 || (value >> 24) == 10 || (value >> 24) == 127) return true;
+        uint32_t first = value >> 24;
+        if (first == 0 || first == 10 || first == 127 || first >= 224) return true;
         if ((value & 0xffc00000u) == 0x64400000u || (value & 0xffff0000u) == 0xa9fe0000u) return true;
         if ((value & 0xfff00000u) == 0xac100000u || (value & 0xffff0000u) == 0xc0a80000u) return true;
-        return value >= 0xe0000000u;
+        if ((value & 0xffffff00u) == 0xc0000000u || (value & 0xffffff00u) == 0xc0000200u) return true;
+        if ((value & 0xffffff00u) == 0xc0586300u || (value & 0xfffe0000u) == 0xc6120000u) return true;
+        if ((value & 0xffffff00u) == 0xc6336400u || (value & 0xffffff00u) == 0xcb007100u) return true;
+        return false;
     }
     if (inet_pton(AF_INET6, text, &ipv6) == 1) {
+        uint16_t firstWord = ((uint16_t)ipv6.s6_addr[0] << 8) | ipv6.s6_addr[1];
         if (IN6_IS_ADDR_UNSPECIFIED(&ipv6) || IN6_IS_ADDR_LOOPBACK(&ipv6)) return true;
         if (IN6_IS_ADDR_V4MAPPED(&ipv6) || IN6_IS_ADDR_V4COMPAT(&ipv6)) return true;
-        if ((ipv6.s6_addr[0] & 0xfe) == 0xfc || (ipv6.s6_addr[0] & 0xffc0) == 0xfe80) return true;
-        return ipv6.s6_addr[0] == 0xff;
+        if ((ipv6.s6_addr[0] & 0xfe) == 0xfc || ipv6.s6_addr[0] == 0xff) return true;
+        if ((firstWord & 0xffc0u) == 0xfe80u || (firstWord & 0xffc0u) == 0xfec0u) return true;
+        if (firstWord == 0x2001u && ipv6.s6_addr[2] == 0x0du && ipv6.s6_addr[3] == 0xb8u) return true;
+        return false;
     }
     return bp_http_numeric_alternate(text);
 }
@@ -181,6 +204,7 @@ BpErr bp_host_http_download(
             if ([[urlString substringWithRange:NSMakeRange(authorityStart, authorityEnd - authorityStart)] containsString:@"@"]) return BP_ERR_INVALID_ARG;
         }
         NSURL *remote = components.URL;
+        if (!remote) return BP_ERR_INVALID_ARG;
         NSURL *destination = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dest_path]];
         NSError *error = nil;
         if (![[NSFileManager defaultManager] createDirectoryAtPath:destination.URLByDeletingLastPathComponent.path
@@ -207,9 +231,10 @@ BpErr bp_host_http_download(
         BpErr result = BP_OK;
         if (dispatch_semaphore_wait(state.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(uint64_t)timeout * NSEC_PER_MSEC)) != 0) {
             [state abort:BP_ERR_TIMEOUT];
-            [session invalidateAndCancel];
             result = BP_ERR_TIMEOUT;
         }
+        // Invalidation releases the session/delegate cycle on both success and failure.
+        [session invalidateAndCancel];
         if (result == BP_OK) result = state.error;
         if (result == BP_OK && !state.tempPath.length) result = BP_ERR_IO;
         if (result == BP_OK) {

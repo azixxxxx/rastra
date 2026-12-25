@@ -284,6 +284,7 @@ void bp_mac_install_exit_handlers(int32_t duration_sec, NSMutableArray *retain_b
 void bp_mac_cleanup_exit_handlers(NSMutableArray *retain_bag);
 NSArray<BpWallpaperWindow *> *bp_mac_daemon_sync_windows(BpDaemonState *state, NSString *target_display, BOOL *out_topology_changed);
 void bp_mac_daemon_refresh_pause(BpDaemonState *state);
+BOOL bp_mac_daemon_is_paused(BpDaemonState *state);
 void bp_mac_daemon_close_retired_windows(BpDaemonState *state);
 BpErr bp_mac_daemon_apply_current(BpDaemonState *state);
 NSString *bp_mac_mode_name(int32_t mode);
