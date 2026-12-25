@@ -1,0 +1,155 @@
+namespace bloodpaper.core
+
+test "xml_escape escapes all five XML special characters strictly" {
+    assert xml_escape("plain/path/bloodpaper") == "plain/path/bloodpaper"
+    assert xml_escape("a&b<c>d\"e'f") == "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+    assert xml_escape("/Users/O'Connor & Co/<bp>\"bin\"") == "/Users/O&apos;Connor &amp; Co/&lt;bp&gt;&quot;bin&quot;"
+}
+
+test "macos LaunchAgent plist generation includes XML escaping, RunAtLoad, KeepAlive, and daemon args" {
+    let plist_opt = try {
+        Option<str>.Some(generate_macos_launch_agent_plist("/Applications/Bloodpaper & Studio's/Contents/MacOS/bloodpaper")?)
+    } catch {
+        AutostartError { .. } => Option<str>.None
+    }
+    let .Some(plist) = plist_opt else {
+        assert false
+        return
+    }
+    assert plist.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert plist.contains("<key>Label</key>")
+    assert plist.contains("<string>io.bloodpaper.daemon</string>")
+    assert plist.contains("<key>ProgramArguments</key>")
+    assert plist.contains("<string>/Applications/Bloodpaper &amp; Studio&apos;s/Contents/MacOS/bloodpaper</string>")
+    assert plist.contains("<string>daemon</string>")
+    assert plist.contains("<key>RunAtLoad</key>")
+    assert plist.contains("<true/>")
+    assert plist.contains("<key>KeepAlive</key>")
+    assert plist.contains("<key>SuccessfulExit</key>")
+    assert plist.contains("<false/>")
+    assert plist.contains("<key>ThrottleInterval</key>")
+    assert plist.contains("<integer>10</integer>")
+    assert macos_launch_agent_path("/Users/demo") == "/Users/demo/Library/LaunchAgents/io.bloodpaper.daemon.plist"
+
+    let bad_empty = try {
+        let _ = generate_macos_launch_agent_plist("")?
+        false
+    } catch {
+        AutostartError { code, .. } => code == "BP_ERR_INVALID_ARG"
+    }
+    assert bad_empty
+
+    let bad_nl = try {
+        let _ = generate_macos_launch_agent_plist("/tmp/bp\n<evil/>")?
+        false
+    } catch {
+        AutostartError { code, .. } => code == "BP_ERR_INVALID_ARG"
+    }
+    assert bad_nl
+}
+
+test "macos autostart enable status and disable work cleanly in MemFs without touching real home" {
+    provide { std.sys.MemFs } {
+        let plist_path = macos_launch_agent_path("/sandbox/home")
+        let s0 = macos_autostart_status_at(plist_path)
+        assert !s0.enabled
+        assert s0.target == plist_path
+
+        let en = try {
+            Option<AutostartStatus>.Some(macos_autostart_enable_at(plist_path, "/Applications/Bloodpaper.app/Contents/MacOS/bloodpaper")?)
+        } catch {
+            AutostartError { .. } => Option<AutostartStatus>.None
+        }
+        assert en is .Some(st) && st.enabled
+        assert std.sys.Fs.exists(plist_path) ?? false
+
+        let s1 = macos_autostart_status_at(plist_path)
+        assert s1.enabled
+        assert s1.detail.contains("io.bloodpaper.daemon")
+
+        let dis = try {
+            Option<AutostartStatus>.Some(macos_autostart_disable_at(plist_path)?)
+        } catch {
+            AutostartError { .. } => Option<AutostartStatus>.None
+        }
+        assert dis is .Some(st) && !st.enabled
+        assert !(std.sys.Fs.exists(plist_path) ?? true)
+
+        // Second disable is idempotent.
+        let dis2 = try {
+            Option<AutostartStatus>.Some(macos_autostart_disable_at(plist_path)?)
+        } catch {
+            AutostartError { .. } => Option<AutostartStatus>.None
+        }
+        assert dis2 is .Some(st) && !st.enabled
+
+        // Corrupt plist reports disabled/invalid.
+        let _ = try { std.sys.Fs.make_dir_all("/sandbox/home/Library/LaunchAgents")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.write_text(plist_path, "<plist></plist>")?; true } catch { std.sys.IoError { .. } => false }
+        let s_bad = macos_autostart_status_at(plist_path)
+        assert !s_bad.enabled
+    }
+}
+
+test "windows HKCU Run command builder, escaping, and reg query parser" {
+    assert win_quote_arg("C:\\Program Files\\Bloodpaper\\bloodpaper.exe") == "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\""
+    assert win_quote_arg("C:\\Path With \"Quote\"\\bp.exe") == "\"C:\\Path With \\\"Quote\\\"\\bp.exe\""
+    assert win_quote_arg("C:\\TrailingSlash\\") == "\"C:\\TrailingSlash\\\\\""
+
+    let run_val_opt = try {
+        Option<str>.Some(win_build_run_value("C:\\Program Files\\Bloodpaper\\bloodpaper.exe")?)
+    } catch {
+        AutostartError { .. } => Option<str>.None
+    }
+    let .Some(run_val) = run_val_opt else {
+        assert false
+        return
+    }
+    assert run_val == "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+
+    let add_args = try {
+        win_reg_add_args("C:\\Program Files\\Bloodpaper\\bloodpaper.exe")?
+    } catch {
+        AutostartError { .. } => []
+    }
+    assert add_args.len() == 9u64
+    assert add_args[0] == "add"
+    assert add_args[1] == WINDOWS_RUN_REG_KEY
+    assert add_args[2] == "/v"
+    assert add_args[3] == "Bloodpaper"
+    assert add_args[4] == "/t"
+    assert add_args[5] == "REG_SZ"
+    assert add_args[6] == "/d"
+    assert add_args[7] == "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+    assert add_args[8] == "/f"
+
+    let fmt_add = win_format_reg_command(add_args)
+    assert fmt_add.starts_with("reg.exe add ")
+    assert fmt_add.contains(WINDOWS_RUN_REG_KEY)
+    assert fmt_add.contains("/v Bloodpaper")
+
+    let del_args = win_reg_delete_args()
+    assert del_args.len() == 5u64
+    assert del_args[0] == "delete"
+    assert del_args[3] == "Bloodpaper"
+
+    let q_args = win_reg_query_args()
+    assert q_args.len() == 4u64
+    assert q_args[0] == "query"
+    assert q_args[3] == "Bloodpaper"
+
+    let sample_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Bloodpaper    REG_SZ    \"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon\r\n\r\n"
+    let parsed = win_parse_run_query_output(sample_stdout, "Bloodpaper")
+    assert parsed is .Some(v) && v == "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+
+    let missing = win_parse_run_query_output("ERROR: The system was unable to find the specified registry key or value.\r\n", "Bloodpaper")
+    assert missing is .None
+
+    let bad_win = try {
+        let _ = win_reg_add_args("C:\\bad\r\npath.exe")?
+        false
+    } catch {
+        AutostartError { code, .. } => code == "BP_ERR_INVALID_ARG"
+    }
+    assert bad_win
+}

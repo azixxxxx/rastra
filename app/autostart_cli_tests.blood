@@ -1,0 +1,37 @@
+namespace bloodpaper.app
+
+test "parse_cli handles autostart enable, disable, status, and usage errors" {
+    assert parse_cli(["autostart", "enable"]) is .Autostart { action: .Enable }
+    assert parse_cli(["autostart", "ENABLE"]) is .Autostart { action: .Enable }
+    assert parse_cli(["autostart", "disable"]) is .Autostart { action: .Disable }
+    assert parse_cli(["autostart", "status"]) is .Autostart { action: .Status }
+    assert parse_cli(["autostart"]) is .Error { .. }
+    assert parse_cli(["autostart", "invalid"]) is .Error { .. }
+    assert parse_cli(["autostart", "enable", "extra"]) is .Error { .. }
+}
+
+test "autostart macOS lifecycle via temp MemFs path leaves real user home untouched" {
+    provide { std.sys.MemFs } {
+        let plist = bloodpaper.core.macos_launch_agent_path("/tmp/bp-autostart-test-home")
+        let st0 = bloodpaper.core.macos_autostart_status_at(plist)
+        assert !st0.enabled
+
+        let en = try {
+            Option<bloodpaper.core.AutostartStatus>.Some(
+                bloodpaper.core.macos_autostart_enable_at(plist, "/Applications/Bloodpaper.app/Contents/MacOS/bloodpaper")?
+            )
+        } catch {
+            bloodpaper.core.AutostartError { .. } => Option<bloodpaper.core.AutostartStatus>.None
+        }
+        assert en is .Some(s) && s.enabled
+        assert bloodpaper.core.macos_autostart_status_at(plist).enabled
+
+        let dis = try {
+            Option<bloodpaper.core.AutostartStatus>.Some(bloodpaper.core.macos_autostart_disable_at(plist)?)
+        } catch {
+            bloodpaper.core.AutostartError { .. } => Option<bloodpaper.core.AutostartStatus>.None
+        }
+        assert dis is .Some(s) && !s.enabled
+        assert !bloodpaper.core.macos_autostart_status_at(plist).enabled
+    }
+}

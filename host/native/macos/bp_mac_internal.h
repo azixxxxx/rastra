@@ -113,6 +113,7 @@ void bp_mac_ipc_server_stop(BpIpcServer *server);
 
 // bp_mac_metal_pso.m & bp_mac_metal.m
 MTLCompileOptions *bp_mac_mtl_compile_options(void);
+id<MTLCommandQueue> bp_mac_offscreen_queue(id<MTLDevice> device);
 id<MTLRenderPipelineState> bp_mac_compile_pso(
     id<MTLDevice> device, NSString *msl_src, MTLPixelFormat pixel_format, BpErr *out_err
 );

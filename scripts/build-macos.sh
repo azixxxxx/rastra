@@ -14,13 +14,15 @@ blood build bloodpaper.app.main -o dist/bloodpaper
 
 if [ "${1:-}" = "--bundle" ]; then
     app="dist/Bloodpaper.app"
+    bundle_ver="${BP_VERSION:-1.0.0-rc1}"
+    bundle_build="${BP_BUILD_VERSION:-1.0.0}"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp dist/bloodpaper "$app/Contents/MacOS/bloodpaper"
     if [ -f assets/icon.svg ]; then
         cp assets/icon.svg "$app/Contents/Resources/icon.svg"
     fi
-    cat > "$app/Contents/Info.plist" <<'PLIST'
+    cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -36,9 +38,9 @@ if [ "${1:-}" = "--bundle" ]; then
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.5</string>
+  <string>${bundle_ver}</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>${bundle_build}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>LSMinimumSystemVersion</key>
@@ -46,7 +48,7 @@ if [ "${1:-}" = "--bundle" ]; then
 </dict>
 </plist>
 PLIST
-    echo "Bundled $app"
+    echo "Bundled $app ($bundle_ver)"
 else
     echo "Built dist/bloodpaper"
 fi
