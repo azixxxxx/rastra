@@ -9,11 +9,13 @@ extern "C" {
 #endif
 
 // =============================================================================
-// Bloodpaper Host FFI ABI v2 (ADR-0005)
+// Bloodpaper Host FFI ABI v3 (ADR-0006, ADR-0008)
 //
 // Thread-affinity contract (every declaration below carries one tag):
-//   [GUI-SAFE]             Safe to call from GUI / CLI process; MUST NEVER
+//   [GUI-SAFE]             Safe to call from GUI / CLI worker threads; MUST NEVER
 //                          mutate [NSApp delegate] or invoke [NSApp run].
+//   [GUI-MAIN-THREAD]      Must run on the AppKit main thread or the Windows COM STA
+//                          UI thread; MUST NOT call [NSApp run].
 //   [DAEMON-MAIN-THREAD]   Must run on the dedicated daemon OS main thread
 //                          (desktop windows, IPC server, AVPlayer, WKWebView).
 //   [DAEMON-RENDER-THREAD] Executed exclusively on the CAMetalDisplayLink
@@ -21,7 +23,7 @@ extern "C" {
 //                          reads only atomic/locked parameter snapshots.
 // =============================================================================
 
-#define BP_HOST_ABI_VERSION 2u
+#define BP_HOST_ABI_VERSION 3u
 
 // Platform identifiers aligned with Blood std.os.Os.
 #define BP_OS_UNKNOWN (-1)
@@ -51,6 +53,27 @@ extern "C" {
 #define BP_CAP_DISPLAY_LINK   (1ULL << 4)
 #define BP_CAP_IPC_NATIVE     (1ULL << 5)
 #define BP_CAP_OFFSCREEN_GPU  (1ULL << 6)
+#define BP_CAP_PREVIEW_RGBA   (1ULL << 7)
+#define BP_CAP_SCALED_DECODE  (1ULL << 8)
+#define BP_CAP_HTTP_STREAM    (1ULL << 9)
+#define BP_CAP_FILE_DIALOG    (1ULL << 10)
+#define BP_CAP_HAPTIC         (1ULL << 11)
+#define BP_CAP_TRAY           (1ULL << 12)
+#define BP_CAP_TRANSITION     (1ULL << 13)
+
+// Desktop transition kinds for bp_host_daemon_set_transition().
+#define BP_TRANSITION_NONE 0u
+#define BP_TRANSITION_DEW  1u
+#define BP_TRANSITION_WIPE 2u
+#define BP_TRANSITION_BAYER 3u
+
+#define BP_PREVIEW_SLOTS 2u
+#define BP_HOST_MAX_ALLOC_BYTES ((size_t)64u * 1024u * 1024u)
+#define BP_HOST_MAX_DOWNLOAD_BYTES (256ULL * 1024ULL * 1024ULL)
+#define BP_HOST_MAX_PREVIEW_DIM 4096u
+#define BP_HOST_MAX_IMAGE_DIM 16384u
+#define BP_HOST_MAX_SHADER_BYTES (1024u * 1024u)
+#define BP_HOST_MAX_PARAMS_BYTES 4096u
 
 // Typed error codes (int32_t); native layers map OS errors into BpErr.
 typedef int32_t BpErr;
@@ -66,6 +89,10 @@ typedef int32_t BpErr;
 #define BP_ERR_IPC_BUSY       ((BpErr)-8)
 #define BP_ERR_IPC_DISCONNECT ((BpErr)-9)
 #define BP_ERR_INTERNAL       ((BpErr)-10)
+#define BP_ERR_CANCELLED      ((BpErr)-11)
+#define BP_ERR_TOO_LARGE      ((BpErr)-12)
+#define BP_ERR_TIMEOUT        ((BpErr)-13)
+#define BP_ERR_INTEGRITY      ((BpErr)-14)
 
 _Static_assert(sizeof(BpErr) == 4, "BpErr must be 32-bit signed integer");
 
@@ -185,6 +212,99 @@ BpErr bp_host_render_image_fx_png(
 );
 
 // -----------------------------------------------------------------------------
+// ABI v3 preview, media, dialog & platform helpers
+// -----------------------------------------------------------------------------
+
+// [GUI-SAFE] Render one platform-native shader frame (MSL on macOS, HLSL on Windows)
+// into a persistent two-slot zero-disk preview ring and synchronously copy the
+// requested slot to straight-alpha RGBA8. Calls are serialized internally; the
+// output always belongs to this invocation. Entry points are shader_vs/shader_fs,
+// with b0 = 32-byte Frame and b1 = params. width/height are 1..4096, shader_len
+// <= 1 MiB, params_len <= 4096, time_sec must be finite, slot < BP_PREVIEW_SLOTS,
+// and width * height * 4 <= 64 MiB. A dimension change releases old slot textures.
+// out_len is mandatory and receives the exact required byte count, including when
+// out_cap is too small. Invalid dimensions, source, params, time or slot return
+// BP_ERR_INVALID_ARG; out_cap below the required size returns BP_ERR_TOO_LARGE.
+BpErr bp_host_render_preview_rgba(
+    const char    *shader_src,
+    size_t         shader_len,
+    const uint8_t *params,
+    size_t         params_len,
+    int32_t        width,
+    int32_t        height,
+    float          time_sec,
+    uint32_t       slot,
+    uint8_t       *out_rgba,
+    size_t         out_cap,
+    size_t        *out_len
+);
+
+// [GUI-SAFE] Release persistent preview-ring GPU resources. Safe to call repeatedly.
+void bp_host_preview_release(void);
+
+// [GUI-SAFE] Decode a regular image file with ImageIO/WIC, applying EXIF orientation
+// and preserving aspect ratio without upscaling. Output is tightly packed
+// straight-alpha RGBA8. max_width/max_height are 1..16384 and source dimensions
+// above 16384 on either axis are rejected before pixel decode. Output allocation
+// is capped at 64 MiB. When out_rgba is NULL, at least one metadata output must be
+// non-NULL and no allocation is made. Otherwise out_len/out_width/out_height are
+// mandatory. All outputs are cleared on error. Invalid arguments return
+// BP_ERR_INVALID_ARG; source or output limits return BP_ERR_TOO_LARGE. Release with
+// bp_host_free().
+BpErr bp_host_decode_scaled_rgba(
+    const char    *path,
+    uint32_t       max_width,
+    uint32_t       max_height,
+    uint8_t      **out_rgba,
+    size_t        *out_len,
+    int32_t       *out_width,
+    int32_t       *out_height
+);
+
+// [GUI-SAFE] Release memory returned by bp_host_decode_scaled_rgba(). NULL is a no-op.
+void bp_host_free(void *ptr);
+
+// [GUI-SAFE] Blocking background-thread-safe HTTPS downloader. Automatic redirects,
+// cookies, credentials and cleartext downgrade are disabled; only HTTP 200 is
+// accepted. Non-HTTPS schemes or URL userinfo return BP_ERR_INVALID_ARG. Native
+// code rejects localhost and literal loopback/private/link-local destinations;
+// crates/bp-catalog remains responsible for host allowlisting and DNS/IP policy.
+// max_bytes is 1..256 MiB and counts decoded bytes written to disk. Overflow returns
+// BP_ERR_TOO_LARGE; timeout returns BP_ERR_TIMEOUT. expected_sha256 may be NULL;
+// when supplied, mismatch returns BP_ERR_INTEGRITY before replacement. out_sha256
+// is mandatory; out_downloaded is optional. Both outputs are zeroed on every error.
+// timeout_ms == 0 selects 120000 ms. Temporary files are private, exclusive,
+// created beside dest_path, and removed on every error.
+BpErr bp_host_http_download(
+    const char    *url,
+    const char    *dest_path,
+    uint64_t       max_bytes,
+    uint32_t       timeout_ms,
+    const uint8_t *expected_sha256,
+    uint8_t        out_sha256[32],
+    uint64_t      *out_downloaded
+);
+
+// [GUI-MAIN-THREAD] Show a single-file native open dialog. title may be NULL.
+// extensions_csv is NULL/empty or comma-separated ASCII [A-Za-z0-9] tokens without
+// dots. out_path is UTF-8 and is cleared on cancel, overflow, or error. Cancel
+// returns BP_ERR_CANCELLED; insufficient capacity returns BP_ERR_TOO_LARGE and never
+// truncates. Windows uses FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR.
+BpErr bp_host_open_file_dialog(
+    const char *title,
+    const char *extensions_csv,
+    char       *out_path,
+    size_t      out_cap
+);
+
+// [GUI-MAIN-THREAD] Trigger one short platform haptic tick. Windows is a no-op and
+// does not set BP_CAP_HAPTIC.
+void bp_host_haptic_tick(void);
+
+// [GUI-SAFE] Return 1 when the OS requests reduced motion, else 0.
+int32_t bp_host_prefers_reduced_motion(void);
+
+// -----------------------------------------------------------------------------
 // IPC client & process lifecycle [GUI-SAFE]
 // -----------------------------------------------------------------------------
 
@@ -227,6 +347,27 @@ BpErr bp_host_terminate_pid(int64_t pid);
 // -----------------------------------------------------------------------------
 // Persistent daemon & desktop wallpaper runners [DAEMON-MAIN-THREAD]
 // -----------------------------------------------------------------------------
+
+// [DAEMON-MAIN-THREAD] Enable or disable the daemon-hosted system tray. Valid before
+// bp_host_run_daemon() as staged startup configuration, or from its main thread /
+// bp-ipc v1 handler while running. Any nonzero value enables the tray. The live IPC
+// field is tray: bool, accepted by apply and set_params and returned by status.
+// Tray actions launch Studio only through the canonical current executable path.
+BpErr bp_host_daemon_set_tray_enabled(int32_t enabled);
+
+// [DAEMON-MAIN-THREAD] Set the sticky default desktop transition policy. Valid
+// before bp_host_run_daemon() or from its main thread / bp-ipc v1 handler. Unknown
+// kind returns BP_ERR_INVALID_ARG. duration_ms is clamped to 0..350 and
+// pause_flywheel_ms to 0..200. Reduced motion is checked at every transition start
+// and forces BP_TRANSITION_NONE. Live IPC fields accepted by apply and set_params
+// and returned by status are transition: "none"|"dew"|"wipe"|"bayer",
+// transition_ms: u32, and pause_flywheel_ms: u32. Millisecond values are clamped;
+// unknown transition strings or wrong JSON types return BP_ERR_INVALID_ARG.
+BpErr bp_host_daemon_set_transition(
+    uint32_t kind,
+    uint32_t duration_ms,
+    uint32_t pause_flywheel_ms
+);
 
 // [DAEMON-MAIN-THREAD] Run the persistent single-instance wallpaper daemon event loop.
 // Acquires flock lock, serves NDJSON IPC on socket_path (default if NULL/empty),

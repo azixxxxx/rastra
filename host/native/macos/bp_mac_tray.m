@@ -1,0 +1,205 @@
+#include "bp_mac_internal.h"
+#include <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <stdio.h>
+#include <string.h>
+
+static NSStatusItem *g_bp_status_item;
+@class BpTrayTarget;
+static BpTrayTarget *g_bp_tray_target;
+static NSMutableDictionary<NSString *, UTType *> *g_bp_file_types;
+static BOOL g_bp_app_ready;
+static int32_t g_bp_staged_tray = -1;
+@class BpTrayTarget;
+static NSArray<UTType *> *bp_tray_types(NSString *extensions);
+
+@interface BpTrayTarget : NSObject
+@property (nonatomic, weak) BpDaemonState *state;
+@property (nonatomic, copy) NSString *socketPath;
+- (void)openStudio:(id)sender;
+- (void)openWallpaper:(id)sender;
+- (void)pause:(id)sender;
+- (void)resume:(id)sender;
+- (void)quit:(id)sender;
+@end
+
+@implementation BpTrayTarget
+- (NSData *)request:(NSDictionary *)fields {
+    NSMutableDictionary *request = [NSMutableDictionary dictionaryWithDictionary:fields];
+    request[@"v"] = @1; request[@"id"] = @1;
+    NSError *error = nil;
+    NSData *body = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
+    if (!body) { fprintf(stderr, "bloodpaper: tray request encode failed: %s\n", error.localizedDescription.UTF8String ?: "unknown"); return nil; }
+    if (!self.state) return nil;
+    return bp_mac_daemon_handle_request(self.state, body);
+}
+- (void)openStudio:(id)sender {
+    (void)sender;
+    if (![NSThread isMainThread]) return;
+    char executable[4096];
+    if (!bp_mac_canonical_self_exe(executable, sizeof(executable))) {
+        fprintf(stderr, "bloodpaper: tray could not resolve canonical executable\n");
+        return;
+    }
+    char args[4096];
+    int length = snprintf(args, sizeof(args), "gui%c--socket%c%s", 0, 0, self.socketPath.UTF8String ?: "");
+    if (length < 0 || (size_t)length >= sizeof(args)) return;
+    int64_t pid = 0;
+    BpErr err = bp_host_spawn_detached(executable, args, (size_t)length + 1u, &pid);
+    if (err != BP_OK) fprintf(stderr, "bloodpaper: tray Studio launch failed: %s\n", bp_mac_err_code_str(err));
+}
+- (void)openWallpaper:(id)sender {
+    (void)sender;
+    if (![NSThread isMainThread]) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"Open Bloodpaper Wallpaper";
+    panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
+    panel.allowedContentTypes = bp_tray_types(@"png,jpg,jpeg,webp,bmp,tiff,mp4,mov,m4v,webm,bp-scene.json,html,htm");
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSData *reply = [self request:@{ @"cmd": @"apply", @"target": panel.URL.path }];
+    if (!reply) fprintf(stderr, "bloodpaper: tray wallpaper apply failed\n");
+}
+- (void)pause:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @YES }]; if (!reply) fprintf(stderr, "bloodpaper: tray pause failed\n"); }
+- (void)resume:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @NO }]; if (!reply) fprintf(stderr, "bloodpaper: tray resume failed\n"); }
+- (void)quit:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"stop" }]; if (!reply) [NSApp terminate:nil]; }
+@end
+
+void bp_mac_tray_app_ready(BpDaemonState *state, NSString *socket_path) {
+    if (![NSThread isMainThread]) return;
+    g_bp_app_ready = YES;
+    if (!g_bp_tray_target) g_bp_tray_target = [[BpTrayTarget alloc] init];
+    g_bp_tray_target.state = state;
+    g_bp_tray_target.socketPath = socket_path;
+    if (g_bp_staged_tray >= 0 && bp_host_daemon_set_tray_enabled(g_bp_staged_tray) != BP_OK) {
+        fprintf(stderr, "bloodpaper: staged tray configuration failed\n");
+    }
+}
+
+int32_t bp_mac_tray_should_enable(void) { return g_bp_staged_tray >= 0 ? g_bp_staged_tray : 1; }
+id bp_mac_tray_target(void) { return g_bp_tray_target; }
+
+void bp_mac_tray_shutdown(void) {
+    if (![NSThread isMainThread]) return;
+    if (g_bp_status_item) [[NSStatusBar systemStatusBar] removeStatusItem:g_bp_status_item];
+    g_bp_status_item = nil;
+    g_bp_tray_target.state = nil;
+    g_bp_tray_target.socketPath = nil;
+    g_bp_tray_target = nil;
+    g_bp_app_ready = NO;
+    g_bp_staged_tray = -1;
+}
+
+BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
+    if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
+    g_bp_staged_tray = enabled ? 1 : 0;
+    if (!g_bp_app_ready) return BP_OK;
+    if (enabled && !g_bp_status_item) {
+        g_bp_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+        g_bp_status_item.button.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:@"Bloodpaper"];
+        if (g_bp_status_item.button.image) g_bp_status_item.button.image.template = YES;
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Bloodpaper"];
+        [menu addItemWithTitle:@"Open Studio" action:@selector(openStudio:) keyEquivalent:@"s"];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Open Wallpaper..." action:@selector(openWallpaper:) keyEquivalent:@"o"];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Pause" action:@selector(pause:) keyEquivalent:@"p"];
+        [menu addItemWithTitle:@"Resume" action:@selector(resume:) keyEquivalent:@"r"];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Quit Bloodpaper" action:@selector(quit:) keyEquivalent:@"q"];
+        for (NSMenuItem *item in menu.itemArray) item.target = g_bp_tray_target;
+        g_bp_status_item.menu = menu;
+    } else if (!enabled && g_bp_status_item) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:g_bp_status_item];
+        g_bp_status_item = nil;
+    }
+    return BP_OK;
+}
+
+static NSArray<UTType *> *bp_tray_types(NSString *extensions) {
+    if (!g_bp_file_types) {
+        g_bp_file_types = [NSMutableDictionary dictionary];
+        NSArray *names = @[@"png", @"jpg", @"jpeg", @"webp", @"bmp", @"tiff", @"mp4", @"mov", @"m4v", @"webm", @"bp-scene.json", @"html", @"htm"];
+        for (NSString *name in names) {
+            UTType *type = [name isEqualToString:@"bp-scene.json"] ? UTTypeJSON : [UTType typeWithFilenameExtension:name];
+            if (type) g_bp_file_types[name] = type;
+        }
+    }
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *part in [extensions componentsSeparatedByString:@","]) {
+        NSString *key = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        UTType *type = g_bp_file_types[key] ?: [UTType typeWithFilenameExtension:key];
+        if (type && ![types containsObject:type]) [types addObject:type];
+    }
+    return types;
+}
+
+static bool bp_tray_extensions_valid(const char *csv) {
+    if (!csv || csv[0] == '\0') return true;
+    const char *token = csv;
+    for (;;) {
+        const char *end = strchr(token, ',');
+        size_t length = end ? (size_t)(end - token) : strlen(token);
+        if (length == 0) return false;
+        if (length == 13 && memcmp(token, "bp-scene.json", 13) == 0) {
+            // Validated multi-extension filename token used by the tray itself.
+        } else {
+            for (size_t i = 0; i < length; i++) {
+                unsigned char c = (unsigned char)token[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
+            }
+        }
+        if (!end) return true;
+        token = end + 1;
+    }
+}
+
+BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv, char *out_path, size_t out_cap) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (!out_path || out_cap == 0 || !bp_tray_extensions_valid(extensions_csv)) return BP_ERR_INVALID_ARG;
+    NSString *decodedTitle = @"Open Wallpaper";
+    if (title) {
+        @autoreleasepool { decodedTitle = [NSString stringWithUTF8String:title]; }
+        if (!decodedTitle) return BP_ERR_INVALID_ARG;
+    }
+    if (![NSThread isMainThread]) return BP_ERR_UNSUPPORTED;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = decodedTitle;
+        panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
+        if (extensions_csv && extensions_csv[0]) {
+            panel.allowedContentTypes = bp_tray_types([NSString stringWithUTF8String:extensions_csv]);
+            if (panel.allowedContentTypes.count == 0) return BP_ERR_INVALID_ARG;
+        }
+        if ([panel runModal] != NSModalResponseOK) return BP_ERR_CANCELLED;
+        if (!panel.URL) return BP_ERR_NOT_FOUND;
+        const char *path = panel.URL.path.fileSystemRepresentation;
+        if (!path) return BP_ERR_IO;
+        size_t length = strlen(path);
+        if (length >= out_cap) return BP_ERR_TOO_LARGE;
+        memcpy(out_path, path, length + 1u);
+        return BP_OK;
+    }
+}
+
+void bp_host_haptic_tick(void) {
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric
+            performanceTime:NSHapticFeedbackPerformanceTimeDefault];
+    }
+}
+
+int32_t bp_host_prefers_reduced_motion(void) {
+    @autoreleasepool {
+        CFTypeRef value = CFPreferencesCopyValue(CFSTR("ReduceMotionEnabled"), CFSTR("com.apple.Accessibility"),
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        BOOL reduced = NO;
+        if (value && CFGetTypeID(value) == CFBooleanGetTypeID()) reduced = CFBooleanGetValue(value);
+        else if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int flag = 0;
+            if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &flag)) reduced = flag != 0;
+        }
+        if (value) CFRelease(value);
+        return reduced ? 1 : 0;
+    }
+}

@@ -36,6 +36,7 @@ typedef struct BpSceneColor { float r, g, b, a; } BpSceneColor;
 @property (nonatomic, assign) float orthoH;
 @property (nonatomic, assign) float parallaxAmount;
 @property (nonatomic, assign) BOOL parallaxEnabled;
+@property (nonatomic, assign) BOOL staticFrame;
 @end
 @implementation BpMacScene
 @end
@@ -210,6 +211,13 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
         layer.color = (BpSceneColor){ fmaxf(0.0f, fminf(1.0f, cr)), fmaxf(0.0f, fminf(1.0f, cg)), fmaxf(0.0f, fminf(1.0f, cb)), 1.0f };
         [scene.layers addObject:layer];
     }
+    BOOL animated = NO;
+    if (scene.parallaxEnabled && scene.parallaxAmount != 0.0f) {
+        for (BpMacSceneLayer *layer in scene.layers) {
+            if (layer.parallaxX != 0.0f || layer.parallaxY != 0.0f) { animated = YES; break; }
+        }
+    }
+    scene.staticFrame = !animated;
     if (out) *out = scene;
     return BP_OK;
 }
@@ -278,31 +286,46 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) BpMacFxState *fxState;
 @property (nonatomic, strong) id<MTLTexture> baseTexture;
+@property (nonatomic, assign) BOOL oneShot;
+@property (nonatomic, assign) BOOL rendered;
 @end
 @implementation BpMacSceneTarget
 - (void)step:(NSTimer *)timer {
-    (void)timer; if (self.displayPaused || self.globalPaused) return;
+    (void)timer;
+    if (self.displayPaused || self.globalPaused || self.rendered) return;
     @autoreleasepool {
         CGSize size = self.metalLayer.drawableSize;
         NSRect bounds = self.window.contentView.bounds;
         CGFloat scale = self.window.screen ? self.window.screen.backingScaleFactor : 1.0;
-        if (size.width != bounds.size.width * scale || size.height != bounds.size.height * scale) {
-            self.metalLayer.drawableSize = CGSizeMake(fmax(1, round(bounds.size.width * scale)), fmax(1, round(bounds.size.height * scale)));
+        CGSize targetSize = CGSizeMake(fmax(1, round(bounds.size.width * scale * self.renderScale)), fmax(1, round(bounds.size.height * scale * self.renderScale)));
+        if (size.width != targetSize.width || size.height != targetSize.height) {
+            self.metalLayer.drawableSize = targetSize;
         }
         id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable]; if (!drawable) return;
-        id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
-        id<MTLTexture> base = self.baseTexture;
+        id<MTLCommandBuffer> cmd = [self.queue commandBuffer]; id<MTLTexture> base = self.baseTexture;
         bp_mac_scene_encode_with_base(self.scene, cmd, drawable.texture, &base, self.fxState, (float)CACurrentMediaTime(), (float)self.metalLayer.contentsScale);
         self.baseTexture = base;
         [cmd presentDrawable:drawable]; [cmd commit];
+        if (self.oneShot) { self.rendered = YES; [timer invalidate]; self.displayLink = nil; }
     }
+}
+- (void)requestRedraw {
+    self.rendered = NO;
+    [self.displayLink invalidate];
+    self.displayLink = [NSTimer scheduledTimerWithTimeInterval:self.scene.staticFrame && bp_mac_fx_is_static_grain(self.fxState) ? 1.0/24.0 : 1.0/60.0
+        target:self selector:@selector(step:) userInfo:nil repeats:YES];
 }
 @end
 
 void bp_mac_scene_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
     if (!renderer || renderer.kind != BP_MODE_SCENE) return;
     for (BpMediaTarget *base in renderer.targets) {
-        if ([base isKindOfClass:[BpMacSceneTarget class]]) ((BpMacSceneTarget *)base).fxState = fx;
+        if ([base isKindOfClass:[BpMacSceneTarget class]]) {
+            BpMacSceneTarget *target = (BpMacSceneTarget *)base;
+            target.fxState = fx;
+            target.oneShot = target.scene.staticFrame && !bp_mac_fx_is_static_grain(fx);
+            [target requestRedraw];
+        }
     }
 }
 
@@ -311,10 +334,16 @@ BpMediaRenderer *bp_mac_scene_attach(NSArray<BpWallpaperWindow *> *windows, NSSt
     BpMediaRenderer *r = [[BpMediaRenderer alloc] init]; r.kind = BP_MODE_SCENE; r.targets = [NSMutableArray array];
     for (BpWallpaperWindow *win in windows) {
         BpMacSceneTarget *t = [[BpMacSceneTarget alloc] init]; t.window = win; t.displayId = win.bpDisplayId ?: @"cg-0"; t.scene = scene; t.queue = scene.queue; t.fxState = fx;
+        t.renderScale = 0.75f;
         CAMetalLayer *layer = [CAMetalLayer layer]; layer.device = scene.device; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = YES;
+        layer.maximumDrawableCount = 2;
         layer.frame = win.contentView.bounds; layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        layer.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0; layer.drawableSize = CGSizeMake(fmax(1,round(layer.frame.size.width*layer.contentsScale)),fmax(1,round(layer.frame.size.height*layer.contentsScale)));
-        t.metalLayer = layer; t.displayLink = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 target:t selector:@selector(step:) userInfo:nil repeats:YES];
+        layer.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0;
+        const CGFloat renderScale = 0.75;
+        layer.drawableSize = CGSizeMake(fmax(1,round(layer.frame.size.width*layer.contentsScale*renderScale)),fmax(1,round(layer.frame.size.height*layer.contentsScale*renderScale)));
+        t.metalLayer = layer;
+        t.oneShot = scene.staticFrame && !bp_mac_fx_is_static_grain(fx);
+        t.displayLink = [NSTimer scheduledTimerWithTimeInterval:scene.staticFrame && bp_mac_fx_is_static_grain(fx) ? 1.0/24.0 : 1.0/60.0 target:t selector:@selector(step:) userInfo:nil repeats:YES];
         [win.contentView.layer addSublayer:layer]; [r.targets addObject:t];
     }
     if (out_err) *out_err = BP_OK; return r;
