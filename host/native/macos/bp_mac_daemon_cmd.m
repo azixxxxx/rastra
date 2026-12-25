@@ -100,10 +100,9 @@ static int32_t bp_mac_parse_scale_mode(NSString *s) {
     return BP_SCALE_FILL;
 }
 static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
-    BOOL previousTray = state.trayEnabled;
-    uint32_t previousKind = state.transitionKind, previousMs = state.transitionMs, previousFlywheel = state.pauseFlywheelMs;
-    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
-    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
+    BOOL previousTray = bp_mac_tray_should_enable() != 0;
+    uint32_t previousKind = 0, previousMs = 0, previousFlywheel = 0;
+    bp_mac_transition_get_policy(&previousKind, &previousMs, &previousFlywheel);
     NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
     id requestedMode = req[@"mode"];
     BOOL sceneRequested = ([requestedMode isKindOfClass:[NSString class]] && [requestedMode isEqualToString:@"scene"])
@@ -128,6 +127,8 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     BpErr fxErr = bp_mac_parse_fx_request(req, nil, &fxSource, &fxParams);
     if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
     if (fxSource && fxSource.length == 0) fxSource = nil;
+    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
+    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     NSString *prevTarget = state.activeTarget;
     NSString *prevMsl = state.activeMsl;
     NSData *prevParams = state.activeParams;
@@ -215,8 +216,9 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
         if (![parsed isKindOfClass:[NSDictionary class]]) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
         validatedProps = props;
     }
-    BOOL previousTray = state.trayEnabled;
-    uint32_t previousKind = state.transitionKind, previousMs = state.transitionMs, previousFlywheel = state.pauseFlywheelMs;
+    BOOL previousTray = bp_mac_tray_should_enable() != 0;
+    uint32_t previousKind = 0, previousMs = 0, previousFlywheel = 0;
+    bp_mac_transition_get_policy(&previousKind, &previousMs, &previousFlywheel);
     BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
     if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     fxErr = bp_mac_update_fx(state, fxSource, fxParams);

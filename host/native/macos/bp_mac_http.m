@@ -52,8 +52,7 @@
  didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler {
     (void)session; (void)task;
     if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
-        NSURLCredential *credential = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
-        handler(NSURLSessionAuthChallengeUseCredential, credential);
+        handler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     } else handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response

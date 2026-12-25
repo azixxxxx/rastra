@@ -82,7 +82,9 @@ BpErr bp_mac_v3_update_fields(BpDaemonState *state, NSDictionary *req) {
     id transition = req[@"transition"];
     if (transition && transition == [NSNull null]) return BP_ERR_INVALID_ARG;
     BOOL hasTransition = transition != nil;
-    uint32_t kind = state.transitionKind;
+    uint32_t currentKind = 0, currentMs = 0, currentFlywheel = 0;
+    bp_mac_transition_get_policy(&currentKind, &currentMs, &currentFlywheel);
+    uint32_t kind = currentKind;
     if (hasTransition) {
         if (![transition isKindOfClass:[NSString class]]) return BP_ERR_INVALID_ARG;
         NSDictionary *names = @{ @"none": @(BP_TRANSITION_NONE), @"dew": @(BP_TRANSITION_DEW),
@@ -91,7 +93,7 @@ BpErr bp_mac_v3_update_fields(BpDaemonState *state, NSDictionary *req) {
         if (!parsed) return BP_ERR_INVALID_ARG;
         kind = parsed.unsignedIntValue;
     }
-    uint32_t durationValue = state.transitionMs, flywheelValue = state.pauseFlywheelMs;
+    uint32_t durationValue = currentMs, flywheelValue = currentFlywheel;
     id duration = req[@"transition_ms"];
     id flywheel = req[@"pause_flywheel_ms"];
     if ((duration && !bp_mac_v3_u32(duration, &durationValue))

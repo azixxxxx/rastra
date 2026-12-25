@@ -202,7 +202,6 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     if (windows.count == 0) return BP_ERR_NOT_FOUND;
     BpMetalRenderer *oldMetal = state.metalRenderer;
     BpMediaRenderer *oldMedia = state.mediaRenderer;
-    if (oldMetal || oldMedia) bp_mac_transition_begin(state, windows);
     uint64_t t0 = bp_mac_monotonic_ns();
     BpMetalRenderer *newMetal = nil;
     BpMediaRenderer *newMedia = nil;
@@ -219,6 +218,8 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
             if (err != BP_OK) { bp_mac_transition_end(); return err; }
         }
     }
+
+    if (oldMetal || oldMedia) bp_mac_transition_begin(state, windows);
 
     // Attach replacement layer/view before tearing down the previous renderer to avoid black flashes.
     NSString *low = state.activeTarget.lowercaseString ?: @"";
