@@ -74,7 +74,8 @@ NSString *bp_mac_default_socket_path(void) {
 
 NSString *bp_mac_resolve_socket_path(const char *socket_path) {
     if (socket_path && socket_path[0] != '\0') {
-        return [NSString stringWithUTF8String:socket_path];
+        NSString *resolved = [NSString stringWithUTF8String:socket_path];
+        return resolved.length ? resolved : nil;
     }
     return bp_mac_default_socket_path();
 }

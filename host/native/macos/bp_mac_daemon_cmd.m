@@ -100,6 +100,8 @@ static int32_t bp_mac_parse_scale_mode(NSString *s) {
     return BP_SCALE_FILL;
 }
 static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
+    BOOL previousTray = state.trayEnabled;
+    uint32_t previousKind = state.transitionKind, previousMs = state.transitionMs, previousFlywheel = state.pauseFlywheelMs;
     BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
     if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
@@ -164,6 +166,7 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     }
     BpErr err = bp_mac_daemon_apply_current(state);
     if (err != BP_OK) {
+        bp_mac_v3_restore_fields(state, previousTray, previousKind, previousMs, previousFlywheel);
         state.activeTarget = prevTarget;
         state.activeMsl = prevMsl;
         state.activeParams = prevParams;
@@ -192,8 +195,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     });
 }
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
-    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
-    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
     NSData *packed = nil;
     if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
         BOOL ok = YES;
@@ -205,22 +206,33 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
     BpErr fxErr = bp_mac_parse_fx_request(req, state.activeFxParams, &fxSource, &fxParams);
     if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
     if (fxSource && fxSource.length == 0) fxSource = nil;
-    fxErr = bp_mac_update_fx(state, fxSource, fxParams);
-    if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"FX update failed; previous state retained");
-    NSUInteger packedLen = fxParams ? fxParams.length : 0;
-    if (packed.length > 0) {
-        state.activeParams = packed;
-        packedLen = packed.length;
-        if (state.metalRenderer) bp_mac_metal_update_params(state.metalRenderer, packed);
-    }
+    NSString *validatedProps = nil;
     if ([req[@"params"] isKindOfClass:[NSString class]]) {
         NSString *props = req[@"params"];
         if ([props lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536u) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props exceed 65536 bytes");
         NSData *pd = [props dataUsingEncoding:NSUTF8StringEncoding];
         id parsed = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:NULL] : nil;
         if (![parsed isKindOfClass:[NSDictionary class]]) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
-        state.activeWebProps = props;
-        if (state.mediaRenderer && state.mode == BP_MODE_WEB) bp_mac_media_set_web_props(state.mediaRenderer, props);
+        validatedProps = props;
+    }
+    BOOL previousTray = state.trayEnabled;
+    uint32_t previousKind = state.transitionKind, previousMs = state.transitionMs, previousFlywheel = state.pauseFlywheelMs;
+    BpErr fieldsErr = bp_mac_v3_update_fields(state, req);
+    if (fieldsErr != BP_OK) return bp_mac_json_err(reqId, fieldsErr, @"invalid tray or transition fields");
+    fxErr = bp_mac_update_fx(state, fxSource, fxParams);
+    if (fxErr != BP_OK) {
+        bp_mac_v3_restore_fields(state, previousTray, previousKind, previousMs, previousFlywheel);
+        return bp_mac_json_err(reqId, fxErr, @"FX update failed; previous state retained");
+    }
+    NSUInteger packedLen = fxParams ? fxParams.length : 0;
+    if (packed.length > 0) {
+        state.activeParams = packed;
+        packedLen = packed.length;
+        if (state.metalRenderer) bp_mac_metal_update_params(state.metalRenderer, packed);
+    }
+    if (validatedProps) {
+        state.activeWebProps = validatedProps;
+        if (state.mediaRenderer && state.mode == BP_MODE_WEB) bp_mac_media_set_web_props(state.mediaRenderer, validatedProps);
     }
     if ([req[@"params"] isKindOfClass:[NSDictionary class]]) {
         state.activeParamsMap = req[@"params"];

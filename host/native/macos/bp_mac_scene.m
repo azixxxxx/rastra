@@ -306,6 +306,12 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height, flo
         if (self.oneShot) { self.rendered = YES; [timer invalidate]; }
     }
 }
+- (void)requestRedraw {
+    self.rendered = NO;
+    [self.displayLink invalidate];
+    self.displayLink = [NSTimer scheduledTimerWithTimeInterval:self.scene.staticFrame && bp_mac_fx_is_static_grain(self.fxState) ? 1.0/24.0 : 1.0/60.0
+        target:self selector:@selector(step:) userInfo:nil repeats:YES];
+}
 @end
 
 void bp_mac_scene_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
@@ -314,11 +320,8 @@ void bp_mac_scene_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
         if ([base isKindOfClass:[BpMacSceneTarget class]]) {
             BpMacSceneTarget *target = (BpMacSceneTarget *)base;
             target.fxState = fx;
-            target.oneShot = target.scene.staticFrame && !bp_mac_fx_has_any_effect(fx);
-            target.rendered = NO;
-            [target.displayLink invalidate];
-            target.displayLink = [NSTimer scheduledTimerWithTimeInterval:target.scene.staticFrame && bp_mac_fx_is_static_grain(fx) ? 1.0/24.0 : 1.0/60.0
-                target:target selector:@selector(step:) userInfo:nil repeats:YES];
+            target.oneShot = target.scene.staticFrame && !bp_mac_fx_is_static_grain(fx);
+            [target requestRedraw];
         }
     }
 }
@@ -336,7 +339,7 @@ BpMediaRenderer *bp_mac_scene_attach(NSArray<BpWallpaperWindow *> *windows, NSSt
         const CGFloat renderScale = 0.75;
         layer.drawableSize = CGSizeMake(fmax(1,round(layer.frame.size.width*layer.contentsScale*renderScale)),fmax(1,round(layer.frame.size.height*layer.contentsScale*renderScale)));
         t.metalLayer = layer;
-        t.oneShot = scene.staticFrame && !bp_mac_fx_has_any_effect(fx);
+        t.oneShot = scene.staticFrame && !bp_mac_fx_is_static_grain(fx);
         t.displayLink = [NSTimer scheduledTimerWithTimeInterval:scene.staticFrame && bp_mac_fx_is_static_grain(fx) ? 1.0/24.0 : 1.0/60.0 target:t selector:@selector(step:) userInfo:nil repeats:YES];
         [win.contentView.layer addSublayer:layer]; [r.targets addObject:t];
     }

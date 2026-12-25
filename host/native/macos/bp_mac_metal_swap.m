@@ -7,6 +7,10 @@ BpErr bp_mac_metal_swap_shader(BpMetalRenderer *renderer, NSString *source) {
     BpErr error = BP_OK;
     id<MTLRenderPipelineState> pipeline = bp_mac_compile_pso(first.queue.device, source, MTLPixelFormatBGRA8Unorm, &error);
     if (!pipeline) return error;
-    for (BpMetalTarget *target in renderer.targets) target.pipeline = pipeline;
+    for (BpMetalTarget *target in renderer.targets) {
+        os_unfair_lock_lock(&target->_lock);
+        target.pipeline = pipeline;
+        os_unfair_lock_unlock(&target->_lock);
+    }
     return BP_OK;
 }

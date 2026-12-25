@@ -61,7 +61,8 @@ static id<MTLRenderPipelineState> bp_preview_pipeline(id<MTLDevice> device, NSSt
 }
 
 static BpErr bp_preview_prepare_slot(BpPreviewSlot *slot, id<MTLDevice> device, uint32_t width, uint32_t height) {
-    if (slot->surface && slot->width == width && slot->height == height && slot->surfaceTexture && slot->privateTarget) return BP_OK;
+    if (slot->surface && slot->width == width && slot->height == height && slot->surfaceTexture && slot->privateTarget
+        && slot->surfaceTexture.device == device && slot->privateTarget.device == device) return BP_OK;
     bp_preview_release_slot(slot);
     NSDictionary *properties = @{
         (__bridge NSString *)kIOSurfaceWidth: @(width),
@@ -105,6 +106,7 @@ static BpErr bp_preview_render_locked(
     if (needed > BP_HOST_MAX_ALLOC_BYTES) return BP_ERR_TOO_LARGE;
     *out_len = needed;
     if (out_cap < needed) return BP_ERR_TOO_LARGE;
+    *out_len = 0;
     @autoreleasepool {
         NSString *source = [[NSString alloc] initWithBytes:shader_src length:shader_len encoding:NSUTF8StringEncoding];
         if (!source) return BP_ERR_INVALID_ARG;
@@ -121,7 +123,8 @@ static BpErr bp_preview_render_locked(
             [ring->privateTarget setPurgeableState:MTLPurgeableStateNonVolatile];
             MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = ring->privateTarget;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
             id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
@@ -194,26 +197,33 @@ BpErr bp_host_decode_scaled_rgba(
         || (!out_rgba && !out_len && !out_width && !out_height)
         || (out_rgba && (!out_len || !out_width || !out_height))) return BP_ERR_INVALID_ARG;
     struct stat info;
-    if (stat(path, &info) != 0) return errno == ENOENT ? BP_ERR_NOT_FOUND : BP_ERR_IO;
+    if (stat(path, &info) != 0) return bp_mac_errno_to_err(errno);
     if (!S_ISREG(info.st_mode)) return BP_ERR_INVALID_ARG;
     @autoreleasepool {
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         CGImageSourceRef source = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
         if (!source) return BP_ERR_IO;
         CFDictionaryRef raw = CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
-        NSNumber *nw = raw ? CFDictionaryGetValue(raw, kCGImagePropertyPixelWidth) : nil;
-        NSNumber *nh = raw ? CFDictionaryGetValue(raw, kCGImagePropertyPixelHeight) : nil;
-        NSNumber *orientation = raw ? CFDictionaryGetValue(raw, kCGImagePropertyOrientation) : nil;
+        NSNumber *nw = raw && CFGetTypeID(raw) == CFDictionaryGetTypeID()
+            && CFDictionaryGetValue(raw, kCGImagePropertyPixelWidth)
+            && CFGetTypeID(CFDictionaryGetValue(raw, kCGImagePropertyPixelWidth)) == CFNumberGetTypeID()
+            ? (__bridge NSNumber *)CFDictionaryGetValue(raw, kCGImagePropertyPixelWidth) : nil;
+        NSNumber *nh = raw && CFGetTypeID(raw) == CFDictionaryGetTypeID()
+            && CFDictionaryGetValue(raw, kCGImagePropertyPixelHeight)
+            && CFGetTypeID(CFDictionaryGetValue(raw, kCGImagePropertyPixelHeight)) == CFNumberGetTypeID()
+            ? (__bridge NSNumber *)CFDictionaryGetValue(raw, kCGImagePropertyPixelHeight) : nil;
+        NSNumber *orientation = raw && CFGetTypeID(raw) == CFDictionaryGetTypeID()
+            && CFDictionaryGetValue(raw, kCGImagePropertyOrientation)
+            && CFGetTypeID(CFDictionaryGetValue(raw, kCGImagePropertyOrientation)) == CFNumberGetTypeID()
+            ? (__bridge NSNumber *)CFDictionaryGetValue(raw, kCGImagePropertyOrientation) : nil;
         uint32_t sourceW = nw ? nw.unsignedIntValue : 0u, sourceH = nh ? nh.unsignedIntValue : 0u;
         if (orientation.intValue >= 5 && orientation.intValue <= 8) { uint32_t swap = sourceW; sourceW = sourceH; sourceH = swap; }
         if (raw) CFRelease(raw);
-        if (!sourceW || !sourceH || sourceW > BP_HOST_MAX_IMAGE_DIM || sourceH > BP_HOST_MAX_IMAGE_DIM) {
-            CFRelease(source);
-            return BP_ERR_TOO_LARGE;
-        }
+        if (!sourceW || !sourceH) { CFRelease(source); return BP_ERR_IO; }
+        if (sourceW > BP_HOST_MAX_IMAGE_DIM || sourceH > BP_HOST_MAX_IMAGE_DIM) { CFRelease(source); return BP_ERR_TOO_LARGE; }
         double scale = fmin(1.0, fmin((double)max_width / sourceW, (double)max_height / sourceH));
-        uint32_t w = (uint32_t)fmax(1.0, floor((double)sourceW * scale));
-        uint32_t h = (uint32_t)fmax(1.0, floor((double)sourceH * scale));
+        uint32_t w = (uint32_t)fmax(1.0, fmin((double)max_width, llround((double)sourceW * scale)));
+        uint32_t h = (uint32_t)fmax(1.0, fmin((double)max_height, llround((double)sourceH * scale)));
         size_t bytes = (size_t)w * (size_t)h * 4u;
         if (bytes > BP_HOST_MAX_ALLOC_BYTES) { CFRelease(source); return BP_ERR_TOO_LARGE; }
         if (!out_rgba) {
@@ -227,26 +237,26 @@ BpErr bp_host_decode_scaled_rgba(
             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
             (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
             (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MAX(w, h)),
+            (__bridge NSString *)kCGImageSourceShouldCache: @NO,
         };
         CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
         CFRelease(source);
         if (!thumbnail) return BP_ERR_IO;
         size_t row = (size_t)w * 4u;
-        uint8_t *bgra = calloc(bytes, 1u), *rgba = malloc(bytes);
+        uint8_t *rgba = malloc(bytes);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = (bgra && rgba && cs) ? CGBitmapContextCreate(bgra, w, h, 8, row, cs,
+        CGContextRef ctx = (rgba && cs) ? CGBitmapContextCreate(rgba, w, h, 8, row, cs,
             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
-        if (!ctx) { if (cs) CGColorSpaceRelease(cs); free(bgra); free(rgba); CGImageRelease(thumbnail); return BP_ERR_IO; }
+        if (!ctx) { if (cs) CGColorSpaceRelease(cs); free(rgba); CGImageRelease(thumbnail); return BP_ERR_IO; }
         CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), thumbnail);
         CGContextRelease(ctx); CGColorSpaceRelease(cs); CGImageRelease(thumbnail);
         for (size_t i = 0; i < (size_t)w * h; i++) {
-            uint8_t a = bgra[i * 4u + 3u];
-            rgba[i * 4u] = a ? (uint8_t)fmin(255.0, ((unsigned)bgra[i * 4u + 2u] * 255u + a / 2u) / a) : 0u;
-            rgba[i * 4u + 1u] = a ? (uint8_t)fmin(255.0, ((unsigned)bgra[i * 4u + 1u] * 255u + a / 2u) / a) : 0u;
-            rgba[i * 4u + 2u] = a ? (uint8_t)fmin(255.0, ((unsigned)bgra[i * 4u] * 255u + a / 2u) / a) : 0u;
+            uint8_t b = rgba[i * 4u], g = rgba[i * 4u + 1u], r = rgba[i * 4u + 2u], a = rgba[i * 4u + 3u];
+            rgba[i * 4u] = a ? (uint8_t)fmin(255.0, ((unsigned)r * 255u + a / 2u) / a) : 0u;
+            rgba[i * 4u + 1u] = a ? (uint8_t)fmin(255.0, ((unsigned)g * 255u + a / 2u) / a) : 0u;
+            rgba[i * 4u + 2u] = a ? (uint8_t)fmin(255.0, ((unsigned)b * 255u + a / 2u) / a) : 0u;
             rgba[i * 4u + 3u] = a;
         }
-        free(bgra);
         *out_rgba = rgba; *out_len = bytes; *out_width = (int32_t)w; *out_height = (int32_t)h;
         return BP_OK;
     }

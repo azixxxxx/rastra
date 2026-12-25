@@ -36,7 +36,6 @@ void bp_mac_setup_app(void) {
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app finishLaunching];
-    bp_mac_tray_app_ready();
 }
 
 BpWallpaperWindow *bp_mac_create_desktop_window(NSScreen *screen, NSString *display_id) {
@@ -63,14 +62,7 @@ BpWallpaperWindow *bp_mac_create_desktop_window(NSScreen *screen, NSString *disp
     win.hasShadow = NO;
     win.backgroundColor = [NSColor blackColor];
     win.contentView.wantsLayer = YES;
-    CAMetalLayer *host = [CAMetalLayer layer];
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (device) {
-        host.device = device;
-        host.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        host.framebufferOnly = YES;
-        host.maximumDrawableCount = 2;
-    }
+    CALayer *host = [CALayer layer];
     host.frame = win.contentView.bounds;
     host.contentsScale = screen.backingScaleFactor;
     host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
@@ -198,21 +190,20 @@ void bp_mac_daemon_refresh_pause(BpDaemonState *state) {
         if (visible) win.bpEverVisible = YES;
         // Only treat occlusion as pause after the window has been composited visible at least once.
         BOOL occluded = win.bpEverVisible && !visible;
-        // Occlusion notifications are event-driven; no 1 Hz window-list polling.
-        BOOL fs = state.pauseFs && occluded;
+        // Fullscreen is sampled only on power/occlusion/display events, never polled.
+        BOOL fs = state.pauseFs && (occluded || bp_mac_screen_has_fullscreen_window(win.screen));
         if (state.metalRenderer) bp_mac_metal_set_display_paused(state.metalRenderer, did, fs);
         if (state.mediaRenderer) bp_mac_media_set_display_paused(state.mediaRenderer, did, fs);
     }
 }
 
 BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
-    uint64_t t0 = bp_mac_monotonic_ns();
     NSArray<BpWallpaperWindow *> *windows = bp_mac_daemon_sync_windows(state, state.targetDisplay, NULL);
     if (windows.count == 0) return BP_ERR_NOT_FOUND;
-    bp_mac_transition_begin(windows);
-
     BpMetalRenderer *oldMetal = state.metalRenderer;
     BpMediaRenderer *oldMedia = state.mediaRenderer;
+    if (oldMetal || oldMedia) bp_mac_transition_begin(state, windows);
+    uint64_t t0 = bp_mac_monotonic_ns();
     BpMetalRenderer *newMetal = nil;
     BpMediaRenderer *newMedia = nil;
     BpMacFxState *newFx = nil;
@@ -220,12 +211,12 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     int32_t newMode = BP_MODE_IDLE;
     if (state.activeFxMsl.length > 0 || state.activeFxParams) {
         newFx = bp_mac_fx_create(&err);
-        if (!newFx) return err;
+        if (!newFx) { bp_mac_transition_end(); return err; }
         err = bp_mac_fx_set_source(newFx, state.activeFxMsl);
-        if (err != BP_OK) return err;
+        if (err != BP_OK) { bp_mac_transition_end(); return err; }
         if (state.activeFxParams) {
             err = bp_mac_fx_set_params(newFx, state.activeFxParams);
-            if (err != BP_OK) return err;
+            if (err != BP_OK) { bp_mac_transition_end(); return err; }
         }
     }
 
@@ -263,6 +254,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
         state.mediaRenderer = newMedia;
         state.fxState = newFx;
         state.mode = newMode;
+        bp_mac_transition_raise(windows);
         if (oldMetal) bp_mac_metal_teardown(oldMetal);
         if (oldMedia) bp_mac_media_teardown(oldMedia);
         bp_mac_daemon_close_retired_windows(state);
@@ -280,12 +272,14 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     @autoreleasepool {
         NSString *resolvedSock = bp_mac_resolve_socket_path(socket_path);
+        if (!resolvedSock) return BP_ERR_INVALID_ARG;
         int lockFd = -1;
         BpErr lockErr = bp_mac_lock_acquire(resolvedSock, &lockFd);
         if (lockErr != BP_OK) return lockErr;
 
         bp_mac_setup_app();
         BpDaemonState *state = [[BpDaemonState alloc] init];
+        bp_mac_tray_app_ready(state, resolvedSock);
         state.trayEnabled = bp_mac_tray_should_enable() != 0;
         if (bp_host_daemon_set_tray_enabled(state.trayEnabled) != BP_OK) {
             bp_mac_lock_release(lockFd);
@@ -308,7 +302,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         bp_mac_remove_policy_observers(policyObservers);
         bp_mac_cleanup_exit_handlers(bag);
         bp_mac_transition_end();
-        bp_host_daemon_set_tray_enabled(0);
+        bp_mac_tray_shutdown();
         bp_mac_ipc_server_stop(server);
         if (state.metalRenderer) { bp_mac_metal_teardown(state.metalRenderer); state.metalRenderer = nil; }
         if (state.mediaRenderer) { bp_mac_media_teardown(state.mediaRenderer); state.mediaRenderer = nil; }

@@ -7,18 +7,23 @@
 
 static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTarget *t) {
     BOOL wantPaused = t.displayPaused || t.globalPaused;
+    BOOL wasPaused = t.effectivePaused;
     if (renderer.kind == BP_MODE_VIDEO && t.player) {
         if (wantPaused && t.player.rate > 0.0f) [t.player pause];
         else if (!wantPaused && t.player.rate == 0.0f) [t.player play];
-        t.effectivePaused = wantPaused;
-        return;
     }
     if (renderer.kind == BP_MODE_WEB && t.webView) {
-        if (wantPaused == t.effectivePaused) return;
-        t.effectivePaused = wantPaused;
-        bp_mac_web_set_paused(t.webView, wantPaused);
-        if (wantPaused) [t.window orderOut:nil];
-        else [t.window orderFrontRegardless];
+        if (wantPaused != wasPaused) {
+            bp_mac_web_set_paused(t.webView, wantPaused);
+            if (wantPaused) [t.window orderOut:nil];
+            else [t.window orderFrontRegardless];
+        }
+    }
+    t.effectivePaused = wantPaused;
+    if (t.displayLink) {
+        if (wantPaused) t.displayLink.fireDate = [NSDate distantFuture];
+        else if (wasPaused) [t requestRedraw];
+        else t.displayLink.fireDate = [NSDate date];
     }
 }
 
@@ -221,6 +226,7 @@ void bp_mac_media_set_render_scale(BpMediaRenderer *renderer, float render_scale
         NSRect bounds = target.window.contentView.bounds;
         target.metalLayer.drawableSize = CGSizeMake(fmax(1.0, round(bounds.size.width * backing * scale)),
             fmax(1.0, round(bounds.size.height * backing * scale)));
+        [target requestRedraw];
     }
 }
 

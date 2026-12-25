@@ -195,14 +195,14 @@ bool bp_mac_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height, c
 
 uint64_t bp_host_caps(void) {
     @autoreleasepool {
-        uint64_t caps = BP_CAP_VIDEO_LOOP | BP_CAP_WEBVIEW | BP_CAP_GPU_COMPOSITOR | BP_CAP_IPC_NATIVE
-            | BP_CAP_PREVIEW_RGBA | BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM | BP_CAP_FILE_DIALOG
+        uint64_t caps = BP_CAP_VIDEO_LOOP | BP_CAP_WEBVIEW | BP_CAP_IPC_NATIVE
+            | BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM | BP_CAP_FILE_DIALOG
             | BP_CAP_HAPTIC | BP_CAP_TRAY | BP_CAP_TRANSITION;
         if (MTLCreateSystemDefaultDevice() != nil) {
-            caps |= BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU;
+            caps |= BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU | BP_CAP_GPU_COMPOSITOR | BP_CAP_PREVIEW_RGBA;
         }
         if (@available(macOS 15.0, *)) {
-            caps |= BP_CAP_DISPLAY_LINK;
+            if (MTLCreateSystemDefaultDevice() != nil) caps |= BP_CAP_DISPLAY_LINK;
         }
         return caps;
     }

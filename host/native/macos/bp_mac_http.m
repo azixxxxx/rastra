@@ -1,8 +1,10 @@
 #include "bp_mac_internal.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,84 +20,141 @@
 @property (nonatomic, strong) dispatch_semaphore_t done;
 @property (nonatomic, assign) CC_SHA256_CTX shaStorage;
 @property (nonatomic, assign) BpErr error;
+@property (nonatomic, assign) BOOL finished;
 - (void)initChecksum;
 - (void)checksum:(uint8_t *)digest;
 - (void)finish;
+- (void)abort:(BpErr)error;
 @end
 
 @implementation BpDownloadState
-- (instancetype)init {
-    if ((self = [super init])) { _fd = -1; _done = dispatch_semaphore_create(0); }
-    return self;
-}
+- (instancetype)init { if ((self = [super init])) { _fd = -1; _done = dispatch_semaphore_create(0); } return self; }
 - (void)initChecksum { CC_SHA256_Init(&_shaStorage); }
-- (void)checksum:(uint8_t *)digest {
-    CC_SHA256_CTX context = self.shaStorage;
-    CC_SHA256_Final(digest, &context);
-}
+- (void)checksum:(uint8_t *)digest { CC_SHA256_CTX context = self.shaStorage; CC_SHA256_Final(digest, &context); }
 - (void)finish {
-    if (self.file) { if (fclose(self.file) != 0) self.error = BP_ERR_IO; self.file = NULL; }
-    else if (self.fd >= 0 && close(self.fd) != 0) self.error = BP_ERR_IO;
-    self.fd = -1;
+    @synchronized (self) {
+        if (_finished) return;
+        _finished = YES;
+        if (_file) { if (fclose(_file) != 0) _error = BP_ERR_IO; _file = NULL; }
+        else if (_fd >= 0 && close(_fd) != 0) _error = BP_ERR_IO;
+        _fd = -1;
+    }
     dispatch_semaphore_signal(self.done);
 }
+- (void)abort:(BpErr)error { @synchronized (self) { if (_error == BP_OK) _error = error; } [self finish]; }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
  newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
     (void)session; (void)task; (void)response; (void)request;
+    [self abort:BP_ERR_IO];
     completionHandler(nil);
 }
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler {
+    (void)session; (void)task;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        NSURLCredential *credential = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
+        handler(NSURLSessionAuthChallengeUseCredential, credential);
+    } else handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
-    (void)session; (void)dataTask;
-    NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
-    if (!http || http.statusCode != 200) { self.error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
-    if (response.expectedContentLength > 0 && (uint64_t)response.expectedContentLength > self.cap) {
-        self.error = BP_ERR_TOO_LARGE; completionHandler(NSURLSessionResponseCancel); return;
+    (void)session; (void)task;
+    @synchronized (self) {
+        if (_finished) { completionHandler(NSURLSessionResponseCancel); return; }
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        if (!http || http.statusCode != 200) { _error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
+        if (response.expectedContentLength > 0 && (uint64_t)response.expectedContentLength > _cap) {
+            _error = BP_ERR_TOO_LARGE; completionHandler(NSURLSessionResponseCancel); return;
+        }
+        NSString *template = [self.templatePath stringByAppendingString:@".XXXXXX"];
+        char *path = strdup(template.fileSystemRepresentation);
+        if (!path) { _error = BP_ERR_INTERNAL; completionHandler(NSURLSessionResponseCancel); return; }
+        _fd = mkostemp(path, O_CLOEXEC);
+        if (_fd < 0) { free(path); _error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
+        self.tempPath = [NSString stringWithUTF8String:path];
+        free(path);
+        self.file = fdopen(self.fd, "wb");
+        if (!self.file) { _error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
+        completionHandler(NSURLSessionResponseAllow);
     }
-    NSString *template = [self.templatePath stringByAppendingString:@".XXXXXX"];
-    char *path = strdup(template.fileSystemRepresentation);
-    if (!path) { self.error = BP_ERR_INTERNAL; completionHandler(NSURLSessionResponseCancel); return; }
-    self.fd = mkstemp(path);
-    if (self.fd < 0) { free(path); self.error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
-    self.tempPath = [NSString stringWithUTF8String:path];
-    free(path);
-    self.file = fdopen(self.fd, "wb");
-    if (!self.file) { self.error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
-    completionHandler(NSURLSessionResponseAllow);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     (void)session;
-    if (self.error != BP_OK) return;
-    if (!self.file) { self.error = BP_ERR_IO; [task cancel]; return; }
-    if (data.length > self.cap - self.received) { self.error = BP_ERR_TOO_LARGE; [task cancel]; return; }
-    if (fwrite(data.bytes, 1u, data.length, self.file) != data.length) { self.error = BP_ERR_IO; [task cancel]; return; }
-    self.received += data.length;
-    CC_SHA256_CTX context = self.shaStorage;
-    CC_SHA256_Update(&context, data.bytes, data.length);
-    self.shaStorage = context;
+    @synchronized (self) {
+        if (_finished || _error != BP_OK) return;
+        if (!_file) { _error = BP_ERR_IO; [task cancel]; return; }
+        if (data.length > _cap - _received) { _error = BP_ERR_TOO_LARGE; [task cancel]; return; }
+        if (fwrite(data.bytes, 1u, data.length, _file) != data.length) { _error = BP_ERR_IO; [task cancel]; return; }
+        _received += data.length;
+        CC_SHA256_CTX context = _shaStorage;
+        CC_SHA256_Update(&context, data.bytes, (CC_LONG)data.length);
+        _shaStorage = context;
+    }
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     (void)session; (void)task;
-    if (error && self.error == BP_OK) {
-        if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) self.error = BP_ERR_CANCELLED;
-        else if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorTimedOut) self.error = BP_ERR_TIMEOUT;
-        else self.error = BP_ERR_IO;
+    @synchronized (self) {
+        if (!_finished && error && _error == BP_OK) {
+            if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) _error = BP_ERR_CANCELLED;
+            else if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorTimedOut) _error = BP_ERR_TIMEOUT;
+            else _error = BP_ERR_IO;
+        }
     }
     [self finish];
 }
 @end
 
-static bool bp_http_host_is_unspecified(NSString *host) {
-    NSString *literal = host.length >= 2 && [host hasPrefix:@"["] && [host hasSuffix:@"]"]
-        ? [host substringWithRange:NSMakeRange(1, host.length - 2u)] : host;
+static bool bp_http_utf8(const char *text) {
+    if (!text) return false;
+    size_t length = strlen(text);
+    NSString *value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+    return value != nil && value.UTF8String != nil;
+}
+
+static bool bp_http_numeric_alternate(const char *text) {
+    if (!text || !*text) return false;
+    bool hex = strstr(text, "0x") != NULL || strstr(text, "0X") != NULL;
+    if (hex) return true;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if ((*p < '0' || *p > '9') && *p != '.') return false;
+    }
+    return true;
+}
+
+static bool bp_http_host_forbidden(NSString *host) {
+    NSString *lower = host.lowercaseString;
+    while (lower.length && [lower hasSuffix:@"."]) lower = [lower substringToIndex:lower.length - 1u];
+    if ([lower isEqualToString:@"localhost"] || [lower hasSuffix:@".localhost"]) return true;
+    if ([lower containsString:@"%"]) return true;
+    NSString *literal = lower.length >= 2 && [lower hasPrefix:@"["] && [lower hasSuffix:@"]"]
+        ? [lower substringWithRange:NSMakeRange(1, lower.length - 2u)] : lower;
     const char *text = literal.UTF8String;
+    if (strchr(text, '.')) {
+        char copy[256];
+        if (strlen(text) < sizeof(copy)) {
+            strcpy(copy, text);
+            char *save = NULL;
+            for (char *part = strtok_r(copy, ".", &save); part; part = strtok_r(NULL, ".", &save)) {
+                if (part[0] == '0' && part[1] != '\0') return true;
+            }
+        }
+    }
     struct in_addr ipv4;
     struct in6_addr ipv6;
-    if (inet_pton(AF_INET, text, &ipv4) == 1) return ipv4.s_addr == htonl(INADDR_ANY);
-    if (inet_pton(AF_INET6, text, &ipv6) == 1) {
-        return IN6_IS_ADDR_UNSPECIFIED(&ipv6) || IN6_IS_ADDR_V4MAPPED(&ipv6);
+    if (inet_pton(AF_INET, text, &ipv4) == 1) {
+        uint32_t value = ntohl(ipv4.s_addr);
+        if (value == 0 || (value >> 24) == 0 || (value >> 24) == 10 || (value >> 24) == 127) return true;
+        if ((value & 0xffc00000u) == 0x64400000u || (value & 0xffff0000u) == 0xa9fe0000u) return true;
+        if ((value & 0xfff00000u) == 0xac100000u || (value & 0xffff0000u) == 0xc0a80000u) return true;
+        return value >= 0xe0000000u;
     }
-    return NO;
+    if (inet_pton(AF_INET6, text, &ipv6) == 1) {
+        if (IN6_IS_ADDR_UNSPECIFIED(&ipv6) || IN6_IS_ADDR_LOOPBACK(&ipv6)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&ipv6) || IN6_IS_ADDR_V4COMPAT(&ipv6)) return true;
+        if ((ipv6.s6_addr[0] & 0xfe) == 0xfc || (ipv6.s6_addr[0] & 0xffc0) == 0xfe80) return true;
+        return ipv6.s6_addr[0] == 0xff;
+    }
+    return bp_http_numeric_alternate(text);
 }
 
 BpErr bp_host_http_download(
@@ -104,14 +163,25 @@ BpErr bp_host_http_download(
 ) {
     if (out_downloaded) *out_downloaded = 0;
     if (out_sha256) memset(out_sha256, 0, 32u);
-    if (!url || !dest_path || dest_path[0] == '\0' || !out_sha256 || max_bytes == 0
-        || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES) return BP_ERR_INVALID_ARG;
+    if (!bp_http_utf8(url) || !bp_http_utf8(dest_path) || !dest_path[0] || !out_sha256
+        || max_bytes == 0 || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES) return BP_ERR_INVALID_ARG;
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
     @autoreleasepool {
-        NSURL *remote = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-        if (!remote || ![remote.scheme.lowercaseString isEqualToString:@"https"] || !remote.host.length
-            || remote.user.length > 0 || remote.password.length > 0
-            || bp_http_host_is_unspecified(remote.host)) return BP_ERR_INVALID_ARG;
+        NSString *urlString = [NSString stringWithUTF8String:url];
+        NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
+        if (!components || ![components.scheme.lowercaseString isEqualToString:@"https"] || !components.host.length
+            || components.user != nil || components.password != nil
+            || components.percentEncodedUser.length || components.percentEncodedPassword.length
+            || bp_http_host_forbidden(components.host)) return BP_ERR_INVALID_ARG;
+        NSRange schemeEnd = [urlString rangeOfString:@"://"];
+        if (schemeEnd.location != NSNotFound) {
+            NSUInteger authorityStart = NSMaxRange(schemeEnd);
+            NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
+            NSUInteger authorityEnd = [urlString rangeOfCharacterFromSet:separators options:0 range:NSMakeRange(authorityStart, urlString.length - authorityStart)].location;
+            if (authorityEnd == NSNotFound) authorityEnd = urlString.length;
+            if ([[urlString substringWithRange:NSMakeRange(authorityStart, authorityEnd - authorityStart)] containsString:@"@"]) return BP_ERR_INVALID_ARG;
+        }
+        NSURL *remote = components.URL;
         NSURL *destination = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dest_path]];
         NSError *error = nil;
         if (![[NSFileManager defaultManager] createDirectoryAtPath:destination.URLByDeletingLastPathComponent.path
@@ -127,22 +197,20 @@ BpErr bp_host_http_download(
         config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         config.HTTPShouldSetCookies = NO;
         config.HTTPCookieStorage = nil;
+        config.URLCache = nil;
         config.URLCredentialStorage = nil;
         NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+        queue.maxConcurrentOperationCount = 1;
         queue.qualityOfService = NSQualityOfServiceUtility;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:state delegateQueue:queue];
         NSURLSessionDataTask *task = [session dataTaskWithURL:remote];
         [task resume];
         BpErr result = BP_OK;
         if (dispatch_semaphore_wait(state.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(uint64_t)timeout * NSEC_PER_MSEC)) != 0) {
-            [task cancel];
-            [session finishTasksAndInvalidate];
-            if (dispatch_semaphore_wait(state.done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
-                fprintf(stderr, "bloodpaper: download cancellation did not finish\n");
-            }
+            [state abort:BP_ERR_TIMEOUT];
+            [session invalidateAndCancel];
             result = BP_ERR_TIMEOUT;
         }
-        [session finishTasksAndInvalidate];
         if (result == BP_OK) result = state.error;
         if (result == BP_OK && !state.tempPath.length) result = BP_ERR_IO;
         if (result == BP_OK) {
@@ -152,8 +220,10 @@ BpErr bp_host_http_download(
         }
         if (result == BP_OK && rename(state.tempPath.fileSystemRepresentation, dest_path) != 0) result = BP_ERR_IO;
         if (result != BP_OK) {
-            if (state.tempPath.length && unlink(state.tempPath.fileSystemRepresentation) != 0 && errno != ENOENT) {
-                fprintf(stderr, "bloodpaper: failed to remove partial download\n");
+            @synchronized (state) {
+                if (state.tempPath.length && unlink(state.tempPath.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                    fprintf(stderr, "bloodpaper: failed to remove partial download\n");
+                }
             }
             return result;
         }

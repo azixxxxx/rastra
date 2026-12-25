@@ -18,6 +18,7 @@
         _startTimeNs = bp_mac_monotonic_ns();
         atomic_init(&_frameCount, 0);
         atomic_init(&_lastGpuUs, 0);
+        atomic_init(&_sourceUsers, 0);
     }
     return self;
 }
@@ -34,6 +35,7 @@
         float dpr = 1.0f;
         uint64_t startNs = 0;
         BpMacFxState *localFx = nil;
+        id<MTLRenderPipelineState> localPipeline = nil;
         os_unfair_lock_lock(&_lock);
         BOOL paused = _displayPaused || _globalPaused;
         if (!paused) {
@@ -42,6 +44,7 @@
             dpr = _dpr;
             startNs = _startTimeNs;
             localFx = _fxState;
+            localPipeline = _pipeline;
         }
         os_unfair_lock_unlock(&_lock);
         if (paused) return;
@@ -53,17 +56,20 @@
         if (!cmd) return;
         BOOL fxActive = bp_mac_fx_is_active(localFx);
         id<MTLTexture> destination = drawable.texture;
+        id<MTLTexture> sourceTexture = nil;
         if (fxActive) {
             NSUInteger w = destination.width, h = destination.height;
-            if (!self.sourceTexture || self.sourceTexture.width != w || self.sourceTexture.height != h) {
+            sourceTexture = self.sourceTexture;
+            if (!sourceTexture || sourceTexture.width != w || sourceTexture.height != h
+                || [sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:destination.pixelFormat width:w height:h mipmapped:NO];
                 td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                 td.storageMode = MTLStorageModePrivate;
-                self.sourceTexture = [self.queue.device newTextureWithDescriptor:td];
-                [self.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
+                sourceTexture = [self.queue.device newTextureWithDescriptor:td];
+                self.sourceTexture = sourceTexture;
+                if (sourceTexture) [sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile];
             }
-            [self.sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile];
-            if (self.sourceTexture) destination = self.sourceTexture;
+            if (sourceTexture) { destination = sourceTexture; atomic_fetch_add_explicit(&_sourceUsers, 1, memory_order_relaxed); }
             else fxActive = NO;
         }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -71,13 +77,13 @@
         rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-        [enc setRenderPipelineState:self.pipeline];
+        [enc setRenderPipelineState:localPipeline];
         [enc setVertexBytes:&fr length:sizeof(fr) atIndex:0];
         [enc setFragmentBytes:&fr length:sizeof(fr) atIndex:0];
         [enc setFragmentBytes:localParams length:localLen atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
-        if (fxActive) bp_mac_fx_encode(localFx, cmd, self.sourceTexture, drawable.texture, elapsed, dpr, 0.5f, 0.5f);
+        if (fxActive) bp_mac_fx_encode(localFx, cmd, sourceTexture, drawable.texture, elapsed, dpr, 0.5f, 0.5f);
         __weak BpMetalTarget *weakSelf = self;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             BpMetalTarget *strong = weakSelf;
@@ -86,10 +92,12 @@
             if (cb.GPUEndTime > cb.GPUStartTime) {
                 atomic_store_explicit(&strong->_lastGpuUs, (uint32_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e6), memory_order_relaxed);
             }
+            if (sourceTexture && atomic_fetch_sub_explicit(&strong->_sourceUsers, 1, memory_order_relaxed) == 1) {
+                [sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
+            }
         }];
         [cmd presentDrawable:drawable];
         [cmd commit];
-        if (fxActive) [self.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
     }
 }
 @end
@@ -102,7 +110,7 @@
 }
 - (void)renderThreadEntry:(id)unused {
     @autoreleasepool {
-        int qosResult = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        int qosResult = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
         if (qosResult != 0) fprintf(stderr, "bloodpaper: render thread QoS setup failed: %d\n", qosResult);
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
         CFRunLoopRef cfRl = [rl getCFRunLoop];
@@ -223,7 +231,7 @@ BpMetalRenderer *bp_mac_metal_attach(
     [CATransaction flush];
     NSThread *thr = [[NSThread alloc] initWithTarget:renderer selector:@selector(renderThreadEntry:) object:nil];
     thr.name = @"dev.bloodpaper.metal-render";
-    thr.qualityOfService = NSQualityOfServiceUserInitiated;
+    thr.qualityOfService = NSQualityOfServiceUtility;
     renderer.renderThread = thr;
     [thr start];
     if (dispatch_semaphore_wait(renderer.readySem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
