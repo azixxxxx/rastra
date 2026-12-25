@@ -38,10 +38,10 @@ fn main() {
     if target_os == "macos" {
         let mac_dir = native_dir.join("macos");
         println!("cargo:rerun-if-changed={}", mac_dir.display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            mac_dir.join("bp_mac_internal.h").display()
-        );
+        let headers = discover_sources(&mac_dir, "h", &[]);
+        for h in &headers {
+            println!("cargo:rerun-if-changed={}", h.display());
+        }
 
         let sources = discover_sources(&mac_dir, "m", &[]);
 
@@ -80,7 +80,7 @@ fn main() {
         let mut needs_avf = false;
         let mut needs_webkit = false;
         let mut scan_files = sources.clone();
-        scan_files.push(mac_dir.join("bp_mac_internal.h"));
+        scan_files.extend(headers);
         for path in &scan_files {
             if let Ok(text) = fs::read_to_string(path) {
                 if text.contains("<AVFoundation/") || text.contains("@import AVFoundation") {
