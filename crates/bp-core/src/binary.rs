@@ -1,0 +1,234 @@
+//! Shared little-endian binary helpers for `.pkg` and `.tex` parsers.
+
+use std::fmt;
+
+/// Error returned for binary parsing failures in `.pkg` and `.tex` files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub msg: String,
+    pub offset: u64,
+}
+
+impl ParseError {
+    pub fn new(msg: impl Into<String>, offset: u64) -> Self {
+        Self {
+            msg: msg.into(),
+            offset,
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at offset {}", self.msg, self.offset)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+pub fn parse_err(msg: impl Into<String>, offset: u64) -> ParseError {
+    ParseError::new(msg, offset)
+}
+
+fn slice_at<'a>(data: &'a [u8], pos: u64, len: u64, label: &str) -> Result<&'a [u8], ParseError> {
+    let start = usize::try_from(pos)
+        .map_err(|_| parse_err(format!("offset overflow reading {label}"), pos))?;
+    let count = usize::try_from(len)
+        .map_err(|_| parse_err(format!("length overflow reading {label}"), pos))?;
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| parse_err(format!("unexpected EOF reading {label}"), pos))?;
+    data.get(start..end)
+        .ok_or_else(|| parse_err(format!("unexpected EOF reading {label}"), pos))
+}
+
+/// Read an unsigned 16-bit little-endian integer at `pos`.
+pub fn read_u16_le(data: &[u8], pos: u64) -> Result<u16, ParseError> {
+    let bytes = slice_at(data, pos, 2, "u16")?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// Read an unsigned 32-bit little-endian integer at `pos`.
+pub fn read_u32_le(data: &[u8], pos: u64) -> Result<u32, ParseError> {
+    let bytes = slice_at(data, pos, 4, "u32")?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Read a signed 32-bit little-endian integer at `pos`.
+pub fn read_i32_le(data: &[u8], pos: u64) -> Result<i32, ParseError> {
+    Ok(read_u32_le(data, pos)? as i32)
+}
+
+/// Read a length-prefixed (`i32` LE byte length) UTF-8 string, advancing `pos`.
+pub fn read_i32_str(data: &[u8], pos: &mut u64, max_len: u64) -> Result<String, ParseError> {
+    let n_i = read_i32_le(data, *pos)?;
+    *pos += 4;
+    if n_i < 0 {
+        return Err(parse_err("negative string length", *pos - 4));
+    }
+    let n = n_i as u64;
+    if n > max_len {
+        return Err(parse_err(
+            format!("string length {n} exceeds limit {max_len}"),
+            *pos - 4,
+        ));
+    }
+    let bytes = slice_at(data, *pos, n, "string")?;
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| parse_err("invalid UTF-8 string", *pos))?
+        .to_string();
+    *pos += n;
+    Ok(s)
+}
+
+/// Read a NUL-terminated UTF-8 string (up to `max_len` bytes), advancing `pos` past NUL.
+pub fn read_nul_str(data: &[u8], pos: &mut u64, max_len: u64) -> Result<String, ParseError> {
+    let start = *pos;
+    let mut i: u64 = 0;
+    while start + i < data.len() as u64 && i <= max_len {
+        let idx = (start + i) as usize;
+        if data[idx] == 0 {
+            let bytes = slice_at(data, start, i, "NUL string")?;
+            let s = std::str::from_utf8(bytes)
+                .map_err(|_| parse_err("invalid UTF-8 NUL string", start))?
+                .to_string();
+            *pos = start + i + 1;
+            return Ok(s);
+        }
+        i += 1;
+    }
+    if i > max_len {
+        return Err(parse_err(
+            format!("NUL string exceeds limit {max_len}"),
+            start,
+        ));
+    }
+    Err(parse_err("unterminated NUL string", start))
+}
+
+/// Append a 32-bit unsigned integer in little-endian byte order.
+pub fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Append a 32-bit signed integer in little-endian byte order.
+pub fn push_i32_le(out: &mut Vec<u8>, v: i32) {
+    push_u32_le(out, v as u32);
+}
+
+/// Append a length-prefixed (`i32` LE) UTF-8 string.
+pub fn push_i32_str(out: &mut Vec<u8>, s: &str) {
+    push_i32_le(out, s.len() as i32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Append a NUL-terminated UTF-8 string.
+pub fn push_nul_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+}
+
+/// Lowercase ASCII characters in `s`, preserving all other bytes.
+pub fn ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Join a relative path onto `base`, preserving POSIX or Windows separator style.
+pub(crate) fn join_path_style(base: &str, rel: &str) -> String {
+    let windows_style = base.contains('\\')
+        || (base.len() >= 2 && base.as_bytes().get(1) == Some(&b':'));
+    if base.is_empty() {
+        return rel.to_string();
+    }
+    let sep = if windows_style { '\\' } else { '/' };
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    let rel_norm = if windows_style {
+        rel.replace('/', "\\")
+    } else {
+        rel.replace('\\', "/")
+    };
+    if trimmed.is_empty() {
+        return format!("{sep}{rel_norm}");
+    }
+    format!("{trimmed}{sep}{rel_norm}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_push_integers_roundtrip() {
+        let mut buf = Vec::new();
+        push_u32_le(&mut buf, 0xDEAD_BEEF);
+        push_i32_le(&mut buf, -42);
+        assert_eq!(buf.len(), 8);
+        assert_eq!(read_u32_le(&buf, 0).expect("u32"), 0xDEAD_BEEF);
+        assert_eq!(read_i32_le(&buf, 4).expect("i32"), -42);
+        assert_eq!(read_u16_le(&buf, 0).expect("u16"), 0xBEEF);
+        assert!(read_u32_le(&buf, 5).is_err());
+        assert!(read_u16_le(&buf, 7).is_err());
+    }
+
+    #[test]
+    fn i32_and_nul_strings_roundtrip_and_bounds() {
+        let mut buf = Vec::new();
+        push_i32_str(&mut buf, "scene.json");
+        push_nul_str(&mut buf, "TEXV0005");
+        let mut pos = 0u64;
+        assert_eq!(read_i32_str(&buf, &mut pos, 32).expect("str"), "scene.json");
+        assert_eq!(read_nul_str(&buf, &mut pos, 16).expect("nul"), "TEXV0005");
+        assert_eq!(pos, buf.len() as u64);
+
+        let mut short = Vec::new();
+        push_i32_le(&mut short, -1);
+        let mut p = 0u64;
+        assert!(read_i32_str(&short, &mut p, 32).is_err());
+        let mut p2 = 0u64;
+        assert!(read_i32_str(&buf, &mut p2, 4).is_err());
+
+        let unterminated = b"abc";
+        let mut p3 = 0u64;
+        assert!(read_nul_str(unterminated, &mut p3, 8).is_err());
+    }
+
+    #[test]
+    fn utf8_strings_are_validated() {
+        let mut buf = Vec::new();
+        push_i32_le(&mut buf, 2);
+        buf.extend_from_slice(&[0xFF, 0xFE]);
+        let mut pos = 0u64;
+        let err = read_i32_str(&buf, &mut pos, 16).expect_err("invalid utf8");
+        assert!(err.msg.contains("UTF-8"));
+        assert_eq!(err.offset, 4);
+    }
+
+    #[test]
+    fn ascii_lower_only_touches_ascii_uppercase() {
+        assert_eq!(ascii_lower("SCENE.JSON/ÄÖ"), "scene.json/ÄÖ");
+        assert_eq!(ascii_lower("MiXeD"), "mixed");
+    }
+
+    #[test]
+    fn parse_error_display_includes_offset() {
+        let e = parse_err("bad", 12);
+        assert_eq!(e.to_string(), "bad at offset 12");
+        let boxed: Box<dyn std::error::Error> = Box::new(e);
+        assert!(boxed.to_string().contains("bad"));
+    }
+
+    #[test]
+    fn join_path_preserves_separator_style() {
+        assert_eq!(join_path_style("/Users/demo", "Pictures/Bloodpaper"), "/Users/demo/Pictures/Bloodpaper");
+        assert_eq!(join_path_style("C:\\Users\\demo", "Pictures/Bloodpaper"), "C:\\Users\\demo\\Pictures\\Bloodpaper");
+        assert_eq!(join_path_style("/base/", "file"), "/base/file");
+    }
+}
