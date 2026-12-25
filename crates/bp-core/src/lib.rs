@@ -45,26 +45,41 @@ impl From<&config::PersistedFxConfig> for effects::FxConfig {
     }
 }
 
+fn sanitize_finite(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
 impl From<&effects::FxConfig> for config::PersistedFxConfig {
     fn from(fx: &effects::FxConfig) -> Self {
+        let d = config::PersistedFxConfig::default();
         Self {
             mode: fx.mode.as_str().to_string(),
-            density: fx.density,
-            scale: fx.scale,
-            bayer_size: fx.bayer_size,
+            density: sanitize_finite(fx.density, d.density, 16.0, 128.0),
+            scale: sanitize_finite(fx.scale, d.scale, 0.25, 2.0),
+            bayer_size: if fx.bayer_size <= 2 {
+                2
+            } else if fx.bayer_size <= 4 {
+                4
+            } else {
+                8
+            },
             palette: fx.palette.as_str().to_string(),
-            crt: fx.crt,
-            chromatic: fx.chromatic,
-            grain: fx.grain,
-            bloom: fx.bloom,
-            glitch: fx.glitch,
+            crt: sanitize_finite(fx.crt, d.crt, 0.0, 1.0),
+            chromatic: sanitize_finite(fx.chromatic, d.chromatic, 0.0, 1.0),
+            grain: sanitize_finite(fx.grain, d.grain, 0.0, 1.0),
+            bloom: sanitize_finite(fx.bloom, d.bloom, 0.0, 1.0),
+            glitch: sanitize_finite(fx.glitch, d.glitch, 0.0, 1.0),
             split_enabled: fx.split_enabled,
-            split_pos: fx.split_pos,
-            color_mix: fx.color_mix,
-            contrast: fx.contrast,
-            tint_r: fx.tint_r,
-            tint_g: fx.tint_g,
-            tint_b: fx.tint_b,
+            split_pos: sanitize_finite(fx.split_pos, d.split_pos, 0.0, 1.0),
+            color_mix: sanitize_finite(fx.color_mix, d.color_mix, 0.0, 1.0),
+            contrast: sanitize_finite(fx.contrast, d.contrast, 0.5, 2.0),
+            tint_r: sanitize_finite(fx.tint_r, d.tint_r, 0.0, 1.0),
+            tint_g: sanitize_finite(fx.tint_g, d.tint_g, 0.0, 1.0),
+            tint_b: sanitize_finite(fx.tint_b, d.tint_b, 0.0, 1.0),
         }
     }
 }

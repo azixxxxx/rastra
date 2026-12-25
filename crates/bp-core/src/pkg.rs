@@ -330,9 +330,20 @@ pub fn build_pkg(magic: &str, inputs: &[PkgInput]) -> Result<Vec<u8>, PkgError> 
 }
 
 /// Extract all entries of a `.pkg` binary buffer into `out_dir`, creating subdirectories safely.
+/// Enforces `PKG_MAX_TOTAL_BYTES` across cumulative extracted spans (preventing overlapping-span zip-bomb attacks).
 /// Returns the number of extracted files.
 pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
     let idx = parse_pkg_index(data)?;
+    let mut total_bytes: u64 = 0;
+    for span in &idx.entries {
+        if span.length > PKG_MAX_TOTAL_BYTES - total_bytes {
+            return Err(pkg_err(
+                format!("total pkg payload exceeds limit {PKG_MAX_TOTAL_BYTES}"),
+                span.abs_offset,
+            ));
+        }
+        total_bytes += span.length;
+    }
     std::fs::create_dir_all(out_dir)
         .map_err(|e| pkg_err(format!("failed to create output directory {out_dir}: {e}"), 0))?;
     let mut written: u64 = 0;
@@ -586,5 +597,26 @@ mod tests {
         push_nul_str(&mut short, "PKGV0002");
         // Missing length-prefixed magic string.
         assert!(parse_pkg_index(&short).is_err());
+    }
+
+    #[test]
+    fn pkg_extract_rejects_overlapping_spans_exceeding_total_budget() {
+        // 513 entries each pointing to the same 1 MiB payload -> 513 MiB > 512 MiB cap.
+        let chunk_len: u32 = 1024 * 1024;
+        let entry_count: u32 = 513;
+        let mut buf = Vec::new();
+        push_i32_str(&mut buf, "PKGV0002");
+        crate::binary::push_i32_le(&mut buf, entry_count as i32);
+        for i in 0..entry_count {
+            push_i32_str(&mut buf, &format!("dup_{i}.bin"));
+            crate::binary::push_i32_le(&mut buf, 0);
+            crate::binary::push_i32_le(&mut buf, chunk_len as i32);
+        }
+        buf.resize(buf.len() + chunk_len as usize, 0xAA);
+        let dir = temp_dir("extract_bomb");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let err = extract_pkg(&buf, &dir_str).expect_err("must reject overlapping 513 MiB archive");
+        assert!(err.msg.contains("exceeds limit"));
+        assert!(!dir.exists());
     }
 }

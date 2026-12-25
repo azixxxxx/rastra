@@ -579,8 +579,10 @@ pub fn win_parse_run_query_output(stdout: &str, value_name: &str) -> Option<Stri
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     struct TempDir(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl TempDir {
         fn new(tag: &str) -> Self {
             let mut p = std::env::temp_dir();
@@ -597,6 +599,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             if self.0.exists() {

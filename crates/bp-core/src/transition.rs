@@ -253,7 +253,7 @@ pub fn generate_transition_hlsl() -> Result<String, ShaderError> {
             },
         ),
     ];
-    compile_wgsl_to_hlsl_with_map(&wgsl, &bindings)
+    compile_wgsl_to_hlsl_with_map(&wgsl, &bindings, false)
 }
 
 #[cfg(test)]
@@ -370,6 +370,7 @@ mod tests {
         assert!(hlsl.contains("register(t0)"));
         assert!(hlsl.contains("register(t1)"));
         assert!(hlsl.contains("register(s0)"));
+        assert!(!hlsl.contains("cbuffer Frame"));
     }
 
     #[cfg(target_os = "macos")]

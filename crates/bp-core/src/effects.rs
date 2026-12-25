@@ -319,6 +319,35 @@ pub fn pack_fx_params(cfg: &FxConfig) -> Vec<u8> {
     out
 }
 
+/// Pack `cfg` into 64-byte `FxParams` with ABI v2 native activation compatibility.
+///
+/// Legacy ABI v2 native hosts (`bp_mac_fx.m` / `bp_win_fx.c`) activate the FX pass only
+/// when `mode`, `palette`, `crt`, `chromatic`, `grain`, `contrast != 1.0`, or `tint != 1.0`
+/// is set, and do not yet inspect `c2.x` (`split_enabled`) or `c3.w` (`bloom`/`glitch`).
+/// When standalone `bloom`, `glitch`, or `split_enabled` is requested with no ABI v2
+/// predicate active, this helper nudges `c2.w` (`contrast`) from `1.0` to `1.0002`
+/// (`< 0.03 LSB` in 8-bit sRGB, visually identical) so ABI v2 hosts execute the FX pass.
+pub fn pack_fx_params_compat_v2(cfg: &FxConfig) -> Vec<u8> {
+    let mut packed = pack_fx_params(cfg);
+    let needs_v2_nudge = (cfg.split_enabled
+        || clamp_nan_lo(cfg.bloom, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.glitch, 0.0, 1.0) > 0.0001)
+        && cfg.mode == FxMode::None
+        && cfg.palette == FxPalette::Original
+        && clamp_nan_lo(cfg.crt, 0.0, 1.0) <= 0.0001
+        && clamp_nan_lo(cfg.chromatic, 0.0, 1.0) <= 0.0001
+        && clamp_nan_lo(cfg.grain, 0.0, 1.0) <= 0.0001
+        && (clamp_nan_lo(cfg.contrast, 0.5, 2.0) - 1.0).abs() <= 0.0001
+        && (clamp_nan_lo(cfg.tint_r, 0.0, 1.0) - 1.0).abs() <= 0.0001
+        && (clamp_nan_lo(cfg.tint_g, 0.0, 1.0) - 1.0).abs() <= 0.0001
+        && (clamp_nan_lo(cfg.tint_b, 0.0, 1.0) - 1.0).abs() <= 0.0001;
+    if needs_v2_nudge {
+        let nudged: f32 = 1.0002;
+        packed[44..48].copy_from_slice(&nudged.to_le_bytes());
+    }
+    packed
+}
+
 /// Serialize `FxConfig` to JSON with real JSON booleans.
 pub fn fx_config_to_json(cfg: &FxConfig) -> Result<String, serde_json::Error> {
     serde_json::to_string(cfg)
@@ -1171,6 +1200,11 @@ fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 /// Fuse any curated or custom WGSL shader containing `fn shade(uv: vec2<f32>, t: f32) -> vec3<f32>`
 /// with the GPU FX stack into ONE single-pass WGSL module (zero intermediate render target).
+///
+/// Note: The single-pass fused WGSL path uses a compact fast-path approximation (4x4 Bayer,
+/// 8-color compact retro palettes, 4-tap bloom, procedural ASCII stroke blocks) to stay
+/// lightweight without extra textures; full 5x7 glyph atlas, 8x8 Bayer, 4-angle CMYK, and
+/// 16-color palettes live in the standalone `generate_fx_msl`/`generate_fx_hlsl` post-pass.
 pub fn generate_fused_shader_fx_wgsl(source_wgsl: &str) -> Result<String, ShaderError> {
     validate_shader_entry_points(source_wgsl)?;
     if !source_wgsl.contains("fn shade(") {
@@ -1571,5 +1605,26 @@ fn shade(uv: vec2<f32>, t: f32) -> vec3<f32> { return vec3<f32>(uv, t); }
         check_msl("fx_standalone", &generate_fx_msl());
         let (fused_msl, _) = compile_fused_shader_fx(builtin_wgsl_source("aurora").unwrap()).unwrap();
         check_msl("fx_fused_aurora", &fused_msl);
+    }
+
+    #[test]
+    fn pack_fx_params_compat_v2_nudges_only_standalone_bloom_glitch_split() {
+        let base = FxConfig::default();
+        assert_eq!(pack_fx_params_compat_v2(&base), pack_fx_params(&base));
+
+        let bloom_only = FxConfig {
+            bloom: 0.75,
+            ..FxConfig::default()
+        };
+        let p = pack_fx_params_compat_v2(&bloom_only);
+        let contrast = f32::from_le_bytes(p[44..48].try_into().unwrap());
+        assert!((contrast - 1.0002).abs() < 1e-6);
+
+        let ascii_bloom = FxConfig {
+            mode: FxMode::Ascii,
+            bloom: 0.75,
+            ..FxConfig::default()
+        };
+        assert_eq!(pack_fx_params_compat_v2(&ascii_bloom), pack_fx_params(&ascii_bloom));
     }
 }

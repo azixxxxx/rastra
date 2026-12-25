@@ -432,6 +432,7 @@ fn dispatch_ipc_status_metrics_pause_stop_and_disconnected_stop() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn dispatch_autostart_enable_status_disable_macos_roundtrip() {
     let dir = make_temp_dir("autostart_cli");
@@ -627,5 +628,130 @@ fn dispatch_rejects_unsafe_web_target_on_play() {
     );
     assert_eq!(code, 1);
     assert!(String::from_utf8_lossy(&err).contains("BP_ERR_INVALID_ARG"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_cli_sanitizes_non_finite_fx_and_speed_for_json_persistence() {
+    let dir = make_temp_dir("nan_fx");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = dispatch_cli(
+        &vec_s(&[
+            "play",
+            "aurora",
+            "--daemon",
+            "--speed",
+            "NaN",
+            "--render-scale",
+            "inf",
+            "--fx",
+            "ascii",
+            "--fx-density",
+            "NaN",
+            "--fx-bloom",
+            "inf",
+        ]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let raw = fs::read_to_string(env.config_path()).expect("config written");
+    assert!(!raw.contains("null"), "config must never contain null floats:\n{raw}");
+    let parsed: WallpaperConfig = serde_json::from_str(&raw).expect("valid WallpaperConfig JSON");
+    assert!((parsed.shader_speed - 1.0).abs() < 1e-5);
+    assert!((parsed.render_scale - 0.75).abs() < 1e-5);
+    assert!((parsed.fx.density - 64.0).abs() < 1e-5);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dispatch_play_daemon_preserves_saved_fx_when_omitted_and_resets_with_fx_none() {
+    let dir = make_temp_dir("fx_sync");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let cfg_path = env.config_path();
+    save_config(
+        &cfg_path,
+        &WallpaperConfig {
+            active_id: "shader:aurora".to_string(),
+            fx: PersistedFxConfig {
+                mode: "ascii".to_string(),
+                bloom: 0.4,
+                ..PersistedFxConfig::default()
+            },
+            ..WallpaperConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        dispatch_cli(&vec_s(&["play", "celadon_dew", "--daemon"]), &host, &env, &mut out, &mut err),
+        0
+    );
+    let after_keep = load_config(&cfg_path);
+    assert_eq!(after_keep.fx.mode, "ascii");
+
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["play", "celadon_dew", "--daemon", "--fx", "none"]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    let after_clear = load_config(&cfg_path);
+    assert_eq!(after_clear.fx.mode, "none");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn absolutize_fs_path_keeps_schemes_and_expands_relative() {
+    assert_eq!(crate::commands::absolutize_fs_path("shader:aurora"), "shader:aurora");
+    assert_eq!(
+        crate::commands::absolutize_fs_path("https://example.com/a.html"),
+        "https://example.com/a.html"
+    );
+    let abs = crate::commands::absolutize_fs_path("Cargo.toml");
+    assert!(std::path::Path::new(&abs).is_absolute());
+}
+
+#[test]
+fn dispatch_smoke_render_cpu_scene_rejects_oversized_pixel_count() {
+    let dir = make_temp_dir("scene_cap");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let sj = dir.join("scene.json");
+    fs::write(&sj, r#"{"general":{"clearcolor":"0.1 0.1 0.1"},"objects":[]}"#).unwrap();
+    let out_png = dir.join("huge.png");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = dispatch_cli(
+        &vec_s(&[
+            "smoke-render",
+            sj.to_str().unwrap(),
+            out_png.to_str().unwrap(),
+            "--width",
+            "16384",
+            "--height",
+            "16384",
+            "--cpu",
+        ]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&err).contains("max 16777216 pixels"));
     let _ = fs::remove_dir_all(&dir);
 }

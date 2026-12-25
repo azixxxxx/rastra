@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bp_core::autostart::{
@@ -24,7 +24,7 @@ use bp_core::config::{
 };
 use bp_core::effects::{
     FxConfig, fx_config_to_json, fx_is_active, generate_fx_hlsl, generate_fx_msl,
-    generate_fx_shader_for_os, pack_fx_params,
+    generate_fx_shader_for_os, pack_fx_params_compat_v2,
 };
 use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
@@ -244,6 +244,33 @@ fn is_abs_target_path(p: &str) -> bool {
     bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
+/// Convert a relative filesystem path to an absolute path so daemon autostart restore
+/// and `next` remain valid regardless of the daemon's working directory.
+pub fn absolutize_fs_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let low = ascii_lower(trimmed);
+    if low.starts_with("shader:")
+        || low.starts_with("https://")
+        || low.starts_with("http://")
+        || is_abs_target_path(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.exists()
+        && let Ok(canon) = fs::canonicalize(p)
+    {
+        return canon.to_string_lossy().into_owned();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.join(p).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
 fn resolve_project_entry(target: &str) -> String {
     let pj = join_path_style(target, "project.json");
     if !Path::new(&pj).exists() {
@@ -301,7 +328,7 @@ fn attach_fx_to_request(req: &mut IpcRequest, fx: &FxConfig, is_windows: bool) -
     } else {
         req.fx_msl = generate_fx_msl();
     }
-    req.packed_fx = pack_fx_params(fx);
+    req.packed_fx = pack_fx_params_compat_v2(fx);
     req.fx_json = fx_config_to_json(fx).map_err(|e| IpcError {
         code: "BP_ERR_INVALID_ARG".to_string(),
         msg: format!("failed to serialize fx config: {e}"),
@@ -666,12 +693,13 @@ fn cmd_import(dir: &str, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write)
         let _ = writeln!(err, "import path must be a directory: {dir}");
         return 1;
     }
-    let items = scan_directory(dir);
+    let abs_dir = absolutize_fs_path(dir);
+    let items = scan_directory(&abs_dir);
     let cfg_path = env.config_path();
     let mut cfg = load_config(&cfg_path);
-    let added = !cfg.custom_dirs.iter().any(|d| d == dir);
+    let added = !cfg.custom_dirs.iter().any(|d| d == &abs_dir);
     if added {
-        cfg.custom_dirs.push(dir.to_string());
+        cfg.custom_dirs.push(abs_dir.clone());
     }
     if let Err(e) = save_config(&cfg_path, &cfg) {
         let _ = writeln!(err, "failed to persist imported directory: {e}");
@@ -684,7 +712,7 @@ fn cmd_import(dir: &str, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write)
     };
     let _ = writeln!(
         out,
-        "Imported {} wallpaper(s) from {dir}; custom_dirs {status}.",
+        "Imported {} wallpaper(s) from {abs_dir}; custom_dirs {status}.",
         items.len()
     );
     0
@@ -977,7 +1005,7 @@ fn render_smoke_pixels(
         }
         return 0;
     }
-    let fx_bytes = pack_fx_params(&cfg);
+    let fx_bytes = pack_fx_params_compat_v2(&cfg);
     let fx_src = generate_fx_shader_for_os(env.is_windows());
     let rc = host.render_image_fx_png(&RenderImageFxOpts {
         rgba: pixels,
@@ -1015,8 +1043,18 @@ fn cmd_smoke_render(
                     return 1;
                 }
             };
-            if sa.width == 0 || sa.height == 0 || sa.width > 16384 || sa.height > 16384 {
-                let _ = writeln!(err, "invalid smoke-render dimensions: {}x{}", sa.width, sa.height);
+            const CPU_SCENE_MAX_PIXELS: u64 = 16_777_216;
+            if sa.width == 0
+                || sa.height == 0
+                || sa.width > 16384
+                || sa.height > 16384
+                || u64::from(sa.width) * u64::from(sa.height) > CPU_SCENE_MAX_PIXELS
+            {
+                let _ = writeln!(
+                    err,
+                    "invalid smoke-render dimensions: {}x{} (max {CPU_SCENE_MAX_PIXELS} pixels)",
+                    sa.width, sa.height
+                );
                 return 1;
             }
             let pixels = composite_scene_rgba_at(&doc, sa.width, sa.height, f64::from(sa.time_sec));
@@ -1039,7 +1077,7 @@ fn cmd_smoke_render(
         };
         let mut gpu_params = Vec::new();
         if has_fx {
-            gpu_params.extend_from_slice(&pack_fx_params(&fx_cfg));
+            gpu_params.extend_from_slice(&pack_fx_params_compat_v2(&fx_cfg));
             gpu_params.extend_from_slice(generate_fx_shader_for_os(env.is_windows()).as_bytes());
         }
         let rc = host.render_shader_png(
@@ -1089,8 +1127,13 @@ fn cmd_smoke_render(
             }
         };
         let shader_src = shader_source_for_os(env.os_shader_tag(), &payload);
+        static SMOKE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let base_path = if has_fx {
-            format!("{}.base.png", sa.out_path)
+            let seq = SMOKE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir()
+                .join(format!("bp_smoke_base_{}_{seq}.png", std::process::id()))
+                .to_string_lossy()
+                .into_owned()
         } else {
             sa.out_path.clone()
         };
@@ -1157,9 +1200,13 @@ fn cmd_fx_ipc(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let fx_cfg = fa.fx.to_fx_config();
     let cfg_path = env.config_path();
     let mut saved_cfg = load_config(&cfg_path);
+    let fx_cfg = if fa.cmd == "apply" && !fa.fx.any_set {
+        FxConfig::from(&saved_cfg.fx)
+    } else {
+        fa.fx.to_fx_config()
+    };
     let speed = fa.speed.unwrap_or(saved_cfg.shader_speed);
     let req = if fa.cmd == "apply" || !fa.target.is_empty() {
         match prepare_apply_request(
@@ -1208,7 +1255,7 @@ fn cmd_fx_ipc(
         } else {
             r.fx_msl = generate_fx_msl();
         }
-        r.packed_fx = pack_fx_params(&fx_cfg);
+        r.packed_fx = pack_fx_params_compat_v2(&fx_cfg);
         match fx_config_to_json(&fx_cfg) {
             Ok(j) => r.fx_json = j,
             Err(e) => {
@@ -1234,11 +1281,12 @@ fn cmd_fx_ipc(
         return 1;
     }
     if !fa.target.is_empty() {
-        saved_cfg.active_id = if req.mode == "scene" {
+        let raw_persisted = if req.mode == "scene" {
             resolve_project_entry(&fa.target)
         } else {
             req.target.clone()
         };
+        saved_cfg.active_id = absolutize_fs_path(&raw_persisted);
     }
     saved_cfg.shader_speed = clamp_shader_speed(speed);
     if fa.fx.any_set || fa.cmd != "apply" {
@@ -1280,8 +1328,19 @@ fn spawn_daemon_restore_worker(
             if let Ok(reply) = live.ipc_request(&socket_path, &status_frame)
                 && !reply.trim().is_empty()
             {
-                if let Err(rc) = live.ipc_request(&socket_path, &apply_frame) {
-                    eprintln!("bloodpaper: daemon autostart restore apply failed (code {rc})");
+                match live.ipc_request(&socket_path, &apply_frame) {
+                    Err(rc) => {
+                        eprintln!("bloodpaper: daemon autostart restore apply failed (code {rc})");
+                    }
+                    Ok(apply_reply) => {
+                        let parsed = decode_ipc_reply(req.id, Ok(apply_reply));
+                        if !parsed.ok {
+                            eprintln!(
+                                "bloodpaper: daemon autostart restore rejected ({}): {}",
+                                parsed.error_code, parsed.error_msg
+                            );
+                        }
+                    }
                 }
                 return;
             }
@@ -1353,6 +1412,32 @@ fn cmd_daemon(
         return 0;
     }
     let exe = host.current_exe_path();
+    if da.no_restore {
+        let mut spawn_args: Vec<&str> = vec!["daemon", "--foreground", "--no-restore"];
+        if !da.socket_path.is_empty() {
+            spawn_args.push("--socket");
+            spawn_args.push(&da.socket_path);
+        }
+        if let Err(rc) = host.spawn_detached(&exe, &spawn_args) {
+            let _ = writeln!(err, "failed to launch Bloodpaper daemon with --no-restore (code {rc})");
+            return 1;
+        }
+        let status_req = IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "status".to_string(),
+            ..IpcRequest::default()
+        };
+        for _ in 0..40 {
+            if ipc_send_raw(&da.socket_path, &status_req, host).ok {
+                let _ = writeln!(out, "Started Bloodpaper daemon (--no-restore).");
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = writeln!(err, "daemon spawned with --no-restore did not become ready within 2s");
+        return 1;
+    }
     let rc = host.spawn_daemon(&exe, &da.socket_path);
     if rc != BP_OK {
         let _ = writeln!(err, "failed to launch Bloodpaper daemon (code {rc})");
@@ -1415,9 +1500,9 @@ fn cmd_next(
         return 1;
     }
     let persisted = if req.mode == "scene" {
-        resolve_project_entry(&next_target)
+        absolutize_fs_path(&resolve_project_entry(&next_target))
     } else {
-        req.target.clone()
+        absolutize_fs_path(&req.target)
     };
     cfg.active_id = persisted.clone();
     cfg.display_id = req.display.clone();
@@ -1442,9 +1527,15 @@ fn cmd_play_daemon(
     }
     let mons = host.list_monitors();
     let disp = resolve_display_id(&pa.display_id, pa.monitor_idx, &mons);
-    let fx_cfg = pa.fx.to_fx_config();
-    let fx_opt = if pa.fx.any_set || fx_is_active(&fx_cfg) || fx_cfg.split_enabled {
-        Some(&fx_cfg)
+    let cfg_path = env.config_path();
+    let prev_cfg = load_config(&cfg_path);
+    let effective_fx = if pa.fx.any_set {
+        pa.fx.to_fx_config()
+    } else {
+        FxConfig::from(&prev_cfg.fx)
+    };
+    let fx_opt = if fx_is_active(&effective_fx) || effective_fx.split_enabled {
+        Some(&effective_fx)
     } else {
         None
     };
@@ -1475,23 +1566,18 @@ fn cmd_play_daemon(
         let _ = writeln!(err, "apply failed ({}): {}", resp.error_code, resp.error_msg);
         return 1;
     }
-    let persisted_target = if req.mode == "scene" {
+    let raw_persisted = if req.mode == "scene" {
         resolve_project_entry(&pa.target)
     } else {
         req.target.clone()
     };
+    let persisted_target = absolutize_fs_path(&raw_persisted);
     let _ = writeln!(
         out,
         "Applied {persisted_target} on display {} (render_scale={})",
         req.display, req.render_scale
     );
-    let cfg_path = env.config_path();
-    let prev_cfg = load_config(&cfg_path);
-    let persisted_fx = if pa.fx.any_set {
-        PersistedFxConfig::from(&fx_cfg)
-    } else {
-        prev_cfg.fx
-    };
+    let persisted_fx = PersistedFxConfig::from(&effective_fx);
     let cfg = WallpaperConfig {
         active_id: persisted_target,
         monitor_index: -1,

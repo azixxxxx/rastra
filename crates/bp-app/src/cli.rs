@@ -5,18 +5,20 @@ use bp_core::config::{ScaleMode, scale_mode_from_str};
 use bp_core::effects::{FxConfig, FxMode, FxPalette};
 use bp_core::project::classify_file_ext;
 
-pub fn clamp_render_scale(v: f32) -> f32 {
-    if v.is_nan() {
-        return 0.75;
+fn sanitize_f32(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
     }
-    v.clamp(0.5, 1.0)
+}
+
+pub fn clamp_render_scale(v: f32) -> f32 {
+    sanitize_f32(v, 0.75, 0.5, 1.0)
 }
 
 pub fn clamp_shader_speed(v: f32) -> f32 {
-    if v.is_nan() {
-        return 1.0;
-    }
-    v.clamp(0.25, 2.0)
+    sanitize_f32(v, 1.0, 0.25, 2.0)
 }
 
 /// Shared FX CLI flags across `smoke-render`, `play`, `apply`, `set`, `update-params`.
@@ -63,55 +65,63 @@ impl FxFlagSet {
     pub fn to_fx_config(&self) -> FxConfig {
         let m = ascii_lower(self.mode.trim());
         let pal = parse_palette_arg(&self.palette);
-        let crt_v = if m == "crt" && self.crt <= 0.0 {
+        let density = sanitize_f32(self.density, 64.0, 16.0, 128.0);
+        let scale = sanitize_f32(self.scale, 0.75, 0.25, 2.0);
+        let bayer_f = sanitize_f32(self.bayer, 4.0, 2.0, 8.0);
+        let crt_in = sanitize_f32(self.crt, 0.0, 0.0, 1.0);
+        let chroma_in = sanitize_f32(self.chroma, 0.0, 0.0, 1.0);
+        let grain_in = sanitize_f32(self.grain, 0.0, 0.0, 1.0);
+        let bloom_in = sanitize_f32(self.bloom, 0.0, 0.0, 1.0);
+        let glitch_in = sanitize_f32(self.glitch, 0.0, 0.0, 1.0);
+        let split_in = sanitize_f32(self.split, 0.0, 0.0, 1.0);
+        let color_mix = sanitize_f32(self.color_mix, 0.85, 0.0, 1.0);
+        let contrast = sanitize_f32(self.contrast, 1.0, 0.5, 2.0);
+
+        let crt_v = if m == "crt" && crt_in <= 0.0 {
             0.85
         } else {
-            self.crt
+            crt_in
         };
-        let chroma_v = if m == "chromatic" && self.chroma <= 0.0 {
+        let chroma_v = if m == "chromatic" && chroma_in <= 0.0 {
             0.85
         } else {
-            self.chroma
+            chroma_in
         };
-        let grain_v = if m == "grain" && self.grain <= 0.0 {
+        let grain_v = if m == "grain" && grain_in <= 0.0 {
             0.75
         } else {
-            self.grain
+            grain_in
         };
-        let bloom_v = if m == "bloom" && self.bloom <= 0.0 {
+        let bloom_v = if m == "bloom" && bloom_in <= 0.0 {
             0.75
         } else {
-            self.bloom
+            bloom_in
         };
-        let glitch_v = if m == "glitch" && self.glitch <= 0.0 {
+        let glitch_v = if m == "glitch" && glitch_in <= 0.0 {
             0.75
         } else {
-            self.glitch
+            glitch_in
         };
-        let split_v = if m == "split" && self.split <= 0.0 {
+        let split_v = if m == "split" && split_in <= 0.0 {
             0.5
         } else {
-            self.split
+            split_in
         };
         FxConfig {
             mode: FxMode::from_label(&self.mode),
-            density: self.density.clamp(16.0, 128.0),
-            scale: self.scale.clamp(0.25, 2.0),
-            bayer_size: self.bayer as i32,
+            density,
+            scale,
+            bayer_size: bayer_f.round() as i32,
             palette: pal,
-            crt: crt_v.clamp(0.0, 1.0),
-            chromatic: chroma_v.clamp(0.0, 1.0),
-            grain: grain_v.clamp(0.0, 1.0),
-            bloom: bloom_v.clamp(0.0, 1.0),
-            glitch: glitch_v.clamp(0.0, 1.0),
+            crt: crt_v,
+            chromatic: chroma_v,
+            grain: grain_v,
+            bloom: bloom_v,
+            glitch: glitch_v,
             split_enabled: m == "split" || split_v > 0.0,
-            split_pos: if split_v > 0.0 {
-                split_v.clamp(0.0, 1.0)
-            } else {
-                0.5
-            },
-            color_mix: self.color_mix.clamp(0.0, 1.0),
-            contrast: self.contrast.clamp(0.5, 2.0),
+            split_pos: if split_v > 0.0 { split_v } else { 0.5 },
+            color_mix,
+            contrast,
             tint_r: 1.0,
             tint_g: 1.0,
             tint_b: 1.0,

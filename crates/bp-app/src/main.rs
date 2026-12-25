@@ -9,23 +9,20 @@ mod tests;
 use std::process::ExitCode;
 
 #[cfg(target_os = "windows")]
-fn attach_parent_console_if_cli(has_args: bool) {
-    if !has_args {
-        return;
-    }
+fn attach_parent_console() -> bool {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
     }
-    // Best-effort: returns 0 when launched from Explorer/Run without a parent console.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    // Returns false when launched from Explorer/Run without a parent console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     #[cfg(target_os = "windows")]
-    attach_parent_console_if_cli(!args.is_empty());
+    let _console_attached = attach_parent_console();
 
     let host = bp_host::LiveHost;
     let env = commands::AppEnv::from_system();

@@ -60,6 +60,7 @@ fn main() {
             "IOKit",
             "Metal",
             "QuartzCore",
+            "ScreenCaptureKit",
             "UniformTypeIdentifiers",
             "WebKit",
         ];

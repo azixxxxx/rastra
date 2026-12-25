@@ -300,10 +300,11 @@ pub(crate) fn compile_wgsl_to_msl_with_map(
     Ok(msl_src)
 }
 
-/// Compile WGSL to HLSL SM 5.0 with explicit register bindings and a `cbuffer Frame` guard.
+/// Compile WGSL to HLSL SM 5.0 with explicit register bindings and optional `cbuffer Frame` guard.
 pub(crate) fn compile_wgsl_to_hlsl_with_map(
     source: &str,
     bindings: &[(u32, u32, hlsl::BindTarget)],
+    include_frame_guard: bool,
 ) -> Result<String, ShaderError> {
     let (module, info) = parse_and_validate_wgsl(source)?;
 
@@ -334,10 +335,14 @@ pub(crate) fn compile_wgsl_to_hlsl_with_map(
         .write(&module, &info, None)
         .map_err(|err| ShaderError::HlslEmit(err.to_string()))?;
 
-    let mut out = String::with_capacity(HLSL_FRAME_GUARD_COMMENT.len() + body.len());
-    out.push_str(HLSL_FRAME_GUARD_COMMENT);
-    out.push_str(&body);
-    Ok(out)
+    if include_frame_guard {
+        let mut out = String::with_capacity(HLSL_FRAME_GUARD_COMMENT.len() + body.len());
+        out.push_str(HLSL_FRAME_GUARD_COMMENT);
+        out.push_str(&body);
+        Ok(out)
+    } else {
+        Ok(body)
+    }
 }
 
 fn default_shader_msl_bindings() -> [(u32, u32, msl::BindTarget); 2] {
@@ -393,7 +398,7 @@ pub fn compile_wgsl_to_msl(wgsl: &str) -> Result<String, ShaderError> {
 /// Compile a WGSL shader into HLSL SM 5.0 with `Frame -> b0` and `Params -> b1`.
 pub fn compile_wgsl_to_hlsl(wgsl: &str) -> Result<String, ShaderError> {
     let bindings = default_shader_hlsl_bindings();
-    compile_wgsl_to_hlsl_with_map(wgsl, &bindings)
+    compile_wgsl_to_hlsl_with_map(wgsl, &bindings, true)
 }
 
 /// Validate that both `shader_vs` (vertex) and `shader_fs` (fragment) entry points exist.
