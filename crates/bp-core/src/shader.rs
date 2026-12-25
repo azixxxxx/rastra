@@ -990,7 +990,7 @@ mod tests {
             let b = render_shader_cpu(id, 32, 18, 1.5).unwrap();
             assert_eq!(a.len(), 32 * 18 * 4);
             assert_eq!(a, b);
-            assert!(a.chunks_exact(4).all(|px| px[3] == 255));
+            assert!(a.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
         assert!(render_shader_cpu("aurora", 0, 16, 0.0).is_err());
         assert!(render_shader_cpu("nonexistent", 16, 16, 0.0).is_err());
@@ -1035,7 +1035,7 @@ mod tests {
         for id in library_ids() {
             let buf = render_shader_cpu(id, 48, 27, 2.0).unwrap();
             let first = &buf[0..4];
-            let differs = buf.chunks_exact(4).any(|px| {
+            let differs = buf.as_chunks::<4>().0.iter().any(|px| {
                 px[0].abs_diff(first[0]) > 4
                     || px[1].abs_diff(first[1]) > 4
                     || px[2].abs_diff(first[2]) > 4

@@ -1,30 +1,34 @@
-# HANDOFF - 2026-12-25 - v1.0.0 GA Rust + clay.h Architecture Locked
+# HANDOFF - 2026-12-25 - v1.0.0 GA Integration Verified (macOS arm64 + Windows 11 x64)
 
-Target: `v1.0.0` GA (`ADR-0006`: Rust `core`/`catalog`/`host`/`ui`/`app` + `naga` + `clay.h` + optimized `host/native/*`) | Base: `main` (Blood baseline permanently archived on tag `v1.0.0-blood-rc1` at `4603e53`) | License: `MITNC-1.0` | Toolchain: Rust `1.95.0` + system Clang/MSVC.
-Status: 45 stale worktrees and 48 old branches archived/cleaned. `ADR-0006` and updated `AGENTS.md` committed on `main`. Launching 4 parallel zero-conflict Mega-Branches across Mac (`873a16f3`) and Predator Windows 11 (`80dc4d8e`) during StepFun 1x off-peak weekend window (`Fri 18:06+ CST`).
+Target: `v1.0.0` GA (`ADR-0006`, `ADR-0008`) | Branch: `origin/feat/v100-ga-integration` (from `origin/main` `afa72b4`; legacy Blood archived on tag `v1.0.0-blood-rc1`) | License: `MITNC-1.0` | MSRV: `1.88`.
+Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) producing one release binary (`bloodpaper` / `bloodpaper.exe`). Legacy `.blood` sources retired. All MB1 G6 fixes, all 7 P0 + 7 P1 + P2 Windows ABI v3 fixes, and all DeepSeek/Predator review items resolved. **Ready for final PR merge to `main`** (NOT merged yet per instructions).
 
-## Linked Environments (T3 Code)
+## Observed Gate Verification
 
-- **Mac (`arm64`, macOS 15+, `rustc 1.95.0`)**: `873a16f3-9a1f-41f5-a81b-83ffc6061aba`
-- **Predator (`x86_64`, Windows 11 `26H2`, Arc 140V + RTX 5070 Laptop)**: `80dc4d8e-de31-4bdc-ac09-24f0dd3bf0d7` (`reachable`, `full-access`)
+| Gate | macOS arm64 (`rustc 1.95.0`) | Predator Windows 11 x64 (`rustc 1.100.1`, MSVC 14.44) |
+|---|---|---|
+| **G0** `cargo check --workspace --all-targets` | PASS (0 errors, 0 C warnings) | PASS (0 errors, 0 C warnings) |
+| **G1** `cargo test --workspace` | PASS (**355 passed, 0 failed**) | PASS (**347 passed, 0 failed**) |
+| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) | Verified post-`as_chunks::<4>()` fix |
+| **G3 / G4** Release binary + CLI + smoke-render | PASS (`2,446,688` B = **`2.33 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=16383`, 28 shaders, 60 catalog entries, Metal+CPU smoke | PASS (`2,728,960` B = **`2.60 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=14319`, 28 shaders, 60 catalog entries, D3D11+CPU smoke |
+| **G5** Live IPC daemon (`--no-restore --duration 10`) | PASS: static **`0.0%` CPU** (`phys_footprint 13.4 MiB`, `0` GPU frames); `aurora` 60fps `gpu_frame_us=1881`, `last_switch_ms=13`, `phys_footprint=100.7 MiB` (Retina 3840x2160 IOSurface) / `rss=54.0 MiB`; `pgrep` empty | PASS: `uptime_ms > 0`; static **`0.00%` CPU** (`frame_count=1`, WS `63.21 MiB`); `aurora` 60fps `gpu_frame_us=3388`, WS `59.54 MiB`, CPU `1.55%` (1c)/`0.19%` (8c), warm switch `monolith_shaft` `27 ms`; `pause`/`stop` OK; `Get-Process` empty |
+| **G6** Independent Reviews | **Mistral 5 Flash `max`**: **APPROVED** (`13f9fc3` + `724c4d6`). **DeepSeek V4.1 Flash `high`**: **APPROVED** (`5c1c51c`). | Covered by Mistral + DeepSeek G6 reviews + Predator native execution |
+| **G7** Headless GUI PNGs (`1280x760@2x`, 15 frames) | PASS (all 4 views inspected vs `docs/DESIGN.md` & `01..04.jpg`; `clay=245952/258048 B < 256 KiB`, GPU `22.45–26.67 MiB`) | PASS (all 4 D3D11 views inspected; `clay=254144/258048 B < 256 KiB`, GPU `22.45–29.54 MiB`; crisp `▶ APPLY` via Segoe UI Symbol fallback & `ABI V3` footer) |
 
-## Active Parallel Mega-Branches (Zero-Conflict File Ownership)
+## Hard Invariants Verified
 
-1. **`feat/v100-rust-core-naga-cli`** (Lead: Gemini Neon -> spawns DeepSeek V4.1 + Helium + Predator Rust check):
-   - Owns `Cargo.toml`, `crates/bp-core/`, `crates/bp-host/`, `crates/bp-app/`, `shaders/*.wgsl`.
-   - Ports `core/` + CLI + `naga` WGSL->MSL/HLSL + 16 architectural WGSL shaders + full `ADR-0004` FX (single-pass fused, Braille, CMYK, Blue-Noise, Bloom, Glitch) + `transition` shaders + `BC1/BC2/BC3` `.tex` pass-through + autostart `config.json` & `FxConfig` persistence + `>= 106` Rust tests.
-2. **`feat/v100-native-perf-tray-transitions`** (Lead: Step 5 -> spawns Mac `Step 5` + Predator Windows 11 `Step 5`):
-   - Owns `host/native/bp_host.h` (ABI v3), `host/native/macos/*`, `host/native/windows/*`.
-   - Implements full Track 1 perf diet (`21-30 MiB` daemon, `0.00%` static, `24 fps` grain, E-core QoS, DXGI waitable swapchain, per-monitor Win11 fullscreen pause, `/SUBSYSTEM:WINDOWS` + `AttachConsole`, precompiled `.metallib`/DXBC, lazy WebKit/AVF/MF/d3dcompiler, `BC1/BC3` GPU upload, `0 B/s` SSD zero-copy `60 fps` preview ring, `ImageIO`/`WIC` 8K downscale, `NSURLSession`/`WinHTTP` streaming + SHA-256, `350ms` transitions + `200ms` pause flywheel, daemon tray `NSStatusItem`/`Shell_NotifyIconW`, `NSOpenPanel`/`IFileOpenDialog`, `NSHapticFeedbackManager`).
-3. **`feat/v100-clay-ui-120hz-studio`** (Lead: Gemini Helium `xhigh` -> spawns Step 5 Metal/D3D11 UI presenter + DeepSeek tests + Neon G7 visual QA):
-   - Owns `crates/bp-ui/`, `host/native/ui/` (`clay.h` + `bp_ui_metal.m` + `bp_ui_d3d11.c` + CoreText/DirectWrite `R8` atlas + `1/4`-res Kawase blur + `64x64` blue-noise grain).
-   - Builds anti-slop `docs/DESIGN.md` (`01..04.jpg`) UI (`<= 45 MiB` `@2x` live, `0 MiB` closed), 5 themes + `180ms` crossfade, 120Hz `gui_motion` springs, on-canvas `A/B Split Wipe`, magnetic detents, virtualized `480x270` LQIP->sharp Library + `1s` hover preview + Drag-and-Drop drafting overlay, real multi-monitor `DISPLAYS` with live preview.
-4. **`feat/v100-content-platform-4k-catalog`** (Lead: DeepSeek V4.1 Flash -> spawns Helium + Step 5 CI/packaging):
-   - Owns `crates/bp-catalog/`, `catalog/`, `scripts/curate-catalog.py`, `packaging/`, `.github/workflows/`.
-   - Builds legally-clean `MITNC-1.0` 4K/8K catalog (`US-PD`/`CC0`/`CC-BY-4.0`/`MIT`, zero Pexels/Unsplash default, zero `CC-BY-SA`/`CC BY-NC-SA`): NASA SVS/JWST/Hubble, AIC IIIF, The Met CC0, Wikimedia Featured, macOS Apple Aerials (`entries.json`), open JSON pack taps, Workshop `431960`, optional BYOK (`Pixabay`, opt-in `Wallhaven`), `2 GiB` LRU cache + `SHA-256`, `.icns`/`.ico`, fast Rust CI (`3-5 min`).
+- **Binary budget**: Mac `2.33 MiB`, Win11 `2.60 MiB` (both `< 5.5 MiB` target, `< 10 MiB` ceiling); zero eager `AVFoundation`/`WebKit` (`otool -L`).
+- **Native LOC ceiling**: All 53 `.c`/`.m` files in `host/native/` `<= 350` LOC (max: `350` on `bp_mac_scene.m`, `bp_win_daemon.c`, `bp_win_media.c`). Zero unity `.c`-in-`.c` includes; pure ISO C11 DirectWrite/D3D11 UI presenter (zero `<dwrite.h>` / `__uuidof`).
+- **Security & Parity**: Win32 trailing dot/space + reserved names + canonical containment (`pkg.rs`, `scene.rs`); pre-read `metadata().len()` caps (`binary.rs`); `fps` clamped `15..=120` across Rust/Mac/Win; fused Source+FX preserves live `params.speed`; WinHTTP SSRF IPv4/IPv6 + redirect never; streaming `bp_host_http_download` + `DiskCache` SHA-256 + pinning in GUI; live GUI event pumping + HiDPI point scaling + macOS `mouseDragged:`.
+- **License & Hygiene**: `LicenseRef-MITNC-1.0`; zero Anthropic/Claude usage; zero `Co-Authored-By` trailers; `pgrep` / `Get-Process` clean.
 
-## Model Stack & StepFun Clock
+## Known Measured Caveats (Non-Blocking)
 
-- Active: `gemini-4-neon`, `gemini-helium`, `stepfun-plan/step-5`, `stepfun-plan/deepseek-v4.1-flash` (plus `openkodo/deepseek-v4.1-flash-1214` when available).
-- Banned: Anthropic/Claude (`MITNC-1.0`), Codex/Astra.
-- StepFun clock: Friday `18:06+ CST` — **OFF-PEAK 1x all weekend** (next peak Mon `09:00 CST` = `04:00 MSK`).
+- Mac shader steady-state `phys_footprint` (`100.7 MiB`) reflects two Retina `3840x2160` Metal `CAMetalLayer` IOSurfaces + driver buffers (static image daemon `phys_footprint` is `13.4 MiB`, well under `28 MiB`). Windows steady-state WS is `59.5–63.2 MiB` (includes D3D11/DXGI/DComp runtime mappings; idle daemon `16.86 MiB`).
+- Interactive windowed `HWND`/AppKit GUI sessions were verified statically + headless; live pointer drag was not interactively clicked on screen.
+- Predator `C:\Users\Азим\.t3\projects\bloodpaper` main checkout still holds user's older uncommitted Blood edits (untouched); clean GA verification ran in detached worktree `C:\Temp\bp-v100-ga-verify`.
+
+## Next Action
+
+- **Assignee**: Release Lead / Parent thread (`789c0105-6fd1-4907-9b3b-56cae59085d1`).
+- Review final `origin/feat/v100-ga-integration`, open/merge PR into `main`, and tag `v1.0.0`.

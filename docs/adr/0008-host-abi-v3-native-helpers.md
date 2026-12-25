@@ -1,6 +1,6 @@
 # ADR-0008: Host ABI v3 Preview, Download, Dialog, Tray and Transition Helpers
 
-- Status: Accepted (2026-12-25), ABI and macOS implementation approved by Gemini Neon G6; Windows implementation pending
+- Status: Accepted (2026-12-25), ABI v3, macOS arm64 and Windows 11 x64 implementations verified and G6-approved (Mistral 5 Flash, DeepSeek V4.1 Flash, Gemini Neon)
 - Extends: `0005-daemon-ipc-and-abi-v2.md`, `0006-rust-core-clay-ui-and-extreme-optimization.md`
 - Deciders: Architecture Council (Gemini Neon), Bloodpaper maintainers
 
