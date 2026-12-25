@@ -117,18 +117,27 @@ pub fn synth_library_tile(variant: usize, w: u32, h: u32) -> Vec<u8> {
                     (s * 240.0, s * 236.0, s * 224.0)
                 }
                 1 => {
-                    // Terracotta architectural arch
+                    // Terracotta architectural arch (anti-aliased SDF edge)
                     let dx = nx - 0.5;
-                    let arch = dx * dx + (ny - 0.62) * (ny - 0.62) < 0.09 || (dx.abs() < 0.30 && ny > 0.62);
-                    let col = if arch { (0.68 - ny * 0.14, 0.43 - ny * 0.09, 0.34 - ny * 0.08) } else { (0.83 - nx * 0.1, 0.79 - nx * 0.08, 0.73 - nx * 0.07) };
-                    ((col.0 + grain) * 255.0, (col.1 + grain) * 255.0, (col.2 + grain) * 255.0)
+                    let r_dist = (dx * dx + (ny - 0.62) * (ny - 0.62)).sqrt() - 0.30;
+                    let box_d = (dx.abs() - 0.30).max(0.62 - ny);
+                    let arch_d = r_dist.min(box_d);
+                    let aa = 1.5 / w.max(1) as f32;
+                    let t = (1.0 - (arch_d + aa) / (2.0 * aa)).clamp(0.0, 1.0);
+                    let a_col = (0.68 - ny * 0.14, 0.43 - ny * 0.09, 0.34 - ny * 0.08);
+                    let w_col = (0.83 - nx * 0.1, 0.79 - nx * 0.08, 0.73 - nx * 0.07);
+                    (
+                        (w_col.0 + (a_col.0 - w_col.0) * t + grain) * 255.0,
+                        (w_col.1 + (a_col.1 - w_col.1) * t + grain) * 255.0,
+                        (w_col.2 + (a_col.2 - w_col.2) * t + grain) * 255.0,
+                    )
                 }
                 2 => {
-                    // Concentric spiral ASCII/halftone graphic
+                    // Seamless concentric spiral ASCII/halftone graphic (integer angle multiplier)
                     let dx = nx - 0.5;
                     let dy = (ny - 0.5) * (h as f32 / w.max(1) as f32);
                     let dist = (dx * dx + dy * dy).sqrt();
-                    let wave = (dist * 46.0 + dy.atan2(dx) * 1.5).sin();
+                    let wave = (dist * 46.0 + dy.atan2(dx) * 2.0).sin();
                     let glyph = ((x % 4 == 1) && (y % 4 == 1)) as u8 as f32;
                     let v = 0.88 - ((wave * 0.5 + 0.5) * (0.28 + glyph * 0.35));
                     (v * 236.0, v * 240.0, v * 236.0)
@@ -182,16 +191,38 @@ pub fn synth_library_tile(variant: usize, w: u32, h: u32) -> Vec<u8> {
     buf
 }
 
-/// Box-downsample an RGBA8 buffer to `64x36` LQIP placeholder.
+/// Real box-average downsample from RGBA8 source to `dw x dh` LQIP placeholder.
 pub fn downsample_lqip(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    let Some(expected) = (sw as usize).checked_mul(sh as usize).and_then(|p| p.checked_mul(4)) else {
+        return Vec::new();
+    };
+    if src.len() < expected {
+        return Vec::new();
+    }
+    let Some(out_len) = (dw as usize).checked_mul(dh as usize).and_then(|p| p.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
     for y in 0..dh {
-        let sy = (y * sh / dh.max(1)).min(sh.saturating_sub(1));
+        let y0 = ((y as u64 * sh as u64) / dh as u64) as usize;
+        let y1 = (((y as u64 + 1) * sh as u64) / dh as u64).max(y0 as u64 + 1).min(sh as u64) as usize;
         for x in 0..dw {
-            let sx = (x * sw / dw.max(1)).min(sw.saturating_sub(1));
-            let so = ((sy * sw + sx) * 4) as usize;
-            let doff = ((y * dw + x) * 4) as usize;
-            out[doff..doff + 4].copy_from_slice(&src[so..so + 4]);
+            let x0 = ((x as u64 * sw as u64) / dw as u64) as usize;
+            let x1 = (((x as u64 + 1) * sw as u64) / dw as u64).max(x0 as u64 + 1).min(sw as u64) as usize;
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let so = (sy * sw as usize + sx) * 4;
+                    for c in 0..4 { acc[c] += src[so + c] as u64; }
+                    count += 1;
+                }
+            }
+            let doff = (y as usize * dw as usize + x as usize) * 4;
+            for c in 0..4 { out[doff + c] = (acc[c] / count.max(1)) as u8; }
         }
     }
     out

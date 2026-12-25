@@ -38,6 +38,8 @@ pub enum HitAction {
     SetFilter(u8),
     ToggleSearch,
     ToggleImport,
+    FocusSearch,
+    FocusImport,
     SelectMonitor(usize),
     TargetAll,
     SetFit(u8),
@@ -51,11 +53,12 @@ pub enum HitAction {
 pub struct UiBuilder {
     pub hits: Vec<HitRegion>,
     pub scale: f32,
+    pub cur_z: i16,
 }
 
 impl UiBuilder {
     pub fn new(scale: f32) -> Self {
-        Self { hits: Vec::with_capacity(64), scale: scale.max(1.0) }
+        Self { hits: Vec::with_capacity(64), scale: scale.max(1.0), cur_z: 30 }
     }
 
     pub fn hash(id: &str, idx: u32) -> u32 {
@@ -105,11 +108,11 @@ impl UiBuilder {
             w: x1 - x0,
             h: y1 - y0,
             color,
-            p0: stroke_px.max(1.0),
+            p0: stroke_px.max(0.25),
             p2: dash_len,
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -125,7 +128,7 @@ impl UiBuilder {
             p0: border_px,
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,7 +161,7 @@ impl UiBuilder {
             p3: shadow_alpha,
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -172,10 +175,10 @@ impl UiBuilder {
             h,
             color,
             p0: arm,
-            p1: stroke_px.max(1.0),
+            p1: stroke_px.max(0.25),
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,7 +194,7 @@ impl UiBuilder {
             p0: opacity.clamp(0.0, 1.0),
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -212,7 +215,7 @@ impl UiBuilder {
             p1: ls,
             ..BpUiCmd::default()
         };
-        unsafe { bp_ui_clay_push_raw_cmd(&c, s.as_ptr(), s.len() as u32) }
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, s.as_ptr(), s.len() as u32, self.cur_z) }
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<HitRegion> {

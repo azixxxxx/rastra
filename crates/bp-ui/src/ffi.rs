@@ -31,6 +31,8 @@ pub const BP_UI_FLAG_RECT_GRAD: u32 = 1 << 5;
 pub const BP_UI_FLAG_TICKS_INNER: u32 = 1 << 6;
 pub const BP_UI_FLAG_TICKS_EXT: u32 = 1 << 7;
 pub const BP_UI_FLAG_GLASS_DOUBLE: u32 = 1 << 8;
+pub const BP_UI_FLAG_CLIP_X: u32 = 1 << 9;
+pub const BP_UI_FLAG_CLIP_Y: u32 = 1 << 10;
 
 pub const BP_DIR_ROW: u32 = 0;
 pub const BP_DIR_COL: u32 = 1;
@@ -253,6 +255,11 @@ pub type BpUiMeasureTextFn = Option<
 
 const _: () = assert!(core::mem::size_of::<BpUiCmd>() == 88);
 const _: () = assert!(core::mem::size_of::<BpUiColor>() == 16);
+const _: () = assert!(core::mem::size_of::<BpUiStyle>() == 72);
+const _: () = assert!(core::mem::size_of::<BpUiElemDesc>() == 140);
+const _: () = assert!(core::mem::size_of::<BpUiTextDesc>() == 48);
+const _: () = assert!(core::mem::size_of::<BpUiEvent>() == 32);
+const _: () = assert!(core::mem::size_of::<BpUiFrameOutput>() == 40);
 
 extern "C" {
     pub fn bp_ui_clay_init(
@@ -271,6 +278,7 @@ extern "C" {
     pub fn bp_ui_clay_close();
     pub fn bp_ui_clay_text(text: *const BpUiTextDesc);
     pub fn bp_ui_clay_push_raw_cmd(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32);
+    pub fn bp_ui_clay_push_raw_cmd_z(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32, z_index: i16);
     pub fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
     pub fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
     pub fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);

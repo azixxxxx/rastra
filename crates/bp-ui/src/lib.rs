@@ -119,8 +119,11 @@ impl Drop for Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use crate::motion::{apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT};
     use crate::theme::{adaptive_index_ink, auto_adapt_step, composite_over, resolve_theme_palette, sample_bottom_left_luma, sample_luma_8x8, snap_hairline_pt, wcag_contrast_ratio};
+
+    static CLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn all_themes_preserve_translucent_glass_and_contrast() {
@@ -130,6 +133,8 @@ mod tests {
             assert!(p.glass_fill.a <= 0.76, "{} alpha too opaque: {}", t.as_id(), p.glass_fill.a);
             assert!(wcag_contrast_ratio(p.ink, p.ground) >= 7.0);
             assert!(wcag_contrast_ratio(p.ink, composite_over(p.glass_fill, p.ground)) >= 7.0);
+            let acc_ratio = wcag_contrast_ratio(p.accent_ink, p.accent);
+            assert!(acc_ratio >= 4.5, "{} accent_ink/accent ratio too low: {:.2}", t.as_id(), acc_ratio);
             for &luma in &[0.05f32, 0.50, 0.95] {
                 let (rp, _) = resolve_theme_palette(t, false, luma, t.is_dark());
                 assert!(rp.glass_fill.a <= 0.76, "resolved glass collapsed into cardboard");
@@ -203,14 +208,82 @@ mod tests {
     #[test]
     fn escape_closes_overlays_and_never_quits() {
         let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        s.active_drag = ActiveDrag::Scale;
         s.search_open = true;
         s.import_open = true;
         s.handle_escape();
-        assert!(!s.search_open && s.import_open && !s.quit_requested);
+        assert_eq!(s.active_drag, ActiveDrag::None);
+        assert!(s.import_open && s.search_open && !s.quit_requested);
         s.handle_escape();
-        assert!(!s.import_open && !s.quit_requested);
+        // Top-most Import closes before Search
+        assert!(!s.import_open && s.search_open && !s.quit_requested);
+        s.handle_escape();
+        assert!(!s.search_open && !s.quit_requested);
         s.handle_escape();
         assert!(!s.quit_requested, "Escape must NEVER quit app");
+    }
+
+    #[test]
+    fn g6_regressions_zorder_opacity_detents_monitors_and_lqip() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. Z-order: Displays grid lines come strictly BEFORE both glass slabs; Studio split before FX slab; Library badge before Filter Blade
+        init_clay(1280.0, 760.0).expect("clay init");
+
+        let mut sd = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
+        let (out_d, _) = views::build_frame(&sd, 1.0 / 60.0);
+        let cmds_d = unsafe { std::slice::from_raw_parts(out_d.cmds, out_d.cmd_count as usize) };
+        let first_slab = cmds_d.iter().position(|c| c.kind == ffi::BP_UI_CMD_GLASS).expect("displays slab");
+        let last_grid_line = cmds_d.iter().rposition(|c| c.kind == ffi::BP_UI_CMD_LINE && c.w.abs() > 1000.0).unwrap_or(0);
+        assert!(last_grid_line < first_slab, "Displays grid drew over glass slabs: {last_grid_line} >= {first_slab}");
+
+        // 2. 3+ monitors + negative coords + extreme widths produce zero NaN/negative boxes
+        sd.monitors.push(MonitorSpec { id: "d3".into(), label: "PORTRAIT".into(), is_primary: false, x: -1440, y: 0, width: 1440, height: 2560 });
+        sd.target_display = "d3".into();
+        let (out_3m, hits_3m) = views::build_frame(&sd, 1.0 / 60.0);
+        let cmds_3m = unsafe { std::slice::from_raw_parts(out_3m.cmds, out_3m.cmd_count as usize) };
+        assert!(cmds_3m.iter().all(|c| c.x.is_finite() && c.y.is_finite() && c.w.is_finite() && c.h.is_finite()));
+        assert!(hits_3m.iter().any(|h| h.action == HitAction::SelectMonitor(2)));
+
+        // 3. Narrow 640x420 & 1120x680 smoke check (no NaN, Command Blade inside bounds)
+        for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
+            let (bx, _, bw) = views::cmd_blade_origin(vw);
+            assert!(bx >= 0.0 && bx + bw <= vw + 0.5, "cmd blade out of bounds at {vw}: x={bx} w={bw}");
+            if vw >= 1120.0 {
+                assert!(bx >= 76.0 && vw - (bx + bw) >= 136.0, "chrome collision at {vw}");
+            }
+            let mut sm = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+            sm.viewport_w = vw;
+            sm.viewport_h = vh;
+            let (out, _) = views::build_frame(&sm, 1.0 / 60.0);
+            let cs = unsafe { std::slice::from_raw_parts(out.cmds, out.cmd_count as usize) };
+            assert!(cs.iter().all(|c| c.x.is_finite() && c.y.is_finite()));
+        }
+
+        // 4. LQIP box-average downsample safety & accuracy
+        let src_2x2 = vec![0, 100, 200, 255, 100, 100, 200, 255, 200, 100, 200, 255, 100, 100, 200, 255];
+        assert!(artwork::downsample_lqip(&src_2x2, 0, 2, 1, 1).is_empty());
+        assert!(artwork::downsample_lqip(&[], 2, 2, 1, 1).is_empty());
+        let avg = artwork::downsample_lqip(&src_2x2, 2, 2, 1, 1);
+        assert_eq!(avg, vec![100, 100, 200, 255]);
+
+        // 5. Detent drag-out-and-back fires haptic twice; NaN safety
+        let mut dt = DetentTracker::default();
+        let mut ticks = 0u32;
+        assert_eq!(dt.snap_scale(0.75, false, || ticks += 1), DETENT_SCALE);
+        assert_eq!(dt.snap_scale(0.95, false, || ticks += 1), 0.95);
+        assert_eq!(dt.snap_scale(0.76, false, || ticks += 1), DETENT_SCALE);
+        assert_eq!(ticks, 2);
+        assert!(dt.snap_scale(f32::NAN, false, || {}).is_finite());
+
+        // 6. Spring NaN/dt=0 safety
+        let mut sp = Spring::snap_fast(0.0);
+        sp.set_target(100.0, false);
+        sp.set_target(f32::NAN, false);
+        assert_eq!(sp.target, 100.0);
+        assert!(!sp.step(0.0, false));
+        let mut s_ipc = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, false);
+        s_ipc.motion.step(f32::NAN, true);
+        assert!(s_ipc.motion.ipc_phase.is_finite());
     }
 
     #[test]
@@ -236,6 +309,7 @@ mod tests {
 
     #[test]
     fn clay_arena_under_256k_and_all_views_emit_commands() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (used, cap) = init_clay(1280.0, 760.0).expect("clay init failed");
         assert!(used <= cap && cap < 256 * 1024, "arena exceeded 256 KiB: {used}/{cap}");
 

@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s2.fx_grain = 12.0;
     s2.items[0].title = "SAND WAVE".into();
     s2.items[1].title = "AURORA".into();
+    s2.items[1].kind = bp_ui::state::ItemKind::Shader;
     s2.items[2].title = "MIST FIELD".into();
     render_one(&mut pres, &s2, w_px, h_px, scale, out_dir.join("studio-limestone.png"))?;
 
@@ -74,7 +75,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         it.thumb_image_id = tile_ids[idx % tile_ids.len()];
         it.sharp_alpha = 1.0;
     }
-    s3.selected_idx = 5; // center-left prominent tile
+    s3.items[1].height_ratio = 0.86;
+    s3.items[5].height_ratio = 0.88;
+    s3.selected_idx = 5; // center-left prominent tile clear of Filter Blade
     render_one(&mut pres, &s3, w_px, h_px, scale, out_dir.join("library-celadon.png"))?;
 
     // 4. Displays Blueprint (04-displays-blueprint.jpg)

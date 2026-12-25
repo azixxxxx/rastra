@@ -87,25 +87,38 @@ static inline uint32_t bp_ui_utf8_decode(const char *s, uint32_t len, uint32_t *
     uint32_t i = *pos;
     uint8_t b0 = p[i];
     if (b0 < 0x80u) { *pos = i + 1u; return (uint32_t)b0; }
-    if ((b0 & 0xE0u) == 0xC0u && i + 1u < len) {
-        *pos = i + 2u;
-        return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1u] & 0x3Fu);
-    }
-    if ((b0 & 0xF0u) == 0xE0u && i + 2u < len) {
-        *pos = i + 3u;
-        return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 6) | (uint32_t)(p[i + 2u] & 0x3Fu);
-    }
-    if ((b0 & 0xF8u) == 0xF0u && i + 3u < len) {
-        *pos = i + 4u;
-        return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 12)
-             | ((uint32_t)(p[i + 2u] & 0x3Fu) << 6) | (uint32_t)(p[i + 3u] & 0x3Fu);
+    if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < len) {
+        uint8_t b1 = p[i + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            *pos = i + 2u;
+            return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        }
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < len) {
+        uint8_t b1 = p[i + 1u], b2 = p[i + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                *pos = i + 3u;
+                return cp;
+            }
+        }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < len) {
+        uint8_t b1 = p[i + 1u], b2 = p[i + 2u], b3 = p[i + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12)
+                        | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *pos = i + 4u;
+                return cp;
+            }
+        }
     }
     *pos = i + 1u;
     return 0xFFFDu;
 }
 
 static inline float bp_ui_clampf(float v, float lo, float hi) {
-    if (v < lo) return lo;
+    if (!(v >= lo)) return lo; // maps NaN and < lo to lo
     if (v > hi) return hi;
     return v;
 }

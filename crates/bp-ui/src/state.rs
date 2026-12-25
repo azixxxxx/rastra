@@ -299,14 +299,14 @@ impl GuiState {
         self.motion.set_tab_target(x, w);
     }
 
-    /// `Escape` closes Search / Import / Drag overlay first; NEVER quits the app.
+    /// `Escape` closes top-most overlay first (Drag -> Import -> Search -> Drop); NEVER quits.
     pub fn handle_escape(&mut self) {
         if self.active_drag != ActiveDrag::None {
             self.active_drag = ActiveDrag::None;
-        } else if self.search_open {
-            self.search_open = false;
         } else if self.import_open {
             self.import_open = false;
+        } else if self.search_open {
+            self.search_open = false;
         } else if self.drag_over_window {
             self.drag_over_window = false;
             self.motion.drop_overlay_alpha.set_target(0.0, self.motion.reduced_motion);

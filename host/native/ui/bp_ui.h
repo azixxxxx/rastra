@@ -19,7 +19,7 @@ extern "C" {
 #define BP_UI_MAX_DROP_PATHS 16u
 #define BP_UI_DROP_PATH_CAP 512u
 
-// Error codes aligned with bp_host.h BpErr values.
+// Error codes aligned with bp_host.h BpErr values (-10 matches BP_ERR_INTERNAL).
 typedef int32_t BpUiErr;
 #define BP_UI_OK              ((BpUiErr)0)
 #define BP_UI_ERR_INVALID_ARG ((BpUiErr)-1)
@@ -65,6 +65,8 @@ enum {
 #define BP_UI_FLAG_TICKS_INNER  (1u << 6) // TICKS: place '+' ticks at corner coordinates inset
 #define BP_UI_FLAG_TICKS_EXT    (1u << 7) // RECT/GLASS: emit external '+' ticks around exact bbox
 #define BP_UI_FLAG_GLASS_DOUBLE (1u << 8) // GLASS: crisp double-framed badge border (Library card)
+#define BP_UI_FLAG_CLIP_X       (1u << 9) // CLIP_PUSH: clip horizontal axis
+#define BP_UI_FLAG_CLIP_Y       (1u << 10) // CLIP_PUSH: clip vertical axis
 
 // Key codes emitted in BpUiEvent.key_code.
 enum {
@@ -111,7 +113,7 @@ typedef struct BpUiColor {
     float a;
 } BpUiColor;
 
-// Flat GPU render command (96 bytes, 16-byte friendly, zero pointers into Rust heap).
+// Flat GPU render command (88 bytes, zero pointers into Rust heap).
 // TEXT commands store an offset+len into the frame text buffer passed alongside the cmds.
 typedef struct BpUiCmd {
     uint32_t  kind;
@@ -133,7 +135,8 @@ typedef struct BpUiCmd {
     float     p3;        // GLASS: shadow_alpha | IMAGE: u0_crop_hint | SCRIM: quadrant_scale
 } BpUiCmd;
 
-_Static_assert(sizeof(BpUiCmd) == 88 || sizeof(BpUiCmd) == 96, "BpUiCmd layout check");
+_Static_assert(sizeof(BpUiCmd) == 88, "BpUiCmd must be 88 bytes");
+_Static_assert(sizeof(BpUiColor) == 16, "BpUiColor must be 16 bytes");
 
 // Optional per-element styling payload passed when opening a Clay element.
 typedef struct BpUiStyle {
@@ -262,6 +265,7 @@ void bp_ui_clay_open(const BpUiElemDesc *desc);
 void bp_ui_clay_close(void);
 void bp_ui_clay_text(const BpUiTextDesc *text);
 void bp_ui_clay_push_raw_cmd(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_text_len);
+void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_text_len, int16_t z_index);
 bool bp_ui_clay_pointer_over(uint32_t id_hash);
 uint32_t bp_ui_clay_hash_id(const char *id, uint32_t len, uint32_t index);
 void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out);

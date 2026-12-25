@@ -51,6 +51,9 @@ impl Spring {
     }
 
     pub fn set_target(&mut self, target: f32, reduced_motion: bool) {
+        if !target.is_finite() {
+            return;
+        }
         self.target = target;
         if reduced_motion {
             self.value = target;
@@ -67,6 +70,9 @@ impl Spring {
             return changed;
         }
         let dt_total = dt_sec.clamp(0.0, 1.0 / 30.0);
+        if dt_total == 0.0 {
+            return false;
+        }
         let substeps = ((dt_total / (1.0 / 240.0)).ceil() as u32).clamp(1, 8);
         let h = dt_total / substeps as f32;
         for _ in 0..substeps {
@@ -138,6 +144,9 @@ impl ThemeCrossfade {
             self.elapsed = self.duration;
             return false;
         }
+        if !dt_sec.is_finite() {
+            return self.elapsed < self.duration;
+        }
         if self.elapsed < self.duration {
             self.elapsed = (self.elapsed + dt_sec.clamp(0.0, 1.0 / 30.0)).min(self.duration);
             return self.elapsed < self.duration;
@@ -163,6 +172,9 @@ pub fn apply_magnetic_detent(
     radius: f32,
     shift_held: bool,
 ) -> (f32, bool) {
+    if !raw.is_finite() {
+        return (detent, false);
+    }
     if shift_held || radius <= 0.0 {
         return (raw, false);
     }
@@ -272,7 +284,9 @@ impl GuiMotion {
             return None;
         }
         if let Some(idx) = hovered {
-            self.hover_elapsed_sec += dt_sec.max(0.0);
+            if dt_sec.is_finite() && dt_sec > 0.0 {
+                self.hover_elapsed_sec += dt_sec;
+            }
             if self.hover_elapsed_sec >= 1.0 && self.hover_preview_active != Some(idx) {
                 self.hover_preview_active = Some(idx);
                 return Some(idx);
@@ -289,7 +303,8 @@ impl GuiMotion {
         let d = self.drop_overlay_alpha.step(dt_sec, self.reduced_motion);
         let e = self.theme_fade.step(dt_sec, self.reduced_motion);
         if ipc_busy {
-            self.ipc_phase = (self.ipc_phase + dt_sec.clamp(0.0, 0.05) * 1.35) % 1.0;
+            let dt = if dt_sec.is_finite() { dt_sec.clamp(0.0, 0.05) } else { 0.0 };
+            self.ipc_phase = (self.ipc_phase + dt * 1.35) % 1.0;
         } else {
             self.ipc_phase = 0.0;
         }

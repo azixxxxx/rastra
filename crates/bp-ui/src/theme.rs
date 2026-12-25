@@ -80,8 +80,8 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             hairline: BpUiColor::srgb(106, 114, 126, 0.52),
             ink: BpUiColor::srgb(234, 236, 239, 1.0),
             muted: BpUiColor::srgb(154, 163, 176, 1.0),
-            accent: BpUiColor::srgb(217, 95, 67, 1.0),
-            accent_ink: BpUiColor::srgb(252, 250, 248, 1.0),
+            accent: BpUiColor::srgb(198, 76, 48, 1.0),
+            accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
             swatch_0: BpUiColor::srgb(38, 42, 48, 1.0),
             swatch_1: BpUiColor::srgb(68, 76, 88, 1.0),
             swatch_2: BpUiColor::srgb(217, 95, 67, 1.0),
@@ -101,7 +101,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             hairline: BpUiColor::srgb(168, 176, 184, 0.72),
             ink: BpUiColor::srgb(22, 24, 26, 1.0),
             muted: BpUiColor::srgb(90, 98, 106, 1.0),
-            accent: BpUiColor::srgb(224, 74, 47, 1.0),
+            accent: BpUiColor::srgb(200, 56, 32, 1.0),
             accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
             swatch_0: BpUiColor::srgb(236, 238, 240, 1.0),
             swatch_1: BpUiColor::srgb(207, 213, 218, 1.0),
@@ -122,8 +122,8 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             hairline: BpUiColor::srgb(174, 165, 150, 0.74),
             ink: BpUiColor::srgb(29, 27, 24, 1.0),
             muted: BpUiColor::srgb(104, 96, 86, 1.0),
-            accent: BpUiColor::srgb(200, 100, 40, 1.0),
-            accent_ink: BpUiColor::srgb(252, 249, 244, 1.0),
+            accent: BpUiColor::srgb(174, 80, 24, 1.0),
+            accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
             swatch_0: BpUiColor::srgb(232, 227, 218, 1.0),
             swatch_1: BpUiColor::srgb(190, 174, 148, 1.0),
             swatch_2: BpUiColor::srgb(200, 100, 40, 1.0),
@@ -188,9 +188,9 @@ pub fn lerp_palette(from: &ThemePalette, to: &ThemePalette, t: f32) -> ThemePale
         return *from;
     }
     ThemePalette {
-        id: to.id,
-        index_tag: to.index_tag,
-        display_name: to.display_name,
+        id: if u >= 0.5 { to.id } else { from.id },
+        index_tag: if u >= 0.5 { to.index_tag } else { from.index_tag },
+        display_name: if u >= 0.5 { to.display_name } else { from.display_name },
         is_dark: if u >= 0.5 { to.is_dark } else { from.is_dark },
         ground: from.ground.lerp(to.ground, u),
         glass_fill: from.glass_fill.lerp(to.glass_fill, u),
@@ -256,7 +256,7 @@ pub fn adaptive_index_ink(quad_luma: f32) -> (BpUiColor, BpUiColor, BpUiColor) {
         (
             BpUiColor::srgb(22, 24, 26, 0.96),
             BpUiColor::srgb(68, 74, 82, 0.88),
-            BpUiColor::srgb(242, 238, 232, 0.62),
+            BpUiColor::srgb(242, 238, 232, 0.44),
         )
     } else {
         // Dark bottom-left quadrant: light ink + subtle dark scrim.

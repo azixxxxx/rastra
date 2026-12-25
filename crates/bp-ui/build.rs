@@ -5,14 +5,23 @@ fn main() {
     let ui_dir = manifest_dir.join("../../host/native/ui");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    println!("cargo:rerun-if-env-changed=BP_UI_NO_NATIVE_PRESENTER");
     println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui.h").display());
     println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_assets.h").display());
     println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_clay.c").display());
     println!("cargo:rerun-if-changed={}", ui_dir.join("clay.h").display());
 
+    let no_presenter = std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_ok();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let mut build = cc::Build::new();
     build.include(&ui_dir);
     build.file(ui_dir.join("bp_ui_clay.c"));
+    if target_env == "msvc" {
+        build.std("c11");
+        build.flag("/utf-8");
+    } else {
+        build.std("c11");
+    }
 
     if target_os == "macos" {
         let metal_m = ui_dir.join("bp_ui_metal.m");
@@ -21,7 +30,8 @@ fn main() {
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_metal_shaders.h").display()
         );
-        if metal_m.exists() && std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_err() {
+        if !no_presenter {
+            assert!(metal_m.exists(), "missing required macOS presenter: {}", metal_m.display());
             let mut mbuild = cc::Build::new();
             mbuild.include(&ui_dir);
             mbuild.file(&metal_m);
@@ -56,7 +66,8 @@ fn main() {
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_dwrite_c.h").display()
         );
-        if d3d_c.exists() && std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_err() {
+        if !no_presenter {
+            assert!(d3d_c.exists(), "missing required Windows presenter: {}", d3d_c.display());
             build.file(&d3d_c);
             build.define("UNICODE", None);
             build.define("_UNICODE", None);
@@ -79,5 +90,5 @@ fn main() {
     }
 
     build.compile("bp_ui_clay");
-    println!("cargo::rustc-check-cfg=cfg(bp_ui_has_presenter)");
+    println!("cargo:rustc-check-cfg=cfg(bp_ui_has_presenter)");
 }

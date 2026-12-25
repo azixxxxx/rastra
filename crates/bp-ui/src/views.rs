@@ -10,14 +10,16 @@ pub const CMD_BLADE_W: f32 = 820.0;
 pub const CMD_BLADE_H: f32 = 40.0;
 pub const CMD_BLADE_TOP: f32 = 24.0;
 pub const LIBRARY_TOP_INSET: f32 = 82.0;
-pub const FILTER_BLADE_W: f32 = 560.0;
+pub const FILTER_BLADE_W: f32 = 524.0;
 pub const FILTER_BLADE_H: f32 = 40.0;
-pub const FX_SLAB_W: f32 = 368.0;
+pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
 
 pub fn cmd_blade_origin(vw: f32) -> (f32, f32, f32) {
-    let w = CMD_BLADE_W.min((vw - 260.0).max(680.0)).min(vw - 24.0);
-    let x = ((vw - w) * 0.5).max(80.0);
+    let max_w = (vw - 24.0).max(280.0);
+    let w = CMD_BLADE_W.min((vw - 260.0).max(680.0)).min(max_w);
+    let min_x = 80.0f32.min((vw - w).max(0.0));
+    let x = ((vw - w) * 0.5).clamp(min_x, (vw - w).max(min_x));
     (x, CMD_BLADE_TOP, w)
 }
 
@@ -27,12 +29,12 @@ pub fn build_frame(state: &GuiState, dt_sec: f32) -> (BpUiFrameOutput, Vec<crate
     let vh = state.viewport_h.max(420.0);
     let scale = state.ui_scale.max(1.0);
     let pal = state.motion.theme_fade.current();
-    let _lw = snap_hairline_pt(1.0, scale);
+    let lw = snap_hairline_pt(1.0, scale);
 
     unsafe {
         bp_ui_clay_set_viewport(vw, vh);
         bp_ui_clay_begin();
-        bp_ui_clay_set_tick_color(pal.tick_ink, 5.5, 1.0);
+        bp_ui_clay_set_tick_color(pal.tick_ink, 5.5, lw);
     }
 
     let mut b = UiBuilder::new(scale);
@@ -70,6 +72,7 @@ pub fn build_frame(state: &GuiState, dt_sec: f32) -> (BpUiFrameOutput, Vec<crate
 
     // Non-blocking async IPC progress hairline under Command Blade
     if state.ipc_busy {
+        b.cur_z = 25;
         let (bx, by, bw) = cmd_blade_origin(vw);
         let seg_w = bw * 0.22;
         let prog_x = bx + (bw - seg_w) * state.motion.ipc_phase;
@@ -80,6 +83,7 @@ pub fn build_frame(state: &GuiState, dt_sec: f32) -> (BpUiFrameOutput, Vec<crate
     // Drag-and-Drop drafting overlay (`+ DROP MEDIA TO IMPORT +`)
     let drop_a = state.motion.drop_overlay_alpha.value.clamp(0.0, 1.0);
     if drop_a > 0.02 {
+        b.cur_z = 30;
         draw_drop_overlay(&mut b, &pal, vw, vh, drop_a);
     }
 
@@ -117,8 +121,9 @@ fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, v
 }
 
 fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
-    // 1. Optional draggable on-canvas A/B Split Wipe hairline + `RAW | X:0640 | FX` badge
+    // 1. Optional draggable on-canvas A/B Split Wipe hairline + `RAW | X:0640 | FX` badge (z=5: below slabs z=12!)
     if state.split_enabled {
+        b.cur_z = 5;
         let sx = (state.motion.split_pos.value.clamp(0.05, 0.95) * vw).round();
         let line_col = if pal.is_dark {
             BpUiColor::srgb(244, 246, 249, 0.90)
@@ -129,9 +134,10 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         let badge_w = 136.0;
         let badge_h = 24.0;
         let bx = (sx - badge_w * 0.5).clamp(16.0, vw - badge_w - 16.0);
-        let by = (vh * 0.5 - badge_h * 0.5).max(88.0);
+        let by = CMD_BLADE_TOP + CMD_BLADE_H + 20.0;
+        b.cur_z = 11;
         b.raw_glass(bx, by, badge_w, badge_h, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-        b.raw_ticks(bx, by, badge_w, badge_h, pal.tick_ink, 4.0, 1.0, false);
+        b.raw_ticks(bx, by, badge_w, badge_h, pal.tick_ink, 4.0, snap_hairline_pt(1.0, b.scale), false);
         let x_px = (state.motion.split_pos.value.clamp(0.0, 1.0) * vw).round() as u32;
         let label = format!("RAW | X:{x_px:04} | FX");
         b.raw_text(&label, bx, by + 6.0, badge_w, 14.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.4, BP_UI_FLAG_TEXT_CENTER);
@@ -145,21 +151,36 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
     let mut sc = elem_floating(UiBuilder::hash("bl_scrim", 0), 0.0, vh - scrim_h, scrim_w, scrim_h, false, 6, true);
     sc.style.kind = BP_UI_CMD_SCRIM_BL;
     sc.style.bg = scrim_tint;
-    sc.style.opacity = 2.0; // smooth falloff exponent
-    sc.style.blur_strength = 1.05; // quadrant stretch
+    sc.style.opacity = 2.2; // smooth feathered falloff exponent
+    sc.style.blur_strength = 1.08; // guarantees alpha == 0 before quad top/right boundary
     b.open(&sc);
     b.close();
 
-    let rows_shown = state.items.len().min(5);
+    b.cur_z = 7;
+    let total_items = state.items.len();
+    let max_rows = total_items.min(5);
+    let scroll_off = if state.scroll_y.is_finite() {
+        (state.scroll_y.max(0.0) / 30.0).floor() as usize
+    } else {
+        0
+    };
+    let start_i = if state.selected_idx >= scroll_off + max_rows {
+        state.selected_idx.saturating_sub(max_rows.saturating_sub(1))
+    } else if state.selected_idx < scroll_off {
+        state.selected_idx
+    } else {
+        scroll_off.min(total_items.saturating_sub(max_rows))
+    };
     let row_h = 30.0;
-    let idx_h = rows_shown as f32 * row_h;
+    let idx_h = max_rows as f32 * row_h;
     let idx_x = 32.0;
     let idx_y = vh - 28.0 - idx_h;
 
-    for i in 0..rows_shown {
+    for row in 0..max_rows {
+        let i = start_i + row;
         let item = &state.items[i];
         let active = i == state.selected_idx;
-        let ry = idx_y + i as f32 * row_h;
+        let ry = idx_y + row as f32 * row_h;
         if active {
             b.raw_rect(idx_x, ry + 12.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
         }
@@ -190,7 +211,7 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
             0.3,
             BP_UI_FLAG_TEXT_RIGHT,
         );
-        if i + 1 < rows_shown {
+        if row + 1 < max_rows {
             let rule_col = if state.bottom_left_luma > 0.54 {
                 BpUiColor::srgb(24, 24, 26, 0.16)
             } else {
@@ -244,14 +265,15 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32
     b.close();
     b.close();
 
+    b.cur_z = 13;
     let ix = x + 16.0;
     let iw = w - 32.0;
     let mut cy = y + 14.0;
 
-    // Header
+    // Header (non-overlapping boxes)
     let hdr = format!("{} / FX", state.fx_mode.header_label());
-    b.raw_text(&hdr, ix, cy + 3.0, iw * 0.62, 16.0, BP_FONT_SANS_SEMI, 11.0, pal.ink, 0.35, 0);
-    b.raw_text("STUDIO VIEW · FX-01", ix + iw * 0.52, cy + 4.0, iw * 0.48, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
+    b.raw_text(&hdr, ix, cy + 3.0, iw * 0.52, 16.0, BP_FONT_SANS_SEMI, 11.0, pal.ink, 0.35, 0);
+    b.raw_text("STUDIO VIEW · FX-01", ix + iw * 0.54, cy + 4.0, iw * 0.46, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
     cy += 24.0;
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, 1.0, false, 0.0);
     cy += 10.0;
@@ -360,16 +382,16 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32
         let active = state.fx_mode == mode;
         if active {
             b.raw_rect(mx + 1.0, cy + 1.0, mw - 2.0, 24.0, pal.ink.with_alpha(0.09), BpUiColor::clear(), 0.0);
-            b.raw_rect(mx + 5.0, cy + 11.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_rect(mx + 4.0, cy + 11.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         if mi > 0 {
-            b.raw_line(mx, cy + 5.0, mx, cy + 21.0, pal.hairline, 1.0, false, 0.0);
+            b.raw_line(mx, cy + 5.0, mx, cy + 21.0, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
         }
         b.raw_text(
             mode.short_label(),
-            mx + if active { 6.0 } else { 0.0 },
+            mx + if active { 11.0 } else { 0.0 },
             cy + 7.5,
-            mw - if active { 6.0 } else { 0.0 },
+            mw - if active { 13.0 } else { 0.0 },
             12.0,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             8.5,
@@ -431,12 +453,15 @@ fn draw_library_masonry(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
     let gap = 10.0;
     let cols = 4usize;
     let col_w = (vw - gap * (cols as f32 - 1.0)) / cols as f32;
-    let mut col_y = [LIBRARY_TOP_INSET - state.scroll_y; 4];
+    let scroll_y = if state.scroll_y.is_finite() { state.scroll_y } else { 0.0 };
+    let mut col_y = [LIBRARY_TOP_INSET - scroll_y; 4];
 
+    b.cur_z = 1;
     for (pos, &idx) in visible.iter().enumerate() {
         let col = pos % cols;
         let item = &state.items[idx];
-        let tile_h = (col_w * item.height_ratio.clamp(0.58, 1.25)).round();
+        let hr = if item.height_ratio.is_finite() { item.height_ratio.clamp(0.58, 1.25) } else { 0.78 };
+        let tile_h = (col_w * hr).round();
         let x = col as f32 * (col_w + gap);
         let y = col_y[col];
         col_y[col] += tile_h + gap;
@@ -446,8 +471,10 @@ fn draw_library_masonry(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
             continue;
         }
 
+        let sharp_a = if item.sharp_alpha.is_finite() { item.sharp_alpha.clamp(0.0, 1.0) } else { 1.0 };
+        let has_lqip = item.lqip_image_id > 0 && sharp_a < 0.999;
         // LQIP -> 480x270 sharp optical crossfade emitted as Clay floating z=1 elements (strictly BELOW blur capture z=2!)
-        if item.lqip_image_id > 0 && item.sharp_alpha < 0.999 {
+        if has_lqip {
             let mut lq = elem_floating(UiBuilder::hash("tile_lq", idx as u32), x, y, col_w, tile_h, false, 1, true);
             lq.style.kind = BP_UI_CMD_IMAGE;
             lq.style.flags = BP_UI_FLAG_IMAGE_COVER;
@@ -457,14 +484,16 @@ fn draw_library_masonry(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
             b.close();
         }
         if item.thumb_image_id > 0 {
-            let mut im = elem_floating(UiBuilder::hash("tile_im", idx as u32), x, y, col_w, tile_h, false, 1, true);
-            im.style.kind = BP_UI_CMD_IMAGE;
-            im.style.flags = BP_UI_FLAG_IMAGE_COVER;
-            im.style.image_id = item.thumb_image_id;
-            im.style.opacity = item.sharp_alpha;
-            b.open(&im);
-            b.close();
-        } else {
+            if sharp_a > 0.001 {
+                let mut im = elem_floating(UiBuilder::hash("tile_im", idx as u32), x, y, col_w, tile_h, false, 1, true);
+                im.style.kind = BP_UI_CMD_IMAGE;
+                im.style.flags = BP_UI_FLAG_IMAGE_COVER;
+                im.style.image_id = item.thumb_image_id;
+                im.style.opacity = sharp_a;
+                b.open(&im);
+                b.close();
+            }
+        } else if !has_lqip {
             let shade = if pal.is_dark {
                 BpUiColor::srgb(52, 58, 66, 1.0)
             } else {
@@ -489,12 +518,15 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
     let gap = 10.0;
     let cols = 4usize;
     let col_w = (vw - gap * (cols as f32 - 1.0)) / cols as f32;
-    let mut col_y = [LIBRARY_TOP_INSET - state.scroll_y; 4];
+    let scroll_y = if state.scroll_y.is_finite() { state.scroll_y } else { 0.0 };
+    let mut col_y = [LIBRARY_TOP_INSET - scroll_y; 4];
 
+    b.cur_z = 8; // strictly BELOW Filter Blade (z=14) and Top Command Blade (z=20)!
     for (pos, &idx) in visible.iter().enumerate() {
         let col = pos % cols;
         let item = &state.items[idx];
-        let tile_h = (col_w * item.height_ratio.clamp(0.58, 1.25)).round();
+        let hr = if item.height_ratio.is_finite() { item.height_ratio.clamp(0.58, 1.25) } else { 0.78 };
+        let tile_h = (col_w * hr).round();
         let x = col as f32 * (col_w + gap);
         let y = col_y[col];
         col_y[col] += tile_h + gap;
@@ -503,8 +535,7 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
         }
         let selected = idx == state.selected_idx || state.hovered_idx == Some(idx);
         if selected {
-            // Crisp '+' corner ticks matching 02-library-celadon.jpg
-            let tick_c = BpUiColor::srgb(24, 30, 26, 0.85);
+            let tick_c = if pal.is_dark { BpUiColor::srgb(234, 236, 239, 0.85) } else { BpUiColor::srgb(24, 30, 26, 0.85) };
             b.raw_ticks(x, y, col_w, tile_h, tick_c, 6.5, 1.0, false);
 
             // Centered sharp double-framed translucent frosted badge `[ ▶ APPLY | FX ]`
@@ -513,7 +544,7 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
             let bx = x + (col_w - bw) * 0.5;
             let by = y + (tile_h - bh) * 0.5;
             let badge_fill = pal.glass_fill.with_alpha(0.68);
-            let badge_border = BpUiColor::srgb(255, 255, 255, 0.90);
+            let badge_border = if pal.is_dark { BpUiColor::srgb(234, 236, 239, 0.78) } else { BpUiColor::srgb(255, 255, 255, 0.90) };
             b.raw_glass(bx, by, bw, bh, badge_fill, badge_border, 1.0, pal.grain_alpha, 0.45, 0.16, true);
             b.raw_rect(bx + bw - 18.0, by + 13.0, 7.0, 7.0, pal.accent, BpUiColor::clear(), 0.0);
             b.raw_text("▶ APPLY", bx + 12.0, by + bh * 0.5 - 6.0, 56.0, 14.0, BP_FONT_SANS_SEMI, 9.5, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER);
@@ -525,16 +556,18 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
     }
 
     // Optional compact Search / Import blades floating cleanly above Filter Blade
-    let fw = FILTER_BLADE_W.min(vw - 48.0);
+    let fw = FILTER_BLADE_W.min(vw - 48.0).max(320.0);
     let fx = (vw - fw) * 0.5;
     let fy = vh - 24.0 - FILTER_BLADE_H;
 
+    b.cur_z = 16;
     if state.search_open {
         let sy = fy - 48.0;
         b.raw_glass(fx + 40.0, sy, fw - 80.0, 38.0, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
         b.raw_ticks(fx + 40.0, sy, fw - 80.0, 38.0, pal.tick_ink, 5.0, 1.0, false);
         let q = if state.query.is_empty() { "SEARCH CATALOG... (ESC CLOSE)" } else { &state.query };
         b.raw_text(q, fx + 56.0, sy + 12.0, fw - 112.0, 16.0, BP_FONT_MONO_REG, 10.0, if state.query.is_empty() { pal.muted } else { pal.ink }, 0.3, 0);
+        b.hit(HitAction::FocusSearch, fx + 40.0, sy, fw - 80.0, 38.0);
     }
     if state.import_open {
         let iy = fy - if state.search_open { 96.0 } else { 48.0 };
@@ -542,6 +575,7 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
         b.raw_ticks(fx, iy, fw, 38.0, pal.tick_ink, 5.0, 1.0, false);
         let p = if state.import_path.is_empty() { "DROP MEDIA OR TYPE PATH... (ESC CLOSE)" } else { &state.import_path };
         b.raw_text(p, fx + 14.0, iy + 12.0, fw - 28.0, 16.0, BP_FONT_MONO_REG, 9.5, if state.import_path.is_empty() { pal.muted } else { pal.ink }, 0.25, 0);
+        b.hit(HitAction::FocusImport, fx, iy, fw, 38.0);
     }
 
     // Bottom-center compact 560px Filter Blade matching 02-library-celadon.jpg
@@ -558,6 +592,7 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
     b.open(&fb);
     b.close();
 
+    b.cur_z = 15;
     let tabs = [
         ("ALL", FilterTab::All, 0u8, 60.0),
         ("SHADERS", FilterTab::Shaders, 1u8, 82.0),
@@ -566,10 +601,15 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
         ("SCENES", FilterTab::Scenes, 4u8, 72.0),
     ];
     let mut tx = fx + 10.0;
+    let active_fill = if pal.is_dark { pal.ink.with_alpha(0.14) } else { BpUiColor::srgb(255, 255, 255, 0.72) };
+    let max_tabs_x = fx + fw - 142.0;
     for &(lbl, ft, code, tw) in &tabs {
+        if tx + tw > max_tabs_x && fw < 490.0 {
+            continue;
+        }
         let active = state.filter == ft;
         if active {
-            b.raw_rect(tx, fy + 7.0, tw, 26.0, BpUiColor::srgb(255, 255, 255, 0.72), pal.hairline, 1.0);
+            b.raw_rect(tx, fy + 7.0, tw, 26.0, active_fill, pal.hairline, 1.0);
             b.raw_rect(tx + 9.0, fy + 17.5, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         b.raw_text(
@@ -588,13 +628,21 @@ fn draw_library_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette
         tx += tw + 4.0;
     }
 
-    // Subtle divider + Search + `[ + IMPORT ]`
-    let div_x = fx + fw - 134.0;
-    b.raw_line(div_x, fy + 10.0, div_x, fy + 30.0, pal.hairline, 1.0, false, 0.0);
-    b.raw_text("⌕", div_x + 8.0, fy + 12.0, 22.0, 16.0, BP_FONT_SANS_MED, 12.0, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER);
+    // Compact divider + crisp geometric Bauhaus magnifier + `[ + IMPORT ]`
+    let div_x = tx + 6.0;
+    b.raw_line(div_x, fy + 10.0, div_x, fy + 30.0, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
+    let mag_x = div_x + 12.0;
+    let mag_y = fy + 14.0;
+    b.raw_rect(mag_x, mag_y, 8.0, 8.0, BpUiColor::clear(), pal.ink, 1.0);
+    // Crisp 45-degree diagonal handle built from pixel-snapped square steps (parity across Metal + D3D11).
+    let step_s = snap_hairline_pt(2.0, b.scale);
+    for s in 0..5 {
+        let d = s as f32 * 0.75;
+        b.raw_rect(mag_x + 7.5 + d, mag_y + 7.5 + d, step_s, step_s, pal.ink, BpUiColor::clear(), 0.0);
+    }
     b.hit(HitAction::ToggleSearch, div_x + 4.0, fy + 6.0, 28.0, 28.0);
-    let imp_x = div_x + 36.0;
-    let imp_w = fw - (imp_x - fx) - 10.0;
+    let imp_x = div_x + 34.0;
+    let imp_w = (fx + fw - imp_x - 10.0).max(76.0);
     b.raw_rect(imp_x, fy + 7.0, imp_w, 26.0, BpUiColor::srgb(255, 255, 255, 0.25), pal.hairline, 1.0);
     b.raw_text("+ IMPORT", imp_x, fy + 13.5, imp_w, 14.0, BP_FONT_SANS_SEMI, 10.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_CENTER);
     b.hit(HitAction::ToggleImport, imp_x, fy + 6.0, imp_w, 28.0);
@@ -620,7 +668,8 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     b.open(&tint);
     b.close();
 
-    // Subtle blueprint drafting grid + fine '+' registration crosses
+    // Subtle blueprint drafting grid + fine '+' registration crosses (z=5: strictly BELOW slabs z=12!)
+    b.cur_z = 5;
     let gx_step = (vw / 10.0).max(110.0);
     let gy_step = (vh / 6.0).max(110.0);
     let grid_c = pal.hairline.with_alpha(0.32);
@@ -645,13 +694,13 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         cx += gx_step;
     }
 
-    // Centered pair of sharp 0px frosted glass slabs
-    let slab_w = 436.0;
-    let slab_h = 416.0;
+    // Centered pair of sharp 0px frosted glass slabs (responsive width on narrow windows)
     let gap = 24.0;
+    let slab_w = 436.0f32.min(((vw - 48.0 - gap) * 0.5).max(260.0));
+    let slab_h = 416.0f32.min((vh - CMD_BLADE_TOP - CMD_BLADE_H - 36.0).max(300.0));
     let total_w = slab_w * 2.0 + gap;
-    let sx = (vw - total_w) * 0.5;
-    let sy = CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(26.0);
+    let sx = ((vw - total_w) * 0.5).max(12.0);
+    let sy = (CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(20.0)).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
 
     // Left slab: DISPLAYS / TOPOLOGY
     let mut ls = elem_floating(UiBuilder::hash("disp_left", 0), sx, sy, slab_w, slab_h, false, 12, false);
@@ -667,44 +716,47 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     b.open(&ls);
     b.close();
 
+    b.cur_z = 13;
     let lx = sx + 22.0;
     let lw = slab_w - 44.0;
     b.raw_text("DISPLAYS / TOPOLOGY", lx, sy + 18.0, lw, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.4, 0);
 
     // Proportional multi-monitor architectural wireframe with live mini-preview!
-    draw_monitor_wireframe(state, b, pal, lx, sy + 48.0, lw, 152.0);
+    draw_monitor_wireframe(state, b, pal, lx, sy + 46.0, lw, 138.0);
 
-    let mut ry = sy + 212.0;
-    b.raw_line(lx, ry, lx + lw, ry, pal.hairline, 1.0, false, 0.0);
-    ry += 16.0;
+    let mut ry = sy + 194.0;
+    b.raw_line(lx, ry, lx + lw, ry, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
+    ry += 14.0;
 
-    // Segmented rows
-    let d1_on = state.target_display == "d1";
-    let d2_on = state.target_display == "d2";
-    let all_on = state.target_display == "all";
-    draw_seg_row(b, pal, lx, ry, lw, "TARGET:", &[
-        ("D1", d1_on, HitAction::SelectMonitor(0)),
-        ("D2", d2_on, HitAction::SelectMonitor(1)),
-        ("ALL", all_on, HitAction::TargetAll),
-    ]);
-    ry += 34.0;
+    // Segmented rows (supports 1/2/3+ monitors dynamically!)
+    let mut target_opts: Vec<(String, bool, HitAction)> = state
+        .monitors
+        .iter()
+        .enumerate()
+        .take(4)
+        .map(|(i, m)| (format!("D{}", i + 1), state.target_display == m.id, HitAction::SelectMonitor(i)))
+        .collect();
+    target_opts.push(("ALL".to_string(), state.target_display == "all", HitAction::TargetAll));
+    let target_refs: Vec<(&str, bool, HitAction)> = target_opts.iter().map(|(l, on, a)| (l.as_str(), *on, *a)).collect();
+    draw_seg_row(b, pal, lx, ry, lw, "TARGET:", &target_refs);
+    ry += 30.0;
     draw_seg_row(b, pal, lx, ry, lw, "FIT:", &[
         ("FILL", state.fit_mode == FitMode::Fill, HitAction::SetFit(0)),
         ("FIT", state.fit_mode == FitMode::Fit, HitAction::SetFit(1)),
         ("STRETCH", state.fit_mode == FitMode::Stretch, HitAction::SetFit(2)),
     ]);
-    ry += 34.0;
+    ry += 30.0;
     draw_seg_row(b, pal, lx, ry, lw, "RENDER SCALE:", &[
         ("0.50", state.render_scale <= 0.62, HitAction::SetRenderScale(0)),
         ("0.75", state.render_scale > 0.62 && state.render_scale <= 0.87, HitAction::SetRenderScale(1)),
         ("1.00", state.render_scale > 0.87, HitAction::SetRenderScale(2)),
     ]);
-    ry += 34.0;
+    ry += 30.0;
     draw_seg_row(b, pal, lx, ry, lw, "FPS:", &[
         ("30", state.fps_limit <= 30, HitAction::SetFps(30)),
         ("60", state.fps_limit > 30, HitAction::SetFps(60)),
     ]);
-    ry += 34.0;
+    ry += 30.0;
 
     let half_w = (lw - 8.0) * 0.5;
     for &(lbl, on, act, ox) in &[
@@ -718,7 +770,8 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     }
 
     let tele = format!("IPC V1 · {:.1} MB · GPU {:.1} MS", state.daemon_rss_mb, state.daemon_gpu_ms);
-    b.raw_text(&tele, lx, sy + slab_h - 26.0, lw, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.35, 0);
+    b.raw_line(lx, sy + slab_h - 56.0, lx + lw, sy + slab_h - 56.0, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
+    b.raw_text(&tele, lx, sy + slab_h - 39.0, lw, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.35, 0);
 
     // Right slab: APPEARANCE / THEMES
     let rx = sx + slab_w + gap;
@@ -788,33 +841,40 @@ fn draw_monitor_wireframe(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     if state.monitors.is_empty() {
         return;
     }
-    let min_x = state.monitors.iter().map(|m| m.x).min().unwrap_or(0) as f32;
-    let min_y = state.monitors.iter().map(|m| m.y).min().unwrap_or(0) as f32;
-    let max_x = state.monitors.iter().map(|m| m.x + m.width as i32).max().unwrap_or(1920) as f32;
-    let max_y = state.monitors.iter().map(|m| m.y + m.height as i32).max().unwrap_or(1080) as f32;
+    let min_x = state.monitors.iter().map(|m| m.x as i64).min().unwrap_or(0) as f32;
+    let min_y = state.monitors.iter().map(|m| m.y as i64).min().unwrap_or(0) as f32;
+    let max_x = state.monitors.iter().map(|m| m.x as i64 + m.width as i64).max().unwrap_or(1920) as f32;
+    let max_y = state.monitors.iter().map(|m| m.y as i64 + m.height as i64).max().unwrap_or(1080) as f32;
+    let horizontal_span = state.monitors.windows(2).filter(|pair| pair[1].x >= pair[0].x + pair[0].width as i32).count() as f32;
     let gap_px = 180.0;
-    let span_w = (max_x - min_x).max(1.0) + gap_px * (state.monitors.len().saturating_sub(1)) as f32;
+    let span_w = (max_x - min_x).max(1.0) + gap_px * horizontal_span;
     let span_h = (max_y - min_y).max(1.0);
-    let draw_h = h - 24.0;
+    let draw_h = (h - 24.0).max(20.0);
     let fit = (w / span_w).min(draw_h / span_h);
     let ox = x + (w - span_w * fit) * 0.5;
     let oy = y + (draw_h - span_h * fit) * 0.5;
 
+    let mut h_idx = 0.0f32;
     for (mi, m) in state.monitors.iter().enumerate() {
-        let mw = (m.width as f32 * fit).round();
-        let mh = (m.height as f32 * fit).round();
-        let mx = (ox + ((m.x as f32 - min_x) + mi as f32 * gap_px) * fit).round();
+        if mi > 0 && m.x >= state.monitors[mi - 1].x + state.monitors[mi - 1].width as i32 {
+            h_idx += 1.0;
+        }
+        let mw = ((m.width as f32 * fit).round()).max(0.0);
+        let mh = ((m.height as f32 * fit).round()).max(0.0);
+        let mx = (ox + ((m.x as f32 - min_x) + h_idx * gap_px) * fit).round();
         let my = (oy + (m.y as f32 - min_y) * fit).round();
         let active = state.target_display == "all" || state.target_display == m.id;
         let stroke = if active { pal.accent } else { pal.hairline };
 
-        // Outer & inner architectural bezel frames
+        // Outer & inner architectural bezel frames (clamped non-negative)
         b.raw_rect(mx, my, mw, mh, BpUiColor::srgb(255, 255, 255, if active { 0.35 } else { 0.16 }), stroke, if active { 1.5 } else { 1.0 });
-        b.raw_rect(mx + 4.0, my + 4.0, mw - 8.0, mh - 8.0, BpUiColor::clear(), stroke.with_alpha(0.45), 1.0);
+        if mw > 10.0 && mh > 10.0 {
+            b.raw_rect(mx + 4.0, my + 4.0, (mw - 8.0).max(0.0), (mh - 8.0).max(0.0), BpUiColor::clear(), stroke.with_alpha(0.45), 1.0);
+        }
 
         // Live wallpaper mini-preview inside active monitor!
-        if active && state.hero_image_id > 0 {
-            b.raw_image(mx + 5.0, my + 5.0, mw - 10.0, mh - 10.0, state.hero_image_id, 0.92, true, false);
+        if active && state.hero_image_id > 0 && mw > 12.0 && mh > 12.0 {
+            b.raw_image(mx + 5.0, my + 5.0, (mw - 10.0).max(0.0), (mh - 10.0).max(0.0), state.hero_image_id, 0.92, true, false);
         }
 
         let cap = format!(
@@ -841,8 +901,8 @@ fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, x: f32, y: f32, w: f32, l
         if active {
             b.raw_rect(ox, y, ow, 24.0, pal.accent, BpUiColor::clear(), 0.0);
         }
-        if i > 0 && !active {
-            b.raw_line(ox, y + 5.0, ox, y + 19.0, pal.hairline, 1.0, false, 0.0);
+        if i > 0 && !active && !opts[i - 1].1 {
+            b.raw_line(ox, y + 5.0, ox, y + 19.0, pal.hairline, snap_hairline_pt(1.0, b.scale), false, 0.0);
         }
         b.raw_text(
             lbl,
@@ -862,7 +922,7 @@ fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, x: f32, y: f32, w: f32, l
 
 fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32) {
     let (bx, by, bw) = cmd_blade_origin(vw);
-    // Draw Command Blade glass + external '+' ticks via raw overlay so scrolled Library badges never paint over it.
+    b.cur_z = 21; // strictly ABOVE scrolled Library badges (z=8) and Filter/Search/Import (z=14..17)!
     b.raw_glass(bx, by, bw, CMD_BLADE_H, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
     b.raw_ticks(bx, by, bw, CMD_BLADE_H, pal.tick_ink, 5.5, 1.0, false);
 
@@ -916,16 +976,19 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     b.raw_text(if state.daemon_paused { "▶" } else { "||" }, pause_x, by + 14.0, 24.0, 14.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER);
     b.hit(HitAction::TogglePause, pause_x, by + 6.0, 24.0, 28.0);
 
-    let tele_txt = format!(
-        "{} · {} FPS",
-        if state.target_display == "all" { "ALL" } else { "D1" },
-        state.fps_limit
-    );
+    let disp_tag = if state.target_display == "all" {
+        "ALL".to_string()
+    } else if let Some(i) = state.monitors.iter().position(|m| m.id == state.target_display) {
+        format!("D{}", i + 1)
+    } else {
+        "D1".to_string()
+    };
+    let tele_txt = format!("{disp_tag} · {} FPS", state.fps_limit);
     b.raw_text(&tele_txt, pause_x - 98.0, by + 14.5, 86.0, 14.0, BP_FONT_MONO_REG, 9.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
 }
 
 fn draw_drop_overlay(b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32, alpha: f32) {
-    let inset = 22.0;
+    let inset = 10.0;
     let rw = vw - inset * 2.0;
     let rh = vh - inset * 2.0;
     b.raw_rect(0.0, 0.0, vw, vh, pal.ground.with_alpha(0.38 * alpha), BpUiColor::clear(), 0.0);
