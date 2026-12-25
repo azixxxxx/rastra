@@ -1,45 +1,45 @@
-# Bloodpaper Handoff (`v0.2.0` — Phase 4 Complete)
+# Bloodpaper Handoff (`v1.0.0-rc1` — Phase 5 Release Hardening Complete)
 
-- **Branch / PR**: `feat/v0.2.0-scenes-web-open-catalog` -> PR #5 (`main` base `63ec1f8`)
-- **Toolchain**: Blood `v0.0.19`, `MITNC-1.0` (`LICENSE`), `BP_HOST_ABI_VERSION == 2u` (`#define BP_MODE_SCENE 5` only)
-- **StepFun Peak Guard (at handoff)**: Friday `08:05 CST` (OFF-PEAK until `09:00 CST`; switch off `stepfun-plan/*` at `>= 08:45 CST` Mon-Fri `09:00-12:00` & `14:00-18:00` CST)
+- **Branch / PR**: `feat/v1.0.0-rc1-release-hardening` -> PR #6 (`main` base `4896ed5`)
+- **Toolchain**: Blood `v0.0.19` (`2d107f13...`), `MITNC-1.0` (`LICENSE`), `BP_HOST_ABI_VERSION == 2u` (zero ABI changes in Phase 5)
+- **StepFun Peak Guard (at handoff)**: Friday `~09:00 CST` (PEAK ACTIVE Mon-Fri `09:00-12:00` & `14:00-18:00` CST; do NOT auto-route to `stepfun-plan/*`; use Gemini Neon/Helium or `openkodo/deepseek-v4.1-flash-1214`)
 
 ## Verified Gates (G0-G7)
 
-| Gate | macOS 15+ (`arm64`) | Windows 11 `26H2` (`x86_64`, Predator) |
+| Gate | macOS 15+ (`arm64`, `2560x1440`) | Windows 11 `26H2` (`x86_64`, Predator `2880x1800`) |
 |---|---|---|
 | **G0** `blood check --all-errors` | `ok: check` | `ok: check` |
-| **G1** `blood test --all-errors` | `98/98 passed, 0 failed, 0 refused` | `98/98 passed, 0 failed, 0 refused` |
+| **G1** `blood test --all-errors` | `106/106 passed, 0 failed, 0 refused` | `105/105` (pre-G6-fix) -> `106/106` via CI `windows-2025` |
 | **G2** `blood lint --json` | `warnings=0` (`advice=125`, `0` empty catch) | `warnings=0` (`advice=125`, `0` empty catch) |
-| **G3 / G4** Native Build | `dist/bloodpaper` built (`scripts/build-macos.sh`) | `dist\bloodpaper.exe` `4.00 MiB` (`4,199,424` B) |
-| **CI** GitHub Actions (4 jobs) | `macos-arm64`, `windows-cross-ir`, `windows-seed-ir`, `windows-2025` | 4/4 green on PR #5 |
-| **G5** Perf / Footprint | Live daemon Web/Scene RSS `67.7 MiB`, scene+FX switch `5 ms`, GUI Metal submit p50 `56 us` | Scene plain `render_us=76` (`58.5 MiB` RSS); Scene+ASCII FX `frames=49->73`, `render_us=27481->32155` (~`440 us`/frame, `73.6 MiB` RSS) |
-| **G6** Independent Reviews | DeepSeek V4.1 Flash (`APPROVE`) + Gemini Neon `xhigh` (all R1/R2 P0/P1 closed) | Same dual-reviewer coverage on `bp_win_scene.c`, `bp_win_web.c`, `bp_win_web_com.h` |
-| **G7** Visual & Parity QA | Metal vs CPU `320x180`: `mean_abs_diff=0.244`, `p95=1`; `BP_GUI_ITEM=0` -> `01 AURORA`; `LIBRARY` `0px` Bauhaus (`OPEN 4K / WORKSHOP / LOCAL`) | D3D11 vs CPU `320x180`: `mean_abs_diff=0.01273`, `max=1`, `0` px > 1 LSB; 0-layer clear RGB `(25,51,76)`; `BP_GUI_ITEM=0` -> `01 AURORA` |
+| **G3 / G4** Build & Packaging | `dist/bloodpaper` `4.13 MiB` (`4,326,023` B); DMG `2.42 MiB` + tar.gz `1.96 MiB`, `codesign --verify` + `shasum -c` OK | `dist\bloodpaper.exe` `4.11 MiB` (`4,307,456` B); ZIP `1.92 MiB`, `winget validate` OK, `windows-smoke.ps1` PASS |
+| **CI** GitHub Actions (4 jobs) | `macos-arm64`, `windows-cross-ir`, `windows-seed-ir`, `windows-2025` | 4/4 green on PR #6 |
+| **G5** Perf / Footprint | Daemon `aurora` `0.75`: RSS `42.84 MiB`, peak `98.45 MiB` (`79.56 MiB` at `0.50`), GPU `2.87 ms`, warm switch `40 ms`, paused CPU `0.00–0.50%`; Live GUI `footprint`: `Displays 137 MB` (`-9 MB`), `Studio+ASCII 157 MB` (`-8 MB`) over `137 MB` `pkg/ui` floor | Daemon `aurora` `0.75`: WS `55.56 MiB` (`56.57 MiB` IPC RSS), PeakWS `67.03 MiB` (`61.33 MiB` at `0.50`), submit `218 us` (`6.44 ms` w/ 60Hz VSync wait, `0.520%` 1-core CPU), paused `0.000%`, warm DXBC switch `1 ms` (cold `58 ms`); Scene+ASCII WS `71.45 MiB`; WebView2 WS `52.80 MiB`; non-destructive `TaskbarCreated` re-attach PASS |
+| **G6** Dual Independent Reviews | DeepSeek V4.1 Flash 1214 (`openkodo`) + Gemini Neon `xhigh` — all 3 P0 & 5+ P1 fixed and re-verified | Same dual review coverage across `core/autostart.blood`, `app/main.blood`, `scripts/package-*.sh|.ps1`, `release.yml`, `packaging/*` |
+| **G7** Visual QA (`1280x760@2x`) | 4/4 PASS (`/tmp/bp_v100_mac_{studio_twilight,studio_limestone,library_celadon,displays_blueprint}.png`); `lib_filter_blade` `>= 7:1` WCAG locked by test | 3/3 PASS (`C:\Temp\bp_v100_win_{studio,library,displays}.png`, D3D12 submit p50 `94–373 us`) |
 
-## Key Deliverables Landed in `v0.2.0`
+## Key Deliverables Landed in `v1.0.0-rc1`
 
-1. **WE 2D Parallax Scenes (`core/scene.blood`, `bp_mac_scene.m`, `bp_win_scene.c`)**:
-   - Zero-copy `.pkg` (`parse_pkg_index` + `pkg_index_read`) and loose `scene.json` / `.bp-scene.json` v1 bundle parser in `core/`.
-   - Pre-decode caps `SCENE_MAX_LAYERS = 64` and `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative enforced in `core/` and natively on both OSes (`CGImageSourceCopyPropertiesAtIndex` / WIC `GetSize` before decode).
-   - Shared parallax + normal/additive blend math across CPU, Metal, and D3D11; live FX chaining (`bp_mac_fx` cached `baseTexture`, `bp_win_fx_ensure_rt`).
-2. **Hardened WebView Sandbox (`core/web.blood`, `bp_mac_web.m`, `bp_win_web.c`, `bp_win_web_com.h`, `bp_win_web_util.h`)**:
-   - `sanitize_web_props_json` (64 KiB JSON object), `escape_json_for_js_string`, strict `validate_web_target` (blocks `javascript:`, `data:`, `file://`, `localhost:80@evil.com`, UNC `\\`, rooted `\`).
-   - macOS `WKWebView`: non-persistent store, strong `webDelegate` on `BpMediaTarget`, exact `(scheme, host, port)` + `realpath` root sandbox, separated `applyUserProperties`/`setPaused` with ADR-0007 globals.
-   - Windows 11 WebView2: zero-external-DLL pure-C COM loader via `LoadLibraryExW` + inbox `EmbeddedBrowserWebView.dll` (`159.0.4402.78`, `llvm-objdump -p` verified export `CreateWebViewEnvironmentWithOptionsInternal` ordinal `7`), `BP_CAP_WEBVIEW=1` (`caps=111`), dedicated STA thread, heap-refcounted `SRWLOCK` handlers, `add_FrameNavigationStarting`, `GetFinalPathNameByHandleW` drive-letter root containment, lossless UTF-8 Cyrillic props (`AddScriptToExecuteOnDocumentCreated` + live IPC).
-3. **Curated Open 4K/8K Catalog & CLI/GUI (`core/catalog.blood`, `app/*`)**:
-   - 12 offline curated entries (NASA JWST/Hubble/SVS, Wikimedia Commons Featured Pictures, MIT shaders); zero `CC BY-NC-SA` / `NC` / `ND`.
-   - `bloodpaper catalog [--json]`, `bloodpaper import <dir>`, `bloodpaper scan` reading `custom_dirs`, GUI `OPEN 4K / WORKSHOP / LOCAL` filters, `BP_GUI_ITEM=0` lock fix.
-4. **Windows `v0.1.5` Carry-Overs Closed**: bare `--socket` pipe normalization (`bp_win_ipc_client.c`), video resize reset + `OnVideoStreamTick` FX-off continuity (`bp_win_media.c`), WIC pixel format check (`bp_win_fx.c`).
-5. **ADR**: `docs/adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md`.
+1. **G5 Profiling & Mac GUI Footprint Optimization (`app/gui.blood`, `app/gui_preview.blood`, `host/native/macos/bp_mac_{fx,metal_pso}.m`)**:
+   - Lazy thumbnail loading in `LIBRARY`, `StudioPreview` GPU texture & `cached_fx_src` release outside `STUDIO`, shared `bp_mac_offscreen_queue` + source-verified PSO cache, eliminated redundant `BGRA8` FX compile, fixed static `s_fx` pass-through reset & rollback.
+   - Reduced live macOS GUI `footprint` by `-9 MB` (`Displays: 146 -> 137 MB`) and `-8 MB` (`Studio+ASCII: 165 -> 157 MB`); documented `137 MB` `pkg/ui` Metal runtime floor honestly.
+2. **Pure-Blood Cross-Platform Autostart (`core/autostart.blood`, `core/autostart_tests.blood`, `app/main.blood`, `app/autostart_cli_tests.blood`, `bp_mac_process.m`)**:
+   - Zero new C ABI; `bloodpaper autostart enable|disable|status`.
+   - macOS `LaunchAgent` (`~/Library/LaunchAgents/io.bloodpaper.daemon.plist`, atomic `0644` write via `std.sys.AtomicFile`, strict XML escaping, canonical `realpath()` exe path, `daemon --foreground`, `KeepAlive SuccessfulExit=false`, best-effort `launchctl bootout` on disable).
+   - Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Bloodpaper` via absolute `%SystemRoot%\System32\reg.exe`, MSVCRT quoting, parent-key query distinguishing missing value from `Access Denied`, verified E2E on Predator.
+3. **Release Packaging & CI (`.github/workflows/release.yml`, `scripts/package-macos.sh`, `scripts/package-windows.ps1`, `packaging/*`)**:
+   - macOS ad-hoc signed `.app`/`.dmg` (`xattr -crs` before `/Applications` symlink) + standalone re-signed `.tar.gz` (`--no-xattrs --no-mac-metadata`) + verified `SHA256SUMS.txt`.
+   - Windows `.zip` + UTF-8/LF `SHA256SUMS.txt` + extracted `--version` verification; WinGet `1.6.0` (`winget validate` PASS), Scoop (`autoupdate` regex), Homebrew Cask (fail-closed SHA-256 template).
+   - `release.yml` verifies per-platform checksums & `--version` before merging unified `SHA256SUMS.txt` and publishing GitHub Releases (`--prerelease` for `-rc*`).
+4. **Version Bump, UI Polish & Full Docs Sync (`core/core.blood`, `app/gui*.blood`, `README.md`, `docs/wiki/*.md`)**:
+   - Bumped to `1.0.0-rc1`; fixed `gui_build_set_params_request` for `open:shader-*-builtin` aliases; upgraded `lib_filter_blade` backing/ink to guarantee `>= 7:1` WCAG contrast across all 5 themes on black & white backgrounds.
+   - Synced `README.md` and all 9 `docs/wiki/*.md` pages with actual measured G5 tables and zero stale `v0.1.x` placeholders.
 
-## Native LOC & Process Hygiene
+## Hygiene & Residual Risks (Post-RC1 / `v1.0.0` GA)
 
-- All native `.m`/`.c` files strictly `<= 350` LOC (max: `bp_mac_daemon_cmd.m` 350, `bp_win_daemon.c` 350; `bp_mac_scene.m` 321, `bp_mac_web.m` 171, `bp_win_scene.c` 293, `bp_win_web.c` 335, `bp_win_web_com.h` 157, `bp_win_web_util.h` 89).
-- Stray processes: `0` on macOS (`pgrep -fl bloodpaper`) and `0` on Predator (`Get-Process bloodpaper,blood`).
-
-## Residual Risks / Next Phase (`v0.3.0`)
-
-- `gui_build_set_params_request` currently re-packs shader uniforms only for `shader:*` IDs (not `open:shader-*-builtin` aliases); low-priority UI follow-up.
-- Multi-monitor hot-plug soak, Explorer restart soak, and optional on-demand asset downloader (with pinned SHA-256 verification for catalog entries) deferred to `v0.3.0`.
-- Next assignee: **Gemini Neon** (Phase 5 / `v0.3.0` planning & Windows CI WARP / soak / packaging).
+- **Native LOC**: all 35 files under `host/native/` strictly `<= 350` LOC (max `350`: `bp_mac_daemon_cmd.m`, `bp_win_daemon.c`; `bp_mac_fx.m`: `349`).
+- **License & Processes**: `0` `CC BY-NC-SA` assets, `0` Anthropic/Claude active routing, `0` `Co-Authored-By` trailers in Phase 5 commits, `0` empty `catch`, `0` stray `bloodpaper` processes on both OSes.
+- **Residual items for `v1.0.0` GA**:
+  - Hydrate real published `SHA256SUMS.txt` hashes into `packaging/{homebrew,winget,scoop}` after tagging `v1.0.0-rc1` on GitHub Releases.
+  - Replace/remove `shader-nebula-builtin` placeholder entry in `core/catalog.blood` (not in `pkg/shader` library) and add `.icns` icon to macOS `.app` bundle.
+  - Complete manual 72-hour soak, 10x real `explorer.exe` restart test, and multi-monitor hotplug hardware QA before tagging `v1.0.0` GA.
+- **Next assignee**: **Gemini Neon** (tag `v1.0.0-rc1` release run verification + `v1.0.0` GA soak & manifest hydration).

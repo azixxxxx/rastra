@@ -41,14 +41,14 @@ Detailed platform breakdowns, historical baselines (`v0.1.0`–`v0.2.0`), and ga
 
 | Metric | Budget | macOS 15+ (`arm64`, `2560x1440`) | Windows 11 (`x86_64`, `2880x1800`) |
 |---|---:|---:|---:|
-| Binary size | `<= 6 MB` | `3.90 MiB` (`4,091,863` B) | `4.01 MiB` (`4,199,936` B) |
+| Binary size | `<= 6 MB` | `4.13 MiB` (`4,326,023` B) | `4.11 MiB` (`4,307,456` B) |
 | Shader daemon RSS (`aurora`, `render_scale=0.75`) | `<= 35-45 MiB` (Mac) / `<= 65 MiB` (Win) | `42.84 MiB` (warm) / `43.05 MiB` (cold) | `55.56 MiB` WS (`56.57 MiB` IPC RSS) |
 | Shader daemon peak footprint (`render_scale=0.75`) | `<= 100 MiB` | `98.45 MiB` (`79.56 MiB` at `0.50`) | `67.03 MiB` PeakWS (`61.33 MiB` at `0.50`) |
 | GPU frame time (`aurora`, `render_scale=0.75`) | `<= 4.0 ms` | `2.87 ms` (`2,868 us` warm) | `0.218 ms` submit (`6.44 ms` incl. 60 Hz VSync wait) |
 | Daemon CPU paused | `<= 0.5%` | `0.00–0.50%` | `0.000%` (`0` frames) |
 | Warm shader switch latency | `<= 100 ms` | `40 ms` (`61 ms` cold PSO) | `1 ms` (`58 ms` cold DXBC) |
-| GUI headless GPU submit p50 | `<= 2.0 ms` | `0.06 ms` (`~56 us` Metal) | `0.05–0.07 ms` (`52–73 us` D3D12) |
-| Live GUI peak footprint (`Studio` / `Displays`) | `pkg/ui` floor `~137 MB` | `157 MB` / `137 MB` (`-8/-9 MB` vs baseline) | `71.45 MiB` Scene+ASCII WS |
+| GUI headless GPU submit p50 | `<= 2.0 ms` | `0.06 ms` (`~56 us` Metal) | `0.05–0.20 ms` (`52–203 us` D3D12) |
+| Live GUI peak footprint (`Studio` / `Displays`) | `pkg/ui` floor `~137 MB` | `157 MB` / `137 MB` (`-8/-9 MB` vs baseline) | `N/A (headless D3D12 verified)` |
 | 2D Scene + ASCII FX daemon RSS | `<= 100 MiB` | `67.7 MiB` (`5 ms` switch) | `71.45 MiB` WS (`234 us`/f, `4 ms` switch) |
 
 ## Architecture
@@ -74,9 +74,10 @@ bloodpaper/
 Bloodpaper ships exclusively through open channels without Mac App Store or paid code-signing certificates.
 
 - **GitHub Releases**: download `.dmg` / `.tar.gz` (macOS `arm64`), `.zip` (Windows 11 `x64`), and unified `SHA256SUMS.txt`.
-- **Homebrew Cask (macOS)**: `packaging/homebrew/bloodpaper.rb`
-- **WinGet (Windows 11)**: `packaging/winget/`
-- **Scoop (Windows 11)**: `packaging/scoop/bloodpaper.json`
+- **Package-manager release manifest templates** (populated with published `SHA256SUMS.txt` hashes upon GitHub Release publication):
+  - **Homebrew Cask (macOS)**: `packaging/homebrew/bloodpaper.rb`
+  - **WinGet 1.6.0 (Windows 11)**: `packaging/winget/`
+  - **Scoop (Windows 11)**: `packaging/scoop/bloodpaper.json`
 
 Verify checksums before launching:
 
@@ -91,7 +92,7 @@ Get-FileHash .\bloodpaper-*-windows-x64.zip -Algorithm SHA256
 
 - **macOS (ad-hoc signed, not notarized)**: if Gatekeeper blocks the downloaded app, clear quarantine after verifying `SHA256SUMS.txt`:
   ```sh
-  xattr -d com.apple.quarantine /Applications/Bloodpaper.app
+  xattr -dr com.apple.quarantine /Applications/Bloodpaper.app
   ```
 - **Windows 11 (unsigned)**: verify the ZIP SHA-256 against `SHA256SUMS.txt` before proceeding past Microsoft Defender SmartScreen.
 
@@ -146,15 +147,15 @@ bloodpaper import <dir>                            # Add a local directory to ca
 bloodpaper inspect <file.pkg|.tex|project.json|scene.json|dir>
 bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]
 bloodpaper play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]
-bloodpaper set|update-params [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]
+bloodpaper set|update-params [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]
 bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]
 bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]
 bloodpaper status [--socket <path>]
 bloodpaper metrics [--socket <path>]
 bloodpaper pause on|off [--socket <path>]
 bloodpaper stop [--force] [--socket <path>]
-bloodpaper autostart enable|disable|status         # User-level LaunchAgent / HKCU Run (v1.0.0-rc1)
-bloodpaper smoke-render <shader-id|scene> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--cpu]
+bloodpaper autostart enable|disable|status         # User-level LaunchAgent / HKCU Run
+bloodpaper smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--cpu]
 ```
 
 > Default `render_scale` is `0.75`.

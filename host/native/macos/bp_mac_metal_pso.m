@@ -10,6 +10,7 @@ static os_unfair_lock g_offscreen_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLDevice> g_offscreen_dev = nil;
 static id<MTLCommandQueue> g_offscreen_queue = nil;
 static uint64_t g_offscreen_pso_hash = 0;
+static NSData *g_offscreen_pso_src = nil;
 static id<MTLRenderPipelineState> g_offscreen_pso = nil;
 
 id<MTLCommandQueue> bp_mac_offscreen_queue(id<MTLDevice> device) {
@@ -19,6 +20,7 @@ id<MTLCommandQueue> bp_mac_offscreen_queue(id<MTLDevice> device) {
         g_offscreen_dev = device;
         g_offscreen_queue = [device newCommandQueue];
         g_offscreen_pso = nil;
+        g_offscreen_pso_src = nil;
         g_offscreen_pso_hash = 0;
     }
     id<MTLCommandQueue> q = g_offscreen_queue;
@@ -131,7 +133,7 @@ id<MTLRenderPipelineState> bp_mac_compile_pso(
             wdesc.url = nil;
             id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:wdesc error:NULL];
             if (archive && [archive addRenderPipelineFunctionsWithDescriptor:pdesc error:NULL]) {
-                NSString *tmpPath = [cacheURL.path stringByAppendingFormat:@".tmp.%d", (int)getpid()];
+                NSString *tmpPath = [cacheURL.path stringByAppendingFormat:@".tmp.%d.%u", (int)getpid(), (unsigned)arc4random()];
                 NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
                 if ([archive serializeToURL:tmpURL error:NULL]) {
                     (void)rename(tmpPath.UTF8String, cacheURL.path.UTF8String);
@@ -149,6 +151,7 @@ BpErr bp_host_render_shader_png(
     int32_t width, int32_t height, float time_sec, const char *out_png_path
 ) {
     if (!msl_src || msl_len == 0 || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
+    if ((size_t)width > 16384u || (size_t)height > 16384u || (uint64_t)width * (uint64_t)height > 67108864u) return BP_ERR_INVALID_ARG;
     @autoreleasepool {
         NSString *incoming = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
         if ([incoming.lowercaseString hasSuffix:@".bp-scene.json"]) {
@@ -175,7 +178,9 @@ BpErr bp_host_render_shader_png(
         uint64_t sh_hash = bp_fnv1a64(14695981039346656037ULL, msl_src, msl_len);
         id<MTLRenderPipelineState> pso = nil;
         os_unfair_lock_lock(&g_offscreen_lock);
-        if (g_offscreen_dev == device && g_offscreen_pso && g_offscreen_pso_hash == sh_hash) {
+        if (g_offscreen_dev == device && g_offscreen_pso && g_offscreen_pso_hash == sh_hash &&
+            g_offscreen_pso_src && g_offscreen_pso_src.length == msl_len &&
+            memcmp(g_offscreen_pso_src.bytes, msl_src, msl_len) == 0) {
             pso = g_offscreen_pso;
         }
         os_unfair_lock_unlock(&g_offscreen_lock);
@@ -185,9 +190,11 @@ BpErr bp_host_render_shader_png(
             BpErr cerr = BP_OK;
             pso = bp_mac_compile_pso(device, source, MTLPixelFormatRGBA8Unorm, &cerr);
             if (!pso) return cerr;
+            NSData *srcCopy = [NSData dataWithBytes:msl_src length:msl_len];
             os_unfair_lock_lock(&g_offscreen_lock);
             if (g_offscreen_dev == device) {
                 g_offscreen_pso = pso;
+                g_offscreen_pso_src = srcCopy;
                 g_offscreen_pso_hash = sh_hash;
             }
             os_unfair_lock_unlock(&g_offscreen_lock);

@@ -314,16 +314,19 @@ BpErr bp_host_render_image_fx_png(
         NSString *source = fx_len > 0 ? [[NSString alloc] initWithBytes:fx_src length:fx_len encoding:NSUTF8StringEncoding] : [NSString stringWithUTF8String:bp_fx_default_msl];
         if (!source) { os_unfair_lock_unlock(&s_fx_lock); free(out); return BP_ERR_INVALID_ARG; }
         os_unfair_lock_lock(&s_fx->_lock);
-        if (![s_fx->_source isEqualToString:source]) {
-            [s_fx->_cache removeAllObjects];
-            s_fx->_source = source;
-            s_fx->_hash = bp_fx_hash(source);
-        }
-        if (fx_params) { memcpy(&s_fx->_params, fx_params, 64u); s_fx->_hasParams = YES; }
-        s_fx->_active = s_fx->_source.length > 0 && s_fx->_hasParams && bp_fx_params_effect(s_fx->_params);
+        NSString *oldSrc = s_fx->_source; uint64_t oldHash = s_fx->_hash;
+        BOOL changed = ![oldSrc isEqualToString:source];
+        if (changed) { s_fx->_source = source; s_fx->_hash = bp_fx_hash(source); }
         id<MTLRenderPipelineState> okPso = bp_fx_compile_locked(s_fx, MTLPixelFormatRGBA8Unorm);
+        if (!okPso) {
+            if (changed) { s_fx->_source = oldSrc; s_fx->_hash = oldHash; }
+            os_unfair_lock_unlock(&s_fx->_lock); os_unfair_lock_unlock(&s_fx_lock); free(out); return BP_ERR_COMPILE_FAILED;
+        }
+        if (changed) { [s_fx->_cache removeAllObjects]; s_fx->_cache[[NSString stringWithFormat:@"%016llx-%lu", s_fx->_hash, (unsigned long)MTLPixelFormatRGBA8Unorm]] = okPso; }
+        if (fx_params) { memcpy(&s_fx->_params, fx_params, 64u); s_fx->_hasParams = YES; }
+        else { s_fx->_params = (BpFxParams){ .v = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 } }; s_fx->_hasParams = NO; }
+        s_fx->_active = s_fx->_source.length > 0 && s_fx->_hasParams && bp_fx_params_effect(s_fx->_params);
         os_unfair_lock_unlock(&s_fx->_lock);
-        if (!okPso) { os_unfair_lock_unlock(&s_fx_lock); free(out); return BP_ERR_COMPILE_FAILED; }
         id<MTLCommandQueue> queue = bp_mac_offscreen_queue(s_fx->_device);
         @autoreleasepool {
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)width height:(NSUInteger)height mipmapped:NO];
@@ -335,14 +338,12 @@ BpErr bp_host_render_image_fx_png(
             [src replaceRegion:MTLRegionMake2D(0,0,(NSUInteger)width,(NSUInteger)height) mipmapLevel:0 withBytes:rgba bytesPerRow:row];
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
             bp_mac_fx_encode(s_fx, cmd, src, dst, time_sec, 1.0f, 0.5f, 0.5f);
-            [cmd commit];
-            [cmd waitUntilCompleted];
+            [cmd commit]; [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) { os_unfair_lock_unlock(&s_fx_lock); free(out); return BP_ERR_DEVICE_LOST; }
             [dst getBytes:out bytesPerRow:row fromRegion:MTLRegionMake2D(0,0,(NSUInteger)width,(NSUInteger)height) mipmapLevel:0];
         }
         os_unfair_lock_unlock(&s_fx_lock);
-        bool ok = bp_mac_write_png_atomic_fd(out, width, height, out_png_path);
-        free(out);
+        bool ok = bp_mac_write_png_atomic_fd(out, width, height, out_png_path); free(out);
         return ok ? BP_OK : BP_ERR_IO;
     }
 }

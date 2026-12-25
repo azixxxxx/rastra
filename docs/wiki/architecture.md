@@ -49,6 +49,7 @@ flowchart LR
 - `scene.blood`, `scene_tests.blood` (WE 2D parallax bundle parser & CPU compositor, ADR-0007)
 - `web.blood`, `web_tests.blood` (URL validation, props sanitization, JS escaping, ADR-0007)
 - `catalog.blood`, `catalog_tests.blood` (12 curated open 4K/8K entries & license whitelist, ADR-0007)
+- `autostart.blood`, `autostart_tests.blood` (pure-Blood macOS `LaunchAgent` plist & Windows `HKCU Run` command builder/parser)
 
 ### Host (`host/`)
 
@@ -97,13 +98,13 @@ flowchart LR
 - `gui_theme.blood`, `gui_theme_tests.blood` (5 Bauhaus themes, `AUTO ADAPT`, WCAG contrast & hairline snapping)
 - `gui_preview.blood` (live Studio FX preview controller)
 - `gui_views.blood` (3 floating `0px` views: Studio, Library, Displays)
-- `app_tests.blood`
+- `app_tests.blood`, `autostart_cli_tests.blood`
 
 ### Scripts & CI
 
-- `scripts/`: `blood`, `blood.cmd`, `git-portable`, `test-portable-fetch.sh`, `build-macos.sh`, `build-windows.ps1`, `windows-smoke.ps1` (+ `package-macos.sh` / `package-windows.ps1` added by release packaging branch).
-- `.github/workflows/`: `ci.yml` (G0-G4 across macOS arm64 & `windows-2025`), `release.yml` (tag/dispatch builds, unified `SHA256SUMS.txt`, GitHub Releases).
-- `packaging/`: Homebrew Cask, WinGet, and Scoop manifests.
+- `scripts/`: `blood`, `blood.cmd`, `git-portable`, `test-portable-fetch.sh`, `build-macos.sh`, `build-windows.ps1`, `windows-smoke.ps1`, `package-macos.sh`, `package-windows.ps1`.
+- `.github/workflows/`: `ci.yml` (G0-G4 across macOS arm64 & `windows-2025`), `release.yml` (tag/dispatch builds, verified unified `SHA256SUMS.txt`, GitHub Releases).
+- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop release manifest templates.
 
 ### Post-`v1.0` Extensions
 

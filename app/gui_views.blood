@@ -1038,6 +1038,22 @@ priv fn draw_library_tile(
     }
 }
 
+/// High-contrast backing color for the floating `lib_filter_blade` over busy masonry tiles (`>= 7:1` across all 5 themes).
+pub fn filter_blade_backing(pal: ThemePalette) -> ui.Color {
+    if pal.is_dark {
+        let a = if pal.glass_fill.a > 0.95 { pal.glass_fill.a } else { 0.95 }
+        ui.Color.srgb(22u8, 26u8, 32u8, a)
+    } else {
+        let a = if pal.glass_fill.a > 0.93 { pal.glass_fill.a } else { 0.93 }
+        ui.Color.with_alpha(pal.glass_fill, a)
+    }
+}
+
+/// Text ink color for `lib_filter_blade` filter tabs (keeps both active and inactive tabs `>= 7:1`).
+pub fn filter_tab_ink(pal: ThemePalette, active: bool) -> ui.Color {
+    if active { pal.ink } else { ui.Color.with_alpha(pal.ink, 0.95) }
+}
+
 priv fn draw_filter_tab_btn(
     mut v: ui.View<GuiMsg>,
     key: str,
@@ -1056,7 +1072,7 @@ priv fn draw_filter_tab_btn(
     })
     let lbl_st = v.style(ui.Style {
         font: ui.Font.sized(10.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-        color: .Some(if active { pal.ink } else { ui.Color.with_alpha(pal.ink, 0.80) })
+        color: .Some(filter_tab_ink(pal, active))
         text_trim: .Cap
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
@@ -1196,11 +1212,7 @@ priv fn draw_library_view(s: GuiState, mut v: ui.View<GuiMsg>, pal: ThemePalette
                 color: .Some(pal.ink)
                 text_trim: .Cap
             })
-            let filter_backing = if pal.is_dark {
-                ui.Color.srgb(22u8, 26u8, 32u8, 0.84)
-            } else {
-                ui.Color.with_alpha(pal.glass_fill, 0.88)
-            }
+            let filter_backing = filter_blade_backing(pal)
             let filter_slab_st = v.style(ui.Style {
                 bg: .Some(filter_backing)
                 border: .Some(pal.hairline)

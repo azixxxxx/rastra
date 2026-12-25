@@ -22,6 +22,8 @@ test "macos LaunchAgent plist generation includes XML escaping, RunAtLoad, KeepA
     assert plist.contains("<key>ProgramArguments</key>")
     assert plist.contains("<string>/Applications/Bloodpaper &amp; Studio&apos;s/Contents/MacOS/bloodpaper</string>")
     assert plist.contains("<string>daemon</string>")
+    assert plist.contains("<string>--foreground</string>")
+    assert !plist.contains("<string>Background</string>")
     assert plist.contains("<key>RunAtLoad</key>")
     assert plist.contains("<true/>")
     assert plist.contains("<key>KeepAlive</key>")
@@ -46,6 +48,15 @@ test "macos LaunchAgent plist generation includes XML escaping, RunAtLoad, KeepA
         AutostartError { code, .. } => code == "BP_ERR_INVALID_ARG"
     }
     assert bad_nl
+
+    // Reject XML-illegal control bytes, relative paths, and `..` traversal.
+    assert !autostart_validate_exe_path("dist/bloodpaper")
+    assert !autostart_validate_exe_path("/Applications/../etc/evil")
+    assert !autostart_validate_exe_path("/Applications/bp\u{0007}")
+    assert !autostart_validate_exe_path("C:\\Program Files\\bad\"quote\\bp.exe")
+    assert macos_validate_home_dir("/Users/demo")
+    assert !macos_validate_home_dir("Users/demo")
+    assert !macos_validate_home_dir("/Users/../root")
 }
 
 test "macos autostart enable status and disable work cleanly in MemFs without touching real home" {
@@ -141,6 +152,19 @@ test "windows HKCU Run command builder, escaping, and reg query parser" {
     let sample_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Bloodpaper    REG_SZ    \"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon\r\n\r\n"
     let parsed = win_parse_run_query_output(sample_stdout, "Bloodpaper")
     assert parsed is .Some(v) && v == "\"C:\\Program Files\\Bloodpaper\\bloodpaper.exe\" daemon"
+
+    let expand_stdout = "    Bloodpaper2    REG_SZ    \"C:\\Other\\bp.exe\"\r\n    Bloodpaper    REG_EXPAND_SZ    \"%LOCALAPPDATA%\\Bloodpaper\\bloodpaper.exe\" daemon\r\n"
+    let parsed_exp = win_parse_run_query_output(expand_stdout, "Bloodpaper")
+    assert parsed_exp is .Some(v) && v == "\"%LOCALAPPDATA%\\Bloodpaper\\bloodpaper.exe\" daemon"
+
+    let empty_val = win_parse_run_query_output("    Bloodpaper    REG_SZ    \r\n", "Bloodpaper")
+    assert empty_val is .None
+
+    assert win_resolve_reg_exe("C:\\Windows") is .Some(p) && p == "C:\\Windows\\System32\\reg.exe"
+    assert win_resolve_reg_exe("C:\\Windows\\") is .Some(p) && p == "C:\\Windows\\System32\\reg.exe"
+    assert win_resolve_reg_exe("Windows") is .None
+    assert win_resolve_reg_exe("C:\\Windows\\..\\Evil") is .None
+    assert win_reg_query_run_key_args().len() == 2u64
 
     let missing = win_parse_run_query_output("ERROR: The system was unable to find the specified registry key or value.\r\n", "Bloodpaper")
     assert missing is .None

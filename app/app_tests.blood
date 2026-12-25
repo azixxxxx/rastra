@@ -839,3 +839,22 @@ test "gui_build_set_params_request resolves open:shader-*-builtin aliases" {
         assert non_shader.packed_params.is_empty()
     }
 }
+
+test "lib_filter_blade active and inactive labels meet 7:1 contrast across all 5 themes on black and white" {
+    let themes = [ThemeId.TwilightSlate, ThemeId.MorningMist, ThemeId.LimestoneBraun, ThemeId.BlueprintFog, ThemeId.CeladonSage]
+    let wall_black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    let wall_white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    for t in themes {
+        for wall_luma in [0.0f32, 1.0f32] {
+            let (pal, _dark) = resolve_theme_palette(t, false, wall_luma, theme_is_dark(t))
+            let backing = filter_blade_backing(pal)
+            for wall in [wall_black, wall_white] {
+                let surface = composite_over(backing, wall)
+                let active_fg = composite_over(filter_tab_ink(pal, true), surface)
+                let inactive_fg = composite_over(filter_tab_ink(pal, false), surface)
+                assert wcag_contrast_ratio(active_fg, surface) >= 7.0
+                assert wcag_contrast_ratio(inactive_fg, surface) >= 7.0
+            }
+        }
+    }
+}

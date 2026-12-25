@@ -6,7 +6,7 @@ Measured on **macOS 15+ Apple Silicon (`arm64`, `Virtual 16:9` `2560x1440 @ 1.0x
 
 | Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`) | Measurement Method |
 |---|---:|---:|---:|---|
-| Binary size (`bloodpaper` / `bloodpaper.exe`) | `<= 6 MB` | `3.90 MiB` (`4,091,863` B) | `4.01 MiB` (`4,199,936` B) | `ls -l dist/bloodpaper` / `Get-Item dist\bloodpaper.exe` |
+| Binary size (`bloodpaper` / `bloodpaper.exe`) | `<= 6 MB` | `4.13 MiB` (`4,326,023` B) | `4.11 MiB` (`4,307,456` B) | `ls -l dist/bloodpaper` / `Get-Item dist\bloodpaper.exe` |
 | CLI `--version` RSS / peak | `<= 16 MiB` | `2.09 MiB` peak | `< 10 MiB` | `/usr/bin/time -l ./dist/bloodpaper --version` |
 | Shader daemon RSS (`aurora`, `render_scale=0.75`) | `<= 35-45 MiB` (Mac) / `<= 65 MiB` (Win) | `42.84 MiB` warm (`43.05 MiB` cold) | `55.56 MiB` WS (`56.57 MiB` IPC RSS, `102.23 MiB` Private) | `/usr/bin/time -l` / Win `WorkingSet` |
 | Shader daemon peak footprint (`render_scale=0.75`) | `<= 100 MiB` | `98.45 MiB` warm (`79.56 MiB` at `0.50`) | `67.03 MiB` PeakWS warm (`69.71 MiB` cold; `61.33 MiB` at `0.50`) | `/usr/bin/time -l` / Win `PeakWorkingSet` |
@@ -53,7 +53,7 @@ Measured on **macOS 15+ Apple Silicon (`arm64`, `Virtual 16:9` `2560x1440 @ 1.0x
 
 Measured peak follows `Peak ~= 64 MiB + 4.36 * S`, where `S` is the drawable buffer size in MiB. Default `render_scale = 0.75` stays below the 100 MiB reference budget. Warm PSO cache halved apply switch time (`54 -> 27 ms`).
 
-### `v0.2.0` Measured Highlights (Phase 4)
+### `v0.2.0` Measured Highlights
 
 | Platform | Highlights |
 |---|---|

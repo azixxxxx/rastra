@@ -439,6 +439,7 @@ priv fn ensure_compiled_preview_shader(
     }
     p.cached_shader_id = ""
     p.cached_shader_src = ""
+    p.cached_fx_src = ""
     p.cached_params = []
     false
 }
@@ -636,6 +637,7 @@ pub fn release_studio_preview(
     p.active_item_id = ""
     p.cached_shader_id = ""
     p.cached_shader_src = ""
+    p.cached_fx_src = ""
     p.cached_params = []
     p.cached_speed = 1.0
     p.last_render_scale = 0.75

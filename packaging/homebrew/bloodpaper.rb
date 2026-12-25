@@ -2,7 +2,8 @@ cask "bloodpaper" do
   arch arm: "arm64"
 
   version "1.0.0-rc1"
-  sha256 :no_check
+  # Release template: replace with the published DMG SHA-256 from SHA256SUMS.txt before publishing the Cask.
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
   url "https://github.com/azixxxxx/bloodpaper/releases/download/v#{version}/Bloodpaper-#{version}-macos-#{arch}.dmg"
   name "Bloodpaper"
@@ -27,6 +28,6 @@ cask "bloodpaper" do
   caveats <<~EOS
     Bloodpaper is distributed as an ad-hoc signed open-source release without a paid Apple Developer certificate.
     If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
-      xattr -d com.apple.quarantine /Applications/Bloodpaper.app
+      xattr -dr com.apple.quarantine "#{appdir}/Bloodpaper.app"
   EOS
 end

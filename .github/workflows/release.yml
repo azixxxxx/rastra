@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   BLOOD_VERSION: "0.0.19"
   BLOOD_COMMIT: "2d107f137191b2c89b36998034017627a48fbf34"
@@ -48,8 +52,12 @@ jobs:
             VER="$(./dist/bloodpaper --version | awk '{print $2}')"
           fi
           case "$VER" in
-            *[!A-Za-z0-9._+-]*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
+            *[!0-9A-Za-z._+-]*|*..*|-*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
           esac
+          if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$'; then
+            echo "Release version must follow semver: $VER" >&2
+            exit 1
+          fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
       - name: Package macOS arm64 artifacts
@@ -63,33 +71,26 @@ jobs:
           rm -f dist/release/.DS_Store dist/release/._*
           cd dist/release
           ls -la
-          if [ -f SHA256SUMS.txt ]; then
-            shasum -a 256 -c SHA256SUMS.txt
-          else
-            for f in *; do
-              [ -f "$f" ] && shasum -a 256 "$f"
-            done
-          fi
-      - name: Verify app signature and CLI version
+          test -f SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: Verify app bundle and standalone tar.gz signatures and version
+        env:
+          EXPECTED_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          if [ -d dist/Bloodpaper.app ]; then
-            codesign --verify --deep --strict --verbose=2 dist/Bloodpaper.app
-            ./dist/Bloodpaper.app/Contents/MacOS/bloodpaper --version
-          elif [ -x dist/bloodpaper ]; then
-            codesign --verify --strict --verbose=2 dist/bloodpaper
-            ./dist/bloodpaper --version
-          else
-            TARBALL="$(ls dist/release/*macos-arm64*.tar.gz 2>/dev/null | head -n 1 || true)"
-            if [ -n "$TARBALL" ]; then
-              TMP_EXT="$(mktemp -d)"
-              tar -xzf "$TARBALL" -C "$TMP_EXT"
-              BIN="$(find "$TMP_EXT" -type f -name bloodpaper -perm -111 | head -n 1 || true)"
-              test -n "$BIN"
-              codesign --verify --strict --verbose=2 "$BIN"
-              "$BIN" --version
-              rm -rf "$TMP_EXT"
-            fi
-          fi
+          test -d dist/Bloodpaper.app
+          codesign --verify --deep --strict --verbose=2 dist/Bloodpaper.app
+          APP_VER="$(./dist/Bloodpaper.app/Contents/MacOS/bloodpaper --version | awk '{print $2}')"
+          test "$APP_VER" = "$EXPECTED_VERSION"
+          TARBALL="$(ls dist/release/*macos-arm64*.tar.gz 2>/dev/null | head -n 1 || true)"
+          test -n "$TARBALL"
+          TMP_EXT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_EXT"' EXIT
+          tar -xzf "$TARBALL" -C "$TMP_EXT"
+          BIN="$TMP_EXT/bloodpaper"
+          test -x "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          TAR_VER="$("$BIN" --version | awk '{print $2}')"
+          test "$TAR_VER" = "$EXPECTED_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: bloodpaper-macos-arm64
@@ -213,7 +214,9 @@ jobs:
             $ver = ""
           }
           if ($ver) {
-            if ($ver -notmatch '^[A-Za-z0-9._+-]+$') { throw "Invalid release version: $ver" }
+            if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $ver.Contains("..")) {
+              throw "Invalid release version: $ver"
+            }
             $env:BLOODPAPER_VERSION = $ver
             .\scripts\package-windows.ps1 -Version $ver
           } else {
@@ -223,15 +226,14 @@ jobs:
           $relDir = "dist\release"
           if (!(Test-Path -LiteralPath $relDir)) { throw "Missing $relDir" }
           $sumsFile = Join-Path $relDir "SHA256SUMS.txt"
-          if (Test-Path -LiteralPath $sumsFile) {
-            foreach ($line in Get-Content -LiteralPath $sumsFile) {
-              if ([string]::IsNullOrWhiteSpace($line)) { continue }
-              if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') { throw "Malformed SHA256 line: $line" }
-              $expected = $matches[1].ToLowerInvariant()
-              $name = $matches[2].Trim()
-              $actual = (Get-FileHash -LiteralPath (Join-Path $relDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($actual -ne $expected) { throw "Checksum mismatch for ${name}: expected $expected, got $actual" }
-            }
+          if (!(Test-Path -LiteralPath $sumsFile)) { throw "Missing $sumsFile" }
+          foreach ($line in Get-Content -LiteralPath $sumsFile) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') { throw "Malformed SHA256 line: $line" }
+            $expected = $matches[1].ToLowerInvariant()
+            $name = $matches[2].Trim()
+            $actual = (Get-FileHash -LiteralPath (Join-Path $relDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Checksum mismatch for ${name}: expected $expected, got $actual" }
           }
           $zip = Get-ChildItem -LiteralPath $relDir -Filter "*.zip" | Select-Object -First 1
           if (!$zip) { throw "Missing Windows release zip in $relDir" }
@@ -240,8 +242,12 @@ jobs:
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extractDir -Force
           $bin = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "bloodpaper.exe" | Select-Object -First 1
           if (!$bin) { throw "bloodpaper.exe missing from $($zip.Name)" }
-          & $bin.FullName --version
+          $binVer = (& $bin.FullName --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Verified extracted Windows binary: $binVer"
+          if ($ver -and ($binVer -notmatch ("^bloodpaper\s+" + [regex]::Escape($ver) + "\b"))) {
+            throw "Windows binary version mismatch: got '$binVer', expected 'bloodpaper $ver ...'"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: bloodpaper-windows-x64
@@ -264,19 +270,32 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: bloodpaper-macos-arm64
-          path: release-assets
+          path: stage-macos
       - uses: actions/download-artifact@v4
         with:
           name: bloodpaper-windows-x64
-          path: release-assets
-      - name: Strip stray metadata and merge unified SHA256SUMS.txt
-        working-directory: release-assets
+          path: stage-windows
+      - name: Verify platform checksums and merge unified SHA256SUMS.txt
         run: |
           set -eu
-          find . -maxdepth 2 \( -name '.DS_Store' -o -name '._*' -o -name 'Thumbs.db' -o -name 'desktop.ini' \) -delete
-          rm -f SHA256SUMS.txt SHA256SUMS-*.txt sha256sums.txt
-          LC_ALL=C ls -1 | grep -v '^SHA256SUMS.txt$' | while IFS= read -r f; do
-            [ -f "$f" ] && sha256sum "$f"
+          (cd stage-macos && test -f SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          (cd stage-windows && test -f SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          mkdir -p release-assets
+          for dir in stage-macos stage-windows; do
+            for f in "$dir"/*; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f")"
+              case "$base" in
+                SHA256SUMS.txt|.DS_Store|._*|Thumbs.db|desktop.ini) continue ;;
+              esac
+              cp "$f" "release-assets/$base"
+            done
+          done
+          cd release-assets
+          LC_ALL=C ls -1 | while IFS= read -r f; do
+            if [ -f "$f" ] && [ "$f" != "SHA256SUMS.txt" ]; then
+              sha256sum "$f"
+            fi
           done > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -298,12 +317,20 @@ jobs:
             exit 0
           fi
           case "$VER" in
-            *[!A-Za-z0-9._+-]*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
+            *[!0-9A-Za-z._+-]*|*..*|-*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
           esac
+          if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$'; then
+            echo "Release version must follow semver: $VER" >&2
+            exit 1
+          fi
           TAG="v$VER"
-          PRERELEASE_FLAG=""
+          PRERELEASE_CREATE=""
+          PRERELEASE_EDIT="--prerelease=false"
           case "$TAG" in
-            *-rc*|*-alpha*|*-beta*) PRERELEASE_FLAG="--prerelease" ;;
+            *-rc*|*-alpha*|*-beta*)
+              PRERELEASE_CREATE="--prerelease"
+              PRERELEASE_EDIT="--prerelease"
+              ;;
           esac
           {
             printf '## Bloodpaper `%s`\n\n' "$TAG"
@@ -318,12 +345,12 @@ jobs:
           } > /tmp/release-notes.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --title "Bloodpaper $TAG" --notes-file /tmp/release-notes.md $PRERELEASE_FLAG --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --title "Bloodpaper $TAG" --notes-file /tmp/release-notes.md "$PRERELEASE_EDIT" --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "Bloodpaper $TAG" \
               --notes-file /tmp/release-notes.md \
               --target "$GITHUB_SHA" \
-              $PRERELEASE_FLAG
+              $PRERELEASE_CREATE
           fi

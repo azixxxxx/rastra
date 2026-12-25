@@ -20,7 +20,7 @@ Every existing file path reflects the verified repository layout. Post-`v1.0` it
 | [ffi-and-ipc.md](ffi-and-ipc.md) | `bp_host.h` ABI v2 (`pkg/abi`, `BP_CAP_*`, `BP_MODE_SCENE`), `core/ipc.blood` JSON-lines v1, Unix socket / Named Pipe ACLs |
 | [we-formats.md](we-formats.md) | Wallpaper Engine `.pkg`, `.tex`, `project.json`, `scene.json` layouts, 2D parallax caps, hardening |
 | [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 DComp/D3D11/MediaEngine/WebView2, WGSL->MSL/HLSL, ASCII Magic FX |
-| [performance-and-qa.md](performance-and-qa.md) | `v1.0.0-rc1` G5 placeholders, historical `v0.1.0`–`v0.2.0` baselines, gates G0-G7, manual hardware QA |
+| [performance-and-qa.md](performance-and-qa.md) | `v1.0.0-rc1` measured G5 tables, historical `v0.1.0`–`v0.2.0` baselines, gates G0-G7, manual hardware QA |
 | [content-sources.md](content-sources.md) | Curated open 4K/8K catalog, license whitelist, Workshop `431960`, local imports, cache design |
 | [reproducible-builds.md](reproducible-builds.md) | Cross-OS `package.lock` BLAKE3 normalization (`scripts/blood`), pinned Windows compiler bootstrap |
 | [model-routing-release.md](model-routing-release.md) | Release milestones (`v0.1.1`–`v1.0.0-rc1`), model routing matrix (StepFun peak hours, fallbacks), CI & release workflows |

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0-rc1",
+    [string]$Version = "",
     [switch]$SkipBuild,
     [string]$OutDir = "dist\release"
 )
@@ -38,11 +38,14 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to query bloodpaper.exe --version (exit $LASTEXITCODE): $verOut"
     }
-    if ($verOut -match '([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)') {
+    if ($verOut -match '^bloodpaper\s+([0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.+-]+)?)\b') {
         $Version = $Matches[1]
     } else {
-        $Version = "1.0.0-rc1"
+        throw "Unable to parse semver from bloodpaper.exe --version: $verOut"
     }
+}
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $Version.Contains("..")) {
+    throw "Invalid release version: $Version"
 }
 
 $releaseDir = if ([System.IO.Path]::IsPathRooted($OutDir)) {
@@ -110,6 +113,9 @@ try {
     $extractedVer = (& $extractedExe --version 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($extractedVer)) {
         throw "Extracted bloodpaper.exe --version failed (exit $LASTEXITCODE): $extractedVer"
+    }
+    if ($extractedVer -notmatch ("^bloodpaper\s+" + [regex]::Escape($Version) + "\b")) {
+        throw "Extracted bloodpaper.exe version mismatch: got '$extractedVer', expected 'bloodpaper $Version ...'"
     }
 
     $zipInfo = Get-Item -LiteralPath $zipPath
