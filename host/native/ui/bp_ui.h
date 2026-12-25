@@ -1,0 +1,332 @@
+#ifndef BLOODPAPER_UI_H
+#define BLOODPAPER_UI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BP_UI_ABI_VERSION 1u
+#define BP_UI_CLAY_ARENA_BYTES (248u * 1024u)
+#define BP_UI_MAX_IMAGES 128u
+#define BP_UI_ATLAS_DIM 1024u
+#define BP_UI_BLUENOISE_DIM 64u
+#define BP_UI_MAX_CMDS 2048u
+#define BP_UI_MAX_TEXT_BYTES 32768u
+#define BP_UI_MAX_DROP_PATHS 16u
+#define BP_UI_DROP_PATH_CAP 512u
+
+// Error codes aligned with bp_host.h BpErr values (-10 matches BP_ERR_INTERNAL).
+typedef int32_t BpUiErr;
+#define BP_UI_OK              ((BpUiErr)0)
+#define BP_UI_ERR_INVALID_ARG ((BpUiErr)-1)
+#define BP_UI_ERR_UNSUPPORTED ((BpUiErr)-2)
+#define BP_UI_ERR_IO          ((BpUiErr)-5)
+#define BP_UI_ERR_COMPILE     ((BpUiErr)-6)
+#define BP_UI_ERR_DEVICE      ((BpUiErr)-7)
+#define BP_UI_ERR_OOM         ((BpUiErr)-10)
+
+// Font slots mapped to CoreText (macOS) / DirectWrite (Windows 11).
+enum {
+    BP_FONT_SANS_REG  = 0,
+    BP_FONT_SANS_MED  = 1,
+    BP_FONT_SANS_SEMI = 2,
+    BP_FONT_SANS_BOLD = 3,
+    BP_FONT_MONO_REG  = 4,
+    BP_FONT_MONO_SEMI = 5,
+    BP_FONT_COUNT     = 6
+};
+
+// Command types emitted by bp_ui_clay and consumed by bp_ui_metal.m / bp_ui_d3d11.c.
+enum {
+    BP_UI_CMD_NONE         = 0,
+    BP_UI_CMD_RECT         = 1,  // Solid or vertical linear gradient rect + optional 1px hairline border
+    BP_UI_CMD_GLASS        = 2,  // Frosted 1/4-res Kawase glass + blue-noise grain + specular rim + border
+    BP_UI_CMD_IMAGE        = 3,  // Textured quad (cover/stretch), optional blur mix & opacity
+    BP_UI_CMD_TEXT         = 4,  // UTF-8 run rendered via 1024x1024 R8 glyph atlas
+    BP_UI_CMD_LINE         = 5,  // Hairline or dashed line between (x,y) and (x+w, y+h)
+    BP_UI_CMD_TICKS        = 6,  // 4 external '+' drafting registration ticks around (x,y,w,h)
+    BP_UI_CMD_SCRIM_BL     = 7,  // Per-pixel smooth adaptive bottom-left quadrant scrim
+    BP_UI_CMD_CLIP_PUSH    = 8,  // Intersect scissor rect with (x,y,w,h)
+    BP_UI_CMD_CLIP_POP     = 9,  // Pop scissor stack
+    BP_UI_CMD_BLUR_CAPTURE = 10  // Capture backdrop & run 1/4-res Dual-Kawase blur pyramid
+};
+
+// Command flags packed into BpUiCmd.flags.
+#define BP_UI_FLAG_DASHED       (1u << 0) // LINE: dashed drafting stroke
+#define BP_UI_FLAG_IMAGE_COVER  (1u << 1) // IMAGE: aspect-fill cover crop (default stretch if unset)
+#define BP_UI_FLAG_IMAGE_BLUR   (1u << 2) // IMAGE: sample Kawase-blurred backdrop instead of raw
+#define BP_UI_FLAG_TEXT_RIGHT   (1u << 3) // TEXT: right-aligned within (x,y,w,h)
+#define BP_UI_FLAG_TEXT_CENTER  (1u << 4) // TEXT: horizontally centered within (x,y,w,h)
+#define BP_UI_FLAG_RECT_GRAD    (1u << 5) // RECT: vertical gradient color -> color2
+#define BP_UI_FLAG_TICKS_INNER  (1u << 6) // TICKS: place '+' ticks at corner coordinates inset
+#define BP_UI_FLAG_TICKS_EXT    (1u << 7) // RECT/GLASS: emit external '+' ticks around exact bbox
+#define BP_UI_FLAG_GLASS_DOUBLE (1u << 8) // GLASS: crisp double-framed badge border (Library card)
+#define BP_UI_FLAG_CLIP_X       (1u << 9) // CLIP_PUSH: clip horizontal axis
+#define BP_UI_FLAG_CLIP_Y       (1u << 10) // CLIP_PUSH: clip vertical axis
+
+// Key codes emitted in BpUiEvent.key_code.
+enum {
+    BP_KEY_NONE   = 0,
+    BP_KEY_ESCAPE = 1,
+    BP_KEY_ENTER  = 2,
+    BP_KEY_TAB    = 3,
+    BP_KEY_BACKSP = 4,
+    BP_KEY_UP     = 5,
+    BP_KEY_DOWN   = 6,
+    BP_KEY_LEFT   = 7,
+    BP_KEY_RIGHT  = 8,
+    BP_KEY_SPACE  = 9,
+    BP_KEY_CHAR   = 10
+};
+
+// Modifiers bitmask for BpUiEvent.mods.
+#define BP_MOD_SHIFT (1u << 0)
+#define BP_MOD_CTRL  (1u << 1)
+#define BP_MOD_ALT   (1u << 2)
+#define BP_MOD_SUPER (1u << 3)
+
+// Event types returned by bp_ui_presenter_poll_events.
+enum {
+    BP_EV_NONE        = 0,
+    BP_EV_MOUSE_MOVE  = 1,
+    BP_EV_MOUSE_DOWN  = 2,
+    BP_EV_MOUSE_UP    = 3,
+    BP_EV_SCROLL      = 4,
+    BP_EV_KEY_DOWN    = 5,
+    BP_EV_TEXT_INPUT  = 6,
+    BP_EV_RESIZE      = 7,
+    BP_EV_DROP_ENTER  = 8,
+    BP_EV_DROP_LEAVE  = 9,
+    BP_EV_DROP_FILES  = 10,
+    BP_EV_CLOSE       = 11
+};
+
+// RGBA float color in [0..1] sRGB space (alpha is straight alpha).
+typedef struct BpUiColor {
+    float r;
+    float g;
+    float b;
+    float a;
+} BpUiColor;
+
+// Flat GPU render command (88 bytes, zero pointers into Rust heap).
+// TEXT commands store an offset+len into the frame text buffer passed alongside the cmds.
+typedef struct BpUiCmd {
+    uint32_t  kind;
+    uint32_t  flags;
+    float     x;
+    float     y;
+    float     w;
+    float     h;
+    BpUiColor color;     // Primary fill / text / line / scrim tint color
+    BpUiColor color2;    // Border color / gradient bottom / rim specular tint
+    uint32_t  image_id;  // 1..BP_UI_MAX_IMAGES for IMAGE (0 = none)
+    uint32_t  text_off;  // Byte offset into frame text buffer (for TEXT)
+    uint32_t  text_len;  // Byte length in frame text buffer (for TEXT)
+    uint16_t  font_id;   // BP_FONT_*
+    uint16_t  reserved;
+    float     p0;        // RECT/GLASS: border_w | TEXT: font_size | IMAGE: opacity | TICKS: arm_len | LINE: stroke_w
+    float     p1;        // GLASS: grain_alpha | TEXT: letter_spacing | IMAGE: blur_strength | SCRIM: power
+    float     p2;        // GLASS: rim_alpha | RECT: corner (always 0.0f) | LINE: dash_len
+    float     p3;        // GLASS: shadow_alpha | IMAGE: u0_crop_hint | SCRIM: quadrant_scale
+} BpUiCmd;
+
+_Static_assert(sizeof(BpUiCmd) == 88, "BpUiCmd must be 88 bytes");
+_Static_assert(sizeof(BpUiColor) == 16, "BpUiColor must be 16 bytes");
+
+// Optional per-element styling payload passed when opening a Clay element.
+typedef struct BpUiStyle {
+    uint32_t  kind;       // BP_UI_CMD_NONE (container only), RECT, GLASS, IMAGE, TICKS, SCRIM_BL, BLUR_CAPTURE
+    uint32_t  flags;
+    BpUiColor bg;
+    BpUiColor border_or_bg2;
+    float     border_w;
+    float     grain_alpha;
+    float     rim_alpha;
+    float     shadow_alpha;
+    uint32_t  image_id;
+    float     opacity;
+    float     blur_strength;
+    float     tick_arm;
+} BpUiStyle;
+
+// Clay layout configuration (subset matching clay.h v0.14 with explicit values).
+enum {
+    BP_DIR_ROW = 0, // LEFT_TO_RIGHT
+    BP_DIR_COL = 1  // TOP_TO_BOTTOM
+};
+
+enum {
+    BP_SIZE_FIT     = 0,
+    BP_SIZE_GROW    = 1,
+    BP_SIZE_PERCENT = 2,
+    BP_SIZE_FIXED   = 3
+};
+
+enum {
+    BP_ALIGN_START  = 0, // LEFT / TOP
+    BP_ALIGN_END    = 1, // RIGHT / BOTTOM
+    BP_ALIGN_CENTER = 2
+};
+
+typedef struct BpUiElemDesc {
+    uint32_t  id_hash;      // Non-zero FNV/Clay hash, or 0 for anonymous
+    uint32_t  direction;    // BP_DIR_ROW / BP_DIR_COL
+    uint32_t  w_type;       // BP_SIZE_*
+    float     w_val;        // Fixed px, min for FIT/GROW, or 0..1 for PERCENT
+    float     w_max;        // 0 = unconstrained
+    uint32_t  h_type;       // BP_SIZE_*
+    float     h_val;
+    float     h_max;
+    uint16_t  pad_l;
+    uint16_t  pad_r;
+    uint16_t  pad_t;
+    uint16_t  pad_b;
+    uint16_t  gap;
+    uint8_t   align_x;      // BP_ALIGN_*
+    uint8_t   align_y;      // BP_ALIGN_*
+    uint8_t   clip_x;
+    uint8_t   clip_y;
+    uint8_t   floating;     // 1 = attach to root at (float_x, float_y) with z_index
+    uint8_t   passthrough;  // 1 = pointer passthrough on floating element
+    int16_t   z_index;
+    uint16_t  attach_self;  // 0=LEFT_TOP, 1..8 Clay_FloatingAttachPointType
+    float     float_x;
+    float     float_y;
+    float     scroll_x;     // child offset X (for virtualized / scrolled containers)
+    float     scroll_y;     // child offset Y
+    BpUiStyle style;
+} BpUiElemDesc;
+
+typedef struct BpUiTextDesc {
+    const char *utf8;
+    uint32_t    len;
+    uint16_t    font_id;
+    uint16_t    flags;      // BP_UI_FLAG_TEXT_*
+    float       font_size;
+    float       letter_spacing;
+    float       line_height;
+    uint8_t     wrap;       // 0 = none, 1 = words
+    uint8_t     pad0;
+    uint16_t    pad1;
+    BpUiColor   color;
+} BpUiTextDesc;
+
+typedef struct BpUiEvent {
+    uint32_t type;
+    uint32_t key_code;
+    uint32_t mods;
+    uint32_t utf8_char; // Unicode scalar for BP_EV_TEXT_INPUT
+    float    x;
+    float    y;
+    float    dx;
+    float    dy;
+} BpUiEvent;
+
+typedef struct BpUiFrameOutput {
+    const BpUiCmd *cmds;
+    uint32_t       cmd_count;
+    const char    *text_buf;
+    uint32_t       text_len;
+    uint32_t       arena_used_bytes;
+    uint32_t       arena_cap_bytes;
+} BpUiFrameOutput;
+
+typedef struct BpUiPresenter BpUiPresenter;
+
+// Callback used by bp_ui_clay.c to measure text via CoreText / DirectWrite / fallback.
+typedef void (*BpUiMeasureTextFn)(
+    void       *ctx,
+    const char *utf8,
+    uint32_t    len,
+    uint16_t    font_id,
+    float       font_size,
+    float       letter_spacing,
+    float      *out_w,
+    float      *out_h
+);
+
+// -----------------------------------------------------------------------------
+// Clay layout engine wrapper (host/native/ui/bp_ui_clay.c)
+// Zero malloc during layout; strictly < 256 KiB static Clay arena.
+// -----------------------------------------------------------------------------
+BpUiErr bp_ui_clay_init(float width_pt, float height_pt, BpUiMeasureTextFn measure_fn, void *measure_ctx);
+uint32_t bp_ui_clay_arena_capacity(void);
+uint32_t bp_ui_clay_arena_used(void);
+void bp_ui_clay_set_viewport(float width_pt, float height_pt);
+void bp_ui_clay_set_pointer(float x, float y, bool down);
+void bp_ui_clay_begin(void);
+void bp_ui_clay_set_tick_color(BpUiColor ink, float arm_len, float stroke_w);
+void bp_ui_clay_open(const BpUiElemDesc *desc);
+void bp_ui_clay_close(void);
+void bp_ui_clay_text(const BpUiTextDesc *text);
+void bp_ui_clay_push_raw_cmd(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_text_len);
+void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_text_len, int16_t z_index);
+bool bp_ui_clay_pointer_over(uint32_t id_hash);
+uint32_t bp_ui_clay_hash_id(const char *id, uint32_t len, uint32_t index);
+void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out);
+
+// -----------------------------------------------------------------------------
+// Native GPU Presenter (bp_ui_metal.m on macOS, bp_ui_d3d11.c on Windows 11)
+// -----------------------------------------------------------------------------
+BpUiPresenter *bp_ui_presenter_create_headless(uint32_t width_px, uint32_t height_px, float scale);
+BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt, uint32_t height_pt, const char *title);
+void bp_ui_presenter_destroy(BpUiPresenter *p);
+
+BpUiErr bp_ui_presenter_upload_image(
+    BpUiPresenter *p,
+    uint32_t       image_id,
+    const uint8_t *rgba,
+    uint32_t       width,
+    uint32_t       height
+);
+void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id);
+
+void bp_ui_presenter_measure_text(
+    BpUiPresenter *p,
+    const char    *utf8,
+    uint32_t       len,
+    uint16_t       font_id,
+    float          font_size,
+    float          letter_spacing,
+    float         *out_w,
+    float         *out_h
+);
+
+BpUiErr bp_ui_presenter_render_headless_png(
+    BpUiPresenter *p,
+    const BpUiCmd *cmds,
+    uint32_t       cmd_count,
+    const char    *text_buf,
+    uint32_t       text_len,
+    uint32_t       width_px,
+    uint32_t       height_px,
+    float          scale,
+    const char    *out_png_path
+);
+
+BpUiErr bp_ui_presenter_present(
+    BpUiPresenter *p,
+    const BpUiCmd *cmds,
+    uint32_t       cmd_count,
+    const char    *text_buf,
+    uint32_t       text_len,
+    float          scale
+);
+
+uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap);
+uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p, char *out_buf, uint32_t cap);
+void bp_ui_presenter_window_size(BpUiPresenter *p, uint32_t *out_w_pt, uint32_t *out_h_pt, float *out_scale);
+uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *p);
+bool bp_ui_presenter_prefers_reduced_motion(void);
+void bp_ui_presenter_set_title(BpUiPresenter *p, const char *title);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // BLOODPAPER_UI_H
