@@ -1,29 +1,25 @@
 #include "bp_win_internal.h"
-
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 const char *bp_win_mode_name(int32_t mode) {
     switch (mode) {
     case BP_MODE_SHADER: return "shader";
     case BP_MODE_VIDEO: return "video";
     case BP_MODE_IMAGE: return "image";
     case BP_MODE_WEB: return "web";
+    case BP_MODE_SCENE: return "scene";
     default: return "idle";
     }
 }
-
 static bool bp_ends_with(const char *s, size_t len, const char *suf) {
     size_t slen = strlen(suf);
     return len >= slen && strcmp(s + len - slen, suf) == 0;
 }
-
 static bool bp_win_targets(const BpWinDaemon *daemon, const BpMonitorInfo *monitor) {
     return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id);
 }
-
 BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
     BpWinMonitorList monitors;
     bp_win_collect_monitors(&monitors);
@@ -66,8 +62,8 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
                 daemon->displays[count] = daemon->displays[i];
                 BpWinDisplay *moved = &daemon->displays[count];
                 SetWindowLongPtrW(moved->hwnd, GWLP_USERDATA, (LONG_PTR)moved);
-                if (moved->shader) bp_win_shader_rebind(moved->shader, moved);
-                if (moved->media) bp_win_media_rebind(moved->media, moved);
+                if (moved->shader) bp_win_shader_rebind(moved->shader, moved); if (moved->media) bp_win_media_rebind(moved->media, moved);
+                if (moved->scene) bp_win_scene_rebind(moved->scene, moved); if (moved->web) bp_win_web_rebind(moved->web, moved);
             }
             count++;
         }
@@ -92,7 +88,6 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
     }
     return BP_OK;
 }
-
 BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     if (!daemon || !daemon->active_target[0]) return BP_ERR_INVALID_ARG;
     BpErr err = bp_win_daemon_sync_displays(daemon);
@@ -116,17 +111,21 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     for (size_t i = 0; i < target_len; i++) lower[i] = (char)tolower((unsigned char)lower[i]);
     int32_t mode;
     if (daemon->shader_len > 0) mode = BP_MODE_SHADER;
+    else if (!strncmp(lower, "https://", 8) || !strncmp(lower, "http://", 7) ||
+             bp_ends_with(lower, target_len, ".html") || bp_ends_with(lower, target_len, ".htm")) mode = BP_MODE_WEB;
     else if (bp_ends_with(lower, target_len, ".mp4") || bp_ends_with(lower, target_len, ".mov") ||
              bp_ends_with(lower, target_len, ".mkv") || bp_ends_with(lower, target_len, ".webm"))
         mode = BP_MODE_VIDEO;
+    else if (bp_ends_with(lower, target_len, ".bp-scene.json")) mode = BP_MODE_SCENE;
     else if (bp_ends_with(lower, target_len, ".png") || bp_ends_with(lower, target_len, ".jpg") ||
              bp_ends_with(lower, target_len, ".jpeg") || bp_ends_with(lower, target_len, ".bmp") ||
              bp_ends_with(lower, target_len, ".webp"))
         mode = BP_MODE_IMAGE;
     else return BP_ERR_UNSUPPORTED;
-
     BpWinShaderRenderer *old_shaders[BP_WIN_MAX_MONITORS] = { 0 };
     BpWinMediaRenderer *old_media[BP_WIN_MAX_MONITORS] = { 0 };
+    BpWinSceneRenderer *old_scenes[BP_WIN_MAX_MONITORS] = { 0 };
+    BpWinWeb *old_webs[BP_WIN_MAX_MONITORS] = { 0 };
     ID3D11Texture2D *old_img[BP_WIN_MAX_MONITORS] = { 0 };
     ID3D11ShaderResourceView *old_srv[BP_WIN_MAX_MONITORS] = { 0 };
     int32_t old_scale[BP_WIN_MAX_MONITORS] = { 0 };
@@ -140,13 +139,25 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         BpWinDisplay *d = &daemon->displays[i];
         old_shaders[i] = d->shader; old_media[i] = d->media;
         old_img[i] = d->image; old_srv[i] = d->image_srv; old_scale[i] = d->scale_mode;
+        old_scenes[i] = d->scene; old_webs[i] = d->web;
         d->shader = NULL; d->media = NULL; d->image = NULL; d->image_srv = NULL;
+        d->scene = NULL; d->web = NULL;
         if (mode == BP_MODE_SHADER) {
             err = bp_win_shader_attach(d, daemon->shader_source, daemon->shader_len,
                 daemon->params, daemon->params_len, &d->shader);
         } else if (mode == BP_MODE_VIDEO) {
             err = bp_win_media_attach(d, target, daemon->scale_mode, daemon->volume,
                 daemon->muted, &d->media);
+        } else if (mode == BP_MODE_SCENE) {
+            err = bp_win_scene_attach(d, target, &d->scene);
+        } else if (mode == BP_MODE_WEB) {
+            if (!bp_win_web_available()) { err = BP_ERR_UNSUPPORTED; break; }
+            char props[65537] = "{}";
+            if (daemon->params_len && daemon->params) {
+                size_t n = daemon->params_len < 65536u ? daemon->params_len : 65536u;
+                memcpy(props, daemon->params, n); props[n] = 0;
+            }
+            err = bp_win_web_attach(d, target, props, &d->web);
         } else {
             err = bp_win_image_attach(d, pixels, (size_t)width * (size_t)height * 4u,
                 width, height, daemon->scale_mode);
@@ -160,9 +171,12 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
             BpWinDisplay *d = &daemon->displays[i];
             if (d->shader) { bp_win_shader_destroy(d->shader); d->shader = NULL; }
             if (d->media) { bp_win_media_destroy(d->media); d->media = NULL; }
+            if (d->scene) { bp_win_scene_destroy(d->scene); d->scene = NULL; }
+            if (d->web) { bp_win_web_destroy(d->web); d->web = NULL; }
             if (d->image_srv) { ID3D11ShaderResourceView_Release(d->image_srv); d->image_srv = NULL; }
             if (d->image) { ID3D11Texture2D_Release(d->image); d->image = NULL; }
             d->shader = old_shaders[i]; d->media = old_media[i];
+            d->scene = old_scenes[i]; d->web = old_webs[i];
             d->image = old_img[i]; d->image_srv = old_srv[i]; d->scale_mode = old_scale[i];
             if (d->media) bp_win_media_bind_root(d->media);
             else bp_win_display_bind_swapchain_root(d);
@@ -176,6 +190,8 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
         ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &null_srv);
         if (old_shaders[i]) bp_win_shader_destroy(old_shaders[i]);
         if (old_media[i]) bp_win_media_destroy(old_media[i]);
+        if (old_scenes[i]) bp_win_scene_destroy(old_scenes[i]);
+        if (old_webs[i]) bp_win_web_destroy(old_webs[i]);
         if (old_srv[i]) ID3D11ShaderResourceView_Release(old_srv[i]);
         if (old_img[i]) ID3D11Texture2D_Release(old_img[i]);
         if (mode != BP_MODE_VIDEO) bp_win_display_bind_swapchain_root(d);
@@ -185,7 +201,6 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     bp_win_daemon_refresh_pause(daemon);
     return BP_OK;
 }
-
 void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
     bool power = daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode());
     bool global = daemon->manual_paused || power || (daemon->pause_fs && bp_host_is_fullscreen_active());
@@ -194,9 +209,10 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
         display->paused = global;
         if (display->shader) bp_win_shader_set_paused(display->shader, global);
         if (display->media) bp_win_media_set_paused(display->media, global);
+        if (display->web) (void)bp_win_web_update(display->web,
+            daemon->params_len ? (const char *)daemon->params : "{}", global);
     }
 }
-
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
     wchar_t wexe[BP_WIN_MAX_PATH];
     DWORD wlen = BP_WIN_MAX_PATH;
@@ -221,12 +237,10 @@ static bool bp_win_write_lock(BpWinDaemon *daemon) {
         esc_exe, esc_pipe);
     return fclose(file) == 0;
 }
-
 static void bp_win_delete_lock(const char *lock_path) {
     wchar_t *wlock = bp_win_utf8_to_wide(lock_path);
     if (wlock) { DeleteFileW(wlock); free(wlock); }
 }
-
 static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
     AcquireSRWLockExclusive(&daemon->lock);
     BpWinIpcCall *call = daemon->pending_ipc;
@@ -238,7 +252,6 @@ static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
     SetEvent(call->done_event);
     bp_win_ipc_call_release(call);
 }
-
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     BpWinDaemon *daemon = (BpWinDaemon *)calloc(1, sizeof(*daemon));
     if (!daemon) return BP_ERR_INTERNAL;
@@ -274,7 +287,8 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     uint64_t started = bp_win_now_us(), last_policy = started, last_frame = started;
     while (result == BP_OK && !daemon->stopping) {
         bool img_anim = daemon->mode == BP_MODE_IMAGE && daemon->display_count > 0 && bp_win_fx_has_grain(daemon->displays[0].fx);
-        DWORD timeout = (daemon->mode == BP_MODE_IDLE || (daemon->mode == BP_MODE_IMAGE && !img_anim)) ? 50u : 1u;
+        DWORD timeout = (daemon->mode == BP_MODE_IDLE || daemon->mode == BP_MODE_WEB ||
+            (daemon->mode == BP_MODE_IMAGE && !img_anim)) ? 50u : 1u;
         DWORD wait = MsgWaitForMultipleObjectsEx(1, &daemon->wake_event, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_FAILED) { result = BP_ERR_IO; break; }
         MSG msg;
@@ -301,24 +315,24 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         }
         if (daemon->mode == BP_MODE_IDLE) continue;
         uint64_t interval = daemon->fps_limit > 0 ? 1000000ULL / (uint64_t)daemon->fps_limit : 0;
-        if ((daemon->mode != BP_MODE_IMAGE || img_anim) && interval && now - last_frame < interval) continue;
+        if ((daemon->mode != BP_MODE_IMAGE && daemon->mode != BP_MODE_WEB || img_anim) && interval && now - last_frame < interval) continue;
         last_frame = now;
         float time_sec = (float)((now - started) / 1000000.0);
         for (int i = 0; i < daemon->display_count; i++) {
             BpWinDisplay *d = &daemon->displays[i];
-            if (d->paused) continue;
+            if (d->paused || daemon->mode == BP_MODE_WEB) continue;
             if (daemon->mode == BP_MODE_IMAGE && !d->image_dirty && !bp_win_fx_has_grain(d->fx)) continue;
             uint64_t render_start = bp_win_now_us();
             BpErr draw = BP_OK;
             bool video_drawn = false;
             if (daemon->mode == BP_MODE_SHADER && d->shader) draw = bp_win_shader_draw(d->shader, time_sec);
             else if (daemon->mode == BP_MODE_VIDEO && d->media) { bp_win_media_on_tick(d->media); draw = bp_win_media_draw(d->media, time_sec, &video_drawn); }
+            else if (daemon->mode == BP_MODE_SCENE && d->scene) draw = bp_win_scene_draw(d->scene, time_sec);
             else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
             if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || video_drawn)) draw = bp_win_display_present(d);
             if (draw == BP_OK && daemon->mode == BP_MODE_IMAGE) d->image_dirty = false;
-            daemon->render_us += bp_win_now_us() - render_start;
-            daemon->frames++;
-            if (draw == BP_ERR_DEVICE_LOST) { d->device_lost = true; (void)bp_win_daemon_apply(daemon); break; }
+            if (draw == BP_OK) { daemon->render_us += bp_win_now_us() - render_start; daemon->frames++; }
+            else if (draw == BP_ERR_DEVICE_LOST) { d->device_lost = true; (void)bp_win_daemon_apply(daemon); break; }
         }
     }
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);

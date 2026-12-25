@@ -1,0 +1,1236 @@
+namespace bloodpaper.core
+
+/// Maximum cumulative decoded RGBA bytes across all layers of one scene (256 MiB).
+pub const SCENE_MAX_TEX_BYTES: u64 = 268435456u64
+
+/// Maximum number of visible image layers accepted in one scene.
+pub const SCENE_MAX_LAYERS: u64 = 64u64
+
+/// Maximum accepted layer width or height.
+priv const SCENE_MAX_DIM: u32 = 16384u32
+
+priv fn scene_path_parent(path: str) -> str {
+    let win_style = path.contains("\\") || (path.len() >= 2u64 && path.byte(1u64) == ':')
+    let flavor = if win_style { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    std.path.parent_in(flavor, path) ?? ""
+}
+
+/// One decoded visible 2D scene layer shared by CPU, Metal, and D3D11 renderers.
+pub struct SceneLayer {
+    pub name: str
+    pub image_path: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub origin_x: f64
+    pub origin_y: f64
+    pub size_w: f64
+    pub size_h: f64
+    pub scale_x: f64
+    pub scale_y: f64
+    pub alpha: f64
+    pub color_r: f64
+    pub color_g: f64
+    pub color_b: f64
+    pub parallax_x: f64
+    pub parallax_y: f64
+    pub blend: str
+}
+
+/// Parsed 2D scene document with decoded layers and cumulative texture accounting.
+pub struct SceneDocument {
+    pub clear_r: f64
+    pub clear_g: f64
+    pub clear_b: f64
+    pub ortho_w: f64
+    pub ortho_h: f64
+    pub parallax_enabled: bool
+    pub parallax_amount: f64
+    pub layers: Vec<SceneLayer>
+    pub total_tex_bytes: u64
+}
+
+priv struct ParsedScene {
+    clear_r: f64
+    clear_g: f64
+    clear_b: f64
+    ortho_w: f64
+    ortho_h: f64
+    parallax_enabled: bool
+    parallax_amount: f64
+    objects: Vec<RawObject>
+}
+
+priv struct RawObject {
+    name: str
+    image: str
+    origin_x: f64
+    origin_y: f64
+    size_w: f64
+    size_h: f64
+    scale_x: f64
+    scale_y: f64
+    alpha: f64
+    color_r: f64
+    color_g: f64
+    color_b: f64
+    parallax_x: f64
+    parallax_y: f64
+    blend: str
+}
+
+priv struct ResolvedTexture {
+    path: str
+    blend: str
+}
+
+priv fn parse_json_value(text: str, label: str) -> Result<std.json.Value, str> {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in $label")
+    }
+    .Ok(v)
+}
+
+priv fn val_f64(v: view std.json.Value, def: f64) -> f64 {
+    if v.as_f64() is .Some(n) { return n }
+    if v.as_str() is .Some(s) { return std.num.parse_f64(s.trim()) ?? def }
+    def
+}
+
+priv fn val_bool(v: view std.json.Value, def: bool) -> bool {
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_str() is .Some(s) {
+        let low = ascii_lower(s.trim())
+        if low == "true" || low == "1" { return true }
+        if low == "false" || low == "0" { return false }
+    }
+    def
+}
+
+priv fn parse_pair_str(s: str, dx: f64, dy: f64) -> (f64, f64) {
+    let parts = std.text.split_whitespace(s)
+    if parts.len() < 2u64 { return (dx, dy) }
+    let x = std.num.parse_f64(parts[0].clone()) ?? dx
+    let y = std.num.parse_f64(parts[1].clone()) ?? dy
+    (x, y)
+}
+
+priv fn parse_triple_str(s: str, dr: f64, dg: f64, db: f64) -> (f64, f64, f64) {
+    let parts = std.text.split_whitespace(s)
+    if parts.len() < 3u64 { return (dr, dg, db) }
+    let r = std.num.parse_f64(parts[0].clone()) ?? dr
+    let g = std.num.parse_f64(parts[1].clone()) ?? dg
+    let b = std.num.parse_f64(parts[2].clone()) ?? db
+    (r, g, b)
+}
+
+priv fn val_pair(v: view std.json.Value, dx: f64, dy: f64) -> (f64, f64) {
+    if v.as_str() is .Some(s) { return parse_pair_str(s, dx, dy) }
+    if v.is_array() {
+        let x = if v.at_view(0u64) is .Some(a) { val_f64(a, dx) } else { dx }
+        let y = if v.at_view(1u64) is .Some(a) { val_f64(a, dy) } else { dy }
+        return (x, y)
+    }
+    (dx, dy)
+}
+
+priv fn val_triple(v: view std.json.Value, dr: f64, dg: f64, db: f64) -> (f64, f64, f64) {
+    if v.as_str() is .Some(s) { return parse_triple_str(s, dr, dg, db) }
+    if v.is_array() {
+        let r = if v.at_view(0u64) is .Some(a) { val_f64(a, dr) } else { dr }
+        let g = if v.at_view(1u64) is .Some(a) { val_f64(a, dg) } else { dg }
+        let b = if v.at_view(2u64) is .Some(a) { val_f64(a, db) } else { db }
+        return (r, g, b)
+    }
+    (dr, dg, db)
+}
+
+priv fn normalize_blend_tolerant(s: str) -> str {
+    let low = ascii_lower(s.trim())
+    if low == "additive" { return "additive" }
+    "normal"
+}
+
+priv fn normalize_blend_strict(s: str) -> Result<str, str> {
+    let low = ascii_lower(s.trim())
+    if low == "normal" { return .Ok("normal") }
+    if low == "additive" { return .Ok("additive") }
+    .Err("unsupported scene blend mode: $s")
+}
+
+/// Parse `scene.json` metadata and visible object descriptors.
+priv fn parse_scene_doc(text: str) -> Result<ParsedScene, str> {
+    let root = parse_json_value(text, "scene.json")?
+    if !root.is_object() { return .Err("scene.json root must be a JSON object") }
+
+    let clear_r: f64 = 0.06
+    let clear_g: f64 = 0.07
+    let clear_b: f64 = 0.11
+    let ortho_w: f64 = 1920.0
+    let ortho_h: f64 = 1080.0
+    let parallax_enabled = true
+    let parallax_amount: f64 = 0.5
+
+    if root.get_view("general") is .Some(gen) && gen.is_object() {
+        if gen.get_view("clearcolor") is .Some(cc) {
+            let (r, g, b) = val_triple(cc, clear_r, clear_g, clear_b)
+            clear_r = r
+            clear_g = g
+            clear_b = b
+        }
+        if gen.get_view("orthogonalprojection") is .Some(op) && op.is_object() {
+            if op.get_view("width") is .Some(wv) {
+                let w = val_f64(wv, ortho_w)
+                if w > 0.0 { ortho_w = w }
+            }
+            if op.get_view("height") is .Some(hv) {
+                let h = val_f64(hv, ortho_h)
+                if h > 0.0 { ortho_h = h }
+            }
+        }
+        if gen.get_view("parallax") is .Some(pv) && pv.is_object() {
+            if pv.get_view("enabled") is .Some(ev) { parallax_enabled = val_bool(ev, parallax_enabled) }
+            if pv.get_view("amount") is .Some(av) {
+                let a = val_f64(av, parallax_amount)
+                if a >= 0.0 { parallax_amount = a }
+            }
+        }
+    }
+
+    let objects: Vec<RawObject> = []
+    if root.get_view("objects") is .Some(objs) && objs.is_array() {
+        for i in 0..objs.len() {
+            if objs.at_view(i) is .Some(obj) && obj.is_object() {
+                let visible = if obj.get_view("visible") is .Some(v) { val_bool(v, true) } else { true }
+                if !visible { continue }
+                let name = if obj.get_view("name") is .Some(v) && v.as_str() is .Some(s) {
+                    s.clone()
+                } else {
+                    "object_$i"
+                }
+                let image = if obj.get_view("image") is .Some(v) && v.as_str() is .Some(s) {
+                    s.clone()
+                } else {
+                    ""
+                }
+                let (ox, oy): (f64, f64) = if obj.get_view("origin") is .Some(v) {
+                    val_pair(v, ortho_w * 0.5, ortho_h * 0.5)
+                } else {
+                    (ortho_w * 0.5, ortho_h * 0.5)
+                }
+                let (size_w, size_h): (f64, f64) = if obj.get_view("size") is .Some(v) {
+                    val_pair(v, 0.0, 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+                let (scale_x, scale_y): (f64, f64) = if obj.get_view("scale") is .Some(v) {
+                    val_pair(v, 1.0, 1.0)
+                } else {
+                    (1.0, 1.0)
+                }
+                let alpha = if obj.get_view("alpha") is .Some(v) { val_f64(v, 1.0) } else { 1.0 }
+                let (color_r, color_g, color_b): (f64, f64, f64) = if obj.get_view("color") is .Some(v) {
+                    val_triple(v, 1.0, 1.0, 1.0)
+                } else {
+                    (1.0, 1.0, 1.0)
+                }
+                let (parallax_x, parallax_y): (f64, f64) = if obj.get_view("parallaxDepth") is .Some(v) {
+                    val_pair(v, 0.0, 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+                let blend = if obj.get_view("blending") is .Some(v) && v.as_str() is .Some(s) {
+                    normalize_blend_tolerant(s)
+                } else {
+                    ""
+                }
+                objects.push(RawObject {
+                    name,
+                    image,
+                    origin_x: ox,
+                    origin_y: oy,
+                    size_w,
+                    size_h,
+                    scale_x,
+                    scale_y,
+                    alpha,
+                    color_r,
+                    color_g,
+                    color_b,
+                    parallax_x,
+                    parallax_y,
+                    blend,
+                })
+            }
+        }
+    }
+    .Ok(ParsedScene {
+        clear_r,
+        clear_g,
+        clear_b,
+        ortho_w,
+        ortho_h,
+        parallax_enabled,
+        parallax_amount,
+        objects,
+    })
+}
+
+priv fn sanitize_scene_path(raw: str) -> Result<str, str> {
+    if raw.is_empty() { return .Err("empty scene asset path") }
+    let p = try {
+        sanitize_entry_path(raw)?
+    } catch {
+        PkgError { msg, .. } => return .Err("unsafe scene asset path: $msg")
+    }
+    .Ok(p)
+}
+
+priv fn pkg_read_text(idx: PkgIndex, data: [u8], raw_path: str) -> Result<str, str> {
+    let path = sanitize_scene_path(raw_path)?
+    let .Some(payload) = pkg_index_read(idx, data, path.clone()) else {
+        return .Err("scene.pkg missing entry: $path")
+    }
+    let text = try {
+        std.text.from_utf8_slice(payload)?
+    } catch {
+        _ => return .Err("scene.pkg entry is not valid UTF-8: $path")
+    }
+    .Ok(text)
+}
+
+priv fn dir_read_text(base_dir: str, raw_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = sanitize_scene_path(raw_path)?
+    let full = if base_dir.is_empty() { path.clone() } else { std.path.join(base_dir, path.clone()) }
+    let text = try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("scene file missing or unreadable: $path")
+        std.Malformed { .. } => return .Err("scene file is not valid UTF-8: $path")
+    }
+    .Ok(text)
+}
+
+priv fn extract_model_refs(text: str, label: str) -> Result<(str, str), str> {
+    let root = parse_json_value(text, label)?
+    if !root.is_object() { return .Err("scene model must be a JSON object: $label") }
+    let material = if root.get_view("material") is .Some(v) && v.as_str() is .Some(s) {
+        s.clone()
+    } else {
+        ""
+    }
+    let tex = ""
+    if root.get_view("texture") is .Some(v) && v.as_str() is .Some(s) { tex = s.clone() }
+    if tex.is_empty() {
+        if root.get_view("textures") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+            if arr.at_view(0u64) is .Some(t) && t.as_str() is .Some(s) { tex = s.clone() }
+        }
+    }
+    .Ok((material, tex))
+}
+
+priv fn extract_material_refs(text: str, label: str) -> Result<(str, str), str> {
+    let root = parse_json_value(text, label)?
+    if !root.is_object() { return .Err("scene material must be a JSON object: $label") }
+    let tex = ""
+    let blend = ""
+    if root.get_view("texture") is .Some(v) && v.as_str() is .Some(s) { tex = s.clone() }
+    if tex.is_empty() {
+        if root.get_view("textures") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+            if arr.at_view(0u64) is .Some(t) && t.as_str() is .Some(s) { tex = s.clone() }
+        }
+    }
+    if root.get_view("passes") is .Some(passes) && passes.is_array() {
+        for i in 0..passes.len() {
+            if passes.at_view(i) is .Some(pass) && pass.is_object() {
+                let ptex = ""
+                if pass.get_view("texture") is .Some(v) && v.as_str() is .Some(s) { ptex = s.clone() }
+                if ptex.is_empty() {
+                    if pass.get_view("textures") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+                        if arr.at_view(0u64) is .Some(t) && t.as_str() is .Some(s) { ptex = s.clone() }
+                    }
+                }
+                if !ptex.is_empty() {
+                    tex = ptex
+                    if pass.get_view("blending") is .Some(v) && v.as_str() is .Some(s) { blend = s.clone() }
+                    break
+                }
+            }
+        }
+    }
+    .Ok((tex, blend))
+}
+
+priv fn resolve_pkg_object(idx: PkgIndex, data: [u8], obj: view RawObject) -> Result<ResolvedTexture, str> {
+    let raw_img = obj.image.trim()
+    if raw_img.is_empty() {
+        return .Ok(ResolvedTexture { path: "", blend: normalize_blend_tolerant(obj.blend) })
+    }
+    let img_path = sanitize_scene_path(raw_img)?
+    let low = ascii_lower(img_path)
+    let tex_path = ""
+    let mat_blend = ""
+    if low.ends_with(".json") {
+        let model_text = pkg_read_text(idx, data, img_path.clone())?
+        let (mat_raw, direct_tex) = extract_model_refs(model_text, img_path.clone())?
+        if !direct_tex.is_empty() { tex_path = sanitize_scene_path(direct_tex)? }
+        if tex_path.is_empty() && !mat_raw.is_empty() {
+            let mat_path = sanitize_scene_path(mat_raw)?
+            let mat_text = pkg_read_text(idx, data, mat_path.clone())?
+            let (mat_tex, b) = extract_material_refs(mat_text, mat_path)?
+            if !mat_tex.is_empty() { tex_path = sanitize_scene_path(mat_tex)? }
+            mat_blend = b
+        }
+    } else {
+        tex_path = img_path
+    }
+    let blend = if !obj.blend.is_empty() {
+        normalize_blend_tolerant(obj.blend)
+    } else if !mat_blend.is_empty() {
+        normalize_blend_tolerant(mat_blend)
+    } else {
+        "normal"
+    }
+    .Ok(ResolvedTexture { path: tex_path, blend })
+}
+
+priv fn resolve_dir_object(base_dir: str, obj: view RawObject) -> Result<ResolvedTexture, str> needs { std.sys.Fs } {
+    let raw_img = obj.image.trim()
+    if raw_img.is_empty() {
+        return .Ok(ResolvedTexture { path: "", blend: normalize_blend_tolerant(obj.blend) })
+    }
+    let img_path = sanitize_scene_path(raw_img)?
+    let low = ascii_lower(img_path)
+    let tex_path = ""
+    let mat_blend = ""
+    if low.ends_with(".json") {
+        let model_text = dir_read_text(base_dir, img_path.clone())?
+        let (mat_raw, direct_tex) = extract_model_refs(model_text, img_path.clone())?
+        if !direct_tex.is_empty() { tex_path = sanitize_scene_path(direct_tex)? }
+        if tex_path.is_empty() && !mat_raw.is_empty() {
+            let mat_path = sanitize_scene_path(mat_raw)?
+            let mat_text = dir_read_text(base_dir, mat_path.clone())?
+            let (mat_tex, b) = extract_material_refs(mat_text, mat_path)?
+            if !mat_tex.is_empty() { tex_path = sanitize_scene_path(mat_tex)? }
+            mat_blend = b
+        }
+    } else {
+        tex_path = img_path
+    }
+    let blend = if !obj.blend.is_empty() {
+        normalize_blend_tolerant(obj.blend)
+    } else if !mat_blend.is_empty() {
+        normalize_blend_tolerant(mat_blend)
+    } else {
+        "normal"
+    }
+    .Ok(ResolvedTexture { path: tex_path, blend })
+}
+
+priv fn read_u32_be_at(data: [u8], pos: u64) -> u32 {
+    if pos + 4u64 > data.len() { return 0u32 }
+    (data[pos].to_u32() << 24u32)
+        | (data[pos + 1u64].to_u32() << 16u32)
+        | (data[pos + 2u64].to_u32() << 8u32)
+        | data[pos + 3u64].to_u32()
+}
+
+priv fn read_u16_be_at(data: [u8], pos: u64) -> u16 {
+    if pos + 2u64 > data.len() { return 0u16 }
+    (data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16()
+}
+
+priv fn precheck_tex_dims(bytes: [u8], path: str) -> Result<(u32, u32), str> {
+    if bytes.len() < 46u64 { return .Err("truncated tex header: $path") }
+    let w = try {
+        read_u32_le(bytes, 26u64)?
+    } catch {
+        ParseError { .. } => return .Err("truncated tex header: $path")
+    }
+    let h = try {
+        read_u32_le(bytes, 30u64)?
+    } catch {
+        ParseError { .. } => return .Err("truncated tex header: $path")
+    }
+    .Ok((w, h))
+}
+
+priv fn precheck_png_dims(bytes: [u8], path: str) -> Result<(u32, u32), str> {
+    if bytes.len() < 24u64 { return .Err("truncated PNG header: $path") }
+    if bytes[0] != 0x89u8 || bytes[1] != 0x50u8 || bytes[2] != 0x4Eu8 || bytes[3] != 0x47u8
+        || bytes[4] != 0x0Du8 || bytes[5] != 0x0Au8 || bytes[6] != 0x1Au8 || bytes[7] != 0x0Au8 {
+        return .Err("invalid PNG signature: $path")
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .Err("PNG missing IHDR chunk: $path")
+    }
+    let w = read_u32_be_at(bytes, 16u64)
+    let h = read_u32_be_at(bytes, 20u64)
+    .Ok((w, h))
+}
+
+priv fn precheck_jpeg_dims(bytes: [u8], path: str) -> Result<(u32, u32), str> {
+    if bytes.len() < 4u64 || bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 {
+        return .Err("invalid JPEG header: $path")
+    }
+    let pos: u64 = 2u64
+    while pos + 1u64 < bytes.len() {
+        if bytes[pos] != 0xFFu8 {
+            pos += 1u64
+            continue
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFFu8 { pos += 1u64 }
+        if pos >= bytes.len() { break }
+        let marker = bytes[pos]
+        pos += 1u64
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        if pos + 2u64 > bytes.len() { break }
+        let seg_len = read_u16_be_at(bytes, pos).to_u64()
+        if seg_len < 2u64 { break }
+        let is_sof = marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8
+        if is_sof {
+            if pos + 7u64 > bytes.len() { break }
+            let h = read_u16_be_at(bytes, pos + 3u64).to_u32()
+            let w = read_u16_be_at(bytes, pos + 5u64).to_u32()
+            return .Ok((w, h))
+        }
+        if pos + seg_len > bytes.len() { break }
+        pos += seg_len
+    }
+    .Err("JPEG SOF marker not found: $path")
+}
+
+priv fn check_tex_budget(w: u32, h: u32, total_so_far: u64, path: str) -> Result<u64, str> {
+    if w == 0u32 || h == 0u32 { return .Err("invalid texture dimensions ${w}x${h}: $path") }
+    if w > SCENE_MAX_DIM || h > SCENE_MAX_DIM {
+        return .Err("texture dimensions ${w}x${h} exceed limit $SCENE_MAX_DIM: $path")
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu > SCENE_MAX_TEX_BYTES / 4u64 / hu {
+        return .Err("texture dimensions ${w}x${h} exceed scene byte budget: $path")
+    }
+    let need = wu * hu * 4u64
+    let remaining = SCENE_MAX_TEX_BYTES - total_so_far
+    if need > remaining {
+        return .Err("scene texture budget exceeded at $path: need $need, remaining $remaining")
+    }
+    .Ok(need)
+}
+
+priv fn decode_encoded_bytes(bytes: [u8], path: str, total_so_far: u64) -> Result<(u32, u32, Vec<u8>), str> {
+    let low = ascii_lower(path)
+    let dims: (u32, u32) = (0u32, 0u32)
+    if low.ends_with(".png") {
+        dims = precheck_png_dims(bytes, path)?
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        dims = precheck_jpeg_dims(bytes, path)?
+    } else if bytes.len() >= 8u64 && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8 {
+        dims = precheck_png_dims(bytes, path)?
+    } else if bytes.len() >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        dims = precheck_jpeg_dims(bytes, path)?
+    } else {
+        return .Err("unsupported encoded scene texture format: $path")
+    }
+    let (w, h) = dims
+    let need = check_tex_budget(w, h, total_so_far, path)?
+    let img = try {
+        image.decode(bytes, image.Caps {})?
+    } catch {
+        image.Error.Malformed => return .Err("invalid encoded scene texture: $path")
+        image.Error.Unsupported => return .Err("unsupported encoded scene texture: $path")
+        image.Error.PixelLimit { .. } => return .Err("encoded scene texture exceeds pixel limit: $path")
+    }
+    if img.w != w || img.h != h {
+        return .Err("decoded scene texture dimensions mismatch: $path")
+    }
+    if img.pixels.len() != need {
+        return .Err("decoded scene texture byte size mismatch: $path")
+    }
+    let px = img.pixels.clone()
+    .Ok((w, h, px))
+}
+
+priv fn decode_scene_texture(bytes: [u8], path: str, total_so_far: u64) -> Result<(u32, u32, Vec<u8>), str> {
+    let low = ascii_lower(path)
+    if low.ends_with(".tex") {
+        let (tw, th) = precheck_tex_dims(bytes, path)?
+        let _pre = check_tex_budget(tw, th, total_so_far, path)?
+        let tex = try {
+            parse_tex(bytes)?
+        } catch {
+            ParseError { msg, .. } => return .Err("invalid tex $path: $msg")
+        }
+        let decoded = try {
+            decode_tex_primary(tex)?
+        } catch {
+            ParseError { msg, .. } => return .Err("tex decode failed $path: $msg")
+        }
+        match decoded {
+            .Rgba { width, height, pixels } => {
+                let need = check_tex_budget(width, height, total_so_far, path)?
+                if pixels.len() != need { return .Err("tex RGBA byte size mismatch: $path") }
+                .Ok((width, height, pixels))
+            }
+            .EncodedImage { bytes: enc, .. } => {
+                decode_encoded_bytes(enc.view_of(), path, total_so_far)
+            }
+            .VideoMp4 { .. } => .Err("video texture unsupported in scene layer: $path"),
+        }
+    } else if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        decode_encoded_bytes(bytes, path, total_so_far)
+    } else {
+        .Err("unsupported scene texture format: $path")
+    }
+}
+
+/// Load a 2D scene from a Wallpaper Engine `.pkg` buffer using zero-copy index reads.
+pub fn load_scene_from_pkg(pkg_bytes: [u8]) -> Result<SceneDocument, str> {
+    let idx = try {
+        parse_pkg_index(pkg_bytes)?
+    } catch {
+        PkgError { msg, .. } => return .Err("invalid scene pkg: $msg")
+    }
+    let .Some(scene_payload) = pkg_index_read(idx, pkg_bytes, "scene.json") else {
+        return .Err("scene.pkg has no scene.json")
+    }
+    let scene_text = try {
+        std.text.from_utf8_slice(scene_payload)?
+    } catch {
+        _ => return .Err("scene.json is not valid UTF-8")
+    }
+    let parsed = parse_scene_doc(scene_text)?
+    let layers: Vec<SceneLayer> = []
+    let total: u64 = 0u64
+    for obj in parsed.objects {
+        let res = resolve_pkg_object(idx, pkg_bytes, obj)?
+        if res.path.is_empty() { continue }
+        if layers.len() >= SCENE_MAX_LAYERS {
+            return .Err("scene layer count exceeds limit $SCENE_MAX_LAYERS")
+        }
+        let .Some(tex_bytes) = pkg_index_read(idx, pkg_bytes, res.path.clone()) else {
+            return .Err("scene.pkg missing texture: ${res.path}")
+        }
+        let (w, h, rgba) = decode_scene_texture(tex_bytes, res.path.clone(), total)?
+        let need = w.to_u64() * h.to_u64() * 4u64
+        total += need
+        layers.push(SceneLayer {
+            name: obj.name.clone(),
+            image_path: res.path.clone(),
+            width: w,
+            height: h,
+            rgba,
+            origin_x: obj.origin_x,
+            origin_y: obj.origin_y,
+            size_w: obj.size_w,
+            size_h: obj.size_h,
+            scale_x: obj.scale_x,
+            scale_y: obj.scale_y,
+            alpha: obj.alpha,
+            color_r: obj.color_r,
+            color_g: obj.color_g,
+            color_b: obj.color_b,
+            parallax_x: obj.parallax_x,
+            parallax_y: obj.parallax_y,
+            blend: res.blend,
+        })
+    }
+    .Ok(SceneDocument {
+        clear_r: parsed.clear_r,
+        clear_g: parsed.clear_g,
+        clear_b: parsed.clear_b,
+        ortho_w: parsed.ortho_w,
+        ortho_h: parsed.ortho_h,
+        parallax_enabled: parsed.parallax_enabled,
+        parallax_amount: parsed.parallax_amount,
+        layers,
+        total_tex_bytes: total,
+    })
+}
+
+/// Load a loose `scene.json` with referenced model/material/texture files under `base_dir`.
+priv fn load_scene_from_dir_text(scene_text: str, base_dir: str) -> Result<SceneDocument, str> needs { std.sys.Fs } {
+    let parsed = parse_scene_doc(scene_text)?
+    let layers: Vec<SceneLayer> = []
+    let total: u64 = 0u64
+    for obj in parsed.objects {
+        let res = resolve_dir_object(base_dir, obj)?
+        if res.path.is_empty() { continue }
+        if layers.len() >= SCENE_MAX_LAYERS {
+            return .Err("scene layer count exceeds limit $SCENE_MAX_LAYERS")
+        }
+        let tex_path = sanitize_scene_path(res.path)?
+        let full = if base_dir.is_empty() { tex_path.clone() } else { std.path.join(base_dir, tex_path.clone()) }
+        let tex_bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("scene texture missing or unreadable: $tex_path")
+        }
+        let (w, h, rgba) = decode_scene_texture(tex_bytes.view_of(), res.path.clone(), total)?
+        let need = w.to_u64() * h.to_u64() * 4u64
+        total += need
+        layers.push(SceneLayer {
+            name: obj.name.clone(),
+            image_path: res.path.clone(),
+            width: w,
+            height: h,
+            rgba,
+            origin_x: obj.origin_x,
+            origin_y: obj.origin_y,
+            size_w: obj.size_w,
+            size_h: obj.size_h,
+            scale_x: obj.scale_x,
+            scale_y: obj.scale_y,
+            alpha: obj.alpha,
+            color_r: obj.color_r,
+            color_g: obj.color_g,
+            color_b: obj.color_b,
+            parallax_x: obj.parallax_x,
+            parallax_y: obj.parallax_y,
+            blend: res.blend,
+        })
+    }
+    .Ok(SceneDocument {
+        clear_r: parsed.clear_r,
+        clear_g: parsed.clear_g,
+        clear_b: parsed.clear_b,
+        ortho_w: parsed.ortho_w,
+        ortho_h: parsed.ortho_h,
+        parallax_enabled: parsed.parallax_enabled,
+        parallax_amount: parsed.parallax_amount,
+        layers,
+        total_tex_bytes: total,
+    })
+}
+
+priv fn layer_file_name(index: u64) -> str {
+    if index < 10u64 { "layer_0$index.png" } else { "layer_$index.png" }
+}
+
+priv fn validate_bundle_layer_file(file: str) -> Result<str, str> {
+    for i in 0..file.len() {
+        if file.byte(i) == 0u8 { return .Err("NUL byte in scene bundle layer file") }
+    }
+    if !file.starts_with("layer_") || !file.ends_with(".png") {
+        return .Err("invalid scene bundle layer file: $file")
+    }
+    if file.len() <= 10u64 { return .Err("invalid scene bundle layer file: $file") }
+    let mid_len = file.len() - 10u64
+    for i in 0..mid_len {
+        let ch = file.byte(6u64 + i)
+        if ch < '0' || ch > '9' { return .Err("invalid scene bundle layer file: $file") }
+    }
+    .Ok(file.clone())
+}
+
+/// Serialize a scene into the `scene.bp-scene.json` v1 bundle schema.
+pub fn serialize_scene_bundle_json(scene: SceneDocument) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("v", 1u64)
+    w.key("clear")
+    w.begin_array()
+    w.f64(scene.clear_r)
+    w.f64(scene.clear_g)
+    w.f64(scene.clear_b)
+    w.end_array()
+    w.key("ortho")
+    w.begin_array()
+    w.f64(scene.ortho_w)
+    w.f64(scene.ortho_h)
+    w.end_array()
+    w.field_bool("parallax_enabled", scene.parallax_enabled)
+    w.field_f64("parallax_amount", scene.parallax_amount)
+    w.key("layers")
+    w.begin_array()
+    for i in 0..scene.layers.len() {
+        let layer = scene.layers[i]
+        w.begin_object()
+        w.field_str("file", layer_file_name(i))
+        w.field_u64("width", layer.width.to_u64())
+        w.field_u64("height", layer.height.to_u64())
+        w.key("origin")
+        w.begin_array()
+        w.f64(layer.origin_x)
+        w.f64(layer.origin_y)
+        w.end_array()
+        w.key("size")
+        w.begin_array()
+        w.f64(layer.size_w)
+        w.f64(layer.size_h)
+        w.end_array()
+        w.key("scale")
+        w.begin_array()
+        w.f64(layer.scale_x)
+        w.f64(layer.scale_y)
+        w.end_array()
+        w.field_f64("alpha", layer.alpha)
+        w.key("color")
+        w.begin_array()
+        w.f64(layer.color_r)
+        w.f64(layer.color_g)
+        w.f64(layer.color_b)
+        w.end_array()
+        w.key("parallax")
+        w.begin_array()
+        w.f64(layer.parallax_x)
+        w.f64(layer.parallax_y)
+        w.end_array()
+        w.field_str("blend", if layer.blend.is_empty() { "normal" } else { layer.blend.clone() })
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Parse and validate a `scene.bp-scene.json` v1 bundle (metadata only; pixels load separately).
+pub fn parse_scene_bundle_json(json: str) -> Result<SceneDocument, str> {
+    if json.len() > 1048576u64 { return .Err("scene bundle JSON exceeds 1 MiB") }
+    let root = parse_json_value(json, "scene.bp-scene.json")?
+    if !root.is_object() { return .Err("scene bundle root must be a JSON object") }
+
+    let version_ok = false
+    if root.get_view("v") is .Some(v) {
+        if v.as_u64() is .Some(n) && n == 1u64 { version_ok = true }
+        if v.as_f64() is .Some(f) && f == 1.0 { version_ok = true }
+    }
+    if !version_ok { return .Err("unsupported scene bundle version (expected v=1)") }
+
+    let clear_r: f64 = 0.0
+    let clear_g: f64 = 0.0
+    let clear_b: f64 = 0.0
+    if root.get_view("clear") is .Some(cv) && cv.is_array() {
+        if cv.at_view(0u64) is .Some(x) { clear_r = val_f64(x, 0.0) }
+        if cv.at_view(1u64) is .Some(x) { clear_g = val_f64(x, 0.0) }
+        if cv.at_view(2u64) is .Some(x) { clear_b = val_f64(x, 0.0) }
+    } else {
+        return .Err("scene bundle missing clear color array")
+    }
+
+    let ortho_w: f64 = 1920.0
+    let ortho_h: f64 = 1080.0
+    if root.get_view("ortho") is .Some(ov) && ov.is_array() {
+        if ov.at_view(0u64) is .Some(x) { ortho_w = val_f64(x, ortho_w) }
+        if ov.at_view(1u64) is .Some(x) { ortho_h = val_f64(x, ortho_h) }
+    } else {
+        return .Err("scene bundle missing ortho array")
+    }
+    if !(ortho_w > 0.0) || !(ortho_h > 0.0) { return .Err("scene bundle ortho dimensions must be positive") }
+
+    let parallax_enabled = true
+    if root.get_view("parallax_enabled") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            parallax_enabled = b
+        } else {
+            return .Err("scene bundle parallax_enabled must be a boolean")
+        }
+    }
+    let parallax_amount: f64 = 0.5
+    if root.get_view("parallax_amount") is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            parallax_amount = f
+        } else {
+            return .Err("scene bundle parallax_amount must be a number")
+        }
+    }
+
+    let layers: Vec<SceneLayer> = []
+    let total: u64 = 0u64
+    if root.get_view("layers") is .Some(lv) && lv.is_array() {
+        if lv.len() > SCENE_MAX_LAYERS {
+            return .Err("scene layer count ${lv.len()} exceeds limit $SCENE_MAX_LAYERS")
+        }
+        for i in 0..lv.len() {
+            let .Some(layer) = lv.at_view(i) else {
+                return .Err("scene bundle layer $i must be a JSON object")
+            }
+            if !layer.is_object() {
+                return .Err("scene bundle layer $i must be a JSON object")
+            }
+            let file = ""
+            if layer.get_view("file") is .Some(v) && v.as_str() is .Some(s) { file = s.clone() }
+            let file_ok = validate_bundle_layer_file(file)?
+            let wf: f64 = 0.0
+            let hf: f64 = 0.0
+            if layer.get_view("width") is .Some(v) { wf = val_f64(v, 0.0) }
+            if layer.get_view("height") is .Some(v) { hf = val_f64(v, 0.0) }
+            if !(wf > 0.0) || !(hf > 0.0) || wf != std.f64.floor(wf) || hf != std.f64.floor(hf) {
+                return .Err("scene bundle layer has invalid dimensions: $file_ok")
+            }
+            if wf > 4294967295.0 || hf > 4294967295.0 {
+                return .Err("scene bundle layer dimensions overflow: $file_ok")
+            }
+            let w = wf.to_u32()
+            let h = hf.to_u32()
+            let need = check_tex_budget(w, h, total, file_ok)?
+            total += need
+            let (ox, oy): (f64, f64) = if layer.get_view("origin") is .Some(v) {
+                val_pair(v, ortho_w * 0.5, ortho_h * 0.5)
+            } else {
+                (ortho_w * 0.5, ortho_h * 0.5)
+            }
+            let (size_w, size_h): (f64, f64) = if layer.get_view("size") is .Some(v) { val_pair(v, 0.0, 0.0) } else { (0.0, 0.0) }
+            let (scale_x, scale_y): (f64, f64) = if layer.get_view("scale") is .Some(v) { val_pair(v, 1.0, 1.0) } else { (1.0, 1.0) }
+            let alpha = if layer.get_view("alpha") is .Some(v) { val_f64(v, 1.0) } else { 1.0 }
+            let (color_r, color_g, color_b): (f64, f64, f64) = if layer.get_view("color") is .Some(v) {
+                val_triple(v, 1.0, 1.0, 1.0)
+            } else {
+                (1.0, 1.0, 1.0)
+            }
+            let (parallax_x, parallax_y): (f64, f64) = if layer.get_view("parallax") is .Some(v) {
+                val_pair(v, 0.0, 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+            let blend = "normal"
+            if layer.get_view("blend") is .Some(v) && v.as_str() is .Some(s) {
+                blend = normalize_blend_strict(s)?
+            }
+            layers.push(SceneLayer {
+                name: file_ok.clone(),
+                image_path: file_ok.clone(),
+                width: w,
+                height: h,
+                rgba: [],
+                origin_x: ox,
+                origin_y: oy,
+                size_w,
+                size_h,
+                scale_x,
+                scale_y,
+                alpha,
+                color_r,
+                color_g,
+                color_b,
+                parallax_x,
+                parallax_y,
+                blend,
+            })
+        }
+    } else {
+        return .Err("scene bundle missing layers array")
+    }
+
+    .Ok(SceneDocument {
+        clear_r,
+        clear_g,
+        clear_b,
+        ortho_w,
+        ortho_h,
+        parallax_enabled,
+        parallax_amount,
+        layers,
+        total_tex_bytes: total,
+    })
+}
+
+/// Write flat `layer_NN.png` files plus `scene.bp-scene.json` into `cache_dir` (0700 when created).
+pub fn export_scene_bundle(scene: SceneDocument, cache_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let dir = cache_dir.trim()
+    if dir.is_empty() { return .Err("empty scene bundle cache dir") }
+    if scene.layers.len() > SCENE_MAX_LAYERS {
+        return .Err("scene layer count exceeds limit $SCENE_MAX_LAYERS")
+    }
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to inspect scene cache dir: $dir")
+    }
+    if !exists {
+        let parent = scene_path_parent(dir)
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to create scene cache parent: $parent")
+            }
+        }
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !created {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to create scene cache dir: $dir")
+            }
+        }
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("scene cache path is not a directory: $dir")
+        }
+    }
+
+    for i in 0..scene.layers.len() {
+        let layer = scene.layers[i]
+        let file = layer_file_name(i)
+        let need = layer.width.to_u64() * layer.height.to_u64() * 4u64
+        if layer.rgba.len() != need {
+            return .Err("scene layer pixel buffer size mismatch: $file")
+        }
+        let px = layer.rgba.clone()
+        let img = image.Image { w: layer.width, h: layer.height, pixels: move px }
+        let png = try {
+            image.png_encode(img)?
+        } catch {
+            image.Error.Malformed => return .Err("failed to encode scene layer PNG: $file")
+            image.Error.Unsupported => return .Err("failed to encode scene layer PNG: $file")
+            image.Error.PixelLimit { .. } => return .Err("scene layer PNG exceeds encoder limit: $file")
+        }
+        let dest = std.path.join(dir, file.clone())
+        try {
+            std.sys.Fs.write(dest, png)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to write scene layer PNG: $file")
+        }
+    }
+    let json = serialize_scene_bundle_json(scene)
+    let json_path = std.path.join(dir, "scene.bp-scene.json")
+    try {
+        std.sys.Fs.write(json_path.clone(), std.bytes.of_str(json))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write scene bundle JSON: $json_path")
+    }
+    .Ok(json_path)
+}
+
+priv fn load_scene_bundle_from_path(path: str) -> Result<SceneDocument, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read scene bundle: $path")
+        std.Malformed { .. } => return .Err("scene bundle is not valid UTF-8: $path")
+    }
+    let scene = parse_scene_bundle_json(text)?
+    let base = scene_path_parent(path)
+    let layers: Vec<SceneLayer> = []
+    let total: u64 = 0u64
+    for i in 0..scene.layers.len() {
+        let layer = scene.layers[i]
+        let file = layer.image_path.clone()
+        let full = if base.is_empty() { file.clone() } else { std.path.join(base, file.clone()) }
+        let bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("scene bundle layer missing: $full")
+        }
+        let (w, h, rgba) = decode_scene_texture(bytes.view_of(), file.clone(), total)?
+        if w != layer.width || h != layer.height {
+            return .Err("scene bundle layer dimensions mismatch: $file")
+        }
+        total += w.to_u64() * h.to_u64() * 4u64
+        layers.push(SceneLayer {
+            name: layer.name.clone(),
+            image_path: file.clone(),
+            width: w,
+            height: h,
+            rgba,
+            origin_x: layer.origin_x,
+            origin_y: layer.origin_y,
+            size_w: layer.size_w,
+            size_h: layer.size_h,
+            scale_x: layer.scale_x,
+            scale_y: layer.scale_y,
+            alpha: layer.alpha,
+            color_r: layer.color_r,
+            color_g: layer.color_g,
+            color_b: layer.color_b,
+            parallax_x: layer.parallax_x,
+            parallax_y: layer.parallax_y,
+            blend: layer.blend.clone(),
+        })
+    }
+    scene.layers = layers
+    scene.total_tex_bytes = total
+    .Ok(scene)
+}
+
+/// Load a 2D scene from a `.pkg` file, directory, loose `scene.json`, or bundle path.
+pub fn load_scene_from_path(path: str) -> Result<SceneDocument, str> needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.is_empty() { return .Err("empty scene path") }
+    let low = ascii_lower(p)
+    if low.ends_with(".bp-scene.json") {
+        return load_scene_bundle_from_path(p)
+    }
+    if low.ends_with(".pkg") {
+        let bytes = try {
+            std.sys.Fs.read(p)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read scene pkg: $p")
+        }
+        return load_scene_from_pkg(bytes.view_of())
+    }
+    if low.ends_with(".json") {
+        let text = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read scene json: $p")
+            std.Malformed { .. } => return .Err("scene json is not valid UTF-8: $p")
+        }
+        let base = scene_path_parent(p)
+        return load_scene_from_dir_text(text, base)
+    }
+    let pkg_path = std.path.join(p, "scene.pkg")
+    let pkg_exists = try {
+        std.sys.Fs.exists(pkg_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if pkg_exists {
+        let bytes = try {
+            std.sys.Fs.read(pkg_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read scene pkg: $pkg_path")
+        }
+        return load_scene_from_pkg(bytes.view_of())
+    }
+    let json_path = std.path.join(p, "scene.json")
+    let json_exists = try {
+        std.sys.Fs.exists(json_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if json_exists {
+        let text = try {
+            std.sys.Fs.read_text(json_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read scene json: $json_path")
+            std.Malformed { .. } => return .Err("scene json is not valid UTF-8: $json_path")
+        }
+        return load_scene_from_dir_text(text, p)
+    }
+    let bundle_path = std.path.join(p, "scene.bp-scene.json")
+    let bundle_exists = try {
+        std.sys.Fs.exists(bundle_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if bundle_exists {
+        return load_scene_bundle_from_path(bundle_path)
+    }
+    .Err("scene path not found or unsupported: $p")
+}
+
+/// Deterministic CPU compositor with the shared parallax math used by Metal and D3D11.
+pub fn composite_scene_rgba_at(scene: SceneDocument, canvas_w: u32, canvas_h: u32, time_sec: f64) -> Vec<u8> {
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    if cw == 0u64 || ch == 0u64 { return [] }
+    let total = cw * ch * 4u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let cr = (std.f64.clamp(scene.clear_r, 0.0, 1.0) * 255.0).to_u8()
+    let cg = (std.f64.clamp(scene.clear_g, 0.0, 1.0) * 255.0).to_u8()
+    let cb = (std.f64.clamp(scene.clear_b, 0.0, 1.0) * 255.0).to_u8()
+    for _p in 0..(cw * ch) {
+        out.push(cr)
+        out.push(cg)
+        out.push(cb)
+        out.push(255u8)
+    }
+    let ow = if scene.ortho_w > 0.0 { scene.ortho_w } else { 1.0 }
+    let oh = if scene.ortho_h > 0.0 { scene.ortho_h } else { 1.0 }
+    let sx = cw.to_f64() / ow
+    let sy = ch.to_f64() / oh
+    let px = if scene.parallax_enabled {
+        std.f64.sin(time_sec * 0.65) * 0.035 * ow * scene.parallax_amount
+    } else {
+        0.0
+    }
+    let py = if scene.parallax_enabled {
+        std.f64.cos(time_sec * 0.45) * 0.025 * oh * scene.parallax_amount
+    } else {
+        0.0
+    }
+    for layer in scene.layers {
+        if layer.width == 0u32 || layer.height == 0u32 { continue }
+        let tw = layer.width.to_u64()
+        let th = layer.height.to_u64()
+        if layer.rgba.len() < tw * th * 4u64 { continue }
+        let base_w = if layer.size_w > 0.0 { layer.size_w } else { layer.width.to_f64() }
+        let base_h = if layer.size_h > 0.0 { layer.size_h } else { layer.height.to_f64() }
+        let qw = base_w * layer.scale_x * sx
+        let qh = base_h * layer.scale_y * sy
+        if !(qw > 0.0) || !(qh > 0.0) { continue }
+        let cx = (layer.origin_x + px * layer.parallax_x) * sx
+        let cy = (oh - (layer.origin_y + py * layer.parallax_y)) * sy
+        let x0 = cx - qw * 0.5
+        let y0 = cy - qh * 0.5
+        let x1 = cx + qw * 0.5
+        let y1 = cy + qh * 0.5
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= cw.to_f64() || y0 >= ch.to_f64() { continue }
+        let ix0: u64 = 0u64
+        if x0 > 0.0 {
+            let f = std.f64.floor(x0)
+            if f >= cw.to_f64() { ix0 = cw } else { ix0 = f.to_u64() }
+        }
+        let iy0: u64 = 0u64
+        if y0 > 0.0 {
+            let f = std.f64.floor(y0)
+            if f >= ch.to_f64() { iy0 = ch } else { iy0 = f.to_u64() }
+        }
+        let ix1: u64 = 0u64
+        if x1 > 0.0 {
+            let f = std.f64.ceil(x1)
+            if f >= cw.to_f64() { ix1 = cw } else if f > 0.0 { ix1 = f.to_u64() }
+        }
+        let iy1: u64 = 0u64
+        if y1 > 0.0 {
+            let f = std.f64.ceil(y1)
+            if f >= ch.to_f64() { iy1 = ch } else if f > 0.0 { iy1 = f.to_u64() }
+        }
+        let additive = layer.blend == "additive"
+        for y in iy0..iy1 {
+            let fy = y.to_f64() + 0.5
+            if fy < y0 || fy >= y1 { continue }
+            let v = (fy - y0) / qh
+            let syi = (v * th.to_f64()).to_u64()
+            if syi >= th { syi = th - 1u64 }
+            for x in ix0..ix1 {
+                let fx = x.to_f64() + 0.5
+                if fx < x0 || fx >= x1 { continue }
+                let u = (fx - x0) / qw
+                let sxi = (u * tw.to_f64()).to_u64()
+                if sxi >= tw { sxi = tw - 1u64 }
+                let soff = (syi * tw + sxi) * 4u64
+                let tr = layer.rgba[soff].to_f64() / 255.0 * layer.color_r
+                let tg = layer.rgba[soff + 1u64].to_f64() / 255.0 * layer.color_g
+                let tb = layer.rgba[soff + 2u64].to_f64() / 255.0 * layer.color_b
+                let sa = layer.rgba[soff + 3u64].to_f64() / 255.0 * layer.alpha
+                if sa <= 0.0 { continue }
+                let doff = (y * cw + x) * 4u64
+                let dr = out[doff].to_f64() / 255.0
+                let dg = out[doff + 1u64].to_f64() / 255.0
+                let db = out[doff + 2u64].to_f64() / 255.0
+                let nr: f64 = 0.0
+                let ng: f64 = 0.0
+                let nb: f64 = 0.0
+                if additive {
+                    nr = dr + tr * sa
+                    ng = dg + tg * sa
+                    nb = db + tb * sa
+                } else {
+                    let sa_c = std.f64.clamp(sa, 0.0, 1.0)
+                    let inv = 1.0 - sa_c
+                    nr = tr * sa_c + dr * inv
+                    ng = tg * sa_c + dg * inv
+                    nb = tb * sa_c + db * inv
+                }
+                out[doff] = (std.f64.clamp(nr, 0.0, 1.0) * 255.0).to_u8()
+                out[doff + 1u64] = (std.f64.clamp(ng, 0.0, 1.0) * 255.0).to_u8()
+                out[doff + 2u64] = (std.f64.clamp(nb, 0.0, 1.0) * 255.0).to_u8()
+                out[doff + 3u64] = 255u8
+            }
+        }
+    }
+    out
+}

@@ -1,7 +1,7 @@
 namespace bloodpaper.core
 
 /// Bloodpaper version string.
-pub fn version() -> str { "0.1.5" }
+pub fn version() -> str { "0.2.0" }
 
 /// Error kind for binary parsing failures in `.pkg` and `.tex` files.
 @derive(Eq, Show)

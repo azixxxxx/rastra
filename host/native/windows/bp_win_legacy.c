@@ -1,4 +1,5 @@
 #include "bp_win_internal.h"
+#include "bp_win_web.c"
 
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +127,26 @@ BpErr bp_host_run_rgba_image(const uint8_t *rgba, size_t rgba_len, int32_t width
 
 BpErr bp_host_run_web(const char *url, const char *props, int32_t monitor_idx,
     int32_t pause_fs, int32_t pause_bat, int32_t duration_sec) {
-    (void)url; (void)props; (void)monitor_idx; (void)pause_fs; (void)pause_bat; (void)duration_sec;
-    return BP_ERR_UNSUPPORTED;
+    if (!url || !*url) return BP_ERR_INVALID_ARG;
+    BpWinDisplay display = {0}; bool com_init = false; DPI_AWARENESS_CONTEXT prev_dpi = NULL;
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, BP_SCALE_FILL, &display, &com_init, &prev_dpi);
+    if (err != BP_OK) return err;
+    err = bp_win_web_attach(&display, url, props ? props : "{}", &display.web);
+    if (err == BP_OK) {
+        uint64_t start = bp_win_now_us(); MSG msg;
+        while (duration_sec <= 0 || bp_win_now_us() - start < (uint64_t)duration_sec * 1000000ULL) {
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) goto done;
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+            }
+            bool paused = (pause_fs && bp_host_is_fullscreen_active()) ||
+                (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
+            (void)bp_win_web_update(display.web, props ? props : "{}", paused);
+            Sleep(16);
+        }
+    }
+done:
+    bp_win_display_destroy(&display);
+    if (com_init) CoUninitialize(); if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
+    return err;
 }

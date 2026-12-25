@@ -52,6 +52,7 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 @class BpMediaRenderer;
 @class BpMediaTarget;
 @class BpMacFxState;
+@class BpMacScene;
 @class BpIpcServer;
 
 // Persistent daemon state owned exclusively on [DAEMON-MAIN-THREAD].
@@ -140,6 +141,22 @@ void bp_mac_fx_encode(
 );
 void bp_mac_fx_teardown(BpMacFxState *fx);
 
+// bp_mac_scene.m
+BpMediaRenderer *bp_mac_scene_attach(
+    NSArray<BpWallpaperWindow *> *windows, NSString *path, BpMacFxState *fx, BpErr *out_err
+);
+BpErr bp_mac_scene_render_png(
+    NSString *path, int32_t width, int32_t height, float time_sec, BpMacFxState *fx, const char *out_path
+);
+void bp_mac_scene_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx);
+
+// bp_mac_web.m
+BpMediaRenderer *bp_mac_web_attach(
+    NSArray<BpWallpaperWindow *> *windows, NSString *url_or_path, NSString *props_json, BpErr *out_err
+);
+void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props_json);
+void bp_mac_web_set_paused(WKWebView *web, bool paused);
+
 // bp_mac_media.m
 @interface BpMediaTarget : NSObject
 @property (nonatomic, copy) NSString *displayId;
@@ -148,6 +165,7 @@ void bp_mac_fx_teardown(BpMacFxState *fx);
 @property (nonatomic, strong) AVPlayerLooper *looper;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) id<WKNavigationDelegate, WKUIDelegate> webDelegate;
 @property (nonatomic, strong) CALayer *imageLayer;
 @property (nonatomic, strong) NSTimer *displayLink;
 @property (nonatomic, strong) CAMetalLayer *metalLayer;

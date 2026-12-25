@@ -1,0 +1,192 @@
+namespace bloodpaper.core
+
+/// Maximum accepted Web props JSON payload size (64 KiB).
+pub const WEB_MAX_PROPS_BYTES: u64 = 65536u64
+
+/// Validate Web props JSON: must be a JSON object, <= 64 KiB, and free of NUL bytes.
+pub fn sanitize_web_props_json(raw: str) -> Result<str, str> {
+    if raw.len() > WEB_MAX_PROPS_BYTES {
+        return .Err("web props exceed $WEB_MAX_PROPS_BYTES bytes")
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 { return .Err("NUL byte rejected in web props JSON") }
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("empty web props JSON") }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid web props JSON")
+    }
+    if !parsed.is_object() { return .Err("web props JSON must be an object") }
+    .Ok(trimmed.clone())
+}
+
+/// Escape a JSON payload for safe embedding inside a single-quoted JS string literal.
+pub fn escape_json_for_js_string(json: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(json.len() + 32u64)
+    let hex = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < json.len() {
+        let c = json.byte(i)
+        if c == 0xE2u8 && i + 2u64 < json.len() && json.byte(i + 1u64) == 0x80u8 {
+            let c3 = json.byte(i + 2u64)
+            if c3 == 0xA8u8 {
+                b.push_str("\\u2028")
+                i += 3u64
+                continue
+            }
+            if c3 == 0xA9u8 {
+                b.push_str("\\u2029")
+                i += 3u64
+                continue
+            }
+        }
+        if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\'' {
+            b.push_str("\\'")
+        } else if c == '"' {
+            b.push_str("\\\"")
+        } else if c == 0x0Au8 {
+            b.push_str("\\n")
+        } else if c == 0x0Du8 {
+            b.push_str("\\r")
+        } else if c == 0x09u8 {
+            b.push_str("\\t")
+        } else if c == '<' {
+            b.push_str("\\u003c")
+        } else if c == '>' {
+            b.push_str("\\u003e")
+        } else if c == '&' {
+            b.push_str("\\u0026")
+        } else if c < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte((c >> 4u8).to_u64()))
+            b.push_byte(hex.byte((c & 0x0Fu8).to_u64()))
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn is_windows_drive_path(t: str) -> bool {
+    if t.len() < 3u64 { return false }
+    let d = t.byte(0u64)
+    let is_alpha = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+    if !is_alpha || t.byte(1u64) != ':' { return false }
+    t.byte(2u64) == '\\' || t.byte(2u64) == '/'
+}
+
+priv fn validate_https_target(t: str) -> Result<str, str> {
+    if t.len() <= 8u64 { return .Err("https web target is missing a host") }
+    let end = t.len()
+    let i: u64 = 8u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            break
+        }
+        if c == '@' || c == '\\' || c == ' ' || c == '\t' {
+            return .Err("invalid https web target authority")
+        }
+        i += 1u64
+    }
+    if end <= 8u64 { return .Err("https web target is missing a host") }
+    let authority = t[8u64..end].clone()
+    let host = authority.clone()
+    for j in 0..authority.len() {
+        if authority.byte(j) == ':' {
+            host = authority[0..j].clone()
+            break
+        }
+    }
+    if host.is_empty() { return .Err("https web target is missing a host") }
+    .Ok(t.clone())
+}
+
+priv fn validate_local_http_target(t: str) -> Result<str, str> {
+    let rest = ascii_lower(t[7u64..t.len()].clone())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+        if b == '@' || b == '\\' || b == ' ' || b == '\t' {
+            return .Err("unsafe character in local http web target")
+        }
+    }
+    let auth = rest[0u64..end].clone()
+    let prefixes: [str; 2] = ["localhost", "127.0.0.1"]
+    for p in prefixes {
+        if auth == p { return .Ok(t.clone()) }
+        if auth.starts_with(p.clone()) && auth.len() > p.len() && auth.byte(p.len()) == ':' {
+            let port_str = auth[(p.len() + 1u64)..auth.len()].clone()
+            if port_str.is_empty() || port_str.len() > 5u64 {
+                return .Err("invalid port in local http web target")
+            }
+            let pv: u64 = 0u64
+            for k in 0..port_str.len() {
+                let d = port_str.byte(k)
+                if d < '0' || d > '9' { return .Err("invalid port in local http web target") }
+                pv = pv * 10u64 + (d - '0').to_u64()
+            }
+            if pv < 1u64 || pv > 65535u64 { return .Err("invalid port in local http web target") }
+            return .Ok(t.clone())
+        }
+    }
+    .Err("non-local http web target rejected")
+}
+
+/// Validate a Web wallpaper target: local `.html`/`.htm`, `https://`, or local http.
+pub fn validate_web_target(target: str) -> Result<str, str> {
+    if has_control_chars(target) { return .Err("control character rejected in web target") }
+    let t = target.trim()
+    if t.is_empty() { return .Err("empty web target") }
+    let low = ascii_lower(t)
+    if low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("vbscript:")
+        || low.starts_with("blob:") || low.starts_with("file:") {
+        return .Err("unsafe web target scheme rejected")
+    }
+    if low.starts_with("https://") {
+        return validate_https_target(t)
+    }
+    if low.starts_with("http://") {
+        return validate_local_http_target(t)
+    }
+    if low.starts_with("//") || low.starts_with("\\") {
+        return .Err("protocol-relative, UNC, or rooted-backslash web target rejected")
+    }
+    if low.ends_with(".html") || low.ends_with(".htm") {
+        if t.contains("://") { return .Err("scheme-like local web target rejected") }
+        if t.contains(":") && !is_windows_drive_path(t) {
+            return .Err("scheme-like local web target rejected")
+        }
+        return .Ok(t.clone())
+    }
+    .Err("unsupported web target: $t")
+}
+
+/// Build the JS snippet injecting sanitized Web props as `window.__BP_PROPS__`.
+pub fn build_web_props_js(sanitized_props_json: str) -> str {
+    let trimmed = sanitized_props_json.trim()
+    let json = if trimmed.is_empty() { "{}" } else { trimmed.clone() }
+    let escaped = escape_json_for_js_string(json)
+    "window.__BP_PROPS__ = JSON.parse('$escaped'); window.__BLOODPAPER_PROPS__ = window.__BP_PROPS__; window.__bpProps = window.__BP_PROPS__;"
+}
+
+/// Build the JS snippet setting the shared Web pause flag.
+pub fn build_web_pause_js(paused: bool) -> str {
+    let flag = if paused { "true" } else { "false" }
+    "window.__BP_PAUSED__ = $flag; window.__BLOODPAPER_PAUSED__ = $flag;"
+}

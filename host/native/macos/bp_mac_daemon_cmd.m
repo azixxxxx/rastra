@@ -17,7 +17,6 @@ static NSData *bp_mac_json_err(id req_id, BpErr err, NSString *msg) {
     return [NSJSONSerialization dataWithJSONObject:env options:0 error:NULL]
         ?: [NSData dataWithBytes:"{\"v\":1,\"id\":0,\"ok\":false}" length:25];
 }
-
 static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
     if (out_valid) *out_valid = YES;
     if (!obj || obj == [NSNull null]) return nil;
@@ -47,7 +46,6 @@ static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
     }
     return out;
 }
-
 static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString **out_source, NSData **out_params) {
     if (out_source) *out_source = nil;
     if (out_params) *out_params = nil;
@@ -69,7 +67,6 @@ static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString *
     if (out_params) *out_params = packed;
     return BP_OK;
 }
-
 static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *params) {
     if (!source && !params) return BP_OK;
     BOOL hadFx = state.fxState != nil;
@@ -90,6 +87,7 @@ static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *pa
         if (err != BP_OK) return err;
     }
     if (state.metalRenderer) bp_mac_metal_set_fx_state(state.metalRenderer, fx);
+    if (state.mediaRenderer && state.mode == BP_MODE_SCENE) bp_mac_scene_set_fx(state.mediaRenderer, fx);
     if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
         state.fxState = fx;
         if (source) state.activeFxMsl = source;
@@ -102,20 +100,21 @@ static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *pa
         }
         return applyErr;
     }
-    if (state.mediaRenderer) bp_mac_media_set_fx(state.mediaRenderer, fx);
+    if (state.mediaRenderer) {
+        if (state.mode == BP_MODE_SCENE) bp_mac_scene_set_fx(state.mediaRenderer, fx);
+        else bp_mac_media_set_fx(state.mediaRenderer, fx);
+    }
     state.fxState = fx;
     if (source) state.activeFxMsl = source;
     if (params) state.activeFxParams = params;
     return BP_OK;
 }
-
 static int32_t bp_mac_parse_scale_mode(NSString *s) {
     NSString *low = [s.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     if ([low isEqualToString:@"fit"]) return BP_SCALE_FIT;
     if ([low isEqualToString:@"stretch"]) return BP_SCALE_STRETCH;
     return BP_SCALE_FILL;
 }
-
 static NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId) {
     uint64_t upMs = (bp_mac_monotonic_ns() - state.startTimeNs) / 1000000ULL;
     NSMutableArray *mons = [NSMutableArray array];
@@ -147,7 +146,6 @@ static NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId) {
         @"monitors": mons,
     });
 }
-
 static NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId) {
     uint64_t frames = 0;
     uint32_t gpuUs = 0;
@@ -163,9 +161,13 @@ static NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId) {
         @"last_switch_ms": @(state.lastSwitchMs),
     });
 }
-
-static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
-    NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
+static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {    NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
+    id requestedMode = req[@"mode"];
+    BOOL sceneRequested = ([requestedMode isKindOfClass:[NSString class]] && [requestedMode isEqualToString:@"scene"])
+        || ([requestedMode isKindOfClass:[NSNumber class]] && [requestedMode intValue] == BP_MODE_SCENE);
+    if (sceneRequested && ![target.lowercaseString hasSuffix:@".bp-scene.json"]) {
+        return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"scene mode requires a .bp-scene.json target");
+    }
     NSString *msl = [req[@"msl"] isKindOfClass:[NSString class]] ? req[@"msl"] : nil;
     if (target.length == 0 && msl.length == 0) {
         return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"apply requires target or msl");
@@ -183,7 +185,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     BpErr fxErr = bp_mac_parse_fx_request(req, nil, &fxSource, &fxParams);
     if (fxErr != BP_OK) return bp_mac_json_err(reqId, fxErr, @"invalid fx_msl, packed_fx, or fx object");
     if (fxSource && fxSource.length == 0) fxSource = nil;
-
     NSString *prevTarget = state.activeTarget;
     NSString *prevMsl = state.activeMsl;
     NSData *prevParams = state.activeParams;
@@ -199,7 +200,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     BOOL prevMuted = state.muted;
     BOOL prevPauseFs = state.pauseFs;
     BOOL prevPauseBat = state.pauseBat;
-
     state.activeTarget = target;
     state.activeMsl = msl;
     state.activeParams = paramsData;
@@ -221,7 +221,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         NSData *pd = [NSJSONSerialization dataWithJSONObject:props options:0 error:NULL];
         state.activeWebProps = pd ? [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding] : @"{}";
     }
-
     BpErr err = bp_mac_daemon_apply_current(state);
     if (err != BP_OK) {
         state.activeTarget = prevTarget;
@@ -251,7 +250,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         @"switch_ms": @(state.lastSwitchMs),
     });
 }
-
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
     NSData *packed = nil;
     if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
@@ -271,6 +269,15 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
         state.activeParams = packed;
         packedLen = packed.length;
         if (state.metalRenderer) bp_mac_metal_update_params(state.metalRenderer, packed);
+    }
+    if ([req[@"params"] isKindOfClass:[NSString class]]) {
+        NSString *props = req[@"params"];
+        if ([props lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536u) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props exceed 65536 bytes");
+        NSData *pd = [props dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:NULL] : nil;
+        if (![parsed isKindOfClass:[NSDictionary class]]) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"web props must be a JSON object");
+        state.activeWebProps = props;
+        if (state.mediaRenderer && state.mode == BP_MODE_WEB) bp_mac_media_set_web_props(state.mediaRenderer, props);
     }
     if ([req[@"params"] isKindOfClass:[NSDictionary class]]) {
         state.activeParamsMap = req[@"params"];
@@ -299,7 +306,6 @@ static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id
     bp_mac_daemon_refresh_pause(state);
     return bp_mac_json_ok(reqId, @{ @"updated": @YES, @"packed_bytes": @(packedLen) });
 }
-
 NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
     if (!state || !line_data || line_data.length == 0) {
         return bp_mac_json_err(@0, BP_ERR_INVALID_ARG, @"empty request");
@@ -315,7 +321,6 @@ NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
         return bp_mac_json_err(reqId, BP_ERR_UNSUPPORTED, @"unsupported protocol version (expected v=1)");
     }
     NSString *cmd = [req[@"cmd"] isKindOfClass:[NSString class]] ? req[@"cmd"] : @"";
-
     if ([cmd isEqualToString:@"status"]) return bp_mac_cmd_status(state, reqId);
     if ([cmd isEqualToString:@"metrics"]) return bp_mac_cmd_metrics(state, reqId);
     if ([cmd isEqualToString:@"apply"]) return bp_mac_cmd_apply(state, req, reqId);

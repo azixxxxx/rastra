@@ -18,6 +18,8 @@ Package {
                 "native/macos/bp_mac_fx.m",
                 "native/macos/bp_mac_media.m",
                 "native/macos/bp_mac_media_fx.m",
+                "native/macos/bp_mac_scene.m",
+                "native/macos/bp_mac_web.m",
                 "native/macos/bp_mac_legacy.m",
                 "native/macos/bp_mac_daemon.m",
                 "native/macos/bp_mac_daemon_cmd.m",

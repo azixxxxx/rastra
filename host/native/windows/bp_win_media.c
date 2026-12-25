@@ -175,7 +175,10 @@ BpErr bp_win_media_update_layout(BpWinMediaRenderer *r, int32_t scale_mode) {
 
 void bp_win_media_on_tick(BpWinMediaRenderer *r) {
     if (!r) return;
-    if (InterlockedExchange(&r->layout_dirty, 0) != 0) bp_win_media_update_layout(r, r->scale_mode);
+    if (InterlockedExchange(&r->layout_dirty, 0) != 0) {
+        r->video_w = 0; r->video_h = 0; r->last_draw_us = 0;
+        bp_win_media_update_layout(r, r->scale_mode);
+    }
 }
 
 bool bp_win_media_frame_server(const BpWinMediaRenderer *r) {
@@ -188,7 +191,8 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
     BpErr err = bp_media_check_device(r->display);
     if (err != BP_OK) return err;
     if (InterlockedCompareExchange(&r->failed, 0, 0)) return BP_ERR_INTERNAL;
-    if (!r->frame_server || !r->display->fx || !bp_win_fx_is_active(r->display->fx)) return BP_OK;
+    if (!r->frame_server) return BP_OK;
+    bool fx_active = r->display->fx && bp_win_fx_is_active(r->display->fx);
     DWORD vw = 0, vh = 0;
     HRESULT hr = IMFMediaEngineEx_GetNativeVideoSize(r->engine, &vw, &vh);
     if (FAILED(hr) || !vw || !vh) return BP_OK;
@@ -196,6 +200,7 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
     UINT th = r->display->height ? r->display->height : (UINT)vh;
     ID3D11Device *dev = r->display->device;
     if (!r->video_tex || r->video_w != tw || r->video_h != th) {
+        r->last_draw_us = 0;
         if (r->video_srv) { ID3D11ShaderResourceView_Release(r->video_srv); r->video_srv = NULL; }
         if (r->video_tex) { ID3D11Texture2D_Release(r->video_tex); r->video_tex = NULL; }
         D3D11_TEXTURE2D_DESC td = { tw, th, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0 };
@@ -222,7 +227,8 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
         hr = IMFMediaEngineEx_TransferVideoFrame(r->engine, (IUnknown *)r->video_tex, &src_rect, &dst_rect, &border);
         if (FAILED(hr)) return bp_media_hr(hr);
         r->last_draw_us = 1;
-    } else if (!r->last_draw_us || !bp_win_fx_has_grain(r->display->fx)) {
+        if (!fx_active) return BP_OK;
+    } else if (!r->last_draw_us || !fx_active || !bp_win_fx_has_grain(r->display->fx)) {
         return BP_OK;
     }
     err = bp_win_fx_draw(r->display, r->video_srv, time_sec);

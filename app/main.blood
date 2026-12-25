@@ -74,6 +74,7 @@ pub struct PlayArgs {
     pub pause_fs: bool = true
     pub pause_bat: bool = true
     pub duration_sec: i32 = 0
+    pub fx_mode: str = "none"
     pub daemon: bool = false
     pub socket_path: str = ""
 }
@@ -172,9 +173,12 @@ pub enum CliCmd {
     Gui
     Version
     Help
+    Doctor
     Shaders
     Monitors
     Scan { dir: str }
+    Catalog { json: bool }
+    Import { dir: str }
     Inspect { path: str }
     Unpack { pkg_path: str, out_dir: str, decode_tex: bool }
     Daemon { args: DaemonArgs }
@@ -321,6 +325,9 @@ priv fn parse_play_args(args: Vec<str>, start: u64) -> CliCmd {
         } else if flag == "--no-pause-battery" {
             pa.pause_bat = false
             i += 1u64
+        } else if flag == "--fx" && i + 1u64 < args.len() {
+            pa.fx_mode = args[i + 1u64].clone()
+            i += 2u64
         } else if flag == "--daemon" {
             pa.daemon = true
             i += 1u64
@@ -392,6 +399,9 @@ priv fn parse_fx_ipc_args(args: Vec<str>, start: u64, cmd: str) -> CliCmd {
         if start >= args.len() { return .Error { msg: "usage: bloodpaper apply <target> [--fx <mode>] [--socket <path>]" } }
         fa.target = args[start].clone()
         i = start + 1u64
+    } else if start < args.len() && !args[start].starts_with("--") {
+        fa.target = args[start].clone()
+        i = start + 1u64
     }
     while i < args.len() {
         let flag = args[i]
@@ -435,6 +445,9 @@ priv fn parse_fx_ipc_args(args: Vec<str>, start: u64, cmd: str) -> CliCmd {
 /// Parse user command-line arguments (note: `args[0]` is the first user arg in Blood).
 pub fn parse_cli(args: Vec<str>) -> CliCmd {
     if args.is_empty() { return .Gui }
+    if bloodpaper.core.classify_file_ext(args[0]) is .Some(_) || args[0].ends_with(".bp-scene.json") || args[0].ends_with("scene.json") {
+        return parse_play_args(args, 0u64)
+    }
     let cmd = args[0]
     match cmd {
         "gui" => .Gui
@@ -443,6 +456,7 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
         "version" => .Version
         "-v" => .Version
         "help" => .Help
+        "doctor" => .Doctor
         "-h" => .Help
         "--help" => .Help
         "shaders" => .Shaders
@@ -465,6 +479,11 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
         }
         "pause" => parse_pause_args(args, 1u64)
         "scan" => .Scan { dir: if args.len() >= 2u64 { args[1].clone() } else { "" } }
+        "catalog" => .Catalog { json: args.len() >= 2u64 && args[1] == "--json" }
+        "import" => {
+            if args.len() < 2u64 { .Error { msg: "usage: bloodpaper import <dir>" } }
+            else { .Import { dir: args[1].clone() } }
+        }
         "inspect" => {
             if args.len() < 2u64 { .Error { msg: "usage: bloodpaper inspect <path>" } }
             else { .Inspect { path: args[1].clone() } }
@@ -619,6 +638,60 @@ priv fn match_builtin_shader_id(target: str) -> str {
     ""
 }
 
+priv fn is_scene_target(target: str) -> bool {
+    let low = bloodpaper.core.ascii_lower(target)
+    low.ends_with(".pkg") || low == "scene.json" || low.ends_with("/scene.json") || low.ends_with("\\scene.json") || low.ends_with(".bp-scene.json")
+}
+
+@overflow(wrap)
+priv fn scene_cache_key(target: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..target.len() {
+        h = h ^ target.byte(i).to_u64()
+        h = h * 1099511628211u64
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _k in 0..16u64 {
+        out.push_byte(hex.byte((h >> shift) & 15u64))
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn is_abs_target_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\')
+}
+
+priv fn prepare_scene_target(target: str) -> Result<str, bloodpaper.core.IpcError> needs { std.sys.Fs, std.sys.Env } {
+    let low = bloodpaper.core.ascii_lower(target)
+    if low.ends_with(".bp-scene.json") && is_abs_target_path(target) {
+        let text = try { std.sys.Fs.read_text(target)? } catch {
+            std.sys.IoError { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_IO", msg: "failed to read scene bundle" })
+            std.Malformed { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid scene bundle UTF-8" })
+        }
+        if bloodpaper.core.parse_scene_bundle_json(text) is .Err { return .Err(bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid scene bundle" }) }
+        return .Ok(target.clone())
+    }
+    let doc = match bloodpaper.core.load_scene_from_path(target) {
+        .Ok(doc) => doc
+        .Err { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "failed to load scene" })
+    }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let base = if std.os.target_os() == 1u8 { std.path.join(home, "Library/Caches/Bloodpaper/scenes") }
+        else if std.os.target_os() == 2u8 { std.path.join(local, "Bloodpaper/scenes") }
+        else { std.path.join(home, ".cache/bloodpaper/scenes") }
+    let dir = std.path.join(base, scene_cache_key(target))
+    let path = match bloodpaper.core.export_scene_bundle(doc, dir) {
+        .Ok(path) => path
+        .Err { .. } => return .Err(bloodpaper.core.IpcError { code: "BP_ERR_IO", msg: "failed to export scene bundle" })
+    }
+    .Ok(path)
+}
+
 /// Build an `apply` IPC request, pre-compiling WGSL -> MSL + packed uniform defaults on the client
 /// because the native daemon does not embed Blood's WGSL compiler.
 priv fn prepare_apply_request(
@@ -632,7 +705,7 @@ priv fn prepare_apply_request(
     muted: bool,
     pause_fs: bool,
     pause_bat: bool,
-) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } fails { bloodpaper.core.IpcError } {
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs, std.sys.Env } fails { bloodpaper.core.IpcError } {
     let target = resolve_project_entry(raw_target)
     let clamped_rs = clamp_render_scale(render_scale)
     let disp = if display_id.is_empty() { "all" } else { display_id.clone() }
@@ -651,6 +724,21 @@ priv fn prepare_apply_request(
         pause_bat,
     }
     let os_tag = std.os.target_os()
+    if is_scene_target(target) {
+        let scene_path = match prepare_scene_target(target) {
+            .Ok(path) => path
+            .Err(e) => fail bloodpaper.core.IpcError { code: e.code, msg: e.msg }
+        }
+        req.target = scene_path
+        req.mode = "scene"
+        return req
+    }
+    if bloodpaper.core.ascii_lower(target).ends_with(".html") || bloodpaper.core.ascii_lower(target).ends_with(".htm") || bloodpaper.core.ascii_lower(target).starts_with("https://") || bloodpaper.core.ascii_lower(target).starts_with("http://") {
+        let valid = bloodpaper.core.validate_web_target(target)
+        if valid is .Err { fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid web target" } }
+    } else if target.contains(":") && !target.starts_with("shader:") && !(std.sys.Fs.exists(target) ?? false) {
+        fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid web target" }
+    }
     let shader_id = match_builtin_shader_id(target)
     if !shader_id.is_empty() {
         let payload = try {
@@ -826,10 +914,13 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper daemon [--foreground] [--socket <path>] [--duration SEC]\n")
     print_out("  bloodpaper shaders\n")
     print_out("  bloodpaper monitors\n")
+    print_out("  bloodpaper doctor\n")
     print_out("  bloodpaper scan [dir]\n")
+    print_out("  bloodpaper catalog [--json]\n")
+    print_out("  bloodpaper import <dir>\n")
     print_out("  bloodpaper inspect <path>\n")
     print_out("  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]\n")
-    print_out("  bloodpaper play <target> [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]\n")
+    print_out("  bloodpaper play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]\n")
     print_out("  bloodpaper set|update-params [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
     print_out("  bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
     print_out("    render-scale default: 0.75\n")
@@ -839,6 +930,20 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper pause on|off [--socket <path>]\n")
     print_out("  bloodpaper smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]\n")
     print_out("  bloodpaper --version | help\n")
+}
+
+priv fn cmd_doctor() -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHost } {
+    let caps = bloodpaper.host.WallpaperHost.host_caps()
+    print_out("Bloodpaper ${bloodpaper.core.version()} host capabilities\n")
+    print_out("caps=$caps\n")
+    print_out("BP_CAP_LIVE_SHADERS=${if has_cap(caps, BP_CAP_LIVE_SHADERS) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_VIDEO_LOOP=${if has_cap(caps, BP_CAP_VIDEO_LOOP) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_WEBVIEW=${if has_cap(caps, BP_CAP_WEBVIEW) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_GPU_COMPOSITOR=${if has_cap(caps, BP_CAP_GPU_COMPOSITOR) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_DISPLAY_LINK=${if has_cap(caps, BP_CAP_DISPLAY_LINK) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_IPC_NATIVE=${if has_cap(caps, BP_CAP_IPC_NATIVE) { 1u8 } else { 0u8 }}\n")
+    print_out("BP_CAP_OFFSCREEN_GPU=${if has_cap(caps, BP_CAP_OFFSCREEN_GPU) { 1u8 } else { 0u8 }}\n")
+    0u8
 }
 
 priv fn cmd_shaders() -> u8 needs { std.sys.Stdio } {
@@ -861,14 +966,45 @@ priv fn cmd_monitors() -> u8 needs { std.sys.Stdio, bloodpaper.host.WallpaperHos
     0u8
 }
 
+priv fn cmd_catalog(as_json: bool) -> u8 needs { std.sys.Stdio } {
+    let entries = bloodpaper.core.builtin_open_catalog()
+    if as_json {
+        print_out("${std.json.encode<Vec<bloodpaper.core.CatalogEntry>>(entries)}\n")
+    } else {
+        print_out("${bloodpaper.core.format_catalog_table(entries)}\n")
+    }
+    0u8
+}
+
+priv fn cmd_import(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let stat = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(dir)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+    let .Some(meta) = stat else { print_err("import directory not found: $dir"); return 1u8 }
+    if !(meta.kind is std.sys.FileKind.Dir) { print_err("import path must be a directory: $dir"); return 1u8 }
+    let items = bloodpaper.core.scan_directory(dir)
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
+    let cfg = bloodpaper.core.load_config(path)
+    let added = !cfg.custom_dirs.contains(dir.clone())
+    if added { cfg.custom_dirs.push(dir.clone()) }
+    let saved = try { bloodpaper.core.save_config(path, cfg)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { print_err("failed to persist imported directory"); return 1u8 }
+    print_out("Imported ${items.len()} wallpaper(s) from $dir; custom_dirs ${if added { "updated" } else { "already contained path" }}.\n")
+    0u8
+}
+
 priv fn cmd_scan(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let roots: Vec<str> = []
     if !dir.is_empty() {
         roots.push(dir.clone())
     } else {
         let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
-        let defaults = bloodpaper.core.discover_workshop_roots(std.os.target_os(), home)
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let os_tag = std.os.target_os()
+        let defaults = bloodpaper.core.discover_workshop_roots(os_tag, home)
         roots.append_move(move defaults)
+        let cfg = bloodpaper.core.load_config(bloodpaper.core.config_path_for(os_tag, home, appdata))
+        for d in cfg.custom_dirs { if !roots.contains(d.clone()) { roots.push(d.clone()) } }
     }
     let total: u64 = 0u64
     for r in roots {
@@ -1029,8 +1165,39 @@ priv fn render_smoke_pixels(sa: SmokeRenderArgs, pixels: [u8], width: u32, heigh
     0u8
 }
 
-priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost } {
+priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost } {
     let low = bloodpaper.core.ascii_lower(sa.shader_id)
+    if is_scene_target(sa.shader_id) {
+        if sa.force_cpu {
+            let doc = match bloodpaper.core.load_scene_from_path(sa.shader_id) {
+                .Ok(doc) => doc
+                .Err(e) => { print_err("scene load failed: $e"); return 1u8 }
+            }
+            if sa.width == 0u64 || sa.height == 0u64 || sa.width > 16384u64 || sa.height > 16384u64 { return 1u8 }
+            let pixels = bloodpaper.core.composite_scene_rgba_at(doc, sa.width.to_u32(), sa.height.to_u32(), sa.time_sec.to_f64())
+            let rc = render_smoke_pixels(sa, pixels.view_of(), sa.width.to_u32(), sa.height.to_u32())
+            if rc == 0u8 { print_out("Rendered scene via CPU FX=${sa.fx_mode} -> ${sa.out_path}\n") }
+            return rc
+        }
+        let scene_path = match prepare_scene_target(sa.shader_id) {
+            .Ok(path) => path
+            .Err(e) => { print_err("${e.code}: ${e.msg}"); return 1u8 }
+        }
+        let fx_active = smoke_fx_enabled(sa)
+        // Existing ABI overload: packed FxParams followed by FX source, consumed directly by Metal.
+        let gpu_params: Vec<u8> = []
+        if fx_active {
+            let cfg = build_fx_config(sa.fx_mode, sa.fx_density, sa.fx_scale, sa.fx_bayer, sa.fx_palette, sa.fx_crt, sa.fx_chroma, sa.fx_grain, sa.fx_split)
+            let packed = bloodpaper.core.pack_fx_params(cfg)
+            for b in packed { gpu_params.push(b) }
+            let fx_src = bloodpaper.core.generate_fx_shader_for_os(std.os.target_os() == 2u8)
+            for i in 0..fx_src.len() { gpu_params.push(fx_src.byte(i)) }
+        }
+        let rc = bloodpaper.host.WallpaperHost.render_shader_png(scene_path, gpu_params.view_of(), sa.width.to_i32(), sa.height.to_i32(), sa.time_sec, sa.out_path)
+        if rc != BP_OK { print_err("GPU scene render failed (code $rc)"); return 1u8 }
+        print_out("Rendered scene (${sa.width}x${sa.height} @ t=${sa.time_sec}s) via GPU FX=${sa.fx_mode} -> ${sa.out_path}\n")
+        return 0u8
+    }
     if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".bmp") {
         let data = try { std.sys.Fs.read(sa.shader_id)? } catch { e => { print_err("read image failed: $e"); return 1u8 } }
         let img = try { image.decode(data.view_of(), image.Caps {})? } catch { e => { print_err("image decode failed: $e"); return 1u8 } }
@@ -1083,13 +1250,13 @@ priv fn cmd_smoke_render(sa: SmokeRenderArgs) -> u8 needs { std.sys.Stdio, std.s
     rc
 }
 
-priv fn cmd_fx_ipc(fa: FxIpcArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodpaper.host.WallpaperHost, IpcClient } {
+priv fn cmd_fx_ipc(fa: FxIpcArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodpaper.host.WallpaperHost, IpcClient } {
     let cfg = build_fx_config(fa.fx_mode, fa.fx_density, fa.fx_scale, fa.fx_bayer, fa.fx_palette, fa.fx_crt, fa.fx_chroma, fa.fx_grain, fa.fx_split)
     let is_win = std.os.target_os() == 2u8
     let packed_fx = bloodpaper.core.pack_fx_params(cfg)
     let fx_json = bloodpaper.core.fx_config_to_json(cfg)
     let fx_active = bloodpaper.core.fx_is_active(cfg) || cfg.split_enabled
-    let json = if fa.cmd == "apply" {
+    let json = if fa.cmd == "apply" || !fa.target.is_empty() {
         let req = try {
             prepare_apply_request(1u64, fa.target, "all", .Fill, 60, 0.75, 0, true, true, true)?
         } catch {
@@ -1182,19 +1349,28 @@ priv fn cmd_play_daemon(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
             return 1u8
         }
     }
+    if bloodpaper.core.ascii_lower(pa.fx_mode) != "none" {
+        let cfg = build_fx_config(pa.fx_mode, 64.0, 0.75, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        if bloodpaper.core.fx_is_active(cfg) {
+            if std.os.target_os() == 2u8 { req.fx_hlsl = bloodpaper.core.generate_fx_hlsl() } else { req.fx_msl = bloodpaper.core.generate_fx_msl() }
+            req.packed_fx = bloodpaper.core.pack_fx_params(cfg)
+            req.fx_json = bloodpaper.core.fx_config_to_json(cfg)
+        }
+    }
     let exe = bloodpaper.host.WallpaperHost.current_exe_path()
     let resp = ipc_send_with_autospawn(pa.socket_path, exe, req)
     if !resp.ok {
         print_err("apply failed (${resp.error_code}): ${resp.error_msg}")
         return 1u8
     }
-    print_out("Applied ${req.target} on display ${req.display} (render_scale=${req.render_scale})\n")
+    let persisted_target = if req.mode == "scene" { resolve_project_entry(pa.target) } else { req.target.clone() }
+    print_out("Applied $persisted_target on display ${req.display} (render_scale=${req.render_scale})\n")
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let cfg_path = bloodpaper.core.config_path_for(std.os.target_os(), home, appdata)
     let prev_cfg = bloodpaper.core.load_config(cfg_path)
     let cfg = bloodpaper.core.WallpaperConfig {
-        active_id: req.target.clone(), monitor_index: -1, display_id: req.display.clone(),
+        active_id: persisted_target, monitor_index: -1, display_id: req.display.clone(),
         scale_mode: bloodpaper.core.scale_mode_from_str(req.scale), fps_limit: req.fps,
         render_scale: req.render_scale, volume: req.volume, muted: req.muted,
         pause_on_fullscreen: req.pause_fs, pause_on_battery: req.pause_bat,
@@ -1290,14 +1466,13 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     target = resolve_project_entry(target)
 
     let low = bloodpaper.core.ascii_lower(target)
-    if low.ends_with(".pkg") {
-        let data = try { std.sys.Fs.read(target)? } catch { e => { print_err("read pkg failed: $e"); return 1u8 } }
-        let _scene = try { bloodpaper.core.parse_scene_pkg(data.view_of())? } catch {
-            bloodpaper.core.PkgError { msg, .. } => { print_err("scene.pkg parse failed: $msg"); return 1u8 }
-            bloodpaper.core.ParseError { msg, .. } => { print_err("scene.json parse failed: $msg"); return 1u8 }
-        }
-        print_err("scene wallpaper playback is not implemented in v0.1.5")
-        return 1u8
+    if is_scene_target(target) {
+        return cmd_play_daemon(PlayArgs {
+            target: target.clone(), monitor_idx: pa.monitor_idx, display_id: pa.display_id.clone(),
+            scale_mode: pa.scale_mode, fps_limit: pa.fps_limit, render_scale: pa.render_scale,
+            volume: pa.volume, muted: pa.muted, pause_fs: pa.pause_fs, pause_bat: pa.pause_bat,
+            duration_sec: pa.duration_sec, fx_mode: pa.fx_mode.clone(), daemon: true, socket_path: pa.socket_path.clone(),
+        })
     }
     if low.ends_with(".wgsl") {
         let src = try { std.sys.Fs.read_text(target)? } catch {
@@ -1330,6 +1505,10 @@ priv fn cmd_play(pa: PlayArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         return if rc == BP_OK { 0u8 } else { 1u8 }
     }
     if low.ends_with(".html") || low.ends_with(".htm") || low.starts_with("http://") || low.starts_with("https://") {
+        if bloodpaper.core.validate_web_target(target) is .Err {
+            print_err("BP_ERR_INVALID_ARG: invalid web target")
+            return 1u8
+        }
         if !has_cap(caps, BP_CAP_WEBVIEW) {
             print_err("BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host")
             return 1u8
@@ -1471,9 +1650,12 @@ pub fn main() -> u8 {
                 print_help()
                 0u8
             }
+            .Doctor => cmd_doctor()
             .Shaders => cmd_shaders()
             .Monitors => cmd_monitors()
             .Scan { dir } => cmd_scan(dir)
+            .Catalog { json } => cmd_catalog(json)
+            .Import { dir } => cmd_import(dir)
             .Inspect { path } => inspect_file(path)
             .Unpack { pkg_path, out_dir, decode_tex } => cmd_unpack(pkg_path, out_dir, decode_tex)
             .Daemon { args } => cmd_daemon(args)

@@ -97,6 +97,8 @@ typedef struct BpWinDaemon BpWinDaemon;
 typedef struct BpWinDisplay BpWinDisplay;
 typedef struct BpWinShaderRenderer BpWinShaderRenderer;
 typedef struct BpWinMediaRenderer BpWinMediaRenderer;
+typedef struct BpWinSceneRenderer BpWinSceneRenderer;
+typedef struct BpWinWeb BpWinWeb;
 typedef struct BpWinFx BpWinFx;
 typedef struct BpWinIpcServer BpWinIpcServer;
 typedef struct BpWinIpcOp { OVERLAPPED ov; } BpWinIpcOp;
@@ -150,6 +152,9 @@ struct BpWinDisplay {
     bool image_dirty;
     BpWinShaderRenderer *shader;
     BpWinMediaRenderer *media;
+    BpWinSceneRenderer *scene;
+    BpWinWeb *web;
+    char web_url[BP_WIN_MAX_PATH];
 };
 
 struct BpWinDaemon {
@@ -215,6 +220,7 @@ BpErr bp_win_default_lock_path(char *out, size_t cap);
 void bp_win_collect_monitors(BpWinMonitorList *out);
 bool bp_win_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height, const char *path);
 BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height);
+BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height);
 
 // DirectComposition surface lifecycle and desktop attachment.
 HWND bp_win_supervisor_create(BpWinDaemon *daemon);
@@ -266,6 +272,20 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec, bool *out_
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
 void bp_win_media_bind_root(BpWinMediaRenderer *renderer);
+
+// D3D11 layered scene compositor and dynamic WebView2 STA host.
+BpErr bp_win_scene_attach(BpWinDisplay *display, const char *path, BpWinSceneRenderer **out);
+BpErr bp_win_scene_draw(BpWinSceneRenderer *renderer, float time_sec);
+void bp_win_scene_rebind(BpWinSceneRenderer *renderer, BpWinDisplay *display);
+void bp_win_scene_destroy(BpWinSceneRenderer *renderer);
+bool bp_win_web_available(void);
+BpErr bp_win_web_attach(BpWinDisplay *display, const char *url, const char *props, BpWinWeb **out);
+BpErr bp_win_web_update(BpWinWeb *web, const char *props, bool paused);
+void bp_win_web_rebind(BpWinWeb *web, BpWinDisplay *display);
+void bp_win_web_destroy(BpWinWeb *web);
+BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_len,
+    const uint8_t *fx_params, size_t fx_params_len, float time_sec, int32_t width, int32_t height,
+    const char *out_png_path);
 
 // IPC server, client helpers, and JSON request handler.
 BpErr bp_win_ipc_err(DWORD err);

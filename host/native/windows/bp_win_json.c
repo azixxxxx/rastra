@@ -1,6 +1,13 @@
 #include "bp_win_internal.h"
 #include "bp_win_json_util.c"
 
+static bool bp_json_web_target(const char *target) {
+    size_t n = strlen(target);
+    return (n >= 5 && !_stricmp(target + n - 5, ".html")) ||
+        (n >= 4 && !_stricmp(target + n - 4, ".htm")) ||
+        !_strnicmp(target, "https://", 8) || !_strnicmp(target, "http://", 7);
+}
+
 static BpErr bp_json_response(BpErr err, uint64_t id, const char *data, uint8_t *out, size_t cap, size_t *len) {
     int n;
     if (err == BP_OK) n = snprintf((char *)out, cap,
@@ -64,6 +71,14 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         bp_json_bool(json, "pause_bat", &pause_bat);
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
+        if (bp_json_web_target(target)) {
+            size_t object_len = 0;
+            char *object = bp_json_raw_object(json, "params", &object_len);
+            if (object) {
+                free(params); params = (uint8_t *)object; params_len = object_len;
+                p_found = true; p_invalid = false;
+            }
+        }
         char *fx_source = NULL; size_t fx_len = 0, fx_params_len = 0; uint8_t *fx_params = NULL; bool has_fx = false;
         BpErr fx_err = bp_json_fx_fields(json, NULL, 0, &fx_source, &fx_len, &fx_params, &fx_params_len, &has_fx);
         if (fx_err != BP_OK || p_invalid || !ok || !display[0]) {
@@ -123,6 +138,26 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
     } else if (result == BP_OK && (!strcmp(cmd, "set_params") || !strcmp(cmd, "update_params"))) {
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
+        if (daemon->mode == BP_MODE_WEB) {
+            size_t object_len = 0;
+            char *object = bp_json_raw_object(json, "params", &object_len);
+            if (object) {
+                free(params); params = (uint8_t *)object; params_len = object_len;
+                p_found = true; p_invalid = false;
+            }
+        }
+        char props[65537] = "";
+        bool has_props = bp_json_string(json, "props_json", props, sizeof(props));
+        if (has_props) {
+            const char *s = props; while (isspace((unsigned char)*s)) s++;
+            size_t sl = strlen(s); while (sl && isspace((unsigned char)s[sl - 1u])) sl--;
+            if (sl < 2u || s[0] != '{' || s[sl - 1u] != '}') { result = BP_ERR_INVALID_ARG; }
+            else {
+                free(params); params = NULL; p_found = true; p_invalid = false; params_len = sl;
+                params = (uint8_t *)malloc(params_len + 1u);
+                if (params) { memcpy(params, s, params_len); params[params_len] = 0; } else result = BP_ERR_INTERNAL;
+            }
+        }
         char *new_fx_source = NULL; size_t new_fx_len = 0, new_fx_params_len = 0; uint8_t *new_fx_params = NULL; bool has_fx = false;
         BpErr fx_err = p_invalid ? BP_ERR_INVALID_ARG :
             bp_json_fx_fields(json, daemon->fx_params, daemon->fx_params_len, &new_fx_source, &new_fx_len, &new_fx_params, &new_fx_params_len, &has_fx);
@@ -162,6 +197,12 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
                 free(daemon->params); daemon->params = params; daemon->params_len = params_len; params = NULL;
             }
             free(params);
+            if (result == BP_OK && daemon->mode == BP_MODE_WEB && daemon->params && daemon->params_len > 0) {
+                for (int i = 0; i < daemon->display_count; i++) {
+                    BpWinDisplay *d = &daemon->displays[i];
+                    if (d->web) (void)bp_win_web_update(d->web, (const char *)daemon->params, d->paused);
+                }
+            }
             int32_t scale = daemon->scale_mode;
             bp_json_scale(json, &scale);
             daemon->scale_mode = scale;

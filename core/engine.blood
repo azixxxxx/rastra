@@ -346,7 +346,7 @@ priv fn blit_rgba_scaled(
 }
 
 /// Pure-Blood scene compositor for a `SceneData` plus pre-decoded `(width, height, rgba)` layer images.
-pub struct SceneLayer {
+pub struct LegacySceneLayer {
     pub width: u32
     pub height: u32
     pub pixels: Vec<u8>
@@ -357,7 +357,7 @@ pub struct SceneLayer {
     pub alpha: f32
 }
 
-pub fn composite_scene_rgba(scene: SceneData, layers: Vec<SceneLayer>, out_w: u64, out_h: u64) -> Vec<u8> {
+pub fn composite_scene_rgba(scene: SceneData, layers: Vec<LegacySceneLayer>, out_w: u64, out_h: u64) -> Vec<u8> {
     let total = out_w * out_h * 4u64
     let canvas: Vec<u8> = Vec.with_capacity(total)
     let cr = (std.num.clamp(scene.clear_r, 0.0, 1.0) * 255.0).to_u8()

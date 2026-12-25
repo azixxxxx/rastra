@@ -126,6 +126,23 @@ BpErr bp_host_render_shader_png(
 ) {
     if (!msl_src || msl_len == 0 || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
     @autoreleasepool {
+        NSString *incoming = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
+        if ([incoming.lowercaseString hasSuffix:@".bp-scene.json"]) {
+            BpMacFxState *fx = nil;
+            if (params && params_len >= 64u) {
+                BpErr fxErr = BP_OK;
+                fx = bp_mac_fx_create(&fxErr);
+                if (!fx) return fxErr;
+                if (params_len > 64u) {
+                    NSString *fxSource = [[NSString alloc] initWithBytes:params + 64u length:params_len - 64u encoding:NSUTF8StringEncoding];
+                    if (!fxSource || bp_mac_fx_set_source(fx, fxSource) != BP_OK) { bp_mac_fx_teardown(fx); return BP_ERR_COMPILE_FAILED; }
+                }
+                if (bp_mac_fx_set_params(fx, [NSData dataWithBytes:params length:64u]) != BP_OK) { bp_mac_fx_teardown(fx); return BP_ERR_INVALID_ARG; }
+            }
+            BpErr sceneErr = bp_mac_scene_render_png(incoming, width, height, time_sec, fx, out_png_path);
+            if (fx) bp_mac_fx_teardown(fx);
+            return sceneErr;
+        }
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return BP_ERR_UNSUPPORTED;
         NSString *source = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];

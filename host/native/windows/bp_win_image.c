@@ -88,7 +88,8 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     return blob;
 }
 
-BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
+BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes,
+    uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
     if (!path || !out_pixels || !out_width || !out_height) return BP_ERR_INVALID_ARG;
     *out_pixels = NULL;
     wchar_t *wide = bp_win_utf8_to_wide(path);
@@ -107,30 +108,32 @@ BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *ou
     if (SUCCEEDED(hr) && factory) hr = IWICImagingFactory_CreateDecoderFromFilename(factory,
         wide, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr) && decoder) hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
+    if (SUCCEEDED(hr) && frame) hr = IWICBitmapFrameDecode_GetSize(frame, &width, &height);
+    if (SUCCEEDED(hr) && (!width || !height || width > BP_WIN_MAX_TEXTURE_DIM ||
+        height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > max_bytes)) hr = E_INVALIDARG;
     if (SUCCEEDED(hr) && frame) hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
     WICPixelFormatGUID rgba = GUID_WICPixelFormat32bppRGBA;
     if (SUCCEEDED(hr) && converter) hr = IWICFormatConverter_Initialize(converter,
         (IWICBitmapSource *)frame, &rgba, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
-    if (SUCCEEDED(hr) && converter) hr = IWICFormatConverter_GetSize(converter, &width, &height);
-    if (SUCCEEDED(hr) && width && height && width <= BP_WIN_MAX_TEXTURE_DIM &&
-        height <= BP_WIN_MAX_TEXTURE_DIM && (size_t)width * height <= SIZE_MAX / 4u) {
-        size_t row = (size_t)width * 4u;
-        size_t total = row * (size_t)height;
+    if (SUCCEEDED(hr) && converter) {
+        size_t row = (size_t)width * 4u, total = row * (size_t)height;
         pixels = (uint8_t *)malloc(total);
         if (pixels) hr = IWICFormatConverter_CopyPixels(converter, NULL, (UINT)row, (UINT)total, pixels);
         else hr = E_OUTOFMEMORY;
-    } else if (SUCCEEDED(hr)) hr = E_INVALIDARG;
+    }
     if (converter) IWICFormatConverter_Release(converter);
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (decoder) IWICBitmapDecoder_Release(decoder);
     if (factory) IWICImagingFactory_Release(factory);
     if (uninit) CoUninitialize();
     free(wide);
-    if (FAILED(hr) || !pixels) { free(pixels); return BP_ERR_IO; }
-    *out_pixels = pixels;
-    *out_width = (int32_t)width;
-    *out_height = (int32_t)height;
+    if (FAILED(hr) || !pixels) { free(pixels); return hr == E_INVALIDARG ? BP_ERR_INVALID_ARG : BP_ERR_IO; }
+    *out_pixels = pixels; *out_width = (int32_t)width; *out_height = (int32_t)height;
     return BP_OK;
+}
+
+BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
+    return bp_win_load_image_rgba_bounded(path, 256u * 1024u * 1024u, out_pixels, out_width, out_height);
 }
 
 static HRESULT bp_win_create_offscreen_device(ID3D11Device **device, ID3D11DeviceContext **context) {
@@ -148,6 +151,16 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     int32_t width, int32_t height, float time_sec, const char *out_png_path) {
     if (!msl_src || msl_len == 0 || !out_png_path || width <= 0 || height <= 0 ||
         (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM) return BP_ERR_INVALID_ARG;
+    if (msl_len >= 14u && msl_len < BP_WIN_MAX_PATH &&
+        _strnicmp(msl_src + msl_len - 14u, ".bp-scene.json", 14u) == 0) {
+        char scene_path[BP_WIN_MAX_PATH];
+        memcpy(scene_path, msl_src, msl_len); scene_path[msl_len] = '\0';
+        const uint8_t *fxp = (params && params_len >= 64u) ? params : NULL;
+        size_t fxpl = fxp ? 64u : 0u;
+        const char *fxs = (fxp && params_len > 64u) ? (const char *)(params + 64u) : NULL;
+        size_t fxsl = fxs ? (params_len - 64u) : 0u;
+        return bp_win_render_scene_png(scene_path, fxs, fxsl, fxp, fxpl, time_sec, width, height, out_png_path);
+    }
     size_t row = (size_t)width * 4u;
     if ((size_t)height > SIZE_MAX / row) return BP_ERR_INVALID_ARG;
     ID3D11Device *device = NULL; ID3D11DeviceContext *context = NULL;

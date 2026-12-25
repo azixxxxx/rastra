@@ -42,6 +42,7 @@ test "parse_cli parses v0.1.2 daemon, play, stop, status, metrics, pause, and le
     assert parse_cli(["gui"]) is .Gui
     assert parse_cli(["--headless-render", "out.png", "--frames", "10"]) is .Gui
     assert parse_cli(["--version"]) is .Version
+    assert parse_cli(["doctor"]) is .Doctor
     assert parse_cli(["shaders"]) is .Shaders
     assert parse_cli(["monitors"]) is .Monitors
 
@@ -166,7 +167,8 @@ test "parse_cli parses v0.1.2 daemon, play, stop, status, metrics, pause, and le
 }
 
 test "ipc client auto-spawns daemon, compiles shader MSL+params, and supports set_params and stop" {
-    provide { std.sys.MemFs, bloodpaper.host.WallpaperHost.Mock, MockIpcAutoSpawn } {
+    let env_map = std.sys.EnvMap.from([])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), bloodpaper.host.WallpaperHost.Mock, MockIpcAutoSpawn } {
         let req = prepare_apply_request(
             1u64,
             "shader:aurora",
@@ -319,13 +321,13 @@ test "gui state reducer updates filters, stable display_id, render_scale, caps, 
     assert st.selected_idx == 1u64
     assert !gui_apply_msg(mut st, .SetFilter(4u64))
     assert st.filter is .Scenes
-    assert !gui_apply_msg(mut st, .SetFilter(5u64))
+    assert !gui_apply_msg(mut st, .SetFilter(7u64))
     assert st.filter is .Local
     assert !gui_apply_msg(mut st, .SetFilter(3u64))
     assert st.selected_idx == 0u64
     assert !gui_apply_msg(mut st, .SetFilter(0u64))
     // ScrollIndex respects active filter and SetTheme preserves auto-adapt hysteresis.
-    assert !gui_apply_msg(mut st, .SetFilter(5u64))
+    assert !gui_apply_msg(mut st, .SetFilter(7u64))
     assert !gui_apply_msg(mut st, .ScrollIndex(-10))
     assert st.selected_idx == 1u64
     assert !gui_apply_msg(mut st, .ScrollIndex(10))
@@ -405,8 +407,8 @@ test "disk thumbnail cache keys by id/version and bounds size" {
     }
 }
 
-test "core version is 0.1.5 and parse_gui_overrides_from validates and clamps all env selectors" {
-    assert bloodpaper.core.version() == "0.1.5"
+test "core version is 0.2.0 and parse_gui_overrides_from validates and clamps all env selectors" {
+    assert bloodpaper.core.version() == "0.2.0"
 
     let def = parse_gui_overrides_from("", "", "", "")
     assert !def.has_view
@@ -744,4 +746,56 @@ test "v0.1.5 FX CLI and GUI QA selectors parse locked controls" {
     assert ov.item_idx == 2u64
     assert bloodpaper.core.fx_mode_code(bloodpaper.core.fx_mode_from_str("halftone")) == 2
     assert bloodpaper.core.fx_mode_code(bloodpaper.core.fx_mode_from_str("quantize")) == 4
+}
+
+test "v0.2.0 scene catalog import and BP_GUI_ITEM zero precedence are locked" {
+    assert parse_cli(["catalog"]) is .Catalog { json: false }
+    assert parse_cli(["catalog", "--json"]) is .Catalog { json: true }
+    assert parse_cli(["import", "/tmp/wallpapers"]) is .Import { dir: "/tmp/wallpapers" }
+    match parse_cli(["scene.pkg", "--fx", "ascii"]) {
+        .Play { args } => assert args.fx_mode == "ascii"
+        _ => assert false
+    }
+    match parse_cli(["set", "scene.bp-scene.json", "--fx", "ascii"]) {
+        .FxIpc { args } => assert args.target == "scene.bp-scene.json"
+        _ => assert false
+    }
+    let zero = parse_gui_fx_env_from("", "", "0", GuiLaunchOverrides {})
+    assert zero.has_item && zero.item_idx == 0u64
+    let items: Vec<bloodpaper.core.WallpaperItem> = [
+        bloodpaper.core.WallpaperItem { id: "shader:aurora", title: "Aurora", description: "d", wallpaper_type: .Shader, root_dir: "", entry_path: "aurora", preview_path: "", workshop_id: "", param_count: 8u64, is_builtin: true },
+        bloodpaper.core.WallpaperItem { id: "shader:chromatic_glass", title: "Chromatic", description: "d", wallpaper_type: .Shader, root_dir: "", entry_path: "chromatic_glass", preview_path: "", workshop_id: "", param_count: 8u64, is_builtin: true },
+    ]
+    assert gui_initial_selected_index(items, "shader:chromatic_glass", zero) == 0u64
+    let locked = GuiState { items, thumbs: [], monitors: [], cfg: bloodpaper.core.WallpaperConfig {}, selected_idx: 0u64, qa_item_locked: true }
+    assert !gui_apply_msg(mut locked, .SelectItem(1u64))
+    assert locked.selected_idx == 0u64
+    assert !gui_apply_msg(mut locked, .ScrollIndex(1))
+    assert locked.selected_idx == 0u64
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    let doc = bloodpaper.core.SceneDocument { clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, ortho_w: 1.0, ortho_h: 1.0, parallax_enabled: false, parallax_amount: 0.0,
+        layers: [bloodpaper.core.SceneLayer { name: "layer_00", image_path: "layer_00.png", width: 1u32, height: 1u32, rgba: px, origin_x: 0.5, origin_y: 0.5,
+            size_w: 1.0, size_h: 1.0, scale_x: 1.0, scale_y: 1.0, alpha: 1.0, color_r: 1.0, color_g: 1.0, color_b: 1.0,
+            parallax_x: 0.0, parallax_y: 0.0, blend: "normal" }], total_tex_bytes: 4u64 }
+    let rgba = bloodpaper.core.composite_scene_rgba_at(doc, 1u32, 1u32, 0.0)
+    assert rgba.len() == 4u64 && rgba[0] == 255u8 && rgba[3] == 255u8
+    assert bloodpaper.core.validate_web_target("javascript:alert(1)") is .Err
+    assert bloodpaper.core.validate_web_target("http://example.com/a") is .Err
+    assert bloodpaper.core.validate_web_target("https://example.com/a") is .Ok
+    assert !is_scene_target("obscene.json")
+    assert is_scene_target("scene.json")
+    assert is_scene_target("/tmp/pack/scene.json")
+    assert (try { let _ = bloodpaper.core.sanitize_entry_path("./C:/Windows/win.ini")?; false } catch { bloodpaper.core.PkgError { .. } => true })
+    let open_items: Vec<bloodpaper.core.WallpaperItem> = []
+    for entry in bloodpaper.core.builtin_open_catalog() {
+        let is_sh = entry.kind == "shader" && entry.url.starts_with("builtin://")
+        open_items.push(bloodpaper.core.WallpaperItem {
+            id: "open:${entry.id}", title: entry.title.clone(), description: entry.source.clone(),
+            wallpaper_type: if is_sh { .Shader } else { .Web }, root_dir: "",
+            entry_path: if is_sh { entry.url[10u64..entry.url.len()].clone() } else { entry.url.clone() },
+            preview_path: "", workshop_id: "", param_count: 0u64, is_builtin: is_sh,
+        })
+    }
+    assert filtered_indices_query(open_items, .Open4K, "").len() == 12u64
+    assert filtered_indices_query(open_items, .Local, "").len() == 0u64
 }

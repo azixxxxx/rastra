@@ -220,6 +220,57 @@ BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
 
 #include "bp_win_fx.c"
 #include "bp_win_image_backend.c"
+#include "bp_win_scene.c"
+
+BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_len,
+    const uint8_t *fx_params, size_t fx_params_len, float time_sec, int32_t width, int32_t height,
+    const char *out_png_path) {
+    if (!path || !out_png_path || width <= 0 || height <= 0 || width > BP_WIN_MAX_TEXTURE_DIM ||
+        height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > 256u * 1024u * 1024u ||
+        (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
+    ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
+    if (FAILED(bp_fx_device(&dev, &ctx))) return BP_ERR_DEVICE_LOST;
+    BpWinDisplay d = {0}; d.device = dev; d.context = ctx; d.width = (UINT)width; d.height = (UINT)height;
+    d.render_scale = 1.0f; d.monitor.scale_milli = 1000;
+    D3D11_RASTERIZER_DESC rd = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE };
+    HRESULT hr = ID3D11Device_CreateRasterizerState(dev, &rd, &d.rasterizer);
+    D3D11_TEXTURE2D_DESC td = { (UINT)width, (UINT)height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1,0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+    ID3D11Texture2D *target = NULL, *staging = NULL; BpWinSceneRenderer *scene = NULL;
+    uint8_t *pixels = NULL; BpErr err = BP_OK;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &target);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)target, NULL, &d.rtv);
+    if (SUCCEEDED(hr)) err = bp_win_scene_attach(&d, path, &scene);
+    if (SUCCEEDED(hr) && err == BP_OK && fx_len) err = bp_win_fx_attach(&d, fx_src, fx_len, fx_params, fx_params_len);
+    if (SUCCEEDED(hr) && err == BP_OK && fx_len) err = bp_win_fx_ensure_rt(&d);
+    if (SUCCEEDED(hr) && err == BP_OK) err = bp_win_scene_draw(scene, time_sec);
+    ID3D11Texture2D *read_tex = target;
+    if (err == BP_OK && SUCCEEDED(hr)) {
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &staging);
+        if (SUCCEEDED(hr)) {
+            ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)read_tex);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &m))) {
+                size_t row = (size_t)width * 4u; pixels = (uint8_t *)malloc(row * (size_t)height);
+                if (pixels) for (int32_t y = 0; y < height; y++)
+                    memcpy(pixels + (size_t)y * row, (uint8_t *)m.pData + (size_t)y * m.RowPitch, row);
+                else err = BP_ERR_INTERNAL;
+                ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+            } else err = BP_ERR_IO;
+        } else err = BP_ERR_IO;
+    } else if (err == BP_OK) err = bp_fx_hr(hr);
+    if (err == BP_OK) err = bp_win_write_png_atomic(pixels, width, height, out_png_path);
+    free(pixels); bp_win_scene_destroy(scene); bp_win_fx_clear(&d);
+    if (d.rtv) ID3D11RenderTargetView_Release(d.rtv);
+    if (d.fx_rt) ID3D11RenderTargetView_Release(d.fx_rt);
+    if (d.fx_rt_srv) ID3D11ShaderResourceView_Release(d.fx_rt_srv);
+    if (d.fx_rt_tex) ID3D11Texture2D_Release(d.fx_rt_tex);
+    if (target) ID3D11Texture2D_Release(target); if (staging) ID3D11Texture2D_Release(staging);
+    if (d.rasterizer) ID3D11RasterizerState_Release(d.rasterizer);
+    if (ctx) ID3D11DeviceContext_Release(ctx); if (dev) ID3D11Device_Release(dev);
+    return err;
+}
 
 BpErr bp_win_image_draw_time(BpWinDisplay *display, float time_sec) {
     if (!display || !display->shader || display->shader->kind != BP_MODE_IMAGE) return BP_ERR_INVALID_ARG;

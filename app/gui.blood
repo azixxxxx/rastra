@@ -58,6 +58,8 @@ pub enum FilterTab {
     Videos
     Shaders
     Scenes
+    Open4K
+    Workshop
     Local
 }
 
@@ -142,6 +144,7 @@ pub struct GuiState {
     pub auto_adapt_dark: bool = true
     pub qa_theme_override: Option<ThemeId> = Option.None
     pub qa_override_active: bool = false
+    pub qa_item_locked: bool = false
     pub status_is_error: bool = false
     pub ui_scale: f32 = 1.0
     pub search_open: bool = false
@@ -187,7 +190,7 @@ pub fn item_supported_by_caps(wt: bloodpaper.core.WallpaperType, caps: u64) -> b
         .Video => gui_has_cap(caps, GUI_CAP_VIDEO_LOOP)
         .Web => gui_has_cap(caps, GUI_CAP_WEBVIEW)
         .Image => gui_has_cap(caps, GUI_CAP_GPU_COMPOSITOR)
-        .Scene => false
+        .Scene => gui_has_cap(caps, GUI_CAP_GPU_COMPOSITOR)
         .Application => false
     }
 }
@@ -257,7 +260,9 @@ pub fn filtered_indices_query(items: Vec<bloodpaper.core.WallpaperItem>, filter:
             .Videos => items[i].wallpaper_type is .Video
             .Shaders => items[i].wallpaper_type is .Shader
             .Scenes => (items[i].wallpaper_type is .Scene) || (items[i].wallpaper_type is .Web)
-            .Local => !items[i].is_builtin
+            .Open4K => items[i].id.starts_with("open:")
+            .Workshop => items[i].id.starts_with("workshop:")
+            .Local => !items[i].is_builtin && !items[i].id.starts_with("open:") && !items[i].id.starts_with("workshop:")
         }
         if keep && gui_matches_query(items[i], query) { out.push(i) }
     }
@@ -281,6 +286,17 @@ pub fn gui_item_matches_active(item: bloodpaper.core.WallpaperItem, active_id: s
         return gui_path_key(item.entry_path) == gui_path_key(wanted)
     }
     false
+}
+
+/// Resolve initial selection with explicit QA override taking precedence over persisted active_id.
+/// `BP_GUI_ITEM=0` is a valid explicit selection and must never fall back to config item 1.
+/// The QA lock also rejects synthetic headless selection events emitted after window creation on Windows.
+pub fn gui_initial_selected_index(items: Vec<bloodpaper.core.WallpaperItem>, active_id: str, overrides: GuiLaunchOverrides) -> u64 {
+    if overrides.has_item && overrides.item_idx < items.len() { return overrides.item_idx }
+    for i in 0..items.len() {
+        if gui_item_matches_active(items[i], active_id) { return i }
+    }
+    0u64
 }
 
 /// Build direct-mode CLI arguments for image/video playback when native IPC is unavailable.
@@ -555,12 +571,14 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
             if s.daemon_running { s.pending = .UpdateParams }
         }
         .ApplyItemDirect(idx) => {
+            if s.qa_item_locked { return false }
             if idx < s.items.len() {
                 s.selected_idx = idx
                 s.pending = .ApplySelected
             }
         }
         .OpenItemInStudio(idx) => {
+            if s.qa_item_locked { return false }
             if idx < s.items.len() {
                 s.selected_idx = idx
                 s.view = .Studio
@@ -580,6 +598,7 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
             if s.import_open { s.search_open = false }
         }
         .ScrollIndex(delta) => {
+            if s.qa_item_locked { return false }
             let vis = filtered_indices_query(s.items, s.filter, s.query)
             if !vis.is_empty() {
                 let found = false
@@ -611,7 +630,9 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
                 2u64 => .Videos
                 3u64 => .Shaders
                 4u64 => .Scenes
-                5u64 => .Local
+                5u64 => .Open4K
+                6u64 => .Workshop
+                7u64 => .Local
                 _ => .All
             }
             let vis = filtered_indices_query(s.items, s.filter, s.query)
@@ -631,6 +652,7 @@ pub fn gui_apply_msg(mut s: GuiState, msg: GuiMsg) -> bool {
             s.path_field.set(text.clone())
         }
         .SelectItem(idx) => {
+            if s.qa_item_locked { return false }
             if idx < s.items.len() {
                 s.selected_idx = idx
             }
@@ -732,6 +754,16 @@ impl ui.App<GuiMsg> for GuiState {
 
 priv fn load_catalog_items() -> Vec<bloodpaper.core.WallpaperItem> needs { std.sys.Fs, std.sys.Env } {
     let items = bloodpaper.core.builtin_shader_items()
+    for entry in bloodpaper.core.builtin_open_catalog() {
+        let is_shader = entry.kind == "shader" && entry.url.starts_with("builtin://")
+        let entry_path = if is_shader { entry.url[10u64..entry.url.len()].clone() } else { entry.url.clone() }
+        let wtype = if is_shader { bloodpaper.core.WallpaperType.Shader } else { bloodpaper.core.WallpaperType.Web }
+        items.push(bloodpaper.core.WallpaperItem {
+            id: "open:${entry.id}", title: entry.title.clone(), description: "${entry.source} · ${entry.license}",
+            wallpaper_type: wtype, root_dir: "", entry_path, preview_path: "",
+            workshop_id: "", param_count: 0u64, is_builtin: is_shader,
+        })
+    }
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     let os_tag = std.os.target_os()
@@ -1040,7 +1072,15 @@ pub fn gui_build_apply_request(
     cfg: bloodpaper.core.WallpaperConfig,
     render_scale: f32,
     speed: f32,
-) -> bloodpaper.core.IpcRequest needs { std.sys.Fs } fails { bloodpaper.core.IpcError } {
+) -> bloodpaper.core.IpcRequest needs { std.sys.Fs, std.sys.Env } fails { bloodpaper.core.IpcError } {
+    if item.wallpaper_type is .Scene {
+        return prepare_apply_request(id, item.entry_path, cfg.display_id, cfg.scale_mode, cfg.fps_limit, render_scale, cfg.volume, cfg.muted, cfg.pause_on_fullscreen, cfg.pause_on_battery)?
+    }
+    if item.wallpaper_type is .Web {
+        if bloodpaper.core.validate_web_target(item.entry_path) is .Err {
+            fail bloodpaper.core.IpcError { code: "BP_ERR_INVALID_ARG", msg: "invalid web target: ${item.entry_path}" }
+        }
+    }
     let target = if item.is_builtin { item.id.clone() } else { item.entry_path.clone() }
     let clamped_rs = gui_clamp_render_scale(render_scale)
     let disp = if cfg.display_id.is_empty() { "all" } else { cfg.display_id.clone() }
@@ -1525,14 +1565,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
     let items = load_catalog_items()
     let thumbs = empty_thumbs(items.len())
 
-    let selected_idx: u64 = 0u64
-    for i in 0..items.len() {
-        if gui_item_matches_active(items[i], cfg.active_id) {
-            selected_idx = i
-            break
-        }
-    }
-    if ov.has_item && ov.item_idx < items.len() { selected_idx = ov.item_idx }
+    let selected_idx = gui_initial_selected_index(items, cfg.active_id, ov)
 
     let initial_view: GuiView = if ov.has_view {
         match ov.view_name {
@@ -1572,6 +1605,7 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
         auto_adapt_dark: init_adapt_dark,
         qa_theme_override: qa_override,
         qa_override_active: ov.has_theme,
+        qa_item_locked: ov.has_item,
         ui_scale: if disp_scale > 0.0 { disp_scale } else { 1.0 },
         daemon_fps: initial_fps,
         thumb_cursor: 0u64,
