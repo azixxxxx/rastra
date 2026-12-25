@@ -9,7 +9,7 @@ Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-cor
 |---|---|---|
 | **G0** `cargo check --workspace --all-targets` | PASS (0 errors, 0 C warnings) | PASS (0 errors, 0 C warnings) |
 | **G1** `cargo test --workspace` | PASS (**355 passed, 0 failed**) | PASS (**347 passed, 0 failed**) |
-| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) | Verified post-`as_chunks::<4>()` fix |
+| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) | PASS (0 warnings, `clippy 0.1.100` @ `20fb79c`) |
 | **G3 / G4** Release binary + CLI + smoke-render | PASS (`2,446,688` B = **`2.33 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=16383`, 28 shaders, 60 catalog entries, Metal+CPU smoke | PASS (`2,728,960` B = **`2.60 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=14319`, 28 shaders, 60 catalog entries, D3D11+CPU smoke |
 | **G5** Live IPC daemon (`--no-restore --duration 10`) | PASS: static **`0.0%` CPU** (`phys_footprint 13.4 MiB`, `0` GPU frames); `aurora` 60fps `gpu_frame_us=1881`, `last_switch_ms=13`, `phys_footprint=100.7 MiB` (Retina 3840x2160 IOSurface) / `rss=54.0 MiB`; `pgrep` empty | PASS: `uptime_ms > 0`; static **`0.00%` CPU** (`frame_count=1`, WS `63.21 MiB`); `aurora` 60fps `gpu_frame_us=3388`, WS `59.54 MiB`, CPU `1.55%` (1c)/`0.19%` (8c), warm switch `monolith_shaft` `27 ms`; `pause`/`stop` OK; `Get-Process` empty |
 | **G6** Independent Reviews | **Mistral 5 Flash `max`**: **APPROVED** (`13f9fc3` + `724c4d6`). **DeepSeek V4.1 Flash `high`**: **APPROVED** (`5c1c51c`). | Covered by Mistral + DeepSeek G6 reviews + Predator native execution |
