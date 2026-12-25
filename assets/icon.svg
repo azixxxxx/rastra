@@ -1,4 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">B</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" shape-rendering="crispEdges">
+  <!-- Background ground: Twilight Slate #262A30 (0px architectural corners) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="#262A30"/>
+
+  <!-- Subtle drafting grid hairlines -->
+  <rect x="64" y="64" width="896" height="896" fill="none" stroke="#3E444E" stroke-width="4"/>
+  <line x1="64" y1="512" x2="960" y2="512" stroke="#3E444E" stroke-width="2" stroke-opacity="0.45"/>
+  <line x1="512" y1="64" x2="512" y2="960" stroke="#3E444E" stroke-width="2" stroke-opacity="0.45"/>
+
+  <!-- Corner drafting registration ticks (+) -->
+  <g fill="#8E97A4">
+    <rect x="40" y="62" width="48" height="4"/>
+    <rect x="62" y="40" width="4" height="48"/>
+    <rect x="936" y="62" width="48" height="4"/>
+    <rect x="958" y="40" width="4" height="48"/>
+    <rect x="40" y="958" width="48" height="4"/>
+    <rect x="62" y="936" width="4" height="48"/>
+    <rect x="936" y="958" width="48" height="4"/>
+    <rect x="958" y="936" width="4" height="48"/>
+  </g>
+
+  <!-- Geometric stepped Bauhaus 'B' in #EAECEF (16x16 grid, u = 64) -->
+  <g fill="#EAECEF">
+    <!-- Spine: x [3, 5], y [3, 13] -->
+    <rect x="192" y="192" width="128" height="640"/>
+    <!-- Upper bar: x [5, 10], y [3, 5] -->
+    <rect x="320" y="192" width="320" height="128"/>
+    <!-- Upper right wall: x [8, 10], y [5, 7] -->
+    <rect x="512" y="320" width="128" height="128"/>
+    <!-- Middle bar: x [5, 12], y [7, 9] -->
+    <rect x="320" y="448" width="448" height="128"/>
+    <!-- Lower right wall: x [10, 12], y [9, 11] -->
+    <rect x="640" y="576" width="128" height="128"/>
+    <!-- Bottom bar: x [5, 12], y [11, 13] -->
+    <rect x="320" y="704" width="448" height="128"/>
+  </g>
+
+  <!-- Single Bauhaus accent registration square: Coral-Vermilion #D95F43 -->
+  <rect x="704" y="192" width="128" height="128" fill="#D95F43"/>
 </svg>

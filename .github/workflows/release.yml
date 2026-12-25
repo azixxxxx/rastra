@@ -7,247 +7,197 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional release version without leading v (e.g. 1.0.0-rc1)'
-        required: false
+        description: 'Release version without leading v (for example, 1.0.0 or 1.1.0-rc1)'
+        required: true
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
-
-env:
-  BLOOD_VERSION: "0.0.19"
-  BLOOD_COMMIT: "2d107f137191b2c89b36998034017627a48fbf34"
-  # codeload archive for BLOOD_COMMIT; verified before compiler bootstrap.
-  BLOOD_SOURCE_SHA256: "aac3f00958fc688548b9e7a66cdfa21f4eee339b04891795dd5c960d8e649b3d"
 
 jobs:
   macos-arm64:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood v0.0.19
-        run: |
-          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
-          echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
-          sh install.sh --version "$BLOOD_VERSION"
-          rm -f install.sh
-      - name: Resolve release version
-        id: ver
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release -p bp-app
+      - name: Verify content catalog
+        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
+      - name: Package macOS arm64 artifacts
+        id: package
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -n "$INPUT_VERSION" ]; then
-            VER="${INPUT_VERSION#v}"
-          elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
-            VER="${GITHUB_REF_NAME#v}"
+            ver="${INPUT_VERSION#v}"
           else
-            ./scripts/blood pkg fetch
-            ./scripts/build-macos.sh
-            VER="$(./dist/bloodpaper --version | awk '{print $2}')"
+            ver="${GITHUB_REF_NAME#v}"
           fi
-          case "$VER" in
-            *[!0-9A-Za-z._+-]*|*..*|-*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
-          esac
-          if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$'; then
-            echo "Release version must follow semver: $VER" >&2
+          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' || [[ "$ver" == *..* ]]; then
+            echo "Invalid release version: $ver" >&2
             exit 1
           fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
-      - name: Package macOS arm64 artifacts
-        env:
-          BP_VERSION: ${{ steps.ver.outputs.version }}
-          BLOODPAPER_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          ./scripts/blood pkg fetch
-          ./scripts/package-macos.sh "${BP_VERSION}"
-          test -d dist/release
-          rm -f dist/release/.DS_Store dist/release/._*
-          cd dist/release
-          ls -la
-          test -f SHA256SUMS.txt
-          shasum -a 256 -c SHA256SUMS.txt
-      - name: Verify app bundle and standalone tar.gz signatures and version
-        env:
-          EXPECTED_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          test -d dist/Bloodpaper.app
-          codesign --verify --deep --strict --verbose=2 dist/Bloodpaper.app
-          APP_VER="$(./dist/Bloodpaper.app/Contents/MacOS/bloodpaper --version | awk '{print $2}')"
-          test "$APP_VER" = "$EXPECTED_VERSION"
-          TARBALL="$(ls dist/release/*macos-arm64*.tar.gz 2>/dev/null | head -n 1 || true)"
-          test -n "$TARBALL"
-          TMP_EXT="$(mktemp -d)"
-          trap 'rm -rf "$TMP_EXT"' EXIT
-          tar -xzf "$TARBALL" -C "$TMP_EXT"
-          BIN="$TMP_EXT/bloodpaper"
-          test -x "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
-          TAR_VER="$("$BIN" --version | awk '{print $2}')"
-          test "$TAR_VER" = "$EXPECTED_VERSION"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          binary=target/release/bloodpaper
+          bytes=$(stat -f%z "$binary")
+          printf 'bloodpaper: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
+          if [ "$bytes" -gt $((10 * 1024 * 1024)) ]; then
+            echo "Release binary exceeds the 10 MiB ceiling" >&2
+            exit 1
+          fi
+          app=dist/Bloodpaper.app
+          out=dist/release
+          rm -rf "$app" "$out"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out"
+          cp "$binary" "$app/Contents/MacOS/bloodpaper"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          cp README.md "$app/Contents/Resources/README.md"
+          icon_entry=""
+          if [ -f assets/icon.icns ]; then
+            cp assets/icon.icns "$app/Contents/Resources/icon.icns"
+            icon_entry="    <key>CFBundleIconFile</key><string>icon.icns</string>"
+          fi
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key><string>bloodpaper</string>
+              <key>CFBundleIdentifier</key><string>io.bloodpaper</string>
+              <key>CFBundleName</key><string>Bloodpaper</string>
+              <key>CFBundleDisplayName</key><string>Bloodpaper</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleVersion</key><string>$ver</string>
+              <key>CFBundleShortVersionString</key><string>$ver</string>
+              <key>LSMinimumSystemVersion</key><string>15.0</string>
+              <key>NSHighResolutionCapable</key><true/>
+          $icon_entry
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          app_version=$("$app/Contents/MacOS/bloodpaper" --version | awk '{print $2}')
+          test "$app_version" = "$ver"
+          dmg="Bloodpaper-$ver-macos-arm64.dmg"
+          tarball="bloodpaper-$ver-macos-arm64.tar.gz"
+          hdiutil create -volname "Bloodpaper $ver" -srcfolder "$app" -ov -format UDZO "$out/$dmg"
+          tar -czf "$out/$tarball" -C dist Bloodpaper.app
+          verify_dir="$RUNNER_TEMP/bloodpaper-tar-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          tar -xzf "$out/$tarball" -C "$verify_dir"
+          test -x "$verify_dir/Bloodpaper.app/Contents/MacOS/bloodpaper"
+          codesign --verify --strict --verbose=2 "$verify_dir/Bloodpaper.app"
+          tar_version=$("$verify_dir/Bloodpaper.app/Contents/MacOS/bloodpaper" --version | awk '{print $2}')
+          test "$tar_version" = "$ver"
+          rm -rf "$verify_dir"
+          (
+            cd "$out"
+            shasum -a 256 "$dmg" "$tarball" > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
       - uses: actions/upload-artifact@v4
         with:
           name: bloodpaper-macos-arm64
           path: dist/release/*
           retention-days: 7
           if-no-files-found: error
-
-  windows-seed-ir:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Blood v0.0.19
+      - name: Verify process hygiene
+        if: always()
         run: |
-          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
-          echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8  install.sh" | shasum -a 256 -c -
-          sh install.sh --version "$BLOOD_VERSION"
-          rm -f install.sh
-      - name: Emit pinned Windows compiler seed IR
-        run: |
-          curl -fsSL "https://codeload.github.com/anomalyco/blood/tar.gz/$BLOOD_COMMIT" -o "$RUNNER_TEMP/blood-source.tar.gz"
-          echo "$BLOOD_SOURCE_SHA256  $RUNNER_TEMP/blood-source.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/blood-source" "$RUNNER_TEMP/blood-win-ir"
-          tar -xzf "$RUNNER_TEMP/blood-source.tar.gz" -C "$RUNNER_TEMP/blood-source" --strip-components=1
-          cd "$RUNNER_TEMP/blood-source"
-          "$HOME/.blood/bin/blood" load .
-          "$HOME/.blood/bin/blood" build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/blood-win-ir"
-          tar -czf "$RUNNER_TEMP/blood-win-ir.tar.gz" -C "$RUNNER_TEMP" blood-win-ir
-      - uses: actions/upload-artifact@v4
-        with:
-          name: blood-0.0.19-win-seed-ir
-          path: ${{ runner.temp }}/blood-win-ir.tar.gz
-          retention-days: 1
-          if-no-files-found: error
+          if pgrep -fl bloodpaper; then
+            echo "::error::bloodpaper processes remain after packaging"
+            exit 1
+          fi
 
   windows-x64:
-    needs: windows-seed-ir
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          arch: x64
-      - name: Add Defender exclusions and expose LLVM on PATH
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $toolRoot = "C:\blood-ci-tools\blood-$($env:BLOOD_COMMIT)"
-          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $toolRoot)) {
-            New-Item -ItemType Directory -Force -Path $p | Out-Null
-            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
-          }
-          if ($env:llvmX64 -and (Test-Path -LiteralPath (Join-Path $env:llvmX64 "clang.exe"))) {
-            $env:llvmX64 | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          }
-      - name: Cache pinned Windows Blood v0.0.19 toolchain
-        id: blood-cache
-        uses: actions/cache@v4
-        with:
-          path: C:\blood-ci-tools\blood-${{ env.BLOOD_COMMIT }}
-          key: win-blood-${{ env.BLOOD_COMMIT }}-v1
-      - uses: actions/download-artifact@v4
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        with:
-          name: blood-0.0.19-win-seed-ir
-          path: ${{ runner.temp }}/blood-seed
-      - name: Bootstrap pinned Blood v0.0.19 from verified source
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $toolRoot = "C:\blood-ci-tools\blood-$($env:BLOOD_COMMIT)"
-          $bloodBin = Join-Path $toolRoot "blood.exe"
-          $stdStore = Join-Path $toolRoot "std-store"
-          if (!(Test-Path -LiteralPath $bloodBin) -or !(Test-Path -LiteralPath (Join-Path $stdStore "sysroot.k2"))) {
-            New-Item -ItemType Directory -Force -Path $toolRoot | Out-Null
-            tar -xzf "$env:RUNNER_TEMP\blood-seed\blood-win-ir.tar.gz" -C "$env:RUNNER_TEMP"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Invoke-WebRequest "https://codeload.github.com/anomalyco/blood/tar.gz/$env:BLOOD_COMMIT" -OutFile "$env:RUNNER_TEMP/blood-source.tar.gz"
-            $actual = (Get-FileHash "$env:RUNNER_TEMP/blood-source.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $env:BLOOD_SOURCE_SHA256) { throw "Blood source SHA-256 mismatch: $actual" }
-            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/blood-source" | Out-Null
-            tar -xzf "$env:RUNNER_TEMP/blood-source.tar.gz" -C "$env:RUNNER_TEMP/blood-source" --strip-components=1
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Push-Location (Join-Path $env:RUNNER_TEMP "blood-win-ir")
-            try {
-              powershell -ExecutionPolicy Bypass -File bootstrap.ps1
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              Copy-Item -LiteralPath .\blood0.exe -Destination $bloodBin -Force
-            } finally { Pop-Location }
-            $stdWs = Join-Path $env:RUNNER_TEMP "blood-std-ws"
-            if (Test-Path -LiteralPath $stdWs) { Remove-Item -LiteralPath $stdWs -Recurse -Force }
-            New-Item -ItemType Directory -Force -Path $stdWs | Out-Null
-            Copy-Item -LiteralPath (Join-Path "$env:RUNNER_TEMP/blood-source" "std") -Destination (Join-Path $stdWs "std") -Recurse
-            [System.IO.File]::WriteAllText((Join-Path $stdWs "workspace.blood"), ('Workspace { members: ["std"] }' + "`n"), [System.Text.UTF8Encoding]::new($false))
-            if (Test-Path -LiteralPath $stdStore) { Remove-Item -LiteralPath $stdStore -Recurse -Force }
-            Push-Location $stdWs
-            try {
-              & $bloodBin build --std-store $stdStore
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } finally { Pop-Location }
-          }
-          $toolRoot | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          "BLOOD_BIN=$bloodBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "BLOOD_STD_STORE=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          & $bloodBin --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Package Windows x64 artifacts and verify checksums
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release -p bp-app
+      - name: Verify content catalog
+        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
+      - name: Package Windows x64 artifact
+        id: package
         shell: pwsh
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          & .\scripts\blood.cmd pkg fetch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:INPUT_VERSION) {
             $ver = $env:INPUT_VERSION -replace '^v', ''
-          } elseif ($env:GITHUB_REF -like 'refs/tags/*') {
+          } else {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          } else {
-            $ver = ""
           }
-          if ($ver) {
-            if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $ver.Contains("..")) {
-              throw "Invalid release version: $ver"
-            }
-            $env:BLOODPAPER_VERSION = $ver
-            .\scripts\package-windows.ps1 -Version $ver
-          } else {
-            .\scripts\package-windows.ps1
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $ver.Contains("..")) {
+            throw "Invalid release version: $ver"
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $relDir = "dist\release"
-          if (!(Test-Path -LiteralPath $relDir)) { throw "Missing $relDir" }
-          $sumsFile = Join-Path $relDir "SHA256SUMS.txt"
-          if (!(Test-Path -LiteralPath $sumsFile)) { throw "Missing $sumsFile" }
-          foreach ($line in Get-Content -LiteralPath $sumsFile) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') { throw "Malformed SHA256 line: $line" }
-            $expected = $matches[1].ToLowerInvariant()
-            $name = $matches[2].Trim()
-            $actual = (Get-FileHash -LiteralPath (Join-Path $relDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) { throw "Checksum mismatch for ${name}: expected $expected, got $actual" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $binary = "target\release\bloodpaper.exe"
+          $bytes = (Get-Item -LiteralPath $binary).Length
+          Write-Host ("bloodpaper.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
+          if ($bytes -gt 10MB) { throw "Release binary exceeds the 10 MiB ceiling" }
+          if ($bytes -gt 5.5MB) { Write-Warning "Release binary exceeds the 5.5 MiB target" }
+          $stage = Join-Path $env:RUNNER_TEMP "bloodpaper-win-package"
+          $out = "dist\release"
+          foreach ($path in @($stage, $out)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
           }
-          $zip = Get-ChildItem -LiteralPath $relDir -Filter "*.zip" | Select-Object -First 1
-          if (!$zip) { throw "Missing Windows release zip in $relDir" }
-          $extractDir = Join-Path $env:RUNNER_TEMP "bp-win-verify"
+          New-Item -ItemType Directory -Path $stage, $out -Force | Out-Null
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "bloodpaper.exe")
+          Copy-Item -LiteralPath LICENSE -Destination $stage
+          Copy-Item -LiteralPath README.md -Destination $stage
+          $zipName = "bloodpaper-$ver-windows-x64.zip"
+          $zip = Join-Path $out $zipName
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsFile = Join-Path $out "SHA256SUMS.txt"
+          Set-Content -LiteralPath $sumsFile -Value "$hash  $zipName" -Encoding ascii
+          $expected = (Get-Content -LiteralPath $sumsFile -Raw).Trim()
+          if ($expected -notmatch '^([0-9a-f]{64})\s+\*?(.+)$') { throw "Malformed checksum entry: $expected" }
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $matches[1]) { throw "Checksum mismatch for $zipName" }
+          $extractDir = Join-Path $env:RUNNER_TEMP "bloodpaper-win-verify"
           if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
-          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extractDir -Force
-          $bin = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "bloodpaper.exe" | Select-Object -First 1
-          if (!$bin) { throw "bloodpaper.exe missing from $($zip.Name)" }
-          $binVer = (& $bin.FullName --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Verified extracted Windows binary: $binVer"
-          if ($ver -and ($binVer -notmatch ("^bloodpaper\s+" + [regex]::Escape($ver) + "\b"))) {
-            throw "Windows binary version mismatch: got '$binVer', expected 'bloodpaper $ver ...'"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extractDir
+          foreach ($name in @("bloodpaper.exe", "LICENSE", "README.md")) {
+            if (!(Test-Path -LiteralPath (Join-Path $extractDir $name))) { throw "$name missing from $zipName" }
           }
+          $binVersion = (& (Join-Path $extractDir "bloodpaper.exe") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Verified extracted Windows binary: $binVersion"
+          if ($binVersion -notmatch ("^bloodpaper\s+" + [regex]::Escape($ver) + "(?:\s|$)")) {
+            throw "Windows binary version mismatch: got '$binVersion', expected 'bloodpaper $ver'"
+          }
+          Get-FileHash -LiteralPath (Join-Path $extractDir "bloodpaper.exe") -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
           name: bloodpaper-windows-x64
@@ -258,14 +208,13 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $left = Get-Process -Name "bloodpaper", "blood", "blood0" -ErrorAction SilentlyContinue
-          if ($left) { $left | Format-Table Id, ProcessName; exit 1 }
+          $left = Get-Process -Name bloodpaper -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, ProcessName; throw "bloodpaper processes remain after packaging" }
 
   release:
     needs: [macos-arm64, windows-x64]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -277,24 +226,24 @@ jobs:
           path: stage-windows
       - name: Verify platform checksums and merge unified SHA256SUMS.txt
         run: |
-          set -eu
-          (cd stage-macos && test -f SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-          (cd stage-windows && test -f SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          set -euo pipefail
+          (cd stage-macos && sha256sum -c SHA256SUMS.txt)
+          (cd stage-windows && sha256sum -c SHA256SUMS.txt)
           mkdir -p release-assets
           for dir in stage-macos stage-windows; do
-            for f in "$dir"/*; do
-              [ -f "$f" ] || continue
-              base="$(basename "$f")"
+            for file in "$dir"/*; do
+              [ -f "$file" ] || continue
+              base="$(basename "$file")"
               case "$base" in
                 SHA256SUMS.txt|.DS_Store|._*|Thumbs.db|desktop.ini) continue ;;
               esac
-              cp "$f" "release-assets/$base"
+              cp "$file" "release-assets/$base"
             done
           done
           cd release-assets
-          LC_ALL=C ls -1 | while IFS= read -r f; do
-            if [ -f "$f" ] && [ "$f" != "SHA256SUMS.txt" ]; then
-              sha256sum "$f"
+          LC_ALL=C ls -1 | while IFS= read -r file; do
+            if [ -f "$file" ] && [ "$file" != SHA256SUMS.txt ]; then
+              sha256sum "$file"
             fi
           done > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -303,54 +252,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          set -eu
+          set -euo pipefail
           if [ -n "$INPUT_VERSION" ]; then
-            VER="${INPUT_VERSION#v}"
-          elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
-            VER="${GITHUB_REF_NAME#v}"
+            ver="${INPUT_VERSION#v}"
           else
-            echo "No tag or version input provided; skipping GitHub Release creation."
-            exit 0
+            ver="${GITHUB_REF_NAME#v}"
           fi
-          case "$VER" in
-            *[!0-9A-Za-z._+-]*|*..*|-*|"") echo "Invalid release version: $VER" >&2; exit 1 ;;
-          esac
-          if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$'; then
-            echo "Release version must follow semver: $VER" >&2
+          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' || [[ "$ver" == *..* ]]; then
+            echo "Invalid release version: $ver" >&2
             exit 1
           fi
-          TAG="v$VER"
-          PRERELEASE_CREATE=""
-          PRERELEASE_EDIT="--prerelease=false"
-          case "$TAG" in
-            *-rc*|*-alpha*|*-beta*)
-              PRERELEASE_CREATE="--prerelease"
-              PRERELEASE_EDIT="--prerelease"
-              ;;
+          tag="v$ver"
+          prerelease=()
+          case "$tag" in
+            *-rc*|*-alpha*|*-beta*) prerelease=(--prerelease) ;;
           esac
           {
-            printf '## Bloodpaper `%s`\n\n' "$TAG"
-            printf 'Cross-platform live wallpaper engine built in **Blood `v0.0.19`** (`MITNC-1.0`) with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 22H2/24H2+ (`x86_64`)**.\n\n'
-            printf '### Checksums\nVerify downloaded artifacts against `SHA256SUMS.txt`:\n```sh\nshasum -a 256 -c SHA256SUMS.txt   # macOS\nsha256sum -c SHA256SUMS.txt       # Linux\n```\n\n'
-            printf '### Unsigned / Open-Channel Installation Notes\n'
-            printf -- '- **macOS (ad-hoc signed, not notarized)**: after verifying `SHA256SUMS.txt` and copying `Bloodpaper.app` to `/Applications`, clear quarantine if Gatekeeper prompts:\n  ```sh\n  xattr -d com.apple.quarantine /Applications/Bloodpaper.app\n  ```\n'
-            printf -- '- **Windows 11 (unsigned)**: verify the ZIP SHA-256 against `SHA256SUMS.txt` before proceeding through Microsoft Defender SmartScreen.\n\n'
-            printf '### Included Checksums\n```text\n'
+            printf '## Bloodpaper `%s`\n\n' "$tag"
+            printf 'Live wallpaper engine and real-time clay.h GPU Effects Studio built in Rust. Native arm64 builds support macOS 15+ Apple Silicon; x64 builds support Windows 11 22H2 and newer.\n\n'
+            printf '### Checksums\nVerify downloaded artifacts before installation:\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n\n'
+            printf '### Unsigned, open-channel installation\n'
+            printf -- '- **macOS**: the app bundle is ad-hoc signed and not notarized. Verify the checksum, move `Bloodpaper.app` to `/Applications`, then clear quarantine if Gatekeeper blocks it:\n  ```sh\n  xattr -dr com.apple.quarantine /Applications/Bloodpaper.app\n  ```\n'
+            printf -- '- **Windows 11**: the portable executable is unsigned. Verify the ZIP checksum before proceeding through Microsoft Defender SmartScreen.\n'
+            printf -- '- **License**: `LicenseRef-MITNC-1.0`, source-available and noncommercial. Redistribution must preserve the license and dependency notices.\n\n'
+            printf '### Package-manager publication\nUpdate the Homebrew, Scoop, and winget manifest checksums from `SHA256SUMS.txt` before submitting release packages upstream.\n\n'
+            printf '### Included checksums\n```text\n'
             cat release-assets/SHA256SUMS.txt
             printf '```\n'
-          } > /tmp/release-notes.md
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --title "Bloodpaper $TAG" --notes-file /tmp/release-notes.md "$PRERELEASE_EDIT" --repo "$GITHUB_REPOSITORY"
+          } > "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "Bloodpaper $tag" --notes-file "$RUNNER_TEMP/release-notes.md" "${prerelease[@]}" --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" release-assets/* \
+            gh release create "$tag" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Bloodpaper $TAG" \
-              --notes-file /tmp/release-notes.md \
+              --title "Bloodpaper $tag" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
               --target "$GITHUB_SHA" \
-              $PRERELEASE_CREATE
+              "${prerelease[@]}"
           fi

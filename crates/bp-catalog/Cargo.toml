@@ -1,0 +1,25 @@
+[package]
+name = "bp-catalog"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "LicenseRef-MITNC-1.0"
+description = "Legally-clean 4K/8K open content catalog, connectors, and bounded LRU disk cache for Bloodpaper"
+publish = false
+
+[lib]
+name = "bp_catalog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bp-catalog"
+path = "src/bin/bp_catalog.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

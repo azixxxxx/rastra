@@ -1,13 +1,11 @@
 cask "bloodpaper" do
-  arch arm: "arm64"
-
-  version "1.0.0-rc1"
-  # Release template: replace with the published DMG SHA-256 from SHA256SUMS.txt before publishing the Cask.
+  version "1.0.0"
+  # Replace this placeholder with the published DMG SHA-256 from SHA256SUMS.txt on release.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/azixxxxx/bloodpaper/releases/download/v#{version}/Bloodpaper-#{version}-macos-#{arch}.dmg"
+  url "https://github.com/azixxxxx/bloodpaper/releases/download/v#{version}/Bloodpaper-#{version}-macos-arm64.dmg"
   name "Bloodpaper"
-  desc "Cross-platform live wallpaper engine and real-time GPU Effects Studio"
+  desc "Live wallpaper engine and real-time clay.h GPU Effects Studio, built in Rust"
   homepage "https://github.com/azixxxxx/bloodpaper"
 
   depends_on macos: ">= :sequoia"
@@ -26,7 +24,8 @@ cask "bloodpaper" do
   ]
 
   caveats <<~EOS
-    Bloodpaper is distributed as an ad-hoc signed open-source release without a paid Apple Developer certificate.
+    Bloodpaper is distributed under LicenseRef-MITNC-1.0 (source-available, noncommercial).
+    The app bundle is ad-hoc signed without a paid Apple Developer certificate.
     If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
       xattr -dr com.apple.quarantine "#{appdir}/Bloodpaper.app"
   EOS

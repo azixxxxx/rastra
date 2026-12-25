@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: azixxxxx.Bloodpaper
-PackageVersion: 1.0.0-rc1
+PackageVersion: 1.0.0
 PackageLocale: en-US
 Publisher: azixxxxx
 PublisherUrl: https://github.com/azixxxxx
@@ -9,23 +9,21 @@ PublisherSupportUrl: https://github.com/azixxxxx/bloodpaper/issues
 Author: Azim Sukhanov
 PackageName: Bloodpaper
 PackageUrl: https://github.com/azixxxxx/bloodpaper
-License: MITNC-1.0
+License: LicenseRef-MITNC-1.0
 LicenseUrl: https://github.com/azixxxxx/bloodpaper/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Azim Sukhanov
-ShortDescription: Ultra-lightweight live wallpaper engine with real-time GPU effects for Windows 11.
+ShortDescription: Live wallpaper engine and real-time GPU Effects Studio for Windows 11, built in Rust with clay.h.
 Description: >-
-  Bloodpaper is a source-available (MITNC-1.0), ultra-lightweight live wallpaper engine written in Blood
-  for Windows 11 (x64) and macOS Apple Silicon. Features a real-time DirectComposition and D3D11 GPU
-  Effects Studio (ASCII, Halftone, Bayer Dither, CRT, Grain), HLSL SM 5.0 procedural shaders,
-  IMFMediaEngineEx looping video, sandboxed WebView2 support, and Wallpaper Engine 2D scene compatibility.
+  Bloodpaper is a source-available (LicenseRef-MITNC-1.0) live wallpaper engine built in Rust
+  for Windows 11 (x64) and macOS 15+ Apple Silicon. Its real-time DirectComposition, Metal,
+  and D3D11 clay.h GPU Effects Studio provides ASCII, Halftone, Bayer Dither, CRT, Grain,
+  procedural HLSL and WGSL effects, looping video, WebView support, and 2D scene compatibility.
 Moniker: bloodpaper
 Tags:
   - wallpaper
-  - live-wallpaper
-  - shaders
-  - d3d11
-  - directcomposition
-  - ascii
-ReleaseNotesUrl: https://github.com/azixxxxx/bloodpaper/releases/tag/v1.0.0-rc1
+  - gpu
+  - rust
+  - effects
+ReleaseNotesUrl: https://github.com/azixxxxx/bloodpaper/releases/tag/v1.0.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
