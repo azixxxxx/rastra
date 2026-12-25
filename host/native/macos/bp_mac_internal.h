@@ -6,17 +6,13 @@
 #endif
 
 #import <AppKit/AppKit.h>
-#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <ImageIO/ImageIO.h>
-#import <IOKit/ps/IOPSKeys.h>
-#import <IOKit/ps/IOPowerSources.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CAMetalDisplayLink.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#import <WebKit/WebKit.h>
+#import <QuartzCore/CATransaction.h>
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -54,6 +50,12 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 @class BpMacFxState;
 @class BpMacScene;
 @class BpIpcServer;
+@class AVQueuePlayer;
+@class AVPlayerLooper;
+@class AVPlayerLayer;
+@class WKWebView;
+@protocol WKNavigationDelegate;
+@protocol WKUIDelegate;
 
 // Persistent daemon state owned exclusively on [DAEMON-MAIN-THREAD].
 @interface BpDaemonState : NSObject
@@ -82,6 +84,10 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 @property (nonatomic, assign) BOOL systemSleeping;
 @property (nonatomic, assign) uint64_t startTimeNs;
 @property (nonatomic, assign) uint32_t lastSwitchMs;
+@property (nonatomic, assign) uint32_t transitionKind;
+@property (nonatomic, assign) uint32_t transitionMs;
+@property (nonatomic, assign) uint32_t pauseFlywheelMs;
+@property (nonatomic, assign) BOOL trayEnabled;
 @property (nonatomic, assign) BOOL stopping;
 @end
 
@@ -114,6 +120,7 @@ void bp_mac_ipc_server_stop(BpIpcServer *server);
 // bp_mac_metal_pso.m & bp_mac_metal.m
 MTLCompileOptions *bp_mac_mtl_compile_options(void);
 id<MTLCommandQueue> bp_mac_offscreen_queue(id<MTLDevice> device);
+void bp_mac_offscreen_release(void);
 id<MTLRenderPipelineState> bp_mac_compile_pso(
     id<MTLDevice> device, NSString *msl_src, MTLPixelFormat pixel_format, BpErr *out_err
 );
@@ -135,6 +142,8 @@ BpMacFxState *bp_mac_fx_create(BpErr *out_err);
 BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source);
 BpErr bp_mac_fx_set_params(BpMacFxState *fx, NSData *params);
 bool bp_mac_fx_is_active(BpMacFxState *fx);
+bool bp_mac_fx_is_static_grain(BpMacFxState *fx);
+bool bp_mac_fx_has_any_effect(BpMacFxState *fx);
 BpErr bp_mac_parse_fx_json_dict(NSDictionary *obj, NSData *base, NSData **out_params);
 void bp_mac_fx_encode(
     BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture> source,
@@ -157,6 +166,7 @@ BpMediaRenderer *bp_mac_web_attach(
 );
 void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props_json);
 void bp_mac_web_set_paused(WKWebView *web, bool paused);
+void bp_mac_web_teardown_target(BpMediaTarget *target);
 
 // bp_mac_media.m
 @interface BpMediaTarget : NSObject
@@ -173,6 +183,7 @@ void bp_mac_web_set_paused(WKWebView *web, bool paused);
 @property (nonatomic, assign) BOOL displayPaused;
 @property (nonatomic, assign) BOOL globalPaused;
 @property (nonatomic, assign) BOOL effectivePaused;
+@property (nonatomic, assign) float renderScale;
 @end
 
 @interface BpMediaRenderer : NSObject
@@ -207,7 +218,56 @@ void bp_mac_media_set_audio(BpMediaRenderer *renderer, int32_t volume, bool mute
 void bp_mac_media_set_web_props(BpMediaRenderer *renderer, NSString *props_json);
 void bp_mac_media_set_display_paused(BpMediaRenderer *renderer, NSString *display_id, bool paused);
 void bp_mac_media_set_global_paused(BpMediaRenderer *renderer, bool paused);
+void bp_mac_media_set_render_scale(BpMediaRenderer *renderer, float render_scale);
 void bp_mac_media_teardown(BpMediaRenderer *renderer);
+
+// bp_mac_bc.m
+id<MTLTexture> bp_mac_texture_from_compressed(id<MTLDevice> device, const uint8_t *blocks, size_t length,
+    uint32_t width, uint32_t height, uint32_t block_format);
+
+// bp_mac_metal_swap.m
+BpErr bp_mac_metal_swap_shader(BpMetalRenderer *renderer, NSString *source);
+
+// bp_mac_preview.m
+BpErr bp_host_render_preview_rgba(
+    const char *shader_src, size_t shader_len, const uint8_t *params, size_t params_len,
+    int32_t width, int32_t height, float time_sec, uint32_t slot,
+    uint8_t *out_rgba, size_t out_cap, size_t *out_len
+);
+void bp_host_preview_release(void);
+BpErr bp_host_decode_scaled_rgba(
+    const char *path, uint32_t max_width, uint32_t max_height,
+    uint8_t **out_rgba, size_t *out_len, int32_t *out_width, int32_t *out_height
+);
+void bp_host_free(void *ptr);
+
+// bp_mac_http.m
+BpErr bp_host_http_download(
+    const char *url, const char *dest_path, uint64_t max_bytes, uint32_t timeout_ms,
+    const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded
+);
+
+// bp_mac_tray.m
+void bp_mac_tray_app_ready(void);
+int32_t bp_mac_tray_should_enable(void);
+BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv, char *out_path, size_t out_cap);
+void bp_host_haptic_tick(void);
+int32_t bp_host_prefers_reduced_motion(void);
+BpErr bp_host_daemon_set_tray_enabled(int32_t enabled);
+BpErr bp_host_daemon_set_transition(uint32_t kind, uint32_t duration_ms, uint32_t pause_flywheel_ms);
+
+// bp_mac_transition.m
+void bp_mac_transition_get_policy(uint32_t *kind, uint32_t *duration_ms, uint32_t *flywheel_ms);
+void bp_mac_transition_configure(uint32_t kind, uint32_t duration_ms, uint32_t pause_flywheel_ms);
+void bp_mac_transition_begin(NSArray<BpWallpaperWindow *> *windows);
+void bp_mac_transition_end(void);
+
+// bp_mac_runtime.m
+bool bp_mac_lazy_load_framework(NSString *name);
+
+// bp_mac_power.m
+NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state);
+void bp_mac_remove_policy_observers(NSMutableArray *observers);
 
 // bp_mac_daemon.m & bp_mac_daemon_cmd.m
 void bp_mac_setup_app(void);
@@ -223,5 +283,12 @@ void bp_mac_daemon_close_retired_windows(BpDaemonState *state);
 BpErr bp_mac_daemon_apply_current(BpDaemonState *state);
 NSString *bp_mac_mode_name(int32_t mode);
 NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data);
+// bp_mac_json.m & bp_mac_daemon_v3.m
+NSData *bp_mac_json_ok(id req_id, NSDictionary *data);
+NSData *bp_mac_json_err(id req_id, BpErr err, NSString *msg);
+NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId);
+NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId);
+BpErr bp_mac_v3_update_fields(BpDaemonState *state, NSDictionary *req);
+NSData *bp_mac_daemon_v3_handle(BpDaemonState *state, NSDictionary *req, id reqId, BOOL *handled);
 
 #endif // BLOODPAPER_MAC_INTERNAL_H

@@ -1,29 +1,13 @@
 #include "bp_mac_internal.h"
+#import "bp_mac_metal_private.h"
 #define BP_MAX_SHADER_PARAMS 4096u
 #include <math.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
-@interface BpMetalTarget : NSObject <CAMetalDisplayLinkDelegate> {
-@public
-    os_unfair_lock _lock;
-    uint8_t _params[BP_MAX_SHADER_PARAMS];
-    size_t _paramsLen;
-    float _dpr;
-    BOOL _displayPaused, _globalPaused;
-    uint64_t _startTimeNs;
-    BpMacFxState *_fxState;
-    _Atomic uint64_t _frameCount;
-    _Atomic uint32_t _lastGpuUs;
-}
-@property (nonatomic, copy) NSString *displayId;
-@property (nonatomic, weak) BpWallpaperWindow *window;
-@property (nonatomic, strong) CAMetalLayer *layer;
-@property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
-@property (nonatomic, strong) id<MTLTexture> sourceTexture;
-@property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic, strong) CAMetalDisplayLink *displayLink API_AVAILABLE(macos(14.0));@end
 @implementation BpMetalTarget
 - (instancetype)init {
     if ((self = [super init])) {
@@ -76,7 +60,9 @@
                 td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                 td.storageMode = MTLStorageModePrivate;
                 self.sourceTexture = [self.queue.device newTextureWithDescriptor:td];
+                [self.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
             }
+            [self.sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile];
             if (self.sourceTexture) destination = self.sourceTexture;
             else fxActive = NO;
         }
@@ -103,20 +89,9 @@
         }];
         [cmd presentDrawable:drawable];
         [cmd commit];
+        if (fxActive) [self.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
     }
 }
-@end
-@interface BpMetalRenderer : NSObject {
-@public
-    os_unfair_lock _rlLock;
-    CFRunLoopRef _renderRunLoop;
-    _Atomic BOOL _stopRequested;
-}
-@property (nonatomic, strong) NSMutableArray<BpMetalTarget *> *targets;
-@property (nonatomic, strong) NSThread *renderThread;
-@property (nonatomic, assign) int32_t fpsLimit;
-@property (nonatomic, assign) float renderScale;
-@property (nonatomic, strong) dispatch_semaphore_t readySem;
 @end
 @implementation BpMetalRenderer
 - (instancetype)init {
@@ -127,6 +102,8 @@
 }
 - (void)renderThreadEntry:(id)unused {
     @autoreleasepool {
+        int qosResult = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        if (qosResult != 0) fprintf(stderr, "bloodpaper: render thread QoS setup failed: %d\n", qosResult);
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
         CFRunLoopRef cfRl = [rl getCFRunLoop];
         CFRetain(cfRl);
@@ -246,10 +223,14 @@ BpMetalRenderer *bp_mac_metal_attach(
     [CATransaction flush];
     NSThread *thr = [[NSThread alloc] initWithTarget:renderer selector:@selector(renderThreadEntry:) object:nil];
     thr.name = @"dev.bloodpaper.metal-render";
-    thr.qualityOfService = NSQualityOfServiceUserInteractive;
+    thr.qualityOfService = NSQualityOfServiceUserInitiated;
     renderer.renderThread = thr;
     [thr start];
-    dispatch_semaphore_wait(renderer.readySem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    if (dispatch_semaphore_wait(renderer.readySem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+        bp_mac_metal_teardown(renderer);
+        if (out_err) *out_err = BP_ERR_DEVICE_LOST;
+        return nil;
+    }
     return renderer;
 }
 void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params) {

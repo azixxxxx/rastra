@@ -10,25 +10,49 @@ static NSMutableArray<BpWallpaperWindow *> *bp_mac_create_legacy_windows(int32_t
     return windows;
 }
 
+static void bp_mac_observe_policy(NSArray<BpWallpaperWindow *> *windows, bool pause_fs, bool pause_bat,
+    void (^refresh)(void), NSMutableArray *observers) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
+    NSArray *names = @[NSProcessInfoPowerStateDidChangeNotification, NSWindowDidChangeOcclusionStateNotification,
+        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSApplicationDidChangeScreenParametersNotification];
+    for (NSNotificationName name in names) {
+        NSNotificationCenter *center = [name hasPrefix:@"NSWorkspace"] ? workspace : nc;
+        [observers addObject:[center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            if (refresh) refresh();
+        }]];
+    }
+    if (!pause_fs || !pause_bat || windows.count == 0) return;
+    refresh();
+}
+
+static void bp_mac_remove_legacy_policy_observers(NSMutableArray *observers) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
+    for (id observer in observers) { [nc removeObserver:observer]; [workspace removeObserver:observer]; }
+    [observers removeAllObjects];
+}
+
 static BpErr bp_mac_run_legacy_media_loop(
     NSArray<BpWallpaperWindow *> *windows, BpMediaRenderer *renderer,
     int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
 ) {
     NSMutableArray *bag = [NSMutableArray array];
-    if (pause_fs || pause_bat) {
-        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *tm) {
-            bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
-            bp_mac_media_set_global_paused(renderer, g);
-            if (!g && pause_fs) {
-                for (BpWallpaperWindow *w in windows) {
-                    bp_mac_media_set_display_paused(renderer, w.bpDisplayId, bp_mac_screen_has_fullscreen_window(w.screen));
-                }
+    NSMutableArray *observers = [NSMutableArray array];
+    bp_mac_observe_policy(windows, pause_fs != 0, pause_bat != 0, ^{
+        bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
+        bp_mac_media_set_global_paused(renderer, g);
+        if (!g && pause_fs) {
+            for (BpWallpaperWindow *w in windows) {
+                BOOL vis = (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+                if (vis) w.bpEverVisible = YES;
+                bp_mac_media_set_display_paused(renderer, w.bpDisplayId, w.bpEverVisible && !vis);
             }
-        }];
-        [bag addObject:t];
-    }
+        }
+    }, observers);
     bp_mac_install_exit_handlers(duration_sec, bag);
     [NSApp run];
+    bp_mac_remove_legacy_policy_observers(observers);
     bp_mac_cleanup_exit_handlers(bag);
     bp_mac_media_teardown(renderer);
     for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }
@@ -52,23 +76,21 @@ BpErr bp_host_run_shader_msl(
         if (!renderer) return err;
 
         NSMutableArray *bag = [NSMutableArray array];
-        if (pause_fs || pause_bat) {
-            NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *tm) {
-                bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
-                bp_mac_metal_set_global_paused(renderer, g);
-                if (!g && pause_fs) {
-                    for (BpWallpaperWindow *w in windows) {
-                        BOOL vis = (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
-                        if (vis) w.bpEverVisible = YES;
-                        BOOL occ = w.bpEverVisible && !vis;
-                        bp_mac_metal_set_display_paused(renderer, w.bpDisplayId, occ || bp_mac_screen_has_fullscreen_window(w.screen));
-                    }
+        NSMutableArray *observers = [NSMutableArray array];
+        bp_mac_observe_policy(windows, pause_fs != 0, pause_bat != 0, ^{
+            bool g = pause_bat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
+            bp_mac_metal_set_global_paused(renderer, g);
+            if (!g && pause_fs) {
+                for (BpWallpaperWindow *w in windows) {
+                    BOOL vis = (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+                    if (vis) w.bpEverVisible = YES;
+                    bp_mac_metal_set_display_paused(renderer, w.bpDisplayId, w.bpEverVisible && !vis);
                 }
-            }];
-            [bag addObject:t];
-        }
+            }
+        }, observers);
         bp_mac_install_exit_handlers(duration_sec, bag);
         [NSApp run];
+        bp_mac_remove_legacy_policy_observers(observers);
         bp_mac_cleanup_exit_handlers(bag);
         bp_mac_metal_teardown(renderer);
         for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }

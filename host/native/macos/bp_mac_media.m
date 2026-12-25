@@ -1,7 +1,9 @@
 #include "bp_mac_internal.h"
+#import <AVFoundation/AVFoundation.h>
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTarget *t) {
     BOOL wantPaused = t.displayPaused || t.globalPaused;
@@ -29,6 +31,7 @@ BpMediaRenderer *bp_mac_media_attach_video(
         if (out_err) *out_err = BP_ERR_INVALID_ARG;
         return nil;
     }
+    if (!bp_mac_lazy_load_framework(@"AVFoundation")) { if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil; }
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
         if (out_err) *out_err = BP_ERR_NOT_FOUND;
         return nil;
@@ -208,6 +211,19 @@ void bp_mac_media_set_global_paused(BpMediaRenderer *renderer, bool paused) {
     }
 }
 
+void bp_mac_media_set_render_scale(BpMediaRenderer *renderer, float render_scale) {
+    if (!renderer || !isfinite(render_scale)) return;
+    float scale = fmaxf(0.5f, fminf(1.0f, render_scale));
+    for (BpMediaTarget *target in renderer.targets) {
+        target.renderScale = scale;
+        if (!target.metalLayer || !target.window) continue;
+        CGFloat backing = target.window.screen ? target.window.screen.backingScaleFactor : 1.0;
+        NSRect bounds = target.window.contentView.bounds;
+        target.metalLayer.drawableSize = CGSizeMake(fmax(1.0, round(bounds.size.width * backing * scale)),
+            fmax(1.0, round(bounds.size.height * backing * scale)));
+    }
+}
+
 void bp_mac_media_teardown(BpMediaRenderer *renderer) {
     if (!renderer) return;
     for (BpMediaTarget *t in renderer.targets) {
@@ -215,12 +231,7 @@ void bp_mac_media_teardown(BpMediaRenderer *renderer) {
         if (t.displayLink) [t.displayLink invalidate];
         if (t.playerLayer) [t.playerLayer removeFromSuperlayer];
         if (t.metalLayer) [t.metalLayer removeFromSuperlayer];
-        if (t.webView) {
-            t.webView.navigationDelegate = nil;
-            t.webView.UIDelegate = nil;
-            [t.webView stopLoading];
-            [t.webView removeFromSuperview];
-        }
+        bp_mac_web_teardown_target(t);
         t.webDelegate = nil;
         if (t.imageLayer) [t.imageLayer removeFromSuperlayer];
         if (t.effectivePaused && t.window) [t.window orderFrontRegardless];

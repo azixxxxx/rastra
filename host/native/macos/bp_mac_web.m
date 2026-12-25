@@ -1,4 +1,5 @@
 #include "bp_mac_internal.h"
+#import <WebKit/WebKit.h>
 
 #include <limits.h>
 #include <stdio.h>
@@ -126,6 +127,7 @@ static bool bp_web_local(NSString *target, NSString **outPath, NSString **outRoo
 BpMediaRenderer *bp_mac_web_attach(NSArray<BpWallpaperWindow *> *windows, NSString *target, NSString *props, BpErr *out_err) {
     if (out_err) *out_err = BP_OK;
     if (!windows.count || !target.length || !bp_web_props_ok(props)) { if (out_err) *out_err = BP_ERR_INVALID_ARG; return nil; }
+    if (!bp_mac_lazy_load_framework(@"WebKit")) { if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil; }
     NSString *path = nil, *root = nil; bool local = bp_web_local(target, &path, &root);
     NSURL *url = local ? [NSURL fileURLWithPath:path] : [NSURL URLWithString:target];
     NSString *scheme = url.scheme.lowercaseString ?: @"";
@@ -163,6 +165,15 @@ void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props) {
     if (!renderer || renderer.kind != BP_MODE_WEB || !bp_web_props_ok(props)) return;
     NSString *js = bp_web_props_script(props);
     for (BpMediaTarget *t in renderer.targets) if (t.webView) [t.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+void bp_mac_web_teardown_target(BpMediaTarget *target) {
+    if (!target || !target.webView) return;
+    target.webView.navigationDelegate = nil;
+    target.webView.UIDelegate = nil;
+    [target.webView stopLoading];
+    [target.webView removeFromSuperview];
+    target.webView = nil;
 }
 
 void bp_mac_web_set_paused(WKWebView *web, bool paused) {
