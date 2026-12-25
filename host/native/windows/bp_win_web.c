@@ -12,7 +12,8 @@ typedef HRESULT (STDAPICALLTYPE *BpWebCreateInternalFn)(bool, int, PCWSTR, IUnkn
 typedef struct BpWinWeb {
     BpWinDisplay *display;
     HANDLE thread, stop, step_ready, init_done;
-    HWND hwnd, host_hwnd;
+    HWND hwnd, host_hwnd, parent_hwnd;
+    int init_w, init_h;
     DWORD tid;
     LONG w_refs;
     void *env, *controller, *core, *settings;
@@ -21,7 +22,7 @@ typedef struct BpWinWeb {
     BpWebCreateInternalFn create_internal;
     wchar_t root[BP_WIN_MAX_PATH], init_scheme[12], init_host[256];
     int init_port;
-    char props[65537];
+    char init_url[BP_WIN_MAX_PATH], props[65537];
     bool local, paused, failed;
     BpWebHandler *nav_h, *win_h;
     BpWebToken nav_tok, frame_tok, win_tok;
@@ -155,19 +156,26 @@ static const BpWebEventVtbl g_window_vtbl = { { bp_web_qi, bp_web_addref, bp_web
 static const BpWebCompletionVtbl g_env_done = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_env_done };
 static const BpWebCompletionVtbl g_ctrl_done = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_ctrl_done };
 
-static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms) {
+static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms, bool defer_quit) {
     HANDLE hs[2] = { ev, stop }; DWORD cnt = stop ? 2u : 1u;
     uint64_t end = GetTickCount64() + timeout_ms; MSG msg;
+    bool saw_quit = false; int quit_code = 0; bool done = false;
     while (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) {
-        if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return false;
+        if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) break;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { PostQuitMessage((int)msg.wParam); return false; }
+            if (msg.message == WM_QUIT) {
+                saw_quit = true; quit_code = (int)msg.wParam;
+                if (!defer_quit) { PostQuitMessage(quit_code); return false; }
+                continue;
+            }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
-        if (GetTickCount64() >= end) return false;
+        if (GetTickCount64() >= end) break;
         MsgWaitForMultipleObjectsEx(cnt, hs, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
-    return true;
+    done = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
+    if (saw_quit) PostQuitMessage(quit_code);
+    return done;
 }
 
 static DWORD WINAPI bp_web_thread(void *arg) {
@@ -176,9 +184,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     BpWebHandler *eh = NULL, *ch = NULL;
     WNDCLASSEXW wc = { .cbSize = sizeof(wc), .hInstance = GetModuleHandleW(NULL), .lpfnWndProc = DefWindowProcW, .lpszClassName = L"BloodpaperWebHost" };
     RegisterClassExW(&wc);
-    int ww = w->display->monitor.width > 0 ? w->display->monitor.width : 640;
-    int wh = w->display->monitor.height > 0 ? w->display->monitor.height : 360;
-    HWND parent = w->display->hwnd;
+    int ww = w->init_w > 0 ? w->init_w : 640, wh = w->init_h > 0 ? w->init_h : 360;
+    HWND parent = w->parent_hwnd;
     if (!parent) {
         parent = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Bloodpaper Web Host",
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, ww, wh, NULL, NULL, wc.hInstance, NULL);
@@ -196,11 +203,11 @@ static DWORD WINAPI bp_web_thread(void *arg) {
         eh = bp_web_handler_new(&g_env_done, w, &bp_web_iid_env_done);
         HRESULT ehr = eh ? (w->create_loader ? w->create_loader(NULL, data, NULL, eh)
             : (w->create_internal ? w->create_internal(false, 0, data, NULL, eh) : E_FAIL)) : E_OUTOFMEMORY;
-        if (SUCCEEDED(ehr) && bp_web_pump_wait(w->step_ready, w->stop, 10000) && w->env && !w->failed) {
+        if (SUCCEEDED(ehr) && bp_web_pump_wait(w->step_ready, w->stop, 10000, false) && w->env && !w->failed) {
             ResetEvent(w->step_ready);
             ch = bp_web_handler_new(&g_ctrl_done, w, &bp_web_iid_ctrl_done);
             HRESULT chr = ch ? (*(const BpWebEnvironmentVtbl **)w->env)->CreateController(w->env, w->hwnd, ch) : E_OUTOFMEMORY;
-            if (SUCCEEDED(chr) && bp_web_pump_wait(w->step_ready, w->stop, 10000) && w->controller && !w->failed) {
+            if (SUCCEEDED(chr) && bp_web_pump_wait(w->step_ready, w->stop, 10000, false) && w->controller && !w->failed) {
                 const BpWebControllerVtbl *cv = *(const BpWebControllerVtbl **)w->controller;
                 RECT rc = { 0, 0, ww, wh }; cv->put_IsVisible(w->controller, TRUE); cv->put_Bounds(w->controller, rc);
                 if (SUCCEEDED(cv->get_CoreWebView2(w->controller, &w->core)) && w->core) {
@@ -221,7 +228,7 @@ static DWORD WINAPI bp_web_thread(void *arg) {
                     if (w->win_h) core->add_NewWindowRequested(w->core, w->win_h, &w->win_tok);
                     wchar_t *init_js = bp_web_build_props_js(w->props);
                     if (init_js) { core->AddScriptToExecuteOnDocumentCreated(w->core, init_js, NULL); free(init_js); }
-                    wchar_t *url = bp_win_utf8_to_wide(w->display->web_url);
+                    wchar_t *url = bp_win_utf8_to_wide(w->init_url);
                     if (url) { core->Navigate(w->core, url); free(url); }
                 } else w->failed = true;
             } else w->failed = true;
@@ -266,7 +273,7 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     wchar_t full[BP_WIN_MAX_PATH] = L"", root_final[BP_WIN_MAX_PATH] = L"", sch[12] = L"", host[256] = L"";
     int port = 0;
     if (local) {
-        if (!_strnicmp(url, "file://", 7) || (url[0] == '\\' && url[1] == '\\')) return BP_ERR_INVALID_ARG;
+        if (!_strnicmp(url, "file:", 5) || url[0] == '\\' || (url[0] == '/' && url[1] == '/')) return BP_ERR_INVALID_ARG;
         wchar_t *wraw = bp_win_utf8_to_wide(url); if (!wraw) return BP_ERR_INVALID_ARG;
         wchar_t abs_p[BP_WIN_MAX_PATH]; DWORD n = GetFullPathNameW(wraw, BP_WIN_MAX_PATH, abs_p, NULL); free(wraw);
         if (!n || n >= BP_WIN_MAX_PATH) return BP_ERR_INVALID_ARG;
@@ -286,6 +293,7 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     }
     BpWinWeb *w = (BpWinWeb *)calloc(1, sizeof(*w)); if (!w) return BP_ERR_INTERNAL;
     w->display = d; w->local = local; w->w_refs = 2;
+    w->init_w = d->monitor.width; w->init_h = d->monitor.height; w->parent_hwnd = d->hwnd;
     if (local) {
         wcscpy(w->root, root_final);
         if (!bp_web_encode_file_uri(full, d->web_url, sizeof(d->web_url))) { free(w); return BP_ERR_INVALID_ARG; }
@@ -293,6 +301,7 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
         wcscpy(w->init_scheme, sch); wcscpy(w->init_host, host); w->init_port = port;
         bp_win_copy_cstr(d->web_url, sizeof(d->web_url), url);
     }
+    bp_win_copy_cstr(w->init_url, sizeof(w->init_url), d->web_url);
     bp_win_copy_cstr(w->props, sizeof(w->props), props && *props ? props : "{}");
     w->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     w->step_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -300,7 +309,7 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     if (!w->stop || !w->step_ready || !w->init_done) { w->w_refs = 1; bp_web_unref(w); return BP_ERR_INTERNAL; }
     w->thread = CreateThread(NULL, 0, bp_web_thread, w, 0, &w->tid);
     if (!w->thread) { w->w_refs = 1; bp_web_unref(w); return BP_ERR_IO; }
-    if (!bp_web_pump_wait(w->init_done, NULL, 12000) || w->failed || !w->core) {
+    if (!bp_web_pump_wait(w->init_done, NULL, 12000, false) || w->failed || !w->core) {
         bp_win_web_destroy(w); return BP_ERR_UNSUPPORTED;
     }
     *out = w; return BP_OK;
@@ -311,7 +320,7 @@ void bp_win_web_destroy(BpWinWeb *w) {
     if (!w) return;
     if (w->thread) {
         SetEvent(w->stop); PostThreadMessageW(w->tid, WM_QUIT, 0, 0);
-        (void)bp_web_pump_wait(w->thread, NULL, 10000); CloseHandle(w->thread); w->thread = NULL;
+        (void)bp_web_pump_wait(w->thread, NULL, 10000, true); CloseHandle(w->thread); w->thread = NULL;
     }
     bp_web_unref(w);
 }

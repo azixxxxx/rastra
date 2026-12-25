@@ -78,7 +78,7 @@ static NSInteger bp_web_eff_port(NSURL *url) {
     NSURL *url = action.request.URL;
     if (!url) { handler(WKNavigationActionPolicyCancel, preferences); return; }
     if (self.localPage) {
-        if (!url.isFileURL) { handler(WKNavigationActionPolicyCancel, preferences); return; }
+        if (!url.isFileURL || !url.path.length) { handler(WKNavigationActionPolicyCancel, preferences); return; }
         char resolved[PATH_MAX]; const char *raw = url.path.fileSystemRepresentation;
         if (!raw || !realpath(raw, resolved)) { handler(WKNavigationActionPolicyCancel, preferences); return; }
         NSString *path = [NSString stringWithUTF8String:resolved];

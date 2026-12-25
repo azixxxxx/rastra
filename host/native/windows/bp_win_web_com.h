@@ -149,6 +149,8 @@ static bool bp_web_file_path_from_uri(const wchar_t *uri, wchar_t *out, size_t c
     if (ok) {
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dec, -1, out, wide);
         for (int i = 0; out[i]; i++) if (out[i] == L'/') out[i] = L'\\';
+        wchar_t c0 = out[0];
+        ok = ((c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z')) && out[1] == L':' && out[2] == L'\\';
     }
     free(enc); free(dec); return ok;
 }

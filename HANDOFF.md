@@ -1,52 +1,45 @@
-# HANDOFF - 2026-12-25 - v0.2.0 Windows 11 Predator Verification
+# Bloodpaper Handoff (`v0.2.0` — Phase 4 Complete)
 
-Target: `v0.2.0` Phase 4 WebView2 / 2D scene / catalog parity | Base: `a46ef6d` | Branch: `feat/v0.2.0-win11-verify` | License: `MITNC-1.0` | Toolchain: Blood `v0.0.19`.
-Status: Requested Predator verification complete. WebView2 live E2E, scene GPU/CPU parity, FX, CLI, GUI selection, and process hygiene pass. Fixes are uncommitted at handoff write time.
+- **Branch / PR**: `feat/v0.2.0-scenes-web-open-catalog` -> PR #5 (`main` base `63ec1f8`)
+- **Toolchain**: Blood `v0.0.19`, `MITNC-1.0` (`LICENSE`), `BP_HOST_ABI_VERSION == 2u` (`#define BP_MODE_SCENE 5` only)
+- **StepFun Peak Guard (at handoff)**: Friday `08:05 CST` (OFF-PEAK until `09:00 CST`; switch off `stepfun-plan/*` at `>= 08:45 CST` Mon-Fri `09:00-12:00` & `14:00-18:00` CST)
 
-## Verified Gates
+## Verified Gates (G0-G7)
 
-| Gate | Status | Observed Output |
+| Gate | macOS 15+ (`arm64`) | Windows 11 `26H2` (`x86_64`, Predator) |
 |---|---|---|
-| G0 `blood check --all-errors` | PASS | `ok: check` |
-| G1 `blood test --all-errors` | PASS | `listed=0 picked=98 executed=34 passed=98 failed=0 skipped=0 refused=0 cached=64` |
-| G2 `blood lint --json` | PASS | exit 0, `warnings=0`, `advice=125` |
-| G4 `scripts/build-windows.ps1` | PASS | `dist\bloodpaper.exe`, `4,206,592` bytes |
-| WebView2 runtime export | PASS | Runtime `159.0.4402.78`; ordinal 7 `CreateWebViewEnvironmentWithOptionsInternal` |
-| `bloodpaper doctor` | PASS | `caps=111`, `BP_CAP_WEBVIEW=1`, `BP_CAP_IPC_NATIVE=1`, `BP_CAP_OFFSCREEN_GPU=1` |
-| WebView2 live E2E | PASS | apply/set_params/update_params/pause true/false all `ok=true`; bad path `BP_ERR_NOT_FOUND`; rollback keeps `renderer=web`; daemon exit 0 |
-| Web navigation sandbox | PASS | outside navigation attempted; no outside page event; `still-root` received |
-| Scene smoke renders | PASS | GPU + CPU `320x180`, ASCII FX `640x360`, all exit 0 |
-| Scene GPU/CPU parity | PASS | mean RGB abs diff `0.01273`; max channel diff `1`; `0` pixels over 1 LSB |
-| Scene daemon plain | PASS | `frames=35`, `render_us=76`, `rss_bytes=61,317,120`, `last_switch_ms=98` |
-| Scene daemon ASCII FX | PASS | `frames=70`, `render_us=120`, `rss_bytes=78,831,616`, `last_switch_ms=5` |
-| Catalog / import | PASS | 12 entries; `catalog --json` 12; import found 7 wallpapers |
-| GUI headless | PASS | Studio `01 AURORA` selected; Library `OPEN 4K / WORKSHOP / LOCAL`; sharp 0px corners |
-| Process hygiene | PASS | `Get-Process bloodpaper,blood` count 0 |
-| Source limits | PASS | all Windows `.c`/`.h` <= 350 LOC; `bp_win_web_com.h` 124 LOC; `package.lock` unchanged |
+| **G0** `blood check --all-errors` | `ok: check` | `ok: check` |
+| **G1** `blood test --all-errors` | `98/98 passed, 0 failed, 0 refused` | `98/98 passed, 0 failed, 0 refused` |
+| **G2** `blood lint --json` | `warnings=0` (`advice=125`, `0` empty catch) | `warnings=0` (`advice=125`, `0` empty catch) |
+| **G3 / G4** Native Build | `dist/bloodpaper` built (`scripts/build-macos.sh`) | `dist\bloodpaper.exe` `4.00 MiB` (`4,199,424` B) |
+| **CI** GitHub Actions (4 jobs) | `macos-arm64`, `windows-cross-ir`, `windows-seed-ir`, `windows-2025` | 4/4 green on PR #5 |
+| **G5** Perf / Footprint | Live daemon Web/Scene RSS `67.7 MiB`, scene+FX switch `5 ms`, GUI Metal submit p50 `56 us` | Scene plain `render_us=76` (`58.5 MiB` RSS); Scene+ASCII FX `frames=49->73`, `render_us=27481->32155` (~`440 us`/frame, `73.6 MiB` RSS) |
+| **G6** Independent Reviews | DeepSeek V4.1 Flash (`APPROVE`) + Gemini Neon `xhigh` (all R1/R2 P0/P1 closed) | Same dual-reviewer coverage on `bp_win_scene.c`, `bp_win_web.c`, `bp_win_web_com.h` |
+| **G7** Visual & Parity QA | Metal vs CPU `320x180`: `mean_abs_diff=0.244`, `p95=1`; `BP_GUI_ITEM=0` -> `01 AURORA`; `LIBRARY` `0px` Bauhaus (`OPEN 4K / WORKSHOP / LOCAL`) | D3D11 vs CPU `320x180`: `mean_abs_diff=0.01273`, `max=1`, `0` px > 1 LSB; 0-layer clear RGB `(25,51,76)`; `BP_GUI_ITEM=0` -> `01 AURORA` |
 
-## Fixes Landed In Working Tree
+## Key Deliverables Landed in `v0.2.0`
 
-- Fixed `bp_win_scene.c` local-variable shadowing that blocked 19 tests.
-- Fixed `bp_win_web.c` parent HWND access and added missing local-file validation for rollback.
-- Added exact WebView2 handler IIDs and per-handler `QueryInterface` support; environment creation now succeeds.
-- Percent-encoded local `file://` URIs and decoded them in the navigation sandbox, including Cyrillic paths.
-- Passed web props from IPC `params` objects through `set_params` / `update_params`.
-- Fixed Windows scene parent-path resolution in `core/scene.blood`.
-- Switched D3D11 scene sampling to point filtering to match the deterministic CPU reference within 1 LSB.
-- Added `bloodpaper doctor`; improved scene load errors; recorded runtime/export facts in ADR-0007.
+1. **WE 2D Parallax Scenes (`core/scene.blood`, `bp_mac_scene.m`, `bp_win_scene.c`)**:
+   - Zero-copy `.pkg` (`parse_pkg_index` + `pkg_index_read`) and loose `scene.json` / `.bp-scene.json` v1 bundle parser in `core/`.
+   - Pre-decode caps `SCENE_MAX_LAYERS = 64` and `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative enforced in `core/` and natively on both OSes (`CGImageSourceCopyPropertiesAtIndex` / WIC `GetSize` before decode).
+   - Shared parallax + normal/additive blend math across CPU, Metal, and D3D11; live FX chaining (`bp_mac_fx` cached `baseTexture`, `bp_win_fx_ensure_rt`).
+2. **Hardened WebView Sandbox (`core/web.blood`, `bp_mac_web.m`, `bp_win_web.c`, `bp_win_web_com.h`, `bp_win_web_util.h`)**:
+   - `sanitize_web_props_json` (64 KiB JSON object), `escape_json_for_js_string`, strict `validate_web_target` (blocks `javascript:`, `data:`, `file://`, `localhost:80@evil.com`, UNC `\\`, rooted `\`).
+   - macOS `WKWebView`: non-persistent store, strong `webDelegate` on `BpMediaTarget`, exact `(scheme, host, port)` + `realpath` root sandbox, separated `applyUserProperties`/`setPaused` with ADR-0007 globals.
+   - Windows 11 WebView2: zero-external-DLL pure-C COM loader via `LoadLibraryExW` + inbox `EmbeddedBrowserWebView.dll` (`159.0.4402.78`, `llvm-objdump -p` verified export `CreateWebViewEnvironmentWithOptionsInternal` ordinal `7`), `BP_CAP_WEBVIEW=1` (`caps=111`), dedicated STA thread, heap-refcounted `SRWLOCK` handlers, `add_FrameNavigationStarting`, `GetFinalPathNameByHandleW` drive-letter root containment, lossless UTF-8 Cyrillic props (`AddScriptToExecuteOnDocumentCreated` + live IPC).
+3. **Curated Open 4K/8K Catalog & CLI/GUI (`core/catalog.blood`, `app/*`)**:
+   - 12 offline curated entries (NASA JWST/Hubble/SVS, Wikimedia Commons Featured Pictures, MIT shaders); zero `CC BY-NC-SA` / `NC` / `ND`.
+   - `bloodpaper catalog [--json]`, `bloodpaper import <dir>`, `bloodpaper scan` reading `custom_dirs`, GUI `OPEN 4K / WORKSHOP / LOCAL` filters, `BP_GUI_ITEM=0` lock fix.
+4. **Windows `v0.1.5` Carry-Overs Closed**: bare `--socket` pipe normalization (`bp_win_ipc_client.c`), video resize reset + `OnVideoStreamTick` FX-off continuity (`bp_win_media.c`), WIC pixel format check (`bp_win_fx.c`).
+5. **ADR**: `docs/adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md`.
 
-## Artifacts
+## Native LOC & Process Hygiene
 
-- Root: `C:\Users\Азим\AppData\Local\Temp\bp_v020_win_e2e`
-- Web events: `web_events_unicode2.log`
-- Scene: `scene_gpu.png`, `scene_cpu.png`, `scene_fx_ascii.png`
-- GUI: `gui_studio_win.png`, `gui_library_win.png`
-- Comparison: `compare_scene.py`
+- All native `.m`/`.c` files strictly `<= 350` LOC (max: `bp_mac_daemon_cmd.m` 350, `bp_win_daemon.c` 350; `bp_mac_scene.m` 321, `bp_mac_web.m` 171, `bp_win_scene.c` 293, `bp_win_web.c` 335, `bp_win_web_com.h` 157, `bp_win_web_util.h` 89).
+- Stray processes: `0` on macOS (`pgrep -fl bloodpaper`) and `0` on Predator (`Get-Process bloodpaper,blood`).
 
-## Residual Risks / Next Steps
+## Residual Risks / Next Phase (`v0.3.0`)
 
-- G6 independent review was not run in this verifier pass; route final diff to Gemini Neon for native/security sign-off.
-- WebView2 internal export and handler IIDs are runtime-version sensitive; re-run export inspection after major Edge WebView2 updates.
-- Point sampling guarantees CPU parity but may alias when large scene layers are scaled down; revisit only with a matching bilinear CPU reference.
-- Active worktree: `C:\Users\Азим\.t3\worktrees\bloodpaper\feat-v0.2.0-win11-verif-c9a82ca85a3f619d`.
-- StepFun peak status: Fri `07:33 CST` OFF-PEAK until `09:00 CST`. Peak windows remain Mon-Fri `09:00-12:00` and `14:00-18:00` CST.
+- `gui_build_set_params_request` currently re-packs shader uniforms only for `shader:*` IDs (not `open:shader-*-builtin` aliases); low-priority UI follow-up.
+- Multi-monitor hot-plug soak, Explorer restart soak, and optional on-demand asset downloader (with pinned SHA-256 verification for catalog entries) deferred to `v0.3.0`.
+- Next assignee: **Gemini Neon** (Phase 5 / `v0.3.0` planning & Windows CI WARP / soak / packaging).

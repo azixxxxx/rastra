@@ -143,9 +143,8 @@ static BpErr bp_scene_load(NSString *path, BpMacScene **out) {
     if (out) *out = nil;
     if (!path.length) return BP_ERR_INVALID_ARG;
     NSString *root = [path stringByDeletingLastPathComponent];
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
-    if (!attrs || [attrs fileSize] == 0u || [attrs fileSize] > 1048576u) return BP_ERR_INVALID_ARG;
     NSData *json = [NSData dataWithContentsOfFile:path];
+    if (!json || json.length == 0u || json.length > 1048576u) return BP_ERR_INVALID_ARG;
     id doc = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
     if (![doc isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;
     if (![[doc objectForKey:@"v"] isKindOfClass:[NSNumber class]] || [[doc objectForKey:@"v"] intValue] != 1) return BP_ERR_INVALID_ARG;

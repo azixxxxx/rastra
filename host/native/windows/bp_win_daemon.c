@@ -111,12 +111,12 @@ BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
     for (size_t i = 0; i < target_len; i++) lower[i] = (char)tolower((unsigned char)lower[i]);
     int32_t mode;
     if (daemon->shader_len > 0) mode = BP_MODE_SHADER;
+    else if (!strncmp(lower, "https://", 8) || !strncmp(lower, "http://", 7) ||
+             bp_ends_with(lower, target_len, ".html") || bp_ends_with(lower, target_len, ".htm")) mode = BP_MODE_WEB;
     else if (bp_ends_with(lower, target_len, ".mp4") || bp_ends_with(lower, target_len, ".mov") ||
              bp_ends_with(lower, target_len, ".mkv") || bp_ends_with(lower, target_len, ".webm"))
         mode = BP_MODE_VIDEO;
     else if (bp_ends_with(lower, target_len, ".bp-scene.json")) mode = BP_MODE_SCENE;
-    else if (bp_ends_with(lower, target_len, ".html") || bp_ends_with(lower, target_len, ".htm") ||
-             !strncmp(lower, "https://", 8) || !strncmp(lower, "http://", 7)) mode = BP_MODE_WEB;
     else if (bp_ends_with(lower, target_len, ".png") || bp_ends_with(lower, target_len, ".jpg") ||
              bp_ends_with(lower, target_len, ".jpeg") || bp_ends_with(lower, target_len, ".bmp") ||
              bp_ends_with(lower, target_len, ".webp"))
