@@ -1,0 +1,83 @@
+use std::path::PathBuf;
+
+fn main() {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ui_dir = manifest_dir.join("../../host/native/ui");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui.h").display());
+    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_assets.h").display());
+    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_clay.c").display());
+    println!("cargo:rerun-if-changed={}", ui_dir.join("clay.h").display());
+
+    let mut build = cc::Build::new();
+    build.include(&ui_dir);
+    build.file(ui_dir.join("bp_ui_clay.c"));
+
+    if target_os == "macos" {
+        let metal_m = ui_dir.join("bp_ui_metal.m");
+        println!("cargo:rerun-if-changed={}", metal_m.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_metal_shaders.h").display()
+        );
+        if metal_m.exists() && std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_err() {
+            let mut mbuild = cc::Build::new();
+            mbuild.include(&ui_dir);
+            mbuild.file(&metal_m);
+            mbuild.flag("-fobjc-arc");
+            mbuild.flag("-Wall");
+            mbuild.flag("-Wextra");
+            mbuild.flag("-Wno-deprecated-declarations");
+            mbuild.compile("bp_ui_metal");
+            println!("cargo:rustc-cfg=bp_ui_has_presenter");
+            for fw in [
+                "AppKit",
+                "CoreFoundation",
+                "CoreGraphics",
+                "CoreText",
+                "Foundation",
+                "ImageIO",
+                "Metal",
+                "QuartzCore",
+                "UniformTypeIdentifiers",
+            ] {
+                println!("cargo:rustc-link-lib=framework={fw}");
+            }
+        }
+    } else if target_os == "windows" {
+        let d3d_c = ui_dir.join("bp_ui_d3d11.c");
+        println!("cargo:rerun-if-changed={}", d3d_c.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_d3d11_shaders.h").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_dwrite_c.h").display()
+        );
+        if d3d_c.exists() && std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_err() {
+            build.file(&d3d_c);
+            build.define("UNICODE", None);
+            build.define("_UNICODE", None);
+            build.define("COBJMACROS", None);
+            println!("cargo:rustc-cfg=bp_ui_has_presenter");
+            for lib in [
+                "d3d11",
+                "dxgi",
+                "d3dcompiler",
+                "dwrite",
+                "windowscodecs",
+                "ole32",
+                "user32",
+                "gdi32",
+                "shell32",
+            ] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+    }
+
+    build.compile("bp_ui_clay");
+    println!("cargo::rustc-check-cfg=cfg(bp_ui_has_presenter)");
+}

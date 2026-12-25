@@ -1,0 +1,275 @@
+use crate::ffi::*;
+
+/// Logical hit rectangle recorded alongside Clay layout for exact click/drag dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct HitRegion {
+    pub action: HitAction,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitAction {
+    TabLibrary,
+    TabStudio,
+    TabDisplays,
+    TogglePause,
+    Apply,
+    ThemeSwatch(usize),
+    SelectItem(usize),
+    ApplyItem(usize),
+    OpenItemStudio(usize),
+    SetFxMode(u8),
+    SetFxPalette(u8),
+    SetFxBayer(u8),
+    TogglePostCrt,
+    TogglePostChroma,
+    TogglePostGrain,
+    ToggleSplit,
+    DragScale,
+    DragDensity,
+    DragSpeed,
+    DragGrain,
+    DragCrt,
+    DragChroma,
+    DragSplitWipe,
+    SetFilter(u8),
+    ToggleSearch,
+    ToggleImport,
+    SelectMonitor(usize),
+    TargetAll,
+    SetFit(u8),
+    SetRenderScale(u8),
+    SetFps(u32),
+    TogglePauseFs,
+    TogglePauseBat,
+    SetAutoAdapt(bool),
+}
+
+pub struct UiBuilder {
+    pub hits: Vec<HitRegion>,
+    pub scale: f32,
+}
+
+impl UiBuilder {
+    pub fn new(scale: f32) -> Self {
+        Self { hits: Vec::with_capacity(64), scale: scale.max(1.0) }
+    }
+
+    pub fn hash(id: &str, idx: u32) -> u32 {
+        unsafe { bp_ui_clay_hash_id(id.as_ptr(), id.len() as u32, idx) }
+    }
+
+    pub fn open(&self, desc: &BpUiElemDesc) {
+        unsafe { bp_ui_clay_open(desc) }
+    }
+
+    pub fn close(&self) {
+        unsafe { bp_ui_clay_close() }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text(&self, s: &str, font_id: u16, size: f32, color: BpUiColor, letter_spacing: f32, flags: u16, wrap: bool) {
+        if s.is_empty() {
+            return;
+        }
+        let td = BpUiTextDesc {
+            utf8: s.as_ptr(),
+            len: s.len() as u32,
+            font_id,
+            flags,
+            font_size: size,
+            letter_spacing,
+            line_height: size * 1.25,
+            wrap: u8::from(wrap),
+            pad0: 0,
+            pad1: 0,
+            color,
+        };
+        unsafe { bp_ui_clay_text(&td) }
+    }
+
+    pub fn hit(&mut self, action: HitAction, x: f32, y: f32, w: f32, h: f32) {
+        self.hits.push(HitRegion { action, x, y, w, h });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: BpUiColor, stroke_px: f32, dashed: bool, dash_len: f32) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_LINE,
+            flags: if dashed { BP_UI_FLAG_DASHED } else { 0 },
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+            color,
+            p0: stroke_px.max(1.0),
+            p2: dash_len,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_rect(&self, x: f32, y: f32, w: f32, h: f32, fill: BpUiColor, border: BpUiColor, border_px: f32) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_RECT,
+            x,
+            y,
+            w,
+            h,
+            color: fill,
+            color2: border,
+            p0: border_px,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_glass(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: BpUiColor,
+        border: BpUiColor,
+        border_px: f32,
+        grain_alpha: f32,
+        rim_alpha: f32,
+        shadow_alpha: f32,
+        double_frame: bool,
+    ) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_GLASS,
+            flags: if double_frame { BP_UI_FLAG_GLASS_DOUBLE } else { 0 },
+            x,
+            y,
+            w,
+            h,
+            color: fill,
+            color2: border,
+            p0: border_px,
+            p1: grain_alpha,
+            p2: rim_alpha,
+            p3: shadow_alpha,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_ticks(&self, x: f32, y: f32, w: f32, h: f32, color: BpUiColor, arm: f32, stroke_px: f32, inner: bool) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_TICKS,
+            flags: if inner { BP_UI_FLAG_TICKS_INNER } else { 0 },
+            x,
+            y,
+            w,
+            h,
+            color,
+            p0: arm,
+            p1: stroke_px.max(1.0),
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_image(&self, x: f32, y: f32, w: f32, h: f32, image_id: u32, opacity: f32, cover: bool, blur: bool) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_IMAGE,
+            flags: (if cover { BP_UI_FLAG_IMAGE_COVER } else { 0 }) | (if blur { BP_UI_FLAG_IMAGE_BLUR } else { 0 }),
+            x,
+            y,
+            w,
+            h,
+            image_id,
+            p0: opacity.clamp(0.0, 1.0),
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, std::ptr::null(), 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, font_id: u16, size: f32, color: BpUiColor, ls: f32, flags: u32) {
+        if s.is_empty() {
+            return;
+        }
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_TEXT,
+            flags,
+            x,
+            y,
+            w,
+            h,
+            color,
+            font_id,
+            p0: size,
+            p1: ls,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd(&c, s.as_ptr(), s.len() as u32) }
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<HitRegion> {
+        // Reverse order so top-most overlays win.
+        self.hits
+            .iter()
+            .rev()
+            .copied()
+            .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+    }
+}
+
+pub fn elem_fixed(id: u32, dir: u32, w: f32, h: f32) -> BpUiElemDesc {
+    BpUiElemDesc {
+        id_hash: id,
+        direction: dir,
+        w_type: BP_SIZE_FIXED,
+        w_val: w,
+        h_type: BP_SIZE_FIXED,
+        h_val: h,
+        ..BpUiElemDesc::default()
+    }
+}
+
+pub fn elem_hug_w_fixed_h(dir: u32, h: f32) -> BpUiElemDesc {
+    BpUiElemDesc {
+        direction: dir,
+        w_type: BP_SIZE_FIT,
+        h_type: BP_SIZE_FIXED,
+        h_val: h,
+        ..BpUiElemDesc::default()
+    }
+}
+
+pub fn elem_fill_w_hug_h(dir: u32) -> BpUiElemDesc {
+    BpUiElemDesc {
+        direction: dir,
+        w_type: BP_SIZE_GROW,
+        h_type: BP_SIZE_FIT,
+        ..BpUiElemDesc::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn elem_floating(id: u32, x: f32, y: f32, w: f32, h: f32, h_hug: bool, z: i16, passthrough: bool) -> BpUiElemDesc {
+    BpUiElemDesc {
+        id_hash: id,
+        direction: BP_DIR_COL,
+        w_type: BP_SIZE_FIXED,
+        w_val: w,
+        h_type: if h_hug { BP_SIZE_FIT } else { BP_SIZE_FIXED },
+        h_val: if h_hug { 0.0 } else { h },
+        floating: 1,
+        passthrough: u8::from(passthrough),
+        z_index: z,
+        float_x: x,
+        float_y: y,
+        ..BpUiElemDesc::default()
+    }
+}

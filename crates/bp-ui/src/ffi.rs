@@ -1,0 +1,327 @@
+#![allow(dead_code)]
+
+pub const BP_UI_CLAY_ARENA_BYTES: u32 = 248 * 1024;
+pub const BP_UI_MAX_IMAGES: u32 = 128;
+
+pub const BP_FONT_SANS_REG: u16 = 0;
+pub const BP_FONT_SANS_MED: u16 = 1;
+pub const BP_FONT_SANS_SEMI: u16 = 2;
+pub const BP_FONT_SANS_BOLD: u16 = 3;
+pub const BP_FONT_MONO_REG: u16 = 4;
+pub const BP_FONT_MONO_SEMI: u16 = 5;
+
+pub const BP_UI_CMD_NONE: u32 = 0;
+pub const BP_UI_CMD_RECT: u32 = 1;
+pub const BP_UI_CMD_GLASS: u32 = 2;
+pub const BP_UI_CMD_IMAGE: u32 = 3;
+pub const BP_UI_CMD_TEXT: u32 = 4;
+pub const BP_UI_CMD_LINE: u32 = 5;
+pub const BP_UI_CMD_TICKS: u32 = 6;
+pub const BP_UI_CMD_SCRIM_BL: u32 = 7;
+pub const BP_UI_CMD_CLIP_PUSH: u32 = 8;
+pub const BP_UI_CMD_CLIP_POP: u32 = 9;
+pub const BP_UI_CMD_BLUR_CAPTURE: u32 = 10;
+
+pub const BP_UI_FLAG_DASHED: u32 = 1 << 0;
+pub const BP_UI_FLAG_IMAGE_COVER: u32 = 1 << 1;
+pub const BP_UI_FLAG_IMAGE_BLUR: u32 = 1 << 2;
+pub const BP_UI_FLAG_TEXT_RIGHT: u32 = 1 << 3;
+pub const BP_UI_FLAG_TEXT_CENTER: u32 = 1 << 4;
+pub const BP_UI_FLAG_RECT_GRAD: u32 = 1 << 5;
+pub const BP_UI_FLAG_TICKS_INNER: u32 = 1 << 6;
+pub const BP_UI_FLAG_TICKS_EXT: u32 = 1 << 7;
+pub const BP_UI_FLAG_GLASS_DOUBLE: u32 = 1 << 8;
+
+pub const BP_DIR_ROW: u32 = 0;
+pub const BP_DIR_COL: u32 = 1;
+
+pub const BP_SIZE_FIT: u32 = 0;
+pub const BP_SIZE_GROW: u32 = 1;
+pub const BP_SIZE_PERCENT: u32 = 2;
+pub const BP_SIZE_FIXED: u32 = 3;
+
+pub const BP_ALIGN_START: u8 = 0;
+pub const BP_ALIGN_END: u8 = 1;
+pub const BP_ALIGN_CENTER: u8 = 2;
+
+pub const BP_KEY_ESCAPE: u32 = 1;
+pub const BP_KEY_ENTER: u32 = 2;
+pub const BP_KEY_TAB: u32 = 3;
+pub const BP_KEY_BACKSP: u32 = 4;
+pub const BP_KEY_UP: u32 = 5;
+pub const BP_KEY_DOWN: u32 = 6;
+pub const BP_KEY_LEFT: u32 = 7;
+pub const BP_KEY_RIGHT: u32 = 8;
+pub const BP_KEY_SPACE: u32 = 9;
+
+pub const BP_MOD_SHIFT: u32 = 1 << 0;
+pub const BP_MOD_CTRL: u32 = 1 << 1;
+pub const BP_MOD_ALT: u32 = 1 << 2;
+pub const BP_MOD_SUPER: u32 = 1 << 3;
+
+pub const BP_EV_NONE: u32 = 0;
+pub const BP_EV_MOUSE_MOVE: u32 = 1;
+pub const BP_EV_MOUSE_DOWN: u32 = 2;
+pub const BP_EV_MOUSE_UP: u32 = 3;
+pub const BP_EV_SCROLL: u32 = 4;
+pub const BP_EV_KEY_DOWN: u32 = 5;
+pub const BP_EV_TEXT_INPUT: u32 = 6;
+pub const BP_EV_RESIZE: u32 = 7;
+pub const BP_EV_DROP_ENTER: u32 = 8;
+pub const BP_EV_DROP_LEAVE: u32 = 9;
+pub const BP_EV_DROP_FILES: u32 = 10;
+pub const BP_EV_CLOSE: u32 = 11;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BpUiColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl BpUiColor {
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+    pub const fn srgb(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+    pub const fn clear() -> Self {
+        Self { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    pub fn with_alpha(self, a: f32) -> Self {
+        Self { r: self.r, g: self.g, b: self.b, a: a.clamp(0.0, 1.0) }
+    }
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let u = t.clamp(0.0, 1.0);
+        Self {
+            r: self.r + (other.r - self.r) * u,
+            g: self.g + (other.g - self.g) * u,
+            b: self.b + (other.b - self.b) * u,
+            a: self.a + (other.a - self.a) * u,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpUiCmd {
+    pub kind: u32,
+    pub flags: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: BpUiColor,
+    pub color2: BpUiColor,
+    pub image_id: u32,
+    pub text_off: u32,
+    pub text_len: u32,
+    pub font_id: u16,
+    pub reserved: u16,
+    pub p0: f32,
+    pub p1: f32,
+    pub p2: f32,
+    pub p3: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpUiStyle {
+    pub kind: u32,
+    pub flags: u32,
+    pub bg: BpUiColor,
+    pub border_or_bg2: BpUiColor,
+    pub border_w: f32,
+    pub grain_alpha: f32,
+    pub rim_alpha: f32,
+    pub shadow_alpha: f32,
+    pub image_id: u32,
+    pub opacity: f32,
+    pub blur_strength: f32,
+    pub tick_arm: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpUiElemDesc {
+    pub id_hash: u32,
+    pub direction: u32,
+    pub w_type: u32,
+    pub w_val: f32,
+    pub w_max: f32,
+    pub h_type: u32,
+    pub h_val: f32,
+    pub h_max: f32,
+    pub pad_l: u16,
+    pub pad_r: u16,
+    pub pad_t: u16,
+    pub pad_b: u16,
+    pub gap: u16,
+    pub align_x: u8,
+    pub align_y: u8,
+    pub clip_x: u8,
+    pub clip_y: u8,
+    pub floating: u8,
+    pub passthrough: u8,
+    pub z_index: i16,
+    pub attach_self: u16,
+    pub float_x: f32,
+    pub float_y: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub style: BpUiStyle,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BpUiTextDesc {
+    pub utf8: *const u8,
+    pub len: u32,
+    pub font_id: u16,
+    pub flags: u16,
+    pub font_size: f32,
+    pub letter_spacing: f32,
+    pub line_height: f32,
+    pub wrap: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub color: BpUiColor,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BpUiEvent {
+    pub ev_type: u32,
+    pub key_code: u32,
+    pub mods: u32,
+    pub utf8_char: u32,
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BpUiFrameOutput {
+    pub cmds: *const BpUiCmd,
+    pub cmd_count: u32,
+    pub text_buf: *const u8,
+    pub text_len: u32,
+    pub arena_used_bytes: u32,
+    pub arena_cap_bytes: u32,
+}
+
+impl Default for BpUiFrameOutput {
+    fn default() -> Self {
+        Self {
+            cmds: std::ptr::null(),
+            cmd_count: 0,
+            text_buf: std::ptr::null(),
+            text_len: 0,
+            arena_used_bytes: 0,
+            arena_cap_bytes: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct BpUiPresenter {
+    _opaque: [u8; 0],
+}
+
+pub type BpUiMeasureTextFn = Option<
+    extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        utf8: *const u8,
+        len: u32,
+        font_id: u16,
+        font_size: f32,
+        letter_spacing: f32,
+        out_w: *mut f32,
+        out_h: *mut f32,
+    ),
+>;
+
+const _: () = assert!(core::mem::size_of::<BpUiCmd>() == 88);
+const _: () = assert!(core::mem::size_of::<BpUiColor>() == 16);
+
+extern "C" {
+    pub fn bp_ui_clay_init(
+        width_pt: f32,
+        height_pt: f32,
+        measure_fn: BpUiMeasureTextFn,
+        measure_ctx: *mut core::ffi::c_void,
+    ) -> i32;
+    pub fn bp_ui_clay_arena_capacity() -> u32;
+    pub fn bp_ui_clay_arena_used() -> u32;
+    pub fn bp_ui_clay_set_viewport(width_pt: f32, height_pt: f32);
+    pub fn bp_ui_clay_set_pointer(x: f32, y: f32, down: bool);
+    pub fn bp_ui_clay_begin();
+    pub fn bp_ui_clay_set_tick_color(ink: BpUiColor, arm_len: f32, stroke_w: f32);
+    pub fn bp_ui_clay_open(desc: *const BpUiElemDesc);
+    pub fn bp_ui_clay_close();
+    pub fn bp_ui_clay_text(text: *const BpUiTextDesc);
+    pub fn bp_ui_clay_push_raw_cmd(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32);
+    pub fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
+    pub fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
+    pub fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
+}
+
+#[cfg(bp_ui_has_presenter)]
+extern "C" {
+    pub fn bp_ui_presenter_create_headless(width_px: u32, height_px: u32, scale: f32) -> *mut BpUiPresenter;
+    pub fn bp_ui_presenter_create_window(width_pt: u32, height_pt: u32, title: *const core::ffi::c_char) -> *mut BpUiPresenter;
+    pub fn bp_ui_presenter_destroy(p: *mut BpUiPresenter);
+    pub fn bp_ui_presenter_upload_image(
+        p: *mut BpUiPresenter,
+        image_id: u32,
+        rgba: *const u8,
+        width: u32,
+        height: u32,
+    ) -> i32;
+    pub fn bp_ui_presenter_free_image(p: *mut BpUiPresenter, image_id: u32);
+    pub fn bp_ui_presenter_measure_text(
+        p: *mut BpUiPresenter,
+        utf8: *const u8,
+        len: u32,
+        font_id: u16,
+        font_size: f32,
+        letter_spacing: f32,
+        out_w: *mut f32,
+        out_h: *mut f32,
+    );
+    pub fn bp_ui_presenter_render_headless_png(
+        p: *mut BpUiPresenter,
+        cmds: *const BpUiCmd,
+        cmd_count: u32,
+        text_buf: *const u8,
+        text_len: u32,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        out_png_path: *const core::ffi::c_char,
+    ) -> i32;
+    pub fn bp_ui_presenter_present(
+        p: *mut BpUiPresenter,
+        cmds: *const BpUiCmd,
+        cmd_count: u32,
+        text_buf: *const u8,
+        text_len: u32,
+        scale: f32,
+    ) -> i32;
+    pub fn bp_ui_presenter_poll_events(p: *mut BpUiPresenter, out: *mut BpUiEvent, cap: u32) -> u32;
+    pub fn bp_ui_presenter_take_dropped_path(p: *mut BpUiPresenter, out_buf: *mut u8, cap: u32) -> u32;
+    pub fn bp_ui_presenter_window_size(p: *mut BpUiPresenter, out_w_pt: *mut u32, out_h_pt: *mut u32, out_scale: *mut f32);
+    pub fn bp_ui_presenter_gpu_bytes(p: *mut BpUiPresenter) -> u64;
+    pub fn bp_ui_presenter_prefers_reduced_motion() -> bool;
+    pub fn bp_ui_presenter_set_title(p: *mut BpUiPresenter, title: *const core::ffi::c_char);
+}
