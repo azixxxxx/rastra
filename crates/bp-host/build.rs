@@ -60,9 +60,8 @@ fn main() {
 
         build.compile("bp_host_native");
 
-        let frameworks = [
+        let mut frameworks = vec![
             "AppKit",
-            "AVFoundation",
             "CoreGraphics",
             "CoreMedia",
             "CoreVideo",
@@ -74,8 +73,31 @@ fn main() {
             "QuartzCore",
             "Security",
             "UniformTypeIdentifiers",
-            "WebKit",
         ];
+
+        // Link AVFoundation / WebKit only when native macOS sources directly import them.
+        // Once MB2's lazy `dlopen` + `NSClassFromString` backend lands, neither is eagerly linked.
+        let mut needs_avf = false;
+        let mut needs_webkit = false;
+        let mut scan_files = sources.clone();
+        scan_files.push(mac_dir.join("bp_mac_internal.h"));
+        for path in &scan_files {
+            if let Ok(text) = fs::read_to_string(path) {
+                if text.contains("<AVFoundation/") || text.contains("@import AVFoundation") {
+                    needs_avf = true;
+                }
+                if text.contains("<WebKit/") || text.contains("@import WebKit") {
+                    needs_webkit = true;
+                }
+            }
+        }
+        if needs_avf {
+            frameworks.push("AVFoundation");
+        }
+        if needs_webkit {
+            frameworks.push("WebKit");
+        }
+
         for fw in frameworks {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
