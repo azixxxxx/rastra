@@ -1,4 +1,6 @@
 #include "bp_win_internal.h"
+#include "bp_win_preview.c"
+#include "bp_win_http.c"
 #include "bp_win_web.c"
 
 #include <stdio.h>
@@ -74,12 +76,11 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
     DPI_AWARENESS_CONTEXT prev_dpi = NULL;
     BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init, &prev_dpi);
     if (err != BP_OK) return err;
-    MFStartup(MF_VERSION, MFSTARTUP_FULL);
     err = bp_win_media_attach(&display, path, scale_mode, volume, muted != 0, &display.media);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_VIDEO, 0.0f, 60,
         pause_fs != 0, pause_bat != 0, duration_sec);
     bp_win_display_destroy(&display);
-    MFShutdown(); if (com_init) CoUninitialize();
+    if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }
