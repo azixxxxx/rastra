@@ -5,4 +5,8 @@
 //! Web sandbox props escaping, `naga` WGSL -> MSL/HLSL SM 5.0 compiler, full `ADR-0004`
 //! GPU FX generator, and `350ms` transition shaders.
 
+pub mod effects;
+pub mod shader;
+pub mod transition;
+
 pub const VERSION: &str = "1.0.0";
