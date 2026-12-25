@@ -1,10 +1,10 @@
 # FFI ABI & IPC Protocol
 
-## ABI v2 (`host/native/bp_host.h`)
+## ABI v3 (`host/native/bp_host.h`, ADR-0006)
 
-All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `host/package.blood` (`symbols: ["bp_host_*"]`). Shared layouts are declared with `@repr(C, nopad) @derive(abi.C)` in `host/abi_types.blood` and pinned by `_Static_assert(sizeof(...))` / `_Static_assert(offsetof(...))` in the header. Structs larger than 64 bytes are not `Copy`.
+All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `crates/bp-host/build.rs`. Shared layouts are declared with `#[repr(C)]` in `crates/bp-host/src/abi.rs` and pinned by `_Static_assert(sizeof(...))` / `_Static_assert(offsetof(...))` in the header. Structs larger than 64 bytes are not `Copy`.
 
-- `BP_HOST_ABI_VERSION == 2u`.
+- `BP_HOST_ABI_VERSION == 3u` (additive extensions over ABI v2).
 - Render modes: `BP_MODE_IDLE=0`, `BP_MODE_SHADER=1`, `BP_MODE_VIDEO=2`, `BP_MODE_WEB=3`, `BP_MODE_IMAGE=4`, `BP_MODE_SCENE=5`.
 
 ### Capabilities and errors
@@ -15,7 +15,18 @@ All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `host/package.b
 - **Windows 11 (`x86_64`)**: advertises live shaders, video loop, WebView2, GPU compositor, native IPC, and offscreen GPU (`caps = 111`, no macOS `BP_CAP_DISPLAY_LINK`).
 - `BpErr` is `int32_t`: `BP_OK=0`, `BP_ERR_INVALID_ARG=-1`, `BP_ERR_UNSUPPORTED=-2`, `BP_ERR_NOT_FOUND=-3`, `BP_ERR_PERMISSION=-4`, `BP_ERR_IO=-5`, `BP_ERR_COMPILE_FAILED=-6`, `BP_ERR_DEVICE_LOST=-7`, `BP_ERR_IPC_BUSY=-8`, `BP_ERR_IPC_DISCONNECT=-9`, `BP_ERR_INTERNAL=-10`.
 - Native functions map `errno` / `GetLastError()` into `BpErr`. Detailed OS errors go to stderr or the IPC `error.msg`, never directly through FFI.
-- `BP_OS_*` matches `std.os.Os`: `-1=Unknown`, `0=Linux`, `1=MacOs`, `2=Windows`, `3=Wasm`.
+
+### ABI v3 Additive Extensions (ADR-0006)
+
+| Function | macOS | Windows 11 | Purpose |
+|---|---|---|---|
+| `bp_host_render_preview_rgba` | `IOSurface` 2-slot ring | `ID3D11Device` + `D3D11_USAGE_STAGING` ring | Zero-disk-I/O in-memory 60fps Studio preview (`0 B/s` SSD writes) |
+| `bp_host_decode_scaled_rgba` | `CGImageSourceCreateThumbnailAtIndex` | `IWICBitmapScaler` | Hardware 1/8 DCT downscale (`8K` thumbnail `<= 2 MiB` RAM) |
+| `bp_host_http_download` | `NSURLSession` + CommonCrypto | `WinHTTP` + BCrypt | Streaming inbox OS TLS 1.3 downloader with size caps + on-the-fly SHA-256 |
+| `bp_host_open_file_dialog` | `NSOpenPanel` | `IFileOpenDialog` | Native file picker for import workflows |
+| `bp_host_haptic_tick` | `NSHapticFeedbackManager` | no-op | Subtle haptic feedback on magnetic detents |
+| `bp_host_prefers_reduced_motion` | `NSWorkspace` accessibility | `SystemParametersInfo` | Respect OS reduced-motion settings |
+| Daemon tray | `NSStatusItem` | `Shell_NotifyIconW` | Daemon-hosted system tray (closed GUI = `0.0 MiB` RAM) |
 
 ### Stable display identity and thread affinity
 
@@ -27,7 +38,7 @@ All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `host/package.b
 
 ## IPC Protocol `bp-ipc v1`
 
-The schema lives in pure Blood `core/ipc.blood`, with zero FFI. Transport lives in native code because Blood `std.sys.Net` has no Unix sockets or Named Pipes.
+The schema lives in pure Rust `crates/bp-core/src/ipc.rs`, with zero FFI. Transport lives in native code.
 
 - Wire format: UTF-8 NDJSON, one JSON object per `\n`-delimited frame.
 - Every request and response has `"v":1`. A different version returns `BP_ERR_UNSUPPORTED`.
@@ -44,7 +55,7 @@ The schema lives in pure Blood `core/ipc.blood`, with zero FFI. Transport lives 
 {"v":1,"id":7,"cmd":"stop"}
 ```
 
-`msl`, `hlsl`, `params`, `packed_params`, and FX payload fields (`fx` / packed 64-byte `FxParams`) are optional. `params` is always a JSON object: named shader controls for `set_params`/`update_params`, or Web properties for web apply. `packed_params` is always a byte array and carries shader uniform bytes. The GUI resolves both `shader:<id>` and `open:shader-<id>-builtin` aliases via `gui_resolve_builtin_shader_id` before packing uniforms.
+`msl`, `hlsl`, `params`, `packed_params`, and FX payload fields (`fx` / packed 64-byte `FxParams`) are optional. `params` is always a JSON object: named shader controls for `set_params`/`update_params`, or Web properties for web apply. `packed_params` is always a byte array and carries shader uniform bytes.
 
 Response envelope:
 

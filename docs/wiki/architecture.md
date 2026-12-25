@@ -1,22 +1,23 @@
 # Architecture
 
-## Package Graph (3 Packages, 1 Binary)
+## Cargo Workspace (ADR-0006, `v1.0.0` GA)
 
-Bloodpaper stays a **3-package workspace** (`workspace.blood`, Blood `0.0.19`) compiling to a **single executable** (`./dist/bloodpaper` / `dist\bloodpaper.exe`):
+Bloodpaper is a **single Cargo workspace** compiling to **one release binary** (`bloodpaper` / `bloodpaper.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
 
 ```text
-bloodpaper.app (entry: bloodpaper.app.main)
-  ├── bloodpaper.core (pure Blood, zero FFI)
-  │     deps: lz4, shader, image
-  ├── bloodpaper.host (native OS FFI shim, allow_ffi: true)
-  │     ffi:  macOS native/macos/*.m (ARC, C23)
-  │           Windows native/windows/*.c (C23, inbox SDK libs only)
-  └── external: ui (allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"]), shader, image, abi
+bloodpaper (bp-app, entry binary)
+  ├── bp-core     (.pkg/.tex parsers, scene/project JSON, naga WGSL->MSL/HLSL,
+  │                ADR-0004 FX shader generator, transition shaders, IPC v1 schema)
+  ├── bp-catalog  (4K/8K open content platform, license whitelist, 2 GiB LRU cache)
+  ├── bp-importers (ISF/Shadertoy -> WGSL converters, retro palette importer)
+  ├── bp-host     (build.rs compiles host/native/* via cc; safe FFI over bp_host.h ABI v3)
+  ├── bp-ui       (clay.h layout engine, gui_motion 120Hz springs, 5 themes)
+  └── native: host/native/{macos,windows,ui}/* (C23/ObjC, <= 350 LOC per file)
 ```
 
-No 4th `daemon/` package is planned (see [ADR-0001](../adr/0001-three-packages-single-binary-native-ipc.md)). Blood `v0.0.19` supports nested folders inside `src: "."` (verified in `pkg/image`), and `Link.c_sources` accepts a list of native source files (verified in `pkg/ui`).
+Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1` (`4603e53`).
 
-## Process Model (`v1.0.0-rc1`, ADR-0005)
+## Process Model (ADR-0005, retained)
 
 - One persistent per-session daemon (`bloodpaper daemon`) owns all monitors, pause policies, renderers, and FX pipelines. Both the floating Control Center GUI and CLI act as thin `bp-ipc v1` clients.
 - `play --daemon` and GUI Apply spawn the daemon only when its Unix socket / Named Pipe is unavailable, wait up to 2 seconds for readiness, then send `apply`.
@@ -25,88 +26,88 @@ No 4th `daemon/` package is planned (see [ADR-0001](../adr/0001-three-packages-s
 
 ```mermaid
 flowchart LR
-  GUI["Control Center (pkg/ui, 0px Bauhaus, on-demand)"] -- "JSON-lines IPC v1" --> D
+  GUI["Control Center (clay.h, 0px Bauhaus, on-demand)"] -- "JSON-lines IPC v1" --> D
   CLI["CLI bloodpaper"] -- "JSON-lines IPC v1" --> D
   D["bloodpaper daemon (1 per session, all monitors)"] --> P["Event-driven Policy (occlusion, power, fullscreen, sleep)"]
   D --> R["Per-monitor Renderers (Shader / Video / Web / Scene / Image) + FX Post-Pass"]
   R --> M["macOS: CAMetalDisplayLink, AVQueuePlayer, Metal FX/Scene, WKWebView"]
   R --> W["Win11: DirectComposition + D3D11, IMFMediaEngineEx, HLSL FX/Scene, WebView2"]
-  A["Autostart (LaunchAgent / HKCU Run, v1.0.0-rc1)"] --> D
+  A["Autostart (LaunchAgent / HKCU Run)"] --> D
 ```
 
-## File Map (`v1.0.0-rc1`)
+## File Map (`v1.0.0` GA, ADR-0006)
 
-### Core (`core/`, pure Blood, zero FFI)
+### `crates/bp-core/` — Core parsers, FX, naga shader pipeline
 
-- `core.blood`, `package.blood`
-- `ipc.blood`, `ipc_tests.blood` (`bp-ipc v1` schema & validation)
-- `pkg_archive.blood`, `pkg_archive_tests.blood` (zero-copy `.pkg` index + extractor)
-- `tex.blood`, `tex_tests.blood` (`.tex` V1–V4, LZ4, DXT1/3/5, 256 MiB preflight cap)
-- `project.blood`, `project_tests.blood` (`project.json`, `scene.json`, `libraryfolders.vdf` scanner)
-- `engine.blood`, `engine_tests.blood` (config JSON, `display_id` migration, pause policy, shader loaders)
-- `shader_hlsl.blood`, `shader_hlsl_tests.blood` (`sh.prog` -> HLSL SM 5.0 emitter, ADR-0003)
-- `effects.blood`, `effects_tests.blood` (ASCII Magic FX config, 64-byte `FxParams`, MSL/HLSL generators, ADR-0006)
-- `scene.blood`, `scene_tests.blood` (WE 2D parallax bundle parser & CPU compositor, ADR-0007)
-- `web.blood`, `web_tests.blood` (URL validation, props sanitization, JS escaping, ADR-0007)
-- `catalog.blood`, `catalog_tests.blood` (12 curated open 4K/8K entries & license whitelist, ADR-0007)
-- `autostart.blood`, `autostart_tests.blood` (pure-Blood macOS `LaunchAgent` plist & Windows `HKCU Run` command builder/parser)
+- `.pkg` zero-copy index parser + traversal-safe extractor (`PKGV0001`/`PKGV0002`)
+- `.tex` parser with direct `BC1/BC2/BC3` compressed GPU pass-through (`256 MiB` preflight cap)
+- `project.json`/`scene.json` tolerant parsers (`256 MiB` cap), `WallpaperConfig` with persisted `FxConfig`
+- `bp-ipc` v1 NDJSON schema & validation
+- **naga WGSL -> MSL & HLSL SM 5.0** translation pipeline
+- ADR-0004 FX shader generator: single-pass fused `Source + FX`, `ASCII`, `2x4 Braille/LED`, `Halftone`, `4-angle CMYK`, `Bayer 2/4/8`, `64x64 Blue-Noise`, `Quantize` + `C64`/custom, `CRT`, `Chromatic`, `Dual-Kawase Bloom`, `Glitch`, `Grain`, `A/B Split`
+- `transition` shader generator (`350ms` dew/wipe/bayer)
 
-### Host (`host/`)
+### `crates/bp-catalog/` — Open 4K/8K content platform
 
-- `package.blood`, `host.blood`, `host_tests.blood`, `abi_types.blood`
-- `native/bp_host.h` (`BP_HOST_ABI_VERSION == 2u`, 290 LOC)
+- Legally-clean `MITNC-1.0` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
+- NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured
+- macOS Apple Aerials (`entries.json`) scanner, Steam Workshop `431960` scanner
+- Open community JSON pack taps (`bloodpaper-pack.json`), optional BYOK (`Pixabay`, opt-in `Wallhaven`)
+- `2 GiB` LRU disk cache with streaming `SHA-256`
 
-#### macOS Native Split (`host/native/macos/`, each `<= 350` LOC)
+### `crates/bp-importers/` — Importers (this branch)
 
-- `bp_mac_internal.h` (shared private macOS state/declarations)
-- `bp_mac_query.m` (caps, monitors UUID, fullscreen/battery, PNG helpers, exe path)
-- `bp_mac_process.m` (force-stop start-time guard, detached daemon spawn)
-- `bp_mac_ipc.m` (`flock` lock metadata, `ctl.sock` `0700`/`0600` + `LOCAL_PEERCRED`, `dispatch_source` server)
-- `bp_mac_ipc_client.m` (thin client request & timeout)
-- `bp_mac_metal.m` (`CAMetalDisplayLink`, `maximumDrawableCount=2`, `render_scale`, offscreen PNG)
-- `bp_mac_metal_pso.m` (`MTLBinaryArchive` PSO cache)
-- `bp_mac_fx.m` (Metal ASCII Magic post-pass & cached `baseTexture`)
-- `bp_mac_media.m` (per-monitor `AVQueuePlayer`/`AVPlayerLooper`, static RGBA layer)
-- `bp_mac_media_fx.m` (video/image frame routing through Metal FX)
-- `bp_mac_scene.m` (2D parallax scene compositor with pre-decode caps & FX chaining)
-- `bp_mac_web.m` (hardened `WKWebView` with non-persistent store & `realpath` containment)
-- `bp_mac_daemon.m`, `bp_mac_daemon_cmd.m` (`[NSApp run]` lifecycle, in-place switching, hybrid pause, sleep/wake & hotplug observers)
-- `bp_mac_legacy.m` (foreground compatibility runner)
+- **ISF (`.fs`) -> WGSL converter**: parses `/*{ ... }*/` JSON metadata (`INPUTS`, `float`/`bool`/`color`/`point2D`), translates GLSL fragment body to WGSL targeting the standard `Frame` uniform. Validates every output through `naga::front::wgsl::parse_str`.
+- **Shadertoy (`mainImage`) -> WGSL converter**: translates `iTime`, `iResolution`, `iFrame`, `iMouse`, `vec2/3/4`, `mat2/3/4`, `mod`, `atan(y,x)` for user-supplied local `.glsl`/paste files. ZERO bundled `CC BY-NC-SA` shaders.
+- **Retro Palette Importer** (ADR-0004): parses `.hex` (Lospec), `.gpl` (GIMP), `.pal` (JASC/RIFF) into compact `[u8; 3]` RGB tables for `Quantize` FX. Strict `<= 64 KiB` cap, `2..=64` colors.
+- **Strict input budgets**: `<= 512 KiB` shader source cap, recursion/loop safety (`MAX_NESTING_DEPTH = 64`), zero swallowed errors.
+- `#![forbid(unsafe_code)]`, minimal deps (`naga` + `serde_json` only).
 
-#### Windows 11 Native Split (`host/native/windows/`, each `<= 350` LOC)
+### `crates/bp-host/` — Native FFI wrapper
 
-- `bp_win_internal.h` (shared private Win32/D3D11/COM declarations)
-- `bp_win_query.c` (caps, monitors device path, fullscreen/battery, exe path)
-- `bp_win_process.c` (guarded `terminate_pid`, dynamic Win32 `spawn_detached`)
-- `bp_win_ipc.c` (Named Mutex, overlapped Named Pipe with user-SID DACL, `PIPE_REJECT_REMOTE_CLIENTS`)
-- `bp_win_ipc_client.c` (thin client request with bare `--socket` pipe normalization)
-- `bp_win_json.c`, `bp_win_json_util.c` (strict JSON frame parsing & escaping)
-- `bp_win_dcomp.c` (supervisor HWND + `TaskbarCreated`, `Progman` 24H2+ & `WorkerW` fallback, DirectComposition)
-- `bp_win_d3d11.c` (D3D11 flip swapchain, HLSL SM 5.0 compile via `d3dcompiler_47.dll`, DXBC cache, WARP offscreen PNG)
-- `bp_win_fx.c` (D3D11 ASCII Magic FX post-pass & WIC format check)
-- `bp_win_image.c`, `bp_win_image_backend.c` (static RGBA / WIC image backend)
-- `bp_win_media.c` (`IMFMediaEngineEx` looping video -> D3D11 texture + FX-off continuity)
-- `bp_win_scene.c` (D3D11 2D parallax scene compositor with WIC pre-decode caps)
-- `bp_win_web.c`, `bp_win_web_com.h`, `bp_win_web_util.h` (zero-DLL pure-C WebView2 COM loader on dedicated STA thread)
-- `bp_win_daemon.c` (supervisor message loop, in-place switching, policy timers)
-- `bp_win_legacy.c` (foreground compatibility runner)
+- `build.rs` using `cc` crate compiling `host/native/macos/*.m` and `host/native/windows/*.c` (`<= 350` LOC per file)
+- Safe Rust FFI over `host/native/bp_host.h` (ABI v3 additive functions)
 
-### App (`app/`)
+### `crates/bp-ui/` — clay.h UI engine
 
-- `package.blood`, `main.blood` (CLI including `daemon`, `gui`, `smoke-render --fx`, `catalog`, `import`, `autostart` in `v1.0.0-rc1`)
-- `gui.blood` (state, IPC client, `gui_resolve_builtin_shader_id` for `open:shader-*-builtin` aliases, async thumbs)
-- `gui_theme.blood`, `gui_theme_tests.blood` (5 Bauhaus themes, `AUTO ADAPT`, WCAG contrast & hairline snapping)
-- `gui_preview.blood` (live Studio FX preview controller)
-- `gui_views.blood` (3 floating `0px` views: Studio, Library, Displays)
-- `app_tests.blood`, `autostart_cli_tests.blood`
+- **`clay.h`** (C99 single-header, `< 256 KiB` static arena, zero `malloc`) layout engine
+- `gui_motion` (`120Hz` critically-damped Bauhaus springs, `180ms` theme crossfade, on-canvas `A/B Split`, magnetic detents, Drag-and-Drop drafting overlay)
+- Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_d3d11.c}` (`2x BGRA8` swapchain, `1/4`-res Kawase blur, `64x64` blue-noise grain, `1024x1024` `R8` glyph atlas)
+
+### `crates/bp-app/` — Single release binary
+
+- `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`
+- `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows 11
+
+### `shaders/community/` — 12 Curated Architectural WGSL Shaders (this branch)
+
+Museum-grade, calm Bauhaus/pastel architectural generative shaders matching the 5 themes. Every `.wgsl` compiles cleanly through naga to BOTH MSL and HLSL SM 5.0 (verified by Cargo tests in `bp-importers`).
+
+| Shader | Theme | Description |
+|---|---|---|
+| `monolith_beam.wgsl` | Twilight Slate | Monolithic vertical light beam, coral accent edge |
+| `limestone_silk.wgsl` | Limestone Braun | Flowing silk-like limestone waves, ochre hairline |
+| `alpine_mist_layers.wgsl` | Morning Mist | Layered alpine mist with parallax drift |
+| `blueprint_iso_grid.wgsl` | Blueprint Fog | Isometric drafting grid, cobalt lines |
+| `celadon_dew_ripples.wgsl` | Celadon Sage | Concentric dew ripples, brass accent ring |
+| `bauhaus_kinetic_planes.wgsl` | Bauhaus primary | Kinetic geometric planes in primary colors |
+| `swiss_horizon_dither.wgsl` | Swiss International | Horizon bands with Bayer 4x4 dithering |
+| `travertine_caustics.wgsl` | Travertine | Domain-warped caustic light over stone |
+| `mineral_strata.wgsl` | Mineral geological | Horizontal sedimentary strata layers |
+| `paper_grain_field.wgsl` | Paper texture | Multi-scale paper fiber grain field |
+| `orbital_arc_sweep.wgsl` | Orbital mechanics | Sweeping orbital arcs with light trails |
+| `smoked_slate_aurora.wgsl` | Smoked Slate | Soft aurora curtains over dark slate |
+
+### `host/native/` — Native OS/GPU layer (retained from Blood baseline)
+
+All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). Every `.m`/`.c` file `<= 350` LOC. ABI changes to `host/native/bp_host.h` require an ADR and Gemini Neon review.
+
+- **macOS** (`host/native/macos/*.m`): `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `CAMetalDisplayLink`, `AVQueuePlayer`/`AVPlayerLooper`, Metal FX & scene compositor, hardened `WKWebView`, `NSStatusItem` tray, `NSOpenPanel`, `NSHapticFeedbackManager`.
+- **Windows 11** (`host/native/windows/*.c`): supervisor HWND + `TaskbarCreated`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx`, HLSL SM 5.0 via `d3dcompiler_47.dll`, Named Pipe IPC, zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
+- **ABI v3 additions** (`host/native/bp_host.h`): `bp_host_render_preview_rgba` (zero-disk-I/O 60fps preview ring), `bp_host_decode_scaled_rgba` (hardware 1/8 DCT downscale), `bp_host_http_download` (streaming inbox OS TLS 1.3 + SHA-256), `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`.
 
 ### Scripts & CI
 
-- `scripts/`: `blood`, `blood.cmd`, `git-portable`, `test-portable-fetch.sh`, `build-macos.sh`, `build-windows.ps1`, `windows-smoke.ps1`, `package-macos.sh`, `package-windows.ps1`.
+- `scripts/`: build wrappers, packaging scripts, smoke tests.
 - `.github/workflows/`: `ci.yml` (G0-G4 across macOS arm64 & `windows-2025`), `release.yml` (tag/dispatch builds, verified unified `SHA256SUMS.txt`, GitHub Releases).
 - `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop release manifest templates.
-
-### Post-`v1.0` Extensions
-
-- `core/importers.blood` `(post-v1.0)`: ISF / Shadertoy -> WGSL adapters.
-- Optional catalog downloader with pinned SHA-256 verification and LRU `cache gc` `(post-v1.0)`.

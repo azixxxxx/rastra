@@ -1,0 +1,20 @@
+[package]
+name = "bp-importers"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.95.0"
+description = "Bloodpaper importers: ISF/Shadertoy -> WGSL converters and retro palette importer (ADR-0004, ADR-0006)"
+license = "LicenseRef-MITNC-1.0"
+
+[dependencies]
+naga = { version = "24", default-features = false, features = ["wgsl-in"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in", "msl-out", "hlsl-out"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
