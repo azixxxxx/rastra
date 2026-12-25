@@ -42,7 +42,7 @@ NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId) {
         @"start_us": @(bp_mac_proc_start_time_us(getpid())), @"uptime_ms": @(upMs),
         @"mode": @(state.mode), @"renderer": bp_mac_mode_name(state.mode),
         @"target": state.activeTarget ?: @"", @"display": state.targetDisplay ?: @"all",
-        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
+        @"paused": @(bp_mac_daemon_is_paused(state)),
         @"manual_paused": @(state.manualPaused), @"fps": @(state.fpsLimit),
         @"render_scale": @(state.renderScale), @"monitor_count": @(cnt), @"monitors": mons,
         @"tray": [NSNumber numberWithBool:bp_mac_tray_should_enable() != 0],
@@ -61,7 +61,7 @@ NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId) {
     return bp_mac_json_ok(reqId, @{
         @"uptime_ms": @(upMs), @"frame_count": @(frames), @"gpu_frame_us": @(gpuUs),
         @"active_displays": @(state.windowsByDisplay.count),
-        @"paused": @((BOOL)(state.manualPaused || state.systemSleeping)),
+        @"paused": @(bp_mac_daemon_is_paused(state)),
         @"rss_bytes": @(bp_mac_current_rss_bytes()), @"last_switch_ms": @(state.lastSwitchMs),
     });
 }
@@ -123,7 +123,11 @@ void bp_mac_v3_restore_fields(BpDaemonState *state, BOOL tray, uint32_t kind, ui
 
 NSData *bp_mac_daemon_v3_handle(BpDaemonState *state, NSDictionary *req, id reqId, BOOL *handled) {
     if (handled) *handled = YES;
-    NSString *cmd = req[@"cmd"];
+    id cmdValue = req[@"cmd"];
+    if (![cmdValue isKindOfClass:[NSString class]] || [(NSString *)cmdValue length] == 0) {
+        return bp_mac_v3_error(reqId, BP_ERR_INVALID_ARG, @"cmd must be a non-empty string");
+    }
+    NSString *cmd = (NSString *)cmdValue;
     if ([cmd isEqualToString:@"tray"]) {
         id enabled = req[@"enabled"] ?: req[@"tray"];
         if (!enabled || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) {

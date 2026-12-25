@@ -15,7 +15,7 @@
     BpMacFxState *_fxState;
     _Atomic uint64_t _frameCount;
     _Atomic uint32_t _lastGpuUs;
-    _Atomic uint32_t _sourceUsers;
+    uint32_t _sourceUsers;
 }
 @property (nonatomic, copy) NSString *displayId;
 @property (nonatomic, weak) BpWallpaperWindow *window;
@@ -24,6 +24,11 @@
 @property (nonatomic, strong) id<MTLTexture> sourceTexture;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) CAMetalDisplayLink *displayLink API_AVAILABLE(macos(14.0));
+@end
+
+@interface BpMetalTarget (BpSourceTexture)
+- (id<MTLTexture>)acquireSourceForDestination:(id<MTLTexture>)destination;
+- (void)releaseSourceTexture:(id<MTLTexture>)texture;
 @end
 
 @interface BpMetalRenderer : NSObject {

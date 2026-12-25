@@ -18,7 +18,7 @@
         _startTimeNs = bp_mac_monotonic_ns();
         atomic_init(&_frameCount, 0);
         atomic_init(&_lastGpuUs, 0);
-        atomic_init(&_sourceUsers, 0);
+        _sourceUsers = 0;
     }
     return self;
 }
@@ -58,18 +58,8 @@
         id<MTLTexture> destination = drawable.texture;
         id<MTLTexture> sourceTexture = nil;
         if (fxActive) {
-            NSUInteger w = destination.width, h = destination.height;
-            sourceTexture = self.sourceTexture;
-            if (!sourceTexture || sourceTexture.width != w || sourceTexture.height != h
-                || [sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
-                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:destination.pixelFormat width:w height:h mipmapped:NO];
-                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                td.storageMode = MTLStorageModePrivate;
-                sourceTexture = [self.queue.device newTextureWithDescriptor:td];
-                self.sourceTexture = sourceTexture;
-                if (sourceTexture) [sourceTexture setPurgeableState:MTLPurgeableStateNonVolatile];
-            }
-            if (sourceTexture) { destination = sourceTexture; atomic_fetch_add_explicit(&_sourceUsers, 1, memory_order_relaxed); }
+            sourceTexture = [self acquireSourceForDestination:drawable.texture];
+            if (sourceTexture) destination = sourceTexture;
             else fxActive = NO;
         }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -92,9 +82,7 @@
             if (cb.GPUEndTime > cb.GPUStartTime) {
                 atomic_store_explicit(&strong->_lastGpuUs, (uint32_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e6), memory_order_relaxed);
             }
-            if (sourceTexture && atomic_fetch_sub_explicit(&strong->_sourceUsers, 1, memory_order_relaxed) == 1) {
-                [sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
-            }
+            [strong releaseSourceTexture:sourceTexture];
         }];
         [cmd presentDrawable:drawable];
         [cmd commit];
@@ -327,6 +315,10 @@ void bp_mac_metal_teardown(BpMetalRenderer *renderer) {
     }
     NSThread *thr = renderer.renderThread;
     for (int i = 0; thr && !thr.isFinished && i < 400; i++) usleep(5000);
+    if (thr && !thr.isFinished) {
+        fprintf(stderr, "bloodpaper: Metal render thread did not stop; retaining layers for safety\n");
+        return;
+    }
     for (BpMetalTarget *t in renderer.targets) { [t.layer removeFromSuperlayer]; t.layer = nil; }
     [renderer.targets removeAllObjects];
     renderer.renderThread = nil;

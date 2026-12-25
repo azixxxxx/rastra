@@ -1,10 +1,11 @@
 #include "bp_mac_internal.h"
-#import <WebKit/WebKit.h>
+#import "bp_mac_webkit_private.h"
 
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 
 static NSString *bp_web_escape(NSString *s) {
     NSMutableString *out = [NSMutableString stringWithCapacity:s.length + 8u];
@@ -136,6 +137,13 @@ BpMediaRenderer *bp_mac_web_attach(NSArray<BpWallpaperWindow *> *windows, NSStri
         ([scheme isEqualToString:@"https"] ||
          ([scheme isEqualToString:@"http"] && ([host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"])));
     if (!local && !netOk) { if (out_err) *out_err = BP_ERR_INVALID_ARG; return nil; }
+    Class configClass = NSClassFromString(@"WKWebViewConfiguration");
+    Class dataStoreClass = NSClassFromString(@"WKWebsiteDataStore");
+    Class scriptClass = NSClassFromString(@"WKUserScript");
+    Class webClass = NSClassFromString(@"WKWebView");
+    if (!configClass || !dataStoreClass || !scriptClass || !webClass) {
+        if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil;
+    }
     BpMediaRenderer *renderer = [[BpMediaRenderer alloc] init]; renderer.kind = BP_MODE_WEB; renderer.targets = [NSMutableArray array];
     NSString *initJs = bp_web_props_script(props);
     for (BpWallpaperWindow *win in windows) {
@@ -144,13 +152,16 @@ BpMediaRenderer *bp_mac_web_attach(NSArray<BpWallpaperWindow *> *windows, NSStri
         delegate.initialScheme = local ? @"" : scheme;
         delegate.initialHost = local ? @"" : host;
         delegate.initialPort = local ? 0 : bp_web_eff_port(url);
-        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-        cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+        WKWebViewConfiguration *cfg = [[configClass alloc] init];
+        cfg.websiteDataStore = [dataStoreClass nonPersistentDataStore];
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
-        [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:initJs injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
-        [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:initJs injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
-        WKWebView *web = [[WKWebView alloc] initWithFrame:win.contentView.bounds configuration:cfg];
-        web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; web.navigationDelegate = delegate; web.UIDelegate = delegate;
+        WKUserScript *startScript = [[scriptClass alloc] initWithSource:initJs injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+        WKUserScript *endScript = [[scriptClass alloc] initWithSource:initJs injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES];
+        [cfg.userContentController addUserScript:startScript];
+        [cfg.userContentController addUserScript:endScript];
+        WKWebView *web = [[webClass alloc] initWithFrame:win.contentView.bounds configuration:cfg];
+        web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [web setNavigationDelegate:delegate]; [web setUIDelegate:delegate];
         if (local) [web loadFileURL:url allowingReadAccessToURL:[NSURL fileURLWithPath:root isDirectory:YES]];
         else [web loadRequest:[NSURLRequest requestWithURL:url]];
         [win.contentView addSubview:web];
@@ -169,8 +180,8 @@ void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props) {
 
 void bp_mac_web_teardown_target(BpMediaTarget *target) {
     if (!target || !target.webView) return;
-    target.webView.navigationDelegate = nil;
-    target.webView.UIDelegate = nil;
+    [target.webView setNavigationDelegate:nil];
+    [target.webView setUIDelegate:nil];
     [target.webView stopLoading];
     [target.webView removeFromSuperview];
     target.webView = nil;

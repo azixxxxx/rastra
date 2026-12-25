@@ -177,9 +177,13 @@ void bp_mac_daemon_close_retired_windows(BpDaemonState *state) {
     [state.retiredWindows removeAllObjects];
 }
 
+BOOL bp_mac_daemon_is_paused(BpDaemonState *state) {
+    return state.manualPaused || state.systemSleeping
+        || (state.pauseBat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode()));
+}
+
 void bp_mac_daemon_refresh_pause(BpDaemonState *state) {
-    BOOL powerPause = state.pauseBat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode());
-    BOOL globalPaused = state.manualPaused || state.systemSleeping || powerPause;
+    BOOL globalPaused = bp_mac_daemon_is_paused(state);
     if (state.metalRenderer) bp_mac_metal_set_global_paused(state.metalRenderer, globalPaused);
     if (state.mediaRenderer) bp_mac_media_set_global_paused(state.mediaRenderer, globalPaused);
     if (globalPaused) return;
@@ -199,10 +203,9 @@ void bp_mac_daemon_refresh_pause(BpDaemonState *state) {
 
 BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     NSArray<BpWallpaperWindow *> *windows = bp_mac_daemon_sync_windows(state, state.targetDisplay, NULL);
-    if (windows.count == 0) return BP_ERR_NOT_FOUND;
+    if (windows.count == 0) { bp_mac_transition_end(); return BP_ERR_NOT_FOUND; }
     BpMetalRenderer *oldMetal = state.metalRenderer;
     BpMediaRenderer *oldMedia = state.mediaRenderer;
-    uint64_t t0 = bp_mac_monotonic_ns();
     BpMetalRenderer *newMetal = nil;
     BpMediaRenderer *newMedia = nil;
     BpMacFxState *newFx = nil;
@@ -220,6 +223,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
     }
 
     if (oldMetal || oldMedia) bp_mac_transition_begin(state, windows);
+    uint64_t t0 = bp_mac_monotonic_ns();
 
     // Attach replacement layer/view before tearing down the previous renderer to avoid black flashes.
     NSString *low = state.activeTarget.lowercaseString ?: @"";
@@ -283,6 +287,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         bp_mac_tray_app_ready(state, resolvedSock);
         state.trayEnabled = bp_mac_tray_should_enable() != 0;
         if (bp_host_daemon_set_tray_enabled(state.trayEnabled) != BP_OK) {
+            bp_mac_tray_shutdown();
             bp_mac_lock_release(lockFd);
             return BP_ERR_INTERNAL;
         }
@@ -290,6 +295,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         BpErr ipcErr = BP_OK;
         BpIpcServer *server = bp_mac_ipc_server_start(resolvedSock.UTF8String, state, &ipcErr);
         if (!server) {
+            bp_mac_tray_shutdown();
             bp_mac_lock_release(lockFd);
             return ipcErr;
         }

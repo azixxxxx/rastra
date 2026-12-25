@@ -1,5 +1,5 @@
 #include "bp_mac_internal.h"
-#import <AVFoundation/AVFoundation.h>
+#import "bp_mac_av_private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,8 +9,8 @@ static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTar
     BOOL wantPaused = t.displayPaused || t.globalPaused;
     BOOL wasPaused = t.effectivePaused;
     if (renderer.kind == BP_MODE_VIDEO && t.player) {
-        if (wantPaused && t.player.rate > 0.0f) [t.player pause];
-        else if (!wantPaused && t.player.rate == 0.0f) [t.player play];
+        if (wantPaused && [t.player rate] > 0.0f) [t.player pause];
+        else if (!wantPaused && [t.player rate] == 0.0f) [t.player play];
     }
     if (renderer.kind == BP_MODE_WEB && t.webView) {
         if (wantPaused != wasPaused) {
@@ -46,16 +46,24 @@ BpMediaRenderer *bp_mac_media_attach_video(
         if (out_err) *out_err = BP_ERR_INVALID_ARG;
         return nil;
     }
-    AVLayerVideoGravity gravity = AVLayerVideoGravityResizeAspectFill;
-    if (scale_mode == BP_SCALE_FIT) gravity = AVLayerVideoGravityResizeAspect;
-    else if (scale_mode == BP_SCALE_STRETCH) gravity = AVLayerVideoGravityResize;
+    Class assetClass = NSClassFromString(@"AVURLAsset");
+    Class itemClass = NSClassFromString(@"AVPlayerItem");
+    Class playerClass = NSClassFromString(@"AVQueuePlayer");
+    Class looperClass = NSClassFromString(@"AVPlayerLooper");
+    Class layerClass = NSClassFromString(@"AVPlayerLayer");
+    if (!assetClass || !itemClass || !playerClass || !looperClass || !layerClass) {
+        if (out_err) *out_err = BP_ERR_UNSUPPORTED;
+        return nil;
+    }
+    NSString *gravity = scale_mode == BP_SCALE_FIT ? @"AVLayerVideoGravityResizeAspect"
+        : (scale_mode == BP_SCALE_STRETCH ? @"AVLayerVideoGravityResize" : @"AVLayerVideoGravityResizeAspectFill");
 
     float vol = (float)volume / 100.0f;
     if (vol < 0.0f) vol = 0.0f;
     if (vol > 1.0f) vol = 1.0f;
 
     // Share AVURLAsset across monitors; keep 1 AVQueuePlayer + 1 AVPlayerLooper per monitor (M5).
-    AVURLAsset *sharedAsset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVURLAsset *sharedAsset = [assetClass URLAssetWithURL:url options:nil];
     BpMediaRenderer *renderer = [[BpMediaRenderer alloc] init];
     renderer.kind = BP_MODE_VIDEO;
     renderer.targets = [NSMutableArray arrayWithCapacity:windows.count];
@@ -64,14 +72,14 @@ BpMediaRenderer *bp_mac_media_attach_video(
     [CATransaction setDisableActions:YES];
     for (NSUInteger i = 0; i < windows.count; i++) {
         BpWallpaperWindow *win = windows[i];
-        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:sharedAsset];
-        AVQueuePlayer *player = [[AVQueuePlayer alloc] init];
-        AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
+        AVPlayerItem *item = [itemClass playerItemWithAsset:sharedAsset];
+        AVQueuePlayer *player = [[playerClass alloc] init];
+        AVPlayerLooper *looper = [looperClass playerLooperWithPlayer:player templateItem:item];
         player.muted = muted || (i > 0);
         player.volume = vol;
 
-        AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
-        layer.videoGravity = gravity;
+        AVPlayerLayer *layer = [layerClass playerLayerWithPlayer:player];
+        [layer setVideoGravity:gravity];
         layer.frame = win.contentView.bounds;
         layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [win.contentView.layer addSublayer:layer];

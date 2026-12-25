@@ -1,4 +1,24 @@
 #include "bp_mac_internal.h"
+#include <IOKit/ps/IOPowerSources.h>
+
+@interface BpLegacyPolicyContext : NSObject
+@property (nonatomic, copy) void (^refresh)(BOOL sleeping);
+@property (nonatomic, assign) CFRunLoopSourceRef powerSource;
+@end
+@implementation BpLegacyPolicyContext
+- (void)dealloc {
+    if (_powerSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), _powerSource, kCFRunLoopDefaultMode);
+        CFRelease(_powerSource);
+    }
+}
+@end
+static void bp_mac_legacy_power_changed(void *context) {
+    @autoreleasepool {
+        BpLegacyPolicyContext *value = (__bridge BpLegacyPolicyContext *)context;
+        if (value.refresh) value.refresh(NO);
+    }
+}
 
 static NSMutableArray<BpWallpaperWindow *> *bp_mac_create_legacy_windows(int32_t monitor_idx) {
     NSMutableArray<BpWallpaperWindow *> *windows = [NSMutableArray array];
@@ -15,13 +35,19 @@ static void bp_mac_observe_policy(NSArray<BpWallpaperWindow *> *windows, bool pa
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
     NSArray *names = @[NSProcessInfoPowerStateDidChangeNotification, NSWindowDidChangeOcclusionStateNotification,
-        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSApplicationDidChangeScreenParametersNotification];
+        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSApplicationDidChangeScreenParametersNotification,
+        NSWorkspaceActiveSpaceDidChangeNotification];
     for (NSNotificationName name in names) {
         NSNotificationCenter *center = [name hasPrefix:@"NSWorkspace"] ? workspace : nc;
         [observers addObject:[center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             if (refresh) refresh([note.name isEqualToString:NSWorkspaceWillSleepNotification]);
         }]];
     }
+    BpLegacyPolicyContext *context = [[BpLegacyPolicyContext alloc] init];
+    context.refresh = refresh;
+    CFRunLoopSourceRef power = IOPSNotificationCreateRunLoopSource(bp_mac_legacy_power_changed, (__bridge void *)context);
+    if (power) { context.powerSource = power; CFRunLoopAddSource(CFRunLoopGetMain(), power, kCFRunLoopDefaultMode); }
+    [observers addObject:context];
     if ((!pause_fs && !pause_bat) || windows.count == 0) return;
     refresh(NO);
 }

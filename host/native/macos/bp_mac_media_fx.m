@@ -1,5 +1,5 @@
 #include "bp_mac_internal.h"
-#import <AVFoundation/AVFoundation.h>
+#import "bp_mac_av_private.h"
 #include <CoreVideo/CoreVideo.h>
 #include <math.h>
 #include <stdio.h>
@@ -12,8 +12,8 @@
 @end
 
 @interface BpMediaFxTarget : BpMediaTarget
-@property (nonatomic, strong) AVPlayerItemVideoOutput *videoOutput;
-@property (nonatomic, strong) AVPlayerItem *item;
+@property (nonatomic, strong) id videoOutput;
+@property (nonatomic, strong) id item;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLTexture> imageTexture;
 @property (nonatomic, strong) id<MTLTexture> scaledTex;
@@ -99,7 +99,7 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
         id<MTLTexture> source = nil;
         id cvHold = nil;
         if (self.videoMode) {
-            AVPlayerItem *cur = self.player.currentItem;
+            AVPlayerItem *cur = [self.player currentItem];
             if (!cur) return;
             if (cur != self.item) {
                 if (self.item) [self.item removeOutput:self.videoOutput];
@@ -222,26 +222,35 @@ BpMediaRenderer *bp_mac_media_fx_attach_video(
     BpMediaRenderer *r = [[BpMediaRenderer alloc] init];
     r.kind = BP_MODE_VIDEO;
     r.targets = [NSMutableArray array];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+    Class assetClass = NSClassFromString(@"AVURLAsset");
+    Class itemClass = NSClassFromString(@"AVPlayerItem");
+    Class outputClass = NSClassFromString(@"AVPlayerItemVideoOutput");
+    Class playerClass = NSClassFromString(@"AVQueuePlayer");
+    Class looperClass = NSClassFromString(@"AVPlayerLooper");
+    Class layerClass = NSClassFromString(@"AVPlayerLayer");
+    if (!assetClass || !itemClass || !outputClass || !playerClass || !looperClass || !layerClass) {
+        if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil;
+    }
+    AVURLAsset *asset = [assetClass URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
     float vol = (float)volume / 100.0f;
     for (NSUInteger i = 0; i < windows.count; i++) {
         BpWallpaperWindow *win = windows[i];
         BpMediaFxTarget *t = bp_media_fx_target(win, fx, YES);
         if (!t) { if (out_err) *out_err = BP_ERR_DEVICE_LOST; bp_mac_media_teardown(r); return nil; }
         t.scaleMode = scale_mode;
-        AVPlayerItem *tmplItem = [AVPlayerItem playerItemWithAsset:asset];
-        AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
+        AVPlayerItem *tmplItem = [itemClass playerItemWithAsset:asset];
+        AVPlayerItemVideoOutput *output = [[outputClass alloc] initWithPixelBufferAttributes:@{
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferMetalCompatibilityKey : @YES,
         }];
-        AVQueuePlayer *player = [[AVQueuePlayer alloc] init];
-        AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:tmplItem];
+        AVQueuePlayer *player = [[playerClass alloc] init];
+        AVPlayerLooper *looper = [looperClass playerLooperWithPlayer:player templateItem:tmplItem];
         AVPlayerItem *activeItem = player.currentItem ?: looper.loopingPlayerItems.firstObject;
         if (activeItem) [activeItem addOutput:output];
         player.muted = muted || i > 0;
         player.volume = fmax(0.0f, fmin(1.0f, vol));
-        AVPlayerLayer *pl = [AVPlayerLayer playerLayerWithPlayer:player];
-        pl.videoGravity = scale_mode == BP_SCALE_FIT ? AVLayerVideoGravityResizeAspect : (scale_mode == BP_SCALE_STRETCH ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspectFill);
+        AVPlayerLayer *pl = [layerClass playerLayerWithPlayer:player];
+        [pl setVideoGravity:scale_mode == BP_SCALE_FIT ? @"AVLayerVideoGravityResizeAspect" : (scale_mode == BP_SCALE_STRETCH ? @"AVLayerVideoGravityResize" : @"AVLayerVideoGravityResizeAspectFill")];
         pl.frame = win.contentView.bounds;
         pl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         pl.hidden = bp_mac_fx_is_active(fx);
