@@ -116,7 +116,8 @@ static bool bp_http_host_text_valid(NSString *host) {
     if (host.length == 0) return false;
     for (NSUInteger i = 0; i < host.length; i++) {
         unichar c = [host characterAtIndex:i];
-        if (c == 0 || c == '@' || c < 0x20 || c == 0x7f) return false;
+        if (c == 0 || c == '@' || c == ' ' || c == '/' || c == '\\' || c == '?' || c == '#'
+            || c < 0x20 || c == 0x7f) return false;
     }
     return true;
 }

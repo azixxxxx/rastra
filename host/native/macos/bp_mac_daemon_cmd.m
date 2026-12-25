@@ -113,6 +113,14 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     bp_mac_transition_get_policy(&previousKind, &previousMs, &previousFlywheel);
     NSString *target = [req[@"target"] isKindOfClass:[NSString class]] ? req[@"target"] : @"";
     id requestedMode = req[@"mode"];
+    if (requestedMode) {
+        if ([requestedMode isKindOfClass:[NSString class]]) {
+            NSArray *names = @[ @"idle", @"shader", @"video", @"web", @"image", @"scene" ];
+            if (![names containsObject:requestedMode]) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"invalid mode");
+        } else if (!bp_mac_json_i32(requestedMode, BP_MODE_IDLE, BP_MODE_SCENE, NULL)) {
+            return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"invalid mode");
+        }
+    }
     BOOL sceneRequested = ([requestedMode isKindOfClass:[NSString class]] && [requestedMode isEqualToString:@"scene"])
         || ([requestedMode isKindOfClass:[NSNumber class]] && [requestedMode intValue] == BP_MODE_SCENE);
     if (sceneRequested && ![target.lowercaseString hasSuffix:@".bp-scene.json"]) {
@@ -297,7 +305,11 @@ NSData *bp_mac_daemon_handle_request(BpDaemonState *state, NSData *line_data) {
     if ([cmd isEqualToString:@"apply"]) return bp_mac_cmd_apply(state, req, reqId);
     if ([cmd isEqualToString:@"set_params"] || [cmd isEqualToString:@"update_params"]) return bp_mac_cmd_set_params(state, req, reqId);
     if ([cmd isEqualToString:@"pause"]) {
-        BOOL paused = [req[@"paused"] isKindOfClass:[NSNumber class]] ? [req[@"paused"] boolValue] : YES;
+        id requestedPause = req[@"paused"];
+        BOOL paused = YES;
+        if (requestedPause && !bp_mac_json_bool(requestedPause, &paused)) {
+            return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"paused must be a boolean");
+        }
         state.manualPaused = paused;
         bp_mac_daemon_refresh_pause(state);
         return bp_mac_json_ok(reqId, @{ @"paused": @(state.manualPaused) });
