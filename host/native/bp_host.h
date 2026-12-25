@@ -92,6 +92,7 @@ typedef int32_t BpErr;
 #define BP_ERR_CANCELLED      ((BpErr)-11)
 #define BP_ERR_TOO_LARGE      ((BpErr)-12)
 #define BP_ERR_TIMEOUT        ((BpErr)-13)
+#define BP_ERR_INTEGRITY      ((BpErr)-14)
 
 _Static_assert(sizeof(BpErr) == 4, "BpErr must be 32-bit signed integer");
 
@@ -210,14 +211,20 @@ BpErr bp_host_render_image_fx_png(
     const char    *out_png_path
 );
 
+// -----------------------------------------------------------------------------
+// ABI v3 preview, media, dialog & platform helpers
+// -----------------------------------------------------------------------------
+
 // [GUI-SAFE] Render one platform-native shader frame (MSL on macOS, HLSL on Windows)
 // into a persistent two-slot zero-disk preview ring and synchronously copy the
 // requested slot to straight-alpha RGBA8. Calls are serialized internally; the
 // output always belongs to this invocation. Entry points are shader_vs/shader_fs,
 // with b0 = 32-byte Frame and b1 = params. width/height are 1..4096, shader_len
-// <= 1 MiB, params_len <= 4096, and width * height * 4 <= 64 MiB. A dimension
-// change releases old slot textures. out_len is mandatory and receives the exact
-// required byte count, including when out_cap is too small.
+// <= 1 MiB, params_len <= 4096, time_sec must be finite, slot < BP_PREVIEW_SLOTS,
+// and width * height * 4 <= 64 MiB. A dimension change releases old slot textures.
+// out_len is mandatory and receives the exact required byte count, including when
+// out_cap is too small. Invalid dimensions, source, params, time or slot return
+// BP_ERR_INVALID_ARG; out_cap below the required size returns BP_ERR_TOO_LARGE.
 BpErr bp_host_render_preview_rgba(
     const char    *shader_src,
     size_t         shader_len,
@@ -241,7 +248,9 @@ void bp_host_preview_release(void);
 // above 16384 on either axis are rejected before pixel decode. Output allocation
 // is capped at 64 MiB. When out_rgba is NULL, at least one metadata output must be
 // non-NULL and no allocation is made. Otherwise out_len/out_width/out_height are
-// mandatory. All outputs are cleared on error. Release with bp_host_free().
+// mandatory. All outputs are cleared on error. Invalid arguments return
+// BP_ERR_INVALID_ARG; source or output limits return BP_ERR_TOO_LARGE. Release with
+// bp_host_free().
 BpErr bp_host_decode_scaled_rgba(
     const char    *path,
     uint32_t       max_width,
@@ -257,11 +266,15 @@ void bp_host_free(void *ptr);
 
 // [GUI-SAFE] Blocking background-thread-safe HTTPS downloader. Automatic redirects,
 // cookies, credentials and cleartext downgrade are disabled; only HTTP 200 is
-// accepted. max_bytes is 1..256 MiB and counts decoded bytes written to disk.
-// expected_sha256 may be NULL; when supplied, the digest is verified before the
-// destination is atomically replaced. out_sha256 is mandatory; out_downloaded is
-// optional. timeout_ms == 0 selects 120000 ms. Temporary files are private,
-// exclusive, created beside dest_path, and removed on every error.
+// accepted. Non-HTTPS schemes or URL userinfo return BP_ERR_INVALID_ARG. Native
+// code rejects localhost and literal loopback/private/link-local destinations;
+// crates/bp-catalog remains responsible for host allowlisting and DNS/IP policy.
+// max_bytes is 1..256 MiB and counts decoded bytes written to disk. Overflow returns
+// BP_ERR_TOO_LARGE; timeout returns BP_ERR_TIMEOUT. expected_sha256 may be NULL;
+// when supplied, mismatch returns BP_ERR_INTEGRITY before replacement. out_sha256
+// is mandatory; out_downloaded is optional. Both outputs are zeroed on every error.
+// timeout_ms == 0 selects 120000 ms. Temporary files are private, exclusive,
+// created beside dest_path, and removed on every error.
 BpErr bp_host_http_download(
     const char    *url,
     const char    *dest_path,
@@ -337,16 +350,19 @@ BpErr bp_host_terminate_pid(int64_t pid);
 
 // [DAEMON-MAIN-THREAD] Enable or disable the daemon-hosted system tray. Valid before
 // bp_host_run_daemon() as staged startup configuration, or from its main thread /
-// bp-ipc v1 handler while running. Any nonzero value enables the tray. Tray actions
-// launch Studio only through the canonical current executable path.
+// bp-ipc v1 handler while running. Any nonzero value enables the tray. The live IPC
+// field is tray: bool, accepted by apply and set_params and returned by status.
+// Tray actions launch Studio only through the canonical current executable path.
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled);
 
 // [DAEMON-MAIN-THREAD] Set the sticky default desktop transition policy. Valid
 // before bp_host_run_daemon() or from its main thread / bp-ipc v1 handler. Unknown
 // kind returns BP_ERR_INVALID_ARG. duration_ms is clamped to 0..350 and
 // pause_flywheel_ms to 0..200. Reduced motion is checked at every transition start
-// and forces BP_TRANSITION_NONE. Live IPC fields are transition, transition_ms,
-// and pause_flywheel_ms.
+// and forces BP_TRANSITION_NONE. Live IPC fields accepted by apply and set_params
+// and returned by status are transition: "none"|"dew"|"wipe"|"bayer",
+// transition_ms: u32, and pause_flywheel_ms: u32. Millisecond values are clamped;
+// unknown transition strings or wrong JSON types return BP_ERR_INVALID_ARG.
 BpErr bp_host_daemon_set_transition(
     uint32_t kind,
     uint32_t duration_ms,

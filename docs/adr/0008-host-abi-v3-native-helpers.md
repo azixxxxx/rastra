@@ -19,15 +19,16 @@ ADR-0006 keeps native OS integration in `host/native/` while Rust owns parsing, 
    - `bp_host_prefers_reduced_motion`.
 4. Add `[GUI-MAIN-THREAD]` helpers `bp_host_open_file_dialog` and `bp_host_haptic_tick`. Dialog cancellation returns `BP_ERR_CANCELLED`; insufficient path capacity returns `BP_ERR_TOO_LARGE` without truncation.
 5. Add `[DAEMON-MAIN-THREAD]` tray and sticky transition policy hooks. Both are valid before daemon startup as staged configuration and from the running daemon main thread or IPC handler. Transition duration is capped at 350 ms, pause flywheel at 200 ms; reduced motion is checked at every transition start.
-6. Add additive `bp-ipc v1` fields `tray`, `transition`, `transition_ms`, and `pause_flywheel_ms`. Tray actions launch Studio only through the canonical current executable path.
+6. Add additive `bp-ipc v1` fields accepted by `apply` and `set_params` and returned by `status`: `tray` (boolean), `transition` (string `none|dew|wipe|bayer`), `transition_ms` (u32), and `pause_flywheel_ms` (u32). Millisecond values are clamped; wrong types or unknown transition strings return `BP_ERR_INVALID_ARG`. Tray actions launch Studio only through the canonical current executable path.
 7. Keep every native `.m`/`.c` translation unit at or below 350 lines by placing preview, transition, tray and HTTP code in dedicated modules.
 
 ## Security and resource limits
 
 - Preview: width and height 1..4096, shader source <= 1 MiB, params <= 4096 bytes, output <= 64 MiB, finite time, slot 0 or 1.
 - Image decode: source axes <= 16384, requested bounds 1..16384, output <= 64 MiB, straight-alpha RGBA8.
-- Download: `max_bytes` 1..256 MiB, default timeout 120000 ms, mandatory output digest, optional expected digest and downloaded byte count.
+- Download: `max_bytes` 1..256 MiB, default timeout 120000 ms, mandatory output digest, optional expected digest and downloaded byte count. Non-HTTPS schemes and URL userinfo return `BP_ERR_INVALID_ARG`; overflow returns `BP_ERR_TOO_LARGE`; timeout returns `BP_ERR_TIMEOUT`; digest mismatch returns `BP_ERR_INTEGRITY`. Digest and byte-count outputs are zeroed on every error. Native code rejects localhost and literal loopback/private/link-local destinations; `crates/bp-catalog` owns host allowlisting and DNS/IP policy.
 - Dialog: single existing file, ASCII extension tokens, UTF-8 path, no silent truncation, no Windows CWD mutation.
+- Native IPC error-string maps must include `BP_ERR_CANCELLED`, `BP_ERR_TOO_LARGE`, `BP_ERR_TIMEOUT`, and `BP_ERR_INTEGRITY`.
 
 ## Consequences
 
