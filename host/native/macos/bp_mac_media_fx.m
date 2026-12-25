@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 @implementation BpMediaTarget
+- (void)requestRedraw {}
 @end
 @implementation BpMediaRenderer
 @end
@@ -132,8 +133,18 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
         bp_mac_fx_encode(self.fxState, cmd, fxInput, drawable.texture, (float)CACurrentMediaTime(), (float)scale, 0.5f, 0.5f);
         [cmd presentDrawable:drawable];
         [cmd commit];
+        if (!self.videoMode && !bp_mac_fx_is_static_grain(self.fxState)) {
+            [timer invalidate];
+            self.displayLink = nil;
+        }
         if (self.videoMode && self.textureCache) CVMetalTextureCacheFlush(self.textureCache, 0);
     }
+}
+- (void)requestRedraw {
+    if (!bp_mac_fx_is_active(self.fxState)) return;
+    [self.displayLink invalidate];
+    self.displayLink = [NSTimer scheduledTimerWithTimeInterval:!self.videoMode && bp_mac_fx_is_static_grain(self.fxState) ? 1.0/24.0 : 1.0/60.0
+        target:self selector:@selector(step:) userInfo:nil repeats:YES];
 }
 - (id<MTLTexture>)ensureImageTexture:(id<MTLTexture>)destination {
     NSUInteger w = destination.width, h = destination.height;

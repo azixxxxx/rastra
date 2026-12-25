@@ -184,6 +184,7 @@ void bp_mac_web_teardown_target(BpMediaTarget *target);
 @property (nonatomic, assign) BOOL globalPaused;
 @property (nonatomic, assign) BOOL effectivePaused;
 @property (nonatomic, assign) float renderScale;
+- (void)requestRedraw;
 @end
 
 @interface BpMediaRenderer : NSObject
@@ -227,6 +228,7 @@ id<MTLTexture> bp_mac_texture_from_compressed(id<MTLDevice> device, const uint8_
 
 // bp_mac_metal_swap.m
 BpErr bp_mac_metal_swap_shader(BpMetalRenderer *renderer, NSString *source);
+BpErr bp_mac_metal_snapshot(BpMetalRenderer *renderer, NSString *display_id, id<MTLTexture> destination);
 
 // bp_mac_preview.m
 BpErr bp_host_render_preview_rgba(
@@ -248,8 +250,10 @@ BpErr bp_host_http_download(
 );
 
 // bp_mac_tray.m
-void bp_mac_tray_app_ready(void);
+void bp_mac_tray_app_ready(BpDaemonState *state, NSString *socket_path);
 int32_t bp_mac_tray_should_enable(void);
+id bp_mac_tray_target(void);
+void bp_mac_tray_shutdown(void);
 BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv, char *out_path, size_t out_cap);
 void bp_host_haptic_tick(void);
 int32_t bp_host_prefers_reduced_motion(void);
@@ -259,7 +263,8 @@ BpErr bp_host_daemon_set_transition(uint32_t kind, uint32_t duration_ms, uint32_
 // bp_mac_transition.m
 void bp_mac_transition_get_policy(uint32_t *kind, uint32_t *duration_ms, uint32_t *flywheel_ms);
 void bp_mac_transition_configure(uint32_t kind, uint32_t duration_ms, uint32_t pause_flywheel_ms);
-void bp_mac_transition_begin(NSArray<BpWallpaperWindow *> *windows);
+void bp_mac_transition_begin(BpDaemonState *state, NSArray<BpWallpaperWindow *> *windows);
+void bp_mac_transition_raise(NSArray<BpWallpaperWindow *> *windows);
 void bp_mac_transition_end(void);
 
 // bp_mac_runtime.m
@@ -289,6 +294,7 @@ NSData *bp_mac_json_err(id req_id, BpErr err, NSString *msg);
 NSData *bp_mac_cmd_status(BpDaemonState *state, id reqId);
 NSData *bp_mac_cmd_metrics(BpDaemonState *state, id reqId);
 BpErr bp_mac_v3_update_fields(BpDaemonState *state, NSDictionary *req);
+void bp_mac_v3_restore_fields(BpDaemonState *state, BOOL tray, uint32_t kind, uint32_t duration, uint32_t flywheel);
 NSData *bp_mac_daemon_v3_handle(BpDaemonState *state, NSDictionary *req, id reqId, BOOL *handled);
 
 #endif // BLOODPAPER_MAC_INTERNAL_H

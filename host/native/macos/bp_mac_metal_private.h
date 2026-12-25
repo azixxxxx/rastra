@@ -15,6 +15,7 @@
     BpMacFxState *_fxState;
     _Atomic uint64_t _frameCount;
     _Atomic uint32_t _lastGpuUs;
+    _Atomic uint32_t _sourceUsers;
 }
 @property (nonatomic, copy) NSString *displayId;
 @property (nonatomic, weak) BpWallpaperWindow *window;
