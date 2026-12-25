@@ -9,11 +9,13 @@ extern "C" {
 #endif
 
 // =============================================================================
-// Bloodpaper Host FFI ABI v3 (ADR-0006, ADR-0007)
+// Bloodpaper Host FFI ABI v3 (ADR-0006, ADR-0008)
 //
 // Thread-affinity contract (every declaration below carries one tag):
-//   [GUI-SAFE]             Safe to call from GUI / CLI process; MUST NEVER
+//   [GUI-SAFE]             Safe to call from GUI / CLI worker threads; MUST NEVER
 //                          mutate [NSApp delegate] or invoke [NSApp run].
+//   [GUI-MAIN-THREAD]      Must run on the AppKit main thread or the Windows COM STA
+//                          UI thread; MUST NOT call [NSApp run].
 //   [DAEMON-MAIN-THREAD]   Must run on the dedicated daemon OS main thread
 //                          (desktop windows, IPC server, AVPlayer, WKWebView).
 //   [DAEMON-RENDER-THREAD] Executed exclusively on the CAMetalDisplayLink
@@ -66,7 +68,12 @@ extern "C" {
 #define BP_TRANSITION_BAYER 3u
 
 #define BP_PREVIEW_SLOTS 2u
-#define BP_HOST_MAX_ALLOC_BYTES (64u * 1024u * 1024u)
+#define BP_HOST_MAX_ALLOC_BYTES ((size_t)64u * 1024u * 1024u)
+#define BP_HOST_MAX_DOWNLOAD_BYTES (256ULL * 1024ULL * 1024ULL)
+#define BP_HOST_MAX_PREVIEW_DIM 4096u
+#define BP_HOST_MAX_IMAGE_DIM 16384u
+#define BP_HOST_MAX_SHADER_BYTES (1024u * 1024u)
+#define BP_HOST_MAX_PARAMS_BYTES 4096u
 
 // Typed error codes (int32_t); native layers map OS errors into BpErr.
 typedef int32_t BpErr;
@@ -82,6 +89,9 @@ typedef int32_t BpErr;
 #define BP_ERR_IPC_BUSY       ((BpErr)-8)
 #define BP_ERR_IPC_DISCONNECT ((BpErr)-9)
 #define BP_ERR_INTERNAL       ((BpErr)-10)
+#define BP_ERR_CANCELLED      ((BpErr)-11)
+#define BP_ERR_TOO_LARGE      ((BpErr)-12)
+#define BP_ERR_TIMEOUT        ((BpErr)-13)
 
 _Static_assert(sizeof(BpErr) == 4, "BpErr must be 32-bit signed integer");
 
@@ -201,8 +211,13 @@ BpErr bp_host_render_image_fx_png(
 );
 
 // [GUI-SAFE] Render one platform-native shader frame (MSL on macOS, HLSL on Windows)
-// into a persistent two-slot zero-disk preview ring and copy straight-alpha RGBA8 to
-// out_rgba. slot must be 0 or 1. out_len receives width * height * 4 on success.
+// into a persistent two-slot zero-disk preview ring and synchronously copy the
+// requested slot to straight-alpha RGBA8. Calls are serialized internally; the
+// output always belongs to this invocation. Entry points are shader_vs/shader_fs,
+// with b0 = 32-byte Frame and b1 = params. width/height are 1..4096, shader_len
+// <= 1 MiB, params_len <= 4096, and width * height * 4 <= 64 MiB. A dimension
+// change releases old slot textures. out_len is mandatory and receives the exact
+// required byte count, including when out_cap is too small.
 BpErr bp_host_render_preview_rgba(
     const char    *shader_src,
     size_t         shader_len,
@@ -217,10 +232,16 @@ BpErr bp_host_render_preview_rgba(
     size_t        *out_len
 );
 
-// [GUI-SAFE] Decode an image with the platform hardware scaler, preserving aspect
-// ratio within max_width/max_height. Allocates at most BP_HOST_MAX_ALLOC_BYTES.
-// Release the returned allocation with bp_host_free(). A NULL output pointer may
-// be used for size probing; no allocation is made in that case.
+// [GUI-SAFE] Release persistent preview-ring GPU resources. Safe to call repeatedly.
+void bp_host_preview_release(void);
+
+// [GUI-SAFE] Decode a regular image file with ImageIO/WIC, applying EXIF orientation
+// and preserving aspect ratio without upscaling. Output is tightly packed
+// straight-alpha RGBA8. max_width/max_height are 1..16384 and source dimensions
+// above 16384 on either axis are rejected before pixel decode. Output allocation
+// is capped at 64 MiB. When out_rgba is NULL, at least one metadata output must be
+// non-NULL and no allocation is made. Otherwise out_len/out_width/out_height are
+// mandatory. All outputs are cleared on error. Release with bp_host_free().
 BpErr bp_host_decode_scaled_rgba(
     const char    *path,
     uint32_t       max_width,
@@ -231,23 +252,31 @@ BpErr bp_host_decode_scaled_rgba(
     int32_t       *out_height
 );
 
-// [GUI-SAFE] Release memory returned by bp_host_decode_scaled_rgba().
+// [GUI-SAFE] Release memory returned by bp_host_decode_scaled_rgba(). NULL is a no-op.
 void bp_host_free(void *ptr);
 
-// [GUI-SAFE] Stream an HTTPS resource to dest_path with an enforced byte cap,
-// writing exactly 32 SHA-256 digest bytes to out_sha256. The destination is
-// replaced atomically only after a complete, verified transfer.
+// [GUI-SAFE] Blocking background-thread-safe HTTPS downloader. Automatic redirects,
+// cookies, credentials and cleartext downgrade are disabled; only HTTP 200 is
+// accepted. max_bytes is 1..256 MiB and counts decoded bytes written to disk.
+// expected_sha256 may be NULL; when supplied, the digest is verified before the
+// destination is atomically replaced. out_sha256 is mandatory; out_downloaded is
+// optional. timeout_ms == 0 selects 120000 ms. Temporary files are private,
+// exclusive, created beside dest_path, and removed on every error.
 BpErr bp_host_http_download(
-    const char *url,
-    const char *dest_path,
-    uint64_t    max_bytes,
-    uint32_t    timeout_ms,
-    uint8_t     out_sha256[32],
-    uint64_t   *out_downloaded
+    const char    *url,
+    const char    *dest_path,
+    uint64_t       max_bytes,
+    uint32_t       timeout_ms,
+    const uint8_t *expected_sha256,
+    uint8_t        out_sha256[32],
+    uint64_t      *out_downloaded
 );
 
-// [GUI-SAFE] Show the native open-file dialog. extensions_csv is a comma-separated
-// list without dots (for example "png,jpg,webp"). out_path is UTF-8.
+// [GUI-MAIN-THREAD] Show a single-file native open dialog. title may be NULL.
+// extensions_csv is NULL/empty or comma-separated ASCII [A-Za-z0-9] tokens without
+// dots. out_path is UTF-8 and is cleared on cancel, overflow, or error. Cancel
+// returns BP_ERR_CANCELLED; insufficient capacity returns BP_ERR_TOO_LARGE and never
+// truncates. Windows uses FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR.
 BpErr bp_host_open_file_dialog(
     const char *title,
     const char *extensions_csv,
@@ -255,7 +284,8 @@ BpErr bp_host_open_file_dialog(
     size_t      out_cap
 );
 
-// [GUI-SAFE] Trigger one short platform haptic tick. Windows is a no-op.
+// [GUI-MAIN-THREAD] Trigger one short platform haptic tick. Windows is a no-op and
+// does not set BP_CAP_HAPTIC.
 void bp_host_haptic_tick(void);
 
 // [GUI-SAFE] Return 1 when the OS requests reduced motion, else 0.
@@ -305,12 +335,18 @@ BpErr bp_host_terminate_pid(int64_t pid);
 // Persistent daemon & desktop wallpaper runners [DAEMON-MAIN-THREAD]
 // -----------------------------------------------------------------------------
 
-// [DAEMON-MAIN-THREAD] Enable or disable the daemon-hosted system tray. The tray
-// owns no GUI window and remains available while Studio is closed.
+// [DAEMON-MAIN-THREAD] Enable or disable the daemon-hosted system tray. Valid before
+// bp_host_run_daemon() as staged startup configuration, or from its main thread /
+// bp-ipc v1 handler while running. Any nonzero value enables the tray. Tray actions
+// launch Studio only through the canonical current executable path.
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled);
 
-// [DAEMON-MAIN-THREAD] Configure the next desktop transition. duration_ms is
-// clamped to 0..350 and pause_flywheel_ms to 0..200. Reduced motion forces NONE.
+// [DAEMON-MAIN-THREAD] Set the sticky default desktop transition policy. Valid
+// before bp_host_run_daemon() or from its main thread / bp-ipc v1 handler. Unknown
+// kind returns BP_ERR_INVALID_ARG. duration_ms is clamped to 0..350 and
+// pause_flywheel_ms to 0..200. Reduced motion is checked at every transition start
+// and forces BP_TRANSITION_NONE. Live IPC fields are transition, transition_ms,
+// and pause_flywheel_ms.
 BpErr bp_host_daemon_set_transition(
     uint32_t kind,
     uint32_t duration_ms,
