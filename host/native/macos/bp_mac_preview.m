@@ -82,9 +82,12 @@ static BpErr bp_preview_prepare_slot(BpPreviewSlot *slot, id<MTLDevice> device, 
     privateDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     privateDesc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> shared = [device newTextureWithDescriptor:sharedDesc iosurface:surface plane:0];
-    id<MTLTexture> target = [device newTextureWithDescriptor:privateDesc];
+    id<MTLTexture> target = nil;
+    for (int attempt = 0; attempt < 2 && !target; attempt++) {
+        id<MTLTexture> candidate = [device newTextureWithDescriptor:privateDesc];
+        if (candidate && [candidate setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty) target = candidate;
+    }
     if (!shared || !target) { CFRelease(surface); return BP_ERR_DEVICE_LOST; }
-    [target setPurgeableState:MTLPurgeableStateVolatile];
     slot->surface = surface;
     slot->surfaceTexture = shared;
     slot->privateTarget = target;
@@ -121,7 +124,6 @@ static BpErr bp_preview_render_locked(
         err = bp_preview_prepare_slot(&g_preview_slots[slot], device, (uint32_t)width, (uint32_t)height);
         if (err == BP_OK) {
             BpPreviewSlot *ring = &g_preview_slots[slot];
-            [ring->privateTarget setPurgeableState:MTLPurgeableStateNonVolatile];
             MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = ring->privateTarget;
             rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -185,6 +187,10 @@ void bp_host_preview_release(void) {
     os_unfair_lock_unlock(&g_preview_lock);
 }
 
+static bool bp_decode_utf8_path(const char *path) {
+    @autoreleasepool { return path && [NSString stringWithUTF8String:path] != nil; }
+}
+
 BpErr bp_host_decode_scaled_rgba(
     const char *path, uint32_t max_width, uint32_t max_height,
     uint8_t **out_rgba, size_t *out_len, int32_t *out_width, int32_t *out_height
@@ -193,8 +199,7 @@ BpErr bp_host_decode_scaled_rgba(
     if (out_len) *out_len = 0;
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
-    if (!path || path[0] == '\0' || ![NSString stringWithUTF8String:path]
-        || !max_width || !max_height
+    if (!bp_decode_utf8_path(path) || path[0] == '\0' || !max_width || !max_height
         || max_width > BP_HOST_MAX_IMAGE_DIM || max_height > BP_HOST_MAX_IMAGE_DIM
         || (!out_rgba && !out_len && !out_width && !out_height)
         || (out_rgba && (!out_len || !out_width || !out_height))) return BP_ERR_INVALID_ARG;

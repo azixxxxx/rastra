@@ -105,9 +105,20 @@
 
 static bool bp_http_utf8(const char *text) {
     if (!text) return false;
-    size_t length = strlen(text);
-    NSString *value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
-    return value != nil && value.UTF8String != nil;
+    @autoreleasepool {
+        size_t length = strlen(text);
+        NSString *value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+        return value != nil && value.UTF8String != nil;
+    }
+}
+
+static bool bp_http_host_text_valid(NSString *host) {
+    if (host.length == 0) return false;
+    for (NSUInteger i = 0; i < host.length; i++) {
+        unichar c = [host characterAtIndex:i];
+        if (c == 0 || c == '@' || c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
 }
 
 static bool bp_http_obvious_alternate(const char *text) {
@@ -192,6 +203,7 @@ BpErr bp_host_http_download(
         NSString *urlString = [NSString stringWithUTF8String:url];
         NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
         if (!components || ![components.scheme.lowercaseString isEqualToString:@"https"] || !components.host.length
+            || !bp_http_host_text_valid(components.host)
             || components.user != nil || components.password != nil
             || components.percentEncodedUser.length || components.percentEncodedPassword.length
             || bp_http_host_forbidden(components.host)) return BP_ERR_INVALID_ARG;

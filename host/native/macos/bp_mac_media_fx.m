@@ -93,8 +93,10 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
         CGSize size = self.metalLayer.drawableSize;
         NSRect bounds = self.window.contentView.bounds;
         CGFloat scale = self.window.screen ? self.window.screen.backingScaleFactor : 1.0;
-        if (size.width != bounds.size.width * scale * self.renderScale || size.height != bounds.size.height * scale * self.renderScale) {
-            self.metalLayer.drawableSize = CGSizeMake(fmax(1, round(bounds.size.width * scale * self.renderScale)), fmax(1, round(bounds.size.height * scale * self.renderScale)));
+        CGSize targetSize = CGSizeMake(fmax(1, round(bounds.size.width * scale * self.renderScale)),
+            fmax(1, round(bounds.size.height * scale * self.renderScale)));
+        if (size.width != targetSize.width || size.height != targetSize.height) {
+            self.metalLayer.drawableSize = targetSize;
         }
         id<MTLTexture> source = nil;
         id cvHold = nil;

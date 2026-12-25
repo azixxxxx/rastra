@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -321,14 +322,21 @@ BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *sta
 void bp_mac_ipc_server_stop(BpIpcServer *server) {
     if (!server) return;
     for (BpIpcClient *c in [server.clients copy]) {
-        [c closeFD];
         if (c.source) dispatch_source_cancel(c.source);
     }
-    [server.clients removeAllObjects];
-    [server closeListenFD];
     if (server.acceptSource) {
         dispatch_source_cancel(server.acceptSource);
         server.acceptSource = nil;
+    }
+    // Cancel handlers own fd close. Drain the main run loop so stop is synchronous
+    // without closing an fd that GCD may still reference.
+    uint64_t deadline = bp_mac_monotonic_ns() + 2ULL * NSEC_PER_SEC;
+    while ((server.listenFd >= 0 || server.clients.count != 0) && bp_mac_monotonic_ns() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    }
+    if (server.listenFd >= 0 || server.clients.count != 0) {
+        fprintf(stderr, "bloodpaper: IPC cancellation handlers did not drain\n");
+        return;
     }
     if (server.socketPath.length > 0) {
         struct stat st;

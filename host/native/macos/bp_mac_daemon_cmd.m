@@ -1,4 +1,5 @@
 #include "bp_mac_internal.h"
+#include "bp_mac_daemon_validate.h"
 #include <string.h>
 #include <unistd.h>
 static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
@@ -9,7 +10,7 @@ static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
         return nil;
     }
     NSArray *arr = (NSArray *)obj;
-    if (arr.count > 65536) {
+    if (arr.count > BP_HOST_MAX_PARAMS_BYTES) {
         if (out_valid) *out_valid = NO;
         return nil;
     }
@@ -21,12 +22,12 @@ static NSData *bp_mac_decode_u8_array(id obj, BOOL *out_valid) {
             if (out_valid) *out_valid = NO;
             return nil;
         }
-        long long v = [el longLongValue];
-        if (v < 0 || v > 255) {
+        double numeric = 0.0;
+        if (!bp_mac_json_number(el, &numeric) || floor(numeric) != numeric || numeric < 0 || numeric > 255) {
             if (out_valid) *out_valid = NO;
             return nil;
         }
-        dst[i] = (uint8_t)v;
+        dst[i] = (uint8_t)numeric;
     }
     return out;
 }
@@ -106,6 +107,7 @@ static NSString *bp_mac_validated_web_props(NSString *props) {
     return [parsed isKindOfClass:[NSDictionary class]] ? props : nil;
 }
 static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqId) {
+    if (!bp_mac_request_ranges_valid(req)) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"invalid numeric or boolean field");
     BOOL previousTray = bp_mac_tray_should_enable() != 0;
     uint32_t previousKind = 0, previousMs = 0, previousFlywheel = 0;
     bp_mac_transition_get_policy(&previousKind, &previousMs, &previousFlywheel);
@@ -207,6 +209,7 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     });
 }
 static NSData *bp_mac_cmd_set_params(BpDaemonState *state, NSDictionary *req, id reqId) {
+    if (!bp_mac_request_ranges_valid(req)) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"invalid numeric or boolean field");
     NSData *packed = nil;
     if (req[@"packed_params"] && req[@"packed_params"] != [NSNull null]) {
         BOOL ok = YES;
