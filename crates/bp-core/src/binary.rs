@@ -142,7 +142,7 @@ pub fn ascii_lower(s: &str) -> String {
 }
 
 /// Join a relative path onto `base`, preserving POSIX or Windows separator style.
-pub(crate) fn join_path_style(base: &str, rel: &str) -> String {
+pub fn join_path_style(base: &str, rel: &str) -> String {
     let windows_style = base.contains('\\')
         || (base.len() >= 2 && base.as_bytes().get(1) == Some(&b':'));
     if base.is_empty() {
