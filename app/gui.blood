@@ -1130,6 +1130,30 @@ pub fn gui_build_apply_request(
     req
 }
 
+/// Resolve `shader:<id>` and `open:shader-<id>-builtin` catalog aliases to a bare shader id.
+pub fn gui_resolve_builtin_shader_id(target: str) -> Option<str> {
+    if target.starts_with("shader:") {
+        let slug = target[7u64..target.len()].clone()
+        return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+    }
+    if target.starts_with("open:") {
+        let catalog = bloodpaper.core.builtin_open_catalog()
+        for entry in catalog {
+            if entry.kind == "shader" && entry.url.starts_with("builtin://") {
+                if "open:${entry.id}" == target {
+                    let slug = entry.url[10u64..entry.url.len()].clone()
+                    return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+                }
+            }
+        }
+        if target.starts_with("open:shader-") && target.ends_with("-builtin") && target.len() > 20u64 {
+            let slug = target[12u64..target.len() - 8u64].clone()
+            return if slug.is_empty() { Option<str>.None } else { Option<str>.Some(slug) }
+        }
+    }
+    Option<str>.None
+}
+
 /// Build a `set_params` `IpcRequest` carrying named JSON params and packed shader bytes when applicable.
 pub fn gui_build_set_params_request(
     id: u64,
@@ -1154,8 +1178,7 @@ pub fn gui_build_set_params_request(
 
     let os_tag = std.os.target_os()
     let packed: Vec<u8> = []
-    if active_target.starts_with("shader:") {
-        let shader_id = active_target[7..active_target.len()].clone()
+    if gui_resolve_builtin_shader_id(active_target) is .Some(shader_id) {
         let compiled = try {
             Option<bloodpaper.core.MetalShaderPayload>.Some(bloodpaper.core.compile_library_shader_for_os_with_speed(shader_id, os_tag, speed)?)
         } catch {
@@ -1628,7 +1651,8 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
     if !(init_kind is ui.engine.FrameKind.Idle) {
         let init_preview_wants = (app.view is .Studio)
             && studio_preview_wants_tick(preview, app.items, app.selected_idx, app.host_caps, app.daemon_paused)
-        let init_active = w.wants_frame() || app.thumb_cursor < app.items.len() || init_preview_wants
+        let init_thumbs_want = (app.view is .Library) && app.thumb_cursor < app.items.len()
+        let init_active = w.wants_frame() || init_thumbs_want || init_preview_wants
         let _ = sh.present(mut w, init_kind, init_active)
         last_present_active = init_active
     }
@@ -1764,8 +1788,14 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
                 }
             }
 
-            // Progressively load/cache at most 1 thumbnail per frame after first frame.
-            if app.thumb_cursor < app.items.len() {
+            // Release offscreen STUDIO preview GPU texture when not viewing STUDIO.
+            if !(app.view is .Studio) && !preview.image_id.is_none() {
+                release_studio_preview(mut preview, mut sh, cache_dir)
+                app.preview_img = ui.ImageId.none()
+            }
+
+            // Progressively load/cache at most 1 thumbnail per frame only while LIBRARY view is open.
+            if (app.view is .Library) && app.thumb_cursor < app.items.len() {
                 if step_next_thumbnail(mut sh, mut app, cache_dir) {
                     let (t_id, t_auto) = gui_effective_theme_input(app)
                     let (pal, next_dark) = resolve_theme_palette(t_id, t_auto, app.wallpaper_luma, app.auto_adapt_dark)
@@ -1781,7 +1811,8 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.C
             let kind = w.step_host(app, mut sh)
             let preview_wants = (app.view is .Studio)
                 && studio_preview_wants_tick(preview, app.items, app.selected_idx, app.host_caps, app.daemon_paused)
-            let keep_active = w.wants_frame() || app.thumb_cursor < app.items.len() || preview_wants
+            let thumbs_want = (app.view is .Library) && app.thumb_cursor < app.items.len()
+            let keep_active = w.wants_frame() || thumbs_want || preview_wants
             let need_disarm = last_present_active && !keep_active
             if !(kind is ui.engine.FrameKind.Idle) || need_disarm {
                 let _ = sh.present(mut w, kind, keep_active)

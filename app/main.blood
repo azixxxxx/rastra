@@ -168,6 +168,14 @@ pub fn pack_fx_args(
     bloodpaper.core.pack_fx_params(cfg)
 }
 
+/// Parsed action for `autostart enable|disable|status`.
+@derive(Eq, Show, Copy)
+pub enum AutostartAction {
+    Enable
+    Disable
+    Status
+}
+
 /// Parsed top-level CLI command.
 pub enum CliCmd {
     Gui
@@ -187,6 +195,7 @@ pub enum CliCmd {
     Status { socket_path: str }
     Metrics { socket_path: str }
     Pause { paused: bool, socket_path: str }
+    Autostart { action: AutostartAction }
     SmokeRender { args: SmokeRenderArgs }
     FxIpc { args: FxIpcArgs }
     Error { msg: str }
@@ -277,6 +286,19 @@ priv fn parse_pause_args(args: Vec<str>, start: u64) -> CliCmd {
         return .Pause { paused, socket_path }
     }
     .Error { msg: "usage: bloodpaper pause on|off [--socket <path>]" }
+}
+
+priv fn parse_autostart_args(args: Vec<str>, start: u64) -> CliCmd {
+    if start + 1u64 != args.len() {
+        return .Error { msg: "usage: bloodpaper autostart enable|disable|status" }
+    }
+    let sub = bloodpaper.core.ascii_lower(args[start].trim())
+    match sub {
+        "enable" => .Autostart { action: .Enable }
+        "disable" => .Autostart { action: .Disable }
+        "status" => .Autostart { action: .Status }
+        _ => .Error { msg: "usage: bloodpaper autostart enable|disable|status" }
+    }
 }
 
 priv fn parse_play_args(args: Vec<str>, start: u64) -> CliCmd {
@@ -478,6 +500,7 @@ pub fn parse_cli(args: Vec<str>) -> CliCmd {
             }
         }
         "pause" => parse_pause_args(args, 1u64)
+        "autostart" => parse_autostart_args(args, 1u64)
         "scan" => .Scan { dir: if args.len() >= 2u64 { args[1].clone() } else { "" } }
         "catalog" => .Catalog { json: args.len() >= 2u64 && args[1] == "--json" }
         "import" => {
@@ -921,14 +944,15 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("  bloodpaper inspect <path>\n")
     print_out("  bloodpaper unpack <file.pkg> <out_dir> [--decode-tex]\n")
     print_out("  bloodpaper play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]\n")
-    print_out("  bloodpaper set|update-params [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
-    print_out("  bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-split X] [--socket <path>]\n")
+    print_out("  bloodpaper set|update-params [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]\n")
+    print_out("  bloodpaper apply <target> [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--socket <path>]\n")
     print_out("    render-scale default: 0.75\n")
     print_out("  bloodpaper stop [--force] [--socket <path>]\n")
     print_out("  bloodpaper status [--socket <path>]\n")
     print_out("  bloodpaper metrics [--socket <path>]\n")
     print_out("  bloodpaper pause on|off [--socket <path>]\n")
-    print_out("  bloodpaper smoke-render <shader-id> <out.png> [--width W] [--height H] [--time T] [--cpu]\n")
+    print_out("  bloodpaper autostart enable|disable|status\n")
+    print_out("  bloodpaper smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-split X] [--cpu]\n")
     print_out("  bloodpaper --version | help\n")
 }
 
@@ -1631,6 +1655,174 @@ priv fn cmd_pause(paused: bool, socket_path: str) -> u8 needs { std.sys.Stdio, I
     0u8
 }
 
+priv fn run_win_reg(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Env, std.sys.Process } {
+    let sys_root = std.sys.Env.var("SystemRoot") ?? ""
+    let .Some(reg_exe) = bloodpaper.core.win_resolve_reg_exe(sys_root) else {
+        return Option<std.sys.Output>.None
+    }
+    let cmd = std.sys.command(reg_exe)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 5000000000u64)
+    try {
+        Option<std.sys.Output>.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Output>.None
+    }
+}
+
+priv fn macos_launchctl_bootout_best_effort(plist_path: str) needs { std.sys.Process } {
+    let id_cmd = std.sys.command("/usr/bin/id")
+    std.sys.arg(mut id_cmd, "-u")
+    std.sys.timeout(mut id_cmd, 3000000000u64)
+    let id_out = try {
+        Option<std.sys.Output>.Some(std.sys.Process.run_status(id_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Output>.None
+    }
+    let .Some(uout) = id_out else { return }
+    if !(uout.status is std.sys.Exit.Code { code: 0u8 }) { return }
+    let uid = uout.stdout.trim()
+    if uid.is_empty() { return }
+    for i in 0..uid.len() {
+        let ch = uid.byte(i)
+        if ch < '0' || ch > '9' { return }
+    }
+    let lc = std.sys.command("/bin/launchctl")
+    std.sys.arg(mut lc, "bootout")
+    std.sys.arg(mut lc, "gui/$uid")
+    std.sys.arg(mut lc, plist_path)
+    std.sys.timeout(mut lc, 3000000000u64)
+    let _ = try {
+        let _ = std.sys.Process.run_status(lc)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cmd_autostart(action: AutostartAction) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, bloodpaper.host.WallpaperHost } {
+    let os_tag = std.os.target_os()
+    if os_tag == 1u8 {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !bloodpaper.core.macos_validate_home_dir(home) {
+            print_err("autostart failed: HOME environment variable is missing or invalid")
+            return 1u8
+        }
+        let plist_path = bloodpaper.core.macos_launch_agent_path(home)
+        match action {
+            .Enable => {
+                let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+                if !bloodpaper.core.autostart_validate_exe_path(exe) {
+                    print_err("autostart failed: could not resolve valid absolute Bloodpaper executable path")
+                    return 1u8
+                }
+                let st = try {
+                    bloodpaper.core.macos_autostart_enable_at(plist_path, exe)?
+                } catch {
+                    bloodpaper.core.AutostartError { code, msg } => {
+                        print_err("autostart enable failed ($code): $msg")
+                        return 1u8
+                    }
+                }
+                print_out("Autostart enabled: ${st.target} (${st.detail})\n")
+                return 0u8
+            }
+            .Disable => {
+                macos_launchctl_bootout_best_effort(plist_path)
+                let st = try {
+                    bloodpaper.core.macos_autostart_disable_at(plist_path)?
+                } catch {
+                    bloodpaper.core.AutostartError { code, msg } => {
+                        print_err("autostart disable failed ($code): $msg")
+                        return 1u8
+                    }
+                }
+                print_out("Autostart disabled: ${st.target} (${st.detail})\n")
+                return 0u8
+            }
+            .Status => {
+                let st = bloodpaper.core.macos_autostart_status_at(plist_path)
+                let state_word = if st.enabled { "enabled" } else { "disabled" }
+                print_out("Autostart $state_word: ${st.target} (${st.detail})\n")
+                return 0u8
+            }
+        }
+    }
+    if os_tag == 2u8 {
+        match action {
+            .Enable => {
+                let exe = bloodpaper.host.WallpaperHost.current_exe_path()
+                let args = try {
+                    bloodpaper.core.win_reg_add_args(exe)?
+                } catch {
+                    bloodpaper.core.AutostartError { code, msg } => {
+                        print_err("autostart enable failed ($code): $msg")
+                        return 1u8
+                    }
+                }
+                let .Some(out) = run_win_reg(args) else {
+                    print_err("autostart enable failed: could not execute %SystemRoot%\\System32\\reg.exe")
+                    return 1u8
+                }
+                if out.status is std.sys.Exit.Code { code: 0u8 } {
+                    print_out("Autostart enabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME}\n")
+                    return 0u8
+                }
+                print_err("autostart enable failed via reg.exe: ${out.stderr.trim()}")
+                return 1u8
+            }
+            .Disable => {
+                let .Some(out) = run_win_reg(bloodpaper.core.win_reg_delete_args()) else {
+                    print_err("autostart disable failed: could not execute %SystemRoot%\\System32\\reg.exe")
+                    return 1u8
+                }
+                if out.status is std.sys.Exit.Code { code: 0u8 } {
+                    print_out("Autostart disabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME}\n")
+                    return 0u8
+                }
+                // Confirm parent Run key is readable AND value is absent (never mask Access Denied or timeout).
+                let parent_q = run_win_reg(bloodpaper.core.win_reg_query_run_key_args())
+                let val_q = run_win_reg(bloodpaper.core.win_reg_query_args())
+                if parent_q is .Some(pq) && pq.status is std.sys.Exit.Code { code: 0u8 } {
+                    if val_q is .Some(vq) && vq.status is std.sys.Exit.Code { code: c } && c != 0u8 {
+                        print_out("Autostart already disabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME}\n")
+                        return 0u8
+                    }
+                }
+                print_err("autostart disable failed via reg.exe: ${out.stderr.trim()}")
+                return 1u8
+            }
+            .Status => {
+                let .Some(out) = run_win_reg(bloodpaper.core.win_reg_query_args()) else {
+                    print_err("autostart status failed: could not execute %SystemRoot%\\System32\\reg.exe")
+                    return 1u8
+                }
+                if out.status is std.sys.Exit.Code { code: 0u8 } {
+                    if bloodpaper.core.win_parse_run_query_output(out.stdout, bloodpaper.core.WINDOWS_RUN_VALUE_NAME) is .Some(cmd_val) {
+                        print_out("Autostart enabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME} -> $cmd_val\n")
+                        return 0u8
+                    }
+                    print_out("Autostart disabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME}\n")
+                    return 0u8
+                }
+                if out.status is std.sys.Exit.Code { .. } {
+                    let parent_q = run_win_reg(bloodpaper.core.win_reg_query_run_key_args())
+                    if parent_q is .Some(pq) && pq.status is std.sys.Exit.Code { code: 0u8 } {
+                        print_out("Autostart disabled: ${bloodpaper.core.WINDOWS_RUN_REG_KEY}\\${bloodpaper.core.WINDOWS_RUN_VALUE_NAME}\n")
+                        return 0u8
+                    }
+                }
+                print_err("autostart status failed via reg.exe: ${out.stderr.trim()}")
+                return 1u8
+            }
+        }
+    }
+    print_err("BP_ERR_UNSUPPORTED: autostart is supported on macOS and Windows 11")
+    1u8
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -1664,6 +1856,7 @@ pub fn main() -> u8 {
             .Status { socket_path } => cmd_status(socket_path)
             .Metrics { socket_path } => cmd_metrics(socket_path)
             .Pause { paused, socket_path } => cmd_pause(paused, socket_path)
+            .Autostart { action } => cmd_autostart(action)
             .SmokeRender { args } => cmd_smoke_render(args)
             .FxIpc { args } => cmd_fx_ipc(args)
             .Error { msg } => {

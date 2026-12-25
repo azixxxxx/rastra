@@ -1,0 +1,136 @@
+[CmdletBinding()]
+param(
+    [string]$Version = "",
+    [switch]$SkipBuild,
+    [string]$OutDir = "dist\release"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$exePath = Join-Path $repoRoot "dist\bloodpaper.exe"
+$licensePath = Join-Path $repoRoot "LICENSE"
+$readmePath = Join-Path $repoRoot "README.md"
+$buildScript = Join-Path $PSScriptRoot "build-windows.ps1"
+
+if (-not $SkipBuild -or -not (Test-Path -LiteralPath $exePath)) {
+    Write-Host "Building dist\bloodpaper.exe..."
+    Push-Location $repoRoot
+    try {
+        & $buildScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "build-windows.ps1 failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+foreach ($required in @($exePath, $licensePath, $readmePath)) {
+    if (-not (Test-Path -LiteralPath $required)) {
+        throw "Required release artifact missing: $required"
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $verOut = (& $exePath --version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to query bloodpaper.exe --version (exit $LASTEXITCODE): $verOut"
+    }
+    if ($verOut -match '^bloodpaper\s+([0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.+-]+)?)\b') {
+        $Version = $Matches[1]
+    } else {
+        throw "Unable to parse semver from bloodpaper.exe --version: $verOut"
+    }
+}
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $Version.Contains("..")) {
+    throw "Invalid release version: $Version"
+}
+
+$releaseDir = if ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir
+} else {
+    Join-Path $repoRoot $OutDir
+}
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+$zipName = "bloodpaper-$Version-windows-x64.zip"
+$zipPath = Join-Path $releaseDir $zipName
+$sumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
+
+$runId = [System.Guid]::NewGuid().ToString("N")
+$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "bloodpaper-stage-$runId"
+$verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) "bloodpaper-verify-$runId"
+
+try {
+    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+    Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "bloodpaper.exe") -Force
+    Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageDir "LICENSE") -Force
+    Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir "README.md") -Force
+
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumsLine = "$zipHash  $zipName`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($sumsPath, $sumsLine, $utf8NoBom)
+
+    # Verify SHA256SUMS.txt integrity (UTF-8 no BOM, LF, exact hash match).
+    $rawBytes = [System.IO.File]::ReadAllBytes($sumsPath)
+    if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+        throw "SHA256SUMS.txt unexpectedly contains a UTF-8 BOM"
+    }
+    $sumsText = [System.IO.File]::ReadAllText($sumsPath, $utf8NoBom)
+    if ($sumsText.Contains("`r")) {
+        throw "SHA256SUMS.txt unexpectedly contains CR line endings"
+    }
+    $trimmed = $sumsText.TrimEnd("`n")
+    if ($trimmed -notmatch '^([a-f0-9]{64})  (.+)$') {
+        throw "SHA256SUMS.txt line does not match '<sha256>  <filename>': $trimmed"
+    }
+    $recordedHash = $Matches[1]
+    $recordedFile = $Matches[2]
+    $recomputedHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($recordedFile -ne $zipName -or $recordedHash -ne $recomputedHash) {
+        throw "SHA256 mismatch: recorded=($recordedHash $recordedFile) recomputed=($recomputedHash $zipName)"
+    }
+
+    # Verify archive extraction and extracted executable smoke check.
+    New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $verifyDir -Force
+    foreach ($expected in @("bloodpaper.exe", "LICENSE", "README.md")) {
+        $extractedPath = Join-Path $verifyDir $expected
+        if (-not (Test-Path -LiteralPath $extractedPath)) {
+            throw "Extracted archive missing required file: $expected"
+        }
+    }
+
+    $extractedExe = Join-Path $verifyDir "bloodpaper.exe"
+    $extractedVer = (& $extractedExe --version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($extractedVer)) {
+        throw "Extracted bloodpaper.exe --version failed (exit $LASTEXITCODE): $extractedVer"
+    }
+    if ($extractedVer -notmatch ("^bloodpaper\s+" + [regex]::Escape($Version) + "\b")) {
+        throw "Extracted bloodpaper.exe version mismatch: got '$extractedVer', expected 'bloodpaper $Version ...'"
+    }
+
+    $zipInfo = Get-Item -LiteralPath $zipPath
+    $exeInfo = Get-Item -LiteralPath $exePath
+    Write-Host "Packaged: $zipPath"
+    Write-Host ("  Binary size: {0} bytes ({1:N2} MiB)" -f $exeInfo.Length, ($exeInfo.Length / 1MB))
+    Write-Host ("  Zip size:    {0} bytes ({1:N2} MiB)" -f $zipInfo.Length, ($zipInfo.Length / 1MB))
+    Write-Host "  SHA-256:     $recomputedHash"
+    Write-Host "  Checksums:   $sumsPath"
+    Write-Host "  Verified:    $extractedVer"
+} finally {
+    if ([System.IO.Directory]::Exists($stageDir)) {
+        [System.IO.Directory]::Delete($stageDir, $true)
+    }
+    if ([System.IO.Directory]::Exists($verifyDir)) {
+        [System.IO.Directory]::Delete($verifyDir, $true)
+    }
+}

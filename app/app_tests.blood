@@ -407,8 +407,8 @@ test "disk thumbnail cache keys by id/version and bounds size" {
     }
 }
 
-test "core version is 0.2.0 and parse_gui_overrides_from validates and clamps all env selectors" {
-    assert bloodpaper.core.version() == "0.2.0"
+test "core version is 1.0.0-rc1 and parse_gui_overrides_from validates and clamps all env selectors" {
+    assert bloodpaper.core.version() == "1.0.0-rc1"
 
     let def = parse_gui_overrides_from("", "", "", "")
     assert !def.has_view
@@ -798,4 +798,63 @@ test "v0.2.0 scene catalog import and BP_GUI_ITEM zero precedence are locked" {
     }
     assert filtered_indices_query(open_items, .Open4K, "").len() == 12u64
     assert filtered_indices_query(open_items, .Local, "").len() == 0u64
+}
+
+test "gui_build_set_params_request resolves open:shader-*-builtin aliases" {
+    match gui_resolve_builtin_shader_id("shader:aurora") {
+        .Some(id) => assert id == "aurora"
+        .None => assert false
+    }
+    match gui_resolve_builtin_shader_id("open:shader-aurora-builtin") {
+        .Some(id) => assert id == "aurora"
+        .None => assert false
+    }
+    match gui_resolve_builtin_shader_id("open:shader-plasma-builtin") {
+        .Some(id) => assert id == "plasma"
+        .None => assert false
+    }
+    match gui_resolve_builtin_shader_id("open:shader-nebula-builtin") {
+        .Some(id) => assert id == "nebula"
+        .None => assert false
+    }
+    assert gui_resolve_builtin_shader_id("open:jwst-cosmic-cliffs-4k") is .None
+    assert gui_resolve_builtin_shader_id("open:shader--builtin") is .None
+    assert gui_resolve_builtin_shader_id("shader:") is .None
+
+    provide { std.sys.MemFs } {
+        let cfg = bloodpaper.core.WallpaperConfig { display_id: "all", fps_limit: 60, volume: 50, muted: true }
+        let direct_req = gui_build_set_params_request(1u64, "shader:aurora", cfg, 0.75, 1.25)
+        let alias_req = gui_build_set_params_request(2u64, "open:shader-aurora-builtin", cfg, 0.75, 1.25)
+        assert !direct_req.packed_params.is_empty()
+        assert alias_req.packed_params == direct_req.packed_params
+
+        let plasma_direct = gui_build_set_params_request(3u64, "shader:plasma", cfg, 0.75, 1.0)
+        let plasma_alias = gui_build_set_params_request(4u64, "open:shader-plasma-builtin", cfg, 0.75, 1.0)
+        assert !plasma_direct.packed_params.is_empty()
+        assert plasma_alias.packed_params == plasma_direct.packed_params
+
+        let unknown_alias = gui_build_set_params_request(5u64, "open:shader-nebula-builtin", cfg, 0.75, 1.0)
+        assert unknown_alias.packed_params.is_empty()
+        let non_shader = gui_build_set_params_request(6u64, "open:jwst-cosmic-cliffs-4k", cfg, 0.75, 1.0)
+        assert non_shader.packed_params.is_empty()
+    }
+}
+
+test "lib_filter_blade active and inactive labels meet 7:1 contrast across all 5 themes on black and white" {
+    let themes = [ThemeId.TwilightSlate, ThemeId.MorningMist, ThemeId.LimestoneBraun, ThemeId.BlueprintFog, ThemeId.CeladonSage]
+    let wall_black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    let wall_white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    for t in themes {
+        for wall_luma in [0.0f32, 1.0f32] {
+            let (pal, _dark) = resolve_theme_palette(t, false, wall_luma, theme_is_dark(t))
+            let backing = filter_blade_backing(pal)
+            for wall in [wall_black, wall_white] {
+                let surface = composite_over(backing, wall)
+                let active_fg = composite_over(filter_tab_ink(pal, true), surface)
+                let inactive_fg = composite_over(filter_tab_ink(pal, false), surface)
+                assert wcag_contrast_ratio(active_fg, surface) >= 7.0
+                assert wcag_contrast_ratio(inactive_fg, surface) >= 7.0
+            }
+        }
+    }
 }

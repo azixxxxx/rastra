@@ -196,6 +196,7 @@ pub struct StudioPreview {
     pub fx_grain: f32 = 16.0
     pub fx_split: f32 = 0.0
     pub cache_dir: str = ""
+    pub cached_fx_src: str = ""
 }
 
 priv fn preview_item_is_shader(item: bloodpaper.core.WallpaperItem) -> bool {
@@ -328,9 +329,11 @@ priv fn apply_preview_fx(mut p: StudioPreview, move img: image.Image) -> image.I
         .None => "none"
     }
     let fx = pack_fx_args(mode, p.fx_density, p.fx_scale, p.fx_bayer, p.fx_palette, p.fx_crt, p.fx_chroma, p.fx_grain / 40.0, p.fx_split)
-    let fx_src = bloodpaper.core.generate_fx_shader_for_os(std.os.target_os() == 2u8)
+    if p.cached_fx_src.is_empty() {
+        p.cached_fx_src = bloodpaper.core.generate_fx_shader_for_os(std.os.target_os() == 2u8)
+    }
     let out = std.path.join(p.cache_dir, "studio_preview_live_fx_${p.instance_nonce}.png")
-    let rc = bloodpaper.host.WallpaperHost.render_image_fx_png(img.pixels.view_of(), img.w.to_i32(), img.h.to_i32(), fx_src, fx.view_of(), p.time_sec, out)
+    let rc = bloodpaper.host.WallpaperHost.render_image_fx_png(img.pixels.view_of(), img.w.to_i32(), img.h.to_i32(), p.cached_fx_src, fx.view_of(), p.time_sec, out)
     if rc == GUI_BP_OK && fs_is_regular_file_within(out, PREVIEW_MAX_IMAGE_BYTES) {
         let bytes = std.sys.Fs.read(out) ?? []
         let decoded = decode_preview_image_bytes(bytes.view_of())
@@ -436,6 +439,7 @@ priv fn ensure_compiled_preview_shader(
     }
     p.cached_shader_id = ""
     p.cached_shader_src = ""
+    p.cached_fx_src = ""
     p.cached_params = []
     false
 }
@@ -633,6 +637,7 @@ pub fn release_studio_preview(
     p.active_item_id = ""
     p.cached_shader_id = ""
     p.cached_shader_src = ""
+    p.cached_fx_src = ""
     p.cached_params = []
     p.cached_speed = 1.0
     p.last_render_scale = 0.75

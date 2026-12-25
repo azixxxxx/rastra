@@ -1,0 +1,463 @@
+namespace bloodpaper.core
+
+/// LaunchAgent bundle label and filename for macOS user autostart.
+pub const MACOS_LAUNCH_AGENT_LABEL: str = "io.bloodpaper.daemon"
+pub const MACOS_LAUNCH_AGENT_FILENAME: str = "io.bloodpaper.daemon.plist"
+
+/// Windows HKCU Run registry key and value name for user autostart.
+pub const WINDOWS_RUN_REG_KEY: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const WINDOWS_RUN_VALUE_NAME: str = "Bloodpaper"
+
+/// Maximum accepted executable path length in bytes.
+pub const AUTOSTART_MAX_EXE_BYTES: u64 = 4096u64
+
+/// Typed error for pure-Blood autostart generation and management.
+@derive(Eq, Show)
+pub struct AutostartError {
+    pub code: str
+    pub msg: str
+}
+
+/// Result of querying or mutating OS autostart configuration.
+@derive(Eq, Show)
+pub struct AutostartStatus {
+    pub enabled: bool
+    pub target: str
+    pub detail: str
+}
+
+priv fn autostart_err(code: str, msg: str) -> AutostartError {
+    AutostartError { code: code.clone(), msg: msg.clone() }
+}
+
+priv fn path_has_dotdot_segment(p: str) -> bool {
+    let seg_start: u64 = 0u64
+    let n = p.len()
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = i == n || p.byte(i) == '/' || p.byte(i) == '\\'
+        if is_sep {
+            if i - seg_start == 2u64 && p.byte(seg_start) == '.' && p.byte(seg_start + 1u64) == '.' {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_alpha(ch: u8) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+priv fn is_win_abs_path(p: str) -> bool {
+    p.len() >= 3u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+}
+
+/// Validate that a POSIX home directory path is absolute, bounded, and free of control bytes or `..`.
+pub fn macos_validate_home_dir(home: str) -> bool {
+    if home.is_empty() || home.len() > AUTOSTART_MAX_EXE_BYTES || !home.starts_with("/") {
+        return false
+    }
+    if path_has_dotdot_segment(home) { return false }
+    for i in 0..home.len() {
+        let ch = home.byte(i)
+        if ch < 0x20u8 || ch == 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Validate that an executable path is absolute (POSIX `/...` or Windows `X:\...`), bounded,
+/// free of control bytes (`< 0x20` / `0x7F`) and `..` segments, and quote-free on Windows.
+pub fn autostart_validate_exe_path(exe_path: str) -> bool {
+    if exe_path.is_empty() || exe_path.len() > AUTOSTART_MAX_EXE_BYTES {
+        return false
+    }
+    let is_posix = exe_path.starts_with("/")
+    let is_win = is_win_abs_path(exe_path)
+    if !is_posix && !is_win {
+        return false
+    }
+    if path_has_dotdot_segment(exe_path) {
+        return false
+    }
+    for i in 0..exe_path.len() {
+        let ch = exe_path.byte(i)
+        if ch < 0x20u8 || ch == 0x7Fu8 {
+            return false
+        }
+        if is_win && ch == '"' {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict XML 1.0 escaping for text and attribute payloads (`&`, `<`, `>`, `"`, `'`).
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else if ch == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Return the macOS per-user LaunchAgent plist path under `home`.
+pub fn macos_launch_agent_path(home: str) -> str {
+    std.path.join(home, "Library/LaunchAgents/${MACOS_LAUNCH_AGENT_FILENAME}")
+}
+
+/// Generate a valid macOS LaunchAgent `.plist` for `bloodpaper daemon --foreground`.
+/// Uses strict XML escaping, `RunAtLoad`, `KeepAlive` (`SuccessfulExit: false`),
+/// and `ThrottleInterval` (10s) to avoid tight crash loops without `ProcessType: Background` GPU throttling.
+pub fn generate_macos_launch_agent_plist(exe_path: str) -> str fails { AutostartError } {
+    if !exe_path.starts_with("/") || !autostart_validate_exe_path(exe_path) {
+        fail autostart_err("BP_ERR_INVALID_ARG", "invalid executable path for LaunchAgent")
+    }
+    let escaped_exe = xml_escape(exe_path)
+    let out = std.bytes.Bytes.with_capacity(512u64 + escaped_exe.len())
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str("  <key>Label</key>\n")
+    out.push_str("  <string>${MACOS_LAUNCH_AGENT_LABEL}</string>\n")
+    out.push_str("  <key>ProgramArguments</key>\n")
+    out.push_str("  <array>\n")
+    out.push_str("    <string>$escaped_exe</string>\n")
+    out.push_str("    <string>daemon</string>\n")
+    out.push_str("    <string>--foreground</string>\n")
+    out.push_str("  </array>\n")
+    out.push_str("  <key>RunAtLoad</key>\n")
+    out.push_str("  <true/>\n")
+    out.push_str("  <key>KeepAlive</key>\n")
+    out.push_str("  <dict>\n")
+    out.push_str("    <key>SuccessfulExit</key>\n")
+    out.push_str("    <false/>\n")
+    out.push_str("  </dict>\n")
+    out.push_str("  <key>ThrottleInterval</key>\n")
+    out.push_str("  <integer>10</integer>\n")
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    out.to_str() ?? ""
+}
+
+/// Write the macOS LaunchAgent plist atomically (`0644`, symlink-safe) to `plist_path`.
+pub fn macos_autostart_enable_at(plist_path: str, exe_path: str) -> AutostartStatus needs { std.sys.Fs } fails { AutostartError } {
+    if plist_path.is_empty() || !plist_path.starts_with("/") || path_has_dotdot_segment(plist_path) {
+        fail autostart_err("BP_ERR_INVALID_ARG", "invalid LaunchAgent plist path")
+    }
+    let plist = generate_macos_launch_agent_plist(exe_path)?
+    let parent = std.path.parent_in(std.path.PathFlavor.Posix, plist_path) ?? ""
+    if !parent.is_empty() {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            fail autostart_err("BP_ERR_IO", "failed to create LaunchAgents directory: $parent")
+        }
+    }
+    let plist_bytes = std.bytes.of_str(plist)
+    let write_ok = try {
+        let af = std.sys.AtomicFile.create(plist_path, 0o644u32)?
+        let wrote = try {
+            std.sys.AtomicFile.write_all(af, plist_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if wrote {
+            std.sys.AtomicFile.commit(move af)?
+            true
+        } else {
+            std.sys.AtomicFile.abort(move af)
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        fail autostart_err("BP_ERR_IO", "failed to write LaunchAgent plist: $plist_path")
+    }
+    AutostartStatus {
+        enabled: true,
+        target: plist_path.clone(),
+        detail: "macOS LaunchAgent installed (${MACOS_LAUNCH_AGENT_LABEL})",
+    }
+}
+
+/// Remove the macOS LaunchAgent plist at `plist_path` (idempotent when already absent).
+pub fn macos_autostart_disable_at(plist_path: str) -> AutostartStatus needs { std.sys.Fs } fails { AutostartError } {
+    if plist_path.is_empty() {
+        fail autostart_err("BP_ERR_INVALID_ARG", "empty LaunchAgent plist path")
+    }
+    let exists = std.sys.Fs.exists(plist_path) ?? false
+    if !exists {
+        return AutostartStatus {
+            enabled: false,
+            target: plist_path.clone(),
+            detail: "macOS LaunchAgent already disabled",
+        }
+    }
+    let rm_ok = try {
+        std.sys.Fs.remove(plist_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !rm_ok {
+        fail autostart_err("BP_ERR_IO", "failed to remove LaunchAgent plist: $plist_path")
+    }
+    AutostartStatus {
+        enabled: false,
+        target: plist_path.clone(),
+        detail: "macOS LaunchAgent removed (${MACOS_LAUNCH_AGENT_LABEL})",
+    }
+}
+
+/// Inspect whether the macOS LaunchAgent plist at `plist_path` is installed and valid.
+pub fn macos_autostart_status_at(plist_path: str) -> AutostartStatus needs { std.sys.Fs } {
+    if plist_path.is_empty() || !(std.sys.Fs.exists(plist_path) ?? false) {
+        return AutostartStatus {
+            enabled: false,
+            target: plist_path.clone(),
+            detail: "disabled (LaunchAgent plist not found)",
+        }
+    }
+    let st = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(plist_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None
+    }
+    let .Some(meta) = st else {
+        return AutostartStatus {
+            enabled: false,
+            target: plist_path.clone(),
+            detail: "disabled (LaunchAgent plist unreadable)",
+        }
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        return AutostartStatus {
+            enabled: false,
+            target: plist_path.clone(),
+            detail: "disabled (LaunchAgent target is not a regular file)",
+        }
+    }
+    let content_opt = try {
+        Option<str>.Some(std.sys.Fs.read_text(plist_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None
+        std.Malformed { .. } => Option<str>.None
+    }
+    let .Some(content) = content_opt else {
+        return AutostartStatus {
+            enabled: false,
+            target: plist_path.clone(),
+            detail: "disabled (LaunchAgent plist unreadable or non-UTF-8)",
+        }
+    }
+    let valid = content.contains("<string>${MACOS_LAUNCH_AGENT_LABEL}</string>")
+        && content.contains("<key>ProgramArguments</key>")
+        && content.contains("<string>daemon</string>")
+        && content.contains("<string>--foreground</string>")
+    if valid {
+        return AutostartStatus {
+            enabled: true,
+            target: plist_path.clone(),
+            detail: "enabled (${MACOS_LAUNCH_AGENT_LABEL})",
+        }
+    }
+    AutostartStatus {
+        enabled: false,
+        target: plist_path.clone(),
+        detail: "invalid LaunchAgent plist at $plist_path",
+    }
+}
+
+/// Quote one argument using Windows `CommandLineToArgvW` / MSVCRT escaping rules.
+pub fn win_quote_arg(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 8u64)
+    out.push_byte('"')
+    let backslashes: u64 = 0u64
+    for i in 0..arg.len() {
+        let ch = arg.byte(i)
+        if ch == '\\' {
+            backslashes += 1u64
+        } else if ch == '"' {
+            // Double all preceding backslashes and escape the quote itself.
+            for _k in 0..(backslashes * 2u64 + 1u64) {
+                out.push_byte('\\')
+            }
+            out.push_byte('"')
+            backslashes = 0u64
+        } else {
+            for _k in 0..backslashes {
+                out.push_byte('\\')
+            }
+            backslashes = 0u64
+            out.push_byte(ch)
+        }
+    }
+    // Double any trailing backslashes so they do not escape the closing quote.
+    for _k in 0..(backslashes * 2u64) {
+        out.push_byte('\\')
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Build the `REG_SZ` data value stored in `HKCU\...\Run` under `"Bloodpaper"`.
+pub fn win_build_run_value(exe_path: str) -> str fails { AutostartError } {
+    if !is_win_abs_path(exe_path) || !autostart_validate_exe_path(exe_path) {
+        fail autostart_err("BP_ERR_INVALID_ARG", "invalid executable path for Windows Run key")
+    }
+    "${win_quote_arg(exe_path)} daemon"
+}
+
+/// Build argv for `reg.exe add` to enable Windows per-user autostart.
+pub fn win_reg_add_args(exe_path: str) -> Vec<str> fails { AutostartError } {
+    let data = win_build_run_value(exe_path)?
+    [
+        "add",
+        WINDOWS_RUN_REG_KEY,
+        "/v",
+        WINDOWS_RUN_VALUE_NAME,
+        "/t",
+        "REG_SZ",
+        "/d",
+        data,
+        "/f",
+    ]
+}
+
+/// Build argv for `reg.exe delete` to disable Windows per-user autostart.
+pub fn win_reg_delete_args() -> Vec<str> {
+    [
+        "delete",
+        WINDOWS_RUN_REG_KEY,
+        "/v",
+        WINDOWS_RUN_VALUE_NAME,
+        "/f",
+    ]
+}
+
+/// Build argv for `reg.exe query` to check Windows per-user autostart value.
+pub fn win_reg_query_args() -> Vec<str> {
+    [
+        "query",
+        WINDOWS_RUN_REG_KEY,
+        "/v",
+        WINDOWS_RUN_VALUE_NAME,
+    ]
+}
+
+/// Build argv for `reg.exe query` on the parent `Run` key (distinguishes absent value from Access Denied).
+pub fn win_reg_query_run_key_args() -> Vec<str> {
+    [
+        "query",
+        WINDOWS_RUN_REG_KEY,
+    ]
+}
+
+/// Resolve absolute `%SystemRoot%\System32\reg.exe` path, rejecting relative/malformed values.
+pub fn win_resolve_reg_exe(system_root: str) -> Option<str> {
+    let root = system_root.trim()
+    if !is_win_abs_path(root) || path_has_dotdot_segment(root) {
+        return Option<str>.None
+    }
+    for i in 0..root.len() {
+        let ch = root.byte(i)
+        if ch < 0x20u8 || ch == 0x7Fu8 || ch == '"' {
+            return Option<str>.None
+        }
+    }
+    let clean = if root.ends_with("\\") || root.ends_with("/") {
+        root[0u64..root.len() - 1u64].clone()
+    } else {
+        root.clone()
+    }
+    Option<str>.Some("${clean}\\System32\\reg.exe")
+}
+
+priv fn win_arg_needs_quotes(arg: str) -> bool {
+    if arg.is_empty() { return true }
+    for i in 0..arg.len() {
+        let ch = arg.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '"' || ch == '&' || ch == '|' || ch == '<' || ch == '>' || ch == '^' {
+            return true
+        }
+    }
+    false
+}
+
+/// Format a displayable/loggable `reg.exe ...` command line with safe Windows quoting.
+pub fn win_format_reg_command(args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("reg.exe")
+    for a in args {
+        out.push_byte(' ')
+        if win_arg_needs_quotes(a) {
+            out.push_str(win_quote_arg(a))
+        } else {
+            out.push_str(a)
+        }
+    }
+    out.to_str() ?? "reg.exe"
+}
+
+/// Parse `reg.exe query HKCU\...\Run /v <value_name>` stdout and return the registered command string.
+pub fn win_parse_run_query_output(stdout: str, value_name: str) -> Option<str> {
+    if value_name.is_empty() { return Option<str>.None }
+    let wanted = ascii_lower(value_name.trim())
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && stdout.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let raw_line = stdout[pos..line_end].trim()
+        pos = if line_end < n { line_end + 1u64 } else { n }
+        if raw_line.is_empty() { continue }
+        let low = ascii_lower(raw_line)
+        if !low.starts_with(wanted) { continue }
+        let after_name_idx = wanted.len()
+        if after_name_idx >= raw_line.len() { continue }
+        let sep = raw_line.byte(after_name_idx)
+        if sep != ' ' && sep != '\t' { continue }
+        let rest = raw_line[after_name_idx..raw_line.len()].trim()
+        let rest_low = ascii_lower(rest)
+        let type_len = if rest_low.starts_with("reg_expand_sz") {
+            13u64
+        } else if rest_low.starts_with("reg_sz") {
+            6u64
+        } else {
+            0u64
+        }
+        if type_len == 0u64 || type_len >= rest.len() { continue }
+        let tsep = rest.byte(type_len)
+        if tsep != ' ' && tsep != '\t' { continue }
+        let val = rest[type_len..rest.len()].trim()
+        if !val.is_empty() {
+            return Option<str>.Some(val.clone())
+        }
+    }
+    Option<str>.None
+}
