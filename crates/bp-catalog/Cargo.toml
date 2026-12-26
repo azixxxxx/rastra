@@ -18,3 +18,4 @@ name = "bp-catalog"
 path = "src/bin/bp_catalog.rs"
 
 [dependencies]
+lz4_flex.workspace = true
