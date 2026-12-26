@@ -723,39 +723,61 @@ pub fn v2_entry_color_u32(rgb: [u8; 3]) -> u32 {
     (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
 }
 
-/// Curated verified concept tags for all 28 built-in WGSL shaders (never derived from raw
-/// unverified strings). Co-located with the exact `bp_core::shader::library_ids()` set.
+/// Curated verified concept tags for all 100 built-in WGSL shaders (never derived from raw
+/// unverified strings). Co-located with the exact `bp_core::shader::builtin_shader_metas()` set.
 pub fn builtin_shader_tags(id: &str) -> Vec<String> {
-    let tags: &[&str] = match id {
-        "aurora" => &["aurora borealis", "sky", "night"],
-        "monolith_shaft" => &["brutalism", "concrete", "architecture"],
-        "limestone_silk_wave" => &["minimalism", "texture", "wave"],
-        "alpine_mist" => &["alps", "mountain", "fog"],
-        "blueprint_flow" => &["architecture", "geometry", "abstract"],
-        "celadon_dew" => &["minimalism", "glass", "nature"],
-        "nebula" => &["space", "nebula", "stars"],
-        "obsidian_caustics" => &["water", "reflection", "dark"],
-        "travertine_drift" => &["stone", "texture", "minimalism"],
-        "kinetic_grid" => &["grid", "geometry", "kinetic"],
-        "nordic_fjord" => &["water", "mountain", "fog"],
-        "solar_corona" => &["sun", "space", "fire"],
-        "cobalt_ripple" => &["water", "ripple", "blue"],
-        "terracotta_dunes" => &["desert", "dunes", "earth"],
-        "glass_prism" => &["glass", "rainbow", "abstract"],
-        "zen_ink" => &["ink", "minimalism", "zen"],
-        "monolith_beam" => &["brutalism", "light", "architecture"],
-        "limestone_silk" => &["limestone", "texture", "minimalism"],
-        "alpine_mist_layers" => &["alps", "mountain", "layers"],
-        "blueprint_iso_grid" => &["blueprint", "grid", "geometry"],
-        "celadon_dew_ripples" => &["celadon", "water", "ripple"],
-        "bauhaus_kinetic_planes" => &["bauhaus", "geometry", "planes"],
-        "swiss_horizon_dither" => &["swiss", "dither", "horizon"],
-        "travertine_caustics" => &["travertine", "caustics", "stone"],
-        "mineral_strata" => &["mineral", "strata", "texture"],
-        "paper_grain_field" => &["paper", "grain", "texture"],
-        "orbital_arc_sweep" => &["space", "orbit", "arc"],
-        "smoked_slate_aurora" => &["aurora", "slate", "night"],
-        _ => &["abstract", "minimalism"],
+    let explicit: Option<&[&str]> = match id {
+        "aurora" => Some(&["aurora borealis", "sky", "night"]),
+        "monolith_shaft" => Some(&["brutalism", "concrete", "architecture"]),
+        "limestone_silk_wave" => Some(&["minimalism", "texture", "wave"]),
+        "alpine_mist" => Some(&["alps", "mountain", "fog"]),
+        "blueprint_flow" => Some(&["architecture", "geometry", "abstract"]),
+        "celadon_dew" => Some(&["minimalism", "glass", "nature"]),
+        "nebula" => Some(&["space", "nebula", "stars"]),
+        "obsidian_caustics" => Some(&["water", "reflection", "dark"]),
+        "travertine_drift" => Some(&["stone", "texture", "minimalism"]),
+        "kinetic_grid" => Some(&["grid", "geometry", "kinetic"]),
+        "nordic_fjord" => Some(&["water", "mountain", "fog"]),
+        "solar_corona" => Some(&["sun", "space", "fire"]),
+        "cobalt_ripple" => Some(&["water", "ripple", "blue"]),
+        "terracotta_dunes" => Some(&["desert", "dunes", "earth"]),
+        "glass_prism" => Some(&["glass", "rainbow", "abstract"]),
+        "zen_ink" => Some(&["ink", "minimalism", "zen"]),
+        "monolith_beam" => Some(&["brutalism", "light", "architecture"]),
+        "limestone_silk" => Some(&["limestone", "texture", "minimalism"]),
+        "alpine_mist_layers" => Some(&["alps", "mountain", "layers"]),
+        "blueprint_iso_grid" => Some(&["blueprint", "grid", "geometry"]),
+        "celadon_dew_ripples" => Some(&["celadon", "water", "ripple"]),
+        "bauhaus_kinetic_planes" => Some(&["bauhaus", "geometry", "planes"]),
+        "swiss_horizon_dither" => Some(&["swiss", "dither", "horizon"]),
+        "travertine_caustics" => Some(&["travertine", "caustics", "stone"]),
+        "mineral_strata" => Some(&["mineral", "strata", "texture"]),
+        "paper_grain_field" => Some(&["paper", "grain", "texture"]),
+        "orbital_arc_sweep" => Some(&["space", "orbit", "arc"]),
+        "smoked_slate_aurora" => Some(&["aurora", "slate", "night"]),
+        _ => None,
+    };
+    let tags: &[&str] = if let Some(t) = explicit {
+        t
+    } else if let Some(meta) = bp_core::shader::builtin_shader_metas()
+        .iter()
+        .find(|m| m.id == id)
+    {
+        match meta.school {
+            "Silk & Architectural Fabric" => &["silk", "fabric", "minimalism"],
+            "Blueprint & Technical Cadence" => &["blueprint", "architecture", "geometry"],
+            "Celestial & Deep Nebula" => &["space", "nebula", "night"],
+            "Kinetic Bauhaus Geometry" => &["bauhaus", "geometry", "kinetic"],
+            "Optics, Caustics & Liquid Glass" => &["glass", "water", "caustics"],
+            "Topography & Desert Dunes" => &["desert", "landscape", "dunes"],
+            "Light Monoliths & Brutalist Shafts" => &["brutalism", "architecture", "light"],
+            "Atmospheric Horizons & Mist" => &["horizon", "fog", "sky"],
+            "Print, Risograph & Tactile Minerals" => &["stone", "texture", "print"],
+            "Minimalist Organic & Bio-Flow" => &["nature", "organic", "minimalism"],
+            _ => &["shader", "geometry", "minimalism"],
+        }
+    } else {
+        &["abstract", "minimalism"]
     };
     tags.iter().map(|t| (*t).to_string()).collect()
 }

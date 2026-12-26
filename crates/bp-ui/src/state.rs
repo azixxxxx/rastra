@@ -121,11 +121,11 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 28] = [
     StudioFxDesc { id: StudioFxId::Liquid, label: "LIQUID REFRACT", short_label: "LIQUID", category: FxCategory::Optics, animated: true, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Kaleidoscope, label: "KALEIDOSCOPE", short_label: "KALEIDO", category: FxCategory::Optics, animated: true, legacy_mode: None },
     // ANALOG
-    StudioFxDesc { id: StudioFxId::Crt, label: "CRT SCAN", short_label: "CRT", category: FxCategory::Analog, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Crt, label: "CRT SCAN", short_label: "CRT", category: FxCategory::Analog, animated: false, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Vhs, label: "VHS TRACKING", short_label: "VHS", category: FxCategory::Analog, animated: true, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Glitch, label: "DIGITAL GLITCH", short_label: "GLITCH", category: FxCategory::Analog, animated: true, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Chroma, label: "CHROMA SPLIT", short_label: "CHROMA", category: FxCategory::Analog, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Grain, label: "FILM GRAIN", short_label: "GRAIN", category: FxCategory::Analog, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Grain, label: "FILM GRAIN", short_label: "GRAIN", category: FxCategory::Analog, animated: true, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Split, label: "A/B SPLIT WIPE", short_label: "SPLIT", category: FxCategory::Analog, animated: false, legacy_mode: None },
 ];
 
@@ -473,6 +473,8 @@ pub struct GuiState {
     pub wallhaven_enabled: bool,
     pub wallhaven_category: WallhavenCategory,
     pub wallhaven_searching: bool,
+    /// Raw trimmed query string that produced the current instant Wallhaven batch.
+    pub wallhaven_results_query: Option<String>,
     pub query: String,
     pub filters_open: bool,
     pub search_open: bool,
@@ -558,6 +560,7 @@ impl GuiState {
             wallhaven_enabled: false,
             wallhaven_category: WallhavenCategory::All,
             wallhaven_searching: false,
+            wallhaven_results_query: None,
             query: String::new(),
             filters_open: false,
             search_open: false,
@@ -784,8 +787,12 @@ impl GuiState {
     }
 
     pub fn set_filter(&mut self, tab: FilterTab) {
-        if self.filter != tab {
+        let auto_enable = tab == FilterTab::Wallhaven && !self.wallhaven_enabled;
+        if self.filter != tab || auto_enable {
             self.filter = tab;
+            if tab == FilterTab::Wallhaven {
+                self.wallhaven_enabled = true;
+            }
             self.reset_scroll_and_hover();
             self.mark_library_dirty();
             self.sync_layout();
@@ -822,6 +829,9 @@ impl GuiState {
     pub fn set_wallhaven_enabled(&mut self, enabled: bool) {
         if self.wallhaven_enabled != enabled {
             self.wallhaven_enabled = enabled;
+            if !enabled {
+                self.wallhaven_results_query = None;
+            }
             self.reset_scroll_and_hover();
             self.mark_library_dirty();
             self.sync_layout();
@@ -882,6 +892,7 @@ impl GuiState {
         self.kind_filter = KindFilter::All;
         self.wallhaven_enabled = false;
         self.wallhaven_category = WallhavenCategory::All;
+        self.wallhaven_results_query = None;
         self.query.clear();
         self.reset_scroll_and_hover();
         self.mark_library_dirty();
@@ -941,6 +952,13 @@ impl GuiState {
         mix(&[self.filter as u8, self.res_filter as u8, self.aspect_filter as u8, self.kind_filter as u8]);
         mix(&[u8::from(self.wallhaven_enabled), self.wallhaven_category as u8]);
         mix(self.query.trim().as_bytes());
+        mix(&[0xfe]);
+        if let Some(wq) = &self.wallhaven_results_query {
+            mix(&[1]);
+            mix(wq.trim().as_bytes());
+        } else {
+            mix(&[0]);
+        }
         mix(&[0xff]);
         mix(&self.viewport_w.to_bits().to_le_bytes());
         mix(&self.viewport_h.to_bits().to_le_bytes());
@@ -1032,7 +1050,17 @@ impl GuiState {
                     category: it.category.as_deref(),
                     tags: &tag_refs,
                 };
-                query.admits(&row)
+                if it.source == ItemSource::Wallhaven
+                    && it.tags.is_empty()
+                    && self
+                        .wallhaven_results_query
+                        .as_deref()
+                        .is_some_and(|q| q.trim().eq_ignore_ascii_case(trimmed))
+                {
+                    query.matches_filters(&row)
+                } else {
+                    query.admits(&row)
+                }
             })
             .map(|(i, _)| i)
             .collect()

@@ -547,16 +547,20 @@ mod tests {
         s.mark_library_dirty();
         s.sync_layout();
 
-        // Wallhaven is disabled by default -> Wallhaven tab yields 0 items (never pads).
+        // Clicking WALLHAVEN tab auto-enables Wallhaven (`ADR-0010 D6`) and surfaces Wallhaven items.
+        assert!(!s.wallhaven_enabled);
         s.set_filter(FilterTab::Wallhaven);
-        assert!(s.filtered_indices().is_empty());
+        assert!(s.wallhaven_enabled);
         assert_eq!(s.scroll_y, 0.0);
-
-        // Enabling Wallhaven surfaces only Wallhaven entries.
-        s.set_wallhaven_enabled(true);
         let wh_count = s.filtered_indices().len();
         assert_eq!(wh_count, 2500);
         assert!(s.filtered_indices().iter().all(|&i| s.items[i].source == ItemSource::Wallhaven));
+
+        // Explicitly disabling Wallhaven yields 0 items on Wallhaven tab (never pads).
+        s.set_wallhaven_enabled(false);
+        assert!(s.filtered_indices().is_empty());
+        s.set_wallhaven_enabled(true);
+        assert_eq!(s.filtered_indices().len(), 2500);
 
         // 4K+ & 21:9 exact check (only 5120x2160 matches both).
         s.set_filter(FilterTab::All);

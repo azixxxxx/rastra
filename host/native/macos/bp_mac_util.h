@@ -8,13 +8,30 @@ static inline bool bp_mac_fx_is_animated(BpMacFxState *fx) {
     if (!fx) return false;
     os_unfair_lock_lock(&fx->_lock);
     bool active = fx->_active;
+    float mode_f = fx->_params.v[0];
     float grain = fx->_params.v[7];
     float packed_bg = fx->_params.v[15];
+    float v2_glitch = fx->_params.v[17];
+    float v2_matrix = fx->_params.v[19];
+    float v2_liquid = fx->_params.v[26];
+    float v2_vhs = fx->_params.v[28];
+    float has_v2 = fx->_params.v[35];
     NSString *src = fx->_source;
     os_unfair_lock_unlock(&fx->_lock);
     if (!active) return false;
     if (isfinite(grain) && grain > 0.0001f) return true;
-    if (isfinite(packed_bg) && floorf(packed_bg / 256.0f) >= 1.0f) return true;
+    int mode = isfinite(mode_f) ? (int)floorf(mode_f + 0.5f) : 0;
+    if (mode == 9 || mode == 21 || mode == 22 || mode == 23 || mode == 24) return true;
+    if (isfinite(has_v2) && has_v2 >= 0.5f) {
+        if ((isfinite(v2_glitch) && v2_glitch > 0.0001f)
+            || (isfinite(v2_matrix) && v2_matrix > 0.5f)
+            || (isfinite(v2_liquid) && v2_liquid > 0.0001f)
+            || (isfinite(v2_vhs) && v2_vhs > 0.0001f)) {
+            return true;
+        }
+    } else if (isfinite(packed_bg) && floorf(packed_bg / 256.0f) >= 1.0f) {
+        return true;
+    }
     if (src.length > 0 && [src rangeOfString:@"fx_fs_main"].location == NSNotFound &&
         [src rangeOfString:@"time"].location != NSNotFound) {
         return true;

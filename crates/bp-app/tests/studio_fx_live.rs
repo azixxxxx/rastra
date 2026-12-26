@@ -1,6 +1,6 @@
 //! `G-FX-Live` pixel-diff gate (`ADR-0010 §3`):
 //! Proves that zero-readback two-pass Studio preview (`Presenter::render_preview_ex`)
-//! visibly transforms BOTH a compiled WGSL Shader source (`aurora`) AND an RGBA Image
+//! visibly transforms BOTH a compiled WGSL Shader source (`blueprint_iso_grid`) AND an RGBA Image
 //! source across `Clean` vs `Ascii`, `GaussianBlur`, `MatrixRain`, `Bloom`, and `Vhs`,
 //! with zero all-black/NaN/uniform outputs.
 
@@ -19,9 +19,10 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mut sum = 0u64;
     let mut n = 0u64;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for i in 0..(a.len() / 4) {
+        let base = i * 4;
         for c in 0..3 {
-            sum += (pa[c] as i32 - pb[c] as i32).unsigned_abs() as u64;
+            sum += (a[base + c] as i32 - b[base + c] as i32).unsigned_abs() as u64;
             n += 1;
         }
     }
@@ -31,10 +32,15 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
 fn image_stats(rgba: &[u8]) -> (f32, f32) {
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
-    let count = (rgba.len() / 4).max(1) as f64;
-    for px in rgba.chunks_exact(4) {
-        assert_eq!(px[3], 255, "preview alpha must be opaque");
-        let l = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+    let pixels = rgba.len() / 4;
+    let count = pixels.max(1) as f64;
+    for i in 0..pixels {
+        let base = i * 4;
+        assert_eq!(rgba[base + 3], 255, "preview alpha must be opaque");
+        let l = (0.2126 * rgba[base] as f64
+            + 0.7152 * rgba[base + 1] as f64
+            + 0.0722 * rgba[base + 2] as f64)
+            / 255.0;
         sum += l;
         sum_sq += l * l;
     }
@@ -115,7 +121,7 @@ fn g_fx_live_transforms_shader_and_image_sources_across_all_gate_modes() {
         ("vhs", FxMode::Vhs, 2.5f32),
     ];
 
-    // 1. Shader source (aurora) -> Clean vs each gate FX
+    // 1. Shader source (blueprint_iso_grid) -> Clean vs each gate FX
     let clean_luma = pres
         .render_preview_ex(&PreviewRequest {
             shader_src: Some(aurora_src),

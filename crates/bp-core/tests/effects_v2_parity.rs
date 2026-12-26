@@ -108,6 +108,11 @@ fn all_28_studio_fx_pack_roundtrip_and_classify_animation() {
     assert!(!fx_is_active(&split) && !is_animated(&split));
     assert!(fx_is_active(&grain) && is_animated(&grain));
     assert!(fx_is_active(&glitch) && is_animated(&glitch));
+    // Sub-1/255 glitch (> 0.0001) still marks animation in c4.y AND sets c3.w anim bit for 64B parity.
+    let fine_glitch = FxConfig { glitch: 0.001, ..FxConfig::default() };
+    assert!(fx_is_active(&fine_glitch) && is_animated(&fine_glitch));
+    let fine_p = FxParams::from_config(&fine_glitch);
+    assert!(fine_p.c4[1] > 0.0001 && fine_p.c8[3] >= 0.5 && fine_p.c3[3] >= 256.0);
     assert!(fx_v2_is_active(&vignette) && !is_animated_v2(&vignette));
     assert_eq!(pack_fx_params_v2(&vignette).len(), 256);
 

@@ -216,6 +216,11 @@ impl Query {
             && (!self.anime || row.category == Some("anime"))
     }
 
+    /// Public hard-filter check for instant server-filtered Wallhaven results (`ADR-0010 D6`).
+    pub fn matches_filters(&self, row: &SearchItem<'_>) -> bool {
+        self.filters(row)
+    }
+
     /// Verified category is sufficient evidence for the local anime filter.
     pub fn admits(&self, row: &SearchItem<'_>) -> bool {
         self.filters(row)

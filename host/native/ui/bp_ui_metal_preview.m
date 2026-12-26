@@ -126,14 +126,18 @@ static id<MTLRenderPipelineState> bp_pv_compile_pso(id<MTLDevice> dev, NSString 
     return pso;
 }
 
+static void bp_pv_bind_device_locked(BpPreviewState *st, id<MTLDevice> dev) {
+    if (st->device == dev) return;
+    bp_preview_clear_locked(st);
+    [st->shaderCache removeAllObjects]; [st->fxCache removeAllObjects];
+    st->copyPso = nil; st->lumaPso = nil; st->linSampler = nil; st->device = dev;
+}
+
 static id<MTLRenderPipelineState> bp_pv_get_pso(BpPreviewState *st, id<MTLDevice> dev, bool isFx,
     const char *src, size_t len, NSString *vsName, NSString *fsName) {
     NSNumber *key = @(bp_pv_hash(src, len));
     os_unfair_lock_lock(&st->lock);
-    if (st->device != dev) {
-        bp_preview_clear_locked(st); [st->shaderCache removeAllObjects]; [st->fxCache removeAllObjects];
-        st->copyPso = nil; st->lumaPso = nil; st->linSampler = nil; st->device = dev;
-    }
+    bp_pv_bind_device_locked(st, dev);
     id<MTLRenderPipelineState> cached = (isFx ? st->fxCache : st->shaderCache)[key];
     os_unfair_lock_unlock(&st->lock);
     if (cached) return cached;
@@ -152,10 +156,9 @@ static id<MTLRenderPipelineState> bp_pv_get_pso(BpPreviewState *st, id<MTLDevice
 
 static BpUiErr bp_pv_ensure_helpers(BpPreviewState *st, id<MTLDevice> dev,
     id<MTLComputePipelineState> *outLumaPso, id<MTLRenderPipelineState> *outCopyPso, id<MTLSamplerState> *outSamp) {
-    os_unfair_lock_lock(&st->lock);
-    id<MTLComputePipelineState> lp = st->device == dev ? st->lumaPso : nil;
-    id<MTLRenderPipelineState> cp = st->device == dev ? st->copyPso : nil;
-    id<MTLSamplerState> smp = st->device == dev ? st->linSampler : nil;
+    os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, dev);
+    id<MTLComputePipelineState> lp = st->lumaPso; id<MTLRenderPipelineState> cp = st->copyPso;
+    id<MTLSamplerState> smp = st->linSampler;
     os_unfair_lock_unlock(&st->lock);
     if (!lp || !cp || !smp) {
         NSError *err = nil;
@@ -197,10 +200,10 @@ static id<MTLTexture> bp_pv_mk_rt(id<MTLDevice> dev, uint32_t w, uint32_t h) {
 
 static BpUiErr bp_pv_ensure_targets(BpPreviewState *st, id<MTLDevice> dev, uint32_t w, uint32_t h, bool needBase,
     id<MTLTexture> *outBase, id<MTLTexture> *outTarget, id<MTLTexture> *outLuma) {
-    os_unfair_lock_lock(&st->lock);
-    id<MTLTexture> b = (st->device == dev && st->width == w && st->height == h) ? st->baseTex : nil;
-    id<MTLTexture> t = (st->device == dev && st->width == w && st->height == h) ? st->target : nil;
-    id<MTLTexture> l = st->device == dev ? st->lumaTexture : nil;
+    os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, dev);
+    id<MTLTexture> b = (st->width == w && st->height == h) ? st->baseTex : nil;
+    id<MTLTexture> t = (st->width == w && st->height == h) ? st->target : nil;
+    id<MTLTexture> l = st->lumaTexture;
     os_unfair_lock_unlock(&st->lock);
     if (!t) t = bp_pv_mk_rt(dev, w, h);
     if (needBase && !b) b = bp_pv_mk_rt(dev, w, h);
@@ -250,6 +253,7 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
             || (params_len && !params) || params_len > BP_HOST_MAX_PARAMS_BYTES || !validFxP
             || !width || !height || width > BP_HOST_MAX_PREVIEW_DIM || height > BP_HOST_MAX_PREVIEW_DIM
             || (uint64_t)width * height * 4u > BP_HOST_MAX_ALLOC_BYTES || !isfinite(time_sec)) return BP_UI_ERR_INVALID_ARG;
+        os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, device); os_unfair_lock_unlock(&st->lock);
         id<MTLRenderPipelineState> shaderPso = hasShader ? bp_pv_get_pso(st, device, false, shader_src, shader_len, @"shader_vs", @"shader_fs") : nil;
         if (hasShader && !shaderPso) return BP_UI_ERR_COMPILE;
         id<MTLRenderPipelineState> fxPso = hasFx ? bp_pv_get_pso(st, device, true, fx_src, fx_len, @"fx_vs", @"fx_fs") : nil;

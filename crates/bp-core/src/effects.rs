@@ -593,12 +593,13 @@ impl FxParams {
         let tint_b = clamp_nan_lo(cfg.tint_b, 0.0, 1.0);
         let bloom = clamp_nan_lo(cfg.bloom, 0.0, 1.0);
         let glitch = clamp_nan_lo(cfg.glitch, 0.0, 1.0);
-        let anim_bit = if is_animated_v2(v2) && glitch <= 0.0001 && grain <= 0.0001 {
+        let bg_base = pack_bloom_glitch(bloom, glitch);
+        let anim_bit = if is_animated_v2(v2) && bg_base < 256.0 && grain <= 0.0001 {
             FX_C3W_ANIMATED_BIT
         } else {
             0.0
         };
-        let bg_packed = pack_bloom_glitch(bloom, glitch) + anim_bit;
+        let bg_packed = bg_base + anim_bit;
         let eff_mode = if v2.matrix_rain && cfg.mode == FxMode::None {
             FxMode::MatrixRain
         } else {

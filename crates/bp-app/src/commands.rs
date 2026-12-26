@@ -36,8 +36,9 @@ use bp_core::config::{
     load_config_checked, save_config_checked, scale_mode_from_str,
 };
 use bp_core::effects::{
-    FxConfig, fx_config_to_json, fx_is_active, generate_fx_hlsl, generate_fx_msl,
-    generate_fx_shader_for_os, pack_fx_params_compat_v2,
+    FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, generate_fx_hlsl,
+    generate_fx_msl, generate_fx_shader_for_os, pack_fx_params, pack_fx_params_compat_v2,
+    pack_fx_params_v2,
 };
 use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
@@ -408,12 +409,12 @@ fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> 
     })
 }
 
-fn attach_fx_to_request(
+fn attach_fx_v2_to_request(
     req: &mut IpcRequest,
-    fx: &FxConfig,
+    fx_v2: &FxConfigV2,
     is_windows: bool,
 ) -> Result<(), IpcError> {
-    if !fx_is_active(fx) && !fx.split_enabled {
+    if !fx_v2_is_active(fx_v2) && !fx_v2.base.split_enabled {
         return Ok(());
     }
     if is_windows {
@@ -421,8 +422,8 @@ fn attach_fx_to_request(
     } else {
         req.fx_msl = generate_fx_msl();
     }
-    req.packed_fx = pack_fx_params_compat_v2(fx);
-    req.fx_json = fx_config_to_json(fx).map_err(|e| IpcError {
+    req.packed_fx = pack_fx_params_v2(fx_v2);
+    req.fx_json = fx_config_to_json(&fx_v2.base).map_err(|e| IpcError {
         code: "BP_ERR_INVALID_ARG".to_string(),
         msg: format!("failed to serialize fx config: {e}"),
     })?;
@@ -461,6 +462,45 @@ pub fn prepare_apply_request(
     fx: Option<&FxConfig>,
     env: &AppEnv,
 ) -> Result<IpcRequest, IpcError> {
+    let fx_v2 = fx.map(|c| {
+        let mut v2 = FxConfigV2::from(c);
+        v2.speed = clamp_shader_speed(shader_speed);
+        v2
+    });
+    prepare_apply_request_v2(
+        id,
+        raw_target,
+        display_id,
+        scale_mode,
+        fps_limit,
+        render_scale,
+        shader_speed,
+        volume,
+        muted,
+        pause_fs,
+        pause_bat,
+        fx_v2.as_ref(),
+        env,
+    )
+}
+
+/// Build an `apply` `IpcRequest` with full 256-byte `FxConfigV2` parity between Studio preview and daemon.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_apply_request_v2(
+    id: u64,
+    raw_target: &str,
+    display_id: &str,
+    scale_mode: ScaleMode,
+    fps_limit: i32,
+    render_scale: f32,
+    shader_speed: f32,
+    volume: i32,
+    muted: bool,
+    pause_fs: bool,
+    pause_bat: bool,
+    fx_v2: Option<&FxConfigV2>,
+    env: &AppEnv,
+) -> Result<IpcRequest, IpcError> {
     let resolved = resolve_project_entry(raw_target)?;
     let target = if !resolved.starts_with("shader:")
         && !resolved.starts_with("http://")
@@ -495,8 +535,8 @@ pub fn prepare_apply_request(
         ..IpcRequest::default()
     };
 
-    if let Some(fx_cfg) = fx {
-        attach_fx_to_request(&mut req, fx_cfg, env.is_windows())?;
+    if let Some(fx_cfg) = fx_v2 {
+        attach_fx_v2_to_request(&mut req, fx_cfg, env.is_windows())?;
     }
 
     if is_scene_target(&target) {
@@ -1893,7 +1933,7 @@ fn render_smoke_pixels(
         }
         return 0;
     }
-    let fx_bytes = pack_fx_params_compat_v2(&cfg);
+    let fx_bytes = pack_fx_params(&cfg);
     let fx_src = generate_fx_shader_for_os(env.is_windows());
     let rc = host.render_image_fx_png(&RenderImageFxOpts {
         rgba: pixels,
@@ -2158,7 +2198,9 @@ fn cmd_fx_ipc(
         } else {
             r.fx_msl = generate_fx_msl();
         }
-        r.packed_fx = pack_fx_params_compat_v2(&fx_cfg);
+        let mut fx_v2 = FxConfigV2::from(&fx_cfg);
+        fx_v2.speed = clamp_shader_speed(speed);
+        r.packed_fx = pack_fx_params_v2(&fx_v2);
         match fx_config_to_json(&fx_cfg) {
             Ok(j) => r.fx_json = j,
             Err(e) => {

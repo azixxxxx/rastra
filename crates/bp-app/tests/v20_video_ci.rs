@@ -70,9 +70,20 @@ fn import_and_public_submission_are_separate() {
         assert!(!public.contains(secret));
         assert!(!url.contains(secret));
     }
-    for bad in ["cc-by-4.0", "cc-by-nc-sa", "cc-by-sa", "", "proprietary"] {
+    // CC-BY-4.0 is allowed, but requires explicit --author attribution.
+    let missing_author = submit(&["--license", "cc-by-4.0", "--title", "Sun"]);
+    assert!(!missing_author.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_author.stderr)
+            .to_ascii_lowercase()
+            .contains("author"),
+        "expected missing author error, got: {}",
+        String::from_utf8_lossy(&missing_author.stderr)
+    );
+    // Disallowed or empty licenses are rejected even with valid --author.
+    for bad in ["cc-by-nc-sa", "cc-by-sa", "", "proprietary"] {
         assert!(
-            !submit(&["--license", bad, "--title", "Sun"])
+            !submit(&["--license", bad, "--title", "Sun", "--author", "Studio One"])
                 .status
                 .success()
         );

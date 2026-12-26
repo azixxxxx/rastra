@@ -1302,7 +1302,11 @@ fn draw_library_empty_state(
     b.raw_text(title, cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.5, pal.ink, 0.45, 0);
 
     let reason_raw = if state.wallhaven_searching {
-        format!("VERIFYING TAGS FOR \"{}\"", state.query.trim().to_uppercase())
+        if state.query.trim().is_empty() {
+            "LOADING WALLHAVEN TOPLIST...".to_string()
+        } else {
+            format!("FETCHING WALLHAVEN FOR \"{}\"", state.query.trim().to_uppercase())
+        }
     } else if !state.query.trim().is_empty() {
         format!("NO VERIFIED ITEMS MATCH \"{}\"", state.query.trim().to_uppercase())
     } else if state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled {

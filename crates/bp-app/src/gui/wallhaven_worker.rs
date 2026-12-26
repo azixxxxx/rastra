@@ -41,6 +41,7 @@ pub struct VerifiedWallhavenCard {
 #[derive(Clone, Debug)]
 pub struct WallhavenUpdate {
     pub generation: u64,
+    pub raw_query: String,
     pub items: Vec<VerifiedWallhavenCard>,
     pub status: String,
     pub done: bool,
@@ -48,6 +49,7 @@ pub struct WallhavenUpdate {
 
 struct PendingSearch {
     generation: u64,
+    raw_query: String,
     search: Search,
     job: Job,
 }
@@ -139,13 +141,14 @@ impl WallhavenWorker {
         self.generation
     }
 
-    /// Schedule a new debounced Wallhaven search (`350 ms` debounce, cancels previous generation).
-    pub fn schedule(&mut self, query: &str, category: Category) -> u64 {
-        self.schedule_page(query, category, 1)
-    }
-
-    /// Schedule a specific page of a Wallhaven search (`page` >= 1 for infinite scroll pagination).
-    pub fn schedule_page(&mut self, query: &str, category: Category, page: u16) -> u64 {
+    /// Schedule a specific page carrying both the filter-augmented query and the raw user query.
+    pub fn schedule_with_raw(
+        &mut self,
+        query: &str,
+        raw_query: &str,
+        category: Category,
+        page: u16,
+    ) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         let mut search = Search::new(query, page.max(1));
         search.category = category;
@@ -161,10 +164,12 @@ impl WallhavenWorker {
         }
         let job = self.edits.schedule(search.clone());
         let gen_id = self.generation;
+        let raw_owned = raw_query.trim().to_string();
         if self.handle.is_none() {
             // Dead spawn: never leave the UI stuck in `wallhaven_searching = true`.
             self.send_update(WallhavenUpdate {
                 generation: gen_id,
+                raw_query: raw_owned,
                 items: Vec::new(),
                 status: "WALLHAVEN: WORKER UNAVAILABLE".to_string(),
                 done: true,
@@ -174,6 +179,7 @@ impl WallhavenWorker {
         if let Ok(mut st) = self.shared.0.lock() {
             st.pending = Some(PendingSearch {
                 generation: gen_id,
+                raw_query: raw_owned,
                 search,
                 job,
             });
@@ -301,6 +307,7 @@ fn worker_loop(
                     &tx,
                     WallhavenUpdate {
                         generation: pending.generation,
+                        raw_query: pending.raw_query.clone(),
                         items: Vec::new(),
                         status: format!("WALLHAVEN: {msg}"),
                         done: true,
@@ -326,6 +333,7 @@ fn worker_loop(
                             &tx,
                             WallhavenUpdate {
                                 generation: pending.generation,
+                                raw_query: pending.raw_query.clone(),
                                 items: verified.clone(),
                                 status: format!("WALLHAVEN: {} VERIFIED", verified.len()),
                                 done: false,
@@ -373,6 +381,7 @@ fn worker_loop(
             &tx,
             WallhavenUpdate {
                 generation: pending.generation,
+                raw_query: pending.raw_query,
                 items: verified,
                 status,
                 done: true,

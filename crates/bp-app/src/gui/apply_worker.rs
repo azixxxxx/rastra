@@ -18,11 +18,11 @@ use bp_catalog::index::index_v2::{V2Details, V2Manifest};
 use bp_catalog::url::is_allowed_host;
 use bp_catalog::{CacheConfig, DiskCache, Entry, IMAGE_MAX_BYTES, verify_file};
 use bp_core::config::ScaleMode;
-use bp_core::effects::FxConfig;
+use bp_core::effects::FxConfigV2;
 use bp_host::{BP_CAP_HTTP_STREAM, BP_OK, LiveHost, WallpaperHost, has_cap};
 
 use crate::catalog_runtime::{HostHttpFetcher, resolve_v2_detail};
-use crate::commands::{AppEnv, ipc_send_with_autospawn, prepare_apply_request};
+use crate::commands::{AppEnv, ipc_send_with_autospawn, prepare_apply_request_v2};
 
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
 
@@ -69,7 +69,7 @@ pub struct ApplyJob {
     pub muted: bool,
     pub pause_fullscreen: bool,
     pub pause_battery: bool,
-    pub fx: FxConfig,
+    pub fx: FxConfigV2,
     pub socket_path: String,
     pub env: AppEnv,
     pub prev_pinned_catalog_id: Option<String>,
@@ -549,7 +549,7 @@ fn execute_apply_job(
         };
     }
 
-    match prepare_apply_request(
+    match prepare_apply_request_v2(
         1,
         &effective_target,
         &job.display_id,
@@ -826,7 +826,7 @@ mod tests {
             muted: true,
             pause_fullscreen: true,
             pause_battery: true,
-            fx: FxConfig::default(),
+            fx: FxConfigV2::default(),
             socket_path: "/tmp/nonexistent.sock".into(),
             env: env.clone(),
             prev_pinned_catalog_id: prev.map(str::to_string),

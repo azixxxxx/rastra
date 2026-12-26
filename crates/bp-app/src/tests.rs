@@ -281,7 +281,7 @@ fn build_restore_request_from_config_preserves_fx_and_speed() {
     assert!(!req.msl.is_empty());
     assert_eq!(req.packed_params.len(), 16);
     assert!(!req.fx_msl.is_empty());
-    assert_eq!(req.packed_fx.len(), 64);
+    assert_eq!(req.packed_fx.len(), 256);
     assert!(req.fx_json.contains("\"ascii\""));
     assert!(req.fx_json.contains("\"c64\""));
     let _ = fs::remove_dir_all(&dir);
@@ -964,10 +964,10 @@ fn gui_scales_hidpi_event_coordinates_and_preserves_unmodified_fx() {
     assert!((untouched.glitch - 0.30).abs() < 1e-4);
     assert!((untouched.contrast - 1.25).abs() < 1e-4);
 
-    // Touching only density still preserves bloom/glitch and unmapped BrailleLed/C64.
+    // Touching FX in GUI applies the selected UI mode directly while preserving bloom/glitch & C64.
     state.fx_density = 96.0;
     let touched = crate::gui::build_effective_fx_config(&state, &persisted, true);
-    assert_eq!(touched.mode, bp_core::effects::FxMode::BrailleLed);
+    assert_eq!(touched.mode, bp_core::effects::FxMode::Ascii);
     assert_eq!(touched.palette, bp_core::effects::FxPalette::C64);
     assert!((touched.density - 96.0).abs() < 1e-4);
     assert!((touched.bloom - 0.45).abs() < 1e-4);

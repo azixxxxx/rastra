@@ -20,7 +20,9 @@ use bp_catalog::Entry;
 use bp_catalog::connectors::wallhaven::Category as WhCategory;
 use bp_catalog::index::index_v2::{CatalogTier, V2Details, V2Manifest};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
-use bp_core::config::{PersistedFxConfig, ScaleMode, WallpaperConfig, load_config, save_config};
+use bp_core::config::{
+    PersistedFxConfig, ScaleMode, WallpaperConfig, load_config_checked, save_config_checked,
+};
 use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalette};
 use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
@@ -40,8 +42,9 @@ use bp_ui::{DetentTracker, Presenter, UiContext};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
 use studio_preview::{
-    ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, core_mode_to_studio_fx_id,
-    legacy_ui_mode_to_studio_fx_id, shader_thumb_path, studio_fx_id_to_core_mode,
+    ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
+    core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id, shader_thumb_path,
+    studio_fx_id_to_core_mode,
 };
 use thumb_cache::GpuThumbLru;
 use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
@@ -121,7 +124,7 @@ pub(crate) fn build_effective_fx_config(
         && let Some(core_mode) = studio_fx_id_to_core_mode(sel_fx)
     {
         cfg.mode = core_mode;
-    } else if core_fx_to_ui_mode(cfg.mode) != s.fx_mode {
+    } else {
         cfg.mode = match s.fx_mode {
             FxMode::Clean => CoreFxMode::None,
             FxMode::Ascii => CoreFxMode::Ascii,
@@ -686,8 +689,68 @@ fn build_gui_state_and_sources(
         }
     }
 
+    // Include persisted user-imported local videos (`ADR-0010 D6`) and deduplicate against custom_dirs.
+    let mut seen_local_paths: HashSet<String> = HashSet::new();
+    for video in &cfg.local_videos {
+        if !Path::new(&video.path).is_file() {
+            continue;
+        }
+        seen_local_paths.insert(ascii_lower(&video.path));
+        let id = unique_asset_id(&video.path, &mut used_ids);
+        let variant = items.len();
+        let ratio = match (video.width, video.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (h as f32 / w as f32).clamp(0.58, 1.28),
+            _ => 0.5625,
+        };
+        let cached_poster = cache_root_dir
+            .join("video_thumbs_v2")
+            .join(format!("{:016x}.png", asset_id_from_key(&video.path)));
+        let local_image = video
+            .poster_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+            .map(str::to_string)
+            .or_else(|| {
+                cached_poster
+                    .is_file()
+                    .then(|| cached_poster.to_string_lossy().into_owned())
+            });
+        items.push(LibraryItem {
+            id,
+            title: video.title.to_ascii_uppercase(),
+            kind: ItemKind::Video,
+            source: ItemSource::Local,
+            width: video.width.unwrap_or(0),
+            height: video.height.unwrap_or(0),
+            tags: vec!["video".to_string(), "local".to_string()],
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: ratio,
+        });
+        sources.insert(
+            id,
+            LibrarySource {
+                target: video.path.clone(),
+                local_image,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                fallback_variant: variant,
+            },
+        );
+    }
+
     for dir in &cfg.custom_dirs {
         for local in scan_directory(dir) {
+            if seen_local_paths.contains(&ascii_lower(&local.entry_path)) {
+                continue;
+            }
             let kind = match local.wallpaper_type {
                 WallpaperType::Shader => ItemKind::Shader,
                 WallpaperType::Video => ItemKind::Video,
@@ -955,6 +1018,30 @@ fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mu
     }
 }
 
+fn load_and_prune_gui_config(env: &AppEnv) -> WallpaperConfig {
+    let cfg_path = env.config_path();
+    let original = match load_config_checked(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rastra: cannot read GUI config: {e}");
+            return WallpaperConfig::default();
+        }
+    };
+    let mut cfg = original.clone();
+    match cfg.prune_missing_local_videos() {
+        Ok(removed) if removed > 0 => {
+            if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
+                eprintln!("rastra: failed to persist pruned local_videos: {e}");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("rastra: skipped pruning local_videos: {e}");
+        }
+    }
+    cfg
+}
+
 fn persist_gui_config(
     state: &GuiState,
     base_fx: &PersistedFxConfig,
@@ -963,7 +1050,14 @@ fn persist_gui_config(
     env: &AppEnv,
 ) {
     let cfg_path = env.config_path();
-    let mut cfg = load_config(&cfg_path);
+    let original = match load_config_checked(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rastra: GUI config read failed before save: {e}");
+            return;
+        }
+    };
+    let mut cfg = original.clone();
     if let Some(t) = target {
         cfg.active_id = t.to_string();
     }
@@ -978,7 +1072,7 @@ fn persist_gui_config(
     cfg.theme_auto_adapt = state.auto_adapt;
     let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_cfg);
-    if let Err(e) = save_config(&cfg_path, &cfg) {
+    if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
         eprintln!("rastra: GUI config save failed: {e}");
     }
 }
@@ -1039,7 +1133,7 @@ fn submit_apply_async(
     };
 
     state.ipc_busy = true;
-    let fx = build_effective_fx_config(state, &base_cfg.fx, fx_touched);
+    let fx = build_studio_fx_v2(state, &base_cfg.fx, fx_touched);
     apply_worker.submit(ApplyJob {
         generation: 0,
         title,
@@ -1065,6 +1159,7 @@ fn replace_wallhaven_items(
     sources_by_id: &mut HashMap<AssetId, LibrarySource>,
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     cards: Vec<VerifiedWallhavenCard>,
+    results_query: Option<String>,
 ) {
     // Remove previous Wallhaven items cleanly before inserting the fresh verified batch.
     let old_ids: Vec<AssetId> = state
@@ -1079,6 +1174,7 @@ fn replace_wallhaven_items(
     state
         .items
         .retain(|it| it.source != ItemSource::Wallhaven);
+    state.wallhaven_results_query = results_query;
 
     let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
     for card in cards {
@@ -1255,12 +1351,12 @@ fn import_dropped_or_picked_path(
         path_str.to_string()
     };
 
-    let title = Path::new(&final_target)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("IMPORTED")
-        .to_ascii_uppercase();
-    let kind = if low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".webm") {
+    let is_video = low.ends_with(".mp4")
+        || low.ends_with(".mov")
+        || low.ends_with(".webm")
+        || low.ends_with(".mkv")
+        || low.ends_with(".m4v");
+    let kind = if is_video {
         ItemKind::Video
     } else if low.ends_with(".wgsl") || low.ends_with(".fs") || low.ends_with(".glsl") {
         ItemKind::Shader
@@ -1269,6 +1365,73 @@ fn import_dropped_or_picked_path(
     } else {
         ItemKind::Image
     };
+
+    let (final_target, title, item_w, item_h, local_image, item_tags, ratio) = if is_video {
+        let cfg_path = env.config_path();
+        let original = match load_config_checked(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                state.set_status(format!("IMPORT ERR: {e}"));
+                return;
+            }
+        };
+        let mut next_cfg = original.clone();
+        let video = match next_cfg.register_local_video(p, None) {
+            Ok(v) => v,
+            Err(e) => {
+                state.set_status(format!("IMPORT ERR: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = save_config_checked(&cfg_path, &next_cfg, Some(&original)) {
+            state.set_status(format!("IMPORT SAVE ERR: {e}"));
+            return;
+        }
+        let ratio = match (video.width, video.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (h as f32 / w as f32).clamp(0.58, 1.28),
+            _ => 0.5625,
+        };
+        (
+            video.path,
+            video.title.to_ascii_uppercase(),
+            video.width.unwrap_or(0),
+            video.height.unwrap_or(0),
+            video.poster_path.filter(|pp| Path::new(pp).is_file()),
+            vec!["video".to_string(), "local".to_string()],
+            ratio,
+        )
+    } else {
+        let title = Path::new(&final_target)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("IMPORTED")
+            .to_ascii_uppercase();
+        (
+            final_target,
+            title,
+            0,
+            0,
+            if kind == ItemKind::Image {
+                Some(path_str.to_string())
+            } else {
+                None
+            },
+            Vec::new(),
+            0.86,
+        )
+    };
+
+    if let Some((&existing_id, _)) = sources_by_id
+        .iter()
+        .find(|(_, src)| ascii_lower(&src.target) == ascii_lower(&final_target))
+        && let Some(&existing_idx) = item_idx_by_id.get(&existing_id)
+    {
+        state.selected_idx = existing_idx;
+        state.selected_asset_id = Some(existing_id);
+        state.set_status(format!("IMPORTED {title}"));
+        return;
+    }
+
     let mut id = asset_id_from_key(&final_target);
     while sources_by_id.contains_key(&id) || item_idx_by_id.contains_key(&id) {
         id = id.wrapping_add(1).max(1);
@@ -1279,26 +1442,22 @@ fn import_dropped_or_picked_path(
         title: title.clone(),
         kind,
         source: ItemSource::Local,
-        width: 0,
-        height: 0,
-        tags: Vec::new(),
+        width: item_w,
+        height: item_h,
+        tags: item_tags,
         category: None,
         luma: None,
         colors: Vec::new(),
         thumb_image_id: 0,
         lqip_image_id: 0,
         sharp_alpha: 1.0,
-        height_ratio: 0.86,
+        height_ratio: ratio,
     });
     sources_by_id.insert(
         id,
         LibrarySource {
             target: final_target,
-            local_image: if kind == ItemKind::Image {
-                Some(path_str.to_string())
-            } else {
-                None
-            },
+            local_image,
             cached_object_path: None,
             thumb_url: None,
             catalog_v1: None,
@@ -1312,7 +1471,7 @@ fn import_dropped_or_picked_path(
     state.selected_asset_id = Some(id);
     state.mark_library_dirty();
     state.sync_layout();
-    state.status = format!("IMPORTED {title}");
+    state.set_status(format!("IMPORTED {title}"));
 }
 
 /// Entry point for `rastra [gui] [--headless-render <out.png> --frames N --view ... --theme ...]`.
@@ -1331,7 +1490,7 @@ pub fn run_gui(
         return 1;
     }
 
-    let cfg = load_config(&env.config_path());
+    let cfg = load_and_prune_gui_config(env);
     let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier) =
         build_gui_state_and_sources(ga, &cfg, host, env);
     let cache_root = PathBuf::from(env.catalog_cache_dir());
@@ -1609,11 +1768,23 @@ pub fn run_gui(
                             state.reset_scroll_and_hover();
                             state.mark_library_dirty();
                             state.sync_layout();
-                            let q_trim = state.query.trim();
-                            if state.wallhaven_enabled && !q_trim.is_empty() {
+                            let q_trim = state.query.trim().to_string();
+                            if state.wallhaven_enabled
+                                && (!q_trim.is_empty() || state.filter == FilterTab::Wallhaven)
+                            {
+                                if state.wallhaven_results_query.as_deref() != Some(q_trim.as_str())
+                                {
+                                    replace_wallhaven_items(
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &mut item_idx_by_id,
+                                        Vec::new(),
+                                        None,
+                                    );
+                                }
                                 let q_text = build_wallhaven_query_text(&state);
                                 let cat = map_wh_category(state.wallhaven_category);
-                                wh_worker.schedule(&q_text, cat);
+                                wh_worker.schedule_with_raw(&q_text, &q_trim, cat, 1);
                                 state.wallhaven_searching = true;
                             }
                         } else if state.view == GuiView::Library
@@ -2017,7 +2188,7 @@ pub fn run_gui(
                             HitAction::ToggleImport => {
                                 if let Ok(picked) = host.open_file_dialog(
                                     Some("Import Wallpaper or Shader"),
-                                    Some("png,jpg,jpeg,mp4,mov,webm,wgsl,fs,glsl,hex,gpl,pkg"),
+                                    Some("png,jpg,jpeg,mp4,mov,webm,mkv,m4v,wgsl,fs,glsl,hex,gpl,pkg"),
                                 ) {
                                     import_dropped_or_picked_path(
                                         &picked,
@@ -2104,9 +2275,19 @@ pub fn run_gui(
                 && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
                 && (state.filter == FilterTab::Wallhaven || !state.query.trim().is_empty());
             if want_wallhaven {
+                let raw_q = state.query.trim().to_string();
+                if state.wallhaven_results_query.as_deref() != Some(raw_q.as_str()) {
+                    replace_wallhaven_items(
+                        &mut state,
+                        &mut sources_by_id,
+                        &mut item_idx_by_id,
+                        Vec::new(),
+                        None,
+                    );
+                }
                 let q_text = build_wallhaven_query_text(&state);
                 let cat = map_wh_category(state.wallhaven_category);
-                wh_worker.schedule(&q_text, cat);
+                wh_worker.schedule_with_raw(&q_text, &raw_q, cat, 1);
                 state.wallhaven_searching = true;
             } else {
                 wh_worker.cancel();
@@ -2117,6 +2298,7 @@ pub fn run_gui(
                         &mut sources_by_id,
                         &mut item_idx_by_id,
                         Vec::new(),
+                        None,
                     );
                 }
             }
@@ -2125,12 +2307,13 @@ pub fn run_gui(
         // Non-blocking drain of verified Wallhaven results.
         if let Some(update) = wh_worker.drain_latest() {
             state.wallhaven_searching = !update.done;
-            state.status = update.status;
+            state.set_status(update.status);
             replace_wallhaven_items(
                 &mut state,
                 &mut sources_by_id,
                 &mut item_idx_by_id,
                 update.items,
+                Some(update.raw_query),
             );
         }
 
@@ -2391,5 +2574,256 @@ mod tests {
                 assert_eq!(cfg.mode, expected_mode, "mismatch for {:?}", desc.id);
             }
         }
+    }
+
+    #[test]
+    fn clean_and_legacy_fx_chips_always_overwrite_persisted_advanced_modes() {
+        for persisted_mode in [
+            "matrix_rain",
+            "halftone_cmyk",
+            "blue_noise_dither",
+            "pixel_art",
+            "braille_led",
+            "gaussian_blur",
+            "vhs",
+        ] {
+            let base = PersistedFxConfig {
+                mode: persisted_mode.to_string(),
+                ..PersistedFxConfig::default()
+            };
+            let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            s.select_studio_fx(StudioFxId::Clean);
+            let clean_cfg = build_effective_fx_config(&s, &base, true);
+            assert_eq!(
+                clean_cfg.mode,
+                CoreFxMode::None,
+                "Clean must overwrite persisted {persisted_mode}"
+            );
+            let clean_v2 = build_studio_fx_v2(&s, &base, true);
+            assert!(!clean_v2.matrix_rain, "Clean must clear matrix_rain for {persisted_mode}");
+            assert_eq!(clean_v2.base.mode, CoreFxMode::None);
+        }
+
+        // Legacy chips directly overwrite colliding advanced modes as well.
+        for (persisted_mode, chip, expected) in [
+            ("braille_led", StudioFxId::Ascii, CoreFxMode::Ascii),
+            ("halftone_cmyk", StudioFxId::Halftone, CoreFxMode::Halftone),
+            ("blue_noise_dither", StudioFxId::BayerDither, CoreFxMode::BayerDither),
+            ("pixel_art", StudioFxId::Quantize, CoreFxMode::RetroQuantize),
+        ] {
+            let base = PersistedFxConfig {
+                mode: persisted_mode.to_string(),
+                ..PersistedFxConfig::default()
+            };
+            let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            s.select_studio_fx(chip);
+            let cfg = build_effective_fx_config(&s, &base, true);
+            assert_eq!(cfg.mode, expected, "{chip:?} must overwrite {persisted_mode}");
+        }
+    }
+
+    #[test]
+    fn studio_fx_desc_animated_flags_match_bp_core_1_to_1() {
+        for desc in bp_ui::ALL_STUDIO_FX {
+            let core_animated = match desc.id {
+                StudioFxId::Crt => bp_core::effects::is_animated(&FxConfig {
+                    crt: 0.5,
+                    ..FxConfig::default()
+                }),
+                StudioFxId::Chroma => bp_core::effects::is_animated(&FxConfig {
+                    chromatic: 0.5,
+                    ..FxConfig::default()
+                }),
+                StudioFxId::Grain => bp_core::effects::is_animated(&FxConfig {
+                    grain: 0.5,
+                    ..FxConfig::default()
+                }),
+                StudioFxId::Split => bp_core::effects::is_animated(&FxConfig {
+                    split_enabled: true,
+                    ..FxConfig::default()
+                }),
+                other => {
+                    let mode = studio_fx_id_to_core_mode(other).expect("primary studio mode");
+                    bp_core::effects::is_animated(&FxConfig {
+                        mode,
+                        ..FxConfig::default()
+                    })
+                }
+            };
+            assert_eq!(
+                desc.animated, core_animated,
+                "StudioFxDesc.animated mismatch for {:?}",
+                desc.id
+            );
+        }
+    }
+
+    #[test]
+    fn studio_preview_and_apply_ipc_send_identical_256b_fx_v2_payloads() {
+        let dir = std::env::temp_dir().join(format!("rastra_wysiwyg_parity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base = PersistedFxConfig::default();
+        for desc in bp_ui::ALL_STUDIO_FX {
+            if matches!(desc.id, StudioFxId::Clean) {
+                continue;
+            }
+            let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            s.post_grain = false;
+            s.select_studio_fx(StudioFxId::Clean);
+            s.select_studio_fx(desc.id);
+            let fx_v2 = build_studio_fx_v2(&s, &base, true);
+            let expected_bytes = bp_core::effects::pack_fx_params_v2(&fx_v2);
+            assert_eq!(expected_bytes.len(), 256);
+
+            let req = crate::commands::prepare_apply_request_v2(
+                1,
+                "shader:blueprint_iso_grid",
+                "all",
+                ScaleMode::Fill,
+                60,
+                0.75,
+                s.fx_speed,
+                50,
+                true,
+                true,
+                true,
+                Some(&fx_v2),
+                &env,
+            )
+            .expect("prepare apply v2");
+            assert_eq!(
+                req.packed_fx, expected_bytes,
+                "WYSIWYG <-> APPLY 256B FX mismatch for {:?}",
+                desc.id
+            );
+            assert!(!req.fx_msl.is_empty(), "missing FX shader for {:?}", desc.id);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instant_wallhaven_tab_autoload_and_natural_queries_avoid_false_empty_state() {
+        use bp_catalog::connectors::byok::ByokItem;
+        use bp_catalog::Origin;
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&s.items);
+        assert!(!s.wallhaven_enabled);
+
+        // Clicking WALLHAVEN tab auto-enables Wallhaven without any hidden toggle.
+        s.set_filter(FilterTab::Wallhaven);
+        assert!(s.wallhaven_enabled);
+
+        for (query_str, category) in [
+            ("", "general"),
+            ("cyberpunk", "general"),
+            ("goku", "anime"),
+            ("гоку", "anime"),
+            ("аниме", "anime"),
+        ] {
+            s.set_query(query_str.to_string());
+            let card = VerifiedWallhavenCard {
+                item: ByokItem {
+                    id: "wallhaven-abc123".into(),
+                    title: "Wallhaven abc123".into(),
+                    width: 3840,
+                    height: 2160,
+                    master_url: "https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg".into(),
+                    thumb_url: "https://th.wallhaven.cc/lg/ab/abc123.jpg".into(),
+                    page_url: "https://wallhaven.cc/w/abc123".into(),
+                    source: "Wallhaven".into(),
+                    license: "Unverified".into(),
+                    attribution: "Wallhaven".into(),
+                    origin: Origin::OptInWallhaven,
+                },
+                category: category.to_string(),
+                // Instant 1-request Wallhaven /search returns empty tags[].
+                tags: Vec::new(),
+                colors: vec![0x0066cc],
+            };
+            replace_wallhaven_items(
+                &mut s,
+                &mut sources,
+                &mut idx_map,
+                vec![card],
+                Some(query_str.to_string()),
+            );
+            let hits = s.filtered_indices();
+            assert_eq!(
+                hits.len(),
+                1,
+                "instant Wallhaven query {query_str:?} must NOT produce false NO EXACT MATCHES"
+            );
+            assert_eq!(s.items[hits[0]].source, ItemSource::Wallhaven);
+        }
+    }
+
+    #[test]
+    fn gui_persists_imported_local_videos_loads_on_startup_and_prunes_missing() {
+        let dir = std::env::temp_dir().join(format!("rastra_gui_local_vid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let video_path = dir.join("studio_loop.webm");
+        let mut bytes = vec![0u8; 4096];
+        bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+        fs::write(&video_path, &bytes).unwrap();
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&s.items);
+
+        // 1. GUI import registers and persists local video via config::register_local_video + save_config_checked.
+        import_dropped_or_picked_path(
+            video_path.to_str().unwrap(),
+            &mut s,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        );
+        let persisted = load_config_checked(&env.config_path()).expect("config saved");
+        assert_eq!(persisted.local_videos.len(), 1);
+        assert_eq!(persisted.local_videos[0].title, "studio_loop");
+        assert!(s.items.iter().any(|it| it.kind == ItemKind::Video && it.title == "STUDIO_LOOP"));
+
+        // 2. Startup loads persisted local_videos into Library items immediately.
+        let host = bp_host::MockHost::default();
+        let ga = GuiArgs::default();
+        let startup_cfg = load_and_prune_gui_config(&env);
+        let (startup_state, startup_sources, _, _) =
+            build_gui_state_and_sources(&ga, &startup_cfg, &host, &env);
+        let loaded_vid = startup_state
+            .items
+            .iter()
+            .find(|it| it.kind == ItemKind::Video && it.source == ItemSource::Local && it.title == "STUDIO_LOOP")
+            .expect("persisted local video must appear on GUI startup");
+        assert_eq!(
+            startup_sources.get(&loaded_vid.id).map(|v| v.target.as_str()),
+            Some(persisted.local_videos[0].path.as_str())
+        );
+
+        // 3. Deleting the file causes startup pruning to remove the stale entry safely.
+        fs::remove_file(&video_path).unwrap();
+        let pruned_cfg = load_and_prune_gui_config(&env);
+        assert!(pruned_cfg.local_videos.is_empty());
+        let reloaded = load_config_checked(&env.config_path()).expect("pruned config saved");
+        assert!(reloaded.local_videos.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

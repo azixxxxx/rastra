@@ -247,6 +247,7 @@ impl StudioPreviewEngine {
 
         match pres.upload_image(HERO_IMAGE_SLOT, &hero_rgba, w, h) {
             Ok(()) => {
+                self.uploaded_hero = None;
                 state.hero_image_id = HERO_IMAGE_SLOT;
                 let luma = sample_luma_8x8(&hero_rgba, w, h);
                 let bl = sample_bottom_left_luma(&hero_rgba, w, h);
@@ -339,6 +340,9 @@ impl StudioPreviewEngine {
                 )
             }
             ResolvedPreviewSource::UploadedSlot(slot) => {
+                if slot != HERO_IMAGE_SLOT {
+                    self.uploaded_hero = None;
+                }
                 let fx_src_opt = if fx_active {
                     Some(self.fx_shader_src.as_str())
                 } else {
@@ -437,6 +441,7 @@ impl StudioPreviewEngine {
         if let Some(it) = item
             && it.thumb_image_id >= 2
         {
+            self.uploaded_hero = None;
             return ResolvedPreviewSource::UploadedSlot(it.thumb_image_id);
         }
 
@@ -632,7 +637,12 @@ pub(crate) fn bake_shader_thumb_file(
     }
     let parent = dest.parent()?;
     fs::create_dir_all(parent).ok()?;
-    let tmp = parent.join(format!("{shader_id}.{}.tmp.png", std::process::id()));
+    let safe_stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shader");
+    let tmp = parent.join(format!("{safe_stem}.{}.tmp.png", std::process::id()));
     let tmp_str = tmp.to_string_lossy();
     let ok = if has_cap(host.host_caps(), BP_CAP_OFFSCREEN_GPU) {
         if let Ok(payload) = compile_library_shader_for_os(shader_id, os_shader_tag, 1.0) {
@@ -665,6 +675,7 @@ pub(crate) fn bake_shader_thumb_file(
 
 struct BakerShared {
     queue: VecDeque<(AssetId, String)>,
+    queued: HashSet<AssetId>,
     shutdown: bool,
 }
 
@@ -685,7 +696,6 @@ pub(crate) struct ShaderThumbBaker {
     shared: Arc<(Mutex<BakerShared>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
     rx: Receiver<(AssetId, PathBuf)>,
-    queued: HashSet<AssetId>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -694,6 +704,7 @@ impl ShaderThumbBaker {
         let shared = Arc::new((
             Mutex::new(BakerShared {
                 queue: VecDeque::new(),
+                queued: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -723,7 +734,6 @@ impl ShaderThumbBaker {
             shared,
             done,
             rx,
-            queued: HashSet::new(),
             handle,
         }
     }
@@ -734,20 +744,20 @@ impl ShaderThumbBaker {
 
     /// Queue missing visible built-in shaders for lazy background GPU thumbnail rendering.
     pub(crate) fn enqueue(&mut self, items: &[(AssetId, String)]) {
-        let mut to_push = Vec::new();
-        for (aid, sid) in items {
-            if self.queued.insert(*aid) {
-                to_push.push((*aid, sid.clone()));
-            }
-        }
-        if to_push.is_empty() {
+        if items.is_empty() {
             return;
         }
         if let Ok(mut st) = self.shared.0.lock() {
-            for item in to_push {
-                st.queue.push_back(item);
+            let mut pushed = false;
+            for (aid, sid) in items {
+                if st.queued.insert(*aid) {
+                    st.queue.push_back((*aid, sid.clone()));
+                    pushed = true;
+                }
             }
-            self.shared.1.notify_all();
+            if pushed {
+                self.shared.1.notify_all();
+            }
         }
     }
 
@@ -829,5 +839,161 @@ fn baker_loop(
         {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_host::MockHost;
+    use bp_ui::state::{ItemSource, LibraryItem};
+
+    #[test]
+    fn studio_preview_clears_uploaded_hero_on_non_slot1_sources_and_recovers() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_W, STUDIO_PREVIEW_H, 1.0)
+            .expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: std::env::temp_dir().to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+
+        let img_a_id: AssetId = 101;
+        let thumb_b_id: AssetId = 102;
+        let shader_c_id: AssetId = 103;
+
+        // Upload a resident thumbnail into slot 2 for thumb_b_id.
+        let tile = artwork::synth_library_tile(3, 128, 72);
+        pres.upload_image(2, &tile, 128, 72).expect("upload slot 2");
+
+        state.items = vec![
+            LibraryItem {
+                id: img_a_id,
+                title: "IMG A".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                width: 640,
+                height: 360,
+                tags: Vec::new(),
+                category: None,
+                luma: Some(0.5),
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+            LibraryItem {
+                id: thumb_b_id,
+                title: "THUMB B".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                width: 640,
+                height: 360,
+                tags: Vec::new(),
+                category: None,
+                luma: Some(0.5),
+                colors: Vec::new(),
+                thumb_image_id: 2,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+            LibraryItem {
+                id: shader_c_id,
+                title: "SHADER C".into(),
+                kind: ItemKind::Shader,
+                source: ItemSource::BuiltinShader,
+                width: 0,
+                height: 0,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+        ];
+
+        let mut sources = HashMap::new();
+        sources.insert(
+            img_a_id,
+            LibrarySource {
+                target: String::new(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                fallback_variant: 1,
+            },
+        );
+        sources.insert(
+            thumb_b_id,
+            LibrarySource {
+                target: String::new(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                fallback_variant: 2,
+            },
+        );
+        sources.insert(
+            shader_c_id,
+            LibrarySource {
+                target: "shader:blueprint_iso_grid".into(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                fallback_variant: 3,
+            },
+        );
+
+        // 1. Render img_a -> populates slot 1 & uploaded_hero.
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(img_a_id);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.0, true, &host, &env);
+        assert_eq!(engine.uploaded_hero.map(|(id, _, _)| id), Some(img_a_id));
+
+        // 2. Render thumb_b via slot 2 -> MUST clear uploaded_hero.
+        state.selected_idx = 1;
+        state.selected_asset_id = Some(thumb_b_id);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.1, true, &host, &env);
+        assert!(engine.uploaded_hero.is_none(), "thumb slot >= 2 must reset uploaded_hero");
+
+        // 3. Return to img_a -> re-uploads slot 1 cleanly without stale slot failure.
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(img_a_id);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.2, true, &host, &env);
+        assert_eq!(engine.uploaded_hero.map(|(id, _, _)| id), Some(img_a_id));
+
+        // 4. Render shader_c -> MUST clear uploaded_hero, then return to img_a cleanly.
+        state.selected_idx = 2;
+        state.selected_asset_id = Some(shader_c_id);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.3, true, &host, &env);
+        assert!(engine.uploaded_hero.is_none(), "shader source must reset uploaded_hero");
+
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(img_a_id);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.4, true, &host, &env);
+        assert_eq!(engine.uploaded_hero.map(|(id, _, _)| id), Some(img_a_id));
     }
 }
