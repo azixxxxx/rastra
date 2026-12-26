@@ -99,7 +99,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     for (id key in images) { id<MTLTexture> t = images[key]; bytes += (uint64_t)t.width * t.height * 4u; }
 }
 - (void)prepareAtlas:(float)sc {
-    uint32_t dim = sc >= 1.5f ? BP_UI_ATLAS_DIM_HIDPI : BP_UI_ATLAS_DIM; if (atlas && atlasDim == dim) return;
+    uint32_t dim = sc >= 1.5f ? BP_UI_ATLAS_DIM_HIDPI : BP_UI_ATLAS_DIM;
+    if (atlas && atlasDim == dim && !atlasResetPending) return;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:dim height:dim mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> fresh = [device newTextureWithDescriptor:td]; if (!fresh) return;
@@ -107,7 +108,7 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     rp.colorAttachments[0].texture = fresh; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp]; [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
-    atlas = fresh; atlasDim = dim; atlasX = atlasY = atlasRowH = 0; [glyphs removeAllObjects];
+    atlas = fresh; atlasDim = dim; atlasX = atlasY = atlasRowH = 0; atlasResetPending = NO; [glyphs removeAllObjects];
 }
 - (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n
                text:(const char *)text len:(uint32_t)tl scale:(float)sc drawable:(id<CAMetalDrawable>)drawable {
@@ -211,7 +212,10 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     CGFloat ascent = CTFontGetAscent(f), descent = CTFontGetDescent(f); double advance = bp_advance(f, cp);
     NSUInteger gw = ceilf(advance) + 4, gh = ceilf(ascent + descent) + 4; if (gw > atlasDim || gh > atlasDim) return nil;
     if (atlasX + gw > atlasDim) { atlasX = 0; atlasY += atlasRowH + 1; atlasRowH = 0; }
-    if (atlasY + gh > atlasDim) { fprintf(stderr, "rastra UI: glyph atlas full; skipping new glyphs\n"); return nil; }
+    if (atlasY + gh > atlasDim) {
+        if (!atlasResetPending) fprintf(stderr, "rastra UI: glyph atlas full; reset scheduled for next frame\n");
+        atlasResetPending = YES; return nil;
+    }
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray(); if (!cs) return nil;
     CGContextRef ctx = CGBitmapContextCreate(NULL, gw, gh, 8, gw, cs, (CGBitmapInfo)kCGImageAlphaNone); if (!ctx) { CGColorSpaceRelease(cs); return nil; }
     CGContextSetGrayFillColor(ctx, 1, 1); CGContextFillRect(ctx, CGRectMake(0, 0, gw, gh)); CGContextSetGrayFillColor(ctx, 0, 1);

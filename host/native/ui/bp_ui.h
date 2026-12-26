@@ -261,6 +261,9 @@ _Static_assert(sizeof(BpDraw) == 80, "BpDraw must be 80 bytes");
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
+#ifndef REL
+#define REL(x) do { if (x) { IUnknown_Release((IUnknown *)(x)); (x) = NULL; } } while (0)
+#endif
 typedef struct BpDwSystem BpDwSystem;
 typedef struct { ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; UINT w, h; } BpImage;
 typedef struct { uint32_t cp; uint16_t fid, px; int x, y, w, h; float ax, ay, adv; bool used; } BpGlyph;
@@ -275,7 +278,7 @@ struct BpUiPresenter {
     ID3D11VertexShader *ui_vs, *blur_vs; ID3D11PixelShader *ui_ps, *blur_ps;
     ID3D11Buffer *frame_cb, *draw_cb; ID3D11SamplerState *lin, *nearest;
     ID3D11RasterizerState *raster; ID3D11BlendState *blend;
-    BpImage images[BP_UI_MAX_IMAGES + 1u]; BpDwSystem dw; BpGlyph glyphs[BP_UI_GLYPH_SLOTS];
+    BpImage images[BP_UI_MAX_IMAGES + 1u]; BpDwSystem *dw; BpGlyph glyphs[BP_UI_GLYPH_SLOTS];
     BpUiEvent events[BP_UI_EV_SLOTS]; uint32_t ev_head, ev_count;
     char drops[BP_UI_MAX_DROP_PATHS][BP_UI_DROP_PATH_CAP]; uint32_t drop_count;
     HWND hwnd; HANDLE waitable; UINT_PTR resize_timer; UINT width, height, atlas_x, atlas_y, atlas_row, atlas_dim;
@@ -312,7 +315,7 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
     dispatch_semaphore_t inflight;
     NSMutableDictionary *images, *fonts, *glyphs; NSMutableArray *events, *drops;
     NSWindow *window; CAMetalLayer *layer; uint32_t width, height, atlasX, atlasY, atlasRowH, atlasDim;
-    float scale; uint64_t bytes; BOOL headless; void *preview;
+    float scale; uint64_t bytes; BOOL headless, atlasResetPending; void *preview;
 }
 - (BpUiErr)ensure:(uint32_t)w h:(uint32_t)h;
 - (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n

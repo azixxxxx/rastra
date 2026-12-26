@@ -157,10 +157,13 @@ uint32_t bp_ui_presenter_poll_events(BpUiPresenter *opaque, BpUiEvent *out, uint
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *opaque, char *out, uint32_t cap) {
     @autoreleasepool {
         BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p || !out || !cap) return 0;
-        NSString *s = p->drops.firstObject; if (!s) return 0;
-        const char *value = s.UTF8String; size_t len = strlen(value);
-        if (len >= cap) return 0;
-        memcpy(out, value, len + 1); [p->drops removeObjectAtIndex:0]; return (uint32_t)len;
+        while (p->drops.count) {
+            NSString *s = p->drops.firstObject; [p->drops removeObjectAtIndex:0];
+            const char *value = s.UTF8String; size_t len = strlen(value);
+            if (len < cap) { memcpy(out, value, len + 1); return (uint32_t)len; }
+            fprintf(stderr, "rastra UI: dropped path exceeds %u bytes; discarding\n", cap);
+        }
+        return 0;
     }
 }
 void bp_ui_presenter_window_size(BpUiPresenter *opaque, uint32_t *w, uint32_t *h, float *s) {

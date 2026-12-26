@@ -315,7 +315,12 @@ static inline bool bp_dw_rasterize_one(BpDwSystem *s, uint16_t id, uint32_t cp, 
     SelectObject(dc, old); DeleteObject(font); ReleaseDC(NULL, dc); return true;
 }
 static inline bool bp_dw_rasterize(BpDwSystem *s, uint16_t id, uint32_t cp, int px, BpDwGlyph *g, uint8_t *pixels) {
-    if (bp_dw_rasterize_one(s, id, cp, px, g, pixels)) return true;
+    if (bp_dw_rasterize_one(s, id, cp, px, g, pixels)) {
+        bool blank = cp == ' ' || cp == '\t' || cp == '?' || cp == 0x00A0u || cp == 0x200Bu || cp == 0x200Cu
+            || cp == 0x200Du || cp == 0x2060u || cp == 0x00ADu || cp == 0xFEFFu || (cp >= 0xFE00u && cp <= 0xFE0Fu)
+            || (cp >= 0xE0100u && cp <= 0xE01EFu);
+        if ((g->w || g->h || blank) && g->w >= 0 && g->h >= 0) return true;
+    }
     if (cp == '?') return false;
     return bp_dw_rasterize_one(s, id, '?', px, g, pixels) && (g->w > 0 && g->h > 0);
 }

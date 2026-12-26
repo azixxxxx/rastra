@@ -73,7 +73,7 @@ static BpGlyph *bp_glyph(BpUiPresenter *p, uint32_t cp, uint16_t fid, int px) {
         for (uint32_t n = 0; n < BP_UI_GLYPH_SLOTS; ++n) {
             BpGlyph *g = &p->glyphs[(h + n) & (BP_UI_GLYPH_SLOTS - 1u)];
             if (g->used && g->fid == fid && g->px == (uint16_t)px && g->cp == cp) return g; if (!g->used) {
-                BpDwGlyph r; if (!bp_dw_rasterize(&p->dw, fid, cp, px, &r, p->glyph_scratch)) return NULL;
+                BpDwGlyph r; if (!bp_dw_rasterize(p->dw, fid, cp, px, &r, p->glyph_scratch)) return NULL;
                 if (r.w > 1024 || r.h > 1024) return NULL;
                 if (p->atlas_x + (UINT)r.w > p->atlas_dim) { p->atlas_x = 0; p->atlas_y += p->atlas_row + 1u; p->atlas_row = 0; }
                 if (p->atlas_y + (UINT)r.h > p->atlas_dim) {
@@ -137,8 +137,8 @@ static BpUiErr bp_blur(BpUiPresenter *p) {
 static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uint32_t tl, float scale) {
     if (!text || c->text_off > tl || c->text_len > tl - c->text_off || c->font_id >= BP_FONT_COUNT || !(c->p0 > 0)) return BP_UI_ERR_INVALID_ARG;
     int px = (int)(c->p0 * scale + 0.5f); if (px < 1) px = 1; if (px > 254) px = 254;
-    float spacing = c->p1 * scale, line = bp_dw_line_height(&p->dw, c->font_id, c->p0) * scale;
-    float baseline = c->y * scale + bp_dw_ascent(&p->dw, c->font_id, c->p0) * scale;
+    float spacing = c->p1 * scale, line = bp_dw_line_height(p->dw, c->font_id, c->p0) * scale;
+    float baseline = c->y * scale + bp_dw_ascent(p->dw, c->font_id, c->p0) * scale;
     uint32_t end = c->text_off + c->text_len, line_start = c->text_off;
     while (line_start < end) {
         float width = 0; uint32_t scan = line_start;
@@ -166,7 +166,7 @@ static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uin
             }
             pen += g->adv + spacing;
         }
-        line_start = cursor < end ? cursor + 1 : cursor; baseline += line;
+        line_start = cursor; baseline += line;
     }
     return BP_UI_OK;
 }
@@ -255,10 +255,10 @@ void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t l
     if (!out_w || !out_h) return; *out_w = *out_h = 0; if (!p || font_id >= BP_FONT_COUNT || (!utf8 && len) || !(font_size > 0)) return;
     float maxw = 0, w = 0; uint32_t lines = 1; for (uint32_t off = 0; off < len;) {
         uint32_t pos = off, cp = bp_ui_utf8_decode(utf8, len, &pos); off = pos; if (cp == '\n') { if (w > maxw) maxw = w; w = 0; ++lines; }
-        else w += bp_dw_advance(&p->dw, font_id, cp, font_size * p->scale) / p->scale + letter_spacing;
+        else w += bp_dw_advance(p->dw, font_id, cp, font_size * p->scale) / p->scale + letter_spacing;
     }
     if (w > maxw) maxw = w;
-    *out_w = fmaxf(0, maxw - letter_spacing); *out_h = bp_dw_line_height(&p->dw, font_id, font_size) * (float)lines;
+    *out_w = fmaxf(0, maxw - letter_spacing); *out_h = bp_dw_line_height(p->dw, font_id, font_size) * (float)lines;
 }
 BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t cmd_count, const char *text_buf,
                                 uint32_t text_len, float scale) {
