@@ -1,10 +1,27 @@
 //! Zero-dependency procedural architectural artwork synthesizer for headless QA renders.
 //! Matches the tonal composition of `docs/design/01..04.jpg` without bundling copyrighted images.
 
+/// Maximum pixel count allowed in CPU artwork synthesis / LQIP downsampling (16 MP).
+const MAX_SYNTH_PIXELS: usize = 16_777_216;
+
+fn checked_rgba_len(w: u32, h: u32) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let px = (w as usize).checked_mul(h as usize)?;
+    if px > MAX_SYNTH_PIXELS {
+        return None;
+    }
+    px.checked_mul(4)
+}
+
 /// Generate dark brutalist concrete monolith with diagonal light shaft & subtle dot-matrix texture
 /// matching `docs/design/01-studio-twilight.jpg`.
 pub fn synth_twilight_concrete(w: u32, h: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let Some(len) = checked_rgba_len(w, h) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; len];
     for y in 0..h {
         let ny = y as f32 / h.max(1) as f32;
         for x in 0..w {
@@ -45,7 +62,10 @@ pub fn synth_twilight_concrete(w: u32, h: u32) -> Vec<u8> {
 /// Generate warm luminous limestone silk wave folds with subtle halftone micro-dots
 /// matching `docs/design/03-studio-limestone.jpg`.
 pub fn synth_limestone_silk(w: u32, h: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let Some(len) = checked_rgba_len(w, h) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; len];
     for y in 0..h {
         let ny = y as f32 / h.max(1) as f32;
         for x in 0..w {
@@ -78,7 +98,10 @@ pub fn synth_limestone_silk(w: u32, h: u32) -> Vec<u8> {
 
 /// Generate cool atmospheric blueprint wave matching `docs/design/04-displays-blueprint.jpg`.
 pub fn synth_blueprint_wave(w: u32, h: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let Some(len) = checked_rgba_len(w, h) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; len];
     for y in 0..h {
         let ny = y as f32 / h.max(1) as f32;
         for x in 0..w {
@@ -102,12 +125,15 @@ pub fn synth_blueprint_wave(w: u32, h: u32) -> Vec<u8> {
 
 /// Generate curated `480x270` architectural thumbnail variants for `LIBRARY` masonry grid.
 pub fn synth_library_tile(variant: usize, w: u32, h: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let Some(len) = checked_rgba_len(w, h) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; len];
     for y in 0..h {
         let ny = y as f32 / h.max(1) as f32;
         for x in 0..w {
             let nx = x as f32 / w.max(1) as f32;
-            let grain = hash2(x + variant as u32 * 97, y) * 0.03 - 0.015;
+            let grain = hash2(x.wrapping_add((variant as u32).wrapping_mul(97)), y) * 0.03 - 0.015;
             let (r, g, b) = match variant % 8 {
                 0 => {
                     // Desert sand dune
@@ -117,10 +143,12 @@ pub fn synth_library_tile(variant: usize, w: u32, h: u32) -> Vec<u8> {
                     (s * 240.0, s * 236.0, s * 224.0)
                 }
                 1 => {
-                    // Terracotta architectural arch (anti-aliased SDF edge)
+                    // Terracotta architectural arch (aspect-corrected, anti-aliased SDF edge)
+                    let aspect = h as f32 / w.max(1) as f32;
                     let dx = nx - 0.5;
-                    let r_dist = (dx * dx + (ny - 0.62) * (ny - 0.62)).sqrt() - 0.30;
-                    let box_d = (dx.abs() - 0.30).max(0.62 - ny);
+                    let dy = (ny - 0.62) * aspect;
+                    let r_dist = (dx * dx + dy * dy).sqrt() - 0.28;
+                    let box_d = (dx.abs() - 0.28).max(-dy);
                     let arch_d = r_dist.min(box_d);
                     let aa = 1.5 / w.max(1) as f32;
                     let t = (1.0 - (arch_d + aa) / (2.0 * aa)).clamp(0.0, 1.0);
@@ -202,7 +230,7 @@ pub fn downsample_lqip(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8
     if src.len() < expected {
         return Vec::new();
     }
-    let Some(out_len) = (dw as usize).checked_mul(dh as usize).and_then(|p| p.checked_mul(4)) else {
+    let Some(out_len) = checked_rgba_len(dw, dh) else {
         return Vec::new();
     };
     let mut out = vec![0u8; out_len];

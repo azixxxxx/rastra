@@ -140,7 +140,9 @@ typedef struct BpDwFactoryVtbl {
     ULONG (STDMETHODCALLTYPE *Release)(BpDwFactory *);                             // 2
     HRESULT (STDMETHODCALLTYPE *GetSystemFontCollection)(BpDwFactory *, BpDwFontCollection **, BOOL); // 3
     void *slot4_to_22[19];                                                         // 4..22
-    HRESULT (STDMETHODCALLTYPE *CreateGlyphRunAnalysis)(BpDwFactory *, const BpDwGlyphRun *, FLOAT, const BpDwMatrix *, BpDwRenderingMode, BpDwMeasuringMode, FLOAT, FLOAT, BpDwGlyphRunAnalysis **); // 23
+    HRESULT (STDMETHODCALLTYPE *CreateGlyphRunAnalysis)(
+        BpDwFactory *, const BpDwGlyphRun *, FLOAT, const BpDwMatrix *, BpDwRenderingMode,
+        BpDwMeasuringMode, FLOAT, FLOAT, BpDwGlyphRunAnalysis **); // 23
 } BpDwFactoryVtbl;
 struct BpDwFactory { const BpDwFactoryVtbl *lpVtbl; };
 
@@ -213,7 +215,8 @@ static inline bool bp_dw_resolve_glyph(BpDwSystem *s, uint16_t id, uint32_t cp, 
     BpDwFontFace *face = s->face[id];
     const BpDwFontMetrics *m = &s->metrics[id];
     if (!face || !m->designUnitsPerEm) return false;
-    UINT16 glyph = 0; UINT32 ucp = cp;
+    UINT16 glyph = 0;
+    UINT32 ucp = cp == '\t' ? ' ' : cp;
     if (FAILED(face->lpVtbl->GetGlyphIndices(face, &ucp, 1, &glyph))) return false;
     if (!glyph && cp != ' ' && cp != '\t') {
         if (s->symbol_face && s->symbol_metrics.designUnitsPerEm) {
@@ -313,7 +316,10 @@ static inline bool bp_dw_rasterize_one(BpDwSystem *s, uint16_t id, uint32_t cp, 
 }
 static inline bool bp_dw_rasterize(BpDwSystem *s, uint16_t id, uint32_t cp, int px, BpDwGlyph *g, uint8_t *pixels) {
     if (bp_dw_rasterize_one(s, id, cp, px, g, pixels)) {
-        if ((g->w || g->h || cp == ' ' || cp == '\t' || cp == '?') && g->w >= 0 && g->h >= 0) return true;
+        bool blank = cp == ' ' || cp == '\t' || cp == '?' || cp == 0x00A0u || cp == 0x200Bu || cp == 0x200Cu
+            || cp == 0x200Du || cp == 0x2060u || cp == 0x00ADu || cp == 0xFEFFu || (cp >= 0xFE00u && cp <= 0xFE0Fu)
+            || (cp >= 0xE0100u && cp <= 0xE01EFu);
+        if ((g->w || g->h || blank) && g->w >= 0 && g->h >= 0) return true;
     }
     if (cp == '?') return false;
     return bp_dw_rasterize_one(s, id, '?', px, g, pixels) && (g->w > 0 && g->h > 0);

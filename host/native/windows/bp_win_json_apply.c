@@ -1,0 +1,134 @@
+#include "bp_win_private.h"
+#include "bp_win_util.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested);
+
+static bool bp_json_web_target(const char *target) {
+    size_t n = strlen(target);
+    return (n >= 5 && !_stricmp(target + n - 5, ".html")) ||
+        (n >= 4 && !_stricmp(target + n - 4, ".htm")) ||
+        !_strnicmp(target, "https://", 8) || !_strnicmp(target, "http://", 7);
+}
+
+static void bp_free_inputs(BpWinDaemon *cfg) {
+    free(cfg->shader_source); cfg->shader_source = NULL;
+    free(cfg->params); cfg->params = NULL;
+    free(cfg->fx_source); cfg->fx_source = NULL;
+    free(cfg->fx_params); cfg->fx_params = NULL;
+}
+
+static bool bp_optional_bool(const char *json, const char *key, bool *out) {
+    return !bp_json_value(json, key) || bp_json_bool(json, key, out);
+}
+
+static BpErr bp_parse_apply(const char *json, BpWinDaemon *cfg, char mode[16]) {
+    char scale[16] = "fill";
+    bp_win_copy_cstr(cfg->target_display, sizeof(cfg->target_display), "all");
+    cfg->muted = cfg->pause_fs = cfg->pause_bat = true;
+    if (!bp_json_string(json, "target", cfg->active_target, sizeof(cfg->active_target)) ||
+        !cfg->active_target[0] ||
+        (bp_json_value(json, "display") &&
+         (!bp_json_string(json, "display", cfg->target_display, 128) || !cfg->target_display[0])) ||
+        (bp_json_value(json, "mode") && (!bp_json_string(json, "mode", mode, 16) || !mode[0])) ||
+        (bp_json_value(json, "scale") && !bp_json_string(json, "scale", scale, sizeof(scale))) ||
+        !bp_optional_bool(json, "muted", &cfg->muted) ||
+        !bp_optional_bool(json, "pause_fs", &cfg->pause_fs) ||
+        !bp_optional_bool(json, "pause_bat", &cfg->pause_bat) ||
+        !bp_win_json_uint_token(bp_json_value(json, "fps")) ||
+        !bp_win_json_uint_token(bp_json_value(json, "volume"))) {
+        return BP_ERR_INVALID_ARG;
+    }
+    if (!_stricmp(scale, "fill")) cfg->scale_mode = BP_SCALE_FILL;
+    else if (!_stricmp(scale, "fit")) cfg->scale_mode = BP_SCALE_FIT;
+    else if (!_stricmp(scale, "stretch")) cfg->scale_mode = BP_SCALE_STRETCH;
+    else return BP_ERR_INVALID_ARG;
+    int64_t fps = bp_json_int(json, "fps", 60), vol = bp_json_int(json, "volume", 50);
+    if (fps < 15 || fps > 120 || vol < 0 || vol > 100) return BP_ERR_INVALID_ARG;
+    cfg->fps_limit = (int32_t)fps;
+    cfg->volume = (int32_t)vol;
+    cfg->render_scale = 0.75f;
+    const char *rs = bp_json_value(json, "render_scale");
+    if (rs) {
+        char *end = NULL;
+        cfg->render_scale = strtof(rs, &end);
+        if (end == rs || !isfinite(cfg->render_scale) ||
+            cfg->render_scale < 0.5f || cfg->render_scale > 1.0f) {
+            return BP_ERR_INVALID_ARG;
+        }
+        while (isspace((unsigned char)*end)) end++;
+        if (*end != ',' && *end != '}') return BP_ERR_INVALID_ARG;
+    }
+    BpErr err = bp_win_json_policy(cfg, json, true);
+    if (err != BP_OK) return err;
+    bool found = false, invalid = false, has_fx = false;
+    cfg->params = bp_json_bytes(json, &cfg->params_len, &found, &invalid);
+    err = bp_win_json_fx_fields(json, NULL, 0, &cfg->fx_source, &cfg->fx_len,
+        &cfg->fx_params, &cfg->fx_params_len, &has_fx);
+    if (err != BP_OK) return err;
+    if (invalid || (has_fx && !cfg->fx_len) || (bp_json_value(json, "fx_hlsl") && !cfg->fx_len)) {
+        return BP_ERR_INVALID_ARG;
+    }
+    const char *key = bp_json_value(json, "hlsl") ? "hlsl" : "msl";
+    if (bp_json_value(json, key)) {
+        char *src = (char *)malloc(BP_IPC_MAX_FRAME_BYTES);
+        if (!src) return BP_ERR_INTERNAL;
+        bool valid = bp_json_string(json, key, src, BP_IPC_MAX_FRAME_BYTES) && src[0];
+        if (valid) cfg->shader_source = _strdup(src);
+        free(src);
+        if (!valid) return BP_ERR_INVALID_ARG;
+        if (!cfg->shader_source) return BP_ERR_INTERNAL;
+        cfg->shader_len = strlen(cfg->shader_source);
+    }
+    bool web = !cfg->shader_len && bp_json_web_target(cfg->active_target);
+    if (web && cfg->params_len) return BP_ERR_INVALID_ARG;
+    if (bp_json_value(json, "params")) {
+        size_t len = 0;
+        char *obj = bp_json_raw_object(json, "params", &len);
+        if (!obj) return BP_ERR_INVALID_ARG;
+        if (web) { cfg->params = (uint8_t *)obj; cfg->params_len = len; }
+        else free(obj);
+    }
+    return BP_OK;
+}
+
+BpErr bp_win_json_apply(BpWinDaemon *daemon, const char *json) {
+    BpWinDaemon cfg = {0};
+    cfg.transition = daemon->transition;
+    cfg.tray_enabled = daemon->tray_enabled;
+    char mode[16] = "";
+    BpErr err = bp_parse_apply(json, &cfg, mode);
+    uint64_t started = bp_win_now_us();
+    if (err == BP_OK) err = bp_win_apply_candidate(daemon, &cfg, mode);
+    if (err == BP_OK) {
+        bp_free_inputs(daemon);
+        daemon->shader_source = cfg.shader_source;
+        daemon->shader_len = cfg.shader_len;
+        cfg.shader_source = NULL;
+        daemon->params = cfg.params;
+        daemon->params_len = cfg.params_len;
+        cfg.params = NULL;
+        daemon->fx_source = cfg.fx_source;
+        daemon->fx_len = cfg.fx_len;
+        cfg.fx_source = NULL;
+        daemon->fx_params = cfg.fx_params;
+        daemon->fx_params_len = cfg.fx_params_len;
+        cfg.fx_params = NULL;
+        bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), cfg.active_target);
+        bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), cfg.target_display);
+        daemon->scale_mode = cfg.scale_mode;
+        daemon->fps_limit = cfg.fps_limit;
+        daemon->volume = cfg.volume;
+        daemon->render_scale = cfg.render_scale;
+        daemon->muted = cfg.muted;
+        daemon->pause_fs = cfg.pause_fs;
+        daemon->pause_bat = cfg.pause_bat;
+        daemon->last_switch_ms = (uint32_t)((bp_win_now_us() - started) / 1000u);
+        bp_win_daemon_refresh_pause(daemon);
+    }
+    bp_free_inputs(&cfg);
+    return err;
+}

@@ -92,7 +92,9 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct U { float progress; uint kind; float width; float height; };\n"
         "vertex float4 tr_vs(uint i[[vertex_id]]){float2 p=float2(float((i<<1u)&2u),float(i&2u));return float4(p*2.0-1.0,0,1);}\n"
-        "constant uint BP_BAYER8[64]={0,48,12,60,3,51,15,63,32,16,44,28,35,19,47,31,8,56,4,52,11,59,7,55,40,24,36,20,43,27,39,23,2,50,14,62,1,49,13,61,34,18,46,30,33,17,45,29,10,58,6,54,9,57,5,53,42,26,38,22,41,25,37,21};\n"
+        "constant uint BP_BAYER8[64] = {\n"
+        "  0,48,12,60,3,51,15,63,32,16,44,28,35,19,47,31,8,56,4,52,11,59,7,55,40,24,36,20,43,27,39,23,\n"
+        "  2,50,14,62,1,49,13,61,34,18,46,30,33,17,45,29,10,58,6,54,9,57,5,53,42,26,38,22,41,25,37,21};\n"
         "fragment float4 tr_fs(float4 pos[[position]],constant U &u[[buffer(0)]],texture2d<float> old[[texture(0)]],sampler sm[[sampler(0)]]){\n"
         "float2 uv=float2(pos.x/u.width,pos.y/u.height); float p=clamp(u.progress,0.0,1.0); float d=0.0;\n"
         "if(p>=1.0){return float4(0.0);} if(p<=0.0){return float4(old.sample(sm,uv).rgb,1.0);}\n"
@@ -126,7 +128,9 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     return bp_mac_metal_snapshot(state.metalRenderer, window.bpDisplayId, target.oldTexture) == BP_OK;
 }
 - (BOOL)captureImage:(BpDaemonState *)state window:(BpWallpaperWindow *)window target:(BpTransitionTarget *)target {
-    if (!state.mediaRenderer || state.mediaRenderer.kind != BP_MODE_IMAGE || state.fxState) return NO;
+    if (!state.mediaRenderer || state.mediaRenderer.kind != BP_MODE_IMAGE || bp_mac_fx_is_active(state.fxState)) {
+        return NO;
+    }
     for (BpMediaTarget *media in state.mediaRenderer.targets) {
         if (![media.displayId isEqualToString:window.bpDisplayId] || !media.imageLayer.contents) continue;
         CGImageRef image = (__bridge CGImageRef)media.imageLayer.contents;
@@ -141,8 +145,11 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
             : CGRectMake(((CGFloat)width - iw * scale) * 0.5, ((CGFloat)height - ih * scale) * 0.5, iw * scale, ih * scale);
         if (!target.oldTexture || target.oldTexture.width != width || target.oldTexture.height != height
             || [target.oldTexture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
-            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
-            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; desc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                width:width height:height mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
             target.oldTexture = [self.device newTextureWithDescriptor:desc];
             if (!target.oldTexture) return NO;
         }
@@ -178,8 +185,12 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
         os_unfair_lock_unlock(&target->_textureLock);
         if (busy) continue;
         CGFloat scale = window.screen ? window.screen.backingScaleFactor : 1.0;
-        target.width = (NSUInteger)fmin(1920.0, fmax(1.0, round(window.frame.size.width * scale)));
-        target.height = (NSUInteger)fmin(1080.0, fmax(1.0, round(window.frame.size.height * scale)));
+        CGFloat pw = fmax(1.0, window.frame.size.width * scale);
+        CGFloat ph = fmax(1.0, window.frame.size.height * scale);
+        CGFloat clampScale = fmin(1.0, fmin(1920.0 / pw, 1080.0 / ph));
+        target.width = (NSUInteger)fmin(1920.0, fmax(1.0, round(pw * clampScale)));
+        target.height = (NSUInteger)fmin(1080.0, fmax(1.0, round(ph * clampScale)));
+        target.layer.contentsScale = scale;
         target.layer.frame = window.contentView.bounds;
         target.layer.drawableSize = CGSizeMake(target.width, target.height);
         target.layer.hidden = YES; target.displayed = NO;
@@ -203,14 +214,21 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     }
     if (!live.count) { [self finish]; return; }
     uint64_t generation = self.generation;
-    if (self.flywheelMs) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (uint64_t)self.flywheelMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (!self.running || self.generation != generation) return;
+    void (^armTimer)(void) = ^{
         self.startNs = bp_mac_monotonic_ns();
-        if (!self.link) self.link = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 target:self selector:@selector(step:) userInfo:nil repeats:YES];
-    });
-    else {
-        self.startNs = bp_mac_monotonic_ns();
-        if (!self.link) self.link = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 target:self selector:@selector(step:) userInfo:nil repeats:YES];
+        if (!self.link) {
+            NSTimer *tm = [NSTimer timerWithTimeInterval:1.0 / 60.0 target:self selector:@selector(step:) userInfo:nil repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
+            self.link = tm;
+        }
+    };
+    if (self.flywheelMs) {
+        dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (uint64_t)self.flywheelMs * NSEC_PER_MSEC);
+        dispatch_after(when, dispatch_get_main_queue(), ^{
+            if (self.running && self.generation == generation) armTimer();
+        });
+    } else {
+        armTimer();
     }
 }
 - (void)raiseWindows:(NSArray<BpWallpaperWindow *> *)windows {
@@ -227,35 +245,26 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     target.textureUsers += 1;
     os_unfair_lock_unlock(&target->_textureLock);
     id<CAMetalDrawable> drawable = [target.layer nextDrawable];
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     id<MTLCommandBuffer> cmd = drawable ? [target.queue commandBuffer] : nil;
-    if (!drawable || !cmd) {
-        if (out_retry) *out_retry = YES;
-        [target releaseTextureUser];
-        return NO;
-    }
-    id<MTLRenderCommandEncoder> enc = nil;
-    if (cmd) {
-        rpd.colorAttachments[0].texture = drawable.texture; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0); rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    }
-    if (!enc) {
-        [target releaseTextureUser];
-        return NO;
-    }
+    if (!drawable || !cmd) { if (out_retry) *out_retry = YES; [target releaseTextureUser]; return NO; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { [target releaseTextureUser]; return NO; }
     BpTransitionUniform uniform = { progress, self.kind, (float)drawable.texture.width, (float)drawable.texture.height };
-    [enc setRenderPipelineState:self.pso]; [enc setFragmentBytes:&uniform length:sizeof(uniform) atIndex:0];
-    [enc setFragmentTexture:target.oldTexture atIndex:0]; [enc setFragmentSamplerState:self.sampler atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
-    [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
-        [target releaseTextureUser];
-    }];
-    [cmd presentDrawable:drawable]; [cmd commit];
-    if (wait) {
-        [cmd waitUntilCompleted];
-        if (cmd.status != MTLCommandBufferStatusCompleted) return NO;
-    }
+    [enc setRenderPipelineState:self.pso];
+    [enc setFragmentBytes:&uniform length:sizeof(uniform) atIndex:0];
+    [enc setFragmentTexture:target.oldTexture atIndex:0];
+    [enc setFragmentSamplerState:self.sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) { [target releaseTextureUser]; }];
+    [cmd presentDrawable:drawable];
+    [cmd commit];
+    if (wait) { [cmd waitUntilCompleted]; if (cmd.status != MTLCommandBufferStatusCompleted) return NO; }
     if (!target.displayed) { target.displayed = YES; target.layer.hidden = NO; }
     return YES;
 }

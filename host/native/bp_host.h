@@ -5,7 +5,10 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#define BP_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 extern "C" {
+#else
+#define BP_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
 // =============================================================================
@@ -94,9 +97,9 @@ typedef int32_t BpErr;
 #define BP_ERR_TIMEOUT        ((BpErr)-13)
 #define BP_ERR_INTEGRITY      ((BpErr)-14)
 
-_Static_assert(sizeof(BpErr) == 4, "BpErr must be 32-bit signed integer");
+BP_STATIC_ASSERT(sizeof(BpErr) == 4, "BpErr must be 32-bit signed integer");
 
-// Shared ABI v2 structs verified against host/abi_types.blood (@repr(C, nopad) @derive(abi.C)).
+// Shared ABI v3 structs verified against crates/bp-host/src/lib.rs.
 typedef struct BpMonitorInfo {
     int32_t index;
     int32_t x;
@@ -109,16 +112,16 @@ typedef struct BpMonitorInfo {
     char    display_id[128]; // macOS CGDisplay UUID (or "cg-<id>"); Win device path
 } BpMonitorInfo;
 
-_Static_assert(sizeof(BpMonitorInfo) == 284, "BpMonitorInfo must be 284 bytes with zero padding");
-_Static_assert(offsetof(BpMonitorInfo, index) == 0, "BpMonitorInfo.index offset");
-_Static_assert(offsetof(BpMonitorInfo, x) == 4, "BpMonitorInfo.x offset");
-_Static_assert(offsetof(BpMonitorInfo, y) == 8, "BpMonitorInfo.y offset");
-_Static_assert(offsetof(BpMonitorInfo, width) == 12, "BpMonitorInfo.width offset");
-_Static_assert(offsetof(BpMonitorInfo, height) == 16, "BpMonitorInfo.height offset");
-_Static_assert(offsetof(BpMonitorInfo, scale_milli) == 20, "BpMonitorInfo.scale_milli offset");
-_Static_assert(offsetof(BpMonitorInfo, is_primary) == 24, "BpMonitorInfo.is_primary offset");
-_Static_assert(offsetof(BpMonitorInfo, name) == 28, "BpMonitorInfo.name offset");
-_Static_assert(offsetof(BpMonitorInfo, display_id) == 156, "BpMonitorInfo.display_id offset");
+BP_STATIC_ASSERT(sizeof(BpMonitorInfo) == 284, "BpMonitorInfo must be 284 bytes with zero padding");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, index) == 0, "BpMonitorInfo.index offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, x) == 4, "BpMonitorInfo.x offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, y) == 8, "BpMonitorInfo.y offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, width) == 12, "BpMonitorInfo.width offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, height) == 16, "BpMonitorInfo.height offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, scale_milli) == 20, "BpMonitorInfo.scale_milli offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, is_primary) == 24, "BpMonitorInfo.is_primary offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, name) == 28, "BpMonitorInfo.name offset");
+BP_STATIC_ASSERT(offsetof(BpMonitorInfo, display_id) == 156, "BpMonitorInfo.display_id offset");
 
 typedef struct BpHostStatus {
     int64_t  pid;
@@ -130,14 +133,14 @@ typedef struct BpHostStatus {
     char     renderer[128];
 } BpHostStatus;
 
-_Static_assert(sizeof(BpHostStatus) == 160, "BpHostStatus must be 160 bytes with zero padding");
-_Static_assert(offsetof(BpHostStatus, pid) == 0, "BpHostStatus.pid offset");
-_Static_assert(offsetof(BpHostStatus, start_us) == 8, "BpHostStatus.start_us offset");
-_Static_assert(offsetof(BpHostStatus, abi_version) == 16, "BpHostStatus.abi_version offset");
-_Static_assert(offsetof(BpHostStatus, paused) == 20, "BpHostStatus.paused offset");
-_Static_assert(offsetof(BpHostStatus, render_scale) == 24, "BpHostStatus.render_scale offset");
-_Static_assert(offsetof(BpHostStatus, monitor_count) == 28, "BpHostStatus.monitor_count offset");
-_Static_assert(offsetof(BpHostStatus, renderer) == 32, "BpHostStatus.renderer offset");
+BP_STATIC_ASSERT(sizeof(BpHostStatus) == 160, "BpHostStatus must be 160 bytes with zero padding");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, pid) == 0, "BpHostStatus.pid offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, start_us) == 8, "BpHostStatus.start_us offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, abi_version) == 16, "BpHostStatus.abi_version offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, paused) == 20, "BpHostStatus.paused offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, render_scale) == 24, "BpHostStatus.render_scale offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, monitor_count) == 28, "BpHostStatus.monitor_count offset");
+BP_STATIC_ASSERT(offsetof(BpHostStatus, renderer) == 32, "BpHostStatus.renderer offset");
 
 // Maximum NDJSON IPC wire frame payload (1 MiB, excluding trailing '\n').
 #define BP_IPC_MAX_FRAME_BYTES (1024u * 1024u)
@@ -167,7 +170,9 @@ int32_t bp_host_is_on_battery(void);
 // [GUI-SAFE] Return 1 if OS Low Power / Energy Saver mode is enabled, else 0.
 int32_t bp_host_is_low_power_mode(void);
 
-// [GUI-SAFE] Write current executable path into out_buf. Returns byte length (>= 0) or BpErr (< 0).
+// [GUI-SAFE] Write NUL-terminated UTF-8 current executable path into out_buf.
+// Requires out_buf != NULL, out_cap >= 2, and out_cap <= INT_MAX; returns byte length
+// excluding NUL (>= 0), BP_ERR_TOO_LARGE if insufficient, or negative BpErr on failure.
 int32_t bp_host_current_exe_path(uint8_t *out_buf, size_t out_cap);
 
 // -----------------------------------------------------------------------------
@@ -291,19 +296,19 @@ typedef struct BpHttpHeader {
 } BpHttpHeader;
 
 typedef struct BpHttpResult {
-    int32_t  err_code;
+    BpErr    err_code;
     uint16_t http_status;
     uint32_t retry_after_sec;
     uint64_t bytes_written;
     char     sha256_hex[65];
 } BpHttpResult;
 
-_Static_assert(sizeof(BpHttpHeader) == 16, "BpHttpHeader must be 16 bytes");
-_Static_assert(sizeof(BpHttpResult) == 96, "BpHttpResult must be 96 bytes");
-_Static_assert(offsetof(BpHttpResult, http_status) == 4, "BpHttpResult.http_status offset");
-_Static_assert(offsetof(BpHttpResult, retry_after_sec) == 8, "BpHttpResult.retry_after_sec offset");
-_Static_assert(offsetof(BpHttpResult, bytes_written) == 16, "BpHttpResult.bytes_written offset");
-_Static_assert(offsetof(BpHttpResult, sha256_hex) == 24, "BpHttpResult.sha256_hex offset");
+BP_STATIC_ASSERT(sizeof(BpHttpHeader) == 16, "BpHttpHeader must be 16 bytes");
+BP_STATIC_ASSERT(sizeof(BpHttpResult) == 96, "BpHttpResult must be 96 bytes");
+BP_STATIC_ASSERT(offsetof(BpHttpResult, http_status) == 4, "BpHttpResult.http_status offset");
+BP_STATIC_ASSERT(offsetof(BpHttpResult, retry_after_sec) == 8, "BpHttpResult.retry_after_sec offset");
+BP_STATIC_ASSERT(offsetof(BpHttpResult, bytes_written) == 16, "BpHttpResult.bytes_written offset");
+BP_STATIC_ASSERT(offsetof(BpHttpResult, sha256_hex) == 24, "BpHttpResult.sha256_hex offset");
 
 // [GUI-SAFE] Additive ABI v3.1 download with allowlisted headers and HTTP metadata.
 // expected_sha256 is 64 hexadecimal characters or NULL. Header names are
@@ -313,7 +318,7 @@ _Static_assert(offsetof(BpHttpResult, sha256_hex) == 24, "BpHttpResult.sha256_he
 // are populated for received responses (including 401/403/404/429/5xx); retry_after_sec
 // accepts numeric seconds and clamps to 3600. bytes_written and sha256_hex are valid
 // only on BP_OK. Redirect policy, SSRF filters, atomic files and caps match the legacy API.
-int32_t bp_host_http_download_ex(
+BpErr bp_host_http_download_ex(
     const char *url,
     const char *dest_path,
     uint64_t max_bytes,

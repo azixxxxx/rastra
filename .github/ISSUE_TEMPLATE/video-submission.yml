@@ -1,0 +1,91 @@
+name: Community Video Submission
+description: Submit a CC0-1.0 or CC-BY-4.0 looping video for review and inclusion in Rastra's signed community catalog.
+labels: ["community-video", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Generate the local metadata and prefilled link with:
+
+        ```sh
+        rastra submit-video <path> --title "<TITLE>" --license <cc0-1.0|cc-by-4.0> [--author "<AUTHOR>"] [--tags "<CSV>"] [--out-dir "<DIR>"] [--json]
+        ```
+
+        **Privacy & metadata notice:** Do not attach or paste local file paths, usernames, emails, hostnames, or raw camera originals. Maintainers re-verify and strip container metadata and GPS tags (`ffmpeg -i in.mp4 -map_metadata -1 -c copy out.mp4`) before hosting or signing.
+
+  - type: input
+    id: video-title
+    attributes:
+      label: Video title
+      description: Short public title (up to 120 characters, no paths, addresses, or control characters).
+      placeholder: "Coastal Mist Loop"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: license
+    attributes:
+      label: License
+      description: Only permissive open licenses without ShareAlike or NonCommercial clauses are accepted.
+      options:
+        - cc0-1.0
+        - cc-by-4.0
+    validations:
+      required: true
+
+  - type: input
+    id: author
+    attributes:
+      label: Public author / attribution
+      description: Required for `cc-by-4.0`. Use a public alias distinct from local OS account or host names.
+      placeholder: "Studio One"
+    validations:
+      required: false
+
+  - type: input
+    id: tags
+    attributes:
+      label: Tags
+      description: Comma-separated public tags (up to 12 tags, 32 characters each).
+      placeholder: "nature, coastal, loop"
+    validations:
+      required: false
+
+  - type: input
+    id: video-url
+    attributes:
+      label: Direct video URL
+      description: Direct HTTPS download link to the exact video asset (`.mp4`, `.mov`, `.m4v`, `.webm`, or `.mkv`, max 256 MiB).
+      placeholder: "https://example.org/videos/coastal-mist.mp4"
+    validations:
+      required: true
+
+  - type: input
+    id: sha256
+    attributes:
+      label: SHA-256 digest
+      description: 64-character lowercase hex SHA-256 output from `rastra submit-video` for the exact file at the URL above.
+      placeholder: "0000000000000000000000000000000000000000000000000000000000000000"
+    validations:
+      required: true
+
+  - type: input
+    id: specs
+    attributes:
+      label: Resolution, duration, FPS, and container
+      description: Recommended seamless loop up to 60 seconds and 256 MiB.
+      placeholder: "1920x1080, 18s, 30 fps, mp4"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: rights-attestation
+    attributes:
+      label: Rights & safety attestation
+      options:
+        - label: I hold the rights to publish this video under the selected license (`cc0-1.0` or `cc-by-4.0`), and it contains no `CC-BY-NC`, `CC-BY-SA`, `CC-BY-ND`, or unconsented third-party material.
+          required: true
+        - label: I stripped personal metadata and GPS tags (or consent to maintainers stripping them with `ffmpeg -i in.mp4 -map_metadata -1 -c copy out.mp4` before signing and publication).
+          required: true
+        - label: This issue contains no local filesystem paths, OS usernames, email addresses, or hostnames.
+          required: true

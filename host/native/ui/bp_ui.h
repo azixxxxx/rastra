@@ -13,6 +13,7 @@ extern "C" {
 #define BP_UI_CLAY_ARENA_BYTES (252u * 1024u)
 #define BP_UI_MAX_IMAGES 128u
 #define BP_UI_ATLAS_DIM 1024u
+#define BP_UI_ATLAS_DIM_HIDPI 2048u
 #define BP_UI_BLUENOISE_DIM 64u
 #define BP_UI_MAX_CMDS 2048u
 #define BP_UI_MAX_TEXT_BYTES 32768u
@@ -236,7 +237,112 @@ typedef struct BpUiFrameOutput {
     uint32_t       arena_cap_bytes;
 } BpUiFrameOutput;
 
+_Static_assert(sizeof(BpUiStyle) == 72, "BpUiStyle must be 72 bytes");
+_Static_assert(sizeof(BpUiElemDesc) == 140, "BpUiElemDesc must be 140 bytes");
+_Static_assert(sizeof(BpUiTextDesc) == 48, "BpUiTextDesc must be 48 bytes");
+_Static_assert(sizeof(BpUiEvent) == 32, "BpUiEvent must be 32 bytes");
+_Static_assert(sizeof(BpUiFrameOutput) == 40, "BpUiFrameOutput must be 40 bytes");
+
 typedef struct BpUiPresenter BpUiPresenter;
+
+// Private native presenter state. Kept here solely to split window and GPU modules.
+typedef struct BpDraw {
+    float rect[4], ink[4], ink2[4], params[4]; uint32_t kind, flags, pad0, pad1;
+} BpDraw;
+_Static_assert(sizeof(BpDraw) == 80, "BpDraw must be 80 bytes");
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00u
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#ifndef REL
+#define REL(x) do { if (x) { IUnknown_Release((IUnknown *)(x)); (x) = NULL; } } while (0)
+#endif
+typedef struct BpDwSystem BpDwSystem;
+typedef struct { ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; UINT w, h; } BpImage;
+typedef struct { uint32_t cp; uint16_t fid, px; int x, y, w, h; float ax, ay, adv; bool used; } BpGlyph;
+#define BP_UI_GLYPH_SLOTS 4096u
+#define BP_UI_EV_SLOTS 256u
+struct BpUiPresenter {
+    ID3D11Device *dev; ID3D11DeviceContext *ctx; IDXGISwapChain2 *swap; ID3D11Texture2D *back;
+    ID3D11Texture2D *target, *ba, *bb;
+    ID3D11RenderTargetView *target_rt, *ba_rt, *bb_rt;
+    ID3D11ShaderResourceView *target_srv, *ba_srv, *bb_srv;
+    ID3D11Texture2D *noise, *atlas; ID3D11RenderTargetView *atlas_rt; ID3D11ShaderResourceView *noise_srv, *atlas_srv;
+    ID3D11VertexShader *ui_vs, *blur_vs; ID3D11PixelShader *ui_ps, *blur_ps;
+    ID3D11Buffer *frame_cb, *draw_cb; ID3D11SamplerState *lin, *nearest;
+    ID3D11RasterizerState *raster; ID3D11BlendState *blend;
+    BpImage images[BP_UI_MAX_IMAGES + 1u]; BpDwSystem *dw; BpGlyph glyphs[BP_UI_GLYPH_SLOTS];
+    BpUiEvent events[BP_UI_EV_SLOTS]; uint32_t ev_head, ev_count;
+    char drops[BP_UI_MAX_DROP_PATHS][BP_UI_DROP_PATH_CAP]; uint32_t drop_count;
+    HWND hwnd; HANDLE waitable; UINT_PTR resize_timer; UINT width, height, atlas_x, atlas_y, atlas_row, atlas_dim;
+    float scale; uint64_t bytes; bool headless, has_last_pos, fullscreen, cache_valid, in_timer_repaint;
+    WCHAR high_surrogate; int32_t last_x, last_y; RECT restore_rect; DWORD restore_style;
+    uint8_t glyph_scratch[256u * 256u];
+    BpUiCmd *cache_cmds; uint32_t cache_count; char *cache_text; uint32_t cache_text_len;
+    void *preview;
+};
+void bp_ui_win_destroy_gpu(BpUiPresenter *p);
+void bp_account(BpUiPresenter *p);
+BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h);
+void bp_push(BpUiPresenter *p, uint32_t type, uint32_t key, float x, float y, float dx, float dy);
+HRESULT bp_ui_win_back_resize(BpUiPresenter *p, UINT w, UINT h);
+bool bp_ui_win_recover_device(BpUiPresenter *p);
+BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p);
+BpUiErr bp_ui_win_reset_atlas(BpUiPresenter *p, UINT dim);
+BpUiErr bp_ui_win_cache_frame(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl);
+BpUiErr bp_ui_win_present_cached(BpUiPresenter *p);
+BpUiErr bp_ui_win_set_scale(BpUiPresenter *p, float scale);
+BpUiErr bp_hr(HRESULT hr);
+HRESULT bp_rt(BpUiPresenter *p, UINT w, UINT h, DXGI_FORMAT fmt, UINT bind,
+              ID3D11Texture2D **tex, ID3D11RenderTargetView **rtv, ID3D11ShaderResourceView **srv);
+BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl, float scale);
+#elif defined(__APPLE__) && defined(__OBJC__)
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+@class BpGlyphBox;
+@interface BpUiMetalPresenter : NSObject <NSWindowDelegate, NSDraggingDestination> {
+@public
+    id<MTLDevice> device; id<MTLCommandQueue> queue; id<MTLLibrary> library;
+    id<MTLRenderPipelineState> pso, blurPso; id<MTLSamplerState> lin, near;
+    id<MTLTexture> target, blurA, blurB, noise, atlas;
+    dispatch_semaphore_t inflight;
+    NSMutableDictionary *images, *fonts, *glyphs; NSMutableArray *events, *drops;
+    NSWindow *window; CAMetalLayer *layer; uint32_t width, height, atlasX, atlasY, atlasRowH, atlasDim;
+    float scale; uint64_t bytes; BOOL headless, atlasResetPending; void *preview;
+}
+- (BpUiErr)ensure:(uint32_t)w h:(uint32_t)h;
+- (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n
+               text:(const char *)text len:(uint32_t)tl scale:(float)sc drawable:(id<CAMetalDrawable>)drawable;
+- (void)push:(uint32_t)type key:(uint32_t)key x:(float)x y:(float)y dx:(float)dx dy:(float)dy;
+- (BpGlyphBox *)glyph:(uint32_t)cp font:(uint16_t)fid size:(float)fs sc:(float)sc cmd:(id<MTLCommandBuffer>)cmd;
+- (void)recalcBytes;
+- (void)prepareAtlas:(float)sc;
+- (void)blur:(id<MTLCommandBuffer>)cmd from:(id<MTLTexture>)source;
+@end
+@interface BpUiMetalPresenter (WindowEvents)
+- (void)windowDidResize:(NSNotification *)n;
+- (void)windowDidChangeBackingProperties:(NSNotification *)n;
+- (BOOL)windowShouldClose:(NSWindow *)w;
+- (void)keyDown:(NSEvent *)e;
+- (void)mouseMoved:(NSEvent *)e;
+- (void)mouseDragged:(NSEvent *)e;
+- (void)mouseDown:(NSEvent *)e;
+- (void)mouseUp:(NSEvent *)e;
+- (void)scrollWheel:(NSEvent *)e;
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s;
+- (void)draggingExited:(id<NSDraggingInfo>)s;
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)s;
+@end
+BpUiMetalPresenter *bp_ui_metal_create(uint32_t w, uint32_t h, float sc, BOOL headless);
+#endif
 
 // Callback used by bp_ui_clay.c to measure text via CoreText / DirectWrite / fallback.
 typedef void (*BpUiMeasureTextFn)(
@@ -269,6 +375,7 @@ void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_
 bool bp_ui_clay_pointer_over(uint32_t id_hash);
 uint32_t bp_ui_clay_hash_id(const char *id, uint32_t len, uint32_t index);
 void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out);
+void bp_ui_clay_abort_frame(void);
 
 // -----------------------------------------------------------------------------
 // Native GPU Presenter (bp_ui_metal.m on macOS, bp_ui_d3d11.c on Windows 11)
@@ -334,6 +441,26 @@ BpUiErr bp_ui_presenter_render_preview(
     float *out_luma
 );
 #endif
+
+// Cross-platform [GUI-MAIN-THREAD]: Zero-readback two-pass Studio WYSIWYG preview into slot 1.
+// Pass 1 renders `shader_src` (if non-NULL) OR samples `source_image_id` (`1..BP_UI_MAX_IMAGES`).
+// Pass 2 runs `fx_src` (if non-NULL) with 256B/64B `fx_params` into slot-1 `preview_tex`.
+BpUiErr bp_ui_presenter_render_preview_ex(
+    BpUiPresenter *p,
+    const char    *shader_src,
+    size_t         shader_len,
+    const uint8_t *params,
+    size_t         params_len,
+    uint32_t       source_image_id,
+    const char    *fx_src,
+    size_t         fx_len,
+    const uint8_t *fx_params,
+    size_t         fx_params_len,
+    uint32_t       width,
+    uint32_t       height,
+    float          time_sec,
+    float         *out_luma
+);
 
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap);
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p, char *out_buf, uint32_t cap);

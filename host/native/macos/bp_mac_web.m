@@ -58,7 +58,7 @@ static NSString *bp_web_pause_script(bool paused) {
         @"(function(){window.__BP_PAUSED__=%@;window.__RASTRA_PAUSED__=%@;window.__BLOODPAPER_PAUSED__=%@;"
         "var l=window.wallpaperPropertyListener;"
         "if(l&&typeof l.setPaused==='function')l.setPaused(%@);})();",
-        flag, flag, flag];
+        flag, flag, flag, flag];
 }
 
 static NSInteger bp_web_eff_port(NSURL *url) {
@@ -100,13 +100,17 @@ static NSInteger bp_web_eff_port(NSURL *url) {
  forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
     (void)web; (void)configuration; (void)action; (void)features; return nil;
 }
-- (void)webView:(WKWebView *)web runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))handler {
+- (void)webView:(WKWebView *)web runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))handler {
     (void)web; (void)message; (void)frame; handler();
 }
-- (void)webView:(WKWebView *)web runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))handler {
+- (void)webView:(WKWebView *)web runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))handler {
     (void)web; (void)message; (void)frame; handler(NO);
 }
-- (void)webView:(WKWebView *)web runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)text initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *))handler {
+- (void)webView:(WKWebView *)web runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)text initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSString *))handler {
     (void)web; (void)prompt; (void)text; (void)frame; handler(nil);
 }
 @end
@@ -175,7 +179,21 @@ BpMediaRenderer *bp_mac_web_attach(NSArray<BpWallpaperWindow *> *windows, NSStri
 void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props) {
     if (!renderer || renderer.kind != BP_MODE_WEB || !bp_web_props_ok(props)) return;
     NSString *js = bp_web_props_script(props);
-    for (BpMediaTarget *t in renderer.targets) if (t.webView) [t.webView evaluateJavaScript:js completionHandler:nil];
+    Class scriptClass = NSClassFromString(@"WKUserScript");
+    for (BpMediaTarget *t in renderer.targets) {
+        if (!t.webView) continue;
+        WKUserContentController *ucc = t.webView.configuration.userContentController;
+        if (ucc && scriptClass) {
+            [ucc removeAllUserScripts];
+            WKUserScript *s0 = [[scriptClass alloc] initWithSource:js
+                injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+            WKUserScript *s1 = [[scriptClass alloc] initWithSource:js
+                injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES];
+            if (s0) [ucc addUserScript:s0];
+            if (s1) [ucc addUserScript:s1];
+        }
+        [t.webView evaluateJavaScript:js completionHandler:nil];
+    }
 }
 
 void bp_mac_web_teardown_target(BpMediaTarget *target) {

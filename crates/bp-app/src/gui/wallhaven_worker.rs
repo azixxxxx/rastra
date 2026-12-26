@@ -1,8 +1,10 @@
-//! Non-blocking background Wallhaven live search worker (`ADR-0009 §2, §4`).
+//! Non-blocking background Wallhaven live search worker (`ADR-0009 §2, §4`, `ADR-0010 D6`).
 //!
-//! Enforces `350 ms` debounce + generation cancellation via `wallhaven::Edits`,
-//! polite rate limits (`>= 1500 ms` spacing, `<= 45 req/min`), progressive `/api/v1/w/{id}`
-//! tag verification, `Redirect NEVER`, and `X-API-Key` host-pinned ONLY to `wallhaven.cc`.
+//! Instant native-style search: a single `/api/v1/search` request per page with natural
+//! multi-word `q=` pass-through (plus a non-blocking RU->EN helper), **zero** `/w/{id}` proof
+//! calls by default, and an explicit opt-in `exact_tags` toggle. Enforces `350 ms` debounce,
+//! generation cancellation via `wallhaven::Edits`, `Redirect NEVER`, and `X-API-Key` host-pinned
+//! ONLY to `wallhaven.cc`.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,19 +12,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bp_catalog::connectors::byok::ByokItem;
-use bp_catalog::connectors::wallhaven::{Category, Client, Edits, Job, Purity, Search, Sorting};
+use bp_catalog::connectors::wallhaven::{
+    Category, Client, Edits, Job, Purity, Search, Sorting, WallhavenCard,
+};
+use bp_catalog::search::Resolution;
+use bp_catalog::CatalogError;
 use bp_host::LiveHost;
 
 use crate::catalog_runtime::HostHttpFetcher;
 
 /// Timeout per Wallhaven API JSON request (`12s`).
 const WALLHAVEN_TIMEOUT_MS: u32 = 12_000;
-/// Maximum cards verified per search page on the background worker.
-const MAX_VERIFIED_CARDS_PER_PAGE: usize = 24;
+/// Maximum cards admitted per search page on the background worker.
+const MAX_CARDS_PER_PAGE: usize = 24;
 /// Maximum grace wait during `Drop` so window exit never stalls.
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
 
-/// One verified Wallhaven result card admitted by `Client::verify`.
+/// One verified Wallhaven result card carrying real server metadata.
 #[derive(Clone, Debug)]
 pub struct VerifiedWallhavenCard {
     pub item: ByokItem,
@@ -35,6 +41,7 @@ pub struct VerifiedWallhavenCard {
 #[derive(Clone, Debug)]
 pub struct WallhavenUpdate {
     pub generation: u64,
+    pub raw_query: String,
     pub items: Vec<VerifiedWallhavenCard>,
     pub status: String,
     pub done: bool,
@@ -42,6 +49,7 @@ pub struct WallhavenUpdate {
 
 struct PendingSearch {
     generation: u64,
+    raw_query: String,
     search: Search,
     job: Job,
 }
@@ -67,8 +75,10 @@ pub struct WallhavenWorker {
     edits: Edits,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    tx: Sender<WallhavenUpdate>,
     rx: Receiver<WallhavenUpdate>,
     generation: u64,
+    exact_tags: bool,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -86,11 +96,12 @@ impl WallhavenWorker {
         let (tx, rx) = mpsc::channel::<WallhavenUpdate>();
         let shared_bg = Arc::clone(&shared);
         let done_bg = Arc::clone(&done);
+        let tx_bg = tx.clone();
         let handle = match thread::Builder::new()
             .name("rastra-wallhaven-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(shared_bg, tx, api_key);
+                worker_loop(shared_bg, tx_bg, api_key);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -106,10 +117,18 @@ impl WallhavenWorker {
             edits,
             shared,
             done,
+            tx,
             rx,
             generation: 0,
+            exact_tags: false,
             handle,
         }
+    }
+
+    /// Explicit opt-in strict `/w/{id}` tag proof toggle (default OFF = instant search).
+    #[allow(dead_code)]
+    pub fn set_exact_tags(&mut self, on: bool) {
+        self.exact_tags = on;
     }
 
     /// Cancel any in-flight or debounced search immediately.
@@ -122,28 +141,57 @@ impl WallhavenWorker {
         self.generation
     }
 
-    /// Schedule a new debounced Wallhaven search (`350 ms` debounce, cancels previous generation).
-    pub fn schedule(&mut self, query: &str, category: Category) -> u64 {
+    /// Schedule a specific page carrying both the filter-augmented query and the raw user query.
+    pub fn schedule_with_raw(
+        &mut self,
+        query: &str,
+        raw_query: &str,
+        category: Category,
+        page: u16,
+    ) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
-        let mut search = Search::new(query, 1);
+        let mut search = Search::new(query, page.max(1));
         search.category = category;
         search.purity = Purity::Safe;
-        search.sorting = if query.trim().is_empty() {
-            Sorting::Toplist
+        search.set_exact_tags(self.exact_tags);
+        if query.trim().is_empty() {
+            // Instant native-style toplist feed: sorting=toplist&topRange=1M&categories=111
+            // &purity=100&atleast=1920x1080 in ONE request with zero /w/{id} calls.
+            search.sorting = Sorting::Toplist;
+            search.query.resolution = Some(Resolution::FullHd);
         } else {
-            Sorting::Relevance
-        };
+            search.sorting = Sorting::Relevance;
+        }
         let job = self.edits.schedule(search.clone());
         let gen_id = self.generation;
+        let raw_owned = raw_query.trim().to_string();
+        if self.handle.is_none() {
+            // Dead spawn: never leave the UI stuck in `wallhaven_searching = true`.
+            self.send_update(WallhavenUpdate {
+                generation: gen_id,
+                raw_query: raw_owned,
+                items: Vec::new(),
+                status: "WALLHAVEN: WORKER UNAVAILABLE".to_string(),
+                done: true,
+            });
+            return gen_id;
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             st.pending = Some(PendingSearch {
                 generation: gen_id,
+                raw_query: raw_owned,
                 search,
                 job,
             });
             self.shared.1.notify_all();
         }
         gen_id
+    }
+
+    fn send_update(&self, update: WallhavenUpdate) {
+        if let Err(e) = self.tx.send(update) {
+            eprintln!("rastra: Wallhaven update channel closed: {e}");
+        }
     }
 
     /// Non-blocking drain of latest updates matching the current generation.
@@ -198,21 +246,34 @@ impl Drop for WallhavenWorker {
     }
 }
 
+fn send_logged(tx: &Sender<WallhavenUpdate>, update: WallhavenUpdate) {
+    if let Err(e) = tx.send(update) {
+        eprintln!("rastra: Wallhaven update channel closed: {e}");
+    }
+}
+
 fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     tx: Sender<WallhavenUpdate>,
     api_key: Option<String>,
 ) {
     let host = LiveHost;
+    let mut init_warning: Option<String> = None;
     let mut client = match Client::new(true, api_key.as_deref()) {
         Ok(c) => c,
-        Err(_) => match Client::new(true, None) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("rastra: Wallhaven client init failed: {e}");
-                return;
+        Err(e) => {
+            if api_key.is_some() {
+                init_warning = Some("INVALID API KEY IGNORED".to_string());
+                eprintln!("rastra: Wallhaven API key rejected ({e}); continuing without key");
             }
-        },
+            match Client::new(true, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("rastra: Wallhaven client init failed: {e}");
+                    return;
+                }
+            }
+        }
     };
 
     loop {
@@ -239,60 +300,55 @@ fn worker_loop(
         let mut transport = HostHttpFetcher::with_timeout(&host, WALLHAVEN_TIMEOUT_MS);
         let page = match client.page(&mut transport, pending.job) {
             Ok(p) => p,
+            Err(CatalogError::Cancelled) => continue,
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("cancelled") {
-                    continue;
-                }
-                let _ = tx.send(WallhavenUpdate {
-                    generation: pending.generation,
-                    items: Vec::new(),
-                    status: format!("WALLHAVEN: {msg}"),
-                    done: true,
-                });
+                send_logged(
+                    &tx,
+                    WallhavenUpdate {
+                        generation: pending.generation,
+                        raw_query: pending.raw_query.clone(),
+                        items: Vec::new(),
+                        status: format!("WALLHAVEN: {msg}"),
+                        done: true,
+                    },
+                );
                 continue;
             }
         };
 
-        let mut verified = Vec::new();
-        let req_tags: Vec<String> = pending
-            .search
-            .query
-            .terms()
-            .iter()
-            .map(|t| t.name.clone())
-            .collect();
-        let req_color: Vec<u32> = pending.search.query.color.into_iter().collect();
-        let inferred_category = if pending.search.query.anime || pending.search.category == Category::Anime {
-            "anime"
-        } else if pending.search.category == Category::General {
-            "general"
-        } else if pending.search.category == Category::People {
-            "people"
-        } else {
-            "general"
-        };
-
+        let exact = pending.search.query.exact_tags();
+        let empty_query = pending.search.query.wallhaven_query().is_empty()
+            && pending.search.query.terms().is_empty();
+        let mut verified: Vec<VerifiedWallhavenCard> = Vec::new();
         let mut cancelled = false;
         let mut last_err: Option<String> = None;
-        for idx in 0..page.len().min(MAX_VERIFIED_CARDS_PER_PAGE) {
-            match client.verify(&mut transport, &page, idx) {
-                Ok(Some(item)) => {
-                    verified.push(VerifiedWallhavenCard {
-                        item,
-                        category: inferred_category.to_string(),
-                        tags: req_tags.clone(),
-                        colors: req_color.clone(),
-                    });
+        for idx in 0..page.len().min(MAX_CARDS_PER_PAGE) {
+            match client.verify_card(&mut transport, &page, idx) {
+                Ok(Some(card)) => {
+                    verified.push(card_to_verified(card));
+                    if exact {
+                        // Opt-in strict proof streams progressively; default mode is instant below.
+                        send_logged(
+                            &tx,
+                            WallhavenUpdate {
+                                generation: pending.generation,
+                                raw_query: pending.raw_query.clone(),
+                                items: verified.clone(),
+                                status: format!("WALLHAVEN: {} VERIFIED", verified.len()),
+                                done: false,
+                            },
+                        );
+                    }
                 }
                 Ok(None) => {}
+                Err(CatalogError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) if skip_detail_error(&e) => continue,
                 Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("cancelled") {
-                        cancelled = true;
-                        break;
-                    }
-                    last_err = Some(msg);
+                    last_err = Some(e.to_string());
                     break;
                 }
             }
@@ -305,19 +361,47 @@ fn worker_loop(
             if verified.is_empty() {
                 format!("WALLHAVEN: {err_msg}")
             } else {
-                format!("WALLHAVEN: {} VERIFIED ({err_msg})", verified.len())
+                format!("WALLHAVEN: {} RESULTS ({err_msg})", verified.len())
             }
         } else if verified.is_empty() {
-            "WALLHAVEN: NO EXACT MATCHES".to_string()
+            if let Some(warn) = &init_warning {
+                format!("WALLHAVEN: NO RESULTS ({warn})")
+            } else if empty_query {
+                "WALLHAVEN: TOPLIST EMPTY".to_string()
+            } else {
+                "WALLHAVEN: NO RESULTS".to_string()
+            }
+        } else if let Some(warn) = &init_warning {
+            format!("WALLHAVEN: {} RESULTS ({warn})", verified.len())
         } else {
-            format!("WALLHAVEN: {} VERIFIED", verified.len())
+            format!("WALLHAVEN: {} RESULTS", verified.len())
         };
 
-        let _ = tx.send(WallhavenUpdate {
-            generation: pending.generation,
-            items: verified,
-            status,
-            done: true,
-        });
+        send_logged(
+            &tx,
+            WallhavenUpdate {
+                generation: pending.generation,
+                raw_query: pending.raw_query,
+                items: verified,
+                status,
+                done: true,
+            },
+        );
+    }
+}
+
+fn card_to_verified(card: WallhavenCard) -> VerifiedWallhavenCard {
+    VerifiedWallhavenCard {
+        item: card.item,
+        category: card.category,
+        tags: card.tags,
+        colors: card.colors,
+    }
+}
+
+fn skip_detail_error(err: &CatalogError) -> bool {
+    match err {
+        CatalogError::Fetch(msg) => msg.contains("HTTP 404") || msg.contains("HTTP 410"),
+        _ => false,
     }
 }

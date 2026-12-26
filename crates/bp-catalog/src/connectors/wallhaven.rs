@@ -1,9 +1,12 @@
 //! Opt-in Wallhaven v1 API. All requests run on a worker via a bounded, no-redirect transport.
+//! Instant native-style search: natural multi-word `q=` pass-through (with a non-blocking RU->EN
+//! helper), 1 single `/search` request per page, `0` `/w/{id}` proof calls by default, and an
+//! opt-in `exact_tags` toggle for strict tag proof.
 #![forbid(unsafe_code)]
 
 use super::byok::{ByokItem, WALLHAVEN_LICENSE, WALLHAVEN_SOURCE};
 use crate::json::{self, Value};
-use crate::search::{Aspect, Kind, Query, Resolution, SearchItem, SearchOutcome, Term};
+use crate::search::{Aspect, Kind, Query, Resolution, SearchItem, SearchOutcome};
 use crate::url::{encode_query, is_allowed_host};
 use crate::{CatalogError, FetchRequest, FetchResponse, HttpFetcher, Origin};
 use std::collections::VecDeque;
@@ -15,6 +18,12 @@ const API: &str = "https://wallhaven.cc/api/v1";
 const CAP: u64 = 512 * 1024;
 const SPACING: Duration = Duration::from_millis(1500);
 const MINUTE: Duration = Duration::from_secs(60);
+/// Sleep slice for cancellable rate-limit / debounce waits.
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
+/// Default toplist range (1 month) used for the instant empty-query feed.
+pub const DEFAULT_TOP_RANGE: &str = "1M";
+/// Maximum accepted rows in one search response page.
+const MAX_PAGE_ROWS: usize = 100;
 /// Delay between the last edit and dispatching a search.
 pub const DEBOUNCE: Duration = Duration::from_millis(350);
 
@@ -83,8 +92,25 @@ pub enum Sorting {
     Relevance,
     /// Favorites count.
     Favorites,
-    /// Top list.
+    /// Top list (default `1M` range).
     Toplist,
+    /// Hot / trending.
+    Hot,
+    /// Random order.
+    Random,
+}
+
+impl Sorting {
+    fn param(self) -> &'static str {
+        match self {
+            Self::Newest => "date_added",
+            Self::Relevance => "relevance",
+            Self::Favorites => "favorites",
+            Self::Toplist => "toplist",
+            Self::Hot => "hot",
+            Self::Random => "random",
+        }
+    }
 }
 
 /// One page of a typed Wallhaven query. No credentials in this value.
@@ -112,46 +138,67 @@ impl Search {
         }
     }
 
+    /// Opt-in strict `/w/{id}` tag proof (default OFF: direct 1-request search).
+    pub fn with_exact_tags(mut self, on: bool) -> Self {
+        self.query.set_exact_tags(on);
+        self
+    }
+
+    /// Builder helper: enable/disable strict tag proof in place.
+    pub fn set_exact_tags(&mut self, on: bool) {
+        self.query.set_exact_tags(on);
+    }
+
     fn category(&self) -> Category {
-        if self.query.anime {
+        if self.query.anime && matches!(self.category, Category::All | Category::Anime) {
             Category::Anime
         } else {
             self.category
         }
     }
 
-    fn anchor(&self) -> Option<&Term> {
-        self.query
-            .terms()
-            .iter()
-            .max_by_key(|t| (t.name != "anime", t.tag_id.is_some(), t.entity))
-    }
-
     fn needs_proof(&self) -> bool {
-        self.query.terms().len() > 1 || self.anchor().is_some_and(|t| t.tag_id.is_none())
+        self.query.exact_tags()
     }
 
-    /// Build a public URL. Tag anchors are emitted only from the verified table.
+    /// Natural query text sent to Wallhaven `q=`. Uses the RU->EN translated natural query when
+    /// available, otherwise reconstructs all query terms (never a single anchor word).
+    fn q_text(&self) -> String {
+        if self.query.exact_tags() {
+            let mut parts: Vec<String> = Vec::new();
+            for term in self.query.terms() {
+                match term.tag_id {
+                    Some(id) => parts.push(format!("id:{id}")),
+                    None => parts.push(term.name.clone()),
+                }
+            }
+            parts.sort();
+            return parts.join(" ");
+        }
+        if !self.query.wallhaven_query().is_empty() {
+            return self.query.wallhaven_query().to_string();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for term in self.query.terms() {
+            parts.push(term.name.clone());
+        }
+        parts.sort();
+        parts.join(" ")
+    }
+
+    /// Build a public URL. Natural multi-word queries are passed directly to `q=`.
     pub fn url(&self) -> String {
-        let q = self
-            .anchor()
-            .map(|t| match t.tag_id {
-                Some(id) => format!("id:{id}"),
-                None => encode_query(&t.name),
-            })
-            .unwrap_or_default();
-        let sorting = match self.sorting {
-            Sorting::Newest => "date_added",
-            Sorting::Relevance => "relevance",
-            Sorting::Favorites => "favorites",
-            Sorting::Toplist => "toplist",
-        };
+        let q = encode_query(&self.q_text());
         let mut url = format!(
-            "{API}/search?q={q}&categories={}&purity={}&sorting={sorting}&page={}",
+            "{API}/search?q={q}&categories={}&purity={}&sorting={}&page={}",
             self.category().mask(),
             self.purity.mask(),
+            self.sorting.param(),
             self.page.max(1)
         );
+        if self.sorting == Sorting::Toplist {
+            url.push_str(&format!("&topRange={DEFAULT_TOP_RANGE}"));
+        }
         if let Some(size) = self.query.resolution {
             let (w, h) = size.dimensions();
             url.push_str(&format!("&atleast={w}x{h}"));
@@ -169,47 +216,52 @@ impl Search {
         url
     }
 
+    /// Single source of truth: can this query be served by Wallhaven at all?
     fn possible(&self) -> bool {
         !self.query.conflict
             && self.query.kind.is_none_or(|k| k == Kind::Image)
+            && self.query.dark.is_none()
             && (!self.query.anime || matches!(self.category, Category::All | Category::Anime))
     }
 
-    fn parse(&self, body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
+    fn parse(&self, body: &[u8]) -> Result<Vec<Candidate>, CatalogError> {
         let root = json::parse(body)?;
         let data = root
             .get("data")
             .and_then(Value::as_array)
-            .filter(|d| d.len() <= 24)
+            .filter(|d| d.len() <= MAX_PAGE_ROWS)
             .ok_or_else(|| invalid("invalid search page"))?;
+        // Pinned tag anchors (opt-in exact_tags mode) must verify `meta.query` even on empty pages.
+        if self.needs_proof() {
+            if let Some(term) = self.query.terms().iter().find(|t| t.tag_id.is_some()) {
+                let query = root.get("meta").and_then(|v| v.get("query"));
+                if query.and_then(|v| id_number(v, "id")) != term.tag_id
+                    || !query
+                        .and_then(|v| v.str_field("tag"))
+                        .is_some_and(|tag| term.matches(tag))
+                {
+                    return Err(invalid("unverified tag anchor"));
+                }
+            }
+        }
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(term) = self.anchor().filter(|t| t.tag_id.is_some()) {
-            let query = root.get("meta").and_then(|v| v.get("query"));
-            if query.and_then(|v| id_number(v, "id")) != term.tag_id
-                || !query
-                    .and_then(|v| v.str_field("tag"))
-                    .is_some_and(|tag| term.matches(tag))
-            {
-                return Err(invalid("unverified tag anchor"));
-            }
-        }
-        let mut items = Vec::new();
+        let mut items: Vec<Candidate> = Vec::new();
         for row in data {
-            if row.get("tags").is_some() && !self.tags_match(row) {
+            if self.needs_proof() && row.get("tags").is_some() && !self.tags_match(row) {
                 continue;
             }
-            if let Some(item) = self.card(row) {
-                if !items.iter().any(|other: &ByokItem| other.id == item.id) {
-                    items.push(item);
+            if let Some(card) = self.card(row) {
+                if !items.iter().any(|other| other.item.id == card.item.id) {
+                    items.push(card);
                 }
             }
         }
         Ok(items)
     }
 
-    fn card(&self, row: &Value) -> Option<ByokItem> {
+    fn card(&self, row: &Value) -> Option<Candidate> {
         let id = row.str_field("id")?;
         if !(1..=16).contains(&id.len())
             || !id
@@ -250,11 +302,17 @@ impl Search {
                 }
             }
         }
+        let category_name = match category {
+            Category::General => "general",
+            Category::Anime => "anime",
+            Category::People => "people",
+            Category::All => "general",
+        };
         let metadata = SearchItem {
             width,
             height,
             kind: Kind::Image,
-            category: row.str_field("category"),
+            category: Some(category_name),
             colors: &colors,
             luma: None,
             tags: &[],
@@ -270,28 +328,47 @@ impl Search {
             .and_then(|v| v.str_field("large").or_else(|| v.str_field("original")))
             .filter(|u| is_allowed_host(u, &["th.wallhaven.cc"]))
             .unwrap_or(master);
-        Some(ByokItem {
-            id: format!("wallhaven-{id}"),
-            title: format!("Wallhaven {id}"),
-            width,
-            height,
-            master_url: master.into(),
-            thumb_url: thumb.into(),
-            page_url: format!("https://wallhaven.cc/w/{id}"),
-            source: WALLHAVEN_SOURCE.into(),
-            license: WALLHAVEN_LICENSE.into(),
-            attribution: "Wallhaven community upload (unverified, opt-in)".into(),
-            origin: Origin::OptInWallhaven,
+        let mut tags = Vec::new();
+        if let Some(arr) = row.get("tags").and_then(Value::as_array) {
+            for tag in arr.iter().take(64) {
+                if let Some(name) = tag.str_field("name").filter(|n| n.len() <= 256) {
+                    tags.push(name.to_string());
+                }
+            }
+        }
+        Some(Candidate {
+            item: ByokItem {
+                id: format!("wallhaven-{id}"),
+                title: format!("Wallhaven {id}"),
+                width,
+                height,
+                master_url: master.into(),
+                thumb_url: thumb.into(),
+                page_url: format!("https://wallhaven.cc/w/{id}"),
+                source: WALLHAVEN_SOURCE.into(),
+                license: WALLHAVEN_LICENSE.into(),
+                attribution: "Wallhaven community upload (unverified, opt-in)".into(),
+                origin: Origin::OptInWallhaven,
+            },
+            category: category_name.to_string(),
+            tags,
+            colors,
         })
     }
 
-    fn proof(&self, item: &ByokItem, body: &[u8]) -> Result<bool, CatalogError> {
+    fn proof(&self, item: &ByokItem, body: &[u8]) -> Result<Option<Vec<String>>, CatalogError> {
         let root = json::parse(body)?;
         let detail = root.get("data").ok_or_else(|| invalid("missing detail"))?;
-        if self.card(detail).as_ref() != Some(item) {
-            return Ok(false);
+        let Some(card) = self.card(detail) else {
+            return Ok(None);
+        };
+        if card.item != *item {
+            return Ok(None);
         }
-        Ok(self.tags_match(detail))
+        if !self.tags_match(detail) {
+            return Ok(None);
+        }
+        Ok(Some(card.tags))
     }
 
     fn tags_match(&self, detail: &Value) -> bool {
@@ -314,6 +391,26 @@ impl Search {
     }
 }
 
+/// Verified Wallhaven card carrying real server metadata (never synthesized from the query).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WallhavenCard {
+    /// Verified item.
+    pub item: ByokItem,
+    /// Server-reported category (`general` / `anime` / `people`).
+    pub category: String,
+    /// Server-reported tag names (populated from `/w/{id}` in opt-in exact_tags mode).
+    pub tags: Vec<String>,
+    /// Server-reported color palette.
+    pub colors: Vec<u32>,
+}
+
+struct Candidate {
+    item: ByokItem,
+    category: String,
+    tags: Vec<String>,
+    colors: Vec<u32>,
+}
+
 fn id_number(value: &Value, key: &str) -> Option<u32> {
     u32::try_from(value.get(key)?.as_u64()?).ok()
 }
@@ -329,6 +426,15 @@ fn sanitize_transport_error(err: CatalogError, key: Option<&str>) -> CatalogErro
     let mut detail = err.to_string();
     if let Some(secret) = key.filter(|s| !s.is_empty()) {
         detail = detail.replace(secret, "[REDACTED]");
+        // Case-insensitive fallback for transformed copies of the secret.
+        let lower_detail = detail.to_ascii_lowercase();
+        let lower_secret = secret.to_ascii_lowercase();
+        if let Some(pos) = lower_detail.find(&lower_secret) {
+            let end = pos + secret.len();
+            if detail.is_char_boundary(pos) && detail.is_char_boundary(end) {
+                detail.replace_range(pos..end, "[REDACTED]");
+            }
+        }
     }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("x-api-key")
@@ -432,6 +538,28 @@ static LIMIT: Mutex<Limit> = Mutex::new(Limit {
     cooldown: None,
 });
 
+/// Lock the process-wide rate limiter, recovering cleanly from poison instead of bricking Wallhaven.
+fn lock_limit() -> std::sync::MutexGuard<'static, Limit> {
+    LIMIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Sleep up to `total` in short slices, checking `job` cancellation between slices.
+fn cancellable_sleep(total: Duration, job: Option<&Job>) -> Result<(), CatalogError> {
+    let mut left = total;
+    while !left.is_zero() {
+        if let Some(j) = job {
+            j.check()?;
+        }
+        let slice = left.min(SLEEP_SLICE);
+        std::thread::sleep(slice);
+        left = left.saturating_sub(slice);
+    }
+    if let Some(j) = job {
+        j.check()?;
+    }
+    Ok(())
+}
+
 /// UI-side cancellation handle. Call on edits, source disable and window close.
 #[derive(Default, Clone)]
 pub struct Edits(Arc<AtomicU64>);
@@ -467,7 +595,7 @@ impl Job {
         if self.edits.0.load(Ordering::SeqCst) == self.version {
             Ok(())
         } else {
-            Err(failure("cancelled"))
+            Err(CatalogError::Cancelled)
         }
     }
 }
@@ -475,7 +603,7 @@ impl Job {
 /// Opaque candidates. Obtain displayable items only with Client::verify.
 pub struct Page {
     job: Job,
-    items: Vec<ByokItem>,
+    items: Vec<Candidate>,
     owner: Arc<()>,
 }
 
@@ -556,23 +684,29 @@ impl Client {
         if let Some(key) = &self.key {
             req = req.with_header("X-API-Key", key);
         }
-        let mut limiter = loop {
-            let mut gate = LIMIT
-                .lock()
-                .map_err(|_| failure("rate limiter unavailable"))?;
-            if let Some(j) = job {
-                j.check()?;
-            }
-            let delay = gate.reserve(Instant::now())?;
+        // Reserve a rate-limit slot and release the mutex BEFORE blocking network I/O.
+        loop {
+            let delay = {
+                let mut gate = lock_limit();
+                if let Some(j) = job {
+                    j.check()?;
+                }
+                gate.reserve(Instant::now())?
+            };
             if delay.is_zero() {
-                break gate;
+                break;
             }
-            drop(gate);
-            std::thread::sleep(delay);
-        };
+            cancellable_sleep(delay, job)?;
+        }
+        if let Some(j) = job {
+            j.check()?;
+        }
         let (response, retry) = transport
             .get(&req)
-            .map_err(|e| sanitize_transport_error(e, self.key.as_deref()))?;
+            .map_err(|e| match e {
+                CatalogError::Cancelled => CatalogError::Cancelled,
+                other => sanitize_transport_error(other, self.key.as_deref()),
+            })?;
         match response.status {
             401 => {
                 self.key = None;
@@ -581,13 +715,13 @@ impl Client {
                 return Err(failure("HTTP 401"));
             }
             429 => {
-                limiter.cooldown = Some((Instant::now(), retry.unwrap_or(MINUTE).max(SPACING)));
+                let mut gate = lock_limit();
+                gate.cooldown = Some((Instant::now(), retry.unwrap_or(MINUTE).max(SPACING)));
                 return Err(failure("HTTP 429"));
             }
             200 => {}
             status => return Err(failure(&format!("HTTP {status}"))),
         }
-        drop(limiter);
         if let Some(j) = job {
             j.check()?;
         }
@@ -599,6 +733,10 @@ impl Client {
                 cap: CAP,
                 got: response.body.len() as u64,
             });
+        }
+        // Validate JSON before caching so invalid HTTP 200 bodies never poison the session cache.
+        if json::parse(&response.body).is_err() {
+            return Err(invalid("invalid JSON response"));
         }
         let body: Arc<[u8]> = response.body.into();
         let ttl = if url.starts_with("https://wallhaven.cc/api/v1/search?") {
@@ -634,9 +772,9 @@ impl Client {
     /// Fetch candidate metadata after the edit debounce.
     pub fn page(&mut self, transport: &mut dyn Transport, job: Job) -> Result<Page, CatalogError> {
         job.check()?;
-        std::thread::sleep(job.ready.saturating_duration_since(Instant::now()));
+        cancellable_sleep(job.ready.saturating_duration_since(Instant::now()), Some(&job))?;
         job.check()?;
-        let items = if job.search.possible() && job.search.query.dark.is_none() {
+        let items = if job.search.possible() {
             let body = self.request(transport, &job.search.url(), Some(&job))?;
             job.search.parse(&body)?
         } else {
@@ -650,31 +788,52 @@ impl Client {
         })
     }
 
-    /// Verify a visible position. Wrong, stale and incomplete proofs never produce a card.
+    /// Verify a visible position. Default mode performs ZERO `/w/{id}` calls; opt-in
+    /// `exact_tags` mode fetches `/w/{id}` and requires a matching tag proof.
     pub fn verify(
         &mut self,
         transport: &mut dyn Transport,
         page: &Page,
         index: usize,
     ) -> Result<Option<ByokItem>, CatalogError> {
+        Ok(self.verify_card(transport, page, index)?.map(|card| card.item))
+    }
+
+    /// Verify a visible position and return real server metadata (category, tags, colors).
+    pub fn verify_card(
+        &mut self,
+        transport: &mut dyn Transport,
+        page: &Page,
+        index: usize,
+    ) -> Result<Option<WallhavenCard>, CatalogError> {
         page.job.check()?;
         if !Arc::ptr_eq(&self.owner, &page.owner) {
             return Err(invalid("expired session"));
         }
-        let item = page
+        let candidate = page
             .items
             .get(index)
             .ok_or_else(|| invalid("invalid candidate position"))?;
         let search = &page.job.search;
+        let mut tags = candidate.tags.clone();
         if search.needs_proof() {
-            let url = format!("{API}/w/{}", item.id.trim_start_matches("wallhaven-"));
+            let url = format!(
+                "{API}/w/{}",
+                candidate.item.id.trim_start_matches("wallhaven-")
+            );
             let body = self.request(transport, &url, Some(&page.job))?;
-            if !search.proof(item, &body)? {
-                return Ok(None);
+            match search.proof(&candidate.item, &body)? {
+                Some(verified_tags) => tags = verified_tags,
+                None => return Ok(None),
             }
         }
         page.job.check()?;
-        Ok(Some(item.clone()))
+        Ok(Some(WallhavenCard {
+            item: candidate.item.clone(),
+            category: candidate.category.clone(),
+            tags,
+            colors: candidate.colors.clone(),
+        }))
     }
 
     /// Blocking convenience for explicit searches outside the UI.
@@ -692,11 +851,21 @@ impl Client {
         let page = self.page(transport, job)?;
         let mut items = Vec::new();
         for index in 0..page.len() {
-            if let Some(item) = self.verify(transport, &page, index)? {
-                items.push(item);
+            match self.verify(transport, &page, index) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => {}
+                Err(e) if skip_detail_error(&e) => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(SearchOutcome::from_verified(items, true))
+    }
+}
+
+fn skip_detail_error(err: &CatalogError) -> bool {
+    match err {
+        CatalogError::Fetch(msg) => msg.contains("HTTP 404") || msg.contains("HTTP 410"),
+        _ => false,
     }
 }
 
@@ -711,7 +880,9 @@ pub(super) fn legacy_query(text: &str, page: u16) -> Search {
 }
 
 pub(super) fn parse_legacy(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
-    legacy_query("", 1).parse(body)
+    legacy_query("", 1)
+        .parse(body)
+        .map(|cards| cards.into_iter().map(|c| c.item).collect())
 }
 
 pub(super) fn legacy_search(
@@ -731,6 +902,7 @@ pub(super) fn legacy_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::wallhaven_translate;
     const CARD: &str = r##"{"id":"abc123","category":"anime","purity":"sfw","dimension_x":2560,"dimension_y":1600,"colors":["#0066cc"],"path":"https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg"}"##;
 
     #[test]
@@ -752,8 +924,36 @@ mod tests {
     }
 
     #[test]
-    fn metadata_must_prove_exact_id_and_name() {
-        let s = Search::new("гоку", 1);
+    fn ru_to_en_helper_translates_and_preserves_wallhaven_syntax() {
+        assert_eq!(wallhaven_translate("гоку"), "goku");
+        assert_eq!(wallhaven_translate("аниме"), "anime");
+        assert_eq!(wallhaven_translate("горы ночь"), "mountains night");
+        assert_eq!(wallhaven_translate("горы ночь"), wallhaven_translate("ночь горы"));
+        assert_eq!(wallhaven_translate("гоку 2k 16:9 blue"), "goku");
+        assert_eq!(wallhaven_translate("+tag -bad id:123 like:abc"), "+tag -bad id:123 like:abc");
+        assert_eq!(wallhaven_translate("cyberpunk city"), "city cyberpunk");
+        assert_eq!(wallhaven_translate(""), "");
+    }
+
+    #[test]
+    fn multi_word_queries_emit_all_terms_and_empty_query_is_toplist() {
+        let s = Search::new("mountains lake", 1);
+        let url = s.url();
+        assert!(url.contains("mountains") && url.contains("lake"), "{url}");
+        assert_eq!(s.url(), Search::new("lake mountains", 1).url());
+        let mut top = Search::new("", 1);
+        top.sorting = Sorting::Toplist;
+        top.query.resolution = Some(Resolution::FullHd);
+        let top_url = top.url();
+        assert!(
+            top_url.contains("q=&categories=111&purity=100&sorting=toplist&page=1&topRange=1M&atleast=1920x1080"),
+            "{top_url}"
+        );
+    }
+
+    #[test]
+    fn metadata_must_prove_exact_id_and_name_only_in_opt_in_exact_tags_mode() {
+        let s = Search::new("гоку", 1).with_exact_tags(true);
         for query in [
             r#"{"id":1,"tag":"Son Goku"}"#,
             r#"{"id":17286,"tag":"Goku Black"}"#,
@@ -769,7 +969,7 @@ mod tests {
             format!(r#"{{"meta":{{"query":{{"id":1,"tag":"anime"}}}},"data":[{other},{CARD}]}}"#);
         let cards = s.parse(body.as_bytes()).unwrap();
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].id, "wallhaven-abc123");
+        assert_eq!(cards[0].item.id, "wallhaven-abc123");
     }
 
     #[test]
@@ -802,14 +1002,14 @@ mod tests {
 
     #[test]
     fn multi_tag_proof_rejects_partial_names_wrong_ids_and_swapped_cards() {
-        let search = Search::new("гоку аниме", 1);
-        let item = search.card(&json::parse(CARD.as_bytes()).unwrap()).unwrap();
+        let search = Search::new("гоку аниме", 1).with_exact_tags(true);
+        let item = search.card(&json::parse(CARD.as_bytes()).unwrap()).unwrap().item;
         let detail = CARD.replace(
             "}",
             r#","tags":[{"id":17286,"name":"Son Goku"},{"id":1,"name":"anime"}]}"#,
         );
         let body = format!(r#"{{"data":{detail}}}"#);
-        assert!(search.proof(&item, body.as_bytes()).unwrap());
+        assert!(search.proof(&item, body.as_bytes()).unwrap().is_some());
         for (from, to) in [
             ("Son Goku", "Goku Black"),
             ("Son Goku", "Goku Jr."),
@@ -821,9 +1021,10 @@ mod tests {
             (r#""name":"anime""#, r#""name":"art""#),
         ] {
             assert!(
-                !search
+                search
                     .proof(&item, body.replace(from, to).as_bytes())
-                    .unwrap(),
+                    .unwrap()
+                    .is_none(),
                 "{to}"
             );
         }
@@ -879,6 +1080,14 @@ mod tests {
         assert!(!leaked.to_ascii_lowercase().contains("x-api-key"), "header leaked: {leaked}");
         assert!(!leaked.to_ascii_lowercase().contains("authorization"), "auth header leaked: {leaked}");
 
+        // Case-transformed secret copies are also redacted.
+        let upper = sanitize_transport_error(
+            CatalogError::Fetch("failed for WH_SECRET_987654".into()),
+            Some("wh_secret_987654"),
+        )
+        .to_string();
+        assert!(!upper.to_ascii_lowercase().contains("wh_secret_987654"), "got: {upper}");
+
         let mut client = Client::new(true, Some("wh_secret_987654")).unwrap();
         let mut t = FailingTransport("host HTTP error (-3): tls handshake failed with wh_secret_987654");
         let got = client
@@ -887,5 +1096,21 @@ mod tests {
             .to_string();
         assert!(got.contains("tls handshake failed"), "expected detail in: {got}");
         assert!(!got.contains("wh_secret_987654"), "secret leaked in: {got}");
+    }
+
+    #[test]
+    fn poisoned_rate_limiter_recovers_instead_of_bricking_wallhaven() {
+        // Poison LIMIT via a panicking lock holder, then verify subsequent lock acquisition succeeds.
+        let _ = std::thread::spawn(|| {
+            let _guard = LIMIT.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let mut gate = lock_limit();
+        let now = Instant::now();
+        gate.cooldown = None;
+        gate.starts.clear();
+        let delay = gate.reserve(now);
+        assert!(delay.is_ok());
     }
 }

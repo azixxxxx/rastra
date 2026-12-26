@@ -281,7 +281,7 @@ fn build_restore_request_from_config_preserves_fx_and_speed() {
     assert!(!req.msl.is_empty());
     assert_eq!(req.packed_params.len(), 16);
     assert!(!req.fx_msl.is_empty());
-    assert_eq!(req.packed_fx.len(), 64);
+    assert_eq!(req.packed_fx.len(), 256);
     assert!(req.fx_json.contains("\"ascii\""));
     assert!(req.fx_json.contains("\"c64\""));
     let _ = fs::remove_dir_all(&dir);
@@ -321,12 +321,12 @@ fn prepare_apply_request_for_windows_emits_hlsl() {
 }
 
 #[test]
-fn next_cycles_across_28_shaders_and_wraps() {
+fn next_cycles_across_100_shaders_and_wraps() {
     let cfg = WallpaperConfig::default();
     let cands = collect_next_candidates(&cfg, true);
-    assert_eq!(cands.len(), 28);
+    assert_eq!(cands.len(), 100);
     assert_eq!(pick_next_target("shader:aurora", &cands), Some(cands[1].clone()));
-    assert_eq!(pick_next_target(&cands[27], &cands), Some(cands[0].clone()));
+    assert_eq!(pick_next_target(&cands[99], &cands), Some(cands[0].clone()));
     assert_eq!(pick_next_target("unknown", &cands), Some(cands[0].clone()));
 }
 
@@ -399,7 +399,7 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let host = MockHost::default();
 
     for (args, expected) in [
-        (vec_s(&["--version"]), "rastra 1.1.0"),
+        (vec_s(&["--version"]), "rastra 2.0.0"),
         (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),
@@ -964,10 +964,10 @@ fn gui_scales_hidpi_event_coordinates_and_preserves_unmodified_fx() {
     assert!((untouched.glitch - 0.30).abs() < 1e-4);
     assert!((untouched.contrast - 1.25).abs() < 1e-4);
 
-    // Touching only density still preserves bloom/glitch and unmapped BrailleLed/C64.
+    // Touching FX in GUI applies the selected UI mode directly while preserving bloom/glitch & C64.
     state.fx_density = 96.0;
     let touched = crate::gui::build_effective_fx_config(&state, &persisted, true);
-    assert_eq!(touched.mode, bp_core::effects::FxMode::BrailleLed);
+    assert_eq!(touched.mode, bp_core::effects::FxMode::Ascii);
     assert_eq!(touched.palette, bp_core::effects::FxPalette::C64);
     assert!((touched.density - 96.0).abs() < 1e-4);
     assert!((touched.bloom - 0.45).abs() < 1e-4);
@@ -1028,6 +1028,12 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
 
     // 1. Verify catalog/v2/manifest.json directly via CLI `--verify`.
     let v2_manifest = v2_dir.join("manifest.json");
+    let v2_entry_count = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(&v2_manifest).expect("v2 manifest readable"),
+    )
+    .expect("v2 manifest json")["entry_count"]
+        .as_u64()
+        .expect("v2 entry_count");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let rc = dispatch_cli(
@@ -1040,9 +1046,9 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
     assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let verify_txt = String::from_utf8_lossy(&out);
     assert!(verify_txt.contains("OK schema=rastra.catalog.v2"), "got: {verify_txt}");
-    assert!(verify_txt.contains("entries=5399"), "got: {verify_txt}");
+    assert!(verify_txt.contains(&format!("entries={v2_entry_count}")), "got: {verify_txt}");
 
-    // 2. Local precision search against 5,399-entry v2 catalog: anime & goku & nonexistent -> NO EXACT MATCHES.
+    // 2. Local precision search against the curated v2 catalog: anime & goku & nonexistent -> NO EXACT MATCHES.
     for q in ["аниме", "гоку", "nonexistent_xyz"] {
         out.clear();
         err.clear();
@@ -1057,7 +1063,7 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
         let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
         assert_eq!(v["outcome"], "NO EXACT MATCHES", "query={q} got={v}");
         assert_eq!(v["tier"], "v2");
-        assert_eq!(v["catalog_count"], 5399);
+        assert_eq!(v["catalog_count"], v2_entry_count);
         assert_eq!(v["suggest_wallhaven"], true);
         assert!(v["matches"].as_array().unwrap().is_empty());
     }
@@ -1079,7 +1085,7 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
     let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
     assert_eq!(v["outcome"], "MATCHES", "got: {v}");
     assert_eq!(v["tier"], "v2");
-    assert_eq!(v["catalog_count"], 5399);
+    assert_eq!(v["catalog_count"], v2_entry_count);
     let hits = v["matches"].as_array().unwrap();
     assert!(!hits.is_empty() && hits.len() <= 5);
     for hit in hits {

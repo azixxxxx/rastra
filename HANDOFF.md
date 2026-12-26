@@ -1,34 +1,26 @@
-# HANDOFF - 2026-12-26 - v1.1.0 GA G4/G6 Fixes Verified (macOS arm64)
+# HANDOFF - 2026-12-26 - Rastra v2.0.0 GA Verified (macOS arm64 + Predator Win11 x64)
 
-Target: `v1.1.0` GA (`ADR-0009`, `ADR-0006`) | Branch: `origin/feat/v110-ga-integration` (fixes commit `57611e1` on top of `1b90be5`, from `origin/main` `a883e37`) | License: `MITNC-1.0` | MSRV: `1.88`.
-Status: All 9 G4/G6 findings from **Mistral 5 Flash `max` (Predator Win11)** and **DeepSeek V4.1 Flash (macOS)** fixed and regression-tested:
-- **Mistral P1-1** (`bp_win_http.c`): removed `WINHTTP_DISABLE_COOKIES` from `WinHttpOpenRequest` `dwFlags`, moved it to `WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, ...)`, enforced checked `WINHTTP_OPTION_SECURE_PROTOCOLS` (TLS 1.3/1.2) + redirect policy on `session` before `WinHttpConnect`/`WinHttpOpenRequest`.
-- **Mistral P1-2** (`catalog_runtime.rs`, `tests.rs`): extended exe-ancestor walk to 6 levels for deep Cargo build layouts and pinned `RASTRA_CATALOG_V2_DIR` in `catalog_search_cli_loads_v2`.
-- **Mistral P2-1** (`wallhaven.rs`): propagate sanitized transport error details while redacting API keys and `X-API-Key`/`Authorization` headers.
-- **DeepSeek P1-1** (`gui.rs`, `thumb_worker.rs`): eliminated synchronous network `details-*.lz4` fetches on GUI `sync_visible` (`host = None`); delegated missing shards to off-thread `ThumbWorker` (`ThumbV2DetailRef`) + regression tests.
-- **DeepSeek P2-1** (`catalog_runtime.rs`): corrupt/unreadable local `details-*.lz4` logs warning and falls through to network fallback + regression test.
-- **DeepSeek P2-2** (`clay.rs`, `bp_ui_clay.c`): restricted `UiBuilder::new`/`open`/`close`/`text`/`raw_*` to `pub(crate)` and guarded `bp_ui_clay_push_raw_cmd_z` with `if (!s_inited || !s_in_frame || !cmd) return;` + regression test.
-- **DeepSeek P2-3** (`bp_ui_metal.m`, `tests.rs`): atomically clear Metal zero-readback `previewTexture` when slot `1` RGBA is uploaded via `bp_ui_presenter_upload_image` + macOS Metal pixel-verification regression test.
-- **DeepSeek P2-5** (`apply_worker.rs`): transactional `DiskCache` pin/unpin commit only after download, SHA-256 verify, and daemon IPC apply succeed; prior pin preserved on error/cancel + regression tests.
-- **DeepSeek P2-7** (`Cargo.toml`, `bp-core`, `bp-catalog`, `bp-ui`): bumped workspace version to `1.1.0` (`rastra --version` -> `rastra 1.1.0 (Rust + naga + clay.h)`).
+Target: `v2.0.0` GA (`ADR-0010`, `ADR-0006`) | Branch: `origin/feat/v200-ga-integration` | License: `MIT` | MSRV: `1.88`.
 
-## Observed Gate Verification (macOS arm64)
+## Summary of Rastra v2.0.0 GA
+
+- **Crisp Native HiDPI & Fullscreen (Win11 + macOS)**: embedded `PerMonitorV2` manifest (`RT_MANIFEST #1`), D3D11 `ScissorEnable = TRUE`, live `GetClientRect`/`WM_DPICHANGED`/`WM_GETMINMAXINFO`/modal resize/`F11`, cleared Kawase `ba`/`bb`, `2048²` pixel-snapped DirectWrite; macOS non-fatal `nextDrawable == nil`, `@autoreleasepool`, lock-free MSL compile & GPU wait.
+- **Zero-Crash UI Core & 28-FX WYSIWYG Studio**: per-view `scroll_y`, hover-only `APPLY | FX`, glass hit blockers, UTF-8/Cyrillic `text_fit`, `MAX_VISIBLE_CARDS = 64`, visible toast, live `AUTO ADAPT TO WALLPAPER`, unified 256-byte `FxParams v2` (`16 x float4`), all 28 Studio FX with 100% WYSIWYG <-> APPLY <-> Restore parity, zero-readback two-pass GPU preview on Metal (`bp_ui_metal_preview.m`) & D3D11 (`bp_ui_d3d11_preview.c`).
+- **100 Gallery-Grade Procedural WGSL Shaders**: 10 visual schools, `rastra_std.wgsl`, `pack.lz4` (`46 KiB`), 100/100 MSL + HLSL + real GPU `384x216` Library thumbnails.
+- **Instant Wallhaven + Zero-Junk Curated Library + Local/Community Videos**: 1-request Wallhaven `toplist` & natural search (`< 500ms`, non-blocking RU->EN helper), 4-worker parallel `ThumbWorker`, clean `catalog/v1` (60) & `catalog/v2` (535, 0 museum/military/spotter/dead links), fast 4 GiB local GUI video import + `rastra submit-video` community submission pipeline.
+
+## Observed Gate Verification (macOS arm64 + Predator Windows 11 x64)
 
 | Gate | Status | Observed Proof |
 |---|---|---|
-| **G0** `cargo check --workspace --all-targets` | PASS | 0 errors, 0 warnings |
-| **G1** `cargo test --workspace` + live `audit_hardening` | PASS | **430 passed, 0 failed, 2 ignored** (21 suites) + **`audit_hardening --ignored` 1 passed** = **431 passed, 0 failed** |
-| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS | 0 warnings |
-| **G3 / G5** Release binary + live E2E | PASS | `target/release/rastra` = **`2,647,472 B` (`2.52 MiB` `<= 5.5 MiB`)**; `--version` = `rastra 1.1.0 (Rust + naga + clay.h)`; Metal `smoke-render aurora` (`42,851 B`); headless GUI Studio PNG (`1,225,606 B`, `clay=245,952/258,048 B`, `catalog=v2 items=5427`); live `daemon --no-restore --duration 3` exit `0`; `pgrep -fl rastra` empty |
-| **G4** Predator Windows 11 x64 | READY FOR RE-RUN | Re-run native Win11 build, `cargo test`, `clippy -D warnings`, WinHTTP TLS 1.3/1.2 + D3D11/DComp E2E on `feat/v110-ga-integration` |
-| **G6** Final Integration Sign-off | READY FOR RE-CHECK | Independent re-verification by Mistral 5 Flash `max` (Win11) + DeepSeek V4.1 Flash (macOS) |
-
-## Hard Invariants Verified
-
-- **Native LOC ceiling**: All **56** `.c`/`.m` files in `host/native/` `<= 350` LOC (max: **`350` LOC** on `host/native/windows/bp_win_media.c` & `host/native/macos/bp_mac_scene.m`; edited: `bp_win_http.c` = `251`, `bp_ui_clay.c` = `315`, `bp_ui_metal.m` = `343`).
-- **License & hygiene**: `LicenseRef-MITNC-1.0`; zero AI trailers; zero background `rastra` processes; root checkout untouched.
+| **G-LOC** (`native-hygiene`) | PASS | **63/63** `.c`/`.m` files `<= 350` LOC (max `349`) AND `<= 160` cols (max `160`), **0 violations** |
+| **G0 / G1 / G2 (macOS)** | PASS | `cargo check` OK; **486 passed, 0 failed** (`v20_video_ci`, `studio_fx_live`, `effects_v2_parity`, `shaders_100_qa`); `clippy -D warnings` = **0** |
+| **G3 / G5 (macOS arm64)** | PASS | `rastra` = **`2.70 MiB`** (`<= 5.5 MiB`); `--version` = `2.0.0`; `shader-qa` = `100/100 PASS`; `--selftest-resize` = `4/4 PASS` |
+| **G4 / G5 (Predator Win11)** | PASS | `cargo test` = **471 passed, 0 failed** (`studio_fx_live` on real D3D11); `clippy -D warnings` = **0** (Rust 1.100.1); `rastra.exe` = **`3.08 MiB`**; `windows-smoke.ps1` = **`G-DPI PASS: PerMonitorV2`** (`mt.exe`), `shader-qa --render-dir` `100/100`, `--selftest-resize` `4/4`; `package-windows.ps1` = `1.68 MiB` ZIP + `catalog/v2`; live Wallhaven `cyberpunk`/`гоку` = `24` results |
+| **G6 Independent Audits** | PASS | DeepSeek 1214 (`APPROVED`), Mistral 5 Flash `max` Predator (`APPROVED`), Claude Opus 5.5 `high` (`0 P0`, both P1s fixed & regression-tested) |
+| **G7 Visual QA** | PASS | macOS Retina (`1280x720`, `2880x1800`, `5760x3600`, Library GPU thumbs) + Predator Win11 `1x`/`2x` visually verified, 0 voids/artifacts |
+| **Process / Git Hygiene** | PASS | `pgrep -fl rastra` empty; MIT license; zero AI trailers |
 
 ## Next Action
 
-- **Assignee**: Release Lead / Parent thread (`789c0105-6fd1-4907-9b3b-56cae59085d1`).
-- Re-run **Predator Windows 11 x64 Gate G4** (verifying WinHTTP fix + deterministic `catalog_search_cli_loads_v2` + `1.1.0`) and **G6 re-check**, then merge `feat/v110-ga-integration` to `main` and tag `v1.1.0`.
+- Wait for GitHub Actions CI (`native-hygiene`, `macos-arm64`, `windows-2025`) to pass on the `v2.0.0` GA PR, merge to `main`, tag `v2.0.0`, clean worktrees/branches, and install fresh `v2.0.0` on Predator (clearing stale local `AppData\Local\Rastra\catalog\v2`).

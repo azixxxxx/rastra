@@ -1,20 +1,21 @@
 //! Native HTTP transport bridge (`bp-host` ABI v3.1 -> `bp-catalog`), `catalog/v2/`
 //! discovery/loading (`load_v2_or_v1`), lazy `details-*.lz4` resolution, and secret-free
-//! Wallhaven API key lookup (`ADR-0009`).
+//! Wallhaven API key lookup (`ADR-0009`, `ADR-0010 D6`).
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bp_catalog::cache::{ManifestBucket, unix_now};
 use bp_catalog::connectors::wallhaven;
 use bp_catalog::index::index_v2::{
     CatalogTier, DetailsEntry, MAX_DETAILS_LZ4_BYTES, MAX_INDEX_LZ4_BYTES_CAP,
-    MAX_V2_MANIFEST_BYTES, V2Details, V2Endpoints, V2Manifest, base_url_of, decode_details,
-    install_v2, load_details_lazy, load_installed_v2, load_v2_or_v1, shard_bucket_key,
+    MAX_V2_MANIFEST_BYTES, ShardRef, V2Details, V2Endpoints, V2Index, V2Loaded, V2Manifest,
+    base_url_of, decode_details, decode_index, install_v2, load_installed_v2, load_v2_or_v1,
+    shard_bucket_key,
 };
 use bp_catalog::{
     CatalogError, FetchRequest, FetchResponse, HttpFetcher, Index, builtin_index,
@@ -22,8 +23,8 @@ use bp_catalog::{
 use bp_core::binary::{join_path_style, read_file_capped};
 use bp_core::config::WallpaperConfig;
 use bp_host::{
-    BP_CAP_HTTP_STREAM, BP_ERR_INTEGRITY, BP_ERR_INVALID_ARG, BP_ERR_TIMEOUT, BP_ERR_TOO_LARGE,
-    BP_OK, HttpHeader, WallpaperHost, has_cap,
+    BP_CAP_HTTP_STREAM, BP_ERR_CANCELLED, BP_ERR_INTEGRITY, BP_ERR_INVALID_ARG, BP_ERR_TIMEOUT,
+    BP_ERR_TOO_LARGE, BP_OK, HttpHeader, WallpaperHost, has_cap,
 };
 
 use crate::commands::AppEnv;
@@ -78,6 +79,7 @@ impl<'a> HostHttpFetcher<'a> {
             None,
             &headers,
         );
+        let safe_url = bp_catalog::url::redact_url_for_log(&req.url);
         match res {
             Ok(info) => {
                 let retry_after = (info.retry_after_sec > 0)
@@ -113,22 +115,20 @@ impl<'a> HostHttpFetcher<'a> {
             Err(code) => {
                 cleanup_temp_file(&tmp);
                 match code {
+                    BP_ERR_CANCELLED => Err(CatalogError::Cancelled),
                     BP_ERR_TOO_LARGE => Err(CatalogError::SizeCap {
                         cap: req.max_bytes,
                         got: req.max_bytes.saturating_add(1),
                     }),
-                    BP_ERR_TIMEOUT => Err(CatalogError::Fetch(format!("timeout: {}", req.url))),
+                    BP_ERR_TIMEOUT => Err(CatalogError::Fetch(format!("timeout: {safe_url}"))),
                     BP_ERR_INTEGRITY => Err(CatalogError::Fetch(format!(
-                        "integrity check failed: {}",
-                        req.url
+                        "integrity check failed: {safe_url}"
                     ))),
                     BP_ERR_INVALID_ARG => Err(CatalogError::Invalid(format!(
-                        "host HTTP rejected request policy: {}",
-                        req.url
+                        "host HTTP rejected request policy: {safe_url}"
                     ))),
                     other => Err(CatalogError::Fetch(format!(
-                        "host HTTP error ({other}): {}",
-                        req.url
+                        "host HTTP error ({other}): {safe_url}"
                     ))),
                 }
             }
@@ -177,13 +177,29 @@ pub fn resolve_wallhaven_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Option<
     let cfg_path = PathBuf::from(env.config_path());
     if let Some(parent) = cfg_path.parent() {
         let key_file = parent.join("wallhaven.key");
-        if key_file.is_file()
-            && let Ok(bytes) = read_file_capped(&key_file, 256)
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        if key_file.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&key_file) {
+                    let mode = meta.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        eprintln!(
+                            "rastra: ignoring world/group-readable {} (mode {:o}); use chmod 600",
+                            key_file.display(),
+                            mode & 0o777
+                        );
+                        return None;
+                    }
+                }
+            }
+            if let Ok(bytes) = read_file_capped(&key_file, 256)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -230,17 +246,24 @@ pub fn catalog_v2_search_dirs(env: &AppEnv) -> Vec<PathBuf> {
         }
     }
 
-    // 2. Exe-adjacent portable & dev build directories (walk up to 6 ancestors to cover Cargo
-    //    deep build paths such as `target/debug/build/bp-app/<hash>/out/...` -> repo `catalog/v2`).
+    // 2. Exe-adjacent portable directory. Release builds trust ONLY the immediate exe directory;
+    //    the 6-ancestor dev walk (Cargo `target/.../out` -> repo `catalog/v2`) is debug-only.
     if let Ok(exe) = std::env::current_exe() {
+        #[cfg(debug_assertions)]
         push_exe_ancestor_catalog_v2_dirs(&exe, &mut dirs);
+        #[cfg(not(debug_assertions))]
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("catalog").join("v2"));
+        }
     }
 
-    // 3. Working directory fallback (`./catalog/v2`).
+    // 3. Working-directory fallback is dev-only (never trusted in release builds).
+    #[cfg(debug_assertions)]
     dirs.push(PathBuf::from("catalog").join("v2"));
     dirs
 }
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn push_exe_ancestor_catalog_v2_dirs(exe: &Path, dirs: &mut Vec<PathBuf>) {
     if let Some(mut dir) = exe.parent() {
         for _ in 0..=6 {
@@ -253,7 +276,7 @@ pub(crate) fn push_exe_ancestor_catalog_v2_dirs(exe: &Path, dirs: &mut Vec<PathB
     }
 }
 
-/// Active two-tier catalog (`V2` 5k–10k external pack or built-in `V1` 60-item offline fallback).
+/// Active two-tier catalog (`V2` external pack or built-in `V1` offline fallback).
 pub struct LoadedCatalog {
     pub tier: CatalogTier,
     pub local_v2_dir: Option<PathBuf>,
@@ -276,8 +299,146 @@ impl LoadedCatalog {
     }
 }
 
-/// Load `rastra.catalog.v2` via `load_v2_or_v1` (installing any discovered local `catalog/v2/`
-/// pack into the bounded `ManifestBucket` when newer), or fall back cleanly to built-in `v1`.
+// ---- Process-wide shared ManifestBucket registry (eliminates 3-thread meta.json races) ----
+
+type SharedBucket = Arc<Mutex<ManifestBucket>>;
+
+fn bucket_registry() -> &'static Mutex<HashMap<PathBuf, SharedBucket>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, SharedBucket>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_manifest_bucket(root: &Path) -> Result<SharedBucket, CatalogError> {
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut map = bucket_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(bucket) = map.get(&key) {
+        return Ok(Arc::clone(bucket));
+    }
+    let bucket = ManifestBucket::open(root)?;
+    let arc: SharedBucket = Arc::new(Mutex::new(bucket));
+    map.insert(key, Arc::clone(&arc));
+    Ok(arc)
+}
+
+fn lock_bucket(bucket: &SharedBucket) -> std::sync::MutexGuard<'_, ManifestBucket> {
+    bucket.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---- Shared bounded shard LRU across GUI, ThumbWorker, and ApplyWorker ----
+
+const SHARD_LRU_MAX: usize = 8;
+
+struct ShardLru {
+    entries: Vec<(String, Arc<V2Details>)>,
+}
+
+fn shard_lru() -> &'static Mutex<ShardLru> {
+    static LRU: OnceLock<Mutex<ShardLru>> = OnceLock::new();
+    LRU.get_or_init(|| {
+        Mutex::new(ShardLru {
+            entries: Vec::new(),
+        })
+    })
+}
+
+fn shard_lru_key(shard: &ShardRef) -> String {
+    format!("{}:{}", shard.shard, shard.sha256)
+}
+
+fn shard_lru_get(key: &str) -> Option<Arc<V2Details>> {
+    let mut lru = shard_lru()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pos) = lru.entries.iter().position(|(k, _)| k == key) {
+        let entry = lru.entries.remove(pos);
+        let details = Arc::clone(&entry.1);
+        lru.entries.push(entry);
+        Some(details)
+    } else {
+        None
+    }
+}
+
+fn shard_lru_insert(key: String, details: Arc<V2Details>) {
+    let mut lru = shard_lru()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lru.entries.retain(|(k, _)| k != &key);
+    lru.entries.push((key, details));
+    while lru.entries.len() > SHARD_LRU_MAX {
+        lru.entries.remove(0);
+    }
+}
+
+struct LocalV2Candidate {
+    dir: PathBuf,
+    manifest_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    manifest: V2Manifest,
+    index: V2Index,
+}
+
+fn find_best_local_v2(env: &AppEnv) -> Option<LocalV2Candidate> {
+    let mut best: Option<LocalV2Candidate> = None;
+    for dir in catalog_v2_search_dirs(env) {
+        let m_path = dir.join("manifest.json");
+        let i_path = dir.join("index.lz4");
+        if !m_path.is_file() || !i_path.is_file() {
+            continue;
+        }
+        let m_bytes = match read_file_capped(&m_path, MAX_V2_MANIFEST_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("rastra: skipped unreadable catalog manifest {}: {e}", m_path.display());
+                continue;
+            }
+        };
+        let manifest = match V2Manifest::parse(&m_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("rastra: skipped corrupt catalog manifest {}: {e}", m_path.display());
+                continue;
+            }
+        };
+        if let Err(e) = manifest.verify(None) {
+            eprintln!("rastra: skipped unverified catalog manifest {}: {e}", m_path.display());
+            continue;
+        }
+        let i_bytes = match read_file_capped(&i_path, MAX_INDEX_LZ4_BYTES_CAP) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("rastra: skipped unreadable catalog index {}: {e}", i_path.display());
+                continue;
+            }
+        };
+        let index = match decode_index(&manifest, &i_bytes) {
+            Ok(idx) => idx,
+            Err(e) => {
+                eprintln!("rastra: skipped invalid catalog index {}: {e}", i_path.display());
+                continue;
+            }
+        };
+        let replace = match &best {
+            Some(cur) => manifest.revision > cur.manifest.revision,
+            None => true,
+        };
+        if replace {
+            best = Some(LocalV2Candidate {
+                dir,
+                manifest_bytes: m_bytes,
+                index_bytes: i_bytes,
+                manifest,
+                index,
+            });
+        }
+    }
+    best
+}
+
+/// Load `rastra.catalog.v2` (installing the highest verified local `catalog/v2/` pack into the
+/// bounded `ManifestBucket` when newer), or fall back cleanly to built-in `v1`.
 pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
     let offline_v1 = builtin_index().unwrap_or_else(|e| {
         eprintln!("rastra: failed to load built-in v1 catalog fallback: {e}");
@@ -292,15 +453,26 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
 
     let bucket_root = PathBuf::from(env.catalog_cache_dir()).join("v2_meta");
     let now = unix_now();
-    let mut local_v2_dir: Option<PathBuf> = None;
+    let best = find_best_local_v2(env);
 
-    let mut bucket = match ManifestBucket::open(&bucket_root) {
+    let bucket = match shared_manifest_bucket(&bucket_root) {
         Ok(b) => b,
         Err(e) => {
             eprintln!(
                 "rastra: failed to open catalog v2 metadata bucket ({}): {e}",
                 bucket_root.display()
             );
+            // Read-only offline load directly from a verified local catalog/v2 pack.
+            if let Some(cand) = best {
+                return LoadedCatalog {
+                    tier: CatalogTier::V2(V2Loaded {
+                        manifest: cand.manifest,
+                        index: cand.index,
+                    }),
+                    local_v2_dir: Some(cand.dir),
+                    bucket_root,
+                };
+            }
             return LoadedCatalog {
                 tier: CatalogTier::V1(offline_v1),
                 local_v2_dir: None,
@@ -309,42 +481,40 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
         }
     };
 
-    let installed_rev = load_installed_v2(&mut bucket, now)
-        .map(|l| l.manifest.revision)
-        .unwrap_or(0);
-
-    for dir in catalog_v2_search_dirs(env) {
-        let m_path = dir.join("manifest.json");
-        let i_path = dir.join("index.lz4");
-        if !m_path.is_file() || !i_path.is_file() {
-            continue;
+    {
+        let mut guard = lock_bucket(&bucket);
+        let installed_rev = load_installed_v2(&mut guard, now)
+            .map(|l| l.manifest.revision)
+            .unwrap_or(0);
+        if let Some(cand) = &best
+            && cand.manifest.revision > installed_rev
+            && let Err(e) = install_v2(
+                &mut guard,
+                &cand.manifest_bytes,
+                &cand.index_bytes,
+                now,
+            )
+        {
+            eprintln!(
+                "rastra: skipped invalid local catalog/v2 at {}: {e}",
+                cand.dir.display()
+            );
         }
-        let Ok(m_bytes) = read_file_capped(&m_path, MAX_V2_MANIFEST_BYTES) else {
-            continue;
-        };
-        let Ok(manifest) = V2Manifest::parse(&m_bytes) else {
-            continue;
-        };
-        if manifest.verify(None).is_err() {
-            continue;
-        }
-        if manifest.revision > installed_rev {
-            let Ok(i_bytes) = read_file_capped(&i_path, MAX_INDEX_LZ4_BYTES_CAP) else {
-                continue;
-            };
-            if let Err(e) = install_v2(&mut bucket, &m_bytes, &i_bytes, now) {
-                eprintln!(
-                    "rastra: skipped invalid local catalog/v2 at {}: {e}",
-                    dir.display()
-                );
-                continue;
-            }
-        }
-        local_v2_dir = Some(dir);
-        break;
     }
 
-    let tier = load_v2_or_v1(&mut bucket, now, &offline_v1);
+    let tier = {
+        let mut guard = lock_bucket(&bucket);
+        load_v2_or_v1(&mut guard, now, &offline_v1)
+    };
+    let local_v2_dir = match (&tier, &best) {
+        (CatalogTier::V2(v2), Some(cand))
+            if v2.manifest.revision == cand.manifest.revision
+                && v2.manifest.canonical_digest() == cand.manifest.canonical_digest() =>
+        {
+            Some(cand.dir.clone())
+        }
+        _ => None,
+    };
     LoadedCatalog {
         tier,
         local_v2_dir,
@@ -352,8 +522,33 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
     }
 }
 
-/// Lazily decode and cache one `details-XX.lz4` shard (`in-memory -> bucket -> local dir -> HTTPS`),
-/// returning the verified [`DetailsEntry`] for `(shard_id, detail_index)`.
+/// Resolve a base URL for lazy details shards, falling back from a configured R2 endpoint to
+/// GitHub raw when the R2 URL is empty or invalid.
+fn v2_details_base_url() -> Result<String, String> {
+    let endpoints = V2Endpoints::default();
+    let mut last_err = String::from("no catalog v2 endpoint configured");
+    for candidate in [
+        endpoints.r2.as_deref(),
+        Some(endpoints.github_raw.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        match base_url_of(candidate) {
+            Some(base) => return Ok(base),
+            None => last_err = format!("invalid catalog v2 base URL: {candidate}"),
+        }
+    }
+    Err(last_err)
+}
+
+/// Lazily decode and cache one `details-XX.lz4` shard (`in-memory -> shared LRU -> bucket ->
+/// local dir -> HTTPS`), returning the verified [`DetailsEntry`] for `(shard_id, detail_index)`.
+/// Default 30 s network timeout; background thumbnail workers call
+/// [`resolve_v2_detail_with_timeout`] with their own 5 s budget.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_v2_detail(
     bucket_root: &Path,
@@ -364,74 +559,114 @@ pub fn resolve_v2_detail(
     shard_cache: &mut HashMap<u16, Arc<V2Details>>,
     host: Option<&dyn WallpaperHost>,
 ) -> Result<DetailsEntry, String> {
-    if let Some(details) = shard_cache.get(&shard_id) {
-        return details
+    resolve_v2_detail_with_timeout(
+        bucket_root,
+        local_v2_dir,
+        manifest,
+        shard_id,
+        detail_index,
+        shard_cache,
+        host,
+        30_000,
+    )
+}
+
+/// Same as [`resolve_v2_detail`] with an explicit network timeout (`timeout_ms`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_v2_detail_with_timeout(
+    bucket_root: &Path,
+    local_v2_dir: Option<&Path>,
+    manifest: &V2Manifest,
+    shard_id: u16,
+    detail_index: u16,
+    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    host: Option<&dyn WallpaperHost>,
+    timeout_ms: u32,
+) -> Result<DetailsEntry, String> {
+    let pick = |details: &Arc<V2Details>| -> Result<DetailsEntry, String> {
+        details
             .entries
             .get(detail_index as usize)
             .cloned()
             .ok_or_else(|| {
                 format!("details index {detail_index} out of range for shard {shard_id}")
-            });
+            })
+    };
+    if let Some(details) = shard_cache.get(&shard_id) {
+        return pick(details);
     }
 
     let shard = manifest
         .shard(shard_id)
         .ok_or_else(|| format!("unknown catalog v2 shard {shard_id}"))?;
+    let lru_key = shard_lru_key(shard);
+    if let Some(details) = shard_lru_get(&lru_key) {
+        shard_cache.insert(shard_id, Arc::clone(&details));
+        return pick(&details);
+    }
+
     let now = unix_now();
     let key = shard_bucket_key(shard);
-    let mut bucket = ManifestBucket::open(bucket_root).ok();
+    let bucket = match shared_manifest_bucket(bucket_root) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!(
+                "rastra: catalog v2 metadata bucket unavailable at {} ({e}); continuing without bucket cache",
+                bucket_root.display()
+            );
+            None
+        }
+    };
 
-    // 1. Check cached shard in ManifestBucket.
-    if let Some(b) = bucket.as_mut()
-        && let Ok(Some(cached)) = b.get(&key, now)
-    {
-        match decode_details(shard, &cached) {
-            Ok(decoded) => {
-                let arc = Arc::new(decoded);
-                let out = arc
-                    .entries
-                    .get(detail_index as usize)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("details index {detail_index} out of range for shard {shard_id}")
-                    });
-                shard_cache.insert(shard_id, arc);
-                return out;
-            }
-            Err(_) => {
-                if let Err(e) = b.remove(&key) {
-                    eprintln!(
-                        "rastra: failed to evict corrupt cached shard {}: {e}",
-                        shard.file
-                    );
+    // 1. Check cached shard in ManifestBucket (short lock; never held across I/O or network).
+    if let Some(b) = &bucket {
+        let cached = {
+            let mut guard = lock_bucket(b);
+            guard.get(&key, now)
+        };
+        match cached {
+            Ok(Some(bytes)) => match decode_details(shard, &bytes) {
+                Ok(decoded) => {
+                    let arc = Arc::new(decoded);
+                    let out = pick(&arc);
+                    shard_lru_insert(lru_key, Arc::clone(&arc));
+                    shard_cache.insert(shard_id, arc);
+                    return out;
                 }
-            }
+                Err(_) => {
+                    let mut guard = lock_bucket(b);
+                    if let Err(e) = guard.remove(&key) {
+                        eprintln!(
+                            "rastra: failed to evict corrupt cached shard {}: {e}",
+                            shard.file
+                        );
+                    }
+                }
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("rastra: bucket read failed for {}: {e}", shard.file),
         }
     }
 
     // 2. Check local/installed `catalog/v2/details-XX.lz4` (offline zero-network path).
-    //    If corrupt or unreadable, log a warning and fall through to network fallback.
     if let Some(dir) = local_v2_dir {
         let local_path = dir.join(&shard.file);
         if local_path.is_file() {
             match read_file_capped(&local_path, MAX_DETAILS_LZ4_BYTES) {
                 Ok(bytes) => match decode_details(shard, &bytes) {
                     Ok(decoded) => {
-                        if let Some(b) = bucket.as_mut()
-                            && let Err(e) = b.put(&key, &bytes, now)
-                        {
-                            eprintln!("rastra: failed to cache details shard {}: {e}", shard.file);
+                        if let Some(b) = &bucket {
+                            let mut guard = lock_bucket(b);
+                            if let Err(e) = guard.put(&key, &bytes, now) {
+                                eprintln!(
+                                    "rastra: failed to cache details shard {}: {e}",
+                                    shard.file
+                                );
+                            }
                         }
                         let arc = Arc::new(decoded);
-                        let out = arc
-                            .entries
-                            .get(detail_index as usize)
-                            .cloned()
-                            .ok_or_else(|| {
-                                format!(
-                                    "details index {detail_index} out of range for shard {shard_id}"
-                                )
-                            });
+                        let out = pick(&arc);
+                        shard_lru_insert(lru_key, Arc::clone(&arc));
                         shard_cache.insert(shard_id, arc);
                         return out;
                     }
@@ -452,35 +687,34 @@ pub fn resolve_v2_detail(
         }
     }
 
-    // 3. Lazy network fetch via `load_details_lazy` over native `HostHttpFetcher` (ABI v3.1).
+    // 3. Lazy network fetch via native `HostHttpFetcher` with bounded timeout (no bucket lock held).
     let Some(h) = host else {
-        return Err(format!(
-            "details shard {} unavailable offline",
-            shard.file
-        ));
+        return Err(format!("details shard {} unavailable offline", shard.file));
     };
     if !has_cap(h.host_caps(), BP_CAP_HTTP_STREAM) {
         return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
     }
-    let Some(b) = bucket.as_mut() else {
-        return Err("catalog v2 metadata bucket unavailable".to_string());
-    };
-    let endpoints = V2Endpoints::default();
-    let manifest_url = endpoints
-        .r2
-        .as_deref()
-        .unwrap_or(endpoints.github_raw.as_str());
-    let base_url = base_url_of(manifest_url)
-        .ok_or_else(|| format!("invalid catalog v2 base URL: {manifest_url}"))?;
-    let mut fetcher = HostHttpFetcher::new(h);
-    let decoded = load_details_lazy(b, &mut fetcher, manifest, shard_id, &base_url, now)
+    let base_url = v2_details_base_url()?;
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), shard.file);
+    let req = FetchRequest::get(&url, MAX_DETAILS_LZ4_BYTES);
+    let mut fetcher = HostHttpFetcher::with_timeout(h, timeout_ms);
+    let resp = fetcher
+        .fetch(&req)
         .map_err(|e| format!("lazy details fetch {}: {e}", shard.file))?;
+    if resp.status != 200 {
+        return Err(format!("lazy details fetch {}: HTTP {}", shard.file, resp.status));
+    }
+    let decoded = decode_details(shard, &resp.body)
+        .map_err(|e| format!("lazy details decode {}: {e}", shard.file))?;
+    if let Some(b) = &bucket {
+        let mut guard = lock_bucket(b);
+        if let Err(e) = guard.put(&key, &resp.body, now) {
+            eprintln!("rastra: failed to cache fetched details shard {}: {e}", shard.file);
+        }
+    }
     let arc = Arc::new(decoded);
-    let out = arc
-        .entries
-        .get(detail_index as usize)
-        .cloned()
-        .ok_or_else(|| format!("details index {detail_index} out of range for shard {shard_id}"));
+    let out = pick(&arc);
+    shard_lru_insert(lru_key, Arc::clone(&arc));
     shard_cache.insert(shard_id, arc);
     out
 }
@@ -490,26 +724,61 @@ pub fn v2_entry_color_u32(rgb: [u8; 3]) -> u32 {
     (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
 }
 
-/// Curated verified concept tags for built-in WGSL shaders (never derived from raw unverified strings).
+/// Curated verified concept tags for all 100 built-in WGSL shaders (never derived from raw
+/// unverified strings). Co-located with the exact `bp_core::shader::builtin_shader_metas()` set.
 pub fn builtin_shader_tags(id: &str) -> Vec<String> {
-    let tags: &[&str] = match id {
-        "aurora" => &["aurora borealis", "sky", "night"],
-        "monolith_shaft" => &["brutalism", "concrete", "architecture"],
-        "limestone_silk_wave" => &["minimalism", "texture", "wave"],
-        "alpine_mist" => &["alps", "mountain", "fog"],
-        "blueprint_flow" => &["architecture", "geometry", "abstract"],
-        "celadon_dew" => &["minimalism", "glass", "nature"],
-        "liquid_metal" => &["abstract", "minimalism", "reflection"],
-        "bauhaus_grid" => &["geometry", "minimalism", "abstract"],
-        "concrete_rain" => &["concrete", "rain", "brutalism"],
-        "orbital_horizon" => &["space", "earth", "planet"],
-        "dusk_dunes" => &["desert", "dunes", "dusk"],
-        "obsidian_ripple" => &["water", "wave", "abstract"],
-        "glass_prism" => &["glass", "rainbow", "abstract"],
-        "nordic_fjord" => &["water", "mountain", "fog"],
-        "solar_corona" => &["sun", "space", "fire"],
-        "terrazzo_drift" => &["texture", "pattern", "minimalism"],
-        _ => &["abstract", "minimalism"],
+    let explicit: Option<&[&str]> = match id {
+        "aurora" => Some(&["aurora borealis", "sky", "night"]),
+        "monolith_shaft" => Some(&["brutalism", "concrete", "architecture"]),
+        "limestone_silk_wave" => Some(&["minimalism", "texture", "wave"]),
+        "alpine_mist" => Some(&["alps", "mountain", "fog"]),
+        "blueprint_flow" => Some(&["architecture", "geometry", "abstract"]),
+        "celadon_dew" => Some(&["minimalism", "glass", "nature"]),
+        "nebula" => Some(&["space", "nebula", "stars"]),
+        "obsidian_caustics" => Some(&["water", "reflection", "dark"]),
+        "travertine_drift" => Some(&["stone", "texture", "minimalism"]),
+        "kinetic_grid" => Some(&["grid", "geometry", "kinetic"]),
+        "nordic_fjord" => Some(&["water", "mountain", "fog"]),
+        "solar_corona" => Some(&["sun", "space", "fire"]),
+        "cobalt_ripple" => Some(&["water", "ripple", "blue"]),
+        "terracotta_dunes" => Some(&["desert", "dunes", "earth"]),
+        "glass_prism" => Some(&["glass", "rainbow", "abstract"]),
+        "zen_ink" => Some(&["ink", "minimalism", "zen"]),
+        "monolith_beam" => Some(&["brutalism", "light", "architecture"]),
+        "limestone_silk" => Some(&["limestone", "texture", "minimalism"]),
+        "alpine_mist_layers" => Some(&["alps", "mountain", "layers"]),
+        "blueprint_iso_grid" => Some(&["blueprint", "grid", "geometry"]),
+        "celadon_dew_ripples" => Some(&["celadon", "water", "ripple"]),
+        "bauhaus_kinetic_planes" => Some(&["bauhaus", "geometry", "planes"]),
+        "swiss_horizon_dither" => Some(&["swiss", "dither", "horizon"]),
+        "travertine_caustics" => Some(&["travertine", "caustics", "stone"]),
+        "mineral_strata" => Some(&["mineral", "strata", "texture"]),
+        "paper_grain_field" => Some(&["paper", "grain", "texture"]),
+        "orbital_arc_sweep" => Some(&["space", "orbit", "arc"]),
+        "smoked_slate_aurora" => Some(&["aurora", "slate", "night"]),
+        _ => None,
+    };
+    let tags: &[&str] = if let Some(t) = explicit {
+        t
+    } else if let Some(meta) = bp_core::shader::builtin_shader_metas()
+        .iter()
+        .find(|m| m.id == id)
+    {
+        match meta.school {
+            "Silk & Architectural Fabric" => &["silk", "fabric", "minimalism"],
+            "Blueprint & Technical Cadence" => &["blueprint", "architecture", "geometry"],
+            "Celestial & Deep Nebula" => &["space", "nebula", "night"],
+            "Kinetic Bauhaus Geometry" => &["bauhaus", "geometry", "kinetic"],
+            "Optics, Caustics & Liquid Glass" => &["glass", "water", "caustics"],
+            "Topography & Desert Dunes" => &["desert", "landscape", "dunes"],
+            "Light Monoliths & Brutalist Shafts" => &["brutalism", "architecture", "light"],
+            "Atmospheric Horizons & Mist" => &["horizon", "fog", "sky"],
+            "Print, Risograph & Tactile Minerals" => &["stone", "texture", "print"],
+            "Minimalist Organic & Bio-Flow" => &["nature", "organic", "minimalism"],
+            _ => &["shader", "geometry", "minimalism"],
+        }
+    } else {
+        &["abstract", "minimalism"]
     };
     tags.iter().map(|t| (*t).to_string()).collect()
 }
@@ -538,9 +807,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_builtin_shader_has_explicit_curated_tags() {
+        for id in bp_core::shader::library_ids() {
+            let tags = builtin_shader_tags(id);
+            assert!(!tags.is_empty(), "{id}");
+            assert_ne!(
+                tags,
+                vec!["abstract".to_string(), "minimalism".to_string()],
+                "shader {id} fell back to generic tags"
+            );
+        }
+    }
+
     struct ShardFetchHost {
         shard_bytes: Vec<u8>,
         calls: AtomicUsize,
+        timeout_seen: AtomicUsize,
     }
 
     impl WallpaperHost for ShardFetchHost {
@@ -569,11 +852,12 @@ mod tests {
             _: &str,
             dest_path: &str,
             _: u64,
-            _: u32,
+            timeout_ms: u32,
             _: Option<&[u8; 32]>,
             _: &[HttpHeader],
         ) -> Result<HttpDownloadResult, BpErr> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.timeout_seen.store(timeout_ms as usize, Ordering::SeqCst);
             fs::write(dest_path, &self.shard_bytes).map_err(|_| BP_ERR_IO)?;
             Ok(HttpDownloadResult {
                 err_code: BP_OK,
@@ -636,9 +920,10 @@ mod tests {
         let host = ShardFetchHost {
             shard_bytes: compressed,
             calls: AtomicUsize::new(0),
+            timeout_seen: AtomicUsize::new(0),
         };
         let mut cache = HashMap::new();
-        let entry = resolve_v2_detail(
+        let entry = resolve_v2_detail_with_timeout(
             &bucket_root,
             Some(&local_dir),
             &manifest,
@@ -646,9 +931,11 @@ mod tests {
             0,
             &mut cache,
             Some(&host),
+            5_000,
         )
         .expect("corrupt local shard must fall through to network fallback");
         assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.timeout_seen.load(Ordering::SeqCst), 5_000);
         assert_eq!(entry.thumb_url, "https://images-assets.nasa.gov/image/test/test~thumb.jpg");
         let _ = fs::remove_dir_all(&root);
     }

@@ -470,13 +470,17 @@ fn json_value_or_null<T: Serialize>(v: &T) -> Result<String, IpcError> {
     serde_json::to_string(v).map_err(|_| ipc_invalid("failed to encode bp-ipc JSON field"))
 }
 
-fn validate_object_json(raw: &str, label: &str) -> Result<(), IpcError> {
+fn normalize_object_json(raw: &str, label: &str) -> Result<String, IpcError> {
     let value: Value = serde_json::from_str(raw)
         .map_err(|_| ipc_invalid(format!("{label} must be a JSON object")))?;
     if !value.is_object() {
         return Err(ipc_invalid(format!("{label} must be a JSON object")));
     }
-    Ok(())
+    if !raw.contains(['\n', '\r']) {
+        return Ok(raw.to_string());
+    }
+    serde_json::to_string(&value)
+        .map_err(|_| ipc_invalid(format!("failed to compact {label} JSON")))
 }
 
 fn bool_str(v: bool) -> &'static str {
@@ -485,11 +489,16 @@ fn bool_str(v: bool) -> &'static str {
 
 /// Encode one request. `params_json` must already be a valid JSON object.
 pub fn encode_ipc_request(r: &IpcRequest) -> Result<String, IpcError> {
-    validate_object_json(&r.params_json, "params")?;
-    let emit_fx = !r.fx_json.is_empty() && r.fx_json != "{}";
-    if emit_fx {
-        validate_object_json(&r.fx_json, "fx")?;
+    if !r.render_scale.is_finite() {
+        return Err(ipc_invalid("render_scale must be finite"));
     }
+    let compact_params = normalize_object_json(&r.params_json, "params")?;
+    let emit_fx = !r.fx_json.is_empty() && r.fx_json != "{}";
+    let compact_fx = if emit_fx {
+        Some(normalize_object_json(&r.fx_json, "fx")?)
+    } else {
+        None
+    };
     let mut parts: Vec<String> = Vec::with_capacity(20);
     parts.push(format!("\"v\":{}", r.v));
     parts.push(format!("\"id\":{}", r.id));
@@ -515,7 +524,7 @@ pub fn encode_ipc_request(r: &IpcRequest) -> Result<String, IpcError> {
     if !r.hlsl.is_empty() {
         parts.push(format!("\"hlsl\":{}", json_string(&r.hlsl)?));
     }
-    parts.push(format!("\"params\":{}", r.params_json));
+    parts.push(format!("\"params\":{compact_params}"));
     parts.push(format!(
         "\"packed_params\":{}",
         json_value_or_null(&r.packed_params)?
@@ -532,10 +541,14 @@ pub fn encode_ipc_request(r: &IpcRequest) -> Result<String, IpcError> {
             json_value_or_null(&r.packed_fx)?
         ));
     }
-    if emit_fx {
-        parts.push(format!("\"fx\":{}", r.fx_json));
+    if let Some(fx_compact) = compact_fx {
+        parts.push(format!("\"fx\":{fx_compact}"));
     }
-    Ok(format!("{{{}}}", parts.join(",")))
+    let line = format!("{{{}}}", parts.join(","));
+    if line.len() > IPC_MAX_FRAME_BYTES {
+        return Err(ipc_invalid("encoded IPC request exceeds frame cap"));
+    }
+    Ok(line)
 }
 
 pub fn ipc_success(id: u64, data_json: &str) -> IpcResponse {
@@ -566,10 +579,12 @@ pub fn encode_ipc_response(r: &IpcResponse) -> Result<String, IpcError> {
     parts.push(format!("\"v\":{}", r.v));
     parts.push(format!("\"id\":{}", r.id));
     if r.ok {
-        serde_json::from_str::<Value>(&r.data_json)
+        let parsed: Value = serde_json::from_str(&r.data_json)
             .map_err(|_| ipc_invalid("response data must be valid JSON"))?;
+        let compact = serde_json::to_string(&parsed)
+            .map_err(|_| ipc_invalid("failed to compact response data"))?;
         parts.push("\"ok\":true".to_string());
-        parts.push(format!("\"data\":{}", r.data_json));
+        parts.push(format!("\"data\":{compact}"));
     } else {
         parts.push("\"ok\":false".to_string());
         let err = IpcError {
@@ -580,7 +595,11 @@ pub fn encode_ipc_response(r: &IpcResponse) -> Result<String, IpcError> {
             .map_err(|_| ipc_invalid("failed to encode bp-ipc error"))?;
         parts.push(format!("\"error\":{err_json}"));
     }
-    Ok(format!("{{{}}}", parts.join(",")))
+    let line = format!("{{{}}}", parts.join(","));
+    if line.len() > IPC_MAX_FRAME_BYTES {
+        return Err(ipc_invalid("encoded IPC response exceeds frame cap"));
+    }
+    Ok(line)
 }
 
 /// Append the NDJSON terminator to an already encoded frame.

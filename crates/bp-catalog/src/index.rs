@@ -404,11 +404,17 @@ impl Index {
         Ok(Index { schema, revision, generated_at, signature, entries })
     }
 
-    /// Canonical payload: one compact JSON line per entry, sorted by id, joined by `\n`.
+    /// Canonical payload: schema/revision/timestamp header plus one compact JSON line per entry,
+    /// sorted by id, joined by `\n`. Includes rollback-relevant header fields in the signature.
     pub fn canonical_payload(&self) -> String {
         let mut lines: Vec<String> = self.entries.iter().map(canonical_entry_line).collect();
         lines.sort();
-        lines.join("\n")
+        format!(
+            "rastra.catalog.v1\nrevision={}\ngenerated_at={}\n{}",
+            self.revision,
+            self.generated_at,
+            lines.join("\n")
+        )
     }
 
     /// Canonical SHA-256 digest hex over [`Index::canonical_payload`].
@@ -789,6 +795,8 @@ mod tests {
         };
         let mut idx = sample_index();
         idx.revision = 7;
+        let digest = idx.canonical_digest();
+        idx.signature.as_mut().unwrap().value_hex = digest;
         let body = idx.to_json().into_bytes();
         let mut fetcher = MockFetcher { responses: vec![(503, b"down".to_vec()), (200, body)] };
         let (loaded, source) = load_manifest(&mut fetcher, &endpoints, &offline, None).unwrap();

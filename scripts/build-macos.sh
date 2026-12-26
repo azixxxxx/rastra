@@ -6,16 +6,21 @@ repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 cd "$repo_root"
 
 mkdir -p dist
-cargo build --release -p bp-app
+cargo build --release --locked -p bp-app
+bytes=$(stat -f%z target/release/rastra)
+echo "rastra: $bytes bytes"
+if [ "$bytes" -gt 10485760 ]; then echo "Exceeded 10 MiB ceiling" >&2; exit 1; fi
+if [ "$bytes" -gt 5767168 ]; then echo "Exceeded 5.5 MiB target" >&2; exit 1; fi
 cp target/release/rastra dist/rastra
 
 if [ "${1:-}" = "--bundle" ]; then
     app="dist/Rastra.app"
-    bundle_ver="${BP_VERSION:-1.0.0}"
-    bundle_build="${BP_BUILD_VERSION:-1.0.0}"
+    bundle_ver="${BP_VERSION:-$(dist/rastra --version | awk '{print $2}')}"
+    bundle_build="${BP_BUILD_VERSION:-$bundle_ver}"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp dist/rastra "$app/Contents/MacOS/rastra"
+    cp LICENSE README.md "$app/Contents/Resources/"
     if [ -f assets/icon.icns ]; then
         cp assets/icon.icns "$app/Contents/Resources/Rastra.icns"
     fi

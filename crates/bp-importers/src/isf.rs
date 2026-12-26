@@ -78,31 +78,86 @@ fn shader_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 }
 "#;
 
-/// Extract the `/*{ ... }*/` metadata block from an ISF source file.
-/// Returns (json_string_including_braces, glsl_body_after_metadata).
+/// Extract the `/*{ ... }*/` metadata block from an ISF source file using balanced string-aware
+/// JSON brace scanning (`A14-P2-07`).
 fn extract_metadata_block(source: &str) -> Result<(&str, &str)> {
-    let start_marker = "/*";
-    let end_marker = "*/";
+    let bytes = source.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = source[search..].find("/*") {
+        let start = search + rel;
+        let mut p = start + 2;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b'{' {
+            // Skip unrelated leading comment (e.g. license header with braces).
+            if let Some(end_rel) = source[start + 2..].find("*/") {
+                search = start + 2 + end_rel + 2;
+                continue;
+            }
+            return Err(ImportError::IsfMetadataMissing);
+        }
+        let json_start = p;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        while p < bytes.len() {
+            let b = bytes[p];
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    let json_end = p + 1;
+                    let mut after = json_end;
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if bytes.get(after..after + 2) != Some(b"*/") {
+                        return Err(ImportError::IsfMetadataInvalid(
+                            "expected closing */ after ISF JSON block".into(),
+                        ));
+                    }
+                    let json_str = source[json_start..json_end].trim();
+                    let body = source[after + 2..].trim();
+                    return Ok((json_str, body));
+                }
+            }
+            p += 1;
+        }
+        return Err(ImportError::IsfMetadataInvalid(
+            "unterminated ISF JSON metadata block".into(),
+        ));
+    }
+    Err(ImportError::IsfMetadataMissing)
+}
 
-    let start = source
-        .find(start_marker)
-        .ok_or(ImportError::IsfMetadataMissing)?;
-    let json_start = start + start_marker.len();
-    let after_comment = &source[json_start..];
-    let brace_offset = after_comment
-        .find('{')
-        .ok_or(ImportError::IsfMetadataMissing)?;
-    let json_start = json_start + brace_offset;
-
-    let end = source[json_start..]
-        .find(end_marker)
-        .ok_or(ImportError::IsfMetadataMissing)?
-        + json_start;
-
-    let json_str = source[json_start..end].trim();
-    let body = source[end + end_marker.len()..].trim();
-
-    Ok((json_str, body))
+fn is_valid_wgsl_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "fn" | "let" | "var" | "const" | "return" | "if" | "else" | "for" | "while" | "struct"
+            | "frame" | "params" | "frag_color" | "frag_coord"
+    )
 }
 
 /// Parse ISF metadata JSON into a structured form.
@@ -120,6 +175,7 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
         .map(String::from);
 
     let mut inputs = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
     if let Some(inputs_val) = obj.get("INPUTS") {
         let inputs_arr = inputs_val
             .as_array()
@@ -141,7 +197,24 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
                 .get("NAME")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ImportError::IsfInputsInvalid("missing NAME".into()))?
+                .trim()
                 .to_string();
+
+            // Reject empty/invalid/duplicate ISF input names (`A14-P0-01`, `A14-P2-09`).
+            if name.is_empty() {
+                return Err(ImportError::IsfInputsInvalid("empty NAME".into()));
+            }
+            let sanitized = sanitize_ident(&name);
+            if !is_valid_wgsl_ident(&sanitized) {
+                return Err(ImportError::IsfInputsInvalid(format!(
+                    "invalid or reserved input NAME {name:?}"
+                )));
+            }
+            if !seen_names.insert(sanitized) {
+                return Err(ImportError::IsfInputsInvalid(format!(
+                    "duplicate input NAME {name:?}"
+                )));
+            }
 
             let input_type = entry_obj
                 .get("TYPE")
@@ -156,8 +229,20 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
             }
 
             let default = entry_obj.get("DEFAULT").cloned();
-            let min = entry_obj.get("MIN").and_then(|v| v.as_f64());
-            let max = entry_obj.get("MAX").and_then(|v| v.as_f64());
+            let min = match entry_obj.get("MIN") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .ok_or_else(|| ImportError::IsfInputsInvalid("MIN must be numeric".into()))?,
+                ),
+            };
+            let max = match entry_obj.get("MAX") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .ok_or_else(|| ImportError::IsfInputsInvalid("MAX must be numeric".into()))?,
+                ),
+            };
 
             inputs.push(IsfInput {
                 name,
@@ -169,10 +254,18 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
         }
     }
 
-    let pass_count = obj
-        .get("PASSES")
-        .and_then(|v| v.as_array())
-        .map_or(1, |p| p.len());
+    let pass_count = match obj.get("PASSES") {
+        None | Some(serde_json::Value::Null) => 1,
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ImportError::IsfMetadataInvalid("PASSES must be an array".into()))?;
+            if arr.is_empty() {
+                return Err(ImportError::IsfMetadataInvalid("PASSES must not be empty".into()));
+            }
+            arr.len()
+        }
+    };
 
     if pass_count > 1 {
         return Err(ImportError::UnsupportedConstruct(format!(
@@ -241,67 +334,74 @@ fn sanitize_ident(name: &str) -> String {
         .collect()
 }
 
-/// Replace whole-word occurrences of `from` with `to` in `source`.
+/// Replace whole-word occurrences of `from` with `to` in `source` (terminates safely on empty `from`).
+#[cfg(test)]
 fn replace_word(source: &str, from: &str, to: &str) -> String {
-    let mut result = String::with_capacity(source.len());
-    let mut rest = source;
-
-    while let Some(pos) = rest.find(from) {
-        let before_ok = pos == 0
-            || !rest[..pos]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let after_pos = pos + from.len();
-        let after_ok = after_pos >= rest.len()
-            || !rest[after_pos..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        if before_ok && after_ok {
-            result.push_str(&rest[..pos]);
-            result.push_str(to);
-            rest = &rest[after_pos..];
-        } else {
-            result.push_str(&rest[..after_pos]);
-            rest = &rest[after_pos..];
-        }
+    if from.is_empty() {
+        return source.to_string();
     }
-    result.push_str(rest);
-    result
+    let mut map = std::collections::HashMap::new();
+    map.insert(from, to.to_string());
+    glsl::rewrite_identifiers(source, &map)
 }
 
-/// Replace ISF built-in variable references in GLSL source with WGSL equivalents.
-///
-/// P0.1: Uses canonical Frame field names (`pointer` not `mouse`, `seed` not `speed`).
-fn replace_isf_builtins(body: &str) -> String {
-    let mut out = body.to_string();
-
-    out = replace_word(&out, "TIME", "frame.time");
-    out = replace_word(&out, "RENDERSIZE", "frame.resolution");
-    out = replace_word(&out, "isf_FragNormCoord", "frag_coord");
-    out = replace_word(&out, "TT_TIME", "frame.time");
-    out = replace_word(&out, "FRAMEINDEX", "u32(frame.time * 60.0)");
-
-    out
-}
-
-/// P0.3: Rewrite ISF input names in the body to `params.<name>`.
-///
-/// For `bool`/`event` inputs (stored as `f32`), wraps usage as `(params.<name> >= 0.5)`.
-fn rewrite_input_references(body: &str, inputs: &[IsfInput]) -> String {
-    let mut out = body.to_string();
+/// Replace ISF built-ins and input names in one pass (no cascading, skips comments & `.member`).
+fn rewrite_isf_identifiers(body: &str, inputs: &[IsfInput], rewrite_frag_color: bool) -> String {
+    let mut map = std::collections::HashMap::new();
+    map.insert("TIME", "frame.time".to_string());
+    map.insert("RENDERSIZE", "frame.resolution".to_string());
+    map.insert("isf_FragNormCoord", "frag_coord".to_string());
+    map.insert("TT_TIME", "frame.time".to_string());
+    map.insert("FRAMEINDEX", "u32(frame.time * 60.0)".to_string());
+    if rewrite_frag_color {
+        map.insert("gl_FragColor", "frag_color".to_string());
+    }
     for input in inputs {
-        let sanitized = sanitize_ident(&input.name);
-        if isf_input_is_bool_like(&input.input_type) {
-            // bool/event: params.x >= 0.5 comparison at usage site
-            out = replace_word(&out, &input.name, &format!("(params.{sanitized} >= 0.5)"));
-        } else {
-            out = replace_word(&out, &input.name, &format!("params.{sanitized}"));
+        if input.name.is_empty() {
+            continue;
         }
+        let sanitized = sanitize_ident(&input.name);
+        let repl = if isf_input_is_bool_like(&input.input_type) {
+            format!("(params.{sanitized} >= 0.5)")
+        } else {
+            format!("params.{sanitized}")
+        };
+        map.insert(input.name.as_str(), repl);
     }
-    out
+    glsl::rewrite_identifiers(body, &map)
+}
+
+#[cfg(test)]
+fn rewrite_input_references(body: &str, inputs: &[IsfInput]) -> String {
+    let mut map = std::collections::HashMap::new();
+    for input in inputs {
+        if input.name.is_empty() {
+            continue;
+        }
+        let sanitized = sanitize_ident(&input.name);
+        let repl = if isf_input_is_bool_like(&input.input_type) {
+            format!("(params.{sanitized} >= 0.5)")
+        } else {
+            format!("params.{sanitized}")
+        };
+        map.insert(input.name.as_str(), repl);
+    }
+    glsl::rewrite_identifiers(body, &map)
+}
+
+/// Sanitize untrusted ISF `DESCRIPTION` so NO WGSL line terminator or control char can break out
+/// of the `// ISF:` comment (`A14-P1-01`).
+fn sanitize_wgsl_comment(raw: &str) -> String {
+    raw.chars()
+        .take(240)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Find a function definition by name with word-boundary matching.
@@ -425,6 +525,40 @@ fn extract_main_body(source: &str) -> Result<String> {
     Ok(body.to_string())
 }
 
+/// Check that every `/*` block comment outside line comments is properly closed (`A14-P1-02`).
+fn ensure_block_comments_closed(source: &str) -> Result<()> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(ImportError::UnbalancedDelimiters(
+                    "unclosed block comment".into(),
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Convert an ISF `.fs` source string to a validated WGSL module source.
 ///
 /// Returns the complete WGSL source including the canonical `Frame` uniform,
@@ -440,6 +574,7 @@ pub fn convert_isf_to_wgsl(source: &str) -> Result<String> {
     }
 
     let (json_str, body) = extract_metadata_block(source)?;
+    ensure_block_comments_closed(body)?;
     let metadata = parse_metadata(json_str)?;
 
     // P1.6: Extract top-level helper functions/constants outside void main()
@@ -448,16 +583,9 @@ pub fn convert_isf_to_wgsl(source: &str) -> Result<String> {
     // Extract the void main() body
     let main_body = extract_main_body(body)?;
 
-    // Replace ISF built-ins
-    let main_body = replace_isf_builtins(&main_body);
-    let main_body = replace_word(&main_body, "gl_FragColor", "frag_color");
-
-    // P0.3: Rewrite ISF input references to params.<name>
-    let main_body = rewrite_input_references(&main_body, &metadata.inputs);
-
-    // Also rewrite input references in top-level helper functions
-    let top_level = rewrite_input_references(&top_level, &metadata.inputs);
-    let top_level = replace_isf_builtins(&top_level);
+    // Single-pass rewrite of ISF built-ins, gl_FragColor, and inputs (no cascading!).
+    let main_body = rewrite_isf_identifiers(&main_body, &metadata.inputs, true);
+    let top_level = rewrite_isf_identifiers(&top_level, &metadata.inputs, false);
 
     // Transpile GLSL -> WGSL
     let wgsl_top_level = if top_level.trim().is_empty() {
@@ -479,7 +607,7 @@ pub fn convert_isf_to_wgsl(source: &str) -> Result<String> {
     let mut wgsl = String::new();
     wgsl.push_str("// Generated by bp-importers ISF->WGSL converter (ADR-0006)\n");
     if let Some(desc) = &metadata.description {
-        wgsl.push_str(&format!("// ISF: {}\n", desc.replace('\n', " ")));
+        wgsl.push_str(&format!("// ISF: {}\n", sanitize_wgsl_comment(desc)));
     }
     wgsl.push('\n');
     wgsl.push_str(CANONICAL_FRAME_WGSL);
@@ -508,8 +636,8 @@ pub fn convert_isf_to_wgsl(source: &str) -> Result<String> {
     wgsl.push_str(&indent(&wgsl_body, "    "));
     wgsl.push_str("\n    return frag_color;\n}\n");
 
-    // P0.3: validate with Capabilities::empty()
-    validate::check_wgsl(&wgsl)?;
+    // Validate entry points (`shader_vs` + `shader_fs`) with Capabilities::empty() (`A14-P1-02`).
+    validate::validate_shader_module(&wgsl)?;
 
     Ok(wgsl)
 }
@@ -753,5 +881,58 @@ mod tests {
     fn convert_isf_missing_metadata() {
         let result = convert_isf_to_wgsl("void main() { gl_FragColor = vec4(1.0); }");
         assert!(matches!(result, Err(ImportError::IsfMetadataMissing)));
+    }
+
+    #[test]
+    fn isf_empty_name_does_not_loop_or_oom() {
+        let bad = r#"/*{"INPUTS":[{"NAME":"","TYPE":"float"}]}*/ void main() { gl_FragColor = vec4(1.0); }"#;
+        assert!(matches!(convert_isf_to_wgsl(bad), Err(ImportError::IsfInputsInvalid(_))));
+        assert_eq!(replace_word("vec4(1.0)", "", "params."), "vec4(1.0)");
+    }
+
+    #[test]
+    fn isf_description_cannot_break_out_of_wgsl_comment() {
+        for sep in ["\\r", "\\u000b", "\\u000c", "\\u0085", "\\u2028", "\\u2029"] {
+            let src = format!(
+                r#"/*{{"DESCRIPTION":"ok{sep}fn injected_evil() -> f32 {{ return 1.0; }}"}}*/
+                void main() {{ gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }}"#
+            );
+            let wgsl = convert_isf_to_wgsl(&src).expect("sanitized comment must validate");
+            let module = validate::validate_shader_module(&wgsl).unwrap();
+            assert!(!module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("injected_evil")));
+        }
+    }
+
+    #[test]
+    fn isf_unclosed_block_comment_is_rejected() {
+        let bad = r#"/*{"DESCRIPTION":"unclosed comment"}*/
+        /* swallowed main
+        void main() { gl_FragColor = vec4(1.0); }"#;
+        assert!(convert_isf_to_wgsl(bad).is_err());
+
+        let bad_top = r#"/*{"DESCRIPTION":"unclosed top"}*/
+        float h() { return 1.0; } /* unclosed
+        void main() { gl_FragColor = vec4(h(), 0.0, 0.0, 1.0); }"#;
+        assert!(convert_isf_to_wgsl(bad_top).is_err());
+    }
+
+    #[test]
+    fn isf_metadata_handles_leading_comment_and_escaped_close_marker() {
+        let src = r#"/* MIT {2026} */ /*{"DESCRIPTION":"a */ b"}*/
+        void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }"#;
+        let wgsl = convert_isf_to_wgsl(src).expect("valid leading comment + embedded */");
+        assert!(wgsl.contains("fn shader_fs"));
+    }
+
+    #[test]
+    fn isf_identifier_rewrite_skips_member_access() {
+        let src = r#"/*{"INPUTS":[{"NAME":"x","TYPE":"float"}]}*/
+        void main() {
+            vec2 uv = isf_FragNormCoord;
+            gl_FragColor = vec4(uv.x, x, 0.0, 1.0);
+        }"#;
+        let wgsl = convert_isf_to_wgsl(src).expect("uv.x must not become uv.params.x");
+        assert!(wgsl.contains("uv.x"));
+        assert!(wgsl.contains("params.x"));
     }
 }

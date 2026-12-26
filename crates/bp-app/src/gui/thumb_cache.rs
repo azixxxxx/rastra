@@ -255,6 +255,13 @@ impl GpuThumbLru {
     }
 
     fn next_clock(&mut self) -> u64 {
+        if self.clock == u64::MAX {
+            // Re-baseline LRU freshness on wrap so old entries are not treated as newest.
+            self.clock = 0;
+            for entry in self.by_asset.values_mut() {
+                entry.last_used = 0;
+            }
+        }
         self.clock = self.clock.wrapping_add(1).max(1);
         self.clock
     }

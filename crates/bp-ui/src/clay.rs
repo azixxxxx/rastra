@@ -26,12 +26,15 @@ pub enum HitAction {
     ApplyAsset(AssetId),
     OpenAssetStudio(AssetId),
     SetFxMode(u8),
+    SetFxCategory(u8),
+    SelectStudioFx(u8),
     SetFxPalette(u8),
     SetFxBayer(u8),
     TogglePostCrt,
     TogglePostChroma,
     TogglePostGrain,
     ToggleSplit,
+    DismissStatus,
     DragScale,
     DragDensity,
     DragSpeed,
@@ -62,15 +65,34 @@ pub enum HitAction {
     SetAutoAdapt(bool),
 }
 
+impl HitAction {
+    /// Safe zero-side-effect hit blocker for floating glass slabs, popovers, blades, and modals.
+    ///
+    /// Uses `SelectItem(usize::MAX)` so existing exhaustive `match` arms outside `bp-ui` remain
+    /// compile-compatible while `items.get(usize::MAX)` is always `None` on click and hover.
+    pub const BLOCK: HitAction = HitAction::SelectItem(usize::MAX);
+
+    #[inline]
+    pub const fn is_blocker(self) -> bool {
+        matches!(self, Self::SelectItem(usize::MAX))
+    }
+}
+
 pub struct UiBuilder {
     pub hits: Vec<HitRegion>,
+    hit_z: Vec<i16>,
     pub scale: f32,
     pub cur_z: i16,
 }
 
 impl UiBuilder {
     pub(crate) fn new(scale: f32) -> Self {
-        Self { hits: Vec::with_capacity(64), scale: scale.max(1.0), cur_z: 30 }
+        Self {
+            hits: Vec::with_capacity(96),
+            hit_z: Vec::with_capacity(96),
+            scale: scale.max(1.0),
+            cur_z: 30,
+        }
     }
 
     pub fn hash(id: &str, idx: u32) -> u32 {
@@ -108,6 +130,25 @@ impl UiBuilder {
 
     pub fn hit(&mut self, action: HitAction, x: f32, y: f32, w: f32, h: f32) {
         self.hits.push(HitRegion { action, x, y, w, h });
+        self.hit_z.push(self.cur_z);
+    }
+
+    pub fn blocker(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.hit(HitAction::BLOCK, x, y, w, h);
+    }
+
+    /// Stably sort hit regions by ascending `z_index` so reverse-order hit-testing always honors
+    /// visual stacking order (blockers pushed before controls at equal `z` sit underneath them).
+    pub(crate) fn sort_hits_by_z(&mut self) {
+        let len = self.hits.len();
+        if len <= 1 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by_key(|&i| (self.hit_z[i], i));
+        let sorted = order.into_iter().map(|i| self.hits[i]).collect();
+        self.hits = sorted;
+        self.hit_z.sort();
     }
 
     #[allow(clippy::too_many_arguments)]

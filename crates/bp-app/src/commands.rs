@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bp_catalog::cache::{format_status, unix_now};
@@ -15,30 +15,30 @@ use bp_catalog::connectors::wallhaven::{
 };
 use bp_catalog::index::index_v2::{CatalogTier, V2Manifest};
 use bp_catalog::search::{
-    Aspect as SearchAspect, Kind as SearchKind, Query as SearchQuery, Resolution as SearchResolution,
-    SearchItem, SearchOutcome,
+    Aspect as SearchAspect, Kind as SearchKind, Query as SearchQuery,
+    Resolution as SearchResolution, SearchItem, SearchOutcome,
 };
 use bp_catalog::{CacheConfig, DiskCache, Index, builtin_index, policy_summary};
 use bp_core::autostart::{
     WINDOWS_RUN_REG_KEY, WINDOWS_RUN_VALUE_NAME, autostart_validate_exe_path,
     macos_autostart_disable_at, macos_autostart_enable_at, macos_autostart_status_at,
-    macos_launch_agent_path, macos_validate_home_dir, win_parse_run_query_output,
-    win_reg_add_args, win_reg_delete_args, win_reg_query_args, win_reg_query_run_key_args,
-    win_resolve_reg_exe,
+    macos_launch_agent_path, macos_validate_home_dir, win_parse_run_query_output, win_reg_add_args,
+    win_reg_delete_args, win_reg_query_args, win_reg_query_run_key_args, win_resolve_reg_exe,
 };
 use bp_core::binary::{
-    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES,
-    MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_TEX_FILE_BYTES, ascii_lower,
+    join_path_style, read_file_capped, read_to_string_capped,
 };
 use bp_core::builtin_shader_items;
 use bp_core::catalog_builtin::{CatalogEntry, builtin_open_catalog, format_catalog_table};
 use bp_core::config::{
-    PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config, save_config,
-    scale_mode_from_str,
+    PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config,
+    load_config_checked, save_config_checked, scale_mode_from_str,
 };
 use bp_core::effects::{
-    FxConfig, fx_config_to_json, fx_is_active, generate_fx_hlsl, generate_fx_msl,
-    generate_fx_shader_for_os, pack_fx_params_compat_v2,
+    FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, generate_fx_hlsl,
+    generate_fx_msl, generate_fx_shader_for_os, pack_fx_params, pack_fx_params_compat_v2,
+    pack_fx_params_v2,
 };
 use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
@@ -76,6 +76,28 @@ use crate::cli::{
     clamp_shader_speed, parse_cli,
 };
 
+// Command handlers return an exit code, including on broken stdout/stderr.
+macro_rules! emit {
+    ($($arg:tt)*) => {
+        if let Err(e) = writeln!($($arg)*) {
+            eprintln!("rastra: output failed: {e}");
+            return 1;
+        }
+    };
+}
+
+macro_rules! cli_try {
+    ($err:expr, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(e) => {
+                emit!($err, "rastra: {e}");
+                return 1;
+            }
+        }
+    };
+}
+
 /// Environment configuration injected into command handlers for deterministic testing.
 #[derive(Clone, Debug)]
 pub struct AppEnv {
@@ -108,11 +130,7 @@ impl AppEnv {
     }
 
     pub fn os_shader_tag(&self) -> &'static str {
-        if self.os_tag == 2 {
-            "windows"
-        } else {
-            "macos"
-        }
+        if self.os_tag == 2 { "windows" } else { "macos" }
     }
 
     pub fn is_windows(&self) -> bool {
@@ -208,7 +226,12 @@ pub fn force_stop_from_lock(lock_path: &str, host: &dyn WallpaperHost) -> (u8, S
     }
     let text = match read_to_string_capped(lock_path, MAX_JSON_FILE_BYTES) {
         Ok(t) => t,
-        Err(e) => return (1, format!("failed to read daemon lock file {lock_path}: {e}")),
+        Err(e) => {
+            return (
+                1,
+                format!("failed to read daemon lock file {lock_path}: {e}"),
+            );
+        }
     };
     let Some(meta) = parse_daemon_lock_meta(&text) else {
         return (1, format!("invalid daemon lock metadata in {lock_path}"));
@@ -295,7 +318,7 @@ fn is_abs_target_path(p: &str) -> bool {
 /// Convert a relative filesystem path to an absolute path so daemon autostart restore
 /// and `next` remain valid regardless of the daemon's working directory.
 pub fn absolutize_fs_path(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw;
     if trimmed.is_empty() {
         return String::new();
     }
@@ -326,28 +349,40 @@ pub fn absolutize_fs_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn resolve_project_entry(target: &str) -> String {
-    let pj = join_path_style(target, "project.json");
-    if !Path::new(&pj).exists() {
-        return target.to_string();
+fn resolve_project_entry(target: &str) -> Result<String, IpcError> {
+    let bad = |msg: String| IpcError {
+        code: "BP_ERR_INVALID_ARG".into(),
+        msg,
+    };
+    if !Path::new(target).is_dir() {
+        return Ok(target.to_owned());
     }
-    let Ok(txt) = read_to_string_capped(&pj, MAX_JSON_FILE_BYTES) else {
-        return target.to_string();
+    let contained = |name: &str| {
+        bp_core::project::resolve_project_subpath(target, name)
+            .ok_or_else(|| bad("unsafe project path".into()))
     };
-    let Ok(meta) = parse_project_json(&txt) else {
-        return target.to_string();
-    };
+    let pj = contained("project.json")?;
+    if !Path::new(&pj)
+        .try_exists()
+        .map_err(|e| bad(e.to_string()))?
+    {
+        return Ok(target.to_owned());
+    }
+    let txt = read_to_string_capped(&pj, MAX_JSON_FILE_BYTES).map_err(bad)?;
+    let meta = parse_project_json(&txt).map_err(|e| bad(e.to_string()))?;
     if !meta.file.is_empty() {
-        let candidate = join_path_style(target, &meta.file);
-        if Path::new(&candidate).exists() {
-            return candidate;
-        }
-        let scene_pkg = join_path_style(target, "scene.pkg");
-        if meta.wallpaper_type == WallpaperType::Scene && Path::new(&scene_pkg).exists() {
-            return scene_pkg;
+        let path = contained(&meta.file)?;
+        if Path::new(&path).is_file() {
+            return Ok(path);
         }
     }
-    target.to_string()
+    if meta.wallpaper_type == WallpaperType::Scene {
+        let path = contained("scene.pkg")?;
+        if Path::new(&path).is_file() {
+            return Ok(path);
+        }
+    }
+    Err(bad("missing project entry file".into()))
 }
 
 fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> {
@@ -374,8 +409,12 @@ fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> 
     })
 }
 
-fn attach_fx_to_request(req: &mut IpcRequest, fx: &FxConfig, is_windows: bool) -> Result<(), IpcError> {
-    if !fx_is_active(fx) && !fx.split_enabled {
+fn attach_fx_v2_to_request(
+    req: &mut IpcRequest,
+    fx_v2: &FxConfigV2,
+    is_windows: bool,
+) -> Result<(), IpcError> {
+    if !fx_v2_is_active(fx_v2) && !fx_v2.base.split_enabled {
         return Ok(());
     }
     if is_windows {
@@ -383,8 +422,8 @@ fn attach_fx_to_request(req: &mut IpcRequest, fx: &FxConfig, is_windows: bool) -
     } else {
         req.fx_msl = generate_fx_msl();
     }
-    req.packed_fx = pack_fx_params_compat_v2(fx);
-    req.fx_json = fx_config_to_json(fx).map_err(|e| IpcError {
+    req.packed_fx = pack_fx_params_v2(fx_v2);
+    req.fx_json = fx_config_to_json(&fx_v2.base).map_err(|e| IpcError {
         code: "BP_ERR_INVALID_ARG".to_string(),
         msg: format!("failed to serialize fx config: {e}"),
     })?;
@@ -423,7 +462,46 @@ pub fn prepare_apply_request(
     fx: Option<&FxConfig>,
     env: &AppEnv,
 ) -> Result<IpcRequest, IpcError> {
-    let resolved = resolve_project_entry(raw_target);
+    let fx_v2 = fx.map(|c| {
+        let mut v2 = FxConfigV2::from(c);
+        v2.speed = clamp_shader_speed(shader_speed);
+        v2
+    });
+    prepare_apply_request_v2(
+        id,
+        raw_target,
+        display_id,
+        scale_mode,
+        fps_limit,
+        render_scale,
+        shader_speed,
+        volume,
+        muted,
+        pause_fs,
+        pause_bat,
+        fx_v2.as_ref(),
+        env,
+    )
+}
+
+/// Build an `apply` `IpcRequest` with full 256-byte `FxConfigV2` parity between Studio preview and daemon.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_apply_request_v2(
+    id: u64,
+    raw_target: &str,
+    display_id: &str,
+    scale_mode: ScaleMode,
+    fps_limit: i32,
+    render_scale: f32,
+    shader_speed: f32,
+    volume: i32,
+    muted: bool,
+    pause_fs: bool,
+    pause_bat: bool,
+    fx_v2: Option<&FxConfigV2>,
+    env: &AppEnv,
+) -> Result<IpcRequest, IpcError> {
+    let resolved = resolve_project_entry(raw_target)?;
     let target = if !resolved.starts_with("shader:")
         && !resolved.starts_with("http://")
         && !resolved.starts_with("https://")
@@ -457,8 +535,8 @@ pub fn prepare_apply_request(
         ..IpcRequest::default()
     };
 
-    if let Some(fx_cfg) = fx {
-        attach_fx_to_request(&mut req, fx_cfg, env.is_windows())?;
+    if let Some(fx_cfg) = fx_v2 {
+        attach_fx_v2_to_request(&mut req, fx_cfg, env.is_windows())?;
     }
 
     if is_scene_target(&target) {
@@ -479,7 +557,10 @@ pub fn prepare_apply_request(
             msg: format!("invalid web target: {e}"),
         })?;
         return Ok(req);
-    } else if target.contains(':') && !target.starts_with("shader:") && !Path::new(&target).exists()
+    } else if !is_abs_target_path(&target)
+        && target.contains(':')
+        && !target.starts_with("shader:")
+        && !Path::new(&target).exists()
     {
         return Err(IpcError {
             code: "BP_ERR_INVALID_ARG".to_string(),
@@ -598,20 +679,31 @@ pub fn ipc_send_with_autospawn(
         Err(e) => return ipc_failure(req.id, &e.code, &e.msg),
     };
     let frame = ipc_frame(&json);
-    if let Ok(first) = host.ipc_request(socket_path, &frame)
-        && !first.trim().is_empty()
-    {
-        return decode_ipc_reply(req.id, Ok(first));
+    match host.ipc_request(socket_path, &frame) {
+        Err(bp_host::BP_ERR_IPC_DISCONNECT) => (),
+        other => return decode_ipc_reply(req.id, other),
     }
-    let spawn_rc = host.spawn_daemon(exe_path, socket_path);
-    if spawn_rc != BP_OK {
-        return ipc_failure(
-            req.id,
-            bp_err_code_str(spawn_rc),
-            &format!("failed to spawn daemon (code {spawn_rc})"),
-        );
+    // A client supplying the new wallpaper must not race the startup restore.
+    let mut args = vec!["daemon", "--foreground", "--no-restore"];
+    if !socket_path.is_empty() {
+        args.extend(["--socket", socket_path]);
     }
-    decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame))
+    if let Err(rc) = host.spawn_detached(exe_path, &args) {
+        return ipc_failure(req.id, bp_err_code_str(rc), "failed to spawn daemon");
+    }
+    let status = IpcRequest {
+        v: 1,
+        id: 1,
+        cmd: "status".into(),
+        ..IpcRequest::default()
+    };
+    for _ in 0..40 {
+        if ipc_send_raw(socket_path, &status, host).ok {
+            return decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ipc_failure(req.id, "BP_ERR_IPC_DISCONNECT", "daemon startup timed out")
 }
 
 /// Collect ordered candidate wallpaper IDs for `rastra next`.
@@ -621,6 +713,11 @@ pub fn collect_next_candidates(cfg: &WallpaperConfig, shader_only: bool) -> Vec<
         .map(|id| format!("shader:{id}"))
         .collect();
     if !shader_only {
+        for video in &cfg.local_videos {
+            if Path::new(&video.path).is_file() {
+                items.push(video.path.clone());
+            }
+        }
         for dir in &cfg.custom_dirs {
             for item in scan_directory(dir) {
                 if !item.entry_path.is_empty() && !items.contains(&item.entry_path) {
@@ -652,99 +749,163 @@ pub fn pick_next_target(current_active: &str, candidates: &[String]) -> Option<S
     Some(candidates[next_idx].clone())
 }
 
-fn print_help(out: &mut dyn Write) {
-    let _ = writeln!(
+fn print_help(out: &mut dyn Write) -> u8 {
+    emit!(
         out,
         "Rastra {} - Live Wallpaper Engine & GPU Effects Studio (Rust + Metal/D3D11)",
         bp_core::VERSION
     );
-    let _ = writeln!(out, "Usage:");
-    let _ = writeln!(
+    emit!(out, "Usage:");
+    emit!(
         out,
         "  rastra [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --filters-open --query <text> --socket <path>]"
     );
-    let _ = writeln!(
+    emit!(
         out,
         "  rastra daemon [--foreground] [--socket <path>] [--duration SEC] [--no-restore]"
     );
-    let _ = writeln!(out, "  rastra next [--display ID|all] [--shader-only] [--socket <path>]");
-    let _ = writeln!(out, "  rastra shaders");
-    let _ = writeln!(out, "  rastra monitors");
-    let _ = writeln!(out, "  rastra doctor");
-    let _ = writeln!(out, "  rastra scan [dir]");
-    let _ = writeln!(out, "  rastra catalog [--json|--policy|--verify [index.json|manifest.json]]");
-    let _ = writeln!(
+    emit!(
+        out,
+        "  rastra next [--display ID|all] [--shader-only] [--socket <path>]"
+    );
+    emit!(out, "  rastra shaders");
+    for usage in [
+        crate::cli::SUBMIT_USAGE,
+        crate::cli::IMPORT_USAGE,
+        crate::cli::SHADER_USAGE,
+        "rastra gui --selftest-resize <OUT_DIR>",
+    ] {
+        emit!(out, "  {usage}");
+    }
+    emit!(out, "  rastra monitors");
+    emit!(out, "  rastra doctor");
+    emit!(out, "  rastra scan [dir]");
+    emit!(
+        out,
+        "  rastra catalog [--json|--policy|--verify [index.json|manifest.json]]"
+    );
+    emit!(
         out,
         "  rastra catalog search <query> [--wallhaven] [--min-res 1080p|2k|4k] [--aspect 16:9|16:10|21:9] [--category all|general|anime|people] [--page N] [--limit N] [--json]"
     );
-    let _ = writeln!(out, "  rastra cache status|gc [--root <dir>] [--quota-mib N]");
-    let _ = writeln!(out, "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
-    let _ = writeln!(out, "  rastra inspect <path>");
-    let _ = writeln!(out, "  rastra unpack <file.pkg> <out_dir> [--decode-tex]");
-    let _ = writeln!(
+    emit!(
+        out,
+        "  rastra cache status|gc [--root <dir>] [--quota-mib N]"
+    );
+    emit!(
+        out,
+        "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]"
+    );
+    emit!(out, "  rastra inspect <path>");
+    emit!(out, "  rastra unpack <file.pkg> <out_dir> [--decode-tex]");
+    emit!(
         out,
         "  rastra play <target> [--fx <mode>] [--fx-palette <pal>] [--fx-bloom X] [--fx-glitch X] [--speed X] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]"
     );
-    let _ = writeln!(
+    emit!(
         out,
         "  rastra set|update-params|apply [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-bloom X] [--fx-glitch X] [--fx-split X] [--speed X] [--socket <path>]"
     );
-    let _ = writeln!(out, "  rastra stop [--force] [--socket <path>]");
-    let _ = writeln!(out, "  rastra status [--socket <path>]");
-    let _ = writeln!(out, "  rastra metrics [--socket <path>]");
-    let _ = writeln!(out, "  rastra pause on|off [--socket <path>]");
-    let _ = writeln!(out, "  rastra autostart enable|disable|status");
-    let _ = writeln!(
+    emit!(out, "  rastra stop [--force] [--socket <path>]");
+    emit!(out, "  rastra status [--socket <path>]");
+    emit!(out, "  rastra metrics [--socket <path>]");
+    emit!(out, "  rastra pause on|off [--socket <path>]");
+    emit!(out, "  rastra autostart enable|disable|status");
+    emit!(
         out,
         "  rastra smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-palette P] [--fx-bloom X] [--fx-glitch X] [--cpu]"
     );
-    let _ = writeln!(out, "  rastra --version | help");
+    emit!(out, "  rastra --version | help");
+    0
 }
 
 fn cmd_doctor(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     let caps = host.host_caps();
-    let _ = writeln!(
+    emit!(
         out,
         "Rastra {} host capabilities (ABI v{BP_HOST_ABI_VERSION})",
         bp_core::VERSION
     );
-    let _ = writeln!(out, "abi_version={BP_HOST_ABI_VERSION}");
-    let _ = writeln!(out, "caps={caps}");
-    let _ = writeln!(out, "BP_CAP_LIVE_SHADERS={}", u8::from(has_cap(caps, BP_CAP_LIVE_SHADERS)));
-    let _ = writeln!(out, "BP_CAP_VIDEO_LOOP={}", u8::from(has_cap(caps, BP_CAP_VIDEO_LOOP)));
-    let _ = writeln!(out, "BP_CAP_WEBVIEW={}", u8::from(has_cap(caps, BP_CAP_WEBVIEW)));
-    let _ = writeln!(
+    emit!(out, "abi_version={BP_HOST_ABI_VERSION}");
+    emit!(out, "caps={caps}");
+    emit!(
+        out,
+        "BP_CAP_LIVE_SHADERS={}",
+        u8::from(has_cap(caps, BP_CAP_LIVE_SHADERS))
+    );
+    emit!(
+        out,
+        "BP_CAP_VIDEO_LOOP={}",
+        u8::from(has_cap(caps, BP_CAP_VIDEO_LOOP))
+    );
+    emit!(
+        out,
+        "BP_CAP_WEBVIEW={}",
+        u8::from(has_cap(caps, BP_CAP_WEBVIEW))
+    );
+    emit!(
         out,
         "BP_CAP_GPU_COMPOSITOR={}",
         u8::from(has_cap(caps, BP_CAP_GPU_COMPOSITOR))
     );
-    let _ = writeln!(
+    emit!(
         out,
         "BP_CAP_DISPLAY_LINK={}",
         u8::from(has_cap(caps, BP_CAP_DISPLAY_LINK))
     );
-    let _ = writeln!(out, "BP_CAP_IPC_NATIVE={}", u8::from(has_cap(caps, BP_CAP_IPC_NATIVE)));
-    let _ = writeln!(
+    emit!(
+        out,
+        "BP_CAP_IPC_NATIVE={}",
+        u8::from(has_cap(caps, BP_CAP_IPC_NATIVE))
+    );
+    emit!(
         out,
         "BP_CAP_OFFSCREEN_GPU={}",
         u8::from(has_cap(caps, BP_CAP_OFFSCREEN_GPU))
     );
-    let _ = writeln!(out, "BP_CAP_PREVIEW_RGBA={}", u8::from(has_cap(caps, BP_CAP_PREVIEW_RGBA)));
-    let _ = writeln!(out, "BP_CAP_SCALED_DECODE={}", u8::from(has_cap(caps, BP_CAP_SCALED_DECODE)));
-    let _ = writeln!(out, "BP_CAP_HTTP_STREAM={}", u8::from(has_cap(caps, BP_CAP_HTTP_STREAM)));
-    let _ = writeln!(out, "BP_CAP_FILE_DIALOG={}", u8::from(has_cap(caps, BP_CAP_FILE_DIALOG)));
-    let _ = writeln!(out, "BP_CAP_HAPTIC={}", u8::from(has_cap(caps, BP_CAP_HAPTIC)));
-    let _ = writeln!(out, "BP_CAP_TRAY={}", u8::from(has_cap(caps, BP_CAP_TRAY)));
-    let _ = writeln!(out, "BP_CAP_TRANSITION={}", u8::from(has_cap(caps, BP_CAP_TRANSITION)));
+    emit!(
+        out,
+        "BP_CAP_PREVIEW_RGBA={}",
+        u8::from(has_cap(caps, BP_CAP_PREVIEW_RGBA))
+    );
+    emit!(
+        out,
+        "BP_CAP_SCALED_DECODE={}",
+        u8::from(has_cap(caps, BP_CAP_SCALED_DECODE))
+    );
+    emit!(
+        out,
+        "BP_CAP_HTTP_STREAM={}",
+        u8::from(has_cap(caps, BP_CAP_HTTP_STREAM))
+    );
+    emit!(
+        out,
+        "BP_CAP_FILE_DIALOG={}",
+        u8::from(has_cap(caps, BP_CAP_FILE_DIALOG))
+    );
+    emit!(
+        out,
+        "BP_CAP_HAPTIC={}",
+        u8::from(has_cap(caps, BP_CAP_HAPTIC))
+    );
+    emit!(out, "BP_CAP_TRAY={}", u8::from(has_cap(caps, BP_CAP_TRAY)));
+    emit!(
+        out,
+        "BP_CAP_TRANSITION={}",
+        u8::from(has_cap(caps, BP_CAP_TRANSITION))
+    );
     0
 }
 
 fn cmd_shaders(out: &mut dyn Write) -> u8 {
     for item in builtin_shader_items() {
-        let _ = writeln!(
+        emit!(
             out,
             "{}\t{}\t({} params)\t{}",
-            item.entry_path, item.title, item.param_count, item.description
+            item.entry_path,
+            item.title,
+            item.param_count,
+            item.description
         );
     }
     0
@@ -753,11 +914,11 @@ fn cmd_shaders(out: &mut dyn Write) -> u8 {
 fn cmd_monitors(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     let mons = host.list_monitors();
     if mons.is_empty() {
-        let _ = writeln!(out, "No displays reported.");
+        emit!(out, "No displays reported.");
         return 0;
     }
     for m in &mons {
-        let _ = writeln!(out, "{}\tid={}", format_monitor(m), m.display_id);
+        emit!(out, "{}\tid={}", format_monitor(m), m.display_id);
     }
     0
 }
@@ -790,7 +951,9 @@ fn parse_min_res_flag(raw: &str) -> Result<SearchResolution, String> {
         "1080p" | "1080p+" | "fhd" => Ok(SearchResolution::FullHd),
         "2k" | "2k+" | "2к" | "2к+" | "qhd" | "1440p" => Ok(SearchResolution::TwoK),
         "4k" | "4k+" | "4к" | "4к+" | "uhd" | "2160p" => Ok(SearchResolution::FourK),
-        other => Err(format!("invalid --min-res '{other}' (expected 1080p|2k|4k)")),
+        other => Err(format!(
+            "invalid --min-res '{other}' (expected 1080p|2k|4k)"
+        )),
     }
 }
 
@@ -799,7 +962,9 @@ fn parse_aspect_flag(raw: &str) -> Result<SearchAspect, String> {
         "16:9" | "16x9" => Ok(SearchAspect::Wide),
         "16:10" | "16x10" => Ok(SearchAspect::Tall),
         "21:9" | "21x9" => Ok(SearchAspect::Ultrawide),
-        other => Err(format!("invalid --aspect '{other}' (expected 16:9|16:10|21:9)")),
+        other => Err(format!(
+            "invalid --aspect '{other}' (expected 16:9|16:10|21:9)"
+        )),
     }
 }
 
@@ -827,7 +992,7 @@ fn cmd_catalog_search(
         match parse_min_res_flag(res_raw) {
             Ok(res) => query.resolution = query.resolution.max(Some(res)),
             Err(msg) => {
-                let _ = writeln!(err, "{msg}");
+                emit!(err, "{msg}");
                 return 2;
             }
         }
@@ -845,7 +1010,7 @@ fn cmd_catalog_search(
                 }
             }
             Err(msg) => {
-                let _ = writeln!(err, "{msg}");
+                emit!(err, "{msg}");
                 return 2;
             }
         }
@@ -854,7 +1019,7 @@ fn cmd_catalog_search(
         Some(raw) => match parse_wh_category_flag(raw) {
             Ok(c) => c,
             Err(msg) => {
-                let _ = writeln!(err, "{msg}");
+                emit!(err, "{msg}");
                 return 2;
             }
         },
@@ -871,8 +1036,11 @@ fn cmd_catalog_search(
             CatalogTier::V2(v2) => {
                 let tag_vecs: Vec<Vec<&str>> =
                     v2.index.iter().map(|e| v2.index.tag_names(e)).collect();
-                let colors_vec: Vec<[u32; 1]> =
-                    v2.index.iter().map(|e| [v2_entry_color_u32(e.color)]).collect();
+                let colors_vec: Vec<[u32; 1]> = v2
+                    .index
+                    .iter()
+                    .map(|e| [v2_entry_color_u32(e.color)])
+                    .collect();
                 let rows: Vec<SearchItem<'_>> = v2
                     .index
                     .iter()
@@ -893,11 +1061,7 @@ fn cmd_catalog_search(
                         matches.push(SearchMatchRow {
                             id: e.id.clone(),
                             title: e.title.clone(),
-                            source: v2
-                                .index
-                                .source_of(e)
-                                .unwrap_or("Curated v2")
-                                .to_string(),
+                            source: v2.index.source_of(e).unwrap_or("Curated v2").to_string(),
                             width: e.width,
                             height: e.height,
                             tags: v2
@@ -952,7 +1116,7 @@ fn cmd_catalog_search(
             let mut wh_client = match WhClient::new(true, api_key.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = writeln!(err, "Wallhaven client error: {e}");
+                    emit!(err, "Wallhaven client error: {e}");
                     return 1;
                 }
             };
@@ -985,7 +1149,7 @@ fn cmd_catalog_search(
                 }
                 Ok(SearchOutcome::NoExactMatches { .. }) => {}
                 Err(e) => {
-                    let _ = writeln!(err, "Wallhaven search error: {e}");
+                    emit!(err, "Wallhaven search error: {e}");
                     return 1;
                 }
             }
@@ -1009,45 +1173,47 @@ fn cmd_catalog_search(
     if sa.json {
         match serde_json::to_string(&report) {
             Ok(json) => {
-                let _ = writeln!(out, "{json}");
+                emit!(out, "{json}");
                 0
             }
             Err(e) => {
-                let _ = writeln!(err, "catalog search JSON serialize failed: {e}");
+                emit!(err, "catalog search JSON serialize failed: {e}");
                 1
             }
         }
     } else if is_empty {
         if sa.wallhaven {
-            let _ = writeln!(
+            emit!(
                 out,
                 "NO EXACT MATCHES (tier={tier_name}, catalog={catalog_count}, wallhaven=on)"
             );
         } else {
-            let _ = writeln!(
+            emit!(
                 out,
                 "NO EXACT MATCHES (tier={tier_name}, catalog={catalog_count}; use --wallhaven for opt-in Wallhaven)"
             );
         }
         0
     } else {
-        let _ = writeln!(
+        emit!(
             out,
             "MATCHES {} (tier={tier_name}, catalog={catalog_count}, wallhaven={})",
             report.matches.len(),
             if sa.wallhaven { "on" } else { "off" }
         );
         for m in &report.matches {
-            let extra = if let Some(u) = &m.url {
-                u.as_str()
-            } else {
-                ""
-            };
+            let extra = if let Some(u) = &m.url { u.as_str() } else { "" };
             let tags_joined = m.tags.join(",");
-            let _ = writeln!(
+            emit!(
                 out,
                 "{} | {} | {}x{} | {} | {} {}",
-                m.id, m.source, m.width, m.height, m.title, tags_joined, extra
+                m.id,
+                m.source,
+                m.width,
+                m.height,
+                m.title,
+                tags_joined,
+                extra
             );
         }
         0
@@ -1065,7 +1231,7 @@ fn cmd_catalog(
         return cmd_catalog_search(sa, host, env, out, err);
     }
     if ca.policy {
-        let _ = writeln!(out, "{}", policy_summary());
+        emit!(out, "{}", policy_summary());
         return 0;
     }
     if let Some(verify_path) = &ca.verify_path {
@@ -1073,7 +1239,7 @@ fn cmd_catalog(
             let bytes = match read_file_capped(verify_path, MAX_JSON_FILE_BYTES) {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = writeln!(err, "catalog read failed: {e}");
+                    emit!(err, "catalog read failed: {e}");
                     return 1;
                 }
             };
@@ -1081,7 +1247,7 @@ fn cmd_catalog(
             if let Ok(m) = V2Manifest::parse(&bytes) {
                 match m.verify(None) {
                     Ok(()) => {
-                        let _ = writeln!(
+                        emit!(
                             out,
                             "OK schema={} revision={} entries={} shards={} digest={}",
                             m.schema,
@@ -1093,7 +1259,7 @@ fn cmd_catalog(
                         return 0;
                     }
                     Err(e) => {
-                        let _ = writeln!(err, "catalog verify failed: {e}");
+                        emit!(err, "catalog verify failed: {e}");
                         return 1;
                     }
                 }
@@ -1101,42 +1267,48 @@ fn cmd_catalog(
             let index = match Index::parse(&bytes) {
                 Ok(i) => i,
                 Err(e) => {
-                    let _ = writeln!(err, "catalog parse failed: {e}");
+                    emit!(err, "catalog parse failed: {e}");
                     return 1;
                 }
             };
             let summary = match index.verify(None) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = writeln!(err, "catalog verify failed: {e}");
+                    emit!(err, "catalog verify failed: {e}");
                     return 1;
                 }
             };
-            let _ = writeln!(
+            emit!(
                 out,
                 "OK schema={} revision={} entries={} digest={}",
-                index.schema, index.revision, summary.entries, summary.digest
+                index.schema,
+                index.revision,
+                summary.entries,
+                summary.digest
             );
             return 0;
         }
         let index = match builtin_index() {
             Ok(i) => i,
             Err(e) => {
-                let _ = writeln!(err, "catalog parse failed: {e}");
+                emit!(err, "catalog parse failed: {e}");
                 return 1;
             }
         };
         let summary = match index.verify(None) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "catalog verify failed: {e}");
+                emit!(err, "catalog verify failed: {e}");
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "OK schema={} revision={} entries={} digest={}",
-            index.schema, index.revision, summary.entries, summary.digest
+            index.schema,
+            index.revision,
+            summary.entries,
+            summary.digest
         );
         return 0;
     }
@@ -1163,25 +1335,22 @@ fn cmd_catalog(
     if ca.json {
         match serde_json::to_string(&entries) {
             Ok(json) => {
-                let _ = writeln!(out, "{json}");
+                emit!(out, "{json}");
                 0
             }
             Err(e) => {
-                let _ = writeln!(err, "catalog JSON serialize failed: {e}");
+                emit!(err, "catalog JSON serialize failed: {e}");
                 1
             }
         }
     } else {
-        let _ = writeln!(out, "{}", format_catalog_table(&entries));
+        emit!(out, "{}", format_catalog_table(&entries));
         0
     }
 }
 
 fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let root_str = ca
-        .root
-        .clone()
-        .unwrap_or_else(|| env.catalog_cache_dir());
+    let root_str = ca.root.clone().unwrap_or_else(|| env.catalog_cache_dir());
     let root = Path::new(&root_str);
     let config = match ca.quota_mib {
         Some(mib) => CacheConfig::from_quota_mib(root, mib),
@@ -1190,25 +1359,25 @@ fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Wr
     let config = match config {
         Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(err, "cache config error: {e}");
+            emit!(err, "cache config error: {e}");
             return 1;
         }
     };
     let mut cache = match DiskCache::open(config) {
         Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(err, "cache open failed: {e}");
+            emit!(err, "cache open failed: {e}");
             return 1;
         }
     };
     match ca.action {
         CacheAction::Status => {
-            let _ = writeln!(out, "{}", format_status(&cache.status()));
+            emit!(out, "{}", format_status(&cache.status()));
             0
         }
         CacheAction::Gc => match cache.gc(unix_now()) {
             Ok(report) => {
-                let _ = writeln!(
+                emit!(
                     out,
                     "gc removed_entries={} removed_objects={} removed_parts={} freed_bytes={} total_mib={:.2} quota_mib={:.2} pinned={}",
                     report.removed_entries,
@@ -1222,7 +1391,7 @@ fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Wr
                 0
             }
             Err(e) => {
-                let _ = writeln!(err, "cache gc failed: {e}");
+                emit!(err, "cache gc failed: {e}");
                 1
             }
         },
@@ -1250,14 +1419,14 @@ pub fn import_single_file(
         let bytes = match read_file_capped(target, 64 * 1024) {
             Ok(b) => b,
             Err(e) => {
-                let _ = writeln!(err, "palette read failed: {e}");
+                emit!(err, "palette read failed: {e}");
                 return 1;
             }
         };
         let pal = match bp_importers::palette::import_palette(&bytes, filename) {
             Ok(p) => p,
             Err(e) => {
-                let _ = writeln!(err, "palette import failed: {e}");
+                emit!(err, "palette import failed: {e}");
                 return 1;
             }
         };
@@ -1272,11 +1441,11 @@ pub fn import_single_file(
                 "colors": hex_list,
             });
             if let Err(e) = fs::write(dest, json.to_string()) {
-                let _ = writeln!(err, "failed to write palette output {dest}: {e}");
+                emit!(err, "failed to write palette output {dest}: {e}");
                 return 1;
             }
         }
-        let _ = writeln!(
+        emit!(
             out,
             "Imported palette \"{}\" ({} colors): {}",
             pal.name,
@@ -1290,14 +1459,14 @@ pub fn import_single_file(
         let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "ISF read failed: {e}");
+                emit!(err, "ISF read failed: {e}");
                 return 1;
             }
         };
         match bp_importers::isf::convert_isf_to_wgsl(&src) {
             Ok(w) => w,
             Err(e) => {
-                let _ = writeln!(err, "ISF import failed: {e}");
+                emit!(err, "ISF import failed: {e}");
                 return 1;
             }
         }
@@ -1305,14 +1474,14 @@ pub fn import_single_file(
         let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "GLSL read failed: {e}");
+                emit!(err, "GLSL read failed: {e}");
                 return 1;
             }
         };
         match bp_importers::shadertoy::convert_shadertoy_to_wgsl(&src) {
             Ok(w) => w,
             Err(e) => {
-                let _ = writeln!(err, "Shadertoy/GLSL import failed: {e}");
+                emit!(err, "Shadertoy/GLSL import failed: {e}");
                 return 1;
             }
         }
@@ -1320,12 +1489,12 @@ pub fn import_single_file(
         match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "WGSL read failed: {e}");
+                emit!(err, "WGSL read failed: {e}");
                 return 1;
             }
         }
     } else {
-        let _ = writeln!(
+        emit!(
             err,
             "unsupported import file type: {target} (expected dir, .fs, .glsl, .wgsl, .hex, .gpl)"
         );
@@ -1333,11 +1502,11 @@ pub fn import_single_file(
     };
 
     if let Err(e) = bp_importers::validate::check_wgsl(&wgsl) {
-        let _ = writeln!(err, "WGSL validation failed: {e}");
+        emit!(err, "WGSL validation failed: {e}");
         return 1;
     }
     if let Err(e) = compile_custom_shader_for_os(stem, &wgsl, env.os_shader_tag(), 1.0) {
-        let _ = writeln!(err, "shader target compile failed: {e}");
+        emit!(err, "shader target compile failed: {e}");
         return 1;
     }
 
@@ -1346,7 +1515,7 @@ pub fn import_single_file(
     } else {
         let base = env.imported_shaders_dir();
         if let Err(e) = fs::create_dir_all(&base) {
-            let _ = writeln!(err, "failed to create imported shaders dir {base}: {e}");
+            emit!(err, "failed to create imported shaders dir {base}: {e}");
             return 1;
         }
         join_path_style(&base, &format!("{stem}.wgsl"))
@@ -1355,14 +1524,14 @@ pub fn import_single_file(
         && !parent.as_os_str().is_empty()
         && let Err(e) = fs::create_dir_all(parent)
     {
-        let _ = writeln!(err, "failed to create parent dir: {e}");
+        emit!(err, "failed to create parent dir: {e}");
         return 1;
     }
     if let Err(e) = fs::write(&dest, wgsl.as_bytes()) {
-        let _ = writeln!(err, "failed to write imported WGSL {dest}: {e}");
+        emit!(err, "failed to write imported WGSL {dest}: {e}");
         return 1;
     }
-    let _ = writeln!(out, "Imported shader {target} -> {dest} (naga validated)");
+    emit!(out, "Imported shader {target} -> {dest} (naga validated)");
     0
 }
 
@@ -1376,7 +1545,7 @@ fn cmd_import(
     let meta = match fs::metadata(target) {
         Ok(m) => m,
         Err(_) => {
-            let _ = writeln!(err, "import path not found: {target}");
+            emit!(err, "import path not found: {target}");
             return 1;
         }
     };
@@ -1384,19 +1553,23 @@ fn cmd_import(
         return import_single_file(target, out_path, env, out, err);
     }
     if !meta.is_dir() {
-        let _ = writeln!(err, "import path must be a directory or supported file: {target}");
+        emit!(
+            err,
+            "import path must be a directory or supported file: {target}"
+        );
         return 1;
     }
     let abs_dir = absolutize_fs_path(target);
     let items = scan_directory(&abs_dir);
     let cfg_path = env.config_path();
-    let mut cfg = load_config(&cfg_path);
+    let original = cli_try!(err, load_config_checked(&cfg_path));
+    let mut cfg = original.clone();
     let added = !cfg.custom_dirs.iter().any(|d| d == &abs_dir);
     if added {
         cfg.custom_dirs.push(abs_dir.clone());
     }
-    if let Err(e) = save_config(&cfg_path, &cfg) {
-        let _ = writeln!(err, "failed to persist imported directory: {e}");
+    if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
+        emit!(err, "failed to persist imported directory: {e}");
         return 1;
     }
     let status = if added {
@@ -1404,7 +1577,7 @@ fn cmd_import(
     } else {
         "already contained path"
     };
-    let _ = writeln!(
+    emit!(
         out,
         "Imported {} wallpaper(s) from {abs_dir}; custom_dirs {status}.",
         items.len()
@@ -1428,15 +1601,27 @@ fn cmd_scan(dir: &str, env: &AppEnv, out: &mut dyn Write) -> u8 {
     let mut total = 0u64;
     for r in &roots {
         for it in scan_directory(r) {
-            let _ = write!(out, "{}\t{}\t{}", it.wallpaper_type.label(), it.title, it.entry_path);
+            cli_try!(
+                std::io::stderr(),
+                write!(
+                    out,
+                    "{}\t{}\t{}",
+                    it.wallpaper_type.label(),
+                    it.title,
+                    it.entry_path
+                )
+            );
             if !it.workshop_id.is_empty() {
-                let _ = write!(out, "\t[workshop:{}]", it.workshop_id);
+                cli_try!(
+                    std::io::stderr(),
+                    write!(out, "\t[workshop:{}]", it.workshop_id)
+                );
             }
-            let _ = writeln!(out);
+            emit!(out);
             total += 1;
         }
     }
-    let _ = writeln!(out, "Found {total} wallpaper(s).");
+    emit!(out, "Found {total} wallpaper(s).");
     0
 }
 
@@ -1446,18 +1631,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let data = match read_file_capped(path, MAX_PKG_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
-                let _ = writeln!(err, "read failed: {e}");
+                emit!(err, "read failed: {e}");
                 return 1;
             }
         };
         let idx = match parse_pkg_index(&data) {
             Ok(i) => i,
             Err(e) => {
-                let _ = writeln!(err, "pkg parse failed: {}", e.msg);
+                emit!(err, "pkg parse failed: {}", e.msg);
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "PKG {}: {} entries (header {} bytes)",
             idx.magic,
@@ -1465,12 +1650,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             idx.header_size
         );
         for en in &idx.entries {
-            let _ = writeln!(out, "  {}\t({} bytes @ {})", en.path, en.length, en.abs_offset);
+            emit!(
+                out,
+                "  {}\t({} bytes @ {})",
+                en.path,
+                en.length,
+                en.abs_offset
+            );
         }
         if pkg_index_find(&idx, "scene.json").is_some() {
             match parse_scene_pkg(&data) {
                 Ok(sc) => {
-                    let _ = writeln!(
+                    emit!(
                         out,
                         "SCENE ortho={}x{} clear=({},{},{}) objects={}",
                         sc.ortho_w,
@@ -1481,15 +1672,19 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
                         sc.objects.len()
                     );
                     for o in &sc.objects {
-                        let _ = writeln!(
+                        emit!(
                             out,
                             "  {}\timage={}\torigin=({},{})\tvisible={}",
-                            o.name, o.image, o.origin_x, o.origin_y, o.visible
+                            o.name,
+                            o.image,
+                            o.origin_x,
+                            o.origin_y,
+                            o.visible
                         );
                     }
                 }
                 Err(e) => {
-                    let _ = writeln!(err, "scene.pkg parse failed: {e}");
+                    emit!(err, "scene.pkg parse failed: {e}");
                     return 1;
                 }
             }
@@ -1500,18 +1695,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let data = match read_file_capped(path, MAX_TEX_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
-                let _ = writeln!(err, "read failed: {e}");
+                emit!(err, "read failed: {e}");
                 return 1;
             }
         };
         let tex = match parse_tex(&data) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(err, "tex parse failed: {}", e.msg);
+                emit!(err, "tex parse failed: {}", e.msg);
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "TEX container v{} format={:?} image_format={} size={}x{} tex={}x{} flags={} images={}",
             tex.container_version,
@@ -1530,18 +1725,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(err, "read failed: {e}");
+                emit!(err, "read failed: {e}");
                 return 1;
             }
         };
         let meta = match parse_project_json(&txt) {
             Ok(m) => m,
             Err(e) => {
-                let _ = writeln!(err, "project.json parse failed: {}", e.msg);
+                emit!(err, "project.json parse failed: {}", e.msg);
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "PROJECT \"{}\" type={} file={} workshop={} props={}",
             meta.title,
@@ -1556,18 +1751,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(err, "read failed: {e}");
+                emit!(err, "read failed: {e}");
                 return 1;
             }
         };
         let bundle = match parse_scene_bundle_json(&txt) {
             Ok(b) => b,
             Err(e) => {
-                let _ = writeln!(err, "scene bundle parse failed: {e}");
+                emit!(err, "scene bundle parse failed: {e}");
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "SCENE_BUNDLE ortho={}x{} clear=({},{},{}) layers={} parallax={}({:.2})",
             bundle.ortho_w,
@@ -1585,18 +1780,18 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(err, "read failed: {e}");
+                emit!(err, "read failed: {e}");
                 return 1;
             }
         };
         let sc = match parse_scene_json(&txt) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "scene.json parse failed: {}", e.msg);
+                emit!(err, "scene.json parse failed: {}", e.msg);
                 return 1;
             }
         };
-        let _ = writeln!(
+        emit!(
             out,
             "SCENE ortho={}x{} clear=({},{},{}) objects={}",
             sc.ortho_w,
@@ -1607,10 +1802,14 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             sc.objects.len()
         );
         for o in &sc.objects {
-            let _ = writeln!(
+            emit!(
                 out,
                 "  {}\timage={}\torigin=({},{})\tvisible={}",
-                o.name, o.image, o.origin_x, o.origin_y, o.visible
+                o.name,
+                o.image,
+                o.origin_x,
+                o.origin_y,
+                o.visible
             );
         }
         return 0;
@@ -1620,16 +1819,16 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         let rc = cmd_inspect(&pj, out, err);
         let sj = join_path_style(path, "scene.json");
         if Path::new(&sj).exists() {
-            let _ = cmd_inspect(&sj, out, err);
+            return rc.max(cmd_inspect(&sj, out, err));
         } else {
             let scene_pkg = join_path_style(path, "scene.pkg");
             if Path::new(&scene_pkg).exists() {
-                let _ = cmd_inspect(&scene_pkg, out, err);
+                return rc.max(cmd_inspect(&scene_pkg, out, err));
             }
         }
         return rc;
     }
-    let _ = writeln!(err, "unrecognized Wallpaper Engine file: {path}");
+    emit!(err, "unrecognized Wallpaper Engine file: {path}");
     1
 }
 
@@ -1651,21 +1850,21 @@ fn cmd_unpack(
     let data = match read_file_capped(pkg_path, MAX_PKG_FILE_BYTES) {
         Ok(d) => d,
         Err(e) => {
-            let _ = writeln!(err, "read failed: {e}");
+            emit!(err, "read failed: {e}");
             return 1;
         }
     };
     let idx = match parse_pkg_index(&data) {
         Ok(i) => i,
         Err(e) => {
-            let _ = writeln!(err, "pkg parse failed: {}", e.msg);
+            emit!(err, "pkg parse failed: {}", e.msg);
             return 1;
         }
     };
     let count = match extract_pkg(&data, out_dir) {
         Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(err, "extract failed: {}", e.msg);
+            emit!(err, "extract failed: {}", e.msg);
             return 1;
         }
     };
@@ -1709,7 +1908,7 @@ fn cmd_unpack(
             decoded_count += 1;
         }
     }
-    let _ = writeln!(
+    emit!(
         out,
         "Extracted {count} file(s) to {out_dir} (decoded {decoded_count} .tex -> .png)"
     );
@@ -1729,12 +1928,12 @@ fn render_smoke_pixels(
     if !fx_is_active(&cfg) && !cfg.split_enabled {
         let rc = host.save_rgba_png(pixels, width as i32, height as i32, &sa.out_path);
         if rc != BP_OK {
-            let _ = writeln!(err, "PNG write failed (code {rc})");
+            emit!(err, "PNG write failed (code {rc})");
             return 1;
         }
         return 0;
     }
-    let fx_bytes = pack_fx_params_compat_v2(&cfg);
+    let fx_bytes = pack_fx_params(&cfg);
     let fx_src = generate_fx_shader_for_os(env.is_windows());
     let rc = host.render_image_fx_png(&RenderImageFxOpts {
         rgba: pixels,
@@ -1746,7 +1945,7 @@ fn render_smoke_pixels(
         out_png_path: &sa.out_path,
     });
     if rc != BP_OK {
-        let _ = writeln!(err, "FX offscreen render failed (code {rc})");
+        emit!(err, "FX offscreen render failed (code {rc})");
         return 1;
     }
     0
@@ -1759,6 +1958,22 @@ fn cmd_smoke_render(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    const SMOKE_MAX_PIXELS: u64 = 16_777_216;
+    if sa.width == 0
+        || sa.height == 0
+        || sa.width > 16384
+        || sa.height > 16384
+        || u64::from(sa.width) * u64::from(sa.height) > SMOKE_MAX_PIXELS
+    {
+        emit!(
+            err,
+            "invalid smoke-render dimensions: {}x{} (max {SMOKE_MAX_PIXELS} pixels)",
+            sa.width,
+            sa.height
+        );
+        return 1;
+    }
+
     let low = ascii_lower(&sa.target);
     let fx_cfg = sa.fx.to_fx_config();
     let has_fx = fx_is_active(&fx_cfg) || fx_cfg.split_enabled;
@@ -1768,31 +1983,18 @@ fn cmd_smoke_render(
             let doc = match load_scene_from_path(&sa.target) {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = writeln!(err, "scene load failed: {e}");
+                    emit!(err, "scene load failed: {e}");
                     return 1;
                 }
             };
-            const CPU_SCENE_MAX_PIXELS: u64 = 16_777_216;
-            if sa.width == 0
-                || sa.height == 0
-                || sa.width > 16384
-                || sa.height > 16384
-                || u64::from(sa.width) * u64::from(sa.height) > CPU_SCENE_MAX_PIXELS
-            {
-                let _ = writeln!(
-                    err,
-                    "invalid smoke-render dimensions: {}x{} (max {CPU_SCENE_MAX_PIXELS} pixels)",
-                    sa.width, sa.height
-                );
-                return 1;
-            }
             let pixels = composite_scene_rgba_at(&doc, sa.width, sa.height, f64::from(sa.time_sec));
             let rc = render_smoke_pixels(sa, &pixels, sa.width, sa.height, host, env, err);
             if rc == 0 {
-                let _ = writeln!(
+                emit!(
                     out,
                     "Rendered scene via CPU FX={} -> {}",
-                    sa.fx.mode, sa.out_path
+                    sa.fx.mode,
+                    sa.out_path
                 );
             }
             return rc;
@@ -1800,7 +2002,7 @@ fn cmd_smoke_render(
         let scene_path = match prepare_scene_target(&sa.target, env) {
             Ok(p) => p,
             Err(e) => {
-                let _ = writeln!(err, "{}: {}", e.code, e.msg);
+                emit!(err, "{}: {}", e.code, e.msg);
                 return 1;
             }
         };
@@ -1818,13 +2020,17 @@ fn cmd_smoke_render(
             &sa.out_path,
         );
         if rc != BP_OK {
-            let _ = writeln!(err, "GPU scene render failed (code {rc})");
+            emit!(err, "GPU scene render failed (code {rc})");
             return 1;
         }
-        let _ = writeln!(
+        emit!(
             out,
             "Rendered scene ({}x{} @ t={}s) via GPU FX={} -> {}",
-            sa.width, sa.height, sa.time_sec, sa.fx.mode, sa.out_path
+            sa.width,
+            sa.height,
+            sa.time_sec,
+            sa.fx.mode,
+            sa.out_path
         );
         return 0;
     }
@@ -1833,21 +2039,27 @@ fn cmd_smoke_render(
         let img_bytes = match read_file_capped(&sa.target, MAX_IMAGE_FILE_BYTES) {
             Ok(b) => b,
             Err(e) => {
-                let _ = writeln!(err, "image read failed: {e}");
+                emit!(err, "image read failed: {e}");
                 return 1;
             }
         };
         let img = match decode_image_rgba8_bounded(&img_bytes) {
             Ok(i) => i,
             Err(e) => {
-                let _ = writeln!(err, "image decode failed: {e}");
+                emit!(err, "image decode failed: {e}");
                 return 1;
             }
         };
         let (w, h) = img.dimensions();
         let rc = render_smoke_pixels(sa, img.as_raw(), w, h, host, env, err);
         if rc == 0 {
-            let _ = writeln!(out, "Rendered {} with FX {} -> {}", sa.target, sa.fx.mode, sa.out_path);
+            emit!(
+                out,
+                "Rendered {} with FX {} -> {}",
+                sa.target,
+                sa.fx.mode,
+                sa.out_path
+            );
         }
         return rc;
     }
@@ -1858,55 +2070,52 @@ fn cmd_smoke_render(
         let payload = match compile_library_shader_for_os(shader_id, env.os_shader_tag(), 1.0) {
             Ok(p) => p,
             Err(e) => {
-                let _ = writeln!(err, "shader compile failed: {e}");
+                emit!(err, "shader compile failed: {e}");
                 return 1;
             }
         };
         let shader_src = shader_source_for_os(env.os_shader_tag(), &payload);
-        static SMOKE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let base_path = if has_fx {
-            let seq = SMOKE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            std::env::temp_dir()
-                .join(format!("bp_smoke_base_{}_{seq}.png", std::process::id()))
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            sa.out_path.clone()
-        };
-        let rc = host.render_shader_png(
-            shader_src,
-            &payload.params_bytes,
-            sa.width as i32,
-            sa.height as i32,
-            sa.time_sec,
-            &base_path,
-        );
-        if rc != BP_OK {
-            let _ = writeln!(err, "GPU offscreen render failed (code {rc})");
-            return 1;
-        }
         if has_fx {
-            let decoded = image::open(&base_path).map(|i| i.to_rgba8());
-            if let Err(rm_err) = fs::remove_file(&base_path) {
-                let _ = writeln!(err, "warning: temp cleanup failed ({base_path}): {rm_err}");
+            let mut pixels = vec![0; sa.width as usize * sa.height as usize * 4];
+            let result = host.render_preview_rgba(
+                shader_src,
+                &payload.params_bytes,
+                sa.width as i32,
+                sa.height as i32,
+                sa.time_sec,
+                0,
+                &mut pixels,
+            );
+            host.preview_release();
+            if result != Ok(pixels.len()) {
+                emit!(err, "GPU preview failed or incomplete: {result:?}");
+                return 1;
             }
-            let img = match decoded {
-                Ok(i) => i,
-                Err(e) => {
-                    let _ = writeln!(err, "base render decode failed: {e}");
-                    return 1;
-                }
-            };
-            let (w, h) = img.dimensions();
-            let frc = render_smoke_pixels(sa, img.as_raw(), w, h, host, env, err);
-            if frc != 0 {
+            if render_smoke_pixels(sa, &pixels, sa.width, sa.height, host, env, err) != 0 {
+                return 1;
+            }
+        } else {
+            let rc = host.render_shader_png(
+                shader_src,
+                &payload.params_bytes,
+                sa.width as i32,
+                sa.height as i32,
+                sa.time_sec,
+                &sa.out_path,
+            );
+            if rc != BP_OK {
+                emit!(err, "GPU offscreen render failed (code {rc})");
                 return 1;
             }
         }
-        let _ = writeln!(
+        emit!(
             out,
             "Rendered {shader_id} ({}x{} @ t={}s) via GPU FX={} -> {}",
-            sa.width, sa.height, sa.time_sec, sa.fx.mode, sa.out_path
+            sa.width,
+            sa.height,
+            sa.time_sec,
+            sa.fx.mode,
+            sa.out_path
         );
         return 0;
     }
@@ -1914,16 +2123,17 @@ fn cmd_smoke_render(
     let pixels = match render_shader_cpu(shader_id, sa.width, sa.height, sa.time_sec) {
         Ok(p) => p,
         Err(e) => {
-            let _ = writeln!(err, "CPU shader render failed: {e}");
+            emit!(err, "CPU shader render failed: {e}");
             return 1;
         }
     };
     let rc = render_smoke_pixels(sa, &pixels, sa.width, sa.height, host, env, err);
     if rc == 0 {
-        let _ = writeln!(
+        emit!(
             out,
             "Rendered {shader_id} via CPU FX={} -> {}",
-            sa.fx.mode, sa.out_path
+            sa.fx.mode,
+            sa.out_path
         );
     }
     rc
@@ -1937,12 +2147,9 @@ fn cmd_fx_ipc(
     err: &mut dyn Write,
 ) -> u8 {
     let cfg_path = env.config_path();
-    let mut saved_cfg = load_config(&cfg_path);
-    let fx_cfg = if fa.cmd == "apply" && !fa.fx.any_set {
-        FxConfig::from(&saved_cfg.fx)
-    } else {
-        fa.fx.to_fx_config()
-    };
+    let original = cli_try!(err, load_config_checked(&cfg_path));
+    let mut saved_cfg = original.clone();
+    let fx_cfg = fa.fx.patch(FxConfig::from(&saved_cfg.fx));
     let speed = fa.speed.unwrap_or(saved_cfg.shader_speed);
     let req = if fa.cmd == "apply" || !fa.target.is_empty() {
         match prepare_apply_request(
@@ -1962,7 +2169,7 @@ fn cmd_fx_ipc(
         ) {
             Ok(r) => r,
             Err(e) => {
-                let _ = writeln!(err, "{}: {}", e.code, e.msg);
+                emit!(err, "{}: {}", e.code, e.msg);
                 return 1;
             }
         }
@@ -1991,11 +2198,13 @@ fn cmd_fx_ipc(
         } else {
             r.fx_msl = generate_fx_msl();
         }
-        r.packed_fx = pack_fx_params_compat_v2(&fx_cfg);
+        let mut fx_v2 = FxConfigV2::from(&fx_cfg);
+        fx_v2.speed = clamp_shader_speed(speed);
+        r.packed_fx = pack_fx_params_v2(&fx_v2);
         match fx_config_to_json(&fx_cfg) {
             Ok(j) => r.fx_json = j,
             Err(e) => {
-                let _ = writeln!(err, "FX JSON encode failed: {e}");
+                emit!(err, "FX JSON encode failed: {e}");
                 return 1;
             }
         }
@@ -2013,25 +2222,32 @@ fn cmd_fx_ipc(
     let exe = host.current_exe_path();
     let resp = ipc_send_with_autospawn(&fa.socket_path, &exe, &req, host);
     if !resp.ok {
-        let _ = writeln!(err, "{} failed ({}): {}", fa.cmd, resp.error_code, resp.error_msg);
+        emit!(
+            err,
+            "{} failed ({}): {}",
+            fa.cmd,
+            resp.error_code,
+            resp.error_msg
+        );
         return 1;
     }
     if !fa.target.is_empty() {
         let raw_persisted = if req.mode == "scene" {
-            resolve_project_entry(&fa.target)
+            cli_try!(err, resolve_project_entry(&fa.target).map_err(|e| e.msg))
         } else {
             req.target.clone()
         };
         saved_cfg.active_id = absolutize_fs_path(&raw_persisted);
     }
     saved_cfg.shader_speed = clamp_shader_speed(speed);
-    if fa.fx.any_set || fa.cmd != "apply" {
+    if fa.fx.any_set {
         saved_cfg.fx = PersistedFxConfig::from(&fx_cfg);
     }
-    if let Err(e) = save_config(&cfg_path, &saved_cfg) {
-        let _ = writeln!(err, "warning: config save failed: {e}");
+    if let Err(e) = save_config_checked(&cfg_path, &saved_cfg, Some(&original)) {
+        emit!(err, "config save failed: {e}");
+        return 1;
     }
-    let _ = writeln!(out, "{} ok: {}", fa.cmd, resp.data_json);
+    emit!(out, "{} ok: {}", fa.cmd, resp.data_json);
     0
 }
 
@@ -2107,7 +2323,7 @@ fn cmd_daemon(
 ) -> u8 {
     let caps = host.host_caps();
     if !has_cap(caps, BP_CAP_IPC_NATIVE) {
-        let _ = writeln!(
+        emit!(
             err,
             "BP_ERR_UNSUPPORTED: persistent native daemon is not supported on this platform yet"
         );
@@ -2119,7 +2335,7 @@ fn cmd_daemon(
         if !da.no_restore {
             let cfg_path = env.config_path();
             if Path::new(&cfg_path).exists() {
-                let cfg = load_config(&cfg_path);
+                let cfg = cli_try!(err, load_config_checked(&cfg_path));
                 match build_restore_request_from_config(&cfg, env) {
                     Ok(req) => {
                         restore_handle = Some(spawn_daemon_restore_worker(
@@ -2129,7 +2345,7 @@ fn cmd_daemon(
                         ));
                     }
                     Err(e) => {
-                        let _ = writeln!(err, "warning: skipping daemon restore: {e}");
+                        emit!(err, "warning: skipping daemon restore: {e}");
                     }
                 }
             }
@@ -2141,7 +2357,7 @@ fn cmd_daemon(
             return 1;
         }
         if rc != BP_OK {
-            let _ = writeln!(err, "daemon exited with error code {rc}");
+            emit!(err, "daemon exited with error code {rc}");
             return 1;
         }
         return 0;
@@ -2158,7 +2374,7 @@ fn cmd_daemon(
         host,
     );
     if probe.ok {
-        let _ = writeln!(out, "Rastra daemon already running.");
+        emit!(out, "Rastra daemon already running.");
         return 0;
     }
     let exe = host.current_exe_path();
@@ -2169,7 +2385,10 @@ fn cmd_daemon(
             spawn_args.push(&da.socket_path);
         }
         if let Err(rc) = host.spawn_detached(&exe, &spawn_args) {
-            let _ = writeln!(err, "failed to launch Rastra daemon with --no-restore (code {rc})");
+            emit!(
+                err,
+                "failed to launch Rastra daemon with --no-restore (code {rc})"
+            );
             return 1;
         }
         let status_req = IpcRequest {
@@ -2180,20 +2399,23 @@ fn cmd_daemon(
         };
         for _ in 0..40 {
             if ipc_send_raw(&da.socket_path, &status_req, host).ok {
-                let _ = writeln!(out, "Started Rastra daemon (--no-restore).");
+                emit!(out, "Started Rastra daemon (--no-restore).");
                 return 0;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = writeln!(err, "daemon spawned with --no-restore did not become ready within 2s");
+        emit!(
+            err,
+            "daemon spawned with --no-restore did not become ready within 2s"
+        );
         return 1;
     }
     let rc = host.spawn_daemon(&exe, &da.socket_path);
     if rc != BP_OK {
-        let _ = writeln!(err, "failed to launch Rastra daemon (code {rc})");
+        emit!(err, "failed to launch Rastra daemon (code {rc})");
         return 1;
     }
-    let _ = writeln!(out, "Started Rastra daemon.");
+    emit!(out, "Started Rastra daemon.");
     0
 }
 
@@ -2206,14 +2428,18 @@ fn cmd_next(
 ) -> u8 {
     let caps = host.host_caps();
     if !has_cap(caps, BP_CAP_IPC_NATIVE) {
-        let _ = writeln!(err, "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host");
+        emit!(
+            err,
+            "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host"
+        );
         return 1;
     }
     let cfg_path = env.config_path();
-    let mut cfg = load_config(&cfg_path);
+    let original = cli_try!(err, load_config_checked(&cfg_path));
+    let mut cfg = original.clone();
     let candidates = collect_next_candidates(&cfg, na.shader_only);
     let Some(next_target) = pick_next_target(&cfg.active_id, &candidates) else {
-        let _ = writeln!(err, "no wallpapers available to cycle");
+        emit!(err, "no wallpapers available to cycle");
         return 1;
     };
     let disp = if !na.display_id.is_empty() {
@@ -2239,27 +2465,31 @@ fn cmd_next(
     ) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(err, "{}: {}", e.code, e.msg);
+            emit!(err, "{}: {}", e.code, e.msg);
             return 1;
         }
     };
     let exe = host.current_exe_path();
     let resp = ipc_send_with_autospawn(&na.socket_path, &exe, &req, host);
     if !resp.ok {
-        let _ = writeln!(err, "next failed ({}): {}", resp.error_code, resp.error_msg);
+        emit!(err, "next failed ({}): {}", resp.error_code, resp.error_msg);
         return 1;
     }
     let persisted = if req.mode == "scene" {
-        absolutize_fs_path(&resolve_project_entry(&next_target))
+        absolutize_fs_path(&cli_try!(
+            err,
+            resolve_project_entry(&next_target).map_err(|e| e.msg)
+        ))
     } else {
         absolutize_fs_path(&req.target)
     };
     cfg.active_id = persisted.clone();
     cfg.display_id = req.display.clone();
-    if let Err(e) = save_config(&cfg_path, &cfg) {
-        let _ = writeln!(err, "warning: config save failed: {e}");
+    if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
+        emit!(err, "config save failed: {e}");
+        return 1;
     }
-    let _ = writeln!(out, "Switched to {persisted} on display {}", req.display);
+    emit!(out, "Switched to {persisted} on display {}", req.display);
     0
 }
 
@@ -2272,13 +2502,17 @@ fn cmd_play_daemon(
 ) -> u8 {
     let caps = host.host_caps();
     if !has_cap(caps, BP_CAP_IPC_NATIVE) {
-        let _ = writeln!(err, "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host");
+        emit!(
+            err,
+            "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host"
+        );
         return 1;
     }
     let mons = host.list_monitors();
     let disp = resolve_display_id(&pa.display_id, pa.monitor_idx, &mons);
     let cfg_path = env.config_path();
-    let prev_cfg = load_config(&cfg_path);
+    let original = cli_try!(err, load_config_checked(&cfg_path));
+    let prev_cfg = original.clone();
     let effective_fx = if pa.fx.any_set {
         pa.fx.to_fx_config()
     } else {
@@ -2306,26 +2540,32 @@ fn cmd_play_daemon(
     ) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(err, "{}: {}", e.code, e.msg);
+            emit!(err, "{}: {}", e.code, e.msg);
             return 1;
         }
     };
     let exe = host.current_exe_path();
     let resp = ipc_send_with_autospawn(&pa.socket_path, &exe, &req, host);
     if !resp.ok {
-        let _ = writeln!(err, "apply failed ({}): {}", resp.error_code, resp.error_msg);
+        emit!(
+            err,
+            "apply failed ({}): {}",
+            resp.error_code,
+            resp.error_msg
+        );
         return 1;
     }
     let raw_persisted = if req.mode == "scene" {
-        resolve_project_entry(&pa.target)
+        cli_try!(err, resolve_project_entry(&pa.target).map_err(|e| e.msg))
     } else {
         req.target.clone()
     };
     let persisted_target = absolutize_fs_path(&raw_persisted);
-    let _ = writeln!(
+    emit!(
         out,
         "Applied {persisted_target} on display {} (render_scale={})",
-        req.display, req.render_scale
+        req.display,
+        req.render_scale
     );
     let persisted_fx = PersistedFxConfig::from(&effective_fx);
     let cfg = WallpaperConfig {
@@ -2340,14 +2580,12 @@ fn cmd_play_daemon(
         muted: req.muted,
         pause_on_fullscreen: req.pause_fs,
         pause_on_battery: req.pause_bat,
-        custom_dirs: prev_cfg.custom_dirs,
-        theme_id: prev_cfg.theme_id,
-        theme_auto_adapt: prev_cfg.theme_auto_adapt,
-        wallhaven_api_key: prev_cfg.wallhaven_api_key,
         fx: persisted_fx,
+        ..prev_cfg
     };
-    if let Err(e) = save_config(&cfg_path, &cfg) {
-        let _ = writeln!(err, "warning: config save failed: {e}");
+    if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
+        emit!(err, "config save failed: {e}");
+        return 1;
     }
     0
 }
@@ -2376,7 +2614,7 @@ fn cmd_play(
             ) {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = writeln!(err, "shader compile failed: {e}");
+                    emit!(err, "shader compile failed: {e}");
                     return 1;
                 }
             };
@@ -2397,7 +2635,7 @@ fn cmd_play(
             let pixels = match render_shader_cpu(shader_id, 1280, 720, 1.5) {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = writeln!(err, "CPU shader fallback failed: {e}");
+                    emit!(err, "CPU shader fallback failed: {e}");
                     return 1;
                 }
             };
@@ -2414,7 +2652,7 @@ fn cmd_play(
         return u8::from(rc != BP_OK);
     }
 
-    let target = resolve_project_entry(&pa.target);
+    let target = cli_try!(err, resolve_project_entry(&pa.target).map_err(|e| e.msg));
     let low = ascii_lower(&target);
 
     if is_scene_target(&target) {
@@ -2428,12 +2666,15 @@ fn cmd_play(
         let src = match read_to_string_capped(&target, MAX_JSON_FILE_BYTES) {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(err, "read wgsl failed: {e}");
+                emit!(err, "read wgsl failed: {e}");
                 return 1;
             }
         };
         if !has_cap(caps, BP_CAP_LIVE_SHADERS) {
-            let _ = writeln!(err, "BP_ERR_UNSUPPORTED: live shaders are not supported on this host");
+            emit!(
+                err,
+                "BP_ERR_UNSUPPORTED: live shaders are not supported on this host"
+            );
             return 1;
         }
         let payload =
@@ -2441,7 +2682,7 @@ fn cmd_play(
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = writeln!(err, "wgsl compile failed: {e}");
+                    emit!(err, "wgsl compile failed: {e}");
                     return 1;
                 }
             };
@@ -2464,11 +2705,14 @@ fn cmd_play(
         || low.starts_with("https://")
     {
         if let Err(e) = validate_web_target(&target) {
-            let _ = writeln!(err, "BP_ERR_INVALID_ARG: {e}");
+            emit!(err, "BP_ERR_INVALID_ARG: {e}");
             return 1;
         }
         if !has_cap(caps, BP_CAP_WEBVIEW) {
-            let _ = writeln!(err, "BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host");
+            emit!(
+                err,
+                "BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host"
+            );
             return 1;
         }
         let rc = host.run_web(&RunWebOpts {
@@ -2504,14 +2748,14 @@ fn cmd_play(
         let data = match read_file_capped(&target, MAX_TEX_FILE_BYTES) {
             Ok(d) => d,
             Err(e) => {
-                let _ = writeln!(err, "read tex failed: {e}");
+                emit!(err, "read tex failed: {e}");
                 return 1;
             }
         };
         let tf = match parse_tex(&data) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(err, "tex parse failed: {}", e.msg);
+                emit!(err, "tex parse failed: {}", e.msg);
                 return 1;
             }
         };
@@ -2532,14 +2776,14 @@ fn cmd_play(
                 return u8::from(rc != BP_OK);
             }
             Ok(_) => {
-                let _ = writeln!(
+                emit!(
                     err,
                     "tex contains embedded video or encoded image; unpack it first"
                 );
                 return 1;
             }
             Err(e) => {
-                let _ = writeln!(err, "tex decode failed: {}", e.msg);
+                emit!(err, "tex decode failed: {}", e.msg);
                 return 1;
             }
         }
@@ -2549,14 +2793,14 @@ fn cmd_play(
         let img_bytes = match read_file_capped(&target, MAX_IMAGE_FILE_BYTES) {
             Ok(b) => b,
             Err(e) => {
-                let _ = writeln!(err, "image read failed: {e}");
+                emit!(err, "image read failed: {e}");
                 return 1;
             }
         };
         let img = match decode_image_rgba8_bounded(&img_bytes) {
             Ok(i) => i,
             Err(e) => {
-                let _ = writeln!(err, "image decode failed: {e}");
+                emit!(err, "image decode failed: {e}");
                 return 1;
             }
         };
@@ -2572,7 +2816,7 @@ fn cmd_play(
         return u8::from(rc != BP_OK);
     }
 
-    let _ = writeln!(err, "unsupported wallpaper target: {target}");
+    emit!(err, "unsupported wallpaper target: {target}");
     1
 }
 
@@ -2587,9 +2831,9 @@ fn cmd_stop(
         let lock_path = daemon_lock_path_for(env.os_tag, &env.home, &env.appdata);
         let (code, msg) = force_stop_from_lock(&lock_path, host);
         if code == 0 {
-            let _ = writeln!(out, "{msg}");
+            emit!(out, "{msg}");
         } else {
-            let _ = writeln!(err, "{msg}");
+            emit!(err, "{msg}");
         }
         return code;
     }
@@ -2604,14 +2848,14 @@ fn cmd_stop(
         host,
     );
     if resp.ok {
-        let _ = writeln!(out, "Stopped Rastra daemon.");
+        emit!(out, "Stopped Rastra daemon.");
         return 0;
     }
     if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
-        let _ = writeln!(out, "No running Rastra daemon reachable over IPC.");
+        emit!(out, "No running Rastra daemon reachable over IPC.");
         return 0;
     }
-    let _ = writeln!(err, "stop failed ({}): {}", resp.error_code, resp.error_msg);
+    emit!(err, "stop failed ({}): {}", resp.error_code, resp.error_msg);
     1
 }
 
@@ -2632,10 +2876,15 @@ fn cmd_status(
         host,
     );
     if !resp.ok {
-        let _ = writeln!(err, "status failed ({}): {}", resp.error_code, resp.error_msg);
+        emit!(
+            err,
+            "status failed ({}): {}",
+            resp.error_code,
+            resp.error_msg
+        );
         return 1;
     }
-    let _ = writeln!(out, "{}", resp.data_json);
+    emit!(out, "{}", resp.data_json);
     0
 }
 
@@ -2656,10 +2905,15 @@ fn cmd_metrics(
         host,
     );
     if !resp.ok {
-        let _ = writeln!(err, "metrics failed ({}): {}", resp.error_code, resp.error_msg);
+        emit!(
+            err,
+            "metrics failed ({}): {}",
+            resp.error_code,
+            resp.error_msg
+        );
         return 1;
     }
-    let _ = writeln!(out, "{}", resp.data_json);
+    emit!(out, "{}", resp.data_json);
     0
 }
 
@@ -2682,10 +2936,15 @@ fn cmd_pause(
         host,
     );
     if !resp.ok {
-        let _ = writeln!(err, "pause failed ({}): {}", resp.error_code, resp.error_msg);
+        emit!(
+            err,
+            "pause failed ({}): {}",
+            resp.error_code,
+            resp.error_msg
+        );
         return 1;
     }
-    let _ = writeln!(out, "Daemon {}.", if paused { "paused" } else { "resumed" });
+    emit!(out, "Daemon {}.", if paused { "paused" } else { "resumed" });
     0
 }
 
@@ -2700,14 +2959,31 @@ fn macos_launchctl_bootout_best_effort(plist_path: &str) {
     if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
         return;
     }
-    let _ = Command::new("/bin/launchctl")
+    match Command::new("/bin/launchctl")
         .args(["bootout", &format!("gui/{uid}"), plist_path])
-        .output();
+        .output()
+    {
+        Ok(r) if r.status.success() => (),
+        Ok(r) => eprintln!(
+            "rastra: bootout failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        ),
+        Err(e) => eprintln!("rastra: launchctl failed: {e}"),
+    }
 }
 
 fn run_win_reg(system_root: &str, args: &[String]) -> Option<std::process::Output> {
     let reg_exe = win_resolve_reg_exe(system_root)?;
-    Command::new(reg_exe).args(args).output().ok()
+    let mut cmd = Command::new(reg_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(args)
+        .output()
+        .map_err(|e| eprintln!("rastra: reg.exe: {e}"))
+        .ok()
 }
 
 fn cmd_autostart(
@@ -2719,7 +2995,10 @@ fn cmd_autostart(
 ) -> u8 {
     if env.os_tag == 1 {
         if !macos_validate_home_dir(&env.home) {
-            let _ = writeln!(err, "autostart failed: HOME environment variable is missing or invalid");
+            emit!(
+                err,
+                "autostart failed: HOME environment variable is missing or invalid"
+            );
             return 1;
         }
         let plist_path = macos_launch_agent_path(&env.home);
@@ -2727,7 +3006,7 @@ fn cmd_autostart(
             AutostartAction::Enable => {
                 let exe = host.current_exe_path();
                 if !autostart_validate_exe_path(&exe) {
-                    let _ = writeln!(
+                    emit!(
                         err,
                         "autostart failed: could not resolve valid absolute Rastra executable path"
                     );
@@ -2735,11 +3014,11 @@ fn cmd_autostart(
                 }
                 match macos_autostart_enable_at(&plist_path, &exe) {
                     Ok(st) => {
-                        let _ = writeln!(out, "Autostart enabled: {} ({})", st.target, st.detail);
+                        emit!(out, "Autostart enabled: {} ({})", st.target, st.detail);
                         return 0;
                     }
                     Err(e) => {
-                        let _ = writeln!(err, "autostart enable failed ({}): {}", e.code, e.msg);
+                        emit!(err, "autostart enable failed ({}): {}", e.code, e.msg);
                         return 1;
                     }
                 }
@@ -2748,11 +3027,11 @@ fn cmd_autostart(
                 macos_launchctl_bootout_best_effort(&plist_path);
                 match macos_autostart_disable_at(&plist_path) {
                     Ok(st) => {
-                        let _ = writeln!(out, "Autostart disabled: {} ({})", st.target, st.detail);
+                        emit!(out, "Autostart disabled: {} ({})", st.target, st.detail);
                         return 0;
                     }
                     Err(e) => {
-                        let _ = writeln!(err, "autostart disable failed ({}): {}", e.code, e.msg);
+                        emit!(err, "autostart disable failed ({}): {}", e.code, e.msg);
                         return 1;
                     }
                 }
@@ -2760,7 +3039,7 @@ fn cmd_autostart(
             AutostartAction::Status => {
                 let st = macos_autostart_status_at(&plist_path);
                 let word = if st.enabled { "enabled" } else { "disabled" };
-                let _ = writeln!(out, "Autostart {word}: {} ({})", st.target, st.detail);
+                emit!(out, "Autostart {word}: {} ({})", st.target, st.detail);
                 return 0;
             }
         }
@@ -2773,25 +3052,25 @@ fn cmd_autostart(
                 let args = match win_reg_add_args(&exe) {
                     Ok(a) => a,
                     Err(e) => {
-                        let _ = writeln!(err, "autostart enable failed ({}): {}", e.code, e.msg);
+                        emit!(err, "autostart enable failed ({}): {}", e.code, e.msg);
                         return 1;
                     }
                 };
                 let Some(res) = run_win_reg(&env.system_root, &args) else {
-                    let _ = writeln!(
+                    emit!(
                         err,
                         "autostart enable failed: could not execute %SystemRoot%\\System32\\reg.exe"
                     );
                     return 1;
                 };
                 if res.status.success() {
-                    let _ = writeln!(
+                    emit!(
                         out,
                         "Autostart enabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
                     );
                     return 0;
                 }
-                let _ = writeln!(
+                emit!(
                     err,
                     "autostart enable failed via reg.exe: {}",
                     String::from_utf8_lossy(&res.stderr).trim()
@@ -2800,14 +3079,14 @@ fn cmd_autostart(
             }
             AutostartAction::Disable => {
                 let Some(res) = run_win_reg(&env.system_root, &win_reg_delete_args()) else {
-                    let _ = writeln!(
+                    emit!(
                         err,
                         "autostart disable failed: could not execute %SystemRoot%\\System32\\reg.exe"
                     );
                     return 1;
                 };
                 if res.status.success() {
-                    let _ = writeln!(
+                    emit!(
                         out,
                         "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
                     );
@@ -2818,13 +3097,13 @@ fn cmd_autostart(
                 if parent_q.is_some_and(|p| p.status.success())
                     && val_q.is_some_and(|v| !v.status.success())
                 {
-                    let _ = writeln!(
+                    emit!(
                         out,
                         "Autostart already disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
                     );
                     return 0;
                 }
-                let _ = writeln!(
+                emit!(
                     err,
                     "autostart disable failed via reg.exe: {}",
                     String::from_utf8_lossy(&res.stderr).trim()
@@ -2833,7 +3112,7 @@ fn cmd_autostart(
             }
             AutostartAction::Status => {
                 let Some(res) = run_win_reg(&env.system_root, &win_reg_query_args()) else {
-                    let _ = writeln!(
+                    emit!(
                         err,
                         "autostart status failed: could not execute %SystemRoot%\\System32\\reg.exe"
                     );
@@ -2843,12 +3122,12 @@ fn cmd_autostart(
                     let stdout_s = String::from_utf8_lossy(&res.stdout);
                     if let Some(val) = win_parse_run_query_output(&stdout_s, WINDOWS_RUN_VALUE_NAME)
                     {
-                        let _ = writeln!(
+                        emit!(
                             out,
                             "Autostart enabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME} -> {val}"
                         );
                     } else {
-                        let _ = writeln!(
+                        emit!(
                             out,
                             "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
                         );
@@ -2858,13 +3137,13 @@ fn cmd_autostart(
                 if run_win_reg(&env.system_root, &win_reg_query_run_key_args())
                     .is_some_and(|p| p.status.success())
                 {
-                    let _ = writeln!(
+                    emit!(
                         out,
                         "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
                     );
                     return 0;
                 }
-                let _ = writeln!(
+                emit!(
                     err,
                     "autostart status failed via reg.exe: {}",
                     String::from_utf8_lossy(&res.stderr).trim()
@@ -2874,8 +3153,63 @@ fn cmd_autostart(
         }
     }
 
-    let _ = writeln!(err, "BP_ERR_UNSUPPORTED: autostart is supported on macOS and Windows 11");
+    emit!(
+        err,
+        "BP_ERR_UNSUPPORTED: autostart is supported on macOS and Windows 11"
+    );
     1
+}
+
+fn cmd_video(
+    args: crate::cli::VideoArgs,
+    env: &AppEnv,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let path = Path::new(&args.path);
+    if let Some(license) = args.license {
+        let submission = bp_core::video_submission::Submission::validate(
+            path,
+            args.title.as_deref().unwrap_or_default(),
+            &license,
+            args.author.as_deref(),
+            args.tags.as_deref(),
+        )?;
+        let dir = Path::new(args.out_dir.as_deref().unwrap_or("."));
+        submission.write_to(dir)?;
+        let url = submission.issue_url();
+        if args.json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"submission":submission,"poster_status":"unsupported","issue_url":url})
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Wrote submission.json. Poster extraction unsupported by host.\n{url}"
+            )?;
+        }
+    } else {
+        let config = env.config_path();
+        let original = load_config_checked(&config)?;
+        let mut cfg = original.clone();
+        let video = cfg.register_local_video(path, args.title.as_deref())?;
+        save_config_checked(&config, &cfg, Some(&original))?;
+        if args.json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"video":video,"poster_status":"unsupported","count":cfg.local_videos.len()})
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Imported {} ({} bytes, {}). Poster extraction unsupported by host.",
+                video.title, video.file_size_bytes, video.id
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Dispatch parsed CLI arguments against `host` and `env`.
@@ -2889,11 +3223,27 @@ pub fn dispatch_cli(
     match parse_cli(args) {
         CliCmd::Gui(ga) => crate::gui::run_gui(&ga, host, env, out, err),
         CliCmd::Version => {
-            let _ = writeln!(out, "rastra {} (Rust + naga + clay.h)", bp_core::VERSION);
+            emit!(out, "rastra {} (Rust + naga + clay.h)", bp_core::VERSION);
             0
         }
-        CliCmd::Help => {
-            print_help(out);
+        CliCmd::Help => print_help(out),
+        CliCmd::Usage(usage) => {
+            emit!(out, "{usage}");
+            0
+        }
+        CliCmd::ImportVideo(args) | CliCmd::SubmitVideo(args) => {
+            cli_try!(err, cmd_video(args, env, out));
+            0
+        }
+        CliCmd::ShaderQa { dir, json } => {
+            cli_try!(
+                err,
+                crate::selftest::shader_qa(dir.as_deref(), json, host, env, out)
+            );
+            0
+        }
+        CliCmd::Resize(dir) => {
+            cli_try!(err, crate::selftest::resize(&dir, host, env, out, err));
             0
         }
         CliCmd::Doctor => cmd_doctor(host, out),
@@ -2925,7 +3275,7 @@ pub fn dispatch_cli(
         CliCmd::SmokeRender(sa) => cmd_smoke_render(&sa, host, env, out, err),
         CliCmd::FxIpc(fa) => cmd_fx_ipc(&fa, host, env, out, err),
         CliCmd::Error(msg) => {
-            let _ = writeln!(err, "{msg}");
+            emit!(err, "{msg}");
             2
         }
     }

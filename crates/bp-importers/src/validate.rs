@@ -14,6 +14,12 @@ use crate::errors::{ImportError, Result};
 /// Uses `Capabilities::empty()` per P0.3 — the generated WGSL must be valid
 /// under the minimal capability set, not the maximal one.
 pub fn validate_wgsl(source: &str) -> Result<naga::Module> {
+    if source.len() > crate::errors::MAX_SHADER_SOURCE_BYTES {
+        return Err(ImportError::SourceTooLarge {
+            size: source.len(),
+            max: crate::errors::MAX_SHADER_SOURCE_BYTES,
+        });
+    }
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|e| ImportError::WgslValidationFailed(format!("{e}")))?;
     let mut validator = naga::valid::Validator::new(
@@ -23,6 +29,26 @@ pub fn validate_wgsl(source: &str) -> Result<naga::Module> {
     validator
         .validate(&module)
         .map_err(|e| ImportError::WgslValidationFailed(format!("{e}")))?;
+    Ok(module)
+}
+
+/// Validate a converted shader module and require both canonical `shader_vs` (Vertex)
+/// and `shader_fs` (Fragment) entry points (`A14-P1-02`).
+pub fn validate_shader_module(source: &str) -> Result<naga::Module> {
+    let module = validate_wgsl(source)?;
+    let has_vs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Vertex && ep.name == "shader_vs");
+    let has_fs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Fragment && ep.name == "shader_fs");
+    if !has_vs || !has_fs {
+        return Err(ImportError::WgslValidationFailed(
+            "converted shader missing required shader_vs/shader_fs entry points".into(),
+        ));
+    }
     Ok(module)
 }
 

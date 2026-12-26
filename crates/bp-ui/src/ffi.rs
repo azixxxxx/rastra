@@ -303,6 +303,7 @@ extern "C" {
     );
     pub(crate) fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
     pub(crate) fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
+    pub(crate) fn bp_ui_clay_abort_frame();
     pub(crate) fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
 }
 
@@ -363,6 +364,22 @@ extern "C" {
         shader_len: usize,
         params: *const u8,
         params_len: usize,
+        width: u32,
+        height: u32,
+        time_sec: f32,
+        out_luma: *mut f32,
+    ) -> i32;
+    pub fn bp_ui_presenter_render_preview_ex(
+        p: *mut BpUiPresenter,
+        shader_src: *const u8,
+        shader_len: usize,
+        params: *const u8,
+        params_len: usize,
+        source_image_id: u32,
+        fx_src: *const u8,
+        fx_len: usize,
+        fx_params: *const u8,
+        fx_params_len: usize,
         width: u32,
         height: u32,
         time_sec: f32,

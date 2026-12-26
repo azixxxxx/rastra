@@ -34,44 +34,38 @@ const SHADERTOY_BUILTINS: &[(&str, &str)] = &[
     ("iSampleRate", "f32(44100.0)"),
 ];
 
-/// Replace whole-word occurrences of `from` with `to` in `source`.
+/// Replace whole-word occurrences of `from` with `to` (safe on empty `from`, comments, `.member`).
+#[cfg(test)]
 fn replace_word(source: &str, from: &str, to: &str) -> String {
-    let mut result = String::with_capacity(source.len());
-    let mut rest = source;
-
-    while let Some(pos) = rest.find(from) {
-        let before_ok = pos == 0
-            || !rest[..pos]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let after_pos = pos + from.len();
-        let after_ok = after_pos >= rest.len()
-            || !rest[after_pos..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        if before_ok && after_ok {
-            result.push_str(&rest[..pos]);
-            result.push_str(to);
-            rest = &rest[after_pos..];
-        } else {
-            result.push_str(&rest[..after_pos]);
-            rest = &rest[after_pos..];
-        }
+    if from.is_empty() {
+        return source.to_string();
     }
-    result.push_str(rest);
-    result
+    let mut map = std::collections::HashMap::new();
+    map.insert(from, to.to_string());
+    glsl::rewrite_identifiers(source, &map)
 }
 
-/// Replace Shadertoy built-in uniforms in GLSL source.
+/// Replace Shadertoy built-in uniforms in GLSL source in a single pass.
 fn replace_shadertoy_builtins(body: &str) -> String {
-    let mut out = body.to_string();
+    let mut map = std::collections::HashMap::new();
     for (from, to) in SHADERTOY_BUILTINS {
-        out = replace_word(&out, from, to);
+        map.insert(*from, (*to).to_string());
     }
-    out
+    glsl::rewrite_identifiers(body, &map)
+}
+
+fn rewrite_shadertoy_all(body: &str, out_name: &str, in_name: &str) -> String {
+    let mut map = std::collections::HashMap::new();
+    for (from, to) in SHADERTOY_BUILTINS {
+        map.insert(*from, (*to).to_string());
+    }
+    if !out_name.is_empty() {
+        map.insert(out_name, "frag_color".to_string());
+    }
+    if !in_name.is_empty() {
+        map.insert(in_name, "frag_coord".to_string());
+    }
+    glsl::rewrite_identifiers(body, &map)
 }
 
 /// Public wrapper for debugging/testing.
@@ -176,18 +170,44 @@ fn extract_top_level_code(source: &str, main_name: &str) -> String {
     result
 }
 
-/// Extract the body of `mainImage(out vec4 fragColor, in vec2 fragCoord) { ... }`.
-fn extract_main_image_body(source: &str) -> Result<String> {
-    let Some((_, brace_start, close_brace)) = find_function(source, "mainImage") else {
+/// Extract `(out_name, in_name, body)` from `mainImage(out vec4 O, in vec2 U) { ... }` (`A14-P1-07`).
+fn extract_main_image_parts(source: &str) -> Result<(String, String, String)> {
+    let Some((func_start, brace_start, close_brace)) = find_function(source, "mainImage") else {
         return Err(ImportError::ShadertoyEntryMissing);
     };
-
+    let header = &source[func_start..brace_start];
+    let (out_name, in_name) = if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+        if rp > lp {
+            let mut names: Vec<String> = Vec::new();
+            for part in header[lp + 1..rp].split(',') {
+                if let Some(last) = part.split_whitespace().last() {
+                    let clean = last.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+                    if !clean.is_empty() {
+                        names.push(clean.to_string());
+                    }
+                }
+            }
+            if names.len() == 2 {
+                (names.remove(0), names.remove(0))
+            } else {
+                ("fragColor".to_string(), "fragCoord".to_string())
+            }
+        } else {
+            ("fragColor".to_string(), "fragCoord".to_string())
+        }
+    } else {
+        ("fragColor".to_string(), "fragCoord".to_string())
+    };
     let body = source[brace_start + 1..close_brace].trim();
     if body.is_empty() {
         return Err(ImportError::EmptySource);
     }
+    Ok((out_name, in_name, body.to_string()))
+}
 
-    Ok(body.to_string())
+#[cfg(test)]
+fn extract_main_image_body(source: &str) -> Result<String> {
+    extract_main_image_parts(source).map(|(_, _, b)| b)
 }
 
 /// Check for unsupported Shadertoy constructs in the source.
@@ -233,10 +253,8 @@ pub fn convert_shadertoy_to_wgsl(source: &str) -> Result<String> {
     // P1.6: Extract top-level helper functions/constants outside mainImage
     let top_level = extract_top_level_code(source, "mainImage");
 
-    let body = extract_main_image_body(source)?;
-    let body = replace_shadertoy_builtins(&body);
-    let body = replace_word(&body, "fragColor", "frag_color");
-    let body = replace_word(&body, "fragCoord", "frag_coord");
+    let (out_name, in_name, body) = extract_main_image_parts(source)?;
+    let body = rewrite_shadertoy_all(&body, &out_name, &in_name);
 
     // Also process top-level code
     let top_level = replace_shadertoy_builtins(&top_level);
@@ -284,8 +302,8 @@ pub fn convert_shadertoy_to_wgsl(source: &str) -> Result<String> {
     wgsl.push_str(&indent(&wgsl_body, "    "));
     wgsl.push_str("\n    return frag_color;\n}\n");
 
-    // P0.3: validate with Capabilities::empty()
-    validate::check_wgsl(&wgsl)?;
+    // Validate entry points (`shader_vs` + `shader_fs`) with Capabilities::empty() (`A14-P1-02`).
+    validate::validate_shader_module(&wgsl)?;
 
     Ok(wgsl)
 }
@@ -463,5 +481,33 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     fn convert_shadertoy_missing_entry() {
         let result = convert_shadertoy_to_wgsl("void foo() { }");
         assert!(matches!(result, Err(ImportError::ShadertoyEntryMissing)));
+    }
+
+    #[test]
+    fn shadertoy_custom_param_names_and_void_helper_work() {
+        let src = r#"
+void helper_noop(float v) {
+    float x = v;
+}
+void mainImage(out vec4 O, in vec2 U) {
+    vec2 uv = U / iResolution.xy;
+    helper_noop(uv.x);
+    O = vec4(uv, 0.5, 1.0);
+}
+"#;
+        let wgsl = convert_shadertoy_to_wgsl(src).expect("custom O/U params + void helper");
+        assert!(wgsl.contains("fn helper_noop"));
+        assert!(wgsl.contains("fn shader_fs"));
+        assert_eq!(replace_word("vec4(1.0)", "", "x"), "vec4(1.0)");
+    }
+
+    #[test]
+    fn shadertoy_unclosed_block_comment_and_cross_nesting_rejected() {
+        let bad_comment = r#"/* unclosed
+        void mainImage(out vec4 c, in vec2 u) { c = vec4(1.0); }"#;
+        assert!(convert_shadertoy_to_wgsl(bad_comment).is_err());
+
+        let bad_nesting = r#"void mainImage(out vec4 c, in vec2 u) { float x = (1.0]; c = vec4(x); }"#;
+        assert!(convert_shadertoy_to_wgsl(bad_nesting).is_err());
     }
 }

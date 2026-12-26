@@ -27,11 +27,30 @@ fn builtin_catalog_meets_v1_contract() {
     assert!(!lower.contains("cc by-nc-sa"), "CC BY-NC-SA must not appear");
     assert!(!lower.contains("pixabay"), "Pixabay is BYOK only");
     assert!(!lower.contains("wallhaven"), "Wallhaven is opt-in only");
-    assert!(raw.len() <= 300 * 1024, "index exceeds 300 KB budget");
+    assert!(raw.len() <= 100 * 1024, "index exceeds 100 KB budget");
+    assert!(!raw.contains("utm_"), "tracking query params must be stripped");
+    let lower = raw.to_ascii_lowercase();
+    for junk in ["wellcome", "cleveland museum", "national gallery of art", "art institute of chicago", "metropolitan museum", "sake cup", "us navy", "metmuseum.org/crdimages"] {
+        if junk == "metmuseum.org/crdimages" {
+            // Met images must use the canonical images2.metmuseum.org host (no 302 redirects).
+            assert!(!lower.contains("images.metmuseum.org"), "dead images.metmuseum.org 302 host found");
+        } else {
+            assert!(!lower.contains(junk), "museum junk {junk} found in v1 catalog");
+        }
+    }
 
     for entry in &index.entries {
+        let src_lower = entry.source.to_ascii_lowercase();
+        for museum in ["wellcome", "cleveland museum", "national gallery of art", "statens museum", "art institute of chicago", "metropolitan museum", "the met open access"] {
+            assert!(!src_lower.contains(museum), "{}: museum junk source {}", entry.id, entry.source);
+        }
         assert!(is_license_allowed(&entry.license), "{}: {}", entry.id, entry.license);
         assert!(entry.width >= MIN_WIDTH && entry.height >= MIN_HEIGHT, "{}: {}x{}", entry.id, entry.width, entry.height);
+        assert!(entry.width > entry.height, "{}: must be landscape", entry.id);
+        assert!(entry.width as f64 / entry.height as f64 >= 1.3, "{}: aspect too narrow", entry.id);
+        assert!((0.03..=0.72).contains(&entry.luma), "{}: luma {} outside wallpaper range", entry.id, entry.luma);
+        assert_ne!(entry.master_url, entry.thumb_480_url, "{}: master == thumb", entry.id);
+        assert!(!entry.master_url.contains('?'), "{}: tracking query on master_url", entry.id);
         assert!(DEFAULT_FX.contains(&entry.default_fx.as_str()));
         assert!(entry.master_url.starts_with("https://"));
         assert!(entry.thumb_480_url.starts_with("https://"));

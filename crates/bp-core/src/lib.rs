@@ -1,4 +1,4 @@
-//! Rastra core library (Rust `v1.1.0`, `ADR-0006`, `ADR-0009`).
+//! Rastra core library (Rust `v2.0.0`, `ADR-0006`, `ADR-0009`, `ADR-0010`).
 //!
 //! Pure-Rust parsers for Wallpaper Engine `.pkg`/`.tex`/`project.json`/`scene.json`,
 //! `WallpaperConfig` & `FxConfig` persistence, `bp-ipc` v1 wire protocol, `autostart`,
@@ -17,6 +17,7 @@ pub mod scene;
 pub mod shader;
 pub mod tex;
 pub mod transition;
+pub mod video_submission;
 pub mod web;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -134,11 +135,12 @@ mod integration_tests {
     }
 
     #[test]
-    fn builtin_shader_items_returns_28_entries() {
+    fn builtin_shader_items_returns_100_entries() {
         let items = builtin_shader_items();
-        assert_eq!(items.len(), 28);
+        assert_eq!(items.len(), 100);
         assert_eq!(items[0].id, "shader:aurora");
-        assert!(items.iter().any(|it| it.id == "shader:smoked_slate_aurora"));
+        assert!(items.iter().any(|it| it.id == "shader:blueprint_iso_grid"));
+        assert!(shader::resolve_shader_id("smoked_slate_aurora").is_some());
         assert!(items.iter().all(|it| it.is_builtin && it.wallpaper_type == project::WallpaperType::Shader));
     }
 }

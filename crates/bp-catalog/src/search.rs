@@ -4,7 +4,7 @@
 mod dictionary;
 mod parse;
 
-pub use parse::{normalize, transliterate};
+pub use parse::{normalize, transliterate, wallhaven_translate};
 use std::cmp::Reverse;
 
 /// Minimum size on both axes.
@@ -117,6 +117,10 @@ pub struct Query {
     pub anime: bool,
     terms: Vec<Term>,
     pub(crate) conflict: bool,
+    /// Natural RU->EN translated query for Wallhaven `q=` (empty when no free-text terms).
+    wallhaven_q: String,
+    /// Opt-in strict `/w/{id}` tag-proof toggle (default `false`: direct 1-request search).
+    exact_tags: bool,
 }
 
 /// A borrowed row. Do not populate tags or category from titles or descriptions.
@@ -169,6 +173,32 @@ impl Query {
         &self.terms
     }
 
+    /// Natural RU->EN translated query text for Wallhaven `q=`.
+    pub fn wallhaven_query(&self) -> &str {
+        &self.wallhaven_q
+    }
+
+    /// Override the Wallhaven `q=` text (used by direct `Search` builders).
+    pub fn set_wallhaven_query(&mut self, q: String) {
+        self.wallhaven_q = q;
+    }
+
+    /// True when strict `/w/{id}` tag proof is opted in.
+    pub fn exact_tags(&self) -> bool {
+        self.exact_tags
+    }
+
+    /// Enable or disable opt-in strict `/w/{id}` tag proof (default off).
+    pub fn set_exact_tags(&mut self, on: bool) {
+        self.exact_tags = on;
+    }
+
+    /// Builder-style opt-in strict tag proof toggle.
+    pub fn with_exact_tags(mut self, on: bool) -> Self {
+        self.exact_tags = on;
+        self
+    }
+
     /// Check all hard filters except tag evidence.
     pub(crate) fn filters(&self, row: &SearchItem<'_>) -> bool {
         !self.conflict
@@ -184,6 +214,11 @@ impl Query {
             })
             && self.color.is_none_or(|c| row.colors.contains(&c))
             && (!self.anime || row.category == Some("anime"))
+    }
+
+    /// Public hard-filter check for instant server-filtered Wallhaven results (`ADR-0010 D6`).
+    pub fn matches_filters(&self, row: &SearchItem<'_>) -> bool {
+        self.filters(row)
     }
 
     /// Verified category is sufficient evidence for the local anime filter.

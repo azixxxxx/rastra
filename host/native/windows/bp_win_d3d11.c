@@ -14,11 +14,16 @@ const char bp_win_k_image_hlsl[] =
     "cbuffer Image : register(b1) { float width; float height; float mode; float image_pad; };\n"
     "Texture2D tex : register(t0); SamplerState samp : register(s0);\n"
     "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
-    "VOut shader_vs(uint id : SV_VertexID) { float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0); VOut o; o.pos = float4(p, 0, 1); o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return o; }\n"
+    "VOut shader_vs(uint id : SV_VertexID) { "
+    "float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0); VOut o; "
+    "o.pos = float4(p, 0, 1); o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return o; }\n"
     "float4 shader_fs(VOut i) : SV_Target0 { float2 uv = i.uv; float r = (res_x / res_y) / (width / height); "
     "if (mode < 0.5) { if (r > 1.0) uv.y = (uv.y - 0.5) / r + 0.5; else uv.x = (uv.x - 0.5) * r + 0.5; } "
-    "else if (mode < 1.5) { if (r > 1.0) { float s = 1.0 / r; if (uv.x < 0.5 - s * 0.5 || uv.x > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.x = (uv.x - 0.5) / s + 0.5; } "
-    "else { float s = r; if (uv.y < 0.5 - s * 0.5 || uv.y > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.y = (uv.y - 0.5) / s + 0.5; } } return tex.Sample(samp, uv); }\n";
+    "else if (mode < 1.5) { if (r > 1.0) { float s = 1.0 / r; "
+    "if (uv.x < 0.5 - s * 0.5 || uv.x > 0.5 + s * 0.5) return float4(0, 0, 0, 1); "
+    "uv.x = (uv.x - 0.5) / s + 0.5; } "
+    "else { float s = r; if (uv.y < 0.5 - s * 0.5 || uv.y > 0.5 + s * 0.5) return float4(0, 0, 0, 1); "
+    "uv.y = (uv.y - 0.5) / s + 0.5; } } return tex.Sample(samp, uv); }\n";
 
 size_t bp_win_k_image_hlsl_len(void) { return sizeof(bp_win_k_image_hlsl) - 1u; }
 

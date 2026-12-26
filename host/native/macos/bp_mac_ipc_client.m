@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ucred.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,7 +25,9 @@ bool bp_mac_write_all_bounded(int fd, const uint8_t *buf, size_t len, uint64_t d
             int wait_ms = (int)((deadline_ns - now) / 1000000ULL);
             if (wait_ms < 1) wait_ms = 1;
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1, wait_ms) <= 0) return false;
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return false;
             continue;
         }
         return false;
@@ -67,10 +70,16 @@ BpErr bp_host_ipc_request(
                 close(fd);
                 return bp_mac_errno_to_err(saved);
             }
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1, BP_IPC_TIMEOUT_MS) <= 0) {
-                close(fd);
-                return BP_ERR_IPC_BUSY;
+            for (;;) {
+                uint64_t now = bp_mac_monotonic_ns();
+                if (now >= deadline) { close(fd); return BP_ERR_IPC_BUSY; }
+                int wait_ms = (int)((deadline - now) / 1000000ULL);
+                if (wait_ms < 1) wait_ms = 1;
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                int pr = poll(&pfd, 1, wait_ms);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0) { close(fd); return BP_ERR_IPC_BUSY; }
+                break;
             }
             int so_err = 0;
             socklen_t slen = sizeof(so_err);
@@ -78,6 +87,13 @@ BpErr bp_host_ipc_request(
                 close(fd);
                 return bp_mac_errno_to_err(so_err ? so_err : ECONNREFUSED);
             }
+        }
+        struct xucred cred;
+        socklen_t clen = (socklen_t)sizeof(cred);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) != 0 ||
+            cred.cr_version != XUCRED_VERSION || cred.cr_uid != geteuid()) {
+            close(fd);
+            return BP_ERR_PERMISSION;
         }
 
         if (!bp_mac_write_all_bounded(fd, req_bytes, req_len, deadline)) {
@@ -134,11 +150,31 @@ BpErr bp_host_ipc_request(
             if (nl) found_nl = true;
         }
         close(fd);
-        if (got == 0) return BP_ERR_IPC_DISCONNECT;
+        if (!found_nl || got == 0) return BP_ERR_IPC_DISCONNECT;
         if (got < resp_cap) resp_buf[got] = '\0';
         *out_resp_len = got;
         return BP_OK;
     }
+}
+
+static bool bp_mac_probe_ok(const char *sockC) {
+    const char *probe = "{\"v\":1,\"id\":0,\"cmd\":\"status\"}\n";
+    const size_t cap = 65536u;
+    uint8_t *reply = (uint8_t *)malloc(cap);
+    if (!reply) return false;
+    size_t replyLen = 0;
+    BpErr rc = bp_host_ipc_request(sockC, (const uint8_t *)probe, strlen(probe), reply, cap, &replyLen);
+    bool ok = false;
+    if (rc == BP_OK && replyLen > 0) {
+        NSData *data = [NSData dataWithBytesNoCopy:reply length:replyLen freeWhenDone:NO];
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)obj;
+            ok = [dict[@"v"] isEqual:@1] && dict[@"ok"] == (__bridge id)kCFBooleanTrue;
+        }
+    }
+    free(reply);
+    return ok;
 }
 
 BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
@@ -153,16 +189,8 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
         if (!sockStr || sockStr.length == 0) return BP_ERR_INVALID_ARG;
 
         const char *sockC = sockStr.UTF8String;
-        const char *probe = "{\"v\":1,\"id\":0,\"cmd\":\"status\"}\n";
-        uint8_t reply[4096];
-        size_t replyLen = 0;
+        if (bp_mac_probe_ok(sockC)) return BP_OK;
 
-        // Idempotent check: if a daemon is already serving this socket, do not spawn another.
-        if (bp_host_ipc_request(sockC, (const uint8_t *)probe, strlen(probe), reply, sizeof(reply), &replyLen) == BP_OK && replyLen > 0) {
-            return BP_OK;
-        }
-
-        // Always pass --foreground so `rastra daemon` runs the event loop directly (no spawn recursion).
         const char *a0 = "daemon";
         const char *a1 = "--foreground";
         const char *a2 = "--socket";
@@ -182,10 +210,7 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
 
         uint64_t deadline = bp_mac_monotonic_ns() + (uint64_t)BP_IPC_TIMEOUT_MS * 1000000ULL;
         while (bp_mac_monotonic_ns() < deadline) {
-            BpErr rc = bp_host_ipc_request(
-                sockC, (const uint8_t *)probe, strlen(probe), reply, sizeof(reply), &replyLen
-            );
-            if (rc == BP_OK && replyLen > 0) return BP_OK;
+            if (bp_mac_probe_ok(sockC)) return BP_OK;
             usleep(25000);
         }
         return BP_ERR_IPC_DISCONNECT;
