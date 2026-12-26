@@ -1,0 +1,337 @@
+//! Byte-budgeted LRU GPU texture slot allocator for Library thumbnails (`ADR-0009 §5`).
+//!
+//! Slot `1` is permanently reserved for the Studio hero canvas.
+//! Slots `2..=128` (`127` slots max) form the LRU thumbnail pool governed by an explicit
+//! GPU byte budget (`<= 24 MiB` default), pinning currently visible cards and evicting
+//! offscreen LRU slots before admitting new uploads.
+
+use std::collections::{HashMap, HashSet};
+
+use bp_ui::virtual_grid::AssetId;
+
+/// Reserved presenter image slot for the Studio hero canvas (never allocated or evicted).
+pub const HERO_IMAGE_SLOT: u32 = 1;
+/// First slot owned by the Library thumbnail LRU pool.
+pub const THUMB_SLOT_MIN: u32 = 2;
+/// Last slot owned by the Library thumbnail LRU pool (`BP_UI_MAX_IMAGES = 128`).
+pub const THUMB_SLOT_MAX: u32 = 128;
+/// Default GPU byte budget for Library thumbnails (`24 MiB`, `ADR-0009 §5`).
+pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
+/// Standard thumbnail decode dimensions (`384x216` RGBA8 = `331,776 B`, ~75 resident in `24 MiB`).
+pub const THUMB_DECODE_W: u32 = 384;
+pub const THUMB_DECODE_H: u32 = 216;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbInsertReject {
+    InvalidSize,
+    ExceedsBudget,
+    /// All resident entries are currently pinned visible and budget cannot admit another entry.
+    BudgetPinned,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GpuThumbEntry {
+    slot: u32,
+    bytes: u64,
+    width: u32,
+    height: u32,
+    #[allow(dead_code)]
+    generation: u64,
+    last_used: u64,
+}
+
+/// Reservation returned by [`GpuThumbLru::prepare_insert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsertPlan {
+    /// Presenter slot (`2..=128`) assigned to this upload.
+    pub slot: u32,
+    /// Offscreen LRU entries that MUST be freed (`Presenter::free_image`) before upload.
+    pub evicted: Vec<(AssetId, u32)>,
+    /// True if replacing an already-resident slot owned by the same `AssetId`.
+    pub reused_existing: bool,
+}
+
+/// Pure-Rust byte-budgeted LRU pool managing presenter slots `2..=128`.
+pub struct GpuThumbLru {
+    budget_bytes: u64,
+    used_bytes: u64,
+    clock: u64,
+    free_slots: Vec<u32>,
+    by_asset: HashMap<AssetId, GpuThumbEntry>,
+}
+
+impl GpuThumbLru {
+    pub fn new(budget_bytes: u64) -> Self {
+        let mut free_slots = Vec::with_capacity((THUMB_SLOT_MAX - THUMB_SLOT_MIN + 1) as usize);
+        for slot in (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).rev() {
+            free_slots.push(slot);
+        }
+        Self {
+            budget_bytes: budget_bytes.max(1),
+            used_bytes: 0,
+            clock: 0,
+            free_slots,
+            by_asset: HashMap::new(),
+        }
+    }
+
+    pub fn with_default_budget() -> Self {
+        Self::new(DEFAULT_GPU_THUMB_BUDGET_BYTES)
+    }
+
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    pub fn resident_count(&self) -> usize {
+        self.by_asset.len()
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, id: AssetId) -> bool {
+        self.by_asset.contains_key(&id)
+    }
+
+    pub fn peek_slot(&self, id: AssetId) -> Option<u32> {
+        self.by_asset.get(&id).map(|e| e.slot)
+    }
+
+    /// Touch all currently visible resident thumbnails so they stay freshest in LRU order.
+    pub fn touch_visible(&mut self, visible_ids: &[AssetId]) {
+        for &id in visible_ids {
+            if let Some(entry) = self.by_asset.get_mut(&id) {
+                self.clock = self.clock.wrapping_add(1).max(1);
+                entry.last_used = self.clock;
+            }
+        }
+    }
+
+    /// Plan slot allocation and offscreen LRU eviction for `(id, incoming_bytes)`.
+    /// Does NOT mutate `id`'s resident entry until [`Self::commit_insert`] succeeds;
+    /// evicted entries are removed immediately so the caller frees them BEFORE uploading.
+    pub fn prepare_insert(
+        &mut self,
+        id: AssetId,
+        incoming_bytes: u64,
+        pinned: &HashSet<AssetId>,
+    ) -> Result<InsertPlan, ThumbInsertReject> {
+        if incoming_bytes == 0 {
+            return Err(ThumbInsertReject::InvalidSize);
+        }
+        if incoming_bytes > self.budget_bytes {
+            return Err(ThumbInsertReject::ExceedsBudget);
+        }
+
+        let existing = self.by_asset.get(&id).copied();
+        let existing_bytes = existing.map_or(0, |e| e.bytes);
+        let need_slot = existing.is_none();
+        let mut evicted = Vec::new();
+
+        while (need_slot && self.free_slots.is_empty())
+            || self
+                .used_bytes
+                .saturating_sub(existing_bytes)
+                .saturating_add(incoming_bytes)
+                > self.budget_bytes
+        {
+            // Evict least-recently-used NON-pinned entry (deterministic tie-break by slot).
+            let victim = self
+                .by_asset
+                .iter()
+                .filter(|(aid, _)| **aid != id && !pinned.contains(aid))
+                .min_by_key(|(_, e)| (e.last_used, e.slot))
+                .map(|(aid, e)| (*aid, e.slot, e.bytes));
+
+            let Some((vid, vslot, vbytes)) = victim else {
+                return Err(ThumbInsertReject::BudgetPinned);
+            };
+            self.by_asset.remove(&vid);
+            self.used_bytes = self.used_bytes.saturating_sub(vbytes);
+            self.free_slots.push(vslot);
+            evicted.push((vid, vslot));
+        }
+
+        if let Some(e) = existing {
+            return Ok(InsertPlan {
+                slot: e.slot,
+                evicted,
+                reused_existing: true,
+            });
+        }
+
+        let slot = self.free_slots.pop().ok_or(ThumbInsertReject::BudgetPinned)?;
+        debug_assert!((THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&slot));
+        Ok(InsertPlan {
+            slot,
+            evicted,
+            reused_existing: false,
+        })
+    }
+
+    /// Commit a completed `Presenter::upload_image` for `plan.slot`.
+    pub fn commit_insert(
+        &mut self,
+        id: AssetId,
+        slot: u32,
+        width: u32,
+        height: u32,
+        generation: u64,
+    ) {
+        let bytes = (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(4);
+        let tick = self.next_clock();
+        if let Some(prev) = self.by_asset.insert(
+            id,
+            GpuThumbEntry {
+                slot,
+                bytes,
+                width,
+                height,
+                generation,
+                last_used: tick,
+            },
+        ) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
+            if prev.slot != slot && (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&prev.slot) {
+                self.free_slots.push(prev.slot);
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+    }
+
+    /// Return an allocated slot if `Presenter::upload_image` failed.
+    pub fn abort_plan(&mut self, plan: &InsertPlan) {
+        if !plan.reused_existing
+            && (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&plan.slot)
+            && !self.free_slots.contains(&plan.slot)
+        {
+            self.free_slots.push(plan.slot);
+        }
+    }
+
+    /// Evict a specific `AssetId` (e.g. if removed) and return its freed slot.
+    #[allow(dead_code)]
+    pub fn remove(&mut self, id: AssetId) -> Option<u32> {
+        let e = self.by_asset.remove(&id)?;
+        self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+        if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&e.slot) {
+            self.free_slots.push(e.slot);
+        }
+        Some(e.slot)
+    }
+
+    /// Clear all cached thumbnail slots (reserving slot `1` untouched).
+    #[allow(dead_code)]
+    pub fn clear(&mut self) -> Vec<(AssetId, u32)> {
+        let out: Vec<(AssetId, u32)> = self.by_asset.drain().map(|(id, e)| (id, e.slot)).collect();
+        self.used_bytes = 0;
+        self.free_slots.clear();
+        for slot in (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).rev() {
+            self.free_slots.push(slot);
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn dimensions_of(&self, id: AssetId) -> Option<(u32, u32)> {
+        self.by_asset.get(&id).map(|e| (e.width, e.height))
+    }
+
+    fn next_clock(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_reserves_slot_1_pins_visible_and_enforces_24mib_budget() {
+        let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 331,776 B
+        let mut lru = GpuThumbLru::with_default_budget();
+        assert_eq!(lru.budget_bytes(), 24 * 1024 * 1024);
+
+        let mut pinned = HashSet::new();
+        // Pin first 16 cards as visible.
+        for id in 1u64..=16 {
+            pinned.insert(id);
+            let plan = lru.prepare_insert(id, thumb_bytes, &pinned).expect("fit");
+            assert!(plan.slot >= THUMB_SLOT_MIN && plan.slot <= THUMB_SLOT_MAX);
+            assert_ne!(plan.slot, HERO_IMAGE_SLOT);
+            assert!(plan.evicted.is_empty());
+            lru.commit_insert(id, plan.slot, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+        }
+
+        // Scroll through 200 offscreen cards: budget must NEVER be exceeded and pinned 1..=16 stay resident.
+        let mut total_evicted = 0usize;
+        for id in 17u64..=216 {
+            let plan = lru.prepare_insert(id, thumb_bytes, &pinned).expect("evict offscreen");
+            assert_ne!(plan.slot, HERO_IMAGE_SLOT);
+            total_evicted += plan.evicted.len();
+            for (eid, eslot) in &plan.evicted {
+                assert!(!pinned.contains(eid), "evicted pinned visible card {eid}");
+                assert!(*eslot >= THUMB_SLOT_MIN);
+            }
+            lru.commit_insert(id, plan.slot, THUMB_DECODE_W, THUMB_DECODE_H, 2);
+            assert!(
+                lru.used_bytes() <= lru.budget_bytes(),
+                "GPU budget exceeded: {} > {}",
+                lru.used_bytes(),
+                lru.budget_bytes()
+            );
+            assert!(lru.resident_count() <= 127);
+        }
+        assert!(total_evicted > 120);
+        for id in 1u64..=16 {
+            assert!(lru.contains(id), "pinned visible card {id} lost");
+        }
+    }
+
+    #[test]
+    fn lru_refuses_to_evict_all_pinned_or_oversized_image() {
+        let mut lru = GpuThumbLru::new(1024);
+        let mut pinned = HashSet::new();
+        pinned.insert(1);
+        let p1 = lru.prepare_insert(1, 768, &pinned).expect("fit first");
+        lru.commit_insert(1, p1.slot, 16, 12, 1);
+        pinned.insert(2);
+        assert_eq!(
+            lru.prepare_insert(2, 512, &pinned),
+            Err(ThumbInsertReject::BudgetPinned)
+        );
+        assert_eq!(
+            lru.prepare_insert(3, 2048, &pinned),
+            Err(ThumbInsertReject::ExceedsBudget)
+        );
+        assert_eq!(
+            lru.prepare_insert(3, 0, &pinned),
+            Err(ThumbInsertReject::InvalidSize)
+        );
+    }
+
+    #[test]
+    fn lru_replaces_existing_slot_and_abort_restores_free_list() {
+        let mut lru = GpuThumbLru::new(4096);
+        let pinned = HashSet::new();
+        let p1 = lru.prepare_insert(10, 1024, &pinned).expect("alloc");
+        lru.commit_insert(10, p1.slot, 16, 16, 1);
+        let p2 = lru.prepare_insert(10, 1024, &pinned).expect("reuse");
+        assert!(p2.reused_existing);
+        assert_eq!(p2.slot, p1.slot);
+        lru.commit_insert(10, p2.slot, 16, 16, 2);
+        assert_eq!(lru.used_bytes(), 1024);
+
+        let p3 = lru.prepare_insert(11, 1024, &pinned).expect("alloc 11");
+        lru.abort_plan(&p3);
+        assert!(!lru.contains(11));
+        assert_eq!(lru.used_bytes(), 1024);
+    }
+}

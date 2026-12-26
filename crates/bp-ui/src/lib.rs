@@ -7,6 +7,7 @@ pub mod motion;
 pub mod state;
 pub mod theme;
 pub mod views;
+pub mod virtual_grid;
 
 /// Alias matching `ADR-0006` naming (`gui_motion`).
 pub use motion as gui_motion;
