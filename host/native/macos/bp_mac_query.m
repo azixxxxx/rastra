@@ -73,10 +73,7 @@ uint64_t bp_mac_current_rss_bytes(void) {
     return (kr == KERN_SUCCESS) ? (uint64_t)info.resident_size : 0;
 }
 
-NSString *bp_mac_screen_display_id(NSScreen *screen) {
-    if (!screen) return @"cg-0";
-    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
-    CGDirectDisplayID did = num ? [num unsignedIntValue] : 0;
+static NSString *bp_mac_cg_display_id(CGDirectDisplayID did) {
     CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(did);
     if (uuid) {
         CFStringRef uuidStr = CFUUIDCreateString(kCFAllocatorDefault, uuid);
@@ -90,11 +87,14 @@ NSString *bp_mac_screen_display_id(NSScreen *screen) {
     return [NSString stringWithFormat:@"cg-%u", (unsigned int)did];
 }
 
-bool bp_mac_screen_has_fullscreen_window(NSScreen *screen) {
-    if (!screen) return false;
-    NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-    if (!screen_number) return false;
-    CGDirectDisplayID display_id = [screen_number unsignedIntValue];
+NSString *bp_mac_screen_display_id(NSScreen *screen) {
+    if (!screen) return @"cg-0";
+    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+    CGDirectDisplayID did = num ? [num unsignedIntValue] : 0;
+    return bp_mac_cg_display_id(did);
+}
+
+static bool bp_mac_display_has_fullscreen_window(CGDirectDisplayID display_id) {
     CGRect display_bounds = CGDisplayBounds(display_id);
     CGFloat display_area = display_bounds.size.width * display_bounds.size.height;
     if (display_area <= 0.0) return false;
@@ -136,6 +136,13 @@ bool bp_mac_screen_has_fullscreen_window(NSScreen *screen) {
     }
     CFRelease(list);
     return found;
+}
+
+bool bp_mac_screen_has_fullscreen_window(NSScreen *screen) {
+    if (!screen) return false;
+    NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
+    if (!screen_number) return false;
+    return bp_mac_display_has_fullscreen_window([screen_number unsignedIntValue]);
 }
 
 bool bp_mac_is_on_battery_only(void) {
@@ -212,37 +219,73 @@ uint64_t bp_host_caps(void) {
 int32_t bp_host_platform_os(void) { return BP_OS_MACOS; }
 
 int32_t bp_host_monitor_count(void) {
-    @autoreleasepool { return (int32_t)[NSScreen screens].count; }
+    @autoreleasepool {
+        if ([NSThread isMainThread]) return (int32_t)[NSScreen screens].count;
+        uint32_t count = 0;
+        if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess) return 0;
+        return (int32_t)count;
+    }
 }
 
 BpErr bp_host_monitor_info(int32_t index, BpMonitorInfo *out) {
     if (!out || index < 0) return BP_ERR_INVALID_ARG;
     @autoreleasepool {
-        NSArray<NSScreen *> *screens = [NSScreen screens];
-        if ((NSUInteger)index >= screens.count) return BP_ERR_NOT_FOUND;
-        NSScreen *s = screens[(NSUInteger)index];
-        NSRect f = s.frame;
-        CGFloat scale = s.backingScaleFactor;
+        if ([NSThread isMainThread]) {
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if ((NSUInteger)index >= screens.count) return BP_ERR_NOT_FOUND;
+            NSScreen *s = screens[(NSUInteger)index];
+            NSRect f = s.frame;
+            CGFloat scale = s.backingScaleFactor;
+            memset(out, 0, sizeof(*out));
+            out->index = index;
+            out->x = (int32_t)f.origin.x;
+            out->y = (int32_t)f.origin.y;
+            out->width = (int32_t)f.size.width;
+            out->height = (int32_t)f.size.height;
+            out->scale_milli = (int32_t)(scale * 1000.0 + 0.5);
+            out->is_primary = (index == 0) ? 1 : 0;
+            const char *name = (s.localizedName && s.localizedName.UTF8String) ? s.localizedName.UTF8String : "Display";
+            bp_mac_copy_cstr(out->name, sizeof(out->name), name);
+            NSString *did = bp_mac_screen_display_id(s);
+            bp_mac_copy_cstr(out->display_id, sizeof(out->display_id), did.UTF8String ?: "cg-0");
+            return BP_OK;
+        }
+        CGDirectDisplayID displays[32];
+        uint32_t count = 0;
+        if (CGGetActiveDisplayList(32, displays, &count) != kCGErrorSuccess) return BP_ERR_IO;
+        if ((uint32_t)index >= count) return BP_ERR_NOT_FOUND;
+        CGDirectDisplayID did = displays[(uint32_t)index];
+        CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+        CGRect b = CGDisplayBounds(did);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+        double scale = 1.0;
+        if (mode) {
+            size_t lw = CGDisplayModeGetWidth(mode), pw = CGDisplayModeGetPixelWidth(mode);
+            if (lw > 0 && pw >= lw) scale = (double)pw / (double)lw;
+            CGDisplayModeRelease(mode);
+        }
         memset(out, 0, sizeof(*out));
         out->index = index;
-        out->x = (int32_t)f.origin.x;
-        out->y = (int32_t)f.origin.y;
-        out->width = (int32_t)f.size.width;
-        out->height = (int32_t)f.size.height;
+        out->x = (int32_t)b.origin.x;
+        out->y = (int32_t)(mainB.size.height - b.origin.y - b.size.height);
+        out->width = (int32_t)b.size.width;
+        out->height = (int32_t)b.size.height;
         out->scale_milli = (int32_t)(scale * 1000.0 + 0.5);
-        out->is_primary = (index == 0) ? 1 : 0;
-        const char *name = (s.localizedName && s.localizedName.UTF8String) ? s.localizedName.UTF8String : "Display";
-        bp_mac_copy_cstr(out->name, sizeof(out->name), name);
-        NSString *did = bp_mac_screen_display_id(s);
-        bp_mac_copy_cstr(out->display_id, sizeof(out->display_id), did.UTF8String ?: "cg-0");
+        out->is_primary = CGDisplayIsMain(did) ? 1 : 0;
+        bp_mac_copy_cstr(out->name, sizeof(out->name), "Display");
+        NSString *uuid = bp_mac_cg_display_id(did);
+        bp_mac_copy_cstr(out->display_id, sizeof(out->display_id), uuid.UTF8String ?: "cg-0");
         return BP_OK;
     }
 }
 
 int32_t bp_host_is_fullscreen_active(void) {
     @autoreleasepool {
-        for (NSScreen *s in [NSScreen screens]) {
-            if (bp_mac_screen_has_fullscreen_window(s)) return 1;
+        CGDirectDisplayID displays[32];
+        uint32_t count = 0;
+        if (CGGetActiveDisplayList(32, displays, &count) != kCGErrorSuccess) return 0;
+        for (uint32_t i = 0; i < count; i++) {
+            if (bp_mac_display_has_fullscreen_window(displays[i])) return 1;
         }
         return 0;
     }

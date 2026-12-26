@@ -130,11 +130,19 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     if (target.length == 0 && msl.length == 0) {
         return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"apply requires target or msl");
     }
+    if (req[@"display"] && req[@"display"] != [NSNull null]) {
+        if (![req[@"display"] isKindOfClass:[NSString class]] || [(NSString *)req[@"display"] length] == 0) {
+            return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"display must be a non-empty string");
+        }
+    }
     id packedObj = req[@"packed_params"];
-    if (packedObj == nil || packedObj == [NSNull null]) packedObj = req[@"params"];
+    BOOL fromPackedField = (packedObj != nil && packedObj != [NSNull null]);
+    if (!fromPackedField) packedObj = req[@"params"];
     BOOL paramsOk = YES;
     NSData *paramsData = nil;
-    if (packedObj && ![packedObj isKindOfClass:[NSDictionary class]]) {
+    if (packedObj && packedObj != [NSNull null] &&
+        ![packedObj isKindOfClass:[NSDictionary class]] &&
+        (fromPackedField || ![packedObj isKindOfClass:[NSString class]])) {
         paramsData = bp_mac_decode_u8_array(packedObj, &paramsOk);
         if (!paramsOk) return bp_mac_json_err(reqId, BP_ERR_INVALID_ARG, @"packed_params must be an array of bytes (0..255)");
     }
@@ -185,9 +193,14 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
     if ([req[@"pause_bat"] isKindOfClass:[NSNumber class]]) state.pauseBat = [req[@"pause_bat"] boolValue];
     if (validatedProps) {
         state.activeWebProps = validatedProps;
+        state.activeParamsMap = nil;
     } else if ([props isKindOfClass:[NSDictionary class]]) {
         NSData *pd = [NSJSONSerialization dataWithJSONObject:props options:0 error:NULL];
         state.activeWebProps = pd ? [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding] : @"{}";
+        state.activeParamsMap = props;
+    } else {
+        state.activeWebProps = @"{}";
+        state.activeParamsMap = nil;
     }
     BpErr err = bp_mac_daemon_apply_current(state);
     if (err != BP_OK) {
@@ -207,7 +220,6 @@ static NSData *bp_mac_cmd_apply(BpDaemonState *state, NSDictionary *req, id reqI
         state.muted = prevMuted;
         state.pauseFs = prevPauseFs;
         state.pauseBat = prevPauseBat;
-        if (err == BP_ERR_NOT_FOUND) err = BP_ERR_IO;
         NSString *msg = (err == BP_ERR_INVALID_ARG && msl.length == 0)
             ? @"shader target requires precompiled msl"
             : [NSString stringWithUTF8String:bp_mac_err_code_str(err)];

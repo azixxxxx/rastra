@@ -1,7 +1,10 @@
 #include "bp_win_private.h"
+#include "bp_win_util.h"
 #include <dwmapi.h>
 #include <powrprof.h>
-static const GUID BP_GUID_SYSTEM_AWAKEN = { 0x41853071, 0xa3fa, 0x4aab, { 0xbe, 0xc0, 0x60, 0x2e, 0xe1, 0xf0, 0x36, 0x1f } };
+static const GUID BP_GUID_POWER_SAVING = {
+    0xe00958c0, 0xc213, 0x4ace, { 0xbf, 0xec, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 }
+};
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,24 +27,23 @@ static bool bp_win_targets(const BpWinDaemon *daemon, const BpMonitorInfo *monit
     return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id);
 }
 static bool bp_can_reuse(const BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t mode) {
-    // A replacement swapchain is sized by display_create before the old one is retired.
-    if (d->render_scale != scale || d->device_lost || !IsWindow(d->hwnd)) return false;
+    if (d->render_scale != scale || d->device_lost || !d->device || !d->rtv || !d->swapchain ||
+        ID3D11Device_GetDeviceRemovedReason(d->device) != S_OK || !IsWindow(d->hwnd)) return false;
     return mode != BP_MODE_VIDEO && mode != BP_MODE_WEB && !d->media && !d->web &&
         d->monitor.width == m->width && d->monitor.height == m->height &&
         d->monitor.x == m->x && d->monitor.y == m->y && d->monitor.scale_milli == m->scale_milli;
 }
 
-// Only the window and graphics infrastructure are shared during a warm swap.
 static void bp_drop_content(BpWinDisplay *d) {
     bp_win_image_clear(d);
-    bp_win_shader_destroy(d->shader);
-    bp_win_scene_destroy(d->scene);
+    if (d->shader) { bp_win_shader_destroy(d->shader); d->shader = NULL; }
+    if (d->scene) { bp_win_scene_destroy(d->scene); d->scene = NULL; }
     bp_win_fx_clear(d);
-    if (d->sampler) ID3D11SamplerState_Release(d->sampler);
+    if (d->sampler) { ID3D11SamplerState_Release(d->sampler); d->sampler = NULL; }
 }
 
 static BpErr bp_attach_content(BpWinDisplay *d, const BpWinDaemon *cfg, int32_t mode,
-    const uint8_t *pixels, int32_t width, int32_t height) {
+    int display_idx, const uint8_t *pixels, int32_t width, int32_t height) {
     if (cfg->fx_len) {
         BpErr err = bp_win_fx_attach(d, cfg->fx_source, cfg->fx_len, cfg->fx_params, cfg->fx_params_len);
         if (err != BP_OK) return err;
@@ -52,7 +54,7 @@ static BpErr bp_attach_content(BpWinDisplay *d, const BpWinDaemon *cfg, int32_t 
     case BP_MODE_SHADER:
         return bp_win_shader_attach(d, cfg->shader_source, cfg->shader_len, cfg->params, cfg->params_len, &d->shader);
     case BP_MODE_VIDEO:
-        return bp_win_media_attach(d, target, cfg->scale_mode, cfg->volume, cfg->muted, &d->media);
+        return bp_win_media_attach(d, target, cfg->scale_mode, cfg->volume, cfg->muted || display_idx > 0, &d->media);
     case BP_MODE_SCENE: return bp_win_scene_attach(d, target, &d->scene);
     case BP_MODE_WEB:
         return bp_win_web_attach(d, target, cfg->params_len ? (const char *)cfg->params : "{}", &d->web);
@@ -143,7 +145,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
         }
         staged++;
         d->scale_mode = cfg->scale_mode;
-        err = bp_attach_content(d, cfg, mode, pixels, width, height);
+        err = bp_attach_content(d, cfg, mode, i, pixels, width, height);
         if (err != BP_OK) break;
     }
     free(pixels);
@@ -194,6 +196,13 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
 }
 
 BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
+    if (!daemon) return BP_ERR_INVALID_ARG;
+    if (daemon->mode == BP_MODE_IDLE && !daemon->active_target[0]) {
+        for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
+        daemon->display_count = 0;
+        daemon->need_reattach = false;
+        return BP_OK;
+    }
     BpErr err = bp_win_apply_candidate(daemon, daemon, "");
     if (err == BP_OK) bp_win_daemon_refresh_pause(daemon);
     return err;
@@ -207,29 +216,26 @@ void bp_win_display_set_animated(BpWinDisplay *display, bool animated) {
     if (display) display->animated = animated;
 }
 static bool bp_win_display_fullscreen(const BpWinDisplay *display) {
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == display->hwnd) return false;
-    MONITORINFO mi = { .cbSize = sizeof(mi) };
-    if (!GetMonitorInfoW(MonitorFromWindow(display->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return false;
-    RECT rc;
-    if (!GetWindowRect(fg, &rc)) return false;
-    int cloak = 0; DWORD bytes = sizeof(cloak);
-    DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloak, bytes);
-    return !cloak && rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
-        rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+    if (!display || !display->hwnd) return false;
+    HMONITOR mon = MonitorFromWindow(display->hwnd, MONITOR_DEFAULTTONEAREST);
+    return bp_win_window_covers_monitor(GetForegroundWindow(), mon, display->hwnd);
 }
 void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
     bool power = daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode());
-    bool global = daemon->manual_paused || power || (daemon->pause_fs && bp_host_is_fullscreen_active());
+    bool global = daemon->manual_paused || power || (daemon->pause_fs && bp_win_exclusive_fullscreen_active());
+    const char *web_props = daemon->params_len ? (const char *)daemon->params : "{}";
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *display = &daemon->displays[i];
         display->paused = global || (daemon->pause_fs && bp_win_display_fullscreen(display));
-        if (display->shader) bp_win_shader_set_paused(display->shader, global);
-        if (display->media) bp_win_media_set_paused(display->media, global);
-        if (display->web) (void)bp_win_web_update(display->web,
-            daemon->params_len ? (const char *)daemon->params : "{}", global);
+        if (display->shader) bp_win_shader_set_paused(display->shader, display->paused);
+        if (display->media) bp_win_media_set_paused(display->media, display->paused);
+        if (display->web && bp_win_web_update(display->web, web_props, display->paused) != BP_OK) {
+            fprintf(stderr, "rastra: web pause update failed on display %d\n", i);
+        }
     }
-    for (int i = 0; i < daemon->display_count; i++) if (daemon->displays[i].paused) { bp_win_device_trim(); break; }
+    for (int i = 0; i < daemon->display_count; i++) {
+        if (daemon->displays[i].paused) { bp_win_device_trim(); break; }
+    }
 }
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
     wchar_t wexe[BP_WIN_MAX_PATH];
@@ -303,7 +309,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     daemon->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     daemon->supervisor = bp_win_supervisor_create(daemon);
     if (daemon->supervisor) daemon->power_notify = RegisterPowerSettingNotification(daemon->supervisor,
-        &BP_GUID_SYSTEM_AWAKEN, DEVICE_NOTIFY_WINDOW_HANDLE);
+        &BP_GUID_POWER_SAVING, DEVICE_NOTIFY_WINDOW_HANDLE);
     else daemon->power_notify = NULL;
     daemon->foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
         NULL, bp_win_foreground_event, 0, 0, WINEVENT_OUTOFCONTEXT);

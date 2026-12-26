@@ -2,6 +2,7 @@
 
 #include <bcrypt.h>
 #include <d3dcompiler.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,12 +88,25 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     if (blob) ID3D10Blob_Release(blob);
     blob = owned;
     FreeLibrary(compiler);
-    if (FAILED(hr)) { if (blob) ID3D10Blob_Release(blob); return NULL; }
+    if (FAILED(hr) || !blob) {
+        if (blob) ID3D10Blob_Release(blob);
+        return NULL;
+    }
     AcquireSRWLockExclusive(&g_shader_cache_lock);
     UINT victim = 0;
-    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) if (!g_shader_cache[i].blob) { victim = i; break; }
+    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) {
+        if (g_shader_cache[i].blob && g_shader_cache[i].hash == hash) {
+            victim = i;
+            break;
+        }
+        if (!g_shader_cache[i].blob) {
+            victim = i;
+            break;
+        }
+    }
     if (g_shader_cache[victim].blob) ID3D10Blob_Release(g_shader_cache[victim].blob);
-    g_shader_cache[victim].hash = hash; g_shader_cache[victim].blob = blob;
+    g_shader_cache[victim].hash = hash;
+    g_shader_cache[victim].blob = blob;
     ID3D10Blob_AddRef(blob);
     ReleaseSRWLockExclusive(&g_shader_cache_lock);
     return blob;
@@ -152,10 +166,16 @@ static HRESULT bp_win_create_offscreen_device(ID3D11Device **device, ID3D11Devic
 
 BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
     int32_t width, int32_t height, float time_sec, const char *out_png_path) {
-    if (!msl_src || msl_len == 0 || !out_png_path || width <= 0 || height <= 0 ||
-        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM) return BP_ERR_INVALID_ARG;
+    if (!msl_src || msl_len == 0 || msl_len > BP_HOST_MAX_SHADER_BYTES ||
+        !out_png_path || out_png_path[0] == '\0' || (!params && params_len > 0) ||
+        !isfinite(time_sec) || width <= 0 || height <= 0 ||
+        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM ||
+        (uint64_t)width * (uint64_t)height > 67108864ULL) return BP_ERR_INVALID_ARG;
     if (msl_len >= 14u && msl_len < BP_WIN_MAX_PATH &&
         _strnicmp(msl_src + msl_len - 14u, ".bp-scene.json", 14u) == 0) {
+        if (params_len > 0 && (params_len < 64u || params_len > 64u + BP_HOST_MAX_SHADER_BYTES)) {
+            return BP_ERR_INVALID_ARG;
+        }
         char scene_path[BP_WIN_MAX_PATH];
         memcpy(scene_path, msl_src, msl_len); scene_path[msl_len] = '\0';
         const uint8_t *fxp = (params && params_len >= 64u) ? params : NULL;
@@ -164,6 +184,7 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
         size_t fxsl = fxs ? (params_len - 64u) : 0u;
         return bp_win_render_scene_png(scene_path, fxs, fxsl, fxp, fxpl, time_sec, width, height, out_png_path);
     }
+    if (params_len > BP_HOST_MAX_PARAMS_BYTES) return BP_ERR_INVALID_ARG;
     size_t row = (size_t)width * 4u;
     if ((size_t)height > SIZE_MAX / row) return BP_ERR_INVALID_ARG;
     ID3D11Device *device = NULL; ID3D11DeviceContext *context = NULL;

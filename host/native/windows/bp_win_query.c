@@ -1,6 +1,8 @@
 #include "bp_win_internal.h"
+#include "bp_win_util.h"
 
 #include <bcrypt.h>
+#include <limits.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
@@ -246,20 +248,8 @@ BpErr bp_host_monitor_info(int32_t index, BpMonitorInfo *out) {
 }
 
 int32_t bp_host_is_fullscreen_active(void) {
-    QUERY_USER_NOTIFICATION_STATE qns = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&qns)) &&
-        (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE)) return 1;
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == GetDesktopWindow() || fg == GetShellWindow()) return 0;
-    wchar_t cls[64];
-    if (GetClassNameW(fg, cls, 64) > 0 &&
-        (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || !wcscmp(cls, L"SHELLDLL_DefView"))) return 0;
-    RECT rc;
-    if (!GetWindowRect(fg, &rc)) return 0;
-    MONITORINFO mi = { .cbSize = sizeof(mi) };
-    if (!GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) return 0;
-    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
-           rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+    if (bp_win_exclusive_fullscreen_active()) return 1;
+    return bp_win_window_covers_monitor(GetForegroundWindow(), NULL, NULL) ? 1 : 0;
 }
 int32_t bp_host_is_on_battery(void) {
     SYSTEM_POWER_STATUS s;
@@ -271,11 +261,19 @@ int32_t bp_host_is_low_power_mode(void) {
 }
 int32_t bp_host_current_exe_path(uint8_t *out, size_t cap) {
     if (!out || cap == 0) return BP_ERR_INVALID_ARG;
+    out[0] = 0;
     wchar_t path[BP_WIN_MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, BP_WIN_MAX_PATH);
     if (!n || n >= BP_WIN_MAX_PATH) return BP_ERR_IO;
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, path, (int)n, (char *)out, (int)cap - 1, NULL, NULL);
-    if (bytes <= 0) return BP_ERR_IO;
+    int needed = WideCharToMultiByte(CP_UTF8, 0, path, (int)n, NULL, 0, NULL, NULL);
+    if (needed <= 0) return BP_ERR_IO;
+    if ((size_t)needed + 1u > cap) return BP_ERR_TOO_LARGE;
+    int dst_cap = (cap - 1u) > (size_t)INT_MAX ? INT_MAX : (int)(cap - 1u);
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, path, (int)n, (char *)out, dst_cap, NULL, NULL);
+    if (bytes <= 0 || (size_t)bytes >= cap) {
+        out[0] = 0;
+        return BP_ERR_IO;
+    }
     out[bytes] = 0;
     return bytes;
 }

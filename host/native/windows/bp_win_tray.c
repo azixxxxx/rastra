@@ -6,17 +6,32 @@
 #include <string.h>
 
 #define BP_TRAY_ID 0x4250u
+#define BP_TRAY_MSG (WM_APP + 1u)
+#define BP_TRAY_SET_MSG (WM_APP + 2u)
 static UINT g_taskbar_message;
 static volatile LONG g_tray_staged = 1;
 
 bool bp_win_tray_should_enable(void) { return InterlockedCompareExchange(&g_tray_staged, 0, 0) != 0; }
 
-static void bp_tray_launch_studio(HWND hwnd) {
-    uint8_t exe[BP_WIN_MAX_PATH]; int64_t pid = 0;
-    BpErr launch = bp_host_current_exe_path(exe, sizeof(exe));
-    const char args[] = "gui\0";
-    if (launch >= 0) launch = bp_host_spawn_detached((char *)exe, args, sizeof(args), &pid);
-    if (launch != BP_OK) MessageBoxW(hwnd, L"Failed to launch Rastra Studio.", L"Rastra", MB_OK | MB_ICONERROR);
+static void bp_tray_launch_studio(HWND hwnd, const BpWinDaemon *owner) {
+    uint8_t exe[BP_WIN_MAX_PATH];
+    int64_t pid = 0;
+    int32_t exe_len = bp_host_current_exe_path(exe, sizeof(exe));
+    BpErr launch = exe_len > 0 ? BP_OK : (exe_len < 0 ? (BpErr)exe_len : BP_ERR_IO);
+    if (launch == BP_OK) {
+        if (owner && owner->pipe_path[0] != '\0') {
+            char args[512];
+            int alen = snprintf(args, sizeof(args), "gui%c--socket%c%s", 0, 0, owner->pipe_path);
+            if (alen <= 0 || (size_t)alen >= sizeof(args)) launch = BP_ERR_TOO_LARGE;
+            else launch = bp_host_spawn_detached((char *)exe, args, (size_t)alen + 1u, &pid);
+        } else {
+            static const char gui_arg[] = "gui";
+            launch = bp_host_spawn_detached((char *)exe, gui_arg, sizeof(gui_arg), &pid);
+        }
+    }
+    if (launch != BP_OK) {
+        MessageBoxW(hwnd, L"Failed to launch Rastra Studio.", L"Rastra", MB_OK | MB_ICONERROR);
+    }
 }
 
 // The daemon runs in an MTA. Own the modal picker on a separate STA and
@@ -90,16 +105,20 @@ static BOOL CALLBACK bp_tray_find_daemon(HWND hwnd, LPARAM param);
 
 static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDaemon *owner = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (msg == BP_TRAY_SET_MSG && owner) {
+        return (LRESULT)bp_win_tray_set(owner, wp != 0);
+    }
     if (g_taskbar_message && msg == g_taskbar_message) {
-        bp_tray_add(hwnd);
+        if (owner && owner->tray_enabled) bp_tray_add(hwnd);
         if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
         return 0;
     }
-    if (msg != WM_APP + 1u) {
+    if (msg != BP_TRAY_MSG) {
         if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
+    WORD ev = LOWORD(lp);
+    if (ev == WM_CONTEXTMENU || ev == (NIN_SELECT | NINF_KEY)) {
         HMENU menu = CreatePopupMenu();
         if (!menu) return 0;
         AppendMenuW(menu, MF_STRING, 1, L"Open Studio");
@@ -107,10 +126,13 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AppendMenuW(menu, MF_STRING | (owner && owner->manual_paused ? MF_CHECKED : 0), 2, L"Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, 3, L"Quit Rastra");
-        POINT pt; GetCursorPos(&pt); SetForegroundWindow(hwnd);
+        POINT pt;
+        GetCursorPos(&pt);
+        SetForegroundWindow(hwnd);
         UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if (command == 1) bp_tray_launch_studio(hwnd);
+        if (command == 1) bp_tray_launch_studio(hwnd, owner);
         else if (command == 4 && owner) bp_tray_open_wallpaper(owner);
         else if (command == 2 && owner) {
             owner->manual_paused = !owner->manual_paused;
@@ -118,48 +140,88 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SetEvent(owner->wake_event);
         } else if (command == 3) {
             if (owner) { owner->stopping = true; SetEvent(owner->wake_event); }
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            else PostQuitMessage(0);
         }
         return 0;
     }
-    if (LOWORD(lp) == WM_LBUTTONDBLCLK) bp_tray_launch_studio(hwnd);
+    if (ev == WM_LBUTTONDBLCLK) bp_tray_launch_studio(hwnd, owner);
     return 0;
 }
 
 BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
     if (!daemon || !daemon->supervisor || !IsWindow(daemon->supervisor)) return BP_ERR_INVALID_ARG;
     if (!enabled) {
-        NOTIFYICONDATAW nid = {0}; nid.cbSize = sizeof(nid); nid.hWnd = daemon->supervisor; nid.uID = BP_TRAY_ID;
-        if (daemon->tray_enabled && !bp_tray_notify(NIM_DELETE, &nid)) return BP_ERR_IO;
-        if (daemon->supervisor_proc) SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc);
-        daemon->supervisor_proc = NULL;
+        if (!daemon->tray_enabled) return BP_OK;
+        NOTIFYICONDATAW nid = {0};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = daemon->supervisor;
+        nid.uID = BP_TRAY_ID;
+        if (!bp_tray_notify(NIM_DELETE, &nid)) return BP_ERR_IO;
+        daemon->tray_enabled = false;
+        if (daemon->supervisor_proc) {
+            SetLastError(0);
+            if (SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc) ||
+                GetLastError() == 0) {
+                daemon->supervisor_proc = NULL;
+            }
+        }
         return BP_OK;
     }
+    if (daemon->tray_enabled) return BP_OK;
     g_taskbar_message = RegisterWindowMessageW(L"TaskbarCreated");
     if (!g_taskbar_message) return BP_ERR_IO;
-    if (!daemon->supervisor_proc) daemon->supervisor_proc = (WNDPROC)GetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC);
-    if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_tray_proc)) return BP_ERR_IO;
-    if (bp_tray_add(daemon->supervisor)) return BP_OK;
-    if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc))
-        fprintf(stderr, "rastra: tray subclass rollback failed: %lu\n", GetLastError());
-    else daemon->supervisor_proc = NULL;
+    WNDPROC current = (WNDPROC)GetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC);
+    if (!daemon->supervisor_proc && current != bp_tray_proc) daemon->supervisor_proc = current;
+    if (current != bp_tray_proc) {
+        SetLastError(0);
+        if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_tray_proc) &&
+            GetLastError() != 0) {
+            return BP_ERR_IO;
+        }
+    }
+    if (bp_tray_add(daemon->supervisor)) {
+        daemon->tray_enabled = true;
+        return BP_OK;
+    }
+    if (daemon->supervisor_proc) {
+        SetLastError(0);
+        if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc) &&
+            GetLastError() != 0) {
+            fprintf(stderr, "rastra: tray subclass rollback failed: %lu\n", GetLastError());
+        } else {
+            daemon->supervisor_proc = NULL;
+        }
+    }
     return BP_ERR_IO;
 }
 
 void bp_win_tray_destroy(BpWinDaemon *daemon) {
     if (!daemon || !daemon->supervisor || !daemon->tray_enabled) return;
-    NOTIFYICONDATAW nid = {0}; nid.cbSize = sizeof(nid); nid.hWnd = daemon->supervisor; nid.uID = BP_TRAY_ID;
-    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "rastra: tray cleanup failed: %lu\n", GetLastError());
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = daemon->supervisor;
+    nid.uID = BP_TRAY_ID;
+    if (!bp_tray_notify(NIM_DELETE, &nid)) {
+        fprintf(stderr, "rastra: tray cleanup failed: %lu\n", GetLastError());
+    }
+    daemon->tray_enabled = false;
 }
 
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
     InterlockedExchange(&g_tray_staged, enabled ? 1 : 0);
     BpWinDaemon *daemon = NULL;
     EnumWindows(bp_tray_find_daemon, (LPARAM)&daemon);
-    if (!daemon) return BP_OK;
-    BpErr err = bp_win_tray_set(daemon, enabled != 0);
-    if (err == BP_OK) daemon->tray_enabled = enabled != 0;
-    return err;
+    if (!daemon || !daemon->supervisor) return BP_OK;
+    DWORD owner_tid = GetWindowThreadProcessId(daemon->supervisor, NULL);
+    if (owner_tid && owner_tid != GetCurrentThreadId()) {
+        DWORD_PTR rc = (DWORD_PTR)BP_ERR_IPC_BUSY;
+        if (!SendMessageTimeoutW(daemon->supervisor, BP_TRAY_SET_MSG,
+            enabled ? 1u : 0u, 0, SMTO_NORMAL, 2000u, &rc)) {
+            return BP_ERR_IPC_BUSY;
+        }
+        return (BpErr)rc;
+    }
+    return bp_win_tray_set(daemon, enabled != 0);
 }
 
 static BOOL CALLBACK bp_tray_find_daemon(HWND hwnd, LPARAM param) {

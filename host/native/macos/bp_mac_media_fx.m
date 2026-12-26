@@ -1,6 +1,6 @@
-#include "bp_mac_internal.h"
+#include "bp_mac_media_fx_private.h"
+#include "bp_mac_util.h"
 #import "bp_mac_av_private.h"
-#include <CoreVideo/CoreVideo.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,76 +11,13 @@
 @implementation BpMediaRenderer
 @end
 
-@interface BpMediaFxTarget : BpMediaTarget
-@property (nonatomic, strong) id videoOutput;
-@property (nonatomic, strong) id item;
-@property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic, strong) id<MTLTexture> imageTexture;
-@property (nonatomic, strong) id<MTLTexture> scaledTex;
-@property (nonatomic, strong) id<MTLRenderPipelineState> scalePso;
-@property (nonatomic, strong) id<MTLSamplerState> scaleSamp;
-@property (nonatomic, strong) BpMacFxState *fxState;
-@property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
-@property (nonatomic, assign) CGImageRef image;
-@property (nonatomic, assign) CGSize imageSize;
-@property (nonatomic, assign) int32_t scaleMode;
-@property (nonatomic, assign) BOOL videoMode;
-@end
-
-static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> cmd, id<MTLTexture> src, id<MTLTexture> dst) {
-    NSUInteger w = dst.width, h = dst.height;
-    if (w == 0 || h == 0 || src.width == 0 || src.height == 0) return src;
-    if (t.scaleMode == BP_SCALE_STRETCH && src.width == w && src.height == h) return src;
-    if (!t.scaledTex || t.scaledTex.width != w || t.scaledTex.height != h) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModePrivate;
-        t.scaledTex = [t.queue.device newTextureWithDescriptor:td];
-    }
-    if (!t.scalePso) {
-        static const char *kScaleMsl =
-            "#include <metal_stdlib>\nusing namespace metal;\n"
-            "vertex float4 v_vs(uint i[[vertex_id]]){float2 p=float2(float((i<<1u)&2u),float(i&2u));return float4(p*2.0-1.0,0,1);}\n"
-            "fragment float4 v_fs(float4 pos[[position]],constant float4 &u[[buffer(0)]],constant float2 &r[[buffer(1)]],texture2d<float> tx[[texture(0)]],sampler sm[[sampler(0)]]){\n"
-            "float2 uv=pos.xy/r; float2 s=(uv-u.xy)/u.zw;\n"
-            "if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0)return float4(0,0,0,1);\n"
-            "return tx.sample(sm,s);}\n";
-        NSError *err = nil;
-        id<MTLLibrary> lib = [t.queue.device newLibraryWithSource:[NSString stringWithUTF8String:kScaleMsl] options:bp_mac_mtl_compile_options() error:&err];
-        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-        d.vertexFunction = [lib newFunctionWithName:@"v_vs"];
-        d.fragmentFunction = [lib newFunctionWithName:@"v_fs"];
-        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        if (d.vertexFunction && d.fragmentFunction) t.scalePso = [t.queue.device newRenderPipelineStateWithDescriptor:d error:&err];
-        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinMagFilterLinear; sd.magFilter = MTLSamplerMinMagFilterLinear;
-        t.scaleSamp = [t.queue.device newSamplerStateWithDescriptor:sd];
-    }
-    if (!t.scaledTex || !t.scalePso || !t.scaleSamp) return src;
-    float vr = (float)src.width / (float)src.height, tr = (float)w / (float)h;
-    float rect[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
-    if (t.scaleMode == BP_SCALE_FILL) {
-        if (vr > tr) { float sw = vr / tr; rect[0] = (1.0f - sw) * 0.5f; rect[2] = sw; }
-        else { float sh = tr / vr; rect[1] = (1.0f - sh) * 0.5f; rect[3] = sh; }
-    } else if (t.scaleMode == BP_SCALE_FIT) {
-        if (vr > tr) { float sh = tr / vr; rect[1] = (1.0f - sh) * 0.5f; rect[3] = sh; }
-        else { float sw = vr / tr; rect[0] = (1.0f - sw) * 0.5f; rect[2] = sw; }
-    }
-    float res[2] = { (float)w, (float)h };
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = t.scaledTex;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    [enc setRenderPipelineState:t.scalePso];
-    [enc setFragmentBytes:rect length:sizeof(rect) atIndex:0];
-    [enc setFragmentBytes:res length:sizeof(res) atIndex:1];
-    [enc setFragmentTexture:src atIndex:0];
-    [enc setFragmentSamplerState:t.scaleSamp atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-    return t.scaledTex;
+static NSTimer *bp_media_fx_start_timer(BpMediaFxTarget *t) {
+    NSTimeInterval dt = !t.videoMode && bp_mac_fx_is_animated(t.fxState) ? 1.0 / 24.0 : 1.0 / 60.0;
+    NSTimer *tm = [NSTimer timerWithTimeInterval:dt target:t selector:@selector(step:) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
+    return tm;
 }
+
 @implementation BpMediaFxTarget
 - (void)dealloc {
     if (_textureCache) CFRelease(_textureCache);
@@ -113,7 +50,9 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
             CVPixelBufferRef pb = [self.videoOutput copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
             if (!pb) return;
             CVMetalTextureRef cvTex = NULL;
-            CVReturn cv = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, self.textureCache, pb, NULL, MTLPixelFormatBGRA8Unorm, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), 0, &cvTex);
+            CVReturn cv = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, self.textureCache, pb, NULL, MTLPixelFormatBGRA8Unorm,
+                CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), 0, &cvTex);
             CFRelease(pb);
             if (cv != kCVReturnSuccess || !cvTex) return;
             source = CVMetalTextureGetTexture(cvTex);
@@ -128,14 +67,16 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
         }
         id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
         if (!cmd) return;
-        id<MTLTexture> fxInput = self.videoMode ? bp_mac_scale_video_tex(self, cmd, source, drawable.texture) : source;
+        id<MTLTexture> fxInput = self.videoMode
+            ? bp_mac_scale_video_tex(self, cmd, source, drawable.texture) : source;
         __attribute__((objc_precise_lifetime)) id<MTLTexture> sourceHold = source;
         __attribute__((objc_precise_lifetime)) id cvKeep = cvHold;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)sourceHold; (void)cvKeep; }];
-        bp_mac_fx_encode(self.fxState, cmd, fxInput, drawable.texture, (float)CACurrentMediaTime(), (float)scale, 0.5f, 0.5f);
+        float elapsed = (float)(CACurrentMediaTime() - self.startTime);
+        bp_mac_fx_encode(self.fxState, cmd, fxInput, drawable.texture, elapsed, (float)scale, 0.5f, 0.5f);
         [cmd presentDrawable:drawable];
         [cmd commit];
-        if (!self.videoMode && !bp_mac_fx_is_static_grain(self.fxState)) {
+        if (!self.videoMode && !bp_mac_fx_is_animated(self.fxState)) {
             [timer invalidate];
             self.displayLink = nil;
         }
@@ -145,14 +86,18 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
 - (void)requestRedraw {
     if (!bp_mac_fx_is_active(self.fxState)) return;
     [self.displayLink invalidate];
-    self.displayLink = [NSTimer scheduledTimerWithTimeInterval:!self.videoMode && bp_mac_fx_is_static_grain(self.fxState) ? 1.0/24.0 : 1.0/60.0
-        target:self selector:@selector(step:) userInfo:nil repeats:YES];
+    self.displayLink = nil;
+    if (self.displayPaused || self.globalPaused) return;
+    self.displayLink = bp_media_fx_start_timer(self);
 }
 - (id<MTLTexture>)ensureImageTexture:(id<MTLTexture>)destination {
     NSUInteger w = destination.width, h = destination.height;
     if (w == 0 || h == 0 || self.imageSize.width <= 0.0 || self.imageSize.height <= 0.0) return nil;
-    if (self.imageTexture && self.imageTexture.width == w && self.imageTexture.height == h) return self.imageTexture;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    if (self.imageTexture && self.imageTexture.width == w && self.imageTexture.height == h) {
+        return self.imageTexture;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [self.queue.device newTextureWithDescriptor:td];
     if (!tex) return nil;
@@ -161,17 +106,18 @@ static id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBu
     if (!pixels) return nil;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) { free(pixels); return nil; }
-    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, row, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, row, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     if (!ctx) { CGColorSpaceRelease(cs); free(pixels); return nil; }
     CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
     CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
     CGFloat iw = self.imageSize.width, ih = self.imageSize.height;
     CGFloat sx = (CGFloat)w / iw, sy = (CGFloat)h / ih;
-    CGFloat s = self.scaleMode == BP_SCALE_FILL ? fmax(sx, sy) : (self.scaleMode == BP_SCALE_STRETCH ? 1.0 : fmin(sx, sy));
-    CGRect draw = CGRectMake(((CGFloat)w - iw * (self.scaleMode == BP_SCALE_STRETCH ? sx : s)) * 0.5,
-                             ((CGFloat)h - ih * (self.scaleMode == BP_SCALE_STRETCH ? sy : s)) * 0.5,
-                             iw * (self.scaleMode == BP_SCALE_STRETCH ? sx : s),
-                             ih * (self.scaleMode == BP_SCALE_STRETCH ? sy : s));
+    CGFloat s = self.scaleMode == BP_SCALE_FILL ? fmax(sx, sy)
+        : (self.scaleMode == BP_SCALE_STRETCH ? 1.0 : fmin(sx, sy));
+    CGFloat dw = iw * (self.scaleMode == BP_SCALE_STRETCH ? sx : s);
+    CGFloat dh = ih * (self.scaleMode == BP_SCALE_STRETCH ? sy : s);
+    CGRect draw = CGRectMake(((CGFloat)w - dw) * 0.5, ((CGFloat)h - dh) * 0.5, dw, dh);
     CGContextDrawImage(ctx, draw, self.image);
     CGContextRelease(ctx);
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:row];
@@ -189,6 +135,7 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     t.fxState = fx;
     t.videoMode = video;
     t.renderScale = 0.75f;
+    t.startTime = CACurrentMediaTime();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = device;
@@ -198,7 +145,9 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     layer.frame = window.contentView.bounds;
     layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     layer.contentsScale = window.screen ? window.screen.backingScaleFactor : 1.0;
-    layer.drawableSize = CGSizeMake(fmax(1, round(layer.frame.size.width * layer.contentsScale * 0.75)), fmax(1, round(layer.frame.size.height * layer.contentsScale * 0.75)));
+    layer.drawableSize = CGSizeMake(
+        fmax(1, round(layer.frame.size.width * layer.contentsScale * 0.75)),
+        fmax(1, round(layer.frame.size.height * layer.contentsScale * 0.75)));
     t.metalLayer = layer;
     t.metalLayer.hidden = !bp_mac_fx_is_active(fx);
     t.queue = [device newCommandQueue];
@@ -206,10 +155,7 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     CVReturn cv = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &cache);
     t.textureCache = cache;
     if (cv != kCVReturnSuccess) return nil;
-    if (bp_mac_fx_is_active(fx)) {
-        t.displayLink = [NSTimer scheduledTimerWithTimeInterval:!video && bp_mac_fx_is_static_grain(fx) ? 1.0/24.0 : 1.0/60.0
-            target:t selector:@selector(step:) userInfo:nil repeats:YES];
-    }
+    if (bp_mac_fx_is_active(fx)) t.displayLink = bp_media_fx_start_timer(t);
     return t;
 }
 
@@ -220,7 +166,10 @@ BpMediaRenderer *bp_mac_media_fx_attach_video(
     if (out_err) *out_err = BP_OK;
     if (!windows.count || !path.length || !fx) { if (out_err) *out_err = BP_ERR_INVALID_ARG; return nil; }
     if (!bp_mac_lazy_load_framework(@"AVFoundation")) { if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil; }
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) { if (out_err) *out_err = BP_ERR_NOT_FOUND; return nil; }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        if (out_err) *out_err = BP_ERR_NOT_FOUND;
+        return nil;
+    }
     BpMediaRenderer *r = [[BpMediaRenderer alloc] init];
     r.kind = BP_MODE_VIDEO;
     r.targets = [NSMutableArray array];
@@ -231,10 +180,13 @@ BpMediaRenderer *bp_mac_media_fx_attach_video(
     Class looperClass = NSClassFromString(@"AVPlayerLooper");
     Class layerClass = NSClassFromString(@"AVPlayerLayer");
     if (!assetClass || !itemClass || !outputClass || !playerClass || !looperClass || !layerClass) {
-        if (out_err) *out_err = BP_ERR_UNSUPPORTED; return nil;
+        if (out_err) *out_err = BP_ERR_UNSUPPORTED;
+        return nil;
     }
     AVURLAsset *asset = [assetClass URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
-    float vol = (float)volume / 100.0f;
+    NSString *gravity = scale_mode == BP_SCALE_FIT ? @"AVLayerVideoGravityResizeAspect"
+        : (scale_mode == BP_SCALE_STRETCH ? @"AVLayerVideoGravityResize" : @"AVLayerVideoGravityResizeAspectFill");
+    float vol = fmaxf(0.0f, fminf(1.0f, (float)volume / 100.0f));
     for (NSUInteger i = 0; i < windows.count; i++) {
         BpWallpaperWindow *win = windows[i];
         BpMediaFxTarget *t = bp_media_fx_target(win, fx, YES);
@@ -250,17 +202,15 @@ BpMediaRenderer *bp_mac_media_fx_attach_video(
         AVPlayerItem *activeItem = player.currentItem ?: looper.loopingPlayerItems.firstObject;
         if (activeItem) [activeItem addOutput:output];
         player.muted = muted || i > 0;
-        player.volume = fmax(0.0f, fmin(1.0f, vol));
+        player.volume = vol;
         AVPlayerLayer *pl = [layerClass playerLayerWithPlayer:player];
-        [pl setVideoGravity:scale_mode == BP_SCALE_FIT ? @"AVLayerVideoGravityResizeAspect" : (scale_mode == BP_SCALE_STRETCH ? @"AVLayerVideoGravityResize" : @"AVLayerVideoGravityResizeAspectFill")];
+        [pl setVideoGravity:gravity];
         pl.frame = win.contentView.bounds;
+        pl.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0;
         pl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         pl.hidden = bp_mac_fx_is_active(fx);
-        t.player = player;
-        t.looper = looper;
-        t.playerLayer = pl;
-        t.videoOutput = output;
-        t.item = activeItem;
+        t.player = player; t.looper = looper; t.playerLayer = pl;
+        t.videoOutput = output; t.item = activeItem;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [win.contentView.layer addSublayer:pl];
@@ -278,24 +228,40 @@ BpMediaRenderer *bp_mac_media_fx_attach_image_file(
 ) {
     if (out_err) *out_err = BP_OK;
     if (!windows.count || !path.length || !fx) { if (out_err) *out_err = BP_ERR_INVALID_ARG; return nil; }
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) { if (out_err) *out_err = BP_ERR_NOT_FOUND; return nil; }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        if (out_err) *out_err = BP_ERR_NOT_FOUND;
+        return nil;
+    }
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
-    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
-    if (source) CFRelease(source);
+    if (!bp_mac_image_source_dims_ok(source)) {
+        if (source) CFRelease(source);
+        if (out_err) *out_err = source ? BP_ERR_TOO_LARGE : BP_ERR_IO;
+        return nil;
+    }
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
     if (!image) { if (out_err) *out_err = BP_ERR_IO; return nil; }
+    CALayerContentsGravity gravity = scale_mode == BP_SCALE_FIT ? kCAGravityResizeAspect
+        : (scale_mode == BP_SCALE_STRETCH ? kCAGravityResize : kCAGravityResizeAspectFill);
     BpMediaRenderer *r = [[BpMediaRenderer alloc] init];
     r.kind = BP_MODE_IMAGE;
     r.targets = [NSMutableArray array];
     for (BpWallpaperWindow *win in windows) {
         BpMediaFxTarget *t = bp_media_fx_target(win, fx, NO);
-        if (!t) { CGImageRelease(image); if (out_err) *out_err = BP_ERR_DEVICE_LOST; bp_mac_media_teardown(r); return nil; }
+        if (!t) {
+            CGImageRelease(image);
+            if (out_err) *out_err = BP_ERR_DEVICE_LOST;
+            bp_mac_media_teardown(r);
+            return nil;
+        }
         t.image = CGImageRetain(image);
         t.imageSize = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
         t.scaleMode = scale_mode;
         CALayer *imageLayer = [CALayer layer];
         imageLayer.frame = win.contentView.bounds;
+        imageLayer.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0;
         imageLayer.contents = (__bridge id)image;
-        imageLayer.contentsGravity = scale_mode == BP_SCALE_FIT ? kCAGravityResizeAspect : (scale_mode == BP_SCALE_STRETCH ? kCAGravityResize : kCAGravityResizeAspectFill);
+        imageLayer.contentsGravity = gravity;
         imageLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         imageLayer.hidden = bp_mac_fx_is_active(fx);
         t.imageLayer = imageLayer;
@@ -319,7 +285,7 @@ void bp_mac_media_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
         t.imageLayer.hidden = active;
         [t.displayLink invalidate];
         t.displayLink = nil;
-        if (active) t.displayLink = [NSTimer scheduledTimerWithTimeInterval:!t.videoMode && bp_mac_fx_is_static_grain(fx) ? 1.0/24.0 : 1.0/60.0
-            target:t selector:@selector(step:) userInfo:nil repeats:YES];
+        if (!active) { t.imageTexture = nil; t.scaledTex = nil; }
+        else if (!t.displayPaused && !t.globalPaused) t.displayLink = bp_media_fx_start_timer(t);
     }
 }
