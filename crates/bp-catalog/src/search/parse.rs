@@ -38,7 +38,11 @@ pub fn normalize(text: &str) -> String {
             if !out.is_empty() && !out.ends_with(' ') {
                 out.push(' ');
             }
-            if c == '#' {
+            // Keep `#` only as the start of a hex-color token; stray `#` is treated as a separator.
+            if c == '#'
+                && out.ends_with(' ')
+                && chars.peek().is_some_and(|n| n.is_ascii_alphanumeric())
+            {
                 out.push('#');
             }
         }
@@ -85,34 +89,99 @@ pub(super) fn concept(form: &str) -> Option<&'static str> {
         .copied()
 }
 
+/// Official Wallhaven API v1 documented 29-color palette.
+pub(super) const PALETTE_29: [u32; 29] = [
+    0x660000, 0x990000, 0xcc0000, 0xcc3333, 0xea4c88, 0x993399, 0x663399, 0x333399, 0x0066cc,
+    0x0099cc, 0x66cccc, 0x77cc33, 0x669900, 0x336600, 0x666600, 0x999900, 0xcccc33, 0xffff00,
+    0xffcc33, 0xff9900, 0xff6600, 0xcc6633, 0x996633, 0x663300, 0x000000, 0x999999, 0xcccccc,
+    0xffffff, 0x424153,
+];
+
 fn color(word: &str) -> Option<u32> {
     Some(match word {
         "red" | "красный" | "красные" | "красная" | "красное" => {
             0xcc0000
         }
         "blue" | "синий" | "синие" | "синяя" | "синее" => 0x0066cc,
-        "cyan" | "голубой" | "голубые" | "голубая" => 0x0099cc,
+        "cyan" | "голубой" | "голубые" | "голубая" | "голубое" => 0x0099cc,
         "green" | "зеленый" | "зеленые" | "зеленая" | "зеленое" => {
             0x669900
         }
-        "yellow" | "желтый" | "желтые" | "желтая" => 0xffff00,
-        "pink" | "розовый" | "розовые" | "розовая" => 0xea4c88,
-        "orange" | "оранжевый" | "оранжевые" | "оранжевая" => 0xff9900,
-        "purple" | "violet" | "фиолетовый" | "фиолетовые" | "фиолетовая" => {
+        "yellow" | "желтый" | "желтые" | "желтая" | "желтое" => 0xffff00,
+        "pink" | "розовый" | "розовые" | "розовая" | "розовое" => 0xea4c88,
+        "orange" | "оранжевый" | "оранжевые" | "оранжевая" | "оранжевое" => 0xff9900,
+        "purple" | "violet" | "фиолетовый" | "фиолетовые" | "фиолетовая" | "фиолетовое" => {
             0x663399
         }
-        "brown" | "коричневый" | "коричневые" => 0x996633,
+        "brown" | "коричневый" | "коричневые" | "коричневая" | "коричневое" => 0x996633,
         "white" | "белый" | "белые" | "белая" | "белое" => 0xffffff,
-        "gray" | "grey" | "серый" | "серые" | "серая" => 0x999999,
+        "gray" | "grey" | "серый" | "серые" | "серая" | "серое" => 0x999999,
         "black" | "черный" | "черные" | "черная" | "черное" => 0,
         _ => {
             let rgb = word.strip_prefix('#')?;
             if rgb.len() != 6 {
                 return None;
             }
-            u32::from_str_radix(rgb, 16).ok()?
+            let parsed = u32::from_str_radix(rgb, 16).ok()?;
+            // Fail closed: only exact Wallhaven palette entries are accepted as `#RRGGBB`.
+            if !PALETTE_29.contains(&parsed) {
+                return None;
+            }
+            parsed
         }
     })
+}
+
+/// True when a normalized token is a local filter keyword rather than a Wallhaven tag term.
+pub(super) fn is_filter_token(word: &str) -> bool {
+    matches!(
+        word,
+        "1080p"
+            | "1080р"
+            | "2k"
+            | "2к"
+            | "4k"
+            | "4к"
+            | "1440p"
+            | "2160p"
+            | "fhd"
+            | "qhd"
+            | "uhd"
+            | "16:9"
+            | "16:10"
+            | "21:9"
+            | "16x9"
+            | "16x10"
+            | "21x9"
+            | "dark"
+            | "темный"
+            | "темная"
+            | "темные"
+            | "темное"
+            | "light"
+            | "светлый"
+            | "светлая"
+            | "светлые"
+            | "светлое"
+            | "video"
+            | "videos"
+            | "видео"
+            | "shader"
+            | "shaders"
+            | "шейдер"
+            | "шейдеры"
+            | "scene"
+            | "scenes"
+            | "сцена"
+            | "сцены"
+            | "image"
+            | "images"
+            | "изображение"
+            | "изображения"
+            | "wallpapers"
+            | "wallpaper"
+            | "обои"
+    ) || color(word).is_some()
 }
 
 fn conflicts<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
@@ -127,9 +196,9 @@ fn conflicts<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
 impl Query {
     fn filter_word(&mut self, word: &str) -> bool {
         let size = match word {
-            "1080p" => Some(Resolution::FullHd),
-            "2k" | "2к" => Some(Resolution::TwoK),
-            "4k" | "4к" => Some(Resolution::FourK),
+            "1080p" | "1080р" | "fhd" => Some(Resolution::FullHd),
+            "2k" | "2к" | "1440p" | "qhd" => Some(Resolution::TwoK),
+            "4k" | "4к" | "2160p" | "uhd" => Some(Resolution::FourK),
             _ => None,
         };
         if size.is_some() {
@@ -137,9 +206,9 @@ impl Query {
             return true;
         }
         self.conflict |= match word {
-            "16:9" => conflicts(&mut self.aspect, Aspect::Wide),
-            "16:10" => conflicts(&mut self.aspect, Aspect::Tall),
-            "21:9" => conflicts(&mut self.aspect, Aspect::Ultrawide),
+            "16:9" | "16x9" => conflicts(&mut self.aspect, Aspect::Wide),
+            "16:10" | "16x10" => conflicts(&mut self.aspect, Aspect::Tall),
+            "21:9" | "21x9" => conflicts(&mut self.aspect, Aspect::Ultrawide),
             "dark" | "темный" | "темная" | "темные" | "темное" => {
                 conflicts(&mut self.dark, true)
             }
@@ -175,6 +244,7 @@ impl Query {
             query.conflict = true;
             return query;
         }
+        query.wallhaven_q = wallhaven_translate(text);
         let normalized = normalize(text);
         let words: Vec<_> = normalized.split_whitespace().collect();
         if words.is_empty() && !text.trim().is_empty() {
@@ -216,6 +286,11 @@ impl Query {
             if term.is_none() && query.filter_word(word) {
                 continue;
             }
+            if term.is_none() && word.starts_with('#') {
+                // Malformed or non-palette hex color fails closed instead of becoming a tag.
+                query.conflict = true;
+                continue;
+            }
             let term = term.unwrap_or_else(|| Term {
                 name: transliterate(word),
                 tag_id: None,
@@ -228,6 +303,142 @@ impl Query {
         }
         query
     }
+}
+
+/// Lightweight RU -> EN helper for Wallhaven natural-language queries.
+///
+/// Translates Cyrillic keywords via the bilingual concept/entity tables, strips local filter
+/// tokens (`2k`, `16:9`, colors, etc. that are sent as URL params), and preserves Wallhaven
+/// native syntax prefixes (`+tag`, `-tag`, `id:`, `like:`). Never blocks or rejects a query.
+pub fn wallhaven_translate(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let lowered = text.to_lowercase().replace('ё', "е");
+    // Split on whitespace but keep Wallhaven prefix punctuation on each token.
+    let raw_tokens: Vec<&str> = lowered.split_whitespace().collect();
+    let mut tokens: Vec<(String, String)> = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        let (prefix, body) = split_wallhaven_prefix(tok);
+        tokens.push((prefix.to_string(), body.to_string()));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let (prefix, body) = &tokens[i];
+        let body_norm = body.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '-');
+        // Preserve native Wallhaven selectors verbatim (`id:123`, `like:abc`, `@user`).
+        if prefix.is_empty()
+            && (body.starts_with("id:") || body.starts_with("like:") || body.starts_with('@'))
+        {
+            out.push(body.clone());
+            i += 1;
+            continue;
+        }
+        if prefix.is_empty() && (is_filter_token(body_norm) || is_filter_token(body)) {
+            i += 1;
+            continue;
+        }
+        // Greedy longest phrase match (up to 4 tokens) for bilingual entities/concepts.
+        let mut matched = false;
+        if prefix.is_empty() {
+            for n in (1..=tokens.len().saturating_sub(i).min(4)).rev() {
+                let phrase = tokens[i..i + n]
+                    .iter()
+                    .map(|(p, b)| {
+                        if p.is_empty() {
+                            b.as_str()
+                        } else {
+                            ""
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if phrase.iter().any(|p| p.is_empty()) {
+                    continue;
+                }
+                let joined = phrase.join(" ");
+                if let Some(eng) = entity_search_form(&joined) {
+                    out.push(eng.to_string());
+                    i += n;
+                    matched = true;
+                    break;
+                }
+                if let Some(eng) = concept(&joined) {
+                    out.push(naturalize_concept(eng).to_string());
+                    i += n;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        // Single-token translation.
+        let translated = if let Some(eng) = entity_search_form(body_norm) {
+            eng.to_string()
+        } else if let Some(eng) = concept(body_norm) {
+            naturalize_concept(eng).to_string()
+        } else if body_norm.chars().any(|c| ('а'..='я').contains(&c)) {
+            transliterate(body_norm)
+        } else {
+            body_norm.to_string()
+        };
+        if translated.is_empty() {
+            i += 1;
+            continue;
+        }
+        out.push(format!("{prefix}{translated}"));
+        i += 1;
+    }
+    // Order-invariant deterministic q= for cache-hit stability (Wallhaven ANDs terms).
+    out.sort();
+    out.join(" ")
+}
+
+/// Naturalize a few singular concept canonicals to the plural Wallhaven search phrasing.
+fn naturalize_concept(name: &str) -> &str {
+    match name {
+        "mountain" => "mountains",
+        "tree" => "trees",
+        "flower" => "flowers",
+        "cloud" => "clouds",
+        "star" => "stars",
+        "wave" => "waves",
+        "forest" => "forests",
+        _ => name,
+    }
+}
+
+fn split_wallhaven_prefix(tok: &str) -> (&str, &str) {
+    let mut idx = 0;
+    for (i, c) in tok.char_indices() {
+        if c == '+' || c == '-' {
+            idx = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&tok[..idx], &tok[idx..])
+}
+
+/// Shortest ASCII alias of an entity (e.g. `гоку` -> `goku`, `аниме` -> `anime`).
+fn entity_search_form(phrase: &str) -> Option<&'static str> {
+    for (forms, _) in ENTITIES {
+        if forms.split('|').any(|f| f.eq_ignore_ascii_case(phrase)) {
+            let mut best: Option<&'static str> = None;
+            for alias in forms.split('|') {
+                if alias.is_ascii() && best.is_none_or(|b| alias.len() < b.len()) {
+                    best = Some(alias);
+                }
+            }
+            if let Some(b) = best {
+                return Some(b);
+            }
+            return forms.split('|').next();
+        }
+    }
+    None
 }
 
 #[cfg(test)]

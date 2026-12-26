@@ -1,4 +1,8 @@
 //! Offline curated open-license catalog (`MIT` content platform baseline).
+//!
+//! Only bundled `builtin://` shaders live here: every image entry is sourced from the signed
+//! `catalog/v1/index.json` (embedded by `bp-catalog::builtin_index`) or the external
+//! `catalog/v2/` pack, so this module never points at HTML pages or stale hosts.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,119 +49,22 @@ fn entry(
     }
 }
 
-/// Static curated open 4K/8K catalog (public-domain NASA/STScI, Commons, MIT/CC0 shaders).
+/// Static curated open built-in shaders (real asset URLs come from signed `catalog/v1`/`v2`).
 pub fn builtin_open_catalog() -> Vec<CatalogEntry> {
+    let mut jwst = entry(
+        "jwst-cosmic-cliffs-4k",
+        "JWST Cosmic Cliffs (Carina Nebula)",
+        "NASA/STScI",
+        "space",
+        "1920x1111",
+        "CC-BY-4.0",
+        "NASA, ESA, CSA, STScI",
+        "https://images-assets.nasa.gov/image/carina_nebula/carina_nebula~large.jpg",
+        "image",
+    );
+    jwst.sha256 = "e84c3f04074f32bada99d54c7d5b8632bba687ed287850674bcd26a692be34bd".to_string();
     vec![
-        entry(
-            "jwst-cosmic-cliffs-4k",
-            "JWST Cosmic Cliffs (Carina Nebula) 4K",
-            "NASA/STScI",
-            "space",
-            "4K",
-            "Public Domain",
-            "NASA, ESA, CSA, STScI",
-            "https://webbtelescope.org/resource-gallery/images",
-            "image",
-        ),
-        entry(
-            "jwst-pillars-creation-4k",
-            "JWST Pillars of Creation 4K",
-            "NASA/STScI",
-            "space",
-            "4K",
-            "Public Domain",
-            "NASA, ESA, CSA, STScI",
-            "https://science.nasa.gov/mission/webb/",
-            "image",
-        ),
-        entry(
-            "hubble-ultra-deep-field-8k",
-            "Hubble Ultra Deep Field 8K",
-            "NASA/ESA Hubble",
-            "space",
-            "8K",
-            "US-PD",
-            "NASA, ESA, H. Teplitz and M. Rafelski (IPAC/Caltech), A. Koekemoer (STScI), R. Windhorst (ASU), Z. Levay (STScI)",
-            "https://esahubble.org/images/",
-            "image",
-        ),
-        entry(
-            "nasa-svs-blue-marble-4k",
-            "NASA SVS Blue Marble 4K",
-            "NASA Scientific Visualization Studio",
-            "earth",
-            "4K",
-            "Public Domain",
-            "NASA Scientific Visualization Studio",
-            "https://svs.gsfc.nasa.gov/",
-            "image",
-        ),
-        entry(
-            "nasa-svs-earth-at-night-4k",
-            "NASA SVS Earth at Night 4K",
-            "NASA Scientific Visualization Studio",
-            "earth",
-            "4K",
-            "Public Domain",
-            "NASA Scientific Visualization Studio",
-            "https://svs.gsfc.nasa.gov/",
-            "image",
-        ),
-        entry(
-            "commons-aurora-borealis-4k",
-            "Aurora Borealis Over Iceland 4K",
-            "Wikimedia Commons Featured Pictures",
-            "nature",
-            "4K",
-            "CC-BY-4.0",
-            "Wikimedia Commons Featured Pictures contributors (see file page)",
-            "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_nature",
-            "image",
-        ),
-        entry(
-            "commons-sequoia-giants-8k",
-            "Giant Sequoia Forest 8K",
-            "Wikimedia Commons Featured Pictures",
-            "nature",
-            "8K",
-            "CC0-1.0",
-            "Wikimedia Commons Featured Pictures contributors",
-            "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_plants",
-            "image",
-        ),
-        entry(
-            "commons-sydney-opera-house-4k",
-            "Sydney Opera House at Dusk 4K",
-            "Wikimedia Commons Featured Pictures",
-            "architecture",
-            "4K",
-            "CC-BY-4.0",
-            "Wikimedia Commons Featured Pictures contributors",
-            "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_architecture",
-            "image",
-        ),
-        entry(
-            "commons-abstract-fluid-art-8k",
-            "Abstract Fluid Art 8K",
-            "Wikimedia Commons Featured Pictures",
-            "abstract",
-            "8K",
-            "CC0-1.0",
-            "Wikimedia Commons Featured Pictures contributors",
-            "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_art",
-            "image",
-        ),
-        entry(
-            "commons-milky-way-arch-4k",
-            "Milky Way Arch Over Desert 4K",
-            "Wikimedia Commons Featured Pictures",
-            "space",
-            "4K",
-            "CC-BY-4.0",
-            "Wikimedia Commons Featured Pictures contributors",
-            "https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_astronomy",
-            "image",
-        ),
+        jwst,
         entry(
             "shader-aurora-builtin",
             "Aurora (Builtin Open Shader)",
@@ -184,9 +91,10 @@ pub fn builtin_open_catalog() -> Vec<CatalogEntry> {
 }
 
 /// Strict license whitelist: only permissive/open and public-domain licenses are allowed.
+/// Exact untrimmed match (no whitespace tolerance) to stay in lockstep with catalog validators.
 pub fn is_license_allowed(license: &str) -> bool {
     matches!(
-        license.trim(),
+        license,
         "Public Domain"
             | "US-PD"
             | "CC0-1.0"
@@ -197,67 +105,75 @@ pub fn is_license_allowed(license: &str) -> bool {
     )
 }
 
+/// Asset hosts that serve direct image/video bytes (no HTML gallery pages).
 fn open_host_allowed(host: &str) -> bool {
     matches!(
         ascii_lower(host).as_str(),
         "images-assets.nasa.gov"
             | "svs.gsfc.nasa.gov"
+            | "cdn.esahubble.org"
             | "stsci-opo.org"
-            | "webbtelescope.org"
             | "upload.wikimedia.org"
-            | "commons.wikimedia.org"
-            | "science.nasa.gov"
-            | "esahubble.org"
+            | "thumb.wikimedia.org"
+            | "images2.metmuseum.org"
+            | "www.artic.edu"
+            | "openaccess-cdn.clevelandart.org"
+            | "api.nga.gov"
+            | "iip.smk.dk"
+            | "iiif.wellcomecollection.org"
     )
 }
 
-/// Allow only official open domains over `https://` or `builtin://` bundled open shaders.
+/// Allow only official open asset domains over `https://` or `builtin://` bundled open shaders.
 pub fn is_open_host_allowed(url: &str) -> bool {
+    if url.is_empty() || url.len() > 2048 {
+        return false;
+    }
     if url
         .as_bytes()
         .iter()
-        .any(|&c| c < 0x20 || c == 0x7F)
+        .any(|&c| c < 0x20 || c == 0x7F || c == b' ' || c == b'\\' || c == b'"' || c == b'<' || c == b'>')
     {
         return false;
     }
-    let low = ascii_lower(url.trim());
-    if let Some(rest) = low.strip_prefix("builtin://") {
-        if rest.is_empty() {
-            return false;
-        }
-        return !rest
-            .bytes()
-            .any(|c| matches!(c, b'/' | b'\\' | b'?' | b'#'));
+    if let Some(rest) = url.strip_prefix("builtin://") {
+        return !rest.is_empty()
+            && rest.len() <= 96
+            && rest
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
     }
-    if !low.starts_with("https://") {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') || authority.matches(':').count() > 1 {
         return false;
     }
-    let bytes = low.as_bytes();
-    let mut end = bytes.len();
-    let mut i = 8usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'/' || c == b'?' || c == b'#' {
-            end = i;
-            break;
-        }
-        if c == b'@' || c == b'\\' || c == b' ' {
-            return false;
-        }
-        i += 1;
-    }
-    if end <= 8 {
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p != "443") {
         return false;
     }
-    let authority = &low[8..end];
-    let host = authority
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
-    if host.is_empty() {
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return false;
     }
-    open_host_allowed(host)
+    if host.contains(':') || !open_host_allowed(host) {
+        return false;
+    }
+    let tail = &rest[end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    if path.to_ascii_lowercase().contains("%2e") {
+        return false;
+    }
+    if path.split('/').any(|seg| seg == "." || seg == ".." || seg.contains('\\')) {
+        return false;
+    }
+    true
 }
 
 /// Render a deterministic pipe-delimited table of catalog entries.
@@ -291,13 +207,8 @@ mod tests {
     #[test]
     fn builtin_open_catalog_entries_pass_license_host_and_uniqueness_rules() {
         let entries = builtin_open_catalog();
-        assert!(entries.len() >= 10);
-        let mut has_space = false;
-        let mut has_nature = false;
-        let mut has_arch = false;
+        assert!(!entries.is_empty());
         let mut has_shader = false;
-        let mut has_4k = false;
-        let mut has_8k = false;
         for (i, e) in entries.iter().enumerate() {
             assert!(!e.id.is_empty());
             assert!(!e.title.is_empty());
@@ -309,23 +220,13 @@ mod tests {
             assert!(e.kind == "image" || e.kind == "shader");
             assert!(is_license_allowed(&e.license), "license {}", e.license);
             assert!(is_open_host_allowed(&e.url), "url {}", e.url);
-            if e.category == "space" {
-                has_space = true;
-            }
-            if e.category == "nature" || e.category == "earth" {
-                has_nature = true;
-            }
-            if e.category == "architecture" || e.category == "abstract" {
-                has_arch = true;
+            // Image entries (if ever added) must carry a real sha256 and never an HTML page URL.
+            if e.kind == "image" {
+                assert_eq!(e.sha256.len(), 64, "{}", e.id);
+                assert!(is_open_host_allowed(&e.url), "{}", e.url);
             }
             if e.kind == "shader" {
                 has_shader = true;
-            }
-            if e.resolution.contains("4K") {
-                has_4k = true;
-            }
-            if e.resolution.contains("8K") {
-                has_8k = true;
             }
             for (j, other) in entries.iter().enumerate() {
                 if i != j {
@@ -333,12 +234,7 @@ mod tests {
                 }
             }
         }
-        assert!(has_space);
-        assert!(has_nature);
-        assert!(has_arch);
         assert!(has_shader);
-        assert!(has_4k);
-        assert!(has_8k);
     }
 
     #[test]
@@ -351,13 +247,14 @@ mod tests {
             "MIT",
             "BSD-3-Clause",
             "Apache-2.0",
-            "  MIT  ",
         ];
         for l in allowed {
             assert!(is_license_allowed(l), "should allow {l}");
         }
         let rejected = [
             "",
+            "  MIT  ",
+            "\nMIT\t",
             "CC BY-NC-SA",
             "CC-BY-SA-4.0",
             "CC-BY-NC-SA-4.0",
@@ -382,14 +279,13 @@ mod tests {
             "https://images-assets.nasa.gov/image/a.png",
             "https://svs.gsfc.nasa.gov/1234/",
             "https://stsci-opo.org/STScI-01.jpg",
-            "https://webbtelescope.org/resource-gallery/images",
             "https://upload.wikimedia.org/wikipedia/commons/a/ab/a.png",
-            "https://commons.wikimedia.org/wiki/File:Example.jpg",
-            "https://science.nasa.gov/mission/webb/",
-            "https://esahubble.org/images/heic0001a.jpg",
+            "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/a.png/500px-a.png",
+            "https://cdn.esahubble.org/archives/images/large/heic1509a.jpg",
+            "https://images2.metmuseum.org/CRDImages/ep/original/DP-1.jpg",
             "builtin://aurora",
-            "https://COMMONS.WIKIMEDIA.ORG/wiki/File:X.jpg",
-            "https://commons.wikimedia.org:443/wiki/File:X.jpg",
+            "https://UPLOAD.WIKIMEDIA.ORG/wikipedia/commons/a/ab/a.png",
+            "https://upload.wikimedia.org:443/wikipedia/commons/a/ab/a.png",
         ];
         for u in allowed {
             assert!(is_open_host_allowed(u), "should allow {u}");
@@ -403,10 +299,18 @@ mod tests {
             "https://images-assets.nasa.gov.evil.com/a.png",
             "https://evil.com@images-assets.nasa.gov/a.png",
             "https://images-assets.nasa.gov\\@evil.com/a.png",
+            "https://images-assets.nasa.gov:8080/a.png",
+            "https://images-assets.nasa.gov/a/../b.png",
+            "https://images-assets.nasa.gov/%2e%2e/b.png",
+            "https://images-assets.nasa.gov/a b.png",
+            "https://webbtelescope.org/resource-gallery/images",
+            "https://science.nasa.gov/mission/webb/",
+            "https://esahubble.org/images/",
+            "https://commons.wikimedia.org/wiki/Category:Featured_pictures",
             "builtin://",
             "builtin://../evil",
             "builtin://aurora/extra",
-            "ftp://commons.wikimedia.org/a.png",
+            "ftp://upload.wikimedia.org/a.png",
             "https://images-assets.nasa.gov\u{0}/a.png",
             "https://:443/a.png",
         ];
@@ -438,10 +342,9 @@ mod tests {
         let first = &entries[0];
         let json = serde_json::to_string(first).expect("serialize");
         assert!(json.contains("\"id\":\"jwst-cosmic-cliffs-4k\""));
-        assert!(json.contains("\"sha256\":\"\""));
         assert!(json.contains("\"kind\":\"image\""));
         let parsed: CatalogEntry = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(&parsed, first);
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 3);
     }
 }

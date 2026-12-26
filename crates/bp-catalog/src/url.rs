@@ -37,7 +37,9 @@ pub const API_HOSTS: [&str; 7] = [
 pub const BYOK_HOSTS: [&str; 4] = ["cdn.pixabay.com", "w.wallhaven.cc", "th.wallhaven.cc", "wallhaven.cc"];
 
 /// Parse an `https://` URL into `(host_lowercase, path_and_query)`.
-/// Rejects control bytes, whitespace, userinfo `@`, backslashes, non-https, empty hosts, and `..` path segments.
+/// Rejects control bytes, whitespace, userinfo `@`, backslashes, non-https, empty hosts,
+/// alternate IPv4 literals (octal/short/mixed-hex/decimal), and `..` path segments
+/// (including percent-encoded and query/fragment variants).
 pub fn parse_https(url: &str) -> Option<(String, String)> {
     if url.is_empty() || url.len() > 2048 {
         return None;
@@ -71,18 +73,39 @@ pub fn parse_https(url: &str) -> Option<(String, String)> {
     if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return None;
     }
-    // Reject non-canonical numeric IPv4 literals (decimal integer or 0x hex) and IPv6 literals.
-    if host.bytes().all(|b| b.is_ascii_digit())
-        || host.to_ascii_lowercase().starts_with("0x")
-        || host.contains(':')
-    {
+    // Reject non-canonical IPv4 literals: octal (`0177.0.0.1`), short-form (`127.1`),
+    // decimal integer (`2130706433`), hex (`0x7f000001`, `1.0x7f.0.1`), and IPv6 literals.
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.bytes().all(|b| b.is_ascii_digit())
+            || label.to_ascii_lowercase().starts_with("0x")
+        {
+            return None;
+        }
+    }
+    if host.contains(':') {
         return None;
     }
     let tail = &rest[end..];
-    if tail.contains("/../") || tail.ends_with("/..") || tail.contains("%2e%2e") || tail.contains("%2E%2E") {
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    if path_has_traversal(path) {
         return None;
     }
     Some((host.to_ascii_lowercase(), tail.to_string()))
+}
+
+fn path_has_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") {
+        return true;
+    }
+    for seg in path.split('/') {
+        if seg == "." || seg == ".." || seg.contains('\\') {
+            return true;
+        }
+    }
+    false
 }
 
 /// True for a valid `https://` URL on one of `hosts`.
@@ -123,21 +146,89 @@ pub fn validate_pack_tap_url(url: &str) -> bool {
     let Some((host, _)) = parse_https(url) else {
         return false;
     };
-    if host == "localhost" || host.ends_with(".local") || host == "0.0.0.0" {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
         return false;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let local = match ip {
             std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || o[0] == 0
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                    || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                    || o[0] >= 224
             }
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
         };
         if local {
             return false;
         }
     }
     true
+}
+
+/// Strip credentials from query parameters before a URL is placed into logs or errors.
+/// Masks `key`, `apikey`, `api_key`, `token`, `access_token`, `sig`, `signature`, `secret`,
+/// `password`, and `auth` values (case-insensitive) with `[REDACTED]`.
+pub fn redact_url_for_log(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, frag) = match query.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query, None),
+    };
+    let sensitive = |name: &str| -> bool {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "key" | "apikey" | "api_key" | "token" | "access_token" | "sig" | "signature"
+                | "secret" | "password" | "auth" | "authorization"
+        ) || lower.contains("token")
+            || lower.contains("secret")
+            || lower.ends_with("key")
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    out.push('?');
+    for (i, pair) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((name, _)) if sensitive(name) => {
+                out.push_str(name);
+                out.push_str("=[REDACTED]");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved kept).
@@ -174,6 +265,21 @@ mod tests {
         assert!(parse_https("https://2130706433/pack.json").is_none());
         assert!(parse_https("https://0x7f000001/pack.json").is_none());
         assert!(parse_https("https://evil.com/a%2e%2eb").is_none());
+        // Alternate IPv4 literal forms and query/fragment traversal variants.
+        for bad in [
+            "https://0177.0.0.1/x",
+            "https://127.1/x",
+            "https://127.0.1/x",
+            "https://0x7f.0.0.1/x",
+            "https://1.0x7f.0.1/x",
+            "https://evil.com/a/..?x=1",
+            "https://evil.com/a/..#x",
+            "https://evil.com/%2e%2E/",
+            "https://evil.com/.%2e/",
+            "https://evil.com/a/%2e.",
+        ] {
+            assert!(parse_https(bad).is_none(), "expected reject: {bad}");
+        }
     }
 
     #[test]
@@ -200,6 +306,34 @@ mod tests {
         assert!(!validate_pack_tap_url("https://127.0.0.1/pack.json"));
         assert!(!validate_pack_tap_url("https://192.168.1.5/pack.json"));
         assert!(!validate_pack_tap_url("http://packs.example.org/pack.json"));
+        for bad in [
+            "https://0177.0.0.1/pack.json",
+            "https://127.1/pack.json",
+            "https://sub.localhost/pack.json",
+            "https://100.64.0.1/pack.json",
+            "https://0.1.2.3/pack.json",
+            "https://224.0.0.1/pack.json",
+            "https://240.0.0.1/pack.json",
+            "https://255.255.255.255/pack.json",
+            "https://service.internal/pack.json",
+            "https://host.local/pack.json",
+        ] {
+            assert!(!validate_pack_tap_url(bad), "expected reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn url_redaction_masks_secret_query_parameters() {
+        let redacted = redact_url_for_log(
+            "https://pixabay.com/api/?key=pix_secret_123&q=space&image_type=photo&access_token=tok456",
+        );
+        assert!(!redacted.contains("pix_secret_123"), "{redacted}");
+        assert!(!redacted.contains("tok456"), "{redacted}");
+        assert!(redacted.contains("q=space"), "{redacted}");
+        assert_eq!(
+            redact_url_for_log("https://images-assets.nasa.gov/image/x/x~orig.jpg"),
+            "https://images-assets.nasa.gov/image/x/x~orig.jpg"
+        );
     }
 
     #[test]

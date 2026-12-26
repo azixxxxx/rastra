@@ -33,18 +33,20 @@ pub enum Origin {
     OptInWallhaven,
 }
 
-/// True when `license` is exactly one of the seven whitelist strings (trimmed).
+/// True when `license` is exactly one of the seven whitelist strings (no whitespace tolerance).
 pub fn is_license_allowed(license: &str) -> bool {
-    WHITELIST.contains(&license.trim())
+    WHITELIST.contains(&license)
 }
 
 /// Returns a human-readable rejection reason for disallowed licenses, or `None` when allowed.
 pub fn license_rejection_reason(license: &str) -> Option<&'static str> {
-    let trimmed = license.trim();
-    if is_license_allowed(trimmed) {
+    if is_license_allowed(license) {
         return None;
     }
-    let upper = trimmed.to_ascii_uppercase();
+    if license != license.trim() {
+        return Some("License must be exact without leading/trailing whitespace");
+    }
+    let upper = license.to_ascii_uppercase();
     if upper.contains("SA") && upper.contains("CC") {
         return Some("ShareAlike licenses (CC-BY-SA / CC BY-NC-SA) are rejected");
     }
@@ -62,11 +64,10 @@ pub fn license_rejection_reason(license: &str) -> Option<&'static str> {
 
 /// Resolve a license string to its class, or `None` when rejected.
 pub fn classify_license(license: &str) -> Option<LicenseClass> {
-    let trimmed = license.trim();
-    if is_license_allowed(trimmed) {
+    if is_license_allowed(license) {
         return Some(LicenseClass::BuiltinWhitelist);
     }
-    match trimmed {
+    match license {
         "Pixabay Content License" => Some(LicenseClass::PixabayByok),
         "Wallhaven Unverified" => Some(LicenseClass::WallhavenUnverified),
         _ => None,
@@ -110,6 +111,8 @@ mod tests {
             "All Rights Reserved",
             "",
             "cc0-1.0",
+            "  MIT  ",
+            "\nMIT\t",
         ] {
             assert!(!is_license_allowed(bad), "{bad}");
             assert!(license_rejection_reason(bad).is_some(), "{bad}");

@@ -1,50 +1,51 @@
 {
   "schema": "rastra.catalog.v2.report",
   "generated_at": "2026-12-26T00:00:00Z",
-  "entry_count": 5399,
-  "index_lz4_bytes": 386492,
-  "index_raw_bytes": 679550,
-  "index_lz4_sha256": "8b2a59b4cecbd870f48d8d711bcf1bf53f1ca9c89e681c594084ee69746e7ba7",
+  "entry_count": 759,
+  "index_lz4_bytes": 56394,
+  "index_raw_bytes": 96118,
+  "index_lz4_sha256": "d326084940804ffaacb8b5b7594c8d1bfe6e2b707a718f34e770f446f0bdb1b6",
   "details_shards": 8,
-  "details_lz4_bytes": 641936,
-  "details_raw_bytes": 2346929,
+  "details_lz4_bytes": 101619,
+  "details_raw_bytes": 347725,
   "by_resolution": {
-    "1080p+": 3422,
-    "2K+": 1385,
-    "4K+": 592
+    "1080p+": 12,
+    "2K+": 264,
+    "4K+": 483
   },
   "by_aspect": {
-    "16:10": 2279,
-    "16:9": 2768,
-    "21:9": 352
+    "16:10": 203,
+    "16:9": 533,
+    "21:9": 23
   },
   "by_source": {
-    "Art Institute of Chicago IIIF": 13,
-    "Cleveland Museum of Art": 618,
-    "ESA/Hubble": 5,
-    "NASA Image and Video Library": 34,
-    "National Gallery of Art": 643,
-    "Statens Museum for Kunst (SMK)": 460,
-    "Wellcome Collection": 495,
-    "Wikimedia Commons": 3131
+    "ESA/Hubble": 2,
+    "NASA Image and Video Library": 1,
+    "Wikimedia Commons": 756
   },
   "by_license": {
-    "CC-BY-4.0": 1630,
-    "CC0-1.0": 2744,
-    "Public Domain": 996,
-    "US-PD": 29
+    "CC-BY-4.0": 550,
+    "CC0-1.0": 164,
+    "Public Domain": 44,
+    "US-PD": 1
   },
   "dedup": {
     "method": "4x16-bit chunk buckets + exact 64-bit Hamming verification (pigeonhole)",
     "max_hamming": 6,
-    "duplicates_rejected": 182
+    "duplicates_rejected": 2
   },
   "rejected": {
-    "aspect": 457,
-    "dims": 680,
-    "filter_blurry": 10,
-    "forbidden": 5,
-    "master_error": 8
+    "aspect": 36,
+    "dhash_degenerate": 1,
+    "dims": 49,
+    "filter_blurry": 2,
+    "filter_border": 11,
+    "filter_dark": 24,
+    "filter_dark_border": 1,
+    "filter_grayscale": 272,
+    "filter_paper": 2,
+    "master_error": 62,
+    "master_format": 4
   },
   "policy": {
     "license_whitelist": [
@@ -59,10 +60,14 @@
     "aspect_tolerances": {
       "16:9": "±1%",
       "16:10": "±1%",
-      "21:9": "±3%"
+      "21:9": "±3% (2.370)"
     },
     "min_master": "1920x1080",
-    "nasa_policy": "per-work license verification: third-party ESA/STScI/CSA credits preserved as CC-BY-4.0; copyright/getty/alamy/shutterstock credits rejected",
+    "sources": [
+      "Wikimedia Commons",
+      "ESA/Hubble",
+      "NASA Image and Video Library"
+    ],
     "excluded": [
       "Pexels",
       "Unsplash",
@@ -70,14 +75,10 @@
       "Wallhaven",
       "CC-BY-SA",
       "CC-BY-NC",
-      "CC-BY-ND"
+      "CC-BY-ND",
+      "museum object scans",
+      "Wellcome medical scans",
+      "press photos"
     ]
-  },
-  "notes": {
-    "wikimedia_masters": "standard 1920px cached thumbnails via thumb.wikimedia.org (originals when width == 1920); analysis runs on the verified master",
-    "met_status": "The Met Open Access collector is implemented (v1.1 search + isPublicDomain + Range dimension probe) but returned HTTP 403 (Incapsula WAF) during this curation run and contributed 0 entries; re-run when the API is reachable",
-    "smithsonian": "Smithsonian Open Access requires a personal API key; Cleveland Museum of Art CC0 covers the museum CC0 requirement in this run",
-    "forbidden_postfilter": "5 entries whose Wikimedia titles/filenames referenced an excluded source were removed after the run; the collector now rejects them before download",
-    "verification": "office-py scripts/curate-catalog.py --v2 --verify PASS; cargo test -p bp-catalog decodes the real catalog/v2 via lz4_flex"
   }
 }
