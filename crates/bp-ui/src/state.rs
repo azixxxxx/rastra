@@ -31,6 +31,10 @@ pub const ALL_FX_CATEGORIES: [FxCategory; 4] = [
 ];
 
 impl FxCategory {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_FX_CATEGORIES.get(v as usize).copied()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Style => "STYLE",
@@ -42,6 +46,7 @@ impl FxCategory {
 }
 
 /// Complete catalog of 28 Studio & Desktop effects (`ADR-0010 D4`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioFxId {
     // STYLE (13)
@@ -123,6 +128,10 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 28] = [
     StudioFxDesc { id: StudioFxId::Grain, label: "FILM GRAIN", short_label: "GRAIN", category: FxCategory::Analog, animated: false, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Split, label: "A/B SPLIT WIPE", short_label: "SPLIT", category: FxCategory::Analog, animated: false, legacy_mode: None },
 ];
+
+pub fn studio_fx_from_u8(v: u8) -> Option<StudioFxId> {
+    ALL_STUDIO_FX.get(v as usize).map(|d| d.id)
+}
 
 pub fn studio_fx_in_category(cat: FxCategory) -> Vec<&'static StudioFxDesc> {
     ALL_STUDIO_FX.iter().filter(|d| d.category == cat).collect()
@@ -651,10 +660,23 @@ impl GuiState {
 
     pub fn select_studio_fx(&mut self, id: StudioFxId) {
         let desc = studio_fx_desc(id);
-        self.fx_state.selected_fx = id;
         self.fx_state.active_category = desc.category;
-        if let Some(legacy) = desc.legacy_mode {
-            self.fx_mode = legacy;
+        match id {
+            StudioFxId::Crt => self.post_crt = !self.post_crt,
+            StudioFxId::Chroma => self.post_chroma = !self.post_chroma,
+            StudioFxId::Grain => self.post_grain = !self.post_grain,
+            StudioFxId::Split => self.split_enabled = !self.split_enabled,
+            StudioFxId::MatrixRain => {
+                self.fx_state.selected_fx = id;
+                self.fx_state.matrix_rain = true;
+            }
+            _ => {
+                self.fx_state.selected_fx = id;
+                self.fx_state.matrix_rain = false;
+                if let Some(legacy) = desc.legacy_mode {
+                    self.fx_mode = legacy;
+                }
+            }
         }
     }
 

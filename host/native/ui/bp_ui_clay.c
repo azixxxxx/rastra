@@ -171,7 +171,7 @@ void bp_ui_clay_open(const BpUiElemDesc *d) {
     if (!s_inited || !s_in_frame || !d) return;
     bool full = (s_dropped_depth > 0) || (s_open_elems >= BP_MAX_ELEMS - 1u)
         || (s_ctx && (s_ctx->layoutElements.length >= s_ctx->layoutElements.capacity - 1 || s_ctx->booleanWarnings.maxElementsExceeded));
-    if (full) { s_dropped_depth++; bp_warn_once("element pool saturated (255)"); return; }
+    if (full) { s_dropped_depth++; bp_warn_once("element pool saturated (256)"); return; }
     s_open_elems++;
     if (d->id_hash != 0) { Clay_ElementId eid; memset(&eid, 0, sizeof(eid)); eid.id = d->id_hash; Clay__OpenElementWithId(eid); }
     else Clay__OpenElement();

@@ -23,7 +23,8 @@ pub use clay::{HitAction, HitRegion, UiBuilder};
 pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
-    ActiveDrag, FilterTab, FitMode, FxMode, FxPalette, GuiState, GuiView, LibraryItem, MonitorSpec,
+    studio_fx_from_u8, ActiveDrag, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
+    GuiView, LibraryItem, MonitorSpec, StudioFxId, ALL_FX_CATEGORIES, ALL_STUDIO_FX,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -590,6 +591,70 @@ mod tests {
                 assert!(text_all.contains("STYLE") && text_all.contains("BLUR") && text_all.contains("OPTICS") && text_all.contains("ANALOG"));
             }
         }
+    }
+
+    #[test]
+    fn studio_fx_tabs_and_all_28_chips_emit_interactive_hit_actions() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // Verify descriptor indices stay 1:1 with `StudioFxId as u8`.
+        for (idx, desc) in ALL_STUDIO_FX.iter().enumerate() {
+            assert_eq!(desc.id as u8, idx as u8);
+            assert_eq!(studio_fx_from_u8(idx as u8), Some(desc.id));
+        }
+        assert_eq!(studio_fx_from_u8(255), None);
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.set_status("APPLY ERR: DEMO".to_string());
+        let (frame_style, hits_style) = ui.build_frame(&s, 1.0 / 60.0);
+
+        // Status toast click emits DismissStatus.
+        let toast_hit = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::DismissStatus)
+            .expect("status toast must emit DismissStatus");
+        assert!(toast_hit.w > 0.0 && toast_hit.h > 0.0);
+        s.dismiss_status();
+        assert!(s.status_dismissed);
+
+        // Clicking BLUR category tab emits SetFxCategory(1) and updates rendered chips.
+        let blur_tab = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::SetFxCategory(FxCategory::Blur as u8))
+            .expect("BLUR tab must emit SetFxCategory(1)");
+        let resolved_tab = hits_style
+            .iter()
+            .rev()
+            .find(|h| {
+                blur_tab.x + 4.0 >= h.x
+                    && blur_tab.x + 4.0 <= h.x + h.w
+                    && blur_tab.y + 4.0 >= h.y
+                    && blur_tab.y + 4.0 <= h.y + h.h
+            })
+            .expect("hit-test on BLUR tab");
+        assert_eq!(resolved_tab.action, HitAction::SetFxCategory(FxCategory::Blur as u8));
+
+        // Non-legacy STYLE chip (MatrixRain) emits SelectStudioFx.
+        let matrix_hit = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::SelectStudioFx(StudioFxId::MatrixRain as u8))
+            .expect("MatrixRain chip must emit SelectStudioFx");
+        assert!(matrix_hit.w > 0.0);
+        assert!(String::from_utf8_lossy(frame_style.text_bytes()).contains("MATRIX"));
+        s.select_studio_fx(StudioFxId::MatrixRain);
+        assert_eq!(s.fx_state.selected_fx, StudioFxId::MatrixRain);
+        assert!(s.fx_state.matrix_rain);
+
+        // Switch to BLUR tab and verify Blur chips render and GaussianBlur updates state.
+        s.set_fx_category(FxCategory::Blur);
+        let (frame_blur, hits_blur) = ui.build_frame(&s, 1.0 / 60.0);
+        let text_blur = String::from_utf8_lossy(frame_blur.text_bytes());
+        assert!(text_blur.contains("GAUSS") && text_blur.contains("FROST") && text_blur.contains("RADIAL"));
+        assert!(hits_blur.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::GaussianBlur as u8)));
+        s.select_studio_fx(StudioFxId::GaussianBlur);
+        assert_eq!(s.fx_state.selected_fx, StudioFxId::GaussianBlur);
+        assert!(!s.fx_state.matrix_rain);
     }
 
     #[test]

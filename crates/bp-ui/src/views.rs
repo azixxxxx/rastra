@@ -3,9 +3,9 @@
 use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBuilder};
 use crate::ffi::*;
 use crate::state::{
-    studio_fx_in_category, AspectFilter, FilterTab, FitMode, FxMode, GuiState, GuiView,
-    ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, ALL_FX_CATEGORIES,
-    ALL_FX_PALETTES,
+    studio_fx_desc, studio_fx_in_category, AspectFilter, FilterTab, FitMode, FxMode, GuiState,
+    GuiView, ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory,
+    ALL_FX_CATEGORIES, ALL_FX_PALETTES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
 use crate::theme::{
@@ -217,7 +217,7 @@ fn draw_status_toast(
     let border = if is_err { pal.accent } else { pal.hairline };
     b.raw_glass(tx, ty, tw, th, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.76)), border, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
     b.raw_ticks(tx, ty, tw, th, if is_err { pal.accent } else { pal.tick_ink }, 4.0, lw, false);
-    b.blocker(tx, ty, tw, th);
+    b.hit(HitAction::DismissStatus, tx, ty, tw, th);
     b.raw_rect(tx + 11.0, ty + 10.5, 5.0, 5.0, if is_err { pal.accent } else { pal.ink }, BpUiColor::clear(), 0.0);
     b.raw_text(&fitted, tx + 23.0, ty + 7.5, text_max, 12.0, BP_FONT_MONO_SEMI, 8.8, pal.ink, 0.25, 0);
 }
@@ -451,16 +451,6 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     }
 }
 
-fn legacy_fx_code(m: FxMode) -> u8 {
-    match m {
-        FxMode::Clean => 0,
-        FxMode::Ascii => 1,
-        FxMode::Halftone => 2,
-        FxMode::Dither => 3,
-        FxMode::Quantize => 4,
-    }
-}
-
 fn studio_fx_is_active(state: &GuiState, id: StudioFxId) -> bool {
     match id {
         StudioFxId::Clean => state.fx_mode == FxMode::Clean && state.fx_state.selected_fx == StudioFxId::Clean,
@@ -512,7 +502,13 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     let mut cy = y + 12.0;
 
     // Header
-    let hdr_raw = format!("{} / FX", state.fx_mode.header_label());
+    let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
+    let hdr_base = if sel_desc.legacy_mode.is_none() {
+        sel_desc.label
+    } else {
+        state.fx_mode.header_label()
+    };
+    let hdr_raw = format!("{hdr_base} / FX");
     let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.56, BP_FONT_SANS_SEMI, 10.8, 0.35);
     b.raw_text(&hdr, ix, cy + 3.0, iw * 0.58, 16.0, BP_FONT_SANS_SEMI, 10.8, pal.ink, 0.35, 0);
     b.raw_text("STUDIO · 28 FX", ix + iw * 0.60, cy + 4.0, iw * 0.40, 14.0, BP_FONT_MONO_REG, 8.8, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
@@ -546,7 +542,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             0.3,
             BP_UI_FLAG_TEXT_CENTER,
         );
-        b.blocker(tx, cy, tab_w, 22.0);
+        b.hit(HitAction::SetFxCategory(ti as u8), tx, cy, tab_w, 22.0);
     }
     cy += 28.0;
 
@@ -588,17 +584,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 0.15,
                 BP_UI_FLAG_TEXT_CENTER,
             );
-            let act = match desc.id {
-                StudioFxId::Crt => HitAction::TogglePostCrt,
-                StudioFxId::Chroma => HitAction::TogglePostChroma,
-                StudioFxId::Grain => HitAction::TogglePostGrain,
-                StudioFxId::Split => HitAction::ToggleSplit,
-                _ => desc
-                    .legacy_mode
-                    .map(|m| HitAction::SetFxMode(legacy_fx_code(m)))
-                    .unwrap_or(HitAction::BLOCK),
-            };
-            b.hit(act, cx, cy, cw, lay.chip_h);
+            b.hit(HitAction::SelectStudioFx(desc.id as u8), cx, cy, cw, lay.chip_h);
         }
         cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
     }
