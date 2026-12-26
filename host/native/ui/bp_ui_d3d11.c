@@ -20,6 +20,7 @@
 #include <string.h>
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include "bp_ui_dwrite_c.h"
 BpUiErr bp_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_UI_OK; if (hr == E_OUTOFMEMORY) return BP_UI_ERR_OOM; if (hr == E_INVALIDARG) return BP_UI_ERR_INVALID_ARG;
     return BP_UI_ERR_DEVICE;
