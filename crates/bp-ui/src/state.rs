@@ -9,6 +9,191 @@ pub enum GuiView {
     Displays,
 }
 
+/// Maximum length of Library search query (`A04-16`: avoids saturating 32 KiB UI text buffer).
+pub const MAX_QUERY_CHARS: usize = 256;
+/// Maximum byte length of manual import path input (`A04-16`).
+pub const MAX_IMPORT_PATH_BYTES: usize = 4096;
+
+/// Studio FX category tabs ready for 24+ effects (`ADR-0010 D3/D4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FxCategory {
+    Style,
+    Blur,
+    Optics,
+    Analog,
+}
+
+pub const ALL_FX_CATEGORIES: [FxCategory; 4] = [
+    FxCategory::Style,
+    FxCategory::Blur,
+    FxCategory::Optics,
+    FxCategory::Analog,
+];
+
+impl FxCategory {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_FX_CATEGORIES.get(v as usize).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Style => "STYLE",
+            Self::Blur => "BLUR",
+            Self::Optics => "OPTICS",
+            Self::Analog => "ANALOG",
+        }
+    }
+}
+
+/// Complete catalog of 28 Studio & Desktop effects (`ADR-0010 D4`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StudioFxId {
+    // STYLE (13)
+    Clean,
+    Ascii,
+    MatrixRain,
+    Halftone,
+    CmykHalftone,
+    BayerDither,
+    BlueNoiseDither,
+    Quantize,
+    Mosaic,
+    Duotone,
+    Posterize,
+    InkSobel,
+    Thermal,
+    // BLUR (4)
+    GaussianBlur,
+    FrostedGlass,
+    TiltShift,
+    RadialBlur,
+    // OPTICS (5)
+    Bloom,
+    Halation,
+    Orton,
+    Liquid,
+    Kaleidoscope,
+    // ANALOG (6)
+    Crt,
+    Vhs,
+    Glitch,
+    Chroma,
+    Grain,
+    Split,
+}
+
+/// Descriptor for one effect entry inside [`ALL_STUDIO_FX`].
+#[derive(Clone, Copy, Debug)]
+pub struct StudioFxDesc {
+    pub id: StudioFxId,
+    pub label: &'static str,
+    pub short_label: &'static str,
+    pub category: FxCategory,
+    pub animated: bool,
+    pub legacy_mode: Option<FxMode>,
+}
+
+pub const ALL_STUDIO_FX: [StudioFxDesc; 28] = [
+    // STYLE
+    StudioFxDesc { id: StudioFxId::Clean, label: "CLEAN", short_label: "CLEAN", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Clean) },
+    StudioFxDesc { id: StudioFxId::Ascii, label: "ASCII MATRIX", short_label: "ASCII", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Ascii) },
+    StudioFxDesc { id: StudioFxId::MatrixRain, label: "MATRIX RAIN", short_label: "MATRIX", category: FxCategory::Style, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Halftone, label: "HALFTONE", short_label: "HALFTONE", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Halftone) },
+    StudioFxDesc { id: StudioFxId::CmykHalftone, label: "CMYK HALFTONE", short_label: "CMYK", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::BayerDither, label: "BAYER DITHER", short_label: "DITHER", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Dither) },
+    StudioFxDesc { id: StudioFxId::BlueNoiseDither, label: "BLUE-NOISE", short_label: "B-NOISE", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Quantize, label: "RETRO QUANTIZE", short_label: "QUANT", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Quantize) },
+    StudioFxDesc { id: StudioFxId::Mosaic, label: "PIXEL MOSAIC", short_label: "MOSAIC", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Duotone, label: "DUOTONE", short_label: "DUOTONE", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Posterize, label: "POSTERIZE", short_label: "POSTER", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::InkSobel, label: "INK / SOBEL", short_label: "INK", category: FxCategory::Style, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Thermal, label: "THERMAL", short_label: "THERMAL", category: FxCategory::Style, animated: false, legacy_mode: None },
+    // BLUR
+    StudioFxDesc { id: StudioFxId::GaussianBlur, label: "GAUSSIAN BLUR", short_label: "GAUSS", category: FxCategory::Blur, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::FrostedGlass, label: "FROSTED GLASS", short_label: "FROST", category: FxCategory::Blur, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::TiltShift, label: "TILT-SHIFT", short_label: "TILT", category: FxCategory::Blur, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::RadialBlur, label: "RADIAL BLUR", short_label: "RADIAL", category: FxCategory::Blur, animated: false, legacy_mode: None },
+    // OPTICS
+    StudioFxDesc { id: StudioFxId::Bloom, label: "BLOOM", short_label: "BLOOM", category: FxCategory::Optics, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Halation, label: "HALATION", short_label: "HALAT", category: FxCategory::Optics, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Orton, label: "ORTON GLOW", short_label: "ORTON", category: FxCategory::Optics, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Liquid, label: "LIQUID REFRACT", short_label: "LIQUID", category: FxCategory::Optics, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Kaleidoscope, label: "KALEIDOSCOPE", short_label: "KALEIDO", category: FxCategory::Optics, animated: true, legacy_mode: None },
+    // ANALOG
+    StudioFxDesc { id: StudioFxId::Crt, label: "CRT SCAN", short_label: "CRT", category: FxCategory::Analog, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Vhs, label: "VHS TRACKING", short_label: "VHS", category: FxCategory::Analog, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Glitch, label: "DIGITAL GLITCH", short_label: "GLITCH", category: FxCategory::Analog, animated: true, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Chroma, label: "CHROMA SPLIT", short_label: "CHROMA", category: FxCategory::Analog, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Grain, label: "FILM GRAIN", short_label: "GRAIN", category: FxCategory::Analog, animated: false, legacy_mode: None },
+    StudioFxDesc { id: StudioFxId::Split, label: "A/B SPLIT WIPE", short_label: "SPLIT", category: FxCategory::Analog, animated: false, legacy_mode: None },
+];
+
+pub fn studio_fx_from_u8(v: u8) -> Option<StudioFxId> {
+    ALL_STUDIO_FX.get(v as usize).map(|d| d.id)
+}
+
+pub fn studio_fx_in_category(cat: FxCategory) -> Vec<&'static StudioFxDesc> {
+    ALL_STUDIO_FX.iter().filter(|d| d.category == cat).collect()
+}
+
+pub fn studio_fx_desc(id: StudioFxId) -> &'static StudioFxDesc {
+    ALL_STUDIO_FX
+        .iter()
+        .find(|d| d.id == id)
+        .unwrap_or(&ALL_STUDIO_FX[0])
+}
+
+/// Extended FX parameter state backing the tabbed 24+ effects Studio slab (`ADR-0010 D3/D4`).
+#[derive(Clone, Debug)]
+pub struct FxState {
+    pub active_category: FxCategory,
+    pub selected_fx: StudioFxId,
+    pub matrix_rain: bool,
+    pub blur_radius: f32,
+    pub frost_jitter: f32,
+    pub tilt_focus: f32,
+    pub radial_strength: f32,
+    pub bloom_strength: f32,
+    pub halation_strength: f32,
+    pub orton_mix: f32,
+    pub liquid_amp: f32,
+    pub kaleido_segments: f32,
+    pub vhs_amount: f32,
+    pub glitch_amount: f32,
+    pub duotone_mix: f32,
+    pub posterize_levels: f32,
+    pub ink_edge: f32,
+    pub thermal_mix: f32,
+    pub mosaic_size: f32,
+}
+
+impl Default for FxState {
+    fn default() -> Self {
+        Self {
+            active_category: FxCategory::Style,
+            selected_fx: StudioFxId::Ascii,
+            matrix_rain: false,
+            blur_radius: 0.0,
+            frost_jitter: 0.0,
+            tilt_focus: 0.5,
+            radial_strength: 0.0,
+            bloom_strength: 0.0,
+            halation_strength: 0.0,
+            orton_mix: 0.0,
+            liquid_amp: 0.0,
+            kaleido_segments: 6.0,
+            vhs_amount: 0.0,
+            glitch_amount: 0.0,
+            duotone_mix: 0.0,
+            posterize_levels: 6.0,
+            ink_edge: 0.0,
+            thermal_mix: 0.0,
+            mosaic_size: 8.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FxMode {
     Clean,
@@ -294,6 +479,8 @@ pub struct GuiState {
     pub import_open: bool,
     pub import_path: String,
     pub scroll_y: f32,
+    pub library_scroll_y: f32,
+    pub studio_scroll_y: f32,
     pub library_rev: u64,
     pub masonry: MasonryLayout,
     pub drag_over_window: bool,
@@ -301,6 +488,7 @@ pub struct GuiState {
 
     // Primary Effects Studio mode (mutually exclusive)
     pub fx_mode: FxMode,
+    pub fx_state: FxState,
     pub fx_palette: FxPalette,
     pub fx_bayer: u8,
     pub fx_scale: f32,
@@ -331,6 +519,7 @@ pub struct GuiState {
     pub daemon_gpu_ms: f32,
     pub ipc_busy: bool,
     pub status: String,
+    pub status_dismissed: bool,
 
     // Interaction & motion
     pub active_drag: ActiveDrag,
@@ -375,11 +564,14 @@ impl GuiState {
             import_open: false,
             import_path: String::new(),
             scroll_y: 0.0,
+            library_scroll_y: 0.0,
+            studio_scroll_y: 0.0,
             library_rev: 1,
             masonry: MasonryLayout::default(),
             drag_over_window: false,
             dropped_files: Vec::new(),
             fx_mode: FxMode::Ascii,
+            fx_state: FxState::default(),
             fx_palette: FxPalette::Orig,
             fx_bayer: 4,
             fx_scale: 0.75,
@@ -406,6 +598,7 @@ impl GuiState {
             daemon_gpu_ms: 1.4,
             ipc_busy: false,
             status: String::new(),
+            status_dismissed: false,
             active_drag: ActiveDrag::None,
             motion: GuiMotion::new(pal, reduced_motion),
             quit_requested: false,
@@ -431,8 +624,97 @@ impl GuiState {
         self.motion.theme_fade.transition_to(pal, self.motion.reduced_motion);
     }
 
+    pub fn set_wallpaper_luma(&mut self, luma: f32, bottom_left_luma: f32) {
+        let clamped = if luma.is_finite() { luma.clamp(0.0, 1.0) } else { self.wallpaper_luma };
+        let clamped_bl = if bottom_left_luma.is_finite() {
+            bottom_left_luma.clamp(0.0, 1.0)
+        } else {
+            self.bottom_left_luma
+        };
+        self.wallpaper_luma = clamped;
+        self.bottom_left_luma = clamped_bl;
+        let (pal, next_dark) =
+            resolve_theme_palette(self.theme_id, self.auto_adapt, self.wallpaper_luma, self.auto_adapt_dark);
+        self.auto_adapt_dark = next_dark;
+        self.motion.theme_fade.transition_to(pal, self.motion.reduced_motion);
+    }
+
+    pub fn set_split_pos(&mut self, pos: f32, snap: bool) {
+        let clamped = if pos.is_finite() { pos.clamp(0.05, 0.95) } else { 0.50 };
+        self.split_pos = clamped;
+        self.motion.split_pos.set_target(clamped, snap || self.motion.reduced_motion);
+    }
+
+    pub fn set_status(&mut self, msg: String) {
+        self.status = msg;
+        self.status_dismissed = false;
+    }
+
+    pub fn dismiss_status(&mut self) {
+        self.status_dismissed = true;
+    }
+
+    pub fn set_fx_category(&mut self, cat: FxCategory) {
+        self.fx_state.active_category = cat;
+    }
+
+    pub fn select_studio_fx(&mut self, id: StudioFxId) {
+        let desc = studio_fx_desc(id);
+        self.fx_state.active_category = desc.category;
+        match id {
+            StudioFxId::Crt => self.post_crt = !self.post_crt,
+            StudioFxId::Chroma => self.post_chroma = !self.post_chroma,
+            StudioFxId::Grain => self.post_grain = !self.post_grain,
+            StudioFxId::Split => self.split_enabled = !self.split_enabled,
+            StudioFxId::MatrixRain => {
+                self.fx_state.selected_fx = id;
+                self.fx_state.matrix_rain = true;
+            }
+            _ => {
+                self.fx_state.selected_fx = id;
+                self.fx_state.matrix_rain = false;
+                if let Some(legacy) = desc.legacy_mode {
+                    self.fx_mode = legacy;
+                }
+            }
+        }
+    }
+
     pub fn set_view(&mut self, v: GuiView) {
-        self.view = v;
+        if self.view != v {
+            // Persist active scroll slot for the outgoing view and restore the incoming view slot.
+            match self.view {
+                GuiView::Library => {
+                    self.library_scroll_y = if self.scroll_y.is_finite() {
+                        self.scroll_y.clamp(0.0, self.masonry.max_scroll_y())
+                    } else {
+                        0.0
+                    };
+                    // Close Library-only overlays when navigating away (`A03-14`).
+                    self.search_open = false;
+                    self.import_open = false;
+                    self.filters_open = false;
+                }
+                GuiView::Studio => {
+                    let max_studio = self.items.len().saturating_sub(5) as f32 * 30.0;
+                    self.studio_scroll_y = if self.scroll_y.is_finite() {
+                        self.scroll_y.clamp(0.0, max_studio)
+                    } else {
+                        0.0
+                    };
+                }
+                GuiView::Displays => {}
+            }
+            self.view = v;
+            self.scroll_y = match v {
+                GuiView::Library => self.library_scroll_y.clamp(0.0, self.masonry.max_scroll_y()),
+                GuiView::Studio => {
+                    let max_studio = self.items.len().saturating_sub(5) as f32 * 30.0;
+                    self.studio_scroll_y.clamp(0.0, max_studio)
+                }
+                GuiView::Displays => 0.0,
+            };
+        }
         self.sync_tab_spring();
     }
 
@@ -488,7 +770,10 @@ impl GuiState {
 
     /// Reset scroll & stale hover whenever a query or filter changes (`ADR-0009 §5`).
     pub fn reset_scroll_and_hover(&mut self) {
-        self.scroll_y = 0.0;
+        self.library_scroll_y = 0.0;
+        if self.view == GuiView::Library {
+            self.scroll_y = 0.0;
+        }
         self.hovered_idx = None;
         self.hovered_asset_id = None;
         self.motion.tick_hover(None, 0.0);
@@ -549,7 +834,11 @@ impl GuiState {
         }
     }
 
-    pub fn set_query(&mut self, q: String) {
+    pub fn set_query(&mut self, mut q: String) {
+        if q.chars().count() > MAX_QUERY_CHARS {
+            let cut = q.char_indices().nth(MAX_QUERY_CHARS).map_or(q.len(), |(i, _)| i);
+            q.truncate(cut);
+        }
         if self.query != q {
             self.query = q;
             self.reset_scroll_and_hover();
@@ -559,10 +848,20 @@ impl GuiState {
     }
 
     pub fn push_query_char(&mut self, ch: char) {
+        if self.query.chars().count() >= MAX_QUERY_CHARS {
+            return;
+        }
         self.query.push(ch);
         self.reset_scroll_and_hover();
         self.mark_library_dirty();
         self.sync_layout();
+    }
+
+    pub fn push_import_char(&mut self, ch: char) {
+        if self.import_path.len() + ch.len_utf8() > MAX_IMPORT_PATH_BYTES {
+            return;
+        }
+        self.import_path.push(ch);
     }
 
     pub fn pop_query_char(&mut self) {
@@ -584,6 +883,33 @@ impl GuiState {
         self.reset_scroll_and_hover();
         self.mark_library_dirty();
         self.sync_layout();
+    }
+
+    /// Keep `selected_idx` and `selected_asset_id` strictly synchronized (`A03-05`/`A04-07`).
+    pub fn reconcile_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected_idx = 0;
+            self.selected_asset_id = None;
+            return;
+        }
+        if let Some(aid) = self.selected_asset_id {
+            if let Some(idx) = self.items.iter().position(|it| it.id == aid) {
+                self.selected_idx = idx;
+                return;
+            }
+        }
+        let fallback_idx = self.selected_idx.min(self.items.len() - 1);
+        self.selected_idx = fallback_idx;
+        self.selected_asset_id = Some(self.items[fallback_idx].id);
+    }
+
+    pub fn effective_selected_id(&self) -> Option<AssetId> {
+        if let Some(aid) = self.selected_asset_id {
+            if self.items.iter().any(|it| it.id == aid) {
+                return Some(aid);
+            }
+        }
+        self.items.get(self.selected_idx).or_else(|| self.items.first()).map(|it| it.id)
     }
 
     pub fn select_asset(&mut self, id: AssetId) -> Option<usize> {
@@ -620,18 +946,25 @@ impl GuiState {
 
     /// Rebuild [`MasonryLayout`] once when query, filter, items, or viewport dimensions changed.
     pub fn sync_layout(&mut self) {
+        self.reconcile_selection();
         let sig = self.layout_signature();
-        if self.masonry.matches(sig, self.viewport_w, self.viewport_h) {
-            return;
+        if !self.masonry.matches(sig, self.viewport_w, self.viewport_h) {
+            let filtered = self.filtered_indices();
+            self.masonry
+                .rebuild(&self.items, &filtered, self.viewport_w, self.viewport_h, sig);
         }
-        let filtered = self.filtered_indices();
-        self.masonry
-            .rebuild(&self.items, &filtered, self.viewport_w, self.viewport_h, sig);
         let max_s = self.masonry.max_scroll_y();
-        if !self.scroll_y.is_finite() {
-            self.scroll_y = 0.0;
+        self.library_scroll_y = if self.library_scroll_y.is_finite() {
+            self.library_scroll_y.clamp(0.0, max_s)
         } else {
-            self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+            0.0
+        };
+        if self.view == GuiView::Library {
+            self.scroll_y = if self.scroll_y.is_finite() {
+                self.scroll_y.clamp(0.0, max_s)
+            } else {
+                0.0
+            };
         }
     }
 
@@ -663,14 +996,18 @@ impl GuiState {
                         return false;
                     }
                 }
-                if !self.kind_filter.matches(it.kind) {
-                    return false;
-                }
-                if !self.res_filter.matches(it.width, it.height) {
-                    return false;
-                }
-                if !self.aspect_filter.matches(it.width, it.height) {
-                    return false;
+                let is_procedural_shader =
+                    it.kind == ItemKind::Shader || it.source == ItemSource::BuiltinShader;
+                if !(self.filter == FilterTab::Shaders && is_procedural_shader) {
+                    if !self.kind_filter.matches(it.kind) {
+                        return false;
+                    }
+                    if !self.res_filter.matches(it.width, it.height) {
+                        return false;
+                    }
+                    if !self.aspect_filter.matches(it.width, it.height) {
+                        return false;
+                    }
                 }
                 let Some(query) = &parsed else {
                     return true;

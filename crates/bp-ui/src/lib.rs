@@ -5,6 +5,7 @@ pub mod clay;
 pub mod ffi;
 pub mod motion;
 pub mod state;
+pub mod text_fit;
 pub mod theme;
 pub mod views;
 pub mod virtual_grid;
@@ -12,19 +13,18 @@ pub mod virtual_grid;
 /// Alias matching `ADR-0006` naming (`gui_motion`).
 pub use motion as gui_motion;
 
-use std::cell::Cell;
-#[cfg(bp_ui_has_presenter)]
-use std::ffi::CString;
 use std::marker::PhantomData;
 #[cfg(bp_ui_has_presenter)]
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use clay::{HitAction, HitRegion, UiBuilder};
 pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
-    ActiveDrag, FilterTab, FitMode, FxMode, FxPalette, GuiState, GuiView, LibraryItem, MonitorSpec,
+    studio_fx_from_u8, ActiveDrag, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
+    GuiView, LibraryItem, MonitorSpec, StudioFxId, ALL_FX_CATEGORIES, ALL_STUDIO_FX,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -43,7 +43,7 @@ pub const BP_UI_ERR_ARENA_BUSY: i32 = -8;
 pub struct UiContext {
     arena_used: u32,
     arena_cap: u32,
-    _not_sync: PhantomData<Cell<()>>,
+    _not_send_sync: PhantomData<Rc<()>>,
 }
 
 impl UiContext {
@@ -65,7 +65,7 @@ impl UiContext {
         Ok(Self {
             arena_used,
             arena_cap,
-            _not_sync: PhantomData,
+            _not_send_sync: PhantomData,
         })
     }
 
@@ -102,6 +102,7 @@ impl UiContext {
 
 impl Drop for UiContext {
     fn drop(&mut self) {
+        unsafe { ffi::bp_ui_clay_abort_frame() };
         CLAY_CONTEXT_ACTIVE.store(false, Ordering::Release);
     }
 }
@@ -179,8 +180,9 @@ impl Presenter {
         }
     }
 
+    #[cfg(bp_ui_has_presenter)]
     pub fn new_window(width_pt: u32, height_pt: u32, title: &str) -> Result<Self, &'static str> {
-        let ctitle = CString::new(title).map_err(|_| "title contains NUL byte")?;
+        let ctitle = std::ffi::CString::new(title).map_err(|_| "title contains NUL byte")?;
         let raw = unsafe { ffi::bp_ui_presenter_create_window(width_pt, height_pt, ctitle.as_ptr()) };
         if raw.is_null() {
             Err("bp_ui_presenter_create_window returned NULL")
@@ -307,7 +309,7 @@ impl Presenter {
     }
 
     pub fn set_title(&mut self, title: &str) -> Result<(), i32> {
-        let ctitle = CString::new(title).map_err(|_| -1)?;
+        let ctitle = std::ffi::CString::new(title).map_err(|_| -1)?;
         unsafe { ffi::bp_ui_presenter_set_title(self.raw, ctitle.as_ptr()) };
         Ok(())
     }
@@ -320,7 +322,13 @@ impl Presenter {
         scale: f32,
         out_path: &Path,
     ) -> Result<(), i32> {
-        let cpath = CString::new(out_path.to_str().ok_or(-1)?).map_err(|_| -1)?;
+        #[cfg(unix)]
+        let cpath = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(out_path.as_os_str().as_bytes()).map_err(|_| -1)?
+        };
+        #[cfg(not(unix))]
+        let cpath = std::ffi::CString::new(out_path.to_str().ok_or(-1)?).map_err(|_| -1)?;
         let rc = unsafe {
             ffi::bp_ui_presenter_render_headless_png(
                 self.raw,
@@ -418,16 +426,235 @@ mod tests {
         for &t in &ALL_THEMES {
             assert_eq!(ThemeId::from_id(t.as_id()), t);
             let p = theme_palette(t);
-            assert!(p.glass_fill.a <= 0.76, "{} alpha too opaque: {}", t.as_id(), p.glass_fill.a);
+            assert!(p.glass_fill.a <= 0.76, "{} base alpha too opaque: {}", t.as_id(), p.glass_fill.a);
             assert!(wcag_contrast_ratio(p.ink, p.ground) >= 7.0);
             assert!(wcag_contrast_ratio(p.ink, composite_over(p.glass_fill, p.ground)) >= 7.0);
             let acc_ratio = wcag_contrast_ratio(p.accent_ink, p.accent);
             assert!(acc_ratio >= 4.5, "{} accent_ink/accent ratio too low: {:.2}", t.as_id(), acc_ratio);
-            for &luma in &[0.05f32, 0.50, 0.95] {
-                let (rp, _) = resolve_theme_palette(t, false, luma, t.is_dark());
-                assert!(rp.glass_fill.a <= 0.76, "resolved glass collapsed into cardboard");
+            for auto_adapt in [false, true] {
+                for &luma in &[0.0f32, 0.05, 0.50, 0.95, 1.0] {
+                    let (rp, _) = resolve_theme_palette(t, auto_adapt, luma, t.is_dark());
+                    assert!(rp.glass_fill.a <= 0.98 + 1e-4, "glass exceeded DESIGN.md 0.98 cap");
+                    let bg_s = if luma <= 0.003_130_8 {
+                        luma * 12.92
+                    } else {
+                        1.055 * luma.powf(1.0 / 2.4) - 0.055
+                    };
+                    let wp_bg = BpUiColor::rgba(bg_s, bg_s, bg_s, 1.0);
+                    let comp_wp = composite_over(rp.glass_fill, wp_bg);
+                    let comp_gnd = composite_over(rp.glass_fill, rp.ground);
+                    assert!(
+                        wcag_contrast_ratio(rp.ink, comp_wp) >= 6.95,
+                        "{} (auto={auto_adapt}, luma={luma}) ink/wp ratio too low",
+                        t.as_id()
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.muted, comp_wp) >= 4.45,
+                        "{} (auto={auto_adapt}, luma={luma}) muted/wp ratio too low",
+                        t.as_id()
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.accent_text, comp_wp) >= 4.45,
+                        "{} (auto={auto_adapt}, luma={luma}) accent_text/wp ratio too low",
+                        t.as_id()
+                    );
+                    assert!(wcag_contrast_ratio(rp.accent_text, comp_gnd) >= 4.45);
+                }
             }
         }
+    }
+
+    #[test]
+    fn studio_swiss_index_never_panics_after_library_scroll() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.scroll_y = s.masonry.max_scroll_y();
+        s.selected_idx = s.items.len() - 2;
+        s.selected_asset_id = s.items.get(s.selected_idx).map(|i| i.id);
+        s.set_view(GuiView::Studio);
+        assert_eq!(s.scroll_y, 0.0, "Studio must use separate scroll_y from Library");
+        assert!(s.library_scroll_y > 0.0, "Library scroll_y must be preserved");
+        for idx in (s.items.len().saturating_sub(5))..s.items.len() {
+            for &sy in &[0.0f32, 330.0, 1e9, f32::MAX, f32::INFINITY, f32::NAN] {
+                s.selected_idx = idx;
+                s.selected_asset_id = s.items.get(idx).map(|i| i.id);
+                s.scroll_y = sy;
+                let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+                assert!(frame.cmd_count() > 10);
+            }
+        }
+        s.set_view(GuiView::Library);
+        assert!(s.scroll_y > 0.0, "Returning to Library restores library_scroll_y");
+    }
+
+    #[test]
+    fn abort_frame_resets_clay_after_panic_unwind() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let res = std::panic::catch_unwind(|| {
+            let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+            unsafe {
+                ffi::bp_ui_clay_begin();
+            }
+            let _ = &mut ui;
+            panic!("simulated mid-frame panic");
+        });
+        assert!(res.is_err());
+        let mut ui2 = UiContext::init(1280.0, 760.0).expect("re-init after panic must succeed");
+        let s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let (frame, _) = ui2.build_frame(&s, 1.0 / 60.0);
+        assert!(frame.cmd_count() > 10);
+    }
+
+    #[test]
+    fn clay_element_saturation_never_corrupts_or_crashes() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        unsafe {
+            ffi::bp_ui_clay_begin();
+            let desc = clay::elem_fixed(0, ffi::BP_DIR_COL, 10.0, 10.0);
+            for _ in 0..300 {
+                ffi::bp_ui_clay_open(&desc);
+            }
+            for _ in 0..300 {
+                ffi::bp_ui_clay_close();
+            }
+            let mut out = ffi::BpUiFrameOutput::empty();
+            ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+            assert!(out.cmd_count <= 2048);
+        }
+        let s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(frame.cmd_count() > 10);
+    }
+
+    #[test]
+    fn auto_adapt_luma_setter_selection_sync_and_split_sync() {
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::CeladonSage, true);
+        s.set_auto_adapt(true);
+        s.set_wallpaper_luma(0.90, 0.90);
+        assert!(!s.auto_adapt_dark);
+        s.set_wallpaper_luma(0.10, 0.10);
+        assert!(s.auto_adapt_dark);
+        assert!(s.motion.theme_fade.current().is_dark);
+
+        s.set_split_pos(0.80, true);
+        assert!((s.split_pos - 0.80).abs() < 1e-4);
+        assert!((s.motion.split_pos.value - 0.80).abs() < 1e-4);
+
+        // Simulate Wallhaven refresh replacing selected AssetId with non-empty list.
+        let stale_id = 0xDEAD_BEEF_CAFE_0001;
+        s.selected_asset_id = Some(stale_id);
+        s.selected_idx = 3;
+        s.reconcile_selection();
+        assert_eq!(s.selected_asset_id, Some(s.items[3].id));
+    }
+
+    #[test]
+    fn single_hover_badge_hit_blockers_and_status_toast() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut lib = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        lib.selected_idx = 1;
+        lib.selected_asset_id = Some(lib.items[1].id);
+        lib.hovered_idx = Some(5);
+        lib.hovered_asset_id = Some(lib.items[5].id);
+        lib.filters_open = true;
+        lib.set_status("WALLHAVEN ERR: HTTP 429".to_string());
+        lib.sync_layout();
+        let (frame, hits) = ui.build_frame(&lib, 1.0 / 60.0);
+        let apply_badges = hits.iter().filter(|h| matches!(h.action, HitAction::ApplyAsset(_))).count();
+        assert_eq!(apply_badges, 1, "must render exactly ONE [APPLY|FX] badge on hovered card only");
+        let text_all = String::from_utf8_lossy(frame.text_bytes());
+        assert!(text_all.contains("HTTP 429"), "status toast must render error message");
+        // Verify floating Command Blade brand area blocks click-through to cards underneath.
+        let (bx, by, _) = views::cmd_blade_origin(1280.0);
+        let blade_hit = hits.iter().rev().find(|h| bx + 20.0 >= h.x && bx + 20.0 <= h.x + h.w && by + 20.0 >= h.y && by + 20.0 <= h.y + h.h);
+        assert!(blade_hit.is_some_and(|h| h.action.is_blocker()), "Command Blade must block click-through");
+    }
+
+    #[test]
+    fn studio_24fx_tabs_never_overlap_swiss_index_or_command_blade() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
+            for &cat in &state::ALL_FX_CATEGORIES {
+                let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+                s.viewport_w = vw;
+                s.viewport_h = vh;
+                s.post_crt = true;
+                s.post_chroma = true;
+                s.fx_mode = FxMode::Dither;
+                s.set_fx_category(cat);
+                let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+                let text_all = String::from_utf8_lossy(frame.text_bytes());
+                assert!(text_all.contains("STYLE") && text_all.contains("BLUR") && text_all.contains("OPTICS") && text_all.contains("ANALOG"));
+            }
+        }
+    }
+
+    #[test]
+    fn studio_fx_tabs_and_all_28_chips_emit_interactive_hit_actions() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // Verify descriptor indices stay 1:1 with `StudioFxId as u8`.
+        for (idx, desc) in ALL_STUDIO_FX.iter().enumerate() {
+            assert_eq!(desc.id as u8, idx as u8);
+            assert_eq!(studio_fx_from_u8(idx as u8), Some(desc.id));
+        }
+        assert_eq!(studio_fx_from_u8(255), None);
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.set_status("APPLY ERR: DEMO".to_string());
+        let (frame_style, hits_style) = ui.build_frame(&s, 1.0 / 60.0);
+
+        // Status toast click emits DismissStatus.
+        let toast_hit = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::DismissStatus)
+            .expect("status toast must emit DismissStatus");
+        assert!(toast_hit.w > 0.0 && toast_hit.h > 0.0);
+        s.dismiss_status();
+        assert!(s.status_dismissed);
+
+        // Clicking BLUR category tab emits SetFxCategory(1) and updates rendered chips.
+        let blur_tab = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::SetFxCategory(FxCategory::Blur as u8))
+            .expect("BLUR tab must emit SetFxCategory(1)");
+        let resolved_tab = hits_style
+            .iter()
+            .rev()
+            .find(|h| {
+                blur_tab.x + 4.0 >= h.x
+                    && blur_tab.x + 4.0 <= h.x + h.w
+                    && blur_tab.y + 4.0 >= h.y
+                    && blur_tab.y + 4.0 <= h.y + h.h
+            })
+            .expect("hit-test on BLUR tab");
+        assert_eq!(resolved_tab.action, HitAction::SetFxCategory(FxCategory::Blur as u8));
+
+        // Non-legacy STYLE chip (MatrixRain) emits SelectStudioFx.
+        let matrix_hit = hits_style
+            .iter()
+            .find(|h| h.action == HitAction::SelectStudioFx(StudioFxId::MatrixRain as u8))
+            .expect("MatrixRain chip must emit SelectStudioFx");
+        assert!(matrix_hit.w > 0.0);
+        assert!(String::from_utf8_lossy(frame_style.text_bytes()).contains("MATRIX"));
+        s.select_studio_fx(StudioFxId::MatrixRain);
+        assert_eq!(s.fx_state.selected_fx, StudioFxId::MatrixRain);
+        assert!(s.fx_state.matrix_rain);
+
+        // Switch to BLUR tab and verify Blur chips render and GaussianBlur updates state.
+        s.set_fx_category(FxCategory::Blur);
+        let (frame_blur, hits_blur) = ui.build_frame(&s, 1.0 / 60.0);
+        let text_blur = String::from_utf8_lossy(frame_blur.text_bytes());
+        assert!(text_blur.contains("GAUSS") && text_blur.contains("FROST") && text_blur.contains("RADIAL"));
+        assert!(hits_blur.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::GaussianBlur as u8)));
+        s.select_studio_fx(StudioFxId::GaussianBlur);
+        assert_eq!(s.fx_state.selected_fx, StudioFxId::GaussianBlur);
+        assert!(!s.fx_state.matrix_rain);
     }
 
     #[test]
@@ -441,6 +668,21 @@ mod tests {
         let black = vec![15u8; 64 * 64 * 4];
         assert!(sample_luma_8x8(&white, 64, 64) > 0.9);
         assert!(sample_luma_8x8(&black, 64, 64) < 0.1);
+        // Checkerboard aliasing regression (`A03-15`): must stay near 0.50, not 1.0.
+        let mut checker = vec![255u8; 16 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..16usize {
+                if (x + y) % 2 == 0 {
+                    let o = (y * 16 + x) * 4;
+                    checker[o] = 0;
+                    checker[o + 1] = 0;
+                    checker[o + 2] = 0;
+                }
+            }
+        }
+        let ck_luma = sample_luma_8x8(&checker, 16, 16);
+        assert!((0.40..=0.60).contains(&ck_luma), "checkerboard aliased: {ck_luma}");
+
         let (ink_l, _, _) = adaptive_index_ink(0.82);
         let (ink_d, _, _) = adaptive_index_ink(0.18);
         assert!(ink_l.r < 0.2 && ink_d.r > 0.9);
@@ -653,7 +895,12 @@ fragment float4 shader_fs(float4 p [[position]]) {
         sp.set_target(100.0, false);
         sp.set_target(f32::NAN, false);
         assert_eq!(sp.target, 100.0);
-        assert!(!sp.step(0.0, false));
+        assert!(sp.step(0.0, false), "dt=0 while unsettled must keep animating");
+        let mut sp_nan = Spring::new(f32::NAN, 680.0, 52.0);
+        assert!(sp_nan.value.is_finite());
+        sp_nan.value = f32::NAN;
+        assert!(!sp_nan.step(1.0 / 60.0, false));
+        assert!(sp_nan.value.is_finite());
         let mut s_ipc = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, false);
         s_ipc.motion.step(f32::NAN, true);
         assert!(s_ipc.motion.ipc_phase.is_finite());

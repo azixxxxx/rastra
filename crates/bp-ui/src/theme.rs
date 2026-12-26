@@ -58,6 +58,7 @@ pub struct ThemePalette {
     pub muted: BpUiColor,
     pub accent: BpUiColor,
     pub accent_ink: BpUiColor,
+    pub accent_text: BpUiColor,
     pub swatch_0: BpUiColor,
     pub swatch_1: BpUiColor,
     pub swatch_2: BpUiColor,
@@ -79,9 +80,10 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             glass_fill: BpUiColor::srgb(52, 58, 67, 0.62),
             hairline: BpUiColor::srgb(106, 114, 126, 0.52),
             ink: BpUiColor::srgb(234, 236, 239, 1.0),
-            muted: BpUiColor::srgb(154, 163, 176, 1.0),
+            muted: BpUiColor::srgb(164, 173, 186, 1.0),
             accent: BpUiColor::srgb(198, 76, 48, 1.0),
             accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
+            accent_text: BpUiColor::srgb(242, 138, 112, 1.0),
             swatch_0: BpUiColor::srgb(38, 42, 48, 1.0),
             swatch_1: BpUiColor::srgb(68, 76, 88, 1.0),
             swatch_2: BpUiColor::srgb(217, 95, 67, 1.0),
@@ -103,6 +105,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             muted: BpUiColor::srgb(90, 98, 106, 1.0),
             accent: BpUiColor::srgb(200, 56, 32, 1.0),
             accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
+            accent_text: BpUiColor::srgb(176, 44, 24, 1.0),
             swatch_0: BpUiColor::srgb(236, 238, 240, 1.0),
             swatch_1: BpUiColor::srgb(207, 213, 218, 1.0),
             swatch_2: BpUiColor::srgb(224, 74, 47, 1.0),
@@ -124,6 +127,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             muted: BpUiColor::srgb(104, 96, 86, 1.0),
             accent: BpUiColor::srgb(174, 80, 24, 1.0),
             accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
+            accent_text: BpUiColor::srgb(148, 64, 16, 1.0),
             swatch_0: BpUiColor::srgb(232, 227, 218, 1.0),
             swatch_1: BpUiColor::srgb(190, 174, 148, 1.0),
             swatch_2: BpUiColor::srgb(200, 100, 40, 1.0),
@@ -145,6 +149,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             muted: BpUiColor::srgb(78, 96, 116, 1.0),
             accent: BpUiColor::srgb(38, 83, 184, 1.0),
             accent_ink: BpUiColor::srgb(245, 248, 252, 1.0),
+            accent_text: BpUiColor::srgb(28, 66, 156, 1.0),
             swatch_0: BpUiColor::srgb(221, 228, 236, 1.0),
             swatch_1: BpUiColor::srgb(160, 179, 204, 1.0),
             swatch_2: BpUiColor::srgb(38, 83, 184, 1.0),
@@ -166,6 +171,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             muted: BpUiColor::srgb(84, 98, 88, 1.0),
             accent: BpUiColor::srgb(184, 162, 54, 1.0),
             accent_ink: BpUiColor::srgb(24, 32, 27, 1.0),
+            accent_text: BpUiColor::srgb(104, 90, 20, 1.0),
             swatch_0: BpUiColor::srgb(168, 184, 170, 1.0),
             swatch_1: BpUiColor::srgb(206, 214, 200, 1.0),
             swatch_2: BpUiColor::srgb(184, 162, 54, 1.0),
@@ -199,6 +205,7 @@ pub fn lerp_palette(from: &ThemePalette, to: &ThemePalette, t: f32) -> ThemePale
         muted: from.muted.lerp(to.muted, u),
         accent: from.accent.lerp(to.accent, u),
         accent_ink: from.accent_ink.lerp(to.accent_ink, u),
+        accent_text: from.accent_text.lerp(to.accent_text, u),
         swatch_0: from.swatch_0.lerp(to.swatch_0, u),
         swatch_1: from.swatch_1.lerp(to.swatch_1, u),
         swatch_2: from.swatch_2.lerp(to.swatch_2, u),
@@ -210,29 +217,50 @@ pub fn lerp_palette(from: &ThemePalette, to: &ThemePalette, t: f32) -> ThemePale
     }
 }
 
-/// Sample an 8x8 downsampled Rec.709 perceptual luminance over the full buffer or a sub-rect.
+/// Sample an 8x8 downsampled linear Rec.709 luminance over the full buffer or a sub-rect.
+/// Averages multiple pixels per cell to prevent aliasing on halftone/dither/checkerboard art.
 pub fn sample_luma_region(rgba: &[u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32) -> f32 {
-    if w == 0 || h == 0 || rw == 0 || rh == 0 {
+    if w == 0 || h == 0 || rw == 0 || rh == 0 || x0 >= w || y0 >= h {
         return 0.25;
     }
-    let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let Some(needed) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
+        return 0.25;
+    };
     if rgba.len() < needed {
         return 0.25;
     }
-    let nx = rw.min(8);
-    let ny = rh.min(8);
+    let x_end = (x0 as u64).saturating_add(rw as u64).min(w as u64);
+    let y_end = (y0 as u64).saturating_add(rh as u64).min(h as u64);
+    let eff_w = x_end.saturating_sub(x0 as u64);
+    let eff_h = y_end.saturating_sub(y0 as u64);
+    if eff_w == 0 || eff_h == 0 {
+        return 0.25;
+    }
+    let nx = eff_w.min(16);
+    let ny = eff_h.min(16);
     let mut sum = 0.0f32;
-    let mut count = 0u32;
+    let mut count = 0u64;
     for gy in 0..ny {
-        let cy = (y0 + (gy * rh + rh / 2) / ny).min(h - 1);
+        let cy0 = y0 as u64 + (gy * eff_h) / ny;
+        let cy1 = (y0 as u64 + ((gy + 1) * eff_h) / ny).max(cy0 + 1).min(y_end);
         for gx in 0..nx {
-            let cx = (x0 + (gx * rw + rw / 2) / nx).min(w - 1);
-            let off = ((cy * w + cx) * 4) as usize;
-            let r = rgba[off] as f32 / 255.0;
-            let g = rgba[off + 1] as f32 / 255.0;
-            let b = rgba[off + 2] as f32 / 255.0;
-            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            count += 1;
+            let cx0 = x0 as u64 + (gx * eff_w) / nx;
+            let cx1 = (x0 as u64 + ((gx + 1) * eff_w) / nx).max(cx0 + 1).min(x_end);
+            // Stratified up to 2x2 taps per cell to avoid single-pixel aliasing while staying fast.
+            let ys = if cy1 - cy0 > 1 { [cy0, cy1 - 1] } else { [cy0, cy0] };
+            let xs = if cx1 - cx0 > 1 { [cx0, cx1 - 1] } else { [cx0, cx0] };
+            let yn = if cy1 - cy0 > 1 { 2 } else { 1 };
+            let xn = if cx1 - cx0 > 1 { 2 } else { 1 };
+            for &cy in &ys[..yn] {
+                for &cx in &xs[..xn] {
+                    let off = ((cy * w as u64 + cx) * 4) as usize;
+                    let r = srgb_channel_to_linear(rgba[off] as f32 / 255.0);
+                    let g = srgb_channel_to_linear(rgba[off + 1] as f32 / 255.0);
+                    let b = srgb_channel_to_linear(rgba[off + 2] as f32 / 255.0);
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    count += 1;
+                }
+            }
         }
     }
     if count == 0 { 0.25 } else { (sum / count as f32).clamp(0.0, 1.0) }
@@ -314,8 +342,38 @@ pub fn wcag_contrast_ratio(fg: BpUiColor, bg: BpUiColor) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Resolve active theme enforcing real translucent morning-dew glass (`glass_fill.a <= 0.76`)
-/// and optional `AUTO ADAPT TO WALLPAPER` hysteresis (`0.48 / 0.56`).
+fn linear_to_srgb_channel(l: f32) -> f32 {
+    let x = l.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn ensure_contrast_color(fg: BpUiColor, bg: BpUiColor, min_ratio: f32, prefer_light: bool) -> BpUiColor {
+    if wcag_contrast_ratio(fg, bg) >= min_ratio {
+        return fg.with_alpha(1.0);
+    }
+    let target = if prefer_light {
+        BpUiColor::rgba(1.0, 1.0, 1.0, 1.0)
+    } else {
+        BpUiColor::rgba(0.0, 0.0, 0.0, 1.0)
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5;
+        let cand = fg.lerp(target, mid).with_alpha(1.0);
+        if wcag_contrast_ratio(cand, bg) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    fg.lerp(target, hi).with_alpha(1.0)
+}
+
+/// Resolve active theme enforcing translucent morning-dew glass (`0.60..=0.76` normally,
+/// stepping up to `0.98` only when extreme opposite-polarity wallpapers require `>= 7:1` ink
+/// and `>= 4.5:1` muted contrast per `docs/DESIGN.md:44`), plus `AUTO ADAPT TO WALLPAPER`
+/// hysteresis (`0.48 / 0.56`).
 pub fn resolve_theme_palette(
     selected: ThemeId,
     auto_adapt: bool,
@@ -332,7 +390,7 @@ pub fn resolve_theme_palette(
         if next_dark {
             if !selected.is_dark() {
                 let sp = theme_palette(selected);
-                preserve_accent = Some((sp.accent, sp.accent_ink));
+                preserve_accent = Some((sp.accent, sp.accent_ink, sp.accent_text));
             }
             effective_id = ThemeId::TwilightSlate;
         } else if selected.is_dark() {
@@ -343,9 +401,10 @@ pub fn resolve_theme_palette(
     }
 
     let mut pal = theme_palette(effective_id);
-    if let Some((acc, acc_ink)) = preserve_accent {
+    if let Some((acc, acc_ink, acc_txt)) = preserve_accent {
         pal.accent = acc;
         pal.accent_ink = acc_ink;
+        pal.accent_text = acc_txt;
     }
 
     let opposing = if pal.is_dark {
@@ -353,9 +412,41 @@ pub fn resolve_theme_palette(
     } else {
         ((0.65 - luma) / 0.65).clamp(0.0, 1.0)
     };
-    // Hard ceiling 0.76 so floating morning-dew slabs NEVER collapse into opaque cardboard.
-    let tuned_alpha = (pal.glass_fill.a + opposing * 0.12).clamp(0.60, 0.76);
+    let mut tuned_alpha = (pal.glass_fill.a + opposing * 0.12).clamp(0.60, 0.76);
+    let bg_s = linear_to_srgb_channel(luma);
+    let wp_bg = BpUiColor::rgba(bg_s, bg_s, bg_s, 1.0);
+    // Check both the theme ground and the actual wallpaper luminance backdrop.
+    let meets_wcag = |a: f32| -> bool {
+        let g = pal.glass_fill.with_alpha(a);
+        let c_wp = composite_over(g, wp_bg);
+        let c_gnd = composite_over(g, pal.ground);
+        wcag_contrast_ratio(pal.ink, c_wp) >= 7.0
+            && wcag_contrast_ratio(pal.muted, c_wp) >= 4.5
+            && wcag_contrast_ratio(pal.ink, c_gnd) >= 7.0
+            && wcag_contrast_ratio(pal.muted, c_gnd) >= 4.5
+    };
+    if !meets_wcag(tuned_alpha) {
+        let mut lo = tuned_alpha;
+        let mut hi = 0.98f32;
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5;
+            if meets_wcag(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        tuned_alpha = hi.min(0.98);
+    }
     pal.glass_fill = pal.glass_fill.with_alpha(tuned_alpha);
+    let host_wp = composite_over(pal.glass_fill, wp_bg);
+    let host_gnd = composite_over(pal.glass_fill, pal.ground);
+    pal.ink = ensure_contrast_color(pal.ink, host_wp, 7.0, pal.is_dark);
+    pal.ink = ensure_contrast_color(pal.ink, host_gnd, 7.0, pal.is_dark);
+    pal.muted = ensure_contrast_color(pal.muted, host_wp, 4.5, pal.is_dark);
+    pal.muted = ensure_contrast_color(pal.muted, host_gnd, 4.5, pal.is_dark);
+    pal.accent_text = ensure_contrast_color(pal.accent_text, host_wp, 4.5, pal.is_dark);
+    pal.accent_text = ensure_contrast_color(pal.accent_text, host_gnd, 4.5, pal.is_dark);
     pal.rim_alpha = (pal.rim_alpha + opposing * 0.10).clamp(0.20, 0.48);
     (pal, next_dark)
 }

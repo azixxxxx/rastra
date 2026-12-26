@@ -1622,10 +1622,13 @@ pub fn run_gui(
                 }
                 BP_EV_SCROLL => {
                     let raw = (state.scroll_y - ev.dy * 24.0).max(0.0);
-                    state.scroll_y = if state.view == GuiView::Library {
-                        raw.min(state.masonry.max_scroll_y())
-                    } else {
-                        raw
+                    state.scroll_y = match state.view {
+                        GuiView::Library => raw.min(state.masonry.max_scroll_y()),
+                        GuiView::Studio => {
+                            let max_studio = state.items.len().saturating_sub(5) as f32 * 30.0;
+                            raw.min(max_studio)
+                        }
+                        GuiView::Displays => 0.0,
                     };
                     if last_cursor.is_some() {
                         scroll_hover_dirty = true;
@@ -1846,6 +1849,20 @@ pub fn run_gui(
                                     4 => FxMode::Quantize,
                                     _ => FxMode::Clean,
                                 };
+                            }
+                            HitAction::SetFxCategory(cat) => {
+                                if let Some(c) = bp_ui::FxCategory::from_u8(cat) {
+                                    state.set_fx_category(c);
+                                }
+                            }
+                            HitAction::SelectStudioFx(id) => {
+                                if let Some(fx_id) = bp_ui::studio_fx_from_u8(id) {
+                                    fx_touched = true;
+                                    state.select_studio_fx(fx_id);
+                                }
+                            }
+                            HitAction::DismissStatus => {
+                                state.dismiss_status();
                             }
                             HitAction::SetFxPalette(pi) => {
                                 if let Some(&p) = ALL_FX_PALETTES.get(pi as usize) {

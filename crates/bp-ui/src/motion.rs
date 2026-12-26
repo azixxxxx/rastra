@@ -32,21 +32,24 @@ pub struct Spring {
 }
 
 impl Spring {
-    pub const fn new(initial: f32, stiffness: f32, damping: f32) -> Self {
+    pub fn new(initial: f32, stiffness: f32, damping: f32) -> Self {
+        let init = if initial.is_finite() { initial } else { 0.0 };
+        let k = if stiffness.is_finite() { stiffness.max(0.0) } else { SNAP_FAST_K };
+        let c = if damping.is_finite() { damping.max(0.0) } else { SNAP_FAST_C };
         Self {
-            value: initial,
+            value: init,
             velocity: 0.0,
-            target: initial,
-            stiffness,
-            damping,
+            target: init,
+            stiffness: k,
+            damping: c,
         }
     }
 
-    pub const fn snap_fast(initial: f32) -> Self {
+    pub fn snap_fast(initial: f32) -> Self {
         Self::new(initial, SNAP_FAST_K, SNAP_FAST_C)
     }
 
-    pub const fn tactile_morph(initial: f32) -> Self {
+    pub fn tactile_morph(initial: f32) -> Self {
         Self::new(initial, TACTILE_MORPH_K, TACTILE_MORPH_C)
     }
 
@@ -63,6 +66,14 @@ impl Spring {
 
     /// Advance with clamped sub-stepping for unconditionally stable 60Hz/120Hz/ProMotion playback.
     pub fn step(&mut self, dt_sec: f32, reduced_motion: bool) -> bool {
+        if !self.target.is_finite() {
+            self.target = 0.0;
+        }
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
         if reduced_motion || !dt_sec.is_finite() {
             let changed = (self.value - self.target).abs() > 1e-4;
             self.value = self.target;
@@ -71,7 +82,7 @@ impl Spring {
         }
         let dt_total = dt_sec.clamp(0.0, 1.0 / 30.0);
         if dt_total == 0.0 {
-            return false;
+            return !self.is_settled();
         }
         let substeps = ((dt_total / (1.0 / 240.0)).ceil() as u32).clamp(1, 8);
         let h = dt_total / substeps as f32;
@@ -120,7 +131,12 @@ impl ThemeCrossfade {
     }
 
     pub fn transition_to(&mut self, next: ThemePalette, reduced_motion: bool) {
-        if self.to.id == next.id && self.to.is_dark == next.is_dark {
+        let same_colors = self.to.id == next.id
+            && self.to.is_dark == next.is_dark
+            && self.to.accent == next.accent
+            && self.to.glass_fill == next.glass_fill
+            && self.to.ground == next.ground;
+        if same_colors {
             self.to = next;
             if reduced_motion || self.elapsed >= self.duration {
                 self.from = next;
@@ -196,7 +212,14 @@ pub struct DetentTracker {
 }
 
 impl DetentTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn snap_scale(&mut self, raw: f32, shift: bool, mut on_haptic: impl FnMut()) -> f32 {
+        if !raw.is_finite() {
+            return DETENT_SCALE;
+        }
         let (v, tick) = apply_magnetic_detent(raw.clamp(0.25, 2.0), self.in_scale, DETENT_SCALE, 0.045, shift);
         self.in_scale = !shift && (v - DETENT_SCALE).abs() <= 1e-4;
         if tick { on_haptic(); }
@@ -204,6 +227,9 @@ impl DetentTracker {
     }
 
     pub fn snap_speed(&mut self, raw: f32, shift: bool, mut on_haptic: impl FnMut()) -> f32 {
+        if !raw.is_finite() {
+            return DETENT_SPEED;
+        }
         let (v, tick) = apply_magnetic_detent(raw.clamp(0.25, 2.5), self.in_speed, DETENT_SPEED, 0.06, shift);
         self.in_speed = !shift && (v - DETENT_SPEED).abs() <= 1e-4;
         if tick { on_haptic(); }
@@ -211,6 +237,9 @@ impl DetentTracker {
     }
 
     pub fn snap_density(&mut self, raw: f32, shift: bool, mut on_haptic: impl FnMut()) -> f32 {
+        if !raw.is_finite() {
+            return DETENT_DENSITY;
+        }
         let (v, tick) = apply_magnetic_detent(raw.clamp(16.0, 128.0), self.in_density, DETENT_DENSITY, 2.8, shift);
         self.in_density = !shift && (v - DETENT_DENSITY).abs() <= 1e-3;
         if tick { on_haptic(); }
@@ -218,6 +247,9 @@ impl DetentTracker {
     }
 
     pub fn snap_split(&mut self, raw: f32, shift: bool, mut on_haptic: impl FnMut()) -> f32 {
+        if !raw.is_finite() {
+            return DETENT_SPLIT;
+        }
         let (v, tick) = apply_magnetic_detent(raw.clamp(0.0, 1.0), self.in_split, DETENT_SPLIT, 0.025, shift);
         self.in_split = !shift && (v - DETENT_SPLIT).abs() <= 1e-4;
         if tick { on_haptic(); }

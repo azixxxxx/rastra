@@ -90,10 +90,35 @@ fn validate_https_target(t: &str) -> Result<String, String> {
         return Err("https web target is missing a host".to_string());
     }
     let authority = &t[8..end];
-    let host = authority
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err("invalid IPv6 authority in https web target".to_string());
+        };
+        if ipv6.is_empty() {
+            return Err("https web target is missing a host".to_string());
+        }
+        if let Some(port_s) = tail.strip_prefix(':') {
+            let port: u16 = port_s
+                .parse()
+                .map_err(|_| "invalid port in https web target".to_string())?;
+            if port == 0 {
+                return Err("invalid port in https web target".to_string());
+            }
+        } else if !tail.is_empty() {
+            return Err("invalid authority in https web target".to_string());
+        }
+        ipv6
+    } else if let Some((h, port_s)) = authority.split_once(':') {
+        let port: u16 = port_s
+            .parse()
+            .map_err(|_| "invalid port in https web target".to_string())?;
+        if port == 0 || port_s.contains(':') {
+            return Err("invalid port in https web target".to_string());
+        }
+        h
+    } else {
+        authority
+    };
     if host.is_empty() {
         return Err("https web target is missing a host".to_string());
     }
@@ -164,7 +189,7 @@ pub fn validate_web_target(target: &str) -> Result<String, String> {
     if low.starts_with("http://") {
         return validate_local_http_target(t);
     }
-    if low.starts_with("//") || low.starts_with('\\') {
+    if low.starts_with("//") || low.starts_with("/\\") || low.starts_with('\\') {
         return Err(
             "protocol-relative, UNC, or rooted-backslash web target rejected".to_string(),
         );
@@ -173,8 +198,15 @@ pub fn validate_web_target(target: &str) -> Result<String, String> {
         if t.contains("://") {
             return Err("scheme-like local web target rejected".to_string());
         }
-        if t.contains(':') && !is_windows_drive_path(t) {
+        if is_windows_drive_path(t) {
+            if t[2..].contains(':') {
+                return Err("alternate data stream rejected in local web target".to_string());
+            }
+        } else if t.contains(':') {
             return Err("scheme-like local web target rejected".to_string());
+        }
+        if t.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err("path traversal rejected in local web target".to_string());
         }
         return Ok(t.to_string());
     }
@@ -328,6 +360,11 @@ mod tests {
         assert!(validate_web_target("file:index.html").is_err());
         assert!(validate_web_target("https://example.com:8443").is_ok());
         assert!(validate_web_target("https://:8443/a").is_err());
+        assert!(validate_web_target("/\\evil.com/wallpaper.html").is_err());
+        assert!(validate_web_target("https://example.com:abc/").is_err());
+        assert!(validate_web_target("https://example.com:99999/").is_err());
+        assert!(validate_web_target("../../secret.html").is_err());
+        assert!(validate_web_target("C:\\wallpapers\\index.html:evil.html").is_err());
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub const BP_ERR_INTEGRITY: BpErr = -14;
 
 /// Maximum NDJSON IPC wire frame payload (1 MiB excluding trailing `\n`).
 pub const BP_IPC_MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum pixel allocation budget matching `BP_HOST_MAX_ALLOC_BYTES` in `host/native/bp_host.h`.
+pub const BP_HOST_MAX_ALLOC_BYTES: usize = 64 * 1024 * 1024;
 
 /// C-ABI monitor descriptor matching `struct BpMonitorInfo` in `host/native/bp_host.h`.
 #[repr(C)]
@@ -313,16 +315,94 @@ pub const fn bp_err_code_str(err: BpErr) -> &'static str {
         BP_ERR_TOO_LARGE => "BP_ERR_TOO_LARGE",
         BP_ERR_TIMEOUT => "BP_ERR_TIMEOUT",
         BP_ERR_INTEGRITY => "BP_ERR_INTEGRITY",
-        _ => "BP_ERR_INTERNAL",
+        BP_ERR_INTERNAL => "BP_ERR_INTERNAL",
+        _ => "BP_ERR_UNKNOWN",
     }
 }
 
-fn decode_fixed_cstr(buf: &[u8; 128]) -> String {
+fn decode_fixed_cstr(buf: &[u8; 128], fallback: &str) -> String {
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     if len == 0 {
-        return "Display".to_string();
+        return fallback.to_string();
     }
     String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+/// Validate output buffer capacity for `bp_host_current_exe_path` (`A15 P0-2`).
+/// Rejects `cap < 2` (Windows `WideCharToMultiByte` enters size-query mode at `cap - 1 == 0`)
+/// and `cap > i32::MAX` (prevents signed `int` truncation across C ABI).
+pub fn validate_path_buf_cap(cap: usize) -> Result<usize, BpErr> {
+    if cap < 2 || cap > i32::MAX as usize {
+        return Err(BP_ERR_INVALID_ARG);
+    }
+    Ok(cap)
+}
+
+/// Wrapper that zeroizes sensitive header bytes on drop (`A15 P2-3`).
+struct SecretCString(Vec<u8>);
+
+impl SecretCString {
+    fn new(s: &str) -> Result<Self, BpErr> {
+        let cs = CString::new(s).map_err(|_| BP_ERR_INVALID_ARG)?;
+        Ok(Self(cs.into_bytes_with_nul()))
+    }
+
+    fn as_ptr(&self) -> *const c_char {
+        self.0.as_ptr().cast::<c_char>()
+    }
+}
+
+impl Drop for SecretCString {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Marshal HTTP headers without moving any `CString` after taking `.as_ptr()` (`A15 P0-1`).
+/// Fixes Stacked Borrows / LLVM `noalias` UB in `LiveHost::http_download_ex`.
+fn with_marshaled_headers<R>(
+    headers: &[HttpHeader],
+    f: impl FnOnce(*const BpHttpHeaderFfi, u32) -> R,
+) -> Result<R, BpErr> {
+    let mut c_headers: Vec<(CString, SecretCString)> = Vec::with_capacity(headers.len());
+    for header in headers {
+        let name = CString::new(header.name.as_str()).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let value = SecretCString::new(header.value.as_str())?;
+        c_headers.push((name, value));
+    }
+    // `c_headers` is completely populated and never moved or mutated after this point.
+    let raw_headers: Vec<BpHttpHeaderFfi> = c_headers
+        .iter()
+        .map(|(name, value)| BpHttpHeaderFfi {
+            name: name.as_ptr(),
+            value: value.as_ptr(),
+        })
+        .collect();
+    let ptr = if raw_headers.is_empty() {
+        std::ptr::null()
+    } else {
+        raw_headers.as_ptr()
+    };
+    let out = f(ptr, raw_headers.len() as u32);
+    drop(raw_headers);
+    drop(c_headers);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct HostAllocGuard(*mut u8);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for HostAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { bp_host_free(self.0.cast::<c_void>()) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -509,7 +589,7 @@ pub struct RunShaderOpts<'a> {
 }
 
 /// Parameters for `WallpaperHost::run_web`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RunWebOpts<'a> {
     pub url_or_path: &'a str,
     pub props_json: &'a str,
@@ -517,6 +597,19 @@ pub struct RunWebOpts<'a> {
     pub pause_fs: bool,
     pub pause_bat: bool,
     pub duration_sec: i32,
+}
+
+impl std::fmt::Debug for RunWebOpts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunWebOpts")
+            .field("url_or_path", &"<redacted>")
+            .field("props_json_len", &self.props_json.len())
+            .field("monitor_idx", &self.monitor_idx)
+            .field("pause_fs", &self.pause_fs)
+            .field("pause_bat", &self.pause_bat)
+            .field("duration_sec", &self.duration_sec)
+            .finish()
+    }
 }
 
 /// Parameters for `WallpaperHost::render_image_fx_png`.
@@ -693,8 +786,8 @@ impl WallpaperHost for LiveHost {
                     height: raw.height,
                     scale_factor: raw.scale_milli as f32 / 1000.0,
                     is_primary: raw.is_primary != 0,
-                    name: decode_fixed_cstr(&raw.name),
-                    display_id: decode_fixed_cstr(&raw.display_id),
+                    name: decode_fixed_cstr(&raw.name, "Display"),
+                    display_id: decode_fixed_cstr(&raw.display_id, &format!("monitor-{}", raw.index)),
                 });
             }
         }
@@ -714,11 +807,11 @@ impl WallpaperHost for LiveHost {
     }
 
     fn current_exe_path(&self) -> String {
-        let mut buf = vec![0u8; 4096];
+        let cap = validate_path_buf_cap(4096).unwrap_or(4096);
+        let mut buf = vec![0u8; cap];
         let n = unsafe { bp_host_current_exe_path(buf.as_mut_ptr(), buf.len()) };
-        if n > 0 {
-            let len = (n as usize).min(buf.len());
-            return String::from_utf8_lossy(&buf[..len]).into_owned();
+        if n > 0 && (n as usize) < buf.len() {
+            return String::from_utf8_lossy(&buf[..n as usize]).into_owned();
         }
         std::env::current_exe()
             .ok()
@@ -956,6 +1049,9 @@ impl WallpaperHost for LiveHost {
         slot: u32,
         out_rgba: &mut [u8],
     ) -> Result<usize, BpErr> {
+        if shader_src.is_empty() || out_rgba.is_empty() {
+            return Err(BP_ERR_INVALID_ARG);
+        }
         let params_ptr = if params.is_empty() {
             std::ptr::null()
         } else {
@@ -977,7 +1073,14 @@ impl WallpaperHost for LiveHost {
                 &mut written,
             )
         };
-        if rc == BP_OK { Ok(written) } else { Err(rc) }
+        if rc == BP_OK {
+            if written > out_rgba.len() {
+                return Err(BP_ERR_INTERNAL);
+            }
+            Ok(written)
+        } else {
+            Err(rc)
+        }
     }
 
     fn preview_release(&self) {
@@ -1006,14 +1109,21 @@ impl WallpaperHost for LiveHost {
                 &mut h,
             )
         };
+        let _guard = HostAllocGuard(ptr);
         if rc != BP_OK || ptr.is_null() {
-            if !ptr.is_null() {
-                unsafe { bp_host_free(ptr.cast::<c_void>()) };
-            }
             return Err(if rc != BP_OK { rc } else { BP_ERR_IO });
         }
+        if w <= 0 || h <= 0 {
+            return Err(BP_ERR_INTERNAL);
+        }
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(BP_ERR_TOO_LARGE)?;
+        if len != expected || len > BP_HOST_MAX_ALLOC_BYTES {
+            return Err(BP_ERR_INTERNAL);
+        }
         let pixels = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { bp_host_free(ptr.cast::<c_void>()) };
         Ok((pixels, w, h))
     }
 
@@ -1060,17 +1170,6 @@ impl WallpaperHost for LiveHost {
         validate_http_headers(url, headers)?;
         let c_url = CString::new(url).map_err(|_| BP_ERR_INVALID_ARG)?;
         let c_dest = CString::new(dest_path).map_err(|_| BP_ERR_INVALID_ARG)?;
-        let mut raw_headers = Vec::with_capacity(headers.len());
-        let mut c_headers = Vec::with_capacity(headers.len());
-        for header in headers {
-            let name = CString::new(header.name.as_str()).map_err(|_| BP_ERR_INVALID_ARG)?;
-            let value = CString::new(header.value.as_str()).map_err(|_| BP_ERR_INVALID_ARG)?;
-            raw_headers.push(BpHttpHeaderFfi {
-                name: name.as_ptr(),
-                value: value.as_ptr(),
-            });
-            c_headers.push((name, value));
-        }
         let hex = expected_sha256.map(|digest| {
             let mut out = [0u8; 65];
             const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -1087,22 +1186,18 @@ impl WallpaperHost for LiveHost {
             bytes_written: 0,
             sha256_hex: [0; 65],
         };
-        let rc = unsafe {
+        let rc = with_marshaled_headers(headers, |raw_ptr, raw_len| unsafe {
             bp_host_http_download_ex(
                 c_url.as_ptr(),
                 c_dest.as_ptr(),
                 max_bytes,
                 timeout_ms,
                 hex.as_ref().map_or(std::ptr::null(), |h| h.as_ptr().cast()),
-                if raw_headers.is_empty() {
-                    std::ptr::null()
-                } else {
-                    raw_headers.as_ptr()
-                },
-                raw_headers.len() as u32,
+                raw_ptr,
+                raw_len,
                 &mut raw,
             )
-        };
+        })?;
         let result = classify_http_result(raw, rc)?;
         if rc == BP_OK && result.err_code != BP_OK {
             return Err(BP_ERR_INTERNAL);
@@ -1376,10 +1471,10 @@ mod tests {
     #[test]
     fn decode_fixed_cstr_handles_empty_and_nul() {
         let empty = [0u8; 128];
-        assert_eq!(decode_fixed_cstr(&empty), "Display");
+        assert_eq!(decode_fixed_cstr(&empty, "Display"), "Display");
         let mut buf = [0u8; 128];
         buf[..6].copy_from_slice(b"Retina");
-        assert_eq!(decode_fixed_cstr(&buf), "Retina");
+        assert_eq!(decode_fixed_cstr(&buf, "Display"), "Retina");
     }
 
     #[test]
@@ -1407,6 +1502,62 @@ mod tests {
         assert_eq!(bp_err_code_str(BP_ERR_TOO_LARGE), "BP_ERR_TOO_LARGE");
         assert_eq!(bp_err_code_str(BP_ERR_TIMEOUT), "BP_ERR_TIMEOUT");
         assert_eq!(bp_err_code_str(BP_ERR_INTEGRITY), "BP_ERR_INTEGRITY");
+        assert_eq!(bp_err_code_str(BP_ERR_INTERNAL), "BP_ERR_INTERNAL");
+        assert_eq!(bp_err_code_str(-99), "BP_ERR_UNKNOWN");
+    }
+
+    #[test]
+    fn marshaled_headers_keep_stable_pointers_and_zeroize_secrets() {
+        let headers = [
+            HttpHeader { name: "Accept".into(), value: "application/json".into() },
+            HttpHeader { name: "X-API-Key".into(), value: "top-secret-token".into() },
+        ];
+        with_marshaled_headers(&headers, |ptr, len| {
+            assert_eq!(len, 2);
+            assert!(!ptr.is_null());
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let n0 = unsafe { std::ffi::CStr::from_ptr(slice[0].name) }.to_str().unwrap();
+            let v1 = unsafe { std::ffi::CStr::from_ptr(slice[1].value) }.to_str().unwrap();
+            assert_eq!(n0, "Accept");
+            assert_eq!(v1, "top-secret-token");
+        })
+        .expect("marshal succeeds");
+
+        assert!(with_marshaled_headers(&[], |ptr, len| {
+            assert!(ptr.is_null() && len == 0);
+        })
+        .is_ok());
+        assert_eq!(
+            with_marshaled_headers(
+                &[HttpHeader { name: "Ac\0cept".into(), value: "v".into() }],
+                |_, _| {}
+            ),
+            Err(BP_ERR_INVALID_ARG)
+        );
+    }
+
+    #[test]
+    fn path_buf_cap_and_display_id_fallback_guards() {
+        assert_eq!(validate_path_buf_cap(0), Err(BP_ERR_INVALID_ARG));
+        assert_eq!(validate_path_buf_cap(1), Err(BP_ERR_INVALID_ARG));
+        assert_eq!(validate_path_buf_cap((i32::MAX as usize) + 1), Err(BP_ERR_INVALID_ARG));
+        assert_eq!(validate_path_buf_cap(2), Ok(2));
+        assert_eq!(validate_path_buf_cap(4096), Ok(4096));
+
+        let empty = [0u8; 128];
+        assert_eq!(decode_fixed_cstr(&empty, "monitor-2"), "monitor-2");
+        assert_eq!(decode_fixed_cstr(&empty, "Display"), "Display");
+
+        let opts = RunWebOpts {
+            url_or_path: "https://example.com/?token=SUPERSECRET",
+            props_json: "{\"apiKey\":\"SUPERSECRET\"}",
+            monitor_idx: 0,
+            pause_fs: true,
+            pause_bat: true,
+            duration_sec: 1,
+        };
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("SUPERSECRET"));
     }
 
     #[test]
