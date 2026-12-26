@@ -199,6 +199,11 @@ pub fn parse_index_raw(raw: &[u8], expected_entries: u32) -> Result<V2Index, Cat
             return Err(CatalogError::License(format!("v2 index license '{lic}' is not whitelisted")));
         }
     }
+    for src in &sources {
+        if crate::license::is_tos_excluded_source(src) {
+            return Err(CatalogError::License(format!("v2 index source '{src}' is excluded")));
+        }
+    }
     let mut entries = Vec::with_capacity(l.entry_count);
     let mut prev_id: Option<String> = None;
     for _ in 0..l.entry_count {
@@ -238,6 +243,9 @@ pub fn parse_index_raw(raw: &[u8], expected_entries: u32) -> Result<V2Index, Cat
         prev_id = Some(id.clone());
         let title = table_str(blob, title_off, title_len, "title")?.to_string();
         check_text("title", &title, 200)?;
+        if crate::license::is_tos_excluded_source(&title) {
+            return Err(CatalogError::License(format!("v2 entry {id}: excluded source in title")));
+        }
         if width < MIN_WIDTH || height < MIN_HEIGHT {
             return Err(CatalogError::Invalid(format!("entry {id}: {}x{} below {MIN_WIDTH}x{MIN_HEIGHT}", width, height)));
         }
@@ -436,6 +444,9 @@ pub fn parse_details_raw(raw: &[u8], shard: &ShardRef) -> Result<V2Details, Cata
         check_text("master_url", master_url, 2048)?;
         check_text("thumb_url", thumb_url, 2048)?;
         check_text("attribution", attribution, 512)?;
+        if crate::license::is_tos_excluded_source(attribution) {
+            return Err(CatalogError::License(format!("details[{i}]: excluded source in attribution")));
+        }
         check_text("license_url", license_url, 512)?;
         if !is_catalog_asset_url(master_url) || !is_catalog_url(master_url) {
             return Err(CatalogError::Url(format!("details[{i}]: master_url not on catalog allowlist: {master_url}")));

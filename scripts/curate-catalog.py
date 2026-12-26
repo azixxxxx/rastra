@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -42,11 +43,34 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image, UnidentifiedImageError
+try:
+    import numpy as np
+    from PIL import Image, UnidentifiedImageError
+except Exception:  # Offline `--verify` works without Pillow/NumPy installed.
+    np = None  # type: ignore[assignment]
+    Image = None  # type: ignore[assignment]
+    UnidentifiedImageError = Exception  # type: ignore[assignment,misc]
 
-# Allow very large museum/space JPEG masters while staying bounded.
-Image.MAX_IMAGE_PIXELS = 250_000_000
+if Image is not None:
+    # Allow very large space/museum JPEG masters while staying bounded.
+    Image.MAX_IMAGE_PIXELS = 120_000_000
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect so allowlisted hosts can never be bypassed (SSRF guard)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect blocked to {newurl}", headers, fp
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def http_open(req: urllib.request.Request, timeout: int):
+    """Open an HTTPS request with redirects disabled (strict host allowlist boundary)."""
+    return _OPENER.open(req, timeout=timeout)
 
 SCHEMA = "rastra.catalog.v1"
 REVISION = 1
@@ -60,7 +84,7 @@ DEFAULT_INDEX_PATH = REPO_ROOT / "catalog" / "v1" / "index.json"
 MIN_TOTAL_ENTRIES = 50
 MIN_PER_COLLECTION = 10
 TARGET_PER_COLLECTION = 12
-MAX_INDEX_BYTES = 300 * 1024  # 300 KB ceiling
+MAX_INDEX_BYTES = 100 * 1024  # 100 KB ceiling
 MAX_MASTER_BYTES = 64 * 1024 * 1024  # 64 MiB cap per image master
 PREFILTER_MAX_BYTES = 24 * 1024 * 1024  # Keep refresh fast; well under 64 MiB cap
 MAX_LQIP_B64_LEN = 512
@@ -308,10 +332,17 @@ def canonical_entry_line(entry: dict[str, Any]) -> str:
     return "{" + ",".join(parts) + "}"
 
 
-def compute_canonical_digest(entries: list[dict[str, Any]]) -> str:
-    """Compute lowercase SHA-256 hex digest over id-sorted canonical entry lines."""
+def compute_canonical_digest(
+    entries: list[dict[str, Any]],
+    revision: int = REVISION,
+    generated_at: str = DEFAULT_GENERATED_AT,
+) -> str:
+    """Compute lowercase SHA-256 hex digest over the canonical header + id-sorted entry lines."""
     ordered = sorted(entries, key=lambda e: e["id"])
-    payload = "\n".join(canonical_entry_line(e) for e in ordered)
+    payload = (
+        f"{SCHEMA}\nrevision={int(revision)}\ngenerated_at={generated_at}\n"
+        + "\n".join(canonical_entry_line(e) for e in ordered)
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -348,36 +379,81 @@ def contains_forbidden(text: str) -> str | None:
 
 def normalize_wikimedia_license(short_name: str, license_code: str) -> str | None:
     """Map Wikimedia extmetadata license tags strictly to the allowed whitelist."""
-    combined = f"{short_name} {license_code}".strip().lower()
+    sn_raw = (short_name or "").strip().lower()
+    lc_raw = (license_code or "").strip().lower()
+    combined = f"{sn_raw} {lc_raw}".strip()
     if not combined:
         return None
+    # Hard reject non-free/proprietary/copyright markers in either field.
+    for deny in (
+        "copyright",
+        "non-free",
+        "nonfree",
+        "proprietary",
+        "all rights reserved",
+        "permission",
+        "restriction",
+    ):
+        if deny in combined:
+            return None
     # Hard reject SA, NC, ND, GFDL, and non-permissive variants first.
     for deny in ("sa", "share", "nc", "non-commercial", "noncommercial", "nd", "noderiv", "gfdl", "fal"):
         if re.search(rf"(?:^|[\s\-_/.,]){re.escape(deny)}(?:$|[\s\-_/.,0-9])", combined):
             return None
-    sn = re.sub(r"[\s_]+", " ", short_name.strip().lower())
-    lc = re.sub(r"[\s_]+", " ", license_code.strip().lower())
+    sn = re.sub(r"[\s_]+", " ", sn_raw)
+    lc = re.sub(r"[\s_]+", " ", lc_raw)
 
-    if sn in ("cc0", "cc0 1.0", "cc0-1.0", "cc-zero") or lc in ("cc0", "cc0-1.0", "cc0 1.0"):
-        return "CC0-1.0"
-    if sn in ("public domain", "pd", "pd-us", "pd-old", "pd-art", "pd-self") or lc in (
-        "pd",
-        "public domain",
-    ):
-        return "Public Domain"
-    if sn.startswith("pd-usgov") or "usgov" in sn or sn == "pd-nasa":
-        return "US-PD"
-    if sn in ("cc by 4.0", "cc-by-4.0", "cc-by 4.0") or lc in ("cc-by-4.0", "cc by 4.0"):
-        return "CC-BY-4.0"
-    return None
+    def classify(text: str) -> str | None:
+        if not text:
+            return None
+        if text in ("cc0", "cc0 1.0", "cc0-1.0", "cc-zero", "cc0 1.0 universal"):
+            return "CC0-1.0"
+        if text in ("cc by 4.0", "cc-by-4.0", "cc-by 4.0", "creative commons attribution 4.0"):
+            return "CC-BY-4.0"
+        if text.startswith("pd-usgov") or "usgov" in text or text in ("pd-nasa", "pd-usgov-nasa"):
+            return "US-PD"
+        if text in (
+            "public domain",
+            "pd",
+            "pd-us",
+            "pd-old",
+            "pd-old-100",
+            "pd-old-70",
+            "pd-art",
+            "pd-self",
+            "pd-us-expired",
+            "pd-1923",
+            "pd-1996",
+            "no restrictions",
+            "public domain mark 1.0",
+        ):
+            return "Public Domain"
+        return None
+
+    a = classify(sn)
+    b = classify(lc)
+    if sn_raw and lc_raw:
+        if a is None and b is None:
+            return None
+        if a and b and a != b:
+            # PD-ish pairs agree; any other disagreement is a conflicting metadata fail-closed.
+            if {a, b} <= {"Public Domain", "US-PD"}:
+                return "US-PD" if "US-PD" in (a, b) else "Public Domain"
+            return None
+        return a or b
+    return a or b
 
 
-def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 20, retries: int = 3) -> Any:
+def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 20, retries: int = 4) -> Any:
     last_err: Exception | None = None
     for attempt in range(retries):
+        try:
+            v2_pace(url)
+        except Exception:
+            pass
         req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with http_open(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status} for {url}")
                 return json.loads(resp.read().decode("utf-8"))
@@ -397,12 +473,16 @@ def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int 
     raise last_err
 
 
-def http_get_bytes(url: str, max_bytes: int, headers: dict[str, str] | None = None, timeout: int = 25, retries: int = 2) -> bytes:
+def http_get_bytes(url: str, max_bytes: int, headers: dict[str, str] | None = None, timeout: int = 25, retries: int = 4) -> bytes:
     last_err: Exception | None = None
     for attempt in range(retries):
+        try:
+            v2_pace(url)
+        except Exception:
+            pass
         req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with http_open(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status} for {url}")
                 cl = resp.headers.get("Content-Length")
@@ -422,7 +502,7 @@ def http_get_bytes(url: str, max_bytes: int, headers: dict[str, str] | None = No
         except urllib.error.HTTPError as exc:
             last_err = exc
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                time.sleep(2.0 * (attempt + 1))
+                time.sleep((4.0 if exc.code == 429 else 1.5) * (attempt + 1))
                 continue
             raise
         except (urllib.error.URLError, TimeoutError) as exc:
@@ -441,28 +521,51 @@ def stream_download_and_hash(
     max_bytes: int,
     headers: dict[str, str] | None = None,
     timeout: int = 45,
+    retries: int = 4,
 ) -> tuple[str, int]:
-    """Stream URL bytes to dest_path, enforcing max_bytes and returning (sha256_hex, size)."""
-    hasher = hashlib.sha256()
-    req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
-    total = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}")
-        cl = resp.headers.get("Content-Length")
-        if cl and cl.isdigit() and int(cl) > max_bytes:
-            raise RuntimeError(f"content-length {cl} > {max_bytes}")
-        with dest_path.open("wb") as fh:
-            while True:
-                chunk = resp.read(131072)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(f"size > {max_bytes}")
-                hasher.update(chunk)
-                fh.write(chunk)
-    return hasher.hexdigest(), total
+    """Stream URL bytes to dest_path with pacing + 429 retries, returning (sha256_hex, size)."""
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        hasher = hashlib.sha256()
+        try:
+            v2_pace(url)
+            req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
+            total = 0
+            with http_open(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise RuntimeError(f"content-length {cl} > {max_bytes}")
+                with dest_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError(f"size > {max_bytes}")
+                        hasher.update(chunk)
+                        fh.write(chunk)
+            return hasher.hexdigest(), total
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if dest_path.exists():
+                dest_path.unlink()
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep((4.0 if exc.code == 429 else 1.5) * (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+            last_err = exc
+            if dest_path.exists():
+                dest_path.unlink()
+            if attempt + 1 < retries:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 def srgb_to_linear(arr: np.ndarray) -> np.ndarray:
@@ -502,10 +605,11 @@ def analyze_thumbnail(img: Image.Image) -> tuple[str, str, float, float]:
     ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
     mean_chroma = float(np.sqrt(ok_a * ok_a + ok_b * ok_b).mean())
 
-    # 3. LQIP base64 JPEG (strictly <= 512 chars, no data: prefix).
+    # 3. LQIP base64 JPEG (strictly <= 512 chars, no data: prefix, no JPEG COM/EXIF metadata).
     lqip_b64 = ""
     for size in ((32, 18), (28, 16), (24, 14), (20, 12)):
         tiny = rgb.resize(size, Image.Resampling.LANCZOS)
+        tiny.info.clear()
         for quality in (42, 34, 26, 20, 14, 10, 6):
             buf = io.BytesIO()
             tiny.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -530,6 +634,20 @@ def pick_fx(collection: str, idx: int) -> str:
     return cycle[idx % len(cycle)]
 
 
+
+V1_TITLE_REJECT = re.compile(
+    r"\b(dissection|embryo|anatomy|anatomical|skull|skeleton|manuscript|clavicule|sword|swords|blade|dagger|knife|knives|textile|lace|pillow|velvet|cotton|ceramic|porcelain|vase|bowl|coin|coins|medallion|fragment|sketchbook|etching|engraving|woodcut|lithograph|poster|postcard|chart|diagram|document|deed|charter|microscope|bacteria|virus|zebrafish|herbarium|specimen|tibetan|pottery|statue|sculpture|bust|relic|sarcophagus|mummy|tooth|fossil|logo|coat of arms|signature|newspaper|stamp|label|text page|screenshot|conops|concept of operations|infographic|press briefing|crew arrives|crew arrival|rollout|prelaunch|cleanroom|clean room|briefing|signing ceremony|award ceremony|press conference)\b",
+    re.I,
+)
+V1_CAMERA_RE = re.compile(
+    r"(?:\b(?:IMG|DSC|DSCF|DSCN|PXL|DxO|DSC_\d+|P\d{7})\b|\b(?:19|20)\d{6}\b|\b\d{8}[_-])",
+    re.I,
+)
+V1_MUSEUM_RE = re.compile(r"\b(wellcome|cleveland museum|national gallery of art|statens museum|art institute of chicago|metropolitan museum)\b", re.I)
+
+def v1_title_reject(title: str) -> bool:
+    return bool(V1_CAMERA_RE.search(title) or V1_TITLE_REJECT.search(title))
+
 class CuratorState:
     def __init__(self, tmp_dir: Path) -> None:
         self.tmp_dir = tmp_dir
@@ -538,6 +656,7 @@ class CuratorState:
         self.seen_sha256: set[str] = set()
         self.seen_dhash: list[str] = []
         self.seen_urls: set[str] = set()
+        self.seen_titles: set[str] = set()
         self.counts: dict[str, int] = {c: 0 for c in COLLECTIONS}
 
     def unique_id(self, candidate: str) -> str:
@@ -563,11 +682,18 @@ class CuratorState:
         attribution: str,
         headers: dict[str, str] | None = None,
     ) -> bool:
+        if np is None or Image is None:
+            raise RuntimeError("Pillow/NumPy are required for --refresh")
         if license_tag not in ALLOWED_LICENSES:
             print(f"  [skip] license={license_tag!r} {entry_id}")
             return False
+        master_url = master_url.split("?")[0].strip()
+        thumb_480_url = thumb_480_url.split("?")[0].strip()
         if not (master_url.startswith("https://") and thumb_480_url.startswith("https://")):
             print(f"  [skip] non-https URL {entry_id}")
+            return False
+        if master_url == thumb_480_url:
+            print(f"  [skip] master == thumb {entry_id}")
             return False
         if master_url in self.seen_urls:
             return False
@@ -576,19 +702,43 @@ class CuratorState:
             if bad:
                 print(f"  [skip] forbidden={bad} {entry_id}")
                 return False
+        if not catalog_url_host_ok(master_url, allow_builtin=False) or not catalog_url_host_ok(thumb_480_url, allow_builtin=False):
+            print(f"  [skip] host not on allowlist {entry_id}")
+            return False
+        title_clean = clean_text(title, 120)
+        if v1_title_reject(title_clean):
+            print(f"  [skip] junk/camera title {entry_id}: {title_clean[:50]}")
+            return False
+        title_key = re.sub(r"[^a-z0-9]+", " ", title_clean.lower()).strip()
+        if title_key and title_key in self.seen_titles:
+            print(f"  [skip] duplicate title {entry_id}")
+            return False
 
-        # 1. Fetch & analyze 480px thumbnail first (fast rejection on chroma / dHash).
+        # 1. Fetch & analyze 480px thumbnail first (fast rejection on chroma/luma/border/dHash).
         try:
             thumb_bytes = http_get_bytes(thumb_480_url, max_bytes=4 * 1024 * 1024, headers=headers)
             with Image.open(io.BytesIO(thumb_bytes)) as timg:
                 timg.load()
                 lqip_b64, dhash64, luma, mean_chroma = analyze_thumbnail(timg)
+                qm = quality_metrics(timg.convert("RGB"))
         except Exception as exc:
             print(f"  [skip] thumb error ({exc}) {entry_id}")
             return False
 
         if not (MIN_CHROMA <= mean_chroma <= MAX_CHROMA):
             print(f"  [skip] chroma={mean_chroma:.4f} out of [{MIN_CHROMA}, {MAX_CHROMA}] {entry_id}")
+            return False
+        if not (0.03 <= luma <= 0.72):
+            print(f"  [skip] luma={luma:.4f} out of [0.03, 0.72] {entry_id}")
+            return False
+        if qm["border_uniform"] and qm["border_max_mean"] > 178.0:
+            print(f"  [skip] uniform light border {entry_id}")
+            return False
+        if qm["luma"] > 0.55 and qm["chroma"] < 0.035 and qm["edge_density"] > 0.16:
+            print(f"  [skip] text scan {entry_id}")
+            return False
+        if qm["edge_density"] > 0.55:
+            print(f"  [skip] noisy {entry_id}")
             return False
 
         for existing_dh in self.seen_dhash:
@@ -597,8 +747,16 @@ class CuratorState:
                 print(f"  [skip] dhash dup (dist={dist}) {entry_id}")
                 return False
 
-        # 2. Stream master URL into temp file, compute exact SHA-256 and decode dimensions.
-        tmp_file = self.tmp_dir / "master.bin"
+        # Cheap Range header prefilter: skip wrong dimensions/oversized masters before download.
+        dims = v2_range_dims(master_url, headers)
+        if dims:
+            rw, rh, rtotal = dims
+            if rw < MIN_WIDTH or rh < MIN_HEIGHT or rw < rh * 1.3 or (rtotal and rtotal > MAX_MASTER_BYTES):
+                print(f"  [skip] prefilter dims={rw}x{rh} size={rtotal} {entry_id}")
+                return False
+
+        # 2. Stream master URL into temp file, compute exact SHA-256, decode dimensions + pixels.
+        tmp_file = self.tmp_dir / f"master-{threading.get_ident()}.bin"
         try:
             sha256_hex, size_bytes = stream_download_and_hash(
                 master_url,
@@ -611,11 +769,21 @@ class CuratorState:
                 return False
             with Image.open(tmp_file) as mimg:
                 width, height = mimg.size
-                # Verify master header and decode integrity.
                 fmt = (mimg.format or "").upper()
                 if fmt not in ("JPEG", "PNG"):
                     print(f"  [skip] master format={fmt} {entry_id}")
                     return False
+                if width < MIN_WIDTH or height < MIN_HEIGHT:
+                    print(f"  [skip] dims={width}x{height} < {MIN_WIDTH}x{MIN_HEIGHT} {entry_id}")
+                    return False
+                if width < height or width / max(1, height) < 1.3:
+                    print(f"  [skip] not landscape {width}x{height} {entry_id}")
+                    return False
+                if width * height > 120_000_000:
+                    print(f"  [skip] huge master {width}x{height} {entry_id}")
+                    return False
+                # Real full pixel decode (rejects truncated/corrupt masters, not lazy header-only).
+                mimg.load()
         except (Exception, UnidentifiedImageError) as exc:
             print(f"  [skip] master error ({exc}) {entry_id}")
             return False
@@ -623,16 +791,12 @@ class CuratorState:
             if tmp_file.exists():
                 tmp_file.unlink()
 
-        if width < MIN_WIDTH or height < MIN_HEIGHT:
-            print(f"  [skip] dims={width}x{height} < {MIN_WIDTH}x{MIN_HEIGHT} {entry_id}")
-            return False
-
         cid = self.unique_id(entry_id)
         luma_rounded = float(f"{luma:.4f}")
         fx = pick_fx(collection, self.counts[collection])
         entry = {
             "id": cid,
-            "title": clean_text(title, 120) or cid,
+            "title": title_clean or cid,
             "source": clean_text(source, 80),
             "collection": collection,
             "kind": kind,
@@ -653,6 +817,8 @@ class CuratorState:
         self.seen_sha256.add(sha256_hex)
         self.seen_dhash.append(dhash64)
         self.seen_urls.add(master_url)
+        if title_key:
+            self.seen_titles.add(title_key)
         self.counts[collection] += 1
         print(
             f"  [OK] {collection} ({self.counts[collection]}/{TARGET_PER_COLLECTION}) "
@@ -662,13 +828,44 @@ class CuratorState:
         return True
 
 
+V1_NASA_SPACE_POSITIVE = re.compile(
+    r"\b(nebula|nebulae|galaxy|galaxies|star|stars|cluster|planet|earth|space|aurora|hubble|webb|jupiter|saturn|mars|moon|sun|solar|supernova|comet|deep field|crab|orion|andromeda|pillars|carina|milky way|westerlund|cosmic|quasar|pulsar|exoplanet|satellite|iss|hurricane|cyclone|ocean|cloud|plume|ring|rings|lightning|storm)\b",
+    re.I,
+)
+
+
+def _nasa_license(meta: dict[str, Any]) -> tuple[str, str] | None:
+    """Strict per-work NASA license classifier with word-boundary credits (fail-closed)."""
+    creator = " ".join(str(meta.get(k) or "") for k in ("secondary_creator", "photographer", "title"))
+    full = " ".join(str(meta.get(k) or "") for k in ("secondary_creator", "photographer", "title", "description"))[:4000]
+    low_full = full.lower()
+    if any(x in low_full for x in ("copyright", "©", "all rights reserved", "getty", "alamy", "shutterstock", "reuters", "associated press", "afp")):
+        return None
+    if re.search(r"\b(potsdam|2mass|carnegie|weizmann|swri|southwest research|university|universit[äa]t|harvard|princeton|berkeley|arizona state|ohio state|michigan state)\b", full, re.I):
+        return None
+    third = bool(re.search(r"\besa\b|european space agency|\bstsci\b|space telescope science institute|canadian space agency", creator, re.I))
+    credit_line = clean_text(meta.get("secondary_creator") or meta.get("photographer") or "", 240)
+    center = clean_text(meta.get("center") or "NASA", 80)
+    if third:
+        attr = credit_line or f"NASA / ESA ({center})"
+        return "CC-BY-4.0", f"{attr} (CC BY 4.0)"
+    attr = credit_line or f"NASA / {center}"
+    return "US-PD", f"{attr} (US Public Domain)"
+
+
+def _safe_nasa_url(u: str) -> str:
+    u = "https://" + u[len("http://"):] if u.startswith("http://") else u
+    parsed = urllib.parse.urlparse(u)
+    return urllib.parse.urlunparse(parsed._replace(path=urllib.parse.quote(urllib.parse.unquote(parsed.path), safe="/~.-_")))
+
+
 def collect_nasa(state: CuratorState, collection: str, queries: tuple[str, ...], target: int) -> None:
-    print(f"\n=== NASA -> {collection} (target {target}) ===")
+    print(f"\n=== NASA (filtered space/earth) -> {collection} (target {target}) ===")
     seen_nasa: set[str] = set()
     for query in queries:
         if state.counts[collection] >= target:
             break
-        q = urllib.parse.urlencode({"q": query, "media_type": "image", "page_size": "25"})
+        q = urllib.parse.urlencode({"q": query, "media_type": "image", "page_size": "40"})
         search_url = f"https://images-api.nasa.gov/search?{q}"
         try:
             data = http_get_json(search_url)
@@ -688,156 +885,113 @@ def collect_nasa(state: CuratorState, collection: str, queries: tuple[str, ...],
                 continue
             seen_nasa.add(nasa_id)
             title = clean_text(meta.get("title") or nasa_id, 120)
-            center = clean_text(meta.get("center") or "NASA", 40)
-            photographer = clean_text(meta.get("photographer") or meta.get("secondary_creator") or "", 60)
-            attribution = f"{photographer}, {center} (US Public Domain)" if photographer else f"{center} / NASA (US Public Domain)"
-
-            # Fetch collection.json to discover ~orig / ~large / ~thumb JPEG URLs.
+            if v1_title_reject(title) or nasa_id.lower().startswith("nhq"):
+                continue
+            if not V1_NASA_SPACE_POSITIVE.search(title):
+                continue
+            lic_info = _nasa_license(meta)
+            if lic_info is None:
+                continue
+            license_tag, attribution = lic_info
             col_url = f"https://images-assets.nasa.gov/image/{urllib.parse.quote(nasa_id, safe='')}/collection.json"
             try:
                 assets = http_get_json(col_url, timeout=15)
-            except Exception as exc:
-                print(f"  [skip] NASA collection.json ({nasa_id}): {exc}")
+            except Exception:
                 continue
             if not isinstance(assets, list):
                 continue
-
             jpg_urls = [u for u in assets if isinstance(u, str) and u.lower().endswith((".jpg", ".jpeg"))]
             if not jpg_urls:
                 continue
-
-            def to_https(u: str) -> str:
-                return "https://" + u[len("http://") :] if u.startswith("http://") else u
-
-            orig = next((to_https(u) for u in jpg_urls if "~orig." in u.lower()), None)
-            large = next((to_https(u) for u in jpg_urls if "~large." in u.lower()), None)
-            thumb = next((to_https(u) for u in jpg_urls if "~thumb." in u.lower()), None)
-            medium = next((to_https(u) for u in jpg_urls if "~medium." in u.lower()), None)
-            thumb_url = thumb or medium
+            orig = next((_safe_nasa_url(u) for u in jpg_urls if "~orig." in u.lower()), None)
+            large = next((_safe_nasa_url(u) for u in jpg_urls if "~large." in u.lower()), None)
+            medium = next((_safe_nasa_url(u) for u in jpg_urls if "~medium." in u.lower()), None)
+            small = next((_safe_nasa_url(u) for u in jpg_urls if "~small." in u.lower()), None)
+            thumb = next((_safe_nasa_url(u) for u in jpg_urls if "~thumb." in u.lower()), None)
+            thumb_url = medium or small or thumb
             master_candidates = [u for u in (orig, large) if u]
             if not thumb_url or not master_candidates:
                 continue
-
             for m_url in master_candidates:
-                # Skip URLs with spaces or unexpected characters.
-                parsed = urllib.parse.urlparse(m_url)
-                safe_master = urllib.parse.urlunparse(
-                    parsed._replace(path=urllib.parse.quote(urllib.parse.unquote(parsed.path), safe="/~.-_"))
-                )
-                tparsed = urllib.parse.urlparse(thumb_url)
-                safe_thumb = urllib.parse.urlunparse(
-                    tparsed._replace(path=urllib.parse.quote(urllib.parse.unquote(tparsed.path), safe="/~.-_"))
-                )
-                # Prefer ~orig, fall back to ~large if ~orig 403s or fails size/dims.
+                if not catalog_url_host_ok(m_url, False) or not catalog_url_host_ok(thumb_url, False):
+                    continue
                 if state.try_accept(
                     entry_id=f"nasa-{slugify(nasa_id, 42)}",
                     title=title,
                     source="NASA Image and Video Library",
                     collection=collection,
                     kind="image",
-                    master_url=safe_master,
-                    thumb_480_url=safe_thumb,
-                    license_tag="US-PD",
+                    master_url=m_url,
+                    thumb_480_url=thumb_url,
+                    license_tag=license_tag,
                     attribution=attribution,
                 ):
                     break
 
 
-def collect_met(state: CuratorState, target: int) -> None:
-    print(f"\n=== The Met Open Access -> Museum CC0 (target {target}) ===")
-    for oid in MET_SEED_IDS:
-        if state.counts["Museum CC0"] >= target:
-            break
-        api_url = f"https://collectionapi.metmuseum.org/public/collection/v1/objects/{oid}"
-        try:
-            obj = http_get_json(api_url, timeout=15)
-        except Exception as exc:
-            print(f"  [skip] Met API {oid}: {exc}")
-            continue
-        if not obj.get("isPublicDomain"):
-            continue
-        master = str(obj.get("primaryImage") or "").strip()
-        thumb = str(obj.get("primaryImageSmall") or "").strip()
-        if not master or not thumb:
-            continue
-        title = clean_text(obj.get("title") or f"Object {oid}", 120)
-        artist = clean_text(obj.get("artistDisplayName") or "Unknown Artist", 60)
-        date = clean_text(obj.get("objectDate") or "", 30)
-        parts = [p for p in (artist, date, "The Metropolitan Museum of Art (CC0)") if p]
-        attribution = ", ".join(parts)
-        state.try_accept(
-            entry_id=f"met-{oid}-{slugify(title, 34)}",
-            title=title,
-            source="The Met Open Access",
-            collection="Museum CC0",
-            kind="image",
-            master_url=master,
-            thumb_480_url=thumb,
-            license_tag="CC0-1.0",
-            attribution=attribution,
-        )
-        time.sleep(0.15)
+def _v1_wm_accept(state: CuratorState, collection: str, target: int, p: dict[str, Any], ii: dict[str, Any], headers: dict[str, str]) -> bool:
+    if ii.get("mime") not in ("image/jpeg", "image/png"):
+        return False
+    w = int(ii.get("width") or 0)
+    h = int(ii.get("height") or 0)
+    if w < MIN_WIDTH or h < MIN_HEIGHT or w < h * 1.3:
+        return False
+    sz = int(ii.get("size") or 0)
+    if sz <= 0 or sz > MAX_MASTER_BYTES:
+        return False
+    ext = ii.get("extmetadata") or {}
+    sn = clean_text((ext.get("LicenseShortName") or {}).get("value", ""), 80)
+    lc = clean_text((ext.get("License") or {}).get("value", ""), 80)
+    lic = normalize_wikimedia_license(sn, lc)
+    if not lic:
+        return False
+    ptitle = str(p.get("title") or "")
+    title = clean_text(re.sub(r"^File:", "", re.sub(r"\.[^.]+$", "", ptitle)).replace("_", " "), 120)
+    if not title or v1_title_reject(title):
+        return False
+    master = str(ii.get("url") or "").split("?")[0].strip()
+    thumb = str(ii.get("thumburl") or "").split("?")[0].strip()
+    if not master or not thumb or master == thumb:
+        return False
+    if not catalog_url_host_ok(master, False) or not catalog_url_host_ok(thumb, False):
+        return False
+    artist = clean_text((ext.get("Artist") or {}).get("value", ""), 70)
+    artist = re.sub(r"\(\s*Website\s*\)", "", artist, flags=re.I).strip(" ,;")
+    attribution = f"{artist}, Wikimedia Commons ({lic})" if artist else f"Wikimedia Commons ({lic})"
+    ok = state.try_accept(
+        entry_id=f"wm-{slugify(ptitle, 44)}",
+        title=title,
+        source="Wikimedia Commons",
+        collection=collection,
+        kind="image",
+        master_url=master,
+        thumb_480_url=thumb,
+        license_tag=lic,
+        attribution=attribution,
+        headers=headers,
+    )
+    if ok:
+        time.sleep(0.05)
+    return ok
 
 
-def collect_aic(state: CuratorState, target: int) -> None:
-    if state.counts["Museum CC0"] >= target:
-        return
-    print(f"\n=== Art Institute of Chicago IIIF -> Museum CC0 (target {target}) ===")
-    for aid in AIC_SEED_IDS:
-        if state.counts["Museum CC0"] >= target:
-            break
-        api_url = (
-            f"https://api.artic.edu/api/v1/artworks/{aid}"
-            "?fields=id,title,artist_title,image_id,is_public_domain,date_display"
-        )
-        try:
-            payload = http_get_json(api_url, headers=AIC_HEADERS, timeout=15)
-            data = payload.get("data") or {}
-            if not data.get("is_public_domain") or not data.get("image_id"):
-                continue
-            image_id = data["image_id"]
-            info = http_get_json(
-                f"https://www.artic.edu/iiif/2/{image_id}/info.json",
-                headers=AIC_HEADERS,
-                timeout=15,
-            )
-            sizes = [
-                s for s in (info.get("sizes") or []) if s.get("width", 0) >= MIN_WIDTH and s.get("height", 0) >= MIN_HEIGHT
-            ]
-            if not sizes:
-                continue
-            # Pick smallest size that still satisfies >= 3840x2160.
-            pick = min(sizes, key=lambda s: s["width"] * s["height"])
-            master_url = f"https://www.artic.edu/iiif/2/{image_id}/full/{pick['width']},/0/default.jpg"
-            thumb_url = f"https://www.artic.edu/iiif/2/{image_id}/full/480,/0/default.jpg"
-            title = clean_text(data.get("title") or f"Artwork {aid}", 120)
-            artist = clean_text(data.get("artist_title") or "Unknown Artist", 60)
-            date = clean_text(data.get("date_display") or "", 30)
-            attribution = ", ".join(p for p in (artist, date, "Art Institute of Chicago (CC0)") if p)
-            state.try_accept(
-                entry_id=f"aic-{aid}-{slugify(title, 34)}",
-                title=title,
-                source="Art Institute of Chicago IIIF",
-                collection="Museum CC0",
-                kind="image",
-                master_url=master_url,
-                thumb_480_url=thumb_url,
-                license_tag="CC0-1.0",
-                attribution=attribution,
-                headers=AIC_HEADERS,
-            )
-        except Exception as exc:
-            print(f"  [skip] AIC {aid}: {exc}")
-
-
-def collect_wikimedia(state: CuratorState, collection: str, categories: tuple[str, ...], target: int) -> None:
-    print(f"\n=== Wikimedia Commons -> {collection} (target {target}) ===")
-    seen_titles: set[str] = set()
+def collect_wikimedia_categories(
+    state: CuratorState,
+    collection: str,
+    categories: tuple[str, ...],
+    target: int,
+    pages_per_cat: int = 3,
+) -> None:
+    print(f"\n=== Wikimedia categories -> {collection} (target {target}) ===")
+    seen: set[str] = set()
     for category in categories:
         if state.counts[collection] >= target:
             break
-        q = urllib.parse.urlencode(
-            {
+        cont: str | None = None
+        for _ in range(pages_per_cat):
+            if state.counts[collection] >= target:
+                break
+            params = {
                 "action": "query",
                 "format": "json",
                 "generator": "categorymembers",
@@ -848,74 +1002,85 @@ def collect_wikimedia(state: CuratorState, collection: str, categories: tuple[st
                 "iiprop": "url|size|extmetadata|mime",
                 "iiurlwidth": "480",
             }
-        )
-        api_url = f"https://commons.wikimedia.org/w/api.php?{q}"
-        try:
-            data = http_get_json(api_url, timeout=20)
-        except Exception as exc:
-            print(f"  [warn] Wikimedia category failed ({category}): {exc}")
-            time.sleep(1.0)
-            continue
-        pages = data.get("query", {}).get("pages", {}) or {}
-        if not pages:
-            continue
-        # Deterministic ordering by title.
-        for page in sorted(pages.values(), key=lambda p: p.get("title", "")):
+            if cont:
+                params["gcmcontinue"] = cont
+            api_url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+            try:
+                data = http_get_json(api_url, headers=WM_HEADERS, timeout=25)
+            except Exception as exc:
+                print(f"  [warn] Wikimedia category failed ({category}): {exc}")
+                break
+            pages = (data.get("query", {}).get("pages", {}) or {})
+            if not pages:
+                break
+            for page in sorted(pages.values(), key=lambda p: p.get("title", "")):
+                if state.counts[collection] >= target:
+                    break
+                ptitle = str(page.get("title") or "")
+                if not ptitle or ptitle in seen:
+                    continue
+                seen.add(ptitle)
+                ii_list = page.get("imageinfo") or []
+                if not ii_list:
+                    continue
+                _v1_wm_accept(state, collection, target, page, ii_list[0], WM_HEADERS)
+            cont = (data.get("continue") or {}).get("gcmcontinue")
+            if not cont:
+                break
+
+
+def collect_wikimedia_search(
+    state: CuratorState,
+    collection: str,
+    queries: tuple[str, ...],
+    target: int,
+    pages_per_query: int = 4,
+) -> None:
+    print(f"\n=== Wikimedia search -> {collection} (target {target}) ===")
+    seen: set[str] = set()
+    for q in queries:
+        if state.counts[collection] >= target:
+            break
+        for page_no in range(pages_per_query):
             if state.counts[collection] >= target:
                 break
-            ptitle = str(page.get("title") or "")
-            if not ptitle or ptitle in seen_titles:
-                continue
-            seen_titles.add(ptitle)
-            ii_list = page.get("imageinfo") or []
-            if not ii_list:
-                continue
-            ii = ii_list[0]
-            mime = str(ii.get("mime") or "").lower()
-            if mime not in ("image/jpeg", "image/png"):
-                continue
-            w = int(ii.get("width") or 0)
-            h = int(ii.get("height") or 0)
-            sz = int(ii.get("size") or 0)
-            # Prefer landscape wallpaper framing and enforce resolution + byte ceiling.
-            if w < MIN_WIDTH or h < MIN_HEIGHT or w < h:
-                continue
-            if sz <= 0 or sz > PREFILTER_MAX_BYTES:
-                continue
-            ext = ii.get("extmetadata") or {}
-            short_name = clean_text((ext.get("LicenseShortName") or {}).get("value", ""), 80)
-            lic_code = clean_text((ext.get("License") or {}).get("value", ""), 80)
-            lic_tag = normalize_wikimedia_license(short_name, lic_code)
-            if not lic_tag:
-                continue
-            master_url = str(ii.get("url") or "").strip()
-            thumb_url = str(ii.get("thumburl") or "").strip()
-            if not master_url or not thumb_url:
-                continue
-            artist = clean_text((ext.get("Artist") or {}).get("value", ""), 70)
-            nice_title = clean_text(re.sub(r"^File:", "", re.sub(r"\.[^.]+$", "", ptitle)).replace("_", " "), 120)
-            attribution = (
-                f"{artist}, Wikimedia Commons ({lic_tag})"
-                if artist
-                else f"Wikimedia Commons ({lic_tag})"
-            )
-            ok = state.try_accept(
-                entry_id=f"wm-{slugify(ptitle, 44)}",
-                title=nice_title,
-                source="Wikimedia Commons",
-                collection=collection,
-                kind="image",
-                master_url=master_url,
-                thumb_480_url=thumb_url,
-                license_tag=lic_tag,
-                attribution=attribution,
-            )
-            time.sleep(0.35 if ok else 0.15)
+            params = {
+                "action": "query",
+                "format": "json",
+                "generator": "search",
+                "gsrsearch": q,
+                "gsroffset": str(page_no * 50),
+                "gsrnamespace": "6",
+                "gsrlimit": "50",
+                "prop": "imageinfo",
+                "iiprop": "url|size|extmetadata|mime",
+                "iiurlwidth": "480",
+            }
+            api_url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+            try:
+                data = http_get_json(api_url, headers=WM_HEADERS, timeout=25)
+            except Exception as exc:
+                print(f"  [warn] Wikimedia search failed ({q}): {exc}")
+                break
+            pages = (data.get("query", {}).get("pages", {}) or {})
+            if not pages:
+                break
+            for page in sorted(pages.values(), key=lambda p: p.get("title", "")):
+                if state.counts[collection] >= target:
+                    break
+                ptitle = str(page.get("title") or "")
+                if not ptitle or ptitle in seen:
+                    continue
+                seen.add(ptitle)
+                ii_list = page.get("imageinfo") or []
+                if not ii_list:
+                    continue
+                _v1_wm_accept(state, collection, target, page, ii_list[0], WM_HEADERS)
 
 
 def write_index(entries: list[dict[str, Any]], index_path: Path, generated_at: str) -> None:
     ordered = sorted(entries, key=lambda e: e["id"])
-    digest = compute_canonical_digest(ordered)
+    digest = compute_canonical_digest(ordered, REVISION, generated_at)
     doc = {
         "schema": SCHEMA,
         "revision": REVISION,
@@ -928,15 +1093,14 @@ def write_index(entries: list[dict[str, Any]], index_path: Path, generated_at: s
         "entries": ordered,
     }
     index_path.parent.mkdir(parents=True, exist_ok=True)
-    # Compact-ish readable JSON while keeping file size strictly <= 300 KB.
-    raw = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    # Compact JSON keeps 60 entries comfortably under the 100 KB ceiling.
+    raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
     raw_bytes = raw.encode("utf-8")
     if len(raw_bytes) > MAX_INDEX_BYTES:
-        raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
-        raw_bytes = raw.encode("utf-8")
-    if len(raw_bytes) > MAX_INDEX_BYTES:
         raise RuntimeError(f"index size {len(raw_bytes)} exceeds ceiling {MAX_INDEX_BYTES}")
-    index_path.write_bytes(raw_bytes)
+    tmp = index_path.with_name(f".{index_path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(raw_bytes)
+    os.replace(tmp, index_path)
     print(f"\nWrote {index_path} ({len(raw_bytes)} bytes, {len(ordered)} entries, sha256-digest={digest})")
 
 
@@ -965,26 +1129,10 @@ BUILTIN_ID_RE = re.compile(r"^builtin://[A-Za-z0-9_-]{1,96}$")
 
 def catalog_url_host_ok(url: str, allow_builtin: bool) -> bool:
     """Mirror Rust crate::url::is_catalog_url / is_catalog_asset_url host policy."""
-    if not isinstance(url, str) or len(url) > 2048:
-        return False
-    if any(ord(c) < 0x20 or ord(c) == 0x7F or c in ' \\"<>' for c in url):
-        return False
-    if allow_builtin and BUILTIN_ID_RE.match(url):
+    if allow_builtin and isinstance(url, str) and BUILTIN_ID_RE.match(url):
         return True
-    if not url.startswith("https://"):
-        return False
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if not host or "@" in (parsed.netloc or ""):
-        return False
-    if parsed.netloc.endswith(":443") is False and ":" in parsed.netloc:
-        return False
-    if host not in CATALOG_HOSTS:
-        return False
-    path = parsed.path or ""
-    if "/../" in path or path.endswith("/..") or "%2e%2e" in url.lower():
-        return False
-    return True
+    host = _strict_https_host(url)
+    return host is not None and host in CATALOG_HOSTS
 
 
 def clean_field_ok(value: Any, max_len: int, allow_empty: bool = False) -> bool:
@@ -1012,6 +1160,8 @@ def verify_index(index_path: Path) -> int:
     for bad in FORBIDDEN_SUBSTRINGS:
         if bad in low_text:
             errors.append(f"forbidden source substring {bad!r} found in index")
+    if "utm_source" in low_text or "utm_campaign" in low_text:
+        errors.append("tracking query parameters (utm_*) must be stripped from catalog URLs")
 
     try:
         doc = json.loads(raw_text)
@@ -1046,6 +1196,7 @@ def verify_index(index_path: Path) -> int:
     counts: dict[str, int] = {c: 0 for c in COLLECTIONS}
     seen_ids: set[str] = set()
     seen_sha: set[str] = set()
+    seen_titles: set[str] = set()
     seen_dhash: list[tuple[str, str]] = []
 
     for idx, entry in enumerate(entries):
@@ -1085,6 +1236,18 @@ def verify_index(index_path: Path) -> int:
             errors.append(f"{eid}: master_url host/scheme not on the catalog allowlist")
         if not catalog_url_host_ok(entry["thumb_480_url"], allow_builtin=False):
             errors.append(f"{eid}: thumb_480_url host/scheme not on the catalog allowlist")
+        if entry["master_url"] == entry["thumb_480_url"]:
+            errors.append(f"{eid}: master_url equals thumb_480_url")
+        if "?" in str(entry["master_url"]) or "?" in str(entry["thumb_480_url"]):
+            errors.append(f"{eid}: catalog URLs must not carry query/tracking parameters")
+
+        if kind == "image":
+            if v1_title_reject(str(entry["title"])):
+                errors.append(f"{eid}: junk/camera title pattern")
+            title_key = re.sub(r"[^a-z0-9]+", " ", str(entry["title"]).lower()).strip()
+            if title_key in seen_titles:
+                errors.append(f"{eid}: duplicate normalized title")
+            seen_titles.add(title_key)
 
         lqip = entry["lqip_b64"]
         if not isinstance(lqip, str) or not lqip:
@@ -1098,11 +1261,13 @@ def verify_index(index_path: Path) -> int:
                 decoded = base64.b64decode(lqip, validate=True)
                 if not decoded.startswith(b"\xff\xd8"):
                     errors.append(f"{eid}: lqip_b64 is not JPEG data")
+                if b"\xff\xfe" in decoded or b"Exif" in decoded or b"Painting" in decoded:
+                    errors.append(f"{eid}: lqip_b64 contains leaked JPEG COM/EXIF metadata")
             except Exception as exc:
                 errors.append(f"{eid}: invalid base64 lqip_b64 ({exc})")
 
         sha = entry["sha256"]
-        if not isinstance(sha, str) or not HEX64_RE.match(sha):
+        if not isinstance(sha, str) or not HEX64_RE.match(sha) or sha == "0" * 64:
             errors.append(f"{eid}: invalid sha256 {sha!r}")
         elif sha in seen_sha:
             errors.append(f"{eid}: duplicate sha256 {sha}")
@@ -1122,16 +1287,23 @@ def verify_index(index_path: Path) -> int:
         w, h = entry["width"], entry["height"]
         if not isinstance(w, int) or isinstance(w, bool) or not isinstance(h, int) or isinstance(h, bool):
             errors.append(f"{eid}: width/height must be integers")
-        elif kind in ("image", "video") and (w < MIN_WIDTH or h < MIN_HEIGHT):
-            errors.append(f"{eid}: dimensions {w}x{h} < {MIN_WIDTH}x{MIN_HEIGHT}")
+        elif kind in ("image", "video"):
+            if w < MIN_WIDTH or h < MIN_HEIGHT:
+                errors.append(f"{eid}: dimensions {w}x{h} < {MIN_WIDTH}x{MIN_HEIGHT}")
+            if w < h or w / max(1, h) < 1.3:
+                errors.append(f"{eid}: image must be landscape with aspect >= 1.3 ({w}x{h})")
 
         luma = entry["luma"]
         if not isinstance(luma, (int, float)) or isinstance(luma, bool) or not (0.0 <= float(luma) <= 1.0):
             errors.append(f"{eid}: invalid luma {luma!r}")
+        elif kind == "image" and not (0.03 <= float(luma) <= 0.72):
+            errors.append(f"{eid}: luma {luma!r} outside [0.03, 0.72] wallpaper quality range")
 
         lic = entry["license"]
         if lic not in ALLOWED_LICENSES:
             errors.append(f"{eid}: disallowed license {lic!r}")
+        if lic == "CC-BY-4.0" and not str(entry["attribution"]).strip():
+            errors.append(f"{eid}: CC-BY-4.0 entry requires attribution")
 
         fx = entry["default_fx"]
         if fx not in ALLOWED_FX:
@@ -1141,13 +1313,17 @@ def verify_index(index_path: Path) -> int:
         if counts[col] < MIN_PER_COLLECTION:
             errors.append(f"collection {col!r} has {counts[col]} entries (< {MIN_PER_COLLECTION})")
 
-    # Verify entries are sorted ascending by id and digest matches.
+    # Verify entries are sorted ascending by id and digest matches (header + entries).
     ids = [e["id"] for e in entries if isinstance(e, dict) and "id" in e]
     if ids != sorted(ids):
         errors.append("entries are not sorted ascending by id")
 
     if isinstance(sig, dict) and entries and not any("missing keys" in er for er in errors):
-        expected = compute_canonical_digest(entries)
+        expected = compute_canonical_digest(
+            entries,
+            int(doc.get("revision") or REVISION),
+            str(doc.get("generated_at") or ""),
+        )
         actual = sig.get("value_hex")
         if actual != expected:
             errors.append(f"signature mismatch: got {actual!r}, expected {expected!r}")
@@ -1158,7 +1334,7 @@ def verify_index(index_path: Path) -> int:
 
     if errors:
         print(f"\nFAIL ({len(errors)} error(s)):", file=sys.stderr)
-        for err in errors:
+        for err in errors[:40]:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
@@ -1166,21 +1342,105 @@ def verify_index(index_path: Path) -> int:
     return 0
 
 
+WM_V1_CATEGORIES = {
+    "Swiss Concrete": (
+        "Category:Brutalist architecture",
+        "Category:Modernist architecture",
+        "Category:Concrete buildings",
+        "Category:Concrete architecture",
+        "Category:Exposed concrete",
+        "Category:Architecture in Zurich",
+        "Category:Architecture in Basel",
+    ),
+    "Alpine Mist": (
+        "Category:Quality images of mountains",
+        "Category:Quality images of mountains in Switzerland",
+        "Category:Quality images of forests",
+        "Category:Quality images of lakes",
+        "Category:Quality images of rivers",
+    ),
+    "Orbital 8K": (
+        "Category:Quality images of astronomy",
+        "Category:Nebulae",
+    ),
+    "Kinetic Silk": (
+        "Category:Quality images of beaches",
+        "Category:Quality images of clouds",
+        "Category:Aurora borealis",
+        "Category:Sand dunes",
+        "Category:Waterfalls",
+    ),
+    "Museum CC0": (
+        "Category:Paintings by Caspar David Friedrich",
+        "Category:Paintings by Utagawa Hiroshige",
+        "Category:Paintings by Katsushika Hokusai",
+        "Category:Paintings by Albert Bierstadt",
+        "Category:Paintings by Jacob van Ruisdael",
+        "Category:Landscape paintings",
+        "Category:Ukiyo-e",
+    ),
+}
+
+WM_V1_SEARCH = {
+    "Swiss Concrete": (
+        'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/jpeg fileh:>2159 architecture',
+        'incategory:"Quality images" haslicense:unrestricted filemime:image/jpeg fileh:>2159 architecture',
+    ),
+    "Alpine Mist": (
+        'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/jpeg fileh:>2159 mountains',
+        'incategory:"Quality images" haslicense:unrestricted filemime:image/jpeg fileh:>2159 mountains',
+    ),
+    "Kinetic Silk": (
+        'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/jpeg fileh:>2159 waterfall',
+        'incategory:"Quality images" haslicense:unrestricted filemime:image/jpeg fileh:>2159 ocean',
+    ),
+    "Museum CC0": (
+        'incategory:"Landscape paintings" haslicense:unrestricted filemime:image/jpeg fileh:>2159',
+        'incategory:"Ukiyo-e" haslicense:unrestricted filemime:image/jpeg fileh:>2159',
+    ),
+}
+
+V1_ORBITAL_QUERIES = (
+    "carina nebula",
+    "pillars of creation",
+    "hubble deep field",
+    "andromeda galaxy",
+    "saturn rings",
+    "jupiter juno",
+    "orion nebula",
+    "crab nebula",
+    "webb galaxy cluster",
+    "milky way galaxy",
+    "earth from space station",
+    "aurora from space",
+)
+
+V1_KINETIC_QUERIES = (
+    "aurora from space",
+    "earth from space station",
+    "hurricane from space",
+)
+
+
 def run_refresh(index_path: Path, generated_at: str) -> int:
     with tempfile.TemporaryDirectory(prefix="bp-catalog-") as tmp:
         state = CuratorState(Path(tmp))
-        # 1. Orbital 8K (NASA US-PD)
-        collect_nasa(state, "Orbital 8K", NASA_ORBITAL_QUERIES, TARGET_PER_COLLECTION)
-        # 2. Museum CC0 (The Met Open Access + optional AIC IIIF)
-        collect_met(state, TARGET_PER_COLLECTION)
-        collect_aic(state, TARGET_PER_COLLECTION)
-        # 3. Swiss Concrete (Wikimedia Commons strict whitelist)
-        collect_wikimedia(state, "Swiss Concrete", WM_CATEGORY_SOURCES["Swiss Concrete"], TARGET_PER_COLLECTION)
-        # 4. Alpine Mist (Wikimedia Commons strict whitelist)
-        collect_wikimedia(state, "Alpine Mist", WM_CATEGORY_SOURCES["Alpine Mist"], TARGET_PER_COLLECTION)
-        # 5. Kinetic Silk (NASA aurora/clouds + Wikimedia Commons strict whitelist)
-        collect_nasa(state, "Kinetic Silk", NASA_KINETIC_QUERIES, 4)
-        collect_wikimedia(state, "Kinetic Silk", WM_CATEGORY_SOURCES["Kinetic Silk"], TARGET_PER_COLLECTION)
+        # 1. Orbital 8K: filtered NASA space/earth + Wikimedia astronomy (no press photos).
+        collect_nasa(state, "Orbital 8K", V1_ORBITAL_QUERIES, TARGET_PER_COLLECTION)
+        collect_wikimedia_categories(state, "Orbital 8K", WM_V1_CATEGORIES["Orbital 8K"], TARGET_PER_COLLECTION)
+        # 2. Museum CC0: high-res public-domain fine-art paintings (Wikimedia direct masters).
+        collect_wikimedia_categories(state, "Museum CC0", WM_V1_CATEGORIES["Museum CC0"], TARGET_PER_COLLECTION, pages_per_cat=2)
+        collect_wikimedia_search(state, "Museum CC0", WM_V1_SEARCH["Museum CC0"], TARGET_PER_COLLECTION, pages_per_query=2)
+        # 3. Swiss Concrete: architecture (Wikimedia direct masters, strict license).
+        collect_wikimedia_categories(state, "Swiss Concrete", WM_V1_CATEGORIES["Swiss Concrete"], TARGET_PER_COLLECTION)
+        collect_wikimedia_search(state, "Swiss Concrete", WM_V1_SEARCH["Swiss Concrete"], TARGET_PER_COLLECTION, pages_per_query=3)
+        # 4. Alpine Mist: mountains/forests/lakes (Wikimedia direct masters).
+        collect_wikimedia_categories(state, "Alpine Mist", WM_V1_CATEGORIES["Alpine Mist"], TARGET_PER_COLLECTION)
+        collect_wikimedia_search(state, "Alpine Mist", WM_V1_SEARCH["Alpine Mist"], TARGET_PER_COLLECTION, pages_per_query=3)
+        # 5. Kinetic Silk: aurora/ocean/clouds/waterfalls (NASA + Wikimedia).
+        collect_nasa(state, "Kinetic Silk", V1_KINETIC_QUERIES, 4)
+        collect_wikimedia_categories(state, "Kinetic Silk", WM_V1_CATEGORIES["Kinetic Silk"], TARGET_PER_COLLECTION)
+        collect_wikimedia_search(state, "Kinetic Silk", WM_V1_SEARCH["Kinetic Silk"], TARGET_PER_COLLECTION, pages_per_query=3)
 
         print("\n=== Collection Summary ===")
         for col in COLLECTIONS:
@@ -1217,7 +1477,8 @@ V2_MAX_DIM = 32768
 V2_MASTER_MAX_BYTES = 32 * 1024 * 1024
 V2_THUMB_MAX_BYTES = 4 * 1024 * 1024
 V2_DEDUP_MAX_HAMMING = 6
-V2_TARGET_ENTRIES = 6000
+V2_TARGET_ENTRIES = 800
+V2_MIN_ENTRIES = 500
 V2_DEFAULT_DIR = REPO_ROOT / "catalog" / "v2"
 V2_INDEX_MAGIC = b"RSTRC2IX"
 V2_DETAILS_MAGIC = b"RSTRC2DT"
@@ -1229,14 +1490,8 @@ V2_MAX_TAGS_PER_ENTRY = 4
 
 V2_SOURCES = (
     "Wikimedia Commons",
-    "Cleveland Museum of Art",
-    "National Gallery of Art",
-    "Statens Museum for Kunst (SMK)",
-    "Wellcome Collection",
-    "Art Institute of Chicago IIIF",
     "ESA/Hubble",
     "NASA Image and Video Library",
-    "The Met Open Access",
 )
 
 V2_LICENSE_URLS = {
@@ -1269,7 +1524,7 @@ def v2_aspect_code(w: int, h: int) -> int | None:
         return 0
     if abs(10 * w - 16 * h) * 100 <= 16 * h:
         return 1
-    if abs(9 * w - 21 * h) * 100 <= 21 * h * 3:
+    if abs(1000 * w - 2370 * h) * 100 <= 2370 * h * 3:
         return 2
     return None
 
@@ -1282,7 +1537,7 @@ def v2_aspect_code_float(ratio: float | None) -> int | None:
         return 0
     if abs(ratio - 16 / 10) <= (16 / 10) * 0.01:
         return 1
-    if abs(ratio - 21 / 9) <= (21 / 9) * 0.03:
+    if abs(ratio - 2.370) <= 2.370 * 0.03:
         return 2
     return None
 
@@ -1310,25 +1565,54 @@ def v2_clean(raw: Any, max_len: int = 160) -> str:
     return v2_truncate_bytes(clean_text(raw, max_len), max_len)
 
 
-def v2_url_host_ok(url: str) -> bool:
-    if not isinstance(url, str) or len(url) > 2048:
-        return False
+def _strict_https_host(url: str) -> str | None:
+    """Mirror Rust `crate::url::parse_https`: strict https host extraction with traversal guard."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        return None
     if any(ord(c) < 0x20 or ord(c) == 0x7F or c in ' \\"<>' for c in url):
-        return False
+        return None
     if not url.startswith("https://"):
-        return False
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if not host or "@" in (parsed.netloc or ""):
-        return False
-    if ":" in parsed.netloc and not parsed.netloc.endswith(":443"):
-        return False
-    if host not in V2_ALLOWED_HOSTS:
-        return False
-    path = parsed.path or ""
-    if "/../" in path or path.endswith("/..") or "%2e%2e" in url.lower():
-        return False
-    return True
+        return None
+    rest = url[len("https://") :]
+    end = len(rest)
+    for ch in ("/", "?", "#"):
+        pos = rest.find(ch)
+        if pos != -1 and pos < end:
+            end = pos
+    authority = rest[:end]
+    if not authority or "@" in authority or authority.count(":") > 1:
+        return None
+    if ":" in authority:
+        host, port = authority.split(":", 1)
+        if port != "443":
+            return None
+    else:
+        host = authority
+    if not host or not all(c.isalnum() or c in ".-" for c in host):
+        return None
+    if host.startswith(".") or host.endswith(".") or ".." in host:
+        return None
+    for label in host.split("."):
+        if not label or label.isdigit() or label.lower().startswith("0x"):
+            return None
+    tail = rest[end:]
+    path_end = len(tail)
+    for ch in ("?", "#"):
+        pos = tail.find(ch)
+        if pos != -1 and pos < path_end:
+            path_end = pos
+    path = tail[:path_end]
+    if "%2e" in path.lower():
+        return None
+    for seg in path.split("/"):
+        if seg in (".", "..") or "\\" in seg:
+            return None
+    return host.lower()
+
+
+def v2_url_host_ok(url: str) -> bool:
+    host = _strict_https_host(url)
+    return host is not None and host in V2_ALLOWED_HOSTS
 
 
 # ---- LZ4 block format (pure Python, compatible with lz4_flex::block::decompress_into) ----
@@ -1397,6 +1681,8 @@ def lz4_block_compress(src: bytes) -> bytes:
 
 
 def lz4_block_decompress(data: bytes, raw_len: int) -> bytes:
+    if raw_len < 0 or raw_len > V2_MAX_INDEX_RAW_BYTES:
+        raise ValueError(f"lz4 raw_len {raw_len} out of range")
     out = bytearray()
     i = 0
     n = len(data)
@@ -1406,11 +1692,17 @@ def lz4_block_decompress(data: bytes, raw_len: int) -> bytes:
         lit_len = token >> 4
         if lit_len == 15:
             while True:
+                if i >= n:
+                    raise ValueError("truncated lz4 literal length")
                 b = data[i]
                 i += 1
                 lit_len += b
                 if b != 255:
                     break
+        if i + lit_len > n:
+            raise ValueError("lz4 literal out of bounds")
+        if len(out) + lit_len > raw_len:
+            raise ValueError("lz4 output exceeds raw_len")
         out.extend(data[i : i + lit_len])
         i += lit_len
         if i >= n:
@@ -1424,12 +1716,16 @@ def lz4_block_decompress(data: bytes, raw_len: int) -> bytes:
         ml = token & 0x0F
         if ml == 15:
             while True:
+                if i >= n:
+                    raise ValueError("truncated lz4 match length")
                 b = data[i]
                 i += 1
                 ml += b
                 if b != 255:
                     break
         ml += 4
+        if len(out) + ml > raw_len:
+            raise ValueError("lz4 output exceeds raw_len")
         start = len(out) - offset
         if offset >= ml:
             out.extend(out[start : start + ml])
@@ -1545,8 +1841,50 @@ def v2_manifest_payload(manifest: dict[str, Any]) -> str:
 
 # ---- Thumbnail analysis, filters, dedup ----
 
-def v2_analyze_thumb(img: Image.Image) -> dict[str, Any]:
-    """Fast thumbnail metrics: dHash, luma, dominant color, sharpness, chroma, text-scan score."""
+def quality_metrics(rgb: "Image.Image") -> dict[str, Any]:
+    """Pixel quality metrics shared by v1/v2: luma, OKLab chroma, sharpness, edges, border."""
+    gray = rgb.convert("L")
+    small = rgb.resize((160, 90), Image.Resampling.BILINEAR)
+    srgb = np.asarray(small, dtype=np.float64) / 255.0
+    lin = srgb_to_linear(srgb)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    luma = float(np.clip((0.2126 * r + 0.7152 * g + 0.0722 * b).mean(), 0.0, 1.0))
+    l_ = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_ = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_ = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    chroma = float(np.sqrt(ok_a * ok_a + ok_b * ok_b).mean())
+    gs = np.asarray(gray.resize((128, 72), Image.Resampling.BILINEAR), dtype=np.float64)
+    lap = gs[1:-1, 1:-1] * 4.0 - gs[:-2, 1:-1] - gs[2:, 1:-1] - gs[1:-1, :-2] - gs[1:-1, 2:]
+    sharpness = float(lap.var())
+    gx = np.abs(np.diff(gs, axis=1))
+    gy = np.abs(np.diff(gs, axis=0))
+    edge_density = float(((gx[:-1, :] > 40.0) | (gy[:, :-1] > 40.0)).mean())
+    h, w = gs.shape
+    bw = max(1, w // 25)
+    bh = max(1, h // 25)
+    strips = [gs[:bh, :], gs[-bh:, :], gs[:, :bw], gs[:, -bw:]]
+    strip_means = [float(s.mean()) for s in strips]
+    strip_stds = [float(s.std()) for s in strips]
+    return {
+        "luma": luma,
+        "chroma": chroma,
+        "sharpness": sharpness,
+        "edge_density": edge_density,
+        "border_max_mean": max(strip_means),
+        "border_min_mean": min(strip_means),
+        "border_max_std": max(strip_stds),
+        "border_uniform": max(strip_stds) < 14.0,
+        "color": [
+            int(round(float(c) * 255.0))
+            for c in (srgb[..., 0].mean(), srgb[..., 1].mean(), srgb[..., 2].mean())
+        ],
+    }
+
+
+def v2_analyze_thumb(img: "Image.Image") -> dict[str, Any]:
+    """Fast thumbnail metrics: dHash, luma, dominant color, sharpness, chroma, border, text score."""
     rgb = img.convert("RGB")
     gray = rgb.convert("L")
     garr = np.asarray(gray.resize((9, 8), Image.Resampling.LANCZOS), dtype=np.int16)
@@ -1554,43 +1892,33 @@ def v2_analyze_thumb(img: Image.Image) -> dict[str, Any]:
     for row in range(8):
         for col in range(8):
             bits = (bits << 1) | (1 if int(garr[row, col]) > int(garr[row, col + 1]) else 0)
-    small = rgb.resize((160, 90), Image.Resampling.BILINEAR)
-    srgb = np.asarray(small, dtype=np.float64) / 255.0
-    lin = srgb_to_linear(srgb)
-    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
-    luma = float(np.clip((0.2126 * r + 0.7152 * g + 0.0722 * b).mean(), 0.0, 1.0))
-    color = [int(round(float(c) * 255.0)) for c in (srgb[..., 0].mean(), srgb[..., 1].mean(), srgb[..., 2].mean())]
-    gs = np.asarray(gray.resize((128, 72), Image.Resampling.BILINEAR), dtype=np.float64)
-    lap = gs[1:-1, 1:-1] * 4.0 - gs[:-2, 1:-1] - gs[2:, 1:-1] - gs[1:-1, :-2] - gs[1:-1, 2:]
-    sharpness = float(lap.var())
-    gx = np.abs(np.diff(gs, axis=1))
-    gy = np.abs(np.diff(gs, axis=0))
-    edge_density = float(((gx[:-1, :] > 40.0) | (gy[:, :-1] > 40.0)).mean())
-    # OKLab mean chroma for the low-chroma document heuristic.
-    l_ = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-    m_ = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-    s_ = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-    ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
-    ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
-    chroma = float(np.sqrt(ok_a * ok_a + ok_b * ok_b).mean())
-    return {
-        "dhash64": bits,
-        "luma": luma,
-        "color": color,
-        "sharpness": sharpness,
-        "chroma": chroma,
-        "edge_density": edge_density,
-    }
+    metrics = quality_metrics(rgb)
+    metrics["dhash64"] = bits
+    return metrics
 
 
-def v2_thumb_passes(metrics: dict[str, Any]) -> tuple[bool, str]:
-    """Fast sharpness + text-scan/document filter on the 480px thumbnail."""
-    if metrics["sharpness"] < 18.0:
+def v2_thumb_passes(metrics: dict[str, Any], is_space: bool = False) -> tuple[bool, str]:
+    """Real chroma / grayscale / border / document / sharpness rejection on the 480px thumb."""
+    if metrics["sharpness"] < 14.0:
         return False, "blurry"
-    # Scanned text pages / whiteboards: bright, near-grayscale, dense hard edges.
-    if metrics["luma"] > 0.72 and metrics["chroma"] < 0.03 and metrics["edge_density"] > 0.28:
+    if metrics["chroma"] < 0.02:
+        return False, "grayscale"
+    if metrics["chroma"] > 0.26:
+        return False, "oversaturated"
+    if metrics["luma"] > 0.70:
+        return False, "bright_scan"
+    if metrics["luma"] < 0.03:
+        return False, "dark"
+    if metrics["border_uniform"] and metrics["border_max_mean"] > 178.0:
+        return False, "border"
+    if (not is_space) and metrics["border_uniform"] and metrics["border_min_mean"] < 16.0:
+        return False, "dark_border"
+    # Scanned text pages / whiteboards: bright, low-chroma, dense hard edges.
+    if metrics["luma"] > 0.55 and metrics["chroma"] < 0.035 and metrics["edge_density"] > 0.16:
         return False, "text_scan"
-    if metrics["edge_density"] > 0.62:
+    if metrics["chroma"] < 0.03 and metrics["luma"] > 0.60:
+        return False, "paper"
+    if metrics["edge_density"] > 0.55:
         return False, "noisy"
     return True, ""
 
@@ -1599,18 +1927,33 @@ def v2_hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-V2_PACE_LOCK = threading.Lock()
+V2_PACE_GUARD = threading.Lock()
+V2_PACE_LOCKS: dict[str, threading.Lock] = {}
 V2_PACE_STATE: dict[str, float] = {}
-V2_WM_HOSTS = ("thumb.wikimedia.org", "upload.wikimedia.org", "commons.wikimedia.org")
+V2_WM_HOSTS = (
+    "thumb.wikimedia.org",
+    "upload.wikimedia.org",
+    "commons.wikimedia.org",
+    "esahubble.org",
+)
 
 
 def v2_pace(url: str) -> None:
-    """Per-host pacing: Wikimedia API <= 4 req/s, thumbnail CDN <= 12 req/s."""
+    """Per-host pacing (per-host lock, never a global sleep under lock)."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host not in V2_WM_HOSTS:
         return
-    interval = 0.25 if host == "commons.wikimedia.org" else 0.08
-    with V2_PACE_LOCK:
+    if host == "commons.wikimedia.org":
+        interval = 0.22
+    elif host == "upload.wikimedia.org":
+        interval = 0.25
+    elif host == "thumb.wikimedia.org":
+        interval = 0.06
+    else:
+        interval = 0.4
+    with V2_PACE_GUARD:
+        lock = V2_PACE_LOCKS.setdefault(host, threading.Lock())
+    with lock:
         last = V2_PACE_STATE.get(host, 0.0)
         wait = last + interval - time.time()
         if wait > 0:
@@ -1624,7 +1967,7 @@ def v2_http_get_bytes(url: str, max_bytes: int, headers: dict[str, str] | None =
         try:
             v2_pace(url)
             req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with http_open(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status} for {url}")
                 cl = resp.headers.get("Content-Length")
@@ -1657,7 +2000,7 @@ def v2_http_get_bytes(url: str, max_bytes: int, headers: dict[str, str] | None =
     raise last_err
 
 
-def v2_download_master(url: str, dest: Path, max_bytes: int, headers: dict[str, str] | None = None, timeout: int = 40, retries: int = 4) -> tuple[str, int]:
+def v2_download_master(url: str, dest: Path, max_bytes: int, headers: dict[str, str] | None = None, timeout: int = 40, retries: int = 5) -> tuple[str, int]:
     last_err: Exception | None = None
     for attempt in range(retries):
         hasher = hashlib.sha256()
@@ -1665,7 +2008,7 @@ def v2_download_master(url: str, dest: Path, max_bytes: int, headers: dict[str, 
             v2_pace(url)
             req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
             total = 0
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with http_open(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status} for {url}")
                 cl = resp.headers.get("Content-Length")
@@ -1687,7 +2030,7 @@ def v2_download_master(url: str, dest: Path, max_bytes: int, headers: dict[str, 
             if dest.exists():
                 dest.unlink()
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                time.sleep((2.5 if exc.code == 429 else 1.2) * (attempt + 1))
+                time.sleep((5.0 if exc.code == 429 else 1.5) * (attempt + 1))
                 continue
             raise
         except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
@@ -1695,7 +2038,7 @@ def v2_download_master(url: str, dest: Path, max_bytes: int, headers: dict[str, 
             if dest.exists():
                 dest.unlink()
             if attempt + 1 < retries:
-                time.sleep(0.9 * (attempt + 1))
+                time.sleep(1.2 * (attempt + 1))
                 continue
             raise
     assert last_err is not None
@@ -1706,17 +2049,17 @@ def v2_tags_for(source_tag: str, title: str, extra: list[str] | None = None) -> 
     tags = [source_tag]
     low = f"{title} {' '.join(extra or [])}".lower()
     keywords = (
-        ("space", ("nebula", "galaxy", "hubble", "webb", "space", "planet", "saturn", "jupiter", "mars", "moon", "star", "cosmos", "aurora")),
-        ("landscape", ("landscape", "mountain", "valley", "river", "lake", "forest", "tree", "field", "seascape", "coast", "view", "harbor", "harbour")),
-        ("architecture", ("architecture", "church", "cathedral", "bridge", "castle", "palace", "building", "tower", "city", "street", "house")),
-        ("painting", ("painting", "oil on canvas", "portrait", "canvas", "tempera", "fresco")),
+        ("space", ("nebula", "galaxy", "hubble", "webb", "space", "planet", "saturn", "jupiter", "mars", "moon", "star", "stars", "cosmos", "aurora", "astronomy")),
+        ("landscape", ("landscape", "mountain", "mountains", "valley", "river", "lake", "forest", "tree", "trees", "field", "seascape", "coast", "view", "harbor", "harbour")),
+        ("architecture", ("architecture", "church", "cathedral", "bridge", "castle", "palace", "building", "tower", "city", "street", "house", "brutalist", "concrete")),
+        ("painting", ("painting", "oil on canvas", "portrait", "canvas", "tempera", "fresco", "ukiyo-e")),
         ("photography", ("photograph", "daguerreotype", "gelatin silver", "albumen")),
-        ("ocean", ("ocean", "sea", "wave", "water", "ship", "boat", "marine")),
+        ("ocean", ("ocean", "sea", "wave", "waves", "water", "ship", "boat", "marine", "beach", "waterfall")),
         ("abstract", ("abstract", "pattern", "geometric", "texture", "design")),
-        ("night", ("night", "moonlight", "dark", "dusk", "evening")),
+        ("night", ("night", "moonlight", "dark", "dusk", "evening", "sunset", "sunrise")),
     )
     for tag, words in keywords:
-        if any(w in low for w in words) and tag not in tags:
+        if any(re.search(rf"\b{re.escape(w)}\b", low) for w in words) and tag not in tags:
             tags.append(tag)
         if len(tags) >= V2_MAX_TAGS_PER_ENTRY:
             break
@@ -1782,6 +2125,10 @@ class V2State:
             if dup is not None:
                 self.dup_dhash += 1
                 return False
+            _dh_bits = bin(int(metrics["dhash64"])).count("1")
+            if _dh_bits < 6 or _dh_bits > 58:
+                self.rejected["dhash_degenerate"] = self.rejected.get("dhash_degenerate", 0) + 1
+                return False
             if cand["master_url"] in self.seen_master_urls:
                 self.dup_dhash += 1
                 return False
@@ -1820,11 +2167,17 @@ class V2State:
 
 
 def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
+    if np is None or Image is None:
+        raise RuntimeError("Pillow/NumPy are required for --v2 refresh")
     headers = cand.get("headers") or HTTP_HEADERS
     for field in (cand.get("title", ""), cand.get("attribution", ""), cand.get("master_url", ""), cand.get("thumb_url", ""), cand.get("id_hint", "")):
         if contains_forbidden(str(field)):
             state.reject("forbidden")
             return False
+    if v2_title_reject(str(cand.get("title", "")), str(cand.get("master_url", ""))) or v2_attribution_reject(str(cand.get("attribution", ""))):
+        state.reject("military_press_clutter")
+        return False
+    is_space = cand.get("source") in ("NASA Image and Video Library", "ESA/Hubble")
     metrics: dict[str, Any] | None = None
     if not cand.get("analyze_master"):
         try:
@@ -1835,7 +2188,7 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
         except Exception:
             state.reject("thumb_error")
             return False
-        ok, why = v2_thumb_passes(metrics)
+        ok, why = v2_thumb_passes(metrics, is_space)
         if not ok:
             state.reject(f"filter_{why}")
             return False
@@ -1849,12 +2202,17 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
         with Image.open(tmp) as mimg:
             width, height = mimg.size
             fmt = (mimg.format or "").upper()
-        if fmt not in ("JPEG", "PNG"):
-            state.reject("master_format")
-            return False
-        if width < V2_MIN_WIDTH or height < V2_MIN_HEIGHT or width > V2_MAX_DIM or height > V2_MAX_DIM:
-            state.reject("dims")
-            return False
+            if fmt not in ("JPEG", "PNG"):
+                state.reject("master_format")
+                return False
+            if width < V2_MIN_WIDTH or height < V2_MIN_HEIGHT or width > V2_MAX_DIM or height > V2_MAX_DIM:
+                state.reject("dims")
+                return False
+            if width * height > 120_000_000:
+                state.reject("huge_master")
+                return False
+            # Full pixel decode (not lazy header-only) to reject truncated/corrupt masters.
+            mimg.load()
         aspect_code = v2_aspect_code(width, height)
         if aspect_code is None:
             state.reject("aspect")
@@ -1863,10 +2221,7 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
             state.reject("aspect_mismatch")
             return False
         if metrics is None:
-            # Single-request sources (Wikimedia): analyze the verified master at reduced scale.
-            if width * height > 60_000_000:
-                state.reject("huge_master")
-                return False
+            # Analyze the verified master at reduced scale (draft = fast JPEG downscale).
             try:
                 with Image.open(tmp) as mimg2:
                     mimg2.draft("RGB", (960, 960))
@@ -1877,7 +2232,7 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
             except Exception:
                 state.reject("master_decode")
                 return False
-            ok, why = v2_thumb_passes(metrics)
+            ok, why = v2_thumb_passes(metrics, is_space)
             if not ok:
                 state.reject(f"filter_{why}")
                 return False
@@ -1914,7 +2269,7 @@ def v2_range_dims(url: str, headers: dict[str, str] | None = None) -> tuple[int,
     """Read JPEG/PNG dimensions from the first 128 KiB via HTTP Range; returns (w, h, total_bytes)."""
     try:
         req = urllib.request.Request(url, headers={**(headers or HTTP_HEADERS), "Range": "bytes=0-131071"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with http_open(req, timeout=15) as resp:
             b = resp.read(131072)
             cr = resp.headers.get("Content-Range") or ""
             cl = resp.headers.get("Content-Length") or ""
@@ -1942,594 +2297,419 @@ def v2_range_dims(url: str, headers: dict[str, str] | None = None) -> tuple[int,
     return None
 
 
-def v2_collect_wikimedia(supplement: bool = False) -> list[dict[str, Any]]:
-    if supplement:
-        print("\n[v2] Wikimedia Commons CC0 widescreen supplement scan...", flush=True)
-    else:
-        print("\n[v2] Wikimedia Commons Featured/Quality/Valued scan...", flush=True)
-    t0 = time.time()
-    width_buckets = (
-        "filew:>1919 filew:<2400",
-        "filew:>2399 filew:<2800",
-        "filew:>2799 filew:<3200",
-        "filew:>3199 filew:<3600",
-        "filew:>3599 filew:<4200",
-        "filew:>4199 filew:<5000",
-        "filew:>4999 filew:<6000",
-        "filew:>5999",
-    )
-    queries: list[str] = []
-    if supplement:
-        for b in width_buckets:
-            queries.append(f'incategory:"CC-Zero" filetype:bitmap filemime:image/jpeg fileh:>1079 {b}')
-    else:
-        for base in (
-            'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/jpeg fileh:>1079',
-            'incategory:"Quality images" haslicense:unrestricted filemime:image/jpeg fileh:>1079',
-        ):
-            for b in width_buckets:
-                queries.append(f"{base} {b}")
-        queries += [
-            'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/png fileh:>1079',
-            'incategory:"Quality images" haslicense:unrestricted filemime:image/png fileh:>1079',
-            'incategory:"Featured pictures on Wikimedia Commons" haslicense:unrestricted fileh:>1079',
-            'incategory:"Featured pictures on Wikimedia Commons" insource:"CC BY 4.0" fileh:>1079',
-            'incategory:"Featured pictures on Wikimedia Commons" haslicense:attribution fileh:>1079',
-            'incategory:"Valued images" haslicense:unrestricted fileh:>1079',
-        ]
+V2_TITLE_REJECT = re.compile(
+    r"(?:\b(dissection|embryo|anatomy|anatomical|skull|skeleton|manuscript|clavicule|sword|swords|blade|dagger|knife|knives|textile|lace|pillow|velvet|cotton|ceramic|porcelain|vase|bowl|coin|coins|medallion|fragment|sketchbook|etching|engraving|woodcut|lithograph|poster|postcard|chart|diagram|document|deed|charter|microscope|bacteria|virus|zebrafish|herbarium|specimen|tibetan|pottery|statue|sculpture|bust|relic|sarcophagus|mummy|tooth|fossil|logo|coat of arms|signature|newspaper|stamp|label|screenshot|conops|concept of operations|infographic|press briefing|crew arrives|crew arrival|rollout|prelaunch|cleanroom|clean room|briefing|signing ceremony|award ceremony|press conference|rendering|opencl|fractal|sierpinski|algorithm|computer-generated|benchmark|test pattern|3d render|cgi|plot|graph|schematic|floor plan|icon|symbol|mandelbrot|julia set)\b"
+    r"|\bmuseum|\bmus[eé]e|\bmuseo|\bgalerie|\bpinakothek|\bsmithsonian|ausstellung|raumfahrtzentrum"
+    r"|\bmann\s+\d+|\bmrah\b|\bw\.a\.f\.\s*\d+|\btriptych\b|\bfresco\b|\bunknown author\b|\baf chapman\b)",
+    re.I,
+)
+V2_CAMERA_PREFIX_RE = re.compile(r"\b(?:DSCF?|IMG|PXL|DSC)_?\d{3,}", re.I)
+V2_CAMERA_RE = re.compile(
+    r"(?:\b(?:DSCF?|IMG|PXL|DSC)_?\d{3,}|\b(?:19|20)\d{6}\b|\b\d{8}[_-]|\bP\d{7}\b)",
+    re.I,
+)
+V2_AIRPORT_SPOTTER_RE = re.compile(
+    r"\b(?:boeing|airbus|lufthansa|emirates|ryanair|airport|runway|takeoff|take-off|landing|airlines?|airways|air\s+lines|embraer|bombardier|avro|aerospace|airswift|atr\s*\d+|erj[- ]?\d+|b7\d{2}|a3\d{2})\b"
+    r"|\b(?:muc|str|edds|lszr|rjaa|rcss)\s+\d{2,4}\b",
+    re.I,
+)
+V2_ATTRIBUTION_REJECT = re.compile(
+    r"\b(?:unknown author|museum|mus[eé]e|museo|galerie|pinakothek|smithsonian)\b|ausstellung|raumfahrtzentrum",
+    re.I,
+)
+V2_NASA_TITLE_REJECT = re.compile(
+    r"\b(crew|arrives|arrival|rollout|roll out|briefing|press|conference|meeting|signing|signs|award|ceremony|visit|visits|speaks|remarks|participates|poses|tour|inspect|inspection|administrator|associate|director|portrait|staff|team|photo op|media|conops|concept of operations|infographic|diagram|chart|illustration|artist|artwork|rendering|simulation|mockup|model|hardware|assembly|cleanroom|clean room|testing|integration|prelaunch|launch|rocket|pad|facility|headquarters|exhibit|display|poster|banner|plaque|screenshot|slide)\b",
+    re.I,
+)
+V2_MILITARY_PRESS_RE = re.compile(
+    r"(?:"
+    r"\b(?:air force|usaf|navy|army|military|airshow|air show|fighter|bomber|warbird|"
+    r"frigate|fr[eé]gate|destroyer|corvette|submarine|aircraft carrier|tank|tanks|artillery|"
+    r"eurofighter|typhoon|hornet|harrier|thunderbolt|luftwaffe|senior airman|petty officer|"
+    r"staff sergeant|dvidshub|press photo|press release|missile|squadron|wingman|cockpit|"
+    r"propeller plane|biplane|rcaf|rdaf|raf)\b"
+    r"|\bmig-"
+    r"|\bf-(?:15|16|18|22|35)\b"
+    r"|\b(?:lefh|sfh|t-34|semi-submersible|torpedowagen)\b"
+    r"|\bproject \d+[a-z]*\b"
+    r"|\ban-\d+\b"
+    r")",
+    re.I,
+)
+V2_AIRSHOW_WARBIRD_RE = re.compile(
+    r"\b(?:royal international air tattoo|royal air tattoo|ila berlin|ila 2012|hahnweide|"
+    r"duxford|corris corner|pas 2013|nato days|fairford|flying bulls|red arrows|"
+    r"patrouille suisse|frecce tricolori|aerobatics|black cats|kirchheim 2015|edst|old warden|"
+    r"fokker|messerschmitt|junkers|ju-?52|f4u|corsair|sea fury|hawker fury|warhawk|"
+    r"skyraider|avenger|kaydet|texan|recruit|jungmann|magister|broussard|morane-saulnier|"
+    r"polikarpov|lisunov|yakovlev|yak \d+|yak-\d+|b-25|p-51|p-40|p-8|a-10|ah-1|uh-1|f-5|sea king|ca-18)\b"
+    r"|\bott \d{4}\b",
+    re.I,
+)
+V2_CLUTTER_RE = re.compile(
+    r"\b(?:vs|gs 1st run|gs 2nd run|soldeu|naadam|en spectacle|aux francos|maduro|portraits?|"
+    r"people of|gamecube|raspberry pi|license plate)\b|এয়ারলাইন্স",
+    re.I,
+)
+V2_THIRD_PARTY_CREDIT = re.compile(
+    r"\b(potsdam|2mass|carnegie|weizmann|swri|southwest research|university|universit[äa]t|harvard|princeton|berkeley|arizona state|ohio state|michigan state)\b",
+    re.I,
+)
+V2_ESA_CREDIT_RE = re.compile(r'Credit:</strong><div class="credit"><p>(.*?)</p>', re.S | re.I)
 
-    def search_meta(q: str) -> int:
+V2_WM_CATEGORIES = (
+    "Category:Quality images of mountains",
+    "Category:Quality images of mountains in Switzerland",
+    "Category:Quality images of forests",
+    "Category:Quality images of lakes",
+    "Category:Quality images of rivers",
+    "Category:Quality images of beaches",
+    "Category:Quality images of clouds",
+    "Category:Quality images of astronomy",
+    "Category:Quality images of architecture",
+    "Category:Quality images of landscapes",
+    "Category:Featured pictures of landscapes",
+    "Category:Featured pictures of nature",
+    "Category:Featured pictures of architecture",
+    "Category:Aurora borealis",
+    "Category:Sand dunes",
+    "Category:Waterfalls",
+    "Category:Nebulae",
+    "Category:Landscape paintings",
+    "Category:Paintings by Caspar David Friedrich",
+    "Category:Paintings by Utagawa Hiroshige",
+    "Category:Paintings by Katsushika Hokusai",
+    "Category:Paintings by Albert Bierstadt",
+    "Category:Paintings by Jacob van Ruisdael",
+    "Category:Ukiyo-e",
+    "Category:Quality images of nature",
+    "Category:Quality images of water",
+    "Category:Quality images of skies",
+    "Category:Quality images of sunsets",
+    "Category:Quality images of waterfalls",
+    "Category:Quality images of islands",
+    "Category:Quality images of coastlines",
+    "Category:Quality images of buildings",
+    "Category:Quality images of bridges",
+    "Category:Quality images of castles",
+    "Category:Quality images of churches",
+    "Category:Quality images of cities",
+    "Category:Quality images of gardens",
+    "Category:Quality images of winter",
+    "Category:Quality images of snow",
+    "Category:Quality images of sunrises",
+    "Category:Quality images of night skies",
+    "Category:Featured pictures of astronomy",
+    "Category:Featured pictures of space",
+)
+
+V2_WM_BOXES = (
+    # Aspect-targeted width/height boxes: raises metadata pass rate from ~14% to ~60%+.
+    (1920, 2300, 1080, 1300),   # 1080p 16:9
+    (2300, 2560, 1290, 1445),   # 1080p+ 16:9
+    (2560, 3000, 1430, 1700),   # 2K 16:9
+    (3000, 3840, 1680, 2170),   # 2K+ 16:9
+    (3840, 4600, 2150, 2600),   # 4K 16:9
+    (4600, 5600, 2580, 3160),   # 5K 16:9
+    (5600, 7000, 3150, 3950),   # 6K 16:9
+    (7000, 9000, 3930, 5100),   # 8K 16:9
+    (3840, 4300, 2380, 2520),   # 4K 16:10
+    (2560, 3000, 1580, 1700),   # 2K 16:10
+    (1920, 2200, 1190, 1280),   # 1080p 16:10
+    (3440, 4400, 1400, 1660),   # 21:9 (3440x1440 class)
+    (2560, 3300, 1050, 1260),   # 21:9 1080p class
+    (5000, 6400, 2050, 2600),   # 21:9 5K class
+)
+V2_WM_QUERIES: list[str] = []
+for _lic in (
+    'incategory:"Quality images" insource:"CC BY 4.0" filemime:image/jpeg',
+    'incategory:"Quality images" haslicense:unrestricted filemime:image/jpeg',
+    'incategory:"Featured pictures on Wikimedia Commons" insource:"CC BY 4.0"',
+    'incategory:"Featured pictures on Wikimedia Commons" haslicense:unrestricted',
+):
+    for _w0, _w1, _h0, _h1 in V2_WM_BOXES:
+        V2_WM_QUERIES.append(
+            f"{_lic} filew:>{_w0 - 1} filew:<{_w1 + 1} fileh:>{_h0 - 1} fileh:<{_h1 + 1}"
+        )
+
+V2_NASA_QUERIES = (
+    "carina nebula",
+    "pillars of creation",
+    "hubble deep field",
+    "andromeda galaxy",
+    "saturn rings",
+    "jupiter juno",
+    "earth from space station",
+    "aurora from space",
+    "orion nebula",
+    "crab nebula",
+    "webb galaxy cluster",
+    "milky way galaxy",
+    "nebula",
+    "galaxy",
+    "saturn",
+    "jupiter",
+)
+
+
+def v2_api_json(params: dict[str, str], timeout: int = 25, retries: int = 6) -> dict[str, Any] | None:
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    for attempt in range(retries):
         try:
-            v2_pace("https://commons.wikimedia.org/w/api.php")
-            d = http_get_json(
-                "https://commons.wikimedia.org/w/api.php?"
-                + urllib.parse.urlencode({"action": "query", "format": "json", "list": "search", "srsearch": q, "srnamespace": "6", "srlimit": "1"}),
-                timeout=20,
-            )
-            return int(d.get("query", {}).get("searchinfo", {}).get("totalhits") or 0)
+            v2_pace(url)
+            req = urllib.request.Request(url, headers=WM_HEADERS)
+            with http_open(req, timeout=timeout) as resp:
+                d = json.loads(resp.read().decode("utf-8"))
+            if isinstance(d, dict) and d.get("error"):
+                code = str((d.get("error") or {}).get("code") or "")
+                if "too-busy" in code or "ratelimited" in code or "maxlag" in code:
+                    time.sleep(min(6.0, 0.7 + 0.6 * attempt))
+                    continue
+                return None
+            return d if isinstance(d, dict) else None
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return None
+        except Exception:
+            if attempt + 1 < retries:
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            return None
+    return None
+
+
+def v2_clean_title(ptitle: str) -> str:
+    t = re.sub(r"^File:", "", ptitle)
+    t = re.sub(r"\.[^.]+$", "", t).replace("_", " ")
+    return clean_text(t, 120)
+
+
+def v2_url_filename(url: str) -> str:
+    """URL-decoded last path segment of a catalog URL with underscores turned into spaces."""
+    try:
+        path = urllib.parse.urlparse(str(url)).path
+    except Exception:
+        return ""
+    seg = path.rsplit("/", 1)[-1]
+    return urllib.parse.unquote(seg).replace("_", " ")
+
+
+def v2_url_filename_reject(url: str) -> bool:
+    """Apply junk + camera-prefix filters to the full URL-decoded master filename.
+
+    Deliberately omits the 8-digit date heuristic (V2_CAMERA_RE tail) so legitimate
+    numeric archive IDs such as NASA `GSFC_20171208_Archive_e000054` stay accepted.
+    """
+    fname = v2_url_filename(url)
+    if not fname:
+        return False
+    return bool(
+        V2_CAMERA_PREFIX_RE.search(fname)
+        or V2_TITLE_REJECT.search(fname)
+        or V2_MILITARY_PRESS_RE.search(fname)
+        or V2_AIRSHOW_WARBIRD_RE.search(fname)
+        or V2_CLUTTER_RE.search(fname)
+        or V2_AIRPORT_SPOTTER_RE.search(fname)
+    )
+
+
+def v2_title_reject(title: str, url: str = "") -> bool:
+    return bool(
+        V2_CAMERA_RE.search(title)
+        or V2_TITLE_REJECT.search(title)
+        or V2_MILITARY_PRESS_RE.search(title)
+        or V2_AIRSHOW_WARBIRD_RE.search(title)
+        or V2_CLUTTER_RE.search(title)
+        or V2_AIRPORT_SPOTTER_RE.search(title)
+        or (url and v2_url_filename_reject(url))
+    )
+
+
+def v2_attribution_reject(attribution: str) -> bool:
+    return bool(V2_MILITARY_PRESS_RE.search(attribution) or V2_ATTRIBUTION_REJECT.search(attribution))
+
+
+def v2_wikimedia_candidate(p: dict[str, Any], ii: dict[str, Any], hint: str = "") -> dict[str, Any] | None:
+    if ii.get("mime") != "image/jpeg":
+        return None
+    w = int(ii.get("width") or 0)
+    h = int(ii.get("height") or 0)
+    if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
+        return None
+    code = v2_aspect_code(w, h)
+    if code is None:
+        return None
+    ext = ii.get("extmetadata") or {}
+    sn = clean_text((ext.get("LicenseShortName") or {}).get("value", ""), 80)
+    lc = clean_text((ext.get("License") or {}).get("value", ""), 80)
+    lic = normalize_wikimedia_license(sn, lc)
+    if not lic:
+        return None
+    ptitle = str(p.get("title") or "")
+    title = v2_clean_title(ptitle)
+    if not title or v2_title_reject(title):
+        return None
+    orig = str(ii.get("url") or "").split("?")[0].strip()
+    thumb500 = str(ii.get("thumburl") or "").split("?")[0].strip()
+    if not orig.startswith("https://upload.wikimedia.org/"):
+        return None
+    if not (thumb500.startswith("https://thumb.wikimedia.org/") or thumb500.startswith("https://upload.wikimedia.org/")):
+        return None
+    size = int(ii.get("size") or 0)
+    # Prefer originals up to 8 MiB; larger masters use the 3840px render (still 4K+, faster & gentler).
+    if 0 < size <= 8 * 1024 * 1024:
+        master = orig
+    elif w >= 3840 and "/500px-" in thumb500:
+        master = thumb500.replace("/500px-", "/3840px-")
+    else:
+        master = orig
+    if master == thumb500:
+        return None
+    if v2_title_reject(title, master):
+        return None
+    if not v2_url_host_ok(master) or not v2_url_host_ok(thumb500):
+        return None
+    artist = clean_text((ext.get("Artist") or {}).get("value", ""), 90)
+    artist = re.sub(r"\(\s*Website\s*\)", "", artist, flags=re.I).strip(" ,;")
+    attribution = f"{artist}, Wikimedia Commons ({lic})" if artist else f"Wikimedia Commons ({lic})"
+    if v2_attribution_reject(attribution):
+        return None
+    return {
+        "prefix": "wm",
+        "source": "Wikimedia Commons",
+        "id_hint": re.sub(r"^File:", "", ptitle),
+        "title": title,
+        "attribution": attribution,
+        "license": lic,
+        "master_url": master,
+        "thumb_url": thumb500,
+        "expected_aspect": code,
+        "tags": v2_tags_for("wikimedia", title, [hint] if hint else None),
+        "headers": WM_HEADERS,
+        "analyze_master": False,
+    }
+
+
+def v2_collect_wikimedia(supplement: bool = False) -> list[dict[str, Any]]:
+    print("\n[v2] Wikimedia Commons clean wallpaper scan (CC0/PD/CC BY 4.0, full-res masters)...", flush=True)
+    t0 = time.time()
+    seen: set[str] = set()
+    cands: list[dict[str, Any]] = []
+    cands_lock = threading.Lock()
+
+    def add_cands(pages: dict[str, Any], hint: str) -> None:
+        for p in pages.values():
+            ii = (p.get("imageinfo") or [{}])[0]
+            c = v2_wikimedia_candidate(p, ii, hint)
+            if c and c["master_url"] not in seen:
+                seen.add(c["master_url"])
+                cands.append(c)
+
+    # 1. Category traversal via non-Cirrus `categorymembers` (reliable under search load).
+    for cat in V2_WM_CATEGORIES:
+        hint = re.sub(r"^Category:", "", cat)
+        hint = re.sub(r"^Quality images of |^Featured pictures of |^Paintings by ", "", hint).lower()
+        cont: str | None = None
+        for _ in range(1):
+            params = {
+                "action": "query",
+                "format": "json",
+                "generator": "categorymembers",
+                "gcmtitle": cat,
+                "gcmtype": "file",
+                "gcmlimit": "50",
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime|extmetadata",
+                "iiurlwidth": "500",
+            }
+            if cont:
+                params["gcmcontinue"] = cont
+            d = v2_api_json(params)
+            if not d:
+                break
+            add_cands(((d.get("query") or {}).get("pages") or {}), hint)
+            cont = (d.get("continue") or {}).get("gcmcontinue")
+            if not cont:
+                break
+
+    # 2. Cirrus search scans (50/page because imageinfo attaches max 50 pages per response).
+    # Size page count from total hits (50/page, imageinfo attaches 50 pages per response).
+    def total_hits(q: str) -> int:
+        d = v2_api_json(
+            {
+                "action": "query",
+                "format": "json",
+                "list": "search",
+                "srsearch": q,
+                "srnamespace": "6",
+                "srlimit": "1",
+            }
+        )
+        try:
+            return int(((d or {}).get("query") or {}).get("searchinfo", {}).get("totalhits") or 0)
         except Exception:
             return 0
 
-    def fetch_page(args: tuple[str, int]) -> list[dict[str, Any]]:
-        q, offset = args
-        params = {
-            "action": "query",
-            "format": "json",
-            "generator": "search",
-            "gsrsearch": q,
-            "gsroffset": str(offset),
-            "gsrnamespace": "6",
-            "gsrlimit": "50",
-            "prop": "imageinfo",
-            "iiprop": "url|size|mime|extmetadata",
-            "iiurlwidth": "1920",
-        }
-        d = None
-        for attempt in range(5):
-            try:
-                v2_pace("https://commons.wikimedia.org/w/api.php")
-                req = urllib.request.Request("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params), headers=WM_HEADERS)
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    d = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code == 429:
-                    time.sleep(0.7 * (attempt + 1))
-                    continue
-                return []
-            except Exception:
-                time.sleep(0.5 * (attempt + 1))
-        if d is None:
-            return []
-        out: list[dict[str, Any]] = []
-        for p in (d.get("query") or {}).get("pages", {}).values():
-            ii = (p.get("imageinfo") or [{}])[0]
-            if ii.get("mime") not in ("image/jpeg", "image/png"):
-                continue
-            w = int(ii.get("width") or 0)
-            h = int(ii.get("height") or 0)
-            if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
-                continue
-            code = v2_aspect_code(w, h)
-            if code is None:
-                continue
-            ext = ii.get("extmetadata") or {}
-            sn = clean_text((ext.get("LicenseShortName") or {}).get("value", ""), 80)
-            lc = clean_text((ext.get("License") or {}).get("value", ""), 80)
-            lic = normalize_wikimedia_license(sn, lc)
-            if not lic:
-                continue
-            orig = str(ii.get("url") or "").split("?")[0].strip()
-            thumb1920 = str(ii.get("thumburl") or "").split("?")[0].strip()
-            if not orig.startswith("https://upload.wikimedia.org/") or not thumb1920.startswith("https://"):
-                continue
-            if w == V2_MIN_WIDTH:
-                master = orig
-            elif thumb1920.startswith("https://thumb.wikimedia.org/") or thumb1920.startswith("https://upload.wikimedia.org/"):
-                master = thumb1920
-            else:
-                rest = orig[len("https://upload.wikimedia.org/wikipedia/") :]
-                parts = rest.split("/", 3)
-                if len(parts) != 4:
-                    continue
-                repo, d1, d2, fname = parts
-                master = f"https://thumb.wikimedia.org/wikipedia/{repo}/thumb/{d1}/{d2}/{fname}/1920px-{fname}"
-            if "/1920px-" in thumb1920:
-                thumb = thumb1920.replace("/1920px-", "/500px-")
-            else:
-                thumb = thumb1920
-            if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-                continue
-            ptitle = str(p.get("title") or "")
-            title = clean_text(re.sub(r"^File:", "", re.sub(r"\.[^.]+$", "", ptitle)).replace("_", " "), 120)
-            artist = clean_text((ext.get("Artist") or {}).get("value", ""), 90)
-            attribution = f"{artist}, Wikimedia Commons ({lic})" if artist else f"Wikimedia Commons ({lic})"
-            out.append(
+    search_jobs: list[dict[str, str]] = []
+    for q in V2_WM_QUERIES:
+        hits = total_hits(q)
+        if hits <= 0:
+            continue
+        pages = max(1, min(24, (min(hits, 1200) + 49) // 50))
+        for page_no in range(pages):
+            search_jobs.append(
                 {
-                    "prefix": "wm",
-                    "source": "Wikimedia Commons",
-                    "id_hint": re.sub(r"^File:", "", ptitle),
-                    "title": title,
-                    "attribution": attribution,
-                    "license": lic,
-                    "master_url": master,
-                    "thumb_url": thumb,
-                    "expected_aspect": code,
-                    "tags": v2_tags_for("wikimedia", title),
-                    "headers": WM_HEADERS,
-                    "analyze_master": True,
+                    "action": "query",
+                    "format": "json",
+                    "generator": "search",
+                    "gsrsearch": q,
+                    "gsroffset": str(page_no * 50),
+                    "gsrnamespace": "6",
+                    "gsrlimit": "50",
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime|extmetadata",
+                    "iiurlwidth": "500",
                 }
             )
-        return out
 
-    with cf.ThreadPoolExecutor(4) as ex:
-        hit_counts = list(ex.map(search_meta, queries))
-    per_query_cap = 6000 if supplement else 10_000
-    jobs: list[tuple[str, int]] = []
-    for q, hits in zip(queries, hit_counts):
-        for off in range(0, min(hits, per_query_cap), 50):
-            jobs.append((q, off))
-    print(f"  [v2] Wikimedia: {len(queries)} queries, {len(jobs)} page requests, hits={sum(min(h, 10000) for h in hit_counts)}", flush=True)
-    seen: set[str] = set()
-    cands: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(4) as ex:
-        for i, res in enumerate(ex.map(fetch_page, jobs)):
-            for c in res:
-                if c["master_url"] in seen:
-                    continue
-                seen.add(c["master_url"])
-                cands.append(c)
-            if i % 100 == 0:
-                print(f"  [v2] Wikimedia pages {i}/{len(jobs)} candidates={len(cands)} t={time.time()-t0:.0f}s", flush=True)
+    def run_job(params: dict[str, str]) -> int:
+        d = v2_api_json(params)
+        if not d:
+            return 0
+        added = 0
+        with cands_lock:
+            for p in ((d.get("query") or {}).get("pages") or {}).values():
+                ii = (p.get("imageinfo") or [{}])[0]
+                c = v2_wikimedia_candidate(p, ii, "")
+                if c and c["master_url"] not in seen:
+                    seen.add(c["master_url"])
+                    cands.append(c)
+                    added += 1
+        return added
+
+    # Sequential search scans avoid Cirrus `too-busy` bursts (paced at ~4.5 req/s).
+    for job in search_jobs:
+        run_job(job)
+
     cands.sort(key=lambda c: c["master_url"])
-    if not supplement and len(cands) > 2450:
-        cands = cands[:2450]
-    if supplement and len(cands) > 1300:
-        cands = cands[:1300]
-    print(f"  [v2] Wikimedia: {len(cands)} candidates in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_collect_cleveland() -> list[dict[str, Any]]:
-    print("\n[v2] Cleveland Museum of Art CC0 scan...", flush=True)
-    t0 = time.time()
-
-    def page(skip: int) -> list[dict[str, Any]]:
-        try:
-            d = http_get_json(f"https://openaccess-api.clevelandart.org/api/artworks/?cc0=1&has_image=1&limit=100&skip={skip}", timeout=20)
-        except Exception:
-            return []
-        out: list[dict[str, Any]] = []
-        for a in d.get("data", []):
-            if str(a.get("share_license_status") or "").upper() != "CC0":
-                continue
-            im = (a.get("images") or {}).get("print") or {}
-            web = ((a.get("images") or {}).get("web") or {}).get("url") or ""
-            w = int(im.get("width") or 0)
-            h = int(im.get("height") or 0)
-            if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
-                continue
-            code = v2_aspect_code(w, h)
-            if code is None:
-                continue
-            master = str(im.get("url") or "").strip()
-            if not v2_url_host_ok(master) or not v2_url_host_ok(web):
-                continue
-            title = clean_text(a.get("title") or f"Artwork {a.get('id')}", 120)
-            creators = a.get("creators") or []
-            creator = clean_text((creators[0] or {}).get("description", "") if creators else "", 90)
-            date = clean_text(a.get("creation_date") or "", 40)
-            attribution = ", ".join(p for p in (creator, date, "Cleveland Museum of Art (CC0)") if p)
-            out.append(
-                {
-                    "prefix": "cle",
-                    "source": "Cleveland Museum of Art",
-                    "id_hint": f"{a.get('accession_number') or a.get('id')}-{title}",
-                    "title": title,
-                    "attribution": attribution,
-                    "license": "CC0-1.0",
-                    "master_url": master,
-                    "thumb_url": web,
-                    "expected_aspect": code,
-                    "tags": v2_tags_for("cleveland", title, [str(a.get("type") or "")]),
-                    "headers": HTTP_HEADERS,
-                }
-            )
-        return out
-
-    cands: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(8) as ex:
-        for res in ex.map(page, range(0, 41_906, 100)):
-            cands.extend(res)
-    print(f"  [v2] Cleveland: {len(cands)} candidates in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_download_file(url: str, dest: Path, max_bytes: int) -> None:
-    if dest.is_file() and 0 < dest.stat().st_size <= max_bytes:
-        return
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    hasher = hashlib.sha256()
-    total = 0
-    req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} for {url}")
-        with tmp.open("wb") as fh:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(f"{url} exceeds {max_bytes} bytes")
-                hasher.update(chunk)
-                fh.write(chunk)
-    tmp.rename(dest)
-
-
-def v2_collect_nga(tmp_dir: Path) -> list[dict[str, Any]]:
-    print("\n[v2] National Gallery of Art open data scan...", flush=True)
-    t0 = time.time()
-    base = "https://raw.githubusercontent.com/NationalGalleryOfArt/opendata/main/data/"
-    images_csv = tmp_dir / "nga_published_images.csv"
-    objects_csv = tmp_dir / "nga_objects.csv"
-    try:
-        v2_download_file(base + "published_images.csv", images_csv, 200 * 1024 * 1024)
-        v2_download_file(base + "objects.csv", objects_csv, 200 * 1024 * 1024)
-    except Exception as exc:
-        print(f"  [warn] NGA open data unavailable: {exc}", flush=True)
-        return []
-    meta: dict[str, tuple[str, str]] = {}
-    csv.field_size_limit(10**8)
-    with objects_csv.open(newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            meta[str(row.get("objectid") or "")] = (
-                clean_text(row.get("title") or "", 120),
-                clean_text(row.get("attribution") or row.get("attributioninverted") or "", 120),
-            )
-    cands: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    with images_csv.open(newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            if str(row.get("openaccess") or "").strip().lower() not in ("1", "true", "yes"):
-                continue
-            w = int(row.get("width") or 0)
-            h = int(row.get("height") or 0)
-            if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
-                continue
-            code = v2_aspect_code(w, h)
-            if code is None:
-                continue
-            iiif = str(row.get("iiifurl") or "").strip().rstrip("/")
-            if not iiif.startswith("https://api.nga.gov/iiif/"):
-                continue
-            uuid = str(row.get("uuid") or "")
-            if uuid in seen:
-                continue
-            seen.add(uuid)
-            if w >= 3840 and h >= 2160:
-                mw = 3840
-            elif w >= 2560 and h >= 1440:
-                mw = 2560
-            else:
-                mw = 1920
-            master = f"{iiif}/full/{mw},/0/default.jpg"
-            thumb = f"{iiif}/full/480,/0/default.jpg"
-            if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-                continue
-            oid = str(row.get("depictstmsobjectid") or "").strip()
-            title, attrib = meta.get(oid, ("", ""))
-            title = title or f"NGA Artwork {oid or uuid[:8]}"
-            attribution = ", ".join(p for p in (attrib, "National Gallery of Art (CC0)") if p)
-            cands.append(
-                {
-                    "prefix": "nga",
-                    "source": "National Gallery of Art",
-                    "id_hint": f"{oid}-{title}" if oid else f"{uuid[:8]}-{title}",
-                    "title": title,
-                    "attribution": attribution,
-                    "license": "CC0-1.0",
-                    "master_url": master,
-                    "thumb_url": thumb,
-                    "expected_aspect": code,
-                    "tags": v2_tags_for("nga", title),
-                    "headers": HTTP_HEADERS,
-                }
-            )
-    print(f"  [v2] NGA: {len(cands)} candidates in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_collect_smk() -> list[dict[str, Any]]:
-    print("\n[v2] SMK (Denmark) public-domain scan...", flush=True)
-    t0 = time.time()
-
-    def page(off: int) -> list[dict[str, Any]]:
-        try:
-            d = http_get_json(
-                f"https://api.smk.dk/api/v1/art/search/?keys=*&filters=%5Bpublic_domain:true%5D,%5Bhas_image:true%5D&offset={off}&rows=100",
-                timeout=20,
-            )
-        except Exception:
-            return []
-        out: list[dict[str, Any]] = []
-        for it in d.get("items", []):
-            if not it.get("public_domain"):
-                continue
-            w = int(it.get("image_width") or 0)
-            h = int(it.get("image_height") or 0)
-            if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
-                continue
-            code = v2_aspect_code(w, h)
-            if code is None:
-                continue
-            iiif = str(it.get("image_iiif_id") or "").strip().rstrip("/")
-            if not iiif.startswith("https://iip.smk.dk/iiif/"):
-                continue
-            mw = 2560 if (w >= 2560 and h >= 1440) else 1920
-            master = f"{iiif}/full/{mw},/0/default.jpg"
-            thumb = f"{iiif}/full/480,/0/default.jpg"
-            if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-                continue
-            titles = it.get("titles") or []
-            title = clean_text((titles[0] or {}).get("title", "") if titles else "", 120) or f"SMK {it.get('object_number')}"
-            creators = it.get("production") or []
-            creator = ""
-            if creators:
-                creator = clean_text((creators[0] or {}).get("creator") or "", 90)
-            attribution = ", ".join(p for p in (creator, "Statens Museum for Kunst (SMK), Public Domain") if p)
-            out.append(
-                {
-                    "prefix": "smk",
-                    "source": "Statens Museum for Kunst (SMK)",
-                    "id_hint": f"{it.get('object_number') or ''}-{title}",
-                    "title": title,
-                    "attribution": attribution,
-                    "license": "Public Domain",
-                    "master_url": master,
-                    "thumb_url": thumb,
-                    "expected_aspect": code,
-                    "tags": v2_tags_for("smk", title),
-                    "headers": HTTP_HEADERS,
-                }
-            )
-        return out
-
-    cands: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(8) as ex:
-        for res in ex.map(page, range(0, 39_566, 100)):
-            cands.extend(res)
-    print(f"  [v2] SMK: {len(cands)} candidates in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_collect_wellcome() -> list[dict[str, Any]]:
-    print("\n[v2] Wellcome Collection image scan (multi-query, API page cap 100)...", flush=True)
-    t0 = time.time()
-    terms = (
-        "", "portrait", "photograph", "painting", "illustration", "drawing", "art", "medicine",
-        "landscape", "poster", "map", "manuscript", "architecture", "science", "nature", "bird",
-        "flower", "ship",
-    )
-
-    def fetch_job(job: tuple[str, int]) -> tuple[str, list[dict[str, Any]]]:
-        term, page = job
-        url = f"https://api.wellcomecollection.org/catalogue/v2/images?pageSize=100&page={page}"
-        if term:
-            url += "&query=" + urllib.parse.quote(term)
-        try:
-            d = http_get_json(url, timeout=20)
-        except Exception:
-            return term, []
-        out: list[dict[str, Any]] = []
-        for r in d.get("results", []):
-            code = v2_aspect_code_float(r.get("aspectRatio"))
-            if code is None:
-                continue
-            th = r.get("thumbnail") or {}
-            lic = th.get("license") or {}
-            lid = str(lic.get("id") or "").lower()
-            lurl = str(lic.get("url") or "").lower()
-            if lid == "pdm":
-                lic_tag = "Public Domain"
-            elif lid in ("cc-0", "cc0"):
-                lic_tag = "CC0-1.0"
-            elif lid == "cc-by" and "by/4.0" in lurl:
-                lic_tag = "CC-BY-4.0"
-            else:
-                continue
-            info_url = str(th.get("url") or "")
-            if "/image/" not in info_url or not info_url.endswith("/info.json"):
-                continue
-            image_id = info_url.split("/image/", 1)[1].rsplit("/info.json", 1)[0]
-            if not image_id or "/" in image_id:
-                continue
-            out.append(
-                {
-                    "image_id": image_id,
-                    "code": code,
-                    "lic_tag": lic_tag,
-                    "info_url": info_url,
-                    "title": clean_text((r.get("source") or {}).get("title") or f"Wellcome {image_id}", 120),
-                    "credit": clean_text(th.get("credit") or "Wellcome Collection", 90),
-                }
-            )
-        return term, out
-
-    try:
-        first = http_get_json("https://api.wellcomecollection.org/catalogue/v2/images?pageSize=100&page=1", timeout=20)
-        total = int(first.get("totalResults") or 0)
-    except Exception as exc:
-        print(f"  [warn] Wellcome API unavailable: {exc}", flush=True)
-        return []
-    jobs: list[tuple[str, int]] = []
-    for term in terms:
-        try:
-            d0 = first if not term else http_get_json(
-                "https://api.wellcomecollection.org/catalogue/v2/images?pageSize=100&page=1&query=" + urllib.parse.quote(term),
-                timeout=20,
-            )
-            pages = min(int(d0.get("totalPages") or 0), 100)
-        except Exception:
-            pages = 0
-        for page in range(1, pages + 1):
-            jobs.append((term, page))
-    print(f"  [v2] Wellcome: {len(terms)} queries, {len(jobs)} page requests (total {total} images)", flush=True)
-    seen_ids: set[str] = set()
-    cands: list[dict[str, Any]] = []
-    pending: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(8) as ex:
-        for _term, res in ex.map(fetch_job, jobs):
-            for r in res:
-                if r["image_id"] in seen_ids:
-                    continue
-                seen_ids.add(r["image_id"])
-                pending.append(r)
-
-    def enrich(r: dict[str, Any]) -> dict[str, Any] | None:
-        try:
-            info = http_get_json(r["info_url"], timeout=15)
-            w = int(info.get("width") or 0)
-            h = int(info.get("height") or 0)
-        except Exception:
-            return None
-        if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT or v2_aspect_code(w, h) != r["code"]:
-            return None
-        base = f"https://iiif.wellcomecollection.org/image/{r['image_id']}"
-        if w >= 3840 and h >= 2160:
-            mw = 3840
-        elif w >= 2560 and h >= 1440:
-            mw = 2560
-        else:
-            mw = 1920
-        master = f"{base}/full/{mw},/0/default.jpg"
-        thumb = f"{base}/full/480,/0/default.jpg"
-        if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-            return None
-        return {
-            "prefix": "wc",
-            "source": "Wellcome Collection",
-            "id_hint": f"{r['image_id']}-{r['title']}",
-            "title": r["title"],
-            "attribution": f"{r['credit']}, Wellcome Collection ({r['lic_tag']})",
-            "license": r["lic_tag"],
-            "master_url": master,
-            "thumb_url": thumb,
-            "expected_aspect": r["code"],
-            "tags": v2_tags_for("wellcome", r["title"]),
-            "headers": HTTP_HEADERS,
-        }
-
-    with cf.ThreadPoolExecutor(8) as ex:
-        for res in ex.map(enrich, pending):
-            if res is not None:
-                cands.append(res)
-    print(f"  [v2] Wellcome: {len(cands)} candidates from {len(seen_ids)} unique images in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_collect_aic() -> list[dict[str, Any]]:
-    print("\n[v2] Art Institute of Chicago CC0 scan...", flush=True)
-    t0 = time.time()
-
-    def page(n: int) -> list[dict[str, Any]]:
-        try:
-            d = http_get_json(
-                f"https://api.artic.edu/api/v1/artworks/search?limit=100&page={n}&fields=id,title,image_id,is_public_domain,thumbnail,artist_title,date_display&query[term][is_public_domain]=true",
-                headers=AIC_HEADERS,
-                timeout=20,
-            )
-        except Exception:
-            return []
-        out: list[dict[str, Any]] = []
-        for a in d.get("data", []):
-            th = a.get("thumbnail") or {}
-            w = int(th.get("width") or 0)
-            h = int(th.get("height") or 0)
-            if not a.get("image_id") or w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
-                continue
-            code = v2_aspect_code(w, h)
-            if code is None:
-                continue
-            image_id = a["image_id"]
-            try:
-                info = http_get_json(f"https://www.artic.edu/iiif/2/{image_id}/info.json", headers=AIC_HEADERS, timeout=15)
-            except Exception:
-                continue
-            sizes = [s for s in (info.get("sizes") or []) if int(s.get("width", 0)) >= V2_MIN_WIDTH and int(s.get("height", 0)) >= V2_MIN_HEIGHT]
-            if not sizes:
-                continue
-            pick = min(sizes, key=lambda s: int(s["width"]) * int(s["height"]))
-            mw, mh = int(pick["width"]), int(pick["height"])
-            if v2_aspect_code(mw, mh) != code:
-                continue
-            thumb_candidates = [s for s in (info.get("sizes") or []) if int(s.get("width", 0)) >= 480]
-            if not thumb_candidates:
-                continue
-            tw = min(thumb_candidates, key=lambda s: int(s["width"]))["width"]
-            master = f"https://www.artic.edu/iiif/2/{image_id}/full/{mw},/0/default.jpg"
-            thumb = f"https://www.artic.edu/iiif/2/{image_id}/full/{tw},/0/default.jpg"
-            if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-                continue
-            title = clean_text(a.get("title") or f"Artwork {a.get('id')}", 120)
-            artist = clean_text(a.get("artist_title") or "Unknown Artist", 90)
-            date = clean_text(a.get("date_display") or "", 40)
-            attribution = ", ".join(p for p in (artist, date, "Art Institute of Chicago (CC0)") if p)
-            out.append(
-                {
-                    "prefix": "aic",
-                    "source": "Art Institute of Chicago IIIF",
-                    "id_hint": f"{a.get('id')}-{title}",
-                    "title": title,
-                    "attribution": attribution,
-                    "license": "CC0-1.0",
-                    "master_url": master,
-                    "thumb_url": thumb,
-                    "expected_aspect": code,
-                    "tags": v2_tags_for("artic", title),
-                    "headers": AIC_HEADERS,
-                }
-            )
-        return out
-
-    cands: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(8) as ex:
-        for res in ex.map(page, range(1, 625)):
-            cands.extend(res)
-    print(f"  [v2] AIC: {len(cands)} candidates in {time.time()-t0:.0f}s", flush=True)
+    if len(cands) > 1000:
+        step = len(cands) / 1000.0
+        cands = [cands[int(i * step)] for i in range(1000)]
+    print(f"  [v2] Wikimedia: {len(cands)} metadata-filtered candidates in {time.time()-t0:.0f}s", flush=True)
     return cands
 
 
 def v2_collect_esa() -> list[dict[str, Any]]:
-    print("\n[v2] ESA/Hubble image listing scan...", flush=True)
+    print("\n[v2] ESA/Hubble image listing scan (aspect/dims filtered, verbatim credit)...", flush=True)
     try:
         raw = v2_http_get_bytes("https://esahubble.org/images/viewall/", max_bytes=4 * 1024 * 1024, timeout=25).decode("utf-8", "ignore")
     except Exception as exc:
         print(f"  [warn] ESA/Hubble listing unavailable: {exc}", flush=True)
         return []
     items = re.findall(r"\{\s*id:\s*'([^']+)',\s*title:\s*'([^']*)',\s*width:\s*(\d+),\s*height:\s*(\d+),", raw)
-    cands: list[dict[str, Any]] = []
+    base: list[dict[str, Any]] = []
     seen: set[str] = set()
     for iid, title, w_s, h_s in items:
         if iid in seen:
@@ -2539,61 +2719,94 @@ def v2_collect_esa() -> list[dict[str, Any]]:
         code = v2_aspect_code(w, h)
         if code is None or w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT:
             continue
+        clean_title = clean_text(html.unescape(title), 120) or iid
+        if v2_title_reject(clean_title):
+            continue
         master = f"https://cdn.esahubble.org/archives/images/large/{iid}.jpg"
         thumb = f"https://cdn.esahubble.org/archives/images/thumb300y/{iid}.jpg"
         if not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
             continue
-        clean_title = clean_text(html.unescape(title), 120) or iid
-        cands.append(
+        base.append(
             {
-                "prefix": "esa",
-                "source": "ESA/Hubble",
-                "id_hint": f"{iid}-{clean_title}",
+                "iid": iid,
                 "title": clean_title,
-                "attribution": f"ESA/Hubble, {clean_title} (CC BY 4.0)",
-                "license": "CC-BY-4.0",
                 "master_url": master,
                 "thumb_url": thumb,
-                "expected_aspect": code,
-                "tags": v2_tags_for("esa", clean_title, ["space", "hubble"]),
-                "headers": HTTP_HEADERS,
+                "code": code,
             }
         )
+    if not base:
+        return []
+    base = base[:80]
+
+    def fetch_credit(entry: dict[str, Any]) -> dict[str, Any]:
+        iid = entry["iid"]
+        credit = ""
+        try:
+            page = v2_http_get_bytes(f"https://esahubble.org/images/{iid}/", max_bytes=512 * 1024, timeout=20).decode("utf-8", "ignore")
+            m = V2_ESA_CREDIT_RE.search(page)
+            if m:
+                credit = clean_text(m.group(1), 240)
+        except Exception:
+            credit = ""
+        if not credit:
+            credit = "ESA/Hubble & NASA"
+        return {
+            "prefix": "esa",
+            "source": "ESA/Hubble",
+            "id_hint": f"{iid}-{entry['title']}",
+            "title": entry["title"],
+            "attribution": f"{credit} (CC BY 4.0)",
+            "license": "CC-BY-4.0",
+            "master_url": entry["master_url"],
+            "thumb_url": entry["thumb_url"],
+            "expected_aspect": entry["code"],
+            "tags": v2_tags_for("esa", entry["title"], ["space", "hubble"]),
+            "headers": HTTP_HEADERS,
+            "analyze_master": True,
+        }
+
+    cands: list[dict[str, Any]] = []
+    with cf.ThreadPoolExecutor(4) as ex:
+        for c in ex.map(fetch_credit, base):
+            cands.append(c)
     print(f"  [v2] ESA/Hubble: {len(cands)} candidates", flush=True)
     return cands
 
 
 def v2_collect_nasa() -> list[dict[str, Any]]:
-    """NASA Image Library with per-work license checks (never blindly US-PD for ESA/STScI credits)."""
-    print("\n[v2] NASA Image and Video Library scan (per-work license checks)...", flush=True)
+    """NASA Image Library with strict per-work license checks (no press photos, fail-closed)."""
+    print("\n[v2] NASA Image and Video Library scan (filtered space/earth, per-work license)...", flush=True)
     t0 = time.time()
-    queries = ("artemis", "earth from space", "nebula", "aurora", "hubble", "webb", "galaxy", "saturn", "milky way", "mars", "jupiter", "space station")
-    items: list[tuple[dict[str, Any], str]] = []
+    items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for q in queries:
+    for q in V2_NASA_QUERIES:
         try:
             d = http_get_json(
-                "https://images-api.nasa.gov/search?" + urllib.parse.urlencode({"q": q, "media_type": "image", "page_size": "100"}),
+                "https://images-api.nasa.gov/search?" + urllib.parse.urlencode({"q": q, "media_type": "image", "page_size": "40"}),
                 timeout=20,
             )
         except Exception:
             continue
-        for it in d.get("collection", {}).get("items", []):
+        for it in (d.get("collection") or {}).get("items", []):
             meta = (it.get("data") or [{}])[0]
             nid = str(meta.get("nasa_id") or "").strip()
             if not nid or nid in seen:
                 continue
             seen.add(nid)
-            items.append((meta, nid))
+            items.append(meta)
 
-    def resolve(args: tuple[dict[str, Any], str]) -> dict[str, Any] | None:
-        meta, nid = args
-        credit = " ".join(str(meta.get(k) or "") for k in ("center", "secondary_creator", "photographer", "title", "description"))[:4000]
-        low = credit.lower()
-        if any(x in low for x in ("copyright", "©", "all rights reserved", "getty", "alamy", "shutterstock")):
+    def resolve(meta: dict[str, Any]) -> dict[str, Any] | None:
+        nid = str(meta.get("nasa_id") or "").strip()
+        title = clean_text(meta.get("title") or nid, 120)
+        if not title or nid.lower().startswith("nhq") or V2_NASA_TITLE_REJECT.search(title) or v2_title_reject(title):
             return None
-        third_party = any(x in low for x in ("esa", "european space agency", "stsci", "space telescope science institute", "canadian space agency"))
-        lic = "CC-BY-4.0" if third_party else "US-PD"
+        if not V1_NASA_SPACE_POSITIVE.search(title):
+            return None
+        lic_info = _nasa_license(meta)
+        if lic_info is None:
+            return None
+        lic, attribution = lic_info
         try:
             assets = http_get_json(
                 f"https://images-assets.nasa.gov/image/{urllib.parse.quote(nid, safe='')}/collection.json",
@@ -2604,30 +2817,17 @@ def v2_collect_nasa() -> list[dict[str, Any]]:
         if not isinstance(assets, list):
             return None
         jpgs = [u for u in assets if isinstance(u, str) and u.lower().endswith((".jpg", ".jpeg"))]
-
-        def to_https(u: str) -> str:
-            return "https://" + u[len("http://") :] if u.startswith("http://") else u
-
-        def safe_url(u: str) -> str:
-            parsed = urllib.parse.urlparse(to_https(u))
-            return urllib.parse.urlunparse(parsed._replace(path=urllib.parse.quote(urllib.parse.unquote(parsed.path), safe="/~.-_")))
-
-        large = next((u for u in jpgs if "~large." in u.lower()), None)
-        medium = next((u for u in jpgs if "~medium." in u.lower()), None)
-        small = next((u for u in jpgs if "~small." in u.lower()), None)
-        thumb = next((u for u in jpgs if "~thumb." in u.lower()), None)
-        if not large:
+        orig = next((_safe_nasa_url(u) for u in jpgs if "~orig." in u.lower()), None)
+        large = next((_safe_nasa_url(u) for u in jpgs if "~large." in u.lower()), None)
+        medium = next((_safe_nasa_url(u) for u in jpgs if "~medium." in u.lower()), None)
+        small = next((_safe_nasa_url(u) for u in jpgs if "~small." in u.lower()), None)
+        thumb = next((_safe_nasa_url(u) for u in jpgs if "~thumb." in u.lower()), None)
+        master = orig or large
+        thumb_url = medium or small or thumb
+        if not master or not thumb_url or master == thumb_url:
             return None
-        master = safe_url(large)
-        thumb_url = safe_url(small or medium or thumb or large)
         if not v2_url_host_ok(master) or not v2_url_host_ok(thumb_url):
             return None
-        title = clean_text(meta.get("title") or nid, 120)
-        center = clean_text(meta.get("center") or "NASA", 60)
-        if third_party:
-            attribution = f"{center} / NASA / ESA credit: {title} (CC BY 4.0)"
-        else:
-            attribution = f"{center} / NASA (US Public Domain)"
         return {
             "prefix": "nasa",
             "source": "NASA Image and Video Library",
@@ -2640,6 +2840,7 @@ def v2_collect_nasa() -> list[dict[str, Any]]:
             "expected_aspect": None,
             "tags": v2_tags_for("nasa", title, ["space"]),
             "headers": HTTP_HEADERS,
+            "analyze_master": False,
         }
 
     cands: list[dict[str, Any]] = []
@@ -2647,93 +2848,50 @@ def v2_collect_nasa() -> list[dict[str, Any]]:
         for res in ex.map(resolve, items):
             if res is not None:
                 cands.append(res)
+    cands.sort(key=lambda c: c["master_url"])
+    if len(cands) > 220:
+        cands = cands[:220]
     print(f"  [v2] NASA: {len(cands)} candidates (checked {len(items)} items) in {time.time()-t0:.0f}s", flush=True)
-    return cands
-
-
-def v2_collect_met(max_objects: int = 2400) -> list[dict[str, Any]]:
-    print("\n[v2] The Met Open Access scan (v1.1 search, gentle pacing)...", flush=True)
-    t0 = time.time()
-    queries = ("painting", "landscape", "photograph", "seascape", "cityscape", "garden", "architecture", "portrait")
-    ids: list[int] = []
-    seen: set[int] = set()
-    for q in queries:
-        for off in (0, 100, 200, 300):
-            if len(ids) >= max_objects:
-                break
-            try:
-                d = http_get_json(
-                    f"https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&isPublicDomain=true&q={urllib.parse.quote(q)}&limit=100&offset={off}",
-                    timeout=20,
-                )
-            except Exception:
-                continue
-            for oid in d.get("objectIDs") or []:
-                if isinstance(oid, int) and oid not in seen:
-                    seen.add(oid)
-                    ids.append(oid)
-    ids = ids[:max_objects]
-    print(f"  [v2] Met: {len(ids)} candidate object ids", flush=True)
-    blocked = {"count": 0}
-
-    def probe(oid: int) -> dict[str, Any] | None:
-        if blocked["count"] > 40:
-            return None
-        try:
-            time.sleep(0.05)
-            o = http_get_json(f"https://collectionapi.metmuseum.org/public/collection/v1/objects/{oid}", timeout=15, retries=1)
-            if not o.get("isPublicDomain"):
-                return None
-            master = str(o.get("primaryImage") or "").strip()
-            thumb = str(o.get("primaryImageSmall") or "").strip()
-            if not master or not thumb or not v2_url_host_ok(master) or not v2_url_host_ok(thumb):
-                return None
-            dims = v2_range_dims(master)
-            if not dims:
-                return None
-            w, h, total = dims
-            if w < V2_MIN_WIDTH or h < V2_MIN_HEIGHT or total > 24 * 1024 * 1024:
-                return None
-            code = v2_aspect_code(w, h)
-            if code is None:
-                return None
-            title = clean_text(o.get("title") or f"Met Object {oid}", 120)
-            artist = clean_text(o.get("artistDisplayName") or "Unknown Artist", 90)
-            date = clean_text(o.get("objectDate") or "", 40)
-            attribution = ", ".join(p for p in (artist, date, "The Metropolitan Museum of Art (CC0)") if p)
-            return {
-                "prefix": "met",
-                "source": "The Met Open Access",
-                "id_hint": f"{oid}-{title}",
-                "title": title,
-                "attribution": attribution,
-                "license": "CC0-1.0",
-                "master_url": master,
-                "thumb_url": thumb,
-                "expected_aspect": code,
-                "tags": v2_tags_for("met", title, [str(o.get("classification") or "")]),
-                "headers": HTTP_HEADERS,
-            }
-        except urllib.error.HTTPError as exc:
-            if exc.code == 403:
-                blocked["count"] += 1
-            return None
-        except Exception:
-            return None
-
-    cands: list[dict[str, Any]] = []
-    with cf.ThreadPoolExecutor(6) as ex:
-        for res in ex.map(probe, ids):
-            if res is not None:
-                cands.append(res)
-    print(f"  [v2] Met: {len(cands)} candidates in {time.time()-t0:.0f}s (403s={blocked['count']})", flush=True)
     return cands
 
 
 # ---- Catalog writer, report, and offline verifier ----
 
-def v2_build_catalog(state: V2State, out_dir: Path, generated_at: str) -> dict[str, Any]:
+def v2_build_catalog(
+    state: V2State,
+    out_dir: Path,
+    generated_at: str,
+    target: int | None = None,
+) -> dict[str, Any]:
     entries = sorted(state.entries, key=lambda e: e["id"])
+    if target is not None and len(entries) > target:
+        # Balanced round-robin trim across sources so no source dominates/drops out.
+        by_source: dict[str, list[dict[str, Any]]] = {}
+        for e in entries:
+            by_source.setdefault(e["source"], []).append(e)
+        keys = sorted(by_source)
+        idx = {k: 0 for k in keys}
+        selected: list[dict[str, Any]] = []
+        while len(selected) < target:
+            progressed = False
+            for k in keys:
+                if idx[k] < len(by_source[k]) and len(selected) < target:
+                    selected.append(by_source[k][idx[k]])
+                    idx[k] += 1
+                    progressed = True
+            if not progressed:
+                break
+        entries = sorted(selected, key=lambda e: e["id"])
+    # Enforce at most 2 entries per normalized title (series/scans spam guard).
+    _title_counts: dict[str, int] = {}
+    _deduped: list[dict[str, Any]] = []
+    for e in entries:
+        tkey = re.sub(r"[^a-z0-9]+", " ", e["title"].lower()).strip()
+        if _title_counts.get(tkey, 0) >= 2:
+            continue
+        _title_counts[tkey] = _title_counts.get(tkey, 0) + 1
+        _deduped.append(e)
+    entries = _deduped
     n = len(entries)
     if n == 0:
         raise RuntimeError("no v2 entries to write")
@@ -2749,61 +2907,78 @@ def v2_build_catalog(state: V2State, out_dir: Path, generated_at: str) -> dict[s
         if not e["tags"]:
             e["tags"] = [slugify(e["source"], 24)]
         e["tags"] = e["tags"][:V2_MAX_TAGS_PER_ENTRY]
-    # Index
     index_raw = v2_encode_index_raw(entries, actual_shards)
     if len(index_raw) > V2_MAX_INDEX_RAW_BYTES:
         raise RuntimeError(f"index_raw {len(index_raw)} exceeds {V2_MAX_INDEX_RAW_BYTES}")
     index_lz4 = lz4_block_compress(index_raw)
     if len(index_lz4) > V2_MAX_INDEX_LZ4_BYTES:
         raise RuntimeError(f"index_lz4 {len(index_lz4)} exceeds {V2_MAX_INDEX_LZ4_BYTES}")
-    # Details shards
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in out_dir.glob("details-*.lz4"):
-        stale.unlink()
+
+    # Build the whole bundle in a sibling temp dir, then swap files atomically (manifest last).
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_dir.parent / f".{out_dir.name}.tmp.{os.getpid()}"
+    if tmp_out.exists():
+        shutil.rmtree(tmp_out, ignore_errors=True)
+    tmp_out.mkdir(parents=True, exist_ok=True)
     shard_refs: list[dict[str, Any]] = []
     details_lz4_total = 0
     details_raw_total = 0
-    for s in range(actual_shards):
-        shard_entries = [e for e in entries if e["shard_id"] == s]
-        details = [e["details"] for e in shard_entries]
-        raw = v2_encode_details_raw(s, details)
-        if len(raw) > V2_MAX_DETAILS_RAW_BYTES:
-            raise RuntimeError(f"details shard {s} raw {len(raw)} exceeds cap")
-        lz4 = lz4_block_compress(raw)
-        if len(lz4) > V2_MAX_DETAILS_LZ4_BYTES:
-            raise RuntimeError(f"details shard {s} lz4 {len(lz4)} exceeds cap")
-        fname = f"details-{s:02d}.lz4"
-        (out_dir / fname).write_bytes(lz4)
-        shard_refs.append(
-            {
-                "shard": s,
-                "file": fname,
-                "sha256": hashlib.sha256(lz4).hexdigest(),
-                "lz4_bytes": len(lz4),
-                "raw_bytes": len(raw),
-                "entry_count": len(details),
-            }
-        )
-        details_lz4_total += len(lz4)
-        details_raw_total += len(raw)
-    (out_dir / "index.lz4").write_bytes(index_lz4)
-    manifest = {
-        "schema": V2_SCHEMA,
-        "revision": V2_REVISION,
-        "generated_at": generated_at,
-        "entry_count": n,
-        "index_lz4_sha256": hashlib.sha256(index_lz4).hexdigest(),
-        "index_lz4_bytes": len(index_lz4),
-        "index_raw_bytes": len(index_raw),
-        "details_shards": shard_refs,
-    }
-    digest = hashlib.sha256(v2_manifest_payload(manifest).encode("utf-8")).hexdigest()
-    manifest["signature"] = {"alg": "sha256-digest", "key_id": V2_SIGNATURE_KEY_ID, "value_hex": digest}
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    if len(manifest_bytes) > V2_MAX_MANIFEST_BYTES:
-        raise RuntimeError("manifest exceeds 256 KiB cap")
-    (out_dir / "manifest.json").write_bytes(manifest_bytes)
-    # Report
+    written_names: set[str] = {"index.lz4", "manifest.json"}
+    try:
+        for s in range(actual_shards):
+            shard_entries = [e for e in entries if e["shard_id"] == s]
+            details = [e["details"] for e in shard_entries]
+            raw = v2_encode_details_raw(s, details)
+            if len(raw) > V2_MAX_DETAILS_RAW_BYTES:
+                raise RuntimeError(f"details shard {s} raw {len(raw)} exceeds cap")
+            lz4 = lz4_block_compress(raw)
+            if len(lz4) > V2_MAX_DETAILS_LZ4_BYTES:
+                raise RuntimeError(f"details shard {s} lz4 {len(lz4)} exceeds cap")
+            fname = f"details-{s:02d}.lz4"
+            (tmp_out / fname).write_bytes(lz4)
+            written_names.add(fname)
+            shard_refs.append(
+                {
+                    "shard": s,
+                    "file": fname,
+                    "sha256": hashlib.sha256(lz4).hexdigest(),
+                    "lz4_bytes": len(lz4),
+                    "raw_bytes": len(raw),
+                    "entry_count": len(details),
+                }
+            )
+            details_lz4_total += len(lz4)
+            details_raw_total += len(raw)
+        (tmp_out / "index.lz4").write_bytes(index_lz4)
+        manifest = {
+            "schema": V2_SCHEMA,
+            "revision": V2_REVISION,
+            "generated_at": generated_at,
+            "entry_count": n,
+            "index_lz4_sha256": hashlib.sha256(index_lz4).hexdigest(),
+            "index_lz4_bytes": len(index_lz4),
+            "index_raw_bytes": len(index_raw),
+            "details_shards": shard_refs,
+        }
+        digest = hashlib.sha256(v2_manifest_payload(manifest).encode("utf-8")).hexdigest()
+        manifest["signature"] = {"alg": "sha256-digest", "key_id": V2_SIGNATURE_KEY_ID, "value_hex": digest}
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(manifest_bytes) > V2_MAX_MANIFEST_BYTES:
+            raise RuntimeError("manifest exceeds 256 KiB cap")
+        (tmp_out / "manifest.json").write_bytes(manifest_bytes)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Write non-manifest files first, manifest.json last so readers never see a half bundle.
+        for f in sorted(tmp_out.iterdir()):
+            if f.name == "manifest.json":
+                continue
+            os.replace(f, out_dir / f.name)
+        os.replace(tmp_out / "manifest.json", out_dir / "manifest.json")
+        for stale in out_dir.glob("details-*.lz4"):
+            if stale.name not in written_names:
+                stale.unlink()
+    finally:
+        shutil.rmtree(tmp_out, ignore_errors=True)
+
     by_res: dict[str, int] = {}
     by_aspect: dict[str, int] = {}
     by_source: dict[str, int] = {}
@@ -2837,13 +3012,19 @@ def v2_build_catalog(state: V2State, out_dir: Path, generated_at: str) -> dict[s
         "rejected": dict(sorted(state.rejected.items())),
         "policy": {
             "license_whitelist": sorted(ALLOWED_LICENSES),
-            "aspect_tolerances": {"16:9": "±1%", "16:10": "±1%", "21:9": "±3%"},
+            "aspect_tolerances": {"16:9": "±1%", "16:10": "±1%", "21:9": "±3% (2.370)"},
             "min_master": f"{V2_MIN_WIDTH}x{V2_MIN_HEIGHT}",
-            "nasa_policy": "per-work license verification: third-party ESA/STScI/CSA credits preserved as CC-BY-4.0; copyright/getty/alamy/shutterstock credits rejected",
-            "excluded": ["Pexels", "Unsplash", "Pixabay", "Wallhaven", "CC-BY-SA", "CC-BY-NC", "CC-BY-ND"],
+            "sources": list(V2_SOURCES),
+            "excluded": [
+                "Pexels", "Unsplash", "Pixabay", "Wallhaven", "CC-BY-SA", "CC-BY-NC", "CC-BY-ND",
+                "museum object scans", "Wellcome medical scans", "press photos",
+            ],
         },
     }
-    (out_dir / "curation-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    report_path = out_dir / "curation-report.json"
+    tmp_report = out_dir / f".curation-report.json.{os.getpid()}.tmp"
+    tmp_report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_report, report_path)
     return {
         "entry_count": n,
         "index_lz4_bytes": len(index_lz4),
@@ -2869,9 +3050,11 @@ def v2_parse_index_raw(raw: bytes) -> tuple[list[dict[str, Any]], list[str], lis
         raise ValueError("index layout length mismatch")
     blob = raw[blob_off:]
 
-    def tstr(off: int, ln: int) -> str:
+    def tstr(off: int, ln: int, max_len: int = 2048) -> str:
         if off + ln > len(blob):
             raise ValueError("string ref outside blob")
+        if ln == 0 or ln > max_len:
+            raise ValueError(f"string length {ln} out of range")
         try:
             s = blob[off : off + ln].decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -2886,7 +3069,7 @@ def v2_parse_index_raw(raw: bytes) -> tuple[list[dict[str, Any]], list[str], lis
         for _ in range(count):
             off, ln = struct.unpack("<IH", raw[cur : cur + 6])
             cur += 6
-            arr.append(tstr(off, ln))
+            arr.append(tstr(off, ln, 96))
     for lic in licenses:
         if lic not in ALLOWED_LICENSES:
             raise ValueError(f"license not whitelisted: {lic!r}")
@@ -2899,8 +3082,8 @@ def v2_parse_index_raw(raw: bytes) -> tuple[list[dict[str, Any]], list[str], lis
         rgb = raw[cur + 34 : cur + 37]
         aspect_code, src_code, lic_code, tag_count_e, _res = raw[cur + 37 : cur + 42]
         cur += V2_INDEX_RECORD_SIZE
-        eid = tstr(id_off, id_len)
-        title = tstr(title_off, title_len)
+        eid = tstr(id_off, id_len, 96)
+        title = tstr(title_off, title_len, 200)
         if not ID_RE.match(eid) or eid <= prev_id:
             raise ValueError(f"entry id invalid/unsorted: {eid!r}")
         prev_id = eid
@@ -2947,9 +3130,11 @@ def v2_parse_details_raw(raw: bytes, shard_ref: dict[str, Any]) -> list[dict[str
         raise ValueError("details layout length mismatch")
     blob = raw[records_end:]
 
-    def tstr(off: int, ln: int) -> str:
+    def tstr(off: int, ln: int, max_len: int = 2048) -> str:
         if off + ln > len(blob):
             raise ValueError("details string outside blob")
+        if ln == 0 or ln > max_len:
+            raise ValueError(f"details string length {ln} out of range")
         try:
             s = blob[off : off + ln].decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -2965,10 +3150,10 @@ def v2_parse_details_raw(raw: bytes, shard_ref: dict[str, Any]) -> list[dict[str
         sha = raw[cur + 24 : cur + 56].hex()
         dhash, fx = struct.unpack("<QB", raw[cur + 56 : cur + 65])
         cur += V2_DETAILS_RECORD_SIZE
-        master = tstr(m_off, m_len)
-        thumb = tstr(t_off, t_len)
-        attribution = tstr(a_off, a_len)
-        lic_url = tstr(l_off, l_len)
+        master = tstr(m_off, m_len, 2048)
+        thumb = tstr(t_off, t_len, 2048)
+        attribution = tstr(a_off, a_len, 512)
+        lic_url = tstr(l_off, l_len, 512)
         if not v2_url_host_ok(master):
             raise ValueError(f"master_url host rejected: {master}")
         if not v2_url_host_ok(thumb):
@@ -3007,37 +3192,58 @@ def verify_v2(out_dir: Path) -> int:
     except Exception as exc:
         print(f"FAIL: invalid manifest JSON: {exc}", file=sys.stderr)
         return 1
+    if not isinstance(manifest, dict):
+        print("FAIL: manifest must be a JSON object", file=sys.stderr)
+        return 1
     if manifest.get("schema") != V2_SCHEMA:
         errors.append(f"unexpected schema {manifest.get('schema')!r}")
-    if not isinstance(manifest.get("revision"), int) or manifest["revision"] < 1:
+    rev = manifest.get("revision")
+    if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1:
         errors.append("invalid revision")
-    if not isinstance(manifest.get("entry_count"), int) or not (1 <= manifest["entry_count"] <= V2_MAX_ENTRIES):
+    ec = manifest.get("entry_count")
+    if not isinstance(ec, int) or isinstance(ec, bool) or not (1 <= ec <= V2_MAX_ENTRIES):
         errors.append("invalid entry_count")
+        ec = 0
     if not HEX64_RE.match(str(manifest.get("index_lz4_sha256") or "")):
         errors.append("invalid index_lz4_sha256")
-    if not (0 < int(manifest.get("index_lz4_bytes") or 0) <= V2_MAX_INDEX_LZ4_BYTES):
+    try:
+        idx_lz4_bytes = int(manifest.get("index_lz4_bytes") or 0)
+        idx_raw_bytes = int(manifest.get("index_raw_bytes") or 0)
+    except Exception:
+        idx_lz4_bytes = 0
+        idx_raw_bytes = 0
+        errors.append("invalid index byte counts")
+    if not (0 < idx_lz4_bytes <= V2_MAX_INDEX_LZ4_BYTES):
         errors.append("index_lz4_bytes out of range")
-    if not (0 < int(manifest.get("index_raw_bytes") or 0) <= V2_MAX_INDEX_RAW_BYTES):
+    if not (0 < idx_raw_bytes <= V2_MAX_INDEX_RAW_BYTES):
         errors.append("index_raw_bytes out of range")
-    shards = manifest.get("details_shards") or []
-    if not (1 <= len(shards) <= 64):
-        errors.append("details_shards count out of range")
+    shards = manifest.get("details_shards")
+    if not isinstance(shards, list) or not (1 <= len(shards) <= 64):
+        errors.append("details_shards must be a list of 1..64 shards")
+        shards = []
     for i, sh in enumerate(shards):
+        if not isinstance(sh, dict):
+            errors.append(f"shard {i}: not an object")
+            continue
         if sh.get("shard") != i:
             errors.append(f"shard {i}: not positional")
         if not re.match(r"^details-[a-z0-9-]+\.lz4$", str(sh.get("file") or "")):
             errors.append(f"shard {i}: invalid file name")
         if not HEX64_RE.match(str(sh.get("sha256") or "")):
             errors.append(f"shard {i}: invalid sha256")
-        if not (0 < int(sh.get("lz4_bytes") or 0) <= V2_MAX_DETAILS_LZ4_BYTES):
+        if not isinstance(sh.get("lz4_bytes"), int) or not (0 < sh["lz4_bytes"] <= V2_MAX_DETAILS_LZ4_BYTES):
             errors.append(f"shard {i}: lz4_bytes out of range")
-        if not (0 < int(sh.get("raw_bytes") or 0) <= V2_MAX_DETAILS_RAW_BYTES):
+        if not isinstance(sh.get("raw_bytes"), int) or not (0 < sh["raw_bytes"] <= V2_MAX_DETAILS_RAW_BYTES):
             errors.append(f"shard {i}: raw_bytes out of range")
-    if sum(int(sh.get("entry_count") or 0) for sh in shards) != manifest.get("entry_count"):
-        errors.append("shard entry_count sum != entry_count")
-    sig = manifest.get("signature") or {}
-    if sig.get("alg") != "sha256-digest" or sig.get("key_id") != V2_SIGNATURE_KEY_ID:
+        if not isinstance(sh.get("entry_count"), int) or not (0 < sh["entry_count"] <= V2_MAX_ENTRIES):
+            errors.append(f"shard {i}: entry_count out of range")
+    if shards and all(isinstance(sh, dict) for sh in shards):
+        if sum(int(sh.get("entry_count") or 0) for sh in shards) != manifest.get("entry_count"):
+            errors.append("shard entry_count sum != entry_count")
+    sig = manifest.get("signature")
+    if not isinstance(sig, dict) or sig.get("alg") != "sha256-digest" or sig.get("key_id") != V2_SIGNATURE_KEY_ID:
         errors.append("invalid signature block")
+        sig = {}
     payload = v2_manifest_payload(manifest)
     expected_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     if sig.get("value_hex") != expected_digest:
@@ -3052,18 +3258,24 @@ def verify_v2(out_dir: Path) -> int:
             errors.append("index.lz4 size mismatch")
         if hashlib.sha256(index_lz4).hexdigest() != manifest.get("index_lz4_sha256"):
             errors.append("index.lz4 sha256 mismatch")
-        raw = lz4_block_decompress(index_lz4, int(manifest["index_raw_bytes"]))
+        raw = lz4_block_decompress(index_lz4, int(manifest.get("index_raw_bytes") or 0))
         entries, tags, licenses, sources, shard_count = v2_parse_index_raw(raw)
         if len(entries) != manifest.get("entry_count"):
             errors.append("index entry count != manifest entry_count")
         if shard_count != len(shards):
             errors.append("index shard_count != manifest shards")
+        bad_sources = [s for s in sources if s not in V2_SOURCES]
+        if bad_sources:
+            errors.append(f"non-whitelisted v2 source(s): {bad_sources}")
     except Exception as exc:
         errors.append(f"index error: {exc}")
+        tags, licenses, sources, shard_count = [], [], [], 0
 
     all_details: list[tuple[str, dict[str, Any]]] = []
     details_lz4_total = 0
     for sh in shards:
+        if not isinstance(sh, dict):
+            continue
         p = out_dir / str(sh.get("file"))
         try:
             comp = p.read_bytes()
@@ -3072,27 +3284,41 @@ def verify_v2(out_dir: Path) -> int:
                 errors.append(f"{p.name}: size mismatch")
             if hashlib.sha256(comp).hexdigest() != sh.get("sha256"):
                 errors.append(f"{p.name}: sha256 mismatch")
-            raw = lz4_block_decompress(comp, int(sh["raw_bytes"]))
+            raw = lz4_block_decompress(comp, int(sh.get("raw_bytes") or 0))
             dets = v2_parse_details_raw(raw, sh)
             for d in dets:
                 all_details.append((str(sh["file"]), d))
         except Exception as exc:
             errors.append(f"{p.name}: {exc}")
 
-    # Forbidden source policy (checked on decoded strings, never raw binary records).
+    museum_re = re.compile(r"\b(wellcome|cleveland museum|national gallery of art|statens museum|art institute of chicago|metropolitan museum)\b", re.I)
     for e in entries:
         for text in [e["id"], e["title"], e["source"], e["license"], *e["tags"]]:
             if contains_forbidden(text):
                 errors.append(f"{e['id']}: forbidden source substring in index string {text!r}")
+            if museum_re.search(text):
+                errors.append(f"{e['id']}: museum junk source substring {text!r}")
+        if v2_title_reject(e["title"]):
+            errors.append(f"{e['id']}: camera/junk title pattern {e['title']!r}")
+        if not (0.03 <= float(e["luma"]) <= 0.72):
+            errors.append(f"{e['id']}: luma {e['luma']:.4f} outside [0.03, 0.72]")
     for _fname, d in all_details:
         for text in (d["master_url"], d["thumb_url"], d["attribution"]):
             if contains_forbidden(text):
                 errors.append(f"forbidden source substring in details string {text[:80]!r}")
-    # Entry-level checks: bounds, uniqueness, bucketed dHash dedup, sha256 dedup.
+            if museum_re.search(text):
+                errors.append(f"museum junk source substring in details string {text[:80]!r}")
+        if d["master_url"] == d["thumb_url"]:
+            errors.append(f"master_url == thumb_url ({d['master_url'][:70]})")
+        if "( Website )" in d["attribution"]:
+            errors.append("attribution contains HTML '( Website )' artifact")
+        if v2_attribution_reject(d["attribution"]):
+            errors.append(f"military/press attribution remains: {d['attribution'][:90]!r}")
     ids = [e["id"] for e in entries]
     if len(set(ids)) != len(ids):
         errors.append("duplicate ids")
     seen_sha: set[str] = set()
+    title_counts: dict[str, int] = {}
     buckets: list[dict[int, list[tuple[int, str]]]] = [{}, {}, {}, {}]
     dup_count = 0
     for e in entries:
@@ -3105,10 +3331,15 @@ def verify_v2(out_dir: Path) -> int:
             errors.append(f"{e['id']}: details record missing")
             continue
         d = all_details[offset][1]
+        if v2_title_reject(e["title"], d["master_url"]):
+            errors.append(f"{e['id']}: camera/junk master filename {v2_url_filename(d['master_url'])[:90]!r}")
         if d["sha256"] in seen_sha:
             errors.append(f"{e['id']}: duplicate master sha256")
         seen_sha.add(d["sha256"])
         dh = int(d["dhash64"])
+        pop = bin(dh).count("1")
+        if pop < 6 or pop > 58:
+            errors.append(f"{e['id']}: degenerate dHash popcount {pop}")
         found = None
         for k in range(4):
             cv = (dh >> (16 * k)) & 0xFFFF
@@ -3127,6 +3358,10 @@ def verify_v2(out_dir: Path) -> int:
         for k in range(4):
             cv = (dh >> (16 * k)) & 0xFFFF
             buckets[k].setdefault(cv, []).append((dh, e["id"]))
+        tkey = re.sub(r"[^a-z0-9]+", " ", e["title"].lower()).strip()
+        title_counts[tkey] = title_counts.get(tkey, 0) + 1
+        if title_counts[tkey] > 2:
+            errors.append(f"{e['id']}: more than 2 entries share title {e['title']!r}")
 
     by_res: dict[str, int] = {}
     by_aspect: dict[str, int] = {}
@@ -3139,6 +3374,14 @@ def verify_v2(out_dir: Path) -> int:
         by_aspect[an] = by_aspect.get(an, 0) + 1
         by_source[e["source"]] = by_source.get(e["source"], 0) + 1
         by_license[e["license"]] = by_license.get(e["license"], 0) + 1
+    if entries:
+        if not all(by_aspect.get(k, 0) > 0 for k in ("16:9", "16:10", "21:9")):
+            errors.append(f"aspect mix must cover 16:9, 16:10 and 21:9: {by_aspect}")
+        if not all(by_res.get(k, 0) > 0 for k in ("1080p+", "2K+", "4K+")):
+            errors.append(f"resolution mix must cover 1080p+, 2K+ and 4K+: {by_res}")
+        share_4k = by_res.get("4K+", 0) / max(1, len(entries))
+        if share_4k < 0.10:
+            errors.append(f"4K+ share {share_4k:.2%} below 10% wallpaper floor")
 
     print(f"Verified v2 {out_dir}: {len(entries)} entries, index_lz4={len(index_lz4)}B, index_raw={manifest.get('index_raw_bytes')}B, details_lz4={details_lz4_total}B")
     print(f"  resolution: {dict(sorted(by_res.items()))}")
@@ -3155,26 +3398,24 @@ def verify_v2(out_dir: Path) -> int:
 
 
 def run_v2_refresh(out_dir: Path, generated_at: str, target: int, skip_sources: set[str] | None = None) -> int:
+    if not (V2_MIN_ENTRIES <= target <= V2_MAX_ENTRIES):
+        print(f"FAIL: --v2-target {target} outside {V2_MIN_ENTRIES}..={V2_MAX_ENTRIES}", file=sys.stderr)
+        return 1
+    if np is None or Image is None:
+        print("FAIL: Pillow/NumPy are required for --v2 refresh", file=sys.stderr)
+        return 1
     skip = {s.lower() for s in (skip_sources or set())}
     with tempfile.TemporaryDirectory(prefix="bp-catalog-v2-") as tmp:
         tmp_dir = Path(tmp)
         state = V2State(tmp_dir)
         collectors: list[tuple[str, Any]] = [
             ("wikimedia", lambda: v2_collect_wikimedia()),
-            ("wikimedia_cc0", lambda: v2_collect_wikimedia(supplement=True)),
-            ("cleveland", lambda: v2_collect_cleveland()),
-            ("nga", lambda: v2_collect_nga(tmp_dir)),
-            ("smk", lambda: v2_collect_smk()),
-            ("wellcome", lambda: v2_collect_wellcome()),
-            ("aic", lambda: v2_collect_aic()),
-            ("esa", lambda: v2_collect_esa()),
             ("nasa", lambda: v2_collect_nasa()),
-            ("met", lambda: v2_collect_met()),
+            ("esa", lambda: v2_collect_esa()),
         ]
         active = [(name, fn) for name, fn in collectors if name not in skip]
         for name in skip:
             print(f"[v2] skipping source {name}", flush=True)
-        # Phase 1: metadata scans in parallel (each collector paces its own hosts).
         raw_results: dict[str, list[dict[str, Any]]] = {}
         with cf.ThreadPoolExecutor(max(1, len(active))) as ex:
             futs = {ex.submit(fn): name for name, fn in active}
@@ -3185,7 +3426,6 @@ def run_v2_refresh(out_dir: Path, generated_at: str, target: int, skip_sources: 
                 except Exception as exc:
                     print(f"  [warn] collector {name} failed: {exc}", flush=True)
                     raw_results[name] = []
-        # Deduplicate candidate master URLs across collectors, preserving collector order.
         order = [name for name, _ in active if name in raw_results]
         seen_masters: set[str] = set()
         groups: dict[str, list[dict[str, Any]]] = {}
@@ -3197,27 +3437,85 @@ def run_v2_refresh(out_dir: Path, generated_at: str, target: int, skip_sources: 
                 seen_masters.add(c["master_url"])
                 kept.append(c)
             groups[name] = kept
-        # Merge the two Wikimedia pools into one task so CDN concurrency stays capped at 8.
-        wm_group = groups.get("wikimedia", []) + groups.pop("wikimedia_cc0", [])
-        if wm_group:
-            groups["wikimedia"] = wm_group
-        # Phase 2: bounded downloads in parallel across hosts (Wikimedia CDN capped at 8).
         with cf.ThreadPoolExecutor(max(1, len(groups))) as ex:
             futs = {}
             for name, cands in groups.items():
                 if not cands:
                     continue
-                workers = 8 if name.startswith("wikimedia") else (6 if name == "met" else 10)
+                workers = 8 if name == "wikimedia" else (8 if name == "nasa" else 4)
                 futs[ex.submit(v2_run_candidates, state, cands, workers, name)] = name
             for fut in cf.as_completed(futs):
                 fut.result()
         print(f"\n[v2] Accepted {len(state.entries)} entries (target {target}); rejected={state.rejected}", flush=True)
-        if len(state.entries) < 5000:
-            print(f"FAIL: v2 accepted {len(state.entries)} < required 5000", file=sys.stderr)
+        if len(state.entries) < V2_MIN_ENTRIES:
+            print(f"FAIL: v2 accepted {len(state.entries)} < required {V2_MIN_ENTRIES}", file=sys.stderr)
             return 1
-        summary = v2_build_catalog(state, out_dir, generated_at)
+        summary = v2_build_catalog(state, out_dir, generated_at, target)
         print(f"[v2] Wrote {out_dir}: entries={summary['entry_count']} index_lz4={summary['index_lz4_bytes']}B index_raw={summary['index_raw_bytes']}B details_lz4={summary['details_lz4_bytes']}B details_raw={summary['details_raw_bytes']}B", flush=True)
         print(f"[v2] Report: {json.dumps(summary['report']['by_resolution'])} {json.dumps(summary['report']['by_aspect'])}")
+    return verify_v2(out_dir)
+
+
+def run_v2_prune(out_dir: Path, generated_at: str | None = None) -> int:
+    """Re-filter an existing catalog/v2 bundle in place with current title/attribution filters and repack."""
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists():
+        print(f"FAIL: missing {manifest_path}", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    index_lz4 = (out_dir / "index.lz4").read_bytes()
+    index_raw = lz4_block_decompress(index_lz4, int(manifest["index_raw_bytes"]))
+    entries, _tags, _licenses, _sources, _shard_count = v2_parse_index_raw(index_raw)
+    all_details: list[dict[str, Any]] = []
+    offsets = [0]
+    for sh in manifest["details_shards"]:
+        comp = (out_dir / str(sh["file"])).read_bytes()
+        raw = lz4_block_decompress(comp, int(sh["raw_bytes"]))
+        dets = v2_parse_details_raw(raw, sh)
+        all_details.extend(dets)
+        offsets.append(offsets[-1] + len(dets))
+
+    kept: list[dict[str, Any]] = []
+    removed = {"title": 0, "attribution": 0}
+    for e in entries:
+        d = all_details[offsets[e["shard_id"]] + e["detail_index"]]
+        if v2_title_reject(e["title"], d["master_url"]):
+            removed["title"] += 1
+            continue
+        if v2_attribution_reject(d["attribution"]):
+            removed["attribution"] += 1
+            continue
+        full = dict(e)
+        full["details"] = dict(d)
+        kept.append(full)
+
+    removed_total = removed["title"] + removed["attribution"]
+    if removed_total == 0:
+        print(f"[v2] prune: 0 entries removed from {out_dir} ({len(entries)} remain)")
+        return verify_v2(out_dir)
+
+    report_path = out_dir / "curation-report.json"
+    existing_report: dict[str, Any] = {}
+    if report_path.exists():
+        try:
+            existing_report = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_report = {}
+    gen_at = generated_at or str(manifest.get("generated_at") or "2026-12-26T00:00:00Z")
+    with tempfile.TemporaryDirectory(prefix="bp-catalog-v2-prune-") as tmp:
+        state = V2State(Path(tmp))
+        state.entries = kept
+        state.dup_dhash = int(((existing_report.get("dedup") or {}).get("duplicates_rejected") or 0))
+        state.dup_sha = 0
+        rej = dict(existing_report.get("rejected") or {})
+        rej["pruned_military_press_clutter"] = int(rej.get("pruned_military_press_clutter", 0)) + removed_total
+        state.rejected = rej
+        summary = v2_build_catalog(state, out_dir, gen_at, target=None)
+    print(
+        f"[v2] prune: removed {removed_total} entries (title={removed['title']}, attribution={removed['attribution']}), "
+        f"kept {summary['entry_count']} of {len(entries)}; index_lz4={summary['index_lz4_bytes']}B "
+        f"details_lz4={summary['details_lz4_bytes']}B"
+    )
     return verify_v2(out_dir)
 
 
@@ -3226,14 +3524,17 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--refresh", action="store_true", help="Fetch, verify, hash, and write catalog/v1/index.json (default)")
     mode.add_argument("--verify", action="store_true", help="Offline validation of existing catalog/v1/index.json or catalog/v2 with --v2")
+    mode.add_argument("--v2-prune", action="store_true", help="Filter an existing catalog/v2 bundle in place with current title/attribution filters and repack")
     parser.add_argument("--v2", action="store_true", help="Catalog v2 mode (rastra.catalog.v2): curate catalog/v2 with --v2 or verify with --v2 --verify")
     parser.add_argument("--v2-dir", type=Path, default=V2_DEFAULT_DIR, help="Catalog v2 output directory")
-    parser.add_argument("--v2-target", type=int, default=V2_TARGET_ENTRIES, help="Catalog v2 target entry count (5000..10000)")
-    parser.add_argument("--skip-v2-sources", default="", help="Comma-separated v2 collectors to skip (wikimedia,cleveland,nga,smk,wellcome,aic,esa,nasa,met)")
+    parser.add_argument("--v2-target", type=int, default=V2_TARGET_ENTRIES, help="Catalog v2 target entry count (500..2000)")
+    parser.add_argument("--skip-v2-sources", default="", help="Comma-separated v2 collectors to skip (wikimedia,nasa,esa)")
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH, help="Path to index.json")
     parser.add_argument("--generated-at", default=None, help="Deterministic ISO-8601 timestamp")
     args = parser.parse_args(argv)
 
+    if args.v2_prune:
+        return run_v2_prune(args.v2_dir, args.generated_at)
     if args.v2:
         if args.verify:
             return verify_v2(args.v2_dir)

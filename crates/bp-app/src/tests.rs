@@ -1028,6 +1028,12 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
 
     // 1. Verify catalog/v2/manifest.json directly via CLI `--verify`.
     let v2_manifest = v2_dir.join("manifest.json");
+    let v2_entry_count = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(&v2_manifest).expect("v2 manifest readable"),
+    )
+    .expect("v2 manifest json")["entry_count"]
+        .as_u64()
+        .expect("v2 entry_count");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let rc = dispatch_cli(
@@ -1040,9 +1046,9 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
     assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let verify_txt = String::from_utf8_lossy(&out);
     assert!(verify_txt.contains("OK schema=rastra.catalog.v2"), "got: {verify_txt}");
-    assert!(verify_txt.contains("entries=5399"), "got: {verify_txt}");
+    assert!(verify_txt.contains(&format!("entries={v2_entry_count}")), "got: {verify_txt}");
 
-    // 2. Local precision search against 5,399-entry v2 catalog: anime & goku & nonexistent -> NO EXACT MATCHES.
+    // 2. Local precision search against the curated v2 catalog: anime & goku & nonexistent -> NO EXACT MATCHES.
     for q in ["аниме", "гоку", "nonexistent_xyz"] {
         out.clear();
         err.clear();
@@ -1057,7 +1063,7 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
         let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
         assert_eq!(v["outcome"], "NO EXACT MATCHES", "query={q} got={v}");
         assert_eq!(v["tier"], "v2");
-        assert_eq!(v["catalog_count"], 5399);
+        assert_eq!(v["catalog_count"], v2_entry_count);
         assert_eq!(v["suggest_wallhaven"], true);
         assert!(v["matches"].as_array().unwrap().is_empty());
     }
@@ -1079,7 +1085,7 @@ fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
     let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
     assert_eq!(v["outcome"], "MATCHES", "got: {v}");
     assert_eq!(v["tier"], "v2");
-    assert_eq!(v["catalog_count"], 5399);
+    assert_eq!(v["catalog_count"], v2_entry_count);
     let hits = v["matches"].as_array().unwrap();
     assert!(!hits.is_empty() && hits.len() <= 5);
     for hit in hits {

@@ -1,10 +1,13 @@
 //! Persisted `WallpaperConfig`, `PersistedFxConfig`, config path helpers, and pause policy.
 
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style, read_file_capped};
+use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style};
 
 /// How a wallpaper scales onto a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -122,6 +125,88 @@ impl RedactedSecret {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVideoEntry {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    pub poster_path: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub file_size_bytes: u64,
+    pub sha256: String,
+    pub added_unix_sec: u64,
+}
+
+impl WallpaperConfig {
+    pub fn register_local_video(
+        &mut self,
+        path: &Path,
+        title: Option<&str>,
+    ) -> io::Result<LocalVideoEntry> {
+        let (canonical, info) = crate::video_submission::inspect_video(path)?;
+        let path = canonical
+            .to_str()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected UTF-8 path"))?;
+        let existing = self.local_videos.iter().find(|e| e.sha256 == info.sha256);
+        let title = title
+            .or_else(|| existing.map(|e| e.title.as_str()))
+            .or_else(|| canonical.file_stem()?.to_str())
+            .unwrap_or_default()
+            .trim();
+        if title.is_empty()
+            || title.len() > 256
+            || title.chars().any(char::is_control)
+            || path.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid local video title or path",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let entry = LocalVideoEntry {
+            id: format!("video:{}", info.sha256),
+            title: title.into(),
+            path: path.into(),
+            poster_path: existing.and_then(|e| e.poster_path.clone()),
+            width: info.width,
+            height: info.height,
+            duration_ms: info.duration_ms,
+            file_size_bytes: info.file_size_bytes,
+            sha256: info.sha256,
+            added_unix_sec: existing.map_or(now, |e| e.added_unix_sec),
+        };
+        self.local_videos
+            .retain(|e| e.path != path && e.sha256 != entry.sha256);
+        self.local_videos.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Keep unavailable entries on permission errors instead of losing the library.
+    pub fn prune_missing_local_videos(&mut self) -> io::Result<usize> {
+        let mut missing = Vec::new();
+        for (i, e) in self.local_videos.iter().enumerate() {
+            match fs::metadata(&e.path) {
+                Ok(m) if m.is_file() => continue,
+                Ok(_) => (),
+                Err(err) if err.kind() == ErrorKind::NotFound => (),
+                Err(err) => return Err(err),
+            }
+            missing.push(i);
+        }
+        let count = missing.len();
+        for i in missing.into_iter().rev() {
+            self.local_videos.remove(i);
+        }
+        Ok(count)
+    }
+}
+
 /// Persisted Rastra user configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,6 +222,8 @@ pub struct WallpaperConfig {
     pub muted: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
+    #[serde(default)]
+    pub local_videos: Vec<LocalVideoEntry>,
     pub custom_dirs: Vec<String>,
     pub theme_id: String,
     pub theme_auto_adapt: bool,
@@ -159,6 +246,7 @@ impl Default for WallpaperConfig {
             muted: true,
             pause_on_fullscreen: true,
             pause_on_battery: true,
+            local_videos: Vec::new(),
             custom_dirs: Vec::new(),
             theme_id: "twilight_slate".to_string(),
             theme_auto_adapt: false,
@@ -190,30 +278,6 @@ pub fn pid_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
     join_path_style(home, ".config/rastra/daemon.pid")
 }
 
-fn parent_dir(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let windows_style = path.contains('\\')
-        || (bytes.len() >= 2 && bytes.get(1) == Some(&b':'));
-    let mut sep_idx = None;
-    for i in (0..bytes.len()).rev() {
-        if bytes[i] == b'/' || bytes[i] == b'\\' {
-            sep_idx = Some(i);
-            break;
-        }
-    }
-    match sep_idx {
-        None => String::new(),
-        Some(0) => "/".to_string(),
-        Some(i) => {
-            if windows_style && i == 2 && bytes.get(1) == Some(&b':') {
-                path[..3].to_string()
-            } else {
-                path[..i].to_string()
-            }
-        }
-    }
-}
-
 /// Resolve a legacy monitor index against the current stable display IDs.
 /// New configs already carrying a non-default `display_id` are left unchanged.
 pub fn migrate_config_display<T: AsRef<str>>(
@@ -230,38 +294,97 @@ pub fn migrate_config_display<T: AsRef<str>>(
     out
 }
 
-/// Load `WallpaperConfig` from disk, returning defaults if missing or invalid.
-pub fn load_config(path: &str) -> WallpaperConfig {
-    let bytes = match read_file_capped(path, MAX_JSON_FILE_BYTES) {
-        Ok(b) => b,
-        Err(_) => return WallpaperConfig::default(),
-    };
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => return WallpaperConfig::default(),
-    };
-    let mut cfg = serde_json::from_str::<WallpaperConfig>(&text).unwrap_or_default();
+pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(WallpaperConfig::default()),
+        Err(e) => return Err(e),
+        Ok(m) if m.is_dir() => return Err(io::Error::from(ErrorKind::IsADirectory)),
+        Ok(m) if !m.is_file() => return Err(io::Error::other("expected a regular config file")),
+        Ok(_) => (),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_JSON_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JSON_FILE_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "config exceeds 4 MiB",
+        ));
+    }
+    let mut cfg: WallpaperConfig =
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
     cfg.fps_limit = if cfg.fps_limit <= 0 {
         60
     } else {
         cfg.fps_limit.clamp(15, 120)
     };
-    cfg
+    cfg.render_scale = cfg.render_scale.clamp(0.5, 1.0);
+    cfg.shader_speed = cfg.shader_speed.clamp(0.25, 2.0);
+    cfg.volume = cfg.volume.clamp(0, 100);
+    cfg.fx = PersistedFxConfig::from(&crate::effects::FxConfig::from(&cfg.fx));
+    Ok(cfg)
 }
 
-/// Save `WallpaperConfig` to disk, creating parent directories if needed.
-pub fn save_config(path: &str, cfg: &WallpaperConfig) -> Result<(), std::io::Error> {
-    let parent = parent_dir(path);
-    if !parent.is_empty() {
-        std::fs::create_dir_all(&parent)?;
+/// Legacy read-only callers can still display defaults. Never save over a bad file.
+pub fn load_config(path: &str) -> WallpaperConfig {
+    load_config_checked(path).unwrap_or_else(|e| {
+        eprintln!("rastra: cannot read config: {e}");
+        WallpaperConfig::default()
+    })
+}
+
+pub fn save_config(path: &str, cfg: &WallpaperConfig) -> io::Result<()> {
+    save_config_checked(path, cfg, None)
+}
+
+/// Exclusive sibling doubles as a writer lock. Check the original snapshot under
+/// that lock before publishing a read-modify-write transaction by atomic rename.
+pub fn save_config_checked(
+    path: &str,
+    cfg: &WallpaperConfig,
+    expected: Option<&WallpaperConfig>,
+) -> io::Result<()> {
+    let dest = Path::new(path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string(cfg).map_err(|e| {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!("failed to serialize WallpaperConfig: {e}"),
-        )
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".pending");
+    let tmp = Path::new(&name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp).map_err(|e| {
+        io::Error::new(e.kind(), format!("cannot create config .pending file: {e}"))
     })?;
-    std::fs::write(path, text.as_bytes())
+    let result = (|| {
+        let current = load_config_checked(path)?;
+        if expected.is_some_and(|c| *c != current) {
+            return Err(io::Error::other("config changed, retry the operation"));
+        }
+        let bytes = serde_json::to_vec(cfg)?;
+        if bytes.len() as u64 > MAX_JSON_FILE_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "config exceeds 4 MiB",
+            ));
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, dest)
+    })();
+    if result.is_err()
+        && let Err(e) = fs::remove_file(tmp)
+    {
+        eprintln!("rastra: config cleanup failed: {e}");
+    }
+    result
 }
 
 /// Return whether wallpaper playback should pause under the current system conditions.
@@ -306,9 +429,10 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             if self.0.exists()
-                && let Err(e) = std::fs::remove_dir_all(&self.0) {
-                    eprintln!("temp cleanup failed: {e}");
-                }
+                && let Err(e) = std::fs::remove_dir_all(&self.0)
+            {
+                eprintln!("temp cleanup failed: {e}");
+            }
         }
     }
 
@@ -365,6 +489,7 @@ mod tests {
             muted: false,
             pause_on_fullscreen: true,
             pause_on_battery: false,
+            local_videos: Vec::new(),
             custom_dirs: vec!["/wallpapers".to_string()],
             theme_id: "celadon_sage".to_string(),
             theme_auto_adapt: true,
@@ -619,5 +744,71 @@ mod tests {
             err.kind(),
             ErrorKind::IsADirectory | ErrorKind::PermissionDenied | ErrorKind::Other
         ));
+    }
+
+    #[test]
+    fn video_registration_roundtrip_dedupe_prune_and_budget() {
+        let tmp = TempDir::new("videos");
+        let path = tmp.0.join("clip.WEBM");
+        let copy = tmp.0.join("copy.mkv");
+        let cfg_path = tmp.0.join("config.json");
+        let file = cfg_path.to_str().unwrap();
+        let mut cfg: WallpaperConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.local_videos.is_empty());
+        fs::write(&path, [0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]).unwrap();
+        let first = cfg.register_local_video(&path, None).unwrap();
+        assert_eq!(first.title, "clip");
+        assert_eq!(Path::new(&first.path), path.canonicalize().unwrap());
+        fs::copy(&path, &copy).unwrap();
+        let second = cfg.register_local_video(&copy, Some("New")).unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(cfg.local_videos.len(), 1);
+        save_config(file, &cfg).unwrap();
+        assert_eq!(load_config_checked(file).unwrap(), cfg);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                cfg_path.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_file(copy).unwrap();
+        assert_eq!(cfg.prune_missing_local_videos().unwrap(), 1);
+        assert!(cfg.local_videos.is_empty());
+        File::create(&path)
+            .unwrap()
+            .set_len(crate::video_submission::MAX_VIDEO_BYTES + 1)
+            .unwrap();
+        assert!(
+            cfg.register_local_video(&path, None)
+                .unwrap_err()
+                .to_string()
+                .contains("256 MiB")
+        );
+    }
+
+    #[test]
+    fn save_refuses_corrupt_stale_and_concurrent_writes() {
+        let tmp = TempDir::new("config-conflicts");
+        let path = tmp.0.join("config.json");
+        let file = path.to_str().unwrap();
+        let saved = WallpaperConfig {
+            wallhaven_api_key: RedactedSecret("saved-key".into()),
+            ..Default::default()
+        };
+        let stale = WallpaperConfig::default();
+        save_config(file, &saved).unwrap();
+        assert!(save_config_checked(file, &stale, Some(&stale)).is_err());
+        assert_eq!(load_config_checked(file).unwrap(), saved);
+        let lock = tmp.0.join("config.json.pending");
+        fs::write(&lock, "busy").unwrap();
+        assert!(save_config(file, &stale).is_err());
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "busy");
+        fs::remove_file(&lock).unwrap();
+        fs::write(file, b"{bad").unwrap();
+        assert!(save_config(file, &stale).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"{bad");
+        assert!(!lock.exists());
     }
 }

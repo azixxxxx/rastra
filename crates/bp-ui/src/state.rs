@@ -669,12 +669,15 @@ impl GuiState {
             StudioFxId::MatrixRain => {
                 self.fx_state.selected_fx = id;
                 self.fx_state.matrix_rain = true;
+                self.fx_mode = FxMode::Clean;
             }
             _ => {
                 self.fx_state.selected_fx = id;
                 self.fx_state.matrix_rain = false;
                 if let Some(legacy) = desc.legacy_mode {
                     self.fx_mode = legacy;
+                } else {
+                    self.fx_mode = FxMode::Clean;
                 }
             }
         }

@@ -45,14 +45,30 @@ impl Transport for Fake {
 fn typed_parameters_and_credential_free_wrappers() {
     let mut s = Search::new("Гоку аниме 2К+ 16:10 синие", 0);
     s.sorting = Sorting::Favorites;
-    assert_eq!(s.url(),"https://wallhaven.cc/api/v1/search?q=id:17286&categories=010&purity=100&sorting=favorites&page=1&atleast=2560x1440&ratios=16x10&colors=0066cc");
+    assert_eq!(s.url(),"https://wallhaven.cc/api/v1/search?q=anime%20goku&categories=010&purity=100&sorting=favorites&page=1&atleast=2560x1440&ratios=16x10&colors=0066cc");
     assert!(Search::new("аниме", 2)
         .url()
-        .contains("q=id:1&categories=010&purity=100"));
+        .contains("q=anime&categories=010&purity=100"));
     assert!(Search::new("Жужа аниме", 1)
         .url()
-        .contains("q=zhuzha&categories=010"));
-    assert!(Search::new("gojo", 1).url().contains("q=Satoru%20Gojo&"));
+        .contains("q=anime%20zhuzha&categories=010"));
+    assert!(Search::new("gojo", 1).url().contains("q=gojo&"));
+    // Natural multi-word queries pass ALL terms directly to q= (never a single anchor word).
+    let multi = Search::new("cyberpunk neon city", 1).url();
+    assert!(multi.contains("q=city%20cyberpunk%20neon&"), "{multi}");
+    assert_eq!(
+        Search::new("mountains lake", 1).url(),
+        Search::new("lake mountains", 1).url()
+    );
+    // Default empty-query toplist feed is one single request with atleast=1920x1080.
+    let mut top = Search::new("", 1);
+    top.sorting = Sorting::Toplist;
+    top.query.resolution = Some(bp_catalog::search::Resolution::FullHd);
+    let top_url = top.url();
+    assert!(
+        top_url.contains("q=&categories=111&purity=100&sorting=toplist&page=1&topRange=1M&atleast=1920x1080"),
+        "{top_url}"
+    );
     let url = byok::wallhaven_url("гоку", 1, Some("private_mock_key"));
     assert_eq!(url, byok::wallhaven_url("гоку", 1, None));
     assert!(!url.contains("apikey"));
@@ -61,10 +77,27 @@ fn typed_parameters_and_credential_free_wrappers() {
 }
 
 #[test]
+fn default_search_is_instant_one_request_with_zero_proof_calls() {
+    let mut client = Client::new(true, Some("private_mock_key")).unwrap();
+    let mut api = Fake::default();
+    api.push(200, &format!(r#"{{"meta":{{"query":{{"id":0,"tag":"any"}}}},"data":[{CARD}]}}"#));
+    let edits = Edits::default();
+    let job = edits.schedule(Search::new("cyberpunk city", 1));
+    let page = client.page(&mut api, job).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(api.requests.len(), 1, "search must be a single request");
+    let card = client.verify_card(&mut api, &page, 0).unwrap().unwrap();
+    assert_eq!(card.item.id, "wallhaven-abc123");
+    assert_eq!(card.category, "anime");
+    assert_eq!(card.colors, vec![0x0066cc]);
+    assert_eq!(api.requests.len(), 1, "default mode must issue zero /w/{{id}} calls");
+}
+
+#[test]
 fn visible_proofs_are_lazy_bound_to_card_cached_and_cancellable() {
     let mut client = Client::new(true, Some("private_mock_key")).unwrap();
     let mut api = Fake::default();
-    let search = Search::new("гоку аниме 2к 16:10 blue", 1);
+    let search = Search::new("гоку аниме 2к 16:10 blue", 1).with_exact_tags(true);
     api.push(200, &format!(r#"{{"meta":{META},"data":[{CARD},{CARD}]}}"#));
     let detail = CARD.replace(
         "}",
@@ -75,7 +108,7 @@ fn visible_proofs_are_lazy_bound_to_card_cached_and_cancellable() {
     let stale = edits.schedule(Search::new("жужа", 1));
     let start = Instant::now();
     let fresh = edits.schedule(search.clone());
-    assert!(client.page(&mut api, stale).is_err());
+    assert!(matches!(client.page(&mut api, stale), Err(CatalogError::Cancelled)));
     assert!(api.requests.is_empty());
     let page = client.page(&mut api, fresh).unwrap();
     assert!(start.elapsed() >= DEBOUNCE);
@@ -98,7 +131,10 @@ fn visible_proofs_are_lazy_bound_to_card_cached_and_cancellable() {
         );
     }
     edits.cancel();
-    assert!(client.verify(&mut api, &page, 0).is_err());
+    assert!(matches!(
+        client.verify(&mut api, &page, 0),
+        Err(CatalogError::Cancelled)
+    ));
 }
 
 #[test]
@@ -154,7 +190,7 @@ fn unknown_entity_needs_exact_tag_even_when_server_returns_candidates() {
     api.push(200, &format!(r#"{{"data":{detail}}}"#));
     let outcome = Client::new(true, None)
         .unwrap()
-        .search(&mut api, Search::new("Жужа", 1))
+        .search(&mut api, Search::new("Жужа", 1).with_exact_tags(true))
         .unwrap();
     assert_eq!(
         outcome,
@@ -172,6 +208,25 @@ fn empty_page_without_anchor_metadata_is_a_real_empty_state() {
     let mut client = Client::new(true, None).unwrap();
     assert_eq!(
         client.search(&mut api, Search::new("гоку", 1)).unwrap(),
+        SearchOutcome::NoExactMatches {
+            suggest_wallhaven: false
+        }
+    );
+    // Opt-in exact_tags mode still validates pinned `meta.query` on empty pages.
+    let mut strict = Fake::default();
+    strict.push(200, r#"{"data":[]}"#);
+    let mut client2 = Client::new(true, None).unwrap();
+    assert!(matches!(
+        client2.search(&mut strict, Search::new("гоку", 1).with_exact_tags(true)),
+        Err(CatalogError::Invalid(_))
+    ));
+    let mut ok = Fake::default();
+    ok.push(200, &format!(r#"{{"meta":{META},"data":[]}}"#));
+    let mut client3 = Client::new(true, None).unwrap();
+    assert_eq!(
+        client3
+            .search(&mut ok, Search::new("гоку", 1).with_exact_tags(true))
+            .unwrap(),
         SearchOutcome::NoExactMatches {
             suggest_wallhaven: false
         }

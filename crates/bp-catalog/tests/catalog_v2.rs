@@ -14,6 +14,10 @@ use bp_catalog::index::index_v2::{
 use bp_catalog::index::DEFAULT_FX;
 use bp_catalog::{builtin_index, is_license_allowed};
 
+fn index_luma(entry: &bp_catalog::index::index_v2::V2Entry) -> f64 {
+    entry.luma()
+}
+
 fn v2_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/v2")
 }
@@ -32,7 +36,8 @@ fn v2_catalog_meets_contract() {
     let (manifest, _, index_bytes) = load_real();
     assert_eq!(manifest.schema, "rastra.catalog.v2");
     assert!(manifest.revision >= 1);
-    assert!(manifest.entry_count as usize >= 5000, "expected >= 5000 entries, got {}", manifest.entry_count);
+    assert!(manifest.entry_count as usize >= 500, "expected >= 500 curated entries, got {}", manifest.entry_count);
+    assert!(manifest.entry_count as usize <= 2000, "curated wallpaper pack must stay focused (<= 2000), got {}", manifest.entry_count);
     assert!(manifest.entry_count as usize <= MAX_ENTRIES);
     assert!(manifest.index_lz4_bytes <= MAX_INDEX_LZ4_BYTES_CAP, "index.lz4 exceeds 2 MiB cap");
     assert!(manifest.index_lz4_bytes <= 2 * 1024 * 1024);
@@ -77,7 +82,12 @@ fn v2_catalog_meets_contract() {
     for entry in index.iter() {
         assert!(ids.insert(entry.id.clone()), "duplicate id {}", entry.id);
         assert!(is_license_allowed(index.license_of(entry).unwrap()));
-        assert!(!index.source_of(entry).unwrap().is_empty());
+        let src = index.source_of(entry).unwrap();
+        assert!(!src.is_empty());
+        assert!(
+            matches!(src, "Wikimedia Commons" | "ESA/Hubble" | "NASA Image and Video Library"),
+            "unexpected v2 source {src}"
+        );
         assert!(entry.width >= 1920 && entry.height >= 1080, "{}: {}x{}", entry.id, entry.width, entry.height);
         assert_eq!(Aspect::from_dimensions(entry.width, entry.height), entry.aspect, "{}", entry.id);
         assert_ne!(entry.aspect, Aspect::Other, "{}", entry.id);
@@ -90,6 +100,13 @@ fn v2_catalog_meets_contract() {
         }
         // Verify the matching details record invariants.
         let d = &shard_details[entry.shard_id as usize][entry.detail_index as usize];
+        assert_ne!(d.master_url, d.thumb_url, "{}: master == thumb", entry.id);
+        assert!(d.master_url.starts_with("https://") && d.thumb_url.starts_with("https://"));
+        let lower_attr = d.attribution.to_ascii_lowercase();
+        for bad in ["wellcome", "cleveland museum", "national gallery of art", "statens museum", "art institute of chicago", "metropolitan museum"] {
+            assert!(!lower_attr.contains(bad), "{}: museum junk attribution", entry.id);
+        }
+        assert!((0.03..=0.72).contains(&index_luma(entry)), "{}: luma out of wallpaper range", entry.id);
         assert!(shas.insert(d.sha256.clone()), "duplicate master sha256 for {}", entry.id);
         assert_ne!(d.dhash64, 0);
         dhashes.push(d.dhash64);

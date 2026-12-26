@@ -87,8 +87,14 @@ fn main() {
     } else if target_os == "windows" {
         let d3d_c = ui_dir.join("bp_ui_d3d11.c");
         let win_window = ui_dir.join("bp_ui_win_window.c");
+        let d3d_preview = ui_dir.join("bp_ui_d3d11_preview.c");
         println!("cargo:rerun-if-changed={}", d3d_c.display());
         println!("cargo:rerun-if-changed={}", win_window.display());
+        println!("cargo:rerun-if-changed={}", d3d_preview.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_d3d11_preview.h").display()
+        );
         println!(
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_d3d11_shaders.h").display()
@@ -105,6 +111,7 @@ fn main() {
             );
             build.file(&d3d_c);
             build.file(&win_window);
+            build.file(&d3d_preview);
             build.define("UNICODE", None);
             build.define("_UNICODE", None);
             build.define("COBJMACROS", None);

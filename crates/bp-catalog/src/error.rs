@@ -35,6 +35,8 @@ pub enum CatalogError {
     Signature(String),
     /// Requested object is not present.
     NotFound(String),
+    /// Operation was cancelled by the caller (generation edit or shutdown).
+    Cancelled,
 }
 
 impl fmt::Display for CatalogError {
@@ -54,6 +56,7 @@ impl fmt::Display for CatalogError {
             }
             CatalogError::Signature(m) => write!(f, "signature rejected: {m}"),
             CatalogError::NotFound(m) => write!(f, "not found: {m}"),
+            CatalogError::Cancelled => write!(f, "cancelled"),
         }
     }
 }

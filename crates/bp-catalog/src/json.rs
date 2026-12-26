@@ -78,7 +78,8 @@ impl Value {
     /// Non-negative integer accessor (rejects fractions and overflow).
     pub fn as_u64(&self) -> Option<u64> {
         let n = self.as_f64()?;
-        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_992.0 {
+        // Values at/above 2^53 lose integer precision in f64; refuse them instead of collapsing.
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < 9_007_199_254_740_992.0 {
             Some(n as u64)
         } else {
             None
@@ -123,6 +124,9 @@ impl Value {
                     out.push_str("null");
                 } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
                     let _ = write!(out, "{}", *n as i64);
+                } else if n.abs() >= 1e15 || (n.abs() > 0.0 && n.abs() < 1e-4) {
+                    // Bound output expansion for extreme exponents (e.g. `1e308` stays short).
+                    let _ = write!(out, "{n:e}");
                 } else {
                     let _ = write!(out, "{n}");
                 }
@@ -292,6 +296,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let mut pairs: Vec<(String, Value)> = Vec::new();
+        let mut seen: Option<std::collections::HashSet<String>> = None;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -304,8 +309,20 @@ impl<'a> Parser<'a> {
                 return Err(self.err("expected object key"));
             }
             let key = self.parse_string()?;
-            if pairs.iter().any(|(k, _)| *k == key) {
+            let duplicate = match &seen {
+                Some(set) => set.contains(&key),
+                None => pairs.iter().any(|(k, _)| *k == key),
+            };
+            if duplicate {
                 return Err(self.err("duplicate object key"));
+            }
+            if seen.is_none() && pairs.len() >= 16 {
+                let mut set: std::collections::HashSet<String> =
+                    pairs.iter().map(|(k, _)| k.clone()).collect();
+                set.insert(key.clone());
+                seen = Some(set);
+            } else if let Some(set) = seen.as_mut() {
+                set.insert(key.clone());
             }
             self.skip_ws();
             if self.peek() != Some(b':') {

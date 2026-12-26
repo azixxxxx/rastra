@@ -56,7 +56,7 @@ BpErr bp_win_json_fx_fields(const char *json, const uint8_t *base, size_t base_l
     uint8_t *packed = bp_json_bytes_key(json, "packed_fx", &plen, &pf, &pi);
     if (pf && plen == 0) { free(packed); packed = NULL; pf = false; }
     uint8_t *object = bp_json_fx(json, base, base_len, &olen, &of, &oi);
-    if (pi || oi || (pf && plen != 64u)) {
+    if (pi || oi || (pf && plen != 64u && plen != 256u)) {
         free(source); free(packed); free(object);
         return BP_ERR_INVALID_ARG;
     }

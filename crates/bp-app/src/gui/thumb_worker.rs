@@ -1,20 +1,22 @@
-//! Non-blocking background thumbnail worker (`ADR-0009 §5`).
+//! Non-blocking background thumbnail worker pool (`ADR-0009 §5`, `ADR-0010 D6`).
 //!
 //! Pipeline:
-//! `VisibleWindow` priority queue -> pre-resolved cached path / bounded `<cache>/thumbs`
-//! / `HostHttpFetcher` (`5s` timeout) -> `bp_host_decode_scaled_rgba` (`384x216`)
-//! -> bounded RGBA channel (max 2 ready frames) -> UI thread `Presenter::upload_image`.
+//! `VisibleWindow` priority queue -> `4` parallel worker threads (bounded per-host network
+//! concurrency `<= 2`) -> pre-resolved cached path / bounded `<cache>/thumbs` / `HostHttpFetcher`
+//! (`5s` timeout for both thumbs & v2 shards) -> `bp_host_decode_scaled_rgba` (`384x216`)
+//! -> bounded RGBA channel (`READY_CHANNEL_CAP = 16`) -> UI thread `Presenter::upload_image`.
 //!
-//! Never calls `DiskCache::open(...)` on the worker thread because `DiskCache::open`
+//! Never calls `DiskCache::open(...)` on a worker thread because `DiskCache::open`
 //! unconditionally rewrites `index.json`. Stale responses are dropped by `(generation, AssetId)`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
 use bp_catalog::{FetchRequest, HttpFetcher};
@@ -22,20 +24,26 @@ use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost,
 use bp_ui::artwork;
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 
-use crate::catalog_runtime::resolve_v2_detail;
+use crate::catalog_runtime::resolve_v2_detail_with_timeout;
 use crate::gui::HostHttpFetcher;
 use crate::gui::thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
 
-/// Bounded ready-frame RGBA channel capacity (`ADR-0009 §5`: max 2 ready frames).
-pub const READY_CHANNEL_CAP: usize = 2;
+/// Bounded ready-frame RGBA channel capacity (`ADR-0010 D6`: 16 ready frames).
+pub const READY_CHANNEL_CAP: usize = 16;
+/// Parallel thumbnail worker thread count (`4..=6` pool, bounded per-host concurrency `<= 2`).
+pub const THUMB_WORKER_COUNT: usize = 4;
+/// Maximum concurrent network fetches per remote host across the pool.
+const MAX_CONCURRENT_PER_HOST: usize = 2;
 /// Per-thumbnail remote download ceiling (`4 MiB`).
 const MAX_THUMB_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Bounded disk budget for `<cache_root>/thumbs/` (`64 MiB`).
 const MAX_THUMB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-/// Short HTTP timeout for background thumbnails so exit never stalls.
+/// Short HTTP timeout for background thumbnails AND lazy v2 shard fetches so exit never stalls.
 const THUMB_FETCH_TIMEOUT_MS: u32 = 5_000;
-/// Maximum time `Drop` waits for an in-flight worker iteration before detaching cleanly.
+/// Maximum time `Drop` waits for in-flight worker iterations before detaching cleanly.
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
+/// Transient failure backoff schedule (5s -> 15s -> 60s).
+const RETRY_BACKOFF_SECS: [u64; 3] = [5, 15, 60];
 
 /// External `catalog/v2` shard coordinates resolved off the GUI thread when the
 /// `details-XX.lz4` shard is not yet present in local/bucket cache.
@@ -73,103 +81,227 @@ pub struct ReadyThumb {
     pub rgba: Vec<u8>,
 }
 
-struct SharedState {
-    generation: u64,
-    queue: VecDeque<ThumbJob>,
-    shutdown: bool,
+/// Per-host network concurrency limiter (`<= 2` concurrent requests per host across the pool).
+#[derive(Clone, Default)]
+struct HostLimiter {
+    state: Arc<(Mutex<HashMap<String, usize>>, Condvar)>,
 }
 
-struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        if let Ok(mut done) = self.0.0.lock() {
-            *done = true;
-            self.0.1.notify_all();
+impl HostLimiter {
+    fn acquire(&self, url: &str) -> HostPermit {
+        let host = url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (lock, cv) = &*self.state;
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let count = map.get(&host).copied().unwrap_or(0);
+            if count < MAX_CONCURRENT_PER_HOST {
+                map.insert(host.clone(), count + 1);
+                break;
+            }
+            map = cv.wait(map).unwrap_or_else(|e| e.into_inner());
+        }
+        HostPermit {
+            state: Arc::clone(&self.state),
+            host,
         }
     }
 }
 
-/// Background thumbnail loader thread with bounded `2`-frame ready RGBA channel.
+struct HostPermit {
+    state: Arc<(Mutex<HashMap<String, usize>>, Condvar)>,
+    host: String,
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.host) {
+            *count = count.saturating_sub(1);
+        }
+        cv.notify_all();
+    }
+}
+
+struct SharedState {
+    generation: u64,
+    queue: VecDeque<ThumbJob>,
+    in_flight: HashSet<(u64, AssetId)>,
+    shutdown: bool,
+}
+
+struct DoneGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+type FailureMap = Arc<Mutex<HashMap<(u64, AssetId), (Instant, u32)>>>;
+
+/// Condvar-backed signal for ready-channel room (replaces 4 ms busy-poll).
+#[derive(Default)]
+struct ReadySpace {
+    mutex: Mutex<()>,
+    cv: Condvar,
+}
+
+impl ReadySpace {
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, dur: Duration) {
+        let guard = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.cv.wait_timeout(guard, dur);
+    }
+}
+
+/// Background thumbnail loader pool with bounded `16`-frame ready RGBA channel.
 pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
-    done: Arc<(Mutex<bool>, Condvar)>,
+    ready_space: Arc<ReadySpace>,
+    failures: FailureMap,
+    done: Arc<(Mutex<usize>, Condvar)>,
     ready_rx: Receiver<ReadyThumb>,
     in_flight_or_queued: HashSet<(u64, AssetId)>,
     current_generation: u64,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl ThumbWorker {
-    /// Spawn a background worker backed by `LiveHost` + `<cache_root>`.
+    /// Spawn a `4`-thread background worker pool backed by `LiveHost` + `<cache_root>`.
     pub fn spawn(cache_root: PathBuf) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedState {
                 generation: 0,
                 queue: VecDeque::new(),
+                in_flight: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let ready_space = Arc::new(ReadySpace::default());
+        let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
+        let done = Arc::new((Mutex::new(THUMB_WORKER_COUNT), Condvar::new()));
         let (tx, rx) = mpsc::sync_channel::<ReadyThumb>(READY_CHANNEL_CAP);
-        let shared_bg = Arc::clone(&shared);
-        let done_bg = Arc::clone(&done);
-        let handle = match thread::Builder::new()
-            .name("rastra-thumb-worker".to_string())
-            .spawn(move || {
-                let _guard = DoneGuard(done_bg);
-                worker_loop(shared_bg, tx, cache_root);
-            }) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("rastra: failed to spawn thumbnail worker thread: {e}");
-                if let Ok(mut d) = done.0.lock() {
-                    *d = true;
+        let limiter = HostLimiter::default();
+        sweep_stale_thumb_parts(&cache_root);
+        let mut handles = Vec::with_capacity(THUMB_WORKER_COUNT);
+        for idx in 0..THUMB_WORKER_COUNT {
+            let shared_bg = Arc::clone(&shared);
+            let ready_bg = Arc::clone(&ready_space);
+            let failures_bg = Arc::clone(&failures);
+            let done_bg = Arc::clone(&done);
+            let tx_bg = tx.clone();
+            let cache_bg = cache_root.clone();
+            let limiter_bg = limiter.clone();
+            match thread::Builder::new()
+                .name(format!("rastra-thumb-worker-{idx}"))
+                .spawn(move || {
+                    let _guard = DoneGuard(done_bg);
+                    worker_loop(
+                        shared_bg,
+                        ready_bg,
+                        failures_bg,
+                        tx_bg,
+                        cache_bg,
+                        limiter_bg,
+                    );
+                }) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    eprintln!("rastra: failed to spawn thumbnail worker thread {idx}: {e}");
+                    let (lock, cv) = &*done;
+                    let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        cv.notify_all();
+                    }
                 }
-                None
             }
-        };
+        }
+        drop(tx);
 
         Self {
             shared,
+            ready_space,
+            failures,
             done,
             ready_rx: rx,
             in_flight_or_queued: HashSet::new(),
             current_generation: 0,
-            handle,
+            handles,
         }
     }
 
     /// Replace the pending priority queue for the active `VisibleWindow` generation.
-    /// Older-generation work is discarded immediately.
+    /// Older-generation work is discarded immediately; same-generation offscreen jobs are pruned
+    /// so fast scrolling never wastes bandwidth on scrolled-past thumbnails.
     pub fn schedule(&mut self, generation: u64, jobs: Vec<ThumbJob>) {
+        let now = Instant::now();
         if generation != self.current_generation {
             self.current_generation = generation;
             self.in_flight_or_queued.clear();
+            let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            fail.retain(|(g, _), _| *g == generation);
         }
-        let mut fresh = VecDeque::with_capacity(jobs.len());
-        for job in jobs {
-            if job.generation != generation {
-                continue;
-            }
-            if self.in_flight_or_queued.insert((generation, job.asset_id)) {
-                fresh.push_back(job);
-            }
-        }
-        if let Ok(mut st) = self.shared.0.lock() {
-            if generation > st.generation {
+        let fresh: VecDeque<ThumbJob> = jobs
+            .into_iter()
+            .filter(|job| job.generation == generation)
+            .collect();
+        let fresh_ids: HashSet<AssetId> = fresh.iter().map(|j| j.asset_id).collect();
+        {
+            let (lock, cv) = &*self.shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            if generation != st.generation {
                 st.generation = generation;
-                st.queue = fresh;
-                self.shared.1.notify_all();
-            } else if generation == st.generation && !fresh.is_empty() {
-                // Keep newly prioritized cards at front without losing already-queued visible jobs.
-                let fresh_ids: HashSet<AssetId> = fresh.iter().map(|j| j.asset_id).collect();
-                st.queue.retain(|j| j.generation == generation && !fresh_ids.contains(&j.asset_id));
-                while let Some(job) = fresh.pop_back() {
-                    st.queue.push_front(job);
+                st.queue.clear();
+            }
+            // Drop queued jobs no longer visible (in-flight jobs keep running to completion).
+            st.queue.retain(|j| j.generation == generation && fresh_ids.contains(&j.asset_id));
+            let queued_ids: HashSet<AssetId> = st.queue.iter().map(|j| j.asset_id).collect();
+            let in_flight_snapshot: HashSet<(u64, AssetId)> = st.in_flight.clone();
+            let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            for job in fresh {
+                let key = (generation, job.asset_id);
+                if st.in_flight.contains(&key) || queued_ids.contains(&job.asset_id) {
+                    continue;
                 }
-                self.shared.1.notify_all();
+                // Respect exponential backoff after transient failures.
+                if let Some((retry_at, _attempts)) = fail.get(&key).copied() {
+                    if now < retry_at {
+                        continue;
+                    }
+                    fail.remove(&key);
+                }
+                st.queue.push_back(job);
+            }
+            drop(fail);
+            // Mirror tracking on the GUI side (in-flight + actually queued).
+            self.in_flight_or_queued.clear();
+            self.in_flight_or_queued.extend(in_flight_snapshot);
+            for job in st.queue.iter() {
+                self.in_flight_or_queued
+                    .insert((job.generation, job.asset_id));
+            }
+            if !st.queue.is_empty() {
+                cv.notify_all();
             }
         }
     }
@@ -185,12 +317,16 @@ impl ThumbWorker {
                 ready.push(frame);
             }
         }
+        // Wake any worker waiting for channel room.
+        self.ready_space.notify_all();
         ready
     }
 
     /// Clear tracking for a specific `AssetId` (e.g. after LRU eviction so re-entry reloads it).
     pub fn forget_asset(&mut self, generation: u64, id: AssetId) {
         self.in_flight_or_queued.remove(&(generation, id));
+        let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        fail.remove(&(generation, id));
     }
 
     #[allow(dead_code)]
@@ -200,7 +336,7 @@ impl ThumbWorker {
 
     #[cfg(test)]
     fn is_running(&self) -> bool {
-        self.handle.is_some()
+        !self.handles.is_empty()
     }
 }
 
@@ -211,42 +347,68 @@ impl Drop for ThumbWorker {
             st.queue.clear();
             self.shared.1.notify_all();
         }
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
-        let exited = if let Ok(mut finished) = self.done.0.lock() {
+        self.ready_space.notify_all();
+        let mut exited = false;
+        if let Ok(mut remaining) = self.done.0.lock() {
             let mut wait_left = WORKER_DROP_GRACE;
-            let mut ok = *finished;
-            while !ok && !wait_left.is_zero() {
-                let start = std::time::Instant::now();
-                match self.done.1.wait_timeout(finished, wait_left) {
-                    Ok((next, _)) => {
-                        finished = next;
-                        ok = *finished;
-                        wait_left = wait_left.saturating_sub(start.elapsed());
-                    }
-                    Err(_) => break,
+            loop {
+                if *remaining == 0 {
+                    exited = true;
+                    break;
                 }
+                if wait_left.is_zero() {
+                    break;
+                }
+                let start = Instant::now();
+                let next = match self.done.1.wait_timeout(remaining, wait_left) {
+                    Ok((next, _)) => next,
+                    Err(_) => break,
+                };
+                remaining = next;
+                wait_left = wait_left.saturating_sub(start.elapsed());
             }
-            ok
-        } else {
-            false
-        };
-        if exited {
-            if handle.join().is_err() {
-                eprintln!("rastra: thumbnail worker panicked on shutdown");
-            }
-        } else {
-            eprintln!("rastra: thumbnail worker still finishing HTTP request on exit; detaching");
-            drop(handle);
         }
+        for handle in self.handles.drain(..) {
+            if exited {
+                if handle.join().is_err() {
+                    eprintln!("rastra: thumbnail worker panicked on shutdown");
+                }
+            } else {
+                eprintln!("rastra: thumbnail worker still finishing HTTP request on exit; detaching");
+                drop(handle);
+            }
+        }
+    }
+}
+
+enum JobOutcome {
+    Ready(ReadyThumb),
+    /// Network fetch failed transiently: retry with backoff instead of caching a fake tile.
+    TransientFailure,
+}
+
+fn record_failure(failures: &FailureMap, generation: u64, asset_id: AssetId) {
+    let mut fail = failures.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (generation, asset_id);
+    let attempts = fail.get(&key).map(|(_, a)| *a).unwrap_or(0);
+    let idx = (attempts as usize).min(RETRY_BACKOFF_SECS.len() - 1);
+    let delay = Duration::from_secs(RETRY_BACKOFF_SECS[idx]);
+    fail.insert(key, (Instant::now() + delay, attempts.saturating_add(1)));
+    while fail.len() > 1024 {
+        let Some(oldest) = fail.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) else {
+            break;
+        };
+        fail.remove(&oldest);
     }
 }
 
 fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    ready_space: Arc<ReadySpace>,
+    failures: FailureMap,
     tx: SyncSender<ReadyThumb>,
     cache_root: PathBuf,
+    limiter: HostLimiter,
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
@@ -276,19 +438,30 @@ fn worker_loop(
             let Some(job) = picked else {
                 continue;
             };
+            st.in_flight.insert((job.generation, job.asset_id));
             job
         };
 
-        let Some(frame) = execute_job(&job, &host, &cache_root, &mut shard_cache) else {
-            continue;
-        };
-
-        // Check staleness before enqueueing into the bounded 2-frame RGBA channel.
-        if is_stale_or_shutdown(&shared, job.generation) {
-            continue;
+        let outcome = execute_job(&job, &host, &cache_root, &mut shard_cache, &limiter);
+        if let Ok(mut st) = shared.0.lock() {
+            st.in_flight.remove(&(job.generation, job.asset_id));
         }
-        if !try_send_until_room_or_stale(&shared, &tx, frame) && is_shutdown(&shared) {
-            return;
+
+        match outcome {
+            JobOutcome::TransientFailure => {
+                record_failure(&failures, job.generation, job.asset_id);
+                continue;
+            }
+            JobOutcome::Ready(frame) => {
+                if is_stale_or_shutdown(&shared, job.generation) {
+                    continue;
+                }
+                if !try_send_until_room_or_stale(&shared, &ready_space, &tx, frame)
+                    && is_shutdown(&shared)
+                {
+                    return;
+                }
+            }
         }
     }
 }
@@ -306,6 +479,7 @@ fn is_stale_or_shutdown(shared: &Arc<(Mutex<SharedState>, Condvar)>, generation:
 
 fn try_send_until_room_or_stale(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    ready_space: &Arc<ReadySpace>,
     tx: &SyncSender<ReadyThumb>,
     mut frame: ReadyThumb,
 ) -> bool {
@@ -319,7 +493,10 @@ fn try_send_until_room_or_stale(
                     return false;
                 }
                 frame = returned;
-                thread::sleep(Duration::from_millis(4));
+                ready_space.wait_timeout(Duration::from_millis(50));
+                if is_stale_or_shutdown(shared, generation) {
+                    return false;
+                }
             }
         }
     }
@@ -330,7 +507,8 @@ fn execute_job(
     host: &dyn WallpaperHost,
     cache_root: &Path,
     shard_cache: &mut HashMap<u16, Arc<V2Details>>,
-) -> Option<ReadyThumb> {
+    limiter: &HostLimiter,
+) -> JobOutcome {
     let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
 
     // 1. Local image file on disk.
@@ -338,7 +516,7 @@ fn execute_job(
         && let Some(path) = job.local_image.as_deref()
         && let Some(frame) = decode_path_to_ready(job, path, host)
     {
-        return Some(frame);
+        return JobOutcome::Ready(frame);
     }
 
     // 2. Pre-resolved read-only DiskCache object path (zero writes to index.json).
@@ -348,7 +526,7 @@ fn execute_job(
         && let Some(p_str) = obj_path.to_str()
         && let Some(frame) = decode_path_to_ready(job, p_str, host)
     {
-        return Some(frame);
+        return JobOutcome::Ready(frame);
     }
 
     // 2b. Resolve missing external catalog/v2 `details-XX.lz4` shard off the GUI thread.
@@ -357,7 +535,7 @@ fn execute_job(
         && let Some(v2) = &job.v2_detail
     {
         let net_host = job.allow_network.then_some(host);
-        if let Ok(detail) = resolve_v2_detail(
+        match resolve_v2_detail_with_timeout(
             &v2.bucket_root,
             v2.local_v2_dir.as_deref(),
             &v2.manifest,
@@ -365,9 +543,21 @@ fn execute_job(
             v2.detail_index,
             shard_cache,
             net_host,
-        ) && !detail.thumb_url.is_empty()
-        {
-            resolved_thumb_url = Some(detail.thumb_url);
+            THUMB_FETCH_TIMEOUT_MS,
+        ) {
+            Ok(detail) if !detail.thumb_url.is_empty() => {
+                resolved_thumb_url = Some(detail.thumb_url);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if job.allow_network {
+                    eprintln!(
+                        "rastra: thumbnail shard resolve failed ({}): {e}",
+                        v2.manifest.revision
+                    );
+                    return JobOutcome::TransientFailure;
+                }
+            }
         }
     }
 
@@ -382,7 +572,7 @@ fn execute_job(
             if let Some(p_str) = thumb_file.to_str()
                 && let Some(frame) = decode_path_to_ready(job, p_str, host)
             {
-                return Some(frame);
+                return JobOutcome::Ready(frame);
             }
             // Corrupt/partial cached thumbnail: remove it and fall through to refetch.
             if let Err(e) = fs::remove_file(&thumb_file)
@@ -394,19 +584,24 @@ fn execute_job(
                 );
             }
         }
-        if job.allow_network
-            && has_cap(host.host_caps(), BP_CAP_HTTP_STREAM)
-            && download_thumb_via_host(host, url, &thumb_dir, &thumb_file)
-            && let Some(p_str) = thumb_file.to_str()
-            && let Some(frame) = decode_path_to_ready(job, p_str, host)
-        {
-            return Some(frame);
+        if job.allow_network && has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
+            let _permit = limiter.acquire(url);
+            if download_thumb_via_host(host, url, &thumb_dir, &thumb_file) {
+                if let Some(p_str) = thumb_file.to_str()
+                    && let Some(frame) = decode_path_to_ready(job, p_str, host)
+                {
+                    return JobOutcome::Ready(frame);
+                }
+            } else {
+                // Remote fetch failed transiently: retry with backoff instead of caching a fake tile.
+                return JobOutcome::TransientFailure;
+            }
         }
     }
 
     // 4. Crisp procedural architectural tile fallback for built-in shaders or offline entries.
     let rgba = artwork::synth_library_tile(job.fallback_variant, THUMB_DECODE_W, THUMB_DECODE_H);
-    Some(ReadyThumb {
+    JobOutcome::Ready(ReadyThumb {
         asset_id: job.asset_id,
         generation: job.generation,
         width: THUMB_DECODE_W,
@@ -451,7 +646,9 @@ fn download_thumb_via_host(
         );
         return false;
     }
-    let tmp = dest.with_extension("part");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("{}.{}.part", std::process::id(), seq));
     let mut fetcher = HostHttpFetcher::with_timeout(host, THUMB_FETCH_TIMEOUT_MS);
     let req = FetchRequest {
         url: url.to_string(),
@@ -493,9 +690,54 @@ fn download_thumb_via_host(
             );
         }
     } else {
-        prune_thumb_dir(thumb_dir, MAX_THUMB_CACHE_BYTES);
+        prune_thumb_dir_throttled(thumb_dir, MAX_THUMB_CACHE_BYTES);
     }
     ok
+}
+
+/// Remove orphaned `.part` thumbnail temp files left by a previous crashed session (>10 min old).
+fn sweep_stale_thumb_parts(cache_root: &Path) {
+    let dir = cache_root.join("thumbs");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "part") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|m| m < cutoff)
+            .unwrap_or(false);
+        if old
+            && let Err(e) = fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "rastra: failed to sweep stale thumbnail part {}: {e}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn prune_thumb_dir_throttled(dir: &Path, max_bytes: u64) {
+    static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_PRUNE_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 30 {
+        return;
+    }
+    LAST_PRUNE_SECS.store(now, Ordering::Relaxed);
+    prune_thumb_dir(dir, max_bytes);
 }
 
 fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
@@ -557,7 +799,7 @@ mod tests {
         BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, MonitorInfo, RenderImageFxOpts, RunShaderOpts,
         RunVideoOpts, RunWebOpts,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct MockThumbHost {
         decode_calls: AtomicUsize,
@@ -623,8 +865,21 @@ mod tests {
         }
     }
 
+    fn run_job(
+        job: &ThumbJob,
+        host: &dyn WallpaperHost,
+        root: &Path,
+        shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    ) -> Option<ReadyThumb> {
+        match execute_job(job, host, root, shard_cache, &HostLimiter::default()) {
+            JobOutcome::Ready(frame) => Some(frame),
+            JobOutcome::TransientFailure => None,
+        }
+    }
+
     #[test]
-    fn worker_drops_stale_generation_and_respects_bounded_channel() {
+    fn worker_pool_drops_stale_generation_and_respects_bounded_channel() {
+        assert_eq!(READY_CHANNEL_CAP, 16);
         let cache_dir = std::env::temp_dir().join(format!("rastra_thumb_test_{}", std::process::id()));
         let mut worker = ThumbWorker::spawn(cache_dir.clone());
         assert!(worker.is_running());
@@ -658,7 +913,7 @@ mod tests {
         worker.schedule(2, gen2);
 
         let mut received = Vec::new();
-        for _ in 0..200 {
+        for _ in 0..400 {
             for f in worker.drain_ready(2) {
                 assert_eq!(f.generation, 2, "stale gen 1 frame leaked through");
                 assert!((100..=103).contains(&f.asset_id));
@@ -706,7 +961,7 @@ mod tests {
             allow_network: false,
         };
         let mut shard_cache = HashMap::new();
-        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
+        let frame = run_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
         assert_eq!(frame.rgba[0], 180);
         assert_eq!(fs::read(&index_path).expect("read index"), original);
         assert_eq!(fs::metadata(&index_path).expect("meta").modified().expect("mtime"), mtime_before);
@@ -741,7 +996,7 @@ mod tests {
             allow_network: true,
         };
         let mut shard_cache = HashMap::new();
-        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("refetched frame");
+        let frame = run_job(&job, &host, &root, &mut shard_cache).expect("refetched frame");
         assert_eq!(host.download_calls.load(Ordering::SeqCst), 1, "expected refetch after corrupt cache");
         assert_eq!(host.decode_calls.load(Ordering::SeqCst), 2, "expected decode retry on refetched file");
         assert_eq!(frame.rgba[0], 180, "expected decoded refetched bytes, not synth tile");
@@ -794,10 +1049,11 @@ mod tests {
                 url: &str,
                 dest_path: &str,
                 _: u64,
-                _: u32,
+                timeout_ms: u32,
                 _: Option<&[u8; 32]>,
                 _: &[bp_host::HttpHeader],
             ) -> Result<bp_host::HttpDownloadResult, BpErr> {
+                assert_eq!(timeout_ms, THUMB_FETCH_TIMEOUT_MS, "shard fetch must use 5s timeout");
                 let payload = if url.ends_with(".lz4") {
                     self.shard_fetches.fetch_add(1, Ordering::SeqCst);
                     self.shard_bytes.as_slice()
@@ -876,7 +1132,7 @@ mod tests {
             allow_network: true,
         };
         let mut shard_cache = HashMap::new();
-        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
+        let frame = run_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
         assert_eq!(host.shard_fetches.load(Ordering::SeqCst), 1);
         assert_eq!(host.thumb_fetches.load(Ordering::SeqCst), 1);
         assert_eq!(frame.rgba[0], 210);

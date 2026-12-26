@@ -34,15 +34,30 @@ pub struct FetchRequest {
     pub headers: Vec<(String, String)>,
 }
 
+fn header_is_sensitive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "x-api-key"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-auth-token"
+            | "api-key"
+    ) || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("auth")
+}
+
 impl std::fmt::Debug for FetchRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted: Vec<(&str, &str)> = self
             .headers
             .iter()
             .map(|(name, value)| {
-                if name.eq_ignore_ascii_case("x-api-key")
-                    || name.eq_ignore_ascii_case("authorization")
-                {
+                if header_is_sensitive(name) {
                     (name.as_str(), "<redacted>")
                 } else {
                     (name.as_str(), value.as_str())
@@ -50,7 +65,7 @@ impl std::fmt::Debug for FetchRequest {
             })
             .collect();
         f.debug_struct("FetchRequest")
-            .field("url", &self.url)
+            .field("url", &crate::url::redact_url_for_log(&self.url))
             .field("max_bytes", &self.max_bytes)
             .field("headers", &redacted)
             .finish()
@@ -109,7 +124,7 @@ impl HttpFetcher for MemoryFetcher {
         let (status, body) = self
             .responses
             .get(&req.url)
-            .ok_or_else(|| CatalogError::Fetch(format!("no mock response for {}", req.url)))?;
+            .ok_or_else(|| CatalogError::Fetch(format!("no mock response for {}", crate::url::redact_url_for_log(&req.url))))?;
         if body.len() as u64 > req.max_bytes {
             return Err(CatalogError::SizeCap { cap: req.max_bytes, got: body.len() as u64 });
         }
@@ -139,13 +154,17 @@ pub fn download_verified(
     }
     let resp = fetcher.fetch(req)?;
     if resp.status != 200 {
-        return Err(CatalogError::Fetch(format!("{}: HTTP {}", req.url, resp.status)));
+        return Err(CatalogError::Fetch(format!(
+            "{}: HTTP {}",
+            crate::url::redact_url_for_log(&req.url),
+            resp.status
+        )));
     }
     let bytes = resp.body.len() as u64;
     if bytes > req.max_bytes {
         return Err(CatalogError::SizeCap { cap: req.max_bytes, got: bytes });
     }
-    let part = part_path(dest);
+    let part = unique_part_path(dest);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -188,6 +207,20 @@ fn cleanup_file(path: &Path) -> Result<(), CatalogError> {
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".part");
+    PathBuf::from(os)
+}
+
+/// Process-unique temporary tag (`<pid>.<seq>`) for atomic write-then-rename temp files.
+pub fn unique_temp_tag() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{}", std::process::id(), seq)
+}
+
+/// Process-unique `.part` path next to `dest`, preventing cross-thread temp-file collisions.
+pub fn unique_part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(format!(".{}.part", unique_temp_tag()));
     PathBuf::from(os)
 }
 

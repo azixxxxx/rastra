@@ -94,8 +94,8 @@ impl Aspect {
         if (10 * w).abs_diff(16 * h) * 100 <= 16 * h {
             return Aspect::Ratio16x10;
         }
-        // 21:9 ±3%: |w/h - 21/9| <= 0.03 * 21/9 <=> |9w - 21h| * 100 <= 21h * 3
-        if (9 * w).abs_diff(21 * h) * 100 <= 21 * h * 3 {
+        // 21:9 ±3%: |w/h - 2.370| <= 0.03 * 2.370  <=>  |1000w - 2370h| * 100 <= 2370h * 3
+        if (1000 * w).abs_diff(2370 * h) * 100 <= 2370 * h * 3 {
             return Aspect::Ratio21x9;
         }
         Aspect::Other
@@ -734,7 +734,8 @@ pub fn index_bucket_key(revision: u64) -> String {
 
 /// Bucket key for a lazily cached details shard (content-addressed by SHA-256 prefix).
 pub fn shard_bucket_key(shard: &ShardRef) -> String {
-    format!("v2/shard-{}-{}", shard.shard, &shard.sha256[..16])
+    let prefix = shard.sha256.get(..16).unwrap_or(&shard.sha256);
+    format!("v2/shard-{}-{prefix}", shard.shard)
 }
 
 /// A verified v2 manifest + decoded index loaded from cache.
@@ -767,9 +768,18 @@ pub fn install_v2(
     manifest.verify(None)?;
     let index = decode_index(&manifest, index_lz4)?;
     let new_index_key = index_bucket_key(manifest.revision);
-    bucket.put(&new_index_key, index_lz4, now)?;
     let prev_bytes = bucket.get(MANIFEST_BUCKET_KEY, now)?;
     let prev_rev = prev_bytes.as_deref().and_then(|b| V2Manifest::parse(b).ok()).map(|m| m.revision);
+    // Defense-in-depth rollback guard: never downgrade an installed catalog revision.
+    if let Some(prev) = prev_rev {
+        if manifest.revision < prev {
+            return Err(CatalogError::Signature(format!(
+                "v2 manifest revision {} is older than installed revision {prev}",
+                manifest.revision
+            )));
+        }
+    }
+    bucket.put(&new_index_key, index_lz4, now)?;
     if let Some(prev) = prev_bytes {
         bucket.put(PREV_MANIFEST_BUCKET_KEY, &prev, now)?;
     }
@@ -866,7 +876,9 @@ pub fn base_url_of(manifest_url: &str) -> Option<String> {
 
 fn validate_final_url(expected_url: &str, final_url: &str) -> Result<(), CatalogError> {
     if final_url.is_empty() {
-        return Ok(());
+        return Err(CatalogError::Url(format!(
+            "v2 response missing final URL for {expected_url}"
+        )));
     }
     let Some((expected_host, _)) = crate::url::parse_https(expected_url) else {
         return Err(CatalogError::Url(format!("invalid v2 request URL: {expected_url}")));
