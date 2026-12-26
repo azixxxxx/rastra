@@ -9,11 +9,14 @@ fn discover_sources(dir: &Path, ext: &str, excluded: &[&str]) -> Vec<PathBuf> {
         .filter(|path| {
             path.is_file()
                 && path.extension().and_then(|s| s.to_str()) == Some(ext)
-                && path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
-                    !excluded.contains(&name)
-                        && !name.ends_with(&format!("_test.{ext}"))
-                        && !name.ends_with(&format!("_tests.{ext}"))
-                })
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| {
+                        !excluded.contains(&name)
+                            && !name.ends_with(&format!("_test.{ext}"))
+                            && !name.ends_with(&format!("_tests.{ext}"))
+                    })
         })
         .collect();
     files.sort();
@@ -31,6 +34,11 @@ fn main() {
     println!(
         "cargo:rerun-if-changed={}",
         native_dir.join("bp_host.h").display()
+    );
+
+    println!(
+        "cargo:rerun-if-changed={}",
+        native_dir.join("windows/bp_win_http_policy.h").display()
     );
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -106,16 +114,8 @@ fn main() {
     } else if target_os == "windows" {
         let win_dir = native_dir.join("windows");
         println!("cargo:rerun-if-changed={}", win_dir.display());
-        for hdr in [
-            "bp_win_internal.h",
-            "bp_win_private.h",
-            "bp_win_web_com.h",
-            "bp_win_web_util.h",
-        ] {
-            let hp = win_dir.join(hdr);
-            if hp.exists() {
-                println!("cargo:rerun-if-changed={}", hp.display());
-            }
+        for hp in discover_sources(&win_dir, "h", &[]) {
+            println!("cargo:rerun-if-changed={}", hp.display());
         }
         // Every Windows `.c` file is compiled as its own clean translation unit (no unity `.c` includes).
         let sources = discover_sources(&win_dir, "c", &[]);

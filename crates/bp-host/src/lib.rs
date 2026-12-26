@@ -1,4 +1,4 @@
-//! Safe Rust FFI wrapper over `host/native/bp_host.h` (ABI v3, ADR-0006 & ADR-0008).
+//! Safe Rust FFI wrapper over `host/native/bp_host.h` (ABI v3 + additive v3.1, ADR-0009).
 //!
 //! All native Objective-C (macOS) and C23 (Windows 11) code lives exclusively in
 //! `host/native/{macos,windows}/` and is statically linked by `build.rs`.
@@ -102,6 +102,135 @@ pub struct BpHostStatus {
     pub render_scale: f32,
     pub monitor_count: i32,
     pub renderer: [u8; 128],
+}
+
+/// Safe request header. Debug output deliberately redacts values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for HttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Native ABI v3.1 result. HTTP error responses retain status and Retry-After.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpDownloadResult {
+    pub err_code: BpErr,
+    pub http_status: u16,
+    pub retry_after_sec: u32,
+    pub bytes_written: u64,
+    pub sha256_hex: String,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BpHttpHeaderFfi {
+    name: *const c_char,
+    value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BpHttpResultFfi {
+    err_code: BpErr,
+    http_status: u16,
+    retry_after_sec: u32,
+    bytes_written: u64,
+    sha256_hex: [u8; 65],
+}
+
+const _: () = {
+    assert!(size_of::<BpHttpHeaderFfi>() == 16);
+    assert!(size_of::<BpHttpResultFfi>() == 96);
+    assert!(offset_of!(BpHttpResultFfi, http_status) == 4);
+    assert!(offset_of!(BpHttpResultFfi, retry_after_sec) == 8);
+    assert!(offset_of!(BpHttpResultFfi, bytes_written) == 16);
+    assert!(offset_of!(BpHttpResultFfi, sha256_hex) == 24);
+};
+
+fn http_header_allowed(name: &str) -> bool {
+    ["Accept", "User-Agent", "AIC-User-Agent", "X-API-Key"]
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn http_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn normalize_http_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        authority.find(']').map(|end| &authority[1..end])?
+    } else {
+        authority.split(':').next()?
+    };
+    Some(host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
+}
+
+/// Validate before crossing FFI. Native code repeats every check independently.
+fn validate_http_headers(url: &str, headers: &[HttpHeader]) -> Result<(), BpErr> {
+    if headers.len() > 32 {
+        return Err(BP_ERR_INVALID_ARG);
+    }
+    let pinned_host = normalize_http_host(url).as_deref() == Some("wallhaven.cc");
+    let https = url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    for (index, header) in headers.iter().enumerate() {
+        if !http_header_token(&header.name)
+            || !http_header_allowed(&header.name)
+            || header
+                .value
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b >= 0x7f)
+            || header.value.len() > 8192
+            || header.name.len() > 256
+        {
+            return Err(BP_ERR_INVALID_ARG);
+        }
+        if headers[..index]
+            .iter()
+            .any(|prior| prior.name.eq_ignore_ascii_case(&header.name))
+        {
+            return Err(BP_ERR_INVALID_ARG);
+        }
+        if header.name.eq_ignore_ascii_case("X-API-Key") && !(https && pinned_host) {
+            return Err(BP_ERR_INVALID_ARG);
+        }
+    }
+    Ok(())
+}
+
+fn classify_http_result(raw: BpHttpResultFfi, rc: BpErr) -> Result<HttpDownloadResult, BpErr> {
+    let end = raw.sha256_hex.iter().position(|&b| b == 0).unwrap_or(65);
+    let result = HttpDownloadResult {
+        err_code: raw.err_code,
+        http_status: raw.http_status,
+        retry_after_sec: raw.retry_after_sec,
+        bytes_written: raw.bytes_written,
+        sha256_hex: String::from_utf8_lossy(&raw.sha256_hex[..end]).into_owned(),
+    };
+    if rc == BP_OK || (raw.http_status != 0 && raw.http_status != 200 && rc == raw.err_code) {
+        Ok(result)
+    } else {
+        Err(rc)
+    }
 }
 
 // Compile-time ABI layout assertions matching `_Static_assert` in `host/native/bp_host.h`.
@@ -332,6 +461,16 @@ unsafe extern "C" {
         out_sha256: *mut u8,
         out_downloaded: *mut u64,
     ) -> BpErr;
+    fn bp_host_http_download_ex(
+        url: *const c_char,
+        dest_path: *const c_char,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: *const c_char,
+        headers: *const BpHttpHeaderFfi,
+        header_count: u32,
+        out_result: *mut BpHttpResultFfi,
+    ) -> BpErr;
     fn bp_host_open_file_dialog(
         title: *const c_char,
         extensions_csv: *const c_char,
@@ -341,11 +480,7 @@ unsafe extern "C" {
     fn bp_host_haptic_tick();
     fn bp_host_prefers_reduced_motion() -> i32;
     fn bp_host_daemon_set_tray_enabled(enabled: i32) -> BpErr;
-    fn bp_host_daemon_set_transition(
-        kind: u32,
-        duration_ms: u32,
-        pause_flywheel_ms: u32,
-    ) -> BpErr;
+    fn bp_host_daemon_set_transition(kind: u32, duration_ms: u32, pause_flywheel_ms: u32) -> BpErr;
 }
 
 /// Parameters for `WallpaperHost::run_video`.
@@ -475,6 +610,26 @@ pub trait WallpaperHost {
         let _ = (url, dest_path, max_bytes, timeout_ms, expected_sha256);
         Err(BP_ERR_UNSUPPORTED)
     }
+    /// Additive ABI v3.1 download. Received HTTP errors return Ok with metadata.
+    fn http_download_ex(
+        &self,
+        url: &str,
+        dest_path: &str,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: Option<&[u8; 32]>,
+        headers: &[HttpHeader],
+    ) -> Result<HttpDownloadResult, BpErr> {
+        let _ = (
+            url,
+            dest_path,
+            max_bytes,
+            timeout_ms,
+            expected_sha256,
+            headers,
+        );
+        Err(BP_ERR_UNSUPPORTED)
+    }
     fn open_file_dialog(
         &self,
         title: Option<&str>,
@@ -491,12 +646,7 @@ pub trait WallpaperHost {
         let _ = enabled;
         BP_ERR_UNSUPPORTED
     }
-    fn daemon_set_transition(
-        &self,
-        kind: u32,
-        duration_ms: u32,
-        pause_flywheel_ms: u32,
-    ) -> BpErr {
+    fn daemon_set_transition(&self, kind: u32, duration_ms: u32, pause_flywheel_ms: u32) -> BpErr {
         let _ = (kind, duration_ms, pause_flywheel_ms);
         BP_ERR_UNSUPPORTED
     }
@@ -611,9 +761,7 @@ impl WallpaperHost for LiveHost {
         let Ok(c_out) = CString::new(out_png_path) else {
             return BP_ERR_INVALID_ARG;
         };
-        unsafe {
-            bp_host_save_rgba_png(rgba.as_ptr(), rgba.len(), width, height, c_out.as_ptr())
-        }
+        unsafe { bp_host_save_rgba_png(rgba.as_ptr(), rgba.len(), width, height, c_out.as_ptr()) }
     }
 
     fn render_image_fx_png(&self, opts: &RenderImageFxOpts<'_>) -> BpErr {
@@ -829,11 +977,7 @@ impl WallpaperHost for LiveHost {
                 &mut written,
             )
         };
-        if rc == BP_OK {
-            Ok(written)
-        } else {
-            Err(rc)
-        }
+        if rc == BP_OK { Ok(written) } else { Err(rc) }
     }
 
     fn preview_release(&self) {
@@ -904,6 +1048,68 @@ impl WallpaperHost for LiveHost {
         }
     }
 
+    fn http_download_ex(
+        &self,
+        url: &str,
+        dest_path: &str,
+        max_bytes: u64,
+        timeout_ms: u32,
+        expected_sha256: Option<&[u8; 32]>,
+        headers: &[HttpHeader],
+    ) -> Result<HttpDownloadResult, BpErr> {
+        validate_http_headers(url, headers)?;
+        let c_url = CString::new(url).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let c_dest = CString::new(dest_path).map_err(|_| BP_ERR_INVALID_ARG)?;
+        let mut raw_headers = Vec::with_capacity(headers.len());
+        let mut c_headers = Vec::with_capacity(headers.len());
+        for header in headers {
+            let name = CString::new(header.name.as_str()).map_err(|_| BP_ERR_INVALID_ARG)?;
+            let value = CString::new(header.value.as_str()).map_err(|_| BP_ERR_INVALID_ARG)?;
+            raw_headers.push(BpHttpHeaderFfi {
+                name: name.as_ptr(),
+                value: value.as_ptr(),
+            });
+            c_headers.push((name, value));
+        }
+        let hex = expected_sha256.map(|digest| {
+            let mut out = [0u8; 65];
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            for (i, byte) in digest.iter().enumerate() {
+                out[i * 2] = DIGITS[(byte >> 4) as usize];
+                out[i * 2 + 1] = DIGITS[(byte & 15) as usize];
+            }
+            out
+        });
+        let mut raw = BpHttpResultFfi {
+            err_code: BP_ERR_INVALID_ARG,
+            http_status: 0,
+            retry_after_sec: 0,
+            bytes_written: 0,
+            sha256_hex: [0; 65],
+        };
+        let rc = unsafe {
+            bp_host_http_download_ex(
+                c_url.as_ptr(),
+                c_dest.as_ptr(),
+                max_bytes,
+                timeout_ms,
+                hex.as_ref().map_or(std::ptr::null(), |h| h.as_ptr().cast()),
+                if raw_headers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    raw_headers.as_ptr()
+                },
+                raw_headers.len() as u32,
+                &mut raw,
+            )
+        };
+        let result = classify_http_result(raw, rc)?;
+        if rc == BP_OK && result.err_code != BP_OK {
+            return Err(BP_ERR_INTERNAL);
+        }
+        Ok(result)
+    }
+
     fn open_file_dialog(
         &self,
         title: Option<&str>,
@@ -945,12 +1151,7 @@ impl WallpaperHost for LiveHost {
         unsafe { bp_host_daemon_set_tray_enabled(i32::from(enabled)) }
     }
 
-    fn daemon_set_transition(
-        &self,
-        kind: u32,
-        duration_ms: u32,
-        pause_flywheel_ms: u32,
-    ) -> BpErr {
+    fn daemon_set_transition(&self, kind: u32, duration_ms: u32, pause_flywheel_ms: u32) -> BpErr {
         unsafe { bp_host_daemon_set_transition(kind, duration_ms, pause_flywheel_ms) }
     }
 }
@@ -1194,8 +1395,14 @@ mod tests {
         assert!(has_cap(all_caps, BP_CAP_TRAY));
         assert!(has_cap(all_caps, BP_CAP_TRANSITION));
         assert_eq!(bp_err_code_str(BP_OK), "BP_OK");
-        assert_eq!(bp_err_code_str(BP_ERR_COMPILE_FAILED), "BP_ERR_COMPILE_FAILED");
-        assert_eq!(bp_err_code_str(BP_ERR_IPC_DISCONNECT), "BP_ERR_IPC_DISCONNECT");
+        assert_eq!(
+            bp_err_code_str(BP_ERR_COMPILE_FAILED),
+            "BP_ERR_COMPILE_FAILED"
+        );
+        assert_eq!(
+            bp_err_code_str(BP_ERR_IPC_DISCONNECT),
+            "BP_ERR_IPC_DISCONNECT"
+        );
         assert_eq!(bp_err_code_str(BP_ERR_CANCELLED), "BP_ERR_CANCELLED");
         assert_eq!(bp_err_code_str(BP_ERR_TOO_LARGE), "BP_ERR_TOO_LARGE");
         assert_eq!(bp_err_code_str(BP_ERR_TIMEOUT), "BP_ERR_TIMEOUT");
@@ -1226,5 +1433,187 @@ mod tests {
         let _ = host.prefers_reduced_motion();
         host.preview_release();
         assert!(!host.current_exe_path().is_empty());
+    }
+
+    #[test]
+    fn http_headers_enforce_allowlist_duplicates_and_controls() {
+        let url = "https://wallhaven.cc/api/v1/search";
+        for name in [
+            "Accept",
+            "User-Agent",
+            "AIC-User-Agent",
+            "X-API-Key",
+            "accept",
+        ] {
+            assert!(
+                validate_http_headers(
+                    url,
+                    &[HttpHeader {
+                        name: name.into(),
+                        value: "ok".into()
+                    }]
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            validate_http_headers(
+                url,
+                &[HttpHeader {
+                    name: "Authorization".into(),
+                    value: "secret".into()
+                }]
+            ),
+            Err(BP_ERR_INVALID_ARG)
+        );
+        for bad in ["Accept\r\nX-Evil", "Accept\n", "Bad:Name", ""] {
+            assert_eq!(
+                validate_http_headers(
+                    url,
+                    &[HttpHeader {
+                        name: bad.into(),
+                        value: "ok".into()
+                    }]
+                ),
+                Err(BP_ERR_INVALID_ARG)
+            );
+        }
+        for bad in ["ok\r\nX-Evil: yes", "ok\n", "ok\0", "ok\u{7f}", "ключ"] {
+            assert_eq!(
+                validate_http_headers(
+                    url,
+                    &[HttpHeader {
+                        name: "Accept".into(),
+                        value: bad.into()
+                    }]
+                ),
+                Err(BP_ERR_INVALID_ARG)
+            );
+        }
+        let duplicate = [
+            HttpHeader {
+                name: "Accept".into(),
+                value: "a".into(),
+            },
+            HttpHeader {
+                name: "accept".into(),
+                value: "b".into(),
+            },
+        ];
+        assert_eq!(
+            validate_http_headers(url, &duplicate),
+            Err(BP_ERR_INVALID_ARG)
+        );
+    }
+
+    #[test]
+    fn api_key_is_pinned_to_exact_wallhaven_https_host() {
+        let header = [HttpHeader {
+            name: "X-API-Key".into(),
+            value: "secret".into(),
+        }];
+        for allowed in [
+            "https://wallhaven.cc/api",
+            "HTTPS://WALLHAVEN.CC./api",
+            "https://wallhaven.cc:443/api",
+        ] {
+            assert!(validate_http_headers(allowed, &header).is_ok(), "{allowed}");
+        }
+        for denied in [
+            "https://cdn.wallhaven.cc/a",
+            "https://wallhaven.cc.evil.test/a",
+            "https://evil.test/wallhaven.cc",
+            "http://wallhaven.cc/api",
+            "https://127.0.0.1/",
+            "https://wallhaven.cc@evil.test/",
+            "https://[::1]/",
+        ] {
+            assert_eq!(
+                validate_http_headers(denied, &header),
+                Err(BP_ERR_INVALID_ARG),
+                "{denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_result_retains_auth_rate_limit_and_server_errors() {
+        for (status, retry, expected) in [
+            (401, 0, BP_ERR_PERMISSION),
+            (429, 120, BP_ERR_IO),
+            (503, 3600, BP_ERR_IO),
+        ] {
+            let raw = BpHttpResultFfi {
+                err_code: expected,
+                http_status: status,
+                retry_after_sec: retry,
+                bytes_written: 0,
+                sha256_hex: [0; 65],
+            };
+            let result = classify_http_result(raw, expected).unwrap();
+            assert_eq!(result.http_status, status);
+            assert_eq!(result.retry_after_sec, retry);
+            assert_eq!(result.err_code, expected);
+        }
+        let transport = BpHttpResultFfi {
+            err_code: BP_ERR_TIMEOUT,
+            http_status: 0,
+            retry_after_sec: 0,
+            bytes_written: 0,
+            sha256_hex: [0; 65],
+        };
+        assert_eq!(
+            classify_http_result(transport, BP_ERR_TIMEOUT),
+            Err(BP_ERR_TIMEOUT)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn native_http_ex_rejects_loopback_and_invalid_headers_before_network() {
+        let dest = std::env::temp_dir().join(format!("rastra-http-{}.tmp", std::process::id()));
+        let host = LiveHost;
+        let header = [HttpHeader {
+            name: "Accept".into(),
+            value: "application/json".into(),
+        }];
+        assert_eq!(
+            host.http_download_ex(
+                "https://127.0.0.1:1/",
+                dest.to_str().unwrap(),
+                1024,
+                50,
+                None,
+                &header
+            ),
+            Err(BP_ERR_INVALID_ARG)
+        );
+        assert_eq!(
+            host.http_download_ex(
+                "https://[::1]:1/",
+                dest.to_str().unwrap(),
+                1024,
+                50,
+                None,
+                &[]
+            ),
+            Err(BP_ERR_INVALID_ARG)
+        );
+        let bad = [HttpHeader {
+            name: "Authorization".into(),
+            value: "secret".into(),
+        }];
+        assert_eq!(
+            host.http_download_ex(
+                "https://wallhaven.cc/",
+                dest.to_str().unwrap(),
+                1024,
+                50,
+                None,
+                &bad
+            ),
+            Err(BP_ERR_INVALID_ARG)
+        );
+        assert!(!dest.exists());
     }
 }

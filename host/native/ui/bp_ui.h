@@ -318,6 +318,23 @@ BpUiErr bp_ui_presenter_present(
     float          scale
 );
 
+// macOS only [GUI-MAIN-THREAD]: render Studio MSL into this presenter's private
+// slot-1 texture. No RGBA readback. out_luma receives the last throttled (500 ms)
+// 8x8 average or zero before the first sample. Upload/free of image slot 1 clears it.
+#ifdef __APPLE__
+BpUiErr bp_ui_presenter_render_preview(
+    BpUiPresenter *p,
+    const char *shader_src,
+    size_t shader_len,
+    const uint8_t *params,
+    size_t params_len,
+    uint32_t width,
+    uint32_t height,
+    float time_sec,
+    float *out_luma
+);
+#endif
+
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap);
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p, char *out_buf, uint32_t cap);
 void bp_ui_presenter_window_size(BpUiPresenter *p, uint32_t *out_w_pt, uint32_t *out_h_pt, float *out_scale);
