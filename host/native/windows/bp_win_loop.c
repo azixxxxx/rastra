@@ -25,9 +25,8 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         bool img_anim = daemon->mode == BP_MODE_IMAGE && grain_anim;
         bool static_frame = (daemon->mode == BP_MODE_IMAGE && !img_anim) ||
             (daemon->mode == BP_MODE_SCENE && !grain_anim && !scene_anim);
-        bool render_frame = daemon->display_count > 0 && !static_frame &&
-            (daemon->mode == BP_MODE_SHADER || daemon->mode == BP_MODE_VIDEO || daemon->mode == BP_MODE_SCENE ||
-             img_anim || daemon->transition.started_us);
+        bool render_frame = daemon->display_count > 0 && (daemon->transition.started_us ||
+            (!static_frame && daemon->mode != BP_MODE_IDLE && daemon->mode != BP_MODE_WEB));
         int32_t clamped_fps = daemon->fps_limit < 15 ? 15 : (daemon->fps_limit > 120 ? 120 : daemon->fps_limit);
         int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && grain_anim && !scene_anim)) ? 24 : clamped_fps;
         uint64_t interval = 1000000ULL / (uint64_t)fps;
@@ -73,15 +72,22 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         if (daemon->stopping) break;
         if (daemon->need_reattach || daemon->need_sync) {
             daemon->need_sync = false;
-            if (daemon->mode != BP_MODE_IDLE) (void)bp_win_daemon_apply(daemon);
-            else (void)bp_win_daemon_sync_displays(daemon);
+            BpErr sync = bp_win_daemon_sync_displays(daemon);
+            if (sync != BP_OK) {
+                daemon->need_reattach = false;
+                fprintf(stderr, "rastra: display sync failed: %d\n", sync);
+            }
         }
-        if (daemon->transition.started_us) bp_win_transition_ready(daemon);
+        bool finished = daemon->transition.started_us && bp_win_transition_ready(daemon);
         if (daemon->need_policy) { daemon->need_policy = false; bp_win_daemon_refresh_pause(daemon); }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
         if (daemon->mode == BP_MODE_IDLE) continue;
-        if (render_frame && interval && now - last_frame < interval) continue;
+        // An IPC wake can complete a transition or switch to static before the next tick.
+        bool dirty = finished;
+        for (int i = 0; i < daemon->display_count && !dirty; i++)
+            dirty = (daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) && daemon->displays[i].image_dirty;
+        if (!dirty && render_frame && now - last_frame < interval) continue;
         last_frame = now;
         float time_sec = (float)((now - started) / 1000000.0);
         for (int i = 0; i < daemon->display_count; i++) {
@@ -100,7 +106,12 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || video_drawn)) draw = bp_win_display_present(d);
             if (draw == BP_OK && (daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE)) d->image_dirty = false;
             if (draw == BP_OK) { daemon->render_us += bp_win_now_us() - render_start; daemon->frames++; }
-            else if (draw == BP_ERR_DEVICE_LOST) { d->device_lost = true; (void)bp_win_daemon_apply(daemon); break; }
+            else if (draw == BP_ERR_DEVICE_LOST) {
+                d->device_lost = true;
+                BpErr recovery = bp_win_daemon_apply(daemon);
+                if (recovery != BP_OK) fprintf(stderr, "rastra: display recovery failed: %d\n", recovery);
+                break;
+            }
         }
     }
     return result;

@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::binary::{
-    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_SCENE_FILE_BYTES,
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES,
     MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
     read_u32_le,
 };
@@ -352,6 +352,9 @@ fn pkg_read_text(idx: &crate::pkg::PkgIndex, data: &[u8], raw_path: &str) -> Res
     let path = sanitize_scene_path(raw_path)?;
     let payload = pkg_index_read(idx, data, &path)
         .ok_or_else(|| format!("scene.pkg missing entry: {path}"))?;
+    if payload.len() as u64 > MAX_JSON_FILE_BYTES {
+        return Err(format!("scene.pkg entry exceeds size cap ({MAX_JSON_FILE_BYTES} bytes): {path}"));
+    }
     let text = std::str::from_utf8(payload)
         .map_err(|_| format!("scene.pkg entry is not valid UTF-8: {path}"))?;
     Ok(text.to_string())
@@ -1203,7 +1206,7 @@ pub fn export_scene_bundle(scene: &SceneDocument, cache_dir: &str) -> Result<Str
 }
 
 fn load_scene_bundle_from_path(path: &str) -> Result<SceneDocument, String> {
-    let text = read_to_string_capped(path, MAX_SCENE_FILE_BYTES)
+    let text = read_to_string_capped(path, MAX_JSON_FILE_BYTES)
         .map_err(|e| format!("failed to read scene bundle {path}: {e}"))?;
     let mut scene = parse_scene_bundle_json(&text)?;
     let base = scene_path_parent(path);
@@ -1261,7 +1264,7 @@ pub fn load_scene_from_path(path: &str) -> Result<SceneDocument, String> {
         return load_scene_from_pkg(&bytes);
     }
     if low.ends_with(".json") {
-        let text = read_to_string_capped(p, MAX_SCENE_FILE_BYTES)
+        let text = read_to_string_capped(p, MAX_JSON_FILE_BYTES)
             .map_err(|e| format!("failed to read scene json {p}: {e}"))?;
         let base = scene_path_parent(p);
         return load_scene_from_dir_text(&text, &base);
@@ -1274,7 +1277,7 @@ pub fn load_scene_from_path(path: &str) -> Result<SceneDocument, String> {
     }
     let json_path = join_path_style(p, "scene.json");
     if std::fs::metadata(&json_path).is_ok() {
-        let text = read_to_string_capped(&json_path, MAX_SCENE_FILE_BYTES)
+        let text = read_to_string_capped(&json_path, MAX_JSON_FILE_BYTES)
             .map_err(|e| format!("failed to read scene json {json_path}: {e}"))?;
         return load_scene_from_dir_text(&text, p);
     }
@@ -2133,6 +2136,30 @@ mod tests {
         assert!(parse_scene_bundle_json(&oversized)
             .expect_err("oversized")
             .contains("1 MiB"));
+    }
+
+    #[test]
+    fn json_size_cap_applies_to_loose_and_packed_scene_metadata() {
+        let oversized = vec![b' '; MAX_JSON_FILE_BYTES as usize + 1];
+        for name in ["scene.json", "nested/PROJECT.JSON"] {
+            let pkg = build_pkg("PKGV0001", &[PkgInput {
+                path: name.into(),
+                data: oversized.clone(),
+            }]).unwrap();
+            assert!(load_scene_from_pkg(&pkg).unwrap_err().contains("size cap"));
+            assert!(crate::project::parse_scene_pkg(&pkg).unwrap_err().to_string().contains("size cap"));
+        }
+        let pkg = build_pkg("PKGV0001", &[PkgInput {
+            path: "model.json".into(),
+            data: oversized.clone(),
+        }]).unwrap();
+        let idx = parse_pkg_index(&pkg).unwrap();
+        assert!(pkg_read_text(&idx, &pkg, "model.json").unwrap_err().contains("size cap"));
+        let path = std::env::temp_dir().join(format!("bp_scene_cap_{}.json", std::process::id()));
+        std::fs::write(&path, oversized).unwrap();
+        let result = load_scene_from_path(path.to_str().unwrap());
+        std::fs::remove_file(path).unwrap();
+        assert!(result.unwrap_err().contains("size cap"));
     }
 
     #[test]

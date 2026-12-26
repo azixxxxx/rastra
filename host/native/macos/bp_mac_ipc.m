@@ -51,13 +51,9 @@ static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
     if (!nsDir) return BP_ERR_INVALID_ARG;
 
     struct stat st;
-    if (stat(dir_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        if (st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0) {
-            // Shared root-owned sticky temp directory (e.g., /tmp -> /private/tmp).
-            // Socket itself is 0600 and protected by LOCAL_PEERCRED + sticky bit.
-            return BP_OK;
-        }
-    }
+    // Allow shared root-owned sticky temp directories. Peers still require LOCAL_PEERCRED.
+    if (stat(dir_path, &st) == 0 && S_ISDIR(st.st_mode) &&
+        st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0) return BP_OK;
 
     NSError *err = nil;
     if (![[NSFileManager defaultManager] createDirectoryAtPath:nsDir
@@ -156,34 +152,47 @@ void bp_mac_lock_release(int fd) {
 
 static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonState *state) {
     int one = 1;
-    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-    (void)fcntl(cfd, F_SETFL, O_NONBLOCK);
+    if (setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) ||
+        fcntl(cfd, F_SETFD, FD_CLOEXEC) || fcntl(cfd, F_SETFL, O_NONBLOCK)) {
+        perror("rastra: IPC client setup");
+        close(cfd);
+        return;
+    }
 
     BpIpcClient *client = [[BpIpcClient alloc] init];
     client.fd = cfd;
     client.buf = [NSMutableData dataWithCapacity:4096];
-    dispatch_source_t src = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_READ, (uintptr_t)cfd, 0, dispatch_get_main_queue()
-    );
+    dispatch_queue_t queue = dispatch_get_main_queue();
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)cfd, 0, queue);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
     client.source = src;
     [server.clients addObject:client];
 
     __weak BpIpcServer *weakServer = server;
     __weak BpIpcClient *weakClient = client;
+    // Absolute per-frame budget. Partial reads never extend it.
+    void (^armDeadline)(void) = ^{
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                  DISPATCH_TIME_FOREVER, 0);
+    };
+    dispatch_source_set_event_handler(timer, ^{
+        dispatch_source_t source = weakClient.source;
+        if (source) dispatch_source_cancel(source);
+    });
+    armDeadline();
+    dispatch_resume(timer);
     dispatch_source_set_cancel_handler(src, ^{
+        dispatch_source_cancel(timer);
         BpIpcClient *c = weakClient;
         [c closeFD];
-        if (c) {
-            c.source = nil;
-            [weakServer.clients removeObject:c];
-        }
+        c.source = nil;
+        if (c) [weakServer.clients removeObject:c];
     });
     dispatch_source_set_event_handler(src, ^{
         BpIpcClient *c = weakClient;
-        if (!c || !c.source) return;
+        if (!c || !c.source || dispatch_source_testcancel(c.source)) return;
         uint8_t tmp[4096];
-        for (;;) {
+        for (int batch = 0; batch < 16; batch++) {
             ssize_t r = read(cfd, tmp, sizeof(tmp));
             if (r > 0) {
                 if (c.buf.length + (NSUInteger)r > BP_IPC_MAX_FRAME_BYTES + 1u) {
@@ -194,6 +203,7 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
                     return;
                 }
                 [c.buf appendBytes:tmp length:(NSUInteger)r];
+                if (!memchr(tmp, '\n', (size_t)r)) continue;
                 for (;;) {
                     const uint8_t *bytes = (const uint8_t *)c.buf.bytes;
                     const uint8_t *nl = (const uint8_t *)memchr(bytes, '\n', c.buf.length);
@@ -212,13 +222,11 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
                         dispatch_source_cancel(c.source);
                         return;
                     }
+                    armDeadline();
                 }
-            } else if (r == 0) {
-                dispatch_source_cancel(c.source);
-                return;
             } else {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
                 dispatch_source_cancel(c.source);
                 return;
             }
@@ -229,15 +237,11 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
 
 BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *state, BpErr *out_err) {
     if (out_err) *out_err = BP_OK;
-    if (!state) {
-        if (out_err) *out_err = BP_ERR_INVALID_ARG;
-        return nil;
-    }
     NSString *sockStr = bp_mac_resolve_socket_path(socket_path);
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (!sockStr || strlen(sockStr.UTF8String) >= sizeof(addr.sun_path)) {
+    if (!state || !sockStr || strlen(sockStr.UTF8String) >= sizeof(addr.sun_path)) {
         if (out_err) *out_err = BP_ERR_INVALID_ARG;
         return nil;
     }
@@ -285,16 +289,14 @@ BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *sta
     server.socketPath = sockStr;
     server.clients = [NSMutableSet set];
 
-    dispatch_source_t acceptSrc = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_READ, (uintptr_t)lfd, 0, dispatch_get_main_queue()
-    );
+    dispatch_source_t acceptSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)lfd, 0, dispatch_get_main_queue());
     server.acceptSource = acceptSrc;
     __weak BpIpcServer *weakServer = server;
     dispatch_source_set_cancel_handler(acceptSrc, ^{ [weakServer closeListenFD]; });
     dispatch_source_set_event_handler(acceptSrc, ^{
         BpIpcServer *srv = weakServer;
         if (!srv) return;
-        for (;;) {
+        for (int batch = 0; batch < 32; batch++) {
             int cfd = accept(lfd, NULL, NULL);
             if (cfd < 0) {
                 if (errno == EINTR) continue;
