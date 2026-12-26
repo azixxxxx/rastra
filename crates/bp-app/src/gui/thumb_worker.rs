@@ -8,7 +8,7 @@
 //! Never calls `DiskCache::open(...)` on the worker thread because `DiskCache::open`
 //! unconditionally rewrites `index.json`. Stale responses are dropped by `(generation, AssetId)`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -16,11 +16,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
+use bp_catalog::index::index_v2::{V2Details, V2Manifest};
 use bp_catalog::{FetchRequest, HttpFetcher};
 use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost, has_cap};
 use bp_ui::artwork;
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 
+use crate::catalog_runtime::resolve_v2_detail;
 use crate::gui::HostHttpFetcher;
 use crate::gui::thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
 
@@ -35,6 +37,17 @@ const THUMB_FETCH_TIMEOUT_MS: u32 = 5_000;
 /// Maximum time `Drop` waits for an in-flight worker iteration before detaching cleanly.
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
 
+/// External `catalog/v2` shard coordinates resolved off the GUI thread when the
+/// `details-XX.lz4` shard is not yet present in local/bucket cache.
+#[derive(Clone, Debug)]
+pub struct ThumbV2DetailRef {
+    pub bucket_root: PathBuf,
+    pub local_v2_dir: Option<PathBuf>,
+    pub manifest: Arc<V2Manifest>,
+    pub shard_id: u16,
+    pub detail_index: u16,
+}
+
 /// One prioritized thumbnail decode/fetch job derived from `VisibleWindow`.
 #[derive(Clone, Debug)]
 pub struct ThumbJob {
@@ -44,6 +57,8 @@ pub struct ThumbJob {
     /// Pre-resolved read-only `DiskCache` object path (never calls `DiskCache::open` in worker).
     pub cached_object_path: Option<PathBuf>,
     pub thumb_url: Option<String>,
+    /// Lazy v2 details shard lookup executed off-thread when `thumb_url` is not yet cached.
+    pub v2_detail: Option<ThumbV2DetailRef>,
     pub fallback_variant: usize,
     pub allow_network: bool,
 }
@@ -234,6 +249,7 @@ fn worker_loop(
     cache_root: PathBuf,
 ) {
     let host = LiveHost;
+    let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
     loop {
         let job = {
             let (lock, cv) = &*shared;
@@ -263,7 +279,7 @@ fn worker_loop(
             job
         };
 
-        let Some(frame) = execute_job(&job, &host, &cache_root) else {
+        let Some(frame) = execute_job(&job, &host, &cache_root, &mut shard_cache) else {
             continue;
         };
 
@@ -309,7 +325,12 @@ fn try_send_until_room_or_stale(
     }
 }
 
-fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> Option<ReadyThumb> {
+fn execute_job(
+    job: &ThumbJob,
+    host: &dyn WallpaperHost,
+    cache_root: &Path,
+    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+) -> Option<ReadyThumb> {
     let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
 
     // 1. Local image file on disk.
@@ -330,9 +351,29 @@ fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> O
         return Some(frame);
     }
 
+    // 2b. Resolve missing external catalog/v2 `details-XX.lz4` shard off the GUI thread.
+    let mut resolved_thumb_url = job.thumb_url.clone();
+    if resolved_thumb_url.is_none()
+        && let Some(v2) = &job.v2_detail
+    {
+        let net_host = job.allow_network.then_some(host);
+        if let Ok(detail) = resolve_v2_detail(
+            &v2.bucket_root,
+            v2.local_v2_dir.as_deref(),
+            &v2.manifest,
+            v2.shard_id,
+            v2.detail_index,
+            shard_cache,
+            net_host,
+        ) && !detail.thumb_url.is_empty()
+        {
+            resolved_thumb_url = Some(detail.thumb_url);
+        }
+    }
+
     // 3. Dedicated bounded thumbnail disk cache + optional HTTPS fetch via inbox OS TLS 1.3.
     if can_decode
-        && let Some(url) = job.thumb_url.as_deref()
+        && let Some(url) = resolved_thumb_url.as_deref()
         && !url.is_empty()
     {
         let thumb_dir = cache_root.join("thumbs");
@@ -595,6 +636,7 @@ mod tests {
                 local_image: None,
                 cached_object_path: None,
                 thumb_url: None,
+                v2_detail: None,
                 fallback_variant: i as usize,
                 allow_network: false,
             })
@@ -608,6 +650,7 @@ mod tests {
                 local_image: None,
                 cached_object_path: None,
                 thumb_url: None,
+                v2_detail: None,
                 fallback_variant: i as usize,
                 allow_network: false,
             })
@@ -658,10 +701,12 @@ mod tests {
             local_image: None,
             cached_object_path: Some(obj_path),
             thumb_url: None,
+            v2_detail: None,
             fallback_variant: 0,
             allow_network: false,
         };
-        let frame = execute_job(&job, &host, &root).expect("decoded frame");
+        let mut shard_cache = HashMap::new();
+        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
         assert_eq!(frame.rgba[0], 180);
         assert_eq!(fs::read(&index_path).expect("read index"), original);
         assert_eq!(fs::metadata(&index_path).expect("meta").modified().expect("mtime"), mtime_before);
@@ -691,14 +736,150 @@ mod tests {
             local_image: None,
             cached_object_path: None,
             thumb_url: Some(url.to_string()),
+            v2_detail: None,
             fallback_variant: 0,
             allow_network: true,
         };
-        let frame = execute_job(&job, &host, &root).expect("refetched frame");
+        let mut shard_cache = HashMap::new();
+        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("refetched frame");
         assert_eq!(host.download_calls.load(Ordering::SeqCst), 1, "expected refetch after corrupt cache");
         assert_eq!(host.decode_calls.load(Ordering::SeqCst), 2, "expected decode retry on refetched file");
         assert_eq!(frame.rgba[0], 180, "expected decoded refetched bytes, not synth tile");
         assert_eq!(fs::read(&thumb_file).expect("read repaired"), b"VALID_THUMB_BYTES");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_job_resolves_v2_detail_shard_off_thread() {
+        use bp_catalog::index::index_v2::{
+            DetailsEntry, ShardRef, V2_SCHEMA, compress_lz4, encode_details_raw,
+        };
+        use bp_catalog::sha256::sha256_hex;
+
+        struct ShardAndThumbHost {
+            shard_bytes: Vec<u8>,
+            shard_fetches: AtomicUsize,
+            thumb_fetches: AtomicUsize,
+        }
+
+        impl WallpaperHost for ShardAndThumbHost {
+            fn host_caps(&self) -> u64 { BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 0 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn decode_scaled_rgba(&self, path: &str, max_w: u32, max_h: u32) -> Result<(Vec<u8>, i32, i32), BpErr> {
+                if fs::read(path).map_err(|_| BP_ERR_IO)? != b"VALID_THUMB_BYTES" {
+                    return Err(BP_ERR_IO);
+                }
+                Ok((vec![210u8; (max_w * max_h * 4) as usize], max_w as i32, max_h as i32))
+            }
+            fn http_download_ex(
+                &self,
+                url: &str,
+                dest_path: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[bp_host::HttpHeader],
+            ) -> Result<bp_host::HttpDownloadResult, BpErr> {
+                let payload = if url.ends_with(".lz4") {
+                    self.shard_fetches.fetch_add(1, Ordering::SeqCst);
+                    self.shard_bytes.as_slice()
+                } else {
+                    self.thumb_fetches.fetch_add(1, Ordering::SeqCst);
+                    b"VALID_THUMB_BYTES"
+                };
+                fs::write(dest_path, payload).map_err(|_| BP_ERR_IO)?;
+                Ok(bp_host::HttpDownloadResult {
+                    err_code: bp_host::BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: payload.len() as u64,
+                    sha256_hex: sha256_hex(payload),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_thumb_v2_offthread_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bucket_root = root.join("v2_meta");
+        let details = V2Details {
+            shard_id: 0,
+            entries: vec![DetailsEntry {
+                master_url: "https://images-assets.nasa.gov/image/v2/orig.jpg".into(),
+                thumb_url: "https://images-assets.nasa.gov/image/v2/thumb.jpg".into(),
+                sha256: "b".repeat(64),
+                dhash64: 1,
+                attribution: "NASA".into(),
+                license_url: "https://www.nasa.gov/nasa-brand-center/images-and-media/".into(),
+                default_fx: "none".into(),
+            }],
+        };
+        let raw = encode_details_raw(&details).unwrap();
+        let compressed = compress_lz4(&raw);
+        let manifest = Arc::new(V2Manifest {
+            schema: V2_SCHEMA.into(),
+            revision: 1,
+            generated_at: "2026-12-26T00:00:00Z".into(),
+            entry_count: 1,
+            index_lz4_sha256: "0".repeat(64),
+            index_lz4_bytes: 64,
+            index_raw_bytes: 128,
+            details_shards: vec![ShardRef {
+                shard: 0,
+                file: "details-00.lz4".into(),
+                sha256: sha256_hex(&compressed),
+                lz4_bytes: compressed.len() as u64,
+                raw_bytes: raw.len() as u64,
+                entry_count: 1,
+            }],
+            signature: None,
+        });
+        let host = ShardAndThumbHost {
+            shard_bytes: compressed,
+            shard_fetches: AtomicUsize::new(0),
+            thumb_fetches: AtomicUsize::new(0),
+        };
+        let job = ThumbJob {
+            asset_id: 42,
+            generation: 1,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: None,
+            v2_detail: Some(ThumbV2DetailRef {
+                bucket_root,
+                local_v2_dir: None,
+                manifest,
+                shard_id: 0,
+                detail_index: 0,
+            }),
+            fallback_variant: 0,
+            allow_network: true,
+        };
+        let mut shard_cache = HashMap::new();
+        let frame = execute_job(&job, &host, &root, &mut shard_cache).expect("decoded frame");
+        assert_eq!(host.shard_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(host.thumb_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(frame.rgba[0], 210);
         let _ = fs::remove_dir_all(&root);
     }
 }

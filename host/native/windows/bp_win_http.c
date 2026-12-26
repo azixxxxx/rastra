@@ -120,11 +120,33 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         free(temp); free(dest); return open_error;
     }
     BpErr err = BP_ERR_IO;
-    HINTERNET session = WinHttpOpen(L"Rastra/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET session = WinHttpOpen(L"Rastra/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    HINTERNET connect = session ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
+    DWORD last_err = session ? 0 : GetLastError();
+    bool session_ok = session != NULL;
+    if (session_ok) {
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#else
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#endif
+        bool tls_ok = WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols)) != FALSE;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+        if (!tls_ok && GetLastError() == ERROR_INVALID_PARAMETER) {
+            DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            tls_ok = WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12)) != FALSE;
+        }
+#endif
+        session_ok = tls_ok &&
+            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) != FALSE;
+        if (!session_ok) last_err = GetLastError();
+    }
+    HINTERNET connect = session_ok ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
+    if (session_ok && !connect) last_err = GetLastError();
     HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH | WINHTTP_DISABLE_COOKIES) : NULL;
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH) : NULL;
+    if (connect && !request) last_err = GetLastError();
     BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL; PUCHAR object = NULL;
     DWORD object_len = 0, written = 0;
     bool crypto = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0;
@@ -134,20 +156,16 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
     if (timeout > INT_MAX) timeout = INT_MAX;
     bool opts_ok = false;
-    if (session && request) {
+    if (session_ok && request) {
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
-#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#else
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#endif
+        DWORD disable_cookies = WINHTTP_DISABLE_COOKIES;
         opts_ok = WinHttpSetTimeouts(request, timeout, timeout, timeout, timeout) &&
-            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
+            WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable_cookies, sizeof(disable_cookies)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
-        (void)WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
         if (opts_ok) opts_ok = bp_http_add_headers(request, headers, header_count);
+        if (!opts_ok) last_err = GetLastError();
     }
     DWORD status = 0, status_len = sizeof(status);
     uint8_t digest[32] = {0};
@@ -165,7 +183,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
                 out_result->retry_after_sec = bp_http_parse_retry_after(utf8);
         }
         err = bp_http_status_error(out_result->http_status);
-    } else err = bp_http_map(GetLastError());
+    } else err = bp_http_map(opts_ok ? GetLastError() : last_err);
     if (queried && err == BP_OK && !crypto) err = BP_ERR_IO;
     if (queried && err == BP_OK) {
         DWORD length = 0, length_len = sizeof(length);

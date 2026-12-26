@@ -221,7 +221,7 @@ void bp_ui_clay_text(const BpUiTextDesc *t) {
 }
 
 void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_len, int16_t z_index) {
-    if (!cmd) return;
+    if (!s_inited || !s_in_frame || !cmd) return;
     if (s_raw_n >= BP_MAX_RAW_CMDS) { bp_warn_once("raw command pool saturated (512)"); return; }
     BpRawSlot *sl = &s_raw[s_raw_n++];
     sl->cmd = *cmd; sl->z = z_index;

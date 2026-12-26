@@ -521,6 +521,36 @@ mod tests {
         assert!(ctx2.arena_used() <= ctx2.arena_capacity());
     }
 
+    #[test]
+    fn raw_cmd_push_outside_frame_is_ignored_by_clay_bridge() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let baseline = {
+            let (out, _) = ui.build_frame(&state, 1.0 / 60.0);
+            out.cmd_count()
+        };
+        // Attempting to push raw commands outside an active frame must be a safe no-op.
+        let stray = BpUiCmd {
+            kind: ffi::BP_UI_CMD_RECT,
+            x: 1.0,
+            y: 2.0,
+            w: 3.0,
+            h: 4.0,
+            ..BpUiCmd::default()
+        };
+        for _ in 0..8 {
+            unsafe {
+                ffi::bp_ui_clay_push_raw_cmd_z(&stray, std::ptr::null(), 0, 10);
+            }
+        }
+        let after = {
+            let (out, _) = ui.build_frame(&state, 1.0 / 60.0);
+            out.cmd_count()
+        };
+        assert_eq!(after, baseline, "out-of-frame raw cmds must not leak into next frame");
+    }
+
     #[cfg(all(bp_ui_has_presenter, target_os = "macos"))]
     #[test]
     fn presenter_render_preview_safe_wrapper_renders_slot_one() {

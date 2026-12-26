@@ -325,6 +325,49 @@ fn failure(message: &str) -> CatalogError {
     CatalogError::Fetch(format!("Wallhaven: {message}"))
 }
 
+fn sanitize_transport_error(err: CatalogError, key: Option<&str>) -> CatalogError {
+    let mut detail = err.to_string();
+    if let Some(secret) = key.filter(|s| !s.is_empty()) {
+        detail = detail.replace(secret, "[REDACTED]");
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("x-api-key")
+        || lower.contains("authorization")
+        || detail.contains('\r')
+        || detail.contains('\n')
+    {
+        let mut clean = String::with_capacity(detail.len());
+        for line in detail.lines() {
+            let ll = line.to_ascii_lowercase();
+            let piece = if ll.contains("x-api-key") || ll.contains("authorization") {
+                "[redacted header]"
+            } else {
+                line.trim()
+            };
+            if !piece.is_empty() {
+                if !clean.is_empty() {
+                    clean.push_str("; ");
+                }
+                clean.push_str(piece);
+            }
+        }
+        detail = clean;
+    }
+    if detail.len() > 240 {
+        let mut end = 240;
+        while end > 0 && !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        detail.push_str("...");
+    }
+    if detail.is_empty() {
+        failure("transport failed")
+    } else {
+        failure(&format!("transport failed: {detail}"))
+    }
+}
+
 /// A host adapter must never follow redirects or log headers. The optional delay
 /// is Retry-After converted to a duration by the native transport.
 pub trait Transport {
@@ -529,7 +572,7 @@ impl Client {
         };
         let (response, retry) = transport
             .get(&req)
-            .map_err(|_| failure("transport failed"))?;
+            .map_err(|e| sanitize_transport_error(e, self.key.as_deref()))?;
         match response.status {
             401 => {
                 self.key = None;
@@ -803,5 +846,46 @@ mod tests {
             ));
         }
         assert!(f.requests.is_empty());
+    }
+
+    #[test]
+    fn transport_errors_propagate_sanitized_detail_without_leaking_api_key_or_headers() {
+        struct FailingTransport(&'static str);
+        impl Transport for FailingTransport {
+            fn get(
+                &mut self,
+                _: &FetchRequest,
+            ) -> Result<(FetchResponse, Option<Duration>), CatalogError> {
+                Err(CatalogError::Fetch(self.0.into()))
+            }
+        }
+
+        let err = sanitize_transport_error(
+            CatalogError::Fetch("timeout: https://wallhaven.cc/api/v1/search".into()),
+            Some("wh_secret_987654"),
+        )
+        .to_string();
+        assert!(err.contains("timeout: https://wallhaven.cc/api/v1/search"), "got: {err}");
+
+        let leaked = sanitize_transport_error(
+            CatalogError::Fetch(
+                "connect failed for wh_secret_987654\r\nX-API-Key: wh_secret_987654\r\nAuthorization: Bearer abc".into(),
+            ),
+            Some("wh_secret_987654"),
+        )
+        .to_string();
+        assert!(leaked.contains("connect failed"), "got: {leaked}");
+        assert!(!leaked.contains("wh_secret_987654"), "secret leaked: {leaked}");
+        assert!(!leaked.to_ascii_lowercase().contains("x-api-key"), "header leaked: {leaked}");
+        assert!(!leaked.to_ascii_lowercase().contains("authorization"), "auth header leaked: {leaked}");
+
+        let mut client = Client::new(true, Some("wh_secret_987654")).unwrap();
+        let mut t = FailingTransport("host HTTP error (-3): tls handshake failed with wh_secret_987654");
+        let got = client
+            .request(&mut t, "https://wallhaven.cc/api/v1/tag/1", None)
+            .unwrap_err()
+            .to_string();
+        assert!(got.contains("tls handshake failed"), "expected detail in: {got}");
+        assert!(!got.contains("wh_secret_987654"), "secret leaked in: {got}");
     }
 }

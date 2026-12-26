@@ -300,10 +300,10 @@ fn sanitize_id(id: &str) -> String {
 }
 
 /// Resolve a catalog `Entry` into a verified local file path with `P2-11` cached-file SHA-256
-/// re-verification and unpinning of any previously pinned catalog item.
+/// re-verification. Pin transitions are committed transactionally by
+/// [`commit_catalog_pin_transition`] only AFTER apply succeeds.
 pub(crate) fn resolve_verified_catalog_entry(
     entry: &Entry,
-    prev_pinned_id: Option<&str>,
     host: &dyn WallpaperHost,
     env: &AppEnv,
 ) -> Result<String, String> {
@@ -362,17 +362,6 @@ pub(crate) fn resolve_verified_catalog_entry(
         outcome.path
     };
 
-    // P2-11: unpin the replaced catalog item so LRU GC can reclaim it cleanly.
-    if let Some(prev) = prev_pinned_id
-        && prev != entry.id
-        && let Err(e) = cache.set_pinned(prev, false)
-    {
-        eprintln!("rastra: failed to unpin previous catalog item {prev}: {e}");
-    }
-    if let Err(e) = cache.set_pinned(&entry.id, true) {
-        eprintln!("rastra: failed to pin active catalog item {}: {e}", entry.id);
-    }
-
     let resolved_dir = cache_root.join("resolved");
     fs::create_dir_all(&resolved_dir).map_err(|e| format!("cache resolved dir failed: {e}"))?;
     let default_ext = if entry.kind == "video" { "mp4" } else { "jpg" };
@@ -388,12 +377,34 @@ pub(crate) fn resolve_verified_catalog_entry(
     Ok(resolved_path.to_string_lossy().into_owned())
 }
 
-fn unpin_previous_catalog_item(prev_pinned_id: Option<&str>, env: &AppEnv) {
-    let Some(prev) = prev_pinned_id else {
+/// Transactionally commit catalog pin state after a wallpaper apply succeeds:
+/// pin the newly applied catalog entry (if any) and only then unpin the replaced entry.
+fn commit_catalog_pin_transition(
+    prev_pinned_id: Option<&str>,
+    new_pinned_id: Option<&str>,
+    env: &AppEnv,
+) {
+    if prev_pinned_id.is_none() && new_pinned_id.is_none() {
         return;
-    };
+    }
+    if prev_pinned_id == new_pinned_id {
+        return;
+    }
     let cache_root = PathBuf::from(env.catalog_cache_dir());
-    if let Ok(mut cache) = DiskCache::open(CacheConfig::default_at(&cache_root))
+    let mut cache = match DiskCache::open(CacheConfig::default_at(&cache_root)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rastra: failed to open catalog cache for pin commit: {e}");
+            return;
+        }
+    };
+    if let Some(new_id) = new_pinned_id
+        && let Err(e) = cache.set_pinned(new_id, true)
+    {
+        eprintln!("rastra: failed to pin active catalog item {new_id}: {e}");
+    }
+    if let Some(prev) = prev_pinned_id
+        && Some(prev) != new_pinned_id
         && let Err(e) = cache.set_pinned(prev, false)
     {
         eprintln!("rastra: failed to unpin previous catalog item {prev}: {e}");
@@ -446,18 +457,10 @@ fn execute_apply_job(
     let mut new_pinned_id: Option<String> = None;
 
     let resolved_target = match &job.source {
-        ApplyTargetSource::Local(target) => {
-            unpin_previous_catalog_item(job.prev_pinned_catalog_id.as_deref(), &job.env);
-            Ok(target.clone())
-        }
+        ApplyTargetSource::Local(target) => Ok(target.clone()),
         ApplyTargetSource::CatalogV1(entry) => {
             new_pinned_id = Some(entry.id.clone());
-            resolve_verified_catalog_entry(
-                entry,
-                job.prev_pinned_catalog_id.as_deref(),
-                host,
-                &job.env,
-            )
+            resolve_verified_catalog_entry(entry, host, &job.env)
         }
         ApplyTargetSource::CatalogV2 {
             bucket_root,
@@ -505,16 +508,10 @@ fn execute_apply_job(
                     attribution: detail.attribution,
                     default_fx: detail.default_fx,
                 };
-                resolve_verified_catalog_entry(
-                    &entry,
-                    job.prev_pinned_catalog_id.as_deref(),
-                    host,
-                    &job.env,
-                )
+                resolve_verified_catalog_entry(&entry, host, &job.env)
             })
         }
         ApplyTargetSource::Wallhaven { id, master_url } => {
-            unpin_previous_catalog_item(job.prev_pinned_catalog_id.as_deref(), &job.env);
             download_wallhaven_master(id, master_url, host, &job.env)
         }
     };
@@ -548,7 +545,7 @@ fn execute_apply_job(
             ok: false,
             status: "CANCELLED".to_string(),
             applied_target: None,
-            pinned_catalog_id: new_pinned_id.or_else(|| job.prev_pinned_catalog_id.clone()),
+            pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
         };
     }
 
@@ -571,6 +568,11 @@ fn execute_apply_job(
             let exe = host.current_exe_path();
             let resp = ipc_send_with_autospawn(&job.socket_path, &exe, &req, host);
             if resp.ok {
+                commit_catalog_pin_transition(
+                    job.prev_pinned_catalog_id.as_deref(),
+                    new_pinned_id.as_deref(),
+                    &job.env,
+                );
                 ApplyOutcome {
                     generation: job.generation,
                     ok: true,
@@ -584,7 +586,7 @@ fn execute_apply_job(
                     ok: false,
                     status: format!("APPLY ERR: {}", resp.error_code),
                     applied_target: None,
-                    pinned_catalog_id: new_pinned_id.or_else(|| job.prev_pinned_catalog_id.clone()),
+                    pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
                 }
             }
         }
@@ -593,7 +595,7 @@ fn execute_apply_job(
             ok: false,
             status: format!("PREPARE ERR: {}", e.code),
             applied_target: None,
-            pinned_catalog_id: new_pinned_id.or_else(|| job.prev_pinned_catalog_id.clone()),
+            pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
         },
     }
 }
@@ -661,10 +663,34 @@ mod tests {
         fs::rename(&cache_root, &env_cache).unwrap();
 
         let mock_host = bp_host::MockHost::default();
-        // Applying item-b verifies cached digest AND unpins item-a!
-        let resolved = resolve_verified_catalog_entry(&entry_b, Some("item-a"), &mock_host, &env)
+        // Resolving cached item-b verifies digest without prematurely mutating pins.
+        let resolved = resolve_verified_catalog_entry(&entry_b, &mock_host, &env)
             .expect("verified cached item-b resolves");
         assert!(Path::new(&resolved).is_file());
+
+        let before_commit = DiskCache::open(CacheConfig::default_at(&env_cache)).unwrap();
+        assert!(
+            before_commit
+                .entries()
+                .iter()
+                .find(|e| e.key == "item-a")
+                .unwrap()
+                .pinned,
+            "item-a must remain pinned until apply succeeds"
+        );
+        assert!(
+            !before_commit
+                .entries()
+                .iter()
+                .find(|e| e.key == "item-b")
+                .unwrap()
+                .pinned,
+            "item-b must not be pinned before apply succeeds"
+        );
+        drop(before_commit);
+
+        // Committing the pin transition after apply succeeds swaps item-a -> item-b.
+        commit_catalog_pin_transition(Some("item-a"), Some("item-b"), &env);
 
         let reopened = DiskCache::open(CacheConfig::default_at(&env_cache)).unwrap();
         let meta_a = reopened
@@ -686,10 +712,193 @@ mod tests {
         fs::write(&obj_b, b"corrupted-bytes").unwrap();
         // MockHost has BP_CAP_HTTP_STREAM set, its default http_download_ex returns Err(UNSUPPORTED),
         // confirming that tampered cache was rejected and NOT silently reused!
-        let err = resolve_verified_catalog_entry(&entry_b, None, &mock_host, &env)
+        let err = resolve_verified_catalog_entry(&entry_b, &mock_host, &env)
             .expect_err("corrupt cached file must not be silently applied");
         assert!(err.contains("download failed"), "unexpected error: {err}");
         assert!(!obj_b.exists(), "corrupt cached object must be removed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_5_transactional_pin_preserved_on_apply_error_and_swapped_on_success() {
+        use bp_host::{
+            BP_CAP_IPC_NATIVE, BP_ERR_UNSUPPORTED, BpErr, MonitorInfo, RenderImageFxOpts,
+            RunShaderOpts, RunVideoOpts, RunWebOpts,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct ApplyIpcHost {
+            succeed_ipc: AtomicBool,
+        }
+
+        impl WallpaperHost for ApplyIpcHost {
+            fn host_caps(&self) -> u64 { BP_CAP_IPC_NATIVE | BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 1 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> {
+                if self.succeed_ipc.load(Ordering::SeqCst) {
+                    Ok(r#"{"v":1,"id":1,"ok":true,"data":{}}"#.into())
+                } else {
+                    Ok(r#"{"v":1,"id":1,"ok":false,"error":"APPLY_FAILED"}"#.into())
+                }
+            }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-p2-5-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let env_cache = PathBuf::from(env.catalog_cache_dir());
+        let mut cache = DiskCache::open(CacheConfig::default_at(&env_cache)).unwrap();
+
+        let body_a = b"alpha-image-bytes".to_vec();
+        let sha_a = sha256_hex(&body_a);
+        let body_b = b"beta-image-bytes".to_vec();
+        let sha_b = sha256_hex(&body_b);
+        let make_entry = |id: &str, sha: &str| Entry {
+            id: id.into(),
+            title: id.into(),
+            source: "NASA".into(),
+            collection: "Orbital 8K".into(),
+            kind: "image".into(),
+            master_url: format!("https://images-assets.nasa.gov/image/{id}/{id}.jpg"),
+            thumb_480_url: format!("https://images-assets.nasa.gov/image/{id}/{id}~thumb.jpg"),
+            lqip_b64: String::new(),
+            sha256: sha.into(),
+            dhash64: "0123456789abcdef".into(),
+            width: 3840,
+            height: 2160,
+            luma: 0.4,
+            license: "US-PD".into(),
+            attribution: "NASA".into(),
+            default_fx: "none".into(),
+        };
+        let entry_a = make_entry("item-a", &sha_a);
+        let entry_b = make_entry("item-b", &sha_b);
+        let mut mem = bp_catalog::fetcher::MemoryFetcher::default();
+        mem.insert(&entry_a.master_url, 200, body_a);
+        mem.insert(&entry_b.master_url, 200, body_b);
+        cache.put(&mut mem, &CachePut::from_entry(&entry_a), 100).unwrap();
+        cache.put(&mut mem, &CachePut::from_entry(&entry_b), 100).unwrap();
+        cache.set_pinned("item-a", true).unwrap();
+        drop(cache);
+
+        let is_pinned = |id: &str| -> bool {
+            let c = DiskCache::open(CacheConfig::default_at(&env_cache)).unwrap();
+            c.entries().iter().find(|e| e.key == id).unwrap().pinned
+        };
+        let mk_job = |source: ApplyTargetSource, prev: Option<&str>| ApplyJob {
+            generation: 1,
+            title: "Test".into(),
+            source,
+            display_id: "all".into(),
+            scale_mode: ScaleMode::Fill,
+            fps_limit: 60,
+            render_scale: 1.0,
+            shader_speed: 1.0,
+            volume: 0,
+            muted: true,
+            pause_fullscreen: true,
+            pause_battery: true,
+            fx: FxConfig::default(),
+            socket_path: "/tmp/nonexistent.sock".into(),
+            env: env.clone(),
+            prev_pinned_catalog_id: prev.map(str::to_string),
+        };
+
+        let latest_gen = AtomicU64::new(1);
+        let mut shard_cache = HashMap::new();
+        let host = ApplyIpcHost { succeed_ipc: AtomicBool::new(false) };
+
+        // 1. Wallhaven download error preserves `item-a` pin on disk and in ApplyOutcome.
+        let wh_out = execute_apply_job(
+            &mk_job(
+                ApplyTargetSource::Wallhaven {
+                    id: "wh1".into(),
+                    master_url: "https://w.wallhaven.cc/full/ab/wallhaven-ab1234.jpg".into(),
+                },
+                Some("item-a"),
+            ),
+            &latest_gen,
+            &host,
+            &mut shard_cache,
+        );
+        assert!(!wh_out.ok);
+        assert_eq!(wh_out.pinned_catalog_id.as_deref(), Some("item-a"));
+        assert!(is_pinned("item-a"), "item-a must stay pinned after Wallhaven error");
+
+        // 2. Local apply IPC failure preserves `item-a` pin.
+        let local_err = execute_apply_job(
+            &mk_job(ApplyTargetSource::Local("shader:aurora".into()), Some("item-a")),
+            &latest_gen,
+            &host,
+            &mut shard_cache,
+        );
+        assert!(!local_err.ok);
+        assert_eq!(local_err.pinned_catalog_id.as_deref(), Some("item-a"));
+        assert!(is_pinned("item-a"), "item-a must stay pinned after local IPC error");
+
+        // 3. CatalogV1 apply IPC failure preserves `item-a` pin and does NOT pin `item-b`.
+        let cat_err = execute_apply_job(
+            &mk_job(ApplyTargetSource::CatalogV1(entry_b.clone()), Some("item-a")),
+            &latest_gen,
+            &host,
+            &mut shard_cache,
+        );
+        assert!(!cat_err.ok);
+        assert_eq!(cat_err.pinned_catalog_id.as_deref(), Some("item-a"));
+        assert!(is_pinned("item-a"), "item-a must stay pinned after catalog IPC error");
+        assert!(!is_pinned("item-b"), "item-b must not be pinned after catalog IPC error");
+
+        // 4. CatalogV1 apply IPC success commits pin swap (`item-a` unpinned, `item-b` pinned).
+        host.succeed_ipc.store(true, Ordering::SeqCst);
+        let cat_ok = execute_apply_job(
+            &mk_job(ApplyTargetSource::CatalogV1(entry_b), Some("item-a")),
+            &latest_gen,
+            &host,
+            &mut shard_cache,
+        );
+        assert!(cat_ok.ok, "got status: {}", cat_ok.status);
+        assert_eq!(cat_ok.pinned_catalog_id.as_deref(), Some("item-b"));
+        assert!(!is_pinned("item-a"), "item-a must be unpinned after replacement succeeds");
+        assert!(is_pinned("item-b"), "item-b must be pinned after replacement succeeds");
+
+        // 5. Local apply IPC success unpins `item-b` and clears active pinned catalog id.
+        let local_ok = execute_apply_job(
+            &mk_job(ApplyTargetSource::Local("shader:aurora".into()), Some("item-b")),
+            &latest_gen,
+            &host,
+            &mut shard_cache,
+        );
+        assert!(local_ok.ok, "got status: {}", local_ok.status);
+        assert_eq!(local_ok.pinned_catalog_id, None);
+        assert!(!is_pinned("item-b"), "item-b must be unpinned after local apply succeeds");
 
         let _ = fs::remove_dir_all(&dir);
     }

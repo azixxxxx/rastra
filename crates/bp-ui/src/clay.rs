@@ -69,7 +69,7 @@ pub struct UiBuilder {
 }
 
 impl UiBuilder {
-    pub fn new(scale: f32) -> Self {
+    pub(crate) fn new(scale: f32) -> Self {
         Self { hits: Vec::with_capacity(64), scale: scale.max(1.0), cur_z: 30 }
     }
 
@@ -77,16 +77,16 @@ impl UiBuilder {
         unsafe { bp_ui_clay_hash_id(id.as_ptr(), id.len() as u32, idx) }
     }
 
-    pub fn open(&self, desc: &BpUiElemDesc) {
+    pub(crate) fn open(&self, desc: &BpUiElemDesc) {
         unsafe { bp_ui_clay_open(desc) }
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         unsafe { bp_ui_clay_close() }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(&self, s: &str, font_id: u16, size: f32, color: BpUiColor, letter_spacing: f32, flags: u16, wrap: bool) {
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn text(&self, s: &str, font_id: u16, size: f32, color: BpUiColor, letter_spacing: f32, flags: u16, wrap: bool) {
         if s.is_empty() {
             return;
         }
@@ -111,7 +111,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: BpUiColor, stroke_px: f32, dashed: bool, dash_len: f32) {
+    pub(crate) fn raw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: BpUiColor, stroke_px: f32, dashed: bool, dash_len: f32) {
         let c = BpUiCmd {
             kind: BP_UI_CMD_LINE,
             flags: if dashed { BP_UI_FLAG_DASHED } else { 0 },
@@ -128,7 +128,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_rect(&self, x: f32, y: f32, w: f32, h: f32, fill: BpUiColor, border: BpUiColor, border_px: f32) {
+    pub(crate) fn raw_rect(&self, x: f32, y: f32, w: f32, h: f32, fill: BpUiColor, border: BpUiColor, border_px: f32) {
         let c = BpUiCmd {
             kind: BP_UI_CMD_RECT,
             x,
@@ -144,7 +144,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_glass(
+    pub(crate) fn raw_glass(
         &self,
         x: f32,
         y: f32,
@@ -177,7 +177,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_ticks(&self, x: f32, y: f32, w: f32, h: f32, color: BpUiColor, arm: f32, stroke_px: f32, inner: bool) {
+    pub(crate) fn raw_ticks(&self, x: f32, y: f32, w: f32, h: f32, color: BpUiColor, arm: f32, stroke_px: f32, inner: bool) {
         let c = BpUiCmd {
             kind: BP_UI_CMD_TICKS,
             flags: if inner { BP_UI_FLAG_TICKS_INNER } else { 0 },
@@ -194,7 +194,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_image(&self, x: f32, y: f32, w: f32, h: f32, image_id: u32, opacity: f32, cover: bool, blur: bool) {
+    pub(crate) fn raw_image(&self, x: f32, y: f32, w: f32, h: f32, image_id: u32, opacity: f32, cover: bool, blur: bool) {
         let c = BpUiCmd {
             kind: BP_UI_CMD_IMAGE,
             flags: (if cover { BP_UI_FLAG_IMAGE_COVER } else { 0 }) | (if blur { BP_UI_FLAG_IMAGE_BLUR } else { 0 }),
@@ -210,7 +210,7 @@ impl UiBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn raw_text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, font_id: u16, size: f32, color: BpUiColor, ls: f32, flags: u32) {
+    pub(crate) fn raw_text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, font_id: u16, size: f32, color: BpUiColor, ls: f32, flags: u32) {
         if s.is_empty() {
             return;
         }

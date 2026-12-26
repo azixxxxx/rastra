@@ -399,7 +399,7 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let host = MockHost::default();
 
     for (args, expected) in [
-        (vec_s(&["--version"]), "rastra 1.0.0"),
+        (vec_s(&["--version"]), "rastra 1.1.0"),
         (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),
@@ -1002,12 +1002,32 @@ fn inspect_recognizes_bp_scene_bundle_before_legacy_scene_json() {
 
 #[test]
 fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
+    struct CatalogDirEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for CatalogDirEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("RASTRA_CATALOG_V2_DIR", prev),
+                    None => std::env::remove_var("RASTRA_CATALOG_V2_DIR"),
+                }
+            }
+        }
+    }
+
     let dir = make_temp_dir("catalog_search_v2");
     let env = mock_env(&dir);
     let host = MockHost::default();
 
+    // Pin RASTRA_CATALOG_V2_DIR from CARGO_MANIFEST_DIR so discovery is 100% deterministic
+    // across Windows & macOS regardless of Cargo target build depth.
+    let v2_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/v2");
+    let _env_guard = CatalogDirEnvGuard(std::env::var_os("RASTRA_CATALOG_V2_DIR"));
+    unsafe {
+        std::env::set_var("RASTRA_CATALOG_V2_DIR", &v2_dir);
+    }
+
     // 1. Verify catalog/v2/manifest.json directly via CLI `--verify`.
-    let v2_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/v2/manifest.json");
+    let v2_manifest = v2_dir.join("manifest.json");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let rc = dispatch_cli(
@@ -1161,4 +1181,74 @@ fn host_http_fetcher_wires_http_download_ex_preserves_retry_after_and_redacts_se
         ..Default::default()
     };
     assert!(!format!("{cfg:?}").contains("secret_key_never_logged"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn presenter_upload_image_slot_one_clears_metal_preview_texture() {
+    use bp_ui::{GuiState, GuiView, Presenter, ThemeId, UiContext};
+
+    const GREEN_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 shader_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fragment float4 shader_fs(float4 p [[position]]) {
+    return float4(0.05, 0.90, 0.10, 1.0);
+}
+"#;
+
+    let dir = make_temp_dir("metal_slot1_override");
+    let green_png = dir.join("green.png");
+    let red_png = dir.join("red.png");
+
+    let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+    let mut pres = Presenter::new_headless(1280, 760, 1.0).expect("headless Metal presenter");
+
+    let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+    state.viewport_w = 1280.0;
+    state.viewport_h = 760.0;
+    state.hero_image_id = 1;
+
+    // 1. Render zero-readback green Metal shader preview into slot 1.
+    pres.render_preview(GREEN_MSL, &[], 64, 48, 1.0)
+        .expect("render_preview green");
+    {
+        let (frame, _) = ui.build_frame(&state, 1.0 / 60.0);
+        pres.render_headless_png(&frame, 1280, 760, 1.0, &green_png)
+            .expect("render green png");
+    }
+    let img_g = image::open(&green_png).expect("open green png").to_rgba8();
+    // Sample open center Studio canvas (away from top blade, left Swiss index, and right FX slab).
+    let pg = img_g.get_pixel(640, 260);
+    assert!(
+        pg[1] > 180 && pg[0] < 60,
+        "expected green Metal preview pixel, got {pg:?}"
+    );
+
+    // 2. Upload solid red RGBA artwork onto slot 1 -> must clear Metal previewTexture!
+    let mut red_rgba = vec![0u8; 64 * 48 * 4];
+    for px in red_rgba.chunks_exact_mut(4) {
+        px[0] = 240;
+        px[1] = 20;
+        px[2] = 20;
+        px[3] = 255;
+    }
+    pres.upload_image(1, &red_rgba, 64, 48)
+        .expect("upload red RGBA to slot 1");
+    {
+        let (frame, _) = ui.build_frame(&state, 1.0 / 60.0);
+        pres.render_headless_png(&frame, 1280, 760, 1.0, &red_png)
+            .expect("render red png");
+    }
+    let img_r = image::open(&red_png).expect("open red png").to_rgba8();
+    let pr = img_r.get_pixel(640, 260);
+    assert!(
+        pr[0] > 180 && pr[1] < 60,
+        "expected uploaded red RGBA pixel after clearing previewTexture, got {pr:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

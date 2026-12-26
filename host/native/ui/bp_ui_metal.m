@@ -279,12 +279,12 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t w,uint32_t h,const char *t
 void bp_ui_presenter_destroy(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge_transfer BpUiMetalPresenter *)opaque; if(!p)return; bp_ui_metal_preview_destroy(p->preview); p->preview=NULL; if (p->window) { p->window.delegate=nil; [p->window unregisterDraggedTypes]; [p->window orderOut:nil]; } p->window=nil; p->layer=nil; p->images=nil; p->fonts=nil; p->glyphs=nil; p->events=nil; p->drops=nil; p->target=nil; p->blurA=nil; p->blurB=nil; p->noise=nil; p->atlas=nil; p->pso=nil; p->blurPso=nil; p->library=nil; p->queue=nil; p->device=nil; }
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque,uint32_t image_id,const uint8_t *rgba,uint32_t w,uint32_t h) {
     BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p||!rgba||!image_id||image_id>BP_UI_MAX_IMAGES||!w||!h||w>16384||h>16384||(uint64_t)w*h>16777216) return BP_UI_ERR_INVALID_ARG;
-    if(image_id==1)bp_ui_metal_preview_clear(p->preview);
     id<MTLTexture> t=p->images[@(image_id)];
     if (!t || t.width!=w || t.height!=h) {
         MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; d.usage=MTLTextureUsageShaderRead; d.storageMode=MTLStorageModeShared; t=[p->device newTextureWithDescriptor:d]; if (!t) return BP_UI_ERR_OOM;
         p->images[@(image_id)]=t; [p recalcBytes];
     }
+    if(image_id==1)bp_ui_metal_preview_clear(p->preview);
     [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rgba bytesPerRow:w*4u]; return BP_UI_OK;
 }
 void bp_ui_presenter_free_image(BpUiPresenter *opaque,uint32_t image_id) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p) return; if(image_id==1)bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }

@@ -42,7 +42,7 @@ use bp_ui::{DetentTracker, Presenter, UiContext, artwork};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
 use thumb_cache::{GpuThumbLru, HERO_IMAGE_SLOT};
-use thumb_worker::{ThumbJob, ThumbWorker};
+use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
 use wallhaven_worker::{VerifiedWallhavenCard, WallhavenWorker};
 
 use crate::catalog_runtime::{
@@ -265,6 +265,64 @@ fn rebuild_item_index_map(items: &[LibraryItem]) -> HashMap<AssetId, usize> {
     items.iter().enumerate().map(|(i, it)| (it.id, i)).collect()
 }
 
+/// Build one visible card's thumbnail job on the GUI thread without ever touching the network.
+///
+/// Only in-memory `shard_cache`, local `ManifestBucket`, and `local_v2_dir` are consulted on the
+/// UI thread (`host = None`). If a `details-XX.lz4` shard is still missing locally, the job
+/// carries `ThumbV2DetailRef` so `ThumbWorker` performs the lazy network fetch off-thread.
+fn prepare_visible_thumb_job(
+    aid: AssetId,
+    generation: u64,
+    src: &mut LibrarySource,
+    v2_ctx: &mut Option<CatalogV2Context>,
+    allow_network: bool,
+) -> ThumbJob {
+    let mut v2_detail = None;
+    if src.thumb_url.is_none()
+        && let Some(v2_ref) = &src.catalog_v2
+        && let Some(ctx) = v2_ctx.as_mut()
+    {
+        match resolve_v2_detail(
+            &ctx.bucket_root,
+            ctx.local_v2_dir.as_deref(),
+            &ctx.manifest,
+            v2_ref.shard_id,
+            v2_ref.detail_index,
+            &mut ctx.shard_cache,
+            None,
+        ) {
+            Ok(detail) => {
+                if !detail.thumb_url.is_empty() {
+                    src.thumb_url = Some(detail.thumb_url);
+                }
+                if src.target.is_empty() {
+                    src.target = detail.master_url;
+                }
+            }
+            Err(_) if allow_network => {
+                v2_detail = Some(ThumbV2DetailRef {
+                    bucket_root: ctx.bucket_root.clone(),
+                    local_v2_dir: ctx.local_v2_dir.clone(),
+                    manifest: Arc::clone(&ctx.manifest),
+                    shard_id: v2_ref.shard_id,
+                    detail_index: v2_ref.detail_index,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    ThumbJob {
+        asset_id: aid,
+        generation,
+        local_image: src.local_image.clone(),
+        cached_object_path: src.cached_object_path.clone(),
+        thumb_url: src.thumb_url.clone(),
+        v2_detail,
+        fallback_variant: src.fallback_variant,
+        allow_network,
+    }
+}
+
 struct ThumbPipeline {
     lru: GpuThumbLru,
     worker: ThumbWorker,
@@ -287,7 +345,6 @@ impl ThumbPipeline {
         sources_by_id: &mut HashMap<AssetId, LibrarySource>,
         v2_ctx: &mut Option<CatalogV2Context>,
         item_idx_by_id: &HashMap<AssetId, usize>,
-        host: &dyn WallpaperHost,
         allow_network: bool,
         instant_fade: bool,
     ) -> usize {
@@ -367,38 +424,13 @@ impl ThumbPipeline {
                 continue;
             }
             if let Some(src) = sources_by_id.get_mut(&aid) {
-                // Lazy `details-XX.lz4` shard lookup strictly on-demand for visible v2 cards!
-                if src.thumb_url.is_none()
-                    && let Some(v2_ref) = &src.catalog_v2
-                    && let Some(ctx) = v2_ctx.as_mut()
-                {
-                    let net_host = allow_network.then_some(host);
-                    if let Ok(detail) = resolve_v2_detail(
-                        &ctx.bucket_root,
-                        ctx.local_v2_dir.as_deref(),
-                        &ctx.manifest,
-                        v2_ref.shard_id,
-                        v2_ref.detail_index,
-                        &mut ctx.shard_cache,
-                        net_host,
-                    ) {
-                        if !detail.thumb_url.is_empty() {
-                            src.thumb_url = Some(detail.thumb_url);
-                        }
-                        if src.target.is_empty() {
-                            src.target = detail.master_url;
-                        }
-                    }
-                }
-                jobs.push(ThumbJob {
-                    asset_id: aid,
-                    generation: window.generation,
-                    local_image: src.local_image.clone(),
-                    cached_object_path: src.cached_object_path.clone(),
-                    thumb_url: src.thumb_url.clone(),
-                    fallback_variant: src.fallback_variant,
+                jobs.push(prepare_visible_thumb_job(
+                    aid,
+                    window.generation,
+                    src,
+                    v2_ctx,
                     allow_network,
-                });
+                ));
             }
         }
         if !jobs.is_empty() {
@@ -1447,7 +1479,6 @@ pub fn run_gui(
                     &mut sources_by_id,
                     &mut v2_ctx,
                     &item_idx_by_id,
-                    host,
                     false,
                     true,
                 );
@@ -2122,7 +2153,6 @@ pub fn run_gui(
                 &mut sources_by_id,
                 &mut v2_ctx,
                 &item_idx_by_id,
-                host,
                 true,
                 false,
             );
@@ -2177,4 +2207,126 @@ pub fn run_gui(
 
     host.preview_release();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_catalog::index::index_v2::{ShardRef, V2_SCHEMA};
+
+    #[test]
+    fn gui_sync_visible_never_fetches_details_over_network_on_ui_thread() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_gui_sync_no_net_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bucket_root = root.join("v2_meta");
+        let manifest = Arc::new(V2Manifest {
+            schema: V2_SCHEMA.into(),
+            revision: 1,
+            generated_at: "2026-12-26T00:00:00Z".into(),
+            entry_count: 1,
+            index_lz4_sha256: "0".repeat(64),
+            index_lz4_bytes: 64,
+            index_raw_bytes: 128,
+            details_shards: vec![ShardRef {
+                shard: 0,
+                file: "details-00.lz4".into(),
+                sha256: "c".repeat(64),
+                lz4_bytes: 128,
+                raw_bytes: 256,
+                entry_count: 1,
+            }],
+            signature: None,
+        });
+        let mut v2_ctx = Some(CatalogV2Context {
+            manifest: Arc::clone(&manifest),
+            local_v2_dir: None,
+            bucket_root: bucket_root.clone(),
+            shard_cache: HashMap::new(),
+        });
+        let aid: AssetId = 9001;
+        let mut src = LibrarySource {
+            target: String::new(),
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: None,
+            catalog_v1: None,
+            catalog_v2: Some(V2SourceRef {
+                entry_id: "v2-missing-shard".into(),
+                title: "Missing Shard".into(),
+                source: "NASA".into(),
+                license: "US-PD".into(),
+                width: 3840,
+                height: 2160,
+                luma: 0.4,
+                shard_id: 0,
+                detail_index: 0,
+            }),
+            wallhaven_item: None,
+            fallback_variant: 0,
+        };
+
+        // 1. UI-thread job prep with allow_network=true must NOT perform any HTTP fetch;
+        //    instead it leaves `thumb_url` unresolved locally and delegates via `v2_detail`.
+        let job = prepare_visible_thumb_job(aid, 7, &mut src, &mut v2_ctx, true);
+        assert!(src.thumb_url.is_none(), "UI thread must not block to fetch remote details");
+        assert!(v2_ctx.as_ref().unwrap().shard_cache.is_empty());
+        let delegated = job.v2_detail.expect("missing shard must be handed off to ThumbWorker");
+        assert_eq!(delegated.shard_id, 0);
+        assert_eq!(delegated.detail_index, 0);
+        assert!(job.allow_network);
+
+        // 2. When allow_network=false, no network handoff is attached either.
+        let offline_job = prepare_visible_thumb_job(aid, 8, &mut src, &mut v2_ctx, false);
+        assert!(offline_job.v2_detail.is_none());
+        assert!(!offline_job.allow_network);
+
+        // 3. Full `ThumbPipeline::sync_visible` smoke test on native presenter: completes immediately
+        //    without touching any network host (sync_visible does not even accept a WallpaperHost).
+        if bp_ui::has_native_presenter()
+            && let Ok(mut pres) = Presenter::new_headless(128, 128, 1.0)
+        {
+            let mut pipe = ThumbPipeline::new(root.join("cache"));
+            let mut state = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+            state.items = vec![LibraryItem {
+                id: aid,
+                title: "Missing Shard".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                width: 3840,
+                height: 2160,
+                tags: vec!["space".into()],
+                category: None,
+                luma: Some(0.4),
+                colors: vec![0x334455],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 0.0,
+                height_ratio: 0.5625,
+            }];
+            state.sync_layout();
+            let win = state.masonry.visible_window(0.0, 760.0, 0.0);
+            let idx_map = rebuild_item_index_map(&state.items);
+            let mut sources = HashMap::new();
+            sources.insert(aid, src);
+            let t0 = Instant::now();
+            let resident = pipe.sync_visible(
+                &mut pres,
+                &mut state,
+                &win,
+                &mut sources,
+                &mut v2_ctx,
+                &idx_map,
+                false,
+                true,
+            );
+            assert_eq!(resident, 0);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+            assert!(v2_ctx.as_ref().unwrap().shard_cache.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

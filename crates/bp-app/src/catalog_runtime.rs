@@ -230,26 +230,27 @@ pub fn catalog_v2_search_dirs(env: &AppEnv) -> Vec<PathBuf> {
         }
     }
 
-    // 2. Exe-adjacent portable & dev build directories (`target/release/rastra` and
-    //    `target/debug/deps/<test>` -> repo `catalog/v2`).
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        dirs.push(exe_dir.join("catalog").join("v2"));
-        if let Some(p1) = exe_dir.parent() {
-            dirs.push(p1.join("catalog").join("v2"));
-            if let Some(p2) = p1.parent() {
-                dirs.push(p2.join("catalog").join("v2"));
-                if let Some(p3) = p2.parent() {
-                    dirs.push(p3.join("catalog").join("v2"));
-                }
-            }
-        }
+    // 2. Exe-adjacent portable & dev build directories (walk up to 6 ancestors to cover Cargo
+    //    deep build paths such as `target/debug/build/bp-app/<hash>/out/...` -> repo `catalog/v2`).
+    if let Ok(exe) = std::env::current_exe() {
+        push_exe_ancestor_catalog_v2_dirs(&exe, &mut dirs);
     }
 
     // 3. Working directory fallback (`./catalog/v2`).
     dirs.push(PathBuf::from("catalog").join("v2"));
     dirs
+}
+
+pub(crate) fn push_exe_ancestor_catalog_v2_dirs(exe: &Path, dirs: &mut Vec<PathBuf>) {
+    if let Some(mut dir) = exe.parent() {
+        for _ in 0..=6 {
+            dirs.push(dir.join("catalog").join("v2"));
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
+        }
+    }
 }
 
 /// Active two-tier catalog (`V2` 5k–10k external pack or built-in `V1` 60-item offline fallback).
@@ -409,28 +410,45 @@ pub fn resolve_v2_detail(
     }
 
     // 2. Check local/installed `catalog/v2/details-XX.lz4` (offline zero-network path).
+    //    If corrupt or unreadable, log a warning and fall through to network fallback.
     if let Some(dir) = local_v2_dir {
         let local_path = dir.join(&shard.file);
         if local_path.is_file() {
-            let bytes = read_file_capped(&local_path, MAX_DETAILS_LZ4_BYTES)
-                .map_err(|e| format!("read {}: {e}", local_path.display()))?;
-            let decoded =
-                decode_details(shard, &bytes).map_err(|e| format!("decode {}: {e}", shard.file))?;
-            if let Some(b) = bucket.as_mut()
-                && let Err(e) = b.put(&key, &bytes, now)
-            {
-                eprintln!("rastra: failed to cache details shard {}: {e}", shard.file);
+            match read_file_capped(&local_path, MAX_DETAILS_LZ4_BYTES) {
+                Ok(bytes) => match decode_details(shard, &bytes) {
+                    Ok(decoded) => {
+                        if let Some(b) = bucket.as_mut()
+                            && let Err(e) = b.put(&key, &bytes, now)
+                        {
+                            eprintln!("rastra: failed to cache details shard {}: {e}", shard.file);
+                        }
+                        let arc = Arc::new(decoded);
+                        let out = arc
+                            .entries
+                            .get(detail_index as usize)
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!(
+                                    "details index {detail_index} out of range for shard {shard_id}"
+                                )
+                            });
+                        shard_cache.insert(shard_id, arc);
+                        return out;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "rastra: corrupt local details shard {} ({e}); falling back to network",
+                            local_path.display()
+                        );
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "rastra: failed to read local details shard {} ({e}); falling back to network",
+                        local_path.display()
+                    );
+                }
             }
-            let arc = Arc::new(decoded);
-            let out = arc
-                .entries
-                .get(detail_index as usize)
-                .cloned()
-                .ok_or_else(|| {
-                    format!("details index {detail_index} out of range for shard {shard_id}")
-                });
-            shard_cache.insert(shard_id, arc);
-            return out;
         }
     }
 
@@ -494,4 +512,144 @@ pub fn builtin_shader_tags(id: &str) -> Vec<String> {
         _ => &["abstract", "minimalism"],
     };
     tags.iter().map(|t| (*t).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_catalog::index::index_v2::{
+        ShardRef, V2_SCHEMA, compress_lz4, encode_details_raw,
+    };
+    use bp_catalog::sha256::sha256_hex;
+    use bp_host::{
+        BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, HttpDownloadResult, MonitorInfo, RenderImageFxOpts,
+        RunShaderOpts, RunVideoOpts, RunWebOpts,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn exe_ancestor_walk_reaches_six_levels_for_deep_cargo_build_paths() {
+        let deep_exe = Path::new("/repo/target/debug/build/bp-app/abcdef123456/out/rastra.exe");
+        let mut dirs = Vec::new();
+        push_exe_ancestor_catalog_v2_dirs(deep_exe, &mut dirs);
+        assert!(
+            dirs.contains(&PathBuf::from("/repo/catalog/v2")),
+            "expected 6-ancestor walk to reach /repo/catalog/v2, got: {dirs:?}"
+        );
+    }
+
+    struct ShardFetchHost {
+        shard_bytes: Vec<u8>,
+        calls: AtomicUsize,
+    }
+
+    impl WallpaperHost for ShardFetchHost {
+        fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+        fn platform_os(&self) -> i32 { 0 }
+        fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+        fn is_fullscreen_active(&self) -> bool { false }
+        fn is_on_battery(&self) -> bool { false }
+        fn is_low_power_mode(&self) -> bool { false }
+        fn current_exe_path(&self) -> String { String::new() }
+        fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn http_download_ex(
+            &self,
+            _: &str,
+            dest_path: &str,
+            _: u64,
+            _: u32,
+            _: Option<&[u8; 32]>,
+            _: &[HttpHeader],
+        ) -> Result<HttpDownloadResult, BpErr> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            fs::write(dest_path, &self.shard_bytes).map_err(|_| BP_ERR_IO)?;
+            Ok(HttpDownloadResult {
+                err_code: BP_OK,
+                http_status: 200,
+                retry_after_sec: 0,
+                bytes_written: self.shard_bytes.len() as u64,
+                sha256_hex: sha256_hex(&self.shard_bytes),
+            })
+        }
+    }
+
+    #[test]
+    fn corrupt_local_details_shard_falls_through_to_network_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_corrupt_shard_fallback_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bucket_root = root.join("v2_meta");
+        let local_dir = root.join("local_v2");
+        fs::create_dir_all(&local_dir).unwrap();
+
+        let details = V2Details {
+            shard_id: 0,
+            entries: vec![DetailsEntry {
+                master_url: "https://images-assets.nasa.gov/image/test/test~orig.jpg".into(),
+                thumb_url: "https://images-assets.nasa.gov/image/test/test~thumb.jpg".into(),
+                sha256: "a".repeat(64),
+                dhash64: 0x0123_4567_89ab_cdef,
+                attribution: "NASA".into(),
+                license_url: "https://www.nasa.gov/nasa-brand-center/images-and-media/".into(),
+                default_fx: "none".into(),
+            }],
+        };
+        let raw = encode_details_raw(&details).unwrap();
+        let compressed = compress_lz4(&raw);
+        let manifest = V2Manifest {
+            schema: V2_SCHEMA.into(),
+            revision: 1,
+            generated_at: "2026-12-26T00:00:00Z".into(),
+            entry_count: 1,
+            index_lz4_sha256: "0".repeat(64),
+            index_lz4_bytes: 64,
+            index_raw_bytes: 128,
+            details_shards: vec![ShardRef {
+                shard: 0,
+                file: "details-00.lz4".into(),
+                sha256: sha256_hex(&compressed),
+                lz4_bytes: compressed.len() as u64,
+                raw_bytes: raw.len() as u64,
+                entry_count: 1,
+            }],
+            signature: None,
+        };
+
+        // Write corrupt bytes to local `details-00.lz4`.
+        fs::write(local_dir.join("details-00.lz4"), b"CORRUPT_LOCAL_SHARD").unwrap();
+
+        let host = ShardFetchHost {
+            shard_bytes: compressed,
+            calls: AtomicUsize::new(0),
+        };
+        let mut cache = HashMap::new();
+        let entry = resolve_v2_detail(
+            &bucket_root,
+            Some(&local_dir),
+            &manifest,
+            0,
+            0,
+            &mut cache,
+            Some(&host),
+        )
+        .expect("corrupt local shard must fall through to network fallback");
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(entry.thumb_url, "https://images-assets.nasa.gov/image/test/test~thumb.jpg");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
