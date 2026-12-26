@@ -122,63 +122,17 @@ pub fn pixabay_search(
     parse_pixabay(&resp.body)
 }
 
-/// Wallhaven public SFW search URL (16:9, `atleast=3840x2160`).
-pub fn wallhaven_url(query: &str, page: u16, api_key: Option<&str>) -> String {
-    let mut url = format!(
-        "https://wallhaven.cc/api/v1/search?q={}&categories=100&purity=100&atleast=3840x2160&ratios=16x9&page={}",
-        encode_query(query),
-        page.max(1)
-    );
-    if let Some(key) = api_key {
-        if validate_pixabay_key(key).is_ok() {
-            url.push_str("&apikey=");
-            url.push_str(&encode_query(key));
-        }
-    }
-    url
+/// SFW Wallhaven URL. The compatibility key argument is deliberately ignored.
+pub fn wallhaven_url(query: &str, page: u16, _api_key: Option<&str>) -> String {
+    super::wallhaven::legacy_query(query, page).url()
 }
 
-/// Parse a Wallhaven API response into opt-in BYOK items (`>= 3840x2160` only).
+/// Parse unqueried General SFW results (4K+, 16:9). Use Client for search proofs.
 pub fn parse_wallhaven(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
-    let root = json::parse(body)?;
-    let data = root
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CatalogError::Invalid("Wallhaven response missing data".into()))?;
-    let mut out = Vec::new();
-    for item in data {
-        let Some(id) = item.str_field("id") else { continue };
-        let width = item.get("dimension_x").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-        let height = item.get("dimension_y").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-        if width < crate::index::MIN_WIDTH || height < crate::index::MIN_HEIGHT {
-            continue;
-        }
-        let Some(path) = item.str_field("path").filter(|u| is_byok_asset_url(u)) else { continue };
-        let thumb = item
-            .get("thumbs")
-            .and_then(|t| t.str_field("large").or_else(|| t.str_field("original")))
-            .filter(|u| is_byok_asset_url(u))
-            .unwrap_or(path);
-        let page_url = item.str_field("url").unwrap_or("");
-        let page_url = if is_allowed_host(page_url, &["wallhaven.cc"]) { page_url } else { "" };
-        out.push(ByokItem {
-            id: format!("wallhaven-{id}"),
-            title: format!("Wallhaven {id}"),
-            master_url: path.to_string(),
-            thumb_url: thumb.to_string(),
-            width,
-            height,
-            source: WALLHAVEN_SOURCE.to_string(),
-            page_url: page_url.to_string(),
-            license: WALLHAVEN_LICENSE.to_string(),
-            attribution: "Wallhaven community upload (unverified, opt-in)".to_string(),
-            origin: Origin::OptInWallhaven,
-        });
-    }
-    Ok(out)
+    super::wallhaven::parse_legacy(body)
 }
 
-/// Run a Wallhaven search only when the user explicitly enabled the opt-in flag.
+/// Run an opt-in Wallhaven search using the original synchronous transport.
 pub fn wallhaven_search(
     fetcher: &mut dyn HttpFetcher,
     opt_in: bool,
@@ -186,17 +140,7 @@ pub fn wallhaven_search(
     page: u16,
     api_key: Option<&str>,
 ) -> Result<Vec<ByokItem>, CatalogError> {
-    if !opt_in {
-        return Err(CatalogError::License(
-            "Wallhaven is off by default: explicit opt-in to Unverified Community Source required".into(),
-        ));
-    }
-    let url = wallhaven_url(query, page, api_key);
-    let resp = fetcher.fetch(&FetchRequest::get(&url, 2 * 1024 * 1024))?;
-    if resp.status != 200 {
-        return Err(CatalogError::Fetch(format!("wallhaven: HTTP {}", resp.status)));
-    }
-    parse_wallhaven(&resp.body)
+    super::wallhaven::legacy_search(fetcher, opt_in, query, page, api_key)
 }
 
 #[cfg(test)]
@@ -225,7 +169,12 @@ mod tests {
         fetcher.insert(
             &url,
             200,
-            br#"{"data":[{"id":"abc123","url":"https://wallhaven.cc/w/abc123","path":"https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/ab/abc123.jpg"},"dimension_x":3840,"dimension_y":2160},{"id":"small","url":"https://wallhaven.cc/w/small","path":"https://w.wallhaven.cc/full/aa/small.jpg","dimension_x":1920,"dimension_y":1080}]}"#.to_vec(),
+            br#"{"data":[{"id":"abc123","category":"general","purity":"sfw","url":"https://wallhaven.cc/w/abc123","path":"https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/ab/abc123.jpg"},"dimension_x":3840,"dimension_y":2160},{"id":"small","category":"general","purity":"sfw","url":"https://wallhaven.cc/w/small","path":"https://w.wallhaven.cc/full/aa/small.jpg","dimension_x":1920,"dimension_y":1080}]}"#.to_vec(),
+        );
+        fetcher.insert(
+            "https://wallhaven.cc/api/v1/w/abc123",
+            200,
+            br#"{"data":{"id":"abc123","category":"general","purity":"sfw","path":"https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/ab/abc123.jpg"},"dimension_x":3840,"dimension_y":2160,"tags":[{"name":"mountains"}]}}"#.to_vec(),
         );
         let err = wallhaven_search(&mut fetcher, false, "mountains", 1, None).unwrap_err();
         assert!(matches!(err, CatalogError::License(_)));
