@@ -1,0 +1,20 @@
+[package]
+name = "bp-catalog"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Legally-clean 4K/8K open content catalog, connectors, and bounded LRU disk cache for Rastra"
+publish = false
+
+[lib]
+name = "bp_catalog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bp-catalog"
+path = "src/bin/bp_catalog.rs"
+
+[dependencies]

@@ -1,29 +1,138 @@
-# Content Sources & Caching
+# Content Sources, Catalog v1 & Caching
 
-> **Status: Locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md) and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md) (MITNC-1.0, open high-quality sources only).**
+> **Status: v1.0.0 GA specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)). License: MITNC-1.0.**
 
-## Supported Sources (`v1.0.0-rc1`)
+Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
 
-Bloodpaper ships with a built-in curated offline catalog (`core/catalog.blood`, 12 entries) plus local folder/Workshop scanning and direct `import <dir>` CLI support:
+## 1. Source Matrix (`v1.0.0`)
 
-| Source | How It Integrates | Status | Licensing / Technical Notes |
+| Source | Integration & Access | Default State | License / Policy |
 |---|---|---|---|
-| **NASA SVS / Webb / Hubble** | 5 curated entries in `core/catalog.blood` (`https://` allowlisted hosts) | Shipped (`v1.0.0-rc1`) | Public Domain / `US-PD` (US gov works; preserve partner credits). |
-| **Wikimedia Commons Featured Pictures** | 5 curated entries in `core/catalog.blood` with license & attribution fields | Shipped (`v1.0.0-rc1`) | `CC0-1.0` / `CC-BY-4.0` (preserve attribution metadata). |
-| **Built-in Open WGSL Shaders** | 12 built-in shaders (`pkg/shader`) + 2 catalog shader entries (`builtin://`) | Shipped (`v1.0.0-rc1`) | `MIT`. Never bundle `CC BY-NC-SA` Shadertoy shaders inside the repository. |
-| **User Local Files & Steam Workshop (`431960`)** | Local `.mp4`/`.mov`/`.png`/`.jpg`/`.wgsl`/`.pkg`/`.tex`/`.json` + `libraryfolders.vdf` scanner + `bloodpaper import <dir>` | Shipped (`v1.0.0-rc1`) | Never redistribute third-party `.pkg` files. Basic 2D layers/`.tex` supported; no `SceneScript`/QuickJS. |
-| **External feeds (Unsplash / Wallhaven / Pexels / Pixabay)** | Optional user-supplied API keys or static permissive manifests | `(post-v1.0)` | Follow each source's API attribution terms; never embed private API keys in the binary. |
-| **ISF / Shadertoy importers (`core/importers.blood`)** | User-side local import adapters | `(post-v1.0)` | Local import only; no bundled `CC BY-NC-SA` assets. |
-| **Apple Aerial (macOS local cache)** | Reference locally cached macOS 14+ `.mov` assets without copying | `(post-v1.0)` | Copyrighted Apple media; local reference only, never redistributed. |
+| **NASA SVS / JWST / ESA Hubble** | Built-in catalog via NASA Image and Video Library API (`images-api.nasa.gov`, `images-assets.nasa.gov`) plus SVS / STScI / ESA Hubble hosts; 4K/8K stills + 4K MP4 | Enabled (built-in) | `US-PD` / `Public Domain` (preserve partner credits). |
+| **Art Institute of Chicago (AIC) IIIF** | Keyless IIIF image API (`api.artic.edu` / `www.artic.edu`) with required `AIC-User-Agent` header | Enabled (built-in) | `CC0-1.0` public domain works only; included only when true master passes `>= 3840x2160`. |
+| **The Met Open Access** | Keyless object endpoint (`collectionapi.metmuseum.org/public/collection/v1/objects/<id>`); requires `isPublicDomain == true` | Enabled (built-in) | `CC0-1.0` (`images.metmuseum.org` redirects followed and verified). |
+| **Wikimedia Commons** | MediaWiki API (`prop=imageinfo&iiprop=url|size|extmetadata&iiurlwidth=480`) with strict `extmetadata` license check and category curation | Enabled (built-in) | `CC0-1.0`, `Public Domain`, or `CC-BY-4.0` only; preserve author attribution. |
+| **macOS Apple Aerials** | Read-only local scanner reading macOS `entries.json` and local cached video assets | Local scan only | Copyrighted Apple media; zero copying, zero redistribution. |
+| **Community Open Pack Taps** | User-subscribed JSON manifests named `rastra-pack.json` validated through the same schema & whitelist | Opt-in per tap | Whitelist enforced on import; untrusted remote JSON parsed in Rust only. |
+| **Steam Workshop (`431960`)** | Local `libraryfolders.vdf` scanner reading item `project.json` and `scene.json` metadata only (no asset copying) | Local scan only | Never redistribute Workshop items; `SceneScript` items are tagged `SCRIPTED/UNSUPPORTED` (no QuickJS). |
+| **Pixabay (user-BYOK)** | Optional user-supplied API key stored locally by the user | Disabled by default | Excluded from built-in index; never embed API keys in binaries. |
+| **Wallhaven** | Optional opt-in community adapter labeled **Unverified Community Source** | Off by default | Excluded from built-in index; licenses are not guaranteed clean. |
 
-### Strict License & Host Whitelists (`core/catalog.blood`)
+### Excluded Sources
 
-- `is_license_allowed` allows only: `Public Domain`, `US-PD`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0`. All `CC BY-NC-SA`, `NC`, `ND`, proprietary, unknown, or empty tags are rejected.
-- `is_open_host_allowed` restricts catalog URLs to `builtin://` (no slashes/traversal) or `https://` on official NASA/STScI/ESA Hubble/Wikimedia Commons hosts (rejects control bytes, userinfo `@`, backslashes, and spaces).
+- **Pexels** and **Unsplash** are excluded from the default catalog and repository index per platform Terms of Service. Neither domain may appear anywhere in `catalog/v1/index.json`.
+- **Pixabay** and **Wallhaven** must never appear in the built-in `catalog/v1/index.json`.
 
-## Caching
+## 2. Strict License Whitelist
 
-- **Shipped (`v1.0.0-rc1`)**:
-  - macOS: `~/Library/Caches/Bloodpaper/thumbs/` (async GUI thumbnails), `pso/` (`MTLBinaryArchive`); config in `~/Library/Application Support/Bloodpaper/`.
-  - Windows: `%LOCALAPPDATA%\Bloodpaper\thumbs\`, `shader-cache\` (DXBC); config in `%APPDATA%\Bloodpaper\`.
-- **Optional downloader & LRU `cache gc` `(post-v1.0)`**: pinned SHA-256 verification for remote catalog downloads, configurable 0.5–20 GiB quota (default 2 GiB), `index.json` tracking content hash, license, attribution, size, and `atime`.
+Every catalog entry must carry one exact tag from the allowlist:
+
+- `Public Domain`
+- `US-PD`
+- `CC0-1.0`
+- `CC-BY-4.0`
+- `MIT`
+- `BSD-3-Clause`
+- `Apache-2.0`
+
+Hard rejects: `CC-BY-SA*`, `CC BY-NC-SA*`, any `NC` (non-commercial), any `ND` (no-derivatives), proprietary, unknown, or empty license strings. All built-in entries use `https://` URLs only.
+
+## 3. Catalog Index v1 Schema (`rastra.catalog.v1`)
+
+Built-in index path: `catalog/v1/index.json` (hard ceiling `300 KB`).
+
+```json
+{
+  "schema": "rastra.catalog.v1",
+  "revision": 1,
+  "generated_at": "2026-12-25T00:00:00Z",
+  "signature": {
+    "alg": "sha256-digest",
+    "key_id": "catalog-v1",
+    "value_hex": "<64 lowercase hex>"
+  },
+  "entries": [
+    {
+      "id": "met-436535-wheat-field-cypresses",
+      "title": "Wheat Field with Cypresses",
+      "source": "The Met Open Access",
+      "collection": "Museum CC0",
+      "kind": "image",
+      "master_url": "https://...",
+      "thumb_480_url": "https://...",
+      "lqip_b64": "<base64 JPEG <= 512 chars, no data: prefix>",
+      "sha256": "<64 lowercase hex of exact master_url bytes>",
+      "dhash64": "<16 lowercase hex>",
+      "width": 4000,
+      "height": 3184,
+      "luma": 0.4213,
+      "license": "CC0-1.0",
+      "attribution": "Vincent van Gogh, The Metropolitan Museum of Art (CC0)",
+      "default_fx": "halftone"
+    }
+  ]
+}
+```
+
+Field constraints:
+
+- `id`: unique lowercase `[a-z0-9-]+`.
+- `collection`: exactly one of `Swiss Concrete`, `Alpine Mist`, `Orbital 8K`, `Kinetic Silk`, `Museum CC0`.
+- `kind`: `image`, `video`, or `shader`.
+- `lqip_b64`: base64-encoded JPEG preview (no `data:` URI prefix), `<= 512` characters.
+- `width`, `height`: integer pixel dimensions from the actual master decode (`width >= 3840` and `height >= 2160` for `image` and `video`).
+- `luma`: mean relative luminance (`0.0..1.0`) computed from the 480px thumbnail after sRGB linearization (`0.2126*R + 0.7152*G + 0.0722*B`), rounded to 4 decimals.
+- `default_fx`: one of `none`, `ascii`, `halftone`, `dither`, `crt`, `grain`, `chromatic`, `bloom`, `braille`.
+
+### Canonical Digest Signature
+
+Python (`scripts/curate-catalog.py`) and Rust (`crates/bp-catalog`) compute the exact same canonical SHA-256 digest:
+
+1. Sort `entries` ascending by `id`.
+2. For each entry, emit one compact JSON line (no spaces) with keys in this exact order and UTF-8 preserved (no `\uXXXX` escapes for non-ASCII characters):
+   `{"id":...,"title":...,"source":...,"collection":...,"kind":...,"master_url":...,"thumb_480_url":...,"lqip_b64":...,"sha256":...,"dhash64":...,"width":<int>,"height":<int>,"luma":<4-decimal>,"license":...,"attribution":...,"default_fx":...}`
+3. Format `luma` with exactly 4 fractional digits (`f"{luma:.4f}"` in Python, `format!("{:.4}", luma)` in Rust).
+4. Join lines with `"\n"` with no trailing newline.
+5. `value_hex` is the lowercase hex SHA-256 of the resulting UTF-8 byte sequence.
+
+## 4. Curation Pipeline (`scripts/curate-catalog.py`)
+
+Run with `office-py` (Python 3.12 with Pillow and NumPy):
+
+```sh
+office-py scripts/curate-catalog.py --refresh   # Fetch, verify, hash, and write catalog/v1/index.json
+office-py scripts/curate-catalog.py --verify    # Offline verification (exits non-zero on any error)
+```
+
+Enforced quality and safety rules:
+
+1. **Minimum coverage**: `>= 50` verified entries across 5 collections, with `>= 10` entries per collection (`Swiss Concrete`, `Alpine Mist`, `Orbital 8K`, `Kinetic Silk`, `Museum CC0`).
+2. **Master verification**: every `master_url` and `thumb_480_url` must return HTTP `200` over `https://`. Master bytes are streamed into a temporary directory (deleted immediately after hashing) to compute exact `sha256` and decode real `(width, height)` (`>= 3840x2160`).
+3. **Preview & metrics**: `thumb_480_url` produces `lqip_b64` (JPEG `<= 512` chars), 9x8 grayscale difference hash `dhash64` (16 lowercase hex chars), mean linearized sRGB `luma`, and mean OKLab chroma.
+4. **Deduplication**: reject exact `sha256` duplicates and near-duplicates with `dhash64` Hamming distance `<= 6`.
+5. **OKLab chroma guardrail**: accept only `0.02 <= mean_chroma <= 0.22` to keep textures balanced across dark and light UI glass themes without clipped neon or dead-flat noise.
+6. **Determinism & size**: entries sorted by `id`, fixed `--generated-at` (default `2026-12-25T00:00:00Z`), final file `<= 300 KB`, zero large media committed to git.
+
+## 5. LRU Disk Cache Policy
+
+Downloaded masters are managed by the Rust catalog cache (`crates/bp-catalog`):
+
+- **Locations**:
+  - macOS: `~/Library/Caches/Rastra/catalog/` (content-addressed `objects/<sha256>` plus `index.json`).
+  - Windows: `%LOCALAPPDATA%\Rastra\catalog\` (content-addressed `objects\<sha256>` plus `index.json`).
+- **Quota**: `2 GiB` default, user-configurable from `512 MiB` to `20 GiB`.
+- **Per-asset download caps**: `64 MiB` maximum for images, `256 MiB` maximum for videos.
+- **Integrity & durability**: stream downloads directly into a SHA-256 hasher and a `<hash>.part` temporary file; atomically rename to final path only after HTTP completion, size cap check, and exact `sha256` match. Any mismatch deletes the `.part` file (cleanup failures are attached to the error, never swallowed) and returns a typed error.
+- **Eviction & pinning**: LRU eviction based on last-access timestamp (`atime` tracked in cache metadata). Currently active wallpaper assets and user-pinned items are marked pinned and skipped during garbage collection. Metadata entries are keyed by entry id, shared objects are reference-counted by SHA-256, and a corrupt cached object is removed and re-downloaded on the next `put`.
+
+## 6. CLI Surface (`bp-catalog`)
+
+```sh
+bp-catalog verify <index.json>
+bp-catalog status --root <dir> --quota-mib <n>
+bp-catalog gc --root <dir> --quota-mib <n>
+```
+
+- `verify`: validates JSON schema, license whitelist, URL host allowlist, `lqip_b64` limit, dimensions, unique ids, SHA-256 and dHash dedup invariants (Hamming `<= 6` rejected), and canonical `sha256-digest`.
+- `status`: reports unique disk usage, entry count, pinned count, oldest access time, and `over_quota_mib` against `--quota-mib`.
+- `gc`: evicts unpinned least-recently-used entries until disk usage is within `--quota-mib` and removes orphaned `.part` files.

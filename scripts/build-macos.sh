@@ -1,24 +1,24 @@
 #!/bin/sh
 set -eu
 
-export PATH="$HOME/.blood/bin:$PATH"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-blood() { "$script_dir/blood" "$@"; }
-if command -v xcrun >/dev/null 2>&1; then
-    export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
-fi
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+cd "$repo_root"
 
 mkdir -p dist
-# host/package.blood links native Metal compositor, hardened WKWebView, and FX sources.
-blood build bloodpaper.app.main -o dist/bloodpaper
+cargo build --release -p bp-app
+cp target/release/rastra dist/rastra
 
 if [ "${1:-}" = "--bundle" ]; then
-    app="dist/Bloodpaper.app"
-    bundle_ver="${BP_VERSION:-1.0.0-rc1}"
+    app="dist/Rastra.app"
+    bundle_ver="${BP_VERSION:-1.0.0}"
     bundle_build="${BP_BUILD_VERSION:-1.0.0}"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp dist/bloodpaper "$app/Contents/MacOS/bloodpaper"
+    cp dist/rastra "$app/Contents/MacOS/rastra"
+    if [ -f assets/icon.icns ]; then
+        cp assets/icon.icns "$app/Contents/Resources/Rastra.icns"
+    fi
     if [ -f assets/icon.svg ]; then
         cp assets/icon.svg "$app/Contents/Resources/icon.svg"
     fi
@@ -28,13 +28,15 @@ if [ "${1:-}" = "--bundle" ]; then
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key>
-  <string>bloodpaper</string>
+  <string>rastra</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.bloodpaper.app</string>
+  <string>dev.rastra.app</string>
+  <key>CFBundleIconFile</key>
+  <string>Rastra.icns</string>
   <key>CFBundleName</key>
-  <string>Bloodpaper</string>
+  <string>Rastra</string>
   <key>CFBundleDisplayName</key>
-  <string>Bloodpaper</string>
+  <string>Rastra</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -50,5 +52,5 @@ if [ "${1:-}" = "--bundle" ]; then
 PLIST
     echo "Bundled $app ($bundle_ver)"
 else
-    echo "Built dist/bloodpaper"
+    echo "Built dist/rastra"
 fi

@@ -9,82 +9,92 @@
 
 #define BP_MAX_CACHE_BYTES (64u * 1024u * 1024u)
 
-static bool bp_win_sha256_hex(const void *data, size_t len, const char *target, char out[65]) {
-    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL; PUCHAR object = NULL;
-    DWORD object_len = 0, written = 0; UCHAR digest[32]; bool ok = false;
-    if (len > ULONG_MAX || BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return false;
-    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&object_len, sizeof(object_len), &written, 0) < 0) goto done;
-    object = (PUCHAR)malloc(object_len);
-    if (!object || BCryptCreateHash(alg, &hash, object, object_len, NULL, 0, 0) < 0) goto done;
-    if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) < 0) goto done;
-    if (BCryptHashData(hash, (PUCHAR)target, (ULONG)strlen(target), 0) < 0) goto done;
-    if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) goto done;
-    for (DWORD i = 0; i < sizeof(digest); i++) snprintf(out + i * 2u, 3u, "%02x", digest[i]);
-    ok = true;
-done:
-    if (hash) BCryptDestroyHash(hash);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-    free(object);
-    return ok;
+#define BP_SHADER_CACHE_SLOTS 8u
+typedef struct BpShaderCache { uint64_t hash; ID3DBlob *blob; } BpShaderCache;
+static BpShaderCache g_shader_cache[BP_SHADER_CACHE_SLOTS];
+static SRWLOCK g_shader_cache_lock;
+
+static uint64_t bp_shader_cache_hash(const char *src, size_t len, const char *target) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) { h ^= (uint8_t)src[i]; h *= 1099511628211ULL; }
+    for (size_t i = 0; target[i]; i++) { h ^= (uint8_t)target[i]; h *= 1099511628211ULL; }
+    return h;
 }
 
-static bool bp_win_cache_path(const char *source, size_t len, const char *target, wchar_t path[BP_WIN_MAX_PATH]) {
-    char hex[65];
-    wchar_t root[BP_WIN_MAX_PATH], base[BP_WIN_MAX_PATH], dir[BP_WIN_MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, BP_WIN_MAX_PATH);
-    if (n == 0 || n >= BP_WIN_MAX_PATH || !bp_win_sha256_hex(source, len, target, hex)) return false;
-    if (swprintf_s(base, BP_WIN_MAX_PATH, L"%s\\Bloodpaper", root) < 0 ||
-        swprintf_s(dir, BP_WIN_MAX_PATH, L"%s\\shader-cache", base) < 0) return false;
-    if (!CreateDirectoryW(base, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
-    if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
-    return swprintf_s(path, BP_WIN_MAX_PATH, L"%s\\%S.dxbc", dir, hex) >= 0;
-}
+typedef struct BpShaderBlob {
+    ID3DBlob base;
+    uint8_t *bytes;
+    SIZE_T size;
+    LONG refs;
+} BpShaderBlob;
 
-static ID3DBlob *bp_win_cache_load(const char *source, size_t len, const char *target) {
-    wchar_t path[BP_WIN_MAX_PATH];
-    if (!bp_win_cache_path(source, len, target, path)) return NULL;
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size; ID3DBlob *blob = NULL;
-    if (GetFileSizeEx(file, &size) && size.QuadPart > 4 && size.QuadPart <= BP_MAX_CACHE_BYTES &&
-        SUCCEEDED(D3DCreateBlob((SIZE_T)size.QuadPart, &blob))) {
-        DWORD read = 0;
-        void *bytes = blob->lpVtbl->GetBufferPointer(blob);
-        if (!ReadFile(file, bytes, (DWORD)size.QuadPart, &read, NULL) || read != size.QuadPart || memcmp(bytes, "DXBC", 4) != 0) {
-            ID3D10Blob_Release(blob); blob = NULL;
-        }
+static HRESULT STDMETHODCALLTYPE bp_blob_query(ID3DBlob *This, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ID3DBlob)) {
+        *out = This; IUnknown_AddRef((IUnknown *)This); return S_OK;
     }
-    CloseHandle(file);
-    return blob;
+    return E_NOINTERFACE;
 }
+static ULONG STDMETHODCALLTYPE bp_blob_add(ID3DBlob *This) { return (ULONG)InterlockedIncrement(&((BpShaderBlob *)This)->refs); }
+static ULONG STDMETHODCALLTYPE bp_blob_release(ID3DBlob *This) {
+    BpShaderBlob *blob = (BpShaderBlob *)This;
+    if (InterlockedDecrement(&blob->refs) != 0) return (ULONG)blob->refs;
+    free(blob->bytes); free(blob); return 0u;
+}
+static LPVOID STDMETHODCALLTYPE bp_blob_pointer(ID3DBlob *This) { return ((BpShaderBlob *)This)->bytes; }
+static SIZE_T STDMETHODCALLTYPE bp_blob_size(ID3DBlob *This) { return ((BpShaderBlob *)This)->size; }
+static ID3D10BlobVtbl bp_blob_vtbl = { bp_blob_query, bp_blob_add, bp_blob_release, bp_blob_pointer, bp_blob_size };
 
-static void bp_win_cache_store(const char *source, size_t len, const char *target, ID3DBlob *blob) {
-    wchar_t path[BP_WIN_MAX_PATH], temp[BP_WIN_MAX_PATH];
-    if (!bp_win_cache_path(source, len, target, path) ||
-        swprintf_s(temp, BP_WIN_MAX_PATH, L"%s.%lu.%llu.tmp", path, GetCurrentProcessId(), GetTickCount64()) < 0) return;
-    HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    SIZE_T size = blob->lpVtbl->GetBufferSize(blob);
-    WriteFile(file, blob->lpVtbl->GetBufferPointer(blob), (DWORD)size, &written, NULL);
-    CloseHandle(file);
-    if (written == size) MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    else DeleteFileW(temp);
+static ID3DBlob *bp_blob_copy(ID3DBlob *source) {
+    SIZE_T size = ID3D10Blob_GetBufferSize(source);
+    BpShaderBlob *copy = (BpShaderBlob *)calloc(1, sizeof(*copy));
+    if (!copy) return NULL;
+    copy->bytes = (uint8_t *)malloc(size);
+    if (!copy->bytes) { free(copy); return NULL; }
+    memcpy(copy->bytes, ID3D10Blob_GetBufferPointer(source), size);
+    copy->size = size; copy->base.lpVtbl = &bp_blob_vtbl; copy->refs = 1;
+    return &copy->base;
 }
 
 ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry, const char *profile) {
+    if (!source || !entry || !profile) return NULL;
     char target[64];
-    snprintf(target, sizeof(target), "%s:%s", profile, entry);
-    ID3DBlob *blob = bp_win_cache_load(source, len, target);
-    if (blob) return blob;
-    ID3DBlob *errors = NULL;
-    HRESULT hr = D3DCompile(source, len, NULL, NULL, NULL, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+    if (snprintf(target, sizeof(target), "%s:%s", profile, entry) < 0) return NULL;
+    uint64_t hash = bp_shader_cache_hash(source, len, target);
+    AcquireSRWLockShared(&g_shader_cache_lock);
+    ID3DBlob *cached = NULL;
+    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) if (g_shader_cache[i].hash == hash && g_shader_cache[i].blob) {
+        cached = g_shader_cache[i].blob;
+        ID3D10Blob_AddRef(cached);
+        break;
+    }
+    ReleaseSRWLockShared(&g_shader_cache_lock);
+    if (cached) return cached;
+    typedef HRESULT (WINAPI *BpD3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+    HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!compiler) return NULL;
+    BpD3DCompileFn compile = (BpD3DCompileFn)GetProcAddress(compiler, "D3DCompile");
+    ID3DBlob *blob = NULL, *errors = NULL;
+    HRESULT hr = compile ? compile(source, len, NULL, NULL, NULL, entry, profile,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors) : E_FAIL;
     if (errors) {
-        fprintf(stderr, "bloodpaper: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
+        fprintf(stderr, "rastra: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
         ID3D10Blob_Release(errors);
     }
-    if (SUCCEEDED(hr)) bp_win_cache_store(source, len, target, blob);
-    else { if (blob) ID3D10Blob_Release(blob); blob = NULL; }
+    ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(blob) : NULL;
+    if (blob) ID3D10Blob_Release(blob);
+    blob = owned;
+    FreeLibrary(compiler);
+    if (FAILED(hr)) { if (blob) ID3D10Blob_Release(blob); return NULL; }
+    AcquireSRWLockExclusive(&g_shader_cache_lock);
+    UINT victim = 0;
+    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) if (!g_shader_cache[i].blob) { victim = i; break; }
+    if (g_shader_cache[victim].blob) ID3D10Blob_Release(g_shader_cache[victim].blob);
+    g_shader_cache[victim].hash = hash; g_shader_cache[victim].blob = blob;
+    ID3D10Blob_AddRef(blob);
+    ReleaseSRWLockExclusive(&g_shader_cache_lock);
     return blob;
 }
 
@@ -137,14 +147,7 @@ BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *ou
 }
 
 static HRESULT bp_win_create_offscreen_device(ID3D11Device **device, ID3D11DeviceContext **context) {
-    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    D3D_FEATURE_LEVEL level;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, levels, 2,
-        D3D11_SDK_VERSION, device, &level, context);
-    if (FAILED(hr)) hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, flags, levels, 2,
-        D3D11_SDK_VERSION, device, &level, context);
-    return hr;
+    return bp_win_shared_device(device, context, false);
 }
 
 BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
@@ -213,6 +216,6 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     if (display.rasterizer) ID3D11RasterizerState_Release(display.rasterizer);
     if (target) ID3D11Texture2D_Release(target);
     if (context) ID3D11DeviceContext_Release(context);
-    if (device) ID3D11Device_Release(device);
+    if (device) { ID3D11Device_Release(device); bp_win_shared_device_release(); }
     return err;
 }

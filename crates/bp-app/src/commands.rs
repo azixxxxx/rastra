@@ -1,0 +1,2555 @@
+//! CLI command handlers, daemon autostart restoration, `next` cycling, and IPC helpers.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use bp_catalog::cache::{format_status, unix_now};
+use bp_catalog::{CacheConfig, DiskCache, Index, builtin_index, policy_summary};
+use bp_core::autostart::{
+    WINDOWS_RUN_REG_KEY, WINDOWS_RUN_VALUE_NAME, autostart_validate_exe_path,
+    macos_autostart_disable_at, macos_autostart_enable_at, macos_autostart_status_at,
+    macos_launch_agent_path, macos_validate_home_dir, win_parse_run_query_output,
+    win_reg_add_args, win_reg_delete_args, win_reg_query_args, win_reg_query_run_key_args,
+    win_resolve_reg_exe,
+};
+use bp_core::binary::{
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_SCENE_FILE_BYTES,
+    MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
+};
+use bp_core::builtin_shader_items;
+use bp_core::catalog_builtin::{CatalogEntry, builtin_open_catalog, format_catalog_table};
+use bp_core::config::{
+    PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config, save_config,
+    scale_mode_from_str,
+};
+use bp_core::effects::{
+    FxConfig, fx_config_to_json, fx_is_active, generate_fx_hlsl, generate_fx_msl,
+    generate_fx_shader_for_os, pack_fx_params_compat_v2,
+};
+use bp_core::ipc::{
+    IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
+    ipc_frame,
+};
+use bp_core::pkg::{extract_pkg, parse_pkg_index, pkg_index_find};
+use bp_core::project::{
+    WallpaperType, discover_workshop_roots, parse_project_json, parse_scene_json, parse_scene_pkg,
+    scan_directory,
+};
+use bp_core::scene::{
+    composite_scene_rgba_at, export_scene_bundle, load_scene_from_path, parse_scene_bundle_json,
+};
+use bp_core::shader::{
+    compile_custom_shader_for_os, compile_library_shader_for_os, library_ids, render_shader_cpu,
+    shader_source_for_os,
+};
+use bp_core::tex::{DecodedTex, decode_tex_primary, parse_tex};
+use bp_core::web::validate_web_target;
+use bp_host::{
+    BP_CAP_DISPLAY_LINK, BP_CAP_FILE_DIALOG, BP_CAP_GPU_COMPOSITOR, BP_CAP_HAPTIC,
+    BP_CAP_HTTP_STREAM, BP_CAP_IPC_NATIVE, BP_CAP_LIVE_SHADERS, BP_CAP_OFFSCREEN_GPU,
+    BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE, BP_CAP_TRANSITION, BP_CAP_TRAY, BP_CAP_VIDEO_LOOP,
+    BP_CAP_WEBVIEW, BP_ERR_NOT_FOUND, BP_ERR_PERMISSION, BP_ERR_UNSUPPORTED, BP_HOST_ABI_VERSION,
+    BP_OK, MonitorInfo, RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts, WallpaperHost,
+    bp_err_code_str, current_os_tag, format_monitor, has_cap,
+};
+
+use crate::cli::{
+    AutostartAction, CacheAction, CacheArgs, CatalogArgs, CliCmd, DaemonArgs, FxIpcArgs, NextArgs,
+    PlayArgs, SmokeRenderArgs, StopArgs, clamp_fps, clamp_render_scale, clamp_shader_speed,
+    parse_cli,
+};
+
+/// Environment configuration injected into command handlers for deterministic testing.
+#[derive(Clone, Debug)]
+pub struct AppEnv {
+    pub os_tag: u8,
+    pub home: String,
+    pub appdata: String,
+    pub local_appdata: String,
+    pub system_root: String,
+}
+
+impl AppEnv {
+    pub fn from_system() -> Self {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let system_root = std::env::var("SystemRoot").unwrap_or_default();
+        Self {
+            os_tag: current_os_tag(),
+            home,
+            appdata,
+            local_appdata,
+            system_root,
+        }
+    }
+
+    pub fn config_path(&self) -> String {
+        config_path_for(self.os_tag, &self.home, &self.appdata)
+    }
+
+    pub fn os_shader_tag(&self) -> &'static str {
+        if self.os_tag == 2 {
+            "windows"
+        } else {
+            "macos"
+        }
+    }
+
+    pub fn is_windows(&self) -> bool {
+        self.os_tag == 2
+    }
+
+    pub fn scene_cache_base(&self) -> String {
+        if self.os_tag == 1 {
+            join_path_style(&self.home, "Library/Caches/Rastra/scenes")
+        } else if self.os_tag == 2 {
+            if !self.local_appdata.is_empty() {
+                join_path_style(&self.local_appdata, "Rastra/scenes")
+            } else {
+                join_path_style(&self.home, "AppData/Local/Rastra/scenes")
+            }
+        } else {
+            join_path_style(&self.home, ".cache/rastra/scenes")
+        }
+    }
+
+    pub fn catalog_cache_dir(&self) -> String {
+        if self.os_tag == 1 {
+            join_path_style(&self.home, "Library/Caches/Rastra/catalog")
+        } else if self.os_tag == 2 {
+            if !self.local_appdata.is_empty() {
+                join_path_style(&self.local_appdata, "Rastra/catalog")
+            } else {
+                join_path_style(&self.home, "AppData/Local/Rastra/catalog")
+            }
+        } else {
+            join_path_style(&self.home, ".cache/rastra/catalog")
+        }
+    }
+
+    pub fn imported_shaders_dir(&self) -> String {
+        if self.os_tag == 1 {
+            join_path_style(&self.home, "Library/Application Support/Rastra/shaders")
+        } else if self.os_tag == 2 {
+            if !self.appdata.is_empty() {
+                join_path_style(&self.appdata, "Rastra/shaders")
+            } else {
+                join_path_style(&self.home, "AppData/Roaming/Rastra/shaders")
+            }
+        } else {
+            join_path_style(&self.home, ".config/rastra/shaders")
+        }
+    }
+}
+
+/// Parsed daemon lock metadata (`{"v":1,"pid":...,"start_us":...,"exe":"..."}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonLockMeta {
+    pub v: u64,
+    pub pid: i64,
+    pub start_us: i64,
+    pub exe: String,
+}
+
+pub fn daemon_lock_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
+    if os_tag == 1 {
+        return join_path_style(home, "Library/Application Support/Rastra/daemon.lock");
+    }
+    if os_tag == 2 && !appdata.is_empty() {
+        return join_path_style(appdata, "Rastra/daemon.lock");
+    }
+    if os_tag == 2 {
+        return join_path_style(home, "AppData/Roaming/Rastra/daemon.lock");
+    }
+    join_path_style(home, ".config/rastra/daemon.lock")
+}
+
+pub fn parse_daemon_lock_meta(text: &str) -> Option<DaemonLockMeta> {
+    let root: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let obj = root.as_object()?;
+    let v = obj.get("v")?.as_u64()?;
+    let pid = obj.get("pid")?.as_i64()?;
+    let start_us = obj.get("start_us")?.as_i64()?;
+    let exe = obj.get("exe")?.as_str()?.to_string();
+    if v != 1 || pid <= 0 || start_us <= 0 || exe.is_empty() {
+        return None;
+    }
+    Some(DaemonLockMeta {
+        v,
+        pid,
+        start_us,
+        exe,
+    })
+}
+
+pub fn force_stop_from_lock(lock_path: &str, host: &dyn WallpaperHost) -> (u8, String) {
+    if !Path::new(lock_path).exists() {
+        return (0, format!("No daemon lock file found at {lock_path}."));
+    }
+    let text = match read_to_string_capped(lock_path, MAX_JSON_FILE_BYTES) {
+        Ok(t) => t,
+        Err(e) => return (1, format!("failed to read daemon lock file {lock_path}: {e}")),
+    };
+    let Some(meta) = parse_daemon_lock_meta(&text) else {
+        return (1, format!("invalid daemon lock metadata in {lock_path}"));
+    };
+    let rc = host.force_stop(meta.pid, &meta.exe, meta.start_us);
+    match rc {
+        BP_OK => (0, format!("Force-stopped Rastra daemon PID {}", meta.pid)),
+        BP_ERR_NOT_FOUND => (0, format!("Daemon PID {} is not running.", meta.pid)),
+        BP_ERR_PERMISSION => (
+            1,
+            format!(
+                "refused force-stop: PID {} did not match exe/start time or permission denied",
+                meta.pid
+            ),
+        ),
+        BP_ERR_UNSUPPORTED => (
+            1,
+            "force-stop is not supported on this host (BP_ERR_UNSUPPORTED)".to_string(),
+        ),
+        _ => (
+            1,
+            format!("force-stop failed for PID {} (code {rc})", meta.pid),
+        ),
+    }
+}
+
+pub fn resolve_display_id(display_id: &str, monitor_idx: i32, monitors: &[MonitorInfo]) -> String {
+    if !display_id.is_empty() && display_id != "all" {
+        return display_id.to_string();
+    }
+    if monitor_idx >= 0 {
+        for m in monitors {
+            if m.index == monitor_idx && !m.display_id.is_empty() {
+                return m.display_id.clone();
+            }
+        }
+    }
+    "all".to_string()
+}
+
+pub fn resolve_monitor_idx(display_id: &str, monitor_idx: i32, monitors: &[MonitorInfo]) -> i32 {
+    if !display_id.is_empty() && display_id != "all" {
+        for m in monitors {
+            if m.display_id == display_id {
+                return m.index;
+            }
+        }
+    }
+    monitor_idx
+}
+
+pub fn match_builtin_shader_id(target: &str) -> Option<&'static str> {
+    let candidate = target.strip_prefix("shader:").unwrap_or(target).trim();
+    let lower = ascii_lower(candidate);
+    library_ids().iter().copied().find(|&id| id == lower)
+}
+
+fn is_scene_target(target: &str) -> bool {
+    let low = ascii_lower(target);
+    low.ends_with(".pkg")
+        || low == "scene.json"
+        || low.ends_with("/scene.json")
+        || low.ends_with("\\scene.json")
+        || low.ends_with(".bp-scene.json")
+}
+
+fn scene_cache_key(target: &str) -> String {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for &b in target.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    format!("{h:016x}")
+}
+
+fn is_abs_target_path(p: &str) -> bool {
+    if p.starts_with('/') || p.starts_with('\\') {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// Convert a relative filesystem path to an absolute path so daemon autostart restore
+/// and `next` remain valid regardless of the daemon's working directory.
+pub fn absolutize_fs_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let low = ascii_lower(trimmed);
+    if low.starts_with("shader:")
+        || low.starts_with("https://")
+        || low.starts_with("http://")
+        || is_abs_target_path(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.exists()
+        && let Ok(canon) = fs::canonicalize(p)
+    {
+        let s = canon.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+        return s.into_owned();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.join(p).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+fn resolve_project_entry(target: &str) -> String {
+    let pj = join_path_style(target, "project.json");
+    if !Path::new(&pj).exists() {
+        return target.to_string();
+    }
+    let Ok(txt) = read_to_string_capped(&pj, MAX_JSON_FILE_BYTES) else {
+        return target.to_string();
+    };
+    let Ok(meta) = parse_project_json(&txt) else {
+        return target.to_string();
+    };
+    if !meta.file.is_empty() {
+        let candidate = join_path_style(target, &meta.file);
+        if Path::new(&candidate).exists() {
+            return candidate;
+        }
+        let scene_pkg = join_path_style(target, "scene.pkg");
+        if meta.wallpaper_type == WallpaperType::Scene && Path::new(&scene_pkg).exists() {
+            return scene_pkg;
+        }
+    }
+    target.to_string()
+}
+
+fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> {
+    let low = ascii_lower(target);
+    if low.ends_with(".bp-scene.json") && is_abs_target_path(target) {
+        let text = read_to_string_capped(target, MAX_SCENE_FILE_BYTES).map_err(|e| IpcError {
+            code: "BP_ERR_IO".to_string(),
+            msg: format!("failed to read scene bundle: {e}"),
+        })?;
+        parse_scene_bundle_json(&text).map_err(|e| IpcError {
+            code: "BP_ERR_INVALID_ARG".to_string(),
+            msg: format!("invalid scene bundle: {e}"),
+        })?;
+        return Ok(target.to_string());
+    }
+    let doc = load_scene_from_path(target).map_err(|e| IpcError {
+        code: "BP_ERR_INVALID_ARG".to_string(),
+        msg: format!("failed to load scene: {e}"),
+    })?;
+    let dir = join_path_style(&env.scene_cache_base(), &scene_cache_key(target));
+    export_scene_bundle(&doc, &dir).map_err(|e| IpcError {
+        code: "BP_ERR_IO".to_string(),
+        msg: format!("failed to export scene bundle: {e}"),
+    })
+}
+
+fn attach_fx_to_request(req: &mut IpcRequest, fx: &FxConfig, is_windows: bool) -> Result<(), IpcError> {
+    if !fx_is_active(fx) && !fx.split_enabled {
+        return Ok(());
+    }
+    if is_windows {
+        req.fx_hlsl = generate_fx_hlsl();
+    } else {
+        req.fx_msl = generate_fx_msl();
+    }
+    req.packed_fx = pack_fx_params_compat_v2(fx);
+    req.fx_json = fx_config_to_json(fx).map_err(|e| IpcError {
+        code: "BP_ERR_INVALID_ARG".to_string(),
+        msg: format!("failed to serialize fx config: {e}"),
+    })?;
+    Ok(())
+}
+
+fn decode_image_rgba8_bounded(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|img| img.to_rgba8())
+        .map_err(|e| e.to_string())
+}
+
+/// Build an `apply` `IpcRequest`, pre-compiling WGSL -> MSL / HLSL + packed params + optional FX.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_apply_request(
+    id: u64,
+    raw_target: &str,
+    display_id: &str,
+    scale_mode: ScaleMode,
+    fps_limit: i32,
+    render_scale: f32,
+    shader_speed: f32,
+    volume: i32,
+    muted: bool,
+    pause_fs: bool,
+    pause_bat: bool,
+    fx: Option<&FxConfig>,
+    env: &AppEnv,
+) -> Result<IpcRequest, IpcError> {
+    let resolved = resolve_project_entry(raw_target);
+    let target = if !resolved.starts_with("shader:")
+        && !resolved.starts_with("http://")
+        && !resolved.starts_with("https://")
+        && Path::new(&resolved).exists()
+    {
+        absolutize_fs_path(&resolved)
+    } else {
+        resolved
+    };
+    let clamped_rs = clamp_render_scale(render_scale);
+    let clamped_speed = clamp_shader_speed(shader_speed);
+    let clamped_fps = clamp_fps(fps_limit);
+    let disp = if display_id.is_empty() {
+        "all".to_string()
+    } else {
+        display_id.to_string()
+    };
+    let mut req = IpcRequest {
+        v: 1,
+        id,
+        cmd: "apply".to_string(),
+        target: target.clone(),
+        display: disp,
+        scale: scale_mode.as_str().to_string(),
+        fps: clamped_fps,
+        render_scale: clamped_rs,
+        muted,
+        volume: volume.clamp(0, 100),
+        pause_fs,
+        pause_bat,
+        ..IpcRequest::default()
+    };
+
+    if let Some(fx_cfg) = fx {
+        attach_fx_to_request(&mut req, fx_cfg, env.is_windows())?;
+    }
+
+    if is_scene_target(&target) {
+        let scene_path = prepare_scene_target(&target, env)?;
+        req.target = scene_path;
+        req.mode = "scene".to_string();
+        return Ok(req);
+    }
+
+    let low = ascii_lower(&target);
+    if low.ends_with(".html")
+        || low.ends_with(".htm")
+        || low.starts_with("https://")
+        || low.starts_with("http://")
+    {
+        validate_web_target(&target).map_err(|e| IpcError {
+            code: "BP_ERR_INVALID_ARG".to_string(),
+            msg: format!("invalid web target: {e}"),
+        })?;
+        return Ok(req);
+    } else if target.contains(':') && !target.starts_with("shader:") && !Path::new(&target).exists()
+    {
+        return Err(IpcError {
+            code: "BP_ERR_INVALID_ARG".to_string(),
+            msg: format!("invalid web target: {target}"),
+        });
+    }
+
+    if let Some(shader_id) = match_builtin_shader_id(&target) {
+        let payload = compile_library_shader_for_os(shader_id, env.os_shader_tag(), clamped_speed)
+            .map_err(|e| IpcError {
+                code: "BP_ERR_COMPILE_FAILED".to_string(),
+                msg: format!("shader compile failed: {e}"),
+            })?;
+        req.target = format!("shader:{shader_id}");
+        if env.is_windows() {
+            req.hlsl = payload.hlsl;
+        } else {
+            req.msl = payload.msl;
+        }
+        req.packed_params = payload.params_bytes;
+        return Ok(req);
+    }
+
+    if low.ends_with(".wgsl") {
+        let src = read_to_string_capped(&target, MAX_JSON_FILE_BYTES).map_err(|e| IpcError {
+            code: "BP_ERR_IO".to_string(),
+            msg: format!("failed to read wgsl {target}: {e}"),
+        })?;
+        let payload =
+            compile_custom_shader_for_os(&target, &src, env.os_shader_tag(), clamped_speed)
+                .map_err(|e| IpcError {
+                    code: "BP_ERR_COMPILE_FAILED".to_string(),
+                    msg: format!("wgsl compile failed: {e}"),
+                })?;
+        if env.is_windows() {
+            req.hlsl = payload.hlsl;
+        } else {
+            req.msl = payload.msl;
+        }
+        req.packed_params = payload.params_bytes;
+    }
+
+    Ok(req)
+}
+
+/// Build an `apply` `IpcRequest` to restore the persisted `WallpaperConfig` + `FxConfig` on daemon boot.
+pub fn build_restore_request_from_config(
+    cfg: &WallpaperConfig,
+    env: &AppEnv,
+) -> Result<IpcRequest, IpcError> {
+    if cfg.active_id.trim().is_empty() {
+        return Err(IpcError {
+            code: "BP_ERR_INVALID_ARG".to_string(),
+            msg: "no active_id configured for daemon restore".to_string(),
+        });
+    }
+    let fx_cfg = FxConfig::from(&cfg.fx);
+    prepare_apply_request(
+        1,
+        &cfg.active_id,
+        &cfg.display_id,
+        cfg.scale_mode,
+        cfg.fps_limit,
+        cfg.render_scale,
+        cfg.shader_speed,
+        cfg.volume,
+        cfg.muted,
+        cfg.pause_on_fullscreen,
+        cfg.pause_on_battery,
+        Some(&fx_cfg),
+        env,
+    )
+}
+
+fn decode_ipc_reply(req_id: u64, raw: Result<String, i32>) -> IpcResponse {
+    let raw_str = match raw {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => {
+            return ipc_failure(
+                req_id,
+                "BP_ERR_IPC_DISCONNECT",
+                "daemon not reachable over IPC",
+            );
+        }
+        Err(code) => {
+            return ipc_failure(
+                req_id,
+                bp_err_code_str(code),
+                "daemon not reachable over IPC",
+            );
+        }
+    };
+    match decode_ipc_response(raw_str.trim().as_bytes()) {
+        Ok(resp) => resp,
+        Err(e) => ipc_failure(req_id, &e.code, &e.msg),
+    }
+}
+
+pub fn ipc_send_raw(socket_path: &str, req: &IpcRequest, host: &dyn WallpaperHost) -> IpcResponse {
+    let json = match encode_ipc_request(req) {
+        Ok(j) => j,
+        Err(e) => return ipc_failure(req.id, &e.code, &e.msg),
+    };
+    let frame = ipc_frame(&json);
+    decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame))
+}
+
+pub fn ipc_send_with_autospawn(
+    socket_path: &str,
+    exe_path: &str,
+    req: &IpcRequest,
+    host: &dyn WallpaperHost,
+) -> IpcResponse {
+    let json = match encode_ipc_request(req) {
+        Ok(j) => j,
+        Err(e) => return ipc_failure(req.id, &e.code, &e.msg),
+    };
+    let frame = ipc_frame(&json);
+    if let Ok(first) = host.ipc_request(socket_path, &frame)
+        && !first.trim().is_empty()
+    {
+        return decode_ipc_reply(req.id, Ok(first));
+    }
+    let spawn_rc = host.spawn_daemon(exe_path, socket_path);
+    if spawn_rc != BP_OK {
+        return ipc_failure(
+            req.id,
+            bp_err_code_str(spawn_rc),
+            &format!("failed to spawn daemon (code {spawn_rc})"),
+        );
+    }
+    decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame))
+}
+
+/// Collect ordered candidate wallpaper IDs for `rastra next`.
+pub fn collect_next_candidates(cfg: &WallpaperConfig, shader_only: bool) -> Vec<String> {
+    let mut items: Vec<String> = library_ids()
+        .iter()
+        .map(|id| format!("shader:{id}"))
+        .collect();
+    if !shader_only {
+        for dir in &cfg.custom_dirs {
+            for item in scan_directory(dir) {
+                if !item.entry_path.is_empty() && !items.contains(&item.entry_path) {
+                    items.push(item.entry_path);
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Select the next wallpaper target after `current_active` in `candidates` (wrapping around).
+pub fn pick_next_target(current_active: &str, candidates: &[String]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let cur_norm = ascii_lower(current_active.trim());
+    let cur_idx = candidates.iter().position(|c| {
+        let c_low = ascii_lower(c);
+        c_low == cur_norm
+            || c_low
+                .strip_prefix("shader:")
+                .is_some_and(|bare| bare == cur_norm)
+    });
+    let next_idx = match cur_idx {
+        Some(idx) => (idx + 1) % candidates.len(),
+        None => 0,
+    };
+    Some(candidates[next_idx].clone())
+}
+
+fn print_help(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "Rastra {} - Live Wallpaper Engine & GPU Effects Studio (Rust + Metal/D3D11)",
+        bp_core::VERSION
+    );
+    let _ = writeln!(out, "Usage:");
+    let _ = writeln!(
+        out,
+        "  rastra [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --socket <path>]"
+    );
+    let _ = writeln!(
+        out,
+        "  rastra daemon [--foreground] [--socket <path>] [--duration SEC] [--no-restore]"
+    );
+    let _ = writeln!(out, "  rastra next [--display ID|all] [--shader-only] [--socket <path>]");
+    let _ = writeln!(out, "  rastra shaders");
+    let _ = writeln!(out, "  rastra monitors");
+    let _ = writeln!(out, "  rastra doctor");
+    let _ = writeln!(out, "  rastra scan [dir]");
+    let _ = writeln!(out, "  rastra catalog [--json|--policy|--verify [index.json]]");
+    let _ = writeln!(out, "  rastra cache status|gc [--root <dir>] [--quota-mib N]");
+    let _ = writeln!(out, "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
+    let _ = writeln!(out, "  rastra inspect <path>");
+    let _ = writeln!(out, "  rastra unpack <file.pkg> <out_dir> [--decode-tex]");
+    let _ = writeln!(
+        out,
+        "  rastra play <target> [--fx <mode>] [--fx-palette <pal>] [--fx-bloom X] [--fx-glitch X] [--speed X] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--volume 0..100] [--muted|--unmuted] [--duration SEC] [--no-pause-fullscreen] [--no-pause-battery] [--daemon] [--socket <path>]"
+    );
+    let _ = writeln!(
+        out,
+        "  rastra set|update-params|apply [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-bayer N] [--fx-palette P] [--fx-crt X] [--fx-chroma X] [--fx-grain X] [--fx-bloom X] [--fx-glitch X] [--fx-split X] [--speed X] [--socket <path>]"
+    );
+    let _ = writeln!(out, "  rastra stop [--force] [--socket <path>]");
+    let _ = writeln!(out, "  rastra status [--socket <path>]");
+    let _ = writeln!(out, "  rastra metrics [--socket <path>]");
+    let _ = writeln!(out, "  rastra pause on|off [--socket <path>]");
+    let _ = writeln!(out, "  rastra autostart enable|disable|status");
+    let _ = writeln!(
+        out,
+        "  rastra smoke-render <shader-id|image|scene.json|.bp-scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--fx-palette P] [--fx-bloom X] [--fx-glitch X] [--cpu]"
+    );
+    let _ = writeln!(out, "  rastra --version | help");
+}
+
+fn cmd_doctor(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
+    let caps = host.host_caps();
+    let _ = writeln!(
+        out,
+        "Rastra {} host capabilities (ABI v{BP_HOST_ABI_VERSION})",
+        bp_core::VERSION
+    );
+    let _ = writeln!(out, "abi_version={BP_HOST_ABI_VERSION}");
+    let _ = writeln!(out, "caps={caps}");
+    let _ = writeln!(out, "BP_CAP_LIVE_SHADERS={}", u8::from(has_cap(caps, BP_CAP_LIVE_SHADERS)));
+    let _ = writeln!(out, "BP_CAP_VIDEO_LOOP={}", u8::from(has_cap(caps, BP_CAP_VIDEO_LOOP)));
+    let _ = writeln!(out, "BP_CAP_WEBVIEW={}", u8::from(has_cap(caps, BP_CAP_WEBVIEW)));
+    let _ = writeln!(
+        out,
+        "BP_CAP_GPU_COMPOSITOR={}",
+        u8::from(has_cap(caps, BP_CAP_GPU_COMPOSITOR))
+    );
+    let _ = writeln!(
+        out,
+        "BP_CAP_DISPLAY_LINK={}",
+        u8::from(has_cap(caps, BP_CAP_DISPLAY_LINK))
+    );
+    let _ = writeln!(out, "BP_CAP_IPC_NATIVE={}", u8::from(has_cap(caps, BP_CAP_IPC_NATIVE)));
+    let _ = writeln!(
+        out,
+        "BP_CAP_OFFSCREEN_GPU={}",
+        u8::from(has_cap(caps, BP_CAP_OFFSCREEN_GPU))
+    );
+    let _ = writeln!(out, "BP_CAP_PREVIEW_RGBA={}", u8::from(has_cap(caps, BP_CAP_PREVIEW_RGBA)));
+    let _ = writeln!(out, "BP_CAP_SCALED_DECODE={}", u8::from(has_cap(caps, BP_CAP_SCALED_DECODE)));
+    let _ = writeln!(out, "BP_CAP_HTTP_STREAM={}", u8::from(has_cap(caps, BP_CAP_HTTP_STREAM)));
+    let _ = writeln!(out, "BP_CAP_FILE_DIALOG={}", u8::from(has_cap(caps, BP_CAP_FILE_DIALOG)));
+    let _ = writeln!(out, "BP_CAP_HAPTIC={}", u8::from(has_cap(caps, BP_CAP_HAPTIC)));
+    let _ = writeln!(out, "BP_CAP_TRAY={}", u8::from(has_cap(caps, BP_CAP_TRAY)));
+    let _ = writeln!(out, "BP_CAP_TRANSITION={}", u8::from(has_cap(caps, BP_CAP_TRANSITION)));
+    0
+}
+
+fn cmd_shaders(out: &mut dyn Write) -> u8 {
+    for item in builtin_shader_items() {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t({} params)\t{}",
+            item.entry_path, item.title, item.param_count, item.description
+        );
+    }
+    0
+}
+
+fn cmd_monitors(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
+    let mons = host.list_monitors();
+    if mons.is_empty() {
+        let _ = writeln!(out, "No displays reported.");
+        return 0;
+    }
+    for m in &mons {
+        let _ = writeln!(out, "{}\tid={}", format_monitor(m), m.display_id);
+    }
+    0
+}
+
+fn cmd_catalog(ca: &CatalogArgs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    if ca.policy {
+        let _ = writeln!(out, "{}", policy_summary());
+        return 0;
+    }
+    if let Some(verify_path) = &ca.verify_path {
+        let index = if verify_path.is_empty() {
+            builtin_index()
+        } else {
+            match read_file_capped(verify_path, MAX_JSON_FILE_BYTES) {
+                Ok(bytes) => Index::parse(&bytes),
+                Err(e) => {
+                    let _ = writeln!(err, "catalog read failed: {e}");
+                    return 1;
+                }
+            }
+        };
+        let index = match index {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = writeln!(err, "catalog parse failed: {e}");
+                return 1;
+            }
+        };
+        let summary = match index.verify(None) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "catalog verify failed: {e}");
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "OK schema={} revision={} entries={} digest={}",
+            index.schema, index.revision, summary.entries, summary.digest
+        );
+        return 0;
+    }
+
+    let mut entries = builtin_open_catalog();
+    if let Ok(index) = builtin_index() {
+        for e in index.entries {
+            if !entries.iter().any(|x| x.id == e.id) {
+                entries.push(CatalogEntry {
+                    id: e.id,
+                    title: e.title,
+                    source: e.source,
+                    category: e.collection,
+                    resolution: format!("{}x{}", e.width, e.height),
+                    license: e.license,
+                    attribution: e.attribution,
+                    url: e.master_url,
+                    sha256: e.sha256,
+                    kind: e.kind,
+                });
+            }
+        }
+    }
+    if ca.json {
+        match serde_json::to_string(&entries) {
+            Ok(json) => {
+                let _ = writeln!(out, "{json}");
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "catalog JSON serialize failed: {e}");
+                1
+            }
+        }
+    } else {
+        let _ = writeln!(out, "{}", format_catalog_table(&entries));
+        0
+    }
+}
+
+fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let root_str = ca
+        .root
+        .clone()
+        .unwrap_or_else(|| env.catalog_cache_dir());
+    let root = Path::new(&root_str);
+    let config = match ca.quota_mib {
+        Some(mib) => CacheConfig::from_quota_mib(root, mib),
+        None => Ok(CacheConfig::default_at(root)),
+    };
+    let config = match config {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "cache config error: {e}");
+            return 1;
+        }
+    };
+    let mut cache = match DiskCache::open(config) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "cache open failed: {e}");
+            return 1;
+        }
+    };
+    match ca.action {
+        CacheAction::Status => {
+            let _ = writeln!(out, "{}", format_status(&cache.status()));
+            0
+        }
+        CacheAction::Gc => match cache.gc(unix_now()) {
+            Ok(report) => {
+                let _ = writeln!(
+                    out,
+                    "gc removed_entries={} removed_objects={} removed_parts={} freed_bytes={} total_mib={:.2} quota_mib={:.2} pinned={}",
+                    report.removed_entries,
+                    report.removed_objects,
+                    report.removed_parts,
+                    report.freed_bytes,
+                    report.total_bytes as f64 / (1024.0 * 1024.0),
+                    report.quota_bytes as f64 / (1024.0 * 1024.0),
+                    report.pinned
+                );
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "cache gc failed: {e}");
+                1
+            }
+        },
+    }
+}
+
+pub fn import_single_file(
+    target: &str,
+    out_path: Option<&str>,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let low = ascii_lower(target);
+    let filename = Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("import");
+    let stem = Path::new(target)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported");
+
+    if low.ends_with(".hex") || low.ends_with(".gpl") || low.ends_with(".pal") {
+        let bytes = match read_file_capped(target, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "palette read failed: {e}");
+                return 1;
+            }
+        };
+        let pal = match bp_importers::palette::import_palette(&bytes, filename) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(err, "palette import failed: {e}");
+                return 1;
+            }
+        };
+        let hex_list: Vec<String> = pal
+            .colors
+            .iter()
+            .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+            .collect();
+        if let Some(dest) = out_path {
+            let json = serde_json::json!({
+                "name": pal.name,
+                "colors": hex_list,
+            });
+            if let Err(e) = fs::write(dest, json.to_string()) {
+                let _ = writeln!(err, "failed to write palette output {dest}: {e}");
+                return 1;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Imported palette \"{}\" ({} colors): {}",
+            pal.name,
+            pal.colors.len(),
+            hex_list.join(", ")
+        );
+        return 0;
+    }
+
+    let wgsl = if low.ends_with(".fs") {
+        let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "ISF read failed: {e}");
+                return 1;
+            }
+        };
+        match bp_importers::isf::convert_isf_to_wgsl(&src) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "ISF import failed: {e}");
+                return 1;
+            }
+        }
+    } else if low.ends_with(".glsl") || low.ends_with(".frag") || low.ends_with(".shadertoy") {
+        let src = match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "GLSL read failed: {e}");
+                return 1;
+            }
+        };
+        match bp_importers::shadertoy::convert_shadertoy_to_wgsl(&src) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "Shadertoy/GLSL import failed: {e}");
+                return 1;
+            }
+        }
+    } else if low.ends_with(".wgsl") {
+        match read_to_string_capped(target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "WGSL read failed: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let _ = writeln!(
+            err,
+            "unsupported import file type: {target} (expected dir, .fs, .glsl, .wgsl, .hex, .gpl)"
+        );
+        return 1;
+    };
+
+    if let Err(e) = bp_importers::validate::check_wgsl(&wgsl) {
+        let _ = writeln!(err, "WGSL validation failed: {e}");
+        return 1;
+    }
+    if let Err(e) = compile_custom_shader_for_os(stem, &wgsl, env.os_shader_tag(), 1.0) {
+        let _ = writeln!(err, "shader target compile failed: {e}");
+        return 1;
+    }
+
+    let dest = if let Some(p) = out_path {
+        p.to_string()
+    } else {
+        let base = env.imported_shaders_dir();
+        if let Err(e) = fs::create_dir_all(&base) {
+            let _ = writeln!(err, "failed to create imported shaders dir {base}: {e}");
+            return 1;
+        }
+        join_path_style(&base, &format!("{stem}.wgsl"))
+    };
+    if let Some(parent) = Path::new(&dest).parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        let _ = writeln!(err, "failed to create parent dir: {e}");
+        return 1;
+    }
+    if let Err(e) = fs::write(&dest, wgsl.as_bytes()) {
+        let _ = writeln!(err, "failed to write imported WGSL {dest}: {e}");
+        return 1;
+    }
+    let _ = writeln!(out, "Imported shader {target} -> {dest} (naga validated)");
+    0
+}
+
+fn cmd_import(
+    target: &str,
+    out_path: Option<&str>,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let meta = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = writeln!(err, "import path not found: {target}");
+            return 1;
+        }
+    };
+    if meta.is_file() {
+        return import_single_file(target, out_path, env, out, err);
+    }
+    if !meta.is_dir() {
+        let _ = writeln!(err, "import path must be a directory or supported file: {target}");
+        return 1;
+    }
+    let abs_dir = absolutize_fs_path(target);
+    let items = scan_directory(&abs_dir);
+    let cfg_path = env.config_path();
+    let mut cfg = load_config(&cfg_path);
+    let added = !cfg.custom_dirs.iter().any(|d| d == &abs_dir);
+    if added {
+        cfg.custom_dirs.push(abs_dir.clone());
+    }
+    if let Err(e) = save_config(&cfg_path, &cfg) {
+        let _ = writeln!(err, "failed to persist imported directory: {e}");
+        return 1;
+    }
+    let status = if added {
+        "updated"
+    } else {
+        "already contained path"
+    };
+    let _ = writeln!(
+        out,
+        "Imported {} wallpaper(s) from {abs_dir}; custom_dirs {status}.",
+        items.len()
+    );
+    0
+}
+
+fn cmd_scan(dir: &str, env: &AppEnv, out: &mut dyn Write) -> u8 {
+    let mut roots: Vec<String> = Vec::new();
+    if !dir.is_empty() {
+        roots.push(dir.to_string());
+    } else {
+        roots.extend(discover_workshop_roots(env.os_tag, &env.home));
+        let cfg = load_config(&env.config_path());
+        for d in cfg.custom_dirs {
+            if !roots.contains(&d) {
+                roots.push(d);
+            }
+        }
+    }
+    let mut total = 0u64;
+    for r in &roots {
+        for it in scan_directory(r) {
+            let _ = write!(out, "{}\t{}\t{}", it.wallpaper_type.label(), it.title, it.entry_path);
+            if !it.workshop_id.is_empty() {
+                let _ = write!(out, "\t[workshop:{}]", it.workshop_id);
+            }
+            let _ = writeln!(out);
+            total += 1;
+        }
+    }
+    let _ = writeln!(out, "Found {total} wallpaper(s).");
+    0
+}
+
+fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let low = ascii_lower(path);
+    if low.ends_with(".pkg") {
+        let data = match read_file_capped(path, MAX_PKG_FILE_BYTES) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let idx = match parse_pkg_index(&data) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = writeln!(err, "pkg parse failed: {}", e.msg);
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "PKG {}: {} entries (header {} bytes)",
+            idx.magic,
+            idx.entries.len(),
+            idx.header_size
+        );
+        for en in &idx.entries {
+            let _ = writeln!(out, "  {}\t({} bytes @ {})", en.path, en.length, en.abs_offset);
+        }
+        if pkg_index_find(&idx, "scene.json").is_some() {
+            match parse_scene_pkg(&data) {
+                Ok(sc) => {
+                    let _ = writeln!(
+                        out,
+                        "SCENE ortho={}x{} clear=({},{},{}) objects={}",
+                        sc.ortho_w,
+                        sc.ortho_h,
+                        sc.clear_r,
+                        sc.clear_g,
+                        sc.clear_b,
+                        sc.objects.len()
+                    );
+                    for o in &sc.objects {
+                        let _ = writeln!(
+                            out,
+                            "  {}\timage={}\torigin=({},{})\tvisible={}",
+                            o.name, o.image, o.origin_x, o.origin_y, o.visible
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "scene.pkg parse failed: {e}");
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if low.ends_with(".tex") {
+        let data = match read_file_capped(path, MAX_TEX_FILE_BYTES) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let tex = match parse_tex(&data) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "tex parse failed: {}", e.msg);
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "TEX container v{} format={:?} image_format={} size={}x{} tex={}x{} flags={} images={}",
+            tex.container_version,
+            tex.header.format,
+            tex.image_format,
+            tex.header.image_width,
+            tex.header.image_height,
+            tex.header.texture_width,
+            tex.header.texture_height,
+            tex.header.flags,
+            tex.images.len()
+        );
+        return 0;
+    }
+    if low.ends_with("project.json") {
+        let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let meta = match parse_project_json(&txt) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = writeln!(err, "project.json parse failed: {}", e.msg);
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "PROJECT \"{}\" type={} file={} workshop={} props={}",
+            meta.title,
+            meta.wallpaper_type.label(),
+            meta.file,
+            meta.workshop_id,
+            meta.properties.len()
+        );
+        return 0;
+    }
+    if low.ends_with(".bp-scene.json") {
+        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let bundle = match parse_scene_bundle_json(&txt) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "scene bundle parse failed: {e}");
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "SCENE_BUNDLE ortho={}x{} clear=({},{},{}) layers={} parallax={}({:.2})",
+            bundle.ortho_w,
+            bundle.ortho_h,
+            bundle.clear_r,
+            bundle.clear_g,
+            bundle.clear_b,
+            bundle.layers.len(),
+            bundle.parallax_enabled,
+            bundle.parallax_amount
+        );
+        return 0;
+    }
+    if low.ends_with("scene.json") {
+        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "read failed: {e}");
+                return 1;
+            }
+        };
+        let sc = match parse_scene_json(&txt) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "scene.json parse failed: {}", e.msg);
+                return 1;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "SCENE ortho={}x{} clear=({},{},{}) objects={}",
+            sc.ortho_w,
+            sc.ortho_h,
+            sc.clear_r,
+            sc.clear_g,
+            sc.clear_b,
+            sc.objects.len()
+        );
+        for o in &sc.objects {
+            let _ = writeln!(
+                out,
+                "  {}\timage={}\torigin=({},{})\tvisible={}",
+                o.name, o.image, o.origin_x, o.origin_y, o.visible
+            );
+        }
+        return 0;
+    }
+    let pj = join_path_style(path, "project.json");
+    if Path::new(&pj).exists() {
+        let rc = cmd_inspect(&pj, out, err);
+        let sj = join_path_style(path, "scene.json");
+        if Path::new(&sj).exists() {
+            let _ = cmd_inspect(&sj, out, err);
+        } else {
+            let scene_pkg = join_path_style(path, "scene.pkg");
+            if Path::new(&scene_pkg).exists() {
+                let _ = cmd_inspect(&scene_pkg, out, err);
+            }
+        }
+        return rc;
+    }
+    let _ = writeln!(err, "unrecognized Wallpaper Engine file: {path}");
+    1
+}
+
+fn replace_ext_png(rel: &str) -> String {
+    if rel.len() >= 4 && ascii_lower(rel).ends_with(".tex") {
+        format!("{}.png", &rel[..rel.len() - 4])
+    } else {
+        format!("{rel}.png")
+    }
+}
+
+fn cmd_unpack(
+    pkg_path: &str,
+    out_dir: &str,
+    decode_tex: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let data = match read_file_capped(pkg_path, MAX_PKG_FILE_BYTES) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = writeln!(err, "read failed: {e}");
+            return 1;
+        }
+    };
+    let idx = match parse_pkg_index(&data) {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = writeln!(err, "pkg parse failed: {}", e.msg);
+            return 1;
+        }
+    };
+    let count = match extract_pkg(&data, out_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "extract failed: {}", e.msg);
+            return 1;
+        }
+    };
+    let mut decoded_count = 0u64;
+    if decode_tex {
+        for en in &idx.entries {
+            if !ascii_lower(&en.path).ends_with(".tex") {
+                continue;
+            }
+            let start = en.abs_offset as usize;
+            let end = start.saturating_add(en.length as usize);
+            if end > data.len() {
+                continue;
+            }
+            let payload = &data[start..end];
+            let Ok(tf) = parse_tex(payload) else {
+                continue;
+            };
+            let Ok(DecodedTex::Rgba {
+                width,
+                height,
+                pixels,
+            }) = decode_tex_primary(&tf)
+            else {
+                continue;
+            };
+            let Some(img) = image::RgbaImage::from_raw(width, height, pixels) else {
+                continue;
+            };
+            let out_png = join_path_style(out_dir, &replace_ext_png(&en.path));
+            if let Err(e) = img.save(&out_png) {
+                let _ = writeln!(err, "write {out_png} failed: {e}");
+            } else {
+                decoded_count += 1;
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Extracted {count} file(s) to {out_dir} (decoded {decoded_count} .tex -> .png)"
+    );
+    0
+}
+
+fn render_smoke_pixels(
+    sa: &SmokeRenderArgs,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    err: &mut dyn Write,
+) -> u8 {
+    let cfg = sa.fx.to_fx_config();
+    if !fx_is_active(&cfg) && !cfg.split_enabled {
+        let rc = host.save_rgba_png(pixels, width as i32, height as i32, &sa.out_path);
+        if rc != BP_OK {
+            let _ = writeln!(err, "PNG write failed (code {rc})");
+            return 1;
+        }
+        return 0;
+    }
+    let fx_bytes = pack_fx_params_compat_v2(&cfg);
+    let fx_src = generate_fx_shader_for_os(env.is_windows());
+    let rc = host.render_image_fx_png(&RenderImageFxOpts {
+        rgba: pixels,
+        width: width as i32,
+        height: height as i32,
+        fx_src: &fx_src,
+        fx_params: &fx_bytes,
+        time_sec: sa.time_sec,
+        out_png_path: &sa.out_path,
+    });
+    if rc != BP_OK {
+        let _ = writeln!(err, "FX offscreen render failed (code {rc})");
+        return 1;
+    }
+    0
+}
+
+fn cmd_smoke_render(
+    sa: &SmokeRenderArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let low = ascii_lower(&sa.target);
+    let fx_cfg = sa.fx.to_fx_config();
+    let has_fx = fx_is_active(&fx_cfg) || fx_cfg.split_enabled;
+
+    if is_scene_target(&sa.target) {
+        if sa.force_cpu {
+            let doc = match load_scene_from_path(&sa.target) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = writeln!(err, "scene load failed: {e}");
+                    return 1;
+                }
+            };
+            const CPU_SCENE_MAX_PIXELS: u64 = 16_777_216;
+            if sa.width == 0
+                || sa.height == 0
+                || sa.width > 16384
+                || sa.height > 16384
+                || u64::from(sa.width) * u64::from(sa.height) > CPU_SCENE_MAX_PIXELS
+            {
+                let _ = writeln!(
+                    err,
+                    "invalid smoke-render dimensions: {}x{} (max {CPU_SCENE_MAX_PIXELS} pixels)",
+                    sa.width, sa.height
+                );
+                return 1;
+            }
+            let pixels = composite_scene_rgba_at(&doc, sa.width, sa.height, f64::from(sa.time_sec));
+            let rc = render_smoke_pixels(sa, &pixels, sa.width, sa.height, host, env, err);
+            if rc == 0 {
+                let _ = writeln!(
+                    out,
+                    "Rendered scene via CPU FX={} -> {}",
+                    sa.fx.mode, sa.out_path
+                );
+            }
+            return rc;
+        }
+        let scene_path = match prepare_scene_target(&sa.target, env) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(err, "{}: {}", e.code, e.msg);
+                return 1;
+            }
+        };
+        let mut gpu_params = Vec::new();
+        if has_fx {
+            gpu_params.extend_from_slice(&pack_fx_params_compat_v2(&fx_cfg));
+            gpu_params.extend_from_slice(generate_fx_shader_for_os(env.is_windows()).as_bytes());
+        }
+        let rc = host.render_shader_png(
+            &scene_path,
+            &gpu_params,
+            sa.width as i32,
+            sa.height as i32,
+            sa.time_sec,
+            &sa.out_path,
+        );
+        if rc != BP_OK {
+            let _ = writeln!(err, "GPU scene render failed (code {rc})");
+            return 1;
+        }
+        let _ = writeln!(
+            out,
+            "Rendered scene ({}x{} @ t={}s) via GPU FX={} -> {}",
+            sa.width, sa.height, sa.time_sec, sa.fx.mode, sa.out_path
+        );
+        return 0;
+    }
+
+    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        let img_bytes = match read_file_capped(&sa.target, MAX_IMAGE_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "image read failed: {e}");
+                return 1;
+            }
+        };
+        let img = match decode_image_rgba8_bounded(&img_bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = writeln!(err, "image decode failed: {e}");
+                return 1;
+            }
+        };
+        let (w, h) = img.dimensions();
+        let rc = render_smoke_pixels(sa, img.as_raw(), w, h, host, env, err);
+        if rc == 0 {
+            let _ = writeln!(out, "Rendered {} with FX {} -> {}", sa.target, sa.fx.mode, sa.out_path);
+        }
+        return rc;
+    }
+
+    let shader_id = match_builtin_shader_id(&sa.target).unwrap_or(sa.target.as_str());
+    let caps = host.host_caps();
+    if !sa.force_cpu && has_cap(caps, BP_CAP_OFFSCREEN_GPU) {
+        let payload = match compile_library_shader_for_os(shader_id, env.os_shader_tag(), 1.0) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(err, "shader compile failed: {e}");
+                return 1;
+            }
+        };
+        let shader_src = shader_source_for_os(env.os_shader_tag(), &payload);
+        static SMOKE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let base_path = if has_fx {
+            let seq = SMOKE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir()
+                .join(format!("bp_smoke_base_{}_{seq}.png", std::process::id()))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            sa.out_path.clone()
+        };
+        let rc = host.render_shader_png(
+            shader_src,
+            &payload.params_bytes,
+            sa.width as i32,
+            sa.height as i32,
+            sa.time_sec,
+            &base_path,
+        );
+        if rc != BP_OK {
+            let _ = writeln!(err, "GPU offscreen render failed (code {rc})");
+            return 1;
+        }
+        if has_fx {
+            let decoded = image::open(&base_path).map(|i| i.to_rgba8());
+            if let Err(rm_err) = fs::remove_file(&base_path) {
+                let _ = writeln!(err, "warning: temp cleanup failed ({base_path}): {rm_err}");
+            }
+            let img = match decoded {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = writeln!(err, "base render decode failed: {e}");
+                    return 1;
+                }
+            };
+            let (w, h) = img.dimensions();
+            let frc = render_smoke_pixels(sa, img.as_raw(), w, h, host, env, err);
+            if frc != 0 {
+                return 1;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Rendered {shader_id} ({}x{} @ t={}s) via GPU FX={} -> {}",
+            sa.width, sa.height, sa.time_sec, sa.fx.mode, sa.out_path
+        );
+        return 0;
+    }
+
+    let pixels = match render_shader_cpu(shader_id, sa.width, sa.height, sa.time_sec) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "CPU shader render failed: {e}");
+            return 1;
+        }
+    };
+    let rc = render_smoke_pixels(sa, &pixels, sa.width, sa.height, host, env, err);
+    if rc == 0 {
+        let _ = writeln!(
+            out,
+            "Rendered {shader_id} via CPU FX={} -> {}",
+            sa.fx.mode, sa.out_path
+        );
+    }
+    rc
+}
+
+fn cmd_fx_ipc(
+    fa: &FxIpcArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let cfg_path = env.config_path();
+    let mut saved_cfg = load_config(&cfg_path);
+    let fx_cfg = if fa.cmd == "apply" && !fa.fx.any_set {
+        FxConfig::from(&saved_cfg.fx)
+    } else {
+        fa.fx.to_fx_config()
+    };
+    let speed = fa.speed.unwrap_or(saved_cfg.shader_speed);
+    let req = if fa.cmd == "apply" || !fa.target.is_empty() {
+        match prepare_apply_request(
+            1,
+            &fa.target,
+            &saved_cfg.display_id,
+            saved_cfg.scale_mode,
+            saved_cfg.fps_limit,
+            saved_cfg.render_scale,
+            speed,
+            saved_cfg.volume,
+            saved_cfg.muted,
+            saved_cfg.pause_on_fullscreen,
+            saved_cfg.pause_on_battery,
+            Some(&fx_cfg),
+            env,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "{}: {}", e.code, e.msg);
+                return 1;
+            }
+        }
+    } else {
+        let cmd_name = if fa.cmd == "set" {
+            "set_params"
+        } else {
+            "update_params"
+        };
+        let mut r = IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: cmd_name.to_string(),
+            display: saved_cfg.display_id.clone(),
+            scale: saved_cfg.scale_mode.as_str().to_string(),
+            fps: clamp_fps(saved_cfg.fps_limit),
+            render_scale: clamp_render_scale(saved_cfg.render_scale),
+            muted: saved_cfg.muted,
+            volume: saved_cfg.volume,
+            pause_fs: saved_cfg.pause_on_fullscreen,
+            pause_bat: saved_cfg.pause_on_battery,
+            ..IpcRequest::default()
+        };
+        if env.is_windows() {
+            r.fx_hlsl = generate_fx_hlsl();
+        } else {
+            r.fx_msl = generate_fx_msl();
+        }
+        r.packed_fx = pack_fx_params_compat_v2(&fx_cfg);
+        match fx_config_to_json(&fx_cfg) {
+            Ok(j) => r.fx_json = j,
+            Err(e) => {
+                let _ = writeln!(err, "FX JSON encode failed: {e}");
+                return 1;
+            }
+        }
+        if let Some(sp) = fa.speed {
+            r.params_json = format!("{{\"speed\":{sp}}}");
+            if let Some(sid) = match_builtin_shader_id(&saved_cfg.active_id)
+                && let Ok(p) = compile_library_shader_for_os(sid, env.os_shader_tag(), sp)
+            {
+                r.packed_params = p.params_bytes;
+            }
+        }
+        r
+    };
+
+    let exe = host.current_exe_path();
+    let resp = ipc_send_with_autospawn(&fa.socket_path, &exe, &req, host);
+    if !resp.ok {
+        let _ = writeln!(err, "{} failed ({}): {}", fa.cmd, resp.error_code, resp.error_msg);
+        return 1;
+    }
+    if !fa.target.is_empty() {
+        let raw_persisted = if req.mode == "scene" {
+            resolve_project_entry(&fa.target)
+        } else {
+            req.target.clone()
+        };
+        saved_cfg.active_id = absolutize_fs_path(&raw_persisted);
+    }
+    saved_cfg.shader_speed = clamp_shader_speed(speed);
+    if fa.fx.any_set || fa.cmd != "apply" {
+        saved_cfg.fx = PersistedFxConfig::from(&fx_cfg);
+    }
+    if let Err(e) = save_config(&cfg_path, &saved_cfg) {
+        let _ = writeln!(err, "warning: config save failed: {e}");
+    }
+    let _ = writeln!(out, "{} ok: {}", fa.cmd, resp.data_json);
+    0
+}
+
+fn spawn_daemon_restore_worker(
+    socket_path: String,
+    req: IpcRequest,
+    cancel: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let live = bp_host::LiveHost;
+        let status_req = IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "status".to_string(),
+            ..IpcRequest::default()
+        };
+        let Ok(status_json) = encode_ipc_request(&status_req) else {
+            return;
+        };
+        let status_frame = ipc_frame(&status_json);
+        let Ok(apply_json) = encode_ipc_request(&req) else {
+            return;
+        };
+        let apply_frame = ipc_frame(&apply_json);
+
+        for _ in 0..40 {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(reply) = live.ipc_request(&socket_path, &status_frame)
+                && !reply.trim().is_empty()
+            {
+                match live.ipc_request(&socket_path, &apply_frame) {
+                    Err(rc) => {
+                        eprintln!("rastra: daemon autostart restore apply failed (code {rc})");
+                    }
+                    Ok(apply_reply) => {
+                        let parsed = decode_ipc_reply(req.id, Ok(apply_reply));
+                        if !parsed.ok {
+                            eprintln!(
+                                "rastra: daemon autostart restore rejected ({}): {}",
+                                parsed.error_code, parsed.error_msg
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+}
+
+fn cmd_daemon(
+    da: &DaemonArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let caps = host.host_caps();
+    if !has_cap(caps, BP_CAP_IPC_NATIVE) {
+        let _ = writeln!(
+            err,
+            "BP_ERR_UNSUPPORTED: persistent native daemon is not supported on this platform yet"
+        );
+        return 1;
+    }
+    if da.foreground || da.duration_sec > 0 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut restore_handle = None;
+        if !da.no_restore {
+            let cfg_path = env.config_path();
+            if Path::new(&cfg_path).exists() {
+                let cfg = load_config(&cfg_path);
+                match build_restore_request_from_config(&cfg, env) {
+                    Ok(req) => {
+                        restore_handle = Some(spawn_daemon_restore_worker(
+                            da.socket_path.clone(),
+                            req,
+                            Arc::clone(&cancel),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "warning: skipping daemon restore: {e}");
+                    }
+                }
+            }
+        }
+        let rc = host.run_daemon(&da.socket_path, da.duration_sec);
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = restore_handle {
+            let _ = handle.join();
+        }
+        if rc != BP_OK {
+            let _ = writeln!(err, "daemon exited with error code {rc}");
+            return 1;
+        }
+        return 0;
+    }
+
+    let probe = ipc_send_raw(
+        &da.socket_path,
+        &IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "status".to_string(),
+            ..IpcRequest::default()
+        },
+        host,
+    );
+    if probe.ok {
+        let _ = writeln!(out, "Rastra daemon already running.");
+        return 0;
+    }
+    let exe = host.current_exe_path();
+    if da.no_restore {
+        let mut spawn_args: Vec<&str> = vec!["daemon", "--foreground", "--no-restore"];
+        if !da.socket_path.is_empty() {
+            spawn_args.push("--socket");
+            spawn_args.push(&da.socket_path);
+        }
+        if let Err(rc) = host.spawn_detached(&exe, &spawn_args) {
+            let _ = writeln!(err, "failed to launch Rastra daemon with --no-restore (code {rc})");
+            return 1;
+        }
+        let status_req = IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "status".to_string(),
+            ..IpcRequest::default()
+        };
+        for _ in 0..40 {
+            if ipc_send_raw(&da.socket_path, &status_req, host).ok {
+                let _ = writeln!(out, "Started Rastra daemon (--no-restore).");
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = writeln!(err, "daemon spawned with --no-restore did not become ready within 2s");
+        return 1;
+    }
+    let rc = host.spawn_daemon(&exe, &da.socket_path);
+    if rc != BP_OK {
+        let _ = writeln!(err, "failed to launch Rastra daemon (code {rc})");
+        return 1;
+    }
+    let _ = writeln!(out, "Started Rastra daemon.");
+    0
+}
+
+fn cmd_next(
+    na: &NextArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let caps = host.host_caps();
+    if !has_cap(caps, BP_CAP_IPC_NATIVE) {
+        let _ = writeln!(err, "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host");
+        return 1;
+    }
+    let cfg_path = env.config_path();
+    let mut cfg = load_config(&cfg_path);
+    let candidates = collect_next_candidates(&cfg, na.shader_only);
+    let Some(next_target) = pick_next_target(&cfg.active_id, &candidates) else {
+        let _ = writeln!(err, "no wallpapers available to cycle");
+        return 1;
+    };
+    let disp = if !na.display_id.is_empty() {
+        na.display_id.clone()
+    } else {
+        cfg.display_id.clone()
+    };
+    let fx_cfg = FxConfig::from(&cfg.fx);
+    let req = match prepare_apply_request(
+        1,
+        &next_target,
+        &disp,
+        cfg.scale_mode,
+        cfg.fps_limit,
+        cfg.render_scale,
+        cfg.shader_speed,
+        cfg.volume,
+        cfg.muted,
+        cfg.pause_on_fullscreen,
+        cfg.pause_on_battery,
+        Some(&fx_cfg),
+        env,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "{}: {}", e.code, e.msg);
+            return 1;
+        }
+    };
+    let exe = host.current_exe_path();
+    let resp = ipc_send_with_autospawn(&na.socket_path, &exe, &req, host);
+    if !resp.ok {
+        let _ = writeln!(err, "next failed ({}): {}", resp.error_code, resp.error_msg);
+        return 1;
+    }
+    let persisted = if req.mode == "scene" {
+        absolutize_fs_path(&resolve_project_entry(&next_target))
+    } else {
+        absolutize_fs_path(&req.target)
+    };
+    cfg.active_id = persisted.clone();
+    cfg.display_id = req.display.clone();
+    if let Err(e) = save_config(&cfg_path, &cfg) {
+        let _ = writeln!(err, "warning: config save failed: {e}");
+    }
+    let _ = writeln!(out, "Switched to {persisted} on display {}", req.display);
+    0
+}
+
+fn cmd_play_daemon(
+    pa: &PlayArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let caps = host.host_caps();
+    if !has_cap(caps, BP_CAP_IPC_NATIVE) {
+        let _ = writeln!(err, "BP_ERR_UNSUPPORTED: native daemon IPC is not supported on this host");
+        return 1;
+    }
+    let mons = host.list_monitors();
+    let disp = resolve_display_id(&pa.display_id, pa.monitor_idx, &mons);
+    let cfg_path = env.config_path();
+    let prev_cfg = load_config(&cfg_path);
+    let effective_fx = if pa.fx.any_set {
+        pa.fx.to_fx_config()
+    } else {
+        FxConfig::from(&prev_cfg.fx)
+    };
+    let fx_opt = if fx_is_active(&effective_fx) || effective_fx.split_enabled {
+        Some(&effective_fx)
+    } else {
+        None
+    };
+    let req = match prepare_apply_request(
+        1,
+        &pa.target,
+        &disp,
+        pa.scale_mode,
+        pa.fps_limit,
+        pa.render_scale,
+        pa.shader_speed,
+        pa.volume,
+        pa.muted,
+        pa.pause_fs,
+        pa.pause_bat,
+        fx_opt,
+        env,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "{}: {}", e.code, e.msg);
+            return 1;
+        }
+    };
+    let exe = host.current_exe_path();
+    let resp = ipc_send_with_autospawn(&pa.socket_path, &exe, &req, host);
+    if !resp.ok {
+        let _ = writeln!(err, "apply failed ({}): {}", resp.error_code, resp.error_msg);
+        return 1;
+    }
+    let raw_persisted = if req.mode == "scene" {
+        resolve_project_entry(&pa.target)
+    } else {
+        req.target.clone()
+    };
+    let persisted_target = absolutize_fs_path(&raw_persisted);
+    let _ = writeln!(
+        out,
+        "Applied {persisted_target} on display {} (render_scale={})",
+        req.display, req.render_scale
+    );
+    let persisted_fx = PersistedFxConfig::from(&effective_fx);
+    let cfg = WallpaperConfig {
+        active_id: persisted_target,
+        monitor_index: -1,
+        display_id: req.display,
+        scale_mode: scale_mode_from_str(&req.scale),
+        fps_limit: req.fps,
+        render_scale: req.render_scale,
+        shader_speed: pa.shader_speed,
+        volume: req.volume,
+        muted: req.muted,
+        pause_on_fullscreen: req.pause_fs,
+        pause_on_battery: req.pause_bat,
+        custom_dirs: prev_cfg.custom_dirs,
+        theme_id: prev_cfg.theme_id,
+        theme_auto_adapt: prev_cfg.theme_auto_adapt,
+        fx: persisted_fx,
+    };
+    if let Err(e) = save_config(&cfg_path, &cfg) {
+        let _ = writeln!(err, "warning: config save failed: {e}");
+    }
+    0
+}
+
+fn cmd_play(
+    pa: &PlayArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if pa.daemon {
+        return cmd_play_daemon(pa, host, env, out, err);
+    }
+
+    let caps = host.host_caps();
+    let mons = host.list_monitors();
+    let monitor_idx = resolve_monitor_idx(&pa.display_id, pa.monitor_idx, &mons);
+
+    if let Some(shader_id) = match_builtin_shader_id(&pa.target) {
+        let rc = if has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let payload = match compile_library_shader_for_os(
+                shader_id,
+                env.os_shader_tag(),
+                pa.shader_speed,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "shader compile failed: {e}");
+                    return 1;
+                }
+            };
+            let shader_src = shader_source_for_os(env.os_shader_tag(), &payload);
+            host.run_shader(&RunShaderOpts {
+                shader_src,
+                params: &payload.params_bytes,
+                monitor_idx,
+                fps_limit: pa.fps_limit,
+                pause_fs: pa.pause_fs,
+                pause_bat: pa.pause_bat,
+                duration_sec: pa.duration_sec,
+            })
+        } else {
+            BP_ERR_UNSUPPORTED
+        };
+        if rc == BP_ERR_UNSUPPORTED {
+            let pixels = match render_shader_cpu(shader_id, 1280, 720, 1.5) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "CPU shader fallback failed: {e}");
+                    return 1;
+                }
+            };
+            let r2 = host.run_rgba_image(
+                &pixels,
+                1280,
+                720,
+                monitor_idx,
+                pa.scale_mode.to_i32(),
+                pa.duration_sec,
+            );
+            return u8::from(r2 != BP_OK);
+        }
+        return u8::from(rc != BP_OK);
+    }
+
+    let target = resolve_project_entry(&pa.target);
+    let low = ascii_lower(&target);
+
+    if is_scene_target(&target) {
+        let mut daemon_pa = pa.clone();
+        daemon_pa.target = target;
+        daemon_pa.daemon = true;
+        return cmd_play_daemon(&daemon_pa, host, env, out, err);
+    }
+
+    if low.ends_with(".wgsl") {
+        let src = match read_to_string_capped(&target, MAX_JSON_FILE_BYTES) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "read wgsl failed: {e}");
+                return 1;
+            }
+        };
+        if !has_cap(caps, BP_CAP_LIVE_SHADERS) {
+            let _ = writeln!(err, "BP_ERR_UNSUPPORTED: live shaders are not supported on this host");
+            return 1;
+        }
+        let payload =
+            match compile_custom_shader_for_os(&target, &src, env.os_shader_tag(), pa.shader_speed)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "wgsl compile failed: {e}");
+                    return 1;
+                }
+            };
+        let shader_src = shader_source_for_os(env.os_shader_tag(), &payload);
+        let rc = host.run_shader(&RunShaderOpts {
+            shader_src,
+            params: &payload.params_bytes,
+            monitor_idx,
+            fps_limit: pa.fps_limit,
+            pause_fs: pa.pause_fs,
+            pause_bat: pa.pause_bat,
+            duration_sec: pa.duration_sec,
+        });
+        return u8::from(rc != BP_OK);
+    }
+
+    if low.ends_with(".html")
+        || low.ends_with(".htm")
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+    {
+        if let Err(e) = validate_web_target(&target) {
+            let _ = writeln!(err, "BP_ERR_INVALID_ARG: {e}");
+            return 1;
+        }
+        if !has_cap(caps, BP_CAP_WEBVIEW) {
+            let _ = writeln!(err, "BP_ERR_UNSUPPORTED: WebView wallpapers are not supported on this host");
+            return 1;
+        }
+        let rc = host.run_web(&RunWebOpts {
+            url_or_path: &target,
+            props_json: "{}",
+            monitor_idx,
+            pause_fs: pa.pause_fs,
+            pause_bat: pa.pause_bat,
+            duration_sec: pa.duration_sec,
+        });
+        return u8::from(rc != BP_OK);
+    }
+
+    if low.ends_with(".mp4")
+        || low.ends_with(".mov")
+        || low.ends_with(".webm")
+        || low.ends_with(".mkv")
+    {
+        let rc = host.run_video(&RunVideoOpts {
+            path: &target,
+            monitor_idx,
+            scale_mode: pa.scale_mode.to_i32(),
+            volume: pa.volume,
+            muted: pa.muted,
+            pause_fs: pa.pause_fs,
+            pause_bat: pa.pause_bat,
+            duration_sec: pa.duration_sec,
+        });
+        return u8::from(rc != BP_OK);
+    }
+
+    if low.ends_with(".tex") {
+        let data = match read_file_capped(&target, MAX_TEX_FILE_BYTES) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = writeln!(err, "read tex failed: {e}");
+                return 1;
+            }
+        };
+        let tf = match parse_tex(&data) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "tex parse failed: {}", e.msg);
+                return 1;
+            }
+        };
+        match decode_tex_primary(&tf) {
+            Ok(DecodedTex::Rgba {
+                width,
+                height,
+                pixels,
+            }) => {
+                let rc = host.run_rgba_image(
+                    &pixels,
+                    width as i32,
+                    height as i32,
+                    monitor_idx,
+                    pa.scale_mode.to_i32(),
+                    pa.duration_sec,
+                );
+                return u8::from(rc != BP_OK);
+            }
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "tex contains embedded video or encoded image; unpack it first"
+                );
+                return 1;
+            }
+            Err(e) => {
+                let _ = writeln!(err, "tex decode failed: {}", e.msg);
+                return 1;
+            }
+        }
+    }
+
+    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        let img_bytes = match read_file_capped(&target, MAX_IMAGE_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "image read failed: {e}");
+                return 1;
+            }
+        };
+        let img = match decode_image_rgba8_bounded(&img_bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = writeln!(err, "image decode failed: {e}");
+                return 1;
+            }
+        };
+        let (w, h) = img.dimensions();
+        let rc = host.run_rgba_image(
+            img.as_raw(),
+            w as i32,
+            h as i32,
+            monitor_idx,
+            pa.scale_mode.to_i32(),
+            pa.duration_sec,
+        );
+        return u8::from(rc != BP_OK);
+    }
+
+    let _ = writeln!(err, "unsupported wallpaper target: {target}");
+    1
+}
+
+fn cmd_stop(
+    sa: &StopArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if sa.force {
+        let lock_path = daemon_lock_path_for(env.os_tag, &env.home, &env.appdata);
+        let (code, msg) = force_stop_from_lock(&lock_path, host);
+        if code == 0 {
+            let _ = writeln!(out, "{msg}");
+        } else {
+            let _ = writeln!(err, "{msg}");
+        }
+        return code;
+    }
+    let resp = ipc_send_raw(
+        &sa.socket_path,
+        &IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "stop".to_string(),
+            ..IpcRequest::default()
+        },
+        host,
+    );
+    if resp.ok {
+        let _ = writeln!(out, "Stopped Rastra daemon.");
+        return 0;
+    }
+    if resp.error_code == "BP_ERR_IPC_DISCONNECT" {
+        let _ = writeln!(out, "No running Rastra daemon reachable over IPC.");
+        return 0;
+    }
+    let _ = writeln!(err, "stop failed ({}): {}", resp.error_code, resp.error_msg);
+    1
+}
+
+fn cmd_status(
+    socket_path: &str,
+    host: &dyn WallpaperHost,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let resp = ipc_send_raw(
+        socket_path,
+        &IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "status".to_string(),
+            ..IpcRequest::default()
+        },
+        host,
+    );
+    if !resp.ok {
+        let _ = writeln!(err, "status failed ({}): {}", resp.error_code, resp.error_msg);
+        return 1;
+    }
+    let _ = writeln!(out, "{}", resp.data_json);
+    0
+}
+
+fn cmd_metrics(
+    socket_path: &str,
+    host: &dyn WallpaperHost,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let resp = ipc_send_raw(
+        socket_path,
+        &IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "metrics".to_string(),
+            ..IpcRequest::default()
+        },
+        host,
+    );
+    if !resp.ok {
+        let _ = writeln!(err, "metrics failed ({}): {}", resp.error_code, resp.error_msg);
+        return 1;
+    }
+    let _ = writeln!(out, "{}", resp.data_json);
+    0
+}
+
+fn cmd_pause(
+    paused: bool,
+    socket_path: &str,
+    host: &dyn WallpaperHost,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let resp = ipc_send_raw(
+        socket_path,
+        &IpcRequest {
+            v: 1,
+            id: 1,
+            cmd: "pause".to_string(),
+            paused,
+            ..IpcRequest::default()
+        },
+        host,
+    );
+    if !resp.ok {
+        let _ = writeln!(err, "pause failed ({}): {}", resp.error_code, resp.error_msg);
+        return 1;
+    }
+    let _ = writeln!(out, "Daemon {}.", if paused { "paused" } else { "resumed" });
+    0
+}
+
+fn macos_launchctl_bootout_best_effort(plist_path: &str) {
+    let Ok(id_out) = Command::new("/usr/bin/id").arg("-u").output() else {
+        return;
+    };
+    if !id_out.status.success() {
+        return;
+    }
+    let uid = String::from_utf8_lossy(&id_out.stdout).trim().to_string();
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{uid}"), plist_path])
+        .output();
+}
+
+fn run_win_reg(system_root: &str, args: &[String]) -> Option<std::process::Output> {
+    let reg_exe = win_resolve_reg_exe(system_root)?;
+    Command::new(reg_exe).args(args).output().ok()
+}
+
+fn cmd_autostart(
+    action: AutostartAction,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if env.os_tag == 1 {
+        if !macos_validate_home_dir(&env.home) {
+            let _ = writeln!(err, "autostart failed: HOME environment variable is missing or invalid");
+            return 1;
+        }
+        let plist_path = macos_launch_agent_path(&env.home);
+        match action {
+            AutostartAction::Enable => {
+                let exe = host.current_exe_path();
+                if !autostart_validate_exe_path(&exe) {
+                    let _ = writeln!(
+                        err,
+                        "autostart failed: could not resolve valid absolute Rastra executable path"
+                    );
+                    return 1;
+                }
+                match macos_autostart_enable_at(&plist_path, &exe) {
+                    Ok(st) => {
+                        let _ = writeln!(out, "Autostart enabled: {} ({})", st.target, st.detail);
+                        return 0;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "autostart enable failed ({}): {}", e.code, e.msg);
+                        return 1;
+                    }
+                }
+            }
+            AutostartAction::Disable => {
+                macos_launchctl_bootout_best_effort(&plist_path);
+                match macos_autostart_disable_at(&plist_path) {
+                    Ok(st) => {
+                        let _ = writeln!(out, "Autostart disabled: {} ({})", st.target, st.detail);
+                        return 0;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "autostart disable failed ({}): {}", e.code, e.msg);
+                        return 1;
+                    }
+                }
+            }
+            AutostartAction::Status => {
+                let st = macos_autostart_status_at(&plist_path);
+                let word = if st.enabled { "enabled" } else { "disabled" };
+                let _ = writeln!(out, "Autostart {word}: {} ({})", st.target, st.detail);
+                return 0;
+            }
+        }
+    }
+
+    if env.os_tag == 2 {
+        match action {
+            AutostartAction::Enable => {
+                let exe = host.current_exe_path();
+                let args = match win_reg_add_args(&exe) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = writeln!(err, "autostart enable failed ({}): {}", e.code, e.msg);
+                        return 1;
+                    }
+                };
+                let Some(res) = run_win_reg(&env.system_root, &args) else {
+                    let _ = writeln!(
+                        err,
+                        "autostart enable failed: could not execute %SystemRoot%\\System32\\reg.exe"
+                    );
+                    return 1;
+                };
+                if res.status.success() {
+                    let _ = writeln!(
+                        out,
+                        "Autostart enabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
+                    );
+                    return 0;
+                }
+                let _ = writeln!(
+                    err,
+                    "autostart enable failed via reg.exe: {}",
+                    String::from_utf8_lossy(&res.stderr).trim()
+                );
+                return 1;
+            }
+            AutostartAction::Disable => {
+                let Some(res) = run_win_reg(&env.system_root, &win_reg_delete_args()) else {
+                    let _ = writeln!(
+                        err,
+                        "autostart disable failed: could not execute %SystemRoot%\\System32\\reg.exe"
+                    );
+                    return 1;
+                };
+                if res.status.success() {
+                    let _ = writeln!(
+                        out,
+                        "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
+                    );
+                    return 0;
+                }
+                let parent_q = run_win_reg(&env.system_root, &win_reg_query_run_key_args());
+                let val_q = run_win_reg(&env.system_root, &win_reg_query_args());
+                if parent_q.is_some_and(|p| p.status.success())
+                    && val_q.is_some_and(|v| !v.status.success())
+                {
+                    let _ = writeln!(
+                        out,
+                        "Autostart already disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
+                    );
+                    return 0;
+                }
+                let _ = writeln!(
+                    err,
+                    "autostart disable failed via reg.exe: {}",
+                    String::from_utf8_lossy(&res.stderr).trim()
+                );
+                return 1;
+            }
+            AutostartAction::Status => {
+                let Some(res) = run_win_reg(&env.system_root, &win_reg_query_args()) else {
+                    let _ = writeln!(
+                        err,
+                        "autostart status failed: could not execute %SystemRoot%\\System32\\reg.exe"
+                    );
+                    return 1;
+                };
+                if res.status.success() {
+                    let stdout_s = String::from_utf8_lossy(&res.stdout);
+                    if let Some(val) = win_parse_run_query_output(&stdout_s, WINDOWS_RUN_VALUE_NAME)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "Autostart enabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME} -> {val}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
+                        );
+                    }
+                    return 0;
+                }
+                if run_win_reg(&env.system_root, &win_reg_query_run_key_args())
+                    .is_some_and(|p| p.status.success())
+                {
+                    let _ = writeln!(
+                        out,
+                        "Autostart disabled: {WINDOWS_RUN_REG_KEY}\\{WINDOWS_RUN_VALUE_NAME}"
+                    );
+                    return 0;
+                }
+                let _ = writeln!(
+                    err,
+                    "autostart status failed via reg.exe: {}",
+                    String::from_utf8_lossy(&res.stderr).trim()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let _ = writeln!(err, "BP_ERR_UNSUPPORTED: autostart is supported on macOS and Windows 11");
+    1
+}
+
+/// Dispatch parsed CLI arguments against `host` and `env`.
+pub fn dispatch_cli(
+    args: &[String],
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    match parse_cli(args) {
+        CliCmd::Gui(ga) => crate::gui::run_gui(&ga, host, env, out, err),
+        CliCmd::Version => {
+            let _ = writeln!(out, "rastra {} (Rust + naga + clay.h)", bp_core::VERSION);
+            0
+        }
+        CliCmd::Help => {
+            print_help(out);
+            0
+        }
+        CliCmd::Doctor => cmd_doctor(host, out),
+        CliCmd::Shaders => cmd_shaders(out),
+        CliCmd::Monitors => cmd_monitors(host, out),
+        CliCmd::Scan { dir } => cmd_scan(&dir, env, out),
+        CliCmd::Catalog(ca) => cmd_catalog(&ca, out, err),
+        CliCmd::Cache(ca) => cmd_cache(&ca, env, out, err),
+        CliCmd::Import { target, out_path } => {
+            cmd_import(&target, out_path.as_deref(), env, out, err)
+        }
+        CliCmd::Inspect { path } => cmd_inspect(&path, out, err),
+        CliCmd::Unpack {
+            pkg_path,
+            out_dir,
+            decode_tex,
+        } => cmd_unpack(&pkg_path, &out_dir, decode_tex, out, err),
+        CliCmd::Daemon(da) => cmd_daemon(&da, host, env, out, err),
+        CliCmd::Next(na) => cmd_next(&na, host, env, out, err),
+        CliCmd::Play(pa) => cmd_play(&pa, host, env, out, err),
+        CliCmd::Stop(sa) => cmd_stop(&sa, host, env, out, err),
+        CliCmd::Status { socket_path } => cmd_status(&socket_path, host, out, err),
+        CliCmd::Metrics { socket_path } => cmd_metrics(&socket_path, host, out, err),
+        CliCmd::Pause {
+            paused,
+            socket_path,
+        } => cmd_pause(paused, &socket_path, host, out, err),
+        CliCmd::Autostart(action) => cmd_autostart(action, host, env, out, err),
+        CliCmd::SmokeRender(sa) => cmd_smoke_render(&sa, host, env, out, err),
+        CliCmd::FxIpc(fa) => cmd_fx_ipc(&fa, host, env, out, err),
+        CliCmd::Error(msg) => {
+            let _ = writeln!(err, "{msg}");
+            2
+        }
+    }
+}

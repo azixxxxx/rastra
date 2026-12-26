@@ -33,7 +33,7 @@ Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
   - `core/scene.blood` parses loose `scene.json` / `.bp-scene.json` bundles and `.pkg` archives directly via `parse_pkg_index` + `pkg_index_read`.
   - Pre-decode caps enforced in `core/` and natively on both macOS (`CGImageSourceCopyPropertiesAtIndex`) and Windows (WIC `GetSize`): `SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative, `SCENE_MAX_DIM = 16384`.
   - Shared parallax + normal/additive blend math runs identically across CPU (`composite_scene_rgba_at`), Metal (`bp_mac_scene.m`), and D3D11 (`bp_win_scene.c`) with live FX chaining.
-- **Workshop discovery**: `parse_steam_library_folders_vdf` reads all Steam library `path` values with Windows unescaping and deduplication; CLI and GUI use `discover_workshop_roots` plus `cfg.custom_dirs` (`bloodpaper import <dir>`).
+- **Workshop discovery**: `parse_steam_library_folders_vdf` reads all Steam library `path` values with Windows unescaping and deduplication; CLI and GUI use `discover_workshop_roots` plus `cfg.custom_dirs` (`rastra import <dir>`).
 - **Container caveat**: `.webm` and `.mkv` are forwarded to `AVFoundation` on macOS, which generally does not support them natively; use `.mp4`/`.mov` (H.264/HEVC) for cross-platform looping video.
 - **Scope boundary**: `SceneScript`/QuickJS and proprietary 3D particle systems are out of scope for `v1.0`.
 

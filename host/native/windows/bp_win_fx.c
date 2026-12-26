@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <math.h>
 #include <objbase.h>
 #include <stdio.h>
@@ -33,7 +33,7 @@ static uint64_t bp_fx_hash(const char *src, size_t len) {
     return h ^ len;
 }
 
-static BpErr bp_fx_hr(HRESULT hr) {
+BpErr bp_fx_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return BP_ERR_DEVICE_LOST;
     if (hr == E_INVALIDARG) return BP_ERR_INVALID_ARG;
@@ -195,7 +195,7 @@ BpErr bp_win_fx_draw(BpWinDisplay *d, ID3D11ShaderResourceView *input, float tim
     return bp_fx_bind_pass(d, d->fx, d->fx->vs, d->fx->fs, d->rtv, input, time_sec);
 }
 
-static HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
+HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT; D3D_FEATURE_LEVEL level;
     const char *force_warp = getenv("BP_FX_FORCE_WARP");
@@ -205,7 +205,7 @@ static HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
     return hr;
 }
 
-static BpErr bp_win_write_png_atomic(const uint8_t *rgba, int32_t width, int32_t height, const char *out_png_path) {
+BpErr bp_win_write_png_atomic(const uint8_t *rgba, int32_t width, int32_t height, const char *out_png_path) {
     size_t row = (size_t)width * 4u, bytes = row * (size_t)height;
     HRESULT ci = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool uninit = SUCCEEDED(ci);

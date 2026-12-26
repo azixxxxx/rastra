@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *bp_json_value(const char *json, const char *key) {
+const char *bp_json_value(const char *json, const char *key) {
     size_t key_len = strlen(key);
     int depth = 0;
     bool expect_key = false;
@@ -43,7 +43,7 @@ static const char *bp_json_value(const char *json, const char *key) {
     return NULL;
 }
 
-static bool bp_json_string(const char *json, const char *key, char *out, size_t cap) {
+bool bp_json_string(const char *json, const char *key, char *out, size_t cap) {
     const char *p = bp_json_value(json, key);
     if (!p) return false;
     while (isspace((unsigned char)*p)) p++;
@@ -84,7 +84,7 @@ static bool bp_json_string(const char *json, const char *key, char *out, size_t 
     return *p == '"';
 }
 
-static char *bp_json_raw_object(const char *json, const char *key, size_t *out_len) {
+char *bp_json_raw_object(const char *json, const char *key, size_t *out_len) {
     *out_len = 0;
     const char *p = bp_json_value(json, key);
     if (!p) return NULL;
@@ -114,7 +114,7 @@ static bool bp_json_delim(char c) {
     return c == '\0' || c == ',' || c == '}' || isspace((unsigned char)c);
 }
 
-static bool bp_json_bool(const char *json, const char *key, bool *out) {
+bool bp_json_bool(const char *json, const char *key, bool *out) {
     const char *p = bp_json_value(json, key);
     if (!p) return false;
     while (isspace((unsigned char)*p)) p++;
@@ -123,17 +123,17 @@ static bool bp_json_bool(const char *json, const char *key, bool *out) {
     return false;
 }
 
-static int64_t bp_json_int(const char *json, const char *key, int64_t fallback) {
+int64_t bp_json_int(const char *json, const char *key, int64_t fallback) {
     const char *p = bp_json_value(json, key);
     return p ? strtoll(p, NULL, 10) : fallback;
 }
 
-static float bp_json_float(const char *json, const char *key, float fallback) {
+float bp_json_float(const char *json, const char *key, float fallback) {
     const char *p = bp_json_value(json, key);
     return p ? (float)strtod(p, NULL) : fallback;
 }
 
-static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out_len, bool *found, bool *invalid) {
+uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out_len, bool *found, bool *invalid) {
     *out_len = 0; *found = false; *invalid = false;
     const char *p = bp_json_value(json, key);
     if (!p) return NULL;
@@ -170,7 +170,7 @@ static uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out
     return bytes;
 }
 
-static uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bool *invalid) {
+uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bool *invalid) {
     return bp_json_bytes_key(json, "packed_params", out_len, found, invalid);
 }
 
@@ -222,7 +222,7 @@ static float bp_fx_parse_palette(const char *json, float fallback) {
     return f ? bp_fx_clampf(v, 0.0f, 4.0f, fallback) : fallback;
 }
 
-static uint8_t *bp_json_fx(const char *json, const uint8_t *base, size_t base_len, size_t *out_len, bool *found, bool *invalid) {
+uint8_t *bp_json_fx(const char *json, const uint8_t *base, size_t base_len, size_t *out_len, bool *found, bool *invalid) {
     *out_len = 0; *found = false; *invalid = false;
     const char *obj = bp_json_value(json, "fx");
     if (!obj) return NULL;
@@ -278,11 +278,72 @@ static uint8_t *bp_json_fx(const char *json, const uint8_t *base, size_t base_le
     memcpy(bytes, vals, 64); *out_len = 64; *found = true; return bytes;
 }
 
-static bool bp_json_scale(const char *json, int32_t *out) {
+bool bp_json_scale(const char *json, int32_t *out) {
     char scale[16];
     if (!bp_json_string(json, "scale", scale, sizeof(scale))) return false;
     if (!_stricmp(scale, "fit")) *out = BP_SCALE_FIT;
     else if (!_stricmp(scale, "stretch")) *out = BP_SCALE_STRETCH;
     else *out = BP_SCALE_FILL;
     return true;
+}
+
+static const char *bp_win_tr_name(uint32_t kind) {
+    return kind == BP_TRANSITION_DEW ? "dew" : kind == BP_TRANSITION_WIPE ? "wipe" :
+        kind == BP_TRANSITION_BAYER ? "bayer" : "none";
+}
+
+void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap) {
+    bool paused = daemon->manual_paused ||
+        (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
+        (daemon->pause_fs && bp_host_is_fullscreen_active());
+    for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
+    uint64_t now_us = bp_win_now_us();
+    uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
+    BpWinMonitorList mons; bp_win_collect_monitors(&mons);
+    char esc_disp[256], esc_target[BP_WIN_MAX_PATH * 2];
+    bp_win_json_escape(esc_disp, sizeof(esc_disp), daemon->target_display);
+    bp_win_json_escape(esc_target, sizeof(esc_target), daemon->active_target);
+    int n = snprintf(out, cap,
+        "{\"abi_version\":%u,\"pid\":%lu,\"start_us\":%llu,\"uptime_ms\":%llu,\"mode\":%d,"
+        "\"renderer\":\"%s\",\"target\":\"%s\",\"display\":\"%s\",\"paused\":%s,\"manual_paused\":%s,"
+        "\"fps\":%d,\"render_scale\":%.3f,\"monitor_count\":%d,\"tray\":%s,\"tray_enabled\":%s,"
+        "\"transition\":\"%s\",\"transition_kind\":%u,\"transition_ms\":%u,\"pause_flywheel_ms\":%u,"
+        "\"reduced_motion\":%s,\"monitors\":[",
+        BP_HOST_ABI_VERSION, GetCurrentProcessId(),
+        (unsigned long long)bp_win_process_start_us(GetCurrentProcess()), (unsigned long long)up_ms,
+        daemon->mode, bp_win_mode_name(daemon->mode), esc_target, esc_disp,
+        paused ? "true" : "false", daemon->manual_paused ? "true" : "false",
+        daemon->fps_limit, daemon->render_scale, mons.count,
+        daemon->tray_enabled ? "true" : "false", daemon->tray_enabled ? "true" : "false",
+        bp_win_tr_name(daemon->transition.kind), daemon->transition.kind,
+        daemon->transition.duration_ms, daemon->transition.flywheel_ms,
+        bp_host_prefers_reduced_motion() ? "true" : "false");
+    size_t used = (n > 0 && (size_t)n < cap) ? (size_t)n : (cap ? cap - 1u : 0u);
+    for (int i = 0; i < mons.count && used + 128u < cap; i++) {
+        char en[256], ed[256];
+        bp_win_json_escape(en, sizeof(en), mons.items[i].name);
+        bp_win_json_escape(ed, sizeof(ed), mons.items[i].display_id);
+        int m = snprintf(out + used, cap - used, "%s{\"index\":%d,\"width\":%d,\"height\":%d,\"name\":\"%s\",\"display_id\":\"%s\"}",
+            i ? "," : "", mons.items[i].index, mons.items[i].width, mons.items[i].height, en, ed);
+        if (m > 0 && used + (size_t)m < cap) used += (size_t)m;
+    }
+    if (used + 3u < cap) { out[used++] = ']'; out[used++] = '}'; out[used] = '\0'; }
+}
+
+void bp_win_format_metrics_json(BpWinDaemon *daemon, char *out, size_t cap) {
+    PROCESS_MEMORY_COUNTERS pmc = { .cb = sizeof(pmc) };
+    GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
+    uint64_t now_us = bp_win_now_us();
+    uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
+    uint64_t avg_us = daemon->frames ? daemon->render_us / daemon->frames : 0ULL;
+    bool paused = daemon->manual_paused ||
+        (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
+        (daemon->pause_fs && bp_host_is_fullscreen_active());
+    snprintf(out, cap,
+        "{\"uptime_ms\":%llu,\"frame_count\":%llu,\"gpu_frame_us\":%llu,\"frames\":%llu,\"render_us\":%llu,"
+        "\"active_displays\":%d,\"paused\":%s,\"rss_bytes\":%llu,\"last_switch_ms\":%u}",
+        (unsigned long long)up_ms, (unsigned long long)daemon->frames, (unsigned long long)avg_us,
+        (unsigned long long)daemon->frames, (unsigned long long)daemon->render_us,
+        daemon->display_count, paused ? "true" : "false",
+        (unsigned long long)pmc.WorkingSetSize, daemon->last_switch_ms);
 }

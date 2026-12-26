@@ -182,24 +182,24 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     BpWinWeb *w = (BpWinWeb *)arg;
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) { w->failed = true; SetEvent(w->init_done); bp_web_unref(w); return 1; }
     BpWebHandler *eh = NULL, *ch = NULL;
-    WNDCLASSEXW wc = { .cbSize = sizeof(wc), .hInstance = GetModuleHandleW(NULL), .lpfnWndProc = DefWindowProcW, .lpszClassName = L"BloodpaperWebHost" };
+    WNDCLASSEXW wc = { .cbSize = sizeof(wc), .hInstance = GetModuleHandleW(NULL), .lpfnWndProc = DefWindowProcW, .lpszClassName = L"RastraWebHost" };
     RegisterClassExW(&wc);
     int ww = w->init_w > 0 ? w->init_w : 640, wh = w->init_h > 0 ? w->init_h : 360;
     HWND parent = w->parent_hwnd;
     if (!parent) {
-        parent = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Bloodpaper Web Host",
+        parent = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Rastra Web Host",
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, ww, wh, NULL, NULL, wc.hInstance, NULL);
         w->host_hwnd = parent; if (parent) ShowWindow(parent, SW_SHOWNOACTIVATE);
     }
-    w->hwnd = CreateWindowExW(0, wc.lpszClassName, L"Bloodpaper Web",
+    w->hwnd = CreateWindowExW(0, wc.lpszClassName, L"Rastra Web",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, ww, wh, parent, NULL, wc.hInstance, NULL);
     wchar_t dll[BP_WIN_MAX_PATH], runtime[BP_WIN_MAX_PATH], data[BP_WIN_MAX_PATH];
     if (w->hwnd && bp_web_locate(dll, BP_WIN_MAX_PATH, runtime, BP_WIN_MAX_PATH))
         w->module = bp_web_load_module(dll, runtime, &w->create_loader, &w->create_internal);
     DWORD dn = GetEnvironmentVariableW(L"LOCALAPPDATA", data, BP_WIN_MAX_PATH - 48u);
     if (w->module && dn && dn < BP_WIN_MAX_PATH - 48u) {
-        swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Bloodpaper"); CreateDirectoryW(data, NULL);
-        swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Bloodpaper\\WebView2"); CreateDirectoryW(data, NULL);
+        swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Rastra"); CreateDirectoryW(data, NULL);
+        swprintf(data + dn, BP_WIN_MAX_PATH - dn, L"\\Rastra\\WebView2"); CreateDirectoryW(data, NULL);
         eh = bp_web_handler_new(&g_env_done, w, &bp_web_iid_env_done);
         HRESULT ehr = eh ? (w->create_loader ? w->create_loader(NULL, data, NULL, eh)
             : (w->create_internal ? w->create_internal(false, 0, data, NULL, eh) : E_FAIL)) : E_OUTOFMEMORY;
@@ -243,8 +243,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
             if (msg.wParam == BP_WEB_UPDATE) {
                 wchar_t *js = bp_web_build_props_js((const char *)msg.lParam); free((void *)msg.lParam);
                 if (js) { core->ExecuteScript(w->core, js, NULL); free(js); }
-            } else if (msg.wParam == 2) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=true;window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(true);})();", NULL);
-            else if (msg.wParam == 3) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=false;window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(false);})();", NULL);
+            } else if (msg.wParam == 2) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=true;window.__RASTRA_PAUSED__=true;window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(true);})();", NULL);
+            else if (msg.wParam == 3) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=false;window.__RASTRA_PAUSED__=false;window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(false);})();", NULL);
         } else { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     if (w->core) {
@@ -295,10 +295,10 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     w->display = d; w->local = local; w->w_refs = 2;
     w->init_w = d->monitor.width; w->init_h = d->monitor.height; w->parent_hwnd = d->hwnd;
     if (local) {
-        wcscpy(w->root, root_final);
+        wcscpy_s(w->root, BP_WIN_MAX_PATH, root_final);
         if (!bp_web_encode_file_uri(full, d->web_url, sizeof(d->web_url))) { free(w); return BP_ERR_INVALID_ARG; }
     } else {
-        wcscpy(w->init_scheme, sch); wcscpy(w->init_host, host); w->init_port = port;
+        wcscpy_s(w->init_scheme, 12, sch); wcscpy_s(w->init_host, 256, host); w->init_port = port;
         bp_win_copy_cstr(d->web_url, sizeof(d->web_url), url);
     }
     bp_win_copy_cstr(w->init_url, sizeof(w->init_url), d->web_url);

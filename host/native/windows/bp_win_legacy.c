@@ -1,5 +1,4 @@
 #include "bp_win_internal.h"
-#include "bp_win_web.c"
 
 #include <stdio.h>
 #include <string.h>
@@ -49,7 +48,8 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
                 (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
             if (display->media) bp_win_media_set_paused(display->media, paused);
         }
-        uint64_t interval = fps_limit > 0 ? 1000000ULL / (uint64_t)fps_limit : 0;
+        int32_t clamped_fps = fps_limit <= 0 ? 60 : (fps_limit < 15 ? 15 : (fps_limit > 120 ? 120 : fps_limit));
+        uint64_t interval = 1000000ULL / (uint64_t)clamped_fps;
         if (paused || (interval && now - last < interval)) continue;
         last = now;
         BpErr err = BP_OK;
@@ -74,12 +74,11 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
     DPI_AWARENESS_CONTEXT prev_dpi = NULL;
     BpErr err = bp_win_direct_display(monitor_idx, 1.0f, scale_mode, &display, &com_init, &prev_dpi);
     if (err != BP_OK) return err;
-    MFStartup(MF_VERSION, MFSTARTUP_FULL);
     err = bp_win_media_attach(&display, path, scale_mode, volume, muted != 0, &display.media);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_VIDEO, 0.0f, 60,
         pause_fs != 0, pause_bat != 0, duration_sec);
     bp_win_display_destroy(&display);
-    MFShutdown(); if (com_init) CoUninitialize();
+    if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }

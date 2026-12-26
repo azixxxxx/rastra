@@ -1,5 +1,5 @@
-#ifndef BLOODPAPER_WIN_INTERNAL_H
-#define BLOODPAPER_WIN_INTERNAL_H
+#ifndef RASTRA_WIN_INTERNAL_H
+#define RASTRA_WIN_INTERNAL_H
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfobjects.h>
@@ -101,6 +102,13 @@ typedef struct BpWinSceneRenderer BpWinSceneRenderer;
 typedef struct BpWinWeb BpWinWeb;
 typedef struct BpWinFx BpWinFx;
 typedef struct BpWinIpcServer BpWinIpcServer;
+typedef struct BpWinTransitionState {
+    uint32_t kind;
+    uint32_t duration_ms;
+    uint32_t flywheel_ms;
+    uint64_t started_us;
+    uint64_t paused_us;
+} BpWinTransitionState;
 typedef struct BpWinIpcOp { OVERLAPPED ov; } BpWinIpcOp;
 
 typedef struct BpWinIpcCall {
@@ -109,6 +117,7 @@ typedef struct BpWinIpcCall {
     uint8_t *line;
     size_t line_len;
     uint8_t *response;
+    bool owns_response;
     size_t response_cap;
     size_t response_len;
     BpErr result;
@@ -132,11 +141,16 @@ struct BpWinDisplay {
     IDCompositionTarget *dcomp_target;
     IDCompositionVisual *visual;
     IDXGISwapChain1 *swapchain;
+    HANDLE frame_latency_waiter;
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     ID3D11RenderTargetView *rtv;
     ID3D11RasterizerState *rasterizer;
     ID3D11Texture2D *image;
+    ID3D11Texture2D *transition_snapshot;
+    bool transition_capture;
+    float transition_progress;
+    uint32_t transition_kind;
     ID3D11ShaderResourceView *image_srv;
     ID3D11SamplerState *sampler;
     ID3D11Texture2D *fx_rt_tex;
@@ -150,6 +164,7 @@ struct BpWinDisplay {
     bool paused;
     bool device_lost;
     bool image_dirty;
+    bool animated;
     BpWinShaderRenderer *shader;
     BpWinMediaRenderer *media;
     BpWinSceneRenderer *scene;
@@ -180,11 +195,17 @@ struct BpWinDaemon {
     bool pause_fs;
     bool pause_bat;
     bool manual_paused;
+    bool tray_enabled;
     bool stopping;
     bool need_reattach;
     bool need_sync;
     bool need_policy;
     HWND supervisor;
+    WNDPROC supervisor_proc;
+    HANDLE power_notify;
+    HANDLE frame_timer;
+    HWINEVENTHOOK foreground_hook;
+    BpWinTransitionState transition;
     HANDLE mutex;
     HANDLE wake_event;
     BpWinIpcServer *ipc;
@@ -204,8 +225,23 @@ struct BpWinIpcServer {
     HANDLE thread;
     HANDLE stop_event;
     HANDLE ready_event;
+    uint8_t *request;
+    uint8_t *response;
     bool running;
 };
+
+// Persistent shared graphics device, preview ring, tray, transition and HTTP.
+HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **context, bool video);
+void bp_win_shared_device_release(void);
+void bp_win_device_trim(void);
+void bp_win_display_set_animated(BpWinDisplay *display, bool animated);
+void bp_win_transition_begin(BpWinDaemon *daemon);
+BpErr bp_win_transition_draw(BpWinDisplay *display);
+bool bp_win_transition_ready(BpWinDaemon *daemon);
+void bp_win_transition_defaults(BpWinDaemon *daemon);
+BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled);
+bool bp_win_tray_should_enable(void);
+void bp_win_tray_destroy(BpWinDaemon *daemon);
 
 // Shared utilities and query APIs.
 BpErr bp_win_err_to_bp(DWORD err);
@@ -245,6 +281,8 @@ void bp_win_shader_set_paused(BpWinShaderRenderer *renderer, bool paused);
 void bp_win_shader_rebind(BpWinShaderRenderer *renderer, BpWinDisplay *display);
 BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgba_len,
     int32_t width, int32_t height, int32_t scale_mode);
+BpErr bp_win_upload_bc_immutable(BpWinDisplay *display, uint32_t format, const uint8_t *data,
+    size_t len, int32_t width, int32_t height);
 BpErr bp_win_image_draw(BpWinDisplay *display);
 BpErr bp_win_image_draw_time(BpWinDisplay *display, float time_sec);
 void bp_win_image_clear(BpWinDisplay *display);

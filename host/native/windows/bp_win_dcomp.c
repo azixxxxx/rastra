@@ -1,18 +1,22 @@
-#include "bp_win_internal.h"
+#define INITGUID
+#include "bp_win_private.h"
 
 #include <d3d10.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <string.h>
 
 const IID IID_IDCompositionDevice = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
 
 static UINT g_taskbar_created;
-static const wchar_t *BP_SUPERVISOR_CLASS = L"BloodpaperSupervisor";
-static const wchar_t *BP_DISPLAY_CLASS = L"BloodpaperDisplayHost";
+static const wchar_t *BP_SUPERVISOR_CLASS = L"RastraSupervisor";
+static const wchar_t *BP_DISPLAY_CLASS = L"RastraDisplayHost";
 
 static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (daemon && g_taskbar_created && msg == g_taskbar_created) {
+        APPBARDATA bar = { .cbSize = sizeof(bar) };
+        if (!SHAppBarMessage(ABM_GETTASKBARPOS, &bar)) fprintf(stderr, "rastra: taskbar query failed: %lu\n", GetLastError());
         daemon->need_reattach = true;
         SetEvent(daemon->wake_event);
         return 0;
@@ -36,7 +40,7 @@ HWND bp_win_supervisor_create(BpWinDaemon *daemon) {
     WNDCLASSEXW wc = { .cbSize = sizeof(wc), .lpfnWndProc = bp_win_supervisor_proc,
         .hInstance = GetModuleHandleW(NULL), .lpszClassName = BP_SUPERVISOR_CLASS };
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowExW(0, BP_SUPERVISOR_CLASS, L"Bloodpaper", WS_OVERLAPPED,
+    HWND hwnd = CreateWindowExW(0, BP_SUPERVISOR_CLASS, L"Rastra", WS_OVERLAPPED,
         0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
     if (hwnd) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)daemon);
@@ -49,31 +53,12 @@ void bp_win_supervisor_destroy(HWND supervisor) {
     if (supervisor) DestroyWindow(supervisor);
 }
 
-static HRESULT bp_win_create_device(BpWinDisplay *display) {
-    static const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
-    };
-    const D3D_DRIVER_TYPE drivers[] = { D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP };
-    const UINT flags[] = { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT };
-    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = E_FAIL;
-    for (int i = 0; i < 4 && FAILED(hr); i++) {
-        hr = D3D11CreateDevice(NULL, drivers[i / 2], NULL, flags[i % 2], levels,
-            ARRAYSIZE(levels), D3D11_SDK_VERSION, &display->device, &level, &display->context);
-    }
-    if (SUCCEEDED(hr) && display->device) {
-        ID3D10Multithread *mt = NULL;
-        if (SUCCEEDED(ID3D11Device_QueryInterface(display->device, &IID_ID3D10Multithread, (void **)&mt))) {
-            ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
-            ID3D10Multithread_Release(mt);
-        }
-    }
-    return hr;
+static HRESULT bp_win_create_device(BpWinDisplay *display, bool video) {
+    return bp_win_shared_device(&display->device, &display->context, video);
 }
 
 static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
-    HRESULT hr = bp_win_create_device(display);
+    HRESULT hr = bp_win_create_device(display, false);
     if (FAILED(hr)) return hr;
     D3D11_RASTERIZER_DESC raster = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE,
         .DepthClipEnable = TRUE };
@@ -91,9 +76,19 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
                 DXGI_SWAP_CHAIN_DESC1 desc = { .Width = display->width, .Height = display->height,
                     .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
                     .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
-                    .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE };
+                    .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+                    .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT };
                 hr = IDXGIFactory2_CreateSwapChainForComposition(factory,
                     (IUnknown *)display->device, &desc, NULL, &display->swapchain);
+                if (SUCCEEDED(hr)) {
+                    IDXGISwapChain2 *flip = NULL;
+                    hr = IDXGISwapChain1_QueryInterface(display->swapchain, &IID_IDXGISwapChain2, (void **)&flip);
+                    if (SUCCEEDED(hr)) {
+                        display->frame_latency_waiter = IDXGISwapChain2_GetFrameLatencyWaitableObject(flip);
+                        hr = display->frame_latency_waiter ? S_OK : E_FAIL;
+                        IDXGISwapChain2_Release(flip);
+                    }
+                }
                 IDXGIFactory2_Release(factory);
             }
             IDXGIAdapter_Release(adapter);
@@ -126,10 +121,12 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->visual) IDCompositionVisual_Release(display->visual);
     if (display->dcomp_target) IDCompositionTarget_Release(display->dcomp_target);
     if (display->dcomp) IDCompositionDevice_Release(display->dcomp);
+    if (display->frame_latency_waiter) CloseHandle(display->frame_latency_waiter);
+    display->frame_latency_waiter = NULL;
     if (display->swapchain) IDXGISwapChain1_Release(display->swapchain);
     if (display->context) ID3D11DeviceContext_ClearState(display->context);
     if (display->context) ID3D11DeviceContext_Release(display->context);
-    if (display->device) ID3D11Device_Release(display->device);
+    if (display->device) { ID3D11Device_Release(display->device); bp_win_shared_device_release(); }
     display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
     display->image = NULL; display->sampler = NULL; display->visual = NULL;
     display->dcomp_target = NULL; display->dcomp = NULL; display->swapchain = NULL;
@@ -160,7 +157,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     display->rtv = NULL;
     HRESULT hr = IDXGISwapChain_ResizeBuffers(display->swapchain, 0, display->width, display->height,
-        DXGI_FORMAT_UNKNOWN, 0);
+        DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if (FAILED(hr)) {
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) display->device_lost = true;
         return BP_ERR_DEVICE_LOST;
@@ -186,6 +183,9 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
 
 bool bp_win_display_recover(BpWinDisplay *display) {
     if (!display || !display->hwnd || !IsWindow(display->hwnd)) return false;
+    if (display->transition_snapshot) { ID3D11Texture2D_Release(display->transition_snapshot); display->transition_snapshot = NULL; }
+    display->transition_capture = false; display->transition_progress = 0.0f;
+    bp_win_transition_shutdown();
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }
@@ -200,6 +200,10 @@ bool bp_win_display_recover(BpWinDisplay *display) {
 BpErr bp_win_display_present(BpWinDisplay *display) {
     if (!display || !display->swapchain) return BP_ERR_INVALID_ARG;
     if (display->device_lost) return BP_ERR_DEVICE_LOST;
+    BpErr err = bp_win_transition_draw(display);
+    if (err != BP_OK) return err;
+    if (display->frame_latency_waiter && WaitForSingleObject(display->frame_latency_waiter, 100u) == WAIT_FAILED)
+        return BP_ERR_IO;
     HRESULT hr = IDXGISwapChain_Present(display->swapchain, 1, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         display->device_lost = true;
@@ -277,7 +281,7 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
         .hInstance = GetModuleHandleW(NULL), .lpszClassName = BP_DISPLAY_CLASS };
     RegisterClassExW(&wc);
     display->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, BP_DISPLAY_CLASS, L"Bloodpaper", WS_POPUP,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, BP_DISPLAY_CLASS, L"Rastra", WS_POPUP,
         monitor->x, monitor->y, monitor->width, monitor->height, NULL, NULL, wc.hInstance, NULL);
     if (!display->hwnd) return BP_ERR_IO;
     SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, (LONG_PTR)display);
@@ -291,6 +295,12 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
 
 void bp_win_display_destroy(BpWinDisplay *display) {
     if (!display) return;
+    if (display->transition_snapshot) {
+        ID3D11Texture2D_Release(display->transition_snapshot);
+        display->transition_snapshot = NULL;
+        bp_win_transition_shutdown();
+    }
+    display->transition_capture = false; display->transition_progress = 0.0f;
     if (display->shader) { bp_win_shader_destroy(display->shader); display->shader = NULL; }
     if (display->media) { bp_win_media_destroy(display->media); display->media = NULL; }
     if (display->scene) { bp_win_scene_destroy(display->scene); display->scene = NULL; }

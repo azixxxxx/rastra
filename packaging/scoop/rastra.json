@@ -1,0 +1,36 @@
+{
+    "version": "1.0.0",
+    "description": "Live wallpaper engine and real-time GPU Effects Studio for Windows 11 x64, built in Rust with clay.h.",
+    "homepage": "https://github.com/azixxxxx/bloodpaper",
+    "license": {
+        "identifier": "LicenseRef-MITNC-1.0",
+        "url": "https://github.com/azixxxxx/bloodpaper/blob/main/LICENSE"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/azixxxxx/bloodpaper/releases/download/v1.0.0/rastra-1.0.0-windows-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "bin": "rastra.exe"
+        }
+    },
+    "notes": [
+        "Release binaries are unsigned; verify SHA256SUMS.txt before bypassing SmartScreen.",
+        "Licensed under LicenseRef-MITNC-1.0 (source-available, noncommercial)."
+    ],
+    "checkver": {
+        "url": "https://api.github.com/repos/azixxxxx/bloodpaper/releases",
+        "jsonpath": "$[0].tag_name",
+        "regex": "v([\\d.]+(?:-[\\w.]+)?)"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/azixxxxx/bloodpaper/releases/download/v$version/rastra-$version-windows-x64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt",
+            "regex": "$sha256\\s+\\*?$basename$"
+        }
+    }
+}

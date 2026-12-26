@@ -6,8 +6,9 @@
 #include <string.h>
 #include <wchar.h>
 
-#define BP_WIN_MUTEX_NAME L"Local\\BloodpaperDaemon"
+#define BP_WIN_MUTEX_NAME L"Local\\RastraDaemon"
 #define BP_WIN_IO_CHUNK 65536u
+#define BP_WIN_RESPONSE_CAP 65536u
 
 static PSECURITY_DESCRIPTOR bp_win_user_sd(void) {
     HANDLE token = NULL; TOKEN_USER *user = NULL; DWORD need = 0; LPWSTR sid = NULL;
@@ -37,7 +38,7 @@ void bp_win_ipc_call_release(BpWinIpcCall *call) {
     if (InterlockedDecrement(&call->refs) == 0) {
         if (call->done_event) CloseHandle(call->done_event);
         free(call->line);
-        free(call->response);
+        if (call->owns_response) free(call->response);
         free(call);
     }
 }
@@ -64,13 +65,16 @@ static void bp_win_wait_client_close(HANDLE pipe, BpWinIpcOp *op) {
 
 static BpErr bp_win_dispatch_main(BpWinIpcServer *server, const uint8_t *line, size_t line_len,
     uint8_t *response_out, size_t response_cap, size_t *response_len) {
+    (void)response_len;
     BpWinDaemon *daemon = server->daemon;
     BpWinIpcCall *call = (BpWinIpcCall *)calloc(1, sizeof(*call));
     if (!call) return BP_ERR_INTERNAL;
     call->refs = 2;
     call->done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     call->line = (uint8_t *)malloc(line_len + 1u);
-    call->response = (uint8_t *)malloc(response_cap + 1u);
+    call->response = (uint8_t *)malloc(response_cap);
+    call->response_cap = response_cap;
+    call->owns_response = true;
     if (!call->done_event || !call->line || !call->response) {
         call->refs = 1; bp_win_ipc_call_release(call); return BP_ERR_INTERNAL;
     }
@@ -109,11 +113,10 @@ static BpErr bp_win_dispatch_main(BpWinIpcServer *server, const uint8_t *line, s
 }
 
 static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *op) {
-    uint8_t *request = (uint8_t *)malloc(BP_IPC_MAX_FRAME_BYTES + 1u);
-    uint8_t *response = (uint8_t *)malloc(BP_IPC_MAX_FRAME_BYTES + 1u);
+    uint8_t *request = server->request;
+    uint8_t *response = server->response;
     size_t used = 0;
     uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
-    if (!request || !response) { free(request); free(response); return; }
     while (WaitForSingleObject(server->stop_event, 0) == WAIT_TIMEOUT) {
         if (used == BP_IPC_MAX_FRAME_BYTES + 1u) {
             bp_win_send_error(pipe, op, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit");
@@ -140,8 +143,8 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         }
         size_t response_len = 0;
         BpErr handled = bp_win_dispatch_main(server, request, line_len,
-            response, BP_IPC_MAX_FRAME_BYTES, &response_len);
-        if (handled != BP_OK || response_len == 0 || response_len > BP_IPC_MAX_FRAME_BYTES) {
+            response, BP_WIN_RESPONSE_CAP, &response_len);
+        if (handled != BP_OK || response_len == 0 || response_len > BP_WIN_RESPONSE_CAP) {
             bp_win_send_error(pipe, op, handled == BP_OK ? BP_ERR_INTERNAL : handled, "request failed");
         } else {
             (void)bp_win_write_all(pipe, op, NULL, GetTickCount64() + 500u, response, response_len);
@@ -149,7 +152,6 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         bp_win_wait_client_close(pipe, op);
         break;
     }
-    free(request); free(response);
 }
 
 static void bp_win_close_pipe_locked(BpWinIpcServer *server, HANDLE *pipe) {
@@ -202,6 +204,13 @@ static DWORD WINAPI bp_win_ipc_thread(void *arg) {
 BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     if (!server || !daemon) return BP_ERR_INVALID_ARG;
     ZeroMemory(server, sizeof(*server));
+    server->request = (uint8_t *)malloc(BP_IPC_MAX_FRAME_BYTES + 1u);
+    server->response = (uint8_t *)malloc(BP_WIN_RESPONSE_CAP);
+    if (!server->request || !server->response) {
+        free(server->request); free(server->response);
+        server->request = NULL; server->response = NULL;
+        return BP_ERR_INTERNAL;
+    }
     InitializeSRWLock(&server->pipe_lock);
     server->daemon = daemon;
     if (daemon->pipe_path[0] == '\0') {
@@ -278,4 +287,6 @@ void bp_win_ipc_stop(BpWinIpcServer *server) {
     }
     server->pipe = NULL; server->thread = NULL; server->stop_event = NULL;
     server->ready_event = NULL; server->running = false;
+    free(server->request); free(server->response);
+    server->request = NULL; server->response = NULL;
 }

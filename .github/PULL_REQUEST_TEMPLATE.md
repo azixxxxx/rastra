@@ -20,7 +20,7 @@
 - [ ] **G4**: Windows `windows-2025` build + `blood test` + WARP smoke (if `host/native/windows/` touched)
 - [ ] **G5**: Perf budgets checked (if `gate:perf` or release)
 - [ ] **G7**: Visual QA screenshots attached (if GUI or renderer touched)
-- [ ] **Hygiene**: live daemon tests passed `--duration N`; `pgrep -fl bloodpaper` returned empty
+- [ ] **Hygiene**: live daemon tests passed `--duration N`; `pgrep -fl rastra` returned empty
 - [ ] **Docs**: `HANDOFF.md` and matching `docs/wiki/` page updated if ABI/IPC/CLI/budgets changed
 
 ## Verification Output (compact tail)

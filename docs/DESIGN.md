@@ -1,10 +1,10 @@
-# Bloodpaper Design System (`v0.1.4+`)
+# Rastra Design System (`v0.1.4+`)
 
 Status: **Approved** (2026-12-24) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 22H2/24H2+ (`x86_64`, D3D12) | Engine: Blood `v0.0.19` `pkg/ui`
 
 ## 1. Visual Identity & Core Laws
 
-Bloodpaper fuses **Swiss / Bauhaus Architectural Modernism** with **Morning-Dew Grainy Liquid Glass** over a **100% full-bleed floating canvas**.
+Rastra fuses **Swiss / Bauhaus Architectural Modernism** with **Morning-Dew Grainy Liquid Glass** over a **100% full-bleed floating canvas**.
 
 1. **Zero Boxed Sidebars ("Floaty on Canvas")**: Never dock fixed left navigation sidebars, right square inspector columns, or opaque full-width top/bottom app bars. The live wallpaper canvas (or full-bleed masonry artwork wall) fills the entire `1280x760` (min `1120x680`) window edge-to-edge. All UI elements float as modular translucent glass blades, slabs, or unboxed hairline lists.
 2. **Strict `0px` Architectural Geometry (`CornerShape.Sharp`)**: Zero pills, zero capsules, zero circular buttons, zero rounded card corners (`radius: 0.0`, `corners: ui.CornerShape.Sharp`). Every floating command blade, effects slab, masonry tile, button, segmented toggle, slider thumb, and status marker uses sharp 90-degree Bauhaus geometry.
@@ -50,7 +50,7 @@ Users switch themes instantaneously via the **5 micro-square theme swatches (`10
 - Position: centered horizontally, `top: 24px` (leaves top-left `76pt` clear of macOS traffic lights and top-right `136pt` clear of Windows 11 caption buttons on `>= 1120px` windows).
 - Dimensions: `min_w: 680px`, `h: 40px`, `CornerShape.Sharp`, `1px` border, `+` ticks at 4 outer corners.
 - Contents left-to-right:
-  1. `8x8px` sharp accent square + `BLOODPAPER` bold grotesk wordmark.
+  1. `8x8px` sharp accent square + `RASTRA` bold grotesk wordmark.
   2. Sharp nav tabs: `LIBRARY | STUDIO | DISPLAYS` (active tab carries a crisp `2px` bottom accent bar).
   3. Monospace telemetry: `D1 · 60 FPS` (clicks through or reflects active display & daemon rate).
   4. Sharp square Pause/Resume button `[ || ]` / `[ ▶ ]` (reflects live daemon `"paused": true/false`).

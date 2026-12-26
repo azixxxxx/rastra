@@ -1,4 +1,6 @@
 #include "bp_mac_internal.h"
+#import "bp_mac_fx_private.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
 #include <math.h>
 #include <os/lock.h>
@@ -7,9 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-typedef struct BpFxParams { float v[16]; } BpFxParams;
-_Static_assert(sizeof(BpFxParams) == 64, "FxParams must be 64 bytes");
 
 static const char *bp_fx_default_msl =
 "#include <metal_stdlib>\n"
@@ -24,37 +23,6 @@ static const char *bp_fx_default_msl =
 "  (void)p;\n"
 "  return source_tex.sample(source_samp, clamp(pos.xy / f.resolution, float2(0.0), float2(1.0)));\n"
 "}\n";
-
-@interface BpMacFxState : NSObject {
-@public
-    os_unfair_lock _lock;
-    id<MTLDevice> _device;
-    id<MTLSamplerState> _sampler;
-    NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *_cache;
-    NSString *_source;
-    uint64_t _hash;
-    BpFxParams _params;
-    BOOL _hasParams;
-    BOOL _active;
-}
-@end
-@implementation BpMacFxState
-- (instancetype)init {
-    if ((self = [super init])) {
-        _lock = OS_UNFAIR_LOCK_INIT;
-        _device = MTLCreateSystemDefaultDevice();
-        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinMagFilterLinear;
-        sd.magFilter = MTLSamplerMinMagFilterLinear;
-        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
-        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        _sampler = [_device newSamplerStateWithDescriptor:sd];
-        _cache = [NSMutableDictionary dictionary];
-        _params = (BpFxParams){ .v = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 } };
-    }
-    return self;
-}
-@end
 
 static uint64_t bp_fx_hash(NSString *source) {
     uint64_t h = 14695981039346656037ULL;
@@ -75,7 +43,7 @@ static id<MTLRenderPipelineState> bp_fx_compile_locked(BpMacFxState *fx, MTLPixe
         id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"fx_vs"] : nil;
         id<MTLFunction> fs = lib ? [lib newFunctionWithName:@"fx_fs"] : nil;
         if (!vs || !fs) {
-            fprintf(stderr, "bloodpaper: FX MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing fx_vs/fx_fs");
+            fprintf(stderr, "rastra: FX MSL compile error: %s\n", error.localizedDescription.UTF8String ?: "missing fx_vs/fx_fs");
             return nil;
         }
         MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -83,7 +51,7 @@ static id<MTLRenderPipelineState> bp_fx_compile_locked(BpMacFxState *fx, MTLPixe
         desc.fragmentFunction = fs;
         desc.colorAttachments[0].pixelFormat = format;
         pso = [fx->_device newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (!pso) fprintf(stderr, "bloodpaper: FX pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        if (!pso) fprintf(stderr, "rastra: FX pipeline error: %s\n", error.localizedDescription.UTF8String ?: "unknown");
     }
     if (pso) fx->_cache[key] = pso;
     return pso;

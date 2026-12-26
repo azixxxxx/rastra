@@ -40,6 +40,10 @@ const char *bp_win_err_code(BpErr err) {
     case BP_ERR_DEVICE_LOST: return "BP_ERR_DEVICE_LOST";
     case BP_ERR_IPC_BUSY: return "BP_ERR_IPC_BUSY";
     case BP_ERR_IPC_DISCONNECT: return "BP_ERR_IPC_DISCONNECT";
+    case BP_ERR_CANCELLED: return "BP_ERR_CANCELLED";
+    case BP_ERR_TOO_LARGE: return "BP_ERR_TOO_LARGE";
+    case BP_ERR_TIMEOUT: return "BP_ERR_TIMEOUT";
+    case BP_ERR_INTEGRITY: return "BP_ERR_INTEGRITY";
     default: return "BP_ERR_INTERNAL";
     }
 }
@@ -95,7 +99,7 @@ uint64_t bp_win_now_us(void) {
     QueryPerformanceCounter(&now);
     uint64_t freq = g_qpc_freq.QuadPart > 0 ? (uint64_t)g_qpc_freq.QuadPart : 1u;
     uint64_t delta = now.QuadPart >= g_qpc_start.QuadPart ? (uint64_t)(now.QuadPart - g_qpc_start.QuadPart) : 0u;
-    return (delta / freq) * 1000000ULL + ((delta % freq) * 1000000ULL) / freq;
+    return 1ULL + (delta / freq) * 1000000ULL + ((delta % freq) * 1000000ULL) / freq;
 }
 
 uint64_t bp_win_process_start_us(HANDLE process) {
@@ -121,7 +125,7 @@ BpErr bp_win_default_pipe_path(char *out, size_t cap) {
     LPWSTR sid = NULL;
     if (!ConvertSidToStringSidW(user->User.Sid, &sid)) { free(user); return bp_win_err_to_bp(GetLastError()); }
     wchar_t wide[256];
-    int n = swprintf(wide, 256, L"\\\\.\\pipe\\bloodpaper-%ls", sid);
+    int n = swprintf(wide, 256, L"\\\\.\\pipe\\rastra-%ls", sid);
     LocalFree(sid);
     free(user);
     if (n < 0) return BP_ERR_INVALID_ARG;
@@ -142,7 +146,7 @@ BpErr bp_win_default_lock_path(char *out, size_t cap) {
     DWORD n = GetEnvironmentVariableW(L"APPDATA", wide, BP_WIN_MAX_PATH);
     if (!n || n >= BP_WIN_MAX_PATH) return BP_ERR_NOT_FOUND;
     wchar_t full[BP_WIN_MAX_PATH];
-    if (swprintf(full, BP_WIN_MAX_PATH, L"%ls\\Bloodpaper\\daemon.lock", wide) < 0) return BP_ERR_INVALID_ARG;
+    if (swprintf(full, BP_WIN_MAX_PATH, L"%ls\\Rastra\\daemon.lock", wide) < 0) return BP_ERR_INVALID_ARG;
     int bytes = WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap, NULL, NULL);
     return bytes > 0 ? BP_OK : BP_ERR_INVALID_ARG;
 }
@@ -180,7 +184,7 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
                         if (BCryptHashData(hash, (PUCHAR)name.monitorDevicePath,
                             (ULONG)(wcslen(name.monitorDevicePath) * sizeof(wchar_t)), 0) >= 0 &&
                             BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
-                            for (int d = 0; d < 32; d++) sprintf(list->items[i].display_id + d * 2, "%02x", digest[d]);
+                            for (int d = 0; d < 32; d++) snprintf(list->items[i].display_id + d * 2, 3, "%02x", digest[d]);
                         }
                         BCryptDestroyHash(hash);
                     }
@@ -226,7 +230,8 @@ void bp_win_collect_monitors(BpWinMonitorList *out) {
 
 uint64_t bp_host_caps(void) {
     uint64_t caps = BP_CAP_LIVE_SHADERS | BP_CAP_VIDEO_LOOP | BP_CAP_GPU_COMPOSITOR |
-           BP_CAP_IPC_NATIVE | BP_CAP_OFFSCREEN_GPU;
+           BP_CAP_IPC_NATIVE | BP_CAP_OFFSCREEN_GPU | BP_CAP_PREVIEW_RGBA |
+           BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM | BP_CAP_FILE_DIALOG | BP_CAP_TRAY | BP_CAP_TRANSITION;
     if (bp_win_web_available()) caps |= BP_CAP_WEBVIEW;
     return caps;
 }

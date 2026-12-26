@@ -1,4 +1,4 @@
-// IMFMediaEngineEx rendering-mode backend for Bloodpaper.
+// IMFMediaEngineEx rendering-mode backend for Rastra.
 #include "bp_win_internal.h"
 #include <mfmediaengine.h>
 #include <combaseapi.h>
@@ -6,14 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 typedef struct BpMediaNotify {
     IMFMediaEngineNotify base;
     SRWLOCK lock;
     BpWinMediaRenderer *owner;
     LONG refs;
 } BpMediaNotify;
-
 struct BpWinMediaRenderer {
     BpWinDisplay *display;
     IMFMediaEngineEx *engine;
@@ -34,9 +32,8 @@ struct BpWinMediaRenderer {
     UINT video_h;
     uint64_t last_draw_us;
 };
-
 static LONG g_mf_refs;
-
+static HMODULE g_mfplat;
 static BpErr bp_media_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return BP_ERR_DEVICE_LOST;
@@ -44,7 +41,6 @@ static BpErr bp_media_hr(HRESULT hr) {
     if (hr == E_OUTOFMEMORY) return BP_ERR_INTERNAL;
     return BP_ERR_IO;
 }
-
 static BpErr bp_media_check_device(BpWinDisplay *d) {
     if (d->device_lost) return BP_ERR_DEVICE_LOST;
     ID3D11Device *dev = NULL;
@@ -54,18 +50,23 @@ static BpErr bp_media_check_device(BpWinDisplay *d) {
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) d->device_lost = true;
     return bp_media_hr(hr);
 }
-
 static HRESULT bp_media_mf_acquire(void) {
     if (InterlockedIncrement(&g_mf_refs) != 1) return S_OK;
-    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (SUCCEEDED(hr)) {
+        g_mfplat = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!g_mfplat) { MFShutdown(); hr = E_FAIL; }
+    }
     if (FAILED(hr)) InterlockedDecrement(&g_mf_refs);
     return hr;
 }
-
 static void bp_media_mf_release(void) {
-    if (InterlockedDecrement(&g_mf_refs) == 0) MFShutdown();
+    if (InterlockedDecrement(&g_mf_refs) == 0) {
+        MFShutdown();
+        if (g_mfplat) FreeLibrary(g_mfplat);
+        g_mfplat = NULL;
+    }
 }
-
 static HRESULT STDMETHODCALLTYPE bp_media_qi(IMFMediaEngineNotify *This, REFIID riid, void **ppv) {
     if (!ppv) return E_POINTER;
     *ppv = NULL;
@@ -76,7 +77,6 @@ static HRESULT STDMETHODCALLTYPE bp_media_qi(IMFMediaEngineNotify *This, REFIID 
     }
     return E_NOINTERFACE;
 }
-
 static ULONG STDMETHODCALLTYPE bp_media_addref(IMFMediaEngineNotify *This) {
     return (ULONG)InterlockedIncrement(&((BpMediaNotify *)This)->refs);
 }
@@ -120,8 +120,9 @@ static BSTR bp_media_url(const char *path, bool *missing) {
     size_t cap = len * 3u + 16u;
     wchar_t *converted = (wchar_t *)malloc(cap * sizeof(wchar_t));
     if (!converted) { free(wide); return NULL; }
-    bool unc = wide[0] == L'\\' && wide[1] == L'\\';
-    size_t out = 0, i = unc ? 2u : 0u;
+    bool verb_unc = !wcsncmp(wide, L"\\\\?\\UNC\\", 8);
+    bool unc = verb_unc || (wide[0] == L'\\' && wide[1] == L'\\' && wcsncmp(wide, L"\\\\?\\", 4) != 0);
+    size_t out = 0, i = verb_unc ? 8u : (!wcsncmp(wide, L"\\\\?\\", 4) ? 4u : (unc ? 2u : 0u));
     const wchar_t *prefix = unc ? L"file://" : L"file:///";
     while (prefix[out]) { converted[out] = prefix[out]; out++; }
     for (; i < len && out + 4u < cap; i++) {

@@ -1,0 +1,271 @@
+//! Transport abstraction (`HttpFetcher` wired to inbox `NSURLSession`/`WinHTTP` in `bp-host`)
+//! plus streaming SHA-256 verified atomic downloads.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::CatalogError;
+use crate::sha256::{is_hex_lower, Sha256};
+
+/// Maximum downloaded image payload (`64 MiB`).
+pub const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum downloaded video payload (`256 MiB`).
+pub const VIDEO_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Size cap for a catalog media kind.
+pub fn size_cap_for_kind(kind: &str) -> Result<u64, CatalogError> {
+    match kind {
+        "image" => Ok(IMAGE_MAX_BYTES),
+        "video" => Ok(VIDEO_MAX_BYTES),
+        other => Err(CatalogError::Invalid(format!("unsupported media kind '{other}'"))),
+    }
+}
+
+/// Outbound fetch request. The host implementation must enforce `max_bytes` while streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRequest {
+    /// Absolute `https://` URL.
+    pub url: String,
+    /// Hard byte cap.
+    pub max_bytes: u64,
+    /// Extra headers (for example `AIC-User-Agent` or `User-Agent`).
+    pub headers: Vec<(String, String)>,
+}
+
+impl FetchRequest {
+    /// Construct a GET request with a byte cap.
+    pub fn get(url: &str, max_bytes: u64) -> Self {
+        Self { url: url.to_string(), max_bytes, headers: Vec::new() }
+    }
+
+    /// Attach a header.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+/// Fetch response body (already bounded by the host transport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response bytes.
+    pub body: Vec<u8>,
+    /// Final URL after redirects (empty when unknown).
+    pub final_url: String,
+}
+
+/// Minimal synchronous HTTP transport trait. Zero TLS crates in Rust: `bp-host` implements this
+/// over `NSURLSession` (macOS) and `WinHTTP` (Windows 11).
+pub trait HttpFetcher {
+    /// Perform a bounded GET request.
+    fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError>;
+}
+
+/// Deterministic in-memory fetcher for tests and offline fixtures.
+#[derive(Debug, Default)]
+pub struct MemoryFetcher {
+    responses: BTreeMap<String, (u16, Vec<u8>)>,
+    /// Recorded requests.
+    pub requests: Vec<FetchRequest>,
+}
+
+impl MemoryFetcher {
+    /// Insert a canned response for `url`.
+    pub fn insert(&mut self, url: &str, status: u16, body: Vec<u8>) {
+        self.responses.insert(url.to_string(), (status, body));
+    }
+}
+
+impl HttpFetcher for MemoryFetcher {
+    fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError> {
+        self.requests.push(req.clone());
+        let (status, body) = self
+            .responses
+            .get(&req.url)
+            .ok_or_else(|| CatalogError::Fetch(format!("no mock response for {}", req.url)))?;
+        if body.len() as u64 > req.max_bytes {
+            return Err(CatalogError::SizeCap { cap: req.max_bytes, got: body.len() as u64 });
+        }
+        Ok(FetchResponse { status: *status, body: body.clone(), final_url: req.url.clone() })
+    }
+}
+
+/// Statistics from a verified download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadStats {
+    /// Bytes written.
+    pub bytes: u64,
+    /// Verified SHA-256 hex.
+    pub sha256: String,
+}
+
+/// Fetch `req.url`, stream bytes through SHA-256 into `<dest>.part`, verify the expected hash,
+/// fsync, and atomically rename to `dest`. A failed download never leaves a partial `dest` file.
+pub fn download_verified(
+    fetcher: &mut dyn HttpFetcher,
+    req: &FetchRequest,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<DownloadStats, CatalogError> {
+    if !is_hex_lower(expected_sha256, 64) {
+        return Err(CatalogError::Invalid("expected_sha256 must be 64 lowercase hex".into()));
+    }
+    let resp = fetcher.fetch(req)?;
+    if resp.status != 200 {
+        return Err(CatalogError::Fetch(format!("{}: HTTP {}", req.url, resp.status)));
+    }
+    let bytes = resp.body.len() as u64;
+    if bytes > req.max_bytes {
+        return Err(CatalogError::SizeCap { cap: req.max_bytes, got: bytes });
+    }
+    let part = part_path(dest);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let write_result = (|| -> Result<String, CatalogError> {
+        let mut file = File::create(&part)?;
+        let mut hasher = Sha256::new();
+        for chunk in resp.body.chunks(32 * 1024) {
+            hasher.update(chunk);
+            file.write_all(chunk)?;
+        }
+        file.sync_all()?;
+        Ok(hasher.finalize_hex())
+    })();
+    let actual = match write_result {
+        Ok(h) => h,
+        Err(e) => {
+            if let Err(cleanup) = cleanup_file(&part) {
+                return Err(CatalogError::Io(format!("{e}; {cleanup}")));
+            }
+            return Err(e);
+        }
+    };
+    if actual != expected_sha256 {
+        cleanup_file(&part)?;
+        return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
+    }
+    fs::rename(&part, dest)?;
+    Ok(DownloadStats { bytes, sha256: actual })
+}
+
+fn cleanup_file(path: &Path) -> Result<(), CatalogError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CatalogError::Io(format!("cleanup {}: {e}", path.display()))),
+    }
+}
+
+/// Deterministic `.part` path for a destination file.
+pub fn part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// Stream-hash a file on disk and return `(bytes, sha256_hex)`.
+pub fn hash_file(path: &Path) -> Result<(u64, String), CatalogError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// Verify a file against an expected SHA-256 and byte size cap.
+pub fn verify_file(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<u64, CatalogError> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(CatalogError::SizeCap { cap: max_bytes, got: meta.len() });
+    }
+    let (bytes, actual) = hash_file(path)?;
+    if actual != expected_sha256 {
+        return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256::sha256_hex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bp-catalog-fetch-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn caps_by_kind() {
+        assert_eq!(size_cap_for_kind("image").unwrap(), 64 * 1024 * 1024);
+        assert_eq!(size_cap_for_kind("video").unwrap(), 256 * 1024 * 1024);
+        assert!(size_cap_for_kind("shader").is_err());
+    }
+
+    #[test]
+    fn verified_download_commits_atomically() {
+        let dir = temp_dir("ok");
+        let body = vec![42u8; 70_000];
+        let hash = sha256_hex(&body);
+        let url = "https://images.metmuseum.org/x.jpg";
+        let mut f = MemoryFetcher::default();
+        f.insert(url, 200, body.clone());
+        let dest = dir.join("object.jpg");
+        let stats = download_verified(&mut f, &FetchRequest::get(url, IMAGE_MAX_BYTES), &hash, &dest).unwrap();
+        assert_eq!(stats.bytes, 70_000);
+        assert_eq!(stats.sha256, hash);
+        assert!(dest.exists());
+        assert!(!part_path(&dest).exists());
+        assert_eq!(verify_file(&dest, &hash, IMAGE_MAX_BYTES).unwrap(), 70_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_mismatch_leaves_no_destination_or_part() {
+        let dir = temp_dir("mismatch");
+        let body = b"evil bytes".to_vec();
+        let url = "https://images.metmuseum.org/x.jpg";
+        let mut f = MemoryFetcher::default();
+        f.insert(url, 200, body);
+        let dest = dir.join("object.jpg");
+        let err = download_verified(&mut f, &FetchRequest::get(url, IMAGE_MAX_BYTES), &"a".repeat(64), &dest).unwrap_err();
+        assert!(matches!(err, CatalogError::HashMismatch { .. }));
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_cap_and_http_status_rejected() {
+        let dir = temp_dir("cap");
+        let url = "https://images.metmuseum.org/x.jpg";
+        let mut f = MemoryFetcher::default();
+        f.insert(url, 200, vec![0u8; 100]);
+        let err = download_verified(&mut f, &FetchRequest::get(url, 10), &"a".repeat(64), &dir.join("a.jpg")).unwrap_err();
+        assert!(matches!(err, CatalogError::SizeCap { .. }));
+        let mut f = MemoryFetcher::default();
+        f.insert(url, 404, Vec::new());
+        let err = download_verified(&mut f, &FetchRequest::get(url, 10), &"a".repeat(64), &dir.join("a.jpg")).unwrap_err();
+        assert!(matches!(err, CatalogError::Fetch(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -22,7 +22,7 @@
 | **DeepSeek V4.1 Flash** (`stepfun-plan/deepseek-v4.1-flash`; fallback `openkodo/deepseek-v4.1-flash-1214`) | `core/*`, `core/shader_hlsl.blood`, unit/property/golden tests, **mandatory bug review of every PR (G6)** | Keep chunks **`<= 250k` tokens**. Prefix `docs/wiki/blood-v0.0.19-quirks.md`. **StepFun plan is OFF-PEAK ONLY** (check `TZ=Asia/Shanghai date "+%u %H:%M"`). |
 | **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*`, `scripts/*`, `.github/workflows/*`, video/frame QA | **OFF-PEAK ONLY (2x credits during peak)**. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK). In peak hours, route to **Gemini Neon** / **Gemini Helium**. |
 
-**Universal concurrency rule**: **1 agent = 1 `git worktree`** (separate `.blood/` store), author != reviewer, and every `.m`/`.c` change requires Gemini Neon review before merge. Under **`MITNC-1.0`** (`LICENSE`), **Anthropic/Claude models are strictly excluded** from Bloodpaper routing and reviews.
+**Universal concurrency rule**: **1 agent = 1 `git worktree`** (separate `.blood/` store), author != reviewer, and every `.m`/`.c` change requires Gemini Neon review before merge. Under **`MITNC-1.0`** (`LICENSE`), **Anthropic/Claude models are strictly excluded** from Rastra routing and reviews.
 
 ## GitHub Repository & Release Architecture
 
@@ -30,5 +30,5 @@
 - **Workflows**:
   - `.github/workflows/ci.yml`: pinned Blood `0.0.19` installer/source archive SHA-256 verification; 4 jobs (`macos-arm64`, `windows-cross-ir`, `windows-seed-ir`, `windows-2025` with G4 WARP & headless GUI smoke).
   - `.github/workflows/release.yml`: triggered on `push.tags: ['v*']` and `workflow_dispatch` (optional `version` input); runs `macos-arm64` (`./scripts/package-macos.sh`, signature/checksum verify), `windows-x64` (`.\scripts\package-windows.ps1`, checksum + extracted `--version` verify), and `release` (`ubuntu-latest`, merges unified `SHA256SUMS.txt`, verifies via `sha256sum -c`, strips stray OS metadata, publishes GitHub Release with automatic `--prerelease` for `-rc`/`-alpha`/`-beta` tags and unsigned quarantine/SmartScreen notes).
-- **Distribution channels**: GitHub Releases, Homebrew Cask (`packaging/homebrew/bloodpaper.rb`), WinGet (`packaging/winget/`), Scoop (`packaging/scoop/bloodpaper.json`). Open distribution only — no Mac App Store and no paid code-signing certificates.
+- **Distribution channels**: GitHub Releases, Homebrew Cask (`packaging/homebrew/rastra.rb`), WinGet (`packaging/winget/`), Scoop (`packaging/scoop/rastra.json`). Open distribution only — no Mac App Store and no paid code-signing certificates.
 - **Wiki hosting**: lives inside `docs/wiki/` versioned with code.

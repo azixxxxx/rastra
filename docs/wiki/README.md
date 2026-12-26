@@ -1,6 +1,6 @@
-# Bloodpaper Wiki
+# Rastra Wiki
 
-Concise, agent-oriented engineering reference for Bloodpaper (`bloodpaper.core`, `bloodpaper.host`, `bloodpaper.app`) as of **`v1.0.0-rc1`**.
+Concise, agent-oriented engineering reference for Rastra (`rastra.core`, `rastra.host`, `rastra.app`) as of **`v1.0.0-rc1`**.
 Every existing file path reflects the verified repository layout. Post-`v1.0` items are explicitly labeled **`(post-v1.0)`**.
 
 ## Reading Order by Task

@@ -1,4 +1,33 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
+#include <stdlib.h>
+
+BpErr bp_win_upload_bc_immutable(BpWinDisplay *d, uint32_t format, const uint8_t *data,
+    size_t len, int32_t width, int32_t height) {
+    if (!d || !d->device || !d->context || !data || width <= 0 || height <= 0 ||
+        (width % 4) || (height % 4) || width > BP_WIN_MAX_TEXTURE_DIM || height > BP_WIN_MAX_TEXTURE_DIM ||
+        (format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC2_UNORM && format != DXGI_FORMAT_BC3_UNORM))
+        return BP_ERR_INVALID_ARG;
+    size_t blocks = format == DXGI_FORMAT_BC1_UNORM ? 8u : 16u;
+    size_t expected = (size_t)(width / 4) * (size_t)(height / 4) * blocks;
+    if (len != expected || expected > BP_HOST_MAX_ALLOC_BYTES) return BP_ERR_INVALID_ARG;
+    BpErr err = bp_win_check_device(d);
+    if (err != BP_OK) return err;
+    D3D11_TEXTURE2D_DESC td = { (UINT)width, (UINT)height, 1, 1, (DXGI_FORMAT)format,
+        {1,0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    D3D11_SUBRESOURCE_DATA init = { data, (UINT)((size_t)(width / 4) * blocks), (UINT)expected };
+    ID3D11Texture2D *texture = NULL; ID3D11ShaderResourceView *srv = NULL;
+    HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &td, &init, &texture);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device, (ID3D11Resource *)texture, NULL, &srv);
+    if (FAILED(hr)) {
+        if (srv) ID3D11ShaderResourceView_Release(srv);
+        if (texture) ID3D11Texture2D_Release(texture);
+        return bp_win_hr(hr);
+    }
+    if (d->image_srv) ID3D11ShaderResourceView_Release(d->image_srv);
+    if (d->image) ID3D11Texture2D_Release(d->image);
+    d->image = texture; d->image_srv = srv; d->image_dirty = true;
+    return BP_OK;
+}
 
 void bp_win_image_clear(BpWinDisplay *display) {
     if (!display) return;
@@ -33,8 +62,8 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
     }
     ID3DBlob *vs_blob = NULL, *fs_blob = NULL; BpWinShaderRenderer *r = NULL;
     if (SUCCEEDED(hr)) {
-        vs_blob = bp_win_compile_blob(k_image_hlsl, sizeof(k_image_hlsl) - 1u, "shader_vs", "vs_5_0");
-        fs_blob = bp_win_compile_blob(k_image_hlsl, sizeof(k_image_hlsl) - 1u, "shader_fs", "ps_5_0");
+        vs_blob = bp_win_compile_blob(bp_win_k_image_hlsl, bp_win_k_image_hlsl_len(), "shader_vs", "vs_5_0");
+        fs_blob = bp_win_compile_blob(bp_win_k_image_hlsl, bp_win_k_image_hlsl_len(), "shader_fs", "ps_5_0");
         r = (BpWinShaderRenderer *)calloc(1, sizeof(*r));
         if (vs_blob && fs_blob && r) {
             r->kind = BP_MODE_IMAGE; r->display = display; r->context = display->context;

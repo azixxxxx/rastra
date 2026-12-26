@@ -162,7 +162,7 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
             return BP_OK;
         }
 
-        // Always pass --foreground so `bloodpaper daemon` runs the event loop directly (no spawn recursion).
+        // Always pass --foreground so `rastra daemon` runs the event loop directly (no spawn recursion).
         const char *a0 = "daemon";
         const char *a1 = "--foreground";
         const char *a2 = "--socket";

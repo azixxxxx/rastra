@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -15,9 +16,16 @@
 @property (nonatomic, assign) int fd;
 @property (nonatomic, strong) NSMutableData *buf;
 @property (nonatomic, strong) dispatch_source_t source;
+- (void)closeFD;
 @end
 
 @implementation BpIpcClient
+- (void)closeFD {
+    @synchronized (self) {
+        if (_fd >= 0) close(_fd);
+        _fd = -1;
+    }
+}
 @end
 
 @interface BpIpcServer : NSObject
@@ -25,9 +33,16 @@
 @property (nonatomic, strong) dispatch_source_t acceptSource;
 @property (nonatomic, copy) NSString *socketPath;
 @property (nonatomic, strong) NSMutableSet<BpIpcClient *> *clients;
+- (void)closeListenFD;
 @end
 
 @implementation BpIpcServer
+- (void)closeListenFD {
+    @synchronized (self) {
+        if (_listenFd >= 0) close(_listenFd);
+        _listenFd = -1;
+    }
+}
 @end
 
 static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
@@ -60,28 +75,30 @@ static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
 NSString *bp_mac_default_socket_path(void) {
     uid_t uid = geteuid();
     const char *tmp = getenv("TMPDIR");
-    NSString *base = (tmp && tmp[0] != '\0') ? [NSString stringWithUTF8String:tmp] : @"/tmp";
+    NSString *base = (tmp && tmp[0] != '\0') ? [NSString stringWithUTF8String:tmp] : nil;
+    if (!base.length) base = @"/tmp";
     while (base.length > 1 && [base hasSuffix:@"/"]) {
         base = [base substringToIndex:base.length - 1];
     }
-    NSString *cand = [NSString stringWithFormat:@"%@/bloodpaper-%u/ctl.sock", base, (unsigned int)uid];
+    NSString *cand = [NSString stringWithFormat:@"%@/rastra-%u/ctl.sock", base, (unsigned int)uid];
     struct sockaddr_un probe;
     if (strlen(cand.UTF8String) >= sizeof(probe.sun_path)) {
-        cand = [NSString stringWithFormat:@"/tmp/bloodpaper-%u/ctl.sock", (unsigned int)uid];
+        cand = [NSString stringWithFormat:@"/tmp/rastra-%u/ctl.sock", (unsigned int)uid];
     }
     return cand;
 }
 
 NSString *bp_mac_resolve_socket_path(const char *socket_path) {
     if (socket_path && socket_path[0] != '\0') {
-        return [NSString stringWithUTF8String:socket_path];
+        NSString *resolved = [NSString stringWithUTF8String:socket_path];
+        return resolved.length ? resolved : nil;
     }
     return bp_mac_default_socket_path();
 }
 
 NSString *bp_mac_default_lock_path(void) {
     NSString *home = NSHomeDirectory() ?: @"/tmp";
-    return [home stringByAppendingPathComponent:@"Library/Application Support/Bloodpaper/daemon.lock"];
+    return [home stringByAppendingPathComponent:@"Library/Application Support/Rastra/daemon.lock"];
 }
 
 BpErr bp_mac_lock_acquire(NSString *socket_path, int *out_fd) {
@@ -155,8 +172,8 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
     __weak BpIpcServer *weakServer = server;
     __weak BpIpcClient *weakClient = client;
     dispatch_source_set_cancel_handler(src, ^{
-        close(cfd);
         BpIpcClient *c = weakClient;
+        [c closeFD];
         if (c) {
             c.source = nil;
             [weakServer.clients removeObject:c];
@@ -272,8 +289,8 @@ BpIpcServer *bp_mac_ipc_server_start(const char *socket_path, BpDaemonState *sta
         DISPATCH_SOURCE_TYPE_READ, (uintptr_t)lfd, 0, dispatch_get_main_queue()
     );
     server.acceptSource = acceptSrc;
-    dispatch_source_set_cancel_handler(acceptSrc, ^{ close(lfd); });
     __weak BpIpcServer *weakServer = server;
+    dispatch_source_set_cancel_handler(acceptSrc, ^{ [weakServer closeListenFD]; });
     dispatch_source_set_event_handler(acceptSrc, ^{
         BpIpcServer *srv = weakServer;
         if (!srv) return;
@@ -307,14 +324,20 @@ void bp_mac_ipc_server_stop(BpIpcServer *server) {
     for (BpIpcClient *c in [server.clients copy]) {
         if (c.source) dispatch_source_cancel(c.source);
     }
-    [server.clients removeAllObjects];
     if (server.acceptSource) {
         dispatch_source_cancel(server.acceptSource);
         server.acceptSource = nil;
-    } else if (server.listenFd >= 0) {
-        close(server.listenFd);
     }
-    server.listenFd = -1;
+    // Cancel handlers own fd close. Drain the main run loop so stop is synchronous
+    // without closing an fd that GCD may still reference.
+    uint64_t deadline = bp_mac_monotonic_ns() + 2ULL * NSEC_PER_SEC;
+    while ((server.listenFd >= 0 || server.clients.count != 0) && bp_mac_monotonic_ns() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    }
+    if (server.listenFd >= 0 || server.clients.count != 0) {
+        fprintf(stderr, "rastra: IPC cancellation handlers did not drain\n");
+        return;
+    }
     if (server.socketPath.length > 0) {
         struct stat st;
         if (lstat(server.socketPath.UTF8String, &st) == 0 && S_ISSOCK(st.st_mode)) {

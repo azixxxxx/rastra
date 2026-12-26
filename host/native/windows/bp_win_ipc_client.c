@@ -1,5 +1,6 @@
 #include "bp_win_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,8 +33,7 @@ wchar_t *bp_win_pipe_wide(const char *path) {
     size_t need = wcslen(wide) + 16u;
     wchar_t *out = (wchar_t *)malloc(need * sizeof(wchar_t));
     if (!out) { free(wide); return NULL; }
-    wcscpy(out, L"\\\\.\\pipe\\");
-    wcscat(out, wide);
+    swprintf_s(out, need, L"\\\\.\\pipe\\%ls", wide);
     free(wide);
     return out;
 }

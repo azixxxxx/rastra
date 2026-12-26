@@ -1,5 +1,5 @@
-#include "bp_win_internal.h"
-#include "bp_win_json_util.c"
+#include "bp_win_private.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,9 +87,13 @@ static BpErr bp_scene_layer(BpWinDisplay *d, const char *dir, const wchar_t *dir
     free(wpath);
     size_t dfn = wcslen(dir_final);
     if (!inside || _wcsnicmp(pfinal, dir_final, dfn) != 0 || pfinal[dfn] != L'\\') { free(path); return BP_ERR_INVALID_ARG; }
-    uint8_t *rgba = NULL; int32_t w = 0, h = 0;
-    BpErr err = bp_win_load_image_rgba_bounded(path, BP_SCENE_MAX_BYTES - *total, &rgba, &w, &h);
     free(path);
+    int cn = WideCharToMultiByte(CP_UTF8, 0, pfinal, -1, NULL, 0, NULL, NULL);
+    char *canon = cn > 0 ? (char *)malloc((size_t)cn) : NULL;
+    if (!canon || !WideCharToMultiByte(CP_UTF8, 0, pfinal, -1, canon, cn, NULL, NULL)) { free(canon); return BP_ERR_IO; }
+    uint8_t *rgba = NULL; int32_t w = 0, h = 0;
+    BpErr err = bp_win_load_image_rgba_bounded(canon, BP_SCENE_MAX_BYTES - *total, &rgba, &w, &h);
+    free(canon);
     if (err != BP_OK) return err;
     uint64_t bytes = (uint64_t)w * (uint64_t)h * 4u;
     if (bytes > BP_SCENE_MAX_BYTES - *total) { free(rgba); return BP_ERR_INVALID_ARG; }
@@ -244,6 +248,14 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     if (err == BP_OK) err = bp_scene_gpu(r);
     if (err != BP_OK) { bp_win_scene_destroy(r); return err; }
     *out = r; return BP_OK;
+}
+
+bool bp_win_scene_is_animated(const BpWinSceneRenderer *r) {
+    if (!r || !r->parallax || fabsf(r->amount) <= 1e-5f) return false;
+    for (int i = 0; i < r->count; i++) {
+        if (fabsf(r->layers[i].px) > 1e-5f || fabsf(r->layers[i].py) > 1e-5f) return true;
+    }
+    return false;
 }
 
 BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {

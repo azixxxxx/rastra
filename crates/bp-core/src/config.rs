@@ -1,0 +1,589 @@
+//! Persisted `WallpaperConfig`, `PersistedFxConfig`, config path helpers, and pause policy.
+
+use std::io::ErrorKind;
+
+use serde::{Deserialize, Serialize};
+
+use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style, read_file_capped};
+
+/// How a wallpaper scales onto a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleMode {
+    #[default]
+    #[serde(alias = "Fill", alias = "FILL")]
+    Fill,
+    #[serde(alias = "Fit", alias = "FIT")]
+    Fit,
+    #[serde(alias = "Stretch", alias = "STRETCH")]
+    Stretch,
+}
+
+impl ScaleMode {
+    pub fn to_i32(self) -> i32 {
+        match self {
+            Self::Fill => 0,
+            Self::Fit => 1,
+            Self::Stretch => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::Fit => "fit",
+            Self::Stretch => "stretch",
+        }
+    }
+}
+
+pub fn scale_mode_from_str(s: &str) -> ScaleMode {
+    match ascii_lower(s.trim()).as_str() {
+        "fit" => ScaleMode::Fit,
+        "stretch" => ScaleMode::Stretch,
+        _ => ScaleMode::Fill,
+    }
+}
+
+/// Persisted Real-Time GPU Effects Studio configuration (`ADR-0004`/`ADR-0006`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedFxConfig {
+    pub mode: String,
+    pub density: f32,
+    pub scale: f32,
+    pub bayer_size: i32,
+    pub palette: String,
+    pub crt: f32,
+    pub chromatic: f32,
+    pub grain: f32,
+    pub bloom: f32,
+    pub glitch: f32,
+    pub split_enabled: bool,
+    pub split_pos: f32,
+    pub color_mix: f32,
+    pub contrast: f32,
+    pub tint_r: f32,
+    pub tint_g: f32,
+    pub tint_b: f32,
+}
+
+impl Default for PersistedFxConfig {
+    fn default() -> Self {
+        Self {
+            mode: "none".to_string(),
+            density: 64.0,
+            scale: 0.75,
+            bayer_size: 4,
+            palette: "original".to_string(),
+            crt: 0.0,
+            chromatic: 0.0,
+            grain: 0.0,
+            bloom: 0.0,
+            glitch: 0.0,
+            split_enabled: false,
+            split_pos: 0.5,
+            color_mix: 0.85,
+            contrast: 1.0,
+            tint_r: 1.0,
+            tint_g: 1.0,
+            tint_b: 1.0,
+        }
+    }
+}
+
+/// Persisted Rastra user configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperConfig {
+    pub active_id: String,
+    pub monitor_index: i32,
+    pub display_id: String,
+    pub scale_mode: ScaleMode,
+    pub fps_limit: i32,
+    pub render_scale: f32,
+    pub shader_speed: f32,
+    pub volume: i32,
+    pub muted: bool,
+    pub pause_on_fullscreen: bool,
+    pub pause_on_battery: bool,
+    pub custom_dirs: Vec<String>,
+    pub theme_id: String,
+    pub theme_auto_adapt: bool,
+    pub fx: PersistedFxConfig,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            active_id: "shader:aurora".to_string(),
+            monitor_index: -1,
+            display_id: "all".to_string(),
+            scale_mode: ScaleMode::Fill,
+            fps_limit: 60,
+            render_scale: 0.75,
+            shader_speed: 1.0,
+            volume: 50,
+            muted: true,
+            pause_on_fullscreen: true,
+            pause_on_battery: true,
+            custom_dirs: Vec::new(),
+            theme_id: "twilight_slate".to_string(),
+            theme_auto_adapt: false,
+            fx: PersistedFxConfig::default(),
+        }
+    }
+}
+
+/// Return the config file path for the given OS tag (`1 = MacOs`, `2 = Windows`, `0 = Linux`).
+pub fn config_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
+    if os_tag == 2 && !appdata.is_empty() {
+        return join_path_style(appdata, "Rastra/config.json");
+    }
+    if os_tag == 2 {
+        return join_path_style(home, "AppData/Roaming/Rastra/config.json");
+    }
+    join_path_style(home, ".config/rastra/config.json")
+}
+
+/// Return the PID file path for tracking the running wallpaper daemon.
+pub fn pid_path_for(os_tag: u8, home: &str, appdata: &str) -> String {
+    if os_tag == 2 && !appdata.is_empty() {
+        return join_path_style(appdata, "Rastra/daemon.pid");
+    }
+    if os_tag == 2 {
+        return join_path_style(home, "AppData/Roaming/Rastra/daemon.pid");
+    }
+    join_path_style(home, ".config/rastra/daemon.pid")
+}
+
+fn parent_dir(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let windows_style = path.contains('\\')
+        || (bytes.len() >= 2 && bytes.get(1) == Some(&b':'));
+    let mut sep_idx = None;
+    for i in (0..bytes.len()).rev() {
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            sep_idx = Some(i);
+            break;
+        }
+    }
+    match sep_idx {
+        None => String::new(),
+        Some(0) => "/".to_string(),
+        Some(i) => {
+            if windows_style && i == 2 && bytes.get(1) == Some(&b':') {
+                path[..3].to_string()
+            } else {
+                path[..i].to_string()
+            }
+        }
+    }
+}
+
+/// Resolve a legacy monitor index against the current stable display IDs.
+/// New configs already carrying a non-default `display_id` are left unchanged.
+pub fn migrate_config_display<T: AsRef<str>>(
+    cfg: WallpaperConfig,
+    display_ids: &[T],
+) -> WallpaperConfig {
+    let mut out = cfg;
+    if out.display_id == "all" && out.monitor_index >= 0 {
+        let idx = out.monitor_index as usize;
+        if let Some(id) = display_ids.get(idx) {
+            out.display_id = id.as_ref().to_string();
+        }
+    }
+    out
+}
+
+/// Load `WallpaperConfig` from disk, returning defaults if missing or invalid.
+pub fn load_config(path: &str) -> WallpaperConfig {
+    let bytes = match read_file_capped(path, MAX_JSON_FILE_BYTES) {
+        Ok(b) => b,
+        Err(_) => return WallpaperConfig::default(),
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return WallpaperConfig::default(),
+    };
+    let mut cfg = serde_json::from_str::<WallpaperConfig>(&text).unwrap_or_default();
+    cfg.fps_limit = if cfg.fps_limit <= 0 {
+        60
+    } else {
+        cfg.fps_limit.clamp(15, 120)
+    };
+    cfg
+}
+
+/// Save `WallpaperConfig` to disk, creating parent directories if needed.
+pub fn save_config(path: &str, cfg: &WallpaperConfig) -> Result<(), std::io::Error> {
+    let parent = parent_dir(path);
+    if !parent.is_empty() {
+        std::fs::create_dir_all(&parent)?;
+    }
+    let text = serde_json::to_string(cfg).map_err(|e| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("failed to serialize WallpaperConfig: {e}"),
+        )
+    })?;
+    std::fs::write(path, text.as_bytes())
+}
+
+/// Return whether wallpaper playback should pause under the current system conditions.
+pub fn should_pause(
+    cfg: &WallpaperConfig,
+    is_fullscreen: bool,
+    on_battery: bool,
+    low_power: bool,
+) -> bool {
+    if cfg.pause_on_fullscreen && is_fullscreen {
+        return true;
+    }
+    if cfg.pause_on_battery && (on_battery || low_power) {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::join_path_style;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!("bp_core_cfg_{tag}_{}", std::process::id()));
+            if p.exists() {
+                std::fs::remove_dir_all(&p).expect("clean stale temp dir");
+            }
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if self.0.exists()
+                && let Err(e) = std::fs::remove_dir_all(&self.0) {
+                    eprintln!("temp cleanup failed: {e}");
+                }
+        }
+    }
+
+    #[test]
+    fn wallpaper_config_defaults_match_legacy_and_fx_defaults() {
+        let c = WallpaperConfig::default();
+        assert_eq!(c.active_id, "shader:aurora");
+        assert_eq!(c.monitor_index, -1);
+        assert_eq!(c.display_id, "all");
+        assert_eq!(c.scale_mode, ScaleMode::Fill);
+        assert_eq!(c.fps_limit, 60);
+        assert_eq!(c.render_scale, 0.75);
+        assert_eq!(c.shader_speed, 1.0);
+        assert_eq!(c.volume, 50);
+        assert!(c.muted);
+        assert!(c.pause_on_fullscreen);
+        assert!(c.pause_on_battery);
+        assert!(c.custom_dirs.is_empty());
+        assert_eq!(c.theme_id, "twilight_slate");
+        assert!(!c.theme_auto_adapt);
+        let f = &c.fx;
+        assert_eq!(f.mode, "none");
+        assert_eq!(f.density, 64.0);
+        assert_eq!(f.scale, 0.75);
+        assert_eq!(f.bayer_size, 4);
+        assert_eq!(f.palette, "original");
+        assert_eq!(f.crt, 0.0);
+        assert_eq!(f.chromatic, 0.0);
+        assert_eq!(f.grain, 0.0);
+        assert_eq!(f.bloom, 0.0);
+        assert_eq!(f.glitch, 0.0);
+        assert!(!f.split_enabled);
+        assert_eq!(f.split_pos, 0.5);
+        assert_eq!(f.color_mix, 0.85);
+        assert_eq!(f.contrast, 1.0);
+        assert_eq!(f.tint_r, 1.0);
+        assert_eq!(f.tint_g, 1.0);
+        assert_eq!(f.tint_b, 1.0);
+    }
+
+    #[test]
+    fn config_json_roundtrip_persists_fx_speed_and_theme() {
+        let tmp = TempDir::new("roundtrip");
+        let path = join_path_style(&tmp.path(), "nested/rastra/config.json");
+        let cfg = WallpaperConfig {
+            active_id: "shader:liquid_metal".to_string(),
+            monitor_index: 0,
+            display_id: "builtin".to_string(),
+            scale_mode: ScaleMode::Fit,
+            fps_limit: 30,
+            render_scale: 0.75,
+            shader_speed: 1.5,
+            volume: 25,
+            muted: false,
+            pause_on_fullscreen: true,
+            pause_on_battery: false,
+            custom_dirs: vec!["/wallpapers".to_string()],
+            theme_id: "celadon_sage".to_string(),
+            theme_auto_adapt: true,
+            fx: PersistedFxConfig {
+                mode: "halftone".to_string(),
+                density: 100.0,
+                scale: 1.5,
+                bayer_size: 8,
+                palette: "pico8".to_string(),
+                crt: 0.25,
+                chromatic: 0.5,
+                grain: 0.75,
+                bloom: 0.4,
+                glitch: 0.2,
+                split_enabled: true,
+                split_pos: 0.4,
+                color_mix: 0.6,
+                contrast: 1.25,
+                tint_r: 0.9,
+                tint_g: 0.8,
+                tint_b: 0.7,
+            },
+        };
+        save_config(&path, &cfg).expect("save");
+        let loaded = load_config(&path);
+        assert_eq!(loaded, cfg);
+        let raw = std::fs::read_to_string(&path).expect("read raw");
+        assert!(raw.contains("\"shader_speed\":1.5"));
+        assert!(raw.contains("\"scale_mode\":\"fit\""));
+        assert!(raw.contains("\"split_enabled\":true"));
+        assert!(!raw.contains("\"split_enabled\":\"true\""));
+        assert!(raw.contains("\"bloom\":0.4"));
+        assert!(raw.contains("\"glitch\":0.2"));
+        assert!(raw.contains("\"theme_id\":\"celadon_sage\""));
+    }
+
+    #[test]
+    fn partial_legacy_config_uses_serde_defaults() {
+        let tmp = TempDir::new("partial");
+        let path = join_path_style(&tmp.path(), "old.json");
+        std::fs::write(
+            &path,
+            r#"{"active_id":"shader:aurora","monitor_index":1,"fps_limit":30,"fx":{"mode":"ascii","split_enabled":true}}"#,
+        )
+        .expect("write old");
+        let old = load_config(&path);
+        assert_eq!(old.monitor_index, 1);
+        assert_eq!(old.fps_limit, 30);
+        assert_eq!(old.display_id, "all");
+        assert_eq!(old.theme_id, "twilight_slate");
+        assert!(!old.theme_auto_adapt);
+        assert_eq!(old.render_scale, 0.75);
+        assert_eq!(old.shader_speed, 1.0);
+        assert_eq!(old.scale_mode, ScaleMode::Fill);
+        assert!(old.muted);
+        assert_eq!(old.fx.mode, "ascii");
+        assert!(old.fx.split_enabled);
+        assert_eq!(old.fx.density, 64.0);
+        assert_eq!(old.fx.bayer_size, 4);
+        assert_eq!(old.fx.palette, "original");
+        assert_eq!(old.fx.bloom, 0.0);
+        assert_eq!(old.fx.glitch, 0.0);
+        assert_eq!(old.fx.color_mix, 0.85);
+    }
+
+    #[test]
+    fn migrate_config_display_resolves_legacy_monitor_index() {
+        let tmp = TempDir::new("migrate");
+        let path = join_path_style(&tmp.path(), "old.json");
+        std::fs::write(
+            &path,
+            r#"{"active_id":"shader:aurora","monitor_index":1,"fps_limit":30}"#,
+        )
+        .expect("write old");
+        let old = load_config(&path);
+        assert_eq!(old.monitor_index, 1);
+        assert_eq!(old.display_id, "all");
+        let migrated = migrate_config_display(old, &["builtin", "studio"]);
+        assert_eq!(migrated.display_id, "studio");
+
+        let explicit = WallpaperConfig {
+            monitor_index: 1,
+            display_id: "all".to_string(),
+            ..WallpaperConfig::default()
+        };
+        assert_eq!(
+            migrate_config_display(explicit, &["builtin", "studio"]).display_id,
+            "studio"
+        );
+        let out_of_range = WallpaperConfig {
+            monitor_index: 9,
+            display_id: "all".to_string(),
+            ..WallpaperConfig::default()
+        };
+        assert_eq!(
+            migrate_config_display(out_of_range, &["builtin", "studio"]).display_id,
+            "all"
+        );
+        let pinned = WallpaperConfig {
+            monitor_index: 1,
+            display_id: "builtin".to_string(),
+            ..WallpaperConfig::default()
+        };
+        assert_eq!(
+            migrate_config_display(pinned, &["builtin", "studio"]).display_id,
+            "builtin"
+        );
+        let no_index = WallpaperConfig::default();
+        assert_eq!(
+            migrate_config_display(no_index, &["builtin", "studio"]).display_id,
+            "all"
+        );
+    }
+
+    #[test]
+    fn should_pause_respects_fullscreen_battery_and_low_power_flags() {
+        let c = WallpaperConfig::default();
+        assert!(!should_pause(&c, false, false, false));
+        assert!(should_pause(&c, true, false, false));
+        assert!(should_pause(&c, false, true, false));
+        assert!(should_pause(&c, false, false, true));
+        let c2 = WallpaperConfig {
+            pause_on_fullscreen: false,
+            pause_on_battery: false,
+            ..WallpaperConfig::default()
+        };
+        assert!(!should_pause(&c2, true, true, true));
+        let only_fs = WallpaperConfig {
+            pause_on_fullscreen: true,
+            pause_on_battery: false,
+            ..WallpaperConfig::default()
+        };
+        assert!(should_pause(&only_fs, true, true, true));
+        assert!(!should_pause(&only_fs, false, true, true));
+    }
+
+    #[test]
+    fn config_and_pid_paths_match_platform_rules() {
+        assert_eq!(
+            config_path_for(1, "/Users/demo", ""),
+            "/Users/demo/.config/rastra/config.json"
+        );
+        assert_eq!(
+            config_path_for(0, "/home/demo", ""),
+            "/home/demo/.config/rastra/config.json"
+        );
+        assert_eq!(
+            config_path_for(2, "C:\\Users\\demo", ""),
+            "C:\\Users\\demo\\AppData\\Roaming\\Rastra\\config.json"
+        );
+        assert_eq!(
+            config_path_for(2, "C:\\Users\\demo", "C:\\AppData\\Roaming"),
+            "C:\\AppData\\Roaming\\Rastra\\config.json"
+        );
+        assert_eq!(
+            pid_path_for(1, "/Users/demo", ""),
+            "/Users/demo/.config/rastra/daemon.pid"
+        );
+        assert_eq!(
+            pid_path_for(2, "C:\\Users\\demo", ""),
+            "C:\\Users\\demo\\AppData\\Roaming\\Rastra\\daemon.pid"
+        );
+        assert_eq!(
+            pid_path_for(2, "C:\\Users\\demo", "C:\\AppData\\Roaming"),
+            "C:\\AppData\\Roaming\\Rastra\\daemon.pid"
+        );
+        assert_eq!(
+            pid_path_for(0, "/home/demo", ""),
+            "/home/demo/.config/rastra/daemon.pid"
+        );
+    }
+
+    #[test]
+    fn save_and_load_work_for_windows_style_paths_and_bad_files_fall_back() {
+        let tmp = TempDir::new("winpaths");
+        let root = tmp.path();
+        let cfg_path = join_path_style(&root, "Rastra/config.json");
+        let cfg = WallpaperConfig {
+            active_id: "shader:liquid_metal".to_string(),
+            theme_id: "celadon_sage".to_string(),
+            monitor_index: 0,
+            scale_mode: ScaleMode::Fit,
+            ..WallpaperConfig::default()
+        };
+        save_config(&cfg_path, &cfg).expect("save nested");
+        let loaded = load_config(&cfg_path);
+        assert_eq!(loaded.active_id, "shader:liquid_metal");
+        assert_eq!(loaded.theme_id, "celadon_sage");
+        assert_eq!(loaded.scale_mode, ScaleMode::Fit);
+
+        let bad_path = join_path_style(&root, "bad.json");
+        std::fs::write(&bad_path, "{not-json").expect("write bad");
+        assert_eq!(load_config(&bad_path), WallpaperConfig::default());
+        assert_eq!(
+            load_config(&join_path_style(&root, "missing.json")),
+            WallpaperConfig::default()
+        );
+    }
+
+    #[test]
+    fn scale_mode_conversions_and_serde_cover_all_variants() {
+        assert_eq!(ScaleMode::Fill.to_i32(), 0);
+        assert_eq!(ScaleMode::Fit.to_i32(), 1);
+        assert_eq!(ScaleMode::Stretch.to_i32(), 2);
+        assert_eq!(scale_mode_from_str(" FIT "), ScaleMode::Fit);
+        assert_eq!(scale_mode_from_str("stretch"), ScaleMode::Stretch);
+        assert_eq!(scale_mode_from_str("unknown"), ScaleMode::Fill);
+        assert_eq!(ScaleMode::default(), ScaleMode::Fill);
+
+        let fit: ScaleMode = serde_json::from_str("\"fit\"").expect("fit");
+        assert_eq!(fit, ScaleMode::Fit);
+        let stretch: ScaleMode = serde_json::from_str("\"Stretch\"").expect("stretch alias");
+        assert_eq!(stretch, ScaleMode::Stretch);
+        assert_eq!(
+            serde_json::to_string(&ScaleMode::Fill).expect("serialize"),
+            "\"fill\""
+        );
+        assert!(serde_json::from_str::<ScaleMode>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn persisted_fx_config_partial_json_and_unknown_fields_are_tolerant() {
+        let fx: PersistedFxConfig = serde_json::from_str(
+            r#"{"mode":"bayer_dither","palette":"cga","bayer_size":8,"crt":0.3,"bloom":0.5,"glitch":0.1,"split_enabled":true,"future_field":123}"#,
+        )
+        .expect("parse fx");
+        assert_eq!(fx.mode, "bayer_dither");
+        assert_eq!(fx.palette, "cga");
+        assert_eq!(fx.bayer_size, 8);
+        assert_eq!(fx.crt, 0.3);
+        assert_eq!(fx.bloom, 0.5);
+        assert_eq!(fx.glitch, 0.1);
+        assert!(fx.split_enabled);
+        assert_eq!(fx.density, 64.0);
+        assert_eq!(fx.scale, 0.75);
+        assert_eq!(fx.contrast, 1.0);
+        assert_eq!(fx.tint_r, 1.0);
+
+        let empty: PersistedFxConfig = serde_json::from_str("{}").expect("defaults");
+        assert_eq!(empty, PersistedFxConfig::default());
+        assert!(serde_json::from_str::<PersistedFxConfig>(r#"{"split_enabled":"true"}"#).is_err());
+    }
+
+    #[test]
+    fn save_config_rejects_invalid_path_only_as_io_error() {
+        let tmp = TempDir::new("badpath");
+        let cfg = WallpaperConfig::default();
+        let directory_path = tmp.path();
+        let err = save_config(&directory_path, &cfg).expect_err("writing to dir must fail");
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::IsADirectory | ErrorKind::PermissionDenied | ErrorKind::Other
+        ));
+    }
+}

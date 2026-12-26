@@ -1,5 +1,31 @@
-#include "bp_win_internal.h"
-#include "bp_win_json_util.c"
+#include "bp_win_private.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float bp_json_clamp_rs(float raw, float fallback) {
+    float v = isfinite(raw) ? raw : fallback;
+    return v < 0.5f ? 0.5f : (v > 1.0f ? 1.0f : v);
+}
+
+static int32_t bp_json_clamp_fps(int64_t raw, int32_t fallback) {
+    if (raw <= 0) return fallback < 15 ? 60 : (fallback > 120 ? 120 : fallback);
+    if (raw < 15) return 15;
+    if (raw > 120) return 120;
+    return (int32_t)raw;
+}
+
+static bool bp_json_uint_token(const char *raw) {
+    if (!raw) return true;
+    while (isspace((unsigned char)*raw)) raw++;
+    size_t digits = strspn(raw, "0123456789");
+    if (!digits) return false;
+    raw += digits;
+    while (isspace((unsigned char)*raw)) raw++;
+    return *raw == ',' || *raw == '}' || *raw == '\0';
+}
 
 static bool bp_json_web_target(const char *target) {
     size_t n = strlen(target);
@@ -40,6 +66,39 @@ static BpErr bp_json_fx_fields(const char *json, const uint8_t *base, size_t bas
     return BP_OK;
 }
 
+static BpErr bp_json_policy(BpWinDaemon *daemon, const char *json) {
+    bool tray = daemon->tray_enabled;
+    const char *tray_raw = bp_json_value(json, "tray");
+    if (tray_raw && !bp_json_bool(json, "tray", &tray)) return BP_ERR_INVALID_ARG;
+    if (tray != daemon->tray_enabled) {
+        BpErr err = bp_win_tray_set(daemon, tray);
+        if (err != BP_OK) return err;
+        daemon->tray_enabled = tray;
+    }
+    const char *raw = bp_json_value(json, "transition");
+    uint32_t kind = daemon->transition.kind;
+    if (raw) {
+        char name[16] = "";
+        if (!bp_json_string(json, "transition", name, sizeof(name))) return BP_ERR_INVALID_ARG;
+        if (!strcmp(name, "none")) kind = BP_TRANSITION_NONE;
+        else if (!strcmp(name, "dew")) kind = BP_TRANSITION_DEW;
+        else if (!strcmp(name, "wipe")) kind = BP_TRANSITION_WIPE;
+        else if (!strcmp(name, "bayer")) kind = BP_TRANSITION_BAYER;
+        else return BP_ERR_INVALID_ARG;
+    }
+    const char *duration_raw = bp_json_value(json, "transition_ms");
+    int64_t duration = duration_raw ? bp_json_int(json, "transition_ms", -1) : daemon->transition.duration_ms;
+    const char *flywheel_raw = bp_json_value(json, "pause_flywheel_ms");
+    int64_t flywheel = flywheel_raw ? bp_json_int(json, "pause_flywheel_ms", -1) : daemon->transition.flywheel_ms;
+    if (!bp_json_uint_token(duration_raw) || !bp_json_uint_token(flywheel_raw)) return BP_ERR_INVALID_ARG;
+    if (duration < 0 || flywheel < 0) return BP_ERR_INVALID_ARG;
+    BpErr err = bp_host_daemon_set_transition(kind, (uint32_t)(duration > 350 ? 350 : duration),
+        (uint32_t)(flywheel > 200 ? 200 : flywheel));
+    if (err != BP_OK) return err;
+    bp_win_transition_defaults(daemon);
+    return BP_OK;
+}
+
 BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, size_t line_len,
     uint8_t *response, size_t response_cap, size_t *response_len) {
     if (!daemon || !line || !line_len || line_len > BP_IPC_MAX_FRAME_BYTES || !response || !response_len)
@@ -51,9 +110,14 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
     int64_t version = bp_json_int(json, "v", 0);
     char cmd[32] = "";
     BpErr result = BP_OK;
-    char data[1024] = "{}";
+    char *data = (char *)malloc(8192u);
+    if (!data) { free(json); return BP_ERR_INTERNAL; }
+    memcpy(data, "{}", 3u);
     if (version != 1) result = BP_ERR_UNSUPPORTED;
     else if (!bp_json_string(json, "cmd", cmd, sizeof(cmd))) result = BP_ERR_INVALID_ARG;
+
+    if (result == BP_OK && (!strcmp(cmd, "apply") || !strcmp(cmd, "set_params") ||
+        !strcmp(cmd, "update_params") || !strcmp(cmd, "transition"))) result = bp_json_policy(daemon, json);
 
     if (result == BP_OK && !strcmp(cmd, "apply")) {
         char target[BP_WIN_MAX_PATH] = "", display[128] = "all";
@@ -109,9 +173,10 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             int32_t scale = BP_SCALE_FILL;
             bp_json_scale(json, &scale);
             daemon->scale_mode = scale;
-            daemon->fps_limit = (int32_t)bp_json_int(json, "fps", 60);
-            daemon->render_scale = bp_json_float(json, "render_scale", 0.75f);
-            daemon->volume = (int32_t)bp_json_int(json, "volume", 50);
+            daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", 60), 60);
+            daemon->render_scale = bp_json_clamp_rs(bp_json_float(json, "render_scale", 0.75f), 0.75f);
+            int64_t vol = bp_json_int(json, "volume", 50);
+            daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
             daemon->muted = muted; daemon->pause_fs = pause_fs; daemon->pause_bat = pause_bat;
             uint64_t started = bp_win_now_us();
             if (result == BP_OK) result = bp_win_daemon_apply(daemon);
@@ -206,10 +271,11 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             int32_t scale = daemon->scale_mode;
             bp_json_scale(json, &scale);
             daemon->scale_mode = scale;
-            daemon->fps_limit = (int32_t)bp_json_int(json, "fps", daemon->fps_limit);
+            daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", daemon->fps_limit), daemon->fps_limit);
             float old_render_scale = daemon->render_scale;
-            daemon->render_scale = bp_json_float(json, "render_scale", daemon->render_scale);
-            daemon->volume = (int32_t)bp_json_int(json, "volume", daemon->volume);
+            daemon->render_scale = bp_json_clamp_rs(bp_json_float(json, "render_scale", daemon->render_scale), daemon->render_scale);
+            int64_t vol = bp_json_int(json, "volume", daemon->volume);
+            daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
             bp_json_bool(json, "muted", &daemon->muted);
             bp_json_bool(json, "pause_fs", &daemon->pause_fs);
             bp_json_bool(json, "pause_bat", &daemon->pause_bat);
@@ -238,6 +304,12 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         bool paused = false;
         if (!bp_json_bool(json, "paused", &paused)) result = BP_ERR_INVALID_ARG;
         else { daemon->manual_paused = paused; bp_win_daemon_refresh_pause(daemon); }
+    } else if (result == BP_OK && !strcmp(cmd, "tray")) {
+        bool enabled = true;
+        if (!bp_json_bool(json, "tray", &enabled)) result = BP_ERR_INVALID_ARG;
+        else { result = bp_win_tray_set(daemon, enabled); if (result == BP_OK) daemon->tray_enabled = enabled; }
+    } else if (result == BP_OK && !strcmp(cmd, "transition")) {
+        daemon->need_sync = true;
     } else if (result == BP_OK && !strcmp(cmd, "stop")) {
         daemon->stopping = true;
         SetEvent(daemon->wake_event);
@@ -245,27 +317,13 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
         daemon->need_reattach = true;
         if (daemon->mode != BP_MODE_IDLE) result = bp_win_daemon_apply(daemon);
     } else if (result == BP_OK && !strcmp(cmd, "status")) {
-        bool paused = daemon->manual_paused ||
-            (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
-            (daemon->pause_fs && bp_host_is_fullscreen_active());
-        for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
-        char esc_disp[256];
-        bp_win_json_escape(esc_disp, sizeof(esc_disp), daemon->target_display);
-        snprintf(data, sizeof(data), "{\"pid\":%lu,\"start_us\":%llu,\"abi_version\":%u,\"paused\":%s,"
-            "\"render_scale\":%.3f,\"monitor_count\":%d,\"renderer\":\"%s\",\"display\":\"%s\"}",
-            GetCurrentProcessId(), (unsigned long long)bp_win_process_start_us(GetCurrentProcess()),
-            BP_HOST_ABI_VERSION, paused ? "true" : "false", daemon->render_scale,
-            daemon->display_count > 0 ? daemon->display_count : bp_host_monitor_count(),
-            bp_win_mode_name(daemon->mode), esc_disp);
+        bp_win_format_status_json(daemon, data, 8192u);
     } else if (result == BP_OK && !strcmp(cmd, "metrics")) {
-        PROCESS_MEMORY_COUNTERS pmc = { .cb = sizeof(pmc) };
-        GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
-        snprintf(data, sizeof(data), "{\"frames\":%llu,\"render_us\":%llu,\"last_switch_ms\":%u,\"rss_bytes\":%llu}",
-            (unsigned long long)daemon->frames, (unsigned long long)daemon->render_us,
-            daemon->last_switch_ms, (unsigned long long)pmc.WorkingSetSize);
+        bp_win_format_metrics_json(daemon, data, 8192u);
     } else if (result == BP_OK) result = BP_ERR_INVALID_ARG;
 
     BpErr wire = bp_json_response(result, id, data, response, response_cap, response_len);
+    free(data);
     free(json);
     return wire;
 }

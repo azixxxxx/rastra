@@ -5,7 +5,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 cd "$repo_root"
 
-VERSION="${BP_VERSION:-${BLOODPAPER_VERSION:-${1:-1.0.0-rc1}}}"
+VERSION="${BP_VERSION:-${RASTRA_VERSION:-${1:-1.0.0-rc1}}}"
 BUILD_VERSION="${BP_BUILD_VERSION:-1.0.0}"
 export COPYFILE_DISABLE=1
 
@@ -24,16 +24,16 @@ fi
 BP_VERSION="$VERSION" BP_BUILD_VERSION="$BUILD_VERSION" "$script_dir/build-macos.sh" --bundle
 
 # Verify compiled binary version matches requested release version.
-actual_ver=$(./dist/bloodpaper --version | awk '{print $2}')
+actual_ver=$(./dist/rastra --version | awk '{print $2}')
 if [ "$actual_ver" != "$VERSION" ]; then
     echo "Version mismatch: binary reports '$actual_ver', expected '$VERSION'" >&2
     exit 1
 fi
 
-app_bundle="dist/Bloodpaper.app"
+app_bundle="dist/Rastra.app"
 release_dir="dist/release"
-dmg_name="Bloodpaper-${VERSION}-macos-arm64.dmg"
-tar_name="bloodpaper-${VERSION}-macos-arm64.tar.gz"
+dmg_name="Rastra-${VERSION}-macos-arm64.dmg"
+tar_name="rastra-${VERSION}-macos-arm64.tar.gz"
 dmg_path="${release_dir}/${dmg_name}"
 tar_path="${release_dir}/${tar_name}"
 
@@ -46,25 +46,25 @@ codesign --verify --deep --strict "$app_bundle"
 mkdir -p "$release_dir"
 rm -f "$dmg_path" "$tar_path" "${release_dir}/SHA256SUMS.txt"
 
-stage_root=$(mktemp -d "${TMPDIR:-/tmp}/bloodpaper-pkg.XXXXXX")
+stage_root=$(mktemp -d "${TMPDIR:-/tmp}/rastra-pkg.XXXXXX")
 cleanup() {
     rm -rf "$stage_root"
 }
 trap cleanup EXIT INT TERM
 
-# Stage DMG payload: clean xattrs on Bloodpaper.app BEFORE creating /Applications symlink.
+# Stage DMG payload: clean xattrs on Rastra.app BEFORE creating /Applications symlink.
 dmg_stage="${stage_root}/dmg"
 mkdir -p "$dmg_stage"
-cp -pR "$app_bundle" "$dmg_stage/Bloodpaper.app"
-find "$dmg_stage/Bloodpaper.app" -name '.DS_Store' -delete
-find "$dmg_stage/Bloodpaper.app" -name '._*' -delete
-xattr -crs "$dmg_stage/Bloodpaper.app"
+cp -pR "$app_bundle" "$dmg_stage/Rastra.app"
+find "$dmg_stage/Rastra.app" -name '.DS_Store' -delete
+find "$dmg_stage/Rastra.app" -name '._*' -delete
+xattr -crs "$dmg_stage/Rastra.app"
 ln -s /Applications "$dmg_stage/Applications"
 
 hdiutil create \
     -ov \
     -format UDZO \
-    -volname "Bloodpaper ${VERSION}" \
+    -volname "Rastra ${VERSION}" \
     -srcfolder "$dmg_stage" \
     "$dmg_path"
 xattr -c "$dmg_path"
@@ -72,21 +72,21 @@ xattr -c "$dmg_path"
 # Stage standalone CLI tar.gz payload: re-sign standalone binary (no Info.plist dependency) and strip xattrs/metadata.
 tar_stage="${stage_root}/tar"
 mkdir -p "$tar_stage"
-cp "$repo_root/dist/bloodpaper" "$tar_stage/bloodpaper"
+cp "$repo_root/dist/rastra" "$tar_stage/rastra"
 cp "$repo_root/LICENSE" "$tar_stage/LICENSE"
 cp "$repo_root/README.md" "$tar_stage/README.md"
 xattr -crs "$tar_stage"
-codesign --force --sign - "$tar_stage/bloodpaper"
-codesign --verify --strict "$tar_stage/bloodpaper"
-COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$tar_path" -C "$tar_stage" bloodpaper LICENSE README.md
+codesign --force --sign - "$tar_stage/rastra"
+codesign --verify --strict "$tar_stage/rastra"
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$tar_path" -C "$tar_stage" rastra LICENSE README.md
 xattr -c "$tar_path"
 
 # Extract and verify the packaged tar.gz binary signature and version.
 tar_verify="${stage_root}/verify_tar"
 mkdir -p "$tar_verify"
 tar -xzf "$tar_path" -C "$tar_verify"
-codesign --verify --strict "$tar_verify/bloodpaper"
-tar_ver=$("$tar_verify/bloodpaper" --version | awk '{print $2}')
+codesign --verify --strict "$tar_verify/rastra"
+tar_ver=$("$tar_verify/rastra" --version | awk '{print $2}')
 if [ "$tar_ver" != "$VERSION" ]; then
     echo "Extracted tar.gz version mismatch: '$tar_ver' != '$VERSION'" >&2
     exit 1

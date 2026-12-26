@@ -1,4 +1,7 @@
 #include "bp_mac_internal.h"
+#include <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/ps/IOPowerSources.h>
 
 #include <mach/mach.h>
 #include <stdio.h>
@@ -40,6 +43,10 @@ const char *bp_mac_err_code_str(BpErr err) {
         case BP_ERR_DEVICE_LOST: return "BP_ERR_DEVICE_LOST";
         case BP_ERR_IPC_BUSY: return "BP_ERR_IPC_BUSY";
         case BP_ERR_IPC_DISCONNECT: return "BP_ERR_IPC_DISCONNECT";
+        case BP_ERR_CANCELLED: return "BP_ERR_CANCELLED";
+        case BP_ERR_TOO_LARGE: return "BP_ERR_TOO_LARGE";
+        case BP_ERR_TIMEOUT: return "BP_ERR_TIMEOUT";
+        case BP_ERR_INTEGRITY: return "BP_ERR_INTEGRITY";
         default: return "BP_ERR_INTERNAL";
     }
 }
@@ -188,12 +195,15 @@ bool bp_mac_write_png_rgba(const uint8_t *rgba, int32_t width, int32_t height, c
 
 uint64_t bp_host_caps(void) {
     @autoreleasepool {
-        uint64_t caps = BP_CAP_VIDEO_LOOP | BP_CAP_WEBVIEW | BP_CAP_GPU_COMPOSITOR | BP_CAP_IPC_NATIVE;
-        if (MTLCreateSystemDefaultDevice() != nil) {
-            caps |= BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU;
+        uint64_t caps = BP_CAP_VIDEO_LOOP | BP_CAP_WEBVIEW | BP_CAP_IPC_NATIVE
+            | BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM | BP_CAP_FILE_DIALOG
+            | BP_CAP_HAPTIC | BP_CAP_TRAY;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device) {
+            caps |= BP_CAP_LIVE_SHADERS | BP_CAP_OFFSCREEN_GPU | BP_CAP_GPU_COMPOSITOR | BP_CAP_PREVIEW_RGBA | BP_CAP_TRANSITION;
         }
         if (@available(macOS 15.0, *)) {
-            caps |= BP_CAP_DISPLAY_LINK;
+            if (device) caps |= BP_CAP_DISPLAY_LINK;
         }
         return caps;
     }

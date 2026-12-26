@@ -1,0 +1,51 @@
+#ifndef RASTRA_WIN_PRIVATE_H
+#define RASTRA_WIN_PRIVATE_H
+
+#include "bp_win_internal.h"
+
+// Shared D3D11 shader renderer struct & helpers across bp_win_d3d11.c / bp_win_image_backend.c / bp_win_fx.c.
+struct BpWinShaderRenderer {
+    BpWinDisplay *display;
+    ID3D11DeviceContext *context;
+    ID3D11VertexShader *vs;
+    ID3D11PixelShader *fs;
+    ID3D11Buffer *frame_cb;
+    ID3D11Buffer *params_cb;
+    size_t params_cap;
+    int32_t img_w;
+    int32_t img_h;
+    uint32_t kind;
+};
+
+extern const char bp_win_k_image_hlsl[];
+size_t bp_win_k_image_hlsl_len(void);
+BpErr bp_win_hr(HRESULT hr);
+BpErr bp_win_check_device(BpWinDisplay *d);
+ID3D11Buffer *bp_win_cbuffer(ID3D11Device *dev, size_t bytes, size_t *out_cap);
+BpErr bp_win_set_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *buffer, size_t cap, const void *data, size_t bytes);
+
+// FX offscreen helpers shared with bp_win_d3d11.c.
+HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx);
+BpErr bp_fx_hr(HRESULT hr);
+BpErr bp_win_write_png_atomic(const uint8_t *rgba, int32_t width, int32_t height, const char *out_png_path);
+
+// JSON parsing & Mac/Win-parity status/metrics formatters from bp_win_json_util.c.
+const char *bp_json_value(const char *json, const char *key);
+bool bp_json_string(const char *json, const char *key, char *out, size_t cap);
+char *bp_json_raw_object(const char *json, const char *key, size_t *out_len);
+bool bp_json_bool(const char *json, const char *key, bool *out);
+int64_t bp_json_int(const char *json, const char *key, int64_t fallback);
+float bp_json_float(const char *json, const char *key, float fallback);
+uint8_t *bp_json_bytes_key(const char *json, const char *key, size_t *out_len, bool *found, bool *invalid);
+uint8_t *bp_json_bytes(const char *json, size_t *out_len, bool *found, bool *invalid);
+uint8_t *bp_json_fx(const char *json, const uint8_t *base, size_t base_len, size_t *out_len, bool *found, bool *invalid);
+bool bp_json_scale(const char *json, int32_t *out);
+void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap);
+void bp_win_format_metrics_json(BpWinDaemon *daemon, char *out, size_t cap);
+
+// Daemon loop & transition lifecycle across separate translation units.
+BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t duration_sec);
+void bp_win_transition_shutdown(void);
+bool bp_win_scene_is_animated(const BpWinSceneRenderer *scene);
+
+#endif

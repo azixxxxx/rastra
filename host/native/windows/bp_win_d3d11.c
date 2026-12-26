@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,23 +6,10 @@
 #define BP_MAX_CB_BYTES 65536u
 #define BP_MAX_CACHE_BYTES (64u * 1024u * 1024u)
 
-struct BpWinShaderRenderer {
-    BpWinDisplay *display;
-    ID3D11DeviceContext *context;
-    ID3D11VertexShader *vs;
-    ID3D11PixelShader *fs;
-    ID3D11Buffer *frame_cb;
-    ID3D11Buffer *params_cb;
-    size_t params_cap;
-    int32_t img_w;
-    int32_t img_h;
-    uint32_t kind;
-};
-
 static const char k_frame_hlsl[] =
     "cbuffer Frame : register(b0) { float res_x; float res_y; float time; float dpr; float ptr_x; float ptr_y; float seed; float pad; };\n";
 
-static const char k_image_hlsl[] =
+const char bp_win_k_image_hlsl[] =
     "cbuffer Frame : register(b0) { float res_x; float res_y; float time; float dpr; float ptr_x; float ptr_y; float seed; float pad; };\n"
     "cbuffer Image : register(b1) { float width; float height; float mode; float image_pad; };\n"
     "Texture2D tex : register(t0); SamplerState samp : register(s0);\n"
@@ -33,6 +20,8 @@ static const char k_image_hlsl[] =
     "else if (mode < 1.5) { if (r > 1.0) { float s = 1.0 / r; if (uv.x < 0.5 - s * 0.5 || uv.x > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.x = (uv.x - 0.5) / s + 0.5; } "
     "else { float s = r; if (uv.y < 0.5 - s * 0.5 || uv.y > 0.5 + s * 0.5) return float4(0, 0, 0, 1); uv.y = (uv.y - 0.5) / s + 0.5; } } return tex.Sample(samp, uv); }\n";
 
+size_t bp_win_k_image_hlsl_len(void) { return sizeof(bp_win_k_image_hlsl) - 1u; }
+
 static bool bp_win_has_frame(const char *src, size_t len) {
     const char needle[] = "cbuffer Frame";
     if (len < sizeof(needle) - 1u) return false;
@@ -41,7 +30,7 @@ static bool bp_win_has_frame(const char *src, size_t len) {
     return false;
 }
 
-static BpErr bp_win_hr(HRESULT hr) {
+BpErr bp_win_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return BP_ERR_DEVICE_LOST;
     if (hr == E_INVALIDARG) return BP_ERR_INVALID_ARG;
@@ -49,7 +38,7 @@ static BpErr bp_win_hr(HRESULT hr) {
     return BP_ERR_IO;
 }
 
-static BpErr bp_win_check_device(BpWinDisplay *d) {
+BpErr bp_win_check_device(BpWinDisplay *d) {
     if (d->device_lost) return BP_ERR_DEVICE_LOST;
     ID3D11Device *dev = NULL;
     ID3D11DeviceContext_GetDevice(d->context, &dev);
@@ -64,7 +53,7 @@ static size_t bp_win_cb_aligned(size_t bytes) {
     return size < 16u ? 16u : size;
 }
 
-static ID3D11Buffer *bp_win_cbuffer(ID3D11Device *dev, size_t bytes, size_t *out_cap) {
+ID3D11Buffer *bp_win_cbuffer(ID3D11Device *dev, size_t bytes, size_t *out_cap) {
     size_t size = bp_win_cb_aligned(bytes);
     if (size > BP_MAX_CB_BYTES) return NULL;
     D3D11_BUFFER_DESC desc = { (UINT)size, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
@@ -74,7 +63,7 @@ static ID3D11Buffer *bp_win_cbuffer(ID3D11Device *dev, size_t bytes, size_t *out
     return buffer;
 }
 
-static BpErr bp_win_set_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *buffer, size_t cap, const void *data, size_t bytes) {
+BpErr bp_win_set_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *buffer, size_t cap, const void *data, size_t bytes) {
     size_t zero = bp_win_cb_aligned(bytes);
     if (zero > cap) return BP_ERR_INVALID_ARG;
     D3D11_MAPPED_SUBRESOURCE mapped;
@@ -217,10 +206,6 @@ BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
     }
     return bp_win_shader_draw_to(renderer, time_sec, d->rtv);
 }
-
-#include "bp_win_fx.c"
-#include "bp_win_image_backend.c"
-#include "bp_win_scene.c"
 
 BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_len,
     const uint8_t *fx_params, size_t fx_params_len, float time_sec, int32_t width, int32_t height,
