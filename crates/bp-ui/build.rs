@@ -112,6 +112,7 @@ fn main() {
             for lib in [
                 "d3d11",
                 "dxgi",
+                "dxguid",
                 "d3dcompiler",
                 "dwrite",
                 "windowscodecs",
