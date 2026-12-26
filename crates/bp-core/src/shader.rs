@@ -1,5 +1,12 @@
-//! Curated architectural WGSL shader library, `naga` WGSL -> MSL/HLSL SM 5.0 compiler,
-//! and deterministic pure-Rust CPU renderer (`ADR-0006`).
+//! Curated 100-shader gallery library across 10 schools (`ADR-0010`), `naga` WGSL -> MSL/HLSL SM 5.0
+//! compiler, LZ4-packed kernel bundle, and deterministic pure-Rust CPU renderer (`ADR-0006`).
+
+#[path = "shader_catalog.rs"]
+mod shader_catalog;
+#[path = "shader_cpu.rs"]
+mod shader_cpu;
+#[path = "shader_pack.rs"]
+mod shader_pack;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,6 +16,11 @@ use naga::back::msl;
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{ResourceBinding, ShaderStage};
+
+pub use shader_catalog::{SHADER_SCHOOLS, ShaderSchool};
+pub use shader_pack::{
+    EMBEDDED_PACK_LZ4, KERNEL_FILES, embedded_kernel, embedded_prelude, encode_shader_pack,
+};
 
 /// Locked `Frame` uniform size in bytes (`vec2 res, f32 time, f32 dpr, vec2 pointer, f32 seed, f32 pad`).
 pub const SHADER_FRAME_BYTES: usize = 32;
@@ -61,6 +73,7 @@ pub struct ShaderMeta {
     pub id: &'static str,
     pub name: &'static str,
     pub about: &'static str,
+    pub school: &'static str,
     pub param_count: usize,
 }
 
@@ -76,251 +89,41 @@ pub struct ShaderPayload {
     pub params_bytes: Vec<u8>,
 }
 
-const BUILTIN_METAS: [ShaderMeta; 28] = [
-    ShaderMeta {
-        id: "aurora",
-        name: "Aurora",
-        about: "Twilight slate sky with flowing glacial aurora curtains",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "monolith_shaft",
-        name: "Monolith Shaft",
-        about: "Brutalist concrete atrium pierced by drifting daylight",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "limestone_silk_wave",
-        name: "Limestone Silk Wave",
-        about: "Sculptural limestone plaster folds in raking morning light",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "alpine_mist",
-        name: "Alpine Mist",
-        about: "Layered alpine ridge silhouettes receding into pale fog",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "blueprint_flow",
-        name: "Blueprint Flow",
-        about: "Architectural drafting sheet with cobalt streamlines and grid",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "celadon_dew",
-        name: "Celadon Dew",
-        about: "Celadon sage ceramic wash with refracted morning dew rings",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "nebula",
-        name: "Nebula",
-        about: "Cosmic dust veil in slate-indigo, copper, and quiet stars",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "obsidian_caustics",
-        name: "Obsidian Caustics",
-        about: "Volcanic stone basin laced with refracted silver-teal caustics",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "travertine_drift",
-        name: "Travertine Drift",
-        about: "Sedimentary cut-stone bands drifting in warm sand and umber",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "kinetic_grid",
-        name: "Kinetic Grid",
-        about: "Bauhaus drafting lattice with harmonic squares and vermilion ticks",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "nordic_fjord",
-        name: "Nordic Fjord",
-        about: "Mirror-water fjord flanked by slate cliffs under polar twilight",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "solar_corona",
-        name: "Solar Corona",
-        about: "Eclipse-lit architectural halo with vermilion-gold plumes",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "cobalt_ripple",
-        name: "Cobalt Ripple",
-        about: "Concentric Bauhaus cobalt interference ripples over slate water",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "terracotta_dunes",
-        name: "Terracotta Dunes",
-        about: "Wind-sculpted desert ridges in warm terracotta and dusk shadow",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "glass_prism",
-        name: "Glass Prism",
-        about: "Fluted architectural glass ribs casting gentle spectral dispersion",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "zen_ink",
-        name: "Zen Ink",
-        about: "Sumi-e ink wash diffusing slowly across handmade rice paper",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "monolith_beam",
-        name: "Monolith Beam",
-        about: "Twilight slate architectural beam of calm raking light",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "limestone_silk",
-        name: "Limestone Silk",
-        about: "Flowing silk-like limestone waves in warm pastel tones",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "alpine_mist_layers",
-        name: "Alpine Mist Layers",
-        about: "Layered alpine mist drifting across cool morning tones",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "blueprint_iso_grid",
-        name: "Blueprint Iso Grid",
-        about: "Isometric architectural blueprint grid on cool fog ground",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "celadon_dew_ripples",
-        name: "Celadon Dew Ripples",
-        about: "Concentric dew ripples spreading across a celadon sage surface",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "bauhaus_kinetic_planes",
-        name: "Bauhaus Kinetic Planes",
-        about: "Kinetic geometric planes in primary Bauhaus architectural colors",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "swiss_horizon_dither",
-        name: "Swiss Horizon Dither",
-        about: "Horizontal Swiss horizon bands with ordered Bayer dithering",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "travertine_caustics",
-        name: "Travertine Caustics",
-        about: "Soft caustic light patterns over warm travertine stone",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "mineral_strata",
-        name: "Mineral Strata",
-        about: "Horizontal geological strata layers in muted mineral tones",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "paper_grain_field",
-        name: "Paper Grain Field",
-        about: "Fine paper grain fiber field with subtle tonal variation",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "orbital_arc_sweep",
-        name: "Orbital Arc Sweep",
-        about: "Sweeping orbital arcs with calm architectural light trails",
-        param_count: 4,
-    },
-    ShaderMeta {
-        id: "smoked_slate_aurora",
-        name: "Smoked Slate Aurora",
-        about: "Soft aurora curtains drifting over dark smoked slate",
-        param_count: 4,
-    },
-];
-
-const BUILTIN_IDS: [&str; 28] = [
-    "aurora",
-    "monolith_shaft",
-    "limestone_silk_wave",
-    "alpine_mist",
-    "blueprint_flow",
-    "celadon_dew",
-    "nebula",
-    "obsidian_caustics",
-    "travertine_drift",
-    "kinetic_grid",
-    "nordic_fjord",
-    "solar_corona",
-    "cobalt_ripple",
-    "terracotta_dunes",
-    "glass_prism",
-    "zen_ink",
-    "monolith_beam",
-    "limestone_silk",
-    "alpine_mist_layers",
-    "blueprint_iso_grid",
-    "celadon_dew_ripples",
-    "bauhaus_kinetic_planes",
-    "swiss_horizon_dither",
-    "travertine_caustics",
-    "mineral_strata",
-    "paper_grain_field",
-    "orbital_arc_sweep",
-    "smoked_slate_aurora",
-];
-
-/// Return metadata for all 28 curated built-in architectural shaders (16 core + 12 community).
+/// Return metadata for all 100 curated built-in gallery shaders across 10 schools.
 pub fn builtin_shader_metas() -> &'static [ShaderMeta] {
-    &BUILTIN_METAS
+    &shader_catalog::BUILTIN_METAS
 }
 
-/// Return the ordered IDs of all 28 curated built-in architectural shaders.
+/// Return the ordered IDs of all 100 curated built-in gallery shaders.
 pub fn library_ids() -> &'static [&'static str] {
-    &BUILTIN_IDS
+    &shader_catalog::BUILTIN_IDS
 }
 
-/// Return the embedded WGSL source for a curated built-in shader ID.
+/// Return the ordered list of all 10 gallery shader schools.
+pub fn builtin_shader_schools() -> &'static [ShaderSchool] {
+    &SHADER_SCHOOLS
+}
+
+/// Return all curated built-in shaders belonging to a specific visual school (10 per school).
+pub fn shaders_in_school(school: ShaderSchool) -> Vec<&'static ShaderMeta> {
+    shader_catalog::SHADER_SPECS
+        .iter()
+        .filter(|s| s.school == school)
+        .map(|s| &s.meta)
+        .collect()
+}
+
+/// Resolve any built-in shader ID (including case-insensitive names and retired v1.1 aliases)
+/// to its canonical gallery ID.
+pub fn resolve_shader_id(id: &str) -> Option<&'static str> {
+    let idx = shader_catalog::find_spec_index(id)?;
+    Some(shader_catalog::SHADER_SPECS[idx].meta.id)
+}
+
+/// Return the assembled standalone WGSL source for a curated built-in shader ID (or legacy alias).
 pub fn builtin_wgsl_source(id: &str) -> Option<&'static str> {
-    match id.trim().to_ascii_lowercase().as_str() {
-        "aurora" => Some(include_str!("../../../shaders/aurora.wgsl")),
-        "monolith_shaft" => Some(include_str!("../../../shaders/monolith_shaft.wgsl")),
-        "limestone_silk_wave" => Some(include_str!("../../../shaders/limestone_silk_wave.wgsl")),
-        "alpine_mist" => Some(include_str!("../../../shaders/alpine_mist.wgsl")),
-        "blueprint_flow" => Some(include_str!("../../../shaders/blueprint_flow.wgsl")),
-        "celadon_dew" => Some(include_str!("../../../shaders/celadon_dew.wgsl")),
-        "nebula" => Some(include_str!("../../../shaders/nebula.wgsl")),
-        "obsidian_caustics" => Some(include_str!("../../../shaders/obsidian_caustics.wgsl")),
-        "travertine_drift" => Some(include_str!("../../../shaders/travertine_drift.wgsl")),
-        "kinetic_grid" => Some(include_str!("../../../shaders/kinetic_grid.wgsl")),
-        "nordic_fjord" => Some(include_str!("../../../shaders/nordic_fjord.wgsl")),
-        "solar_corona" => Some(include_str!("../../../shaders/solar_corona.wgsl")),
-        "cobalt_ripple" => Some(include_str!("../../../shaders/cobalt_ripple.wgsl")),
-        "terracotta_dunes" => Some(include_str!("../../../shaders/terracotta_dunes.wgsl")),
-        "glass_prism" => Some(include_str!("../../../shaders/glass_prism.wgsl")),
-        "zen_ink" => Some(include_str!("../../../shaders/zen_ink.wgsl")),
-        "monolith_beam" => Some(include_str!("../../../shaders/community/monolith_beam.wgsl")),
-        "limestone_silk" => Some(include_str!("../../../shaders/community/limestone_silk.wgsl")),
-        "alpine_mist_layers" => Some(include_str!("../../../shaders/community/alpine_mist_layers.wgsl")),
-        "blueprint_iso_grid" => Some(include_str!("../../../shaders/community/blueprint_iso_grid.wgsl")),
-        "celadon_dew_ripples" => Some(include_str!("../../../shaders/community/celadon_dew_ripples.wgsl")),
-        "bauhaus_kinetic_planes" => Some(include_str!("../../../shaders/community/bauhaus_kinetic_planes.wgsl")),
-        "swiss_horizon_dither" => Some(include_str!("../../../shaders/community/swiss_horizon_dither.wgsl")),
-        "travertine_caustics" => Some(include_str!("../../../shaders/community/travertine_caustics.wgsl")),
-        "mineral_strata" => Some(include_str!("../../../shaders/community/mineral_strata.wgsl")),
-        "paper_grain_field" => Some(include_str!("../../../shaders/community/paper_grain_field.wgsl")),
-        "orbital_arc_sweep" => Some(include_str!("../../../shaders/community/orbital_arc_sweep.wgsl")),
-        "smoked_slate_aurora" => Some(include_str!("../../../shaders/community/smoked_slate_aurora.wgsl")),
-        _ => None,
-    }
+    let idx = shader_catalog::find_spec_index(id)?;
+    Some(shader_pack::assembled_wgsl_by_index(idx))
 }
 
 /// Pack shader parameters into the locked 16-byte little-endian `Params` uniform.
@@ -343,7 +146,8 @@ pub(crate) fn parse_and_validate_wgsl(
     if source.trim().is_empty() {
         return Err(ShaderError::InvalidArg("WGSL source is empty".to_owned()));
     }
-    let module = wgsl::parse_str(source).map_err(|err| ShaderError::Parse(err.emit_to_string(source)))?;
+    let module =
+        wgsl::parse_str(source).map_err(|err| ShaderError::Parse(err.emit_to_string(source)))?;
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
     let info = validator
         .validate(&module)
@@ -385,13 +189,9 @@ pub(crate) fn compile_wgsl_to_msl_with_map(
         force_loop_bounding: false,
     };
 
-    let (msl_src, _translation_info) = msl::write_string(
-        &module,
-        &info,
-        &options,
-        &msl::PipelineOptions::default(),
-    )
-    .map_err(|err| ShaderError::MslEmit(err.to_string()))?;
+    let (msl_src, _translation_info) =
+        msl::write_string(&module, &info, &options, &msl::PipelineOptions::default())
+            .map_err(|err| ShaderError::MslEmit(err.to_string()))?;
 
     Ok(msl_src)
 }
@@ -516,21 +316,17 @@ pub fn validate_shader_entry_points(wgsl: &str) -> Result<(), ShaderError> {
     Ok(())
 }
 
-fn find_meta(id: &str) -> Option<&'static ShaderMeta> {
-    let norm = id.trim().to_ascii_lowercase();
-    BUILTIN_METAS.iter().find(|m| m.id == norm)
-}
-
 fn is_windows_tag(os_tag: &str) -> bool {
     let low = os_tag.trim().to_ascii_lowercase();
     low == "windows" || low == "win" || low == "win32" || low == "win64"
 }
 
-/// Compile a curated built-in shader to both MSL and HLSL SM 5.0.
+/// Compile a curated built-in shader (or legacy alias) to both MSL and HLSL SM 5.0.
 pub fn compile_library_shader(id: &str, speed: f32) -> Result<ShaderPayload, ShaderError> {
-    let meta = find_meta(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
-    let wgsl = builtin_wgsl_source(meta.id)
-        .ok_or_else(|| ShaderError::NotFound(meta.id.to_owned()))?;
+    let idx =
+        shader_catalog::find_spec_index(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
+    let meta = &shader_catalog::SHADER_SPECS[idx].meta;
+    let wgsl = shader_pack::assembled_wgsl_by_index(idx);
     let msl = compile_wgsl_to_msl(wgsl)?;
     let hlsl = compile_wgsl_to_hlsl(wgsl)?;
     Ok(ShaderPayload {
@@ -544,15 +340,16 @@ pub fn compile_library_shader(id: &str, speed: f32) -> Result<ShaderPayload, Sha
     })
 }
 
-/// Compile a curated built-in shader for a specific target OS tag (`"macos"` or `"windows"`).
+/// Compile a curated built-in shader (or legacy alias) for a specific target OS tag (`"macos"` or `"windows"`).
 pub fn compile_library_shader_for_os(
     id: &str,
     os_tag: &str,
     speed: f32,
 ) -> Result<ShaderPayload, ShaderError> {
-    let meta = find_meta(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
-    let wgsl = builtin_wgsl_source(meta.id)
-        .ok_or_else(|| ShaderError::NotFound(meta.id.to_owned()))?;
+    let idx =
+        shader_catalog::find_spec_index(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
+    let meta = &shader_catalog::SHADER_SPECS[idx].meta;
+    let wgsl = shader_pack::assembled_wgsl_by_index(idx);
     let (msl, hlsl) = if is_windows_tag(os_tag) {
         (String::new(), compile_wgsl_to_hlsl(wgsl)?)
     } else {
@@ -630,235 +427,6 @@ pub fn shader_source_for_os<'a>(os_tag: &str, payload: &'a ShaderPayload) -> &'a
     }
 }
 
-#[inline]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-#[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
-}
-
-#[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn hash21(x: f32, y: f32) -> f32 {
-    ((x * 127.1 + y * 311.7).sin() * 43_758.547).fract().abs()
-}
-
-fn value_noise(x: f32, y: f32) -> f32 {
-    let ix = x.floor();
-    let iy = y.floor();
-    let fx = x - ix;
-    let fy = y - iy;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash21(ix, iy);
-    let b = hash21(ix + 1.0, iy);
-    let c = hash21(ix, iy + 1.0);
-    let d = hash21(ix + 1.0, iy + 1.0);
-    lerp(lerp(a, b, ux), lerp(c, d, ux), uy)
-}
-
-fn sample_cpu_shader(id: &str, u: f32, v: f32, aspect: f32, t: f32) -> [f32; 3] {
-    let px = (u - 0.5) * aspect;
-    let py = v - 0.5;
-    match id {
-        "aurora" => {
-            let mut col = lerp3([0.045, 0.062, 0.095], [0.145, 0.172, 0.202], v);
-            let w = value_noise(px * 1.6 + t * 0.18, py * 1.1);
-            let band = (-(py + 0.06 - 0.14 * (px * 1.8 + t * 0.22 + w * 2.1).sin()).abs() * 5.2).exp();
-            let rays = 0.65 + 0.35 * (px * 20.0 + w * 12.0 + t * 0.35).sin();
-            let g = band * rays * smoothstep(0.15, 0.85, w);
-            col = [col[0] + 0.18 * g, col[1] + 0.72 * g, col[2] + 0.66 * g];
-            col
-        }
-        "monolith_shaft" => {
-            let wall = lerp3([0.115, 0.125, 0.142], [0.195, 0.208, 0.228], 1.0 - v);
-            let ang = 0.46 + 0.07 * (t * 0.14).sin();
-            let rx = px * ang.cos() - py * ang.sin();
-            let shaft = 1.0 - smoothstep(0.14, 0.28, rx.abs());
-            [wall[0] + 0.72 * shaft, wall[1] + 0.68 * shaft, wall[2] + 0.58 * shaft]
-        }
-        "limestone_silk_wave" => {
-            let h = (px * 3.8 + py * 1.8 + t * 0.32).sin() * 0.6
-                + (px * 2.2 - py * 4.1 - t * 0.24).cos() * 0.4;
-            let k = h * 0.5 + 0.5;
-            lerp3([0.68, 0.64, 0.57], [0.92, 0.90, 0.86], k)
-        }
-        "alpine_mist" => {
-            let mut col = lerp3([0.76, 0.81, 0.86], [0.93, 0.94, 0.95], v);
-            for i in 0..4 {
-                let fi = i as f32;
-                let depth = (fi + 1.0) / 4.0;
-                let ridge = 0.30 + fi * 0.13 + (0.5 - value_noise(u * aspect * (1.5 + fi * 0.5) + t * 0.02, fi * 3.7)) * 0.18;
-                if v > ridge {
-                    let lc = lerp3([0.62, 0.68, 0.74], [0.15, 0.19, 0.23], depth * 0.85);
-                    col = lerp3(col, lc, 0.55 + 0.4 * depth);
-                }
-            }
-            col
-        }
-        "blueprint_flow" => {
-            let paper = [0.865, 0.895, 0.928];
-            let fval = (px * 3.4 + t * 0.25).sin() * (py * 3.0 - t * 0.18).cos();
-            let iso = ((fval * 5.0).fract().abs() - 0.5).abs();
-            let line = 1.0 - smoothstep(0.02, 0.07, iso);
-            lerp3(paper, [0.149, 0.325, 0.722], line * 0.6)
-        }
-        "celadon_dew" => {
-            let bg = lerp3([0.84, 0.87, 0.84], [0.70, 0.76, 0.71], v);
-            let ring = (-(px * px + py * py).sqrt().fract().sub_abs(0.35) * 20.0).exp();
-            [bg[0] + 0.14 * ring, bg[1] + 0.16 * ring, bg[2] + 0.12 * ring]
-        }
-        "nebula" => {
-            let f = value_noise(px * 2.4 + t * 0.05, py * 2.4 - t * 0.03);
-            let core = (-(px * px + py * py).sqrt() * 1.4).exp();
-            [
-                0.032 + 0.16 * f + 0.52 * core * f,
-                0.038 + 0.24 * f + 0.22 * core,
-                0.056 + 0.42 * f + 0.20 * core,
-            ]
-        }
-        "obsidian_caustics" => {
-            let c1 = ((px * 9.0 + t * 0.4).sin() * (py * 9.0 - t * 0.3).cos()).abs();
-            let web = (-(1.0 - c1) * 6.0).exp();
-            [0.045 + 0.45 * web, 0.052 + 0.62 * web, 0.064 + 0.68 * web]
-        }
-        "travertine_drift" => {
-            let w = value_noise(px * 2.2 + t * 0.03, py * 5.0);
-            let s = (py * 24.0 + w * 4.0 + t * 0.08).sin() * 0.5 + 0.5;
-            lerp3([0.78, 0.72, 0.63], [0.91, 0.88, 0.82], s)
-        }
-        "kinetic_grid" => {
-            let gx = (px * 8.0).fract().abs() - 0.5;
-            let gy = (py * 8.0).fract().abs() - 0.5;
-            let edge = smoothstep(0.46, 0.495, gx.abs().max(gy.abs()));
-            let phase = (t * 0.65 + (px * 8.0).floor() * 0.5 + (py * 8.0).floor() * 0.4).sin() * 0.5 + 0.5;
-            let base = lerp3([0.135, 0.150, 0.172], [0.185, 0.205, 0.232], phase);
-            lerp3(base, [0.275, 0.305, 0.350], edge)
-        }
-        "nordic_fjord" => {
-            let horizon = 0.56;
-            if v < horizon {
-                lerp3([0.11, 0.16, 0.24], [0.76, 0.74, 0.71], v / horizon)
-            } else {
-                let d = (v - horizon) / (1.0 - horizon);
-                lerp3([0.36, 0.44, 0.51], [0.09, 0.14, 0.20], d)
-            }
-        }
-        "solar_corona" => {
-            let r = (px * px + py * py).sqrt();
-            let rad = 0.24;
-            let corona = (-(r - rad).max(0.0) * 5.2).exp() * smoothstep(rad - 0.01, rad + 0.02, r);
-            let disc = 1.0 - smoothstep(rad - 0.005, rad + 0.005, r);
-            let c = [0.055 + 0.88 * corona, 0.060 + 0.54 * corona, 0.072 + 0.28 * corona];
-            lerp3(c, [0.025, 0.028, 0.036], disc * 0.96)
-        }
-        "cobalt_ripple" => {
-            let d1 = ((px + 0.3).powi(2) + py.powi(2)).sqrt();
-            let d2 = ((px - 0.3).powi(2) + py.powi(2)).sqrt();
-            let h = ((d1 * 22.0 - t * 1.45).sin() + (d2 * 19.0 - t * 1.25).sin()) * 0.25 + 0.5;
-            lerp3([0.06, 0.12, 0.26], [0.15, 0.33, 0.72], h)
-        }
-        "terracotta_dunes" => {
-            let mut col = lerp3([0.88, 0.74, 0.62], [0.95, 0.88, 0.79], v);
-            for i in 0..5 {
-                let fi = i as f32;
-                let ridge = 0.36 + fi * 0.11 + (u * aspect * (1.2 + fi * 0.2) * 2.0 + t * 0.02 + fi).sin() * 0.05;
-                if v > ridge {
-                    let shade = lerp3([0.42, 0.22, 0.16], [0.87, 0.59, 0.43], 1.0 - (fi / 6.0));
-                    col = shade;
-                }
-            }
-            col
-        }
-        "glass_prism" => {
-            let flutes = (u * 18.0).fract() - 0.5;
-            let diag = u * 0.7 + v * 0.3 + (flutes * std::f32::consts::PI).sin() * 0.04;
-            let r = (-(diag - 0.42).abs() * 6.0).exp();
-            let g = (-(diag - 0.45).abs() * 6.0).exp();
-            let b = (-(diag - 0.48).abs() * 6.0).exp();
-            [0.84 + 0.14 * r, 0.86 + 0.12 * g, 0.89 + 0.11 * b]
-        }
-        "zen_ink" => {
-            let w = value_noise(px * 2.5 + t * 0.05, py * 2.5);
-            let d = ((px + 0.2).powi(2) + (py + 0.04).powi(2)).sqrt() - w * 0.35;
-            let ink = 1.0 - smoothstep(0.18, 0.56, d);
-            lerp3([0.925, 0.918, 0.896], [0.11, 0.12, 0.13], ink * 0.82)
-        }
-        "monolith_beam" => {
-            let beam = (-(px - 0.1 * (t * 0.2).sin()).abs() * 6.0).exp();
-            [0.14 + 0.52 * beam, 0.16 + 0.48 * beam, 0.19 + 0.42 * beam]
-        }
-        "limestone_silk" => {
-            let k = ((px * 4.2 + py * 1.5 + t * 0.25).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            lerp3([0.74, 0.70, 0.64], [0.93, 0.90, 0.85], k)
-        }
-        "alpine_mist_layers" => {
-            let n = value_noise(u * 4.0 + t * 0.05, v * 3.0);
-            lerp3([0.78, 0.82, 0.86], [0.92, 0.94, 0.96], (v * 0.6 + n * 0.4).clamp(0.0, 1.0))
-        }
-        "blueprint_iso_grid" => {
-            let gx = ((px * 10.0 + py * 6.0).fract().abs() - 0.5).abs();
-            let gy = ((px * 10.0 - py * 6.0).fract().abs() - 0.5).abs();
-            let line = 1.0 - smoothstep(0.02, 0.05, gx.min(gy));
-            lerp3([0.867, 0.894, 0.925], [0.149, 0.325, 0.722], line * 0.45)
-        }
-        "celadon_dew_ripples" => {
-            let r = (px * px + py * py).sqrt();
-            let rip = ((r * 18.0 - t * 1.2).sin() * 0.5 + 0.5) * (-r * 2.5).exp();
-            lerp3([0.82, 0.86, 0.82], [0.64, 0.72, 0.66], rip)
-        }
-        "bauhaus_kinetic_planes" => {
-            if u < 0.34 { [0.85, 0.37, 0.26] } else if u < 0.67 { [0.15, 0.33, 0.72] } else { [0.88, 0.78, 0.35] }
-        }
-        "swiss_horizon_dither" => {
-            let band = (v * 6.0 + t * 0.05).floor() / 6.0;
-            lerp3([0.16, 0.18, 0.21], [0.86, 0.87, 0.89], band.clamp(0.0, 1.0))
-        }
-        "travertine_caustics" => {
-            let c = ((px * 8.0 + t * 0.3).sin() * (py * 8.0 - t * 0.25).cos()).abs();
-            lerp3([0.78, 0.73, 0.65], [0.95, 0.91, 0.84], c)
-        }
-        "mineral_strata" => {
-            let s = (v * 14.0 + value_noise(u * 3.0, v * 8.0) * 1.5).sin() * 0.5 + 0.5;
-            lerp3([0.38, 0.41, 0.44], [0.76, 0.74, 0.70], s)
-        }
-        "paper_grain_field" => {
-            let g = value_noise(u * 32.0, v * 32.0);
-            lerp3([0.88, 0.86, 0.82], [0.94, 0.93, 0.90], g)
-        }
-        "orbital_arc_sweep" => {
-            let r = (px * px + py * py).sqrt();
-            let arc = (-(r - 0.32).abs() * 35.0).exp();
-            [0.10 + 0.65 * arc, 0.12 + 0.62 * arc, 0.16 + 0.58 * arc]
-        }
-        "smoked_slate_aurora" => {
-            let n = value_noise(v * 4.0 + t * 0.25, u * 3.0);
-            let glow = (-(u - 0.5 - (n - 0.5) * 0.2).abs() * 6.0).exp();
-            [0.10 + 0.22 * glow, 0.11 + 0.42 * glow, 0.13 + 0.40 * glow]
-        }
-        _ => [u, v, 0.5],
-    }
-}
-
-trait SubAbs {
-    fn sub_abs(self, other: f32) -> f32;
-}
-
-impl SubAbs for f32 {
-    #[inline]
-    fn sub_abs(self, other: f32) -> f32 {
-        (self - other).abs()
-    }
-}
-
 /// Deterministic pure-Rust RGBA8 CPU renderer for `--cpu` fallback and thumbnail previews.
 pub fn render_shader_cpu(
     id: &str,
@@ -866,7 +434,8 @@ pub fn render_shader_cpu(
     height: u32,
     time_sec: f32,
 ) -> Result<Vec<u8>, ShaderError> {
-    let meta = find_meta(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
+    let idx =
+        shader_catalog::find_spec_index(id).ok_or_else(|| ShaderError::NotFound(id.to_owned()))?;
     if width == 0 || height == 0 {
         return Err(ShaderError::InvalidArg("dimensions must be > 0".to_owned()));
     }
@@ -874,9 +443,12 @@ pub fn render_shader_cpu(
         .checked_mul(height as u64)
         .ok_or_else(|| ShaderError::InvalidArg("dimensions overflow".to_owned()))?;
     if pixels > 16_777_216 {
-        return Err(ShaderError::InvalidArg("render target exceeds 16M pixel CPU cap".to_owned()));
+        return Err(ShaderError::InvalidArg(
+            "render target exceeds 16M pixel CPU cap".to_owned(),
+        ));
     }
 
+    let spec = &shader_catalog::SHADER_SPECS[idx];
     let t = if time_sec.is_finite() { time_sec } else { 0.0 };
     let aspect = width as f32 / height as f32;
     let mut out = vec![0u8; (pixels as usize) * 4];
@@ -884,12 +456,12 @@ pub fn render_shader_cpu(
         let v = (y as f32 + 0.5) / height as f32;
         for x in 0..width {
             let u = (x as f32 + 0.5) / width as f32;
-            let rgb = sample_cpu_shader(meta.id, u, v, aspect, t);
-            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            out[idx] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[idx + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[idx + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[idx + 3] = 255;
+            let rgb = shader_cpu::sample_cpu_spec(spec, u, v, aspect, t);
+            let px_idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            out[px_idx] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[px_idx + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[px_idx + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[px_idx + 3] = 255;
         }
     }
     Ok(out)
@@ -900,21 +472,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curated_library_has_28_unique_shaders() {
+    fn curated_library_has_100_unique_shaders_across_10_schools() {
         let metas = builtin_shader_metas();
         let ids = library_ids();
-        assert_eq!(metas.len(), 28);
-        assert_eq!(ids.len(), 28);
+        assert_eq!(metas.len(), 100);
+        assert_eq!(ids.len(), 100);
         let uniq: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
-        assert_eq!(uniq.len(), 28);
+        assert_eq!(uniq.len(), 100);
         for (meta, id) in metas.iter().zip(ids.iter()) {
             assert_eq!(meta.id, *id);
             assert!(builtin_wgsl_source(id).is_some(), "missing WGSL for {id}");
         }
+        for school in builtin_shader_schools() {
+            assert_eq!(
+                shaders_in_school(*school).len(),
+                10,
+                "school {} must have exactly 10 shaders",
+                school.name()
+            );
+        }
     }
 
     #[test]
-    fn all_16_shaders_compile_to_msl_and_hlsl_with_exact_abi() {
+    fn all_builtin_shaders_compile_to_msl_and_hlsl_with_exact_abi() {
         for id in library_ids() {
             let payload = compile_library_shader(id, 1.25)
                 .unwrap_or_else(|e| panic!("failed compiling {id}: {e}"));
@@ -984,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_renderer_produces_deterministic_rgba_for_all_16_shaders() {
+    fn cpu_renderer_produces_deterministic_rgba_for_all_builtin_shaders() {
         for id in library_ids() {
             let a = render_shader_cpu(id, 32, 18, 1.5).unwrap();
             let b = render_shader_cpu(id, 32, 18, 1.5).unwrap();
@@ -997,9 +577,11 @@ mod tests {
     }
 
     #[test]
-    fn builtin_wgsl_source_trims_and_ignores_ascii_case() {
+    fn builtin_wgsl_source_trims_ignores_case_and_resolves_legacy_aliases() {
         assert!(builtin_wgsl_source("  AURORA ").is_some());
         assert!(builtin_wgsl_source("Zen_Ink").is_some());
+        assert_eq!(resolve_shader_id("celadon_dew_ripples"), Some("celadon_dew"));
+        assert!(builtin_wgsl_source("celadon_dew_ripples").is_some());
         assert!(builtin_wgsl_source("unknown_shader").is_none());
     }
 
@@ -1014,7 +596,8 @@ mod tests {
             compile_custom_shader("only_vs", only_vs, 1.0),
             Err(ShaderError::Validation(_))
         ));
-        let only_fs = "@fragment fn shader_fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let only_fs =
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
         assert!(matches!(
             compile_custom_shader("only_fs", only_fs, 1.0),
             Err(ShaderError::Validation(_))
@@ -1031,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_renderer_produces_non_flat_artwork_for_all_16_shaders() {
+    fn cpu_renderer_produces_non_flat_artwork_for_all_builtin_shaders() {
         for id in library_ids() {
             let buf = render_shader_cpu(id, 48, 27, 2.0).unwrap();
             let first = &buf[0..4];
@@ -1088,12 +671,21 @@ mod tests {
     }
 
     #[test]
-    fn all_16_wgsl_sources_contain_shade_and_uniform_abi() {
+    fn all_builtin_wgsl_sources_contain_shade_and_uniform_abi() {
         for id in library_ids() {
             let src = builtin_wgsl_source(id).unwrap();
-            assert!(src.contains("fn shade(uv: vec2<f32>, t: f32) -> vec3<f32>"), "{id} missing shade()");
-            assert!(src.contains("@group(0) @binding(0) var<uniform> frame: Frame;"), "{id} missing frame binding");
-            assert!(src.contains("@group(0) @binding(1) var<uniform> params: Params;"), "{id} missing params binding");
+            assert!(
+                src.contains("fn shade(uv: vec2<f32>,") && src.contains("-> vec3<f32>"),
+                "{id} missing shade()"
+            );
+            assert!(
+                src.contains("@group(0) @binding(0) var<uniform> frame: Frame;"),
+                "{id} missing frame binding"
+            );
+            assert!(
+                src.contains("@group(0) @binding(1) var<uniform> params: Params;"),
+                "{id} missing params binding"
+            );
             assert!(src.contains("fn shader_vs("), "{id} missing shader_vs");
             assert!(src.contains("fn shader_fs("), "{id} missing shader_fs");
         }
@@ -1132,7 +724,12 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn xcrun metal");
-        child.stdin.as_mut().unwrap().write_all(payload.msl.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.msl.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
@@ -1144,7 +741,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn metal_compiler_accepts_all_16_shaders_msl() {
+    fn metal_compiler_accepts_all_builtin_shaders_msl() {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -1157,7 +754,12 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn xcrun metal");
-            child.stdin.as_mut().unwrap().write_all(payload.msl.as_bytes()).unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.msl.as_bytes())
+                .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
                 out.status.success(),
