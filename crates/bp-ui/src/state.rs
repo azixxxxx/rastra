@@ -219,6 +219,14 @@ pub struct LibraryItem {
     pub width: u32,
     /// Master height in pixels (`0` if procedural shader / unknown).
     pub height: u32,
+    /// Verified whole tags from catalog v2, shader metadata, or Wallhaven proofs (never raw titles).
+    pub tags: Vec<String>,
+    /// Verified source category (`"anime"`, `"general"`, `"people"`, or `None`).
+    pub category: Option<String>,
+    /// Measured relative luminance in `0.0..=1.0`, if known.
+    pub luma: Option<f32>,
+    /// Verified 24-bit RGB palette entries.
+    pub colors: Vec<u32>,
     /// Optional registered presenter image ID (full 384x216 / 480x270 thumbnail).
     pub thumb_image_id: u32,
     /// Optional registered presenter LQIP image ID (64x36 placeholder).
@@ -279,6 +287,7 @@ pub struct GuiState {
     pub kind_filter: KindFilter,
     pub wallhaven_enabled: bool,
     pub wallhaven_category: WallhavenCategory,
+    pub wallhaven_searching: bool,
     pub query: String,
     pub filters_open: bool,
     pub search_open: bool,
@@ -359,6 +368,7 @@ impl GuiState {
             kind_filter: KindFilter::All,
             wallhaven_enabled: false,
             wallhaven_category: WallhavenCategory::All,
+            wallhaven_searching: false,
             query: String::new(),
             filters_open: false,
             search_open: false,
@@ -626,7 +636,9 @@ impl GuiState {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.query.trim().to_lowercase();
+        let trimmed = self.query.trim();
+        let parsed = (!trimmed.is_empty()).then(|| bp_catalog::search::Query::parse(trimmed));
+        let mut tag_refs: Vec<&str> = Vec::new();
         self.items
             .iter()
             .enumerate()
@@ -640,6 +652,17 @@ impl GuiState {
                 if !source_ok {
                     return false;
                 }
+                if it.source == ItemSource::Wallhaven && self.wallhaven_category != WallhavenCategory::All {
+                    let want = match self.wallhaven_category {
+                        WallhavenCategory::General => "general",
+                        WallhavenCategory::Anime => "anime",
+                        WallhavenCategory::People => "people",
+                        WallhavenCategory::All => "",
+                    };
+                    if it.category.as_deref() != Some(want) {
+                        return false;
+                    }
+                }
                 if !self.kind_filter.matches(it.kind) {
                     return false;
                 }
@@ -649,37 +672,63 @@ impl GuiState {
                 if !self.aspect_filter.matches(it.width, it.height) {
                     return false;
                 }
-                q.is_empty() || it.title.to_lowercase().contains(&q)
+                let Some(query) = &parsed else {
+                    return true;
+                };
+                let kind = match it.kind {
+                    ItemKind::Image => bp_catalog::search::Kind::Image,
+                    ItemKind::Video => bp_catalog::search::Kind::Video,
+                    ItemKind::Shader => bp_catalog::search::Kind::Shader,
+                    ItemKind::Scene => bp_catalog::search::Kind::Scene,
+                };
+                tag_refs.clear();
+                tag_refs.extend(it.tags.iter().map(String::as_str));
+                let row = bp_catalog::search::SearchItem {
+                    width: it.width,
+                    height: it.height,
+                    kind,
+                    luma: it.luma.map(f64::from),
+                    colors: &it.colors,
+                    category: it.category.as_deref(),
+                    tags: &tag_refs,
+                };
+                query.admits(&row)
             })
             .map(|(i, _)| i)
             .collect()
     }
 }
 
+type DefaultItemSpec = (&'static str, ItemKind, ItemSource, u32, u32, f32, &'static [&'static str]);
+
 pub fn default_items() -> Vec<LibraryItem> {
-    let raw: [(&str, ItemKind, ItemSource, u32, u32, f32); 12] = [
-        ("AURORA", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 0.72),
-        ("MIST FIELD", ItemKind::Image, ItemSource::Curated, 3840, 2160, 1.05),
-        ("LIMESTONE", ItemKind::Image, ItemSource::Curated, 2560, 1600, 0.62),
-        ("MONOLITH", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.15),
-        ("DRIFT", ItemKind::Video, ItemSource::Curated, 3840, 2160, 0.88),
-        ("SAND WAVE", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.02),
-        ("BOTANICAL", ItemKind::Image, ItemSource::Curated, 3440, 1440, 0.94),
-        ("PAVILION", ItemKind::Scene, ItemSource::Curated, 2560, 1440, 0.78),
-        ("SPIRAL GLYPH", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.10),
-        ("CONCRETE", ItemKind::Image, ItemSource::Curated, 3840, 2160, 0.82),
-        ("TERRACE", ItemKind::Image, ItemSource::Curated, 1920, 1080, 0.95),
-        ("ARCHWAY", ItemKind::Scene, ItemSource::Curated, 2560, 1440, 0.80),
+    let raw: [DefaultItemSpec; 12] = [
+        ("AURORA", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 0.72, &["aurora borealis", "sky"]),
+        ("MIST FIELD", ItemKind::Image, ItemSource::Curated, 3840, 2160, 1.05, &["fog", "field"]),
+        ("LIMESTONE", ItemKind::Image, ItemSource::Curated, 2560, 1600, 0.62, &["architecture", "texture"]),
+        ("MONOLITH", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.15, &["brutalism", "minimalism"]),
+        ("DRIFT", ItemKind::Video, ItemSource::Curated, 3840, 2160, 0.88, &["abstract", "wave"]),
+        ("SAND WAVE", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.02, &["sand", "dunes"]),
+        ("BOTANICAL", ItemKind::Image, ItemSource::Curated, 3440, 1440, 0.94, &["nature", "leaf"]),
+        ("PAVILION", ItemKind::Scene, ItemSource::Curated, 2560, 1440, 0.78, &["architecture", "building"]),
+        ("SPIRAL GLYPH", ItemKind::Shader, ItemSource::BuiltinShader, 0, 0, 1.10, &["geometry", "abstract"]),
+        ("CONCRETE", ItemKind::Image, ItemSource::Curated, 3840, 2160, 0.82, &["concrete", "brutalism"]),
+        ("TERRACE", ItemKind::Image, ItemSource::Curated, 1920, 1080, 0.95, &["architecture", "landscape"]),
+        ("ARCHWAY", ItemKind::Scene, ItemSource::Curated, 2560, 1440, 0.80, &["architecture", "interior"]),
     ];
     raw.into_iter()
         .enumerate()
-        .map(|(i, (title, kind, source, width, height, height_ratio))| LibraryItem {
+        .map(|(i, (title, kind, source, width, height, height_ratio, tags))| LibraryItem {
             id: asset_id_from_key(&format!("default:{i}:{title}")),
             title: title.into(),
             kind,
             source,
             width,
             height,
+            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+            category: None,
+            luma: Some(0.45),
+            colors: Vec::new(),
             thumb_image_id: 0,
             lqip_image_id: 0,
             sharp_alpha: 1.0,

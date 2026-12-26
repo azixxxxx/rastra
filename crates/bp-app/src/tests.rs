@@ -55,6 +55,7 @@ fn parse_cli_core_subcommands() {
             json: true,
             policy: false,
             verify_path: None,
+            search: None,
         })
     );
     assert!(matches!(
@@ -997,4 +998,167 @@ fn inspect_recognizes_bp_scene_bundle_before_legacy_scene_json() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("SCENE_BUNDLE ortho=1920x1080"), "got: {text}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_search_cli_loads_v2_and_enforces_precision_zero_garbage() {
+    let dir = make_temp_dir("catalog_search_v2");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+
+    // 1. Verify catalog/v2/manifest.json directly via CLI `--verify`.
+    let v2_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/v2/manifest.json");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = dispatch_cli(
+        &vec_s(&["catalog", "--verify", v2_manifest.to_str().unwrap()]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let verify_txt = String::from_utf8_lossy(&out);
+    assert!(verify_txt.contains("OK schema=rastra.catalog.v2"), "got: {verify_txt}");
+    assert!(verify_txt.contains("entries=5399"), "got: {verify_txt}");
+
+    // 2. Local precision search against 5,399-entry v2 catalog: anime & goku & nonexistent -> NO EXACT MATCHES.
+    for q in ["аниме", "гоку", "nonexistent_xyz"] {
+        out.clear();
+        err.clear();
+        let rc = dispatch_cli(
+            &vec_s(&["catalog", "search", q, "--json"]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
+        assert_eq!(v["outcome"], "NO EXACT MATCHES", "query={q} got={v}");
+        assert_eq!(v["tier"], "v2");
+        assert_eq!(v["catalog_count"], 5399);
+        assert_eq!(v["suggest_wallhaven"], true);
+        assert!(v["matches"].as_array().unwrap().is_empty());
+    }
+
+    // 3. Verified curated tag query with hard filters returns real v2 matches.
+    out.clear();
+    err.clear();
+    let rc = dispatch_cli(
+        &vec_s(&[
+            "catalog", "search", "landscape", "--min-res", "2k", "--aspect", "16:9", "--limit", "5",
+            "--json",
+        ]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let v: serde_json::Value = serde_json::from_slice(&out).expect("valid search json");
+    assert_eq!(v["outcome"], "MATCHES", "got: {v}");
+    assert_eq!(v["tier"], "v2");
+    assert_eq!(v["catalog_count"], 5399);
+    let hits = v["matches"].as_array().unwrap();
+    assert!(!hits.is_empty() && hits.len() <= 5);
+    for hit in hits {
+        assert!(hit["width"].as_u64().unwrap() >= 2560);
+        assert!(hit["height"].as_u64().unwrap() >= 1440);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_http_fetcher_wires_http_download_ex_preserves_retry_after_and_redacts_secrets() {
+    use bp_catalog::FetchRequest;
+    use bp_catalog::connectors::wallhaven::Transport;
+    use bp_host::{BP_ERR_IO, BP_OK, HttpDownloadResult, HttpHeader};
+    use std::sync::Mutex;
+
+    struct CaptureHost {
+        seen_headers: Mutex<Vec<HttpHeader>>,
+        status: u16,
+        retry_after: u32,
+        body: Vec<u8>,
+    }
+
+    impl WallpaperHost for CaptureHost {
+        fn host_caps(&self) -> u64 { bp_host::BP_CAP_HTTP_STREAM }
+        fn platform_os(&self) -> i32 { bp_host::BP_OS_MACOS }
+        fn list_monitors(&self) -> Vec<bp_host::MonitorInfo> { Vec::new() }
+        fn is_fullscreen_active(&self) -> bool { false }
+        fn is_on_battery(&self) -> bool { false }
+        fn is_low_power_mode(&self) -> bool { false }
+        fn current_exe_path(&self) -> String { String::new() }
+        fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> bp_host::BpErr { BP_OK }
+        fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> bp_host::BpErr { BP_OK }
+        fn render_image_fx_png(&self, _: &bp_host::RenderImageFxOpts<'_>) -> bp_host::BpErr { BP_OK }
+        fn ipc_request(&self, _: &str, _: &str) -> Result<String, bp_host::BpErr> { Err(bp_host::BP_ERR_UNSUPPORTED) }
+        fn spawn_daemon(&self, _: &str, _: &str) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn run_daemon(&self, _: &str, _: i32) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn force_stop(&self, _: i64, _: &str, _: i64) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, bp_host::BpErr> { Err(bp_host::BP_ERR_UNSUPPORTED) }
+        fn terminate_pid(&self, _: i64) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn run_video(&self, _: &bp_host::RunVideoOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn run_shader(&self, _: &bp_host::RunShaderOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn run_web(&self, _: &bp_host::RunWebOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+        fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+
+        fn http_download_ex(
+            &self,
+            _url: &str,
+            dest_path: &str,
+            _max_bytes: u64,
+            _timeout_ms: u32,
+            _expected_sha256: Option<&[u8; 32]>,
+            headers: &[HttpHeader],
+        ) -> Result<HttpDownloadResult, bp_host::BpErr> {
+            *self.seen_headers.lock().unwrap() = headers.to_vec();
+            if self.status == 200 {
+                fs::write(dest_path, &self.body).unwrap();
+                Ok(HttpDownloadResult {
+                    err_code: BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: self.body.len() as u64,
+                    sha256_hex: "0".repeat(64),
+                })
+            } else {
+                Ok(HttpDownloadResult {
+                    err_code: BP_ERR_IO,
+                    http_status: self.status,
+                    retry_after_sec: self.retry_after,
+                    bytes_written: 0,
+                    sha256_hex: String::new(),
+                })
+            }
+        }
+    }
+
+    // 1. 429 + Retry-After preservation and X-API-Key forwarding.
+    let host_429 = CaptureHost {
+        seen_headers: Mutex::new(Vec::new()),
+        status: 429,
+        retry_after: 17,
+        body: Vec::new(),
+    };
+    let mut fetcher = crate::catalog_runtime::HostHttpFetcher::new(&host_429);
+    let req = FetchRequest::get("https://wallhaven.cc/api/v1/search?q=id:17286", 4096)
+        .with_header("X-API-Key", "secret_key_never_logged");
+    let (resp, retry) = fetcher.get(&req).expect("429 preserves status + retry_after");
+    assert_eq!(resp.status, 429);
+    assert_eq!(retry, Some(std::time::Duration::from_secs(17)));
+    let seen = host_429.seen_headers.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].name, "X-API-Key");
+    assert_eq!(seen[0].value, "secret_key_never_logged");
+    // Debug output on FetchRequest AND WallpaperConfig redacts the secret.
+    assert!(!format!("{req:?}").contains("secret_key_never_logged"));
+    let cfg = bp_core::config::WallpaperConfig {
+        wallhaven_api_key: bp_core::config::RedactedSecret("secret_key_never_logged".into()),
+        ..Default::default()
+    };
+    assert!(!format!("{cfg:?}").contains("secret_key_never_logged"));
 }

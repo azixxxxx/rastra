@@ -560,11 +560,25 @@ mod tests {
             let len = (max_w * max_h * 4) as usize;
             Ok((vec![180u8; len], max_w as i32, max_h as i32))
         }
-        fn http_download(&self, _: &str, dest_path: &str, _: u64, timeout_ms: u32, _: Option<&[u8; 32]>) -> Result<([u8; 32], u64), BpErr> {
+        fn http_download_ex(
+            &self,
+            _: &str,
+            dest_path: &str,
+            _: u64,
+            timeout_ms: u32,
+            _: Option<&[u8; 32]>,
+            _: &[bp_host::HttpHeader],
+        ) -> Result<bp_host::HttpDownloadResult, BpErr> {
             assert_eq!(timeout_ms, THUMB_FETCH_TIMEOUT_MS);
             self.download_calls.fetch_add(1, Ordering::SeqCst);
             fs::write(dest_path, &self.download_payload).map_err(|_| BP_ERR_IO)?;
-            Ok(([0u8; 32], self.download_payload.len() as u64))
+            Ok(bp_host::HttpDownloadResult {
+                err_code: bp_host::BP_OK,
+                http_status: 200,
+                retry_after_sec: 0,
+                bytes_written: self.download_payload.len() as u64,
+                sha256_hex: "0".repeat(64),
+            })
         }
     }
 

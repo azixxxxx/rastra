@@ -104,6 +104,7 @@ static Clay_SizingAxis bp_axis(uint32_t ty, float v, float mx) {
 }
 
 BpUiErr bp_ui_clay_init(float w, float h, BpUiMeasureTextFn fn, void *ctx) {
+    if (s_in_frame) return BP_UI_ERR_INVALID_ARG;
     s_measure_fn = fn; s_measure_ctx = ctx;
     Clay_SetMaxElementCount((int32_t)BP_MAX_ELEMS);
     Clay_SetMaxMeasureTextCacheWordCount((int32_t)BP_MAX_WORDS);
@@ -153,7 +154,7 @@ bool bp_ui_clay_pointer_over(uint32_t id_hash) {
 }
 
 void bp_ui_clay_begin(void) {
-    if (!s_inited) return;
+    if (!s_inited || s_in_frame) return;
     s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = 0;
     s_overflow_warned = false;
     s_in_frame = true;

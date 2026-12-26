@@ -221,19 +221,22 @@ pub struct BpUiEvent {
     pub dy: f32,
 }
 
+/// Opaque FFI frame output backed by the global `clay.h` static buffers.
+/// Raw pointers are `pub(crate)` so safe callers outside `bp-ui` cannot forge dangling
+/// pointers; external callers always interact through lifetime-bound [`crate::Frame`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BpUiFrameOutput {
-    pub cmds: *const BpUiCmd,
-    pub cmd_count: u32,
-    pub text_buf: *const u8,
-    pub text_len: u32,
-    pub arena_used_bytes: u32,
-    pub arena_cap_bytes: u32,
+    pub(crate) cmds: *const BpUiCmd,
+    pub(crate) cmd_count: u32,
+    pub(crate) text_buf: *const u8,
+    pub(crate) text_len: u32,
+    pub(crate) arena_used_bytes: u32,
+    pub(crate) arena_cap_bytes: u32,
 }
 
-impl Default for BpUiFrameOutput {
-    fn default() -> Self {
+impl BpUiFrameOutput {
+    pub(crate) const fn empty() -> Self {
         Self {
             cmds: std::ptr::null(),
             cmd_count: 0,
@@ -272,31 +275,35 @@ const _: () = assert!(core::mem::size_of::<BpUiEvent>() == 32);
 const _: () = assert!(core::mem::size_of::<BpUiFrameOutput>() == 40);
 
 extern "C" {
-    pub fn bp_ui_clay_init(
+    pub(crate) fn bp_ui_clay_init(
         width_pt: f32,
         height_pt: f32,
         measure_fn: BpUiMeasureTextFn,
         measure_ctx: *mut core::ffi::c_void,
     ) -> i32;
-    pub fn bp_ui_clay_arena_capacity() -> u32;
-    pub fn bp_ui_clay_arena_used() -> u32;
-    pub fn bp_ui_clay_set_viewport(width_pt: f32, height_pt: f32);
-    pub fn bp_ui_clay_set_pointer(x: f32, y: f32, down: bool);
-    pub fn bp_ui_clay_begin();
-    pub fn bp_ui_clay_set_tick_color(ink: BpUiColor, arm_len: f32, stroke_w: f32);
-    pub fn bp_ui_clay_open(desc: *const BpUiElemDesc);
-    pub fn bp_ui_clay_close();
-    pub fn bp_ui_clay_text(text: *const BpUiTextDesc);
-    pub fn bp_ui_clay_push_raw_cmd(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32);
-    pub fn bp_ui_clay_push_raw_cmd_z(
+    pub(crate) fn bp_ui_clay_arena_capacity() -> u32;
+    pub(crate) fn bp_ui_clay_arena_used() -> u32;
+    pub(crate) fn bp_ui_clay_set_viewport(width_pt: f32, height_pt: f32);
+    pub(crate) fn bp_ui_clay_set_pointer(x: f32, y: f32, down: bool);
+    pub(crate) fn bp_ui_clay_begin();
+    pub(crate) fn bp_ui_clay_set_tick_color(ink: BpUiColor, arm_len: f32, stroke_w: f32);
+    pub(crate) fn bp_ui_clay_open(desc: *const BpUiElemDesc);
+    pub(crate) fn bp_ui_clay_close();
+    pub(crate) fn bp_ui_clay_text(text: *const BpUiTextDesc);
+    pub(crate) fn bp_ui_clay_push_raw_cmd(
+        cmd: *const BpUiCmd,
+        opt_text: *const u8,
+        opt_text_len: u32,
+    );
+    pub(crate) fn bp_ui_clay_push_raw_cmd_z(
         cmd: *const BpUiCmd,
         opt_text: *const u8,
         opt_text_len: u32,
         z_index: i16,
     );
-    pub fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
-    pub fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
-    pub fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
+    pub(crate) fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
+    pub(crate) fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
+    pub(crate) fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
 }
 
 #[cfg(bp_ui_has_presenter)]

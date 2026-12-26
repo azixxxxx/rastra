@@ -522,7 +522,7 @@ def analyze_thumbnail(img: Image.Image) -> tuple[str, str, float, float]:
 
 
 def hamming_distance(hex_a: str, hex_b: str) -> int:
-    return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
+    return bin(int(hex_a, 16) ^ int(hex_b, 16)).count("1")
 
 
 def pick_fx(collection: str, idx: int) -> str:
@@ -1596,7 +1596,7 @@ def v2_thumb_passes(metrics: dict[str, Any]) -> tuple[bool, str]:
 
 
 def v2_hamming(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
+    return bin(a ^ b).count("1")
 
 
 V2_PACE_LOCK = threading.Lock()

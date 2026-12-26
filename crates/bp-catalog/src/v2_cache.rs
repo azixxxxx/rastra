@@ -358,13 +358,11 @@ impl BoundedBucket {
                     continue;
                 }
                 if name.ends_with(".part") || !referenced.iter().any(|r| r == name) {
-                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     match fs::remove_file(&path) {
                         Ok(()) => removed_files += 1,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(CatalogError::Io(format!("gc {}: {e}", path.display()))),
                     }
-                    let _ = size;
                 }
             }
         }

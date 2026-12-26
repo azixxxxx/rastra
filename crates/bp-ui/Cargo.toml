@@ -16,5 +16,8 @@ path = "src/lib.rs"
 name = "bp-ui-render"
 path = "src/bin/render_mockups.rs"
 
+[dependencies]
+bp-catalog.workspace = true
+
 [build-dependencies]
 cc.workspace = true

@@ -9,6 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bp_catalog::cache::{format_status, unix_now};
+use bp_catalog::connectors::wallhaven::{
+    Category as WhCategory, Client as WhClient, Purity as WhPurity, Search as WhSearch,
+    Sorting as WhSorting,
+};
+use bp_catalog::index::index_v2::{CatalogTier, V2Manifest};
+use bp_catalog::search::{
+    Aspect as SearchAspect, Kind as SearchKind, Query as SearchQuery, Resolution as SearchResolution,
+    SearchItem, SearchOutcome,
+};
 use bp_catalog::{CacheConfig, DiskCache, Index, builtin_index, policy_summary};
 use bp_core::autostart::{
     WINDOWS_RUN_REG_KEY, WINDOWS_RUN_VALUE_NAME, autostart_validate_exe_path,
@@ -58,10 +67,13 @@ use bp_host::{
     bp_err_code_str, current_os_tag, format_monitor, has_cap,
 };
 
+use crate::catalog_runtime::{
+    HostHttpFetcher, load_catalog, resolve_wallhaven_api_key, v2_entry_color_u32,
+};
 use crate::cli::{
-    AutostartAction, CacheAction, CacheArgs, CatalogArgs, CliCmd, DaemonArgs, FxIpcArgs, NextArgs,
-    PlayArgs, SmokeRenderArgs, StopArgs, clamp_fps, clamp_render_scale, clamp_shader_speed,
-    parse_cli,
+    AutostartAction, CacheAction, CacheArgs, CatalogArgs, CatalogSearchArgs, CliCmd, DaemonArgs,
+    FxIpcArgs, NextArgs, PlayArgs, SmokeRenderArgs, StopArgs, clamp_fps, clamp_render_scale,
+    clamp_shader_speed, parse_cli,
 };
 
 /// Environment configuration injected into command handlers for deterministic testing.
@@ -649,7 +661,7 @@ fn print_help(out: &mut dyn Write) {
     let _ = writeln!(out, "Usage:");
     let _ = writeln!(
         out,
-        "  rastra [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --socket <path>]"
+        "  rastra [gui] [--headless-render <out.png> --frames N --view studio|library|displays --theme <id> --filters-open --query <text> --socket <path>]"
     );
     let _ = writeln!(
         out,
@@ -660,7 +672,11 @@ fn print_help(out: &mut dyn Write) {
     let _ = writeln!(out, "  rastra monitors");
     let _ = writeln!(out, "  rastra doctor");
     let _ = writeln!(out, "  rastra scan [dir]");
-    let _ = writeln!(out, "  rastra catalog [--json|--policy|--verify [index.json]]");
+    let _ = writeln!(out, "  rastra catalog [--json|--policy|--verify [index.json|manifest.json]]");
+    let _ = writeln!(
+        out,
+        "  rastra catalog search <query> [--wallhaven] [--min-res 1080p|2k|4k] [--aspect 16:9|16:10|21:9] [--category all|general|anime|people] [--page N] [--limit N] [--json]"
+    );
     let _ = writeln!(out, "  rastra cache status|gc [--root <dir>] [--quota-mib N]");
     let _ = writeln!(out, "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]");
     let _ = writeln!(out, "  rastra inspect <path>");
@@ -746,24 +762,364 @@ fn cmd_monitors(host: &dyn WallpaperHost, out: &mut dyn Write) -> u8 {
     0
 }
 
-fn cmd_catalog(ca: &CatalogArgs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+#[derive(serde::Serialize)]
+struct SearchMatchRow {
+    id: String,
+    title: String,
+    source: String,
+    width: u32,
+    height: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct SearchJsonReport {
+    outcome: &'static str,
+    tier: &'static str,
+    catalog_count: usize,
+    wallhaven: bool,
+    suggest_wallhaven: bool,
+    matches: Vec<SearchMatchRow>,
+}
+
+fn parse_min_res_flag(raw: &str) -> Result<SearchResolution, String> {
+    match ascii_lower(raw.trim()).as_str() {
+        "1080p" | "1080p+" | "fhd" => Ok(SearchResolution::FullHd),
+        "2k" | "2k+" | "2к" | "2к+" | "qhd" | "1440p" => Ok(SearchResolution::TwoK),
+        "4k" | "4k+" | "4к" | "4к+" | "uhd" | "2160p" => Ok(SearchResolution::FourK),
+        other => Err(format!("invalid --min-res '{other}' (expected 1080p|2k|4k)")),
+    }
+}
+
+fn parse_aspect_flag(raw: &str) -> Result<SearchAspect, String> {
+    match ascii_lower(raw.trim()).as_str() {
+        "16:9" | "16x9" => Ok(SearchAspect::Wide),
+        "16:10" | "16x10" => Ok(SearchAspect::Tall),
+        "21:9" | "21x9" => Ok(SearchAspect::Ultrawide),
+        other => Err(format!("invalid --aspect '{other}' (expected 16:9|16:10|21:9)")),
+    }
+}
+
+fn parse_wh_category_flag(raw: &str) -> Result<WhCategory, String> {
+    match ascii_lower(raw.trim()).as_str() {
+        "all" => Ok(WhCategory::All),
+        "general" | "gen" => Ok(WhCategory::General),
+        "anime" => Ok(WhCategory::Anime),
+        "people" | "ppl" => Ok(WhCategory::People),
+        other => Err(format!(
+            "invalid --category '{other}' (expected all|general|anime|people)"
+        )),
+    }
+}
+
+fn cmd_catalog_search(
+    sa: &CatalogSearchArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let mut query = SearchQuery::parse(&sa.query);
+    if let Some(res_raw) = &sa.min_res {
+        match parse_min_res_flag(res_raw) {
+            Ok(res) => query.resolution = query.resolution.max(Some(res)),
+            Err(msg) => {
+                let _ = writeln!(err, "{msg}");
+                return 2;
+            }
+        }
+    }
+    let mut flag_conflict = false;
+    if let Some(asp_raw) = &sa.aspect {
+        match parse_aspect_flag(asp_raw) {
+            Ok(asp) => {
+                if let Some(existing) = query.aspect
+                    && existing != asp
+                {
+                    flag_conflict = true;
+                } else {
+                    query.aspect = Some(asp);
+                }
+            }
+            Err(msg) => {
+                let _ = writeln!(err, "{msg}");
+                return 2;
+            }
+        }
+    }
+    let wh_category = match sa.category.as_deref() {
+        Some(raw) => match parse_wh_category_flag(raw) {
+            Ok(c) => c,
+            Err(msg) => {
+                let _ = writeln!(err, "{msg}");
+                return 2;
+            }
+        },
+        None => WhCategory::All,
+    };
+
+    let loaded = load_catalog(env);
+    let tier_name = loaded.tier_name();
+    let catalog_count = loaded.entry_count();
+    let mut matches: Vec<SearchMatchRow> = Vec::new();
+
+    if !flag_conflict {
+        match &loaded.tier {
+            CatalogTier::V2(v2) => {
+                let tag_vecs: Vec<Vec<&str>> =
+                    v2.index.iter().map(|e| v2.index.tag_names(e)).collect();
+                let colors_vec: Vec<[u32; 1]> =
+                    v2.index.iter().map(|e| [v2_entry_color_u32(e.color)]).collect();
+                let rows: Vec<SearchItem<'_>> = v2
+                    .index
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| SearchItem {
+                        width: e.width,
+                        height: e.height,
+                        kind: SearchKind::Image,
+                        luma: Some(e.luma()),
+                        colors: &colors_vec[i],
+                        category: None,
+                        tags: &tag_vecs[i],
+                    })
+                    .collect();
+                if let SearchOutcome::Matches(indices) = query.search(&rows, sa.wallhaven) {
+                    for idx in indices.into_iter().take(sa.limit) {
+                        let e = &v2.index.entries()[idx];
+                        matches.push(SearchMatchRow {
+                            id: e.id.clone(),
+                            title: e.title.clone(),
+                            source: v2
+                                .index
+                                .source_of(e)
+                                .unwrap_or("Curated v2")
+                                .to_string(),
+                            width: e.width,
+                            height: e.height,
+                            tags: v2
+                                .index
+                                .tag_names(e)
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect(),
+                            url: None,
+                        });
+                    }
+                }
+            }
+            CatalogTier::V1(v1) => {
+                let rows: Vec<SearchItem<'_>> = v1
+                    .entries
+                    .iter()
+                    .map(|e| SearchItem {
+                        width: e.width,
+                        height: e.height,
+                        kind: if e.kind == "video" {
+                            SearchKind::Video
+                        } else {
+                            SearchKind::Image
+                        },
+                        luma: Some(e.luma),
+                        colors: &[],
+                        category: None,
+                        tags: &[],
+                    })
+                    .collect();
+                if let SearchOutcome::Matches(indices) = query.search(&rows, sa.wallhaven) {
+                    for idx in indices.into_iter().take(sa.limit) {
+                        let e = &v1.entries[idx];
+                        matches.push(SearchMatchRow {
+                            id: e.id.clone(),
+                            title: e.title.clone(),
+                            source: e.source.clone(),
+                            width: e.width,
+                            height: e.height,
+                            tags: Vec::new(),
+                            url: Some(e.master_url.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        if sa.wallhaven && matches.len() < sa.limit {
+            let cfg = load_config(&env.config_path());
+            let api_key = resolve_wallhaven_api_key(&cfg, env);
+            let mut wh_client = match WhClient::new(true, api_key.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writeln!(err, "Wallhaven client error: {e}");
+                    return 1;
+                }
+            };
+            let wh_search = WhSearch {
+                query: query.clone(),
+                category: wh_category,
+                purity: WhPurity::Safe,
+                sorting: if sa.query.trim().is_empty() {
+                    WhSorting::Toplist
+                } else {
+                    WhSorting::Relevance
+                },
+                page: sa.page,
+            };
+            let mut transport = HostHttpFetcher::with_timeout(host, 15_000);
+            match wh_client.search(&mut transport, wh_search) {
+                Ok(SearchOutcome::Matches(items)) => {
+                    let rem = sa.limit.saturating_sub(matches.len());
+                    for item in items.into_iter().take(rem) {
+                        matches.push(SearchMatchRow {
+                            id: item.id,
+                            title: item.title,
+                            source: item.source,
+                            width: item.width,
+                            height: item.height,
+                            tags: query.terms().iter().map(|t| t.name.clone()).collect(),
+                            url: Some(item.page_url),
+                        });
+                    }
+                }
+                Ok(SearchOutcome::NoExactMatches { .. }) => {}
+                Err(e) => {
+                    let _ = writeln!(err, "Wallhaven search error: {e}");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    let is_empty = matches.is_empty();
+    let report = SearchJsonReport {
+        outcome: if is_empty {
+            "NO EXACT MATCHES"
+        } else {
+            "MATCHES"
+        },
+        tier: tier_name,
+        catalog_count,
+        wallhaven: sa.wallhaven,
+        suggest_wallhaven: is_empty && !sa.wallhaven,
+        matches,
+    };
+
+    if sa.json {
+        match serde_json::to_string(&report) {
+            Ok(json) => {
+                let _ = writeln!(out, "{json}");
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "catalog search JSON serialize failed: {e}");
+                1
+            }
+        }
+    } else if is_empty {
+        if sa.wallhaven {
+            let _ = writeln!(
+                out,
+                "NO EXACT MATCHES (tier={tier_name}, catalog={catalog_count}, wallhaven=on)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "NO EXACT MATCHES (tier={tier_name}, catalog={catalog_count}; use --wallhaven for opt-in Wallhaven)"
+            );
+        }
+        0
+    } else {
+        let _ = writeln!(
+            out,
+            "MATCHES {} (tier={tier_name}, catalog={catalog_count}, wallhaven={})",
+            report.matches.len(),
+            if sa.wallhaven { "on" } else { "off" }
+        );
+        for m in &report.matches {
+            let extra = if let Some(u) = &m.url {
+                u.as_str()
+            } else {
+                ""
+            };
+            let tags_joined = m.tags.join(",");
+            let _ = writeln!(
+                out,
+                "{} | {} | {}x{} | {} | {} {}",
+                m.id, m.source, m.width, m.height, m.title, tags_joined, extra
+            );
+        }
+        0
+    }
+}
+
+fn cmd_catalog(
+    ca: &CatalogArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if let Some(sa) = &ca.search {
+        return cmd_catalog_search(sa, host, env, out, err);
+    }
     if ca.policy {
         let _ = writeln!(out, "{}", policy_summary());
         return 0;
     }
     if let Some(verify_path) = &ca.verify_path {
-        let index = if verify_path.is_empty() {
-            builtin_index()
-        } else {
-            match read_file_capped(verify_path, MAX_JSON_FILE_BYTES) {
-                Ok(bytes) => Index::parse(&bytes),
+        if !verify_path.is_empty() {
+            let bytes = match read_file_capped(verify_path, MAX_JSON_FILE_BYTES) {
+                Ok(b) => b,
                 Err(e) => {
                     let _ = writeln!(err, "catalog read failed: {e}");
                     return 1;
                 }
+            };
+            // Support verifying both v2 (`rastra.catalog.v2`) and v1 (`rastra.catalog.v1`) manifests.
+            if let Ok(m) = V2Manifest::parse(&bytes) {
+                match m.verify(None) {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            out,
+                            "OK schema={} revision={} entries={} shards={} digest={}",
+                            m.schema,
+                            m.revision,
+                            m.entry_count,
+                            m.details_shards.len(),
+                            m.canonical_digest()
+                        );
+                        return 0;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "catalog verify failed: {e}");
+                        return 1;
+                    }
+                }
             }
-        };
-        let index = match index {
+            let index = match Index::parse(&bytes) {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = writeln!(err, "catalog parse failed: {e}");
+                    return 1;
+                }
+            };
+            let summary = match index.verify(None) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(err, "catalog verify failed: {e}");
+                    return 1;
+                }
+            };
+            let _ = writeln!(
+                out,
+                "OK schema={} revision={} entries={} digest={}",
+                index.schema, index.revision, summary.entries, summary.digest
+            );
+            return 0;
+        }
+        let index = match builtin_index() {
             Ok(i) => i,
             Err(e) => {
                 let _ = writeln!(err, "catalog parse failed: {e}");
@@ -1987,6 +2343,7 @@ fn cmd_play_daemon(
         custom_dirs: prev_cfg.custom_dirs,
         theme_id: prev_cfg.theme_id,
         theme_auto_adapt: prev_cfg.theme_auto_adapt,
+        wallhaven_api_key: prev_cfg.wallhaven_api_key,
         fx: persisted_fx,
     };
     if let Err(e) = save_config(&cfg_path, &cfg) {
@@ -2543,7 +2900,7 @@ pub fn dispatch_cli(
         CliCmd::Shaders => cmd_shaders(out),
         CliCmd::Monitors => cmd_monitors(host, out),
         CliCmd::Scan { dir } => cmd_scan(&dir, env, out),
-        CliCmd::Catalog(ca) => cmd_catalog(&ca, out, err),
+        CliCmd::Catalog(ca) => cmd_catalog(&ca, host, env, out, err),
         CliCmd::Cache(ca) => cmd_cache(&ca, env, out, err),
         CliCmd::Import { target, out_path } => {
             cmd_import(&target, out_path.as_deref(), env, out, err)

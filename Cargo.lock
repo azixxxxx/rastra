@@ -93,6 +93,7 @@ dependencies = [
 name = "bp-ui"
 version = "1.0.0"
 dependencies = [
+ "bp-catalog",
  "cc",
 ]
 

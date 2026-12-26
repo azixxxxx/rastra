@@ -24,14 +24,37 @@ pub fn size_cap_for_kind(kind: &str) -> Result<u64, CatalogError> {
 }
 
 /// Outbound fetch request. The host implementation must enforce `max_bytes` while streaming.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FetchRequest {
     /// Absolute `https://` URL.
     pub url: String,
     /// Hard byte cap.
     pub max_bytes: u64,
-    /// Extra headers (for example `AIC-User-Agent` or `User-Agent`).
+    /// Extra headers (for example `AIC-User-Agent`, `User-Agent`, or `X-API-Key`).
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for FetchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if name.eq_ignore_ascii_case("x-api-key")
+                    || name.eq_ignore_ascii_case("authorization")
+                {
+                    (name.as_str(), "<redacted>")
+                } else {
+                    (name.as_str(), value.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("FetchRequest")
+            .field("url", &self.url)
+            .field("max_bytes", &self.max_bytes)
+            .field("headers", &redacted)
+            .finish()
+    }
 }
 
 impl FetchRequest {
@@ -267,5 +290,18 @@ mod tests {
         let err = download_verified(&mut f, &FetchRequest::get(url, 10), &"a".repeat(64), &dir.join("a.jpg")).unwrap_err();
         assert!(matches!(err, CatalogError::Fetch(_)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_request_debug_redacts_api_key() {
+        let req = FetchRequest::get("https://wallhaven.cc/api/v1/search?q=id:1", 4096)
+            .with_header("Accept", "application/json")
+            .with_header("X-API-Key", "super_secret_token_12345")
+            .with_header("x-api-key", "lowercase_secret_67890");
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super_secret_token_12345"), "leaked key in Debug: {dbg}");
+        assert!(!dbg.contains("lowercase_secret_67890"), "leaked lowercase key in Debug: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("application/json"));
     }
 }

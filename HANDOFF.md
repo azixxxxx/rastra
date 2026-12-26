@@ -1,34 +1,28 @@
-# HANDOFF - 2026-12-25 - v1.0.0 GA Integration Verified (macOS arm64 + Windows 11 x64)
+# HANDOFF - 2026-12-26 - v1.1.0 GA Integration Verified (macOS arm64)
 
-Target: `v1.0.0` GA (`ADR-0006`, `ADR-0008`) | Branch: `origin/feat/v100-ga-integration` (from `origin/main` `afa72b4`; legacy Blood archived on tag `v1.0.0-blood-rc1`) | License: `MITNC-1.0` | MSRV: `1.88`.
-Status: All 6 feature branches unified into one 6-crate Cargo workspace (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) producing one release binary (`rastra` / `rastra.exe`). Legacy `.blood` sources retired. All MB1 G6 fixes, all 7 P0 + 7 P1 + P2 Windows ABI v3 fixes, and all DeepSeek/Predator review items resolved. **Ready for final PR merge to `main`** (NOT merged yet per instructions).
+Target: `v1.1.0` GA (`ADR-0009`, `ADR-0006`) | Branch: `origin/feat/v110-ga-integration` (from `origin/main` `a883e37`) | License: `MITNC-1.0` | MSRV: `1.88`.
+Status: All 5 G6-approved feature branches merged cleanly with zero conflicts and wired end-to-end: ABI v3.1 native HTTP transport (`bp_host_http_download_ex` -> `HostHttpFetcher`), external 5,399-item `catalog/v2/` (`load_v2_or_v1` + lazy `details-*.lz4` shards), RU/EN Precision Smart Search + live Wallhaven worker/CLI (`350 ms` debounce, generation-cancelled), Zero-Readback macOS Metal Studio preview (`Presenter::render_preview`), and all remaining audit hardening items (`P1-06` `Frame<'a>`, `P1-07` `UiContext`, `P1-08` async `ApplyWorker`, `P2-11` cached digest verify + unpin, `P2-13` non-zero `present()` exit & guarded uploads, MT1/MT2 P2 cleanups).
 
-## Observed Gate Verification
+## Observed Gate Verification (macOS arm64)
 
-| Gate | macOS arm64 (`rustc 1.95.0`) | Predator Windows 11 x64 (`rustc 1.100.1`, MSVC 14.44) |
+| Gate | Status | Observed Proof |
 |---|---|---|
-| **G0** `cargo check --workspace --all-targets` | PASS (0 errors, 0 C warnings) | PASS (0 errors, 0 C warnings) |
-| **G1** `cargo test --workspace` | PASS (**355 passed, 0 failed**) | PASS (**347 passed, 0 failed**) |
-| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warnings) | PASS (0 warnings, `clippy 0.1.100` @ `20fb79c`) |
-| **G3 / G4** Release binary + CLI + smoke-render | PASS (`2,446,688` B = **`2.33 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=16383`, 28 shaders, 60 catalog entries, Metal+CPU smoke | PASS (`2,728,960` B = **`2.60 MiB`** `<= 5.5 MiB`), `abi_version=3`, `caps=14319`, 28 shaders, 60 catalog entries, D3D11+CPU smoke |
-| **G5** Live IPC daemon (`--no-restore --duration 10`) | PASS: static **`0.0%` CPU** (`phys_footprint 13.4 MiB`, `0` GPU frames); `aurora` 60fps `gpu_frame_us=1881`, `last_switch_ms=13`, `phys_footprint=100.7 MiB` (Retina 3840x2160 IOSurface) / `rss=54.0 MiB`; `pgrep` empty | PASS: `uptime_ms > 0`; static **`0.00%` CPU** (`frame_count=1`, WS `63.21 MiB`); `aurora` 60fps `gpu_frame_us=3388`, WS `59.54 MiB`, CPU `1.55%` (1c)/`0.19%` (8c), warm switch `monolith_shaft` `27 ms`; `pause`/`stop` OK; `Get-Process` empty |
-| **G6** Independent Reviews | **Mistral 5 Flash `max`**: **APPROVED** (`13f9fc3` + `724c4d6`). **DeepSeek V4.1 Flash `high`**: **APPROVED** (`5c1c51c`). | Covered by Mistral + DeepSeek G6 reviews + Predator native execution |
-| **G7** Headless GUI PNGs (`1280x760@2x`, 15 frames) | PASS (all 4 views inspected vs `docs/DESIGN.md` & `01..04.jpg`; `clay=245952/258048 B < 256 KiB`, GPU `22.45–26.67 MiB`) | PASS (all 4 D3D11 views inspected; `clay=254144/258048 B < 256 KiB`, GPU `22.45–29.54 MiB`; crisp `▶ APPLY` via Segoe UI Symbol fallback & `ABI V3` footer) |
+| **G0** `cargo check --workspace --all-targets` | PASS | 0 errors, 0 warnings |
+| **G1** `cargo test --workspace` + live `audit_hardening` | PASS | **422 passed, 0 failed** (21 suites, 2 ignored) + **`audit_hardening --ignored` 1 passed** = **423 passed** |
+| **G2** `cargo clippy --workspace --all-targets -- -D warnings` | PASS | 0 warnings |
+| **G3 / G5** Release binary + live E2E | PASS | `target/release/rastra` = **`2,647,488 B` (`2.52 MiB` `<= 5.5 MiB`)**; zero eager `AVFoundation`/`WebKit` (`otool -L`); `catalog/v2` verified (`5,399` entries, `8` shards); local precision search (`"аниме"`, `"Goku Black"`, `"nonexistent_xyz"` -> `NO EXACT MATCHES`; `"landscape" --min-res 2k --aspect 16:9` -> verified v2 hits); live Wallhaven over `NSURLSession` (`"гоку"` `id:17286` verified, `"аниме"` `id:1` verified); Metal `smoke-render aurora` (`128,235 B`); `daemon --no-restore --duration 3` exit `0`; `pgrep -fl rastra` empty |
+| **G7** Visual QA (`1280x760@2x`, 15 frames) | PASS | Inspected all 6 PNGs vs `docs/DESIGN.md` & `01..04.jpg`: Studio Twilight (Zero-Readback Metal slot 1, `gpu=22.45 MB`), Studio Limestone, Displays Blueprint, Library Celadon (`5,427` items, `thumb_lru=3.48/24 MiB`), Library Celadon + Filters popover, Library `NO EXACT MATCHES` (`"гоку"` Cyrillic crisp); `clay=245,952/258,048 B < 256 KiB` |
+| **G4** Predator Windows 11 x64 | PENDING | Next gate: native Win11 build, `cargo test`, `clippy -D warnings`, D3D11/DComp/WinHTTP E2E + headless PNGs |
+| **G6** Final Integration Review | PENDING | Next gate after Predator G4: independent review of final integration commit |
 
 ## Hard Invariants Verified
 
-- **Binary budget**: Mac `2.33 MiB`, Win11 `2.60 MiB` (both `< 5.5 MiB` target, `< 10 MiB` ceiling); zero eager `AVFoundation`/`WebKit` (`otool -L`).
-- **Native LOC ceiling**: All 53 `.c`/`.m` files in `host/native/` `<= 350` LOC (max: `350` on `bp_mac_scene.m`, `bp_win_daemon.c`, `bp_win_media.c`). Zero unity `.c`-in-`.c` includes; pure ISO C11 DirectWrite/D3D11 UI presenter (zero `<dwrite.h>` / `__uuidof`).
-- **Security & Parity**: Win32 trailing dot/space + reserved names + canonical containment (`pkg.rs`, `scene.rs`); pre-read `metadata().len()` caps (`binary.rs`); `fps` clamped `15..=120` across Rust/Mac/Win; fused Source+FX preserves live `params.speed`; WinHTTP SSRF IPv4/IPv6 + redirect never; streaming `bp_host_http_download` + `DiskCache` SHA-256 + pinning in GUI; live GUI event pumping + HiDPI point scaling + macOS `mouseDragged:`.
-- **License & Hygiene**: `LicenseRef-MITNC-1.0`; zero Anthropic/Claude usage; zero `Co-Authored-By` trailers; `pgrep` / `Get-Process` clean.
-
-## Known Measured Caveats (Non-Blocking)
-
-- Mac shader steady-state `phys_footprint` (`100.7 MiB`) reflects two Retina `3840x2160` Metal `CAMetalLayer` IOSurfaces + driver buffers (static image daemon `phys_footprint` is `13.4 MiB`, well under `28 MiB`). Windows steady-state WS is `59.5–63.2 MiB` (includes D3D11/DXGI/DComp runtime mappings; idle daemon `16.86 MiB`).
-- Interactive windowed `HWND`/AppKit GUI sessions were verified statically + headless; live pointer drag was not interactively clicked on screen.
-- Predator `C:\Users\Азим\.t3\projects\rastra` main checkout still holds user's older uncommitted Blood edits (untouched); clean GA verification ran in detached worktree `C:\Temp\bp-v100-ga-verify`.
+- **Native LOC ceiling**: All **56** `.c`/`.m` files in `host/native/` `<= 350` LOC (max: **`350` LOC** on `host/native/macos/bp_mac_scene.m` & `host/native/windows/bp_win_media.c`; `bp_ui_clay.c` = `315` LOC).
+- **Binary & catalog separation**: `catalog/v2/` (`5,399` entries) resolved from `~/.local/share/rastra/catalog/v2` / `%LOCALAPPDATA%\Rastra\catalog\v2` / exe-adjacent `catalog/v2` with zero `include_bytes!`; falls back cleanly to 60-item built-in `v1`.
+- **Security & privacy**: `FetchRequest` and `WallpaperConfig::wallhaven_api_key` redact secrets in `Debug`; `X-API-Key` host-pinned to `https://wallhaven.cc` only; `Redirect NEVER`; `index_v2` validates `resp.final_url` host + SSRF guard; Python 3.9 compatible `scripts/curate-catalog.py` (`bin(x).count("1")`).
+- **License & hygiene**: `LicenseRef-MITNC-1.0`; zero Anthropic/Claude routing or trailers; zero background `rastra` processes; temporary PNGs cleaned.
 
 ## Next Action
 
 - **Assignee**: Release Lead / Parent thread (`789c0105-6fd1-4907-9b3b-56cae59085d1`).
-- Review final `origin/feat/v100-ga-integration`, open/merge PR into `main`, and tag `v1.0.0`.
+- Run **Predator Windows 11 x64 Gate G4** (`cargo check/test/clippy`, release `rastra.exe <= 5.5 MiB`, WinHTTP + D3D11 headless GUI QA) and **Final G6 integration review**, then open/merge PR into `main` and tag `v1.1.0`.

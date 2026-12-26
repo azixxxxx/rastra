@@ -380,7 +380,7 @@ mod tests {
         ResolutionFilter, WallhavenCategory,
     };
     use crate::theme::ThemeId;
-    use crate::{init_clay, views};
+    use crate::UiContext;
     use std::collections::HashSet;
 
     fn synthetic_10k_items() -> Vec<LibraryItem> {
@@ -413,6 +413,18 @@ mod tests {
             } else {
                 format!("ITEM {i:04}")
             };
+            let tags = if is_goku {
+                vec!["Son Goku".to_string()]
+            } else if i % 20 == 0 {
+                vec!["mountain".to_string()]
+            } else {
+                vec!["landscape".to_string()]
+            };
+            let category = if source == ItemSource::Wallhaven {
+                Some("anime".to_string())
+            } else {
+                None
+            };
             items.push(LibraryItem {
                 id: asset_id_from_key(&format!("synth:{i}")),
                 title,
@@ -420,6 +432,10 @@ mod tests {
                 source,
                 width: if kind == ItemKind::Shader { 0 } else { w },
                 height: if kind == ItemKind::Shader { 0 } else { h },
+                tags,
+                category,
+                luma: Some(0.35),
+                colors: Vec::new(),
                 thumb_image_id: 0,
                 lqip_image_id: 0,
                 sharp_alpha: 1.0,
@@ -574,7 +590,7 @@ mod tests {
     #[test]
     fn library_overlays_never_overlap_at_min_viewport_height() {
         let _g = crate::tests::CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        init_clay(1280.0, 760.0).expect("clay init");
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
         for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
             let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
@@ -584,7 +600,7 @@ mod tests {
             s.search_open = true;
             s.import_open = true;
             s.sync_layout();
-            let (_out, hits, _win) = views::build_frame_with_window(&s, 1.0 / 60.0);
+            let (_out, hits, _win) = ui.build_frame_with_window(&s, 1.0 / 60.0);
 
             let overlays: Vec<_> = hits
                 .iter()
@@ -615,7 +631,8 @@ mod tests {
     #[test]
     fn stress_10k_items_never_overflows_clay_arena_or_command_caps() {
         let _g = crate::tests::CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (used, cap) = init_clay(1280.0, 760.0).expect("clay init");
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let (used, cap) = (ui.arena_used(), ui.arena_capacity());
         assert!(cap <= CLAY_ARENA_CAP_BYTES && used <= cap);
 
         let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
@@ -651,28 +668,28 @@ mod tests {
             s.sync_layout();
             for &sy in &test_scrolls {
                 s.scroll_y = sy.min(s.masonry.max_scroll_y());
-                let (out, hits, win) = views::build_frame_with_window(&s, 1.0 / 60.0);
+                let (out, hits, win) = ui.build_frame_with_window(&s, 1.0 / 60.0);
                 assert!(win.cards.len() <= MAX_VISIBLE_CARDS);
                 assert!(
-                    out.cmd_count as usize <= CLAY_MAX_FINAL_CMDS,
+                    out.cmd_count() as usize <= CLAY_MAX_FINAL_CMDS,
                     "final cmd cap overflow at {vw}x{vh} scroll={sy}: {}",
-                    out.cmd_count
+                    out.cmd_count()
                 );
                 assert!(
-                    out.arena_used_bytes <= CLAY_ARENA_CAP_BYTES,
+                    out.arena_used_bytes() <= CLAY_ARENA_CAP_BYTES,
                     "arena overflow: {}",
-                    out.arena_used_bytes
+                    out.arena_used_bytes()
                 );
-                assert!(out.cmd_count > 10 && !hits.is_empty());
-                max_cmds = max_cmds.max(out.cmd_count);
-                max_arena = max_arena.max(out.arena_used_bytes);
+                assert!(out.cmd_count() > 10 && !hits.is_empty());
+                max_cmds = max_cmds.max(out.cmd_count());
+                max_arena = max_arena.max(out.arena_used_bytes());
             }
         }
 
         // Rapid query switching + filter popover toggling across 10k items.
         for (q, flt, res, asp, knd, wh, cat) in [
             ("", FilterTab::All, ResolutionFilter::Any, AspectFilter::Any, KindFilter::All, false, WallhavenCategory::All),
-            ("ITEM 0", FilterTab::Curated, ResolutionFilter::Fhd1080p, AspectFilter::Ratio16x9, KindFilter::Images, false, WallhavenCategory::All),
+            ("mountains", FilterTab::Curated, ResolutionFilter::Fhd1080p, AspectFilter::Ratio16x9, KindFilter::Images, false, WallhavenCategory::All),
             ("", FilterTab::Wallhaven, ResolutionFilter::Qhd2k, AspectFilter::Ratio16x10, KindFilter::All, true, WallhavenCategory::Anime),
             ("SON GOKU", FilterTab::All, ResolutionFilter::Any, AspectFilter::Any, KindFilter::All, true, WallhavenCategory::Anime),
             ("NO_MATCH_ZZZZ", FilterTab::All, ResolutionFilter::Uhd4k, AspectFilter::Ratio21x9, KindFilter::Video, false, WallhavenCategory::All),
@@ -685,18 +702,17 @@ mod tests {
             s.set_aspect_filter(asp);
             s.set_kind_filter(knd);
             s.set_query(q.to_string());
-            let (out, hits, win) = views::build_frame_with_window(&s, 1.0 / 60.0);
+            let (out, hits, win) = ui.build_frame_with_window(&s, 1.0 / 60.0);
             assert!(win.cards.len() <= MAX_VISIBLE_CARDS);
-            assert!(out.cmd_count as usize <= CLAY_MAX_FINAL_CMDS);
-            assert!(out.arena_used_bytes <= CLAY_ARENA_CAP_BYTES);
+            assert!(out.cmd_count() as usize <= CLAY_MAX_FINAL_CMDS);
+            assert!(out.arena_used_bytes() <= CLAY_ARENA_CAP_BYTES);
             assert!(!hits.is_empty());
             if q == "NO_MATCH_ZZZZ" {
                 assert!(win.is_empty());
-                let cmds = unsafe { std::slice::from_raw_parts(out.cmds, out.cmd_count as usize) };
-                assert!(cmds.iter().any(|c| c.kind == BP_UI_CMD_GLASS));
+                assert!(out.cmds().iter().any(|c| c.kind == BP_UI_CMD_GLASS));
             }
-            max_cmds = max_cmds.max(out.cmd_count);
-            max_arena = max_arena.max(out.arena_used_bytes);
+            max_cmds = max_cmds.max(out.cmd_count());
+            max_arena = max_arena.max(out.arena_used_bytes());
         }
 
         // Keep exact metrics visible when run with --nocapture.
@@ -716,7 +732,7 @@ mod tests {
 
         let (w_pt, h_pt, scale) = (1280u32, 760u32, 2.0f32);
         let (w_px, h_px) = ((w_pt as f32 * scale) as u32, (h_pt as f32 * scale) as u32);
-        init_clay(w_pt as f32, h_pt as f32).expect("clay init");
+        let mut ui = UiContext::init(w_pt as f32, h_pt as f32).expect("clay init");
         let mut pres = crate::Presenter::new_headless(w_px, h_px, scale).expect("headless presenter");
 
         let mut tile_ids = Vec::new();
@@ -742,18 +758,18 @@ mod tests {
             s
         };
 
-        let render = |pres: &mut crate::Presenter, s: &GuiState, name: &str| {
-            let (out, _hits, win) = views::build_frame_with_window(s, 1.0 / 60.0);
+        let render = |ui: &mut UiContext, pres: &mut crate::Presenter, s: &GuiState, name: &str| {
+            let (out, _hits, win) = ui.build_frame_with_window(s, 1.0 / 60.0);
             let p = out_dir.join(name);
             pres.render_headless_png(&out, w_px, h_px, scale, &p).expect("render png");
             let bytes = std::fs::metadata(&p).expect("meta").len();
             assert!(bytes > 10_000, "unexpectedly small render {name}: {bytes}");
-            eprintln!("rendered {name}: {bytes} B, visible={}, cmds={}, arena={}/{}, gpu={} B", win.cards.len(), out.cmd_count, out.arena_used_bytes, out.arena_cap_bytes, pres.gpu_bytes());
+            eprintln!("rendered {name}: {bytes} B, visible={}, cmds={}, arena={}/{}, gpu={} B", win.cards.len(), out.cmd_count(), out.arena_used_bytes(), out.arena_cap_bytes(), pres.gpu_bytes());
         };
 
         // 1. Default Celadon Library (blade: ALL | CURATED | WALLHAVEN | SHADERS | FILTERS | SEARCH | + IMPORT)
         let s_def = make_lib(ThemeId::CeladonSage);
-        render(&mut pres, &s_def, "v110-library-celadon-default.png");
+        render(&mut ui, &mut pres, &s_def, "v110-library-celadon-default.png");
 
         // 2. Celadon Library with FILTERS popover open + active badges
         let mut s_flt = make_lib(ThemeId::CeladonSage);
@@ -761,20 +777,20 @@ mod tests {
         s_flt.set_resolution_filter(ResolutionFilter::Qhd2k);
         s_flt.set_aspect_filter(AspectFilter::Ratio16x9);
         s_flt.set_wallhaven_enabled(false);
-        render(&mut pres, &s_flt, "v110-library-celadon-filters.png");
+        render(&mut ui, &mut pres, &s_flt, "v110-library-celadon-filters.png");
 
         // 3. Celadon Library NO EXACT MATCHES empty state (with inline ENABLE WALLHAVEN button)
         let mut s_empty = make_lib(ThemeId::CeladonSage);
         s_empty.set_query("ГОКУ 4K".to_string());
         s_empty.search_open = true;
         s_empty.set_wallhaven_enabled(false);
-        render(&mut pres, &s_empty, "v110-library-celadon-empty.png");
+        render(&mut ui, &mut pres, &s_empty, "v110-library-celadon-empty.png");
 
         // 4. Twilight Slate dark-mode parity with FILTERS popover open
         let mut s_dark = make_lib(ThemeId::TwilightSlate);
         s_dark.filters_open = true;
         s_dark.set_wallhaven_enabled(true);
         s_dark.set_wallhaven_category(WallhavenCategory::Anime);
-        render(&mut pres, &s_dark, "v110-library-twilight-filters.png");
+        render(&mut ui, &mut pres, &s_dark, "v110-library-twilight-filters.png");
     }
 }

@@ -19,8 +19,8 @@ pub mod sha256;
 pub mod url;
 
 pub use cache::{
-    format_status, CacheConfig, CacheMeta, CachePut, CachePutOutcome, CacheStatus, DiskCache,
-    GcReport, DEFAULT_QUOTA_BYTES, MAX_QUOTA_BYTES, MIN_QUOTA_BYTES,
+    buckets, format_status, CacheConfig, CacheMeta, CachePut, CachePutOutcome, CacheStatus,
+    DiskCache, GcReport, DEFAULT_QUOTA_BYTES, MAX_QUOTA_BYTES, MIN_QUOTA_BYTES,
 };
 pub use error::CatalogError;
 pub use fetcher::{
@@ -28,8 +28,8 @@ pub use fetcher::{
     HttpFetcher, IMAGE_MAX_BYTES, VIDEO_MAX_BYTES,
 };
 pub use index::{
-    builtin_index, load_manifest, validate_entry, Entry, Index, ManifestEndpoints, ManifestSource,
-    Signature, SignatureVerifier, VerifiedSummary, COLLECTIONS, INDEX_SCHEMA,
+    builtin_index, index_v2, load_manifest, validate_entry, Entry, Index, ManifestEndpoints,
+    ManifestSource, Signature, SignatureVerifier, VerifiedSummary, COLLECTIONS, INDEX_SCHEMA,
 };
 pub use license::{is_license_allowed, license_rejection_reason, Origin};
 

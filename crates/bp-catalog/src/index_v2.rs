@@ -520,7 +520,6 @@ impl V2Manifest {
                 raw_bytes,
                 entry_count: shard_entries as u32,
             });
-            let _ = i;
         }
         if sum_entries != entry_count {
             return Err(CatalogError::Invalid(format!(
@@ -858,9 +857,32 @@ pub enum UpdateOutcome {
 
 /// Derive the base URL (manifest directory) from a manifest URL.
 pub fn base_url_of(manifest_url: &str) -> Option<String> {
-    let (_, _) = crate::url::parse_https(manifest_url)?;
+    if !crate::url::validate_pack_tap_url(manifest_url) {
+        return None;
+    }
     let (base, _) = manifest_url.rsplit_once('/')?;
     Some(base.to_string())
+}
+
+fn validate_final_url(expected_url: &str, final_url: &str) -> Result<(), CatalogError> {
+    if final_url.is_empty() {
+        return Ok(());
+    }
+    let Some((expected_host, _)) = crate::url::parse_https(expected_url) else {
+        return Err(CatalogError::Url(format!("invalid v2 request URL: {expected_url}")));
+    };
+    if !crate::url::validate_pack_tap_url(final_url) {
+        return Err(CatalogError::Url(format!("v2 final URL rejected: {final_url}")));
+    }
+    let Some((final_host, _)) = crate::url::parse_https(final_url) else {
+        return Err(CatalogError::Url(format!("v2 final URL not HTTPS: {final_url}")));
+    };
+    if final_host != expected_host {
+        return Err(CatalogError::Url(format!(
+            "v2 redirect host mismatch: expected '{expected_host}', got '{final_host}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Fetch a manifest + index from the first healthy endpoint, verify, and install atomically.
@@ -896,6 +918,10 @@ pub fn update_v2(
                 continue;
             }
         };
+        if let Err(e) = validate_final_url(url, &manifest_resp.final_url) {
+            last_err = Some(e);
+            continue;
+        }
         let manifest = match V2Manifest::parse(&manifest_resp.body).and_then(|m| m.verify(None).map(|_| m)) {
             Ok(m) => m,
             Err(e) => {
@@ -926,6 +952,10 @@ pub fn update_v2(
                 continue;
             }
         };
+        if let Err(e) = validate_final_url(&index_url, &index_resp.final_url) {
+            last_err = Some(e);
+            continue;
+        }
         match install_v2(bucket, &manifest_resp.body, &index_resp.body, now) {
             Ok(_) => {
                 return Ok(UpdateOutcome::Updated {
@@ -961,7 +991,7 @@ pub fn load_details_lazy(
             }
         }
     }
-    if crate::url::parse_https(base_url).is_none() {
+    if !crate::url::validate_pack_tap_url(base_url) {
         return Err(CatalogError::Url(format!("details base URL rejected: {base_url}")));
     }
     let url = format!("{}/{}", base_url.trim_end_matches('/'), shard.file);
@@ -970,6 +1000,7 @@ pub fn load_details_lazy(
     if resp.status != 200 {
         return Err(CatalogError::Fetch(format!("{url}: HTTP {}", resp.status)));
     }
+    validate_final_url(&url, &resp.final_url)?;
     let details = decode_details(shard, &resp.body)?;
     bucket.put(&key, &resp.body, now)?;
     Ok(details)
@@ -1140,7 +1171,6 @@ mod tests {
         let digest = bad.canonical_digest();
         bad.signature = Some(Signature { alg: "sha256-digest".into(), key_id: "catalog-v2".into(), value_hex: digest });
         assert!(decode_index(&bad, &index_lz4).is_err());
-        let _ = index_lz4;
     }
 
     #[test]
@@ -1273,5 +1303,47 @@ mod tests {
             }
         }
         assert!(m.verify(Some(&Reject)).is_err());
+    }
+
+    #[test]
+    fn rejects_redirected_or_untrusted_final_url() {
+        struct RedirectFetcher {
+            body: Vec<u8>,
+            final_url: String,
+        }
+        impl HttpFetcher for RedirectFetcher {
+            fn fetch(&mut self, _req: &FetchRequest) -> Result<crate::fetcher::FetchResponse, CatalogError> {
+                Ok(crate::fetcher::FetchResponse {
+                    status: 200,
+                    body: self.body.clone(),
+                    final_url: self.final_url.clone(),
+                })
+            }
+        }
+        let root = temp_root("final-url");
+        let mut bucket = ManifestBucket::open(&root).unwrap();
+        let (manifest, _, details_lz4) = sample_bundle();
+        let base = "https://catalog.example.org/v2";
+        let mut bad_details = RedirectFetcher {
+            body: details_lz4,
+            final_url: "https://evil.example.net/details-00.lz4".into(),
+        };
+        assert!(matches!(
+            load_details_lazy(&mut bucket, &mut bad_details, &manifest, 0, base, 100),
+            Err(CatalogError::Url(_))
+        ));
+        let mut bad_manifest = RedirectFetcher {
+            body: manifest.to_json().into_bytes(),
+            final_url: "http://127.0.0.1/manifest.json".into(),
+        };
+        let endpoints = V2Endpoints {
+            r2: Some(format!("{base}/manifest.json")),
+            github_raw: GITHUB_RAW_V2_MANIFEST_URL.into(),
+        };
+        assert!(matches!(
+            update_v2(&mut bucket, &mut bad_manifest, &endpoints, 100),
+            Err(CatalogError::Url(_))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

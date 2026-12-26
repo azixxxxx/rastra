@@ -10,6 +10,7 @@ use crate::theme::{adaptive_index_ink, snap_hairline_pt, theme_palette, ThemePal
 use crate::virtual_grid::{
     AssetId, MasonryLayout, VisibleWindow, DEFAULT_OVERSCAN_PX, MASONRY_TOP_INSET,
 };
+use crate::{Frame, UiContext};
 
 /// Persistent Command Blade geometry constants (safe around macOS traffic lights & Win11 caption controls).
 pub const CMD_BLADE_W: f32 = 820.0;
@@ -35,18 +36,23 @@ pub fn cmd_blade_origin(vw: f32) -> (f32, f32, f32) {
     (x, CMD_BLADE_TOP, w)
 }
 
-/// Build an entire UI frame via `clay.h` static arena and return hit regions + `BpUiFrameOutput`.
-pub fn build_frame(state: &GuiState, dt_sec: f32) -> (BpUiFrameOutput, Vec<crate::clay::HitRegion>) {
-    let (out, hits, _win) = build_frame_with_window(state, dt_sec);
+/// Build an entire UI frame via `clay.h` static arena and return hit regions + lifetime-bound [`Frame`].
+pub fn build_frame<'a>(
+    ctx: &'a mut UiContext,
+    state: &GuiState,
+    dt_sec: f32,
+) -> (Frame<'a>, Vec<crate::clay::HitRegion>) {
+    let (out, hits, _win) = build_frame_with_window(ctx, state, dt_sec);
     (out, hits)
 }
 
 /// Build an entire UI frame via `clay.h` and also return the shared [`VisibleWindow`]
 /// used for Library render, hover, hit-test, and async thumbnail scheduling.
-pub fn build_frame_with_window(
+pub fn build_frame_with_window<'a>(
+    ctx: &'a mut UiContext,
     state: &GuiState,
     dt_sec: f32,
-) -> (BpUiFrameOutput, Vec<crate::clay::HitRegion>, VisibleWindow) {
+) -> (Frame<'a>, Vec<crate::clay::HitRegion>, VisibleWindow) {
     let vw = state.viewport_w.max(640.0);
     let vh = state.viewport_h.max(420.0);
     let scale = state.ui_scale.max(1.0);
@@ -125,9 +131,9 @@ pub fn build_frame_with_window(
         draw_drop_overlay(&mut b, &pal, vw, vh, drop_a);
     }
 
-    let mut out = BpUiFrameOutput::default();
+    let mut out = BpUiFrameOutput::empty();
     unsafe { bp_ui_clay_end(dt_sec, &mut out) }
-    (out, b.hits, lib_window)
+    (Frame::from_raw(ctx, out), b.hits, lib_window)
 }
 
 fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
@@ -1030,9 +1036,16 @@ fn draw_library_empty_state(
 
     b.cur_z = 11;
     b.raw_rect(cx + 18.0, cy + 20.0, 6.0, 6.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("NO EXACT MATCHES", cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.5, pal.ink, 0.45, 0);
+    let title = if state.wallhaven_searching {
+        "SEARCHING WALLHAVEN..."
+    } else {
+        "NO EXACT MATCHES"
+    };
+    b.raw_text(title, cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.5, pal.ink, 0.45, 0);
 
-    let reason = if !state.query.trim().is_empty() {
+    let reason = if state.wallhaven_searching {
+        format!("VERIFYING TAGS FOR \"{}\"", state.query.trim().to_uppercase())
+    } else if !state.query.trim().is_empty() {
         format!("NO VERIFIED ITEMS MATCH \"{}\"", state.query.trim().to_uppercase())
     } else if state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled {
         "WALLHAVEN LIVE SEARCH IS DISABLED (OPT-IN)".to_string()
