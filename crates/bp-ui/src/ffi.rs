@@ -96,10 +96,20 @@ impl BpUiColor {
         }
     }
     pub const fn clear() -> Self {
-        Self { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        Self {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
     }
     pub fn with_alpha(self, a: f32) -> Self {
-        Self { r: self.r, g: self.g, b: self.b, a: a.clamp(0.0, 1.0) }
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: a.clamp(0.0, 1.0),
+        }
     }
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let u = t.clamp(0.0, 1.0);
@@ -211,19 +221,22 @@ pub struct BpUiEvent {
     pub dy: f32,
 }
 
+/// Opaque FFI frame output backed by the global `clay.h` static buffers.
+/// Raw pointers are `pub(crate)` so safe callers outside `bp-ui` cannot forge dangling
+/// pointers; external callers always interact through lifetime-bound [`crate::Frame`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BpUiFrameOutput {
-    pub cmds: *const BpUiCmd,
-    pub cmd_count: u32,
-    pub text_buf: *const u8,
-    pub text_len: u32,
-    pub arena_used_bytes: u32,
-    pub arena_cap_bytes: u32,
+    pub(crate) cmds: *const BpUiCmd,
+    pub(crate) cmd_count: u32,
+    pub(crate) text_buf: *const u8,
+    pub(crate) text_len: u32,
+    pub(crate) arena_used_bytes: u32,
+    pub(crate) arena_cap_bytes: u32,
 }
 
-impl Default for BpUiFrameOutput {
-    fn default() -> Self {
+impl BpUiFrameOutput {
+    pub(crate) const fn empty() -> Self {
         Self {
             cmds: std::ptr::null(),
             cmd_count: 0,
@@ -262,32 +275,49 @@ const _: () = assert!(core::mem::size_of::<BpUiEvent>() == 32);
 const _: () = assert!(core::mem::size_of::<BpUiFrameOutput>() == 40);
 
 extern "C" {
-    pub fn bp_ui_clay_init(
+    pub(crate) fn bp_ui_clay_init(
         width_pt: f32,
         height_pt: f32,
         measure_fn: BpUiMeasureTextFn,
         measure_ctx: *mut core::ffi::c_void,
     ) -> i32;
-    pub fn bp_ui_clay_arena_capacity() -> u32;
-    pub fn bp_ui_clay_arena_used() -> u32;
-    pub fn bp_ui_clay_set_viewport(width_pt: f32, height_pt: f32);
-    pub fn bp_ui_clay_set_pointer(x: f32, y: f32, down: bool);
-    pub fn bp_ui_clay_begin();
-    pub fn bp_ui_clay_set_tick_color(ink: BpUiColor, arm_len: f32, stroke_w: f32);
-    pub fn bp_ui_clay_open(desc: *const BpUiElemDesc);
-    pub fn bp_ui_clay_close();
-    pub fn bp_ui_clay_text(text: *const BpUiTextDesc);
-    pub fn bp_ui_clay_push_raw_cmd(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32);
-    pub fn bp_ui_clay_push_raw_cmd_z(cmd: *const BpUiCmd, opt_text: *const u8, opt_text_len: u32, z_index: i16);
-    pub fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
-    pub fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
-    pub fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
+    pub(crate) fn bp_ui_clay_arena_capacity() -> u32;
+    pub(crate) fn bp_ui_clay_arena_used() -> u32;
+    pub(crate) fn bp_ui_clay_set_viewport(width_pt: f32, height_pt: f32);
+    pub(crate) fn bp_ui_clay_set_pointer(x: f32, y: f32, down: bool);
+    pub(crate) fn bp_ui_clay_begin();
+    pub(crate) fn bp_ui_clay_set_tick_color(ink: BpUiColor, arm_len: f32, stroke_w: f32);
+    pub(crate) fn bp_ui_clay_open(desc: *const BpUiElemDesc);
+    pub(crate) fn bp_ui_clay_close();
+    pub(crate) fn bp_ui_clay_text(text: *const BpUiTextDesc);
+    pub(crate) fn bp_ui_clay_push_raw_cmd(
+        cmd: *const BpUiCmd,
+        opt_text: *const u8,
+        opt_text_len: u32,
+    );
+    pub(crate) fn bp_ui_clay_push_raw_cmd_z(
+        cmd: *const BpUiCmd,
+        opt_text: *const u8,
+        opt_text_len: u32,
+        z_index: i16,
+    );
+    pub(crate) fn bp_ui_clay_pointer_over(id_hash: u32) -> bool;
+    pub(crate) fn bp_ui_clay_hash_id(id: *const u8, len: u32, index: u32) -> u32;
+    pub(crate) fn bp_ui_clay_end(dt_sec: f32, out: *mut BpUiFrameOutput);
 }
 
 #[cfg(bp_ui_has_presenter)]
 extern "C" {
-    pub fn bp_ui_presenter_create_headless(width_px: u32, height_px: u32, scale: f32) -> *mut BpUiPresenter;
-    pub fn bp_ui_presenter_create_window(width_pt: u32, height_pt: u32, title: *const core::ffi::c_char) -> *mut BpUiPresenter;
+    pub fn bp_ui_presenter_create_headless(
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+    ) -> *mut BpUiPresenter;
+    pub fn bp_ui_presenter_create_window(
+        width_pt: u32,
+        height_pt: u32,
+        title: *const core::ffi::c_char,
+    ) -> *mut BpUiPresenter;
     pub fn bp_ui_presenter_destroy(p: *mut BpUiPresenter);
     pub fn bp_ui_presenter_upload_image(
         p: *mut BpUiPresenter,
@@ -326,10 +356,220 @@ extern "C" {
         text_len: u32,
         scale: f32,
     ) -> i32;
-    pub fn bp_ui_presenter_poll_events(p: *mut BpUiPresenter, out: *mut BpUiEvent, cap: u32) -> u32;
-    pub fn bp_ui_presenter_take_dropped_path(p: *mut BpUiPresenter, out_buf: *mut u8, cap: u32) -> u32;
-    pub fn bp_ui_presenter_window_size(p: *mut BpUiPresenter, out_w_pt: *mut u32, out_h_pt: *mut u32, out_scale: *mut f32);
+    #[cfg(target_os = "macos")]
+    pub fn bp_ui_presenter_render_preview(
+        p: *mut BpUiPresenter,
+        shader_src: *const u8,
+        shader_len: usize,
+        params: *const u8,
+        params_len: usize,
+        width: u32,
+        height: u32,
+        time_sec: f32,
+        out_luma: *mut f32,
+    ) -> i32;
+    pub fn bp_ui_presenter_poll_events(p: *mut BpUiPresenter, out: *mut BpUiEvent, cap: u32)
+    -> u32;
+    pub fn bp_ui_presenter_take_dropped_path(
+        p: *mut BpUiPresenter,
+        out_buf: *mut u8,
+        cap: u32,
+    ) -> u32;
+    pub fn bp_ui_presenter_window_size(
+        p: *mut BpUiPresenter,
+        out_w_pt: *mut u32,
+        out_h_pt: *mut u32,
+        out_scale: *mut f32,
+    );
     pub fn bp_ui_presenter_gpu_bytes(p: *mut BpUiPresenter) -> u64;
     pub fn bp_ui_presenter_prefers_reduced_motion() -> bool;
     pub fn bp_ui_presenter_set_title(p: *mut BpUiPresenter, title: *const core::ffi::c_char);
+}
+
+#[cfg(all(test, target_os = "macos", bp_ui_has_presenter))]
+mod preview_tests {
+    use super::*;
+
+    const SOLID_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 shader_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fragment float4 shader_fs(float4 p [[position]]) {
+    return float4(1.0, 0.1, 0.1, 1.0);
+}
+"#;
+
+    #[test]
+    fn metal_preview_renders_private_slot_one_and_throttled_luma() {
+        let path =
+            std::env::temp_dir().join(format!("rastra-preview-slot1-{}.png", std::process::id()));
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            let presenter = bp_ui_presenter_create_headless(64, 48, 1.0);
+            assert!(!presenter.is_null());
+            let mut luma = -1.0;
+            assert_eq!(
+                bp_ui_presenter_render_preview(
+                    presenter,
+                    SOLID_MSL.as_ptr(),
+                    SOLID_MSL.len(),
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    1.0,
+                    &mut luma
+                ),
+                0
+            );
+            assert!((0.20..0.35).contains(&luma), "luma={luma}");
+            assert_eq!(
+                bp_ui_presenter_render_preview(
+                    presenter,
+                    SOLID_MSL.as_ptr(),
+                    SOLID_MSL.len(),
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    2.0,
+                    &mut luma
+                ),
+                0
+            );
+            assert!((0.20..0.35).contains(&luma));
+            assert_eq!(
+                bp_ui_presenter_render_preview(
+                    presenter,
+                    SOLID_MSL.as_ptr(),
+                    SOLID_MSL.len(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    48,
+                    2.0,
+                    &mut luma
+                ),
+                -1
+            );
+            let cmd = BpUiCmd {
+                kind: BP_UI_CMD_IMAGE,
+                image_id: 1,
+                w: 64.0,
+                h: 48.0,
+                p0: 1.0,
+                color: BpUiColor::rgba(1.0, 1.0, 1.0, 1.0),
+                ..Default::default()
+            };
+            assert_eq!(
+                bp_ui_presenter_render_headless_png(
+                    presenter,
+                    &cmd,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    1.0,
+                    c_path.as_ptr()
+                ),
+                0
+            );
+            assert!(std::fs::metadata(&path).unwrap().len() > 100);
+            let red_png = std::fs::read(&path).unwrap();
+            let green = [0u8, 255u8, 0u8, 255u8].repeat(64 * 48);
+            assert_eq!(
+                bp_ui_presenter_upload_image(presenter, 1, green.as_ptr(), 64, 48),
+                0
+            );
+            assert_eq!(
+                bp_ui_presenter_render_headless_png(
+                    presenter,
+                    &cmd,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    1.0,
+                    c_path.as_ptr()
+                ),
+                0
+            );
+            let green_png = std::fs::read(&path).unwrap();
+            assert_ne!(red_png, green_png, "upload slot 1 must clear preview");
+            assert_eq!(
+                bp_ui_presenter_render_preview(
+                    presenter,
+                    SOLID_MSL.as_ptr(),
+                    SOLID_MSL.len(),
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    3.0,
+                    &mut luma
+                ),
+                0
+            );
+            let other_path = std::env::temp_dir()
+                .join(format!("rastra-preview-other-{}.png", std::process::id()));
+            let c_other = std::ffi::CString::new(other_path.to_string_lossy().as_bytes()).unwrap();
+            let other = bp_ui_presenter_create_headless(64, 48, 1.0);
+            assert!(!other.is_null());
+            assert_eq!(
+                bp_ui_presenter_upload_image(other, 1, green.as_ptr(), 64, 48),
+                0
+            );
+            assert_eq!(
+                bp_ui_presenter_render_headless_png(
+                    other,
+                    &cmd,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    1.0,
+                    c_other.as_ptr()
+                ),
+                0
+            );
+            assert_eq!(
+                std::fs::read(&other_path).unwrap(),
+                green_png,
+                "presenters must be isolated"
+            );
+            std::fs::remove_file(&other_path).unwrap();
+            bp_ui_presenter_destroy(other);
+            assert_eq!(
+                bp_ui_presenter_render_headless_png(
+                    presenter,
+                    &cmd,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    64,
+                    48,
+                    1.0,
+                    c_path.as_ptr()
+                ),
+                0
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                red_png,
+                "destroying another presenter must not clear slot 1"
+            );
+            if std::env::var_os("RASTRA_KEEP_PREVIEW_PNG").is_none() {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                eprintln!("preview PNG: {}", path.display());
+            }
+            bp_ui_presenter_destroy(presenter);
+        }
+    }
 }

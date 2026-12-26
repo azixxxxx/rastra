@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 // =============================================================================
-// Rastra Host FFI ABI v3 (ADR-0006, ADR-0008)
+// Rastra Host FFI ABI v3 + additive v3.1 (ADR-0006, ADR-0008, ADR-0009)
 //
 // Thread-affinity contract (every declaration below carries one tag):
 //   [GUI-SAFE]             Safe to call from GUI / CLI worker threads; MUST NEVER
@@ -283,6 +283,45 @@ BpErr bp_host_http_download(
     const uint8_t *expected_sha256,
     uint8_t        out_sha256[32],
     uint64_t      *out_downloaded
+);
+
+typedef struct BpHttpHeader {
+    const char *name;
+    const char *value;
+} BpHttpHeader;
+
+typedef struct BpHttpResult {
+    int32_t  err_code;
+    uint16_t http_status;
+    uint32_t retry_after_sec;
+    uint64_t bytes_written;
+    char     sha256_hex[65];
+} BpHttpResult;
+
+_Static_assert(sizeof(BpHttpHeader) == 16, "BpHttpHeader must be 16 bytes");
+_Static_assert(sizeof(BpHttpResult) == 96, "BpHttpResult must be 96 bytes");
+_Static_assert(offsetof(BpHttpResult, http_status) == 4, "BpHttpResult.http_status offset");
+_Static_assert(offsetof(BpHttpResult, retry_after_sec) == 8, "BpHttpResult.retry_after_sec offset");
+_Static_assert(offsetof(BpHttpResult, bytes_written) == 16, "BpHttpResult.bytes_written offset");
+_Static_assert(offsetof(BpHttpResult, sha256_hex) == 24, "BpHttpResult.sha256_hex offset");
+
+// [GUI-SAFE] Additive ABI v3.1 download with allowlisted headers and HTTP metadata.
+// expected_sha256 is 64 hexadecimal characters or NULL. Header names are
+// case-insensitive; duplicates, CR/LF/control bytes and unknown names are rejected.
+// X-API-Key is accepted only for HTTPS at exact normalized host wallhaven.cc.
+// out_result is mandatory and cleared on every call. http_status and retry_after_sec
+// are populated for received responses (including 401/403/404/429/5xx); retry_after_sec
+// accepts numeric seconds and clamps to 3600. bytes_written and sha256_hex are valid
+// only on BP_OK. Redirect policy, SSRF filters, atomic files and caps match the legacy API.
+int32_t bp_host_http_download_ex(
+    const char *url,
+    const char *dest_path,
+    uint64_t max_bytes,
+    uint32_t timeout_ms,
+    const char *expected_sha256,
+    const BpHttpHeader *headers,
+    uint32_t header_count,
+    BpHttpResult *out_result
 );
 
 // [GUI-MAIN-THREAD] Show a single-file native open dialog. title may be NULL.

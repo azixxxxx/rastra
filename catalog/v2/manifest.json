@@ -1,0 +1,80 @@
+{
+  "schema": "rastra.catalog.v2",
+  "revision": 1,
+  "generated_at": "2026-12-26T00:00:00Z",
+  "entry_count": 5399,
+  "index_lz4_sha256": "8b2a59b4cecbd870f48d8d711bcf1bf53f1ca9c89e681c594084ee69746e7ba7",
+  "index_lz4_bytes": 386492,
+  "index_raw_bytes": 679550,
+  "details_shards": [
+    {
+      "shard": 0,
+      "file": "details-00.lz4",
+      "sha256": "090230970fb06c0605fba37e651c86660d777a1fc8dba36cfb84b1ba4f87f0c2",
+      "lz4_bytes": 68155,
+      "raw_bytes": 213619,
+      "entry_count": 675
+    },
+    {
+      "shard": 1,
+      "file": "details-01.lz4",
+      "sha256": "2080da2c3108b0b8140e276f60bf43170ca3578a41e27c4272cfa6e3d71ddc2c",
+      "lz4_bytes": 79521,
+      "raw_bytes": 230218,
+      "entry_count": 675
+    },
+    {
+      "shard": 2,
+      "file": "details-02.lz4",
+      "sha256": "cc80eee5a0db4ef170dd09517ec8a6e09c57959f8486f85a7e0bfbdcac5183cd",
+      "lz4_bytes": 61916,
+      "raw_bytes": 237018,
+      "entry_count": 675
+    },
+    {
+      "shard": 3,
+      "file": "details-03.lz4",
+      "sha256": "4777a1ccd201bfb683c79ce74eeeccf872bc2438cee323b585f5ece523751ae2",
+      "lz4_bytes": 75948,
+      "raw_bytes": 307592,
+      "entry_count": 675
+    },
+    {
+      "shard": 4,
+      "file": "details-04.lz4",
+      "sha256": "53a10dafac08a9266b866d9423fd86c33de3e2cd93df372ae66e4ac72009a7ff",
+      "lz4_bytes": 90427,
+      "raw_bytes": 339771,
+      "entry_count": 675
+    },
+    {
+      "shard": 5,
+      "file": "details-05.lz4",
+      "sha256": "270fd0e4fb33e8938a0348a29d47013c44333131077183bc3752d490292f8b13",
+      "lz4_bytes": 90310,
+      "raw_bytes": 347755,
+      "entry_count": 675
+    },
+    {
+      "shard": 6,
+      "file": "details-06.lz4",
+      "sha256": "13110b648c4e83c2c24b73463ddb34b094fcde64d4137ab6f577371ea80504d2",
+      "lz4_bytes": 88228,
+      "raw_bytes": 337423,
+      "entry_count": 675
+    },
+    {
+      "shard": 7,
+      "file": "details-07.lz4",
+      "sha256": "3b81162b7c5685b0aa6803ba1e52e7e616272bb293468beca286e1ff81695a8d",
+      "lz4_bytes": 87431,
+      "raw_bytes": 333533,
+      "entry_count": 674
+    }
+  ],
+  "signature": {
+    "alg": "sha256-digest",
+    "key_id": "catalog-v2",
+    "value_hex": "c40e4690da5ff3ed411031034dd4a866d45ce93e66cebda66636b551bf1023f4"
+  }
+}

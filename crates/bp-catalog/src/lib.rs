@@ -1,4 +1,4 @@
-//! `bp-catalog`: legally-clean `MITNC-1.0` 4K/8K open content platform for Rastra `v1.0.0`.
+//! `bp-catalog`: legally-clean `MITNC-1.0` 4K/8K open content platform for Rastra `v1.1.0`.
 //!
 //! Zero external crates: strict JSON, SHA-256, LRU disk cache, connectors, and the
 //! signed/verified `catalog/v1/index.json` schema are implemented in pure Rust over an
@@ -14,12 +14,13 @@ pub mod fetcher;
 pub mod index;
 pub mod json;
 pub mod license;
+pub mod search;
 pub mod sha256;
 pub mod url;
 
 pub use cache::{
-    format_status, CacheConfig, CacheMeta, CachePut, CachePutOutcome, CacheStatus, DiskCache,
-    GcReport, DEFAULT_QUOTA_BYTES, MAX_QUOTA_BYTES, MIN_QUOTA_BYTES,
+    buckets, format_status, CacheConfig, CacheMeta, CachePut, CachePutOutcome, CacheStatus,
+    DiskCache, GcReport, DEFAULT_QUOTA_BYTES, MAX_QUOTA_BYTES, MIN_QUOTA_BYTES,
 };
 pub use error::CatalogError;
 pub use fetcher::{
@@ -27,8 +28,8 @@ pub use fetcher::{
     HttpFetcher, IMAGE_MAX_BYTES, VIDEO_MAX_BYTES,
 };
 pub use index::{
-    builtin_index, load_manifest, validate_entry, Entry, Index, ManifestEndpoints, ManifestSource,
-    Signature, SignatureVerifier, VerifiedSummary, COLLECTIONS, INDEX_SCHEMA,
+    builtin_index, index_v2, load_manifest, validate_entry, Entry, Index, ManifestEndpoints,
+    ManifestSource, Signature, SignatureVerifier, VerifiedSummary, COLLECTIONS, INDEX_SCHEMA,
 };
 pub use license::{is_license_allowed, license_rejection_reason, Origin};
 
@@ -60,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_v1() {
-        assert_eq!(VERSION, "1.0.0");
+    fn version_is_v1_1() {
+        assert_eq!(VERSION, "1.1.0");
     }
 }

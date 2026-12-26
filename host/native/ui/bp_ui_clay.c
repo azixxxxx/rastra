@@ -104,6 +104,7 @@ static Clay_SizingAxis bp_axis(uint32_t ty, float v, float mx) {
 }
 
 BpUiErr bp_ui_clay_init(float w, float h, BpUiMeasureTextFn fn, void *ctx) {
+    if (s_in_frame) return BP_UI_ERR_INVALID_ARG;
     s_measure_fn = fn; s_measure_ctx = ctx;
     Clay_SetMaxElementCount((int32_t)BP_MAX_ELEMS);
     Clay_SetMaxMeasureTextCacheWordCount((int32_t)BP_MAX_WORDS);
@@ -153,7 +154,7 @@ bool bp_ui_clay_pointer_over(uint32_t id_hash) {
 }
 
 void bp_ui_clay_begin(void) {
-    if (!s_inited) return;
+    if (!s_inited || s_in_frame) return;
     s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = 0;
     s_overflow_warned = false;
     s_in_frame = true;
@@ -220,7 +221,7 @@ void bp_ui_clay_text(const BpUiTextDesc *t) {
 }
 
 void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_len, int16_t z_index) {
-    if (!cmd) return;
+    if (!s_inited || !s_in_frame || !cmd) return;
     if (s_raw_n >= BP_MAX_RAW_CMDS) { bp_warn_once("raw command pool saturated (512)"); return; }
     BpRawSlot *sl = &s_raw[s_raw_n++];
     sl->cmd = *cmd; sl->z = z_index;

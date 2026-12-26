@@ -276,6 +276,8 @@ pub struct GuiArgs {
     pub height: u32,
     pub scale: f32,
     pub socket_path: String,
+    pub filters_open: bool,
+    pub query: Option<String>,
 }
 
 impl Default for GuiArgs {
@@ -289,6 +291,8 @@ impl Default for GuiArgs {
             height: 760,
             scale: 2.0,
             socket_path: String::new(),
+            filters_open: false,
+            query: None,
         }
     }
 }
@@ -308,12 +312,41 @@ pub struct CacheArgs {
     pub quota_mib: Option<u64>,
 }
 
+/// Parsed command-line options for `catalog search <query>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogSearchArgs {
+    pub query: String,
+    pub wallhaven: bool,
+    pub min_res: Option<String>,
+    pub aspect: Option<String>,
+    pub category: Option<String>,
+    pub page: u16,
+    pub limit: usize,
+    pub json: bool,
+}
+
+impl Default for CatalogSearchArgs {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            wallhaven: false,
+            min_res: None,
+            aspect: None,
+            category: None,
+            page: 1,
+            limit: 24,
+            json: false,
+        }
+    }
+}
+
 /// Parsed command-line options for `catalog`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogArgs {
     pub json: bool,
     pub policy: bool,
     pub verify_path: Option<String>,
+    pub search: Option<CatalogSearchArgs>,
 }
 
 /// Parsed top-level CLI command.
@@ -498,6 +531,14 @@ fn parse_gui_args(args: &[String], start: usize) -> CliCmd {
                 ga.socket_path = args[i + 1].clone();
                 i += 2;
             }
+            "--filters-open" => {
+                ga.filters_open = true;
+                i += 1;
+            }
+            "--query" if i + 1 < args.len() => {
+                ga.query = Some(args[i + 1].clone());
+                i += 2;
+            }
             other => return CliCmd::Error(format!("unknown flag for gui: {other}")),
         }
     }
@@ -540,7 +581,61 @@ fn parse_cache_args(args: &[String], start: usize) -> CliCmd {
     })
 }
 
+fn parse_catalog_search_args(args: &[String], start: usize) -> CliCmd {
+    let mut sa = CatalogSearchArgs::default();
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut i = start;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wallhaven" => {
+                sa.wallhaven = true;
+                i += 1;
+            }
+            "--json" => {
+                sa.json = true;
+                i += 1;
+            }
+            "--min-res" if i + 1 < args.len() => {
+                sa.min_res = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--aspect" if i + 1 < args.len() => {
+                sa.aspect = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--category" if i + 1 < args.len() => {
+                sa.category = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--page" if i + 1 < args.len() => {
+                sa.page = args[i + 1].parse::<u16>().unwrap_or(1).max(1);
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                sa.limit = args[i + 1].parse::<usize>().unwrap_or(24).clamp(1, 200);
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return CliCmd::Error(format!("unknown flag for catalog search: {other}"));
+            }
+            token => {
+                query_parts.push(token.to_string());
+                i += 1;
+            }
+        }
+    }
+    sa.query = query_parts.join(" ");
+    CliCmd::Catalog(CatalogArgs {
+        json: sa.json,
+        search: Some(sa),
+        ..CatalogArgs::default()
+    })
+}
+
 fn parse_catalog_args(args: &[String], start: usize) -> CliCmd {
+    if args.get(start).is_some_and(|s| s == "search") {
+        return parse_catalog_search_args(args, start + 1);
+    }
     let mut ca = CatalogArgs::default();
     let mut i = start;
     while i < args.len() {

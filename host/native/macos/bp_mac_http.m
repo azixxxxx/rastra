@@ -1,8 +1,8 @@
 #include "bp_mac_internal.h"
+#include "bp_mac_http_policy.h"
+#include "../windows/bp_win_http_policy.h"
 #include <CommonCrypto/CommonDigest.h>
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -21,6 +21,8 @@
 @property (nonatomic, assign) CC_SHA256_CTX shaStorage;
 @property (nonatomic, assign) BpErr error;
 @property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) uint16_t httpStatus;
+@property (nonatomic, assign) uint32_t retryAfter;
 - (void)initChecksum;
 - (void)checksum:(uint8_t *)digest;
 - (void)finish;
@@ -44,8 +46,15 @@
 - (void)abort:(BpErr)error { @synchronized (self) { if (_error == BP_OK) _error = error; } [self finish]; }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
  newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    (void)session; (void)task; (void)response; (void)request;
-    [self abort:BP_ERR_IO];
+    (void)session; (void)task; (void)request;
+    uint16_t status = 0;
+    @synchronized (self) {
+        status = (uint16_t)response.statusCode;
+        _httpStatus = status;
+        NSString *retry = [response valueForHTTPHeaderField:@"Retry-After"];
+        _retryAfter = retry ? bp_http_parse_retry_after(retry.UTF8String) : 0u;
+    }
+    [self abort:bp_http_status_error(status)];
     completionHandler(nil);
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
@@ -61,9 +70,14 @@
     @synchronized (self) {
         if (_finished) { completionHandler(NSURLSessionResponseCancel); return; }
         NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
-        if (!http || http.statusCode != 200) { _error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
-        if (response.expectedContentLength > 0 && (uint64_t)response.expectedContentLength > _cap) {
-            _error = BP_ERR_TOO_LARGE; completionHandler(NSURLSessionResponseCancel); return;
+        if (!http) { _error = BP_ERR_IO; completionHandler(NSURLSessionResponseCancel); return; }
+        _httpStatus = (uint16_t)http.statusCode;
+        NSString *retry = [http valueForHTTPHeaderField:@"Retry-After"];
+        _retryAfter = retry ? bp_http_parse_retry_after(retry.UTF8String) : 0u;
+        _error = bp_http_status_error(_httpStatus);
+        if (_error != BP_OK || (response.expectedContentLength > 0 && (uint64_t)response.expectedContentLength > _cap)) {
+            if (_error == BP_OK) _error = BP_ERR_TOO_LARGE;
+            completionHandler(NSURLSessionResponseCancel); return;
         }
         NSString *template = [self.templatePath stringByAppendingString:@".XXXXXX"];
         char *path = strdup(template.fileSystemRepresentation);
@@ -103,125 +117,35 @@
 }
 @end
 
-static bool bp_http_utf8(const char *text) {
-    if (!text) return false;
-    @autoreleasepool {
-        size_t length = strlen(text);
-        NSString *value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
-        return value != nil && value.UTF8String != nil;
-    }
-}
+static const char bp_hex[] = "0123456789abcdef";
 
-static bool bp_http_host_text_valid(NSString *host) {
-    if (host.length == 0) return false;
-    for (NSUInteger i = 0; i < host.length; i++) {
-        unichar c = [host characterAtIndex:i];
-        if (c == 0 || c == '@' || c == ' ' || c == '/' || c == '\\' || c == '?' || c == '#'
-            || c < 0x20 || c == 0x7f) return false;
-    }
-    return true;
-}
-
-static bool bp_http_obvious_alternate(const char *text) {
-    if (strlen(text) > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
-        bool hex = true;
-        for (const char *p = text + 2; *p; p++) {
-            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) { hex = false; break; }
-        }
-        if (hex) return true;
-    }
-    bool numeric = true;
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if ((*p < '0' || *p > '9') && *p != '.') { numeric = false; break; }
-    }
-    if (!numeric) return false;
-    const char *part = text;
-    for (;;) {
-        const char *dot = strchr(part, '.');
-        size_t length = dot ? (size_t)(dot - part) : strlen(part);
-        if (length > 1 && part[0] == '0') return true;
-        if (!dot) break;
-        part = dot + 1;
-    }
-    return false;
-}
-
-static bool bp_http_numeric_alternate(const char *text) {
-    struct in_addr address;
-    if (inet_aton(text, &address) == 1) return true;
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if ((*p < '0' || *p > '9') && *p != '.') return false;
-    }
-    return true;
-}
-
-// Literal IP filtering only. DNS resolution and host allowlisting stay in bp-catalog.
-static bool bp_http_host_forbidden(NSString *host) {
-    NSString *lower = host.lowercaseString;
-    while (lower.length && [lower hasSuffix:@"."]) lower = [lower substringToIndex:lower.length - 1u];
-    if (lower.length == 0) return true;
-    if ([lower isEqualToString:@"localhost"] || [lower hasSuffix:@".localhost"]) return true;
-    if ([lower containsString:@"%"]) return true;
-    NSString *literal = lower.length >= 2 && [lower hasPrefix:@"["] && [lower hasSuffix:@"]"]
-        ? [lower substringWithRange:NSMakeRange(1, lower.length - 2u)] : lower;
-    const char *text = literal.UTF8String;
-    if (bp_http_obvious_alternate(text)) return true;
-    struct in_addr ipv4;
-    struct in6_addr ipv6;
-    if (inet_pton(AF_INET, text, &ipv4) == 1) {
-        uint32_t value = ntohl(ipv4.s_addr);
-        uint32_t first = value >> 24;
-        if (first == 0 || first == 10 || first == 127 || first >= 224) return true;
-        if ((value & 0xffc00000u) == 0x64400000u || (value & 0xffff0000u) == 0xa9fe0000u) return true;
-        if ((value & 0xfff00000u) == 0xac100000u || (value & 0xffff0000u) == 0xc0a80000u) return true;
-        if ((value & 0xffffff00u) == 0xc0000000u || (value & 0xffffff00u) == 0xc0000200u) return true;
-        if ((value & 0xffffff00u) == 0xc0586300u || (value & 0xfffe0000u) == 0xc6120000u) return true;
-        if ((value & 0xffffff00u) == 0xc6336400u || (value & 0xffffff00u) == 0xcb007100u) return true;
-        return false;
-    }
-    if (inet_pton(AF_INET6, text, &ipv6) == 1) {
-        uint16_t firstWord = ((uint16_t)ipv6.s6_addr[0] << 8) | ipv6.s6_addr[1];
-        if (IN6_IS_ADDR_UNSPECIFIED(&ipv6) || IN6_IS_ADDR_LOOPBACK(&ipv6)) return true;
-        if (IN6_IS_ADDR_V4MAPPED(&ipv6) || IN6_IS_ADDR_V4COMPAT(&ipv6)) return true;
-        if ((ipv6.s6_addr[0] & 0xfe) == 0xfc || ipv6.s6_addr[0] == 0xff) return true;
-        if ((firstWord & 0xffc0u) == 0xfe80u || (firstWord & 0xffc0u) == 0xfec0u) return true;
-        if (firstWord == 0x2001u && ipv6.s6_addr[2] == 0x0du && ipv6.s6_addr[3] == 0xb8u) return true;
-        return false;
-    }
-    return bp_http_numeric_alternate(text);
-}
-
-BpErr bp_host_http_download(
-    const char *url, const char *dest_path, uint64_t max_bytes, uint32_t timeout_ms,
-    const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded
-) {
-    if (out_downloaded) *out_downloaded = 0;
-    if (out_sha256) memset(out_sha256, 0, 32u);
-    if (!bp_http_utf8(url) || !bp_http_utf8(dest_path) || !dest_path[0] || !out_sha256
-        || max_bytes == 0 || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES) return BP_ERR_INVALID_ARG;
+int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_t max_bytes,
+    uint32_t timeout_ms, const char *expected_sha256, const BpHttpHeader *headers,
+    uint32_t header_count, BpHttpResult *out_result) {
+    if (out_result) memset(out_result, 0, sizeof(*out_result));
+    if (!out_result) return BP_ERR_INVALID_ARG;
+    out_result->err_code = BP_ERR_INVALID_ARG;
+    uint8_t expected[32];
+    bool has_expected = expected_sha256 != NULL;
+    if (has_expected && !bp_http_sha256_hex(expected_sha256, expected)) return BP_ERR_INVALID_ARG;
+    if (!bp_mac_http_utf8(url) || !bp_mac_http_utf8(dest_path) || !dest_path[0]
+        || max_bytes == 0 || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES
+        || !bp_http_headers_valid(headers, header_count)) return BP_ERR_INVALID_ARG;
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
     @autoreleasepool {
         NSString *urlString = [NSString stringWithUTF8String:url];
-        NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
-        if (!components || ![components.scheme.lowercaseString isEqualToString:@"https"] || !components.host.length
-            || !bp_http_host_text_valid(components.host)
-            || components.user != nil || components.password != nil
-            || components.percentEncodedUser.length || components.percentEncodedPassword.length
-            || bp_http_host_forbidden(components.host)) return BP_ERR_INVALID_ARG;
-        NSRange schemeEnd = [urlString rangeOfString:@"://"];
-        if (schemeEnd.location != NSNotFound) {
-            NSUInteger authorityStart = NSMaxRange(schemeEnd);
-            NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
-            NSUInteger authorityEnd = [urlString rangeOfCharacterFromSet:separators options:0 range:NSMakeRange(authorityStart, urlString.length - authorityStart)].location;
-            if (authorityEnd == NSNotFound) authorityEnd = urlString.length;
-            if ([[urlString substringWithRange:NSMakeRange(authorityStart, authorityEnd - authorityStart)] containsString:@"@"]) return BP_ERR_INVALID_ARG;
-        }
+        NSURLComponents *components = nil;
+        if (!bp_mac_http_url_valid(urlString, &components)) return BP_ERR_INVALID_ARG;
+        if (bp_http_has_api_key(headers, header_count) &&
+            !bp_http_api_key_pinned(components.scheme.UTF8String, components.host.UTF8String)) return BP_ERR_INVALID_ARG;
         NSURL *remote = components.URL;
-        if (!remote) return BP_ERR_INVALID_ARG;
         NSURL *destination = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dest_path]];
         NSError *error = nil;
         if (![[NSFileManager defaultManager] createDirectoryAtPath:destination.URLByDeletingLastPathComponent.path
-            withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:&error]) return BP_ERR_IO;
+            withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:&error]) {
+            out_result->err_code = BP_ERR_IO;
+            return BP_ERR_IO;
+        }
         BpDownloadState *state = [[BpDownloadState alloc] init];
         state.templatePath = destination.path;
         state.cap = max_bytes;
@@ -239,35 +163,76 @@ BpErr bp_host_http_download(
         queue.maxConcurrentOperationCount = 1;
         queue.qualityOfService = NSQualityOfServiceUtility;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:state delegateQueue:queue];
-        NSURLSessionDataTask *task = [session dataTaskWithURL:remote];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:remote];
+        request.HTTPShouldHandleCookies = NO;
+        for (uint32_t i = 0; i < header_count; i++) [request setValue:[NSString stringWithUTF8String:headers[i].value] forHTTPHeaderField:[NSString stringWithUTF8String:headers[i].name]];
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
         [task resume];
         BpErr result = BP_OK;
         if (dispatch_semaphore_wait(state.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(uint64_t)timeout * NSEC_PER_MSEC)) != 0) {
             [state abort:BP_ERR_TIMEOUT];
             result = BP_ERR_TIMEOUT;
         }
-        // Invalidation releases the session/delegate cycle on both success and failure.
         [session invalidateAndCancel];
-        if (result == BP_OK) result = state.error;
-        if (result == BP_OK && !state.tempPath.length) result = BP_ERR_IO;
-        if (result == BP_OK) {
-            uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-            [state checksum:digest];
-            if (expected_sha256 && memcmp(expected_sha256, digest, sizeof(digest)) != 0) result = BP_ERR_INTEGRITY;
+        uint16_t http_status = 0;
+        uint32_t retry_after = 0;
+        uint64_t received = 0;
+        NSString *temp_path = nil;
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
+        @synchronized (state) {
+            if (result == BP_OK) result = state.error;
+            http_status = state.httpStatus;
+            retry_after = state.retryAfter;
+            received = state.received;
+            temp_path = state.tempPath;
+            if (result == BP_OK) [state checksum:digest];
         }
-        if (result == BP_OK && rename(state.tempPath.fileSystemRepresentation, dest_path) != 0) result = BP_ERR_IO;
+        out_result->http_status = http_status;
+        out_result->retry_after_sec = retry_after;
+        if (result == BP_OK && !temp_path.length) result = BP_ERR_IO;
+        if (result == BP_OK && has_expected && memcmp(expected, digest, sizeof(digest)) != 0) result = BP_ERR_INTEGRITY;
+        if (result == BP_OK && rename(temp_path.fileSystemRepresentation, dest_path) != 0) result = BP_ERR_IO;
         if (result != BP_OK) {
-            @synchronized (state) {
-                if (state.tempPath.length && unlink(state.tempPath.fileSystemRepresentation) != 0 && errno != ENOENT) {
-                    fprintf(stderr, "rastra: failed to remove partial download\n");
-                }
+            if (temp_path.length && unlink(temp_path.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                fprintf(stderr, "rastra: failed to remove partial download\n");
             }
+            out_result->err_code = result;
             return result;
         }
-        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        [state checksum:digest];
-        memcpy(out_sha256, digest, sizeof(digest));
-        if (out_downloaded) *out_downloaded = state.received;
+        for (uint32_t i = 0; i < 32u; i++) {
+            out_result->sha256_hex[i * 2u] = bp_hex[digest[i] >> 4];
+            out_result->sha256_hex[i * 2u + 1u] = bp_hex[digest[i] & 15u];
+        }
+        out_result->bytes_written = received;
+        out_result->err_code = BP_OK;
         return BP_OK;
     }
+}
+
+BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max_bytes,
+    uint32_t timeout_ms, const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded) {
+    if (out_downloaded) *out_downloaded = 0;
+    if (out_sha256) memset(out_sha256, 0, 32u);
+    if (!out_sha256) return BP_ERR_INVALID_ARG;
+    char hex[65];
+    const char *expected = NULL;
+    if (expected_sha256) {
+        for (uint32_t i = 0; i < 32u; i++) {
+            hex[i * 2u] = bp_hex[expected_sha256[i] >> 4];
+            hex[i * 2u + 1u] = bp_hex[expected_sha256[i] & 15u];
+        }
+        hex[64] = 0;
+        expected = hex;
+    }
+    BpHttpResult result = {0};
+    BpErr err = bp_host_http_download_ex(url, dest_path, max_bytes, timeout_ms, expected, NULL, 0, &result);
+    if (err == BP_OK) {
+        uint8_t digest[32];
+        if (!bp_http_sha256_hex(result.sha256_hex, digest)) return BP_ERR_INTERNAL;
+        memcpy(out_sha256, digest, 32u);
+        if (out_downloaded) *out_downloaded = result.bytes_written;
+    } else if (result.http_status && result.http_status != 200u) {
+        return BP_ERR_IO; // Preserve the legacy non-200 mapping exactly.
+    }
+    return err;
 }

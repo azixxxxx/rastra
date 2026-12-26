@@ -8,6 +8,7 @@ pub mod byok;
 pub mod met;
 pub mod nasa;
 pub mod packtap;
+pub mod wallhaven;
 pub mod wikimedia;
 pub mod workshop;
 

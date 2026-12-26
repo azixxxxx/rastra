@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -17,6 +17,51 @@ static void bp_tray_launch_studio(HWND hwnd) {
     const char args[] = "gui\0";
     if (launch >= 0) launch = bp_host_spawn_detached((char *)exe, args, sizeof(args), &pid);
     if (launch != BP_OK) MessageBoxW(hwnd, L"Failed to launch Rastra Studio.", L"Rastra", MB_OK | MB_ICONERROR);
+}
+
+// The daemon runs in an MTA. Own the modal picker on a separate STA and
+// send the selection over IPC without retaining a pointer to daemon state.
+static volatile LONG g_picker_open;
+static DWORD WINAPI bp_tray_picker(void *arg) {
+    char *pipe_path = arg;
+    char path[BP_WIN_MAX_PATH];
+    BpErr err = bp_host_open_file_dialog("Open Rastra Wallpaper",
+        "png,jpg,jpeg,webp,bmp,mp4,mov,mkv,webm,bp-scene.json,html,htm", path, sizeof(path));
+    if (err == BP_OK) {
+        char escaped[2 * BP_WIN_MAX_PATH + 1], request[2 * BP_WIN_MAX_PATH + 64];
+        bp_win_json_escape(escaped, sizeof(escaped), path);
+        int n = snprintf(request, sizeof(request), "{\"v\":1,\"id\":1,\"cmd\":\"apply\",\"target\":\"%s\"}", escaped);
+        uint8_t response[1024]; size_t len = 0;
+        if (n <= 0 || (size_t)n >= sizeof(request)) err = BP_ERR_TOO_LARGE;
+        else err = bp_host_ipc_request(pipe_path, (const uint8_t *)request, (size_t)n,
+            response, sizeof(response) - 1, &len);
+        if (err == BP_OK) {
+            response[len] = 0;
+            bool ok = false;
+            if (!bp_json_bool((const char *)response, "ok", &ok) || !ok) {
+                fprintf(stderr, "rastra: tray apply rejected: %s\n", (const char *)response);
+                err = BP_ERR_IO;
+            }
+        }
+    }
+    free(pipe_path);
+    if (err != BP_OK && err != BP_ERR_CANCELLED)
+        MessageBoxW(NULL, L"Failed to open wallpaper.", L"Rastra", MB_OK | MB_ICONERROR);
+    InterlockedExchange(&g_picker_open, 0);
+    return 0;
+}
+
+static void bp_tray_open_wallpaper(BpWinDaemon *owner) {
+    if (InterlockedCompareExchange(&g_picker_open, 1, 0)) return;
+    char *path = _strdup(owner->pipe_path);
+    HANDLE thread = path ? CreateThread(NULL, 0, bp_tray_picker, path, 0, NULL) : NULL;
+    if (thread) {
+        if (!CloseHandle(thread)) fprintf(stderr, "rastra: picker handle close failed: %lu\n", GetLastError());
+    } else {
+        free(path);
+        InterlockedExchange(&g_picker_open, 0);
+        MessageBoxW(owner->supervisor, L"Failed to start wallpaper picker.", L"Rastra", MB_OK | MB_ICONERROR);
+    }
 }
 
 static bool bp_tray_notify(UINT action, NOTIFYICONDATAW *data) {
@@ -58,6 +103,7 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         HMENU menu = CreatePopupMenu();
         if (!menu) return 0;
         AppendMenuW(menu, MF_STRING, 1, L"Open Studio");
+        AppendMenuW(menu, MF_STRING, 4, L"Open Wallpaper...");
         AppendMenuW(menu, MF_STRING | (owner && owner->manual_paused ? MF_CHECKED : 0), 2, L"Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, 3, L"Quit Rastra");
@@ -65,6 +111,7 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
         DestroyMenu(menu);
         if (command == 1) bp_tray_launch_studio(hwnd);
+        else if (command == 4 && owner) bp_tray_open_wallpaper(owner);
         else if (command == 2 && owner) {
             owner->manual_paused = !owner->manual_paused;
             bp_win_daemon_refresh_pause(owner);
@@ -92,7 +139,11 @@ BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
     if (!g_taskbar_message) return BP_ERR_IO;
     if (!daemon->supervisor_proc) daemon->supervisor_proc = (WNDPROC)GetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC);
     if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_tray_proc)) return BP_ERR_IO;
-    return bp_tray_add(daemon->supervisor) ? BP_OK : BP_ERR_IO;
+    if (bp_tray_add(daemon->supervisor)) return BP_OK;
+    if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc))
+        fprintf(stderr, "rastra: tray subclass rollback failed: %lu\n", GetLastError());
+    else daemon->supervisor_proc = NULL;
+    return BP_ERR_IO;
 }
 
 void bp_win_tray_destroy(BpWinDaemon *daemon) {
@@ -114,7 +165,9 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
 static BOOL CALLBACK bp_tray_find_daemon(HWND hwnd, LPARAM param) {
     wchar_t name[64] = {0};
     GetClassNameW(hwnd, name, 64);
-    if (wcscmp(name, L"RastraSupervisor")) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || wcscmp(name, L"RastraSupervisor")) return TRUE;
     *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     return FALSE;
 }
@@ -127,6 +180,11 @@ BpErr bp_host_open_file_dialog(const char *title, const char *extensions_csv,
         size_t len = strlen(extensions_csv);
         if (extensions_csv[len - 1] == ',') return BP_ERR_INVALID_ARG;
         for (size_t i = 0; i < len; i++) {
+            if ((!i || extensions_csv[i - 1] == ',') && !strncmp(extensions_csv + i, "bp-scene.json", 13) &&
+                (!extensions_csv[i + 13] || extensions_csv[i + 13] == ',')) {
+                i += 12;
+                continue;
+            }
             unsigned char ch = (unsigned char)extensions_csv[i];
             bool token = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
             if (!token && ch != ',') return BP_ERR_INVALID_ARG;

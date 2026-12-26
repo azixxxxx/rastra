@@ -1,7 +1,7 @@
 //! URL hardening and per-source host allowlists.
 
 /// Built-in catalog asset hosts (master images/videos and 480px thumbs).
-pub const CATALOG_HOSTS: [&str; 13] = [
+pub const CATALOG_HOSTS: [&str; 18] = [
     "images-assets.nasa.gov",
     "svs.gsfc.nasa.gov",
     "cdn.esahubble.org",
@@ -13,8 +13,13 @@ pub const CATALOG_HOSTS: [&str; 13] = [
     "thumb.wikimedia.org",
     "commons.wikimedia.org",
     "images.metmuseum.org",
+    "images2.metmuseum.org",
     "www.artic.edu",
     "artic.edu",
+    "openaccess-cdn.clevelandart.org",
+    "api.nga.gov",
+    "iip.smk.dk",
+    "iiif.wellcomecollection.org",
 ];
 
 /// Connector API hosts.
@@ -174,6 +179,11 @@ mod tests {
     #[test]
     fn host_allowlists() {
         assert!(is_catalog_asset_url("https://images-assets.nasa.gov/image/x/carina_nebula~orig.jpg"));
+        assert!(is_catalog_asset_url("https://api.nga.gov/iiif/00007f61-4922-417b-8f27-893ea328206c/full/1920,/0/default.jpg"));
+        assert!(is_catalog_asset_url("https://iip.smk.dk/iiif/jp2/abc.tif.jp2/full/1920,/0/default.jpg"));
+        assert!(is_catalog_asset_url("https://iiif.wellcomecollection.org/image/V0041380/full/1920,/0/default.jpg"));
+        assert!(is_catalog_asset_url("https://openaccess-cdn.clevelandart.org/1927.1984/1927.1984_print.jpg"));
+        assert!(is_catalog_asset_url("https://images2.metmuseum.org/CRDImages/ep/original/DP-1.jpg"));
         assert!(is_catalog_url("builtin://aurora"));
         assert!(!is_catalog_url("builtin://../x"));
         assert!(!is_catalog_asset_url("https://images.pexels.com/photos/1.jpeg"));

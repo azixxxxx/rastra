@@ -1,4 +1,4 @@
-//! Rastra `v1.0.0` GA zero-bloat `clay.h` + 120Hz Bauhaus Morning-Dew Liquid Glass UI crate.
+//! Rastra `v1.1.0` GA zero-bloat `clay.h` + 120Hz Bauhaus Morning-Dew Liquid Glass UI crate.
 
 pub mod artwork;
 pub mod clay;
@@ -7,28 +7,153 @@ pub mod motion;
 pub mod state;
 pub mod theme;
 pub mod views;
+pub mod virtual_grid;
 
 /// Alias matching `ADR-0006` naming (`gui_motion`).
 pub use motion as gui_motion;
 
+use std::cell::Cell;
 #[cfg(bp_ui_has_presenter)]
 use std::ffi::CString;
+use std::marker::PhantomData;
 #[cfg(bp_ui_has_presenter)]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use clay::{HitAction, HitRegion, UiBuilder};
-pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiFrameOutput, BpUiPresenter};
+pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
-pub use state::{ActiveDrag, FilterTab, FitMode, FxMode, FxPalette, GuiState, GuiView, LibraryItem, MonitorSpec};
+pub use state::{
+    ActiveDrag, FilterTab, FitMode, FxMode, FxPalette, GuiState, GuiView, LibraryItem, MonitorSpec,
+};
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
+use virtual_grid::VisibleWindow;
 
-/// Initialize the static `< 256 KiB` `clay.h` layout arena (idempotent).
-pub fn init_clay(width_pt: f32, height_pt: f32) -> Result<(u32, u32), i32> {
-    let rc = unsafe { ffi::bp_ui_clay_init(width_pt, height_pt, None, std::ptr::null_mut()) };
-    if rc == 0 {
-        Ok(unsafe { (ffi::bp_ui_clay_arena_used(), ffi::bp_ui_clay_arena_capacity()) })
-    } else {
-        Err(rc)
+/// Process-wide exclusivity flag guarding the static `< 256 KiB` `clay.h` arena in `bp_ui_clay.c`.
+static CLAY_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Error code returned when a second [`UiContext`] is requested while one already owns the global Clay arena.
+pub const BP_UI_ERR_ARENA_BUSY: i32 = -8;
+
+/// Exclusive safe owner of the process-global `clay.h` static layout arena (`P1-07`).
+///
+/// Only one `UiContext` may exist at a time. Building a [`Frame`] mutably borrows this context
+/// until the frame is dropped after [`Presenter::present`] or [`Presenter::render_headless_png`],
+/// preventing aliasing or overwritten static command/text buffers in safe Rust.
+pub struct UiContext {
+    arena_used: u32,
+    arena_cap: u32,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl UiContext {
+    /// Acquire exclusive ownership of the global `clay.h` arena and initialize it.
+    pub fn init(width_pt: f32, height_pt: f32) -> Result<Self, i32> {
+        if CLAY_CONTEXT_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(BP_UI_ERR_ARENA_BUSY);
+        }
+        let rc = unsafe { ffi::bp_ui_clay_init(width_pt, height_pt, None, std::ptr::null_mut()) };
+        if rc != 0 {
+            CLAY_CONTEXT_ACTIVE.store(false, Ordering::Release);
+            return Err(rc);
+        }
+        let (arena_used, arena_cap) =
+            unsafe { (ffi::bp_ui_clay_arena_used(), ffi::bp_ui_clay_arena_capacity()) };
+        Ok(Self {
+            arena_used,
+            arena_cap,
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn arena_used(&self) -> u32 {
+        self.arena_used
+    }
+
+    pub fn arena_capacity(&self) -> u32 {
+        self.arena_cap
+    }
+
+    pub fn set_pointer(&mut self, x: f32, y: f32, down: bool) {
+        unsafe { ffi::bp_ui_clay_set_pointer(x, y, down) }
+    }
+
+    /// Build a lifetime-bound UI frame. The returned [`Frame`] holds `&mut self` until dropped.
+    pub fn build_frame<'a>(
+        &'a mut self,
+        state: &GuiState,
+        dt_sec: f32,
+    ) -> (Frame<'a>, Vec<HitRegion>) {
+        views::build_frame(self, state, dt_sec)
+    }
+
+    /// Build a lifetime-bound UI frame together with the shared Library [`VisibleWindow`].
+    pub fn build_frame_with_window<'a>(
+        &'a mut self,
+        state: &GuiState,
+        dt_sec: f32,
+    ) -> (Frame<'a>, Vec<HitRegion>, VisibleWindow) {
+        views::build_frame_with_window(self, state, dt_sec)
+    }
+}
+
+impl Drop for UiContext {
+    fn drop(&mut self) {
+        CLAY_CONTEXT_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Safe, lifetime-bound Clay frame output (`P1-06`).
+///
+/// Raw pointers from `bp_ui_clay_end` are encapsulated inside this type and tied to `&'a mut UiContext`,
+/// so safe Rust cannot forge dangling pointers or overwrite the static command/text buffers while
+/// a `Frame` is still borrowed by [`Presenter::present`] or [`Presenter::render_headless_png`].
+pub struct Frame<'a> {
+    raw: ffi::BpUiFrameOutput,
+    _ctx: PhantomData<&'a mut UiContext>,
+}
+
+impl<'a> Frame<'a> {
+    pub(crate) fn from_raw(_ctx: &'a mut UiContext, raw: ffi::BpUiFrameOutput) -> Self {
+        Self {
+            raw,
+            _ctx: PhantomData,
+        }
+    }
+
+    pub fn cmds(&self) -> &[BpUiCmd] {
+        if self.raw.cmds.is_null() || self.raw.cmd_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.raw.cmds, self.raw.cmd_count as usize) }
+        }
+    }
+
+    pub fn text_bytes(&self) -> &[u8] {
+        if self.raw.text_buf.is_null() || self.raw.text_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.raw.text_buf, self.raw.text_len as usize) }
+        }
+    }
+
+    pub fn cmd_count(&self) -> u32 {
+        self.raw.cmd_count
+    }
+
+    pub fn text_len(&self) -> u32 {
+        self.raw.text_len
+    }
+
+    pub fn arena_used_bytes(&self) -> u32 {
+        self.raw.arena_used_bytes
+    }
+
+    pub fn arena_cap_bytes(&self) -> u32 {
+        self.raw.arena_cap_bytes
     }
 }
 
@@ -73,6 +198,60 @@ impl Presenter {
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
+    /// Render a compiled Studio shader directly into private Metal slot `1` on macOS (zero CPU
+    /// readback) and return the GPU-computed average luminance (`0.0..=1.0`).
+    /// Returns `Err(-2)` on platforms without zero-readback preview so callers fall back cleanly.
+    #[cfg(target_os = "macos")]
+    pub fn render_preview(
+        &mut self,
+        shader_src: &str,
+        params: &[u8],
+        width: u32,
+        height: u32,
+        time_sec: f32,
+    ) -> Result<f32, i32> {
+        if shader_src.is_empty() || width == 0 || height == 0 || !time_sec.is_finite() {
+            return Err(-1);
+        }
+        let params_ptr = if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
+        };
+        let mut luma = 0.0f32;
+        let rc = unsafe {
+            ffi::bp_ui_presenter_render_preview(
+                self.raw,
+                shader_src.as_ptr(),
+                shader_src.len(),
+                params_ptr,
+                params.len(),
+                width,
+                height,
+                time_sec,
+                &mut luma,
+            )
+        };
+        if rc == 0 {
+            Ok(luma.clamp(0.0, 1.0))
+        } else {
+            Err(rc)
+        }
+    }
+
+    /// Zero-readback Metal preview is macOS-only; other platforms return `Err(-2)` (`UNSUPPORTED`).
+    #[cfg(not(target_os = "macos"))]
+    pub fn render_preview(
+        &mut self,
+        _shader_src: &str,
+        _params: &[u8],
+        _width: u32,
+        _height: u32,
+        _time_sec: f32,
+    ) -> Result<f32, i32> {
+        Err(-2)
+    }
+
     pub fn free_image(&mut self, id: u32) {
         unsafe { ffi::bp_ui_presenter_free_image(self.raw, id) }
     }
@@ -85,14 +264,14 @@ impl Presenter {
         unsafe { ffi::bp_ui_presenter_prefers_reduced_motion() }
     }
 
-    pub fn present(&mut self, frame: &BpUiFrameOutput, scale: f32) -> Result<(), i32> {
+    pub fn present(&mut self, frame: &Frame<'_>, scale: f32) -> Result<(), i32> {
         let rc = unsafe {
             ffi::bp_ui_presenter_present(
                 self.raw,
-                frame.cmds,
-                frame.cmd_count,
-                frame.text_buf,
-                frame.text_len,
+                frame.raw.cmds,
+                frame.raw.cmd_count,
+                frame.raw.text_buf,
+                frame.raw.text_len,
                 scale,
             )
         };
@@ -103,12 +282,17 @@ impl Presenter {
         if out.is_empty() {
             return 0;
         }
-        unsafe { ffi::bp_ui_presenter_poll_events(self.raw, out.as_mut_ptr(), out.len() as u32) as usize }
+        unsafe {
+            ffi::bp_ui_presenter_poll_events(self.raw, out.as_mut_ptr(), out.len() as u32) as usize
+        }
     }
 
     pub fn take_dropped_path(&mut self) -> Option<String> {
         let mut buf = [0u8; 4096];
-        let n = unsafe { ffi::bp_ui_presenter_take_dropped_path(self.raw, buf.as_mut_ptr(), buf.len() as u32) as usize };
+        let n = unsafe {
+            ffi::bp_ui_presenter_take_dropped_path(self.raw, buf.as_mut_ptr(), buf.len() as u32)
+                as usize
+        };
         if n == 0 {
             return None;
         }
@@ -130,7 +314,7 @@ impl Presenter {
 
     pub fn render_headless_png(
         &mut self,
-        frame: &BpUiFrameOutput,
+        frame: &Frame<'_>,
         width_px: u32,
         height_px: u32,
         scale: f32,
@@ -140,10 +324,10 @@ impl Presenter {
         let rc = unsafe {
             ffi::bp_ui_presenter_render_headless_png(
                 self.raw,
-                frame.cmds,
-                frame.cmd_count,
-                frame.text_buf,
-                frame.text_len,
+                frame.raw.cmds,
+                frame.raw.cmd_count,
+                frame.raw.text_buf,
+                frame.raw.text_len,
                 width_px,
                 height_px,
                 scale,
@@ -175,26 +359,59 @@ impl Presenter {
     pub fn new_window(_: u32, _: u32, _: &str) -> Result<Self, &'static str> {
         Err("bp-ui built without native GPU presenter")
     }
-    pub fn upload_image(&mut self, _: u32, _: &[u8], _: u32, _: u32) -> Result<(), i32> { Err(-2) }
+    pub fn upload_image(&mut self, _: u32, _: &[u8], _: u32, _: u32) -> Result<(), i32> {
+        Err(-2)
+    }
+    pub fn render_preview(&mut self, _: &str, _: &[u8], _: u32, _: u32, _: f32) -> Result<f32, i32> {
+        Err(-2)
+    }
     pub fn free_image(&mut self, _: u32) {}
-    pub fn gpu_bytes(&self) -> u64 { 0 }
-    pub fn prefers_reduced_motion() -> bool { false }
-    pub fn present(&mut self, _: &BpUiFrameOutput, _: f32) -> Result<(), i32> { Err(-2) }
-    pub fn poll_events(&mut self, _: &mut [BpUiEvent]) -> usize { 0 }
-    pub fn take_dropped_path(&mut self) -> Option<String> { None }
-    pub fn window_size(&self) -> (u32, u32, f32) { (1280, 760, 1.0) }
-    pub fn set_title(&mut self, _: &str) -> Result<(), i32> { Err(-2) }
-    pub fn render_headless_png(&mut self, _: &BpUiFrameOutput, _: u32, _: u32, _: f32, _: &std::path::Path) -> Result<(), i32> { Err(-2) }
+    pub fn gpu_bytes(&self) -> u64 {
+        0
+    }
+    pub fn prefers_reduced_motion() -> bool {
+        false
+    }
+    pub fn present(&mut self, _: &Frame<'_>, _: f32) -> Result<(), i32> {
+        Err(-2)
+    }
+    pub fn poll_events(&mut self, _: &mut [BpUiEvent]) -> usize {
+        0
+    }
+    pub fn take_dropped_path(&mut self) -> Option<String> {
+        None
+    }
+    pub fn window_size(&self) -> (u32, u32, f32) {
+        (1280, 760, 1.0)
+    }
+    pub fn set_title(&mut self, _: &str) -> Result<(), i32> {
+        Err(-2)
+    }
+    pub fn render_headless_png(
+        &mut self,
+        _: &Frame<'_>,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: &std::path::Path,
+    ) -> Result<(), i32> {
+        Err(-2)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{
+        apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT,
+    };
+    use crate::theme::{
+        adaptive_index_ink, auto_adapt_step, composite_over, resolve_theme_palette,
+        sample_bottom_left_luma, sample_luma_8x8, snap_hairline_pt, wcag_contrast_ratio,
+    };
     use std::sync::Mutex;
-    use crate::motion::{apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT};
-    use crate::theme::{adaptive_index_ink, auto_adapt_step, composite_over, resolve_theme_palette, sample_bottom_left_luma, sample_luma_8x8, snap_hairline_pt, wcag_contrast_ratio};
 
-    static CLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static CLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn all_themes_preserve_translucent_glass_and_contrast() {
@@ -295,25 +512,111 @@ mod tests {
     }
 
     #[test]
+    fn ui_context_enforces_exclusive_arena_guard() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = UiContext::init(1280.0, 760.0).expect("first UiContext succeeds");
+        assert!(matches!(UiContext::init(1280.0, 760.0), Err(BP_UI_ERR_ARENA_BUSY)));
+        drop(ctx);
+        let ctx2 = UiContext::init(1280.0, 760.0).expect("UiContext succeeds after drop");
+        assert!(ctx2.arena_used() <= ctx2.arena_capacity());
+    }
+
+    #[test]
+    fn raw_cmd_push_outside_frame_is_ignored_by_clay_bridge() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let baseline = {
+            let (out, _) = ui.build_frame(&state, 1.0 / 60.0);
+            out.cmd_count()
+        };
+        // Attempting to push raw commands outside an active frame must be a safe no-op.
+        let stray = BpUiCmd {
+            kind: ffi::BP_UI_CMD_RECT,
+            x: 1.0,
+            y: 2.0,
+            w: 3.0,
+            h: 4.0,
+            ..BpUiCmd::default()
+        };
+        for _ in 0..8 {
+            unsafe {
+                ffi::bp_ui_clay_push_raw_cmd_z(&stray, std::ptr::null(), 0, 10);
+            }
+        }
+        let after = {
+            let (out, _) = ui.build_frame(&state, 1.0 / 60.0);
+            out.cmd_count()
+        };
+        assert_eq!(after, baseline, "out-of-frame raw cmds must not leak into next frame");
+    }
+
+    #[cfg(all(bp_ui_has_presenter, target_os = "macos"))]
+    #[test]
+    fn presenter_render_preview_safe_wrapper_renders_slot_one() {
+        const SOLID_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 shader_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fragment float4 shader_fs(float4 p [[position]]) {
+    return float4(0.1, 0.8, 0.2, 1.0);
+}
+"#;
+        let mut pres = Presenter::new_headless(64, 48, 1.0).expect("headless presenter");
+        let luma = pres
+            .render_preview(SOLID_MSL, &[], 64, 48, 1.0)
+            .expect("zero-readback Metal preview");
+        assert!((0.45..0.75).contains(&luma), "unexpected luma={luma}");
+        assert!(pres.render_preview("", &[], 64, 48, 1.0).is_err());
+        assert!(pres.render_preview(SOLID_MSL, &[], 0, 48, 1.0).is_err());
+    }
+
+    #[test]
     fn g6_regressions_zorder_opacity_detents_monitors_and_lqip() {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Z-order: Displays grid lines come strictly BEFORE both glass slabs; Studio split before FX slab; Library badge before Filter Blade
-        init_clay(1280.0, 760.0).expect("clay init");
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
         let mut sd = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
-        let (out_d, _) = views::build_frame(&sd, 1.0 / 60.0);
-        let cmds_d = unsafe { std::slice::from_raw_parts(out_d.cmds, out_d.cmd_count as usize) };
-        let first_slab = cmds_d.iter().position(|c| c.kind == ffi::BP_UI_CMD_GLASS).expect("displays slab");
-        let last_grid_line = cmds_d.iter().rposition(|c| c.kind == ffi::BP_UI_CMD_LINE && c.w.abs() > 1000.0).unwrap_or(0);
-        assert!(last_grid_line < first_slab, "Displays grid drew over glass slabs: {last_grid_line} >= {first_slab}");
+        {
+            let (out_d, _) = ui.build_frame(&sd, 1.0 / 60.0);
+            let cmds_d = out_d.cmds();
+            let first_slab = cmds_d
+                .iter()
+                .position(|c| c.kind == ffi::BP_UI_CMD_GLASS)
+                .expect("displays slab");
+            let last_grid_line = cmds_d
+                .iter()
+                .rposition(|c| c.kind == ffi::BP_UI_CMD_LINE && c.w.abs() > 1000.0)
+                .unwrap_or(0);
+            assert!(
+                last_grid_line < first_slab,
+                "Displays grid drew over glass slabs: {last_grid_line} >= {first_slab}"
+            );
+        }
 
         // 2. 3+ monitors + negative coords + extreme widths produce zero NaN/negative boxes
-        sd.monitors.push(MonitorSpec { id: "d3".into(), label: "PORTRAIT".into(), is_primary: false, x: -1440, y: 0, width: 1440, height: 2560 });
+        sd.monitors.push(MonitorSpec {
+            id: "d3".into(),
+            label: "PORTRAIT".into(),
+            is_primary: false,
+            x: -1440,
+            y: 0,
+            width: 1440,
+            height: 2560,
+        });
         sd.target_display = "d3".into();
-        let (out_3m, hits_3m) = views::build_frame(&sd, 1.0 / 60.0);
-        let cmds_3m = unsafe { std::slice::from_raw_parts(out_3m.cmds, out_3m.cmd_count as usize) };
-        assert!(cmds_3m.iter().all(|c| c.x.is_finite() && c.y.is_finite() && c.w.is_finite() && c.h.is_finite()));
-        assert!(hits_3m.iter().any(|h| h.action == HitAction::SelectMonitor(2)));
+        {
+            let (out_3m, hits_3m) = ui.build_frame(&sd, 1.0 / 60.0);
+            assert!(out_3m
+                .cmds()
+                .iter()
+                .all(|c| c.x.is_finite() && c.y.is_finite() && c.w.is_finite() && c.h.is_finite()));
+            assert!(hits_3m.iter().any(|h| h.action == HitAction::SelectMonitor(2)));
+        }
 
         // 3. Narrow 640x420 & 1120x680 smoke check (no NaN, Command Blade inside bounds)
         for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
@@ -325,9 +628,8 @@ mod tests {
             let mut sm = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
             sm.viewport_w = vw;
             sm.viewport_h = vh;
-            let (out, _) = views::build_frame(&sm, 1.0 / 60.0);
-            let cs = unsafe { std::slice::from_raw_parts(out.cmds, out.cmd_count as usize) };
-            assert!(cs.iter().all(|c| c.x.is_finite() && c.y.is_finite()));
+            let (out, _) = ui.build_frame(&sm, 1.0 / 60.0);
+            assert!(out.cmds().iter().all(|c| c.x.is_finite() && c.y.is_finite()));
         }
 
         // 4. LQIP box-average downsample safety & accuracy
@@ -381,14 +683,15 @@ mod tests {
     #[test]
     fn clay_arena_under_256k_and_all_views_emit_commands() {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (used, cap) = init_clay(1280.0, 760.0).expect("clay init failed");
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init failed");
+        let (used, cap) = (ui.arena_used(), ui.arena_capacity());
         assert!(used <= cap && cap < 256 * 1024, "arena exceeded 256 KiB: {used}/{cap}");
 
         for view in [GuiView::Library, GuiView::Studio, GuiView::Displays] {
             let mut s = GuiState::new(view, ThemeId::TwilightSlate, true);
             s.split_enabled = view == GuiView::Studio;
-            let (out, hits) = views::build_frame(&s, 1.0 / 60.0);
-            assert!(out.cmd_count > 10, "view {:?} emitted too few cmds: {}", view, out.cmd_count);
+            let (out, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(out.cmd_count() > 10, "view {:?} emitted too few cmds: {}", view, out.cmd_count());
             assert!(!hits.is_empty(), "view {:?} missing hit regions", view);
         }
     }

@@ -1,4 +1,4 @@
-//! Rastra core library (Rust `v1.0.0`, `ADR-0006`).
+//! Rastra core library (Rust `v1.1.0`, `ADR-0006`, `ADR-0009`).
 //!
 //! Pure-Rust parsers for Wallpaper Engine `.pkg`/`.tex`/`project.json`/`scene.json`,
 //! `WallpaperConfig` & `FxConfig` persistence, `bp-ipc` v1 wire protocol, `autostart`,
@@ -19,7 +19,7 @@ pub mod tex;
 pub mod transition;
 pub mod web;
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl From<&config::PersistedFxConfig> for effects::FxConfig {
     fn from(p: &config::PersistedFxConfig) -> Self {

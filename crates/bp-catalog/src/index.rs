@@ -9,6 +9,9 @@ use crate::license::{is_license_allowed, is_tos_excluded_source, license_rejecti
 use crate::sha256::{is_hex_lower, is_valid_base64, sha256_hex};
 use crate::url::{is_catalog_asset_url, is_catalog_url};
 
+#[path = "index_v2.rs"]
+pub mod index_v2;
+
 /// Schema identifier for the v1 catalog index.
 pub const INDEX_SCHEMA: &str = "rastra.catalog.v1";
 /// Five aesthetic collections.

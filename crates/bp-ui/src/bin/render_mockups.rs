@@ -1,7 +1,7 @@
 #[cfg(bp_ui_has_presenter)]
 use std::path::PathBuf;
 #[cfg(bp_ui_has_presenter)]
-use bp_ui::{artwork, init_clay, theme::sample_bottom_left_luma, views, FxMode, GuiState, GuiView, ThemeId};
+use bp_ui::{artwork, theme::sample_bottom_left_luma, FxMode, GuiState, GuiView, ThemeId, UiContext};
 
 #[cfg(bp_ui_has_presenter)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,8 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (w_pt, h_pt, scale) = (1280u32, 760u32, 2.0f32);
     let (w_px, h_px) = ((w_pt as f32 * scale) as u32, (h_pt as f32 * scale) as u32);
-    let (arena_used, arena_cap) = init_clay(w_pt as f32, h_pt as f32)
+    let mut ui = UiContext::init(w_pt as f32, h_pt as f32)
         .map_err(|e| format!("clay init failed: {e}"))?;
+    let (arena_used, arena_cap) = (ui.arena_used(), ui.arena_capacity());
     let mut pres = bp_ui::Presenter::new_headless(w_px, h_px, scale)
         .map_err(|e| format!("presenter init failed: {e}"))?;
 
@@ -52,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s1.fx_density = 64.0;
     s1.fx_speed = 1.0;
     s1.fx_grain = 16.0;
-    render_one(&mut pres, &s1, w_px, h_px, scale, out_dir.join("studio-twilight.png"))?;
+    render_one(&mut ui, &mut pres, &s1, w_px, h_px, scale, out_dir.join("studio-twilight.png"))?;
 
     // 2. Studio Limestone (03-studio-limestone.jpg)
     let mut s2 = GuiState::new(GuiView::Studio, ThemeId::LimestoneBraun, true);
@@ -67,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s2.items[1].title = "AURORA".into();
     s2.items[1].kind = bp_ui::state::ItemKind::Shader;
     s2.items[2].title = "MIST FIELD".into();
-    render_one(&mut pres, &s2, w_px, h_px, scale, out_dir.join("studio-limestone.png"))?;
+    render_one(&mut ui, &mut pres, &s2, w_px, h_px, scale, out_dir.join("studio-limestone.png"))?;
 
     // 3. Library Celadon (02-library-celadon.jpg)
     let mut s3 = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
@@ -78,13 +79,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s3.items[1].height_ratio = 0.86;
     s3.items[5].height_ratio = 0.88;
     s3.selected_idx = 5; // center-left prominent tile clear of Filter Blade
-    render_one(&mut pres, &s3, w_px, h_px, scale, out_dir.join("library-celadon.png"))?;
+    render_one(&mut ui, &mut pres, &s3, w_px, h_px, scale, out_dir.join("library-celadon.png"))?;
 
     // 4. Displays Blueprint (04-displays-blueprint.jpg)
     let mut s4 = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
     s4.hero_image_id = 3;
     s4.render_scale = 0.75;
-    render_one(&mut pres, &s4, w_px, h_px, scale, out_dir.join("displays-blueprint.png"))?;
+    render_one(&mut ui, &mut pres, &s4, w_px, h_px, scale, out_dir.join("displays-blueprint.png"))?;
 
     // 5. Bonus proof frame: Studio Twilight with A/B Split Wipe + Drag-and-Drop overlay
     let mut s5 = s1.clone();
@@ -92,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s5.split_pos = 0.50;
     s5.motion.split_pos.set_target(0.50, true);
     s5.set_drag_over(true);
-    render_one(&mut pres, &s5, w_px, h_px, scale, out_dir.join("studio-split-drop.png"))?;
+    render_one(&mut ui, &mut pres, &s5, w_px, h_px, scale, out_dir.join("studio-split-drop.png"))?;
 
     println!("gpu_bytes_total={}", pres.gpu_bytes());
     Ok(())
@@ -100,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(bp_ui_has_presenter)]
 fn render_one(
+    ui: &mut UiContext,
     pres: &mut bp_ui::Presenter,
     state: &GuiState,
     w_px: u32,
@@ -107,11 +109,11 @@ fn render_one(
     scale: f32,
     path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (frame, _hits) = views::build_frame(state, 1.0 / 60.0);
+    let (frame, _hits) = ui.build_frame(state, 1.0 / 60.0);
     pres.render_headless_png(&frame, w_px, h_px, scale, &path)
         .map_err(|e| format!("render {} failed: {e}", path.display()))?;
     let bytes = std::fs::metadata(&path)?.len();
-    println!("rendered {} ({bytes} bytes, cmds={}, text={})", path.display(), frame.cmd_count, frame.text_len);
+    println!("rendered {} ({bytes} bytes, cmds={}, text={})", path.display(), frame.cmd_count(), frame.text_len());
     Ok(())
 }
 

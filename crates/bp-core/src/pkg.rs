@@ -1,9 +1,13 @@
 //! Wallpaper Engine `.pkg` archive parser (`PKGV0001`/`PKGV0002`) with zero-copy index reads.
 
 use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::binary::{
-    ParseError, ascii_lower, push_i32_le, push_i32_str, read_i32_le, read_i32_str,
+    MAX_JSON_FILE_BYTES, ParseError, ascii_lower, push_i32_le, push_i32_str, read_i32_le, read_i32_str,
 };
 
 /// Maximum allowed entry count inside a single Wallpaper Engine `.pkg` archive.
@@ -232,6 +236,15 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
                 abs_start,
             ));
         }
+        let name = paths[i].rsplit('/').next().unwrap_or_default();
+        if len > MAX_JSON_FILE_BYTES
+            && (name.eq_ignore_ascii_case("scene.json") || name.eq_ignore_ascii_case("project.json"))
+        {
+            return Err(pkg_err(
+                format!("{} exceeds size cap ({len} > {MAX_JSON_FILE_BYTES} bytes)", paths[i]),
+                abs_start,
+            ));
+        }
         entries.push(PkgEntrySpan {
             path: paths[i].clone(),
             abs_offset: abs_start,
@@ -354,6 +367,59 @@ pub fn build_pkg(magic: &str, inputs: &[PkgInput]) -> Result<Vec<u8>, PkgError> 
     Ok(out)
 }
 
+/// Write an archive entry or a derived file under an existing output root.
+/// Resolve each parent before creating its children. Publish a fresh file by
+/// rename so even a hard-linked destination cannot redirect a write.
+pub fn write_contained_file(
+    root: &Path,
+    relative: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let rel = sanitize_entry_path(relative)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let root = root.canonicalize()?;
+    let mut parent = root.clone();
+    let mut parts = rel.split('/');
+    let name = parts.next_back().expect("nonempty sanitized path");
+    for part in parts {
+        let child = parent.join(part);
+        match fs::symlink_metadata(&child) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::other(format!("unsafe directory in {rel}")));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&child)?,
+            Err(e) => return Err(e),
+        }
+        parent = child.canonicalize()?;
+        if !parent.starts_with(&root) {
+            return Err(io::Error::other(format!("entry escapes output directory: {rel}")));
+        }
+    }
+    let dest = parent.join(name);
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other(format!("unsafe output file: {rel}")));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".rastra-{}-{seq}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = write(&mut file).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = result.and_then(|()| fs::rename(&tmp, &dest)) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            return Err(io::Error::other(format!("{e}, cleanup failed: {cleanup}")));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Extract all entries of a `.pkg` binary buffer into `out_dir`, creating subdirectories safely.
 /// Enforces `PKG_MAX_TOTAL_BYTES` across cumulative extracted spans (preventing overlapping-span zip-bomb attacks).
 /// Returns the number of extracted files.
@@ -379,39 +445,6 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
     })?;
     let mut written: u64 = 0;
     for span in &idx.entries {
-        let rel = sanitize_entry_path(&span.path)?;
-        let dest = canon_root.join(&rel);
-        let parent = dest
-            .parent()
-            .ok_or_else(|| pkg_err(format!("invalid output path for {rel}"), span.abs_offset))?;
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                pkg_err(
-                    format!("failed to create directory {}: {e}", parent.display()),
-                    span.abs_offset,
-                )
-            })?;
-        }
-        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
-            pkg_err(
-                format!("failed to canonicalize directory {}: {e}", parent.display()),
-                span.abs_offset,
-            )
-        })?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err(pkg_err(
-                format!("extracted entry escapes output directory: {rel}"),
-                span.abs_offset,
-            ));
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&dest)
-            && meta.file_type().is_symlink()
-        {
-            return Err(pkg_err(
-                format!("refusing to overwrite symlink during unpack: {rel}"),
-                span.abs_offset,
-            ));
-        }
         let start = usize::try_from(span.abs_offset)
             .map_err(|_| pkg_err("entry offset overflow", span.abs_offset))?;
         let len = usize::try_from(span.length)
@@ -422,9 +455,9 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
         let payload = data
             .get(start..end)
             .ok_or_else(|| pkg_err("entry payload out of bounds", span.abs_offset))?;
-        std::fs::write(&dest, payload).map_err(|e| {
+        write_contained_file(&canon_root, &span.path, |file| file.write_all(payload)).map_err(|e| {
             pkg_err(
-                format!("failed to write extracted entry {}: {e}", dest.display()),
+                format!("failed to write extracted entry {}: {e}", span.path),
                 span.abs_offset,
             )
         })?;
@@ -452,6 +485,47 @@ mod tests {
             std::fs::remove_dir_all(&dir).expect("clean stale temp dir");
         }
         dir
+    }
+
+    #[test]
+    fn contained_writes_reject_traversal_and_preserve_existing_files_on_failure() {
+        let root = temp_dir("contained");
+        fs::create_dir(&root).unwrap();
+        for path in ["../escape.png", r"nested\..\escape.png", "/escape.png", "C:/escape.png"] {
+            assert!(write_contained_file(&root, path, |_| Ok(())).is_err());
+        }
+        let dest = root.join("image.png");
+        fs::write(&dest, b"old").unwrap();
+        assert!(write_contained_file(&root, "image.png", |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("encoder failed"))
+        }).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_and_derived_png_cannot_follow_links_outside_root() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("links");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        let data = build_pkg("PKGV0001", &[input("link/new/file.tex", b"x")]).unwrap();
+        assert!(extract_pkg(&data, root.to_str().unwrap()).is_err());
+        assert!(!outside.join("new").exists());
+        let target = outside.join("original");
+        fs::write(&target, b"old").unwrap();
+        symlink(&target, root.join("file.png")).unwrap();
+        assert!(write_contained_file(&root, "file.png", |f| f.write_all(b"bad")).is_err());
+        fs::hard_link(&target, root.join("hard.png")).unwrap();
+        write_contained_file(&root, "hard.png", |f| f.write_all(b"ok")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

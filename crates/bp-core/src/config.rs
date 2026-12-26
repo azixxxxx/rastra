@@ -92,6 +92,36 @@ impl Default for PersistedFxConfig {
     }
 }
 
+/// Optional user secret string stored in config (always redacted in `Debug` output).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedSecret(pub String);
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            f.write_str("\"\"")
+        } else {
+            f.write_str("\"<redacted>\"")
+        }
+    }
+}
+
+impl RedactedSecret {
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+
+    pub fn as_opt_str(&self) -> Option<&str> {
+        let trimmed = self.0.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
 /// Persisted Rastra user configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -110,6 +140,8 @@ pub struct WallpaperConfig {
     pub custom_dirs: Vec<String>,
     pub theme_id: String,
     pub theme_auto_adapt: bool,
+    #[serde(default, skip_serializing_if = "RedactedSecret::is_empty")]
+    pub wallhaven_api_key: RedactedSecret,
     pub fx: PersistedFxConfig,
 }
 
@@ -130,6 +162,7 @@ impl Default for WallpaperConfig {
             custom_dirs: Vec::new(),
             theme_id: "twilight_slate".to_string(),
             theme_auto_adapt: false,
+            wallhaven_api_key: RedactedSecret::default(),
             fx: PersistedFxConfig::default(),
         }
     }
@@ -335,6 +368,7 @@ mod tests {
             custom_dirs: vec!["/wallpapers".to_string()],
             theme_id: "celadon_sage".to_string(),
             theme_auto_adapt: true,
+            wallhaven_api_key: RedactedSecret::default(),
             fx: PersistedFxConfig {
                 mode: "halftone".to_string(),
                 density: 100.0,

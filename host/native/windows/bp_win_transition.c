@@ -68,13 +68,14 @@ void bp_win_transition_defaults(BpWinDaemon *daemon) {
 }
 
 void bp_win_transition_begin(BpWinDaemon *daemon) {
-    if (!daemon || daemon->mode == BP_MODE_IDLE || daemon->transition.kind == BP_TRANSITION_NONE ||
-        !daemon->transition.duration_ms || bp_host_prefers_reduced_motion()) return;
+    if (!daemon) return;
+    bool enabled = daemon->mode != BP_MODE_IDLE && daemon->transition.kind != BP_TRANSITION_NONE &&
+        daemon->transition.duration_ms && !bp_host_prefers_reduced_motion();
     bool any = false;
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
         bp_transition_release(d);
-        if (d->paused || !d->rtv || !d->device || !d->context) continue;
+        if (!enabled || d->paused || !d->rtv || !d->device || !d->context) continue;
         ID3D11Texture2D *texture = NULL; ID3D11Texture2D *snapshot = NULL;
         HRESULT hr = S_OK;
         ID3D11RenderTargetView_GetResource(d->rtv, (ID3D11Resource **)&texture);
@@ -182,7 +183,10 @@ bool bp_win_transition_ready(BpWinDaemon *daemon) {
         BpWinDisplay *d = &daemon->displays[i];
         if (!d->transition_snapshot) continue;
         d->transition_progress = p;
-        if (p >= 1.0f) bp_transition_release(d);
+        if (p >= 1.0f) {
+            bp_transition_release(d);
+            d->image_dirty = true;
+        }
     }
     if (elapsed >= flywheel + dur) {
         daemon->transition.started_us = 0;

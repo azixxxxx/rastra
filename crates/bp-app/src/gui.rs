@@ -1,18 +1,23 @@
 //! Live & headless `clay.h` (`bp-ui`) Studio Control Center wired to `bp-core`, `bp-catalog`,
-//! `bp-importers`, and `bp-host` ABI v3 (`ADR-0006`, `ADR-0008`, `docs/DESIGN.md`).
+//! `bp-importers`, and `bp-host` ABI v3.1 (`ADR-0006`, `ADR-0008`, `ADR-0009`, `docs/DESIGN.md`).
 
-use std::collections::HashMap;
+mod apply_worker;
+mod thumb_cache;
+mod thumb_worker;
+mod wallhaven_worker;
+
+pub use crate::catalog_runtime::HostHttpFetcher;
+
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bp_catalog::cache::{CachePut, unix_now};
-use bp_catalog::{
-    CacheConfig, CatalogError, DiskCache, Entry, FetchRequest, FetchResponse, HttpFetcher,
-    builtin_index,
-};
+use bp_catalog::Entry;
+use bp_catalog::connectors::wallhaven::Category as WhCategory;
+use bp_catalog::index::index_v2::{CatalogTier, V2Details, V2Manifest};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
 use bp_core::config::{PersistedFxConfig, ScaleMode, WallpaperConfig, load_config, save_config};
 use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalette};
@@ -22,83 +27,30 @@ use bp_core::shader::{
     ShaderPayload, builtin_shader_metas, compile_library_shader_for_os, pack_shader_params,
     shader_source_for_os,
 };
-use bp_host::{
-    BP_CAP_HTTP_STREAM, BP_CAP_IPC_NATIVE, BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE,
-    BP_ERR_INTEGRITY, BP_ERR_TIMEOUT, BP_ERR_TOO_LARGE, WallpaperHost, has_cap,
-};
+use bp_host::{BP_CAP_IPC_NATIVE, BP_CAP_PREVIEW_RGBA, WallpaperHost, has_cap};
 use bp_ui::clay::{HitAction, HitRegion};
 use bp_ui::ffi::*;
+use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
-    ActiveDrag, ALL_FX_PALETTES, FilterTab, FitMode, FxMode, FxPalette, GuiState, GuiView,
-    ItemKind, LibraryItem, MonitorSpec,
+    ALL_FX_PALETTES, ActiveDrag, AspectFilter, FilterTab, FitMode, FxMode, FxPalette, GuiState,
+    GuiView, ItemKind, ItemSource, KindFilter, LibraryItem, MonitorSpec, ResolutionFilter,
+    WallhavenCategory,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId, sample_bottom_left_luma, sample_luma_8x8};
-use bp_ui::{DetentTracker, Presenter, artwork, init_clay, views};
+use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
+use bp_ui::{DetentTracker, Presenter, UiContext, artwork};
 
-use crate::cli::{GuiArgs, clamp_fps, clamp_render_scale, clamp_shader_speed};
-use crate::commands::{
-    AppEnv, import_single_file, ipc_send_raw, ipc_send_with_autospawn, match_builtin_shader_id,
-    prepare_apply_request,
+use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
+use thumb_cache::{GpuThumbLru, HERO_IMAGE_SLOT};
+use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
+use wallhaven_worker::{VerifiedWallhavenCard, WallhavenWorker};
+
+use crate::catalog_runtime::{
+    builtin_shader_tags, load_catalog, resolve_v2_detail, resolve_wallhaven_api_key,
+    v2_entry_color_u32,
 };
-
-/// `bp_catalog::HttpFetcher` backed by inbox OS TLS 1.3 (`NSURLSession` / `WinHTTP`) via ABI v3.
-pub struct HostHttpFetcher<'a> {
-    host: &'a dyn WallpaperHost,
-    timeout_ms: u32,
-}
-
-impl<'a> HostHttpFetcher<'a> {
-    pub fn new(host: &'a dyn WallpaperHost) -> Self {
-        Self {
-            host,
-            timeout_ms: 30_000,
-        }
-    }
-}
-
-impl HttpFetcher for HostHttpFetcher<'_> {
-    fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError> {
-        static DL_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!(
-            "bp_http_fetch_{}_{seq}.bin",
-            std::process::id()
-        ));
-        let tmp_str = tmp.to_string_lossy().into_owned();
-        let res = self
-            .host
-            .http_download(&req.url, &tmp_str, req.max_bytes, self.timeout_ms, None);
-        match res {
-            Ok((_sha, _bytes)) => {
-                let body = read_file_capped(&tmp, req.max_bytes).map_err(CatalogError::Io);
-                let _ = fs::remove_file(&tmp);
-                Ok(FetchResponse {
-                    status: 200,
-                    body: body?,
-                    final_url: req.url.clone(),
-                })
-            }
-            Err(code) => {
-                let _ = fs::remove_file(&tmp);
-                match code {
-                    BP_ERR_TOO_LARGE => Err(CatalogError::SizeCap {
-                        cap: req.max_bytes,
-                        got: req.max_bytes.saturating_add(1),
-                    }),
-                    BP_ERR_TIMEOUT => Err(CatalogError::Fetch(format!("timeout: {}", req.url))),
-                    BP_ERR_INTEGRITY => Err(CatalogError::Fetch(format!(
-                        "integrity check failed: {}",
-                        req.url
-                    ))),
-                    other => Err(CatalogError::Fetch(format!(
-                        "host HTTP error ({other}): {}",
-                        req.url
-                    ))),
-                }
-            }
-        }
-    }
-}
+use crate::cli::{GuiArgs, clamp_fps, clamp_render_scale, clamp_shader_speed};
+use crate::commands::{AppEnv, import_single_file, ipc_send_raw, match_builtin_shader_id};
 
 /// Map a CLI `--theme` string (full ID or short alias) to a `ThemeId`.
 pub fn parse_theme_arg(raw: &str) -> ThemeId {
@@ -213,10 +165,287 @@ fn scale_mode_to_ui_fit(sm: ScaleMode) -> FitMode {
     }
 }
 
+#[derive(Clone)]
+struct V2SourceRef {
+    entry_id: String,
+    title: String,
+    source: String,
+    license: String,
+    width: u32,
+    height: u32,
+    luma: f64,
+    shard_id: u16,
+    detail_index: u16,
+}
+
+struct CatalogV2Context {
+    manifest: Arc<V2Manifest>,
+    local_v2_dir: Option<PathBuf>,
+    bucket_root: PathBuf,
+    shard_cache: HashMap<u16, Arc<V2Details>>,
+}
+
 struct LibrarySource {
     target: String,
     local_image: Option<String>,
-    catalog_entry: Option<Entry>,
+    cached_object_path: Option<PathBuf>,
+    thumb_url: Option<String>,
+    catalog_v1: Option<Entry>,
+    catalog_v2: Option<V2SourceRef>,
+    wallhaven_item: Option<(String, String)>,
+    fallback_variant: usize,
+}
+
+/// Read-only snapshot of `<cache_root>/index.json` mapping `key -> verified object path`.
+/// Avoids calling `DiskCache::open(...)`, which unconditionally rewrites `index.json`.
+fn read_cached_object_paths(cache_root: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let index_path = cache_root.join("index.json");
+    if !index_path.is_file() {
+        return map;
+    }
+    let Ok(bytes) = read_file_capped(&index_path, MAX_JSON_FILE_BYTES) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return map;
+    };
+    let Some(entries) = val.get("entries").and_then(|v| v.as_array()) else {
+        return map;
+    };
+    let objects_dir = cache_root.join("objects");
+    for entry in entries {
+        let Some(key) = entry.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(sha) = entry.get("sha256").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let path = objects_dir.join(sha);
+        if path.is_file() {
+            map.insert(key.to_string(), path);
+        }
+    }
+    map
+}
+
+fn hover_asset_from_hits(
+    hits: &[HitRegion],
+    px: f32,
+    py: f32,
+    items: &[LibraryItem],
+) -> Option<AssetId> {
+    hits.iter()
+        .rev()
+        .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+        .and_then(|h| match h.action {
+            HitAction::SelectAsset(id)
+            | HitAction::ApplyAsset(id)
+            | HitAction::OpenAssetStudio(id) => Some(id),
+            HitAction::SelectItem(i)
+            | HitAction::ApplyItem(i)
+            | HitAction::OpenItemStudio(i) => items.get(i).map(|it| it.id),
+            _ => None,
+        })
+}
+
+fn unique_asset_id(key: &str, used: &mut HashSet<AssetId>) -> AssetId {
+    let mut id = asset_id_from_key(key);
+    while !used.insert(id) {
+        id = id.wrapping_add(1).max(1);
+    }
+    id
+}
+
+fn rebuild_item_index_map(items: &[LibraryItem]) -> HashMap<AssetId, usize> {
+    items.iter().enumerate().map(|(i, it)| (it.id, i)).collect()
+}
+
+/// Build one visible card's thumbnail job on the GUI thread without ever touching the network.
+///
+/// Only in-memory `shard_cache`, local `ManifestBucket`, and `local_v2_dir` are consulted on the
+/// UI thread (`host = None`). If a `details-XX.lz4` shard is still missing locally, the job
+/// carries `ThumbV2DetailRef` so `ThumbWorker` performs the lazy network fetch off-thread.
+fn prepare_visible_thumb_job(
+    aid: AssetId,
+    generation: u64,
+    src: &mut LibrarySource,
+    v2_ctx: &mut Option<CatalogV2Context>,
+    allow_network: bool,
+) -> ThumbJob {
+    let mut v2_detail = None;
+    if src.thumb_url.is_none()
+        && let Some(v2_ref) = &src.catalog_v2
+        && let Some(ctx) = v2_ctx.as_mut()
+    {
+        match resolve_v2_detail(
+            &ctx.bucket_root,
+            ctx.local_v2_dir.as_deref(),
+            &ctx.manifest,
+            v2_ref.shard_id,
+            v2_ref.detail_index,
+            &mut ctx.shard_cache,
+            None,
+        ) {
+            Ok(detail) => {
+                if !detail.thumb_url.is_empty() {
+                    src.thumb_url = Some(detail.thumb_url);
+                }
+                if src.target.is_empty() {
+                    src.target = detail.master_url;
+                }
+            }
+            Err(_) if allow_network => {
+                v2_detail = Some(ThumbV2DetailRef {
+                    bucket_root: ctx.bucket_root.clone(),
+                    local_v2_dir: ctx.local_v2_dir.clone(),
+                    manifest: Arc::clone(&ctx.manifest),
+                    shard_id: v2_ref.shard_id,
+                    detail_index: v2_ref.detail_index,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    ThumbJob {
+        asset_id: aid,
+        generation,
+        local_image: src.local_image.clone(),
+        cached_object_path: src.cached_object_path.clone(),
+        thumb_url: src.thumb_url.clone(),
+        v2_detail,
+        fallback_variant: src.fallback_variant,
+        allow_network,
+    }
+}
+
+struct ThumbPipeline {
+    lru: GpuThumbLru,
+    worker: ThumbWorker,
+}
+
+impl ThumbPipeline {
+    fn new(cache_root: PathBuf) -> Self {
+        Self {
+            lru: GpuThumbLru::with_default_budget(),
+            worker: ThumbWorker::spawn(cache_root),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_visible(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        window: &VisibleWindow,
+        sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+        v2_ctx: &mut Option<CatalogV2Context>,
+        item_idx_by_id: &HashMap<AssetId, usize>,
+        allow_network: bool,
+        instant_fade: bool,
+    ) -> usize {
+        if window.is_empty() {
+            return 0;
+        }
+        let prio_ids = window.thumbnail_priority_ids();
+        let pinned: HashSet<AssetId> = prio_ids.iter().copied().collect();
+        self.lru.touch_visible(&prio_ids);
+
+        // 1. Non-blocking drain of bounded 2-frame ready RGBA channel; drop stale frames.
+        for ready in self.worker.drain_ready(window.generation) {
+            if !pinned.contains(&ready.asset_id) {
+                continue;
+            }
+            let incoming_bytes = (ready.width as u64)
+                .saturating_mul(ready.height as u64)
+                .saturating_mul(4);
+            let Ok(plan) = self.lru.prepare_insert(ready.asset_id, incoming_bytes, &pinned) else {
+                continue;
+            };
+            // Free evicted offscreen LRU slots BEFORE uploading so GPU bytes never spike past budget.
+            for (evicted_id, evicted_slot) in &plan.evicted {
+                pres.free_image(*evicted_slot);
+                self.worker.forget_asset(window.generation, *evicted_id);
+                if let Some(&idx) = item_idx_by_id.get(evicted_id)
+                    && let Some(it) = state.items.get_mut(idx)
+                {
+                    it.thumb_image_id = 0;
+                    it.sharp_alpha = 0.0;
+                }
+            }
+            match pres.upload_image(plan.slot, &ready.rgba, ready.width, ready.height) {
+                Ok(()) => {
+                    self.lru.commit_insert(
+                        ready.asset_id,
+                        plan.slot,
+                        ready.width,
+                        ready.height,
+                        ready.generation,
+                    );
+                    if let Some(&idx) = item_idx_by_id.get(&ready.asset_id)
+                        && let Some(it) = state.items.get_mut(idx)
+                    {
+                        it.thumb_image_id = plan.slot;
+                        it.sharp_alpha = if instant_fade || state.motion.reduced_motion {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                Err(rc) => {
+                    eprintln!(
+                        "rastra: thumbnail upload_image failed (slot {}, code {rc})",
+                        plan.slot
+                    );
+                    self.lru.abort_plan(&plan);
+                }
+            }
+        }
+
+        // 2. Ensure resident slot IDs match items and queue missing visible thumbnails by priority.
+        let mut jobs = Vec::new();
+        let mut resident = 0usize;
+        for aid in prio_ids {
+            if let Some(slot) = self.lru.peek_slot(aid) {
+                resident += 1;
+                if let Some(&idx) = item_idx_by_id.get(&aid)
+                    && let Some(it) = state.items.get_mut(idx)
+                {
+                    it.thumb_image_id = slot;
+                    if instant_fade {
+                        it.sharp_alpha = 1.0;
+                    }
+                }
+                continue;
+            }
+            if let Some(src) = sources_by_id.get_mut(&aid) {
+                jobs.push(prepare_visible_thumb_job(
+                    aid,
+                    window.generation,
+                    src,
+                    v2_ctx,
+                    allow_network,
+                ));
+            }
+        }
+        if !jobs.is_empty() {
+            self.worker.schedule(window.generation, jobs);
+        }
+        resident
+    }
+
+    fn gpu_used_bytes(&self) -> u64 {
+        self.lru.used_bytes()
+    }
+
+    fn gpu_budget_bytes(&self) -> u64 {
+        self.lru.budget_bytes()
+    }
 }
 
 fn build_gui_state_and_sources(
@@ -224,7 +453,12 @@ fn build_gui_state_and_sources(
     cfg: &WallpaperConfig,
     host: &dyn WallpaperHost,
     env: &AppEnv,
-) -> (GuiState, Vec<LibrarySource>) {
+) -> (
+    GuiState,
+    HashMap<AssetId, LibrarySource>,
+    Option<CatalogV2Context>,
+    &'static str,
+) {
     let view = parse_view_arg(&ga.view);
     let theme_id = ga
         .theme
@@ -237,6 +471,7 @@ fn build_gui_state_and_sources(
     state.viewport_h = ga.height as f32;
     state.ui_scale = ga.scale;
     state.set_auto_adapt(cfg.theme_auto_adapt);
+    state.filters_open = ga.filters_open;
 
     // Sync FX & playback parameters from persisted WallpaperConfig.
     let core_fx = FxConfig::from(&cfg.fx);
@@ -309,25 +544,45 @@ fn build_gui_state_and_sources(
         cfg.display_id.clone()
     };
 
-    // Populate real Library items: 28 built-in WGSL shaders + local imported folders + curated 4K/8K catalog.
+    // Populate real Library items: 28 built-in WGSL shaders + imported shaders + local dirs +
+    // external `catalog/v2/` (5,399 curated items via `load_v2_or_v1`, or 60-item built-in v1 fallback).
     let mut items = Vec::new();
-    let mut sources = Vec::new();
+    let mut sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+    let mut used_ids: HashSet<AssetId> = HashSet::new();
     let ratios = [0.76f32, 1.04, 0.68, 1.12, 0.88, 0.96, 0.82, 1.08];
 
     for (idx, meta) in builtin_shader_metas().iter().enumerate() {
+        let target = format!("shader:{}", meta.id);
+        let id = unique_asset_id(&target, &mut used_ids);
         items.push(LibraryItem {
+            id,
             title: meta.name.to_ascii_uppercase(),
             kind: ItemKind::Shader,
+            source: ItemSource::BuiltinShader,
+            width: 0,
+            height: 0,
+            tags: builtin_shader_tags(meta.id),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
             thumb_image_id: 0,
             lqip_image_id: 0,
             sharp_alpha: 1.0,
             height_ratio: ratios[idx % ratios.len()],
         });
-        sources.push(LibrarySource {
-            target: format!("shader:{}", meta.id),
-            local_image: None,
-            catalog_entry: None,
-        });
+        sources.insert(
+            id,
+            LibrarySource {
+                target,
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                fallback_variant: idx,
+            },
+        );
     }
 
     // Include user-imported WGSL shaders saved under `env.imported_shaders_dir()`.
@@ -350,20 +605,39 @@ fn build_gui_state_and_sources(
                 .and_then(|s| s.to_str())
                 .unwrap_or("IMPORTED")
                 .to_ascii_uppercase();
-            let r = ratios[items.len() % ratios.len()];
+            let target = wp.to_string_lossy().into_owned();
+            let id = unique_asset_id(&target, &mut used_ids);
+            let variant = items.len();
+            let r = ratios[variant % ratios.len()];
             items.push(LibraryItem {
+                id,
                 title,
                 kind: ItemKind::Shader,
+                source: ItemSource::Local,
+                width: 0,
+                height: 0,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
                 thumb_image_id: 0,
                 lqip_image_id: 0,
                 sharp_alpha: 1.0,
                 height_ratio: r,
             });
-            sources.push(LibrarySource {
-                target: wp.to_string_lossy().into_owned(),
-                local_image: None,
-                catalog_entry: None,
-            });
+            sources.insert(
+                id,
+                LibrarySource {
+                    target,
+                    local_image: None,
+                    cached_object_path: None,
+                    thumb_url: None,
+                    catalog_v1: None,
+                    catalog_v2: None,
+                    wallhaven_item: None,
+                    fallback_variant: variant,
+                },
+            );
         }
     }
 
@@ -382,67 +656,213 @@ fn build_gui_state_and_sources(
             } else {
                 None
             };
-            let r = ratios[items.len() % ratios.len()];
+            let id = unique_asset_id(&local.entry_path, &mut used_ids);
+            let variant = items.len();
+            let r = ratios[variant % ratios.len()];
             items.push(LibraryItem {
+                id,
                 title: local.title.to_ascii_uppercase(),
                 kind,
+                source: ItemSource::Local,
+                width: 0,
+                height: 0,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
                 thumb_image_id: 0,
                 lqip_image_id: 0,
                 sharp_alpha: 1.0,
                 height_ratio: r,
             });
-            sources.push(LibrarySource {
-                target: local.entry_path,
-                local_image: img_opt,
-                catalog_entry: None,
-            });
+            sources.insert(
+                id,
+                LibrarySource {
+                    target: local.entry_path,
+                    local_image: img_opt,
+                    cached_object_path: None,
+                    thumb_url: None,
+                    catalog_v1: None,
+                    catalog_v2: None,
+                    wallhaven_item: None,
+                    fallback_variant: variant,
+                },
+            );
         }
     }
 
-    if let Ok(index) = builtin_index() {
-        for entry in index.entries.iter().take(24) {
-            let kind = if entry.kind == "video" {
-                ItemKind::Video
-            } else {
-                ItemKind::Image
-            };
-            let title = entry.title.chars().take(20).collect::<String>().to_ascii_uppercase();
-            let ratio = if entry.width > 0 && entry.height > 0 {
-                (entry.height as f32 / entry.width as f32).clamp(0.58, 1.28)
-            } else {
-                ratios[items.len() % ratios.len()]
-            };
-            items.push(LibraryItem {
-                title,
-                kind,
-                thumb_image_id: 0,
-                lqip_image_id: 0,
-                sharp_alpha: 1.0,
-                height_ratio: ratio,
-            });
-            sources.push(LibrarySource {
-                target: entry.master_url.clone(),
-                local_image: None,
-                catalog_entry: Some(entry.clone()),
-            });
+    let cached_objects = read_cached_object_paths(Path::new(&env.catalog_cache_dir()));
+    let loaded = load_catalog(env);
+    let tier_name = loaded.tier_name();
+    let v2_ctx = match loaded.tier {
+        CatalogTier::V2(v2) => {
+            items.reserve(v2.index.len());
+            sources.reserve(v2.index.len());
+            for entry in v2.index.iter() {
+                let title = entry
+                    .title
+                    .chars()
+                    .take(20)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let variant = items.len();
+                let ratio = if entry.width > 0 && entry.height > 0 {
+                    (entry.height as f32 / entry.width as f32).clamp(0.58, 1.28)
+                } else {
+                    ratios[variant % ratios.len()]
+                };
+                let id = unique_asset_id(&format!("catalog-v2:{}", entry.id), &mut used_ids);
+                let tags: Vec<String> = v2
+                    .index
+                    .tag_names(entry)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                let color_rgb = v2_entry_color_u32(entry.color);
+                items.push(LibraryItem {
+                    id,
+                    title,
+                    kind: ItemKind::Image,
+                    source: ItemSource::Curated,
+                    width: entry.width,
+                    height: entry.height,
+                    tags,
+                    category: None,
+                    luma: Some(entry.luma() as f32),
+                    colors: vec![color_rgb],
+                    thumb_image_id: 0,
+                    lqip_image_id: 0,
+                    sharp_alpha: 1.0,
+                    height_ratio: ratio,
+                });
+                sources.insert(
+                    id,
+                    LibrarySource {
+                        target: String::new(),
+                        local_image: None,
+                        cached_object_path: cached_objects.get(&entry.id).cloned(),
+                        thumb_url: None,
+                        catalog_v1: None,
+                        catalog_v2: Some(V2SourceRef {
+                            entry_id: entry.id.clone(),
+                            title: entry.title.clone(),
+                            source: v2
+                                .index
+                                .source_of(entry)
+                                .unwrap_or("Curated Open Archive")
+                                .to_string(),
+                            license: v2
+                                .index
+                                .license_of(entry)
+                                .unwrap_or("CC0-1.0")
+                                .to_string(),
+                            width: entry.width,
+                            height: entry.height,
+                            luma: entry.luma(),
+                            shard_id: entry.shard_id,
+                            detail_index: entry.detail_index,
+                        }),
+                        wallhaven_item: None,
+                        fallback_variant: variant,
+                    },
+                );
+            }
+            Some(CatalogV2Context {
+                manifest: Arc::new(v2.manifest),
+                local_v2_dir: loaded.local_v2_dir,
+                bucket_root: loaded.bucket_root,
+                shard_cache: HashMap::new(),
+            })
         }
-    }
+        CatalogTier::V1(index) => {
+            for entry in &index.entries {
+                let kind = if entry.kind == "video" {
+                    ItemKind::Video
+                } else {
+                    ItemKind::Image
+                };
+                let title = entry
+                    .title
+                    .chars()
+                    .take(20)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let variant = items.len();
+                let ratio = if entry.width > 0 && entry.height > 0 {
+                    (entry.height as f32 / entry.width as f32).clamp(0.58, 1.28)
+                } else {
+                    ratios[variant % ratios.len()]
+                };
+                let id = unique_asset_id(&format!("catalog:{}", entry.id), &mut used_ids);
+                items.push(LibraryItem {
+                    id,
+                    title,
+                    kind,
+                    source: ItemSource::Curated,
+                    width: entry.width,
+                    height: entry.height,
+                    tags: Vec::new(),
+                    category: None,
+                    luma: Some(entry.luma as f32),
+                    colors: Vec::new(),
+                    thumb_image_id: 0,
+                    lqip_image_id: 0,
+                    sharp_alpha: 1.0,
+                    height_ratio: ratio,
+                });
+                sources.insert(
+                    id,
+                    LibrarySource {
+                        target: entry.master_url.clone(),
+                        local_image: None,
+                        cached_object_path: cached_objects.get(&entry.id).cloned(),
+                        thumb_url: if entry.thumb_480_url.is_empty() {
+                            None
+                        } else {
+                            Some(entry.thumb_480_url.clone())
+                        },
+                        catalog_v1: Some(entry.clone()),
+                        catalog_v2: None,
+                        wallhaven_item: None,
+                        fallback_variant: variant,
+                    },
+                );
+            }
+            None
+        }
+    };
 
     if !items.is_empty() {
         let active_low = ascii_lower(&cfg.active_id);
-        let sel = sources
+        let sel = items
             .iter()
-            .position(|s| ascii_lower(&s.target) == active_low)
+            .position(|it| {
+                sources
+                    .get(&it.id)
+                    .is_some_and(|s| !s.target.is_empty() && ascii_lower(&s.target) == active_low)
+            })
             .unwrap_or(0);
-        state.items = items;
         state.selected_idx = sel;
+        state.selected_asset_id = Some(items[sel].id);
+        state.items = items;
+        if let Some(q) = &ga.query
+            && !q.trim().is_empty()
+        {
+            state.search_open = true;
+            state.query = q.clone();
+        }
+        state.mark_library_dirty();
+        state.sync_layout();
     }
 
-    (state, sources)
+    (state, sources, v2_ctx, tier_name)
 }
 
+/// Render a compiled Studio shader into slot `1`, preferring Zero-Readback macOS Metal Preview
+/// (`Presenter::render_preview`) with automatic RGBA fallback on Windows/other platforms.
 #[allow(clippy::too_many_arguments)]
-fn render_gpu_shader_hero_cached(
+fn render_studio_shader_hero(
+    pres: &mut Presenter,
     shader_id: &str,
     speed: f32,
     w: u32,
@@ -453,33 +873,49 @@ fn render_gpu_shader_hero_cached(
     env: &AppEnv,
     shader_cache: &mut HashMap<String, ShaderPayload>,
     buf: &mut Vec<u8>,
-) -> bool {
-    if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
-        return false;
-    }
+) -> Option<(f32, f32)> {
     if !shader_cache.contains_key(shader_id) {
         let Ok(payload) = compile_library_shader_for_os(shader_id, env.os_shader_tag(), 1.0) else {
-            return false;
+            return None;
         };
         shader_cache.insert(shader_id.to_string(), payload);
     }
-    let Some(payload) = shader_cache.get(shader_id) else {
-        return false;
-    };
+    let payload = shader_cache.get(shader_id)?;
     let src = shader_source_for_os(env.os_shader_tag(), payload);
     let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
+
+    // 1. macOS Zero-Readback GPU preview directly into presenter slot 1 (ADR-0009 §5).
+    if let Ok(luma) = pres.render_preview(src, &params, w, h, time_sec) {
+        return Some((luma, luma));
+    }
+
+    // 2. Fallback RGBA preview ring (Windows D3D11 / non-Metal hosts).
+    if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
+        return None;
+    }
     let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     if buf.len() != needed {
         buf.resize(needed, 0);
     }
-    host.render_preview_rgba(src, &params, w as i32, h as i32, time_sec, slot, buf)
-        .is_ok()
+    if host
+        .render_preview_rgba(src, &params, w as i32, h as i32, time_sec, slot, buf)
+        .is_err()
+    {
+        return None;
+    }
+    match pres.upload_image(HERO_IMAGE_SLOT, buf, w, h) {
+        Ok(()) => Some((sample_luma_8x8(buf, w, h), sample_bottom_left_luma(buf, w, h))),
+        Err(rc) => {
+            eprintln!("rastra: Studio preview upload_image failed (code {rc})");
+            None
+        }
+    }
 }
 
 fn upload_initial_textures(
     pres: &mut Presenter,
     state: &mut GuiState,
-    sources: &[LibrarySource],
+    sources_by_id: &HashMap<AssetId, LibrarySource>,
     host: &dyn WallpaperHost,
     env: &AppEnv,
     shader_cache: &mut HashMap<String, ShaderPayload>,
@@ -487,8 +923,9 @@ fn upload_initial_textures(
     let w = state.viewport_w as u32;
     let h = state.viewport_h as u32;
 
-    // Studio / Displays backdrop: render live GPU shader preview via ABI v3 zero-disk ring when available,
-    // with G7-calibrated architectural fallback matching `docs/DESIGN.md`.
+    let sel_id = state
+        .selected_asset_id
+        .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
     let hero_shader = match state.view {
         GuiView::Displays => "blueprint_flow",
         GuiView::Studio => match state.theme_id {
@@ -496,17 +933,19 @@ fn upload_initial_textures(
             ThemeId::BlueprintFog => "blueprint_flow",
             ThemeId::CeladonSage => "celadon_dew",
             ThemeId::MorningMist => "alpine_mist",
-            ThemeId::TwilightSlate => sources
-                .get(state.selected_idx)
+            ThemeId::TwilightSlate => sel_id
+                .and_then(|id| sources_by_id.get(&id))
                 .and_then(|s| match_builtin_shader_id(&s.target))
                 .unwrap_or("monolith_shaft"),
         },
         GuiView::Library => "celadon_dew",
     };
 
+    // Slot 1 is permanently reserved for the Studio hero canvas (never part of LRU thumbnail pool).
     let mut preview_buf = Vec::new();
-    let hero_rgba = if state.view == GuiView::Studio
-        && render_gpu_shader_hero_cached(
+    if state.view == GuiView::Studio
+        && let Some((luma, bl_luma)) = render_studio_shader_hero(
+            pres,
             hero_shader,
             state.fx_speed,
             w,
@@ -517,9 +956,15 @@ fn upload_initial_textures(
             env,
             shader_cache,
             &mut preview_buf,
-        ) {
-        preview_buf
-    } else if state.view == GuiView::Studio {
+        )
+    {
+        state.hero_image_id = HERO_IMAGE_SLOT;
+        state.wallpaper_luma = luma;
+        state.bottom_left_luma = bl_luma;
+        return;
+    }
+
+    let hero_rgba = if state.view == GuiView::Studio {
         match state.theme_id {
             ThemeId::LimestoneBraun => artwork::synth_limestone_silk(w, h),
             ThemeId::BlueprintFog => artwork::synth_blueprint_wave(w, h),
@@ -531,55 +976,14 @@ fn upload_initial_textures(
         artwork::synth_twilight_concrete(w, h)
     };
 
-    if pres.upload_image(1, &hero_rgba, w, h).is_ok() {
-        state.hero_image_id = 1;
-        state.wallpaper_luma = sample_luma_8x8(&hero_rgba, w, h);
-        state.bottom_left_luma = sample_bottom_left_luma(&hero_rgba, w, h);
-    }
-
-    // Upload 480x270 Library tiles lazily when Library view is active to keep Studio/Displays RAM minimal.
-    if state.view == GuiView::Library {
-        ensure_library_tiles_uploaded(pres, state, sources, host);
-    }
-}
-
-fn ensure_library_tiles_uploaded(
-    pres: &mut Presenter,
-    state: &mut GuiState,
-    sources: &[LibrarySource],
-    host: &dyn WallpaperHost,
-) {
-    if state.items.first().is_some_and(|it| it.thumb_image_id != 0) {
-        return;
-    }
-    let mut tile_ids = Vec::with_capacity(8);
-    for t in 0..8usize {
-        let tile = artwork::synth_library_tile(t, 480, 270);
-        let id = 10 + t as u32;
-        if pres.upload_image(id, &tile, 480, 270).is_ok() {
-            tile_ids.push(id);
+    match pres.upload_image(HERO_IMAGE_SLOT, &hero_rgba, w, h) {
+        Ok(()) => {
+            state.hero_image_id = HERO_IMAGE_SLOT;
+            state.wallpaper_luma = sample_luma_8x8(&hero_rgba, w, h);
+            state.bottom_left_luma = sample_bottom_left_luma(&hero_rgba, w, h);
         }
-    }
-
-    let mut next_custom_id = 24u32;
-    let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
-    for (idx, it) in state.items.iter_mut().enumerate() {
-        if can_decode
-            && next_custom_id < 96
-            && let Some(img_path) = sources.get(idx).and_then(|s| s.local_image.as_deref())
-            && let Ok((rgba, dw, dh)) = host.decode_scaled_rgba(img_path, 480, 270)
-            && dw > 0
-            && dh > 0
-            && pres.upload_image(next_custom_id, &rgba, dw as u32, dh as u32).is_ok()
-        {
-            it.thumb_image_id = next_custom_id;
-            it.sharp_alpha = 1.0;
-            next_custom_id += 1;
-            continue;
-        }
-        if !tile_ids.is_empty() {
-            it.thumb_image_id = tile_ids[idx % tile_ids.len()];
-            it.sharp_alpha = 1.0;
+        Err(rc) => {
+            eprintln!("rastra: initial hero upload_image failed (code {rc})");
         }
     }
 }
@@ -636,88 +1040,6 @@ fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mu
     }
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
-fn catalog_media_ext(entry: &Entry) -> &'static str {
-    let base = entry
-        .master_url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    for ext in ["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm", "mkv"] {
-        if base.ends_with(&format!(".{ext}")) {
-            return ext;
-        }
-    }
-    if entry.kind == "video" { "mp4" } else { "jpg" }
-}
-
-fn resolve_catalog_entry_to_local_path(
-    entry: &Entry,
-    host: &dyn WallpaperHost,
-    env: &AppEnv,
-) -> Result<String, String> {
-    let cache_root = PathBuf::from(env.catalog_cache_dir());
-    let mut cache = DiskCache::open(CacheConfig::default_at(&cache_root))
-        .map_err(|e| format!("cache open failed: {e}"))?;
-    let now = unix_now();
-    let obj_path = if let Some(existing) = cache.path_for(&entry.id) {
-        let _ = cache.touch(&entry.id, now);
-        existing
-    } else {
-        if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
-            return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
-        }
-        let cap = cache
-            .config()
-            .cap_for_kind(&entry.kind)
-            .map_err(|e| format!("invalid catalog kind: {e}"))?;
-        let expected = decode_sha256_hex(&entry.sha256)
-            .ok_or_else(|| "invalid catalog entry sha256".to_string())?;
-        let dest = cache_root.join("objects").join(&entry.sha256);
-        let dest_str = dest.to_string_lossy().into_owned();
-        // Stream directly to disk with OS TLS 1.3 + SHA-256 verification (0 MiB media buffered in RAM).
-        host.http_download(&entry.master_url, &dest_str, cap, 120_000, Some(&expected))
-            .map_err(|code| format!("download failed ({code})"))?;
-        let mut fetcher = HostHttpFetcher::new(host);
-        let outcome = cache
-            .put(&mut fetcher, &CachePut::from_entry(entry), now)
-            .map_err(|e| format!("cache index commit failed: {e}"))?;
-        outcome.path
-    };
-    let _ = cache.set_pinned(&entry.id, true);
-
-    let resolved_dir = cache_root.join("resolved");
-    fs::create_dir_all(&resolved_dir).map_err(|e| format!("cache resolved dir failed: {e}"))?;
-    let safe_id: String = entry
-        .id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let resolved_path = resolved_dir.join(format!("{safe_id}.{}", catalog_media_ext(entry)));
-    if !resolved_path.is_file() && fs::hard_link(&obj_path, &resolved_path).is_err() {
-        fs::copy(&obj_path, &resolved_path)
-            .map_err(|e| format!("cache link/copy failed: {e}"))?;
-    }
-    Ok(resolved_path.to_string_lossy().into_owned())
-}
-
 fn persist_gui_config(
     state: &GuiState,
     base_fx: &PersistedFxConfig,
@@ -747,71 +1069,189 @@ fn persist_gui_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_selected_over_ipc(
+fn submit_apply_async(
     state: &mut GuiState,
-    sources: &[LibrarySource],
-    idx: usize,
+    apply_worker: &ApplyWorker,
+    sources_by_id: &HashMap<AssetId, LibrarySource>,
+    v2_ctx: &Option<CatalogV2Context>,
+    item_idx_by_id: &HashMap<AssetId, usize>,
+    asset_id: AssetId,
     base_cfg: &WallpaperConfig,
     fx_touched: bool,
     socket_path: &str,
-    host: &dyn WallpaperHost,
     env: &AppEnv,
+    active_pinned_catalog_id: Option<&str>,
 ) {
-    let Some(src) = sources.get(idx) else {
+    let Some(src) = sources_by_id.get(&asset_id) else {
         return;
     };
-    state.ipc_busy = true;
-    let effective_target = if let Some(entry) = &src.catalog_entry {
-        state.status = format!("DOWNLOADING {}", state.items[idx].title);
-        match resolve_catalog_entry_to_local_path(entry, host, env) {
-            Ok(local) => local,
-            Err(e) => {
-                state.status = format!("CATALOG ERR: {e}");
-                state.ipc_busy = false;
-                return;
-            }
+    let Some(&idx) = item_idx_by_id.get(&asset_id) else {
+        return;
+    };
+    let title = state.items[idx].title.clone();
+    let source = if let Some(entry) = &src.catalog_v1 {
+        state.status = format!("DOWNLOADING {title}...");
+        ApplyTargetSource::CatalogV1(entry.clone())
+    } else if let Some(v2_ref) = &src.catalog_v2 {
+        let Some(ctx) = v2_ctx else {
+            state.status = "CATALOG V2 CONTEXT UNAVAILABLE".to_string();
+            return;
+        };
+        state.status = format!("DOWNLOADING {title}...");
+        ApplyTargetSource::CatalogV2 {
+            bucket_root: ctx.bucket_root.clone(),
+            local_v2_dir: ctx.local_v2_dir.clone(),
+            manifest: Arc::clone(&ctx.manifest),
+            entry_id: v2_ref.entry_id.clone(),
+            title: v2_ref.title.clone(),
+            source: v2_ref.source.clone(),
+            license: v2_ref.license.clone(),
+            width: v2_ref.width,
+            height: v2_ref.height,
+            luma: v2_ref.luma,
+            shard_id: v2_ref.shard_id,
+            detail_index: v2_ref.detail_index,
+        }
+    } else if let Some((id, master_url)) = &src.wallhaven_item {
+        state.status = format!("DOWNLOADING {title}...");
+        ApplyTargetSource::Wallhaven {
+            id: id.clone(),
+            master_url: master_url.clone(),
         }
     } else {
-        src.target.clone()
+        state.status = format!("APPLYING {title}...");
+        ApplyTargetSource::Local(src.target.clone())
     };
-    let fx_cfg = build_effective_fx_config(state, &base_cfg.fx, fx_touched);
-    match prepare_apply_request(
-        1,
-        &effective_target,
-        &state.target_display,
-        ui_fit_to_scale_mode(state.fit_mode),
-        clamp_fps(state.fps_limit as i32),
-        state.render_scale,
-        state.fx_speed,
-        base_cfg.volume,
-        base_cfg.muted,
-        state.pause_fullscreen,
-        state.pause_battery,
-        Some(&fx_cfg),
-        env,
-    ) {
-        Ok(req) => {
-            let exe = host.current_exe_path();
-            let resp = ipc_send_with_autospawn(socket_path, &exe, &req, host);
-            if resp.ok {
-                state.daemon_running = true;
-                state.status = format!("APPLIED {}", state.items[idx].title);
-                persist_gui_config(
-                    state,
-                    &base_cfg.fx,
-                    fx_touched,
-                    Some(&effective_target),
-                    env,
-                );
-            } else {
-                state.status = format!("APPLY ERR: {}", resp.error_code);
-            }
-        }
-        Err(e) => {
-            state.status = format!("PREPARE ERR: {}", e.code);
-        }
+
+    state.ipc_busy = true;
+    let fx = build_effective_fx_config(state, &base_cfg.fx, fx_touched);
+    apply_worker.submit(ApplyJob {
+        generation: 0,
+        title,
+        source,
+        display_id: state.target_display.clone(),
+        scale_mode: ui_fit_to_scale_mode(state.fit_mode),
+        fps_limit: clamp_fps(state.fps_limit as i32),
+        render_scale: state.render_scale,
+        shader_speed: state.fx_speed,
+        volume: base_cfg.volume,
+        muted: base_cfg.muted,
+        pause_fullscreen: state.pause_fullscreen,
+        pause_battery: state.pause_battery,
+        fx,
+        socket_path: socket_path.to_string(),
+        env: env.clone(),
+        prev_pinned_catalog_id: active_pinned_catalog_id.map(str::to_string),
+    });
+}
+
+fn replace_wallhaven_items(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    cards: Vec<VerifiedWallhavenCard>,
+) {
+    // Remove previous Wallhaven items cleanly before inserting the fresh verified batch.
+    let old_ids: Vec<AssetId> = state
+        .items
+        .iter()
+        .filter(|it| it.source == ItemSource::Wallhaven)
+        .map(|it| it.id)
+        .collect();
+    for old_id in old_ids {
+        sources_by_id.remove(&old_id);
     }
-    state.ipc_busy = false;
+    state
+        .items
+        .retain(|it| it.source != ItemSource::Wallhaven);
+
+    let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
+    for card in cards {
+        let ratio = if card.item.width > 0 && card.item.height > 0 {
+            (card.item.height as f32 / card.item.width as f32).clamp(0.58, 1.28)
+        } else {
+            0.78
+        };
+        let id = unique_asset_id(&format!("wh:{}", card.item.id), &mut used_ids);
+        let variant = state.items.len();
+        state.items.push(LibraryItem {
+            id,
+            title: card.item.title.to_ascii_uppercase(),
+            kind: ItemKind::Image,
+            source: ItemSource::Wallhaven,
+            width: card.item.width,
+            height: card.item.height,
+            tags: card.tags,
+            category: Some(card.category),
+            luma: None,
+            colors: card.colors,
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: ratio,
+        });
+        sources_by_id.insert(
+            id,
+            LibrarySource {
+                target: card.item.master_url.clone(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: Some(card.item.thumb_url),
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: Some((card.item.id, card.item.master_url)),
+                fallback_variant: variant,
+            },
+        );
+    }
+    *item_idx_by_id = rebuild_item_index_map(&state.items);
+    if state.selected_idx >= state.items.len() {
+        state.selected_idx = 0;
+        state.selected_asset_id = state.items.first().map(|it| it.id);
+    }
+    state.mark_library_dirty();
+    state.sync_layout();
+}
+
+fn wallhaven_query_signature(state: &GuiState) -> (bool, FilterTab, String, ResolutionFilter, AspectFilter, WallhavenCategory) {
+    (
+        state.wallhaven_enabled,
+        state.filter,
+        state.query.trim().to_string(),
+        state.res_filter,
+        state.aspect_filter,
+        state.wallhaven_category,
+    )
+}
+
+fn build_wallhaven_query_text(state: &GuiState) -> String {
+    let mut parts = Vec::new();
+    let trimmed = state.query.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    match state.res_filter {
+        ResolutionFilter::Fhd1080p => parts.push("1080p".to_string()),
+        ResolutionFilter::Qhd2k => parts.push("2k".to_string()),
+        ResolutionFilter::Uhd4k => parts.push("4k".to_string()),
+        ResolutionFilter::Any => {}
+    }
+    match state.aspect_filter {
+        AspectFilter::Ratio16x9 => parts.push("16:9".to_string()),
+        AspectFilter::Ratio16x10 => parts.push("16:10".to_string()),
+        AspectFilter::Ratio21x9 => parts.push("21:9".to_string()),
+        AspectFilter::Any => {}
+    }
+    parts.join(" ")
+}
+
+fn map_wh_category(cat: WallhavenCategory) -> WhCategory {
+    match cat {
+        WallhavenCategory::All => WhCategory::All,
+        WallhavenCategory::General => WhCategory::General,
+        WallhavenCategory::Anime => WhCategory::Anime,
+        WallhavenCategory::People => WhCategory::People,
+    }
 }
 
 fn handle_slider_drag(
@@ -848,7 +1288,11 @@ fn handle_slider_drag(
             state.fx_chroma = ratio;
         }
         ActiveDrag::SplitWipe => {
-            let v = detents.snap_split((px / state.viewport_w.max(1.0)).clamp(0.05, 0.95), shift, &mut haptic);
+            let v = detents.snap_split(
+                (px / state.viewport_w.max(1.0)).clamp(0.05, 0.95),
+                shift,
+                &mut haptic,
+            );
             state.split_pos = v;
             state.motion.split_pos.set_target(v, state.motion.reduced_motion);
         }
@@ -859,7 +1303,8 @@ fn handle_slider_drag(
 fn import_dropped_or_picked_path(
     path_str: &str,
     state: &mut GuiState,
-    sources: &mut Vec<LibrarySource>,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
     env: &AppEnv,
 ) {
     let p = Path::new(path_str);
@@ -909,24 +1354,49 @@ fn import_dropped_or_picked_path(
     } else {
         ItemKind::Image
     };
+    let mut id = asset_id_from_key(&final_target);
+    while sources_by_id.contains_key(&id) || item_idx_by_id.contains_key(&id) {
+        id = id.wrapping_add(1).max(1);
+    }
+    let idx = state.items.len();
     state.items.push(LibraryItem {
+        id,
         title: title.clone(),
         kind,
-        thumb_image_id: 10,
+        source: ItemSource::Local,
+        width: 0,
+        height: 0,
+        tags: Vec::new(),
+        category: None,
+        luma: None,
+        colors: Vec::new(),
+        thumb_image_id: 0,
         lqip_image_id: 0,
         sharp_alpha: 1.0,
         height_ratio: 0.86,
     });
-    sources.push(LibrarySource {
-        target: final_target,
-        local_image: if kind == ItemKind::Image {
-            Some(path_str.to_string())
-        } else {
-            None
+    sources_by_id.insert(
+        id,
+        LibrarySource {
+            target: final_target,
+            local_image: if kind == ItemKind::Image {
+                Some(path_str.to_string())
+            } else {
+                None
+            },
+            cached_object_path: None,
+            thumb_url: None,
+            catalog_v1: None,
+            catalog_v2: None,
+            wallhaven_item: None,
+            fallback_variant: idx,
         },
-        catalog_entry: None,
-    });
-    state.selected_idx = state.items.len() - 1;
+    );
+    item_idx_by_id.insert(id, idx);
+    state.selected_idx = idx;
+    state.selected_asset_id = Some(id);
+    state.mark_library_dirty();
+    state.sync_layout();
     state.status = format!("IMPORTED {title}");
 }
 
@@ -939,12 +1409,18 @@ pub fn run_gui(
     err: &mut dyn Write,
 ) -> u8 {
     if !bp_ui::has_native_presenter() {
-        let _ = writeln!(err, "BP_ERR_UNSUPPORTED: native GPU presenter not available on this target");
+        let _ = writeln!(
+            err,
+            "BP_ERR_UNSUPPORTED: native GPU presenter not available on this target"
+        );
         return 1;
     }
 
     let cfg = load_config(&env.config_path());
-    let (mut state, mut sources) = build_gui_state_and_sources(ga, &cfg, host, env);
+    let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier) =
+        build_gui_state_and_sources(ga, &cfg, host, env);
+    let mut item_idx_by_id = rebuild_item_index_map(&state.items);
+    let mut thumb_pipe = ThumbPipeline::new(PathBuf::from(env.catalog_cache_dir()));
     let mut shader_cache: HashMap<String, ShaderPayload> = HashMap::new();
     let mut preview_buf: Vec<u8> = Vec::new();
     let mut fx_touched = false;
@@ -956,13 +1432,14 @@ pub fn run_gui(
         let w_px = (w_pt as f32 * scale).round() as u32;
         let h_px = (h_pt as f32 * scale).round() as u32;
 
-        let (arena_used, arena_cap) = match init_clay(w_pt as f32, h_pt as f32) {
-            Ok(a) => a,
+        let mut ui_ctx = match UiContext::init(w_pt as f32, h_pt as f32) {
+            Ok(ctx) => ctx,
             Err(rc) => {
                 let _ = writeln!(err, "clay init failed (code {rc})");
                 return 1;
             }
         };
+        let (arena_used, arena_cap) = (ui_ctx.arena_used(), ui_ctx.arena_capacity());
         let mut pres = match Presenter::new_headless(w_px, h_px, scale) {
             Ok(p) => p,
             Err(msg) => {
@@ -971,16 +1448,45 @@ pub fn run_gui(
             }
         };
 
-        upload_initial_textures(&mut pres, &mut state, &sources, host, env, &mut shader_cache);
+        upload_initial_textures(
+            &mut pres,
+            &mut state,
+            &sources_by_id,
+            host,
+            env,
+            &mut shader_cache,
+        );
         if state.view == GuiView::Library && state.items.len() > 5 {
             state.selected_idx = 5;
+            state.selected_asset_id = Some(state.items[5].id);
         }
-        // Step motion springs cleanly for `ga.frames` frames.
-        let mut last_frame = BpUiFrameOutput::default();
-        for _ in 0..ga.frames.max(1) {
-            state.motion.step(1.0 / 60.0, state.ipc_busy);
-            let (frame, _hits) = views::build_frame(&state, 1.0 / 60.0);
-            last_frame = frame;
+        state.sync_layout();
+
+        // Pump the real async LRU thumbnail pipeline in headless Library mode (offline-deterministic).
+        if state.view == GuiView::Library {
+            let win = state.masonry.visible_window(
+                state.scroll_y,
+                state.viewport_h,
+                bp_ui::virtual_grid::DEFAULT_OVERSCAN_PX,
+            );
+            let target_count = win.cards.len();
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                let resident = thumb_pipe.sync_visible(
+                    &mut pres,
+                    &mut state,
+                    &win,
+                    &mut sources_by_id,
+                    &mut v2_ctx,
+                    &item_idx_by_id,
+                    false,
+                    true,
+                );
+                if resident >= target_count {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         let out_path = Path::new(out_png);
@@ -993,18 +1499,39 @@ pub fn run_gui(
             return 1;
         }
 
-        if let Err(rc) = pres.render_headless_png(&last_frame, w_px, h_px, scale, out_path) {
+        // Step motion springs cleanly for `ga.frames` frames; render the final lifetime-bound Frame.
+        let total_frames = ga.frames.max(1);
+        for _ in 0..total_frames.saturating_sub(1) {
+            state.motion.step(1.0 / 60.0, state.ipc_busy);
+            let (_frame, _hits, _win) = ui_ctx.build_frame_with_window(&state, 1.0 / 60.0);
+        }
+        state.motion.step(1.0 / 60.0, state.ipc_busy);
+        let render_res = {
+            let (frame, _hits, _win) = ui_ctx.build_frame_with_window(&state, 1.0 / 60.0);
+            pres.render_headless_png(&frame, w_px, h_px, scale, out_path)
+        };
+        if let Err(rc) = render_res {
             let _ = writeln!(err, "headless GUI render failed (code {rc})");
             host.preview_release();
             return 1;
         }
         let gpu_bytes = pres.gpu_bytes();
+        let thumb_used = thumb_pipe.gpu_used_bytes();
+        let thumb_budget = thumb_pipe.gpu_budget_bytes();
         host.preview_release();
         let file_bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
         let _ = writeln!(
             out,
-            "Rendered GUI ({:?}, {:?}, {}x{}@{}x, {} frames) -> {} ({file_bytes} bytes, clay={arena_used}/{arena_cap} B, gpu={gpu_bytes} B)",
-            state.view, state.theme_id, w_pt, h_pt, scale, ga.frames, out_png
+            "Rendered GUI ({:?}, {:?}, {}x{}@{}x, {} frames, catalog={} items={}) -> {} ({file_bytes} bytes, clay={arena_used}/{arena_cap} B, gpu={gpu_bytes} B, thumb_lru={thumb_used}/{thumb_budget} B)",
+            state.view,
+            state.theme_id,
+            w_pt,
+            h_pt,
+            scale,
+            ga.frames,
+            catalog_tier,
+            state.items.len(),
+            out_png
         );
         return 0;
     }
@@ -1012,10 +1539,13 @@ pub fn run_gui(
     // Live interactive window mode (`rastra` / `rastra gui`).
     let w_pt = ga.width.max(1120);
     let h_pt = ga.height.max(680);
-    if let Err(rc) = init_clay(w_pt as f32, h_pt as f32) {
-        let _ = writeln!(err, "clay init failed (code {rc})");
-        return 1;
-    }
+    let mut ui_ctx = match UiContext::init(w_pt as f32, h_pt as f32) {
+        Ok(ctx) => ctx,
+        Err(rc) => {
+            let _ = writeln!(err, "clay init failed (code {rc})");
+            return 1;
+        }
+    };
     let mut pres = match Presenter::new_window(w_pt, h_pt, "Rastra") {
         Ok(p) => p,
         Err(msg) => {
@@ -1027,19 +1557,36 @@ pub fn run_gui(
     state.viewport_w = ww.max(640) as f32;
     state.viewport_h = wh.max(420) as f32;
     state.ui_scale = ws.clamp(1.0, 3.0);
+    state.sync_layout();
 
-    upload_initial_textures(&mut pres, &mut state, &sources, host, env, &mut shader_cache);
+    upload_initial_textures(
+        &mut pres,
+        &mut state,
+        &sources_by_id,
+        host,
+        env,
+        &mut shader_cache,
+    );
     sync_daemon_telemetry(&ga.socket_path, host, &mut state);
+
+    let apply_worker = ApplyWorker::spawn();
+    let mut wh_worker = WallhavenWorker::spawn(resolve_wallhaven_api_key(&cfg, env));
+    let mut last_wh_sig = wallhaven_query_signature(&state);
+    let mut active_pinned_catalog_id: Option<String> = None;
 
     let mut detents = DetentTracker::default();
     let mut events = [BpUiEvent::default(); 64];
     let mut last_hits: Vec<HitRegion> = Vec::new();
+    let mut last_window = VisibleWindow::default();
+    let mut last_cursor: Option<(f32, f32)> = None;
+    let mut scroll_hover_dirty = false;
     let mut active_slider_rect: (f32, f32) = (0.0, 1.0);
     let mut preview_slot = 0u32;
     let start_t = Instant::now();
     let mut last_tick = start_t;
     let mut last_preview_tick = start_t - Duration::from_secs(1);
     let mut last_ipc_poll = start_t;
+    let mut exit_code: u8 = 0;
 
     while !state.quit_requested {
         let now = Instant::now();
@@ -1057,29 +1604,46 @@ pub fn run_gui(
                     state.viewport_w = rw.max(640) as f32;
                     state.viewport_h = rh.max(420) as f32;
                     state.ui_scale = rs.clamp(1.0, 3.0);
+                    state.sync_layout();
                 }
                 BP_EV_DROP_ENTER => state.set_drag_over(true),
                 BP_EV_DROP_LEAVE => state.set_drag_over(false),
                 BP_EV_DROP_FILES => {
                     state.set_drag_over(false);
                     while let Some(dropped) = pres.take_dropped_path() {
-                        import_dropped_or_picked_path(&dropped, &mut state, &mut sources, env);
+                        import_dropped_or_picked_path(
+                            &dropped,
+                            &mut state,
+                            &mut sources_by_id,
+                            &mut item_idx_by_id,
+                            env,
+                        );
                     }
                 }
                 BP_EV_SCROLL => {
-                    state.scroll_y = (state.scroll_y - ev.dy * 24.0).max(0.0);
+                    let raw = (state.scroll_y - ev.dy * 24.0).max(0.0);
+                    state.scroll_y = if state.view == GuiView::Library {
+                        raw.min(state.masonry.max_scroll_y())
+                    } else {
+                        raw
+                    };
+                    if last_cursor.is_some() {
+                        scroll_hover_dirty = true;
+                    }
                 }
                 BP_EV_KEY_DOWN => match ev.key_code {
                     BP_KEY_ESCAPE => state.handle_escape(),
                     BP_KEY_UP => {
                         state.selected_idx = state.selected_idx.saturating_sub(1);
+                        state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                     }
                     BP_KEY_DOWN if state.selected_idx + 1 < state.items.len() => {
                         state.selected_idx += 1;
+                        state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                     }
                     BP_KEY_BACKSP => {
                         if state.search_open {
-                            state.query.pop();
+                            state.pop_query_char();
                         } else if state.import_open {
                             state.import_path.pop();
                         }
@@ -1087,20 +1651,31 @@ pub fn run_gui(
                     BP_KEY_ENTER => {
                         if state.import_open && !state.import_path.trim().is_empty() {
                             let path_in = state.import_path.trim().to_string();
-                            import_dropped_or_picked_path(&path_in, &mut state, &mut sources, env);
+                            import_dropped_or_picked_path(
+                                &path_in,
+                                &mut state,
+                                &mut sources_by_id,
+                                &mut item_idx_by_id,
+                                env,
+                            );
                             state.import_open = false;
                             state.import_path.clear();
-                        } else {
-                            let sel = state.selected_idx;
-                            apply_selected_over_ipc(
+                        } else if let Some(aid) = state
+                            .selected_asset_id
+                            .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
+                        {
+                            submit_apply_async(
                                 &mut state,
-                                &sources,
-                                sel,
+                                &apply_worker,
+                                &sources_by_id,
+                                &v2_ctx,
+                                &item_idx_by_id,
+                                aid,
                                 &cfg,
                                 fx_touched,
                                 &ga.socket_path,
-                                host,
                                 env,
+                                active_pinned_catalog_id.as_deref(),
                             );
                         }
                     }
@@ -1112,14 +1687,15 @@ pub fn run_gui(
                         && !(0xF700..=0xF8FF).contains(&ev.utf8_char)
                     {
                         if state.search_open {
-                            state.query.push(ch);
+                            state.push_query_char(ch);
                         } else if state.import_open {
                             state.import_path.push(ch);
                         }
                     }
                 }
                 BP_EV_MOUSE_MOVE => {
-                    unsafe { bp_ui_clay_set_pointer(px, py, state.active_drag != ActiveDrag::None) };
+                    last_cursor = Some((px, py));
+                    ui_ctx.set_pointer(px, py, state.active_drag != ActiveDrag::None);
                     if state.active_drag != ActiveDrag::None {
                         if state.active_drag != ActiveDrag::Speed {
                             fx_touched = true;
@@ -1134,22 +1710,16 @@ pub fn run_gui(
                             host,
                         );
                     } else {
-                        state.hovered_idx = last_hits
-                            .iter()
-                            .rev()
-                            .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
-                            .and_then(|h| match h.action {
-                                HitAction::SelectItem(i) | HitAction::ApplyItem(i) | HitAction::OpenItemStudio(i) => Some(i),
-                                _ => None,
-                            });
+                        let hovered = hover_asset_from_hits(&last_hits, px, py, &state.items);
+                        state.set_hovered_asset(hovered);
                     }
                 }
                 BP_EV_MOUSE_UP => {
-                    unsafe { bp_ui_clay_set_pointer(px, py, false) };
+                    ui_ctx.set_pointer(px, py, false);
                     state.active_drag = ActiveDrag::None;
                 }
                 BP_EV_MOUSE_DOWN => {
-                    unsafe { bp_ui_clay_set_pointer(px, py, true) };
+                    ui_ctx.set_pointer(px, py, true);
                     let hit = last_hits
                         .iter()
                         .rev()
@@ -1159,7 +1729,7 @@ pub fn run_gui(
                         match h.action {
                             HitAction::TabLibrary => {
                                 state.set_view(GuiView::Library);
-                                ensure_library_tiles_uploaded(&mut pres, &mut state, &sources, host);
+                                state.sync_layout();
                             }
                             HitAction::TabStudio => state.set_view(GuiView::Studio),
                             HitAction::TabDisplays => state.set_view(GuiView::Displays),
@@ -1191,41 +1761,79 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::Apply => {
-                                let sel = state.selected_idx;
-                                apply_selected_over_ipc(
-                                    &mut state,
-                                    &sources,
-                                    sel,
-                                    &cfg,
-                                    fx_touched,
-                                    &ga.socket_path,
-                                    host,
-                                    env,
-                                );
-                            }
-                            HitAction::SelectItem(i) => {
-                                if i < state.items.len() {
-                                    state.selected_idx = i;
-                                }
-                            }
-                            HitAction::ApplyItem(i) => {
-                                if i < state.items.len() {
-                                    state.selected_idx = i;
-                                    apply_selected_over_ipc(
+                                if let Some(aid) = state
+                                    .selected_asset_id
+                                    .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
+                                {
+                                    submit_apply_async(
                                         &mut state,
-                                        &sources,
-                                        i,
+                                        &apply_worker,
+                                        &sources_by_id,
+                                        &v2_ctx,
+                                        &item_idx_by_id,
+                                        aid,
                                         &cfg,
                                         fx_touched,
                                         &ga.socket_path,
-                                        host,
                                         env,
+                                        active_pinned_catalog_id.as_deref(),
+                                    );
+                                }
+                            }
+                            HitAction::SelectAsset(aid) => {
+                                state.select_asset(aid);
+                            }
+                            HitAction::ApplyAsset(aid) => {
+                                if state.select_asset(aid).is_some() {
+                                    submit_apply_async(
+                                        &mut state,
+                                        &apply_worker,
+                                        &sources_by_id,
+                                        &v2_ctx,
+                                        &item_idx_by_id,
+                                        aid,
+                                        &cfg,
+                                        fx_touched,
+                                        &ga.socket_path,
+                                        env,
+                                        active_pinned_catalog_id.as_deref(),
+                                    );
+                                }
+                            }
+                            HitAction::OpenAssetStudio(aid) => {
+                                if state.select_asset(aid).is_some() {
+                                    state.set_view(GuiView::Studio);
+                                }
+                            }
+                            HitAction::SelectItem(i) => {
+                                if let Some(it) = state.items.get(i) {
+                                    state.selected_idx = i;
+                                    state.selected_asset_id = Some(it.id);
+                                }
+                            }
+                            HitAction::ApplyItem(i) => {
+                                if let Some(aid) = state.items.get(i).map(|it| it.id) {
+                                    state.selected_idx = i;
+                                    state.selected_asset_id = Some(aid);
+                                    submit_apply_async(
+                                        &mut state,
+                                        &apply_worker,
+                                        &sources_by_id,
+                                        &v2_ctx,
+                                        &item_idx_by_id,
+                                        aid,
+                                        &cfg,
+                                        fx_touched,
+                                        &ga.socket_path,
+                                        env,
+                                        active_pinned_catalog_id.as_deref(),
                                     );
                                 }
                             }
                             HitAction::OpenItemStudio(i) => {
-                                if i < state.items.len() {
+                                if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
+                                    state.selected_asset_id = Some(it.id);
                                     state.set_view(GuiView::Studio);
                                 }
                             }
@@ -1269,64 +1877,133 @@ pub fn run_gui(
                                 fx_touched = true;
                                 state.active_drag = ActiveDrag::Scale;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragDensity => {
                                 fx_touched = true;
                                 state.active_drag = ActiveDrag::Density;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragSpeed => {
                                 state.active_drag = ActiveDrag::Speed;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragGrain => {
                                 fx_touched = true;
                                 state.active_drag = ActiveDrag::Grain;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragCrt => {
                                 fx_touched = true;
                                 state.active_drag = ActiveDrag::Crt;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragChroma => {
                                 fx_touched = true;
                                 state.active_drag = ActiveDrag::Chroma;
                                 active_slider_rect = (h.x, h.w);
-                                handle_slider_drag(&mut state, &mut detents, h.x, h.w, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
                             }
                             HitAction::DragSplitWipe => {
                                 fx_touched = true;
                                 let vw = state.viewport_w;
                                 state.active_drag = ActiveDrag::SplitWipe;
                                 active_slider_rect = (0.0, vw);
-                                handle_slider_drag(&mut state, &mut detents, 0.0, vw, px, shift, host);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, 0.0, vw, px, shift, host,
+                                );
                             }
                             HitAction::SetFilter(fi) => {
-                                state.filter = match fi {
-                                    1 => FilterTab::Shaders,
-                                    2 => FilterTab::Video,
-                                    3 => FilterTab::Images,
-                                    4 => FilterTab::Scenes,
+                                state.set_filter(match fi {
+                                    1 => FilterTab::Curated,
+                                    2 => FilterTab::Wallhaven,
+                                    3 => FilterTab::Shaders,
                                     _ => FilterTab::All,
-                                };
+                                });
+                            }
+                            HitAction::ToggleFilters => {
+                                state.filters_open = !state.filters_open;
+                            }
+                            HitAction::SetResolutionFilter(ri) => {
+                                state.set_resolution_filter(match ri {
+                                    1 => ResolutionFilter::Fhd1080p,
+                                    2 => ResolutionFilter::Qhd2k,
+                                    3 => ResolutionFilter::Uhd4k,
+                                    _ => ResolutionFilter::Any,
+                                });
+                            }
+                            HitAction::SetAspectFilter(ai) => {
+                                state.set_aspect_filter(match ai {
+                                    1 => AspectFilter::Ratio16x9,
+                                    2 => AspectFilter::Ratio16x10,
+                                    3 => AspectFilter::Ratio21x9,
+                                    _ => AspectFilter::Any,
+                                });
+                            }
+                            HitAction::SetKindFilter(ki) => {
+                                state.set_kind_filter(match ki {
+                                    1 => KindFilter::Images,
+                                    2 => KindFilter::Video,
+                                    3 => KindFilter::Scenes,
+                                    _ => KindFilter::All,
+                                });
+                            }
+                            HitAction::SetWallhavenEnabled(on) => {
+                                state.set_wallhaven_enabled(on);
+                            }
+                            HitAction::SetWallhavenCategory(ci) => {
+                                state.set_wallhaven_category(match ci {
+                                    1 => WallhavenCategory::General,
+                                    2 => WallhavenCategory::Anime,
+                                    3 => WallhavenCategory::People,
+                                    _ => WallhavenCategory::All,
+                                });
+                            }
+                            HitAction::EnableWallhaven => {
+                                state.set_wallhaven_enabled(true);
+                            }
+                            HitAction::ResetFilters => {
+                                state.reset_filters();
                             }
                             HitAction::ToggleSearch | HitAction::FocusSearch => {
                                 state.search_open = !state.search_open;
+                                if state.search_open {
+                                    state.import_open = false;
+                                }
                             }
                             HitAction::ToggleImport | HitAction::FocusImport => {
                                 if let Ok(picked) = host.open_file_dialog(
                                     Some("Import Wallpaper or Shader"),
                                     Some("png,jpg,jpeg,mp4,mov,webm,wgsl,fs,glsl,hex,gpl,pkg"),
                                 ) {
-                                    import_dropped_or_picked_path(&picked, &mut state, &mut sources, env);
+                                    import_dropped_or_picked_path(
+                                        &picked,
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &mut item_idx_by_id,
+                                        env,
+                                    );
                                 } else {
                                     state.import_open = !state.import_open;
+                                    if state.import_open {
+                                        state.search_open = false;
+                                    }
                                 }
                             }
                             HitAction::SelectMonitor(idx) => {
@@ -1374,20 +2051,79 @@ pub fn run_gui(
             }
         }
 
-        // Zero-disk-I/O GPU shader preview update (60 fps target, 0 B/s SSD writes) when in Studio view.
+        // Poll non-blocking background apply/download worker (`P1-08`).
+        if let Some(outcome) = apply_worker.poll_latest() {
+            state.ipc_busy = false;
+            state.status = outcome.status;
+            active_pinned_catalog_id = outcome.pinned_catalog_id;
+            if outcome.ok {
+                state.daemon_running = true;
+                persist_gui_config(
+                    &state,
+                    &cfg.fx,
+                    fx_touched,
+                    outcome.applied_target.as_deref(),
+                    env,
+                );
+            }
+        }
+
+        // Schedule / cancel debounced live Wallhaven search on query, filter, or tab change.
+        let cur_wh_sig = wallhaven_query_signature(&state);
+        if cur_wh_sig != last_wh_sig {
+            last_wh_sig = cur_wh_sig;
+            let want_wallhaven = state.wallhaven_enabled
+                && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
+                && (state.filter == FilterTab::Wallhaven || !state.query.trim().is_empty());
+            if want_wallhaven {
+                let q_text = build_wallhaven_query_text(&state);
+                let cat = map_wh_category(state.wallhaven_category);
+                wh_worker.schedule(&q_text, cat);
+                state.wallhaven_searching = true;
+            } else {
+                wh_worker.cancel();
+                state.wallhaven_searching = false;
+                if !state.wallhaven_enabled {
+                    replace_wallhaven_items(
+                        &mut state,
+                        &mut sources_by_id,
+                        &mut item_idx_by_id,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+
+        // Non-blocking drain of verified Wallhaven results.
+        if let Some(update) = wh_worker.drain_latest() {
+            state.wallhaven_searching = !update.done;
+            state.status = update.status;
+            replace_wallhaven_items(
+                &mut state,
+                &mut sources_by_id,
+                &mut item_idx_by_id,
+                update.items,
+            );
+        }
+
+        // Studio GPU shader preview: Zero-Readback Metal slot 1 on macOS, RGBA ring fallback on Win11.
         if state.view == GuiView::Studio
             && !state.daemon_paused
             && now.duration_since(last_preview_tick) >= Duration::from_millis(33)
         {
             last_preview_tick = now;
-            if let Some(sid) = sources
-                .get(state.selected_idx)
-                .and_then(|s| match_builtin_shader_id(&s.target))
+            if let Some(aid) = state
+                .selected_asset_id
+                .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
+                && let Some(sid) = sources_by_id
+                    .get(&aid)
+                    .and_then(|s| match_builtin_shader_id(&s.target))
             {
                 let pw = 640u32;
                 let ph = 360u32;
                 let t = start_t.elapsed().as_secs_f32();
-                if render_gpu_shader_hero_cached(
+                if let Some((luma, bl_luma)) = render_studio_shader_hero(
+                    &mut pres,
                     sid,
                     state.fx_speed,
                     pw,
@@ -1399,11 +2135,35 @@ pub fn run_gui(
                     &mut shader_cache,
                     &mut preview_buf,
                 ) {
-                    let _ = pres.upload_image(1, &preview_buf, pw, ph);
-                    state.hero_image_id = 1;
-                    state.wallpaper_luma = sample_luma_8x8(&preview_buf, pw, ph);
-                    state.bottom_left_luma = sample_bottom_left_luma(&preview_buf, pw, ph);
+                    state.hero_image_id = HERO_IMAGE_SLOT;
+                    state.wallpaper_luma = luma;
+                    state.bottom_left_luma = bl_luma;
                     preview_slot = (preview_slot + 1) % bp_host::BP_PREVIEW_SLOTS;
+                }
+            }
+        }
+
+        // Non-blocking async LRU thumbnail worker sync & 160ms optical fade-in in Library view.
+        let mut fade_active = false;
+        if state.view == GuiView::Library {
+            let _ = thumb_pipe.sync_visible(
+                &mut pres,
+                &mut state,
+                &last_window,
+                &mut sources_by_id,
+                &mut v2_ctx,
+                &item_idx_by_id,
+                true,
+                false,
+            );
+            let fade_step = dt / OPTICAL_FADE_LQIP_SEC;
+            for card in &last_window.cards {
+                if let Some(it) = state.items.get_mut(card.item_idx)
+                    && it.thumb_image_id > 0
+                    && it.sharp_alpha < 0.999
+                {
+                    it.sharp_alpha = (it.sharp_alpha + fade_step).min(1.0);
+                    fade_active = true;
                 }
             }
         }
@@ -1413,14 +2173,29 @@ pub fn run_gui(
             sync_daemon_telemetry(&ga.socket_path, host, &mut state);
         }
 
+        if state.view == GuiView::Library {
+            let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
+        }
         let motion_active = state.motion.step(dt, state.ipc_busy);
-        let (frame, hits) = views::build_frame(&state, dt);
-        last_hits = hits;
-        if let Err(rc) = pres.present(&frame, state.ui_scale) {
+        let present_res = {
+            let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, dt);
+            last_hits = hits;
+            last_window = window;
+            pres.present(&frame, state.ui_scale)
+        };
+        if scroll_hover_dirty {
+            scroll_hover_dirty = false;
+            if let Some((cx, cy)) = last_cursor {
+                let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
+                state.set_hovered_asset(hovered);
+            }
+        }
+        if let Err(rc) = present_res {
             let _ = writeln!(err, "GUI present failed (code {rc})");
+            exit_code = 1;
             break;
         }
-        let sleep_ms = if motion_active || state.active_drag != ActiveDrag::None {
+        let sleep_ms = if motion_active || fade_active || state.active_drag != ActiveDrag::None {
             8
         } else if state.view == GuiView::Studio && !state.daemon_paused {
             16
@@ -1431,10 +2206,127 @@ pub fn run_gui(
     }
 
     host.preview_release();
-    0
+    exit_code
 }
 
-#[allow(dead_code)]
-fn _keep_json_cap_used() -> u64 {
-    MAX_JSON_FILE_BYTES
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_catalog::index::index_v2::{ShardRef, V2_SCHEMA};
+
+    #[test]
+    fn gui_sync_visible_never_fetches_details_over_network_on_ui_thread() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_gui_sync_no_net_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bucket_root = root.join("v2_meta");
+        let manifest = Arc::new(V2Manifest {
+            schema: V2_SCHEMA.into(),
+            revision: 1,
+            generated_at: "2026-12-26T00:00:00Z".into(),
+            entry_count: 1,
+            index_lz4_sha256: "0".repeat(64),
+            index_lz4_bytes: 64,
+            index_raw_bytes: 128,
+            details_shards: vec![ShardRef {
+                shard: 0,
+                file: "details-00.lz4".into(),
+                sha256: "c".repeat(64),
+                lz4_bytes: 128,
+                raw_bytes: 256,
+                entry_count: 1,
+            }],
+            signature: None,
+        });
+        let mut v2_ctx = Some(CatalogV2Context {
+            manifest: Arc::clone(&manifest),
+            local_v2_dir: None,
+            bucket_root: bucket_root.clone(),
+            shard_cache: HashMap::new(),
+        });
+        let aid: AssetId = 9001;
+        let mut src = LibrarySource {
+            target: String::new(),
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: None,
+            catalog_v1: None,
+            catalog_v2: Some(V2SourceRef {
+                entry_id: "v2-missing-shard".into(),
+                title: "Missing Shard".into(),
+                source: "NASA".into(),
+                license: "US-PD".into(),
+                width: 3840,
+                height: 2160,
+                luma: 0.4,
+                shard_id: 0,
+                detail_index: 0,
+            }),
+            wallhaven_item: None,
+            fallback_variant: 0,
+        };
+
+        // 1. UI-thread job prep with allow_network=true must NOT perform any HTTP fetch;
+        //    instead it leaves `thumb_url` unresolved locally and delegates via `v2_detail`.
+        let job = prepare_visible_thumb_job(aid, 7, &mut src, &mut v2_ctx, true);
+        assert!(src.thumb_url.is_none(), "UI thread must not block to fetch remote details");
+        assert!(v2_ctx.as_ref().unwrap().shard_cache.is_empty());
+        let delegated = job.v2_detail.expect("missing shard must be handed off to ThumbWorker");
+        assert_eq!(delegated.shard_id, 0);
+        assert_eq!(delegated.detail_index, 0);
+        assert!(job.allow_network);
+
+        // 2. When allow_network=false, no network handoff is attached either.
+        let offline_job = prepare_visible_thumb_job(aid, 8, &mut src, &mut v2_ctx, false);
+        assert!(offline_job.v2_detail.is_none());
+        assert!(!offline_job.allow_network);
+
+        // 3. Full `ThumbPipeline::sync_visible` smoke test on native presenter: completes immediately
+        //    without touching any network host (sync_visible does not even accept a WallpaperHost).
+        if bp_ui::has_native_presenter()
+            && let Ok(mut pres) = Presenter::new_headless(128, 128, 1.0)
+        {
+            let mut pipe = ThumbPipeline::new(root.join("cache"));
+            let mut state = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+            state.items = vec![LibraryItem {
+                id: aid,
+                title: "Missing Shard".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                width: 3840,
+                height: 2160,
+                tags: vec!["space".into()],
+                category: None,
+                luma: Some(0.4),
+                colors: vec![0x334455],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 0.0,
+                height_ratio: 0.5625,
+            }];
+            state.sync_layout();
+            let win = state.masonry.visible_window(0.0, 760.0, 0.0);
+            let idx_map = rebuild_item_index_map(&state.items);
+            let mut sources = HashMap::new();
+            sources.insert(aid, src);
+            let t0 = Instant::now();
+            let resident = pipe.sync_visible(
+                &mut pres,
+                &mut state,
+                &win,
+                &mut sources,
+                &mut v2_ctx,
+                &idx_map,
+                false,
+                true,
+            );
+            assert_eq!(resident, 0);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+            assert!(v2_ctx.as_ref().unwrap().shard_cache.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

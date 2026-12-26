@@ -246,8 +246,10 @@ pub struct GuiMotion {
     pub detents: DetentTracker,
     /// Hover preview throttle timer (`>= 1.0s` before switching live hover preview).
     pub hover_item: Option<usize>,
+    pub hover_asset: Option<u64>,
     pub hover_elapsed_sec: f32,
     pub hover_preview_active: Option<usize>,
+    pub hover_preview_asset: Option<u64>,
 }
 
 impl GuiMotion {
@@ -262,8 +264,10 @@ impl GuiMotion {
             theme_fade: ThemeCrossfade::new(initial_palette),
             detents: DetentTracker::default(),
             hover_item: None,
+            hover_asset: None,
             hover_elapsed_sec: 0.0,
             hover_preview_active: None,
+            hover_preview_asset: None,
         }
     }
 
@@ -290,6 +294,28 @@ impl GuiMotion {
             if self.hover_elapsed_sec >= 1.0 && self.hover_preview_active != Some(idx) {
                 self.hover_preview_active = Some(idx);
                 return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Update hover state by stable `AssetId` for `1.0s` throttled Library live preview.
+    pub fn tick_hover_asset(&mut self, hovered: Option<u64>, dt_sec: f32) -> Option<u64> {
+        if hovered != self.hover_asset {
+            self.hover_asset = hovered;
+            self.hover_elapsed_sec = 0.0;
+            if hovered.is_none() {
+                self.hover_preview_asset = None;
+            }
+            return None;
+        }
+        if let Some(id) = hovered {
+            if dt_sec.is_finite() && dt_sec > 0.0 {
+                self.hover_elapsed_sec += dt_sec;
+            }
+            if self.hover_elapsed_sec >= 1.0 && self.hover_preview_asset != Some(id) {
+                self.hover_preview_asset = Some(id);
+                return Some(id);
             }
         }
         None

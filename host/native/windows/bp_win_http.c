@@ -1,60 +1,13 @@
 #include "bp_win_internal.h"
+#include "bp_win_http_policy.h"
 #include <bcrypt.h>
 #include <winhttp.h>
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <sddl.h>
 #include <wchar.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct sockaddr_in sockaddr_in;
-typedef struct sockaddr_in6 sockaddr_in6;
-typedef IN6_ADDR BpIn6Addr;
-
-static bool bp_http_private4(const uint8_t *ip) {
-    return ip[0] == 0 || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224 ||
-        (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) ||
-        (ip[0] == 169 && ip[1] == 254) || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
-        (ip[0] == 192 && (ip[1] == 168 || ip[1] == 0)) ||
-        (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19));
-}
-
-static bool bp_http_safe_host(const wchar_t *host) {
-    if (!_wcsicmp(host, L"localhost") || !_wcsicmp(host, L"localhost.localdomain")) return false;
-    WSADATA wsa;
-    bool wsa_ok = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    if (!wsa_ok) return false;
-    ADDRINFOW hints = {0}, *addresses = NULL;
-    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    if (GetAddrInfoW(host, NULL, &hints, &addresses)) { WSACleanup(); return false; }
-    bool safe = true;
-    for (ADDRINFOW *item = addresses; item; item = item->ai_next) {
-        if (item->ai_family == AF_INET) {
-            const uint8_t *b = (const uint8_t *)&((const sockaddr_in *)item->ai_addr)->sin_addr;
-            if (bp_http_private4(b)) { safe = false; break; }
-        } else if (item->ai_family == AF_INET6) {
-            const BpIn6Addr *ip = &((const sockaddr_in6 *)item->ai_addr)->sin6_addr;
-            static const uint8_t zero[16] = {0}, loop[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-            const uint8_t *b = ip->s6_bytes;
-            if (!memcmp(b, zero, 16) || !memcmp(b, loop, 16) || (b[0] & 0xfe) == 0xfc ||
-                (b[0] == 0xfe && (b[1] & 0x80) == 0x80) || b[0] == 0xff) {
-                safe = false; break;
-            }
-            if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
-                b[8] == 0 && b[9] == 0 && ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0)) &&
-                bp_http_private4(b + 12)) { safe = false; break; }
-            if ((b[0] == 0x20 && b[1] == 0x02 && bp_http_private4(b + 2)) ||
-                (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
-                 b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 &&
-                 bp_http_private4(b + 12))) { safe = false; break; }
-        }
-    }
-    FreeAddrInfoW(addresses);
-    WSACleanup();
-    return safe;
-}
 
 static BpErr bp_http_map(DWORD err) {
     if (err == ERROR_WINHTTP_TIMEOUT) return BP_ERR_TIMEOUT;
@@ -72,12 +25,57 @@ static BpErr bp_http_write(HANDLE file, const uint8_t *data, size_t len) {
     return BP_OK;
 }
 
-BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max_bytes,
-    uint32_t timeout_ms, const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded) {
-    if (out_downloaded) *out_downloaded = 0;
-    if (out_sha256) ZeroMemory(out_sha256, 32);
-    if (!url || !dest_path || !*dest_path || !out_sha256 || !max_bytes ||
-        max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES || _strnicmp(url, "https://", 8u)) return BP_ERR_INVALID_ARG;
+static bool bp_http_host_pinned(const wchar_t *host) {
+    char utf8[256];
+    if (!WideCharToMultiByte(CP_UTF8, 0, host, -1, utf8, sizeof(utf8), NULL, NULL)) return false;
+    return bp_http_api_key_pinned("https", utf8);
+}
+
+static bool bp_http_add_headers(HINTERNET request, const BpHttpHeader *headers, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        wchar_t *name = bp_win_utf8_to_wide(headers[i].name);
+        wchar_t *value = bp_win_utf8_to_wide(headers[i].value);
+        if (!name || !value) {
+            if (name) SecureZeroMemory(name, (wcslen(name) + 1u) * sizeof(wchar_t));
+            if (value) SecureZeroMemory(value, (wcslen(value) + 1u) * sizeof(wchar_t));
+            free(name); free(value); return false;
+        }
+        size_t name_len = wcslen(name), value_len = wcslen(value);
+        size_t capacity = name_len + value_len + 5u;
+        wchar_t *line = (wchar_t *)malloc(capacity * sizeof(wchar_t));
+        if (!line) {
+            SecureZeroMemory(name, (name_len + 1u) * sizeof(wchar_t));
+            SecureZeroMemory(value, (value_len + 1u) * sizeof(wchar_t));
+            free(name); free(value); return false;
+        }
+        memcpy(line, name, name_len * sizeof(wchar_t));
+        line[name_len] = L':'; line[name_len + 1u] = L' ';
+        memcpy(line + name_len + 2u, value, value_len * sizeof(wchar_t));
+        line[name_len + value_len + 2u] = L'\r';
+        line[name_len + value_len + 3u] = L'\n';
+        line[name_len + value_len + 4u] = 0;
+        BOOL ok = WinHttpAddRequestHeaders(request, line, (DWORD)-1,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        SecureZeroMemory(line, capacity * sizeof(wchar_t));
+        SecureZeroMemory(name, (name_len + 1u) * sizeof(wchar_t));
+        SecureZeroMemory(value, (value_len + 1u) * sizeof(wchar_t));
+        free(line); free(name); free(value);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_t max_bytes,
+    uint32_t timeout_ms, const char *expected_sha256, const BpHttpHeader *headers,
+    uint32_t header_count, BpHttpResult *out_result) {
+    if (out_result) ZeroMemory(out_result, sizeof(*out_result));
+    if (!out_result) return BP_ERR_INVALID_ARG;
+    out_result->err_code = BP_ERR_INVALID_ARG;
+    uint8_t expected[32];
+    bool has_expected = expected_sha256 != NULL;
+    if (has_expected && !bp_http_sha256_hex(expected_sha256, expected)) return BP_ERR_INVALID_ARG;
+    if (!url || !dest_path || !*dest_path || !max_bytes || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES ||
+        _strnicmp(url, "https://", 8u) || !bp_http_headers_valid(headers, header_count)) return BP_ERR_INVALID_ARG;
     wchar_t *wide_url = bp_win_utf8_to_wide(url);
     URL_COMPONENTS parts = {0}; parts.dwStructSize = sizeof(parts);
     parts.dwHostNameLength = (DWORD)-1; parts.dwUrlPathLength = (DWORD)-1; parts.dwExtraInfoLength = (DWORD)-1;
@@ -93,12 +91,13 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     if (parts.dwExtraInfoLength) wmemcpy(path + parts.dwUrlPathLength, parts.lpszExtraInfo, parts.dwExtraInfoLength);
     if (!path[0]) path[0] = L'/';
     free(wide_url);
-    if (!bp_http_safe_host(host)) return BP_ERR_INVALID_ARG;
+    if ((bp_http_has_api_key(headers, header_count) && !bp_http_host_pinned(host)) ||
+        !bp_win_http_safe_host(host)) return BP_ERR_INVALID_ARG;
     wchar_t *dest = bp_win_utf8_to_wide(dest_path);
     if (!dest) return BP_ERR_INVALID_ARG;
     size_t dest_len = wcslen(dest);
     wchar_t *temp = (wchar_t *)malloc((dest_len + 80u) * sizeof(wchar_t));
-    if (!temp) { free(dest); return BP_ERR_INTERNAL; }
+    if (!temp) { free(dest); out_result->err_code = BP_ERR_INTERNAL; return BP_ERR_INTERNAL; }
     swprintf_s(temp, dest_len + 80u, L"%s.%lu.%llu.tmp", dest, GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     HANDLE token = NULL; DWORD token_bytes = 0; TOKEN_USER *user = NULL; LPWSTR sid = NULL;
     wchar_t sddl[320]; PSECURITY_DESCRIPTOR sd = NULL;
@@ -115,13 +114,39 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
     HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
     if (sd) LocalFree(sd);
-    if (file == INVALID_HANDLE_VALUE) { free(temp); free(dest); return bp_http_map(GetLastError()); }
+    if (file == INVALID_HANDLE_VALUE) {
+        BpErr open_error = bp_http_map(GetLastError());
+        out_result->err_code = open_error;
+        free(temp); free(dest); return open_error;
+    }
     BpErr err = BP_ERR_IO;
-    HINTERNET session = WinHttpOpen(L"Rastra/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET session = WinHttpOpen(L"Rastra/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    HINTERNET connect = session ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
+    DWORD last_err = session ? 0 : GetLastError();
+    bool session_ok = session != NULL;
+    if (session_ok) {
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#else
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#endif
+        bool tls_ok = WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols)) != FALSE;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+        if (!tls_ok && GetLastError() == ERROR_INVALID_PARAMETER) {
+            DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            tls_ok = WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12)) != FALSE;
+        }
+#endif
+        session_ok = tls_ok &&
+            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) != FALSE;
+        if (!session_ok) last_err = GetLastError();
+    }
+    HINTERNET connect = session_ok ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
+    if (session_ok && !connect) last_err = GetLastError();
     HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH | WINHTTP_DISABLE_COOKIES) : NULL;
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH) : NULL;
+    if (connect && !request) last_err = GetLastError();
     BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL; PUCHAR object = NULL;
     DWORD object_len = 0, written = 0;
     bool crypto = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0;
@@ -129,20 +154,18 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     if (crypto) object = (PUCHAR)malloc(object_len);
     if (crypto) crypto = object && BCryptCreateHash(alg, &hash, object, object_len, NULL, 0, 0) >= 0;
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
+    if (timeout > INT_MAX) timeout = INT_MAX;
     bool opts_ok = false;
-    if (session && request) {
+    if (session_ok && request) {
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
-#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#else
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#endif
+        DWORD disable_cookies = WINHTTP_DISABLE_COOKIES;
         opts_ok = WinHttpSetTimeouts(request, timeout, timeout, timeout, timeout) &&
-            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
+            WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable_cookies, sizeof(disable_cookies)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
-        (void)WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+        if (opts_ok) opts_ok = bp_http_add_headers(request, headers, header_count);
+        if (!opts_ok) last_err = GetLastError();
     }
     DWORD status = 0, status_len = sizeof(status);
     uint8_t digest[32] = {0};
@@ -150,15 +173,19 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
     bool sent = opts_ok && WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
     bool received = sent && WinHttpReceiveResponse(request, NULL);
     bool queried = received && WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        NULL, &status, &status_len, (LPVOID)WINHTTP_NO_HEADER_INDEX);
-    if (!queried) err = bp_http_map(GetLastError());
-    else if (status >= 300 && status < 400) err = BP_ERR_UNSUPPORTED;
-    else if (status == 404) err = BP_ERR_NOT_FOUND;
-    else if (status == 401 || status == 403) err = BP_ERR_PERMISSION;
-    else if (status != 200) err = BP_ERR_IO;
-    else if (!crypto) err = BP_ERR_IO;
-    else {
-        err = BP_OK;
+        NULL, &status, &status_len, WINHTTP_NO_HEADER_INDEX);
+    if (queried) {
+        out_result->http_status = (uint16_t)status;
+        wchar_t retry[64] = {0}; DWORD retry_len = sizeof(retry);
+        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, L"Retry-After", retry, &retry_len, WINHTTP_NO_HEADER_INDEX)) {
+            char utf8[64] = {0};
+            if (WideCharToMultiByte(CP_UTF8, 0, retry, -1, utf8, sizeof(utf8), NULL, NULL))
+                out_result->retry_after_sec = bp_http_parse_retry_after(utf8);
+        }
+        err = bp_http_status_error(out_result->http_status);
+    } else err = bp_http_map(opts_ok ? GetLastError() : last_err);
+    if (queried && err == BP_OK && !crypto) err = BP_ERR_IO;
+    if (queried && err == BP_OK) {
         DWORD length = 0, length_len = sizeof(length);
         bool has_length = WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
             NULL, &length, &length_len, WINHTTP_NO_HEADER_INDEX) != FALSE;
@@ -175,16 +202,50 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
         }
         if (err == BP_OK && has_length && total != (uint64_t)length) err = BP_ERR_IO;
         if (err == BP_OK && BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) err = BP_ERR_IO;
-        if (err == BP_OK && expected_sha256 && memcmp(expected_sha256, digest, 32) != 0) err = BP_ERR_INTEGRITY;
-        if (err == BP_OK && out_downloaded) *out_downloaded = total;
-        if (err == BP_OK) memcpy(out_sha256, digest, 32);
+        if (err == BP_OK && has_expected && memcmp(expected, digest, 32) != 0) err = BP_ERR_INTEGRITY;
     }
     if (hash) BCryptDestroyHash(hash); if (alg) BCryptCloseAlgorithmProvider(alg, 0); free(object);
     if (request) WinHttpCloseHandle(request); if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
-    if (!CloseHandle(file)) err = BP_ERR_IO;
+    if (!CloseHandle(file) && err == BP_OK) err = BP_ERR_IO;
     if (err == BP_OK && !MoveFileExW(temp, dest, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) err = bp_http_map(GetLastError());
-    if (err != BP_OK) DeleteFileW(temp);
+    if (err == BP_OK) {
+        static const char hex[] = "0123456789abcdef";
+        for (uint32_t i = 0; i < 32u; i++) {
+            out_result->sha256_hex[i * 2u] = hex[digest[i] >> 4];
+            out_result->sha256_hex[i * 2u + 1u] = hex[digest[i] & 15u];
+        }
+        out_result->bytes_written = total;
+        out_result->err_code = BP_OK;
+    } else {
+        out_result->err_code = err;
+        DeleteFileW(temp);
+    }
     free(temp); free(dest);
+    return err;
+}
+
+BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max_bytes,
+    uint32_t timeout_ms, const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded) {
+    if (out_downloaded) *out_downloaded = 0;
+    if (out_sha256) ZeroMemory(out_sha256, 32);
+    if (!out_sha256) return BP_ERR_INVALID_ARG;
+    static const char hex[] = "0123456789abcdef";
+    char expected[65];
+    if (expected_sha256) {
+        for (uint32_t i = 0; i < 32u; i++) {
+            expected[i * 2u] = hex[expected_sha256[i] >> 4];
+            expected[i * 2u + 1u] = hex[expected_sha256[i] & 15u];
+        }
+        expected[64] = 0;
+    }
+    BpHttpResult result = {0};
+    BpErr err = bp_host_http_download_ex(url, dest_path, max_bytes, timeout_ms,
+        expected_sha256 ? expected : NULL, NULL, 0, &result);
+    uint8_t digest[32];
+    if (err == BP_OK && bp_http_sha256_hex(result.sha256_hex, digest)) {
+        memcpy(out_sha256, digest, 32u);
+        if (out_downloaded) *out_downloaded = result.bytes_written;
+    } else if (err == BP_OK) err = BP_ERR_INTERNAL;
     return err;
 }
