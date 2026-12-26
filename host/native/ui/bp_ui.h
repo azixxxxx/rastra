@@ -374,6 +374,7 @@ void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_
 bool bp_ui_clay_pointer_over(uint32_t id_hash);
 uint32_t bp_ui_clay_hash_id(const char *id, uint32_t len, uint32_t index);
 void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out);
+void bp_ui_clay_abort_frame(void);
 
 // -----------------------------------------------------------------------------
 // Native GPU Presenter (bp_ui_metal.m on macOS, bp_ui_d3d11.c on Windows 11)

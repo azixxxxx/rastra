@@ -134,11 +134,12 @@ mod integration_tests {
     }
 
     #[test]
-    fn builtin_shader_items_returns_28_entries() {
+    fn builtin_shader_items_returns_100_entries() {
         let items = builtin_shader_items();
-        assert_eq!(items.len(), 28);
+        assert_eq!(items.len(), 100);
         assert_eq!(items[0].id, "shader:aurora");
-        assert!(items.iter().any(|it| it.id == "shader:smoked_slate_aurora"));
+        assert!(items.iter().any(|it| it.id == "shader:blueprint_iso_grid"));
+        assert!(shader::resolve_shader_id("smoked_slate_aurora").is_some());
         assert!(items.iter().all(|it| it.is_builtin && it.wallpaper_type == project::WallpaperType::Shader));
     }
 }

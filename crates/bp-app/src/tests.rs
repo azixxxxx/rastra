@@ -321,12 +321,12 @@ fn prepare_apply_request_for_windows_emits_hlsl() {
 }
 
 #[test]
-fn next_cycles_across_28_shaders_and_wraps() {
+fn next_cycles_across_100_shaders_and_wraps() {
     let cfg = WallpaperConfig::default();
     let cands = collect_next_candidates(&cfg, true);
-    assert_eq!(cands.len(), 28);
+    assert_eq!(cands.len(), 100);
     assert_eq!(pick_next_target("shader:aurora", &cands), Some(cands[1].clone()));
-    assert_eq!(pick_next_target(&cands[27], &cands), Some(cands[0].clone()));
+    assert_eq!(pick_next_target(&cands[99], &cands), Some(cands[0].clone()));
     assert_eq!(pick_next_target("unknown", &cands), Some(cands[0].clone()));
 }
 
