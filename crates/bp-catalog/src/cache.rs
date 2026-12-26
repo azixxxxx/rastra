@@ -23,6 +23,15 @@ pub const MAX_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 pub const CACHE_SCHEMA: &str = "rastra.cache.v1";
 const MAX_CACHE_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
+#[path = "v2_cache.rs"]
+pub mod buckets;
+
+pub use buckets::{
+    BoundedBucket, BucketGc, BucketItem, ManifestBucket, SearchResponseBucket, TagProofBucket,
+    ThumbnailBucket, ThumbnailOutcome, SEARCH_RESPONSE_TTL_SECS, TAG_PROOF_TTL_SECS,
+    THUMBNAIL_MAX_BYTES,
+};
+
 /// Cache configuration.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
