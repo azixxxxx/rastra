@@ -142,21 +142,29 @@ fn trans_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let c_from = textureSample(from_tex, trans_samp, uv);
     let c_to = textureSample(to_tex, trans_samp, uv);
+    if (p <= 0.0) {
+        return c_from;
+    }
+    if (p >= 1.0) {
+        return c_to;
+    }
 
     var mask = p;
     if (kind == 0) {
-        // Morning-Dew radial organic dissolve.
+        // Morning-Dew radial organic dissolve (normalized to [0, 1], atan2(0,0)-safe).
         let aspect = res.x / res.y;
         let dv = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
         let r = length(dv) / max(length(vec2<f32>(aspect * 0.5, 0.5)), 0.001);
-        let ang = atan2(dv.y, dv.x);
+        let ang = select(atan2(dv.y, dv.x), 0.0, dot(dv, dv) < 1e-12);
         let organic = 0.055 * sin(ang * 5.0 + trans.seed) + 0.03 * cos(ang * 9.0 - trans.seed * 0.7);
+        let norm_r = clamp((r + organic + 0.085) / 1.17, 0.0, 1.0);
         let edge = p * (1.0 + soft * 2.2) - soft;
-        mask = 1.0 - smoothstep(edge - soft, edge + soft, r + organic);
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, norm_r);
     } else if (kind == 1) {
-        // Directional architectural soft wipe.
+        // Directional architectural soft wipe (normalized over full aspect diagonal).
         let dir = vec2<f32>(cos(trans.angle), sin(trans.angle));
-        let proj = dot(uv - vec2<f32>(0.5, 0.5), dir) + 0.5;
+        let span = max(abs(dir.x) + abs(dir.y), 1e-4);
+        let proj = clamp(dot(uv - vec2<f32>(0.5, 0.5), dir) / span + 0.5, 0.0, 1.0);
         let edge = p * (1.0 + soft * 2.0) - soft;
         mask = 1.0 - smoothstep(edge - soft, edge + soft, proj);
     } else {

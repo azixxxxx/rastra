@@ -39,8 +39,8 @@ static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString *
     if (req[@"packed_fx"] && req[@"packed_fx"] != [NSNull null]) {
         BOOL ok = YES;
         NSData *dec = bp_mac_decode_u8_array(req[@"packed_fx"], &ok);
-        if (!ok || (dec.length != 0 && dec.length != 64)) return BP_ERR_INVALID_ARG;
-        if (dec.length == 64) packed = dec;
+        if (!ok || (dec.length != 0 && dec.length != 64 && dec.length != 256)) return BP_ERR_INVALID_ARG;
+        if (dec.length == 64 || dec.length == 256) packed = dec;
     }
     id fx = req[@"fx"];
     if (fx && fx != [NSNull null] && ![fx isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;

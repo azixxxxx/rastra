@@ -78,6 +78,7 @@ fn core_fx_to_ui_mode(m: CoreFxMode) -> FxMode {
         CoreFxMode::Halftone | CoreFxMode::HalftoneCmyk => FxMode::Halftone,
         CoreFxMode::BayerDither | CoreFxMode::BlueNoiseDither => FxMode::Dither,
         CoreFxMode::RetroQuantize | CoreFxMode::PixelArt => FxMode::Quantize,
+        _ => FxMode::Clean,
     }
 }
 
