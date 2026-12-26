@@ -11,8 +11,10 @@
 #include <string.h>
 #include <unistd.h>
 #include "bp_ui.h"
+#include "../bp_host.h"
 #include "bp_ui_assets.h"
 #include "bp_ui_metal_shaders.h"
+#include "bp_ui_metal_preview.h"
 #define BpUiPresenter BpUiMetalPresenter
 
 typedef struct { float rect[4],ink[4],ink2[4],params[4],kind,flags,pad0,pad1; } BpDraw;
@@ -43,7 +45,7 @@ static void bp_flush(id<MTLRenderCommandEncoder> enc,id<MTLBuffer> db,uint32_t *
     dispatch_semaphore_t inflight;
     NSMutableDictionary *images,*fonts,*glyphs; NSMutableArray *events,*drops;
     NSWindow *window; CAMetalLayer *layer; uint32_t width,height,atlasX,atlasY,atlasRowH;
-    float scale; uint64_t bytes; BOOL headless;
+    float scale; uint64_t bytes; BOOL headless; void *preview;
 }
 - (BpUiErr)ensure:(uint32_t)w h:(uint32_t)h;
 - (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n text:(const char *)text len:(uint32_t)tl scale:(float)sc drawable:(id<CAMetalDrawable>)drawable;
@@ -158,7 +160,7 @@ static double bp_advance(CTFontRef f,uint32_t cp) {
         if (c->kind==BP_UI_CMD_IMAGE) {
             bp_flush(enc,db,&batchStart,dn);
             ds[dn]=(BpDraw){{x,y,w,h},{c->color.r,c->color.g,c->color.b,c->color.a},{c->color2.r,c->color2.g,c->color2.b,c->color2.a},{c->p0,c->p1,c->p2,c->p3},c->kind,c->flags,0,0};
-            uint32_t imgIdx=dn++; id<MTLTexture> img=images[@(c->image_id)];
+            uint32_t imgIdx=dn++; id<MTLTexture> img=c->image_id==1?(bp_ui_metal_preview_texture(self->preview)?:images[@(c->image_id)]):images[@(c->image_id)];
             if (!(c->flags&BP_UI_FLAG_IMAGE_BLUR) && !img) fprintf(stderr,"rastra UI: missing image_id=%u\n",c->image_id);
             [enc setFragmentTexture:img?:blurA atIndex:2]; bp_flush(enc,db,&batchStart,imgIdx+1); continue;
         }
@@ -235,6 +237,7 @@ done:
 
 static BpUiPresenter *bp_create(uint32_t w,uint32_t h,float sc,BOOL headless) {
     BpUiPresenter *p=[BpUiPresenter new]; if (!p) return nil; MTLTextureDescriptor *td=nil; NSError *error=nil; MTLRenderPipelineDescriptor *pd=nil; MTLSamplerDescriptor *sd=nil;
+    p->preview=bp_ui_metal_preview_create(); if(!p->preview)return nil;
     p->device=MTLCreateSystemDefaultDevice(); if (!p->device) { fprintf(stderr,"rastra UI: MTLCreateSystemDefaultDevice returned nil\n"); goto fail; }
     p->inflight = dispatch_semaphore_create(2);
     p->queue=[p->device newCommandQueue];
@@ -254,7 +257,7 @@ static BpUiPresenter *bp_create(uint32_t w,uint32_t h,float sc,BOOL headless) {
     p->images=[NSMutableDictionary dictionary]; p->fonts=[NSMutableDictionary dictionary]; p->glyphs=[NSMutableDictionary dictionary]; p->events=[NSMutableArray array]; p->drops=[NSMutableArray array];
     p->width=w; p->height=h; p->scale=sc>0?sc:1; p->headless=headless;
     if ([p ensure:w h:h]!=BP_UI_OK) goto fail; return p;
-fail: return nil;
+fail: bp_ui_metal_preview_destroy(p->preview); p->preview=NULL; return nil;
 }
 #undef BpUiPresenter
 BpUiPresenter *bp_ui_presenter_create_headless(uint32_t w,uint32_t h,float sc) { @autoreleasepool { return (__bridge_retained BpUiPresenter *)bp_create(w,h,sc,YES); } }
@@ -273,9 +276,10 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t w,uint32_t h,const char *t
         [p->window registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; [p->window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES]; [p recalcBytes]; return (__bridge_retained BpUiPresenter *)p; }
 }
-void bp_ui_presenter_destroy(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge_transfer BpUiMetalPresenter *)opaque; if (!p) return; if (p->window) { p->window.delegate=nil; [p->window unregisterDraggedTypes]; [p->window orderOut:nil]; } p->window=nil; p->layer=nil; p->images=nil; p->fonts=nil; p->glyphs=nil; p->events=nil; p->drops=nil; p->target=nil; p->blurA=nil; p->blurB=nil; p->noise=nil; p->atlas=nil; p->pso=nil; p->blurPso=nil; p->library=nil; p->queue=nil; p->device=nil; }
+void bp_ui_presenter_destroy(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge_transfer BpUiMetalPresenter *)opaque; if(!p)return; bp_ui_metal_preview_destroy(p->preview); p->preview=NULL; if (p->window) { p->window.delegate=nil; [p->window unregisterDraggedTypes]; [p->window orderOut:nil]; } p->window=nil; p->layer=nil; p->images=nil; p->fonts=nil; p->glyphs=nil; p->events=nil; p->drops=nil; p->target=nil; p->blurA=nil; p->blurB=nil; p->noise=nil; p->atlas=nil; p->pso=nil; p->blurPso=nil; p->library=nil; p->queue=nil; p->device=nil; }
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque,uint32_t image_id,const uint8_t *rgba,uint32_t w,uint32_t h) {
     BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p||!rgba||!image_id||image_id>BP_UI_MAX_IMAGES||!w||!h||w>16384||h>16384||(uint64_t)w*h>16777216) return BP_UI_ERR_INVALID_ARG;
+    if(image_id==1)bp_ui_metal_preview_clear(p->preview);
     id<MTLTexture> t=p->images[@(image_id)];
     if (!t || t.width!=w || t.height!=h) {
         MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; d.usage=MTLTextureUsageShaderRead; d.storageMode=MTLStorageModeShared; t=[p->device newTextureWithDescriptor:d]; if (!t) return BP_UI_ERR_OOM;
@@ -283,7 +287,7 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque,uint32_t image_id,con
     }
     [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rgba bytesPerRow:w*4u]; return BP_UI_OK;
 }
-void bp_ui_presenter_free_image(BpUiPresenter *opaque,uint32_t image_id) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p) return; [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
+void bp_ui_presenter_free_image(BpUiPresenter *opaque,uint32_t image_id) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!p) return; if(image_id==1)bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
 void bp_ui_presenter_measure_text(BpUiPresenter *opaque,const char *s,uint32_t len,uint16_t fid,float fs,float ls,float *ow,float *oh) {
     BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if (!ow||!oh) return; float total=0,ht=fs*1.25f; if (!p||!s) { *ow=*oh=0; return; }
     for (uint32_t off=0;off<len;) { uint32_t pos=off; uint32_t cp=bp_ui_utf8_decode(s,len,&pos); off=pos; CTFontRef f=bp_font(p,fid,fs,p->scale); if(f)total+=(float)bp_advance(f,cp)/p->scale+ls; }
@@ -326,6 +330,14 @@ uint32_t bp_ui_presenter_poll_events(BpUiPresenter *opaque,BpUiEvent *out,uint32
 }
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *opaque,char *out,uint32_t cap) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!out||!cap)return 0; NSString *s=p->drops.firstObject; if(!s)return 0; size_t n=MIN(cap-1,strlen(s.UTF8String)); memcpy(out,s.UTF8String,n); out[n]=0; [p->drops removeObjectAtIndex:0]; return (uint32_t)n; }
 void bp_ui_presenter_window_size(BpUiPresenter *opaque,uint32_t *w,uint32_t *h,float *s) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(!p||!p->window)return; NSSize z=p->window.contentView.bounds.size; if(w)*w=(uint32_t)z.width; if(h)*h=(uint32_t)z.height; if(s)*s=p->window.backingScaleFactor; }
-uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; return p?p->bytes:0; }
+uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *opaque) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; return p?p->bytes+bp_ui_metal_preview_bytes(p->preview):0; }
+BpUiErr bp_ui_presenter_render_preview(BpUiPresenter *opaque,const char *src,size_t sl,const uint8_t *params,size_t pl,uint32_t w,uint32_t h,float time,float *luma) {
+    BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque;
+    if(!p||!src||!sl||sl>BP_HOST_MAX_SHADER_BYTES||(pl&&!params)||pl>BP_HOST_MAX_PARAMS_BYTES||!w||!h||w>BP_HOST_MAX_PREVIEW_DIM||h>BP_HOST_MAX_PREVIEW_DIM||(uint64_t)w*h*4u>BP_HOST_MAX_ALLOC_BYTES||!isfinite(time))return BP_UI_ERR_INVALID_ARG;
+    if(!p->device||!p->queue||!p->preview)return BP_UI_ERR_UNSUPPORTED;
+    BpUiErr err=bp_ui_metal_preview_render(p->preview,p->device,p->queue,src,sl,params,pl,w,h,time,luma);
+    if(err==BP_UI_OK)[p->images removeObjectForKey:@(1)];else bp_ui_metal_preview_clear(p->preview);
+    [p recalcBytes];return err;
+}
 bool bp_ui_presenter_prefers_reduced_motion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 void bp_ui_presenter_set_title(BpUiPresenter *opaque,const char *title) { BpUiMetalPresenter *p=(__bridge BpUiMetalPresenter *)opaque; if(p&&p->window)p->window.title=[NSString stringWithUTF8String:title?:""]?:@"Rastra"; }

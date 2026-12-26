@@ -6,9 +6,22 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     println!("cargo:rerun-if-env-changed=BP_UI_NO_NATIVE_PRESENTER");
-    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui.h").display());
-    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_assets.h").display());
-    println!("cargo:rerun-if-changed={}", ui_dir.join("bp_ui_clay.c").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        ui_dir.join("bp_ui.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        ui_dir.join("../bp_host.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        ui_dir.join("bp_ui_assets.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        ui_dir.join("bp_ui_clay.c").display()
+    );
     println!("cargo:rerun-if-changed={}", ui_dir.join("clay.h").display());
 
     let no_presenter = std::env::var("BP_UI_NO_NATIVE_PRESENTER").is_ok();
@@ -30,11 +43,24 @@ fn main() {
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_metal_shaders.h").display()
         );
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_metal_preview.m").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            ui_dir.join("bp_ui_metal_preview.h").display()
+        );
         if !no_presenter {
-            assert!(metal_m.exists(), "missing required macOS presenter: {}", metal_m.display());
+            assert!(
+                metal_m.exists(),
+                "missing required macOS presenter: {}",
+                metal_m.display()
+            );
             let mut mbuild = cc::Build::new();
             mbuild.include(&ui_dir);
             mbuild.file(&metal_m);
+            mbuild.file(ui_dir.join("bp_ui_metal_preview.m"));
             mbuild.flag("-fobjc-arc");
             mbuild.flag("-Wall");
             mbuild.flag("-Wextra");
@@ -67,7 +93,11 @@ fn main() {
             ui_dir.join("bp_ui_dwrite_c.h").display()
         );
         if !no_presenter {
-            assert!(d3d_c.exists(), "missing required Windows presenter: {}", d3d_c.display());
+            assert!(
+                d3d_c.exists(),
+                "missing required Windows presenter: {}",
+                d3d_c.display()
+            );
             build.file(&d3d_c);
             build.define("UNICODE", None);
             build.define("_UNICODE", None);
