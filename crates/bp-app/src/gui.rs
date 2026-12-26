@@ -2,6 +2,7 @@
 //! `bp-importers`, and `bp-host` ABI v3.1 (`ADR-0006`, `ADR-0008`, `ADR-0009`, `docs/DESIGN.md`).
 
 mod apply_worker;
+mod studio_preview;
 mod thumb_cache;
 mod thumb_worker;
 mod wallhaven_worker;
@@ -23,25 +24,26 @@ use bp_core::config::{PersistedFxConfig, ScaleMode, WallpaperConfig, load_config
 use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalette};
 use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
-use bp_core::shader::{
-    ShaderPayload, builtin_shader_metas, compile_library_shader_for_os, pack_shader_params,
-    shader_source_for_os,
-};
-use bp_host::{BP_CAP_IPC_NATIVE, BP_CAP_PREVIEW_RGBA, WallpaperHost, has_cap};
+use bp_core::shader::builtin_shader_metas;
+use bp_host::{BP_CAP_IPC_NATIVE, WallpaperHost, has_cap};
 use bp_ui::clay::{HitAction, HitRegion};
 use bp_ui::ffi::*;
 use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
     ALL_FX_PALETTES, ActiveDrag, AspectFilter, FilterTab, FitMode, FxMode, FxPalette, GuiState,
     GuiView, ItemKind, ItemSource, KindFilter, LibraryItem, MonitorSpec, ResolutionFilter,
-    WallhavenCategory,
+    StudioFxId, WallhavenCategory,
 };
-use bp_ui::theme::{ALL_THEMES, ThemeId, sample_bottom_left_luma, sample_luma_8x8};
+use bp_ui::theme::{ALL_THEMES, ThemeId};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
-use bp_ui::{DetentTracker, Presenter, UiContext, artwork};
+use bp_ui::{DetentTracker, Presenter, UiContext};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
-use thumb_cache::{GpuThumbLru, HERO_IMAGE_SLOT};
+use studio_preview::{
+    ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, core_mode_to_studio_fx_id,
+    legacy_ui_mode_to_studio_fx_id, shader_thumb_path, studio_fx_id_to_core_mode,
+};
+use thumb_cache::GpuThumbLru;
 use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
 use wallhaven_worker::{VerifiedWallhavenCard, WallhavenWorker};
 
@@ -106,7 +108,20 @@ pub(crate) fn build_effective_fx_config(
     if !fx_touched {
         return cfg;
     }
-    if core_fx_to_ui_mode(cfg.mode) != s.fx_mode {
+    let sel_fx = s.fx_state.selected_fx;
+    let is_legacy_fx = matches!(
+        sel_fx,
+        StudioFxId::Clean
+            | StudioFxId::Ascii
+            | StudioFxId::Halftone
+            | StudioFxId::BayerDither
+            | StudioFxId::Quantize
+    );
+    if !is_legacy_fx
+        && let Some(core_mode) = studio_fx_id_to_core_mode(sel_fx)
+    {
+        cfg.mode = core_mode;
+    } else if core_fx_to_ui_mode(cfg.mode) != s.fx_mode {
         cfg.mode = match s.fx_mode {
             FxMode::Clean => CoreFxMode::None,
             FxMode::Ascii => CoreFxMode::Ascii,
@@ -186,15 +201,15 @@ struct CatalogV2Context {
     shard_cache: HashMap<u16, Arc<V2Details>>,
 }
 
-struct LibrarySource {
-    target: String,
-    local_image: Option<String>,
-    cached_object_path: Option<PathBuf>,
+pub(crate) struct LibrarySource {
+    pub(crate) target: String,
+    pub(crate) local_image: Option<String>,
+    pub(crate) cached_object_path: Option<PathBuf>,
     thumb_url: Option<String>,
     catalog_v1: Option<Entry>,
     catalog_v2: Option<V2SourceRef>,
     wallhaven_item: Option<(String, String)>,
-    fallback_variant: usize,
+    pub(crate) fallback_variant: usize,
 }
 
 /// Read-only snapshot of `<cache_root>/index.json` mapping `key -> verified object path`.
@@ -440,6 +455,26 @@ impl ThumbPipeline {
         resident
     }
 
+    fn invalidate_asset(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        aid: AssetId,
+        item_idx_by_id: &HashMap<AssetId, usize>,
+        generation: u64,
+    ) {
+        if let Some(slot) = self.lru.remove(aid) {
+            pres.free_image(slot);
+        }
+        self.worker.forget_asset(generation, aid);
+        if let Some(&idx) = item_idx_by_id.get(&aid)
+            && let Some(it) = state.items.get_mut(idx)
+        {
+            it.thumb_image_id = 0;
+            it.sharp_alpha = 0.0;
+        }
+    }
+
     fn gpu_used_bytes(&self) -> u64 {
         self.lru.used_bytes()
     }
@@ -477,6 +512,8 @@ fn build_gui_state_and_sources(
     // Sync FX & playback parameters from persisted WallpaperConfig.
     let core_fx = FxConfig::from(&cfg.fx);
     state.fx_mode = core_fx_to_ui_mode(core_fx.mode);
+    state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
+    state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
     state.fx_palette = match core_fx.palette {
         CoreFxPalette::OneBit => FxPalette::OneBit,
         CoreFxPalette::GameBoy => FxPalette::GameBoy,
@@ -552,9 +589,16 @@ fn build_gui_state_and_sources(
     let mut used_ids: HashSet<AssetId> = HashSet::new();
     let ratios = [0.76f32, 1.04, 0.68, 1.12, 0.88, 0.96, 0.82, 1.08];
 
+    let cache_root_dir = PathBuf::from(env.catalog_cache_dir());
     for (idx, meta) in builtin_shader_metas().iter().enumerate() {
         let target = format!("shader:{}", meta.id);
         let id = unique_asset_id(&target, &mut used_ids);
+        let baked_thumb = shader_thumb_path(&cache_root_dir, meta.id);
+        let local_image = if baked_thumb.is_file() {
+            Some(baked_thumb.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         items.push(LibraryItem {
             id,
             title: meta.name.to_ascii_uppercase(),
@@ -575,7 +619,7 @@ fn build_gui_state_and_sources(
             id,
             LibrarySource {
                 target,
-                local_image: None,
+                local_image,
                 cached_object_path: None,
                 thumb_url: None,
                 catalog_v1: None,
@@ -857,136 +901,6 @@ fn build_gui_state_and_sources(
     }
 
     (state, sources, v2_ctx, tier_name)
-}
-
-/// Render a compiled Studio shader into slot `1`, preferring Zero-Readback macOS Metal Preview
-/// (`Presenter::render_preview`) with automatic RGBA fallback on Windows/other platforms.
-#[allow(clippy::too_many_arguments)]
-fn render_studio_shader_hero(
-    pres: &mut Presenter,
-    shader_id: &str,
-    speed: f32,
-    w: u32,
-    h: u32,
-    time_sec: f32,
-    slot: u32,
-    host: &dyn WallpaperHost,
-    env: &AppEnv,
-    shader_cache: &mut HashMap<String, ShaderPayload>,
-    buf: &mut Vec<u8>,
-) -> Option<(f32, f32)> {
-    if !shader_cache.contains_key(shader_id) {
-        let Ok(payload) = compile_library_shader_for_os(shader_id, env.os_shader_tag(), 1.0) else {
-            return None;
-        };
-        shader_cache.insert(shader_id.to_string(), payload);
-    }
-    let payload = shader_cache.get(shader_id)?;
-    let src = shader_source_for_os(env.os_shader_tag(), payload);
-    let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
-
-    // 1. macOS Zero-Readback GPU preview directly into presenter slot 1 (ADR-0009 §5).
-    if let Ok(luma) = pres.render_preview(src, &params, w, h, time_sec) {
-        return Some((luma, luma));
-    }
-
-    // 2. Fallback RGBA preview ring (Windows D3D11 / non-Metal hosts).
-    if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
-        return None;
-    }
-    let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-    if buf.len() != needed {
-        buf.resize(needed, 0);
-    }
-    if host
-        .render_preview_rgba(src, &params, w as i32, h as i32, time_sec, slot, buf)
-        .is_err()
-    {
-        return None;
-    }
-    match pres.upload_image(HERO_IMAGE_SLOT, buf, w, h) {
-        Ok(()) => Some((sample_luma_8x8(buf, w, h), sample_bottom_left_luma(buf, w, h))),
-        Err(rc) => {
-            eprintln!("rastra: Studio preview upload_image failed (code {rc})");
-            None
-        }
-    }
-}
-
-fn upload_initial_textures(
-    pres: &mut Presenter,
-    state: &mut GuiState,
-    sources_by_id: &HashMap<AssetId, LibrarySource>,
-    host: &dyn WallpaperHost,
-    env: &AppEnv,
-    shader_cache: &mut HashMap<String, ShaderPayload>,
-) {
-    let w = state.viewport_w as u32;
-    let h = state.viewport_h as u32;
-
-    let sel_id = state
-        .selected_asset_id
-        .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
-    let hero_shader = match state.view {
-        GuiView::Displays => "blueprint_flow",
-        GuiView::Studio => match state.theme_id {
-            ThemeId::LimestoneBraun => "limestone_silk_wave",
-            ThemeId::BlueprintFog => "blueprint_flow",
-            ThemeId::CeladonSage => "celadon_dew",
-            ThemeId::MorningMist => "alpine_mist",
-            ThemeId::TwilightSlate => sel_id
-                .and_then(|id| sources_by_id.get(&id))
-                .and_then(|s| match_builtin_shader_id(&s.target))
-                .unwrap_or("monolith_shaft"),
-        },
-        GuiView::Library => "celadon_dew",
-    };
-
-    // Slot 1 is permanently reserved for the Studio hero canvas (never part of LRU thumbnail pool).
-    let mut preview_buf = Vec::new();
-    if state.view == GuiView::Studio
-        && let Some((luma, bl_luma)) = render_studio_shader_hero(
-            pres,
-            hero_shader,
-            state.fx_speed,
-            w,
-            h,
-            2.0,
-            0,
-            host,
-            env,
-            shader_cache,
-            &mut preview_buf,
-        )
-    {
-        state.hero_image_id = HERO_IMAGE_SLOT;
-        state.wallpaper_luma = luma;
-        state.bottom_left_luma = bl_luma;
-        return;
-    }
-
-    let hero_rgba = if state.view == GuiView::Studio {
-        match state.theme_id {
-            ThemeId::LimestoneBraun => artwork::synth_limestone_silk(w, h),
-            ThemeId::BlueprintFog => artwork::synth_blueprint_wave(w, h),
-            _ => artwork::synth_twilight_concrete(w, h),
-        }
-    } else if state.view == GuiView::Displays {
-        artwork::synth_blueprint_wave(w, h)
-    } else {
-        artwork::synth_twilight_concrete(w, h)
-    };
-
-    match pres.upload_image(HERO_IMAGE_SLOT, &hero_rgba, w, h) {
-        Ok(()) => {
-            state.hero_image_id = HERO_IMAGE_SLOT;
-            state.wallpaper_luma = sample_luma_8x8(&hero_rgba, w, h);
-            state.bottom_left_luma = sample_bottom_left_luma(&hero_rgba, w, h);
-        }
-        Err(rc) => {
-            eprintln!("rastra: initial hero upload_image failed (code {rc})");
-        }
-    }
 }
 
 fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mut GuiState) {
@@ -1420,10 +1334,10 @@ pub fn run_gui(
     let cfg = load_config(&env.config_path());
     let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier) =
         build_gui_state_and_sources(ga, &cfg, host, env);
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
     let mut item_idx_by_id = rebuild_item_index_map(&state.items);
-    let mut thumb_pipe = ThumbPipeline::new(PathBuf::from(env.catalog_cache_dir()));
-    let mut shader_cache: HashMap<String, ShaderPayload> = HashMap::new();
-    let mut preview_buf: Vec<u8> = Vec::new();
+    let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
+    let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
     let mut fx_touched = false;
 
     if let Some(out_png) = &ga.headless_out {
@@ -1449,13 +1363,14 @@ pub fn run_gui(
             }
         };
 
-        upload_initial_textures(
+        preview_engine.upload_initial_hero(
             &mut pres,
             &mut state,
             &sources_by_id,
+            &cfg.fx,
+            fx_touched,
             host,
             env,
-            &mut shader_cache,
         );
         if state.view == GuiView::Library && state.items.len() > 5 {
             state.selected_idx = 5;
@@ -1470,6 +1385,21 @@ pub fn run_gui(
                 state.viewport_h,
                 bp_ui::virtual_grid::DEFAULT_OVERSCAN_PX,
             );
+            // Bake real GPU shader thumbnails for visible built-in shaders within a bounded budget.
+            let bake_deadline = Instant::now() + Duration::from_millis(1800);
+            for card in &win.cards {
+                if Instant::now() >= bake_deadline {
+                    break;
+                }
+                if let Some(src) = sources_by_id.get_mut(&card.asset_id)
+                    && src.local_image.is_none()
+                    && let Some(sid) = match_builtin_shader_id(&src.target)
+                    && let Some(p) =
+                        bake_shader_thumb_file(&cache_root, sid, host, env.os_shader_tag())
+                {
+                    src.local_image = Some(p.to_string_lossy().into_owned());
+                }
+            }
             let target_count = win.cards.len();
             let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
@@ -1560,18 +1490,20 @@ pub fn run_gui(
     state.ui_scale = ws.clamp(1.0, 3.0);
     state.sync_layout();
 
-    upload_initial_textures(
+    preview_engine.upload_initial_hero(
         &mut pres,
         &mut state,
         &sources_by_id,
+        &cfg.fx,
+        fx_touched,
         host,
         env,
-        &mut shader_cache,
     );
     sync_daemon_telemetry(&ga.socket_path, host, &mut state);
 
     let apply_worker = ApplyWorker::spawn();
     let mut wh_worker = WallhavenWorker::spawn(resolve_wallhaven_api_key(&cfg, env));
+    let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
     let mut last_wh_sig = wallhaven_query_signature(&state);
     let mut active_pinned_catalog_id: Option<String> = None;
 
@@ -1582,7 +1514,8 @@ pub fn run_gui(
     let mut last_cursor: Option<(f32, f32)> = None;
     let mut scroll_hover_dirty = false;
     let mut active_slider_rect: (f32, f32) = (0.0, 1.0);
-    let mut preview_slot = 0u32;
+    let mut preview_dirty = true;
+    let mut preview_animated = true;
     let start_t = Instant::now();
     let mut last_tick = start_t;
     let mut last_preview_tick = start_t - Duration::from_secs(1);
@@ -1593,6 +1526,21 @@ pub fn run_gui(
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
         last_tick = now;
+
+        // Per-frame live window size & DPI sync (`A01`/`A05`): maximize/restore never lags a frame.
+        let (live_w, live_h, live_s) = pres.window_size();
+        let next_w = live_w.max(640) as f32;
+        let next_h = live_h.max(420) as f32;
+        let next_s = live_s.clamp(1.0, 3.0);
+        if (next_w - state.viewport_w).abs() > 0.5
+            || (next_h - state.viewport_h).abs() > 0.5
+            || (next_s - state.ui_scale).abs() > 0.01
+        {
+            state.viewport_w = next_w;
+            state.viewport_h = next_h;
+            state.ui_scale = next_s;
+            state.sync_layout();
+        }
 
         let n = pres.poll_events(&mut events);
         for ev in &events[..n] {
@@ -1619,6 +1567,7 @@ pub fn run_gui(
                             &mut item_idx_by_id,
                             env,
                         );
+                        preview_dirty = true;
                     }
                 }
                 BP_EV_SCROLL => {
@@ -1640,12 +1589,14 @@ pub fn run_gui(
                     BP_KEY_UP => {
                         state.selected_idx = state.selected_idx.saturating_sub(1);
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
+                        preview_dirty = true;
                     }
                     BP_KEY_DOWN if state.selected_idx + 1 < state.items.len() => {
                         state.selected_idx += 1;
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
+                        preview_dirty = true;
                     }
-                    BP_KEY_BACKSP => {
+                    BP_KEY_BACKSP if state.view == GuiView::Library => {
                         if state.search_open {
                             state.pop_query_char();
                         } else if state.import_open {
@@ -1653,7 +1604,22 @@ pub fn run_gui(
                         }
                     }
                     BP_KEY_ENTER => {
-                        if state.import_open && !state.import_path.trim().is_empty() {
+                        // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
+                        if state.view == GuiView::Library && state.search_open {
+                            state.reset_scroll_and_hover();
+                            state.mark_library_dirty();
+                            state.sync_layout();
+                            let q_trim = state.query.trim();
+                            if state.wallhaven_enabled && !q_trim.is_empty() {
+                                let q_text = build_wallhaven_query_text(&state);
+                                let cat = map_wh_category(state.wallhaven_category);
+                                wh_worker.schedule(&q_text, cat);
+                                state.wallhaven_searching = true;
+                            }
+                        } else if state.view == GuiView::Library
+                            && state.import_open
+                            && !state.import_path.trim().is_empty()
+                        {
                             let path_in = state.import_path.trim().to_string();
                             import_dropped_or_picked_path(
                                 &path_in,
@@ -1664,6 +1630,7 @@ pub fn run_gui(
                             );
                             state.import_open = false;
                             state.import_path.clear();
+                            preview_dirty = true;
                         } else if let Some(aid) = state
                             .selected_asset_id
                             .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
@@ -1686,7 +1653,9 @@ pub fn run_gui(
                     _ => {}
                 },
                 BP_EV_TEXT_INPUT => {
-                    if let Some(ch) = char::from_u32(ev.utf8_char)
+                    // A05-10: hidden Library inputs never capture keystrokes in Studio/Displays.
+                    if state.view == GuiView::Library
+                        && let Some(ch) = char::from_u32(ev.utf8_char)
                         && !ch.is_control()
                         && !(0xF700..=0xF8FF).contains(&ev.utf8_char)
                     {
@@ -1713,6 +1682,7 @@ pub fn run_gui(
                             shift,
                             host,
                         );
+                        preview_dirty = true;
                     } else {
                         let hovered = hover_asset_from_hits(&last_hits, px, py, &state.items);
                         state.set_hovered_asset(hovered);
@@ -1735,7 +1705,11 @@ pub fn run_gui(
                                 state.set_view(GuiView::Library);
                                 state.sync_layout();
                             }
-                            HitAction::TabStudio => state.set_view(GuiView::Studio),
+                            HitAction::TabStudio => {
+                                state.set_view(GuiView::Studio);
+                                preview_engine.invalidate();
+                                preview_dirty = true;
+                            }
                             HitAction::TabDisplays => state.set_view(GuiView::Displays),
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
@@ -1786,9 +1760,11 @@ pub fn run_gui(
                             }
                             HitAction::SelectAsset(aid) => {
                                 state.select_asset(aid);
+                                preview_dirty = true;
                             }
                             HitAction::ApplyAsset(aid) => {
                                 if state.select_asset(aid).is_some() {
+                                    preview_dirty = true;
                                     submit_apply_async(
                                         &mut state,
                                         &apply_worker,
@@ -1807,18 +1783,22 @@ pub fn run_gui(
                             HitAction::OpenAssetStudio(aid) => {
                                 if state.select_asset(aid).is_some() {
                                     state.set_view(GuiView::Studio);
+                                    preview_engine.invalidate();
+                                    preview_dirty = true;
                                 }
                             }
                             HitAction::SelectItem(i) => {
                                 if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
+                                    preview_dirty = true;
                                 }
                             }
                             HitAction::ApplyItem(i) => {
                                 if let Some(aid) = state.items.get(i).map(|it| it.id) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(aid);
+                                    preview_dirty = true;
                                     submit_apply_async(
                                         &mut state,
                                         &apply_worker,
@@ -1839,6 +1819,8 @@ pub fn run_gui(
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
                                     state.set_view(GuiView::Studio);
+                                    preview_engine.invalidate();
+                                    preview_dirty = true;
                                 }
                             }
                             HitAction::SetFxMode(code) => {
@@ -1850,6 +1832,10 @@ pub fn run_gui(
                                     4 => FxMode::Quantize,
                                     _ => FxMode::Clean,
                                 };
+                                state.fx_state.selected_fx =
+                                    legacy_ui_mode_to_studio_fx_id(state.fx_mode);
+                                state.fx_state.matrix_rain = false;
+                                preview_dirty = true;
                             }
                             HitAction::SetFxCategory(cat) => {
                                 if let Some(c) = bp_ui::FxCategory::from_u8(cat) {
@@ -1860,6 +1846,7 @@ pub fn run_gui(
                                 if let Some(fx_id) = bp_ui::studio_fx_from_u8(id) {
                                     fx_touched = true;
                                     state.select_studio_fx(fx_id);
+                                    preview_dirty = true;
                                 }
                             }
                             HitAction::DismissStatus => {
@@ -1869,27 +1856,33 @@ pub fn run_gui(
                                 if let Some(&p) = ALL_FX_PALETTES.get(pi as usize) {
                                     fx_touched = true;
                                     state.fx_palette = p;
+                                    preview_dirty = true;
                                 }
                             }
                             HitAction::SetFxBayer(sz) => {
                                 fx_touched = true;
                                 state.fx_bayer = sz;
+                                preview_dirty = true;
                             }
                             HitAction::TogglePostCrt => {
                                 fx_touched = true;
                                 state.post_crt = !state.post_crt;
+                                preview_dirty = true;
                             }
                             HitAction::TogglePostChroma => {
                                 fx_touched = true;
                                 state.post_chroma = !state.post_chroma;
+                                preview_dirty = true;
                             }
                             HitAction::TogglePostGrain => {
                                 fx_touched = true;
                                 state.post_grain = !state.post_grain;
+                                preview_dirty = true;
                             }
                             HitAction::ToggleSplit => {
                                 fx_touched = true;
                                 state.split_enabled = !state.split_enabled;
+                                preview_dirty = true;
                             }
                             HitAction::DragScale => {
                                 fx_touched = true;
@@ -1898,6 +1891,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragDensity => {
                                 fx_touched = true;
@@ -1906,6 +1900,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragSpeed => {
                                 state.active_drag = ActiveDrag::Speed;
@@ -1913,6 +1908,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragGrain => {
                                 fx_touched = true;
@@ -1921,6 +1917,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragCrt => {
                                 fx_touched = true;
@@ -1929,6 +1926,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragChroma => {
                                 fx_touched = true;
@@ -1937,6 +1935,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, h.x, h.w, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::DragSplitWipe => {
                                 fx_touched = true;
@@ -1946,6 +1945,7 @@ pub fn run_gui(
                                 handle_slider_drag(
                                     &mut state, &mut detents, 0.0, vw, px, shift, host,
                                 );
+                                preview_dirty = true;
                             }
                             HitAction::SetFilter(fi) => {
                                 state.set_filter(match fi {
@@ -1999,13 +1999,22 @@ pub fn run_gui(
                             HitAction::ResetFilters => {
                                 state.reset_filters();
                             }
-                            HitAction::ToggleSearch | HitAction::FocusSearch => {
+                            HitAction::ToggleSearch => {
                                 state.search_open = !state.search_open;
                                 if state.search_open {
                                     state.import_open = false;
                                 }
                             }
-                            HitAction::ToggleImport | HitAction::FocusImport => {
+                            HitAction::FocusSearch => {
+                                // A05-10: clicking an open Search input keeps it focused (never closes).
+                                state.search_open = true;
+                                state.import_open = false;
+                            }
+                            HitAction::FocusImport => {
+                                state.import_open = true;
+                                state.search_open = false;
+                            }
+                            HitAction::ToggleImport => {
                                 if let Ok(picked) = host.open_file_dialog(
                                     Some("Import Wallpaper or Shader"),
                                     Some("png,jpg,jpeg,mp4,mov,webm,wgsl,fs,glsl,hex,gpl,pkg"),
@@ -2017,6 +2026,7 @@ pub fn run_gui(
                                         &mut item_idx_by_id,
                                         env,
                                     );
+                                    preview_dirty = true;
                                 } else {
                                     state.import_open = !state.import_open;
                                     if state.import_open {
@@ -2124,46 +2134,62 @@ pub fn run_gui(
             );
         }
 
-        // Studio GPU shader preview: Zero-Readback Metal slot 1 on macOS, RGBA ring fallback on Win11.
+        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 28-FX zero-readback GPU pass.
         if state.view == GuiView::Studio
-            && !state.daemon_paused
-            && now.duration_since(last_preview_tick) >= Duration::from_millis(33)
+            && (preview_dirty
+                || (preview_animated
+                    && !state.daemon_paused
+                    && now.duration_since(last_preview_tick) >= Duration::from_millis(33)))
         {
+            let force_now = preview_dirty;
+            preview_dirty = false;
             last_preview_tick = now;
-            if let Some(aid) = state
-                .selected_asset_id
-                .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
-                && let Some(sid) = sources_by_id
-                    .get(&aid)
-                    .and_then(|s| match_builtin_shader_id(&s.target))
-            {
-                let pw = 640u32;
-                let ph = 360u32;
-                let t = start_t.elapsed().as_secs_f32();
-                if let Some((luma, bl_luma)) = render_studio_shader_hero(
+            let t = start_t.elapsed().as_secs_f32();
+            preview_animated = preview_engine.render_studio(
+                &mut pres,
+                &mut state,
+                &sources_by_id,
+                &cfg.fx,
+                fx_touched,
+                t,
+                force_now,
+                host,
+                env,
+            );
+        }
+
+        // Drain lazy background GPU shader thumbnails and promote real PNGs into Library cards.
+        for (aid, png_path) in shader_baker.drain_ready() {
+            if let Some(src) = sources_by_id.get_mut(&aid) {
+                src.local_image = Some(png_path.to_string_lossy().into_owned());
+                thumb_pipe.invalidate_asset(
                     &mut pres,
-                    sid,
-                    state.fx_speed,
-                    pw,
-                    ph,
-                    t,
-                    preview_slot,
-                    host,
-                    env,
-                    &mut shader_cache,
-                    &mut preview_buf,
-                ) {
-                    state.hero_image_id = HERO_IMAGE_SLOT;
-                    state.wallpaper_luma = luma;
-                    state.bottom_left_luma = bl_luma;
-                    preview_slot = (preview_slot + 1) % bp_host::BP_PREVIEW_SLOTS;
-                }
+                    &mut state,
+                    aid,
+                    &item_idx_by_id,
+                    last_window.generation,
+                );
             }
         }
 
         // Non-blocking async LRU thumbnail worker sync & 160ms optical fade-in in Library view.
         let mut fade_active = false;
         if state.view == GuiView::Library {
+            let mut missing_shaders: Vec<(AssetId, String)> = Vec::new();
+            for aid in last_window.thumbnail_priority_ids() {
+                if let Some(src) = sources_by_id.get(&aid)
+                    && src.local_image.is_none()
+                    && let Some(sid) = match_builtin_shader_id(&src.target)
+                {
+                    let candidate = shader_thumb_path(shader_baker.cache_root(), sid);
+                    if !candidate.is_file() {
+                        missing_shaders.push((aid, sid.to_string()));
+                    }
+                }
+            }
+            if !missing_shaders.is_empty() {
+                shader_baker.enqueue(&missing_shaders);
+            }
             let _ = thumb_pipe.sync_visible(
                 &mut pres,
                 &mut state,
@@ -2346,5 +2372,24 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn studio_28_fx_config_mapping_and_auto_adapt_luma_wiring() {
+        let base = PersistedFxConfig::default();
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::CeladonSage, true);
+        s.set_auto_adapt(true);
+        s.set_wallpaper_luma(0.12, 0.12);
+        assert!(s.auto_adapt_dark, "dark wallpaper must flip auto-adapt dark");
+        s.set_wallpaper_luma(0.88, 0.88);
+        assert!(!s.auto_adapt_dark, "bright wallpaper must flip auto-adapt light");
+
+        for desc in bp_ui::ALL_STUDIO_FX {
+            s.select_studio_fx(desc.id);
+            let cfg = build_effective_fx_config(&s, &base, true);
+            if let Some(expected_mode) = studio_fx_id_to_core_mode(desc.id) {
+                assert_eq!(cfg.mode, expected_mode, "mismatch for {:?}", desc.id);
+            }
+        }
     }
 }

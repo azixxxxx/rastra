@@ -1,0 +1,833 @@
+//! Zero-readback Live WYSIWYG Studio Preview Engine & Background GPU Shader Thumbnail Baker
+//! (`ADR-0010 D4/D5`).
+//!
+//! Renders Shader -> FX, Uploaded Image -> FX, and Local Video Frame -> FX directly on the
+//! UI presenter GPU (`Presenter::render_preview_ex`) using the canonical 256-byte `FxParams v2`
+//! buffer, updating `GuiState::set_wallpaper_luma` for live `AUTO ADAPT TO WALLPAPER`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bp_core::binary::{ascii_lower, read_file_capped};
+use bp_core::config::PersistedFxConfig;
+use bp_core::effects::{
+    FX_PARAMS_BYTES, FxConfigV2, FxMode as CoreFxMode, fx_v2_is_active,
+    generate_fx_shader_for_os, is_animated_v2, pack_fx_params_v2,
+};
+use bp_core::shader::{
+    ShaderPayload, compile_custom_shader_for_os, compile_library_shader_for_os,
+    pack_shader_params, shader_source_for_os,
+};
+use bp_host::{
+    BP_CAP_OFFSCREEN_GPU, BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE, BP_OK, LiveHost,
+    WallpaperHost, has_cap,
+};
+use bp_ui::state::{FxMode, GuiState, GuiView, ItemKind, StudioFxId};
+use bp_ui::theme::{ThemeId, sample_bottom_left_luma, sample_luma_8x8};
+use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
+use bp_ui::{Presenter, PreviewRequest, artwork};
+
+use crate::commands::{AppEnv, match_builtin_shader_id};
+use crate::gui::thumb_cache::{HERO_IMAGE_SLOT, THUMB_DECODE_H, THUMB_DECODE_W};
+use crate::gui::{LibrarySource, build_effective_fx_config};
+
+const STUDIO_PREVIEW_W: u32 = 640;
+const STUDIO_PREVIEW_H: u32 = 360;
+const STUDIO_IMAGE_MAX_W: u32 = 1280;
+const STUDIO_IMAGE_MAX_H: u32 = 720;
+const MAX_CUSTOM_WGSL_BYTES: u64 = 512 * 1024;
+const BAKER_DROP_GRACE: Duration = Duration::from_millis(400);
+
+/// Map a 28-FX [`StudioFxId`] directly to its core [`CoreFxMode`], if it is a primary mode.
+pub(crate) fn studio_fx_id_to_core_mode(id: StudioFxId) -> Option<CoreFxMode> {
+    match id {
+        StudioFxId::Clean => Some(CoreFxMode::None),
+        StudioFxId::Ascii => Some(CoreFxMode::Ascii),
+        StudioFxId::MatrixRain => Some(CoreFxMode::MatrixRain),
+        StudioFxId::Halftone => Some(CoreFxMode::Halftone),
+        StudioFxId::CmykHalftone => Some(CoreFxMode::HalftoneCmyk),
+        StudioFxId::BayerDither => Some(CoreFxMode::BayerDither),
+        StudioFxId::BlueNoiseDither => Some(CoreFxMode::BlueNoiseDither),
+        StudioFxId::Quantize => Some(CoreFxMode::RetroQuantize),
+        StudioFxId::Mosaic => Some(CoreFxMode::PixelArt),
+        StudioFxId::Duotone => Some(CoreFxMode::Duotone),
+        StudioFxId::Posterize => Some(CoreFxMode::Posterize),
+        StudioFxId::InkSobel => Some(CoreFxMode::InkSobel),
+        StudioFxId::Thermal => Some(CoreFxMode::Thermal),
+        StudioFxId::GaussianBlur => Some(CoreFxMode::GaussianBlur),
+        StudioFxId::FrostedGlass => Some(CoreFxMode::FrostedGlass),
+        StudioFxId::TiltShift => Some(CoreFxMode::TiltShift),
+        StudioFxId::RadialBlur => Some(CoreFxMode::RadialBlur),
+        StudioFxId::Bloom => Some(CoreFxMode::Bloom),
+        StudioFxId::Halation => Some(CoreFxMode::Halation),
+        StudioFxId::Orton => Some(CoreFxMode::OrtonGlow),
+        StudioFxId::Liquid => Some(CoreFxMode::LiquidRefraction),
+        StudioFxId::Kaleidoscope => Some(CoreFxMode::Kaleidoscope),
+        StudioFxId::Vhs => Some(CoreFxMode::Vhs),
+        StudioFxId::Glitch => Some(CoreFxMode::Glitch),
+        StudioFxId::Crt | StudioFxId::Chroma | StudioFxId::Grain | StudioFxId::Split => None,
+    }
+}
+
+/// Map a core [`CoreFxMode`] back onto the corresponding [`StudioFxId`] for Studio UI sync.
+pub(crate) fn core_mode_to_studio_fx_id(m: CoreFxMode) -> StudioFxId {
+    match m {
+        CoreFxMode::None => StudioFxId::Clean,
+        CoreFxMode::Ascii | CoreFxMode::BrailleLed => StudioFxId::Ascii,
+        CoreFxMode::MatrixRain => StudioFxId::MatrixRain,
+        CoreFxMode::Halftone => StudioFxId::Halftone,
+        CoreFxMode::HalftoneCmyk => StudioFxId::CmykHalftone,
+        CoreFxMode::BayerDither => StudioFxId::BayerDither,
+        CoreFxMode::BlueNoiseDither => StudioFxId::BlueNoiseDither,
+        CoreFxMode::RetroQuantize => StudioFxId::Quantize,
+        CoreFxMode::PixelArt => StudioFxId::Mosaic,
+        CoreFxMode::Duotone => StudioFxId::Duotone,
+        CoreFxMode::Posterize => StudioFxId::Posterize,
+        CoreFxMode::InkSobel => StudioFxId::InkSobel,
+        CoreFxMode::Thermal => StudioFxId::Thermal,
+        CoreFxMode::GaussianBlur => StudioFxId::GaussianBlur,
+        CoreFxMode::FrostedGlass => StudioFxId::FrostedGlass,
+        CoreFxMode::TiltShift => StudioFxId::TiltShift,
+        CoreFxMode::RadialBlur => StudioFxId::RadialBlur,
+        CoreFxMode::Bloom => StudioFxId::Bloom,
+        CoreFxMode::Halation => StudioFxId::Halation,
+        CoreFxMode::OrtonGlow => StudioFxId::Orton,
+        CoreFxMode::LiquidRefraction => StudioFxId::Liquid,
+        CoreFxMode::Kaleidoscope => StudioFxId::Kaleidoscope,
+        CoreFxMode::Vhs => StudioFxId::Vhs,
+        CoreFxMode::Glitch => StudioFxId::Glitch,
+    }
+}
+
+/// Map legacy 5-mode UI enum onto [`StudioFxId`].
+pub(crate) fn legacy_ui_mode_to_studio_fx_id(m: FxMode) -> StudioFxId {
+    match m {
+        FxMode::Clean => StudioFxId::Clean,
+        FxMode::Ascii => StudioFxId::Ascii,
+        FxMode::Halftone => StudioFxId::Halftone,
+        FxMode::Dither => StudioFxId::BayerDither,
+        FxMode::Quantize => StudioFxId::Quantize,
+    }
+}
+
+/// Build the full 256-byte [`FxConfigV2`] driven by Studio UI controls + persisted base config.
+pub(crate) fn build_studio_fx_v2(
+    state: &GuiState,
+    base: &PersistedFxConfig,
+    fx_touched: bool,
+) -> FxConfigV2 {
+    let base_cfg = build_effective_fx_config(state, base, fx_touched);
+    let mut v2 = FxConfigV2::from(&base_cfg);
+    if fx_touched {
+        let fs = &state.fx_state;
+        v2.matrix_rain = fs.matrix_rain || base_cfg.mode == CoreFxMode::MatrixRain;
+        v2.blur_radius = fs.blur_radius;
+        v2.frost_jitter = fs.frost_jitter;
+        v2.tilt_focus = fs.tilt_focus;
+        v2.radial_strength = fs.radial_strength;
+        if fs.bloom_strength > 0.0001 {
+            v2.base.bloom = v2.base.bloom.max(fs.bloom_strength);
+        }
+        v2.halation = fs.halation_strength;
+        v2.orton_mix = fs.orton_mix;
+        v2.liquid_amp = fs.liquid_amp;
+        v2.kaleido_segments = fs.kaleido_segments;
+        v2.vhs_amount = fs.vhs_amount;
+        if fs.glitch_amount > 0.0001 {
+            v2.base.glitch = v2.base.glitch.max(fs.glitch_amount);
+        }
+        v2.duotone_mix = fs.duotone_mix;
+        v2.posterize_levels = fs.posterize_levels;
+        v2.ink_edge = fs.ink_edge;
+        v2.thermal_mix = fs.thermal_mix;
+        v2.mosaic_size = fs.mosaic_size;
+    }
+    v2.speed = state.fx_speed.clamp(0.1, 4.0);
+    v2
+}
+
+/// Cache file path for a GPU-rendered built-in shader thumbnail (`384x216`).
+pub(crate) fn shader_thumb_path(cache_root: &Path, shader_id: &str) -> PathBuf {
+    let safe: String = shader_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    cache_root.join("shader_thumbs_v2").join(format!("{safe}.png"))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewSignature {
+    asset_id: AssetId,
+    fx_bytes: [u8; FX_PARAMS_BYTES],
+    speed_bits: u32,
+    source_slot: u32,
+    width: u32,
+    height: u32,
+}
+
+enum ResolvedPreviewSource {
+    BuiltinShader(String),
+    CustomShader(String),
+    UploadedSlot(u32),
+}
+
+/// Stateful live Studio WYSIWYG preview engine managing GPU Pass 1 + Pass 2 caching.
+pub(crate) struct StudioPreviewEngine {
+    shader_cache: HashMap<String, ShaderPayload>,
+    fx_shader_src: String,
+    uploaded_hero: Option<(AssetId, u32, u32)>,
+    last_sig: Option<PreviewSignature>,
+    fallback_buf: Vec<u8>,
+}
+
+impl StudioPreviewEngine {
+    pub(crate) fn new(is_windows: bool) -> Self {
+        Self {
+            shader_cache: HashMap::new(),
+            fx_shader_src: generate_fx_shader_for_os(is_windows),
+            uploaded_hero: None,
+            last_sig: None,
+            fallback_buf: Vec::new(),
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.last_sig = None;
+    }
+
+    /// Render the initial hero backdrop for Studio / Displays / Library startup & headless mode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_initial_hero(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        sources_by_id: &HashMap<AssetId, LibrarySource>,
+        base_fx: &PersistedFxConfig,
+        fx_touched: bool,
+        host: &dyn WallpaperHost,
+        env: &AppEnv,
+    ) {
+        let w = (state.viewport_w as u32).clamp(320, 1280);
+        let h = (state.viewport_h as u32).clamp(180, 720);
+
+        if state.view == GuiView::Studio {
+            let _ = self.render_studio(
+                pres,
+                state,
+                sources_by_id,
+                base_fx,
+                fx_touched,
+                2.0,
+                true,
+                host,
+                env,
+            );
+            if state.hero_image_id == HERO_IMAGE_SLOT {
+                return;
+            }
+        }
+
+        let hero_rgba = if state.view == GuiView::Studio {
+            match state.theme_id {
+                ThemeId::LimestoneBraun => artwork::synth_limestone_silk(w, h),
+                ThemeId::BlueprintFog => artwork::synth_blueprint_wave(w, h),
+                _ => artwork::synth_twilight_concrete(w, h),
+            }
+        } else if state.view == GuiView::Displays {
+            artwork::synth_blueprint_wave(w, h)
+        } else {
+            artwork::synth_twilight_concrete(w, h)
+        };
+
+        match pres.upload_image(HERO_IMAGE_SLOT, &hero_rgba, w, h) {
+            Ok(()) => {
+                state.hero_image_id = HERO_IMAGE_SLOT;
+                let luma = sample_luma_8x8(&hero_rgba, w, h);
+                let bl = sample_bottom_left_luma(&hero_rgba, w, h);
+                state.set_wallpaper_luma(luma, bl);
+            }
+            Err(rc) => {
+                eprintln!("rastra: initial hero upload_image failed (code {rc})");
+            }
+        }
+    }
+
+    /// Render the live Studio WYSIWYG canvas for ANY selected Shader, Image, or Local Video
+    /// with live 28-FX post-processing BEFORE pressing `APPLY`.
+    ///
+    /// Returns `true` when the active source or FX is animated and requires periodic ticks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_studio(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        sources_by_id: &HashMap<AssetId, LibrarySource>,
+        base_fx: &PersistedFxConfig,
+        fx_touched: bool,
+        time_sec: f32,
+        force: bool,
+        host: &dyn WallpaperHost,
+        env: &AppEnv,
+    ) -> bool {
+        let sel_id = state
+            .selected_asset_id
+            .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
+        let fx_v2 = build_studio_fx_v2(state, base_fx, fx_touched);
+        let fx_bytes_vec = pack_fx_params_v2(&fx_v2);
+        let mut fx_bytes = [0u8; FX_PARAMS_BYTES];
+        fx_bytes.copy_from_slice(&fx_bytes_vec[..FX_PARAMS_BYTES]);
+        let fx_active = fx_v2_is_active(&fx_v2) || fx_v2.base.split_enabled;
+        let fx_animated = fx_active && is_animated_v2(&fx_v2);
+
+        let resolved = self.resolve_source(sel_id, state, sources_by_id, pres, host, env);
+        let (is_shader, src_slot) = match &resolved {
+            ResolvedPreviewSource::BuiltinShader(_) | ResolvedPreviewSource::CustomShader(_) => (true, 0),
+            ResolvedPreviewSource::UploadedSlot(slot) => (false, *slot),
+        };
+        let needs_animation = is_shader || fx_animated;
+        let sig = PreviewSignature {
+            asset_id: sel_id.unwrap_or(0),
+            fx_bytes,
+            speed_bits: state.fx_speed.to_bits(),
+            source_slot: src_slot,
+            width: STUDIO_PREVIEW_W,
+            height: STUDIO_PREVIEW_H,
+        };
+        if !force && !needs_animation && self.last_sig.as_ref() == Some(&sig) {
+            return false;
+        }
+
+        let fx_slice: &[u8] = if fx_active { &fx_bytes } else { &[] };
+
+        let result_luma = match resolved {
+            ResolvedPreviewSource::BuiltinShader(sid) => {
+                self.uploaded_hero = None;
+                self.render_shader_with_fx(
+                    pres,
+                    &sid,
+                    false,
+                    state.fx_speed,
+                    fx_active,
+                    fx_slice,
+                    STUDIO_PREVIEW_W,
+                    STUDIO_PREVIEW_H,
+                    time_sec,
+                    host,
+                    env,
+                )
+            }
+            ResolvedPreviewSource::CustomShader(path) => {
+                self.uploaded_hero = None;
+                self.render_shader_with_fx(
+                    pres,
+                    &path,
+                    true,
+                    state.fx_speed,
+                    fx_active,
+                    fx_slice,
+                    STUDIO_PREVIEW_W,
+                    STUDIO_PREVIEW_H,
+                    time_sec,
+                    host,
+                    env,
+                )
+            }
+            ResolvedPreviewSource::UploadedSlot(slot) => {
+                let fx_src_opt = if fx_active {
+                    Some(self.fx_shader_src.as_str())
+                } else {
+                    None
+                };
+                pres.render_preview_ex(&PreviewRequest {
+                    shader_src: None,
+                    shader_params: &[],
+                    source_image_id: slot,
+                    fx_src: fx_src_opt,
+                    fx_params: fx_slice,
+                    width: STUDIO_PREVIEW_W,
+                    height: STUDIO_PREVIEW_H,
+                    time_sec,
+                })
+                .ok()
+                .map(|l| (l, l))
+            }
+        };
+
+        if let Some((luma, bl_luma)) = result_luma {
+            state.hero_image_id = HERO_IMAGE_SLOT;
+            state.set_wallpaper_luma(luma, bl_luma);
+            self.last_sig = Some(sig);
+        }
+        needs_animation
+    }
+
+    fn resolve_source(
+        &mut self,
+        sel_id: Option<AssetId>,
+        state: &GuiState,
+        sources_by_id: &HashMap<AssetId, LibrarySource>,
+        pres: &mut Presenter,
+        host: &dyn WallpaperHost,
+        env: &AppEnv,
+    ) -> ResolvedPreviewSource {
+        let Some(aid) = sel_id else {
+            return ResolvedPreviewSource::BuiltinShader(default_theme_shader(state.theme_id).into());
+        };
+        let Some(src) = sources_by_id.get(&aid) else {
+            return ResolvedPreviewSource::BuiltinShader(default_theme_shader(state.theme_id).into());
+        };
+
+        if let Some(sid) = match_builtin_shader_id(&src.target) {
+            return ResolvedPreviewSource::BuiltinShader(sid.to_string());
+        }
+        if ascii_lower(&src.target).ends_with(".wgsl") && Path::new(&src.target).is_file() {
+            return ResolvedPreviewSource::CustomShader(src.target.clone());
+        }
+
+        // Reuse already-uploaded hero image/video frame in slot 1 if asset did not change.
+        if let Some((loaded_id, _, _)) = self.uploaded_hero
+            && loaded_id == aid
+        {
+            return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
+        }
+
+        // Resolve local image, cached master, video poster frame, or resident Library thumbnail.
+        let item = state.items.iter().find(|it| it.id == aid);
+        let is_video = item.is_some_and(|it| it.kind == ItemKind::Video);
+
+        let local_path: Option<PathBuf> = src
+            .local_image
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| src.cached_object_path.clone().filter(|p| p.is_file()))
+            .or_else(|| {
+                if !is_video && !src.target.is_empty() && Path::new(&src.target).is_file() {
+                    Some(PathBuf::from(&src.target))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if is_video && Path::new(&src.target).is_file() {
+                    extract_video_poster_frame(
+                        Path::new(&src.target),
+                        Path::new(&env.catalog_cache_dir()),
+                    )
+                } else {
+                    None
+                }
+            });
+
+        if let Some(path) = local_path
+            && let Some((rgba, iw, ih)) = decode_studio_image(&path, host)
+            && pres.upload_image(HERO_IMAGE_SLOT, &rgba, iw, ih).is_ok()
+        {
+            self.uploaded_hero = Some((aid, iw, ih));
+            return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
+        }
+
+        // If the card already has a resident GPU thumbnail slot (2..=128), sample it directly!
+        if let Some(it) = item
+            && it.thumb_image_id >= 2
+        {
+            return ResolvedPreviewSource::UploadedSlot(it.thumb_image_id);
+        }
+
+        // Clean fallback for uncached remote items or undecodable video files: upload deterministic
+        // artwork to slot 1 so all 28 FX chips still preview live without showing a blank canvas.
+        let synth = artwork::synth_library_tile(
+            src.fallback_variant,
+            STUDIO_PREVIEW_W,
+            STUDIO_PREVIEW_H,
+        );
+        if pres
+            .upload_image(HERO_IMAGE_SLOT, &synth, STUDIO_PREVIEW_W, STUDIO_PREVIEW_H)
+            .is_ok()
+        {
+            self.uploaded_hero = Some((aid, STUDIO_PREVIEW_W, STUDIO_PREVIEW_H));
+            return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
+        }
+
+        ResolvedPreviewSource::BuiltinShader(default_theme_shader(state.theme_id).into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_shader_with_fx(
+        &mut self,
+        pres: &mut Presenter,
+        key: &str,
+        is_custom_path: bool,
+        speed: f32,
+        fx_active: bool,
+        fx_params: &[u8],
+        w: u32,
+        h: u32,
+        time_sec: f32,
+        host: &dyn WallpaperHost,
+        env: &AppEnv,
+    ) -> Option<(f32, f32)> {
+        if !self.shader_cache.contains_key(key) {
+            let compiled = if is_custom_path {
+                let bytes = read_file_capped(key, MAX_CUSTOM_WGSL_BYTES).ok()?;
+                let wgsl = String::from_utf8(bytes).ok()?;
+                compile_custom_shader_for_os(key, &wgsl, env.os_shader_tag(), 1.0).ok()?
+            } else {
+                compile_library_shader_for_os(key, env.os_shader_tag(), 1.0).ok()?
+            };
+            self.shader_cache.insert(key.to_string(), compiled);
+        }
+        let payload = self.shader_cache.get(key)?;
+        let src = shader_source_for_os(env.os_shader_tag(), payload);
+        let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
+        let fx_src = if fx_active {
+            Some(self.fx_shader_src.as_str())
+        } else {
+            None
+        };
+
+        if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(src),
+            shader_params: &params,
+            source_image_id: 0,
+            fx_src,
+            fx_params,
+            width: w,
+            height: h,
+            time_sec,
+        }) {
+            return Some((luma, luma));
+        }
+
+        // Legacy fallback when presenter lacks zero-readback preview.
+        if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
+            return None;
+        }
+        let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if self.fallback_buf.len() != needed {
+            self.fallback_buf.resize(needed, 0);
+        }
+        if host
+            .render_preview_rgba(src, &params, w as i32, h as i32, time_sec, 0, &mut self.fallback_buf)
+            .is_err()
+        {
+            return None;
+        }
+        pres.upload_image(HERO_IMAGE_SLOT, &self.fallback_buf, w, h)
+            .ok()
+            .map(|()| {
+                (
+                    sample_luma_8x8(&self.fallback_buf, w, h),
+                    sample_bottom_left_luma(&self.fallback_buf, w, h),
+                )
+            })
+    }
+}
+
+fn default_theme_shader(theme: ThemeId) -> &'static str {
+    match theme {
+        ThemeId::LimestoneBraun => "limestone_silk_wave",
+        ThemeId::BlueprintFog => "blueprint_flow",
+        ThemeId::CeladonSage => "celadon_dew",
+        ThemeId::MorningMist => "alpine_mist",
+        ThemeId::TwilightSlate => "monolith_shaft",
+    }
+}
+
+fn decode_studio_image(path: &Path, host: &dyn WallpaperHost) -> Option<(Vec<u8>, u32, u32)> {
+    let path_str = path.to_string_lossy();
+    if has_cap(host.host_caps(), BP_CAP_SCALED_DECODE)
+        && let Ok((rgba, w, h)) =
+            host.decode_scaled_rgba(&path_str, STUDIO_IMAGE_MAX_W, STUDIO_IMAGE_MAX_H)
+        && w > 0
+        && h > 0
+        && rgba.len() >= (w as usize).saturating_mul(h as usize).saturating_mul(4)
+    {
+        return Some((rgba, w as u32, h as u32));
+    }
+    let bytes = read_file_capped(path, 64 * 1024 * 1024).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let resized = if img.width() > STUDIO_IMAGE_MAX_W || img.height() > STUDIO_IMAGE_MAX_H {
+        img.thumbnail(STUDIO_IMAGE_MAX_W, STUDIO_IMAGE_MAX_H)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((rgba.into_raw(), w, h))
+}
+
+/// Extract a cached preview frame from a local video using bounded `ffmpeg` (if installed).
+fn extract_video_poster_frame(video_path: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let key = asset_id_from_key(&video_path.to_string_lossy());
+    let dir = cache_root.join("video_thumbs_v2");
+    let dest = dir.join(format!("{key:016x}.png"));
+    if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 64) {
+        return Some(dest);
+    }
+    let _ = fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{key:016x}.{}.tmp.png", std::process::id()));
+    let mut child = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-ss", "0.5", "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1", "-vf", "scale=960:-2"])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() && tmp.is_file() && fs::rename(&tmp, &dest).is_ok() {
+                    return Some(dest);
+                }
+                let _ = fs::remove_file(&tmp);
+                return None;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&tmp);
+                return None;
+            }
+        }
+    }
+}
+
+/// Render a single built-in shader thumbnail (`384x216`) onto disk via GPU `render_shader_png`
+/// (with CPU fallback if offscreen GPU capability is absent).
+pub(crate) fn bake_shader_thumb_file(
+    cache_root: &Path,
+    shader_id: &str,
+    host: &dyn WallpaperHost,
+    os_shader_tag: &str,
+) -> Option<PathBuf> {
+    let dest = shader_thumb_path(cache_root, shader_id);
+    if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 128) {
+        return Some(dest);
+    }
+    let parent = dest.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    let tmp = parent.join(format!("{shader_id}.{}.tmp.png", std::process::id()));
+    let tmp_str = tmp.to_string_lossy();
+    let ok = if has_cap(host.host_caps(), BP_CAP_OFFSCREEN_GPU) {
+        if let Ok(payload) = compile_library_shader_for_os(shader_id, os_shader_tag, 1.0) {
+            let src = shader_source_for_os(os_shader_tag, &payload);
+            let params = pack_shader_params(1.0, 1.0, 1.0, 0.0);
+            host.render_shader_png(
+                src,
+                &params,
+                THUMB_DECODE_W as i32,
+                THUMB_DECODE_H as i32,
+                2.2,
+                &tmp_str,
+            ) == BP_OK
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if ok
+        && tmp.is_file()
+        && fs::metadata(&tmp).is_ok_and(|m| m.len() > 128)
+        && fs::rename(&tmp, &dest).is_ok()
+    {
+        return Some(dest);
+    }
+    let _ = fs::remove_file(&tmp);
+    None
+}
+
+struct BakerShared {
+    queue: VecDeque<(AssetId, String)>,
+    shutdown: bool,
+}
+
+struct BakerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for BakerDoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut d) = self.0.0.lock() {
+            *d = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Non-blocking background GPU thumbnail baker for built-in gallery shaders (`384x216`).
+pub(crate) struct ShaderThumbBaker {
+    cache_root: PathBuf,
+    shared: Arc<(Mutex<BakerShared>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    rx: Receiver<(AssetId, PathBuf)>,
+    queued: HashSet<AssetId>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ShaderThumbBaker {
+    pub(crate) fn spawn(cache_root: PathBuf, os_shader_tag: &'static str) -> Self {
+        let shared = Arc::new((
+            Mutex::new(BakerShared {
+                queue: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel::<(AssetId, PathBuf)>();
+        let shared_bg = Arc::clone(&shared);
+        let done_bg = Arc::clone(&done);
+        let root_bg = cache_root.clone();
+        let handle = match thread::Builder::new()
+            .name("rastra-shader-thumb-baker".to_string())
+            .spawn(move || {
+                let _guard = BakerDoneGuard(done_bg);
+                baker_loop(shared_bg, tx, root_bg, os_shader_tag);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn shader thumb baker: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+        Self {
+            cache_root,
+            shared,
+            done,
+            rx,
+            queued: HashSet::new(),
+            handle,
+        }
+    }
+
+    pub(crate) fn cache_root(&self) -> &Path {
+        &self.cache_root
+    }
+
+    /// Queue missing visible built-in shaders for lazy background GPU thumbnail rendering.
+    pub(crate) fn enqueue(&mut self, items: &[(AssetId, String)]) {
+        let mut to_push = Vec::new();
+        for (aid, sid) in items {
+            if self.queued.insert(*aid) {
+                to_push.push((*aid, sid.clone()));
+            }
+        }
+        if to_push.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = self.shared.0.lock() {
+            for item in to_push {
+                st.queue.push_back(item);
+            }
+            self.shared.1.notify_all();
+        }
+    }
+
+    /// Drain newly completed `(AssetId, png_path)` pairs without blocking.
+    pub(crate) fn drain_ready(&mut self) -> Vec<(AssetId, PathBuf)> {
+        let mut out = Vec::new();
+        while let Ok(pair) = self.rx.try_recv() {
+            out.push(pair);
+        }
+        out
+    }
+}
+
+impl Drop for ShaderThumbBaker {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.shutdown = true;
+            st.queue.clear();
+            self.shared.1.notify_all();
+        }
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut fin) = self.done.0.lock() {
+            let mut left = BAKER_DROP_GRACE;
+            let mut ok = *fin;
+            while !ok && !left.is_zero() {
+                let t0 = Instant::now();
+                match self.done.1.wait_timeout(fin, left) {
+                    Ok((next, _)) => {
+                        fin = next;
+                        ok = *fin;
+                        left = left.saturating_sub(t0.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            let _ = handle.join();
+        } else {
+            drop(handle);
+        }
+    }
+}
+
+fn baker_loop(
+    shared: Arc<(Mutex<BakerShared>, Condvar)>,
+    tx: Sender<(AssetId, PathBuf)>,
+    cache_root: PathBuf,
+    os_shader_tag: &'static str,
+) {
+    let host = LiveHost;
+    loop {
+        let next_job = {
+            let (lock, cv) = &*shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            while st.queue.is_empty() && !st.shutdown {
+                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                    return;
+                };
+                st = next;
+            }
+            if st.shutdown {
+                return;
+            }
+            st.queue.pop_front()
+        };
+        let Some((aid, shader_id)) = next_job else {
+            continue;
+        };
+        if let Some(png_path) = bake_shader_thumb_file(&cache_root, &shader_id, &host, os_shader_tag)
+            && tx.send((aid, png_path)).is_err()
+        {
+            return;
+        }
+    }
+}

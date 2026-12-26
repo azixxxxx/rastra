@@ -1012,8 +1012,8 @@ fn fx_gaussian_13(uv: vec2<f32>, res: vec2<f32>, radius_px: f32) -> vec3<f32> {
 }
 
 fn fx_bloom_tap(uv: vec2<f32>, res: vec2<f32>, bloom: f32, thr_lo: f32) -> vec3<f32> {
-    let px = vec2<f32>(3.0, 3.0) / res;
-    let px2 = px * 2.6;
+    let px = vec2<f32>(3.5, 3.5) / res;
+    let px2 = px * 2.8;
     let s0 = fx_sample(uv + vec2<f32>(px.x, px.y));
     let s1 = fx_sample(uv + vec2<f32>(-px.x, px.y));
     let s2 = fx_sample(uv + vec2<f32>(px.x, -px.y));
@@ -1025,8 +1025,8 @@ fn fx_bloom_tap(uv: vec2<f32>, res: vec2<f32>, bloom: f32, thr_lo: f32) -> vec3<
     let acc = (s0 + s1 + s2 + s3) * 0.16 + (s4 + s5 + s6 + s7) * 0.09;
     let lum = fx_luma(acc);
     let lo = clamp(thr_lo, 0.1, 0.85);
-    let thr = smoothstep(lo, min(lo + 0.48, 0.99), lum);
-    return acc * thr * (bloom * 1.35);
+    let thr = smoothstep(lo, min(lo + 0.42, 0.99), lum);
+    return acc * thr * (bloom * 1.65);
 }
 
 fn fx_thermal_ramp(v: f32) -> vec3<f32> {
@@ -1300,7 +1300,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         col = mix(col, fx_thermal_ramp(lum), tmix);
     } else if (mode == 14) {
         // Gaussian Blur
-        let rad = select(clamp(scale * 8.5, 3.0, 20.0), clamp(fx.c5.x, 1.0, 24.0), has_v2 && fx.c5.x > 0.1);
+        let rad = select(clamp(scale * 12.0, 4.0, 24.0), clamp(fx.c5.x, 1.0, 24.0), has_v2 && fx.c5.x > 0.1);
         col = fx_gaussian_13(cuv, res, rad);
     } else if (mode == 15) {
         // Frosted Glass (blur + micro-jitter refraction + frost grain)
@@ -1390,7 +1390,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     if (bloom > 0.0001) {
-        let thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);
+        let base_thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);
+        let thr = select(base_thr, min(base_thr, 0.28), mode == 18);
         col = col + fx_bloom_tap(suv, res, bloom, thr);
     }
 
