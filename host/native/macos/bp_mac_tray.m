@@ -15,6 +15,7 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
 @interface BpTrayTarget : NSObject
 @property (nonatomic, weak) BpDaemonState *state;
 @property (nonatomic, copy) NSString *socketPath;
+@property (nonatomic, assign) BOOL panelOpen;
 - (void)openStudio:(id)sender;
 - (void)openWallpaper:(id)sender;
 - (void)pause:(id)sender;
@@ -55,18 +56,32 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
 }
 - (void)openWallpaper:(id)sender {
     (void)sender;
-    if (![NSThread isMainThread]) return;
+    if (![NSThread isMainThread] || self.panelOpen || self.state.stopping) return;
+    self.panelOpen = YES;
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.title = @"Open Rastra Wallpaper";
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
-    panel.allowedContentTypes = bp_tray_types(@"png,jpg,jpeg,webp,bmp,tiff,mp4,mov,m4v,webm,bp-scene.json,html,htm");
-    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
-    [self request:@{ @"cmd": @"apply", @"target": panel.URL.path }];
+    panel.allowedContentTypes = bp_tray_types(
+        @"png,jpg,jpeg,webp,bmp,tiff,mp4,mov,m4v,webm,bp-scene.json,html,htm");
+    __weak BpTrayTarget *weakSelf = self;
+    [panel beginWithCompletionHandler:^(NSModalResponse resp) {
+        BpTrayTarget *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.panelOpen = NO;
+        if (resp != NSModalResponseOK || !panel.URL || strongSelf.state.stopping) return;
+        NSString *picked = panel.URL.path;
+        if ([picked.lowercaseString hasSuffix:@".json"] &&
+            ![picked.lowercaseString hasSuffix:@".bp-scene.json"]) {
+            fprintf(stderr, "rastra: unsupported JSON file (expected .bp-scene.json)\n");
+            return;
+        }
+        [strongSelf request:@{ @"cmd": @"apply", @"target": picked }];
+    }];
 }
 - (void)pause:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @YES }]; }
 - (void)resume:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @NO }]; }
-- (void)quit:(id)sender { (void)sender; if (![self request:@{ @"cmd": @"stop" }]) [NSApp terminate:nil]; }
+- (void)quit:(id)sender { (void)sender; if (![self request:@{ @"cmd": @"stop" }]) bp_mac_post_stop_event(); }
 @end
 
 void bp_mac_tray_app_ready(BpDaemonState *state, NSString *socket_path) {

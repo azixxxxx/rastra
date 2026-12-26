@@ -1,5 +1,6 @@
 #include "bp_mac_internal.h"
 
+#include <math.h>
 #include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,26 +161,45 @@ BpErr bp_host_render_shader_png(
     const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
     int32_t width, int32_t height, float time_sec, const char *out_png_path
 ) {
-    if (!msl_src || msl_len == 0 || width <= 0 || height <= 0 || !out_png_path) return BP_ERR_INVALID_ARG;
-    if ((size_t)width > 16384u || (size_t)height > 16384u || (uint64_t)width * (uint64_t)height > 67108864u) return BP_ERR_INVALID_ARG;
+    if (!msl_src || msl_len == 0 || msl_len > BP_HOST_MAX_SHADER_BYTES ||
+        !out_png_path || out_png_path[0] == '\0' || (!params && params_len > 0) ||
+        !isfinite(time_sec) || width <= 0 || height <= 0) {
+        return BP_ERR_INVALID_ARG;
+    }
+    if ((size_t)width > BP_HOST_MAX_IMAGE_DIM || (size_t)height > BP_HOST_MAX_IMAGE_DIM ||
+        (uint64_t)width * (uint64_t)height > 67108864ULL) {
+        return BP_ERR_INVALID_ARG;
+    }
     @autoreleasepool {
         NSString *incoming = [[NSString alloc] initWithBytes:msl_src length:msl_len encoding:NSUTF8StringEncoding];
+        if (!incoming) return BP_ERR_INVALID_ARG;
         if ([incoming.lowercaseString hasSuffix:@".bp-scene.json"]) {
+            if (params_len > 0 && (params_len < 64u || params_len > 64u + BP_HOST_MAX_SHADER_BYTES)) {
+                return BP_ERR_INVALID_ARG;
+            }
             BpMacFxState *fx = nil;
             if (params && params_len >= 64u) {
                 BpErr fxErr = BP_OK;
                 fx = bp_mac_fx_create(&fxErr);
                 if (!fx) return fxErr;
                 if (params_len > 64u) {
-                    NSString *fxSource = [[NSString alloc] initWithBytes:params + 64u length:params_len - 64u encoding:NSUTF8StringEncoding];
-                    if (!fxSource || bp_mac_fx_set_source(fx, fxSource) != BP_OK) { bp_mac_fx_teardown(fx); return BP_ERR_COMPILE_FAILED; }
+                    NSString *fxSource = [[NSString alloc] initWithBytes:params + 64u
+                        length:params_len - 64u encoding:NSUTF8StringEncoding];
+                    if (!fxSource || bp_mac_fx_set_source(fx, fxSource) != BP_OK) {
+                        bp_mac_fx_teardown(fx);
+                        return BP_ERR_COMPILE_FAILED;
+                    }
                 }
-                if (bp_mac_fx_set_params(fx, [NSData dataWithBytes:params length:64u]) != BP_OK) { bp_mac_fx_teardown(fx); return BP_ERR_INVALID_ARG; }
+                if (bp_mac_fx_set_params(fx, [NSData dataWithBytes:params length:64u]) != BP_OK) {
+                    bp_mac_fx_teardown(fx);
+                    return BP_ERR_INVALID_ARG;
+                }
             }
             BpErr sceneErr = bp_mac_scene_render_png(incoming, width, height, time_sec, fx, out_png_path);
             if (fx) bp_mac_fx_teardown(fx);
             return sceneErr;
         }
+        if (params_len > BP_HOST_MAX_PARAMS_BYTES) return BP_ERR_INVALID_ARG;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return BP_ERR_UNSUPPORTED;
         id<MTLCommandQueue> queue = bp_mac_offscreen_queue(device);

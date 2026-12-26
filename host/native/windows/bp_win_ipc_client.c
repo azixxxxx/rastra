@@ -25,7 +25,7 @@ wchar_t *bp_win_pipe_wide(const char *path) {
     }
     const char prefix[] = "\\\\.\\pipe\\";
     const char *name = path;
-    if (strncmp(path, prefix, sizeof(prefix) - 1u) == 0) name = path + sizeof(prefix) - 1u;
+    if (_strnicmp(path, prefix, sizeof(prefix) - 1u) == 0) name = path + sizeof(prefix) - 1u;
     if (!*name || strlen(name) > 200u || strstr(name, "..") || strchr(name, '/') ||
         strchr(name, '\\') || strchr(name, ':')) return NULL;
     wchar_t *wide = bp_win_utf8_to_wide(name);
@@ -177,10 +177,15 @@ static bool bp_win_json_ok_true(const uint8_t *buf, size_t len) {
 
 static BpErr bp_win_probe(const char *path) {
     static const char probe[] = "{\"v\":1,\"id\":0,\"cmd\":\"status\"}\n";
-    uint8_t reply[4096]; size_t len = 0;
+    const size_t cap = 65536u;
+    uint8_t *reply = (uint8_t *)malloc(cap);
+    if (!reply) return BP_ERR_INTERNAL;
+    size_t len = 0;
     BpErr err = bp_host_ipc_request(path, (const uint8_t *)probe, sizeof(probe) - 1u,
-        reply, sizeof(reply), &len);
-    return err == BP_OK && bp_win_json_ok_true(reply, len) ? BP_OK : BP_ERR_IPC_DISCONNECT;
+        reply, cap, &len);
+    bool ok = err == BP_OK && bp_win_json_ok_true(reply, len);
+    free(reply);
+    return ok ? BP_OK : BP_ERR_IPC_DISCONNECT;
 }
 
 BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {

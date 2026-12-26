@@ -17,15 +17,22 @@ typedef NS_ENUM(NSInteger, WKUserScriptInjectionTime) {
 @protocol WKNavigationDelegate <NSObject>
 @optional
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
-    preferences:(WKWebpagePreferences *)preferences decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler;
-- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
-    forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures;
+    preferences:(WKWebpagePreferences *)preferences
+    decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler;
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+    forNavigationAction:(WKNavigationAction *)action
+    windowFeatures:(WKWindowFeatures *)windowFeatures;
 @end
 @protocol WKUIDelegate <NSObject>
 @optional
-- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler;
-- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler;
-- (void)webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *))completionHandler;
+- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler;
+- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler;
+- (void)webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSString *))completionHandler;
 @end
 
 @interface WKNavigationAction : NSObject
@@ -36,12 +43,15 @@ typedef NS_ENUM(NSInteger, WKUserScriptInjectionTime) {
 @end
 @interface WKUserContentController : NSObject
 - (void)addUserScript:(WKUserScript *)userScript;
+- (void)removeAllUserScripts;
 @end
 @interface WKWebsiteDataStore : NSObject
 + (instancetype)nonPersistentDataStore;
 @end
 @interface WKUserScript : NSObject
-- (instancetype)initWithSource:(NSString *)source injectionTime:(WKUserScriptInjectionTime)injectionTime forMainFrameOnly:(BOOL)forMainFrameOnly;
+- (instancetype)initWithSource:(NSString *)source
+    injectionTime:(WKUserScriptInjectionTime)injectionTime
+    forMainFrameOnly:(BOOL)forMainFrameOnly;
 @end
 @interface WKWebViewConfiguration : NSObject
 @property (nonatomic, strong) WKWebsiteDataStore *websiteDataStore;
@@ -50,11 +60,13 @@ typedef NS_ENUM(NSInteger, WKUserScriptInjectionTime) {
 @end
 @interface WKWebView : NSView
 - (instancetype)initWithFrame:(NSRect)frame configuration:(WKWebViewConfiguration *)configuration;
+@property (nonatomic, readonly, copy) WKWebViewConfiguration *configuration;
 @property (nonatomic, weak) id<WKNavigationDelegate> navigationDelegate;
 @property (nonatomic, weak) id<WKUIDelegate> UIDelegate;
 - (void)loadFileURL:(NSURL *)URL allowingReadAccessToURL:(NSURL *)readAccessURL;
 - (void)loadRequest:(NSURLRequest *)request;
-- (void)evaluateJavaScript:(NSString *)javaScriptString completionHandler:(void (^)(id, NSError *))completionHandler;
+- (void)evaluateJavaScript:(NSString *)javaScriptString
+    completionHandler:(void (^)(id, NSError *))completionHandler;
 - (void)stopLoading;
 @end
 #endif

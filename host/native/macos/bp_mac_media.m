@@ -1,4 +1,5 @@
 #include "bp_mac_internal.h"
+#include "bp_mac_util.h"
 #import "bp_mac_av_private.h"
 
 #include <stdio.h>
@@ -9,14 +10,12 @@ static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTar
     BOOL wantPaused = t.displayPaused || t.globalPaused;
     BOOL wasPaused = t.effectivePaused;
     if (renderer.kind == BP_MODE_VIDEO && t.player) {
-        if (wantPaused && [t.player rate] > 0.0f) [t.player pause];
-        else if (!wantPaused && [t.player rate] == 0.0f) [t.player play];
+        if (wantPaused) [t.player pause];
+        else if ([t.player rate] == 0.0f) [t.player play];
     }
     if (renderer.kind == BP_MODE_WEB && t.webView) {
         if (wantPaused != wasPaused) {
             bp_mac_web_set_paused(t.webView, wantPaused);
-            if (wantPaused) [t.window orderOut:nil];
-            else [t.window orderFrontRegardless];
         }
     }
     t.effectivePaused = wantPaused;
@@ -81,6 +80,7 @@ BpMediaRenderer *bp_mac_media_attach_video(
         AVPlayerLayer *layer = [layerClass playerLayerWithPlayer:player];
         [layer setVideoGravity:gravity];
         layer.frame = win.contentView.bounds;
+        layer.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0;
         layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [win.contentView.layer addSublayer:layer];
         [player play];
@@ -120,6 +120,7 @@ static BpMediaRenderer *bp_mac_media_attach_cgimage(
     for (BpWallpaperWindow *win in windows) {
         CALayer *layer = [CALayer layer];
         layer.frame = win.contentView.bounds;
+        layer.contentsScale = win.screen ? win.screen.backingScaleFactor : 1.0;
         layer.contents = (__bridge id)img;
         layer.contentsGravity = gravity;
         layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
@@ -178,8 +179,13 @@ BpMediaRenderer *bp_mac_media_attach_image_file(
     }
     NSURL *url = [NSURL fileURLWithPath:path];
     CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
-    CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
-    if (src) CFRelease(src);
+    if (!bp_mac_image_source_dims_ok(src)) {
+        if (src) CFRelease(src);
+        if (out_err) *out_err = src ? BP_ERR_TOO_LARGE : BP_ERR_IO;
+        return nil;
+    }
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
     if (!img) {
         if (out_err) *out_err = BP_ERR_IO;
         return nil;
@@ -229,12 +235,16 @@ void bp_mac_media_set_render_scale(BpMediaRenderer *renderer, float render_scale
     float scale = fmaxf(0.5f, fminf(1.0f, render_scale));
     for (BpMediaTarget *target in renderer.targets) {
         target.renderScale = scale;
-        if (!target.metalLayer || !target.window) continue;
+        if (!target.window) continue;
         CGFloat backing = target.window.screen ? target.window.screen.backingScaleFactor : 1.0;
+        if (target.imageLayer) target.imageLayer.contentsScale = backing;
+        if (target.playerLayer) target.playerLayer.contentsScale = backing;
+        if (!target.metalLayer) continue;
+        target.metalLayer.contentsScale = backing;
         NSRect bounds = target.window.contentView.bounds;
         target.metalLayer.drawableSize = CGSizeMake(fmax(1.0, round(bounds.size.width * backing * scale)),
             fmax(1.0, round(bounds.size.height * backing * scale)));
-        [target requestRedraw];
+        if (!target.displayPaused && !target.globalPaused) [target requestRedraw];
     }
 }
 
@@ -248,7 +258,6 @@ void bp_mac_media_teardown(BpMediaRenderer *renderer) {
         bp_mac_web_teardown_target(t);
         t.webDelegate = nil;
         if (t.imageLayer) [t.imageLayer removeFromSuperlayer];
-        if (t.effectivePaused && t.window) [t.window orderFrontRegardless];
     }
     [renderer.targets removeAllObjects];
 }

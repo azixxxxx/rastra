@@ -3,7 +3,11 @@
 #include <stdio.h>
 
 static CFRunLoopSourceRef g_power_source;
-static void bp_mac_power_changed(void *context) { bp_mac_daemon_refresh_pause((__bridge BpDaemonState *)context); }
+static void bp_mac_power_changed(void *context) {
+    @autoreleasepool {
+        bp_mac_daemon_refresh_pause((__bridge BpDaemonState *)context);
+    }
+}
 
 NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -24,8 +28,10 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
             (void)bp_mac_daemon_sync_windows(state, state.targetDisplay, &topologyChanged);
             if (topologyChanged && state.mode != BP_MODE_IDLE) {
                 BpErr error = bp_mac_daemon_apply_current(state);
-                if (error == BP_OK) bp_mac_daemon_close_retired_windows(state);
-                else fprintf(stderr, "rastra: display reload failed: %s\n", bp_mac_err_code_str(error));
+                if (error != BP_OK) {
+                    fprintf(stderr, "rastra: display reload failed: %s\n", bp_mac_err_code_str(error));
+                }
+                bp_mac_daemon_close_retired_windows(state);
             } else {
                 bp_mac_daemon_close_retired_windows(state);
                 if (state.metalRenderer) bp_mac_metal_resize(state.metalRenderer, state.renderScale);
@@ -39,7 +45,9 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
         }]];
     [observers addObject:[workspace addObserverForName:NSWorkspaceDidWakeNotification object:nil
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
-            state.systemSleeping = NO; bp_mac_daemon_refresh_pause(state);
+            state.systemSleeping = NO;
+            for (BpWallpaperWindow *win in state.windowsByDisplay.allValues) win.bpEverVisible = NO;
+            bp_mac_daemon_refresh_pause(state);
         }]];
     [observers addObject:[workspace addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { bp_mac_daemon_refresh_pause(state); }]];

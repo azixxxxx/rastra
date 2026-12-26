@@ -80,14 +80,12 @@ static HRESULT STDMETHODCALLTYPE bp_media_qi(IMFMediaEngineNotify *This, REFIID 
 static ULONG STDMETHODCALLTYPE bp_media_addref(IMFMediaEngineNotify *This) {
     return (ULONG)InterlockedIncrement(&((BpMediaNotify *)This)->refs);
 }
-
 static ULONG STDMETHODCALLTYPE bp_media_release(IMFMediaEngineNotify *This) {
     BpMediaNotify *n = (BpMediaNotify *)This;
     LONG left = InterlockedDecrement(&n->refs);
     if (left == 0) free(n);
     return (ULONG)left;
 }
-
 static HRESULT STDMETHODCALLTYPE bp_media_event(IMFMediaEngineNotify *This, DWORD event, DWORD_PTR param1, DWORD param2) {
     (void)param1; (void)param2;
     BpMediaNotify *n = (BpMediaNotify *)This;
@@ -204,7 +202,10 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
         r->last_draw_us = 0;
         if (r->video_srv) { ID3D11ShaderResourceView_Release(r->video_srv); r->video_srv = NULL; }
         if (r->video_tex) { ID3D11Texture2D_Release(r->video_tex); r->video_tex = NULL; }
-        D3D11_TEXTURE2D_DESC td = { tw, th, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0 };
+        D3D11_TEXTURE2D_DESC td = {
+            tw, th, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0
+        };
         hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &r->video_tex);
         if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)r->video_tex, NULL, &r->video_srv);
         if (FAILED(hr)) return bp_media_hr(hr);
@@ -240,7 +241,6 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
 void bp_win_media_rebind(BpWinMediaRenderer *r, BpWinDisplay *display) {
     if (r) r->display = display;
 }
-
 void bp_win_media_bind_root(BpWinMediaRenderer *r) {
     if (!r || !r->display) return;
     if (r->frame_server) { bp_win_display_bind_swapchain_root(r->display); return; }
@@ -250,7 +250,6 @@ void bp_win_media_bind_root(BpWinMediaRenderer *r) {
         IDCompositionDevice_Commit(r->display->dcomp);
     }
 }
-
 void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (!r) return;
     if (r->notify) {
