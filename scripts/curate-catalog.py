@@ -2174,6 +2174,9 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
         if contains_forbidden(str(field)):
             state.reject("forbidden")
             return False
+    if v2_title_reject(str(cand.get("title", ""))) or v2_attribution_reject(str(cand.get("attribution", ""))):
+        state.reject("military_press_clutter")
+        return False
     is_space = cand.get("source") in ("NASA Image and Video Library", "ESA/Hubble")
     metrics: dict[str, Any] | None = None
     if not cand.get("analyze_master"):
@@ -2304,6 +2307,36 @@ V2_CAMERA_RE = re.compile(
 )
 V2_NASA_TITLE_REJECT = re.compile(
     r"\b(crew|arrives|arrival|rollout|roll out|briefing|press|conference|meeting|signing|signs|award|ceremony|visit|visits|speaks|remarks|participates|poses|tour|inspect|inspection|administrator|associate|director|portrait|staff|team|photo op|media|conops|concept of operations|infographic|diagram|chart|illustration|artist|artwork|rendering|simulation|mockup|model|hardware|assembly|cleanroom|clean room|testing|integration|prelaunch|launch|rocket|pad|facility|headquarters|exhibit|display|poster|banner|plaque|screenshot|slide)\b",
+    re.I,
+)
+V2_MILITARY_PRESS_RE = re.compile(
+    r"(?:"
+    r"\b(?:air force|usaf|navy|army|military|airshow|air show|fighter|bomber|warbird|"
+    r"frigate|fr[eé]gate|destroyer|corvette|submarine|aircraft carrier|tank|tanks|artillery|"
+    r"eurofighter|typhoon|hornet|harrier|thunderbolt|luftwaffe|senior airman|petty officer|"
+    r"staff sergeant|dvidshub|press photo|press release|missile|squadron|wingman|cockpit|"
+    r"propeller plane|biplane|rcaf|rdaf|raf)\b"
+    r"|\bmig-"
+    r"|\bf-(?:15|16|18|22|35)\b"
+    r"|\b(?:lefh|sfh|t-34|semi-submersible|torpedowagen)\b"
+    r"|\bproject \d+[a-z]*\b"
+    r"|\ban-\d+\b"
+    r")",
+    re.I,
+)
+V2_AIRSHOW_WARBIRD_RE = re.compile(
+    r"\b(?:royal international air tattoo|royal air tattoo|ila berlin|ila 2012|hahnweide|"
+    r"duxford|corris corner|pas 2013|nato days|fairford|flying bulls|red arrows|"
+    r"patrouille suisse|frecce tricolori|aerobatics|black cats|kirchheim 2015|edst|old warden|"
+    r"fokker|messerschmitt|junkers|ju-?52|f4u|corsair|sea fury|hawker fury|warhawk|"
+    r"skyraider|avenger|kaydet|texan|recruit|jungmann|magister|broussard|morane-saulnier|"
+    r"polikarpov|lisunov|yakovlev|yak \d+|yak-\d+|b-25|p-51|p-40|p-8|a-10|ah-1|uh-1|f-5|sea king|ca-18)\b"
+    r"|\bott \d{4}\b",
+    re.I,
+)
+V2_CLUTTER_RE = re.compile(
+    r"\b(?:vs|gs 1st run|gs 2nd run|soldeu|naadam|en spectacle|aux francos|maduro|portraits?|"
+    r"people of|gamecube|raspberry pi|license plate)\b|এয়ারলাইন্স",
     re.I,
 )
 V2_THIRD_PARTY_CREDIT = re.compile(
@@ -2442,7 +2475,17 @@ def v2_clean_title(ptitle: str) -> str:
 
 
 def v2_title_reject(title: str) -> bool:
-    return bool(V2_CAMERA_RE.search(title) or V2_TITLE_REJECT.search(title))
+    return bool(
+        V2_CAMERA_RE.search(title)
+        or V2_TITLE_REJECT.search(title)
+        or V2_MILITARY_PRESS_RE.search(title)
+        or V2_AIRSHOW_WARBIRD_RE.search(title)
+        or V2_CLUTTER_RE.search(title)
+    )
+
+
+def v2_attribution_reject(attribution: str) -> bool:
+    return bool(V2_MILITARY_PRESS_RE.search(attribution))
 
 
 def v2_wikimedia_candidate(p: dict[str, Any], ii: dict[str, Any], hint: str = "") -> dict[str, Any] | None:
@@ -2486,6 +2529,8 @@ def v2_wikimedia_candidate(p: dict[str, Any], ii: dict[str, Any], hint: str = ""
     artist = clean_text((ext.get("Artist") or {}).get("value", ""), 90)
     artist = re.sub(r"\(\s*Website\s*\)", "", artist, flags=re.I).strip(" ,;")
     attribution = f"{artist}, Wikimedia Commons ({lic})" if artist else f"Wikimedia Commons ({lic})"
+    if v2_attribution_reject(attribution):
+        return None
     return {
         "prefix": "wm",
         "source": "Wikimedia Commons",
@@ -3222,6 +3267,8 @@ def verify_v2(out_dir: Path) -> int:
             errors.append(f"master_url == thumb_url ({d['master_url'][:70]})")
         if "( Website )" in d["attribution"]:
             errors.append("attribution contains HTML '( Website )' artifact")
+        if v2_attribution_reject(d["attribution"]):
+            errors.append(f"military/press attribution remains: {d['attribution'][:90]!r}")
     ids = [e["id"] for e in entries]
     if len(set(ids)) != len(ids):
         errors.append("duplicate ids")
@@ -3362,11 +3409,75 @@ def run_v2_refresh(out_dir: Path, generated_at: str, target: int, skip_sources: 
     return verify_v2(out_dir)
 
 
+def run_v2_prune(out_dir: Path, generated_at: str | None = None) -> int:
+    """Re-filter an existing catalog/v2 bundle in place with current title/attribution filters and repack."""
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists():
+        print(f"FAIL: missing {manifest_path}", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    index_lz4 = (out_dir / "index.lz4").read_bytes()
+    index_raw = lz4_block_decompress(index_lz4, int(manifest["index_raw_bytes"]))
+    entries, _tags, _licenses, _sources, _shard_count = v2_parse_index_raw(index_raw)
+    all_details: list[dict[str, Any]] = []
+    offsets = [0]
+    for sh in manifest["details_shards"]:
+        comp = (out_dir / str(sh["file"])).read_bytes()
+        raw = lz4_block_decompress(comp, int(sh["raw_bytes"]))
+        dets = v2_parse_details_raw(raw, sh)
+        all_details.extend(dets)
+        offsets.append(offsets[-1] + len(dets))
+
+    kept: list[dict[str, Any]] = []
+    removed = {"title": 0, "attribution": 0}
+    for e in entries:
+        d = all_details[offsets[e["shard_id"]] + e["detail_index"]]
+        if v2_title_reject(e["title"]):
+            removed["title"] += 1
+            continue
+        if v2_attribution_reject(d["attribution"]):
+            removed["attribution"] += 1
+            continue
+        full = dict(e)
+        full["details"] = dict(d)
+        kept.append(full)
+
+    removed_total = removed["title"] + removed["attribution"]
+    if removed_total == 0:
+        print(f"[v2] prune: 0 entries removed from {out_dir} ({len(entries)} remain)")
+        return verify_v2(out_dir)
+
+    report_path = out_dir / "curation-report.json"
+    existing_report: dict[str, Any] = {}
+    if report_path.exists():
+        try:
+            existing_report = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_report = {}
+    gen_at = generated_at or str(manifest.get("generated_at") or "2026-12-26T00:00:00Z")
+    with tempfile.TemporaryDirectory(prefix="bp-catalog-v2-prune-") as tmp:
+        state = V2State(Path(tmp))
+        state.entries = kept
+        state.dup_dhash = int(((existing_report.get("dedup") or {}).get("duplicates_rejected") or 0))
+        state.dup_sha = 0
+        rej = dict(existing_report.get("rejected") or {})
+        rej["pruned_military_press_clutter"] = int(rej.get("pruned_military_press_clutter", 0)) + removed_total
+        state.rejected = rej
+        summary = v2_build_catalog(state, out_dir, gen_at, target=None)
+    print(
+        f"[v2] prune: removed {removed_total} entries (title={removed['title']}, attribution={removed['attribution']}), "
+        f"kept {summary['entry_count']} of {len(entries)}; index_lz4={summary['index_lz4_bytes']}B "
+        f"details_lz4={summary['details_lz4_bytes']}B"
+    )
+    return verify_v2(out_dir)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Curate and verify Rastra catalog/v1/index.json and catalog/v2/")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--refresh", action="store_true", help="Fetch, verify, hash, and write catalog/v1/index.json (default)")
     mode.add_argument("--verify", action="store_true", help="Offline validation of existing catalog/v1/index.json or catalog/v2 with --v2")
+    mode.add_argument("--v2-prune", action="store_true", help="Filter an existing catalog/v2 bundle in place with current title/attribution filters and repack")
     parser.add_argument("--v2", action="store_true", help="Catalog v2 mode (rastra.catalog.v2): curate catalog/v2 with --v2 or verify with --v2 --verify")
     parser.add_argument("--v2-dir", type=Path, default=V2_DEFAULT_DIR, help="Catalog v2 output directory")
     parser.add_argument("--v2-target", type=int, default=V2_TARGET_ENTRIES, help="Catalog v2 target entry count (500..2000)")
@@ -3375,6 +3486,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generated-at", default=None, help="Deterministic ISO-8601 timestamp")
     args = parser.parse_args(argv)
 
+    if args.v2_prune:
+        return run_v2_prune(args.v2_dir, args.generated_at)
     if args.v2:
         if args.verify:
             return verify_v2(args.v2_dir)
