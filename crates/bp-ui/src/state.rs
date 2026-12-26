@@ -186,7 +186,7 @@ impl Default for FxState {
             vhs_amount: 0.0,
             glitch_amount: 0.0,
             duotone_mix: 0.0,
-            posterize_levels: 6.0,
+            posterize_levels: 5.0,
             ink_edge: 0.0,
             thermal_mix: 0.0,
             mosaic_size: 8.0,

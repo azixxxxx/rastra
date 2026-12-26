@@ -140,12 +140,12 @@ pub struct LocalVideoEntry {
 }
 
 impl WallpaperConfig {
-    pub fn register_local_video(
+    fn register_local_video_with_info(
         &mut self,
-        path: &Path,
+        canonical: std::path::PathBuf,
+        info: crate::video_submission::VideoInfo,
         title: Option<&str>,
     ) -> io::Result<LocalVideoEntry> {
-        let (canonical, info) = crate::video_submission::inspect_video(path)?;
         let path = canonical
             .to_str()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected UTF-8 path"))?;
@@ -185,6 +185,26 @@ impl WallpaperConfig {
             .retain(|e| e.path != path && e.sha256 != entry.sha256);
         self.local_videos.push(entry.clone());
         Ok(entry)
+    }
+
+    pub fn register_local_video(
+        &mut self,
+        path: &Path,
+        title: Option<&str>,
+    ) -> io::Result<LocalVideoEntry> {
+        let (canonical, info) = crate::video_submission::inspect_video(path)?;
+        self.register_local_video_with_info(canonical, info, title)
+    }
+
+    /// Register a local library video (up to 4 GiB) using a fast non-blocking fingerprint
+    /// so importing large 4K loops from GUI never rejects or stalls the UI thread.
+    pub fn register_local_video_fast(
+        &mut self,
+        path: &Path,
+        title: Option<&str>,
+    ) -> io::Result<LocalVideoEntry> {
+        let (canonical, info) = crate::video_submission::inspect_local_video_fast(path)?;
+        self.register_local_video_with_info(canonical, info, title)
     }
 
     /// Keep unavailable entries on permission errors instead of losing the library.

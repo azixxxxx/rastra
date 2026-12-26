@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 mod digest;
 
 pub const MAX_VIDEO_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_LOCAL_LIBRARY_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const FAST_FINGERPRINT_WINDOW: u64 = 64 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct VideoInfo {
@@ -133,7 +135,31 @@ fn stream_hash(reader: impl Read, expected: u64) -> io::Result<String> {
     Ok(hash.finalize_hex())
 }
 
-pub fn inspect_video(path: &Path) -> io::Result<(PathBuf, VideoInfo)> {
+fn fast_fingerprint(file: &mut File, size: u64) -> io::Result<String> {
+    let mut hash = digest::Sha256::new();
+    hash.update(b"rastra-local-video-v1");
+    hash.update(&size.to_le_bytes());
+    let head_len = size.min(FAST_FINGERPRINT_WINDOW) as usize;
+    let mut buf = vec![0u8; head_len];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf)?;
+    hash.update(&buf);
+    if size > FAST_FINGERPRINT_WINDOW {
+        let tail_start = size.saturating_sub(FAST_FINGERPRINT_WINDOW);
+        let tail_len = (size - tail_start) as usize;
+        buf.resize(tail_len, 0);
+        file.seek(SeekFrom::Start(tail_start))?;
+        file.read_exact(&mut buf)?;
+        hash.update(&buf);
+    }
+    Ok(hash.finalize_hex())
+}
+
+fn inspect_video_impl(
+    path: &Path,
+    max_bytes: u64,
+    full_hash: bool,
+) -> io::Result<(PathBuf, VideoInfo)> {
     extension(path)?;
     let path = path.canonicalize()?;
     let container = extension(&path)?;
@@ -143,10 +169,12 @@ pub fn inspect_video(path: &Path) -> io::Result<(PathBuf, VideoInfo)> {
     let mut file = File::open(&path)?;
     let meta = file.metadata()?;
     let size = meta.len();
-    if !meta.is_file() || !(8..=MAX_VIDEO_BYTES).contains(&size) {
-        return Err(invalid(
-            "expected a regular video file of at most 256 MiB with a container header",
-        ));
+    if !meta.is_file() || !(8..=max_bytes).contains(&size) {
+        return Err(invalid(if max_bytes == MAX_VIDEO_BYTES {
+            "expected a regular video file of at most 256 MiB with a container header"
+        } else {
+            "expected a regular video file of at most 4 GiB with a container header"
+        }));
     }
     let mut info = VideoInfo {
         container,
@@ -164,12 +192,25 @@ pub fn inspect_video(path: &Path) -> io::Result<(PathBuf, VideoInfo)> {
         }
         _ => return Err(invalid("video magic does not match container")),
     }
-    file.rewind()?;
-    info.sha256 = stream_hash(&file, size)?;
+    if full_hash {
+        file.rewind()?;
+        info.sha256 = stream_hash(&file, size)?;
+    } else {
+        info.sha256 = fast_fingerprint(&mut file, size)?;
+    }
     if file.metadata()?.modified()? != meta.modified()? {
         return Err(invalid("video changed during inspection"));
     }
     Ok((path, info))
+}
+
+pub fn inspect_video(path: &Path) -> io::Result<(PathBuf, VideoInfo)> {
+    inspect_video_impl(path, MAX_VIDEO_BYTES, true)
+}
+
+/// Fast local library inspection for GUI video import (up to 4 GiB, O(1) I/O fingerprint).
+pub fn inspect_local_video_fast(path: &Path) -> io::Result<(PathBuf, VideoInfo)> {
+    inspect_video_impl(path, MAX_LOCAL_LIBRARY_VIDEO_BYTES, false)
 }
 
 #[derive(Debug, Serialize)]

@@ -1376,7 +1376,7 @@ fn import_dropped_or_picked_path(
             }
         };
         let mut next_cfg = original.clone();
-        let video = match next_cfg.register_local_video(p, None) {
+        let video = match next_cfg.register_local_video_fast(p, None) {
             Ok(v) => v,
             Err(e) => {
                 state.set_status(format!("IMPORT ERR: {e}"));
@@ -2705,7 +2705,82 @@ mod tests {
                 desc.id
             );
             assert!(!req.fx_msl.is_empty(), "missing FX shader for {:?}", desc.id);
+
+            // Also verify full Studio -> PersistedFxConfig -> daemon restore round-trip parity.
+            let mut persisted_cfg = WallpaperConfig {
+                active_id: "shader:blueprint_iso_grid".to_string(),
+                display_id: "all".to_string(),
+                scale_mode: ScaleMode::Fill,
+                fps_limit: 60,
+                render_scale: 0.75,
+                shader_speed: s.fx_speed,
+                volume: 50,
+                muted: true,
+                pause_on_fullscreen: true,
+                pause_on_battery: true,
+                fx: PersistedFxConfig::from(&build_effective_fx_config(&s, &base, true)),
+                ..WallpaperConfig::default()
+            };
+            persisted_cfg.shader_speed = s.fx_speed;
+            let restore_req =
+                crate::commands::build_restore_request_from_config(&persisted_cfg, &env)
+                    .expect("build restore request");
+            assert_eq!(
+                restore_req.packed_fx, expected_bytes,
+                "Studio -> PersistedFxConfig -> Restore 256B FX mismatch for {:?}",
+                desc.id
+            );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_imports_large_4k_video_above_256mib_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("rastra_large_4k_video_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let video_path = dir.join("loop_4k.mp4");
+        let file = fs::File::create(&video_path).unwrap();
+        let mut head = vec![0u8; 32];
+        head[..8].copy_from_slice(&[0, 0, 0, 24, b'f', b't', b'y', b'p']);
+        head[8..12].copy_from_slice(b"isom");
+        use std::io::Write as _;
+        (&file).write_all(&head).unwrap();
+        let large_len = bp_core::video_submission::MAX_VIDEO_BYTES + 44 * 1024 * 1024;
+        file.set_len(large_len).unwrap();
+        drop(file);
+
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&state.items);
+        let t0 = std::time::Instant::now();
+        import_dropped_or_picked_path(
+            video_path.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "GUI local 4K video import stalled: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !state.status.starts_with("IMPORT ERR"),
+            "GUI rejected >256 MiB local 4K video: {}",
+            state.status
+        );
+        let saved = load_config_checked(&env.config_path()).unwrap();
+        assert_eq!(saved.local_videos.len(), 1);
+        assert_eq!(saved.local_videos[0].file_size_bytes, large_len);
         let _ = fs::remove_dir_all(&dir);
     }
 
