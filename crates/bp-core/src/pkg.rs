@@ -150,7 +150,7 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
             if part.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b':')) {
                 return Err(pkg_err(format!("unsafe or reserved character in segment: {raw}"), 0));
             }
-            let stem = part.split('.').next().unwrap_or(part);
+            let stem = part.split('.').next().unwrap_or(part).trim_end_matches([' ', '.']);
             if matches!(
                 stem.to_ascii_uppercase().as_str(),
                 "CON" | "PRN" | "AUX" | "NUL"
@@ -165,7 +165,11 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
     if out_parts.is_empty() {
         return Err(pkg_err("empty normalized archive path", 0));
     }
-    Ok(out_parts.join("/"))
+    let joined = out_parts.join("/");
+    if joined.len() as u64 > PKG_MAX_PATH_LEN {
+        return Err(pkg_err(format!("normalized archive path exceeds {PKG_MAX_PATH_LEN} bytes"), 0));
+    }
+    Ok(joined)
 }
 
 /// Parse only the `.pkg` entry table, retaining spans into `data` without copying payloads.
@@ -219,8 +223,13 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
 
     let data_start = pos;
     let total_len = data.len() as u64;
+    let mut seen_paths = std::collections::HashSet::with_capacity(count);
     let mut entries: Vec<PkgEntrySpan> = Vec::with_capacity(count);
     for i in 0..count {
+        let folded = ascii_lower(&paths[i]).replace('\u{017f}', "s");
+        if !seen_paths.insert(folded.clone()) {
+            return Err(pkg_err(format!("duplicate archive entry rejected: {}", paths[i]), data_start));
+        }
         let off = offsets[i];
         let len = lengths[i];
         if off > total_len || data_start > total_len - off {
@@ -236,10 +245,8 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
                 abs_start,
             ));
         }
-        let name = paths[i].rsplit('/').next().unwrap_or_default();
-        if len > MAX_JSON_FILE_BYTES
-            && (name.eq_ignore_ascii_case("scene.json") || name.eq_ignore_ascii_case("project.json"))
-        {
+        let name = folded.rsplit('/').next().unwrap_or_default();
+        if len > MAX_JSON_FILE_BYTES && (name == "scene.json" || name == "project.json") {
             return Err(pkg_err(
                 format!("{} exceeds size cap ({len} > {MAX_JSON_FILE_BYTES} bytes)", paths[i]),
                 abs_start,
@@ -434,6 +441,11 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
             ));
         }
         total_bytes += span.length;
+    }
+    if let Ok(meta) = fs::symlink_metadata(out_dir)
+        && !meta.is_dir()
+    {
+        return Err(pkg_err(format!("unsafe output directory: {out_dir}"), 0));
     }
     std::fs::create_dir_all(out_dir)
         .map_err(|e| pkg_err(format!("failed to create output directory {out_dir}: {e}"), 0))?;
@@ -760,6 +772,8 @@ mod tests {
     fn sanitize_entry_path_rejects_win32_reserved_and_control_chars() {
         for bad in [
             "CON",
+            "CON .txt",
+            "dir/NUL   .png",
             "dir/nul.txt",
             "dir/COM1.png",
             "dir/lpt9",
@@ -770,5 +784,22 @@ mod tests {
             assert!(sanitize_entry_path(bad).is_err(), "expected err for {bad:?}");
         }
         assert_eq!(sanitize_entry_path("dir/console.png").unwrap(), "dir/console.png");
+    }
+
+    #[test]
+    fn pkg_index_rejects_duplicate_and_ntfs_long_s_collisions() {
+        let dup = build_pkg(
+            "PKGV0002",
+            &[input("scene.json", b"{}"), input("Scene.json", b"{}")],
+        )
+        .unwrap();
+        assert!(parse_pkg_index(&dup).is_err());
+
+        let homoglyph = build_pkg(
+            "PKGV0002",
+            &[input("scene.json", b"{}"), input("\u{017f}cene.json", b"{}")],
+        )
+        .unwrap();
+        assert!(parse_pkg_index(&homoglyph).is_err());
     }
 }

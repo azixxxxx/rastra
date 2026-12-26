@@ -78,7 +78,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     s3.items[1].height_ratio = 0.86;
     s3.items[5].height_ratio = 0.88;
-    s3.selected_idx = 5; // center-left prominent tile clear of Filter Blade
+    s3.items[2].title = "SILK FRAGMENTS (PIECE 04 ARCHIVE STUDY)".into();
+    s3.items[2].thumb_image_id = 0; // showcase word-safe ellipsis on placeholder tile
+    s3.selected_idx = 1; // selected card gets 1px accent frame + ticks only
+    s3.selected_asset_id = s3.items.get(1).map(|i| i.id);
+    s3.hovered_idx = Some(5); // ONLY hovered card renders [ ▶ APPLY | FX ] badge
+    s3.hovered_asset_id = s3.items.get(5).map(|i| i.id);
+    s3.sync_layout();
     render_one(&mut ui, &mut pres, &s3, w_px, h_px, scale, out_dir.join("library-celadon.png"))?;
 
     // 4. Displays Blueprint (04-displays-blueprint.jpg)

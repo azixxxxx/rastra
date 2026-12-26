@@ -19,8 +19,14 @@ pub const MASONRY_TOP_INSET: f32 = 82.0;
 pub const MASONRY_BOTTOM_INSET: f32 = 88.0;
 /// Vertical overscan band (logical points) for seamless fast scrolling & thumbnail prefetch.
 pub const DEFAULT_OVERSCAN_PX: f32 = 24.0;
-/// Hard cap on cards emitted per frame (`ADR-0009 §5`: `24–32` cards).
-pub const MAX_VISIBLE_CARDS: usize = 32;
+/// Dynamic viewport-aware card ceiling (`ADR-0010 D3`: `64` prevents bottom holes at `2880x1800`
+/// and portrait viewports while staying safely inside `CLAY_MAX_ELEMS = 256`).
+pub const MAX_VISIBLE_CARDS: usize = 64;
+/// Absolute upper bound ensuring `clay.h` element pool (`256`) can never saturate with LQIP crossfade.
+const MAX_ONSCREEN_HARD_CAP: usize = 96;
+/// Shared minimum viewport dimensions matching `views.rs` (`A04-13`).
+pub const MIN_VIEWPORT_W: f32 = 640.0;
+pub const MIN_VIEWPORT_H: f32 = 420.0;
 
 /// Fixed `clay.h` arena & command ceilings (`host/native/ui/bp_ui_clay.c`).
 pub const CLAY_ARENA_CAP_BYTES: u32 = 252 * 1024;
@@ -188,8 +194,8 @@ impl MasonryLayout {
         viewport_h: f32,
         signature: u64,
     ) {
-        let vw = if viewport_w.is_finite() { viewport_w.max(320.0) } else { 1280.0 };
-        let vh = if viewport_h.is_finite() { viewport_h.max(240.0) } else { 760.0 };
+        let vw = if viewport_w.is_finite() { viewport_w.max(MIN_VIEWPORT_W) } else { 1280.0 };
+        let vh = if viewport_h.is_finite() { viewport_h.max(MIN_VIEWPORT_H) } else { 760.0 };
         let gap = MASONRY_GAP;
         let col_w = ((vw - gap * (MASONRY_COLS as f32 - 1.0)) / MASONRY_COLS as f32).max(16.0);
 
@@ -290,6 +296,7 @@ impl MasonryLayout {
         let max_y = scroll_y + vh + overscan;
         let view_center = vh * 0.5;
         let mut cards = Vec::with_capacity(MAX_VISIBLE_CARDS.min(self.item_count));
+        let mut on_screen_count = 0usize;
 
         for (col_idx, col) in self.cols.iter().enumerate() {
             // Strictly monotonic y_bottom -> binary search first card possibly intersecting [min_y, max_y].
@@ -302,6 +309,9 @@ impl MasonryLayout {
                 let y = card.y_top - scroll_y;
                 let y_bot = y + card.height;
                 let on_screen = y_bot >= 0.0 && y <= vh;
+                if on_screen {
+                    on_screen_count += 1;
+                }
                 let dist_from_center = ((y + card.height * 0.5) - view_center).abs();
                 cards.push(VisibleCard {
                     asset_id: card.asset_id,
@@ -317,14 +327,16 @@ impl MasonryLayout {
             }
         }
 
-        if cards.len() > MAX_VISIBLE_CARDS {
+        // Dynamic viewport-aware cap: never discard visible on-screen tiles (up to hard Clay safety cap).
+        let effective_cap = MAX_VISIBLE_CARDS.max(on_screen_count.min(MAX_ONSCREEN_HARD_CAP));
+        if cards.len() > effective_cap {
             cards.sort_by(|a, b| {
                 b.on_screen
                     .cmp(&a.on_screen)
                     .then_with(|| a.dist_from_center.total_cmp(&b.dist_from_center))
                     .then_with(|| a.asset_id.cmp(&b.asset_id))
             });
-            cards.truncate(MAX_VISIBLE_CARDS);
+            cards.truncate(effective_cap);
         }
 
         // Deterministic top-to-bottom, left-to-right draw order.
@@ -345,7 +357,12 @@ impl MasonryLayout {
     }
 
     /// Look up one card's layout rectangle by stable `AssetId` (returns viewport-relative Y).
-    pub fn find_card_by_asset_id(&self, id: AssetId, scroll_y: f32) -> Option<VisibleCard> {
+    pub fn find_card_by_asset_id(&self, id: AssetId, raw_scroll_y: f32) -> Option<VisibleCard> {
+        let scroll_y = if raw_scroll_y.is_finite() {
+            raw_scroll_y.clamp(0.0, self.max_scroll_y)
+        } else {
+            0.0
+        };
         for (col_idx, col) in self.cols.iter().enumerate() {
             if let Some(card) = col.iter().find(|c| c.asset_id == id) {
                 let x = col_idx as f32 * (self.col_w + self.gap);
@@ -470,8 +487,8 @@ mod tests {
         }
         assert_eq!(total_placed, 10_000);
 
-        // Sweep fast scrolls from 0 to max_scroll across normal, tall, and ultra-wide viewports.
-        for &(vw, vh) in &[(1280.0f32, 760.0), (1120.0, 680.0), (2560.0, 1440.0), (3440.0, 1440.0), (1280.0, 2400.0)] {
+        // Sweep fast scrolls from 0 to max_scroll across normal, tall, portrait, and ultra-wide viewports.
+        for &(vw, vh) in &[(1280.0f32, 760.0), (1120.0, 680.0), (2560.0, 1440.0), (2880.0, 1800.0), (3440.0, 1440.0), (1080.0, 1920.0), (1280.0, 2400.0)] {
             layout.rebuild(&items, &all_idx, vw, vh, 99);
             let max_s = layout.max_scroll_y();
             assert!(max_s > 10_000.0);
@@ -480,9 +497,25 @@ mod tests {
                 let win = layout.visible_window(sy, vh, DEFAULT_OVERSCAN_PX);
                 assert!(!win.is_empty(), "empty window at scroll={sy}/{max_s} vw={vw} vh={vh}");
                 assert!(
-                    win.cards.len() <= MAX_VISIBLE_CARDS,
-                    "visible cap exceeded: {} > {MAX_VISIBLE_CARDS}",
+                    win.cards.len() <= MAX_ONSCREEN_HARD_CAP,
+                    "visible hard cap exceeded: {} > {MAX_ONSCREEN_HARD_CAP}",
                     win.cards.len()
+                );
+                // Coverage invariant: no on-screen card dropped (`A04-02`).
+                let mut brute_on_screen = 0usize;
+                for c in 0..MASONRY_COLS {
+                    for card in layout.column(c) {
+                        let y = card.y_top - win.scroll_y;
+                        if y + card.height >= 0.0 && y <= vh {
+                            brute_on_screen += 1;
+                        }
+                    }
+                }
+                let actual_on_screen = win.cards.iter().filter(|c| c.on_screen).count();
+                assert_eq!(
+                    actual_on_screen,
+                    brute_on_screen.min(MAX_ONSCREEN_HARD_CAP),
+                    "dropped on-screen card at {vw}x{vh} scroll={sy}"
                 );
                 // Priority ordering: on-screen cards strictly precede overscan-only cards.
                 let prio = win.thumbnail_priority_ids();

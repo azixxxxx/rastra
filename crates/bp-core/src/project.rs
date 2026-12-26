@@ -7,7 +7,12 @@ use serde_json::Value;
 use crate::binary::{
     MAX_JSON_FILE_BYTES, ParseError, ascii_lower, join_path_style, parse_err, read_file_capped,
 };
-use crate::pkg::{PkgError, parse_pkg_index, pkg_index_read};
+use crate::pkg::{PkgError, parse_pkg_index, pkg_index_read, sanitize_entry_path};
+
+const MAX_PROJECT_TAGS: usize = 256;
+const MAX_PROJECT_PROPERTIES: usize = 512;
+const MAX_SCENE_JSON_OBJECTS: usize = 4096;
+const MAX_SCAN_DIR_ENTRIES: usize = 16_384;
 
 /// Supported wallpaper media/project kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +218,7 @@ pub fn parse_project_json(text: &str) -> Result<ProjectMeta, ParseError> {
 
     let mut tags: Vec<String> = Vec::new();
     if let Some(tv) = root.get("tags").and_then(Value::as_array) {
-        for item in tv {
+        for item in tv.iter().take(MAX_PROJECT_TAGS) {
             if let Some(ts) = item.as_str() {
                 tags.push(ts.to_string());
             }
@@ -226,7 +231,7 @@ pub fn parse_project_json(text: &str) -> Result<ProjectMeta, ParseError> {
         .and_then(|g| g.get("properties"))
         .and_then(Value::as_object)
     {
-        for (prop_name, pobj) in props_val {
+        for (prop_name, pobj) in props_val.iter().take(MAX_PROJECT_PROPERTIES) {
             if let Some(obj) = pobj.as_object() {
                 let text_v = obj
                     .get("text")
@@ -306,7 +311,7 @@ pub fn parse_scene_json(text: &str) -> Result<SceneData, ParseError> {
 
     let mut objects: Vec<SceneObject> = Vec::new();
     if let Some(objs) = root.get("objects").and_then(Value::as_array) {
-        for (i, obj) in objs.iter().enumerate() {
+        for (i, obj) in objs.iter().take(MAX_SCENE_JSON_OBJECTS).enumerate() {
             if !obj.is_object() {
                 continue;
             }
@@ -374,8 +379,9 @@ pub fn parse_scene_pkg(data: &[u8]) -> Result<SceneData, ProjectError> {
     let idx = parse_pkg_index(data)?;
     let payload = pkg_index_read(&idx, data, "scene.json")
         .ok_or_else(|| PkgError::new("scene.pkg has no scene.json", 0))?;
-    let text = String::from_utf8_lossy(payload);
-    Ok(parse_scene_json(text.as_ref())?)
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| parse_err("scene.json inside scene.pkg is not valid UTF-8", 0))?;
+    Ok(parse_scene_json(text)?)
 }
 
 /// Default Steam Workshop (app 431960) and local wallpaper folders for an OS tag
@@ -566,6 +572,46 @@ fn exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok()
 }
 
+/// Resolve an untrusted `project.json` relative `file`/`preview` path strictly inside `root_dir`.
+/// Rejects traversal (`..`), absolute paths, schemes, Win32 reserved devices, and symlink escapes.
+pub fn resolve_project_subpath(root_dir: &str, raw_rel: &str) -> Option<String> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    let clean_rel = sanitize_entry_path(trimmed).ok()?;
+    let canon_root = std::fs::canonicalize(root_dir).ok()?;
+    let joined = join_path_style(root_dir, &clean_rel);
+    if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            let canon = std::fs::canonicalize(&joined).ok()?;
+            if !canon.starts_with(&canon_root) {
+                return None;
+            }
+            return Some(canon.to_string_lossy().into_owned());
+        }
+        let canon = std::fs::canonicalize(&joined).ok()?;
+        if !canon.starts_with(&canon_root) {
+            return None;
+        }
+        return Some(canon.to_string_lossy().into_owned());
+    }
+    // File does not exist yet: still ensure no existing parent segment escapes via symlink.
+    let mut probe = std::path::PathBuf::from(root_dir);
+    for part in clean_rel.split('/') {
+        probe.push(part);
+        if std::fs::symlink_metadata(&probe).is_ok() {
+            let canon = std::fs::canonicalize(&probe).ok()?;
+            if !canon.starts_with(&canon_root) {
+                return None;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(joined)
+}
+
 fn scan_project_folder(dir: &str, out: &mut Vec<WallpaperItem>) {
     let pj = join_path_style(dir, "project.json");
     if !exists(&pj) {
@@ -583,22 +629,16 @@ fn scan_project_folder(dir: &str, out: &mut Vec<WallpaperItem>) {
         Ok(m) => m,
         Err(_) => return,
     };
-    let mut entry = if meta.file.is_empty() {
-        dir.to_string()
-    } else {
-        join_path_style(dir, &meta.file)
-    };
-    if !exists(&entry) {
-        let scene_pkg = join_path_style(dir, "scene.pkg");
-        if meta.wallpaper_type == WallpaperType::Scene && exists(&scene_pkg) {
-            entry = scene_pkg;
-        }
+    let mut entry = resolve_project_subpath(dir, &meta.file)
+        .unwrap_or_else(|| dir.to_string());
+    if (entry == dir || !exists(&entry))
+        && meta.wallpaper_type == WallpaperType::Scene
+        && let Some(scene_pkg) = resolve_project_subpath(dir, "scene.pkg")
+        && exists(&scene_pkg)
+    {
+        entry = scene_pkg;
     }
-    let prev = if meta.preview.is_empty() {
-        String::new()
-    } else {
-        join_path_style(dir, &meta.preview)
-    };
+    let prev = resolve_project_subpath(dir, &meta.preview).unwrap_or_default();
     let id = if !meta.workshop_id.is_empty() {
         format!("workshop:{}", meta.workshop_id)
     } else {
@@ -631,20 +671,25 @@ pub fn scan_directory(dir: &str) -> Vec<WallpaperItem> {
     };
     let mut names: Vec<String> = Vec::new();
     for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str() {
+        if names.len() >= MAX_SCAN_DIR_ENTRIES {
+            break;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && !name.starts_with('.')
+        {
             names.push(name.to_string());
         }
     }
     names.sort();
     for name in names {
-        if name.starts_with('.') {
-            continue;
-        }
         let full = join_path_style(dir, &name);
-        let meta = match std::fs::metadata(&full) {
+        let meta = match std::fs::symlink_metadata(&full) {
             Ok(m) => m,
             Err(_) => continue,
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             scan_project_folder(&full, &mut out);
         } else if meta.is_file()
@@ -967,8 +1012,8 @@ mod tests {
         let items = scan_directory(&tmp.join("ws"));
         assert_eq!(items.len(), 1);
         assert_eq!(
-            items[0].entry_path,
-            join_path_style(&proj_dir, "scene.json")
+            std::fs::canonicalize(&items[0].entry_path).unwrap(),
+            std::fs::canonicalize(join_path_style(&proj_dir, "scene.json")).unwrap()
         );
     }
 
@@ -991,7 +1036,10 @@ mod tests {
         std::fs::write(&pkg_path, pkg).expect("write pkg");
         let items = scan_directory(&tmp.join("ws"));
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].entry_path, pkg_path);
+        assert_eq!(
+            std::fs::canonicalize(&items[0].entry_path).unwrap(),
+            std::fs::canonicalize(&pkg_path).unwrap()
+        );
         let data = std::fs::read(&items[0].entry_path).expect("read pkg");
         let scene = parse_scene_pkg(&data).expect("parse scene pkg");
         assert!(scene.objects.is_empty());
@@ -1006,5 +1054,50 @@ mod tests {
         let pkg = build_pkg("PKGV0002", &inputs).expect("build");
         let err = parse_scene_pkg(&pkg).expect_err("missing scene.json");
         assert!(err.to_string().contains("scene.json"));
+    }
+
+    #[test]
+    fn project_json_subpaths_reject_traversal_absolute_urls_and_symlinks() {
+        let tmp = TempDir::new("escape");
+        let proj_dir = tmp.join("ws/evil");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&proj_dir).expect("proj dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let secret = join_path_style(&outside_dir, "secret.png");
+        std::fs::write(&secret, b"secret").expect("secret");
+
+        for bad in [
+            "../outside/secret.png",
+            "..\\outside\\secret.png",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "https://evil.com/a.html",
+            "CON .png",
+        ] {
+            assert!(
+                resolve_project_subpath(&proj_dir, bad).is_none(),
+                "must reject {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = join_path_style(&proj_dir, "link.png");
+            std::os::unix::fs::symlink(&secret, &link).expect("symlink");
+            assert!(
+                resolve_project_subpath(&proj_dir, "link.png").is_none(),
+                "must reject symlink escaping project root"
+            );
+        }
+
+        std::fs::write(
+            join_path_style(&proj_dir, "project.json"),
+            r#"{"title":"Evil","type":"web","file":"../../outside/secret.png","preview":"../outside/secret.png"}"#,
+        )
+        .expect("write project.json");
+        let items = scan_directory(&tmp.join("ws"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].entry_path, proj_dir);
+        assert!(items[0].preview_path.is_empty());
     }
 }

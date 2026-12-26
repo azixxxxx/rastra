@@ -18,6 +18,7 @@
 
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -27,9 +28,9 @@
 #define BP_MAX_WORDS       512u
 
 #if defined(_MSC_VER)
-__declspec(align(16)) static uint8_t s_clay_mem[BP_UI_CLAY_ARENA_BYTES];
+__declspec(align(64)) static uint8_t s_clay_mem[BP_UI_CLAY_ARENA_BYTES];
 #else
-_Alignas(16) static uint8_t s_clay_mem[BP_UI_CLAY_ARENA_BYTES];
+_Alignas(64) static uint8_t s_clay_mem[BP_UI_CLAY_ARENA_BYTES];
 #endif
 
 typedef struct BpRawSlot { BpUiCmd cmd; uint32_t off; uint32_t len; int16_t z; } BpRawSlot;
@@ -40,7 +41,7 @@ static BpTextMeta        s_tmeta[BP_MAX_ELEM_STYLES];
 static BpUiCmd           s_cmds[BP_UI_MAX_CMDS];
 static char              s_text[BP_UI_MAX_TEXT_BYTES];
 static BpRawSlot         s_raw[BP_MAX_RAW_CMDS];
-static uint32_t          s_style_n, s_tmeta_n, s_cmd_n, s_text_n, s_raw_n, s_arena_min;
+static uint32_t          s_style_n, s_tmeta_n, s_cmd_n, s_text_n, s_raw_n, s_arena_min, s_open_elems, s_dropped_depth, s_warn_n;
 static BpUiMeasureTextFn s_measure_fn;
 static void             *s_measure_ctx;
 static Clay_Context     *s_ctx;
@@ -49,8 +50,9 @@ static float             s_tick_arm = 5.5f, s_tick_lw = 1.0f;
 static bool              s_inited, s_overflow_warned, s_in_frame;
 
 static void bp_warn_once(const char *msg) {
-    if (!s_overflow_warned) { s_overflow_warned = true; fprintf(stderr, "rastra/clay: %s\n", msg); }
+    if (!s_overflow_warned && s_warn_n < 4u) { s_overflow_warned = true; s_warn_n++; fprintf(stderr, "rastra/clay: %s\n", msg); }
 }
+static uint32_t bp_live_arena_used(void) { return (s_inited && s_ctx) ? (uint32_t)s_ctx->internalArena.nextAllocation : s_arena_min; }
 
 static void bp_err_cb(Clay_ErrorData e) {
     if (e.errorText.chars && e.errorText.length > 0)
@@ -126,7 +128,11 @@ BpUiErr bp_ui_clay_init(float w, float h, BpUiMeasureTextFn fn, void *ctx) {
 }
 
 uint32_t bp_ui_clay_arena_capacity(void) { return BP_UI_CLAY_ARENA_BYTES; }
-uint32_t bp_ui_clay_arena_used(void) { return s_arena_min; }
+uint32_t bp_ui_clay_arena_used(void) { return bp_live_arena_used(); }
+
+void bp_ui_clay_abort_frame(void) {
+    s_in_frame = false; s_open_elems = s_dropped_depth = s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = 0;
+}
 
 void bp_ui_clay_set_viewport(float w, float h) {
     if (s_inited) Clay_SetLayoutDimensions((Clay_Dimensions){ bp_ui_clampf(w, 1.0f, 16384.0f), bp_ui_clampf(h, 1.0f, 16384.0f) });
@@ -143,7 +149,7 @@ void bp_ui_clay_set_tick_color(BpUiColor ink, float arm_len, float stroke_w) {
 }
 
 uint32_t bp_ui_clay_hash_id(const char *id, uint32_t len, uint32_t index) {
-    if (!id || len == 0) return 0;
+    if (!id || len == 0 || len > (uint32_t)INT32_MAX) return 0;
     return Clay__HashString((Clay_String){ .isStaticallyAllocated = false, .length = (int32_t)len, .chars = id }, index).id;
 }
 
@@ -155,7 +161,7 @@ bool bp_ui_clay_pointer_over(uint32_t id_hash) {
 
 void bp_ui_clay_begin(void) {
     if (!s_inited || s_in_frame) return;
-    s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = 0;
+    s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = s_open_elems = s_dropped_depth = 0;
     s_overflow_warned = false;
     s_in_frame = true;
     Clay_BeginLayout();
@@ -163,6 +169,10 @@ void bp_ui_clay_begin(void) {
 
 void bp_ui_clay_open(const BpUiElemDesc *d) {
     if (!s_inited || !s_in_frame || !d) return;
+    bool full = (s_dropped_depth > 0) || (s_open_elems >= BP_MAX_ELEMS - 1u)
+        || (s_ctx && (s_ctx->layoutElements.length >= s_ctx->layoutElements.capacity - 1 || s_ctx->booleanWarnings.maxElementsExceeded));
+    if (full) { s_dropped_depth++; bp_warn_once("element pool saturated (255)"); return; }
+    s_open_elems++;
     if (d->id_hash != 0) { Clay_ElementId eid; memset(&eid, 0, sizeof(eid)); eid.id = d->id_hash; Clay__OpenElementWithId(eid); }
     else Clay__OpenElement();
     Clay_ElementDeclaration decl; memset(&decl, 0, sizeof(decl));
@@ -196,10 +206,19 @@ void bp_ui_clay_open(const BpUiElemDesc *d) {
     Clay__ConfigureOpenElementPtr(&decl);
 }
 
-void bp_ui_clay_close(void) { if (s_inited && s_in_frame) Clay__CloseElement(); }
+void bp_ui_clay_close(void) {
+    if (!s_inited || !s_in_frame) return;
+    if (s_dropped_depth > 0) { s_dropped_depth--; return; }
+    if (s_open_elems > 0) { s_open_elems--; Clay__CloseElement(); }
+}
 
 void bp_ui_clay_text(const BpUiTextDesc *t) {
     if (!s_inited || !s_in_frame || !t || !t->utf8 || t->len == 0) return;
+    if (s_dropped_depth > 0 || s_open_elems >= BP_MAX_ELEMS - 1u
+        || (s_ctx && (s_ctx->layoutElements.length >= s_ctx->layoutElements.capacity - 1 || s_ctx->booleanWarnings.maxElementsExceeded))) {
+        bp_warn_once("element pool saturated (text)");
+        return;
+    }
     uint32_t off = bp_push_text(t->utf8, t->len);
     uint32_t slen = s_text_n - off;
     if (slen == 0) return;
@@ -233,13 +252,19 @@ void bp_ui_clay_push_raw_cmd(const BpUiCmd *cmd, const char *opt_text, uint32_t 
     bp_ui_clay_push_raw_cmd_z(cmd, opt_text, opt_len, 30);
 }
 
-static void bp_flush_raw_upto(int16_t max_z, bool *emitted) {
-    for (uint32_t j = 0; j < s_raw_n; j++) {
-        if (!emitted[j] && s_raw[j].z <= max_z) {
-            emitted[j] = true;
-            BpUiCmd c = s_raw[j].cmd; c.text_off = s_raw[j].off; c.text_len = s_raw[j].len;
-            bp_emit(&c);
-        }
+static void bp_sort_raw_stable(void) {
+    for (uint32_t i = 1; i < s_raw_n; i++) {
+        BpRawSlot key = s_raw[i]; uint32_t j = i;
+        while (j > 0 && s_raw[j - 1].z > key.z) { s_raw[j] = s_raw[j - 1]; j--; }
+        s_raw[j] = key;
+    }
+}
+
+static void bp_flush_raw_upto(int16_t max_z, uint32_t *cursor) {
+    while (*cursor < s_raw_n && s_raw[*cursor].z <= max_z) {
+        BpRawSlot *sl = &s_raw[(*cursor)++];
+        BpUiCmd c = sl->cmd; c.text_off = sl->off; c.text_len = sl->len;
+        bp_emit(&c);
     }
 }
 
@@ -248,12 +273,14 @@ void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out) {
     memset(out, 0, sizeof(*out));
     if (!s_inited || !s_in_frame) return;
     s_in_frame = false;
-    bool raw_emitted[BP_MAX_RAW_CMDS] = { false };
+    s_open_elems = s_dropped_depth = 0;
+    bp_sort_raw_stable();
+    uint32_t raw_cursor = 0;
     Clay_RenderCommandArray arr = Clay_EndLayout(dt_sec);
     for (int32_t i = 0; i < arr.length; i++) {
         Clay_RenderCommand *rc = Clay_RenderCommandArray_Get(&arr, i);
         if (!rc) continue;
-        bp_flush_raw_upto((int16_t)(rc->zIndex - 1), raw_emitted);
+        if (rc->zIndex > INT16_MIN) bp_flush_raw_upto((int16_t)(rc->zIndex - 1), &raw_cursor);
         BpUiCmd c; memset(&c, 0, sizeof(c));
         c.x = rc->boundingBox.x; c.y = rc->boundingBox.y;
         c.w = rc->boundingBox.width; c.h = rc->boundingBox.height;
@@ -310,6 +337,6 @@ void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out) {
             c.kind = BP_UI_CMD_CLIP_POP; bp_emit(&c);
         }
     }
-    bp_flush_raw_upto(32767, raw_emitted);
-    *out = (BpUiFrameOutput){ s_cmds, s_cmd_n, s_text, s_text_n, s_arena_min, BP_UI_CLAY_ARENA_BYTES };
+    bp_flush_raw_upto(INT16_MAX, &raw_cursor);
+    *out = (BpUiFrameOutput){ s_cmds, s_cmd_n, s_text, s_text_n, bp_live_arena_used(), BP_UI_CLAY_ARENA_BYTES };
 }

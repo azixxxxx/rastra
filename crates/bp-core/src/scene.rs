@@ -362,22 +362,20 @@ fn pkg_read_text(idx: &crate::pkg::PkgIndex, data: &[u8], raw_path: &str) -> Res
 
 fn resolve_contained_path(base_dir: &str, rel_path: &str) -> Result<String, String> {
     let path = sanitize_scene_path(rel_path)?;
+    let eff_base = if base_dir.is_empty() { "." } else { base_dir };
     let full = if base_dir.is_empty() {
         path.clone()
     } else {
         join_path_style(base_dir, &path)
     };
-    if !base_dir.is_empty() {
-        let canon_base = std::fs::canonicalize(base_dir)
-            .map_err(|_| format!("scene base directory unreadable: {base_dir}"))?;
-        let canon_full = std::fs::canonicalize(&full)
-            .map_err(|_| format!("scene file missing or unreadable: {path}"))?;
-        if !canon_full.starts_with(&canon_base) {
-            return Err(format!("scene path escapes base directory: {path}"));
-        }
-        return Ok(canon_full.to_string_lossy().into_owned());
+    let canon_base = std::fs::canonicalize(eff_base)
+        .map_err(|_| format!("scene base directory unreadable: {eff_base}"))?;
+    let canon_full = std::fs::canonicalize(&full)
+        .map_err(|_| format!("scene file missing or unreadable: {path}"))?;
+    if !canon_full.starts_with(&canon_base) {
+        return Err(format!("scene path escapes base directory: {path}"));
     }
-    Ok(full)
+    Ok(canon_full.to_string_lossy().into_owned())
 }
 
 fn dir_read_text(base_dir: &str, raw_path: &str) -> Result<String, String> {
@@ -673,13 +671,22 @@ fn decode_encoded_bytes(
     };
     let (w, h) = dims;
     let need = check_tex_budget(w, h, total_so_far, path)?;
-    let img = image::load_from_memory(bytes).map_err(|e| match e {
+    let remaining = SCENE_MAX_TEX_BYTES.saturating_sub(total_so_far);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| format!("invalid encoded scene texture format: {path}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(SCENE_MAX_DIM);
+    limits.max_image_height = Some(SCENE_MAX_DIM);
+    limits.max_alloc = Some(remaining);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| match e {
         image::ImageError::Unsupported(_) => {
             format!("unsupported encoded scene texture: {path}")
         }
         _ => format!("invalid encoded scene texture: {path}"),
     })?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     if rgba.width() != w || rgba.height() != h {
         return Err(format!("decoded scene texture dimensions mismatch: {path}"));
     }
@@ -1169,21 +1176,26 @@ pub fn export_scene_bundle(scene: &SceneDocument, cache_dir: &str) -> Result<Str
             "scene layer count exceeds limit {SCENE_MAX_LAYERS}"
         ));
     }
-    let exists = std::fs::metadata(dir).is_ok();
+    let exists = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!("scene cache path is not a regular directory: {dir}"));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(format!("scene cache path unreadable: {dir}")),
+    };
     if !exists {
         let parent = scene_path_parent(dir);
         if !parent.is_empty() {
             std::fs::create_dir_all(&parent)
                 .map_err(|_| format!("failed to create scene cache parent: {parent}"))?;
         }
-        if create_dir_0700(dir).is_err() {
-            std::fs::create_dir_all(dir)
-                .map_err(|_| format!("failed to create scene cache dir: {dir}"))?;
-        }
-    } else {
-        std::fs::create_dir_all(dir)
-            .map_err(|_| format!("scene cache path is not a directory: {dir}"))?;
+        create_dir_0700(dir)
+            .map_err(|_| format!("failed to create 0700 scene cache dir: {dir}"))?;
     }
+    let dir_path = std::path::Path::new(dir);
 
     for (i, layer) in scene.layers.iter().enumerate() {
         let file = layer_file_name(i);
@@ -1194,14 +1206,19 @@ pub fn export_scene_bundle(scene: &SceneDocument, cache_dir: &str) -> Result<Str
             return Err(format!("scene layer pixel buffer size mismatch: {file}"));
         }
         let png = encode_rgba_png(layer.width, layer.height, &layer.rgba, &file)?;
-        let dest = join_path_style(dir, &file);
-        std::fs::write(&dest, png)
-            .map_err(|_| format!("failed to write scene layer PNG: {file}"))?;
+        crate::pkg::write_contained_file(dir_path, &file, |f| {
+            use std::io::Write;
+            f.write_all(&png)
+        })
+        .map_err(|_| format!("failed to write scene layer PNG: {file}"))?;
     }
     let json = serialize_scene_bundle_json(scene);
     let json_path = join_path_style(dir, "scene.bp-scene.json");
-    std::fs::write(&json_path, json.as_bytes())
-        .map_err(|_| format!("failed to write scene bundle JSON: {json_path}"))?;
+    crate::pkg::write_contained_file(dir_path, "scene.bp-scene.json", |f| {
+        use std::io::Write;
+        f.write_all(json.as_bytes())
+    })
+    .map_err(|_| format!("failed to write scene bundle JSON: {json_path}"))?;
     Ok(json_path)
 }
 
@@ -1317,7 +1334,7 @@ pub fn composite_scene_rgba_at(
 ) -> Vec<u8> {
     let cw = canvas_w as u64;
     let ch = canvas_h as u64;
-    if cw == 0 || ch == 0 {
+    if cw == 0 || ch == 0 || canvas_w > SCENE_MAX_DIM || canvas_h > SCENE_MAX_DIM {
         return Vec::new();
     }
     let Some(total) = cw.checked_mul(ch).and_then(|v| v.checked_mul(4)) else {

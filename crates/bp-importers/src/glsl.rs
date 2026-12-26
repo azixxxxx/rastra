@@ -70,10 +70,20 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
         if c == '/' && i + 1 < n && chars[i + 1] == '*' {
             let start = i;
             i += 2;
-            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+            let mut closed = false;
+            while i + 1 < n {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(n);
+            if !closed {
+                return Err(ImportError::UnbalancedDelimiters(
+                    "unclosed block comment".into(),
+                ));
+            }
             tokens.push(Token::Comment(chars[start..i].iter().collect()));
             continue;
         }
@@ -145,33 +155,38 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
-/// Check that braces, parens, and brackets are balanced.
+/// Check that braces, parens, and brackets are balanced and properly nested.
 fn check_balance(tokens: &[Token]) -> Result<()> {
-    let mut depth: usize = 0;
+    let mut stack: Vec<char> = Vec::new();
     for tok in tokens {
         match tok {
-            Token::Punct('(') | Token::Punct('{') | Token::Punct('[') => {
-                depth += 1;
-                if depth > MAX_NESTING_DEPTH {
+            Token::Punct(c @ ('(' | '{' | '[')) => {
+                if stack.len() >= MAX_NESTING_DEPTH {
                     return Err(ImportError::SafetyLimitExceeded(format!(
                         "nesting depth exceeds {MAX_NESTING_DEPTH}"
                     )));
                 }
+                stack.push(*c);
             }
-            Token::Punct(')') | Token::Punct('}') | Token::Punct(']') => {
-                if depth == 0 {
-                    return Err(ImportError::UnbalancedDelimiters(
-                        "closing delimiter without opener".into(),
-                    ));
+            Token::Punct(c @ (')' | '}' | ']')) => {
+                let want = match c {
+                    ')' => '(',
+                    '}' => '{',
+                    _ => '[',
+                };
+                if stack.pop() != Some(want) {
+                    return Err(ImportError::UnbalancedDelimiters(format!(
+                        "mismatched closing delimiter '{c}'"
+                    )));
                 }
-                depth -= 1;
             }
             _ => {}
         }
     }
-    if depth != 0 {
+    if !stack.is_empty() {
         return Err(ImportError::UnbalancedDelimiters(format!(
-            "unclosed delimiters: depth={depth}"
+            "unclosed delimiters: depth={}",
+            stack.len()
         )));
     }
     Ok(())
@@ -295,52 +310,138 @@ fn count_call_args(tokens: &[Token], open_paren_idx: usize) -> usize {
     args
 }
 
-/// Convert GLSL function signatures to WGSL before token-level translation.
-///
-/// Handles patterns like:
-/// - `float foo(float x, vec2 uv) {` -> `fn foo(x: f32, uv: vec2<f32>) -> f32 {`
-/// - `vec3 bar(vec2 p) {` -> `fn bar(p: vec2<f32>) -> vec3<f32> {`
-/// - `void baz() {` -> `fn baz() {`
-///
-/// P1.6: Required for preserving top-level helper functions in ISF/Shadertoy imports.
+/// Single-pass comment-aware, member-access-aware identifier rewriter shared by ISF & Shadertoy.
+/// Skips `//` and `/* */` comments, skips identifiers immediately preceded by `.`,
+/// and never cascades over previously emitted replacements (`A14-P1-04`).
+pub(crate) fn rewrite_identifiers(
+    source: &str,
+    map: &std::collections::HashMap<&str, String>,
+) -> String {
+    if map.is_empty() || source.is_empty() {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut prev_sig: Option<u8> = None;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c2 = source[i..].chars().next().unwrap_or('\0');
+                if c2.is_alphanumeric() || c2 == '_' {
+                    i += c2.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &source[start..i];
+            if prev_sig != Some(b'.') {
+                if let Some(repl) = map.get(ident) {
+                    out.push_str(repl);
+                } else {
+                    out.push_str(ident);
+                }
+            } else {
+                out.push_str(ident);
+            }
+            prev_sig = Some(b'a');
+            continue;
+        }
+        out.push(ch);
+        if !ch.is_whitespace() {
+            prev_sig = if ch.is_ascii() { Some(ch as u8) } else { Some(0) };
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Convert GLSL function signatures to WGSL in O(N) time (`A14-P1-03`, `A14-P1-05`).
+/// Preserves comments, checks leading identifier boundaries, and handles `void` return types.
 pub fn convert_function_signatures(source: &str) -> String {
     let mut result = String::with_capacity(source.len());
     let chars: Vec<char> = source.chars().collect();
     let n = chars.len();
-    let mut i = 0;
+    let mut i = 0usize;
 
     while i < n {
-        // Try to match a function definition at this position
+        // Skip comments verbatim so signatures inside comments are untouched.
+        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '/' {
+            let start = i;
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            result.extend(&chars[start..i]);
+            continue;
+        }
+        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            result.extend(&chars[start..i]);
+            continue;
+        }
+        // Only try matching at the start of an identifier token (leading word boundary).
+        let is_ident_start = chars[i].is_alphabetic() || chars[i] == '_';
+        if !is_ident_start {
+            let start = i;
+            if chars[i].is_whitespace() {
+                while i < n && chars[i].is_whitespace() {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            result.extend(&chars[start..i]);
+            continue;
+        }
         if let Some((consumed, replacement)) = try_match_fn_signature(&chars[i..]) {
             result.push_str(&replacement);
             i += consumed;
             continue;
         }
-
-        result.push(chars[i]);
-        i += 1;
+        // Consume the entire identifier run in one jump (O(N), zero quadratic rescanning).
+        let start = i;
+        while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        result.extend(&chars[start..i]);
     }
 
     result
 }
 
-/// Try to match a GLSL function signature at the start of `chars`.
-/// Returns (chars_consumed, wgsl_replacement) on match.
+/// Try to match a GLSL function signature starting directly at the return type identifier.
 fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
     let n = chars.len();
-    if n == 0 {
-        return None;
-    }
-
-    // Skip leading whitespace
-    let mut pos = 0;
-    while pos < n && chars[pos].is_whitespace() {
-        pos += 1;
-    }
-    let indent: String = chars[..pos].iter().collect();
-    if pos >= n {
-        return None;
-    }
+    let mut pos = 0usize;
 
     // Read return type identifier
     let type_start = pos;
@@ -351,7 +452,11 @@ fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
         return None;
     }
     let ret_type: String = chars[type_start..pos].iter().collect();
-    let wgsl_ret = map_type(&ret_type)?;
+    let wgsl_ret = if ret_type == "void" {
+        ""
+    } else {
+        map_type(&ret_type)?
+    };
 
     // Skip whitespace
     while pos < n && chars[pos].is_whitespace() {
@@ -423,7 +528,6 @@ fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
         if param.is_empty() {
             continue;
         }
-        // Handle "const type name" or "in type name" or "out type name" prefixes
         let cleaned = param
             .trim_start_matches("const ")
             .trim_start_matches("in ")
@@ -436,20 +540,14 @@ fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
             if let Some(wtype) = map_type(ptype) {
                 wgsl_params.push(format!("{pname}: {wtype}"));
             } else {
-                // Unknown type — keep as-is (will likely fail naga validation)
                 wgsl_params.push(cleaned.to_string());
             }
-        } else if parts.len() == 1 {
-            // Just a type with no name (e.g., "void")
-            if parts[0] != "void" {
-                wgsl_params.push(parts[0].to_string());
-            }
+        } else if parts.len() == 1 && parts[0] != "void" {
+            wgsl_params.push(parts[0].to_string());
         }
     }
 
-    // Build the WGSL signature
     let mut sig = String::new();
-    sig.push_str(&indent);
     sig.push_str("fn ");
     sig.push_str(&fn_name);
     sig.push('(');
@@ -713,15 +811,12 @@ fn expand_mod_pass(wgsl_source: &str) -> String {
             continue;
         }
 
-        // P0.2: ensure char boundary before slicing
-        if !wgsl_source.is_char_boundary(i) {
-            let ch = wgsl_source[i..].chars().next().unwrap_or('\0');
-            result.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        if wgsl_source[i..].starts_with(needle) {
+        let before_ok = i == 0
+            || !wgsl_source[..i]
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if before_ok && wgsl_source[i..].starts_with(needle) {
             let start = i + needle.len();
             let mut depth = 1usize;
             let mut j = start;
