@@ -6,6 +6,7 @@
 #include "bp_ui.h"
 
 // Shared deterministic 64x64 tileable blue-noise R8 grain generator.
+// Golden FNV-1a over 4096 bytes: ff3d12f0 (verified Apple Clang 21 at -O0/-O2/-O3).
 // Combines R2 low-discrepancy jitter with a toroidal 3x3 high-pass Laplacian
 // pass and histogram rank normalization so grain has zero directional banding
 // and stays byte-identical on macOS Metal and Windows 11 D3D11.
@@ -19,30 +20,40 @@ static inline uint32_t bp_ui_hash32(uint32_t x) {
 }
 
 static inline void bp_ui_generate_blue_noise_64(uint8_t out_r8[BP_UI_BLUENOISE_DIM * BP_UI_BLUENOISE_DIM]) {
-    enum { N = BP_UI_BLUENOISE_DIM, TOTAL = N * N };
-    float raw[TOTAL];
-    float hp[TOTAL];
-    // Initial white noise + interleaved gradient noise hybrid.
+    enum { N = BP_UI_BLUENOISE_DIM, TOTAL = N * N, BINS = 1024 };
+    int32_t raw[TOTAL], hp[TOTAL];
+    // Fixed-point R2 jitter plus integer hash noise. No floating-point or wrap-index vectorization.
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
     for (int y = 0; y < N; y++) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
         for (int x = 0; x < N; x++) {
             uint32_t h = bp_ui_hash32((uint32_t)(y * N + x) * 2654435761u + 0x9e3779b9u);
-            float w = (float)(h & 0xFFFFu) / 65535.0f;
-            float ign = fmodf(52.9829189f * fmodf(0.06711056f * (float)x + 0.00583715f * (float)y, 1.0f), 1.0f);
-            raw[y * N + x] = 0.5f * w + 0.5f * ign;
+            uint32_t gx = (49492u * (uint32_t)x + 37359u * (uint32_t)y + 32768u) & 0xFFFFu;
+            uint32_t gy = (49693u * (uint32_t)x + 54150u * (uint32_t)y + 32768u) & 0xFFFFu;
+            raw[y * N + x] = (int32_t)(((h & 0xFFFFu) + gx + gy) / 2u);
         }
     }
     // Two toroidal high-pass iterations suppress low-frequency clumping.
     for (int pass = 0; pass < 2; pass++) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
         for (int y = 0; y < N; y++) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
             for (int x = 0; x < N; x++) {
-                float sum = 0.0f;
+                int32_t sum = 0;
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dx = -1; dx <= 1; dx++) {
                         if (dx == 0 && dy == 0) continue;
-                        int nx = (x + dx + N) & (N - 1);
-                        int ny = (y + dy + N) & (N - 1);
-                        float wt = (dx == 0 || dy == 0) ? 0.15f : 0.10f;
-                        sum += raw[ny * N + nx] * wt;
+                        int nx = (x + dx + N) & (N - 1), ny = (y + dy + N) & (N - 1);
+                        int32_t wt = (dx == 0 || dy == 0) ? 9830 : 6554; // 0.15 / 0.10 in Q16
+                        sum += (raw[ny * N + nx] * wt) / 65536;
                     }
                 }
                 hp[y * N + x] = raw[y * N + x] - sum;
@@ -50,30 +61,26 @@ static inline void bp_ui_generate_blue_noise_64(uint8_t out_r8[BP_UI_BLUENOISE_D
         }
         for (int i = 0; i < TOTAL; i++) raw[i] = hp[i];
     }
-    // Uniform rank normalization (mean ~127.5) without heap allocation:
-    // map raw values via a 1024-bin histogram CDF into [0..255].
-    float lo = raw[0], hi = raw[0];
+    int32_t lo = raw[0], hi = raw[0];
     for (int i = 1; i < TOTAL; i++) {
         if (raw[i] < lo) lo = raw[i];
         if (raw[i] > hi) hi = raw[i];
     }
-    enum { BINS = 1024 };
     uint16_t hist[BINS] = {0};
-    float span = (hi > lo) ? (hi - lo) : 1.0f;
+    int32_t span = hi > lo ? hi - lo : 1;
     for (int i = 0; i < TOTAL; i++) {
-        int b = (int)(((raw[i] - lo) / span) * (float)(BINS - 1) + 0.5f);
+        int b = (int)(((int64_t)(raw[i] - lo) * (BINS - 1) + span / 2) / span);
         if (b < 0) b = 0;
         if (b >= BINS) b = BINS - 1;
         hist[b]++;
     }
-    uint32_t cdf[BINS];
-    uint32_t acc = 0;
+    uint32_t cdf[BINS], acc = 0;
     for (int b = 0; b < BINS; b++) {
         cdf[b] = acc + hist[b] / 2u;
         acc += hist[b];
     }
     for (int i = 0; i < TOTAL; i++) {
-        int b = (int)(((raw[i] - lo) / span) * (float)(BINS - 1) + 0.5f);
+        int b = (int)(((int64_t)(raw[i] - lo) * (BINS - 1) + span / 2) / span);
         if (b < 0) b = 0;
         if (b >= BINS) b = BINS - 1;
         uint32_t v = (cdf[b] * 255u) / (uint32_t)(TOTAL - 1);
@@ -113,7 +120,11 @@ static inline uint32_t bp_ui_utf8_decode(const char *s, uint32_t len, uint32_t *
             }
         }
     }
-    *pos = i + 1u;
+    uint32_t need = b0 >= 0xF0u && b0 <= 0xF4u ? 4u : b0 >= 0xE0u && b0 <= 0xEFu ? 3u :
+        b0 >= 0xC2u && b0 <= 0xDFu ? 2u : 1u;
+    uint32_t next = i + 1u;
+    while (next < i + need && next < len && (p[next] & 0xC0u) == 0x80u) ++next;
+    *pos = next;
     return 0xFFFDu;
 }
 

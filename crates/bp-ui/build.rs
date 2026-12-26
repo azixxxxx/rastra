@@ -38,7 +38,9 @@ fn main() {
 
     if target_os == "macos" {
         let metal_m = ui_dir.join("bp_ui_metal.m");
+        let mac_window = ui_dir.join("bp_ui_mac_window.m");
         println!("cargo:rerun-if-changed={}", metal_m.display());
+        println!("cargo:rerun-if-changed={}", mac_window.display());
         println!(
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_metal_shaders.h").display()
@@ -60,6 +62,7 @@ fn main() {
             let mut mbuild = cc::Build::new();
             mbuild.include(&ui_dir);
             mbuild.file(&metal_m);
+            mbuild.file(&mac_window);
             mbuild.file(ui_dir.join("bp_ui_metal_preview.m"));
             mbuild.flag("-fobjc-arc");
             mbuild.flag("-Wall");
@@ -83,7 +86,9 @@ fn main() {
         }
     } else if target_os == "windows" {
         let d3d_c = ui_dir.join("bp_ui_d3d11.c");
+        let win_window = ui_dir.join("bp_ui_win_window.c");
         println!("cargo:rerun-if-changed={}", d3d_c.display());
+        println!("cargo:rerun-if-changed={}", win_window.display());
         println!(
             "cargo:rerun-if-changed={}",
             ui_dir.join("bp_ui_d3d11_shaders.h").display()
@@ -99,6 +104,7 @@ fn main() {
                 d3d_c.display()
             );
             build.file(&d3d_c);
+            build.file(&win_window);
             build.define("UNICODE", None);
             build.define("_UNICODE", None);
             build.define("COBJMACROS", None);
@@ -114,6 +120,7 @@ fn main() {
                 "user32",
                 "gdi32",
                 "shell32",
+                "shcore",
             ] {
                 println!("cargo:rustc-link-lib={lib}");
             }
