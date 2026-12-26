@@ -163,6 +163,23 @@ pub const fn has_native_presenter() -> bool {
     cfg!(bp_ui_has_presenter)
 }
 
+/// Parameters for zero-readback two-pass Studio WYSIWYG preview (`ADR-0010 D4`).
+///
+/// Pass 1 renders `shader_src` (when `Some`) or samples an already-uploaded presenter image slot
+/// (`source_image_id` in `1..=BP_UI_MAX_IMAGES`). Pass 2 applies `fx_src` with `fx_params`
+/// (`256 B` v2 or `64 B` v1) into private slot `1` with zero CPU RGBA readback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PreviewRequest<'a> {
+    pub shader_src: Option<&'a str>,
+    pub shader_params: &'a [u8],
+    pub source_image_id: u32,
+    pub fx_src: Option<&'a str>,
+    pub fx_params: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub time_sec: f32,
+}
+
 /// Safe wrapper over native Metal (`bp_ui_metal.m`) / D3D11 (`bp_ui_d3d11.c`) GPU presenter.
 #[cfg(bp_ui_has_presenter)]
 pub struct Presenter {
@@ -252,6 +269,58 @@ impl Presenter {
         _time_sec: f32,
     ) -> Result<f32, i32> {
         Err(-2)
+    }
+
+    /// Cross-platform zero-readback two-pass Studio WYSIWYG preview (Metal on macOS, D3D11 on Win11).
+    pub fn render_preview_ex(&mut self, req: &PreviewRequest<'_>) -> Result<f32, i32> {
+        if req.width == 0 || req.height == 0 || !req.time_sec.is_finite() {
+            return Err(-1);
+        }
+        let (sh_ptr, sh_len) = match req.shader_src {
+            Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+            _ => (std::ptr::null(), 0),
+        };
+        if sh_len == 0 && req.source_image_id == 0 {
+            return Err(-1);
+        }
+        let (p_ptr, p_len) = if req.shader_params.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (req.shader_params.as_ptr(), req.shader_params.len())
+        };
+        let (fx_ptr, fx_len) = match req.fx_src {
+            Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+            _ => (std::ptr::null(), 0),
+        };
+        let (fxp_ptr, fxp_len) = if req.fx_params.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (req.fx_params.as_ptr(), req.fx_params.len())
+        };
+        let mut luma = 0.0f32;
+        let rc = unsafe {
+            ffi::bp_ui_presenter_render_preview_ex(
+                self.raw,
+                sh_ptr,
+                sh_len,
+                p_ptr,
+                p_len,
+                req.source_image_id,
+                fx_ptr,
+                fx_len,
+                fxp_ptr,
+                fxp_len,
+                req.width,
+                req.height,
+                req.time_sec,
+                &mut luma,
+            )
+        };
+        if rc == 0 {
+            Ok(luma.clamp(0.0, 1.0))
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn free_image(&mut self, id: u32) {
@@ -371,6 +440,9 @@ impl Presenter {
         Err(-2)
     }
     pub fn render_preview(&mut self, _: &str, _: &[u8], _: u32, _: u32, _: f32) -> Result<f32, i32> {
+        Err(-2)
+    }
+    pub fn render_preview_ex(&mut self, _: &PreviewRequest<'_>) -> Result<f32, i32> {
         Err(-2)
     }
     pub fn free_image(&mut self, _: u32) {}
@@ -814,6 +886,71 @@ fragment float4 shader_fs(float4 p [[position]]) {
         assert!((0.45..0.75).contains(&luma), "unexpected luma={luma}");
         assert!(pres.render_preview("", &[], 64, 48, 1.0).is_err());
         assert!(pres.render_preview(SOLID_MSL, &[], 0, 48, 1.0).is_err());
+
+        // Exercise two-pass `render_preview_ex` with both Shader->FX and Image->FX.
+        const INVERT_FX_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Frame { float2 resolution; float time; float dt; float2 mouse; float speed; float pad; };
+struct FxParams { float4 c[16]; };
+vertex float4 fx_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
+    constant FxParams &fx [[buffer(1)]], texture2d<float> tex [[texture(0)]],
+    sampler smp [[sampler(0)]]) {
+    float3 c = tex.sample(smp, clamp(p.xy / max(f.resolution, float2(1.0)), 0.0, 1.0)).rgb;
+    float mix_inv = clamp(fx.c[0].x, 0.0, 1.0);
+    return float4(mix(c, float3(1.0) - c, mix_inv), 1.0);
+}
+"#;
+        let mut fxp = [0u8; 256];
+        fxp[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut pres2 = Presenter::new_headless(64, 48, 1.0).expect("headless presenter 2");
+        let inv_luma = pres2
+            .render_preview_ex(&PreviewRequest {
+                shader_src: Some(SOLID_MSL),
+                shader_params: &[],
+                source_image_id: 0,
+                fx_src: Some(INVERT_FX_MSL),
+                fx_params: &fxp,
+                width: 64,
+                height: 48,
+                time_sec: 1.0,
+            })
+            .expect("shader+fx preview_ex");
+        assert!((0.25..0.55).contains(&inv_luma), "expected inverted luma ~0.39, got {inv_luma}");
+
+        // Uploaded dark image in slot 1 + invert FX -> bright luma, and slot 1 remains reusable.
+        let dark = [20u8, 20u8, 20u8, 255u8].repeat(64 * 48);
+        pres2.upload_image(1, &dark, 64, 48).expect("upload slot 1");
+        let img_inv_luma = pres2
+            .render_preview_ex(&PreviewRequest {
+                shader_src: None,
+                shader_params: &[],
+                source_image_id: 1,
+                fx_src: Some(INVERT_FX_MSL),
+                fx_params: &fxp,
+                width: 64,
+                height: 48,
+                time_sec: 1.0,
+            })
+            .expect("image+fx preview_ex");
+        assert!(img_inv_luma > 0.80, "expected bright inverted image luma, got {img_inv_luma}");
+        // Re-running FX over slot 1 succeeds because slot 1 source texture stayed intact.
+        pres2
+            .render_preview_ex(&PreviewRequest {
+                shader_src: None,
+                shader_params: &[],
+                source_image_id: 1,
+                fx_src: None,
+                fx_params: &[],
+                width: 64,
+                height: 48,
+                time_sec: 1.5,
+            })
+            .expect("second pass over slot 1 image");
     }
 
     #[test]

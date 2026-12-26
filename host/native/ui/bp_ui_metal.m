@@ -326,3 +326,19 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque, const BpUiCmd *c, uint32_
         [p recalcBytes]; return err;
     }
 }
+BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *shader_src, size_t shader_len,
+    const uint8_t *params, size_t params_len, uint32_t source_image_id, const char *fx_src, size_t fx_len,
+    const uint8_t *fx_params, size_t fx_params_len, uint32_t w, uint32_t h, float time, float *luma) {
+    @autoreleasepool {
+        BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
+        if (!p || !p->device || !p->queue || !p->preview) return BP_UI_ERR_UNSUPPORTED;
+        if (source_image_id > BP_UI_MAX_IMAGES) return BP_UI_ERR_INVALID_ARG;
+        id<MTLTexture> srcTex = source_image_id ? p->images[@(source_image_id)] : nil;
+        if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
+        BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
+            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, luma);
+        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; }
+        else bp_ui_metal_preview_clear(p->preview);
+        [p recalcBytes]; return err;
+    }
+}

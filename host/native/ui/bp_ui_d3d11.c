@@ -20,6 +20,7 @@
 #include <string.h>
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include "bp_ui_d3d11_preview.h"
 #include "bp_ui_dwrite_c.h"
 BpUiErr bp_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_UI_OK; if (hr == E_OUTOFMEMORY) return BP_UI_ERR_OOM; if (hr == E_INVALIDARG) return BP_UI_ERR_INVALID_ARG;
@@ -37,6 +38,7 @@ void bp_account(BpUiPresenter *p) {
     p->bytes = (uint64_t)p->width * p->height * 4u + (uint64_t)bw * bh * 8u + p->atlas_dim * p->atlas_dim + 4096u + sizeof(p->glyphs);
     if (p->swap && p->back) p->bytes += (uint64_t)p->width * p->height * 8u; for (uint32_t i = 1; i <= BP_UI_MAX_IMAGES; ++i)
         p->bytes += (uint64_t)p->images[i].w * p->images[i].h * 4u;
+    p->bytes += bp_ui_d3d11_preview_bytes(p->preview);
 }
 BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h) {
     if (!w || !h || w > 16384u || h > 16384u || (uint64_t)w * h > 67108864u) return BP_UI_ERR_INVALID_ARG;
@@ -215,10 +217,13 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
         }
         if (c->kind == BP_UI_CMD_LINE) { d.params[0] = sw; d.params[1] = c->p2 * scale; }
         ID3D11ShaderResourceView *img = NULL; if (c->kind == BP_UI_CMD_IMAGE) {
-            if (!(c->flags & BP_UI_FLAG_IMAGE_BLUR) && (!c->image_id || c->image_id > BP_UI_MAX_IMAGES || !p->images[c->image_id].srv)) {
+            ID3D11ShaderResourceView *slot_srv = NULL;
+            if (c->image_id == 1u) slot_srv = bp_ui_d3d11_preview_srv(p->preview);
+            if (!slot_srv && c->image_id && c->image_id <= BP_UI_MAX_IMAGES) slot_srv = p->images[c->image_id].srv;
+            if (!(c->flags & BP_UI_FLAG_IMAGE_BLUR) && !slot_srv) {
                 fprintf(stderr, "rastra UI: missing image_id=%u\n", c->image_id); continue;
             }
-            img = (c->flags & BP_UI_FLAG_IMAGE_BLUR) ? p->bb_srv : p->images[c->image_id].srv;
+            img = (c->flags & BP_UI_FLAG_IMAGE_BLUR) ? p->bb_srv : slot_srv;
         }
         ID3D11DeviceContext_PSSetShaderResources(p->ctx, 2, 1, &img); e = bp_draw(p, &d); if (e) return e;
     }
@@ -238,6 +243,7 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p, uint32_t image_id, const 
     if (p->images[image_id].tex && p->images[image_id].w == width && p->images[image_id].h == height) {
         D3D11_BOX box = {0, 0, 0, width, height, 1};
         ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)p->images[image_id].tex, 0, &box, rgba, width * 4u, width * 4u * height);
+        if (image_id == 1u) { bp_ui_d3d11_preview_clear(p->preview); bp_account(p); }
         return BP_UI_OK;
     }
     D3D11_TEXTURE2D_DESC d = {width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
@@ -245,10 +251,13 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p, uint32_t image_id, const 
     HRESULT hr = ID3D11Device_CreateTexture2D(p->dev, &d, &init, &tex);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(p->dev, (ID3D11Resource *)tex, NULL, &srv);
     if (FAILED(hr)) { REL(tex); REL(srv); return bp_hr(hr); }
+    if (image_id == 1u) bp_ui_d3d11_preview_clear(p->preview);
     REL(p->images[image_id].tex); REL(p->images[image_id].srv); p->images[image_id] = (BpImage){tex, srv, width, height}; bp_account(p); return BP_UI_OK;
 }
 void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id) {
-    if (!p || !image_id || image_id > BP_UI_MAX_IMAGES) return; REL(p->images[image_id].tex); REL(p->images[image_id].srv);
+    if (!p || !image_id || image_id > BP_UI_MAX_IMAGES) return;
+    if (image_id == 1u) bp_ui_d3d11_preview_clear(p->preview);
+    REL(p->images[image_id].tex); REL(p->images[image_id].srv);
     memset(&p->images[image_id], 0, sizeof(p->images[image_id])); bp_account(p);
 }
 void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t len, uint16_t font_id, float font_size,

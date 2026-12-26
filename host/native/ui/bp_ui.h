@@ -286,6 +286,7 @@ struct BpUiPresenter {
     WCHAR high_surrogate; int32_t last_x, last_y; RECT restore_rect; DWORD restore_style;
     uint8_t glyph_scratch[256u * 256u];
     BpUiCmd *cache_cmds; uint32_t cache_count; char *cache_text; uint32_t cache_text_len;
+    void *preview;
 };
 void bp_ui_win_destroy_gpu(BpUiPresenter *p);
 void bp_account(BpUiPresenter *p);
@@ -440,6 +441,26 @@ BpUiErr bp_ui_presenter_render_preview(
     float *out_luma
 );
 #endif
+
+// Cross-platform [GUI-MAIN-THREAD]: Zero-readback two-pass Studio WYSIWYG preview into slot 1.
+// Pass 1 renders `shader_src` (if non-NULL) OR samples `source_image_id` (`1..BP_UI_MAX_IMAGES`).
+// Pass 2 runs `fx_src` (if non-NULL) with 256B/64B `fx_params` into slot-1 `preview_tex`.
+BpUiErr bp_ui_presenter_render_preview_ex(
+    BpUiPresenter *p,
+    const char    *shader_src,
+    size_t         shader_len,
+    const uint8_t *params,
+    size_t         params_len,
+    uint32_t       source_image_id,
+    const char    *fx_src,
+    size_t         fx_len,
+    const uint8_t *fx_params,
+    size_t         fx_params_len,
+    uint32_t       width,
+    uint32_t       height,
+    float          time_sec,
+    float         *out_luma
+);
 
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap);
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p, char *out_buf, uint32_t cap);

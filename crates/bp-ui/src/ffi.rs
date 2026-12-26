@@ -369,6 +369,22 @@ extern "C" {
         time_sec: f32,
         out_luma: *mut f32,
     ) -> i32;
+    pub fn bp_ui_presenter_render_preview_ex(
+        p: *mut BpUiPresenter,
+        shader_src: *const u8,
+        shader_len: usize,
+        params: *const u8,
+        params_len: usize,
+        source_image_id: u32,
+        fx_src: *const u8,
+        fx_len: usize,
+        fx_params: *const u8,
+        fx_params_len: usize,
+        width: u32,
+        height: u32,
+        time_sec: f32,
+        out_luma: *mut f32,
+    ) -> i32;
     pub fn bp_ui_presenter_poll_events(p: *mut BpUiPresenter, out: *mut BpUiEvent, cap: u32)
     -> u32;
     pub fn bp_ui_presenter_take_dropped_path(

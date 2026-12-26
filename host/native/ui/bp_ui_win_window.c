@@ -24,6 +24,7 @@
 #include <string.h>
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include "bp_ui_d3d11_preview.h"
 #include "bp_ui_d3d11_shaders.h"
 #include "bp_ui_dwrite_c.h"
 
@@ -46,7 +47,8 @@ static const IID BP_UI_IID_IDXGIDevice = {
         blob->lpVtbl->GetBufferPointer(blob), blob->lpVtbl->GetBufferSize(blob), NULL, (ID3D11PixelShader **)out); REL(blob); return hr;
 }
 void bp_ui_win_destroy_gpu(BpUiPresenter *p) {
-    if (!p) return; for (uint32_t i = 0; i <= BP_UI_MAX_IMAGES; ++i) { REL(p->images[i].tex); REL(p->images[i].srv); }
+    if (!p) return; bp_ui_d3d11_preview_destroy(p->preview); p->preview = NULL;
+    for (uint32_t i = 0; i <= BP_UI_MAX_IMAGES; ++i) { REL(p->images[i].tex); REL(p->images[i].srv); }
     if (p->dw) { bp_dw_destroy(p->dw); free(p->dw); p->dw = NULL; }
     REL(p->back); REL(p->target); REL(p->target_rt); REL(p->target_srv);
     REL(p->ba); REL(p->ba_rt); REL(p->ba_srv); REL(p->bb); REL(p->bb_rt); REL(p->bb_srv);
