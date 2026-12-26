@@ -58,9 +58,13 @@ pub struct HostHttpFetcher<'a> {
 
 impl<'a> HostHttpFetcher<'a> {
     pub fn new(host: &'a dyn WallpaperHost) -> Self {
+        Self::with_timeout(host, 30_000)
+    }
+
+    pub fn with_timeout(host: &'a dyn WallpaperHost, timeout_ms: u32) -> Self {
         Self {
             host,
-            timeout_ms: 30_000,
+            timeout_ms: timeout_ms.max(1_000),
         }
     }
 }
@@ -225,9 +229,66 @@ fn scale_mode_to_ui_fit(sm: ScaleMode) -> FitMode {
 struct LibrarySource {
     target: String,
     local_image: Option<String>,
+    cached_object_path: Option<PathBuf>,
     thumb_url: Option<String>,
     catalog_entry: Option<Entry>,
     fallback_variant: usize,
+}
+
+/// Read-only snapshot of `<cache_root>/index.json` mapping `key -> verified object path`.
+/// Avoids calling `DiskCache::open(...)`, which unconditionally rewrites `index.json`.
+fn read_cached_object_paths(cache_root: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let index_path = cache_root.join("index.json");
+    if !index_path.is_file() {
+        return map;
+    }
+    let Ok(bytes) = read_file_capped(&index_path, MAX_JSON_FILE_BYTES) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return map;
+    };
+    let Some(entries) = val.get("entries").and_then(|v| v.as_array()) else {
+        return map;
+    };
+    let objects_dir = cache_root.join("objects");
+    for entry in entries {
+        let Some(key) = entry.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(sha) = entry.get("sha256").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            continue;
+        }
+        let path = objects_dir.join(sha);
+        if path.is_file() {
+            map.insert(key.to_string(), path);
+        }
+    }
+    map
+}
+
+fn hover_asset_from_hits(
+    hits: &[HitRegion],
+    px: f32,
+    py: f32,
+    items: &[LibraryItem],
+) -> Option<AssetId> {
+    hits.iter()
+        .rev()
+        .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+        .and_then(|h| match h.action {
+            HitAction::SelectAsset(id)
+            | HitAction::ApplyAsset(id)
+            | HitAction::OpenAssetStudio(id) => Some(id),
+            HitAction::SelectItem(i)
+            | HitAction::ApplyItem(i)
+            | HitAction::OpenItemStudio(i) => items.get(i).map(|it| it.id),
+            _ => None,
+        })
 }
 
 fn unique_asset_id(key: &str, used: &mut HashSet<AssetId>) -> AssetId {
@@ -342,7 +403,7 @@ impl ThumbPipeline {
                     asset_id: aid,
                     generation: window.generation,
                     local_image: src.local_image.clone(),
-                    catalog_key: src.catalog_entry.as_ref().map(|e| e.id.clone()),
+                    cached_object_path: src.cached_object_path.clone(),
                     thumb_url: src.thumb_url.clone(),
                     fallback_variant: src.fallback_variant,
                     allow_network,
@@ -480,6 +541,7 @@ fn build_gui_state_and_sources(
             LibrarySource {
                 target,
                 local_image: None,
+                cached_object_path: None,
                 thumb_url: None,
                 catalog_entry: None,
                 fallback_variant: idx,
@@ -528,6 +590,7 @@ fn build_gui_state_and_sources(
                 LibrarySource {
                     target,
                     local_image: None,
+                    cached_object_path: None,
                     thumb_url: None,
                     catalog_entry: None,
                     fallback_variant: variant,
@@ -571,6 +634,7 @@ fn build_gui_state_and_sources(
                 LibrarySource {
                     target: local.entry_path,
                     local_image: img_opt,
+                    cached_object_path: None,
                     thumb_url: None,
                     catalog_entry: None,
                     fallback_variant: variant,
@@ -579,6 +643,7 @@ fn build_gui_state_and_sources(
         }
     }
 
+    let cached_objects = read_cached_object_paths(Path::new(&env.catalog_cache_dir()));
     if let Ok(index) = builtin_index() {
         for entry in &index.entries {
             let kind = if entry.kind == "video" {
@@ -611,6 +676,7 @@ fn build_gui_state_and_sources(
                 LibrarySource {
                     target: entry.master_url.clone(),
                     local_image: None,
+                    cached_object_path: cached_objects.get(&entry.id).cloned(),
                     thumb_url: if entry.thumb_480_url.is_empty() {
                         None
                     } else {
@@ -1100,6 +1166,7 @@ fn import_dropped_or_picked_path(
             } else {
                 None
             },
+            cached_object_path: None,
             thumb_url: None,
             catalog_entry: None,
             fallback_variant: idx,
@@ -1252,6 +1319,8 @@ pub fn run_gui(
     let mut events = [BpUiEvent::default(); 64];
     let mut last_hits: Vec<HitRegion> = Vec::new();
     let mut last_window = VisibleWindow::default();
+    let mut last_cursor: Option<(f32, f32)> = None;
+    let mut scroll_hover_dirty = false;
     let mut active_slider_rect: (f32, f32) = (0.0, 1.0);
     let mut preview_slot = 0u32;
     let start_t = Instant::now();
@@ -1298,6 +1367,9 @@ pub fn run_gui(
                     } else {
                         raw
                     };
+                    if last_cursor.is_some() {
+                        scroll_hover_dirty = true;
+                    }
                 }
                 BP_EV_KEY_DOWN => match ev.key_code {
                     BP_KEY_ESCAPE => state.handle_escape(),
@@ -1360,6 +1432,7 @@ pub fn run_gui(
                     }
                 }
                 BP_EV_MOUSE_MOVE => {
+                    last_cursor = Some((px, py));
                     unsafe { bp_ui_clay_set_pointer(px, py, state.active_drag != ActiveDrag::None) };
                     if state.active_drag != ActiveDrag::None {
                         if state.active_drag != ActiveDrag::Speed {
@@ -1375,19 +1448,7 @@ pub fn run_gui(
                             host,
                         );
                     } else {
-                        let hovered = last_hits
-                            .iter()
-                            .rev()
-                            .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
-                            .and_then(|h| match h.action {
-                                HitAction::SelectAsset(id)
-                                | HitAction::ApplyAsset(id)
-                                | HitAction::OpenAssetStudio(id) => Some(id),
-                                HitAction::SelectItem(i)
-                                | HitAction::ApplyItem(i)
-                                | HitAction::OpenItemStudio(i) => state.items.get(i).map(|it| it.id),
-                                _ => None,
-                            });
+                        let hovered = hover_asset_from_hits(&last_hits, px, py, &state.items);
                         state.set_hovered_asset(hovered);
                     }
                 }
@@ -1640,6 +1701,9 @@ pub fn run_gui(
                             }
                             HitAction::ToggleSearch | HitAction::FocusSearch => {
                                 state.search_open = !state.search_open;
+                                if state.search_open {
+                                    state.import_open = false;
+                                }
                             }
                             HitAction::ToggleImport | HitAction::FocusImport => {
                                 if let Ok(picked) = host.open_file_dialog(
@@ -1655,6 +1719,9 @@ pub fn run_gui(
                                     );
                                 } else {
                                     state.import_open = !state.import_open;
+                                    if state.import_open {
+                                        state.search_open = false;
+                                    }
                                 }
                             }
                             HitAction::SelectMonitor(idx) => {
@@ -1768,10 +1835,20 @@ pub fn run_gui(
             sync_daemon_telemetry(&ga.socket_path, host, &mut state);
         }
 
+        if state.view == GuiView::Library {
+            let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
+        }
         let motion_active = state.motion.step(dt, state.ipc_busy);
         let (frame, hits, window) = views::build_frame_with_window(&state, dt);
         last_hits = hits;
         last_window = window;
+        if scroll_hover_dirty {
+            scroll_hover_dirty = false;
+            if let Some((cx, cy)) = last_cursor {
+                let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
+                state.set_hovered_asset(hovered);
+            }
+        }
         if let Err(rc) = pres.present(&frame, state.ui_scale) {
             let _ = writeln!(err, "GUI present failed (code {rc})");
             break;

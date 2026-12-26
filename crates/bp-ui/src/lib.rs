@@ -195,7 +195,7 @@ mod tests {
     use crate::motion::{apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT};
     use crate::theme::{adaptive_index_ink, auto_adapt_step, composite_over, resolve_theme_palette, sample_bottom_left_luma, sample_luma_8x8, snap_hairline_pt, wcag_contrast_ratio};
 
-    static CLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static CLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn all_themes_preserve_translucent_glass_and_contrast() {

@@ -1,11 +1,12 @@
 //! Non-blocking background thumbnail worker (`ADR-0009 §5`).
 //!
 //! Pipeline:
-//! `VisibleWindow` priority queue -> `DiskCache` / thumbnail file cache / `HostHttpFetcher`
-//! -> `bp_host_decode_scaled_rgba` (`384x216`) -> bounded RGBA channel (max 2 ready frames)
-//! -> UI thread `Presenter::upload_image`.
+//! `VisibleWindow` priority queue -> pre-resolved cached path / bounded `<cache>/thumbs`
+//! / `HostHttpFetcher` (`5s` timeout) -> `bp_host_decode_scaled_rgba` (`384x216`)
+//! -> bounded RGBA channel (max 2 ready frames) -> UI thread `Presenter::upload_image`.
 //!
-//! Stale responses are dropped by `(generation, AssetId)` on both worker and UI sides.
+//! Never calls `DiskCache::open(...)` on the worker thread because `DiskCache::open`
+//! unconditionally rewrites `index.json`. Stale responses are dropped by `(generation, AssetId)`.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
-use bp_catalog::{CacheConfig, DiskCache, FetchRequest, HttpFetcher};
+use bp_catalog::{FetchRequest, HttpFetcher};
 use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost, has_cap};
 use bp_ui::artwork;
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
@@ -29,6 +30,10 @@ pub const READY_CHANNEL_CAP: usize = 2;
 const MAX_THUMB_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Bounded disk budget for `<cache_root>/thumbs/` (`64 MiB`).
 const MAX_THUMB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Short HTTP timeout for background thumbnails so exit never stalls.
+const THUMB_FETCH_TIMEOUT_MS: u32 = 5_000;
+/// Maximum time `Drop` waits for an in-flight worker iteration before detaching cleanly.
+const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
 
 /// One prioritized thumbnail decode/fetch job derived from `VisibleWindow`.
 #[derive(Clone, Debug)]
@@ -36,7 +41,8 @@ pub struct ThumbJob {
     pub asset_id: AssetId,
     pub generation: u64,
     pub local_image: Option<String>,
-    pub catalog_key: Option<String>,
+    /// Pre-resolved read-only `DiskCache` object path (never calls `DiskCache::open` in worker).
+    pub cached_object_path: Option<PathBuf>,
     pub thumb_url: Option<String>,
     pub fallback_variant: usize,
     pub allow_network: bool,
@@ -58,9 +64,21 @@ struct SharedState {
     shutdown: bool,
 }
 
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
 /// Background thumbnail loader thread with bounded `2`-frame ready RGBA channel.
 pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     ready_rx: Receiver<ReadyThumb>,
     in_flight_or_queued: HashSet<(u64, AssetId)>,
     current_generation: u64,
@@ -78,15 +96,29 @@ impl ThumbWorker {
             }),
             Condvar::new(),
         ));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let (tx, rx) = mpsc::sync_channel::<ReadyThumb>(READY_CHANNEL_CAP);
         let shared_bg = Arc::clone(&shared);
-        let handle = thread::Builder::new()
+        let done_bg = Arc::clone(&done);
+        let handle = match thread::Builder::new()
             .name("rastra-thumb-worker".to_string())
-            .spawn(move || worker_loop(shared_bg, tx, cache_root))
-            .ok();
+            .spawn(move || {
+                let _guard = DoneGuard(done_bg);
+                worker_loop(shared_bg, tx, cache_root);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn thumbnail worker thread: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
 
         Self {
             shared,
+            done,
             ready_rx: rx,
             in_flight_or_queued: HashSet::new(),
             current_generation: 0,
@@ -164,10 +196,34 @@ impl Drop for ThumbWorker {
             st.queue.clear();
             self.shared.1.notify_all();
         }
-        if let Some(handle) = self.handle.take()
-            && handle.join().is_err()
-        {
-            eprintln!("rastra: thumbnail worker panicked on shutdown");
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut finished) = self.done.0.lock() {
+            let mut wait_left = WORKER_DROP_GRACE;
+            let mut ok = *finished;
+            while !ok && !wait_left.is_zero() {
+                let start = std::time::Instant::now();
+                match self.done.1.wait_timeout(finished, wait_left) {
+                    Ok((next, _)) => {
+                        finished = next;
+                        ok = *finished;
+                        wait_left = wait_left.saturating_sub(start.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            if handle.join().is_err() {
+                eprintln!("rastra: thumbnail worker panicked on shutdown");
+            }
+        } else {
+            eprintln!("rastra: thumbnail worker still finishing HTTP request on exit; detaching");
+            drop(handle);
         }
     }
 }
@@ -215,11 +271,8 @@ fn worker_loop(
         if is_stale_or_shutdown(&shared, job.generation) {
             continue;
         }
-        if !try_send_until_room_or_stale(&shared, &tx, frame) {
-            // Either shutdown requested or frame became stale before UI drained it.
-            if is_shutdown(&shared) {
-                return;
-            }
+        if !try_send_until_room_or_stale(&shared, &tx, frame) && is_shutdown(&shared) {
+            return;
         }
     }
 }
@@ -267,11 +320,10 @@ fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> O
         return Some(frame);
     }
 
-    // 2. Existing DiskCache entry (master object already cached locally).
+    // 2. Pre-resolved read-only DiskCache object path (zero writes to index.json).
     if can_decode
-        && let Some(key) = job.catalog_key.as_deref()
-        && let Ok(cache) = DiskCache::open(CacheConfig::default_at(cache_root))
-        && let Some(obj_path) = cache.path_for(key)
+        && let Some(obj_path) = job.cached_object_path.as_deref()
+        && obj_path.is_file()
         && let Some(p_str) = obj_path.to_str()
         && let Some(frame) = decode_path_to_ready(job, p_str, host)
     {
@@ -279,7 +331,10 @@ fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> O
     }
 
     // 3. Dedicated bounded thumbnail disk cache + optional HTTPS fetch via inbox OS TLS 1.3.
-    if can_decode && let Some(url) = job.thumb_url.as_deref() && !url.is_empty() {
+    if can_decode
+        && let Some(url) = job.thumb_url.as_deref()
+        && !url.is_empty()
+    {
         let thumb_dir = cache_root.join("thumbs");
         let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
         if thumb_file.is_file() {
@@ -288,7 +343,17 @@ fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> O
             {
                 return Some(frame);
             }
-        } else if job.allow_network
+            // Corrupt/partial cached thumbnail: remove it and fall through to refetch.
+            if let Err(e) = fs::remove_file(&thumb_file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "rastra: failed to remove corrupt thumbnail {}: {e}",
+                    thumb_file.display()
+                );
+            }
+        }
+        if job.allow_network
             && has_cap(host.host_caps(), BP_CAP_HTTP_STREAM)
             && download_thumb_via_host(host, url, &thumb_dir, &thumb_file)
             && let Some(p_str) = thumb_file.to_str()
@@ -310,7 +375,9 @@ fn execute_job(job: &ThumbJob, host: &dyn WallpaperHost, cache_root: &Path) -> O
 }
 
 fn decode_path_to_ready(job: &ThumbJob, path: &str, host: &dyn WallpaperHost) -> Option<ReadyThumb> {
-    let (rgba, w, h) = host.decode_scaled_rgba(path, THUMB_DECODE_W, THUMB_DECODE_H).ok()?;
+    let (rgba, w, h) = host
+        .decode_scaled_rgba(path, THUMB_DECODE_W, THUMB_DECODE_H)
+        .ok()?;
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -336,11 +403,15 @@ fn download_thumb_via_host(
     if !url.starts_with("https://") {
         return false;
     }
-    if fs::create_dir_all(thumb_dir).is_err() {
+    if let Err(e) = fs::create_dir_all(thumb_dir) {
+        eprintln!(
+            "rastra: failed to create thumbnail cache dir {}: {e}",
+            thumb_dir.display()
+        );
         return false;
     }
     let tmp = dest.with_extension("part");
-    let mut fetcher = HostHttpFetcher::new(host);
+    let mut fetcher = HostHttpFetcher::with_timeout(host, THUMB_FETCH_TIMEOUT_MS);
     let req = FetchRequest {
         url: url.to_string(),
         max_bytes: MAX_THUMB_DOWNLOAD_BYTES,
@@ -348,15 +419,37 @@ fn download_thumb_via_host(
     };
     let ok = match fetcher.fetch(&req) {
         Ok(resp) if resp.status == 200 && !resp.body.is_empty() => {
-            fs::write(&tmp, &resp.body).is_ok() && fs::rename(&tmp, dest).is_ok()
+            if let Err(e) = fs::write(&tmp, &resp.body) {
+                eprintln!(
+                    "rastra: failed to write thumbnail temp file {}: {e}",
+                    tmp.display()
+                );
+                false
+            } else if let Err(e) = fs::rename(&tmp, dest) {
+                eprintln!(
+                    "rastra: failed to commit thumbnail {} -> {}: {e}",
+                    tmp.display(),
+                    dest.display()
+                );
+                false
+            } else {
+                true
+            }
         }
-        _ => false,
+        Ok(_) => false,
+        Err(e) => {
+            eprintln!("rastra: thumbnail fetch failed ({url}): {e}");
+            false
+        }
     };
     if !ok {
         if let Err(e) = fs::remove_file(&tmp)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("rastra: failed to remove partial thumbnail {}: {e}", tmp.display());
+            eprintln!(
+                "rastra: failed to remove partial thumbnail {}: {e}",
+                tmp.display()
+            );
         }
     } else {
         prune_thumb_dir(thumb_dir, MAX_THUMB_CACHE_BYTES);
@@ -365,21 +458,37 @@ fn download_thumb_via_host(
 }
 
 fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) => {
+            eprintln!("rastra: failed to read thumbnail dir {}: {e}", dir.display());
+            return;
+        }
     };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let mut total = 0u64;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("rastra: failed to inspect entry in {}: {e}", dir.display());
+                continue;
+            }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            let len = meta.len();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            total = total.saturating_add(len);
-            files.push((modified, len, path));
+        match entry.metadata() {
+            Ok(meta) => {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((modified, len, path));
+            }
+            Err(e) => {
+                eprintln!("rastra: failed to stat thumbnail {}: {e}", path.display());
+            }
         }
     }
     if total <= max_bytes {
@@ -390,8 +499,12 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
         if total <= max_bytes {
             break;
         }
-        if fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(len);
+        match fs::remove_file(&path) {
+            Ok(()) => total = total.saturating_sub(len),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("rastra: failed to prune thumbnail {}: {e}", path.display());
+            }
+            Err(_) => {}
         }
     }
 }
@@ -399,6 +512,61 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bp_host::{
+        BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, MonitorInfo, RenderImageFxOpts, RunShaderOpts,
+        RunVideoOpts, RunWebOpts,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockThumbHost {
+        decode_calls: AtomicUsize,
+        download_calls: AtomicUsize,
+        fail_first_decode: bool,
+        download_payload: Vec<u8>,
+    }
+
+    impl WallpaperHost for MockThumbHost {
+        fn host_caps(&self) -> u64 {
+            BP_CAP_SCALED_DECODE | BP_CAP_HTTP_STREAM
+        }
+        fn platform_os(&self) -> i32 { 0 }
+        fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+        fn is_fullscreen_active(&self) -> bool { false }
+        fn is_on_battery(&self) -> bool { false }
+        fn is_low_power_mode(&self) -> bool { false }
+        fn current_exe_path(&self) -> String { String::new() }
+        fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn decode_scaled_rgba(&self, path: &str, max_w: u32, max_h: u32) -> Result<(Vec<u8>, i32, i32), BpErr> {
+            let n = self.decode_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_decode && n == 0 {
+                return Err(BP_ERR_IO);
+            }
+            let raw = fs::read(path).map_err(|_| BP_ERR_IO)?;
+            if raw != b"VALID_THUMB_BYTES" {
+                return Err(BP_ERR_IO);
+            }
+            let len = (max_w * max_h * 4) as usize;
+            Ok((vec![180u8; len], max_w as i32, max_h as i32))
+        }
+        fn http_download(&self, _: &str, dest_path: &str, _: u64, timeout_ms: u32, _: Option<&[u8; 32]>) -> Result<([u8; 32], u64), BpErr> {
+            assert_eq!(timeout_ms, THUMB_FETCH_TIMEOUT_MS);
+            self.download_calls.fetch_add(1, Ordering::SeqCst);
+            fs::write(dest_path, &self.download_payload).map_err(|_| BP_ERR_IO)?;
+            Ok(([0u8; 32], self.download_payload.len() as u64))
+        }
+    }
 
     #[test]
     fn worker_drops_stale_generation_and_respects_bounded_channel() {
@@ -406,13 +574,12 @@ mod tests {
         let mut worker = ThumbWorker::spawn(cache_dir.clone());
         assert!(worker.is_running());
 
-        // Schedule generation 1, then immediately supersede with generation 2.
         let gen1: Vec<ThumbJob> = (1..=6)
             .map(|i| ThumbJob {
                 asset_id: i,
                 generation: 1,
                 local_image: None,
-                catalog_key: None,
+                cached_object_path: None,
                 thumb_url: None,
                 fallback_variant: i as usize,
                 allow_network: false,
@@ -425,7 +592,7 @@ mod tests {
                 asset_id: i,
                 generation: 2,
                 local_image: None,
-                catalog_key: None,
+                cached_object_path: None,
                 thumb_url: None,
                 fallback_variant: i as usize,
                 allow_network: false,
@@ -450,5 +617,74 @@ mod tests {
         }
         assert_eq!(received.len(), 4, "expected all 4 gen-2 thumbnails");
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn worker_never_writes_disk_cache_index_json() {
+        let root = std::env::temp_dir().join(format!("rastra_thumb_no_write_{}", std::process::id()));
+        let objects = root.join("objects");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&objects).expect("mkdir objects");
+        let index_path = root.join("index.json");
+        let original = br#"{"schema":"rastra.cache.v1","entries":[]}"#;
+        fs::write(&index_path, original).expect("write index.json");
+        let mtime_before = fs::metadata(&index_path).expect("meta").modified().expect("mtime");
+        let obj_path = objects.join("deadbeef");
+        fs::write(&obj_path, b"VALID_THUMB_BYTES").expect("write object");
+
+        let host = MockThumbHost {
+            decode_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            fail_first_decode: false,
+            download_payload: Vec::new(),
+        };
+        let job = ThumbJob {
+            asset_id: 7,
+            generation: 1,
+            local_image: None,
+            cached_object_path: Some(obj_path),
+            thumb_url: None,
+            fallback_variant: 0,
+            allow_network: false,
+        };
+        let frame = execute_job(&job, &host, &root).expect("decoded frame");
+        assert_eq!(frame.rgba[0], 180);
+        assert_eq!(fs::read(&index_path).expect("read index"), original);
+        assert_eq!(fs::metadata(&index_path).expect("meta").modified().expect("mtime"), mtime_before);
+        assert!(!root.join("index.json.tmp").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_cached_thumbnail_is_removed_and_refetched() {
+        let root = std::env::temp_dir().join(format!("rastra_thumb_corrupt_{}", std::process::id()));
+        let thumb_dir = root.join("thumbs");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&thumb_dir).expect("mkdir thumbs");
+        let url = "https://example.com/thumb.jpg";
+        let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
+        fs::write(&thumb_file, b"CORRUPT_PARTIAL_BYTES").expect("write corrupt");
+
+        let host = MockThumbHost {
+            decode_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            fail_first_decode: true,
+            download_payload: b"VALID_THUMB_BYTES".to_vec(),
+        };
+        let job = ThumbJob {
+            asset_id: 9,
+            generation: 1,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: Some(url.to_string()),
+            fallback_variant: 0,
+            allow_network: true,
+        };
+        let frame = execute_job(&job, &host, &root).expect("refetched frame");
+        assert_eq!(host.download_calls.load(Ordering::SeqCst), 1, "expected refetch after corrupt cache");
+        assert_eq!(host.decode_calls.load(Ordering::SeqCst), 2, "expected decode retry on refetched file");
+        assert_eq!(frame.rgba[0], 180, "expected decoded refetched bytes, not synth tile");
+        assert_eq!(fs::read(&thumb_file).expect("read repaired"), b"VALID_THUMB_BYTES");
+        let _ = fs::remove_dir_all(&root);
     }
 }

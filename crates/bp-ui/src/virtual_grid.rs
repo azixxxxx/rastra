@@ -373,6 +373,7 @@ impl MasonryLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clay::HitAction;
     use crate::ffi::BP_UI_CMD_GLASS;
     use crate::state::{
         AspectFilter, FilterTab, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
@@ -381,9 +382,6 @@ mod tests {
     use crate::theme::ThemeId;
     use crate::{init_clay, views};
     use std::collections::HashSet;
-    use std::sync::Mutex;
-
-    static STRESS_CLAY_LOCK: Mutex<()> = Mutex::new(());
 
     fn synthetic_10k_items() -> Vec<LibraryItem> {
         let mut items = Vec::with_capacity(10_000);
@@ -551,8 +549,72 @@ mod tests {
     }
 
     #[test]
+    fn wallhaven_enabled_tracked_by_filter_indicators_and_reset() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        assert!(!s.has_active_popover_filters());
+        assert!(!s.has_any_filter());
+
+        s.set_wallhaven_enabled(true);
+        assert!(s.has_active_popover_filters());
+        assert!(s.has_any_filter());
+
+        s.scroll_y = 120.0;
+        s.hovered_idx = Some(1);
+        s.hovered_asset_id = Some(s.items[1].id);
+        s.reset_filters();
+        assert!(!s.wallhaven_enabled);
+        assert_eq!(s.wallhaven_category, WallhavenCategory::All);
+        assert!(!s.has_active_popover_filters());
+        assert!(!s.has_any_filter());
+        assert_eq!(s.scroll_y, 0.0);
+        assert_eq!(s.hovered_idx, None);
+        assert_eq!(s.hovered_asset_id, None);
+    }
+
+    #[test]
+    fn library_overlays_never_overlap_at_min_viewport_height() {
+        let _g = crate::tests::CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init_clay(1280.0, 760.0).expect("clay init");
+
+        for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
+            let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.filters_open = true;
+            s.search_open = true;
+            s.import_open = true;
+            s.sync_layout();
+            let (_out, hits, _win) = views::build_frame_with_window(&s, 1.0 / 60.0);
+
+            let overlays: Vec<_> = hits
+                .iter()
+                .filter(|h| {
+                    matches!(
+                        h.action,
+                        HitAction::FocusSearch | HitAction::FocusImport | HitAction::ResetFilters
+                    )
+                })
+                .collect();
+            for i in 0..overlays.len() {
+                for j in (i + 1)..overlays.len() {
+                    let a = overlays[i];
+                    let b = overlays[j];
+                    let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;
+                    let overlap_y = a.y < b.y + b.h && b.y < a.y + a.h;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "overlay overlap at {vw}x{vh}: {:?} vs {:?}",
+                        a,
+                        b
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stress_10k_items_never_overflows_clay_arena_or_command_caps() {
-        let _g = STRESS_CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::tests::CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (used, cap) = init_clay(1280.0, 760.0).expect("clay init");
         assert!(cap <= CLAY_ARENA_CAP_BYTES && used <= cap);
 
@@ -644,7 +706,7 @@ mod tests {
     #[cfg(bp_ui_has_presenter)]
     #[test]
     fn render_g7_library_states_headless() {
-        let _g = STRESS_CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::tests::CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

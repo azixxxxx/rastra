@@ -457,12 +457,12 @@ impl GuiState {
         self.motion.drop_overlay_alpha.set_target(if active { 1.0 } else { 0.0 }, self.motion.reduced_motion);
     }
 
-    /// Returns `true` when any secondary popover filter or search query is active.
+    /// Returns `true` when any secondary popover filter or opt-in toggle is active.
     pub fn has_active_popover_filters(&self) -> bool {
         self.res_filter != ResolutionFilter::Any
             || self.aspect_filter != AspectFilter::Any
             || self.kind_filter != KindFilter::All
-            || (self.wallhaven_enabled && self.wallhaven_category != WallhavenCategory::All)
+            || self.wallhaven_enabled
     }
 
     /// Returns `true` when any tab, popover filter, or query constrains the catalog.
@@ -568,6 +568,7 @@ impl GuiState {
         self.res_filter = ResolutionFilter::Any;
         self.aspect_filter = AspectFilter::Any;
         self.kind_filter = KindFilter::All;
+        self.wallhaven_enabled = false;
         self.wallhaven_category = WallhavenCategory::All;
         self.query.clear();
         self.reset_scroll_and_hover();

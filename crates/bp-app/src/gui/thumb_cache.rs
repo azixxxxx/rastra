@@ -130,26 +130,37 @@ impl GpuThumbLru {
         let existing = self.by_asset.get(&id).copied();
         let existing_bytes = existing.map_or(0, |e| e.bytes);
         let need_slot = existing.is_none();
-        let mut evicted = Vec::new();
 
-        while (need_slot && self.free_slots.is_empty())
-            || self
-                .used_bytes
-                .saturating_sub(existing_bytes)
-                .saturating_add(incoming_bytes)
-                > self.budget_bytes
+        // Plan evictions without mutating LRU state first so `BudgetPinned` never leaks slots.
+        let mut simulated_used = self.used_bytes.saturating_sub(existing_bytes);
+        let mut simulated_free = self.free_slots.len();
+        let mut evicted_ids: HashSet<AssetId> = HashSet::new();
+        let mut victims: Vec<(AssetId, u32, u64)> = Vec::new();
+
+        while (need_slot && simulated_free == 0)
+            || simulated_used.saturating_add(incoming_bytes) > self.budget_bytes
         {
-            // Evict least-recently-used NON-pinned entry (deterministic tie-break by slot).
             let victim = self
                 .by_asset
                 .iter()
-                .filter(|(aid, _)| **aid != id && !pinned.contains(aid))
+                .filter(|(aid, _)| {
+                    **aid != id && !pinned.contains(aid) && !evicted_ids.contains(aid)
+                })
                 .min_by_key(|(_, e)| (e.last_used, e.slot))
                 .map(|(aid, e)| (*aid, e.slot, e.bytes));
 
             let Some((vid, vslot, vbytes)) = victim else {
                 return Err(ThumbInsertReject::BudgetPinned);
             };
+            evicted_ids.insert(vid);
+            victims.push((vid, vslot, vbytes));
+            simulated_used = simulated_used.saturating_sub(vbytes);
+            simulated_free += 1;
+        }
+
+        // Commit planned evictions only after confirming the new upload fits.
+        let mut evicted = Vec::with_capacity(victims.len());
+        for (vid, vslot, vbytes) in victims {
             self.by_asset.remove(&vid);
             self.used_bytes = self.used_bytes.saturating_sub(vbytes);
             self.free_slots.push(vslot);
@@ -315,6 +326,33 @@ mod tests {
             lru.prepare_insert(3, 0, &pinned),
             Err(ThumbInsertReject::InvalidSize)
         );
+    }
+
+    #[test]
+    fn lru_budget_pinned_never_mutates_or_leaks_unpinned_slots() {
+        let mut lru = GpuThumbLru::new(1024);
+        let mut pinned = HashSet::new();
+        // Resident 1 (pinned, 512 B) + Resident 2 (unpinned, 256 B) => used 768 B.
+        pinned.insert(1);
+        let p1 = lru.prepare_insert(1, 512, &pinned).expect("alloc 1");
+        lru.commit_insert(1, p1.slot, 16, 8, 1);
+
+        let p2 = lru.prepare_insert(2, 256, &pinned).expect("alloc 2");
+        lru.commit_insert(2, p2.slot, 8, 8, 1);
+
+        // Request 768 B while 1 is pinned (512 B): even evicting 2 leaves 512 + 768 = 1280 > 1024.
+        let free_before = lru.free_slots.len();
+        assert_eq!(
+            lru.prepare_insert(3, 768, &pinned),
+            Err(ThumbInsertReject::BudgetPinned)
+        );
+        // State must be completely untouched: no unpinned entry dropped or slot leaked.
+        assert_eq!(lru.resident_count(), 2);
+        assert_eq!(lru.used_bytes(), 768);
+        assert_eq!(lru.free_slots.len(), free_before);
+        assert!(lru.contains(1));
+        assert!(lru.contains(2));
+        assert_eq!(lru.peek_slot(2), Some(p2.slot));
     }
 
     #[test]

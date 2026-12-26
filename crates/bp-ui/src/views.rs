@@ -630,62 +630,72 @@ fn draw_library_overlays(
     let fx = (vw - fw) * 0.5;
     let fy = vh - 24.0 - FILTER_BLADE_H;
 
-    // Floating 0px frosted glass `FILTERS` popover directly above the blade (z=16).
+    // Floating 0px frosted glass `FILTERS` popover + `SEARCH` / `IMPORT` bars above the blade (z=16).
+    let min_top = CMD_BLADE_TOP + CMD_BLADE_H + 12.0;
     let mut next_overlay_bottom = fy - 10.0;
-    if state.filters_open {
+    let bar_h = 38.0;
+    let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
+    let popover_leaves_room = next_overlay_bottom - FILTER_POPOVER_H - 10.0 - bar_h >= min_top;
+    // At minimal height (e.g. `vh = 420`), prioritize active text-entry bars over the popover so slabs never overlap.
+    let show_popover = state.filters_open && (want_bars == 0 || popover_leaves_room);
+
+    if show_popover {
         let pop_w = FILTER_POPOVER_W.min(vw - 48.0).max(300.0);
         let pop_h = FILTER_POPOVER_H;
         // Center directly above the FILTERS segment (`fx + 389px` at full width), clamped inside viewport.
         let flt_center = if fw < 620.0 { fx + fw * 0.62 } else { fx + 389.0 };
         let pop_x = (flt_center - pop_w * 0.5).clamp(24.0, (vw - 24.0 - pop_w).max(24.0));
-        let pop_y = (fy - 10.0 - pop_h).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
+        let pop_y = (next_overlay_bottom - pop_h).max(min_top);
         draw_filters_popover(state, b, pal, pop_x, pop_y, pop_w, pop_h, lw);
         next_overlay_bottom = pop_y - 10.0;
     }
 
     b.cur_z = 16;
-    if state.search_open {
-        let sw = (fw - 120.0).clamp(280.0, 520.0);
-        let sx = (vw - sw) * 0.5;
-        let sy = (next_overlay_bottom - 38.0).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
-        b.raw_glass(sx, sy, sw, 38.0, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-        b.raw_ticks(sx, sy, sw, 38.0, pal.tick_ink, 5.0, lw, false);
-        let q = if state.query.is_empty() { "SEARCH CATALOG... (ESC CLOSE)" } else { &state.query };
+    let draw_bar = |b: &mut UiBuilder, x: f32, y: f32, w: f32, text: &str, is_empty: bool, size: f32, ls: f32, act: HitAction| {
+        b.raw_glass(x, y, w, bar_h, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+        b.raw_ticks(x, y, w, bar_h, pal.tick_ink, 5.0, lw, false);
         b.raw_text(
-            q,
-            sx + 16.0,
-            sy + 12.0,
-            sw - 32.0,
+            text,
+            x + 14.0,
+            y + 12.0,
+            (w - 28.0).max(16.0),
             16.0,
             BP_FONT_MONO_REG,
-            10.0,
-            if state.query.is_empty() { pal.muted } else { pal.ink },
-            0.3,
+            size,
+            if is_empty { pal.muted } else { pal.ink },
+            ls,
             0,
         );
-        b.hit(HitAction::FocusSearch, sx, sy, sw, 38.0);
-        next_overlay_bottom = sy - 10.0;
-    }
-    if state.import_open {
-        let iw = fw.min(540.0);
-        let ix = (vw - iw) * 0.5;
-        let iy = (next_overlay_bottom - 38.0).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
-        b.raw_glass(ix, iy, iw, 38.0, pal.glass_fill, pal.hairline, 1.0, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-        b.raw_ticks(ix, iy, iw, 38.0, pal.tick_ink, 5.0, lw, false);
-        let p = if state.import_path.is_empty() { "DROP MEDIA OR TYPE PATH... (ESC CLOSE)" } else { &state.import_path };
-        b.raw_text(
-            p,
-            ix + 14.0,
-            iy + 12.0,
-            iw - 28.0,
-            16.0,
-            BP_FONT_MONO_REG,
-            9.5,
-            if state.import_path.is_empty() { pal.muted } else { pal.ink },
-            0.25,
-            0,
-        );
-        b.hit(HitAction::FocusImport, ix, iy, iw, 38.0);
+        b.hit(act, x, y, w, bar_h);
+    };
+
+    let q_txt = if state.query.is_empty() { "SEARCH CATALOG... (ESC CLOSE)" } else { &state.query };
+    let p_txt = if state.import_path.is_empty() { "DROP MEDIA OR TYPE PATH... (ESC CLOSE)" } else { &state.import_path };
+    let can_stack_two = next_overlay_bottom - (bar_h * 2.0 + 10.0) >= min_top;
+
+    if state.search_open && state.import_open && !can_stack_two {
+        // Side-by-side non-overlapping fallback when viewport height permits only one bar row.
+        let gap = 10.0;
+        let row_w = fw.min(vw - 48.0).max(320.0);
+        let half_w = ((row_w - gap) * 0.5).max(120.0);
+        let row_x = (vw - row_w) * 0.5;
+        let row_y = (next_overlay_bottom - bar_h).max(min_top);
+        draw_bar(b, row_x, row_y, half_w, q_txt, state.query.is_empty(), 9.2, 0.22, HitAction::FocusSearch);
+        draw_bar(b, row_x + half_w + gap, row_y, half_w, p_txt, state.import_path.is_empty(), 9.2, 0.22, HitAction::FocusImport);
+    } else {
+        if state.search_open && next_overlay_bottom - bar_h >= min_top {
+            let sw = (fw - 120.0).clamp(280.0, 520.0);
+            let sx = (vw - sw) * 0.5;
+            let sy = next_overlay_bottom - bar_h;
+            draw_bar(b, sx, sy, sw, q_txt, state.query.is_empty(), 10.0, 0.3, HitAction::FocusSearch);
+            next_overlay_bottom = sy - 10.0;
+        }
+        if state.import_open && next_overlay_bottom - bar_h >= min_top {
+            let iw = fw.min(540.0);
+            let ix = (vw - iw) * 0.5;
+            let iy = next_overlay_bottom - bar_h;
+            draw_bar(b, ix, iy, iw, p_txt, state.import_path.is_empty(), 9.5, 0.25, HitAction::FocusImport);
+        }
     }
 
     let mut fb = elem_floating(UiBuilder::hash("flt_blade", 0), fx, fy, fw, FILTER_BLADE_H, false, 14, false);
