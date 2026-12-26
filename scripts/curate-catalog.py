@@ -130,12 +130,12 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 
 HTTP_HEADERS = {
-    "User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
+    "User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/rastra)",
     "Accept": "*/*",
 }
 AIC_HEADERS = {
     **HTTP_HEADERS,
-    "AIC-User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/bloodpaper)",
+    "AIC-User-Agent": "RastraCatalog/1.0 (+https://github.com/azixxxxx/rastra)",
 }
 
 COLLECTION_FX_CYCLE = {

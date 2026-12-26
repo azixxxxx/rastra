@@ -3,10 +3,10 @@ cask "rastra" do
   # Replace this placeholder with the published DMG SHA-256 from SHA256SUMS.txt on release.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/azixxxxx/bloodpaper/releases/download/v#{version}/Rastra-#{version}-macos-arm64.dmg"
+  url "https://github.com/azixxxxx/rastra/releases/download/v#{version}/Rastra-#{version}-macos-arm64.dmg"
   name "Rastra"
   desc "Live wallpaper engine and real-time clay.h GPU Effects Studio, built in Rust"
-  homepage "https://github.com/azixxxxx/bloodpaper"
+  homepage "https://github.com/azixxxxx/rastra"
 
   depends_on macos: ">= :sequoia"
   depends_on arch: :arm64

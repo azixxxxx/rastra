@@ -15,7 +15,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "LicenseRef-MITNC-1.0"
 authors = ["Azim Sukhanov"]
-repository = "https://github.com/azixxxxx/bloodpaper"
+repository = "https://github.com/azixxxxx/rastra"
 
 [workspace.dependencies]
 bp-core = { path = "crates/bp-core" }

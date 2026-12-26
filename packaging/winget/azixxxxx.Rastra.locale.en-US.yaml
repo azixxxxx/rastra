@@ -5,12 +5,12 @@ PackageVersion: 1.0.0
 PackageLocale: en-US
 Publisher: azixxxxx
 PublisherUrl: https://github.com/azixxxxx
-PublisherSupportUrl: https://github.com/azixxxxx/bloodpaper/issues
+PublisherSupportUrl: https://github.com/azixxxxx/rastra/issues
 Author: Azim Sukhanov
 PackageName: Rastra
-PackageUrl: https://github.com/azixxxxx/bloodpaper
+PackageUrl: https://github.com/azixxxxx/rastra
 License: LicenseRef-MITNC-1.0
-LicenseUrl: https://github.com/azixxxxx/bloodpaper/blob/main/LICENSE
+LicenseUrl: https://github.com/azixxxxx/rastra/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Azim Sukhanov
 ShortDescription: Live wallpaper engine and real-time GPU Effects Studio for Windows 11, built in Rust with clay.h.
 Description: >-
@@ -24,6 +24,6 @@ Tags:
   - gpu
   - rust
   - effects
-ReleaseNotesUrl: https://github.com/azixxxxx/bloodpaper/releases/tag/v1.0.0
+ReleaseNotesUrl: https://github.com/azixxxxx/rastra/releases/tag/v1.0.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

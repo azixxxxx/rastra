@@ -37,7 +37,7 @@ pub const MAX_LQIP_LEN: usize = 512;
 pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Official GitHub raw fallback manifest URL.
 pub const GITHUB_RAW_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/azixxxxx/bloodpaper/main/catalog/v1/index.json";
+    "https://raw.githubusercontent.com/azixxxxx/rastra/main/catalog/v1/index.json";
 
 const ENTRY_FIELDS: [&str; 16] = [
     "id",
