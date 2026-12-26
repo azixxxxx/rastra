@@ -1,32 +1,32 @@
 {
   "schema": "rastra.catalog.v2.report",
   "generated_at": "2026-12-26T00:00:00Z",
-  "entry_count": 601,
-  "index_lz4_bytes": 45537,
-  "index_raw_bytes": 74945,
-  "index_lz4_sha256": "2be4d7cc688c7d5545a7247623c52b6ab674eeac3dbd4c3e60b04104fc793cea",
+  "entry_count": 535,
+  "index_lz4_bytes": 39953,
+  "index_raw_bytes": 65496,
+  "index_lz4_sha256": "29b77095d82a29d42d445b5dd68e692c79bc360e82c721f84aa5c84e6fd92f86",
   "details_shards": 8,
-  "details_lz4_bytes": 82919,
-  "details_raw_bytes": 278189,
+  "details_lz4_bytes": 74019,
+  "details_raw_bytes": 247244,
   "by_resolution": {
     "1080p+": 10,
-    "2K+": 176,
-    "4K+": 415
+    "2K+": 156,
+    "4K+": 369
   },
   "by_aspect": {
-    "16:10": 188,
-    "16:9": 393,
-    "21:9": 20
+    "16:10": 172,
+    "16:9": 344,
+    "21:9": 19
   },
   "by_source": {
     "ESA/Hubble": 2,
     "NASA Image and Video Library": 1,
-    "Wikimedia Commons": 598
+    "Wikimedia Commons": 532
   },
   "by_license": {
-    "CC-BY-4.0": 409,
-    "CC0-1.0": 160,
-    "Public Domain": 31,
+    "CC-BY-4.0": 350,
+    "CC0-1.0": 157,
+    "Public Domain": 27,
     "US-PD": 1
   },
   "dedup": {
@@ -46,7 +46,7 @@
     "filter_paper": 2,
     "master_error": 62,
     "master_format": 4,
-    "pruned_military_press_clutter": 158
+    "pruned_military_press_clutter": 224
   },
   "policy": {
     "license_whitelist": [

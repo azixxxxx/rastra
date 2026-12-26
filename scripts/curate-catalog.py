@@ -2174,7 +2174,7 @@ def v2_process_candidate(state: V2State, cand: dict[str, Any]) -> bool:
         if contains_forbidden(str(field)):
             state.reject("forbidden")
             return False
-    if v2_title_reject(str(cand.get("title", ""))) or v2_attribution_reject(str(cand.get("attribution", ""))):
+    if v2_title_reject(str(cand.get("title", "")), str(cand.get("master_url", ""))) or v2_attribution_reject(str(cand.get("attribution", ""))):
         state.reject("military_press_clutter")
         return False
     is_space = cand.get("source") in ("NASA Image and Video Library", "ESA/Hubble")
@@ -2298,11 +2298,23 @@ def v2_range_dims(url: str, headers: dict[str, str] | None = None) -> tuple[int,
 
 
 V2_TITLE_REJECT = re.compile(
-    r"\b(dissection|embryo|anatomy|anatomical|skull|skeleton|manuscript|clavicule|sword|swords|blade|dagger|knife|knives|textile|lace|pillow|velvet|cotton|ceramic|porcelain|vase|bowl|coin|coins|medallion|fragment|sketchbook|etching|engraving|woodcut|lithograph|poster|postcard|chart|diagram|document|deed|charter|microscope|bacteria|virus|zebrafish|herbarium|specimen|tibetan|pottery|statue|sculpture|bust|relic|sarcophagus|mummy|tooth|fossil|logo|coat of arms|signature|newspaper|stamp|label|screenshot|conops|concept of operations|infographic|press briefing|crew arrives|crew arrival|rollout|prelaunch|cleanroom|clean room|briefing|signing ceremony|award ceremony|press conference|rendering|opencl|fractal|sierpinski|algorithm|computer-generated|benchmark|test pattern|3d render|cgi|plot|graph|schematic|floor plan|icon|symbol|mandelbrot|julia set)\b",
+    r"(?:\b(dissection|embryo|anatomy|anatomical|skull|skeleton|manuscript|clavicule|sword|swords|blade|dagger|knife|knives|textile|lace|pillow|velvet|cotton|ceramic|porcelain|vase|bowl|coin|coins|medallion|fragment|sketchbook|etching|engraving|woodcut|lithograph|poster|postcard|chart|diagram|document|deed|charter|microscope|bacteria|virus|zebrafish|herbarium|specimen|tibetan|pottery|statue|sculpture|bust|relic|sarcophagus|mummy|tooth|fossil|logo|coat of arms|signature|newspaper|stamp|label|screenshot|conops|concept of operations|infographic|press briefing|crew arrives|crew arrival|rollout|prelaunch|cleanroom|clean room|briefing|signing ceremony|award ceremony|press conference|rendering|opencl|fractal|sierpinski|algorithm|computer-generated|benchmark|test pattern|3d render|cgi|plot|graph|schematic|floor plan|icon|symbol|mandelbrot|julia set)\b"
+    r"|\bmuseum|\bmus[eé]e|\bmuseo|\bgalerie|\bpinakothek|\bsmithsonian|ausstellung|raumfahrtzentrum"
+    r"|\bmann\s+\d+|\bmrah\b|\bw\.a\.f\.\s*\d+|\btriptych\b|\bfresco\b|\bunknown author\b|\baf chapman\b)",
     re.I,
 )
+V2_CAMERA_PREFIX_RE = re.compile(r"\b(?:DSCF?|IMG|PXL|DSC)_?\d{3,}", re.I)
 V2_CAMERA_RE = re.compile(
-    r"(?:\b(?:IMG|DSC|DSCF|DSCN|PXL|DxO|DSC_\d+|P\d{7})\b|\b(?:19|20)\d{6}\b|\b\d{8}[_-])",
+    r"(?:\b(?:DSCF?|IMG|PXL|DSC)_?\d{3,}|\b(?:19|20)\d{6}\b|\b\d{8}[_-]|\bP\d{7}\b)",
+    re.I,
+)
+V2_AIRPORT_SPOTTER_RE = re.compile(
+    r"\b(?:boeing|airbus|lufthansa|emirates|ryanair|airport|runway|takeoff|take-off|landing|airlines?|airways|air\s+lines|embraer|bombardier|avro|aerospace|airswift|atr\s*\d+|erj[- ]?\d+|b7\d{2}|a3\d{2})\b"
+    r"|\b(?:muc|str|edds|lszr|rjaa|rcss)\s+\d{2,4}\b",
+    re.I,
+)
+V2_ATTRIBUTION_REJECT = re.compile(
+    r"\b(?:unknown author|museum|mus[eé]e|museo|galerie|pinakothek|smithsonian)\b|ausstellung|raumfahrtzentrum",
     re.I,
 )
 V2_NASA_TITLE_REJECT = re.compile(
@@ -2474,18 +2486,49 @@ def v2_clean_title(ptitle: str) -> str:
     return clean_text(t, 120)
 
 
-def v2_title_reject(title: str) -> bool:
+def v2_url_filename(url: str) -> str:
+    """URL-decoded last path segment of a catalog URL with underscores turned into spaces."""
+    try:
+        path = urllib.parse.urlparse(str(url)).path
+    except Exception:
+        return ""
+    seg = path.rsplit("/", 1)[-1]
+    return urllib.parse.unquote(seg).replace("_", " ")
+
+
+def v2_url_filename_reject(url: str) -> bool:
+    """Apply junk + camera-prefix filters to the full URL-decoded master filename.
+
+    Deliberately omits the 8-digit date heuristic (V2_CAMERA_RE tail) so legitimate
+    numeric archive IDs such as NASA `GSFC_20171208_Archive_e000054` stay accepted.
+    """
+    fname = v2_url_filename(url)
+    if not fname:
+        return False
+    return bool(
+        V2_CAMERA_PREFIX_RE.search(fname)
+        or V2_TITLE_REJECT.search(fname)
+        or V2_MILITARY_PRESS_RE.search(fname)
+        or V2_AIRSHOW_WARBIRD_RE.search(fname)
+        or V2_CLUTTER_RE.search(fname)
+        or V2_AIRPORT_SPOTTER_RE.search(fname)
+    )
+
+
+def v2_title_reject(title: str, url: str = "") -> bool:
     return bool(
         V2_CAMERA_RE.search(title)
         or V2_TITLE_REJECT.search(title)
         or V2_MILITARY_PRESS_RE.search(title)
         or V2_AIRSHOW_WARBIRD_RE.search(title)
         or V2_CLUTTER_RE.search(title)
+        or V2_AIRPORT_SPOTTER_RE.search(title)
+        or (url and v2_url_filename_reject(url))
     )
 
 
 def v2_attribution_reject(attribution: str) -> bool:
-    return bool(V2_MILITARY_PRESS_RE.search(attribution))
+    return bool(V2_MILITARY_PRESS_RE.search(attribution) or V2_ATTRIBUTION_REJECT.search(attribution))
 
 
 def v2_wikimedia_candidate(p: dict[str, Any], ii: dict[str, Any], hint: str = "") -> dict[str, Any] | None:
@@ -2523,6 +2566,8 @@ def v2_wikimedia_candidate(p: dict[str, Any], ii: dict[str, Any], hint: str = ""
     else:
         master = orig
     if master == thumb500:
+        return None
+    if v2_title_reject(title, master):
         return None
     if not v2_url_host_ok(master) or not v2_url_host_ok(thumb500):
         return None
@@ -3286,6 +3331,8 @@ def verify_v2(out_dir: Path) -> int:
             errors.append(f"{e['id']}: details record missing")
             continue
         d = all_details[offset][1]
+        if v2_title_reject(e["title"], d["master_url"]):
+            errors.append(f"{e['id']}: camera/junk master filename {v2_url_filename(d['master_url'])[:90]!r}")
         if d["sha256"] in seen_sha:
             errors.append(f"{e['id']}: duplicate master sha256")
         seen_sha.add(d["sha256"])
@@ -3432,7 +3479,7 @@ def run_v2_prune(out_dir: Path, generated_at: str | None = None) -> int:
     removed = {"title": 0, "attribution": 0}
     for e in entries:
         d = all_details[offsets[e["shard_id"]] + e["detail_index"]]
-        if v2_title_reject(e["title"]):
+        if v2_title_reject(e["title"], d["master_url"]):
             removed["title"] += 1
             continue
         if v2_attribution_reject(d["attribution"]):
