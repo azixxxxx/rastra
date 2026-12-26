@@ -14,6 +14,7 @@ pub mod fetcher;
 pub mod index;
 pub mod json;
 pub mod license;
+pub mod search;
 pub mod sha256;
 pub mod url;
 
