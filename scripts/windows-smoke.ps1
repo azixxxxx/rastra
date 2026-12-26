@@ -1,62 +1,60 @@
-# Runs on windows-2025 without a GPU. The non-CPU offscreen path must use
-# D3D11 WARP once L2-1B lands; before that merge the known native stub is
-# reported explicitly and the mandatory CPU/headless checks still run.
-$ErrorActionPreference = "Stop"
-$exe = Join-Path $PSScriptRoot "..\dist\rastra.exe"
-$outDir = Join-Path $env:RUNNER_TEMP "rastra-smoke"
+[CmdletBinding()]
+param([string]$Exe = (Join-Path $PSScriptRoot "..\dist\rastra.exe"))
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Exe = (Resolve-Path -LiteralPath $Exe).Path
+$temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$outDir = Join-Path $temp "rastra-smoke"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-function Assert-Png([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path) -or (Get-Item -LiteralPath $Path).Length -le 0) {
-        throw "Missing or empty PNG: $Path"
-    }
-    Write-Host "PNG verified: $Path ($((Get-Item -LiteralPath $Path).Length) bytes)"
-}
-
-function Test-KnownOffscreenStub {
-    foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot "..\host\native\windows") -Filter *.c) {
-        $text = Get-Content -LiteralPath $file.FullName -Raw
-        $body = [regex]::Match($text, '(?m)^[ \t]*(?:BpErr|int32_t)\s+bp_host_render_shader_png\s*\([\s\S]*?\n\}').Value
-        if ($body) {
-            $returns = [regex]::Matches($body, 'return\s+[^;]+;')
-            if ($returns.Count -eq 1 -and $returns[0].Value -match 'BP_ERR_UNSUPPORTED') { return $true }
-        }
-    }
-    return $false
-}
-
-$cpuPng = Join-Path $outDir "aurora-cpu.png"
-& $exe smoke-render aurora $cpuPng --width 320 --height 180 --time 2.0 --cpu
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-Png $cpuPng
-
-$gpuPng = Join-Path $outDir "aurora-warp.png"
-$gpuOutput = (& $exe smoke-render aurora $gpuPng --width 320 --height 180 --time 2.0 2>&1 | Out-String)
-$gpuExit = $LASTEXITCODE
-$knownStub = Test-KnownOffscreenStub
-if ($gpuExit -eq 0 -and $gpuOutput -match "via GPU") {
-    Assert-Png $gpuPng
-    Write-Host "D3D11 offscreen WARP path passed (aurora)"
-    $ditherPng = Join-Path $outDir "dithering-warp.png"
-    $ditherOutput = (& $exe smoke-render dithering $ditherPng --width 320 --height 180 --time 2.0 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $ditherOutput -notmatch "via GPU") {
-        $ditherOutput
-        throw "Offscreen GPU smoke failed for dithering (exit $LASTEXITCODE)"
-    }
-    Assert-Png $ditherPng
-    Write-Host "D3D11 offscreen WARP path passed (dithering)"
-} elseif ($knownStub -and $gpuOutput -match "via pure-Blood CPU") {
-    if ($gpuExit -ne 0) { throw "CPU fallback exited with $gpuExit" }
-    Assert-Png $gpuPng
-    Write-Host "Pre-L2-1B offscreen GPU stub detected; CPU smoke remains mandatory"
-} elseif ($knownStub -and $gpuExit -ne 0 -and ($gpuOutput -match "BP_ERR_UNSUPPORTED" -or $gpuOutput -match "GPU offscreen render failed \(code -2\)")) {
-    Write-Host "Pre-L2-1B offscreen GPU stub detected; CPU smoke remains mandatory"
+# G-DPI: extract RT_MANIFEST #1 from the final executable, never from a sidecar.
+$mt = Get-Command mt.exe -ErrorAction SilentlyContinue
+if ($mt) {
+    $tool = $mt.Source
 } else {
-    $gpuOutput
-    throw "Offscreen GPU smoke did not exercise the GPU path (exit $gpuExit)"
+    $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $tool = Get-ChildItem "$kits\*\x64\mt.exe" -File | Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
 }
+if (!$tool) { throw 'Windows SDK mt.exe required for G-DPI' }
+$xmlPath = Join-Path $outDir "embedded.manifest"
+if (Test-Path -LiteralPath $xmlPath) { Remove-Item -LiteralPath $xmlPath }
+& $tool -nologo "-inputresource:$Exe;#1" "-out:$xmlPath"
+if ($LASTEXITCODE -ne 0) { throw 'Cannot extract RT_MANIFEST #1' }
+$xml = [xml]::new()
+$xml.Load($xmlPath)
+$ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+$ns.AddNamespace("asm", "urn:schemas-microsoft-com:asm.v1")
+$ns.AddNamespace("app", "urn:schemas-microsoft-com:asm.v3")
+$ns.AddNamespace("dpi", "http://schemas.microsoft.com/SMI/2016/WindowsSettings")
+$nodes = $xml.SelectNodes('/asm:assembly/app:application/app:windowsSettings/dpi:dpiAwareness', $ns)
+if ($nodes.Count -ne 1 -or ($nodes[0].InnerText.Split(',')[0].Trim() -cne "PerMonitorV2")) {
+    throw 'G-DPI: missing primary PerMonitorV2 awareness'
+}
+Write-Host "G-DPI PASS: PerMonitorV2 in $Exe"
 
-$guiPng = Join-Path $outDir "gui.png"
-& $exe gui --headless-render $guiPng --frames 15
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-Png $guiPng
+function Invoke-RastraChecked([string[]]$Arguments) {
+    # Pipe output so PowerShell waits for the GUI subsystem process.
+    $result = (& $Exe @Arguments | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "rastra $Arguments failed ($LASTEXITCODE): $result" }
+    Write-Host $result
+    return $result
+}
+function Assert-Png([string]$Path) {
+    if ((Get-Item -LiteralPath $Path).Length -le 0) { throw "Empty PNG: $Path" }
+}
+Invoke-RastraChecked @('--version') | Out-Null
+foreach ($mode in @("cpu","gpu")) {
+    $png = Join-Path $outDir "aurora-$mode.png"
+    $arguments = @("smoke-render","aurora",$png,"--width","320","--height","180","--time","2.0")
+    if ($mode -eq "cpu") { $arguments += "--cpu" }
+    $report = Invoke-RastraChecked $arguments
+    if ($report -notmatch "via $mode") { throw "Did not exercise $mode render path" }
+    Assert-Png $png
+}
+$gui = Join-Path $outDir "gui.png"
+Invoke-RastraChecked @("gui","--headless-render",$gui,"--frames","15") | Out-Null
+Assert-Png $gui
+Invoke-RastraChecked @("shader-qa","--render-dir",(Join-Path $outDir "gallery"),"--json") | Out-Null
+Invoke-RastraChecked @("gui","--selftest-resize",(Join-Path $outDir "resize")) | Out-Null

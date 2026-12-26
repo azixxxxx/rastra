@@ -17,6 +17,7 @@ pub mod scene;
 pub mod shader;
 pub mod tex;
 pub mod transition;
+pub mod video_submission;
 pub mod web;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

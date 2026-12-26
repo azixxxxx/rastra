@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -13,7 +18,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: G-LOC (350 lines, 160 characters)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          files = sorted(p for p in Path("host/native").rglob("*") if p.suffix in {".c", ".m"})
+          errors = []
+          for path in files:
+              lines = path.read_text(encoding="utf-8").splitlines()
+              if len(lines) > 350:
+                  errors.append(f"{path}: {len(lines)} lines")
+              for number, line in enumerate(lines, 1):
+                  if len(line) > 160:
+                      errors.append(f"{path}:{number}: {len(line)} characters")
+          print(f"G-LOC checked {len(files)} files")
+          if errors or not files:
+              raise SystemExit("\n".join(errors) or "No native files found")
+          PY
+
   macos-arm64:
+    needs: native-hygiene
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -24,26 +53,21 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Lint workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Verify content catalog
-        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
-      - name: Build release binary
-        run: cargo build --release -p bp-app
-      - name: Check binary size
+        run: cargo run --locked -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
+      - name: Build and verify macOS archives and binary budget
+        env:
+          BP_VERSION: ${{ inputs.release_version }}
+        run: scripts/package-macos.sh
+      - name: G-Shader and G-Resize
         run: |
-          bytes=$(stat -f%z target/release/rastra)
-          printf 'rastra: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
-          if [ "$bytes" -gt $((10 * 1024 * 1024)) ]; then
-            echo "::error::Release binary exceeds the 10 MiB ceiling"
-            exit 1
-          fi
-          if [ "$bytes" -gt $((11 * 1024 * 1024 / 2)) ]; then
-            echo "::warning::Release binary exceeds the 5.5 MiB target"
-          fi
+          ./dist/rastra shader-qa --render-dir "$RUNNER_TEMP/gallery" --json
+          ./dist/rastra gui --selftest-resize "$RUNNER_TEMP/resize"
       - name: Smoke test version, GPU, CPU, and headless GUI
         run: |
           ./target/release/rastra --version
@@ -53,15 +77,23 @@ jobs:
           test -s "$RUNNER_TEMP/aurora-gpu.png"
           test -s "$RUNNER_TEMP/aurora-cpu.png"
           test -s "$RUNNER_TEMP/gui.png"
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_version != ''
+        with:
+          name: rastra-macos-arm64
+          path: dist/release/*
+          retention-days: 7
+          if-no-files-found: error
       - name: Verify process hygiene
         if: always()
         run: |
-          if pgrep -fl rastra; then
+          if pgrep -x rastra; then
             echo "::error::rastra processes remain after smoke tests"
             exit 1
           fi
 
   windows-2025:
+    needs: native-hygiene
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -72,40 +104,31 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Lint workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Verify content catalog
-        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
-      - name: Build release binary
-        run: cargo build --release -p bp-app
-      - name: Check binary size
+        run: cargo run --locked -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
+      - name: Build and enforce Windows binary budget
         shell: pwsh
-        run: |
-          $bytes = (Get-Item -LiteralPath target\release\rastra.exe).Length
-          Write-Host ("rastra.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
-          if ($bytes -gt 10MB) { throw "Release binary exceeds the 10 MiB ceiling" }
-          if ($bytes -gt 5.5MB) { Write-Warning "Release binary exceeds the 5.5 MiB target" }
-      - name: Smoke test version, GPU, CPU, and headless GUI
+        run: ./scripts/build-windows.ps1
+      - name: G-DPI (embedded RT_MANIFEST PerMonitorV2), G-Shader and G-Resize
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          & .\target\release\rastra.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\rastra.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-gpu.png" --width 320 --height 180 --time 2.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\rastra.exe smoke-render aurora "$env:RUNNER_TEMP\aurora-cpu.png" --width 320 --height 180 --time 2.0 --cpu
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\rastra.exe gui --headless-render "$env:RUNNER_TEMP\gui.png" --frames 15
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($name in @("aurora-gpu.png", "aurora-cpu.png", "gui.png")) {
-            $path = Join-Path $env:RUNNER_TEMP $name
-            if (!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).Length -eq 0) {
-              throw "Missing or empty smoke-test PNG: $path"
-            }
-          }
+        run: ./scripts/windows-smoke.ps1 -Exe .\dist\rastra.exe
+      - name: Verify Windows ZIP and catalog
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.release_version }}
+        run: ./scripts/package-windows.ps1 -SkipBuild -Version $env:VERSION
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_version != ''
+        with:
+          name: rastra-windows-x64
+          path: dist/release/*
+          retention-days: 7
+          if-no-files-found: error
       - name: Verify process hygiene
         if: always()
         shell: pwsh

@@ -24,11 +24,7 @@ pub fn clamp_shader_speed(v: f32) -> f32 {
 /// Clamp daemon/playback target FPS strictly to `15..=120` (default `60`) so
 /// `interval == 0` 100% CPU loops are impossible across Rust, macOS, and Windows.
 pub fn clamp_fps(v: i32) -> i32 {
-    if v <= 0 {
-        60
-    } else {
-        v.clamp(15, 120)
-    }
+    if v <= 0 { 60 } else { v.clamp(15, 120) }
 }
 
 /// Shared FX CLI flags across `smoke-render`, `play`, `apply`, `set`, `update-params`.
@@ -48,6 +44,7 @@ pub struct FxFlagSet {
     pub color_mix: f32,
     pub contrast: f32,
     pub any_set: bool,
+    supplied: Vec<String>,
 }
 
 impl Default for FxFlagSet {
@@ -67,11 +64,55 @@ impl Default for FxFlagSet {
             color_mix: 0.85,
             contrast: 1.0,
             any_set: false,
+            supplied: Vec::new(),
         }
     }
 }
 
 impl FxFlagSet {
+    pub fn patch(&self, mut base: FxConfig) -> FxConfig {
+        let values = self.to_fx_config();
+        if self.supplied.iter().any(|flag| flag == "--fx") {
+            if self.mode.eq_ignore_ascii_case("none") {
+                base = FxConfig::default();
+            }
+            base.mode = values.mode;
+            match ascii_lower(self.mode.trim()).as_str() {
+                "crt" => base.crt = values.crt,
+                "chromatic" => base.chromatic = values.chromatic,
+                "grain" => base.grain = values.grain,
+                "bloom" => base.bloom = values.bloom,
+                "glitch" => base.glitch = values.glitch,
+                "split" => {
+                    base.split_enabled = true;
+                    base.split_pos = values.split_pos;
+                }
+                _ => (),
+            }
+        }
+        for flag in &self.supplied {
+            match flag.as_str() {
+                "--fx-density" => base.density = values.density,
+                "--fx-scale" => base.scale = values.scale,
+                "--fx-bayer" => base.bayer_size = values.bayer_size,
+                "--fx-palette" => base.palette = values.palette,
+                "--fx-crt" => base.crt = values.crt,
+                "--fx-chroma" => base.chromatic = values.chromatic,
+                "--fx-grain" => base.grain = values.grain,
+                "--fx-bloom" => base.bloom = values.bloom,
+                "--fx-glitch" => base.glitch = values.glitch,
+                "--fx-split" => {
+                    base.split_enabled = values.split_enabled;
+                    base.split_pos = values.split_pos;
+                }
+                "--fx-mix" => base.color_mix = values.color_mix,
+                "--fx-contrast" => base.contrast = values.contrast,
+                _ => (),
+            }
+        }
+        base
+    }
+
     pub fn to_fx_config(&self) -> FxConfig {
         let m = ascii_lower(self.mode.trim());
         let pal = parse_palette_arg(&self.palette);
@@ -349,28 +390,125 @@ pub struct CatalogArgs {
     pub search: Option<CatalogSearchArgs>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoArgs {
+    pub path: String,
+    pub title: Option<String>,
+    pub license: Option<String>,
+    pub author: Option<String>,
+    pub tags: Option<String>,
+    pub out_dir: Option<String>,
+    pub json: bool,
+}
+
+pub const SUBMIT_USAGE: &str = "rastra submit-video <path> --title <TITLE> --license <cc0-1.0|cc-by-4.0> [--author <AUTHOR>] [--tags <CSV>] [--out-dir <DIR>] [--json]";
+pub const IMPORT_USAGE: &str = "rastra import-video <path> [--title <TITLE>] [--json]";
+pub const SHADER_USAGE: &str = "rastra shader-qa [--render-dir <DIR>] [--json]";
+
+fn parse_video(args: &[String], submit: bool) -> CliCmd {
+    let usage = if submit { SUBMIT_USAGE } else { IMPORT_USAGE };
+    if args.len() == 2 && args[1] == "--help" {
+        return CliCmd::Usage(usage);
+    }
+    let Some(path) = args.get(1).filter(|s| !s.starts_with("--")) else {
+        return CliCmd::Error(usage.into());
+    };
+    let mut video = VideoArgs {
+        path: path.clone(),
+        ..VideoArgs::default()
+    };
+    let mut flags = args[2..].iter();
+    while let Some(flag) = flags.next() {
+        let slot = match flag.as_str() {
+            "--json" if !video.json => {
+                video.json = true;
+                continue;
+            }
+            "--title" => &mut video.title,
+            "--license" if submit => &mut video.license,
+            "--tags" if submit => &mut video.tags,
+            "--author" if submit => &mut video.author,
+            "--out-dir" if submit => &mut video.out_dir,
+            _ => return CliCmd::Error(usage.into()),
+        };
+        if slot.is_some() {
+            return CliCmd::Error(format!("duplicate {flag}"));
+        }
+        *slot = flags.next().cloned();
+    }
+    if submit {
+        if video.title.is_none() || video.license.is_none() {
+            return CliCmd::Error(usage.into());
+        }
+        CliCmd::SubmitVideo(video)
+    } else {
+        CliCmd::ImportVideo(video)
+    }
+}
+
+fn parse_shader_qa(args: &[String]) -> CliCmd {
+    let mut dir = None;
+    let mut json = false;
+    let mut flags = args[1..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--help" if args.len() == 2 => return CliCmd::Usage(SHADER_USAGE),
+            "--json" if !json => json = true,
+            "--render-dir" if dir.is_none() => dir = flags.next().cloned(),
+            _ => return CliCmd::Error(SHADER_USAGE.into()),
+        }
+    }
+    CliCmd::ShaderQa { dir, json }
+}
+
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CliCmd {
     Gui(GuiArgs),
+    Usage(&'static str),
+    SubmitVideo(VideoArgs),
+    ImportVideo(VideoArgs),
+    ShaderQa {
+        dir: Option<String>,
+        json: bool,
+    },
+    Resize(String),
     Version,
     Help,
     Doctor,
     Shaders,
     Monitors,
-    Scan { dir: String },
+    Scan {
+        dir: String,
+    },
     Catalog(CatalogArgs),
     Cache(CacheArgs),
-    Import { target: String, out_path: Option<String> },
-    Inspect { path: String },
-    Unpack { pkg_path: String, out_dir: String, decode_tex: bool },
+    Import {
+        target: String,
+        out_path: Option<String>,
+    },
+    Inspect {
+        path: String,
+    },
+    Unpack {
+        pkg_path: String,
+        out_dir: String,
+        decode_tex: bool,
+    },
     Daemon(DaemonArgs),
     Next(NextArgs),
     Play(PlayArgs),
     Stop(StopArgs),
-    Status { socket_path: String },
-    Metrics { socket_path: String },
-    Pause { paused: bool, socket_path: String },
+    Status {
+        socket_path: String,
+    },
+    Metrics {
+        socket_path: String,
+    },
+    Pause {
+        paused: bool,
+        socket_path: String,
+    },
     Autostart(AutostartAction),
     SmokeRender(SmokeRenderArgs),
     FxIpc(FxIpcArgs),
@@ -398,93 +536,47 @@ fn parse_socket_opt(args: &[String], start: usize) -> Option<String> {
     Some(sock)
 }
 
-fn try_parse_fx_flag(args: &[String], i: &mut usize, fx: &mut FxFlagSet) -> bool {
+fn try_parse_fx_flag(
+    args: &[String],
+    i: &mut usize,
+    fx: &mut FxFlagSet,
+    allow_non_finite: bool,
+) -> bool {
     let flag = args[*i].as_str();
-    if *i + 1 >= args.len() {
+    let Some(value) = args.get(*i + 1) else {
         return false;
+    };
+    if flag == "--fx" {
+        fx.mode = value.clone();
+    } else if flag == "--fx-palette" {
+        fx.palette = value.clone();
+    } else {
+        let field = match flag {
+            "--fx-density" => &mut fx.density,
+            "--fx-scale" => &mut fx.scale,
+            "--fx-bayer" => &mut fx.bayer,
+            "--fx-crt" => &mut fx.crt,
+            "--fx-chroma" => &mut fx.chroma,
+            "--fx-grain" => &mut fx.grain,
+            "--fx-bloom" => &mut fx.bloom,
+            "--fx-glitch" => &mut fx.glitch,
+            "--fx-split" => &mut fx.split,
+            "--fx-mix" => &mut fx.color_mix,
+            "--fx-contrast" => &mut fx.contrast,
+            _ => return false,
+        };
+        let Ok(number) = value.parse::<f32>() else {
+            return false;
+        };
+        if !allow_non_finite && !number.is_finite() {
+            return false;
+        }
+        *field = number;
     }
-    let val = args[*i + 1].as_str();
-    match flag {
-        "--fx" => {
-            fx.mode = val.to_string();
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-density" => {
-            fx.density = val.parse::<f32>().unwrap_or(64.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-scale" => {
-            fx.scale = val.parse::<f32>().unwrap_or(0.75);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-bayer" => {
-            fx.bayer = val.parse::<f32>().unwrap_or(4.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-palette" => {
-            fx.palette = val.to_string();
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-crt" => {
-            fx.crt = val.parse::<f32>().unwrap_or(0.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-chroma" => {
-            fx.chroma = val.parse::<f32>().unwrap_or(0.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-grain" => {
-            fx.grain = val.parse::<f32>().unwrap_or(0.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-bloom" => {
-            fx.bloom = val.parse::<f32>().unwrap_or(0.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-glitch" => {
-            fx.glitch = val.parse::<f32>().unwrap_or(0.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-split" => {
-            fx.split = val.parse::<f32>().unwrap_or(0.5);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-mix" => {
-            fx.color_mix = val.parse::<f32>().unwrap_or(0.85);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        "--fx-contrast" => {
-            fx.contrast = val.parse::<f32>().unwrap_or(1.0);
-            fx.any_set = true;
-            *i += 2;
-            true
-        }
-        _ => false,
-    }
+    fx.supplied.push(flag.into());
+    fx.any_set = true;
+    *i += 2;
+    true
 }
 
 fn parse_gui_args(args: &[String], start: usize) -> CliCmd {
@@ -763,7 +855,10 @@ fn parse_pause_args(args: &[String], start: usize) -> CliCmd {
         _ => return CliCmd::Error(USAGE.to_string()),
     };
     match parse_socket_opt(args, start + 1) {
-        Some(socket_path) => CliCmd::Pause { paused, socket_path },
+        Some(socket_path) => CliCmd::Pause {
+            paused,
+            socket_path,
+        },
         None => CliCmd::Error(USAGE.to_string()),
     }
 }
@@ -788,7 +883,7 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
     let mut pa = PlayArgs::new(args[start].clone());
     let mut i = start + 1;
     while i < args.len() {
-        if try_parse_fx_flag(args, &mut i, &mut pa.fx) {
+        if try_parse_fx_flag(args, &mut i, &mut pa.fx, true) {
             continue;
         }
         match args[i].as_str() {
@@ -871,7 +966,7 @@ fn parse_smoke_args(args: &[String], start: usize) -> CliCmd {
     let mut sa = SmokeRenderArgs::new(args[start].clone(), args[start + 1].clone());
     let mut i = start + 2;
     while i < args.len() {
-        if try_parse_fx_flag(args, &mut i, &mut sa.fx) {
+        if try_parse_fx_flag(args, &mut i, &mut sa.fx, false) {
             continue;
         }
         match args[i].as_str() {
@@ -903,14 +998,7 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
         target: String::new(),
         socket_path: String::new(),
         speed: None,
-        fx: FxFlagSet {
-            mode: if cmd == "apply" {
-                "none".to_string()
-            } else {
-                "ascii".to_string()
-            },
-            ..FxFlagSet::default()
-        },
+        fx: FxFlagSet::default(),
     };
     let mut i = start;
     if cmd == "apply" {
@@ -926,7 +1014,7 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
         i = start + 1;
     }
     while i < args.len() {
-        if try_parse_fx_flag(args, &mut i, &mut fa.fx) {
+        if try_parse_fx_flag(args, &mut i, &mut fa.fx, false) {
             continue;
         }
         match args[i].as_str() {
@@ -945,20 +1033,132 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
     CliCmd::FxIpc(fa)
 }
 
+fn is_bare_play_target(first: &str) -> bool {
+    let low = ascii_lower(first);
+    classify_file_ext(first).is_some()
+        || low.ends_with(".bp-scene.json")
+        || low.ends_with("scene.json")
+}
+
+// Reject malformed values before any handler can start a daemon or write a file.
+fn validate_arguments(args: &[String]) -> Result<(), String> {
+    let cmd = args[0].as_str();
+    let is_play = cmd == "play" || is_bare_play_target(cmd);
+    for (i, arg) in args.iter().enumerate() {
+        if arg.trim().is_empty() || arg.chars().any(char::is_control) {
+            return Err("empty or invalid argument".into());
+        }
+        let flag = arg.as_str();
+        if !flag.starts_with("--")
+            || matches!(
+                flag,
+                "--help"
+                    | "--version"
+                    | "--foreground"
+                    | "--no-restore"
+                    | "--shader-only"
+                    | "--force"
+                    | "--filters-open"
+                    | "--json"
+                    | "--policy"
+                    | "--verify"
+                    | "--wallhaven"
+                    | "--muted"
+                    | "--unmuted"
+                    | "--no-pause-fullscreen"
+                    | "--no-pause-battery"
+                    | "--daemon"
+                    | "--cpu"
+                    | "--decode-tex"
+            )
+        {
+            continue;
+        }
+        let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+            return Err(format!("{flag} requires a value"));
+        };
+        let lower = ascii_lower(value.trim());
+        let valid = match flag {
+            "--duration" => value.parse::<i32>().is_ok_and(|n| n >= 0),
+            "--fps" | "--volume" => value.parse::<i32>().is_ok(),
+            "--monitor" => lower == "all" || value.parse::<i32>().is_ok_and(|n| n >= -1),
+            "--page" => value.parse::<u16>().is_ok_and(|v| v > 0),
+            "--limit" => value.parse::<usize>().is_ok_and(|v| v > 0),
+            "--frames" | "--width" | "--height" => value
+                .parse::<u32>()
+                .is_ok_and(|n| n > 0 && (cmd != "smoke-render" || n <= 16384)),
+            "--scale" if !matches!(cmd, "gui" | "--headless-render") => {
+                matches!(lower.as_str(), "fill" | "fit" | "stretch")
+            }
+            "--speed" | "--render-scale" if is_play => value.parse::<f32>().is_ok(),
+            "--scale" | "--time" | "--speed" | "--render-scale" => {
+                value.parse::<f32>().is_ok_and(f32::is_finite)
+            }
+            "--fx" => {
+                FxMode::from_label(value) != FxMode::None
+                    || matches!(
+                        lower.as_str(),
+                        "none" | "crt" | "chromatic" | "grain" | "bloom" | "glitch" | "split"
+                    )
+            }
+            "--fx-palette" => {
+                FxPalette::from_label(value) != FxPalette::Original
+                    || lower == "original"
+                    || value.parse::<u8>().is_ok_and(|v| v <= 6)
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(format!("invalid value for {flag}"));
+        }
+    }
+    let positional = match cmd {
+        "apply" | "play" | "import" | "inspect" | "scan" => 1,
+        "smoke-render" | "unpack" => 2,
+        _ => 0,
+    };
+    if args
+        .iter()
+        .skip(1)
+        .take(positional)
+        .any(|s| s.starts_with("--"))
+    {
+        return Err(format!("expected path or target for {cmd}"));
+    }
+    match cmd {
+        "doctor" | "shaders" | "monitors" | "version" | "--version" | "-v" | "help" | "-h"
+        | "--help"
+            if args.len() != 1 =>
+        {
+            Err(format!("unexpected arguments for {cmd}"))
+        }
+        "inspect" | "scan" if args.len() > 2 => Err(format!("unexpected arguments for {cmd}")),
+        "unpack" if args.len() > 4 || args.get(3).is_some_and(|s| s != "--decode-tex") => {
+            Err("invalid unpack options".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Parse user command-line arguments (`args` excludes argv[0]).
 pub fn parse_cli(args: &[String]) -> CliCmd {
     if args.is_empty() {
         return CliCmd::Gui(GuiArgs::default());
     }
+    if let Err(e) = validate_arguments(args) {
+        return CliCmd::Error(e);
+    }
     let first = &args[0];
-    let first_low = ascii_lower(first);
-    if classify_file_ext(first).is_some()
-        || first_low.ends_with(".bp-scene.json")
-        || first_low.ends_with("scene.json")
-    {
+    if is_bare_play_target(first) {
         return parse_play_args(args, 0);
     }
     match first.as_str() {
+        "gui" if args.len() == 3 && args[1] == "--selftest-resize" => {
+            CliCmd::Resize(args[2].clone())
+        }
+        "submit-video" => parse_video(args, true),
+        "import-video" => parse_video(args, false),
+        "shader-qa" => parse_shader_qa(args),
         "gui" => parse_gui_args(args, 1),
         "--headless-render" => parse_gui_args(args, 0),
         "--version" | "version" | "-v" => CliCmd::Version,
@@ -991,7 +1191,9 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         },
         "unpack" => {
             if args.len() < 3 {
-                CliCmd::Error("usage: rastra unpack <file.pkg> <out_dir> [--decode-tex]".to_string())
+                CliCmd::Error(
+                    "usage: rastra unpack <file.pkg> <out_dir> [--decode-tex]".to_string(),
+                )
             } else {
                 CliCmd::Unpack {
                     pkg_path: args[1].clone(),

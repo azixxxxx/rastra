@@ -69,6 +69,24 @@ try {
     Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageDir "LICENSE") -Force
     Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir "README.md") -Force
 
+    $catalog = Join-Path $repoRoot "catalog"
+    $v2 = Join-Path $catalog "v2"
+    $manifestPath = Join-Path $v2 "manifest.json"
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $assets = @("v1\index.json", "v2\manifest.json", "v2\index.lz4")
+    $shards = @(Get-ChildItem -LiteralPath $v2 -Filter "details-*.lz4" -File)
+    if (!$shards.Count -or $shards.Count -ne $manifest.details_shards.Count) { throw "Unexpected v2 shards" }
+    foreach ($shard in $manifest.details_shards) {
+        if ($shard.file -cnotmatch '^details-[0-9]+\.lz4$') { throw "Invalid shard name" }
+        $assets += "v2\$($shard.file)"
+    }
+    foreach ($tier in @("v1","v2")) {
+        New-Item -ItemType Directory -Path (Join-Path $stageDir "catalog\$tier") -Force | Out-Null
+    }
+    foreach ($file in $assets) {
+        Copy-Item -LiteralPath (Join-Path $catalog $file) -Destination (Join-Path $stageDir "catalog\$file")
+    }
+
     if (Test-Path -LiteralPath $zipPath) {
         Remove-Item -LiteralPath $zipPath -Force
     }
@@ -110,11 +128,33 @@ try {
     }
 
     $extractedExe = Join-Path $verifyDir "rastra.exe"
+    if ((Get-FileHash $extractedExe).Hash -ne (Get-FileHash $exePath).Hash) { throw "Executable changed in archive" }
+    if ((Get-Item $extractedExe).Length -gt 5.5MB) { throw "Binary exceeds target" }
+    foreach ($file in $assets) {
+        $copy = Join-Path $verifyDir "catalog\$file"
+        if ((Get-Item -LiteralPath $copy).Length -le 0 -or
+            (Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath (Join-Path $catalog $file)).Hash) {
+            throw "Archive catalog mismatch: $file"
+        }
+    }
+    foreach ($file in @("v1\index.json","v2\manifest.json")) {
+        & $extractedExe catalog --verify (Join-Path $verifyDir "catalog\$file") | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Catalog verification failed: $file" }
+    }
+    $archiveV2 = Join-Path $verifyDir "catalog\v2"
+    if ((Get-FileHash -LiteralPath (Join-Path $archiveV2 "index.lz4")).Hash -ne $manifest.index_lz4_sha256) {
+        throw "Index checksum mismatch"
+    }
+    foreach ($shard in $manifest.details_shards) {
+        if ((Get-FileHash -LiteralPath (Join-Path $archiveV2 $shard.file)).Hash -ne $shard.sha256) {
+            throw "Shard checksum mismatch: $($shard.file)"
+        }
+    }
     $extractedVer = (& $extractedExe --version 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($extractedVer)) {
         throw "Extracted rastra.exe --version failed (exit $LASTEXITCODE): $extractedVer"
     }
-    if ($extractedVer -notmatch ("^rastra\s+" + [regex]::Escape($Version) + "\b")) {
+    if ($extractedVer -notmatch ("^rastra\s+" + [regex]::Escape($Version) + "(?:\s|$)")) {
         throw "Extracted rastra.exe version mismatch: got '$extractedVer', expected 'rastra $Version ...'"
     }
 

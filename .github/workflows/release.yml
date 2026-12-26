@@ -12,207 +12,37 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  macos-arm64:
-    runs-on: macos-15
-    timeout-minutes: 20
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Test workspace
-        run: cargo test --workspace
-      - name: Lint workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build release binary
-        run: cargo build --release -p bp-app
-      - name: Verify content catalog
-        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
-      - name: Package macOS arm64 artifacts
-        id: package
-        shell: bash
+      - id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          set -euo pipefail
-          if [ -n "$INPUT_VERSION" ]; then
-            ver="${INPUT_VERSION#v}"
-          else
-            ver="${GITHUB_REF_NAME#v}"
-          fi
-          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' || [[ "$ver" == *..* ]]; then
-            echo "Invalid release version: $ver" >&2
-            exit 1
-          fi
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          binary=target/release/rastra
-          bytes=$(stat -f%z "$binary")
-          printf 'rastra: %s bytes (target <= 5767168, ceiling <= 10485760)\n' "$bytes"
-          if [ "$bytes" -gt $((10 * 1024 * 1024)) ]; then
-            echo "Release binary exceeds the 10 MiB ceiling" >&2
-            exit 1
-          fi
-          app=dist/Rastra.app
-          out=dist/release
-          rm -rf "$app" "$out"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out"
-          cp "$binary" "$app/Contents/MacOS/rastra"
-          cp LICENSE "$app/Contents/Resources/LICENSE"
-          cp README.md "$app/Contents/Resources/README.md"
-          icon_entry=""
-          if [ -f assets/icon.icns ]; then
-            cp assets/icon.icns "$app/Contents/Resources/icon.icns"
-            icon_entry="    <key>CFBundleIconFile</key><string>icon.icns</string>"
-          fi
-          cat > "$app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>CFBundleExecutable</key><string>rastra</string>
-              <key>CFBundleIdentifier</key><string>io.rastra</string>
-              <key>CFBundleName</key><string>Rastra</string>
-              <key>CFBundleDisplayName</key><string>Rastra</string>
-              <key>CFBundlePackageType</key><string>APPL</string>
-              <key>CFBundleVersion</key><string>$ver</string>
-              <key>CFBundleShortVersionString</key><string>$ver</string>
-              <key>LSMinimumSystemVersion</key><string>15.0</string>
-              <key>NSHighResolutionCapable</key><true/>
-          $icon_entry
-          </dict>
-          </plist>
-          PLIST
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          app_version=$("$app/Contents/MacOS/rastra" --version | awk '{print $2}')
-          test "$app_version" = "$ver"
-          dmg="Rastra-$ver-macos-arm64.dmg"
-          tarball="rastra-$ver-macos-arm64.tar.gz"
-          hdiutil create -volname "Rastra $ver" -srcfolder "$app" -ov -format UDZO "$out/$dmg"
-          tar -czf "$out/$tarball" -C dist Rastra.app
-          verify_dir="$RUNNER_TEMP/rastra-tar-verify"
-          rm -rf "$verify_dir"
-          mkdir -p "$verify_dir"
-          tar -xzf "$out/$tarball" -C "$verify_dir"
-          test -x "$verify_dir/Rastra.app/Contents/MacOS/rastra"
-          codesign --verify --strict --verbose=2 "$verify_dir/Rastra.app"
-          tar_version=$("$verify_dir/Rastra.app/Contents/MacOS/rastra" --version | awk '{print $2}')
-          test "$tar_version" = "$ver"
-          rm -rf "$verify_dir"
-          (
-            cd "$out"
-            shasum -a 256 "$dmg" "$tarball" > SHA256SUMS.txt
-            shasum -a 256 -c SHA256SUMS.txt
-          )
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rastra-macos-arm64
-          path: dist/release/*
-          retention-days: 7
-          if-no-files-found: error
-      - name: Verify process hygiene
-        if: always()
-        run: |
-          if pgrep -fl rastra; then
-            echo "::error::rastra processes remain after packaging"
-            exit 1
-          fi
+          version="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          version="${version#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ && "$version" != *..* ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
 
-  windows-x64:
-    runs-on: windows-2025
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Test workspace
-        run: cargo test --workspace
-      - name: Lint workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build release binary
-        run: cargo build --release -p bp-app
-      - name: Verify content catalog
-        run: cargo run -p bp-catalog --bin bp-catalog -- verify catalog/v1/index.json
-      - name: Package Windows x64 artifact
-        id: package
-        shell: pwsh
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ($env:INPUT_VERSION) {
-            $ver = $env:INPUT_VERSION -replace '^v', ''
-          } else {
-            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          }
-          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' -or $ver.Contains("..")) {
-            throw "Invalid release version: $ver"
-          }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $binary = "target\release\rastra.exe"
-          $bytes = (Get-Item -LiteralPath $binary).Length
-          Write-Host ("rastra.exe: {0} bytes (target <= 5767168, ceiling <= 10485760)" -f $bytes)
-          if ($bytes -gt 10MB) { throw "Release binary exceeds the 10 MiB ceiling" }
-          if ($bytes -gt 5.5MB) { Write-Warning "Release binary exceeds the 5.5 MiB target" }
-          $stage = Join-Path $env:RUNNER_TEMP "rastra-win-package"
-          $out = "dist\release"
-          foreach ($path in @($stage, $out)) {
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-          }
-          New-Item -ItemType Directory -Path $stage, $out -Force | Out-Null
-          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "rastra.exe")
-          Copy-Item -LiteralPath LICENSE -Destination $stage
-          Copy-Item -LiteralPath README.md -Destination $stage
-          $zipName = "rastra-$ver-windows-x64.zip"
-          $zip = Join-Path $out $zipName
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
-          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsFile = Join-Path $out "SHA256SUMS.txt"
-          Set-Content -LiteralPath $sumsFile -Value "$hash  $zipName" -Encoding ascii
-          $expected = (Get-Content -LiteralPath $sumsFile -Raw).Trim()
-          if ($expected -notmatch '^([0-9a-f]{64})\s+\*?(.+)$') { throw "Malformed checksum entry: $expected" }
-          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $matches[1]) { throw "Checksum mismatch for $zipName" }
-          $extractDir = Join-Path $env:RUNNER_TEMP "rastra-win-verify"
-          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
-          Expand-Archive -LiteralPath $zip -DestinationPath $extractDir
-          foreach ($name in @("rastra.exe", "LICENSE", "README.md")) {
-            if (!(Test-Path -LiteralPath (Join-Path $extractDir $name))) { throw "$name missing from $zipName" }
-          }
-          $binVersion = (& (Join-Path $extractDir "rastra.exe") --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Verified extracted Windows binary: $binVersion"
-          if ($binVersion -notmatch ("^rastra\s+" + [regex]::Escape($ver) + "(?:\s|$)")) {
-            throw "Windows binary version mismatch: got '$binVersion', expected 'rastra $ver'"
-          }
-          Get-FileHash -LiteralPath (Join-Path $extractDir "rastra.exe") -Algorithm SHA256 | Format-List
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rastra-windows-x64
-          path: dist/release/*
-          retention-days: 7
-          if-no-files-found: error
-      - name: Verify process hygiene
-        if: always()
-        shell: pwsh
-        run: |
-          $left = Get-Process -Name rastra -ErrorAction SilentlyContinue
-          if ($left) { $left | Format-Table Id, ProcessName; throw "rastra processes remain after packaging" }
+  verified-artifacts:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_version: ${{ needs.version.outputs.value }}
 
   release:
-    needs: [macos-arm64, windows-x64]
+    needs: [version, verified-artifacts]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -251,19 +81,10 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.version.outputs.value }}
         run: |
           set -euo pipefail
-          if [ -n "$INPUT_VERSION" ]; then
-            ver="${INPUT_VERSION#v}"
-          else
-            ver="${GITHUB_REF_NAME#v}"
-          fi
-          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$' || [[ "$ver" == *..* ]]; then
-            echo "Invalid release version: $ver" >&2
-            exit 1
-          fi
-          tag="v$ver"
+          tag="v$VERSION"
           prerelease=()
           case "$tag" in
             *-rc*|*-alpha*|*-beta*) prerelease=(--prerelease) ;;
@@ -275,7 +96,7 @@ jobs:
             printf '### Unsigned, open-channel installation\n'
             printf -- '- **macOS**: the app bundle is ad-hoc signed and not notarized. Verify the checksum, move `Rastra.app` to `/Applications`, then clear quarantine if Gatekeeper blocks it:\n  ```sh\n  xattr -dr com.apple.quarantine /Applications/Rastra.app\n  ```\n'
             printf -- '- **Windows 11**: the portable executable is unsigned. Verify the ZIP checksum before proceeding through Microsoft Defender SmartScreen.\n'
-            printf -- '- **License**: `LicenseRef-MITNC-1.0`, source-available and noncommercial. Redistribution must preserve the license and dependency notices.\n\n'
+            printf -- '- **License**: `MIT`. Redistribution must preserve the license and dependency notices.\n\n'
             printf '### Package-manager publication\nUpdate the Homebrew, Scoop, and winget manifest checksums from `SHA256SUMS.txt` before submitting release packages upstream.\n\n'
             printf '### Included checksums\n```text\n'
             cat release-assets/SHA256SUMS.txt
