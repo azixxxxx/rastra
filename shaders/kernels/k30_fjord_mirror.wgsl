@@ -30,8 +30,9 @@ fn k30_scene(p: vec2<f32>, horizon: f32, t: f32, sc: f32) -> vec3<f32> {
         col = mix(col, K_C1 * rock_shade, clamp(cliff_mask, 0.0, 1.0));
     } else {
         // Coastal Twilight: low distant headland silhouette on serene open sea
-        let headland = horizon - 0.035 * exp(-pow((p.x - 0.32) * 2.8, 2.0))
-            - 0.022 * exp(-pow((p.x + 0.42) * 2.2, 2.0));
+        let dx1 = (p.x - 0.32) * 2.8;
+        let dx2 = (p.x + 0.42) * 2.2;
+        let headland = horizon - 0.035 * exp(-(dx1 * dx1)) - 0.022 * exp(-(dx2 * dx2));
         let h_mask = rs_aa_step(0.0, p.y - headland);
         col = mix(col, K_C1 * 0.85, clamp(h_mask * 0.92, 0.0, 1.0));
     }

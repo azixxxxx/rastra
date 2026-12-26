@@ -395,7 +395,7 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
         let w2 = sin(q.x * freq * 5.2 - drift * 0.55 + fi * 2.4) * 0.014;
         let w3 = rs_snoise(vec2<f32>(q.x * 1.3 * sc + t * 0.12, fi * 2.1)) * 0.022 * K_P0.w;
         let dy = q.y - (y_base + w1 + w2 + w3);
-        let band = exp(-pow(abs(dy) / (0.068 + 0.012 * sin(fi + t * 0.2)), 1.65));
+        let band = exp(-rs_pow_safe(abs(dy) / (0.068 + 0.012 * sin(fi + t * 0.2)), 1.65));
         let shadow = rs_sstep(0.0, 0.095, dy) * rs_sstep_inv(0.0, 0.14, dy);
 
         let sheen = 0.5 + 0.5 * sin(fi * 1.9 + q.x * 1.1 + t * 0.18);

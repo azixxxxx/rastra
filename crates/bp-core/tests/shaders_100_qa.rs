@@ -272,6 +272,21 @@ fn check_no_inverted_smoothstep(label: &str, src: &str) {
     }
 }
 
+fn contains_raw_pow(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut off = 0usize;
+    while let Some(rel) = src[off..].find("pow(") {
+        let pos = off + rel;
+        let prev_is_ident = pos > 0
+            && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if !prev_is_ident {
+            return true;
+        }
+        off = pos + 4;
+    }
+    false
+}
+
 #[test]
 fn static_wgsl_quality_invariants_hold_across_all_sources() {
     let dir = repo_shaders_dir();
@@ -288,6 +303,7 @@ fn static_wgsl_quality_invariants_hold_across_all_sources() {
     for name in KERNEL_FILES {
         let src = fs::read_to_string(dir.join("kernels").join(name)).unwrap();
         assert!(!src.contains("smoothstep("), "kernels/{name} must use rs_sstep instead of raw smoothstep");
+        assert!(!contains_raw_pow(&src), "kernels/{name} must use rs_pow_safe or x*x instead of raw pow()");
         assert!(!src.contains("sin(dot("), "kernels/{name} must not use sin-based hashes");
         assert!(src.contains("rs_finish("), "kernels/{name} must finish through rs_finish (dither + hue)");
         assert!(
