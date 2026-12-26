@@ -263,6 +263,7 @@ pub fn catalog_v2_search_dirs(env: &AppEnv) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn push_exe_ancestor_catalog_v2_dirs(exe: &Path, dirs: &mut Vec<PathBuf>) {
     if let Some(mut dir) = exe.parent() {
         for _ in 0..=6 {

@@ -399,7 +399,7 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let host = MockHost::default();
 
     for (args, expected) in [
-        (vec_s(&["--version"]), "rastra 1.1.0"),
+        (vec_s(&["--version"]), "rastra 2.0.0"),
         (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),

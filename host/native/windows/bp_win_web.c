@@ -148,7 +148,11 @@ static HRESULT STDMETHODCALLTYPE bp_web_env_done(BpWebIUnknown *This, HRESULT hr
 static HRESULT STDMETHODCALLTYPE bp_web_ctrl_done(BpWebIUnknown *This, HRESULT hr, void *controller) {
     BpWebHandler *h = (BpWebHandler *)This; AcquireSRWLockShared(&h->lock);
     BpWinWeb *w = (BpWinWeb *)h->owner;
-    if (w) { if (SUCCEEDED(hr) && controller) { w->controller = controller; IUnknown_AddRef((IUnknown *)controller); } else w->failed = true; SetEvent(w->step_ready); }
+    if (w) {
+        if (SUCCEEDED(hr) && controller) { w->controller = controller; IUnknown_AddRef((IUnknown *)controller); }
+        else w->failed = true;
+        SetEvent(w->step_ready);
+    }
     ReleaseSRWLockShared(&h->lock); return S_OK;
 }
 static const BpWebEventVtbl g_nav_vtbl = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_nav };
@@ -243,8 +247,17 @@ static DWORD WINAPI bp_web_thread(void *arg) {
             if (msg.wParam == BP_WEB_UPDATE) {
                 wchar_t *js = bp_web_build_props_js((const char *)msg.lParam); free((void *)msg.lParam);
                 if (js) { core->ExecuteScript(w->core, js, NULL); free(js); }
-            } else if (msg.wParam == 2) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=true;window.__RASTRA_PAUSED__=true;window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(true);})();", NULL);
-            else if (msg.wParam == 3) core->ExecuteScript(w->core, L"(function(){window.__BP_PAUSED__=false;window.__RASTRA_PAUSED__=false;window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;if(l&&typeof l.setPaused==='function')l.setPaused(false);})();", NULL);
+            } else if (msg.wParam == 2) {
+                core->ExecuteScript(w->core,
+                    L"(function(){window.__BP_PAUSED__=true;window.__RASTRA_PAUSED__=true;"
+                    L"window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;"
+                    L"if(l&&typeof l.setPaused==='function')l.setPaused(true);})();", NULL);
+            } else if (msg.wParam == 3) {
+                core->ExecuteScript(w->core,
+                    L"(function(){window.__BP_PAUSED__=false;window.__RASTRA_PAUSED__=false;"
+                    L"window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;"
+                    L"if(l&&typeof l.setPaused==='function')l.setPaused(false);})();", NULL);
+            }
         } else { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     if (w->core) {

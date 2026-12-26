@@ -105,7 +105,8 @@ bool bp_mac_http_url_valid(NSString *urlString, NSURLComponents **out_components
     if (schemeEnd.location != NSNotFound) {
         NSUInteger authorityStart = NSMaxRange(schemeEnd);
         NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
-        NSUInteger authorityEnd = [urlString rangeOfCharacterFromSet:separators options:0 range:NSMakeRange(authorityStart, urlString.length - authorityStart)].location;
+        NSRange searchRange = NSMakeRange(authorityStart, urlString.length - authorityStart);
+        NSUInteger authorityEnd = [urlString rangeOfCharacterFromSet:separators options:0 range:searchRange].location;
         if (authorityEnd == NSNotFound) authorityEnd = urlString.length;
         if ([[urlString substringWithRange:NSMakeRange(authorityStart, authorityEnd - authorityStart)] containsString:@"@"]) return false;
     }

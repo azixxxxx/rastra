@@ -165,7 +165,11 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:state delegateQueue:queue];
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:remote];
         request.HTTPShouldHandleCookies = NO;
-        for (uint32_t i = 0; i < header_count; i++) [request setValue:[NSString stringWithUTF8String:headers[i].value] forHTTPHeaderField:[NSString stringWithUTF8String:headers[i].name]];
+        for (uint32_t i = 0; i < header_count; i++) {
+            NSString *val = [NSString stringWithUTF8String:headers[i].value];
+            NSString *name = [NSString stringWithUTF8String:headers[i].name];
+            [request setValue:val forHTTPHeaderField:name];
+        }
         NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
         [task resume];
         BpErr result = BP_OK;

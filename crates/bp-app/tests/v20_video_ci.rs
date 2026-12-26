@@ -200,7 +200,6 @@ fn native_source_limits() {
 }
 
 #[test]
-#[ignore = "W3 cleanup: 23 pre-existing >160-col lines in 10 host/native files"]
 fn native_source_line_width_limit() {
     check_native_source_limits(true);
 }

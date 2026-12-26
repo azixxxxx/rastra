@@ -159,7 +159,9 @@ static void bp_configure_metal_layer_size(BpMetalTarget *t, float render_scale) 
     NSRect bounds = win.contentView.bounds;
     t.layer.frame = bounds;
     t.layer.contentsScale = backing;
-    t.layer.drawableSize = CGSizeMake(fmax(1.0, round(bounds.size.width * backing * (CGFloat)render_scale)), fmax(1.0, round(bounds.size.height * backing * (CGFloat)render_scale)));
+    CGFloat dw = fmax(1.0, round(bounds.size.width * backing * (CGFloat)render_scale));
+    CGFloat dh = fmax(1.0, round(bounds.size.height * backing * (CGFloat)render_scale));
+    t.layer.drawableSize = CGSizeMake(dw, dh);
     os_unfair_lock_lock(&t->_lock);
     t->_dpr = (float)(backing * (CGFloat)render_scale);
     os_unfair_lock_unlock(&t->_lock);

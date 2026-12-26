@@ -142,8 +142,10 @@ static BpErr bp_preview_render_locked(
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
             id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-            [blit copyFromTexture:ring->privateTarget sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                sourceSize:MTLSizeMake(width,height,1) toTexture:ring->surfaceTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+            [blit copyFromTexture:ring->privateTarget sourceSlice:0 sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
+                        toTexture:ring->surfaceTexture destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];

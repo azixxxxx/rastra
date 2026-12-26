@@ -68,8 +68,12 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
         if (vs_blob && fs_blob && r) {
             r->kind = BP_MODE_IMAGE; r->display = display; r->context = display->context;
             r->img_w = width; r->img_h = height;
-            hr = ID3D11Device_CreateVertexShader(display->device, vs_blob->lpVtbl->GetBufferPointer(vs_blob), vs_blob->lpVtbl->GetBufferSize(vs_blob), NULL, &r->vs);
-            if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(display->device, fs_blob->lpVtbl->GetBufferPointer(fs_blob), fs_blob->lpVtbl->GetBufferSize(fs_blob), NULL, &r->fs);
+            hr = ID3D11Device_CreateVertexShader(display->device,
+                vs_blob->lpVtbl->GetBufferPointer(vs_blob), vs_blob->lpVtbl->GetBufferSize(vs_blob), NULL, &r->vs);
+            if (SUCCEEDED(hr)) {
+                hr = ID3D11Device_CreatePixelShader(display->device,
+                    fs_blob->lpVtbl->GetBufferPointer(fs_blob), fs_blob->lpVtbl->GetBufferSize(fs_blob), NULL, &r->fs);
+            }
         } else hr = E_OUTOFMEMORY;
     }
     if (vs_blob) ID3D10Blob_Release(vs_blob);

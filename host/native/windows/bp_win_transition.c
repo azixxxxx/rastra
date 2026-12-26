@@ -116,8 +116,14 @@ BpErr bp_win_transition_draw(BpWinDisplay *d) {
         vb = bp_win_compile_blob(bp_transition_hlsl, sizeof(bp_transition_hlsl) - 1u, "vs", "vs_5_0");
         fb = bp_win_compile_blob(bp_transition_hlsl, sizeof(bp_transition_hlsl) - 1u, "fs", "ps_5_0");
         if (!vb || !fb) hr = E_FAIL;
-        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateVertexShader(d->device, vb->lpVtbl->GetBufferPointer(vb), vb->lpVtbl->GetBufferSize(vb), NULL, &g_transition_gpu.vs);
-        if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(d->device, fb->lpVtbl->GetBufferPointer(fb), fb->lpVtbl->GetBufferSize(fb), NULL, &g_transition_gpu.fs);
+        if (SUCCEEDED(hr)) {
+            hr = ID3D11Device_CreateVertexShader(d->device,
+                vb->lpVtbl->GetBufferPointer(vb), vb->lpVtbl->GetBufferSize(vb), NULL, &g_transition_gpu.vs);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = ID3D11Device_CreatePixelShader(d->device,
+                fb->lpVtbl->GetBufferPointer(fb), fb->lpVtbl->GetBufferSize(fb), NULL, &g_transition_gpu.fs);
+        }
         D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
             .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP };
         if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(d->device, &sd, &g_transition_gpu.sampler);

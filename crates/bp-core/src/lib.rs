@@ -1,4 +1,4 @@
-//! Rastra core library (Rust `v1.1.0`, `ADR-0006`, `ADR-0009`).
+//! Rastra core library (Rust `v2.0.0`, `ADR-0006`, `ADR-0009`, `ADR-0010`).
 //!
 //! Pure-Rust parsers for Wallpaper Engine `.pkg`/`.tex`/`project.json`/`scene.json`,
 //! `WallpaperConfig` & `FxConfig` persistence, `bp-ipc` v1 wire protocol, `autostart`,
