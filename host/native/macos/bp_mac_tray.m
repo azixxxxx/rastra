@@ -23,14 +23,20 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
 @end
 
 @implementation BpTrayTarget
-- (NSData *)request:(NSDictionary *)fields {
+- (BOOL)request:(NSDictionary *)fields {
     NSMutableDictionary *request = [NSMutableDictionary dictionaryWithDictionary:fields];
     request[@"v"] = @1; request[@"id"] = @1;
     NSError *error = nil;
     NSData *body = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
-    if (!body) { fprintf(stderr, "rastra: tray request encode failed: %s\n", error.localizedDescription.UTF8String ?: "unknown"); return nil; }
-    if (!self.state) return nil;
-    return bp_mac_daemon_handle_request(self.state, body);
+    if (!body) { fprintf(stderr, "rastra: tray request encode failed: %s\n", error.localizedDescription.UTF8String ?: "unknown"); return NO; }
+    BpDaemonState *state = self.state;
+    NSData *reply = state ? bp_mac_daemon_handle_request(state, body) : nil;
+    id result = reply ? [NSJSONSerialization JSONObjectWithData:reply options:0 error:&error] : nil;
+    if ([result isKindOfClass:NSDictionary.class] && result[@"ok"] == (__bridge id)kCFBooleanTrue) {
+        return YES;
+    }
+    NSLog(@"Rastra tray %@ failed: %@", fields[@"cmd"], error ?: result ?: @"no response");
+    return NO;
 }
 - (void)openStudio:(id)sender {
     (void)sender;
@@ -56,12 +62,11 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
     panel.allowedContentTypes = bp_tray_types(@"png,jpg,jpeg,webp,bmp,tiff,mp4,mov,m4v,webm,bp-scene.json,html,htm");
     if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
-    NSData *reply = [self request:@{ @"cmd": @"apply", @"target": panel.URL.path }];
-    if (!reply) fprintf(stderr, "rastra: tray wallpaper apply failed\n");
+    [self request:@{ @"cmd": @"apply", @"target": panel.URL.path }];
 }
-- (void)pause:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @YES }]; if (!reply) fprintf(stderr, "rastra: tray pause failed\n"); }
-- (void)resume:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"pause", @"paused": @NO }]; if (!reply) fprintf(stderr, "rastra: tray resume failed\n"); }
-- (void)quit:(id)sender { (void)sender; NSData *reply = [self request:@{ @"cmd": @"stop" }]; if (!reply) [NSApp terminate:nil]; }
+- (void)pause:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @YES }]; }
+- (void)resume:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @NO }]; }
+- (void)quit:(id)sender { (void)sender; if (![self request:@{ @"cmd": @"stop" }]) [NSApp terminate:nil]; }
 @end
 
 void bp_mac_tray_app_ready(BpDaemonState *state, NSString *socket_path) {

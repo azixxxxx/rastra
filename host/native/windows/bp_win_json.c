@@ -66,15 +66,10 @@ static BpErr bp_json_fx_fields(const char *json, const uint8_t *base, size_t bas
     return BP_OK;
 }
 
-static BpErr bp_json_policy(BpWinDaemon *daemon, const char *json) {
+static BpErr bp_json_policy(BpWinDaemon *daemon, const char *json, bool stage) {
     bool tray = daemon->tray_enabled;
     const char *tray_raw = bp_json_value(json, "tray");
     if (tray_raw && !bp_json_bool(json, "tray", &tray)) return BP_ERR_INVALID_ARG;
-    if (tray != daemon->tray_enabled) {
-        BpErr err = bp_win_tray_set(daemon, tray);
-        if (err != BP_OK) return err;
-        daemon->tray_enabled = tray;
-    }
     const char *raw = bp_json_value(json, "transition");
     uint32_t kind = daemon->transition.kind;
     if (raw) {
@@ -92,16 +87,120 @@ static BpErr bp_json_policy(BpWinDaemon *daemon, const char *json) {
     int64_t flywheel = flywheel_raw ? bp_json_int(json, "pause_flywheel_ms", -1) : daemon->transition.flywheel_ms;
     if (!bp_json_uint_token(duration_raw) || !bp_json_uint_token(flywheel_raw)) return BP_ERR_INVALID_ARG;
     if (duration < 0 || flywheel < 0) return BP_ERR_INVALID_ARG;
-    BpErr err = bp_host_daemon_set_transition(kind, (uint32_t)(duration > 350 ? 350 : duration),
-        (uint32_t)(flywheel > 200 ? 200 : flywheel));
+    if (!stage && tray != daemon->tray_enabled) {
+        BpErr err = bp_win_tray_set(daemon, tray);
+        if (err != BP_OK) return err;
+    }
+    daemon->tray_enabled = tray;
+    daemon->transition.kind = kind;
+    daemon->transition.duration_ms = (uint32_t)(duration > 350 ? 350 : duration);
+    daemon->transition.flywheel_ms = (uint32_t)(flywheel > 200 ? 200 : flywheel);
+    return stage ? BP_OK : bp_host_daemon_set_transition(kind, daemon->transition.duration_ms,
+        daemon->transition.flywheel_ms);
+}
+
+BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested);
+
+static void bp_free_inputs(BpWinDaemon *cfg) {
+    free(cfg->shader_source); cfg->shader_source = NULL;
+    free(cfg->params); cfg->params = NULL;
+    free(cfg->fx_source); cfg->fx_source = NULL;
+    free(cfg->fx_params); cfg->fx_params = NULL;
+}
+
+static bool bp_optional_bool(const char *json, const char *key, bool *out) {
+    return !bp_json_value(json, key) || bp_json_bool(json, key, out);
+}
+
+static BpErr bp_parse_apply(const char *json, BpWinDaemon *cfg, char mode[16]) {
+    char scale[16] = "fill";
+    bp_win_copy_cstr(cfg->target_display, sizeof(cfg->target_display), "all");
+    cfg->muted = cfg->pause_fs = cfg->pause_bat = true;
+    if (!bp_json_string(json, "target", cfg->active_target, sizeof(cfg->active_target)) || !cfg->active_target[0] ||
+        (bp_json_value(json, "display") && (!bp_json_string(json, "display", cfg->target_display, 128) || !cfg->target_display[0])) ||
+        (bp_json_value(json, "mode") && (!bp_json_string(json, "mode", mode, 16) || !mode[0])) ||
+        (bp_json_value(json, "scale") && !bp_json_string(json, "scale", scale, sizeof(scale))) ||
+        !bp_optional_bool(json, "muted", &cfg->muted) || !bp_optional_bool(json, "pause_fs", &cfg->pause_fs) ||
+        !bp_optional_bool(json, "pause_bat", &cfg->pause_bat) || !bp_json_uint_token(bp_json_value(json, "fps")) ||
+        !bp_json_uint_token(bp_json_value(json, "volume"))) return BP_ERR_INVALID_ARG;
+    if (!_stricmp(scale, "fill")) cfg->scale_mode = BP_SCALE_FILL;
+    else if (!_stricmp(scale, "fit")) cfg->scale_mode = BP_SCALE_FIT;
+    else if (!_stricmp(scale, "stretch")) cfg->scale_mode = BP_SCALE_STRETCH;
+    else return BP_ERR_INVALID_ARG;
+    int64_t fps = bp_json_int(json, "fps", 60), vol = bp_json_int(json, "volume", 50);
+    if (fps < 15 || fps > 120 || vol < 0 || vol > 100) return BP_ERR_INVALID_ARG;
+    cfg->fps_limit = (int32_t)fps; cfg->volume = (int32_t)vol;
+    cfg->render_scale = 0.75f;
+    const char *rs = bp_json_value(json, "render_scale");
+    if (rs) {
+        char *end;
+        cfg->render_scale = strtof(rs, &end);
+        if (end == rs || !isfinite(cfg->render_scale) || cfg->render_scale < 0.5f || cfg->render_scale > 1.0f)
+            return BP_ERR_INVALID_ARG;
+        while (isspace((unsigned char)*end)) end++;
+        if (*end != ',' && *end != '}') return BP_ERR_INVALID_ARG;
+    }
+    BpErr err = bp_json_policy(cfg, json, true);
     if (err != BP_OK) return err;
-    bp_win_transition_defaults(daemon);
+    bool found, invalid, has_fx;
+    cfg->params = bp_json_bytes(json, &cfg->params_len, &found, &invalid);
+    err = bp_json_fx_fields(json, NULL, 0, &cfg->fx_source, &cfg->fx_len, &cfg->fx_params,
+        &cfg->fx_params_len, &has_fx);
+    if (err != BP_OK) return err;
+    if (invalid || (has_fx && !cfg->fx_len) || (bp_json_value(json, "fx_hlsl") && !cfg->fx_len))
+        return BP_ERR_INVALID_ARG;
+    const char *key = bp_json_value(json, "hlsl") ? "hlsl" : "msl";
+    if (bp_json_value(json, key)) {
+        char *src = malloc(BP_IPC_MAX_FRAME_BYTES);
+        if (!src) return BP_ERR_INTERNAL;
+        bool valid = bp_json_string(json, key, src, BP_IPC_MAX_FRAME_BYTES) && src[0];
+        if (valid) cfg->shader_source = _strdup(src);
+        free(src);
+        if (!valid) return BP_ERR_INVALID_ARG;
+        if (!cfg->shader_source) return BP_ERR_INTERNAL;
+        cfg->shader_len = strlen(cfg->shader_source);
+    }
+    bool web = !cfg->shader_len && bp_json_web_target(cfg->active_target);
+    if (web && cfg->params_len) return BP_ERR_INVALID_ARG;
+    if (bp_json_value(json, "params")) {
+        size_t len;
+        char *obj = bp_json_raw_object(json, "params", &len);
+        if (!obj) return BP_ERR_INVALID_ARG;
+        if (web) { cfg->params = (uint8_t *)obj; cfg->params_len = len; }
+        else free(obj);
+    }
     return BP_OK;
+}
+
+static BpErr bp_json_apply(BpWinDaemon *daemon, const char *json) {
+    BpWinDaemon cfg = {0};
+    cfg.transition = daemon->transition;
+    cfg.tray_enabled = daemon->tray_enabled;
+    char mode[16] = "";
+    BpErr err = bp_parse_apply(json, &cfg, mode);
+    uint64_t started = bp_win_now_us();
+    if (err == BP_OK) err = bp_win_apply_candidate(daemon, &cfg, mode);
+    if (err == BP_OK) {
+        bp_free_inputs(daemon);
+        daemon->shader_source = cfg.shader_source; daemon->shader_len = cfg.shader_len; cfg.shader_source = NULL;
+        daemon->params = cfg.params; daemon->params_len = cfg.params_len; cfg.params = NULL;
+        daemon->fx_source = cfg.fx_source; daemon->fx_len = cfg.fx_len; cfg.fx_source = NULL;
+        daemon->fx_params = cfg.fx_params; daemon->fx_params_len = cfg.fx_params_len; cfg.fx_params = NULL;
+        bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), cfg.active_target);
+        bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), cfg.target_display);
+        daemon->scale_mode = cfg.scale_mode; daemon->fps_limit = cfg.fps_limit; daemon->volume = cfg.volume;
+        daemon->render_scale = cfg.render_scale; daemon->muted = cfg.muted;
+        daemon->pause_fs = cfg.pause_fs; daemon->pause_bat = cfg.pause_bat;
+        daemon->last_switch_ms = (uint32_t)((bp_win_now_us() - started) / 1000u);
+        bp_win_daemon_refresh_pause(daemon);
+    }
+    bp_free_inputs(&cfg);
+    return err;
 }
 
 BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, size_t line_len,
     uint8_t *response, size_t response_cap, size_t *response_len) {
-    if (!daemon || !line || !line_len || line_len > BP_IPC_MAX_FRAME_BYTES || !response || !response_len)
+    if (!daemon || !line || !line_len || line_len > BP_IPC_MAX_FRAME_BYTES || !response || !response_len || memchr(line, 0, line_len))
         return BP_ERR_INVALID_ARG;
     char *json = (char *)malloc(line_len + 1u);
     if (!json) return BP_ERR_INTERNAL;
@@ -110,96 +209,15 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
     int64_t version = bp_json_int(json, "v", 0);
     char cmd[32] = "";
     BpErr result = BP_OK;
-    char *data = (char *)malloc(8192u);
-    if (!data) { free(json); return BP_ERR_INTERNAL; }
-    memcpy(data, "{}", 3u);
+    char data[8192] = "{}";
     if (version != 1) result = BP_ERR_UNSUPPORTED;
     else if (!bp_json_string(json, "cmd", cmd, sizeof(cmd))) result = BP_ERR_INVALID_ARG;
 
-    if (result == BP_OK && (!strcmp(cmd, "apply") || !strcmp(cmd, "set_params") ||
-        !strcmp(cmd, "update_params") || !strcmp(cmd, "transition"))) result = bp_json_policy(daemon, json);
+    if (result == BP_OK && (!strcmp(cmd, "set_params") ||
+        !strcmp(cmd, "update_params") || !strcmp(cmd, "transition"))) result = bp_json_policy(daemon, json, false);
 
     if (result == BP_OK && !strcmp(cmd, "apply")) {
-        char target[BP_WIN_MAX_PATH] = "", display[128] = "all";
-        char *hlsl = (char *)malloc(BP_IPC_MAX_FRAME_BYTES);
-        char *msl = (char *)malloc(BP_IPC_MAX_FRAME_BYTES);
-        if (!hlsl || !msl) { free(hlsl); free(msl); free(json); return BP_ERR_INTERNAL; }
-        bool ok = bp_json_string(json, "target", target, sizeof(target)) && target[0];
-        bool has_hlsl = bp_json_string(json, "hlsl", hlsl, BP_IPC_MAX_FRAME_BYTES) && hlsl[0] != '\0';
-        bool has_msl = bp_json_string(json, "msl", msl, BP_IPC_MAX_FRAME_BYTES) && msl[0] != '\0';
-        const char *shader_src = has_hlsl ? hlsl : (has_msl ? msl : "");
-        bp_json_string(json, "display", display, sizeof(display));
-        bool muted = true, pause_fs = true, pause_bat = true;
-        bp_json_bool(json, "muted", &muted);
-        bp_json_bool(json, "pause_fs", &pause_fs);
-        bp_json_bool(json, "pause_bat", &pause_bat);
-        size_t params_len = 0; bool p_found = false, p_invalid = false;
-        uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
-        if (bp_json_web_target(target)) {
-            size_t object_len = 0;
-            char *object = bp_json_raw_object(json, "params", &object_len);
-            if (object) {
-                free(params); params = (uint8_t *)object; params_len = object_len;
-                p_found = true; p_invalid = false;
-            }
-        }
-        char *fx_source = NULL; size_t fx_len = 0, fx_params_len = 0; uint8_t *fx_params = NULL; bool has_fx = false;
-        BpErr fx_err = bp_json_fx_fields(json, NULL, 0, &fx_source, &fx_len, &fx_params, &fx_params_len, &has_fx);
-        if (fx_err != BP_OK || p_invalid || !ok || !display[0]) {
-            free(fx_source); free(fx_params);
-            result = fx_err != BP_OK ? fx_err : BP_ERR_INVALID_ARG;
-        } else {
-            char *old_source = daemon->shader_source; size_t old_source_len = daemon->shader_len;
-            char *old_fx_source = daemon->fx_source; size_t old_fx_len = daemon->fx_len;
-            uint8_t *old_fx_params = daemon->fx_params; size_t old_fx_params_len = daemon->fx_params_len;
-            uint8_t *old_params = daemon->params; size_t old_params_len = daemon->params_len;
-            char old_display[128], old_target[BP_WIN_MAX_PATH];
-            bp_win_copy_cstr(old_display, sizeof(old_display), daemon->target_display);
-            bp_win_copy_cstr(old_target, sizeof(old_target), daemon->active_target);
-            int32_t old_scale = daemon->scale_mode, old_fps = daemon->fps_limit, old_volume = daemon->volume;
-            float old_render_scale = daemon->render_scale;
-            bool old_muted = daemon->muted, old_pause_fs = daemon->pause_fs, old_pause_bat = daemon->pause_bat;
-            daemon->shader_source = NULL; daemon->shader_len = 0;
-            daemon->params = params; daemon->params_len = params_len; params = NULL;
-            daemon->fx_source = has_fx ? fx_source : NULL; daemon->fx_len = has_fx ? fx_len : 0; fx_source = NULL;
-            daemon->fx_params = has_fx ? fx_params : NULL; daemon->fx_params_len = has_fx ? fx_params_len : 0; fx_params = NULL;
-            if (shader_src[0]) {
-                daemon->shader_source = _strdup(shader_src);
-                daemon->shader_len = daemon->shader_source ? strlen(shader_src) : 0;
-                if (!daemon->shader_source) result = BP_ERR_INTERNAL;
-            }
-            bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), display);
-            bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), target);
-            int32_t scale = BP_SCALE_FILL;
-            bp_json_scale(json, &scale);
-            daemon->scale_mode = scale;
-            daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", 60), 60);
-            daemon->render_scale = bp_json_clamp_rs(bp_json_float(json, "render_scale", 0.75f), 0.75f);
-            int64_t vol = bp_json_int(json, "volume", 50);
-            daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
-            daemon->muted = muted; daemon->pause_fs = pause_fs; daemon->pause_bat = pause_bat;
-            uint64_t started = bp_win_now_us();
-            if (result == BP_OK) result = bp_win_daemon_apply(daemon);
-            daemon->last_switch_ms = (uint32_t)((bp_win_now_us() - started) / 1000u);
-            if (result != BP_OK) {
-                free(daemon->shader_source); free(daemon->params);
-                free(daemon->fx_source); free(daemon->fx_params);
-                daemon->shader_source = old_source; daemon->shader_len = old_source_len;
-                daemon->params = old_params; daemon->params_len = old_params_len;
-                daemon->fx_source = old_fx_source; daemon->fx_len = old_fx_len;
-                daemon->fx_params = old_fx_params; daemon->fx_params_len = old_fx_params_len;
-                for (int i = 0; i < daemon->display_count; i++) {
-                    if (old_fx_len) (void)bp_win_fx_attach(&daemon->displays[i], old_fx_source, old_fx_len, old_fx_params, old_fx_params_len);
-                    else bp_win_fx_clear(&daemon->displays[i]);
-                }
-                bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), old_display);
-                bp_win_copy_cstr(daemon->active_target, sizeof(daemon->active_target), old_target);
-                daemon->scale_mode = old_scale; daemon->fps_limit = old_fps; daemon->volume = old_volume;
-                daemon->render_scale = old_render_scale; daemon->muted = old_muted;
-                daemon->pause_fs = old_pause_fs; daemon->pause_bat = old_pause_bat;
-            } else { free(old_source); free(old_params); free(old_fx_source); free(old_fx_params); }
-        }
-        free(params); free(fx_source); free(fx_params); free(hlsl); free(msl);
+        result = bp_json_apply(daemon, json);
     } else if (result == BP_OK && (!strcmp(cmd, "set_params") || !strcmp(cmd, "update_params"))) {
         size_t params_len = 0; bool p_found = false, p_invalid = false;
         uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
@@ -249,8 +267,9 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
                 daemon->fx_source = old_src; daemon->fx_len = old_len;
                 daemon->fx_params = old_fx; daemon->fx_params_len = old_fx_len;
                 for (int i = 0; i < daemon->display_count; i++) {
-                    if (old_len) (void)bp_win_fx_attach(&daemon->displays[i], old_src, old_len, old_fx, old_fx_len);
-                    else bp_win_fx_clear(&daemon->displays[i]);
+                    if (!old_len) bp_win_fx_clear(&daemon->displays[i]);
+                    else if (bp_win_fx_attach(&daemon->displays[i], old_src, old_len, old_fx, old_fx_len) != BP_OK)
+                        fprintf(stderr, "rastra: FX rollback failed for display %d\n", i);
                 }
                 result = fx_err;
             }
@@ -265,14 +284,13 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             if (result == BP_OK && daemon->mode == BP_MODE_WEB && daemon->params && daemon->params_len > 0) {
                 for (int i = 0; i < daemon->display_count; i++) {
                     BpWinDisplay *d = &daemon->displays[i];
-                    if (d->web) (void)bp_win_web_update(d->web, (const char *)daemon->params, d->paused);
+                    if (d->web && bp_win_web_update(d->web, (const char *)daemon->params, d->paused) != BP_OK) result = BP_ERR_IO;
                 }
             }
             int32_t scale = daemon->scale_mode;
             bp_json_scale(json, &scale);
             daemon->scale_mode = scale;
             daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", daemon->fps_limit), daemon->fps_limit);
-            float old_render_scale = daemon->render_scale;
             daemon->render_scale = bp_json_clamp_rs(bp_json_float(json, "render_scale", daemon->render_scale), daemon->render_scale);
             int64_t vol = bp_json_int(json, "volume", daemon->volume);
             daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
@@ -281,7 +299,7 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
             bp_json_bool(json, "pause_bat", &daemon->pause_bat);
             for (int i = 0; i < daemon->display_count; i++) {
                 BpWinDisplay *d = &daemon->displays[i];
-                if (old_render_scale != daemon->render_scale) {
+                if (d->render_scale != daemon->render_scale) {
                     BpErr re = bp_win_display_resize(d, daemon->render_scale);
                     if (re != BP_OK) result = re;
                 }
@@ -295,7 +313,7 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
                 } else if (daemon->mode == BP_MODE_VIDEO && d->media) {
                     BpErr ae = bp_win_media_set_audio(d->media, daemon->volume, daemon->muted);
                     if (ae != BP_OK) result = ae;
-                    (void)bp_win_media_update_layout(d->media, daemon->scale_mode);
+                    if (bp_win_media_update_layout(d->media, daemon->scale_mode) != BP_OK) result = BP_ERR_IO;
                 }
             }
             bp_win_daemon_refresh_pause(daemon);
@@ -323,7 +341,6 @@ BpErr bp_win_daemon_handle_request(BpWinDaemon *daemon, const uint8_t *line, siz
     } else if (result == BP_OK) result = BP_ERR_INVALID_ARG;
 
     BpErr wire = bp_json_response(result, id, data, response, response_cap, response_len);
-    free(data);
     free(json);
     return wire;
 }

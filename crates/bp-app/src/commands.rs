@@ -18,7 +18,7 @@ use bp_core::autostart::{
     win_resolve_reg_exe,
 };
 use bp_core::binary::{
-    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_SCENE_FILE_BYTES,
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES,
     MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
 };
 use bp_core::builtin_shader_items;
@@ -35,7 +35,7 @@ use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
     ipc_frame,
 };
-use bp_core::pkg::{extract_pkg, parse_pkg_index, pkg_index_find};
+use bp_core::pkg::{extract_pkg, parse_pkg_index, pkg_index_find, write_contained_file};
 use bp_core::project::{
     WallpaperType, discover_workshop_roots, parse_project_json, parse_scene_json, parse_scene_pkg,
     scan_directory,
@@ -341,7 +341,7 @@ fn resolve_project_entry(target: &str) -> String {
 fn prepare_scene_target(target: &str, env: &AppEnv) -> Result<String, IpcError> {
     let low = ascii_lower(target);
     if low.ends_with(".bp-scene.json") && is_abs_target_path(target) {
-        let text = read_to_string_capped(target, MAX_SCENE_FILE_BYTES).map_err(|e| IpcError {
+        let text = read_to_string_capped(target, MAX_JSON_FILE_BYTES).map_err(|e| IpcError {
             code: "BP_ERR_IO".to_string(),
             msg: format!("failed to read scene bundle: {e}"),
         })?;
@@ -1197,7 +1197,7 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return 0;
     }
     if low.ends_with(".bp-scene.json") {
-        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
+        let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -1226,7 +1226,7 @@ fn cmd_inspect(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return 0;
     }
     if low.ends_with("scene.json") {
-        let txt = match read_to_string_capped(path, MAX_SCENE_FILE_BYTES) {
+        let txt = match read_to_string_capped(path, MAX_JSON_FILE_BYTES) {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(err, "read failed: {e}");
@@ -1339,12 +1339,18 @@ fn cmd_unpack(
             let Some(img) = image::RgbaImage::from_raw(width, height, pixels) else {
                 continue;
             };
-            let out_png = join_path_style(out_dir, &replace_ext_png(&en.path));
-            if let Err(e) = img.save(&out_png) {
-                let _ = writeln!(err, "write {out_png} failed: {e}");
-            } else {
-                decoded_count += 1;
+            let out_png = replace_ext_png(&en.path);
+            if let Err(e) = write_contained_file(Path::new(out_dir), &out_png, |file| {
+                image::DynamicImage::ImageRgba8(img)
+                    .write_to(file, image::ImageFormat::Png)
+                    .map_err(std::io::Error::other)
+            }) {
+                if let Err(log) = writeln!(err, "write {out_png} failed: {e}") {
+                    eprintln!("rastra: write {out_png} failed: {e}, log failed: {log}");
+                }
+                return 1;
             }
+            decoded_count += 1;
         }
     }
     let _ = writeln!(
@@ -1673,6 +1679,16 @@ fn cmd_fx_ipc(
     0
 }
 
+fn restore_owner_matches(reply: &str, request_id: u64, pid: u32) -> bool {
+    let Ok(status) = decode_ipc_response(reply.trim().as_bytes()) else {
+        return false;
+    };
+    status.ok
+        && status.id == request_id
+        && serde_json::from_str::<serde_json::Value>(&status.data_json)
+            .is_ok_and(|data| data["pid"].as_u64() == Some(u64::from(pid)))
+}
+
 fn spawn_daemon_restore_worker(
     socket_path: String,
     req: IpcRequest,
@@ -1699,9 +1715,12 @@ fn spawn_daemon_restore_worker(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(reply) = live.ipc_request(&socket_path, &status_frame)
-                && !reply.trim().is_empty()
-            {
+            if let Ok(reply) = live.ipc_request(&socket_path, &status_frame) {
+                if !restore_owner_matches(&reply, status_req.id, std::process::id())
+                    || cancel.load(Ordering::Acquire)
+                {
+                    return;
+                }
                 match live.ipc_request(&socket_path, &apply_frame) {
                     Err(rc) => {
                         eprintln!("rastra: daemon autostart restore apply failed (code {rc})");
@@ -1760,9 +1779,10 @@ fn cmd_daemon(
             }
         }
         let rc = host.run_daemon(&da.socket_path, da.duration_sec);
-        cancel.store(true, Ordering::Relaxed);
-        if let Some(handle) = restore_handle {
-            let _ = handle.join();
+        cancel.store(true, Ordering::Release);
+        if restore_handle.is_some_and(|handle| handle.join().is_err()) {
+            eprintln!("rastra: daemon restore worker panicked");
+            return 1;
         }
         if rc != BP_OK {
             let _ = writeln!(err, "daemon exited with error code {rc}");
@@ -2550,6 +2570,28 @@ pub fn dispatch_cli(
         CliCmd::Error(msg) => {
             let _ = writeln!(err, "{msg}");
             2
+        }
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::restore_owner_matches;
+
+    #[test]
+    fn restore_requires_successful_status_from_this_process() {
+        let valid = r#"{"v":1,"id":2,"ok":true,"data":{"pid":42}}"#;
+        assert!(restore_owner_matches(valid, 2, 42));
+        assert!(!restore_owner_matches(valid, 2, 43));
+        assert!(!restore_owner_matches(valid, 3, 42));
+        for reply in [
+            "",
+            "not JSON",
+            r#"{"v":1,"id":2,"ok":true,"data":{}}"#,
+            r#"{"v":1,"id":2,"ok":true,"data":{"pid":"42"}}"#,
+            r#"{"v":1,"id":2,"ok":false,"data":{"pid":42},"error":{"code":"BP_ERR_IPC_BUSY"}}"#,
+        ] {
+            assert!(!restore_owner_matches(reply, 2, 42));
         }
     }
 }
