@@ -1,4 +1,5 @@
 use crate::ffi::*;
+use crate::virtual_grid::AssetId;
 
 /// Logical hit rectangle recorded alongside Clay layout for exact click/drag dispatch.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +22,9 @@ pub enum HitAction {
     SelectItem(usize),
     ApplyItem(usize),
     OpenItemStudio(usize),
+    SelectAsset(AssetId),
+    ApplyAsset(AssetId),
+    OpenAssetStudio(AssetId),
     SetFxMode(u8),
     SetFxPalette(u8),
     SetFxBayer(u8),
@@ -36,6 +40,14 @@ pub enum HitAction {
     DragChroma,
     DragSplitWipe,
     SetFilter(u8),
+    ToggleFilters,
+    SetResolutionFilter(u8),
+    SetAspectFilter(u8),
+    SetKindFilter(u8),
+    SetWallhavenEnabled(bool),
+    SetWallhavenCategory(u8),
+    EnableWallhaven,
+    ResetFilters,
     ToggleSearch,
     ToggleImport,
     FocusSearch,
