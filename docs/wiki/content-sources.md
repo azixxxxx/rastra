@@ -1,6 +1,6 @@
 # Content Sources, Catalog v1 & Caching
 
-> **Status: v1.0.0 GA specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)). License: MITNC-1.0.**
+> **Status: v1.0.0 GA specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)). License: MIT.**
 
 Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
 

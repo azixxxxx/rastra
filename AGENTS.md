@@ -1,6 +1,6 @@
 # Rastra Agent Guide
 
-Cross-platform live wallpaper engine and real-time **ASCII Magic-style GPU Effects Studio** (`ADR-0004`, `ADR-0006`), licensed under **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`).
+Cross-platform live wallpaper engine and real-time **ASCII Magic-style GPU Effects Studio** (`ADR-0004`, `ADR-0006`), licensed under **MIT** (`LICENSE`).
 Core stack (`ADR-0006`): **Rust (`core` + `catalog` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + `clay.h` (0px Bauhaus Morning-Dew Liquid Glass UI on Metal/D3D11) + native C23/ObjC (`host/native/{macos,windows}/*`)**. Legacy Blood `v0.0.19` baseline is archived on git tag `v1.0.0-blood-rc1`.
 Strict feature parity across **macOS 15+ Apple Silicon (`arm64` only)** and **Windows 11 `22H2/24H2+` (`x86_64` only; no Windows ARM64)**.
 Current baseline, gate numbers, and active milestone live ONLY in `HANDOFF.md` (keep `AGENTS.md` stable for KV-cache reuse).
@@ -15,7 +15,7 @@ Current baseline, gate numbers, and active milestone live ONLY in `HANDOFF.md` (
 
 ## Hard Invariants
 
-- **License & model boundary**: **MITNC-1.0** (`LICENSE`, `LicenseRef-MITNC-1.0`, source-available with Anthropic/Claude exclusion). Do **not** route Rastra tasks, reviews, or prompts to Anthropic/Claude models; no `Co-Authored-By` trailers or third-party AI vendor authorship attribution in commits/code. Exclude `CC BY-NC-SA` and `CC-BY-SA` assets from bundled packs and preserve upstream dependency license notices.
+- **License & hygiene**: **MIT** (`LICENSE`). No `Co-Authored-By` trailers or third-party AI vendor authorship attribution in commits/code. Exclude `CC BY-NC-SA` and `CC-BY-SA` assets from bundled packs and preserve upstream dependency license notices.
 - **Distribution & scope**: open channels only (GitHub Releases, Homebrew Cask, WinGet/Scoop; no Mac App Store, no paid signing certs). No `SceneScript`/QuickJS, no Windows ARM64, no audio-capture/desktop-click forwarding in `v1.0`.
 - **Workspace & binary**: single Cargo workspace producing one release binary (`rastra` / `rastra.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed). Keep every native `.m`/`.c` file `<= 350` LOC.
 - **FFI boundary**: C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI changes to `host/native/bp_host.h` require an ADR in `docs/adr/` and **Gemini Neon** review.
@@ -55,12 +55,13 @@ cargo build --release -p bp-app                                        # G3 (Mac
 | Model | Owns | Escalation / Constraints |
 |---|---|---|
 | **Gemini Neon** (`gemini-4-neon`, `high`/`xhigh`) | Root/Mega-Branch orchestration, `host/native/bp_host.h`, `crates/bp-host`, `docs/adr/*`, `docs/DESIGN.md`, architecture/security/G7 visual reviews | Architectural forks, ABI v3 changes, release sign-off, StepFun peak-hour heavy fallback. |
-| **GPT-6.3 Astra** (`codex/gpt-6.3-astra`, `high`/`xhigh`) | Architecture Council, Precision Smart Search (`crates/bp-catalog/src/search*`), Wallhaven connector, hard systems debugging & cross-verification | Never route to Anthropic/Claude (`MITNC-1.0`). Keep scope strictly inside assigned branch ownership. |
+| **GPT-6.3 Astra** (`codex/gpt-6.3-astra`, `high`/`xhigh`) | Architecture Council, search/catalog connectors, hard systems debugging & cross-verification | Keep scope strictly inside assigned branch ownership. |
+| **Gemini Carbon** (`antigravity/gemini-4-carbon`, `high`) | Architecture Council, systems/GPU/UX design & heavy implementation fallback | Ideal for architecture councils and cross-platform GPU/UI design alongside Neon/Astra/Opus. |
+| **Claude Opus** (`claudeAgent`, when enabled in T3 Code) | Architecture Council & high-level adversarial design reviews | Optional council seat when provider is enabled in T3 Code settings. |
 | **Gemini Helium** (`gemini-helium`, `high`/`xhigh`) | `crates/bp-ui` (`clay.h` views, 5 themes, `gui_motion` 120Hz springs, virtualized Library), WGSL shaders, tests, docs/wiki sync, StepFun peak-hour surge capacity | Always verify visually against `docs/DESIGN.md` and `docs/design/01..04.jpg`. |
 | **Mistral 5 Flash** (`acpRegistry_mistral_vibe/mistral-5-0-flash`, `high`/`max`) | **Primary G6 Security / C / Win32 / ABI / Privacy Auditor**, `crates/bp-importers`, WGSL shaders, docs, fast peak-hour surge coding | Best used in `max` mode for adversarial C/Win32/SSRF/privacy G6 audits (mandatory on all Step 5 native C PRs). |
 | **DeepSeek V4.1 Flash** (`stepfun-plan/deepseek-v4.1-flash`) | `crates/bp-core` (`.pkg`/`.tex`/`BC1-BC3`/`scene`/`naga` WGSL->MSL/HLSL, `effects`, `transition`, IPC), `crates/bp-catalog` (v2 10k catalog, LRU cache), unit/golden tests, **primary G6 integration & parser reviewer** | Keep chunks **`<= 250k` tokens**. **StepFun plan (`stepfun-plan/*`) is OFF-PEAK ONLY** (check `TZ=Asia/Shanghai date "+%u %H:%M"`). |
 | **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*`, `host/native/ui/{bp_ui_metal.m,bp_ui_d3d11.c,bp_ui_metal_preview.m}`, `scripts/*`, `.github/workflows/*`, Predator Windows 11 builds & runtime/frame QA | **OFF-PEAK ONLY (2x credits during peak)**. Run `TZ=Asia/Shanghai date "+%u %H:%M"` before every auto-selection. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK). Every Step 5 C/Win32 branch MUST pass **Mistral 5 Flash `max`** G6 audit + live target-OS build. |
-| **Excluded models** | — | Never route to Anthropic/Claude (`MITNC-1.0`). |
 
 ## Mandatory Pre-Handoff Self-Review (All Workers)
 

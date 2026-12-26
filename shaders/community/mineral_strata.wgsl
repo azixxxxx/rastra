@@ -1,6 +1,6 @@
 // mineral_strata.wgsl — Mineral geological theme
 // Horizontal geological strata layers in muted mineral tones.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

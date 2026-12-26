@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Monolith Shaft
+// MIT — Rastra Curated Architectural Shader: Monolith Shaft
 // Brutalist concrete atrium pierced by a drifting architectural shaft of daylight.
 
 struct Frame {

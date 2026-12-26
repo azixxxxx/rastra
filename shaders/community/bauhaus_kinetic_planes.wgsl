@@ -1,6 +1,6 @@
 // bauhaus_kinetic_planes.wgsl — Bauhaus primary theme
 // Kinetic geometric planes in primary Bauhaus colors.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

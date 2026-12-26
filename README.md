@@ -2,7 +2,7 @@
 
 # Rastra
 
-Source-available (**MITNC-1.0**), lightweight live wallpaper engine written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
+Open-source (**MIT**), lightweight live wallpaper engine written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
 Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1`. Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome). Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding are out of scope for `v1.0`.
 
@@ -12,7 +12,7 @@ Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood
 rastra/
 ├── AGENTS.md                 # Agent invariants, gates, model routing
 ├── HANDOFF.md                # Rolling session handoff snapshot
-├── LICENSE                   # MITNC-1.0 (LicenseRef-MITNC-1.0)
+├── LICENSE                   # MIT License
 ├── Cargo.toml                # Rust workspace manifest
 ├── crates/
 │   ├── bp-core/              # .pkg/.tex parsers, scene/project JSON, naga WGSL->MSL/HLSL, FX generator, IPC v1
@@ -64,7 +64,7 @@ rastra/
   - **Windows 11 `x86_64`**: supervisor HWND + `TaskbarCreated` resilience, dual-mode `24H2+` `Progman` / pre-`24H2` `WorkerW`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx` looping video, HLSL SM 5.0 via `d3dcompiler_47.dll` with DXBC disk cache, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL), zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
   - **ABI v3 additions**: `bp_host_render_preview_rgba` (zero-disk-I/O 60fps preview ring), `bp_host_decode_scaled_rgba` (hardware 1/8 DCT downscale), `bp_host_http_download` (streaming TLS 1.3 + SHA-256), `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`.
 - **Curated Open 4K/8K Catalog (`crates/bp-catalog`)**:
-  - Legally-clean `MITNC-1.0` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; zero `CC BY-NC-SA`/`CC-BY-SA`).
+  - Legally-clean **MIT**-compatible catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; zero `CC BY-NC-SA`/`CC-BY-SA`).
   - NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured, macOS Apple Aerials, Steam Workshop `431960` scanner.
   - `2 GiB` LRU disk cache with streaming `SHA-256`.
 
@@ -173,4 +173,4 @@ See [docs/wiki/README.md](docs/wiki/README.md), [docs/DESIGN.md](docs/DESIGN.md)
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, source-available MIT-style terms excluding Anthropic, PBC). Upstream dependencies retain their original licenses.
+Licensed under the [MIT License](LICENSE) (`SPDX-License-Identifier: MIT`). Upstream dependencies retain their original licenses.

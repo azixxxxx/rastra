@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Zen Ink
+// MIT — Rastra Curated Architectural Shader: Zen Ink
 // Sumi-e ink wash diffusing slowly across textured handmade rice paper.
 
 struct Frame {

@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Glass Prism
+// MIT — Rastra Curated Architectural Shader: Glass Prism
 // Fluted architectural glass ribs casting gentle spectral dispersion across pale mist.
 
 struct Frame {

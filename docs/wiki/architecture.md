@@ -49,7 +49,7 @@ flowchart LR
 
 ### `crates/bp-catalog/` — Open 4K/8K content platform
 
-- Legally-clean `MITNC-1.0` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
+- Legally-clean `MIT` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
 - NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured
 - macOS Apple Aerials (`entries.json`) scanner, Steam Workshop `431960` scanner
 - Open community JSON pack taps (`rastra-pack.json`), optional BYOK (`Pixabay`, opt-in `Wallhaven`)

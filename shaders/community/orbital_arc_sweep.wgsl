@@ -1,6 +1,6 @@
 // orbital_arc_sweep.wgsl — Orbital mechanics theme
 // Sweeping orbital arcs with trailing light trails.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

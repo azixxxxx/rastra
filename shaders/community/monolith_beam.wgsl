@@ -1,6 +1,6 @@
 // monolith_beam.wgsl — Twilight Slate theme
 // A monolithic architectural beam of calm light over a dark slate ground.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

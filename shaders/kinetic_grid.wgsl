@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Kinetic Grid
+// MIT — Rastra Curated Architectural Shader: Kinetic Grid
 // Swiss Bauhaus drafting lattice with slow harmonic phase squares and vermilion accents.
 
 struct Frame {

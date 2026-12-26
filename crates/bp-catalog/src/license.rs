@@ -1,6 +1,6 @@
 //! Strict license policy for the built-in catalog and optional BYOK sources.
 
-/// Licenses allowed in the built-in `MITNC-1.0` catalog.
+/// Licenses allowed in the built-in `MIT` catalog.
 pub const WHITELIST: [&str; 7] = [
     "Public Domain",
     "US-PD",

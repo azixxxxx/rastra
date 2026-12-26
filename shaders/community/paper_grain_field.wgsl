@@ -1,6 +1,6 @@
 // paper_grain_field.wgsl — Paper texture theme
 // Fine paper grain fiber field with subtle tonal variation.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

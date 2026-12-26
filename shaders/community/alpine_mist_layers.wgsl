@@ -1,6 +1,6 @@
 // alpine_mist_layers.wgsl — Morning Mist theme
 // Layered alpine mist drifting across cool morning tones.
-// MITNC-1.0 — Rastra Curated Community Shader.
+// MIT — Rastra Curated Community Shader.
 
 struct Frame {
     resolution: vec2<f32>,

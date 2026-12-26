@@ -1,4 +1,4 @@
-//! Offline curated open-license catalog (`MITNC-1.0` content platform baseline).
+//! Offline curated open-license catalog (`MIT` content platform baseline).
 
 use serde::{Deserialize, Serialize};
 

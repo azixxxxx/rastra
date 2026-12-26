@@ -24,7 +24,7 @@ cask "rastra" do
   ]
 
   caveats <<~EOS
-    Rastra is distributed under LicenseRef-MITNC-1.0 (source-available, noncommercial).
+    Rastra is distributed under MIT.
     The app bundle is ad-hoc signed without a paid Apple Developer certificate.
     If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
       xattr -dr com.apple.quarantine "#{appdir}/Rastra.app"

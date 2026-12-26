@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Aurora
+// MIT — Rastra Curated Architectural Shader: Aurora
 // Twilight Slate ground with flowing glacial aurora curtains and subtle horizon haze.
 
 struct Frame {

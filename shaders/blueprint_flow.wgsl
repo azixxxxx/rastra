@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Blueprint Flow
+// MIT — Rastra Curated Architectural Shader: Blueprint Flow
 // Technical drafting sheet with cobalt streamlines, hairline grid, and contour isolines.
 
 struct Frame {

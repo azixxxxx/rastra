@@ -1,4 +1,4 @@
-// MITNC-1.0 — Rastra Curated Architectural Shader: Terracotta Dunes
+// MIT — Rastra Curated Architectural Shader: Terracotta Dunes
 // Wind-sculpted desert ridges lit in warm terracotta, sand, and dusk shadow.
 
 struct Frame {

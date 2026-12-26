@@ -9,12 +9,12 @@ PublisherSupportUrl: https://github.com/azixxxxx/rastra/issues
 Author: Azim Sukhanov
 PackageName: Rastra
 PackageUrl: https://github.com/azixxxxx/rastra
-License: LicenseRef-MITNC-1.0
+License: MIT
 LicenseUrl: https://github.com/azixxxxx/rastra/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Azim Sukhanov
 ShortDescription: Live wallpaper engine and real-time GPU Effects Studio for Windows 11, built in Rust with clay.h.
 Description: >-
-  Rastra is a source-available (LicenseRef-MITNC-1.0) live wallpaper engine built in Rust
+  Rastra is a open-source (MIT) live wallpaper engine built in Rust
   for Windows 11 (x64) and macOS 15+ Apple Silicon. Its real-time DirectComposition, Metal,
   and D3D11 clay.h GPU Effects Studio provides ASCII, Halftone, Bayer Dither, CRT, Grain,
   procedural HLSL and WGSL effects, looping video, WebView support, and 2D scene compatibility.

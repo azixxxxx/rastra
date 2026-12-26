@@ -3,7 +3,7 @@
     "description": "Live wallpaper engine and real-time GPU Effects Studio for Windows 11 x64, built in Rust with clay.h.",
     "homepage": "https://github.com/azixxxxx/rastra",
     "license": {
-        "identifier": "LicenseRef-MITNC-1.0",
+        "identifier": "MIT",
         "url": "https://github.com/azixxxxx/rastra/blob/main/LICENSE"
     },
     "architecture": {
@@ -15,7 +15,7 @@
     },
     "notes": [
         "Release binaries are unsigned; verify SHA256SUMS.txt before bypassing SmartScreen.",
-        "Licensed under LicenseRef-MITNC-1.0 (source-available, noncommercial)."
+        "Licensed under MIT."
     ],
     "checkver": {
         "url": "https://api.github.com/repos/azixxxxx/rastra/releases",

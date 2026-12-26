@@ -1,7 +1,7 @@
 # `bp-catalog` - Legally-Clean 4K/8K Content Platform (`v1.0.0`)
 
 Zero-dependency Rust crate (`#![forbid(unsafe_code)]`, `std` only) implementing the Rastra
-`MITNC-1.0` content platform per `ADR-0006`:
+`MIT` content platform per `ADR-0006`:
 
 - **Strict license policy** (`license`): whitelist `Public Domain`, `US-PD`, `CC0-1.0`, `CC-BY-4.0`,
   `MIT`, `BSD-3-Clause`, `Apache-2.0`; hard reject `CC-BY-SA*`, `CC BY-NC-SA*`, `NC`, `ND`.
