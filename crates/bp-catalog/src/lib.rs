@@ -1,4 +1,4 @@
-//! `bp-catalog`: legally-clean `MIT` 4K/8K open content platform for Rastra `v2.0.0`.
+//! `bp-catalog`: legally-clean `MIT` 4K/8K open content platform for Rastra `v2.1.0`.
 //!
 //! Zero external crates: strict JSON, SHA-256, LRU disk cache, connectors, and the
 //! signed/verified `catalog/v1/index.json` schema are implemented in pure Rust over an
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_v2_0() {
-        assert_eq!(VERSION, "2.0.0");
+    fn version_is_v2_1() {
+        assert_eq!(VERSION, "2.1.0");
     }
 }
