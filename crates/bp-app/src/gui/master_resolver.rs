@@ -142,6 +142,7 @@ pub(crate) struct MasterResolver {
     master_rx: Receiver<MasterOutcome>,
     master_handle: Option<JoinHandle<()>>,
     active_master_asset: Option<AssetId>,
+    failed_master: Option<(AssetId, std::time::Instant)>,
 
     depth_gen: Arc<AtomicU64>,
     depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
@@ -224,6 +225,7 @@ impl MasterResolver {
             master_rx,
             master_handle,
             active_master_asset: None,
+            failed_master: None,
             depth_gen,
             depth_shared,
             depth_done,
@@ -246,6 +248,14 @@ impl MasterResolver {
         if self.active_master_asset == Some(asset_id) {
             return false;
         }
+        if let Some((failed_id, when)) = self.failed_master {
+            if failed_id == asset_id && when.elapsed() < std::time::Duration::from_secs(8) {
+                return false;
+            }
+            if failed_id != asset_id {
+                self.failed_master = None;
+            }
+        }
         let generation = self
             .master_gen
             .fetch_add(1, Ordering::SeqCst)
@@ -267,6 +277,7 @@ impl MasterResolver {
 
     /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card).
     pub(crate) fn cancel_master(&mut self) {
+        self.failed_master = None;
         if self.active_master_asset.is_some() {
             self.master_gen.fetch_add(1, Ordering::SeqCst);
             self.active_master_asset = None;
@@ -285,8 +296,13 @@ impl MasterResolver {
                 latest = Some(out);
             }
         }
-        if latest.is_some() {
+        if let Some(ref out) = latest {
             self.active_master_asset = None;
+            if out.result.is_err() {
+                self.failed_master = Some((out.asset_id, std::time::Instant::now()));
+            } else {
+                self.failed_master = None;
+            }
         }
         latest
     }
