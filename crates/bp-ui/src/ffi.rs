@@ -33,6 +33,7 @@ pub const BP_UI_FLAG_TICKS_EXT: u32 = 1 << 7;
 pub const BP_UI_FLAG_GLASS_DOUBLE: u32 = 1 << 8;
 pub const BP_UI_FLAG_CLIP_X: u32 = 1 << 9;
 pub const BP_UI_FLAG_CLIP_Y: u32 = 1 << 10;
+pub const BP_UI_FLAG_TEXT_VCENTER: u32 = 1 << 11;
 
 pub const BP_DIR_ROW: u32 = 0;
 pub const BP_DIR_COL: u32 = 1;
@@ -328,6 +329,12 @@ extern "C" {
         height: u32,
     ) -> i32;
     pub fn bp_ui_presenter_free_image(p: *mut BpUiPresenter, image_id: u32);
+    pub fn bp_ui_presenter_upload_depth_r8(
+        p: *mut BpUiPresenter,
+        r8: *const u8,
+        width: u32,
+        height: u32,
+    ) -> i32;
     pub fn bp_ui_presenter_measure_text(
         p: *mut BpUiPresenter,
         utf8: *const u8,
