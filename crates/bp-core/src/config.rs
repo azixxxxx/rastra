@@ -76,6 +76,10 @@ pub struct PersistedFxConfig {
     pub tint_r: f32,
     pub tint_g: f32,
     pub tint_b: f32,
+    pub motion: f32,
+    pub param_a: f32,
+    pub param_b: f32,
+    pub param_c: f32,
 }
 
 impl Default for PersistedFxConfig {
@@ -98,6 +102,10 @@ impl Default for PersistedFxConfig {
             tint_r: 1.0,
             tint_g: 1.0,
             tint_b: 1.0,
+            motion: 0.0,
+            param_a: 0.5,
+            param_b: 0.5,
+            param_c: 0.5,
         }
     }
 }
@@ -353,7 +361,7 @@ pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
     cfg.render_scale = cfg.render_scale.clamp(0.5, 1.0);
     cfg.shader_speed = cfg.shader_speed.clamp(0.25, 2.0);
     cfg.volume = cfg.volume.clamp(0, 100);
-    cfg.fx = PersistedFxConfig::from(&crate::effects::FxConfig::from(&cfg.fx));
+    cfg.fx = PersistedFxConfig::from(&crate::effects::FxConfigV2::from(&cfg.fx));
     Ok(cfg)
 }
 
@@ -387,6 +395,10 @@ fn validate_config_finite(cfg: &WallpaperConfig) -> io::Result<()> {
         fx.tint_r,
         fx.tint_g,
         fx.tint_b,
+        fx.motion,
+        fx.param_a,
+        fx.param_b,
+        fx.param_c,
     ];
     if floats.iter().any(|v| !v.is_finite()) {
         return Err(io::Error::new(
@@ -614,6 +626,10 @@ mod tests {
                 tint_r: 0.9,
                 tint_g: 0.8,
                 tint_b: 0.7,
+                motion: 0.45,
+                param_a: 0.6,
+                param_b: 0.35,
+                param_c: 0.8,
             },
         };
         save_config(&path, &cfg).expect("save");

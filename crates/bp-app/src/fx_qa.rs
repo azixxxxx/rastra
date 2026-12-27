@@ -1,0 +1,649 @@
+//! Fast per-effect GPU QA CLI (`rastra fx-qa`) for the v2.3.0 Modular 100-FX Platform.
+//!
+//! Compiles `<std> + <wgsl> + <post>` via `naga` (MSL 2.4 + HLSL SM 5.0), runs Apple
+//! `xcrun metal -Wall -Werror` on macOS, checks static HLSL `fxc` hazards, and renders
+//! 4 GPU PNGs via `WallpaperHost::render_image_fx_png`:
+//! - `<slug>_static_t0.png` (`motion = 0.0, t = 0.2`)
+//! - `<slug>_static_t1.png` (`motion = 0.0, t = 2.4`) -> asserts bit-exact `MAE == 0.0`
+//! - `<slug>_anim_t0.png` (`motion = 0.75, t = 0.2`)
+//! - `<slug>_anim_t1.png` (`motion = 0.75, t = 2.4`)
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+use bp_core::binary::{MAX_IMAGE_FILE_BYTES, read_file_capped};
+use bp_core::effects::{
+    FxConfig, FxConfigV2, FxMode, compile_modular_fx_hlsl, compile_modular_fx_msl,
+    pack_fx_params_v2,
+};
+use bp_core::fx_pack::{
+    assemble_modular_fx_from_parts, fx_mode_wgsl, fx_post_wgsl, fx_std_wgsl,
+};
+use bp_host::{BP_OK, RenderImageFxOpts, WallpaperHost};
+
+use crate::cli::FxQaArgs;
+use crate::commands::AppEnv;
+
+const MAX_FX_WGSL_BYTES: usize = 48 * 1024;
+const MAX_COMPILED_SHADER_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct FxQaReport {
+    pub slug: String,
+    pub mode_code: i32,
+    pub msl_bytes: usize,
+    pub hlsl_bytes: usize,
+    pub mae_static: f64,
+    pub mae_vs_clean: f64,
+    pub mae_anim: f64,
+    pub mean_luma: f64,
+    pub std_luma: f64,
+    pub nan_count: u64,
+    pub static_t0: String,
+    pub static_t1: String,
+    pub anim_t0: String,
+    pub anim_t1: String,
+}
+
+fn strip_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let code = match line.find("//") {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        out.push_str(code);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_call_positions(src: &str, ident: &str) -> Vec<usize> {
+    let bytes = src.as_bytes();
+    let needle = format!("{ident}(");
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = src[start..].find(&needle) {
+        let pos = start + rel;
+        let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        if prev_ok {
+            out.push(pos);
+        }
+        start = pos + needle.len();
+    }
+    out
+}
+
+/// Static HLSL `fxc` / cross-backend hazard checker for per-effect WGSL modules.
+pub fn lint_fx_wgsl_hazards(mode_wgsl: &str) -> Result<(), String> {
+    if mode_wgsl.len() > MAX_FX_WGSL_BYTES {
+        return Err(format!(
+            "mode WGSL exceeds {MAX_FX_WGSL_BYTES} bytes ({})",
+            mode_wgsl.len()
+        ));
+    }
+    let clean = strip_line_comments(mode_wgsl);
+    if !clean.contains("fn fx_apply(") {
+        return Err("mode WGSL must define `fn fx_apply(ctx: FxContext) -> vec3<f32>`".into());
+    }
+    for forbidden in ["fn fx_vs(", "fn fx_fs(", "struct Frame", "struct FxParams"] {
+        if clean.contains(forbidden) {
+            return Err(format!(
+                "mode WGSL must not redeclare shared symbol `{forbidden}`"
+            ));
+        }
+    }
+    // Forbid raw `pow(` (allow `fx_pow_safe(` or `pow(max(`).
+    for pos in find_call_positions(&clean, "pow") {
+        let after = clean[pos + 4..].trim_start();
+        if !after.starts_with("max(") {
+            return Err(
+                "HLSL fxc hazard: raw `pow(...)` forbidden; use `fx_pow_safe(x, e)`".into(),
+            );
+        }
+    }
+    // Forbid `sin(dot(` hash pattern (causes diagonal banding at 4K).
+    let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("sin(dot(") {
+        return Err(
+            "4K precision hazard: `sin(dot(...))` hash forbidden; use `fx_hash21`/`fx_hash22`"
+                .into(),
+        );
+    }
+    // Forbid `textureSample(` (causes HLSL X3511/X4014 in loops/branches).
+    if !find_call_positions(&clean, "textureSample").is_empty() {
+        return Err(
+            "HLSL fxc hazard: `textureSample(...)` forbidden; use `textureSampleLevel(..., 0.0)` or `fx_sample`"
+                .into(),
+        );
+    }
+    // Forbid constant-inverted `smoothstep(edge0, edge1, x)` with literal `edge0 >= edge1`.
+    for pos in find_call_positions(&clean, "smoothstep") {
+        let rest = &clean[pos + 11..];
+        let mut parts = rest.split(',');
+        if let (Some(a_raw), Some(b_raw)) = (parts.next(), parts.next())
+            && let (Ok(a), Ok(b)) = (a_raw.trim().parse::<f32>(), b_raw.trim().parse::<f32>())
+            && a >= b
+        {
+            return Err(format!(
+                "HLSL/Metal UB: inverted `smoothstep({a}, {b}, ...)` forbidden; use `fx_sstep`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_apple_metal_strict(msl: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("xcrun")
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-x",
+            "metal",
+            "-Wall",
+            "-Werror",
+            "-c",
+            "-",
+            "-o",
+            "/dev/null",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn xcrun metal: {e}"))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin
+            .write_all(msl.as_bytes())
+            .map_err(|e| format!("failed writing MSL to xcrun metal: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on xcrun metal: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "xcrun metal -Wall -Werror failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_apple_metal_strict(_msl: &str) -> Result<(), String> {
+    Ok(())
+}
+
+fn inject_nan_alpha_guard(wgsl: &str) -> String {
+    let needle = "return vec4<f32>(fx_fs_main(uv), 1.0);";
+    if !wgsl.contains(needle) {
+        return wgsl.to_owned();
+    }
+    wgsl.replacen(
+        needle,
+        "let fx_rgb_qa = fx_fs_main(uv);\n    let fx_bits_qa = bitcast<vec3<u32>>(fx_rgb_qa) & vec3<u32>(0x7f800000u);\n    let fx_bad_qa = any(fx_bits_qa == vec3<u32>(0x7f800000u));\n    return vec4<f32>(fx_rgb_qa, select(1.0, 0.0, fx_bad_qa));",
+        1,
+    )
+}
+
+fn decode_photo_rgba(path: &Path) -> Result<image::RgbaImage, String> {
+    let bytes = read_file_capped(path, MAX_IMAGE_FILE_BYTES).map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|img| img.to_rgba8())
+        .map_err(|e| e.to_string())
+}
+
+fn mae_rgb(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
+    let count = (a.width() as u64) * (a.height() as u64);
+    if count == 0 || a.dimensions() != b.dimensions() {
+        return 1.0;
+    }
+    let mut sum = 0u64;
+    for (pa, pb) in a.pixels().zip(b.pixels()) {
+        sum += u64::from(pa[0].abs_diff(pb[0]));
+        sum += u64::from(pa[1].abs_diff(pb[1]));
+        sum += u64::from(pa[2].abs_diff(pb[2]));
+    }
+    (sum as f64) / ((count as f64) * 3.0 * 255.0)
+}
+
+fn luma_stats(img: &image::RgbaImage) -> (f64, f64) {
+    let count = (img.width() as u64) * (img.height() as u64);
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for p in img.pixels() {
+        let l = (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+            / 255.0;
+        sum += l;
+        sum_sq += l * l;
+    }
+    let mean = sum / (count as f64);
+    let var = (sum_sq / (count as f64) - mean * mean).max(0.0);
+    (mean, var.sqrt())
+}
+
+fn count_non_opaque_pixels(img: &image::RgbaImage) -> u64 {
+    img.pixels().filter(|p| p[3] != 255).count() as u64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_fx_qa(
+    mode: FxMode,
+    std_wgsl: &str,
+    mode_wgsl: &str,
+    post_wgsl: &str,
+    photo: &image::RgbaImage,
+    out_dir: &Path,
+    host: &dyn WallpaperHost,
+    is_windows: bool,
+) -> Result<FxQaReport, String> {
+    let slug = mode.slug();
+    lint_fx_wgsl_hazards(mode_wgsl)?;
+
+    let assembled = assemble_modular_fx_from_parts(std_wgsl, mode_wgsl, post_wgsl);
+    let msl = compile_modular_fx_msl(&assembled)
+        .map_err(|e| format!("{slug}: naga MSL compile failed: {e}"))?;
+    let hlsl = compile_modular_fx_hlsl(&assembled)
+        .map_err(|e| format!("{slug}: naga HLSL compile failed: {e}"))?;
+
+    if msl.len() > MAX_COMPILED_SHADER_BYTES {
+        return Err(format!("{slug}: MSL exceeds 256 KiB ({})", msl.len()));
+    }
+    if hlsl.len() > MAX_COMPILED_SHADER_BYTES {
+        return Err(format!("{slug}: HLSL exceeds 256 KiB ({})", hlsl.len()));
+    }
+    for needle in ["fx_vs", "fx_fs", "fx_fs_main", "buffer(0)", "buffer(1)", "texture(0)", "sampler(0)"] {
+        if !msl.contains(needle) {
+            return Err(format!("{slug}: MSL missing `{needle}`"));
+        }
+    }
+    for needle in ["fx_vs", "fx_fs", "register(b0)", "register(b1)", "register(t0)", "register(s0)"] {
+        if !hlsl.contains(needle) {
+            return Err(format!("{slug}: HLSL missing `{needle}`"));
+        }
+    }
+    verify_apple_metal_strict(&msl)?;
+
+    // Compile guarded variant for NaN/Inf detection during GPU execution.
+    let guarded = inject_nan_alpha_guard(&assembled);
+    let gpu_src = if is_windows {
+        compile_modular_fx_hlsl(&guarded)
+            .map_err(|e| format!("{slug}: guarded HLSL compile failed: {e}"))?
+    } else {
+        compile_modular_fx_msl(&guarded)
+            .map_err(|e| format!("{slug}: guarded MSL compile failed: {e}"))?
+    };
+
+    let (w, h) = photo.dimensions();
+    let static_cfg = FxConfigV2 {
+        base: FxConfig {
+            mode,
+            ..FxConfig::default()
+        },
+        motion: 0.0,
+        param_a: 0.5,
+        param_b: 0.5,
+        param_c: 0.5,
+        ..FxConfigV2::default()
+    };
+    let anim_cfg = FxConfigV2 {
+        motion: 0.75,
+        ..static_cfg
+    };
+    let static_params = pack_fx_params_v2(&static_cfg);
+    let anim_params = pack_fx_params_v2(&anim_cfg);
+
+    let p_st0 = out_dir.join(format!("{slug}_static_t0.png"));
+    let p_st1 = out_dir.join(format!("{slug}_static_t1.png"));
+    let p_an0 = out_dir.join(format!("{slug}_anim_t0.png"));
+    let p_an1 = out_dir.join(format!("{slug}_anim_t1.png"));
+
+    let renders = [
+        (&p_st0, &static_params, 0.2f32, "static_t0"),
+        (&p_st1, &static_params, 2.4f32, "static_t1"),
+        (&p_an0, &anim_params, 0.2f32, "anim_t0"),
+        (&p_an1, &anim_params, 2.4f32, "anim_t1"),
+    ];
+    for &(path, params, t, tag) in &renders {
+        let out_str = path
+            .to_str()
+            .ok_or_else(|| format!("{slug}: non-UTF8 output path"))?;
+        let rc = host.render_image_fx_png(&RenderImageFxOpts {
+            rgba: photo.as_raw(),
+            width: w as i32,
+            height: h as i32,
+            fx_src: &gpu_src,
+            fx_params: params,
+            time_sec: t,
+            out_png_path: out_str,
+        });
+        if rc != BP_OK {
+            return Err(format!("{slug}: GPU render {tag} failed (code {rc})"));
+        }
+    }
+
+    let img_st0 = decode_photo_rgba(&p_st0)?;
+    let img_st1 = decode_photo_rgba(&p_st1)?;
+    let img_an0 = decode_photo_rgba(&p_an0)?;
+    let img_an1 = decode_photo_rgba(&p_an1)?;
+
+    let nan_count = count_non_opaque_pixels(&img_st0)
+        + count_non_opaque_pixels(&img_st1)
+        + count_non_opaque_pixels(&img_an0)
+        + count_non_opaque_pixels(&img_an1);
+    if nan_count > 0 {
+        return Err(format!("{slug}: detected {nan_count} NaN/Inf GPU pixels"));
+    }
+
+    let mae_static = mae_rgb(&img_st0, &img_st1);
+    if mae_static != 0.0 || img_st0.as_raw() != img_st1.as_raw() {
+        return Err(format!(
+            "{slug}: static invariance failed (motion=0.0 t=0.2 vs t=2.4 MAE={mae_static:.6} != 0.0)"
+        ));
+    }
+
+    let mae_vs_clean = mae_rgb(photo, &img_an0);
+    let mae_anim = mae_rgb(&img_an0, &img_an1);
+    let (mean_luma, std_luma) = luma_stats(&img_an0);
+
+    Ok(FxQaReport {
+        slug: slug.to_owned(),
+        mode_code: mode.code(),
+        msl_bytes: msl.len(),
+        hlsl_bytes: hlsl.len(),
+        mae_static,
+        mae_vs_clean,
+        mae_anim,
+        mean_luma,
+        std_luma,
+        nan_count,
+        static_t0: p_st0.to_string_lossy().into_owned(),
+        static_t1: p_st1.to_string_lossy().into_owned(),
+        anim_t0: p_an0.to_string_lossy().into_owned(),
+        anim_t1: p_an1.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn run_fx_qa(
+    args: &FxQaArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let std_owned = match &args.std_path {
+        Some(p) => match fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "rastra fx-qa: failed to read --std {p}: {e}");
+                return 1;
+            }
+        },
+        None => fx_std_wgsl().to_owned(),
+    };
+    let post_owned = match &args.post_path {
+        Some(p) => match fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(err, "rastra fx-qa: failed to read --post {p}: {e}");
+                return 1;
+            }
+        },
+        None => fx_post_wgsl().to_owned(),
+    };
+    let photo = match decode_photo_rgba(Path::new(&args.photo_path)) {
+        Ok(img) => img,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "rastra fx-qa: failed to decode --photo {}: {e}",
+                args.photo_path
+            );
+            return 1;
+        }
+    };
+    let out_dir = Path::new(&args.out_dir);
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        let _ = writeln!(err, "rastra fx-qa: failed to create --out-dir: {e}");
+        return 1;
+    }
+
+    let modes: Vec<FxMode> = if args.all {
+        FxMode::MODULAR_MODES.to_vec()
+    } else {
+        let Some(slug) = args.slug.as_deref() else {
+            let _ = writeln!(err, "rastra fx-qa: missing <slug> or --all");
+            return 2;
+        };
+        match FxMode::from_name(slug) {
+            Some(m) if m.is_modular() => vec![m],
+            Some(m) => {
+                let _ = writeln!(
+                    err,
+                    "rastra fx-qa: mode `{}` (code {}) is legacy (< 31); pass a modular mode slug (31..=99)",
+                    m.slug(),
+                    m.code()
+                );
+                return 2;
+            }
+            None => {
+                let _ = writeln!(err, "rastra fx-qa: unknown FX mode `{slug}`");
+                return 2;
+            }
+        }
+    };
+
+    let mut reports = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let mode_wgsl = if !args.all
+            && let Some(p) = &args.wgsl_path
+        {
+            match fs::read_to_string(p) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(err, "rastra fx-qa: failed to read --wgsl {p}: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            match fx_mode_wgsl(mode.slug()) {
+                Some(s) => s.to_owned(),
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "rastra fx-qa: missing packed WGSL for mode `{}`",
+                        mode.slug()
+                    );
+                    return 1;
+                }
+            }
+        };
+
+        match run_single_fx_qa(
+            mode,
+            &std_owned,
+            &mode_wgsl,
+            &post_owned,
+            &photo,
+            out_dir,
+            host,
+            env.is_windows(),
+        ) {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                if args.json {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({
+                            "status": "FAIL",
+                            "slug": mode.slug(),
+                            "error": e,
+                        })
+                    );
+                } else {
+                    let _ = writeln!(err, "FAIL {}: {e}", mode.slug());
+                }
+                return 1;
+            }
+        }
+    }
+
+    if args.json {
+        let items: Vec<serde_json::Value> = reports
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "slug": r.slug,
+                    "mode_code": r.mode_code,
+                    "msl_bytes": r.msl_bytes,
+                    "hlsl_bytes": r.hlsl_bytes,
+                    "mae_static": r.mae_static,
+                    "mae_vs_clean": r.mae_vs_clean,
+                    "mae_anim": r.mae_anim,
+                    "mean_luma": r.mean_luma,
+                    "std_luma": r.std_luma,
+                    "nan_count": r.nan_count,
+                    "files": {
+                        "static_t0": r.static_t0,
+                        "static_t1": r.static_t1,
+                        "anim_t0": r.anim_t0,
+                        "anim_t1": r.anim_t1,
+                    }
+                })
+            })
+            .collect();
+        let payload = if args.all {
+            serde_json::json!({
+                "status": "PASS",
+                "total": reports.len(),
+                "results": items,
+            })
+        } else {
+            serde_json::json!({
+                "status": "PASS",
+                "result": items[0],
+            })
+        };
+        let _ = writeln!(out, "{payload}");
+    } else {
+        for r in &reports {
+            let _ = writeln!(
+                out,
+                "PASS {} (code={}) MSL={}B HLSL={}B MAE_static={:.6} MAE_clean={:.4} MAE_anim={:.4} mean_luma={:.4} std_luma={:.4} nan={}",
+                r.slug,
+                r.mode_code,
+                r.msl_bytes,
+                r.hlsl_bytes,
+                r.mae_static,
+                r.mae_vs_clean,
+                r.mae_anim,
+                r.mean_luma,
+                r.std_luma,
+                r.nan_count
+            );
+        }
+    }
+    let _ = io::stdout().flush();
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fx_qa_linter_catches_all_fxc_hazards_and_accepts_safe_wgsl() {
+        let safe = r#"
+// pow(x, y) inside comments is fine
+fn fx_apply(ctx: FxContext) -> vec3<f32> {
+    let v = fx_pow_safe(ctx.luma, 1.4);
+    let c = fx_sample(ctx.uv);
+    return clamp(c * (0.5 + 0.5 * v), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"#;
+        assert!(lint_fx_wgsl_hazards(safe).is_ok());
+
+        let raw_pow = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(pow(ctx.luma, 2.0)); }";
+        assert!(lint_fx_wgsl_hazards(raw_pow).is_err());
+
+        let sin_hash = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(fract(sin(dot(ctx.uv, vec2<f32>(12.9, 78.2))) * 43758.5)); }";
+        assert!(lint_fx_wgsl_hazards(sin_hash).is_err());
+
+        let bad_sample = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return textureSample(source_tex, source_samp, ctx.uv).rgb; }";
+        assert!(lint_fx_wgsl_hazards(bad_sample).is_err());
+
+        let inv_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep(0.8, 0.2, ctx.luma)); }";
+        assert!(lint_fx_wgsl_hazards(inv_ss).is_err());
+
+        let missing_fn = "fn helper() -> f32 { return 1.0; }";
+        assert!(lint_fx_wgsl_hazards(missing_fn).is_err());
+    }
+
+    #[test]
+    fn fx_qa_cli_runs_end_to_end_gpu_on_modular_mode() {
+        let host = bp_host::LiveHost;
+        let env = AppEnv::from_system();
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rastra_fx_qa_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let photo_path = dir.join("photo.png");
+        let mut img = image::RgbaImage::new(160, 90);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let r = ((x * 255) / 159) as u8;
+            let g = ((y * 255) / 89) as u8;
+            let b = if ((x / 16) + (y / 16)) % 2 == 0 { 220 } else { 40 };
+            *p = image::Rgba([r, g, b, 255]);
+        }
+        img.save(&photo_path).expect("save photo");
+
+        let out_dir = dir.join("out");
+        let args = FxQaArgs {
+            slug: Some("shape_dots".to_owned()),
+            all: false,
+            wgsl_path: None,
+            std_path: None,
+            post_path: None,
+            baselines_dir: None,
+            photo_path: photo_path.to_string_lossy().into_owned(),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+            json: true,
+        };
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let code = run_fx_qa(&args, &host, &env, &mut out_buf, &mut err_buf);
+        let err_str = String::from_utf8_lossy(&err_buf);
+        let out_str = String::from_utf8_lossy(&out_buf);
+        assert_eq!(code, 0, "fx-qa failed: stdout={out_str} stderr={err_str}");
+        let val: serde_json::Value = serde_json::from_str(&out_str).expect("valid JSON");
+        assert_eq!(val["status"], "PASS");
+        assert_eq!(val["result"]["slug"], "shape_dots");
+        assert_eq!(val["result"]["mae_static"], 0.0);
+        assert_eq!(val["result"]["nan_count"], 0);
+        assert!(val["result"]["mae_vs_clean"].as_f64().unwrap_or(0.0) > 0.05);
+        assert!(val["result"]["mae_anim"].as_f64().unwrap_or(0.0) > 0.001);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

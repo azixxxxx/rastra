@@ -23,12 +23,12 @@ pub use clay::{ExtendedHitAction, HitAction, HitRegion, UiBuilder};
 pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
-    is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_from_u8, ActiveDrag,
-    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
-    LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting,
-    WallhavenTopRange, WallhavenTopic, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX,
-    ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
-    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_desc, studio_fx_filtered,
+    studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, DepthModelUiState, FilterTab,
+    FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView, LibraryItem, LiveFxDesc, LiveFxId,
+    MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic,
+    ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
+    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -685,13 +685,17 @@ mod tests {
                 let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
                 let text_all = String::from_utf8_lossy(frame.text_bytes());
                 assert!(
-                    text_all.contains("STYLE")
+                    text_all.contains("GRID")
+                        && text_all.contains("PRINT")
+                        && text_all.contains("GEO")
+                        && text_all.contains("GLASS")
+                        && text_all.contains("LIGHT")
+                        && text_all.contains("PAINT")
+                        && text_all.contains("GLITCH")
+                        && text_all.contains("WARP")
                         && text_all.contains("LIVE")
-                        && text_all.contains("BLUR")
-                        && text_all.contains("OPTICS")
-                        && text_all.contains("ANALOG")
+                        && text_all.contains("ALL")
                 );
-                assert!(!text_all.contains("CMYK"), "CMYK must not appear in Studio FX slab");
             }
         }
     }
@@ -701,11 +705,11 @@ mod tests {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
-        // Verify `ALL_STUDIO_FX` excludes CMYK and every entry round-trips via `studio_fx_from_u8`.
-        assert_eq!(ALL_STUDIO_FX.len(), 27);
+        // Verify `ALL_STUDIO_FX` has all 97 Studio FX (+ 6 Live = 103) and keeps legacy code 6 tombstoned.
+        assert_eq!(ALL_STUDIO_FX.len(), 97);
         assert!(
-            !ALL_STUDIO_FX.iter().any(|d| d.label.contains("CMYK")),
-            "CMYK must be completely removed from ALL_STUDIO_FX"
+            !ALL_STUDIO_FX.iter().any(|d| d.core_mode_code == Some(6)),
+            "legacy code 6 must remain tombstoned"
         );
         for desc in ALL_STUDIO_FX {
             assert_eq!(studio_fx_from_u8(desc.id as u8), Some(desc.id));
@@ -725,36 +729,37 @@ mod tests {
         s.dismiss_status();
         assert!(s.status_dismissed);
 
-        // Clicking BLUR category tab emits SetFxCategory(1) and updates rendered chips.
-        let blur_tab = hits_style
+        // Clicking GLASS category tab emits SetFxCategory(3) and updates rendered chips.
+        let glass_tab = hits_style
             .iter()
-            .find(|h| h.action == HitAction::SetFxCategory(FxCategory::Blur as u8))
-            .expect("BLUR tab must emit SetFxCategory(1)");
+            .find(|h| h.action == HitAction::SetFxCategory(FxCategory::Glass as u8))
+            .expect("GLASS tab must emit SetFxCategory(3)");
         let resolved_tab = hits_style
             .iter()
             .rev()
             .find(|h| {
-                blur_tab.x + 4.0 >= h.x
-                    && blur_tab.x + 4.0 <= h.x + h.w
-                    && blur_tab.y + 4.0 >= h.y
-                    && blur_tab.y + 4.0 <= h.y + h.h
+                glass_tab.x + 4.0 >= h.x
+                    && glass_tab.x + 4.0 <= h.x + h.w
+                    && glass_tab.y + 4.0 >= h.y
+                    && glass_tab.y + 4.0 <= h.y + h.h
             })
-            .expect("hit-test on BLUR tab");
-        assert_eq!(resolved_tab.action, HitAction::SetFxCategory(FxCategory::Blur as u8));
+            .expect("hit-test on GLASS tab");
+        assert_eq!(resolved_tab.action, HitAction::SetFxCategory(FxCategory::Glass as u8));
 
-        // Non-legacy STYLE chip (MatrixRain) emits SelectStudioFx.
+        // Non-legacy GRID chip (MatrixRain) & Braille emit SelectStudioFx.
         let matrix_hit = hits_style
             .iter()
             .find(|h| h.action == HitAction::SelectStudioFx(StudioFxId::MatrixRain as u8))
             .expect("MatrixRain chip must emit SelectStudioFx");
         assert!(matrix_hit.w > 0.0);
         assert!(String::from_utf8_lossy(frame_style.text_bytes()).contains("MATRIX"));
+        assert!(hits_style.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::Braille as u8)));
         s.select_studio_fx(StudioFxId::MatrixRain);
         assert_eq!(s.fx_state.selected_fx, StudioFxId::MatrixRain);
         assert!(s.fx_state.matrix_rain);
 
-        // Switch to BLUR tab and verify Blur chips render and GaussianBlur updates state.
-        s.set_fx_category(FxCategory::Blur);
+        // Switch to GLASS tab and verify blur/glass chips render and GaussianBlur updates state.
+        s.set_fx_category(FxCategory::Glass);
         let (frame_blur, hits_blur) = ui.build_frame(&s, 1.0 / 60.0);
         let text_blur = String::from_utf8_lossy(frame_blur.text_bytes());
         assert!(text_blur.contains("GAUSS") && text_blur.contains("FROST") && text_blur.contains("RADIAL"));
@@ -2111,5 +2116,97 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         };
         assert!(!has_invalid, "invalid style.kind must never reach render commands");
         assert_eq!(cmd_count, 0, "invalid style.kind elements must not emit draw commands");
+    }
+
+    #[test]
+    fn studio_5x2_fx_slab_stress_test_all_tabs_and_viewports() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // Inventory invariants: 97 StudioFxId + 6 LiveFxId = 103 total, Braille exposed (code 5), unique IDs.
+        assert_eq!(ALL_FX_CATEGORIES.len(), 10);
+        assert_eq!(ALL_STUDIO_FX.len(), 97);
+        assert_eq!(ALL_LIVE_FX.len(), 6);
+        assert_eq!(studio_fx_desc(StudioFxId::Braille).core_mode_code, Some(5));
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_codes = std::collections::HashSet::new();
+        for (i, d) in ALL_STUDIO_FX.iter().enumerate() {
+            assert_eq!(d.id as usize, i, "StudioFxId discriminant must match index");
+            assert!(seen_ids.insert(d.id), "duplicate StudioFxId {:?}", d.id);
+            if let Some(c) = d.core_mode_code {
+                assert_ne!(c, 6, "code 6 must remain tombstoned");
+                assert!(seen_codes.insert(c), "duplicate core_mode_code {c}");
+            }
+            assert!(
+                text_fit::estimate_text_width(d.short_label, ffi::BP_FONT_MONO_REG, 7.4, 0.15) <= 74.0,
+                "short_label {} exceeds narrow chip width",
+                d.short_label
+            );
+        }
+
+        // Stress test: (640x420, 1280x760) x all 10 tabs x visible toast x all Post-FX ON x modular FX selected.
+        for &(vw, vh) in &[(640.0f32, 420.0f32), (1280.0, 760.0)] {
+            let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.post_crt = true;
+            s.post_chroma = true;
+            s.post_grain = true;
+            s.split_enabled = true;
+            s.set_status("APPLY ERR: STRESS TEST".into());
+            s.select_studio_fx(StudioFxId::OilPaint);
+            s.set_fx_motion(0.65);
+            s.sync_layout();
+
+            for &cat in &ALL_FX_CATEGORIES {
+                s.set_fx_category(cat);
+                let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                assert!(
+                    frame.cmd_count() < 320,
+                    "cmd_count={} exceeded 320 budget at {vw}x{vh} tab {cat:?}",
+                    frame.cmd_count()
+                );
+                let fx_hits = hits
+                    .iter()
+                    .filter(|h| matches!(h.action, HitAction::SelectStudioFx(_)))
+                    .count();
+                assert!(
+                    fx_hits <= 12,
+                    "virtualized chip grid emitted {fx_hits} > 12 SelectStudioFx hits at {vw}x{vh} tab {cat:?}"
+                );
+                let toast = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::DismissStatus)
+                    .expect("toast hit");
+                let (_, slab_y, _, slab_h) = views::fx_slab_rect(&s);
+                assert!(
+                    slab_y >= toast.y + toast.h - 0.5,
+                    "FX slab overlaps toast at {vw}x{vh} tab {cat:?}: slab_y={slab_y} toast_b={}",
+                    toast.y + toast.h
+                );
+                assert!(slab_y + slab_h <= vh, "FX slab clips bottom at {vw}x{vh} tab {cat:?}");
+            }
+
+            // Virtualized ALL tab scroll reaches last effect without touching Swiss Index scroll_y.
+            s.set_fx_category(FxCategory::All);
+            let max_scroll = views::fx_chip_max_scroll_y(&s);
+            assert!(max_scroll > 100.0, "ALL tab must be scrollable");
+            s.fx_state.chip_scroll_y = max_scroll;
+            let (_, hits_bottom) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(
+                hits_bottom.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::ZigZag as u8)),
+                "scrolling ALL tab to max_scroll must expose ZigZag (last effect)"
+            );
+            assert_eq!(s.scroll_y, 0.0, "FX chip scroll must never mutate Swiss Index scroll_y");
+
+            // Quick search filter in ALL tab narrows to matching effects.
+            s.push_fx_search_char('o');
+            s.push_fx_search_char('i');
+            s.push_fx_search_char('l');
+            let (_, hits_q) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(hits_q.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::OilPaint as u8)));
+            assert!(hits_q.iter().any(|h| h.action == HitAction::ClearFxSearch));
+            s.clear_fx_search();
+        }
     }
 }

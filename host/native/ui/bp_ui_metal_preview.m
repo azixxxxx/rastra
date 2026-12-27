@@ -142,7 +142,7 @@ static id<MTLRenderPipelineState> bp_pv_get_pso(BpPreviewState *st, id<MTLDevice
     os_unfair_lock_lock(&st->lock);
     if (!st->destroyed && st->device == dev) {
         NSMutableDictionary *c = isFx ? st->fxCache : st->shaderCache;
-        if (c.count >= (isFx ? 8u : 16u)) [c removeAllObjects];
+        if (c.count >= (isFx ? 32u : 16u)) [c removeAllObjects];
         c[key] = pso;
     }
     os_unfair_lock_unlock(&st->lock); return pso;

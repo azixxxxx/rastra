@@ -11,6 +11,7 @@ pub mod catalog_builtin;
 pub mod config;
 pub mod depth_engine;
 pub mod effects;
+pub mod fx_pack;
 pub mod ipc;
 pub mod pkg;
 pub mod project;
@@ -82,7 +83,34 @@ impl From<&effects::FxConfig> for config::PersistedFxConfig {
             tint_r: sanitize_finite(fx.tint_r, d.tint_r, 0.0, 1.0),
             tint_g: sanitize_finite(fx.tint_g, d.tint_g, 0.0, 1.0),
             tint_b: sanitize_finite(fx.tint_b, d.tint_b, 0.0, 1.0),
+            motion: fx.mode.default_motion(),
+            param_a: d.param_a,
+            param_b: d.param_b,
+            param_c: d.param_c,
         }
+    }
+}
+
+impl From<&config::PersistedFxConfig> for effects::FxConfigV2 {
+    fn from(p: &config::PersistedFxConfig) -> Self {
+        let base = effects::FxConfig::from(p);
+        let mut v2 = Self::from(&base);
+        v2.motion = sanitize_finite(p.motion, base.mode.default_motion(), 0.0, 1.0);
+        v2.param_a = sanitize_finite(p.param_a, 0.5, 0.0, 1.0);
+        v2.param_b = sanitize_finite(p.param_b, 0.5, 0.0, 1.0);
+        v2.param_c = sanitize_finite(p.param_c, 0.5, 0.0, 1.0);
+        v2
+    }
+}
+
+impl From<&effects::FxConfigV2> for config::PersistedFxConfig {
+    fn from(v2: &effects::FxConfigV2) -> Self {
+        let mut out = Self::from(&v2.base);
+        out.motion = sanitize_finite(v2.motion, v2.base.mode.default_motion(), 0.0, 1.0);
+        out.param_a = sanitize_finite(v2.param_a, 0.5, 0.0, 1.0);
+        out.param_b = sanitize_finite(v2.param_b, 0.5, 0.0, 1.0);
+        out.param_c = sanitize_finite(v2.param_c, 0.5, 0.0, 1.0);
+        out
     }
 }
 

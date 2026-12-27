@@ -41,9 +41,8 @@ use bp_core::depth_engine::{
     set_downloading_marker, status_to_json,
 };
 use bp_core::effects::{
-    FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, generate_fx_hlsl,
-    generate_fx_msl, generate_fx_shader_for_os, pack_fx_params, pack_fx_params_compat_v2,
-    pack_fx_params_v2,
+    FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, pack_fx_params,
+    pack_fx_params_compat_v2, pack_fx_params_v2,
 };
 use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
@@ -438,10 +437,13 @@ fn attach_fx_v2_to_request(
     if !fx_v2_is_active(fx_v2) && !fx_v2.base.split_enabled {
         return Ok(());
     }
+    let with_depth = fx_v2.depth_mode >= 0.5;
     if is_windows {
-        req.fx_hlsl = generate_fx_hlsl();
+        req.fx_hlsl =
+            bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, true, with_depth);
     } else {
-        req.fx_msl = generate_fx_msl();
+        req.fx_msl =
+            bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, false, with_depth);
     }
     req.packed_fx = pack_fx_params_v2(fx_v2);
     req.fx_json = fx_config_to_json(&fx_v2.base).map_err(|e| IpcError {
@@ -1986,7 +1988,7 @@ fn render_smoke_pixels(
         return 0;
     }
     let fx_bytes = pack_fx_params(&cfg);
-    let fx_src = generate_fx_shader_for_os(env.is_windows());
+    let fx_src = bp_core::effects::generate_fx_shader_for_mode(cfg.mode, env.is_windows(), false);
     let rc = host.render_image_fx_png(&RenderImageFxOpts {
         rgba: pixels,
         width: width as i32,
@@ -2061,7 +2063,14 @@ fn cmd_smoke_render(
         let mut gpu_params = Vec::new();
         if has_fx {
             gpu_params.extend_from_slice(&pack_fx_params_compat_v2(&fx_cfg));
-            gpu_params.extend_from_slice(generate_fx_shader_for_os(env.is_windows()).as_bytes());
+            gpu_params.extend_from_slice(
+                bp_core::effects::generate_fx_shader_for_mode(
+                    fx_cfg.mode,
+                    env.is_windows(),
+                    false,
+                )
+                .as_bytes(),
+            );
         }
         let rc = host.render_shader_png(
             &scene_path,
@@ -2246,9 +2255,9 @@ fn cmd_fx_ipc(
             ..IpcRequest::default()
         };
         if env.is_windows() {
-            r.fx_hlsl = generate_fx_hlsl();
+            r.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(fx_cfg.mode, true, false);
         } else {
-            r.fx_msl = generate_fx_msl();
+            r.fx_msl = bp_core::effects::generate_fx_shader_for_mode(fx_cfg.mode, false, false);
         }
         let mut fx_v2 = FxConfigV2::from(&fx_cfg);
         fx_v2.speed = clamp_shader_speed(speed);
@@ -3465,6 +3474,7 @@ pub fn dispatch_cli(
             );
             0
         }
+        CliCmd::FxQa(fa) => crate::fx_qa::run_fx_qa(&fa, host, env, out, err),
         CliCmd::Resize(dir) => {
             cli_try!(err, crate::selftest::resize(&dir, host, env, out, err));
             0

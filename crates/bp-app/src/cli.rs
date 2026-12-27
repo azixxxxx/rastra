@@ -404,7 +404,70 @@ pub struct VideoArgs {
 pub const SUBMIT_USAGE: &str = "rastra submit-video <path> --title <TITLE> --license <cc0-1.0|cc-by-4.0> [--author <AUTHOR>] [--tags <CSV>] [--out-dir <DIR>] [--json]";
 pub const IMPORT_USAGE: &str = "rastra import-video <path> [--title <TITLE>] [--json]";
 pub const SHADER_USAGE: &str = "rastra shader-qa [--render-dir <DIR>] [--json]";
+pub const FX_QA_USAGE: &str = "rastra fx-qa (<slug>|--all) [--wgsl <PATH>] [--std <PATH>] [--post <PATH>] [--baselines <DIR>] --photo <PNG> --out-dir <DIR> [--json]";
 pub const DEPTH_MODEL_USAGE: &str = "rastra depth-model status|install|remove [--json]";
+
+/// Parsed command-line options for `rastra fx-qa`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxQaArgs {
+    pub slug: Option<String>,
+    pub all: bool,
+    pub wgsl_path: Option<String>,
+    pub std_path: Option<String>,
+    pub post_path: Option<String>,
+    pub baselines_dir: Option<String>,
+    pub photo_path: String,
+    pub out_dir: String,
+    pub json: bool,
+}
+
+fn parse_fx_qa(args: &[String]) -> CliCmd {
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        return CliCmd::Usage(FX_QA_USAGE);
+    }
+    let mut slug = None;
+    let mut all = false;
+    let mut wgsl_path = None;
+    let mut std_path = None;
+    let mut post_path = None;
+    let mut baselines_dir = None;
+    let mut photo_path = None;
+    let mut out_dir = None;
+    let mut json = false;
+    let mut it = args[1..].iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return CliCmd::Usage(FX_QA_USAGE),
+            "--all" if !all => all = true,
+            "--json" if !json => json = true,
+            "--wgsl" if wgsl_path.is_none() => wgsl_path = it.next().cloned(),
+            "--std" if std_path.is_none() => std_path = it.next().cloned(),
+            "--post" if post_path.is_none() => post_path = it.next().cloned(),
+            "--baselines" if baselines_dir.is_none() => baselines_dir = it.next().cloned(),
+            "--photo" if photo_path.is_none() => photo_path = it.next().cloned(),
+            "--out-dir" if out_dir.is_none() => out_dir = it.next().cloned(),
+            s if !s.starts_with("--") && slug.is_none() => slug = Some(s.to_owned()),
+            _ => return CliCmd::Error(FX_QA_USAGE.into()),
+        }
+    }
+    if all == slug.is_some() {
+        return CliCmd::Error(FX_QA_USAGE.into());
+    }
+    let (Some(photo_path), Some(out_dir)) = (photo_path, out_dir) else {
+        return CliCmd::Error(FX_QA_USAGE.into());
+    };
+    CliCmd::FxQa(FxQaArgs {
+        slug,
+        all,
+        wgsl_path,
+        std_path,
+        post_path,
+        baselines_dir,
+        photo_path,
+        out_dir,
+        json,
+    })
+}
 
 /// Parsed action for `depth-model status|install|remove`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,6 +574,7 @@ pub enum CliCmd {
         dir: Option<String>,
         json: bool,
     },
+    FxQa(FxQaArgs),
     Resize(String),
     Version,
     Help,
@@ -1199,6 +1263,7 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         "submit-video" => parse_video(args, true),
         "import-video" => parse_video(args, false),
         "shader-qa" => parse_shader_qa(args),
+        "fx-qa" => parse_fx_qa(args),
         "gui" => parse_gui_args(args, 1),
         "--headless-render" => parse_gui_args(args, 0),
         "--version" | "version" | "-v" => CliCmd::Version,

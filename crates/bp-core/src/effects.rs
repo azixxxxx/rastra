@@ -9,11 +9,13 @@
 //! plus composable post-FX modifiers (`CRT`, `Chroma`, `Grain`, `Bloom`, `Glitch`,
 //! `Vignette`, `Split`).
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use naga::back::{hlsl, msl};
 use serde::{Deserialize, Serialize};
 
+use crate::fx_pack;
 use crate::shader::{
     ShaderError, compile_wgsl_to_hlsl_with_map, compile_wgsl_to_msl_with_map,
     validate_shader_entry_points,
@@ -28,9 +30,9 @@ pub const FX_PARAMS_V1_BYTES: usize = 64;
 /// Locked `Frame` uniform byte size (`resolution.xy, time, dt, mouse.xy, speed, pad`).
 pub const FX_FRAME_BYTES: usize = 32;
 
-/// Bit 16 packed into `c3.w` when an animated v2 FX is active so v1 native hosts
-/// (`bp_mac_util.h` / `bp_win_util.h`) also detect animation without breaking bloom/glitch.
-const FX_C3W_ANIMATED_BIT: f32 = 65536.0;
+/// Bit 16 packed into `c3.w` when an animated v2 FX is active so native hosts
+/// (`bp_mac_util.h` / `bp_win_util.h` / `bp_win_fx.c`) detect animation unconditionally.
+pub const FX_C3W_ANIMATED_BIT: f32 = 65536.0;
 
 /// Canonical 16-slot `vec4<f32>` layout schema for `FxParams` (`256 B`).
 pub const FX_PARAMS_SCHEMA: [(&str, usize); 16] = [
@@ -53,7 +55,7 @@ pub const FX_PARAMS_SCHEMA: [(&str, usize); 16] = [
 ];
 
 /// Primary GPU stylization / blur / optics / analog mode codes packed into `FxParams.c0[0]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::manual_non_exhaustive)]
 pub enum FxMode {
@@ -65,6 +67,7 @@ pub enum FxMode {
     BayerDither = 3,
     RetroQuantize = 4,
     BrailleLed = 5,
+    // Code 6 permanently tombstoned -> Halftone for legacy config compatibility.
     BlueNoiseDither = 7,
     PixelArt = 8,
     MatrixRain = 9,
@@ -89,11 +92,83 @@ pub enum FxMode {
     Breeze = 28,
     Particles = 29,
     Twinkle = 30,
+    // v2.3.0 Modular 100-FX Platform (`31..=99`, 69 modular WGSL modes)
+    Lego = 31,
+    Disco = 32,
+    AnimatedAscii = 33,
+    ShapeDots = 34,
+    ShapeCross = 35,
+    ShapeDiagonal = 36,
+    ShapeDiamond = 37,
+    ShapeLines = 38,
+    ShapeMixed = 39,
+    HexMosaic = 40,
+    LedMatrix = 41,
+    CmykDrops = 42,
+    Comic = 43,
+    Crosshatch = 44,
+    Cyanotype = 45,
+    Engraving = 46,
+    Mezzotint = 47,
+    Pointillize = 48,
+    Risograph = 49,
+    Sketch = 50,
+    Stippling = 51,
+    Warhol = 52,
+    Woodblock = 53,
+    Droste = 54,
+    FlowField = 55,
+    Forms = 56,
+    IsoExtrude = 57,
+    Lattice = 58,
+    LowPoly = 59,
+    NeonGrid = 60,
+    Schematic = 61,
+    Specimen = 62,
+    Topography = 63,
+    Truchet = 64,
+    FlutedGlass = 65,
+    GlassOrb = 66,
+    Vitrine = 67,
+    #[serde(rename = "anaglyph_3d", alias = "anaglyph3d")]
+    Anaglyph3d = 68,
+    Dreamdust = 69,
+    EdgeGlow = 70,
+    GradientMap = 71,
+    LightWind = 72,
+    Prism = 73,
+    Warpbloom = 74,
+    Chrome = 75,
+    Crystallize = 76,
+    Emboss = 77,
+    Marble = 78,
+    MoltenMetal = 79,
+    OilPaint = 80,
+    ThinFilm = 81,
+    Watercolor = 82,
+    Waves = 83,
+    Beacon = 84,
+    Datamosh = 85,
+    DigitalDistortion = 86,
+    Forensics = 87,
+    Lofi = 88,
+    PixelSort = 89,
+    Scanline = 90,
+    MotionBlur = 91,
+    Pinch = 92,
+    Polar = 93,
+    Ripple = 94,
+    Shear = 95,
+    Smudge = 96,
+    Spherize = 97,
+    Twirl = 98,
+    #[serde(rename = "zigzag", alias = "zig_zag")]
+    ZigZag = 99,
 }
 
 impl FxMode {
-    /// All 30 primary modes (Clean + 29 active FX including Living-Photo `25..=30`; CMYK tombstoned).
-    pub const ALL: [Self; 30] = [
+    /// All 99 primary modes (`0..=5`, `7..=99`; code `6` tombstoned to `Halftone`).
+    pub const ALL: [Self; 99] = [
         Self::None,
         Self::Ascii,
         Self::Halftone,
@@ -124,14 +199,161 @@ impl FxMode {
         Self::Breeze,
         Self::Particles,
         Self::Twinkle,
+        Self::Lego,
+        Self::Disco,
+        Self::AnimatedAscii,
+        Self::ShapeDots,
+        Self::ShapeCross,
+        Self::ShapeDiagonal,
+        Self::ShapeDiamond,
+        Self::ShapeLines,
+        Self::ShapeMixed,
+        Self::HexMosaic,
+        Self::LedMatrix,
+        Self::CmykDrops,
+        Self::Comic,
+        Self::Crosshatch,
+        Self::Cyanotype,
+        Self::Engraving,
+        Self::Mezzotint,
+        Self::Pointillize,
+        Self::Risograph,
+        Self::Sketch,
+        Self::Stippling,
+        Self::Warhol,
+        Self::Woodblock,
+        Self::Droste,
+        Self::FlowField,
+        Self::Forms,
+        Self::IsoExtrude,
+        Self::Lattice,
+        Self::LowPoly,
+        Self::NeonGrid,
+        Self::Schematic,
+        Self::Specimen,
+        Self::Topography,
+        Self::Truchet,
+        Self::FlutedGlass,
+        Self::GlassOrb,
+        Self::Vitrine,
+        Self::Anaglyph3d,
+        Self::Dreamdust,
+        Self::EdgeGlow,
+        Self::GradientMap,
+        Self::LightWind,
+        Self::Prism,
+        Self::Warpbloom,
+        Self::Chrome,
+        Self::Crystallize,
+        Self::Emboss,
+        Self::Marble,
+        Self::MoltenMetal,
+        Self::OilPaint,
+        Self::ThinFilm,
+        Self::Watercolor,
+        Self::Waves,
+        Self::Beacon,
+        Self::Datamosh,
+        Self::DigitalDistortion,
+        Self::Forensics,
+        Self::Lofi,
+        Self::PixelSort,
+        Self::Scanline,
+        Self::MotionBlur,
+        Self::Pinch,
+        Self::Polar,
+        Self::Ripple,
+        Self::Shear,
+        Self::Smudge,
+        Self::Spherize,
+        Self::Twirl,
+        Self::ZigZag,
+    ];
+
+    /// All 69 modular WGSL modes (`31..=99`).
+    pub const MODULAR_MODES: [Self; 69] = [
+        Self::Lego,
+        Self::Disco,
+        Self::AnimatedAscii,
+        Self::ShapeDots,
+        Self::ShapeCross,
+        Self::ShapeDiagonal,
+        Self::ShapeDiamond,
+        Self::ShapeLines,
+        Self::ShapeMixed,
+        Self::HexMosaic,
+        Self::LedMatrix,
+        Self::CmykDrops,
+        Self::Comic,
+        Self::Crosshatch,
+        Self::Cyanotype,
+        Self::Engraving,
+        Self::Mezzotint,
+        Self::Pointillize,
+        Self::Risograph,
+        Self::Sketch,
+        Self::Stippling,
+        Self::Warhol,
+        Self::Woodblock,
+        Self::Droste,
+        Self::FlowField,
+        Self::Forms,
+        Self::IsoExtrude,
+        Self::Lattice,
+        Self::LowPoly,
+        Self::NeonGrid,
+        Self::Schematic,
+        Self::Specimen,
+        Self::Topography,
+        Self::Truchet,
+        Self::FlutedGlass,
+        Self::GlassOrb,
+        Self::Vitrine,
+        Self::Anaglyph3d,
+        Self::Dreamdust,
+        Self::EdgeGlow,
+        Self::GradientMap,
+        Self::LightWind,
+        Self::Prism,
+        Self::Warpbloom,
+        Self::Chrome,
+        Self::Crystallize,
+        Self::Emboss,
+        Self::Marble,
+        Self::MoltenMetal,
+        Self::OilPaint,
+        Self::ThinFilm,
+        Self::Watercolor,
+        Self::Waves,
+        Self::Beacon,
+        Self::Datamosh,
+        Self::DigitalDistortion,
+        Self::Forensics,
+        Self::Lofi,
+        Self::PixelSort,
+        Self::Scanline,
+        Self::MotionBlur,
+        Self::Pinch,
+        Self::Polar,
+        Self::Ripple,
+        Self::Shear,
+        Self::Smudge,
+        Self::Spherize,
+        Self::Twirl,
+        Self::ZigZag,
     ];
 
     pub const fn code(self) -> i32 {
         self as i32
     }
 
-    /// True if this mode consumes `frame.time` and requires continuous desktop redraws.
-    pub const fn is_animated(self) -> bool {
+    /// True if this mode compiles from an individual modular WGSL file (`shaders/fx/modes/<slug>.wgsl`).
+    pub const fn is_modular(self) -> bool {
+        self.code() >= 31
+    }
+
+    /// True if this mode is naturally animated by default (`frame.time`-driven).
+    pub const fn is_naturally_animated(self) -> bool {
         matches!(
             self,
             Self::MatrixRain
@@ -145,7 +367,40 @@ impl FxMode {
                 | Self::Breeze
                 | Self::Particles
                 | Self::Twinkle
+                | Self::Disco
+                | Self::AnimatedAscii
+                | Self::Droste
+                | Self::FlowField
+                | Self::NeonGrid
+                | Self::Dreamdust
+                | Self::LightWind
+                | Self::Warpbloom
+                | Self::MoltenMetal
+                | Self::ThinFilm
+                | Self::Waves
+                | Self::Beacon
+                | Self::Datamosh
+                | Self::DigitalDistortion
+                | Self::Ripple
         )
+    }
+
+    /// True if this mode consumes `frame.time` by default and requires continuous desktop redraws.
+    pub const fn is_animated(self) -> bool {
+        self.is_naturally_animated()
+    }
+
+    /// Default Smart Motion intensity (`0.65` for naturally animated modes, `0.0` for static modes).
+    pub const fn default_motion(self) -> f32 {
+        if self.is_naturally_animated() {
+            0.65
+        } else {
+            0.0
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        self.as_str()
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -180,6 +435,75 @@ impl FxMode {
             Self::Breeze => "breeze",
             Self::Particles => "particles",
             Self::Twinkle => "twinkle",
+            Self::Lego => "lego",
+            Self::Disco => "disco",
+            Self::AnimatedAscii => "animated_ascii",
+            Self::ShapeDots => "shape_dots",
+            Self::ShapeCross => "shape_cross",
+            Self::ShapeDiagonal => "shape_diagonal",
+            Self::ShapeDiamond => "shape_diamond",
+            Self::ShapeLines => "shape_lines",
+            Self::ShapeMixed => "shape_mixed",
+            Self::HexMosaic => "hex_mosaic",
+            Self::LedMatrix => "led_matrix",
+            Self::CmykDrops => "cmyk_drops",
+            Self::Comic => "comic",
+            Self::Crosshatch => "crosshatch",
+            Self::Cyanotype => "cyanotype",
+            Self::Engraving => "engraving",
+            Self::Mezzotint => "mezzotint",
+            Self::Pointillize => "pointillize",
+            Self::Risograph => "risograph",
+            Self::Sketch => "sketch",
+            Self::Stippling => "stippling",
+            Self::Warhol => "warhol",
+            Self::Woodblock => "woodblock",
+            Self::Droste => "droste",
+            Self::FlowField => "flow_field",
+            Self::Forms => "forms",
+            Self::IsoExtrude => "iso_extrude",
+            Self::Lattice => "lattice",
+            Self::LowPoly => "low_poly",
+            Self::NeonGrid => "neon_grid",
+            Self::Schematic => "schematic",
+            Self::Specimen => "specimen",
+            Self::Topography => "topography",
+            Self::Truchet => "truchet",
+            Self::FlutedGlass => "fluted_glass",
+            Self::GlassOrb => "glass_orb",
+            Self::Vitrine => "vitrine",
+            Self::Anaglyph3d => "anaglyph_3d",
+            Self::Dreamdust => "dreamdust",
+            Self::EdgeGlow => "edge_glow",
+            Self::GradientMap => "gradient_map",
+            Self::LightWind => "light_wind",
+            Self::Prism => "prism",
+            Self::Warpbloom => "warpbloom",
+            Self::Chrome => "chrome",
+            Self::Crystallize => "crystallize",
+            Self::Emboss => "emboss",
+            Self::Marble => "marble",
+            Self::MoltenMetal => "molten_metal",
+            Self::OilPaint => "oil_paint",
+            Self::ThinFilm => "thin_film",
+            Self::Watercolor => "watercolor",
+            Self::Waves => "waves",
+            Self::Beacon => "beacon",
+            Self::Datamosh => "datamosh",
+            Self::DigitalDistortion => "digital_distortion",
+            Self::Forensics => "forensics",
+            Self::Lofi => "lofi",
+            Self::PixelSort => "pixel_sort",
+            Self::Scanline => "scanline",
+            Self::MotionBlur => "motion_blur",
+            Self::Pinch => "pinch",
+            Self::Polar => "polar",
+            Self::Ripple => "ripple",
+            Self::Shear => "shear",
+            Self::Smudge => "smudge",
+            Self::Spherize => "spherize",
+            Self::Twirl => "twirl",
+            Self::ZigZag => "zigzag",
         }
     }
 
@@ -194,44 +518,121 @@ impl FxMode {
             .unwrap_or(Self::None)
     }
 
-    pub fn from_label(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ascii" | "ascii_matrix" => Self::Ascii,
+    pub fn from_name(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "none" | "clean" => Some(Self::None),
+            "ascii" | "ascii_matrix" => Some(Self::Ascii),
             "halftone" | "half_tone" | "cmyk" | "halftone_cmyk" | "halftonecmyk"
-            | "cmyk_halftone" => Self::Halftone,
-            "bayer" | "bayerdither" | "bayer_dither" | "dither" => Self::BayerDither,
-            "retro" | "retroquantize" | "retro_quantize" | "quantize" => Self::RetroQuantize,
-            "braille" | "braille_led" | "led" => Self::BrailleLed,
+            | "cmyk_halftone" => Some(Self::Halftone),
+            "bayer" | "bayerdither" | "bayer_dither" | "dither" => Some(Self::BayerDither),
+            "retro" | "retroquantize" | "retro_quantize" | "quantize" => Some(Self::RetroQuantize),
+            "braille" | "braille_led" | "led" => Some(Self::BrailleLed),
             "blue_noise" | "bluenoise" | "blue_noise_dither" | "bluenoisedither" => {
-                Self::BlueNoiseDither
+                Some(Self::BlueNoiseDither)
             }
-            "pixel" | "pixel_art" | "pixelart" | "mosaic" | "pixel_mosaic" => Self::PixelArt,
-            "matrix" | "matrix_rain" | "matrixrain" => Self::MatrixRain,
-            "duotone" => Self::Duotone,
-            "posterize" | "poster" => Self::Posterize,
-            "ink" | "sobel" | "ink_sobel" | "inksobel" => Self::InkSobel,
-            "thermal" | "flir" | "heatmap" => Self::Thermal,
-            "blur" | "gauss" | "gaussian" | "gaussian_blur" => Self::GaussianBlur,
-            "frost" | "frosted" | "frosted_glass" => Self::FrostedGlass,
-            "tilt" | "tilt_shift" | "tiltshift" => Self::TiltShift,
-            "radial" | "radial_blur" | "zoom_blur" => Self::RadialBlur,
-            "bloom" => Self::Bloom,
-            "halation" => Self::Halation,
-            "orton" | "orton_glow" => Self::OrtonGlow,
-            "liquid" | "liquid_refraction" | "refract" => Self::LiquidRefraction,
-            "kaleido" | "kaleidoscope" => Self::Kaleidoscope,
-            "vhs" | "vhs_tracking" => Self::Vhs,
-            "glitch" | "digital_glitch" => Self::Glitch,
+            "pixel" | "pixel_art" | "pixelart" | "mosaic" | "pixel_mosaic" => Some(Self::PixelArt),
+            "matrix" | "matrix_rain" | "matrixrain" => Some(Self::MatrixRain),
+            "duotone" => Some(Self::Duotone),
+            "posterize" | "poster" => Some(Self::Posterize),
+            "ink" | "sobel" | "ink_sobel" | "inksobel" => Some(Self::InkSobel),
+            "thermal" | "flir" | "heatmap" => Some(Self::Thermal),
+            "blur" | "gauss" | "gaussian" | "gaussian_blur" => Some(Self::GaussianBlur),
+            "frost" | "frosted" | "frosted_glass" => Some(Self::FrostedGlass),
+            "tilt" | "tilt_shift" | "tiltshift" => Some(Self::TiltShift),
+            "radial" | "radial_blur" | "zoom_blur" => Some(Self::RadialBlur),
+            "bloom" => Some(Self::Bloom),
+            "halation" => Some(Self::Halation),
+            "orton" | "orton_glow" => Some(Self::OrtonGlow),
+            "liquid" | "liquid_refraction" | "refract" => Some(Self::LiquidRefraction),
+            "kaleido" | "kaleidoscope" => Some(Self::Kaleidoscope),
+            "vhs" | "vhs_tracking" => Some(Self::Vhs),
+            "glitch" | "digital_glitch" => Some(Self::Glitch),
             "living" | "living_scene" | "livingscene" | "live" | "living_photo" => {
-                Self::LivingScene
+                Some(Self::LivingScene)
             }
-            "water" | "water_flow" | "waterflow" | "ripples" => Self::WaterFlow,
-            "sunbeams" | "sun_beams" | "godrays" | "god_rays" | "rays" => Self::Sunbeams,
-            "breeze" | "wind" | "sway" | "foliage_breeze" => Self::Breeze,
-            "particles" | "bokeh" | "embers" | "snow" | "fireflies" | "weather" => Self::Particles,
-            "twinkle" | "stars" | "sparkle" | "scintillation" | "lights" => Self::Twinkle,
-            _ => Self::None,
+            "water" | "water_flow" | "waterflow" | "ripples" => Some(Self::WaterFlow),
+            "sunbeams" | "sun_beams" | "godrays" | "god_rays" | "rays" => Some(Self::Sunbeams),
+            "breeze" | "wind" | "sway" | "foliage_breeze" => Some(Self::Breeze),
+            "particles" | "bokeh" | "embers" | "snow" | "fireflies" | "weather" => {
+                Some(Self::Particles)
+            }
+            "twinkle" | "stars" | "sparkle" | "scintillation" | "lights" => Some(Self::Twinkle),
+            "lego" => Some(Self::Lego),
+            "disco" => Some(Self::Disco),
+            "animated_ascii" | "anim_ascii" => Some(Self::AnimatedAscii),
+            "shape_dots" | "dots" => Some(Self::ShapeDots),
+            "shape_cross" | "cross" => Some(Self::ShapeCross),
+            "shape_diagonal" | "diagonal" => Some(Self::ShapeDiagonal),
+            "shape_diamond" | "diamond" => Some(Self::ShapeDiamond),
+            "shape_lines" | "lines" => Some(Self::ShapeLines),
+            "shape_mixed" | "mixed" => Some(Self::ShapeMixed),
+            "hex_mosaic" | "hex" => Some(Self::HexMosaic),
+            "led_matrix" => Some(Self::LedMatrix),
+            "cmyk_drops" => Some(Self::CmykDrops),
+            "comic" => Some(Self::Comic),
+            "crosshatch" | "cross_hatch" => Some(Self::Crosshatch),
+            "cyanotype" => Some(Self::Cyanotype),
+            "engraving" | "engrave" => Some(Self::Engraving),
+            "mezzotint" => Some(Self::Mezzotint),
+            "pointillize" | "pointillism" => Some(Self::Pointillize),
+            "risograph" | "riso" => Some(Self::Risograph),
+            "sketch" => Some(Self::Sketch),
+            "stippling" | "stipple" => Some(Self::Stippling),
+            "warhol" => Some(Self::Warhol),
+            "woodblock" | "woodcut" => Some(Self::Woodblock),
+            "droste" => Some(Self::Droste),
+            "flow_field" | "flowfield" => Some(Self::FlowField),
+            "forms" => Some(Self::Forms),
+            "iso_extrude" | "isometric" => Some(Self::IsoExtrude),
+            "lattice" => Some(Self::Lattice),
+            "low_poly" | "lowpoly" => Some(Self::LowPoly),
+            "neon_grid" | "neongrid" => Some(Self::NeonGrid),
+            "schematic" | "blueprint" => Some(Self::Schematic),
+            "specimen" => Some(Self::Specimen),
+            "topography" | "topo" => Some(Self::Topography),
+            "truchet" => Some(Self::Truchet),
+            "fluted_glass" | "fluted" => Some(Self::FlutedGlass),
+            "glass_orb" | "orb" => Some(Self::GlassOrb),
+            "vitrine" => Some(Self::Vitrine),
+            "anaglyph_3d" | "anaglyph3d" | "anaglyph" => Some(Self::Anaglyph3d),
+            "dreamdust" | "dream_dust" => Some(Self::Dreamdust),
+            "edge_glow" | "edgeglow" => Some(Self::EdgeGlow),
+            "gradient_map" | "gradientmap" => Some(Self::GradientMap),
+            "light_wind" | "lightwind" => Some(Self::LightWind),
+            "prism" => Some(Self::Prism),
+            "warpbloom" | "warp_bloom" => Some(Self::Warpbloom),
+            "chrome" => Some(Self::Chrome),
+            "crystallize" | "crystal" => Some(Self::Crystallize),
+            "emboss" => Some(Self::Emboss),
+            "marble" => Some(Self::Marble),
+            "molten_metal" | "molten" => Some(Self::MoltenMetal),
+            "oil_paint" | "oilpaint" | "oil" | "kuwahara" => Some(Self::OilPaint),
+            "thin_film" | "thinfilm" => Some(Self::ThinFilm),
+            "watercolor" | "water_color" => Some(Self::Watercolor),
+            "waves" => Some(Self::Waves),
+            "beacon" => Some(Self::Beacon),
+            "datamosh" | "data_mosh" => Some(Self::Datamosh),
+            "digital_distortion" | "digital_distort" => Some(Self::DigitalDistortion),
+            "forensics" => Some(Self::Forensics),
+            "lofi" | "lo_fi" => Some(Self::Lofi),
+            "pixel_sort" | "pixelsort" => Some(Self::PixelSort),
+            "scanline" | "scanlines" => Some(Self::Scanline),
+            "motion_blur" | "motionblur" => Some(Self::MotionBlur),
+            "pinch" => Some(Self::Pinch),
+            "polar" => Some(Self::Polar),
+            "ripple" => Some(Self::Ripple),
+            "shear" => Some(Self::Shear),
+            "smudge" => Some(Self::Smudge),
+            "spherize" | "sphere" => Some(Self::Spherize),
+            "twirl" | "swirl" => Some(Self::Twirl),
+            "zigzag" | "zig_zag" => Some(Self::ZigZag),
+            _ => None,
         }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        Self::from_name(s).unwrap_or(Self::None)
     }
 }
 
@@ -420,6 +821,11 @@ pub struct FxConfigV2 {
     pub living_focus_plane: f32,
     /// `0.0` = Tier 1 pure WGSL pseudo-depth; `1.0` = Tier 2 AI R8 depth map at `binding(4)`.
     pub depth_mode: f32,
+    // Universal Smart Motion & contextual per-effect normalized sliders (`c14.z/w`, `c15.x/y` for mode >= 31)
+    pub motion: f32,
+    pub param_a: f32,
+    pub param_b: f32,
+    pub param_c: f32,
 }
 
 impl Default for FxConfigV2 {
@@ -461,6 +867,10 @@ impl Default for FxConfigV2 {
             living_depth_strength: 0.0,
             living_focus_plane: 0.5,
             depth_mode: 0.0,
+            motion: 0.0,
+            param_a: 0.5,
+            param_b: 0.5,
+            param_c: 0.5,
         }
     }
 }
@@ -470,6 +880,7 @@ impl From<&FxConfig> for FxConfigV2 {
         Self {
             base: *cfg,
             matrix_rain: cfg.mode == FxMode::MatrixRain,
+            motion: cfg.mode.default_motion(),
             ..Self::default()
         }
     }
@@ -600,8 +1011,20 @@ pub fn is_animated(cfg: &FxConfig) -> bool {
 }
 
 /// Extended animated predicate for [`FxConfigV2`].
+///
+/// For modular modes (`mode >= 31`), animation is governed by `cfg.motion > 0.001` (plus active
+/// animated post-FX like `grain` or `glitch`), so setting `motion = 0.0` guarantees `0.00%`
+/// static desktop mode even on naturally animated modular effects.
 pub fn is_animated_v2(cfg: &FxConfigV2) -> bool {
-    is_animated(&cfg.base)
+    let motion_on = clamp_nan_lo(cfg.motion, 0.0, 1.0) > 0.001;
+    let mode_anim = if cfg.base.mode.is_modular() {
+        motion_on
+    } else {
+        cfg.base.mode.is_animated() || motion_on
+    };
+    mode_anim
+        || clamp_nan_lo(cfg.base.grain, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.base.glitch, 0.0, 1.0) > 0.0001
         || cfg.matrix_rain
         || clamp_nan_lo(cfg.liquid_amp, 0.0, 1.0) > 0.0001
         || clamp_nan_lo(cfg.vhs_amount, 0.0, 1.0) > 0.0001
@@ -611,6 +1034,12 @@ pub fn is_animated_v2(cfg: &FxConfigV2) -> bool {
         || clamp_nan_lo(cfg.living_breeze, 0.0, 1.0) > 0.0001
         || clamp_nan_lo(cfg.living_particles, 0.0, 1.0) > 0.0001
         || clamp_nan_lo(cfg.living_twinkle, 0.0, 1.0) > 0.0001
+}
+
+/// Alias for [`is_animated_v2`] matching v2.3.0 naming.
+#[inline]
+pub fn fx_v2_is_animated(cfg: &FxConfigV2) -> bool {
+    is_animated_v2(cfg)
 }
 
 /// True when any effect stage modifies the image.
@@ -677,7 +1106,7 @@ impl FxParams {
         let bloom = clamp_nan_lo(cfg.bloom, 0.0, 1.0);
         let glitch = clamp_nan_lo(cfg.glitch, 0.0, 1.0);
         let bg_base = pack_bloom_glitch(bloom, glitch);
-        let anim_bit = if is_animated_v2(v2) && bg_base < 256.0 && grain <= 0.0001 {
+        let anim_bit = if is_animated_v2(v2) {
             FX_C3W_ANIMATED_BIT
         } else {
             0.0
@@ -688,6 +1117,11 @@ impl FxParams {
         } else {
             cfg.mode
         };
+        let motion = clamp_nan_lo(v2.motion, 0.0, 1.0);
+        let param_a = clamp_nan_def(v2.param_a, 0.5, 0.0, 1.0);
+        let param_b = clamp_nan_def(v2.param_b, 0.5, 0.0, 1.0);
+        let param_c = clamp_nan_def(v2.param_c, 0.5, 0.0, 1.0);
+        let is_mod = eff_mode.is_modular();
 
         Self {
             c0: [eff_mode.code() as f32, density, scale, bayer as f32],
@@ -738,7 +1172,7 @@ impl FxParams {
                 clamp_nan_def(v2.duotone_light[0], 0.95, 0.0, 1.0),
                 clamp_nan_def(v2.duotone_light[1], 0.64, 0.0, 1.0),
                 clamp_nan_def(v2.duotone_light[2], 0.34, 0.0, 1.0),
-                0.0,
+                motion,
             ],
             c11: [
                 clamp_nan_def(v2.matrix_color[0], 0.0, 0.0, 1.0),
@@ -761,12 +1195,28 @@ impl FxParams {
             c14: [
                 clamp_nan_lo(v2.living_particles, 0.0, 1.0),
                 clamp_nan_lo(v2.living_twinkle, 0.0, 1.0),
-                clamp_nan_lo(v2.living_horizon, 0.0, 1.0),
-                clamp_nan_lo(v2.living_particle_kind, 0.0, 4.0),
+                if is_mod {
+                    motion
+                } else {
+                    clamp_nan_lo(v2.living_horizon, 0.0, 1.0)
+                },
+                if is_mod {
+                    param_a
+                } else {
+                    clamp_nan_lo(v2.living_particle_kind, 0.0, 4.0)
+                },
             ],
             c15: [
-                clamp_nan_lo(v2.living_light_sweep, 0.0, 1.0),
-                clamp_nan_lo(v2.living_depth_strength, 0.0, 1.0),
+                if is_mod {
+                    param_b
+                } else {
+                    clamp_nan_lo(v2.living_light_sweep, 0.0, 1.0)
+                },
+                if is_mod {
+                    param_c
+                } else {
+                    clamp_nan_lo(v2.living_depth_strength, 0.0, 1.0)
+                },
                 clamp_nan_def(v2.living_focus_plane, 0.5, 0.0, 1.0),
                 clamp_nan_lo(v2.depth_mode, 0.0, 1.0),
             ],
@@ -2358,6 +2808,169 @@ pub fn generate_fx_shader_for_os_with_depth(is_windows: bool) -> String {
     }
 }
 
+/// Compile any standalone modular FX WGSL source (`fx_std + mode + fx_post`) via `naga` to MSL 2.4.
+pub fn compile_modular_fx_msl(wgsl: &str) -> Result<String, ShaderError> {
+    let resources = [
+        (
+            0,
+            0,
+            msl::BindTarget {
+                buffer: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            1,
+            msl::BindTarget {
+                buffer: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            2,
+            msl::BindTarget {
+                texture: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            3,
+            msl::BindTarget {
+                sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            4,
+            msl::BindTarget {
+                texture: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
+    ];
+    compile_wgsl_to_msl_with_map(wgsl, &["fx_vs", "fx_fs"], &resources)
+}
+
+/// Compile any standalone modular FX WGSL source (`fx_std + mode + fx_post`) via `naga` to HLSL SM 5.0.
+pub fn compile_modular_fx_hlsl(wgsl: &str) -> Result<String, ShaderError> {
+    let bindings = [
+        (
+            0,
+            0,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            1,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            2,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            3,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            4,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
+    ];
+    compile_wgsl_to_hlsl_with_map(wgsl, &bindings, false)
+}
+
+/// Return WGSL source for `mode`: modular (`fx_std + modes/<slug> + fx_post`) for `mode >= 31`,
+/// or the legacy canonical FX post-pass for `mode <= 30`.
+pub fn generate_fx_wgsl_for_mode(mode: FxMode) -> String {
+    if mode.is_modular() {
+        fx_pack::assemble_modular_fx_wgsl(mode.slug())
+            .unwrap_or_else(|| panic!("missing modular FX WGSL for {}", mode.slug()))
+    } else {
+        generate_fx_wgsl()
+    }
+}
+
+static CACHED_MODULAR_MSL: OnceLock<Mutex<HashMap<FxMode, String>>> = OnceLock::new();
+static CACHED_MODULAR_HLSL: OnceLock<Mutex<HashMap<FxMode, String>>> = OnceLock::new();
+
+/// Generate (cached per-mode) Metal Shading Language 2.4 source for `mode`.
+pub fn generate_fx_msl_for_mode(mode: FxMode) -> String {
+    if !mode.is_modular() {
+        return generate_fx_msl();
+    }
+    let cache = CACHED_MODULAR_MSL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&mode) {
+        return hit.clone();
+    }
+    let wgsl = generate_fx_wgsl_for_mode(mode);
+    let msl = compile_modular_fx_msl(&wgsl)
+        .unwrap_or_else(|e| panic!("modular FX WGSL for {} failed MSL compile: {e}", mode.slug()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(mode, msl.clone());
+    msl
+}
+
+/// Generate (cached per-mode) D3D11 HLSL SM 5.0 source for `mode`.
+pub fn generate_fx_hlsl_for_mode(mode: FxMode) -> String {
+    if !mode.is_modular() {
+        return generate_fx_hlsl();
+    }
+    let cache = CACHED_MODULAR_HLSL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&mode) {
+        return hit.clone();
+    }
+    let wgsl = generate_fx_wgsl_for_mode(mode);
+    let hlsl = compile_modular_fx_hlsl(&wgsl).unwrap_or_else(|e| {
+        panic!("modular FX WGSL for {} failed HLSL compile: {e}", mode.slug())
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(mode, hlsl.clone());
+    hlsl
+}
+
+/// Generate the FX post-pass shader for `mode`, target OS, and depth tier.
+pub fn generate_fx_shader_for_mode(mode: FxMode, is_windows: bool, with_depth: bool) -> String {
+    if mode.is_modular() {
+        if is_windows {
+            generate_fx_hlsl_for_mode(mode)
+        } else {
+            generate_fx_msl_for_mode(mode)
+        }
+    } else if with_depth {
+        generate_fx_shader_for_os_with_depth(is_windows)
+    } else {
+        generate_fx_shader_for_os(is_windows)
+    }
+}
+
 /// Compatibility binding-slot verifier kept solely for existing gallery QA tests.
 /// All production FX execution uses the universal two-pass `generate_fx_wgsl` pipeline.
 pub fn compile_fused_shader_fx(source_wgsl: &str) -> Result<(String, String), ShaderError> {
@@ -2484,15 +3097,17 @@ mod tests {
 
     #[test]
     fn fx_modes_and_palettes_roundtrip_all_variants() {
-        assert_eq!(FxMode::ALL.len(), 30);
+        assert_eq!(FxMode::ALL.len(), 99);
+        assert_eq!(FxMode::MODULAR_MODES.len(), 69);
         assert_eq!(
             FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(),
-            29
+            98
         );
         assert_eq!(FxPalette::ALL.len(), 7);
         for m in FxMode::ALL {
             assert_eq!(FxMode::from_code(m.code()), m);
             assert_eq!(FxMode::from_label(m.as_str()), m);
+            assert_eq!(FxMode::from_name(m.slug()), Some(m));
         }
         // Tombstoned CMYK routes cleanly to Halftone across code, label, and JSON.
         assert_eq!(FxMode::from_code(6), FxMode::Halftone);

@@ -22,7 +22,7 @@
 #include "bp_ui_d3d11_preview.h"
 
 #define BP_D3D_PV_SHADER_CAP 8u
-#define BP_D3D_PV_FX_CAP 4u
+#define BP_D3D_PV_FX_CAP 32u
 #define BP_D3D_PV_FX_V1 64u
 #define BP_D3D_PV_FX_V2 256u
 typedef struct { float res[2], time, dt, mouse[2], speed, pad; } BpD3dPvFrame;

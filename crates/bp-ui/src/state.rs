@@ -37,22 +37,33 @@ pub fn is_error_status(msg: &str) -> bool {
         || up.contains("TIMEOUT")
 }
 
-/// Studio FX category tabs (`STYLE | LIVE | BLUR | OPTICS | ANALOG`, `ADR-0010 D3/D4`, `ADR-0011`).
+/// Studio FX 5x2 Bauhaus category matrix (`GRID|PRINT|GEO|GLASS|LIGHT` / `PAINT|GLITCH|WARP|LIVE|ALL`, v2.3.0).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FxCategory {
-    Style,
-    Live,
-    Blur,
-    Optics,
-    Analog,
+    Grid = 0,
+    Print = 1,
+    Geo = 2,
+    Glass = 3,
+    Light = 4,
+    Paint = 5,
+    Glitch = 6,
+    Warp = 7,
+    Live = 8,
+    All = 9,
 }
 
-pub const ALL_FX_CATEGORIES: [FxCategory; 5] = [
-    FxCategory::Style,
+pub const ALL_FX_CATEGORIES: [FxCategory; 10] = [
+    FxCategory::Grid,
+    FxCategory::Print,
+    FxCategory::Geo,
+    FxCategory::Glass,
+    FxCategory::Light,
+    FxCategory::Paint,
+    FxCategory::Glitch,
+    FxCategory::Warp,
     FxCategory::Live,
-    FxCategory::Blur,
-    FxCategory::Optics,
-    FxCategory::Analog,
+    FxCategory::All,
 ];
 
 impl FxCategory {
@@ -62,50 +73,129 @@ impl FxCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Style => "STYLE",
+            Self::Grid => "GRID",
+            Self::Print => "PRINT",
+            Self::Geo => "GEO",
+            Self::Glass => "GLASS",
+            Self::Light => "LIGHT",
+            Self::Paint => "PAINT",
+            Self::Glitch => "GLITCH",
+            Self::Warp => "WARP",
             Self::Live => "LIVE",
-            Self::Blur => "BLUR",
-            Self::Optics => "OPTICS",
-            Self::Analog => "ANALOG",
+            Self::All => "ALL",
         }
     }
 }
 
-/// Complete catalog of 27 Studio & Desktop effects (`ADR-0010 D4`, `ADR-0011`; CMYK removed).
+/// Complete catalog of 97 Studio & Desktop effects (+ 6 `LiveFxId` = 103 total, v2.3.0).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioFxId {
-    // STYLE (12)
-    Clean,
-    Ascii,
-    MatrixRain,
-    Halftone,
-    BayerDither,
-    BlueNoiseDither,
-    Quantize,
-    Mosaic,
-    Duotone,
-    Posterize,
-    InkSobel,
-    Thermal,
-    // BLUR (4)
-    GaussianBlur,
-    FrostedGlass,
-    TiltShift,
-    RadialBlur,
-    // OPTICS (5)
-    Bloom,
-    Halation,
-    Orton,
-    Liquid,
-    Kaleidoscope,
-    // ANALOG (6)
-    Crt,
-    Vhs,
-    Glitch,
-    Chroma,
-    Grain,
-    Split,
+    // GRID (16)
+    Clean = 0,
+    Ascii = 1,
+    MatrixRain = 2,
+    Braille = 3,
+    Mosaic = 4,
+    Lego = 5,
+    Disco = 6,
+    AnimatedAscii = 7,
+    ShapeDots = 8,
+    ShapeCross = 9,
+    ShapeDiagonal = 10,
+    ShapeDiamond = 11,
+    ShapeLines = 12,
+    ShapeMixed = 13,
+    HexMosaic = 14,
+    LedMatrix = 15,
+    // PRINT (16)
+    Halftone = 16,
+    BayerDither = 17,
+    BlueNoiseDither = 18,
+    Quantize = 19,
+    CmykDrops = 20,
+    Comic = 21,
+    Crosshatch = 22,
+    Cyanotype = 23,
+    Engraving = 24,
+    Mezzotint = 25,
+    Pointillize = 26,
+    Risograph = 27,
+    Sketch = 28,
+    Stippling = 29,
+    Warhol = 30,
+    Woodblock = 31,
+    // GEO (12)
+    Kaleidoscope = 32,
+    Droste = 33,
+    FlowField = 34,
+    Forms = 35,
+    IsoExtrude = 36,
+    Lattice = 37,
+    LowPoly = 38,
+    NeonGrid = 39,
+    Schematic = 40,
+    Specimen = 41,
+    Topography = 42,
+    Truchet = 43,
+    // GLASS (8)
+    GaussianBlur = 44,
+    FrostedGlass = 45,
+    TiltShift = 46,
+    RadialBlur = 47,
+    FlutedGlass = 48,
+    GlassOrb = 49,
+    Vitrine = 50,
+    MotionBlur = 51,
+    // LIGHT (13)
+    Bloom = 52,
+    Halation = 53,
+    Orton = 54,
+    Duotone = 55,
+    Posterize = 56,
+    Thermal = 57,
+    Anaglyph3d = 58,
+    Dreamdust = 59,
+    EdgeGlow = 60,
+    GradientMap = 61,
+    LightWind = 62,
+    Prism = 63,
+    Warpbloom = 64,
+    // PAINT (10)
+    InkSobel = 65,
+    Chrome = 66,
+    Crystallize = 67,
+    Emboss = 68,
+    Marble = 69,
+    MoltenMetal = 70,
+    OilPaint = 71,
+    ThinFilm = 72,
+    Watercolor = 73,
+    Waves = 74,
+    // GLITCH (13)
+    Crt = 75,
+    Vhs = 76,
+    Glitch = 77,
+    Chroma = 78,
+    Grain = 79,
+    Split = 80,
+    Beacon = 81,
+    Datamosh = 82,
+    DigitalDistortion = 83,
+    Forensics = 84,
+    Lofi = 85,
+    PixelSort = 86,
+    Scanline = 87,
+    // WARP (9)
+    Liquid = 88,
+    Pinch = 89,
+    Polar = 90,
+    Ripple = 91,
+    Shear = 92,
+    Smudge = 93,
+    Spherize = 94,
+    Twirl = 95,
+    ZigZag = 96,
 }
 
 /// Descriptor for one effect entry inside [`ALL_STUDIO_FX`].
@@ -117,54 +207,180 @@ pub struct StudioFxDesc {
     pub category: FxCategory,
     pub animated: bool,
     pub legacy_mode: Option<FxMode>,
+    /// Matching `bp_core::effects::FxMode` numeric code (`None` for post-FX toggles CRT/CHROMA/GRAIN/SPLIT).
+    pub core_mode_code: Option<u8>,
+    pub default_motion: f32,
+    pub param_labels: [&'static str; 3],
 }
 
-pub const ALL_STUDIO_FX: [StudioFxDesc; 27] = [
-    // STYLE (12; CmykHalftone removed per ADR-0011)
-    StudioFxDesc { id: StudioFxId::Clean, label: "CLEAN", short_label: "CLEAN", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Clean) },
-    StudioFxDesc { id: StudioFxId::Ascii, label: "ASCII MATRIX", short_label: "ASCII", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Ascii) },
-    StudioFxDesc { id: StudioFxId::MatrixRain, label: "MATRIX RAIN", short_label: "MATRIX", category: FxCategory::Style, animated: true, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Halftone, label: "HALFTONE", short_label: "HALFTONE", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Halftone) },
-    StudioFxDesc { id: StudioFxId::BayerDither, label: "BAYER DITHER", short_label: "DITHER", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Dither) },
-    StudioFxDesc { id: StudioFxId::BlueNoiseDither, label: "BLUE-NOISE", short_label: "B-NOISE", category: FxCategory::Style, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Quantize, label: "RETRO QUANTIZE", short_label: "QUANT", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Quantize) },
-    StudioFxDesc { id: StudioFxId::Mosaic, label: "PIXEL MOSAIC", short_label: "MOSAIC", category: FxCategory::Style, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Duotone, label: "DUOTONE", short_label: "DUOTONE", category: FxCategory::Style, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Posterize, label: "POSTERIZE", short_label: "POSTER", category: FxCategory::Style, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::InkSobel, label: "INK / SOBEL", short_label: "INK", category: FxCategory::Style, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Thermal, label: "THERMAL", short_label: "THERMAL", category: FxCategory::Style, animated: false, legacy_mode: None },
-    // BLUR
-    StudioFxDesc { id: StudioFxId::GaussianBlur, label: "GAUSSIAN BLUR", short_label: "GAUSS", category: FxCategory::Blur, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::FrostedGlass, label: "FROSTED GLASS", short_label: "FROST", category: FxCategory::Blur, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::TiltShift, label: "TILT-SHIFT", short_label: "TILT", category: FxCategory::Blur, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::RadialBlur, label: "RADIAL BLUR", short_label: "RADIAL", category: FxCategory::Blur, animated: false, legacy_mode: None },
-    // OPTICS
-    StudioFxDesc { id: StudioFxId::Bloom, label: "BLOOM", short_label: "BLOOM", category: FxCategory::Optics, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Halation, label: "HALATION", short_label: "HALAT", category: FxCategory::Optics, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Orton, label: "ORTON GLOW", short_label: "ORTON", category: FxCategory::Optics, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Liquid, label: "LIQUID REFRACT", short_label: "LIQUID", category: FxCategory::Optics, animated: true, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Kaleidoscope, label: "KALEIDOSCOPE", short_label: "KALEIDO", category: FxCategory::Optics, animated: true, legacy_mode: None },
-    // ANALOG
-    StudioFxDesc { id: StudioFxId::Crt, label: "CRT SCAN", short_label: "CRT", category: FxCategory::Analog, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Vhs, label: "VHS TRACKING", short_label: "VHS", category: FxCategory::Analog, animated: true, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Glitch, label: "DIGITAL GLITCH", short_label: "GLITCH", category: FxCategory::Analog, animated: true, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Chroma, label: "CHROMA SPLIT", short_label: "CHROMA", category: FxCategory::Analog, animated: false, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Grain, label: "FILM GRAIN", short_label: "GRAIN", category: FxCategory::Analog, animated: true, legacy_mode: None },
-    StudioFxDesc { id: StudioFxId::Split, label: "A/B SPLIT WIPE", short_label: "SPLIT", category: FxCategory::Analog, animated: false, legacy_mode: None },
+#[allow(clippy::too_many_arguments)]
+const fn fx_desc(
+    id: StudioFxId,
+    label: &'static str,
+    short_label: &'static str,
+    category: FxCategory,
+    animated: bool,
+    legacy_mode: Option<FxMode>,
+    core_mode_code: Option<u8>,
+    param_labels: [&'static str; 3],
+) -> StudioFxDesc {
+    StudioFxDesc {
+        id,
+        label,
+        short_label,
+        category,
+        animated,
+        legacy_mode,
+        core_mode_code,
+        default_motion: if animated { 0.65 } else { 0.0 },
+        param_labels,
+    }
+}
+
+pub const ALL_STUDIO_FX: [StudioFxDesc; 97] = [
+    // GRID (16)
+    fx_desc(StudioFxId::Clean, "CLEAN", "CLEAN", FxCategory::Grid, false, Some(FxMode::Clean), Some(0), ["SCALE", "DENSITY", "MIX"]),
+    fx_desc(StudioFxId::Ascii, "ASCII MATRIX", "ASCII", FxCategory::Grid, false, Some(FxMode::Ascii), Some(1), ["SCALE", "DENSITY", "MIX"]),
+    fx_desc(StudioFxId::MatrixRain, "MATRIX RAIN", "MATRIX", FxCategory::Grid, true, None, Some(9), ["SCALE", "DENSITY", "GLOW"]),
+    fx_desc(StudioFxId::Braille, "BRAILLE LED", "BRAILLE", FxCategory::Grid, false, None, Some(5), ["SCALE", "DENSITY", "MIX"]),
+    fx_desc(StudioFxId::Mosaic, "PIXEL MOSAIC", "MOSAIC", FxCategory::Grid, false, None, Some(8), ["CELL", "LEVELS", "MIX"]),
+    fx_desc(StudioFxId::Lego, "LEGO BRICKS", "LEGO", FxCategory::Grid, false, None, Some(31), ["STUD", "BEVEL", "SHINE"]),
+    fx_desc(StudioFxId::Disco, "DISCO TILES", "DISCO", FxCategory::Grid, true, None, Some(32), ["GLINT", "SHIFT", "CELL"]),
+    fx_desc(StudioFxId::AnimatedAscii, "ANIM ASCII", "ANIM ASC", FxCategory::Grid, true, None, Some(33), ["WAVE", "GLOW", "CELL"]),
+    fx_desc(StudioFxId::ShapeDots, "SHAPE DOTS", "DOTS", FxCategory::Grid, false, None, Some(34), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::ShapeCross, "SHAPE CROSS", "CROSS", FxCategory::Grid, false, None, Some(35), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::ShapeDiagonal, "DIAGONAL", "DIAGONAL", FxCategory::Grid, false, None, Some(36), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::ShapeDiamond, "DIAMOND", "DIAMOND", FxCategory::Grid, false, None, Some(37), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::ShapeLines, "SHAPE LINES", "LINES", FxCategory::Grid, false, None, Some(38), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::ShapeMixed, "SHAPE MIXED", "MIXED", FxCategory::Grid, false, None, Some(39), ["SIZE", "BOOST", "SOFT"]),
+    fx_desc(StudioFxId::HexMosaic, "HEX MOSAIC", "HEX", FxCategory::Grid, false, None, Some(40), ["CELL", "GROUT", "MIX"]),
+    fx_desc(StudioFxId::LedMatrix, "LED MATRIX", "LED MAT", FxCategory::Grid, false, None, Some(41), ["PITCH", "BLOOM", "MASK"]),
+    // PRINT (16)
+    fx_desc(StudioFxId::Halftone, "HALFTONE", "HALFTONE", FxCategory::Print, false, Some(FxMode::Halftone), Some(2), ["DOT", "DENSITY", "MIX"]),
+    fx_desc(StudioFxId::BayerDither, "BAYER DITHER", "DITHER", FxCategory::Print, false, Some(FxMode::Dither), Some(3), ["SCALE", "LEVELS", "MIX"]),
+    fx_desc(StudioFxId::BlueNoiseDither, "BLUE-NOISE", "B-NOISE", FxCategory::Print, false, None, Some(7), ["SCALE", "LEVELS", "MIX"]),
+    fx_desc(StudioFxId::Quantize, "RETRO QUANTIZE", "QUANT", FxCategory::Print, false, Some(FxMode::Quantize), Some(4), ["LEVELS", "DITHER", "MIX"]),
+    fx_desc(StudioFxId::CmykDrops, "CMYK DROPS", "CMYK DRP", FxCategory::Print, false, None, Some(42), ["SCREEN", "INK", "PAPER"]),
+    fx_desc(StudioFxId::Comic, "COMIC BOOK", "COMIC", FxCategory::Print, false, None, Some(43), ["INK", "BANDS", "DOTS"]),
+    fx_desc(StudioFxId::Crosshatch, "CROSSHATCH", "XHATCH", FxCategory::Print, false, None, Some(44), ["STROKE", "LAYERS", "PAPER"]),
+    fx_desc(StudioFxId::Cyanotype, "CYANOTYPE", "CYANO", FxCategory::Print, false, None, Some(45), ["EXPOS", "PAPER", "DEEP"]),
+    fx_desc(StudioFxId::Engraving, "ENGRAVING", "ENGRAVE", FxCategory::Print, false, None, Some(46), ["LINES", "WARP", "INK"]),
+    fx_desc(StudioFxId::Mezzotint, "MEZZOTINT", "MEZZO", FxCategory::Print, false, None, Some(47), ["GRAIN", "DEPTH", "PAPER"]),
+    fx_desc(StudioFxId::Pointillize, "POINTILLIZE", "POINTIL", FxCategory::Print, false, None, Some(48), ["DAB", "JITTER", "COLOR"]),
+    fx_desc(StudioFxId::Risograph, "RISOGRAPH", "RISO", FxCategory::Print, false, None, Some(49), ["OFFSET", "GRAIN", "INK"]),
+    fx_desc(StudioFxId::Sketch, "PENCIL SKETCH", "SKETCH", FxCategory::Print, false, None, Some(50), ["EDGE", "SHADE", "PAPER"]),
+    fx_desc(StudioFxId::Stippling, "STIPPLING", "STIPPLE", FxCategory::Print, false, None, Some(51), ["DOTS", "CONTRAST", "PAPER"]),
+    fx_desc(StudioFxId::Warhol, "WARHOL POP", "WARHOL", FxCategory::Print, false, None, Some(52), ["BANDS", "SAT", "EDGE"]),
+    fx_desc(StudioFxId::Woodblock, "WOODBLOCK", "WOODBLK", FxCategory::Print, false, None, Some(53), ["CARVE", "GRAIN", "INK"]),
+    // GEO (12)
+    fx_desc(StudioFxId::Kaleidoscope, "KALEIDOSCOPE", "KALEIDO", FxCategory::Geo, true, None, Some(22), ["SEGS", "SPIN", "ZOOM"]),
+    fx_desc(StudioFxId::Droste, "DROSTE SPIRAL", "DROSTE", FxCategory::Geo, true, None, Some(54), ["TWIST", "SCALE", "ZOOM"]),
+    fx_desc(StudioFxId::FlowField, "FLOW FIELD", "FLOW", FxCategory::Geo, true, None, Some(55), ["CURL", "TRAIL", "MIX"]),
+    fx_desc(StudioFxId::Forms, "BAUHAUS FORMS", "FORMS", FxCategory::Geo, false, None, Some(56), ["GRID", "SHARP", "MIX"]),
+    fx_desc(StudioFxId::IsoExtrude, "ISO EXTRUDE", "ISO EXT", FxCategory::Geo, false, None, Some(57), ["HEIGHT", "GRID", "LIGHT"]),
+    fx_desc(StudioFxId::Lattice, "LATTICE MESH", "LATTICE", FxCategory::Geo, false, None, Some(58), ["WEAVE", "WIDTH", "DEPTH"]),
+    fx_desc(StudioFxId::LowPoly, "LOW POLY", "LOWPOLY", FxCategory::Geo, false, None, Some(59), ["CELLS", "FACET", "EDGE"]),
+    fx_desc(StudioFxId::NeonGrid, "NEON GRID", "NEON GRD", FxCategory::Geo, true, None, Some(60), ["GRID", "GLOW", "HORIZ"]),
+    fx_desc(StudioFxId::Schematic, "SCHEMATIC", "SCHEM", FxCategory::Geo, false, None, Some(61), ["EDGE", "GRID", "BLUE"]),
+    fx_desc(StudioFxId::Specimen, "SPECIMEN LAB", "SPECIMEN", FxCategory::Geo, false, None, Some(62), ["GRID", "MARKS", "TONE"]),
+    fx_desc(StudioFxId::Topography, "TOPOGRAPHY", "TOPO", FxCategory::Geo, false, None, Some(63), ["BANDS", "WIDTH", "TINT"]),
+    fx_desc(StudioFxId::Truchet, "TRUCHET TILES", "TRUCHET", FxCategory::Geo, false, None, Some(64), ["TILES", "WIDTH", "GLOW"]),
+    // GLASS (8)
+    fx_desc(StudioFxId::GaussianBlur, "GAUSSIAN BLUR", "GAUSS", FxCategory::Glass, false, None, Some(14), ["RADIUS", "SOFT", "MIX"]),
+    fx_desc(StudioFxId::FrostedGlass, "FROSTED GLASS", "FROST", FxCategory::Glass, false, None, Some(15), ["JITTER", "BLUR", "SHEEN"]),
+    fx_desc(StudioFxId::TiltShift, "TILT-SHIFT", "TILT", FxCategory::Glass, false, None, Some(16), ["FOCUS", "BAND", "BLUR"]),
+    fx_desc(StudioFxId::RadialBlur, "RADIAL BLUR", "RADIAL", FxCategory::Glass, false, None, Some(17), ["AMOUNT", "CENTER", "MIX"]),
+    fx_desc(StudioFxId::FlutedGlass, "FLUTED GLASS", "FLUTED", FxCategory::Glass, false, None, Some(65), ["RIBS", "REFRACT", "SPEC"]),
+    fx_desc(StudioFxId::GlassOrb, "GLASS ORB", "ORB", FxCategory::Glass, false, None, Some(66), ["RADIUS", "IOR", "FRESNEL"]),
+    fx_desc(StudioFxId::Vitrine, "VITRINE GLASS", "VITRINE", FxCategory::Glass, false, None, Some(67), ["PANES", "BEVEL", "GLARE"]),
+    fx_desc(StudioFxId::MotionBlur, "MOTION BLUR", "MOT BLUR", FxCategory::Glass, false, None, Some(91), ["LENGTH", "ANGLE", "DEPTH"]),
+    // LIGHT (13)
+    fx_desc(StudioFxId::Bloom, "BLOOM", "BLOOM", FxCategory::Light, false, None, Some(18), ["GLOW", "THRESH", "SOFT"]),
+    fx_desc(StudioFxId::Halation, "HALATION", "HALAT", FxCategory::Light, false, None, Some(19), ["AURA", "RADIUS", "WARM"]),
+    fx_desc(StudioFxId::Orton, "ORTON GLOW", "ORTON", FxCategory::Light, false, None, Some(20), ["MIX", "RADIUS", "SOFT"]),
+    fx_desc(StudioFxId::Duotone, "DUOTONE", "DUOTONE", FxCategory::Light, false, None, Some(10), ["MIX", "SHADOW", "LIGHT"]),
+    fx_desc(StudioFxId::Posterize, "POSTERIZE", "POSTER", FxCategory::Light, false, None, Some(11), ["LEVELS", "SMOOTH", "MIX"]),
+    fx_desc(StudioFxId::Thermal, "THERMAL", "THERMAL", FxCategory::Light, false, None, Some(13), ["MIX", "GAIN", "SHIFT"]),
+    fx_desc(StudioFxId::Anaglyph3d, "ANAGLYPH 3D", "ANAGLYPH", FxCategory::Light, false, None, Some(68), ["SHIFT", "FOCUS", "MIX"]),
+    fx_desc(StudioFxId::Dreamdust, "DREAMDUST", "DRMDST", FxCategory::Light, true, None, Some(69), ["DUST", "HAZE", "SPARK"]),
+    fx_desc(StudioFxId::EdgeGlow, "EDGE GLOW", "EDGEGLW", FxCategory::Light, false, None, Some(70), ["EDGE", "AURA", "BASE"]),
+    fx_desc(StudioFxId::GradientMap, "GRADIENT MAP", "GRADMAP", FxCategory::Light, false, None, Some(71), ["CURVE", "SHIFT", "MIX"]),
+    fx_desc(StudioFxId::LightWind, "LIGHT WIND", "LT WIND", FxCategory::Light, true, None, Some(72), ["STREAK", "ANGLE", "GLOW"]),
+    fx_desc(StudioFxId::Prism, "PRISM SPECTRUM", "PRISM", FxCategory::Light, false, None, Some(73), ["SPREAD", "FACET", "GLOW"]),
+    fx_desc(StudioFxId::Warpbloom, "WARPBLOOM", "WRPBLM", FxCategory::Light, true, None, Some(74), ["WARP", "BLOOM", "PULSE"]),
+    // PAINT (10)
+    fx_desc(StudioFxId::InkSobel, "INK / SOBEL", "INK", FxCategory::Paint, false, None, Some(12), ["EDGE", "PAPER", "MIX"]),
+    fx_desc(StudioFxId::Chrome, "LIQUID CHROME", "CHROME", FxCategory::Paint, false, None, Some(75), ["CYCLE", "RELIEF", "MIX"]),
+    fx_desc(StudioFxId::Crystallize, "CRYSTALLIZE", "CRYSTAL", FxCategory::Paint, false, None, Some(76), ["CELLS", "BEVEL", "SHINE"]),
+    fx_desc(StudioFxId::Emboss, "METAL EMBOSS", "EMBOSS", FxCategory::Paint, false, None, Some(77), ["DEPTH", "ANGLE", "COLOR"]),
+    fx_desc(StudioFxId::Marble, "VEINED MARBLE", "MARBLE", FxCategory::Paint, false, None, Some(78), ["VEINS", "WARP", "GLOSS"]),
+    fx_desc(StudioFxId::MoltenMetal, "MOLTEN METAL", "MOLTEN", FxCategory::Paint, true, None, Some(79), ["FLOW", "HEAT", "SHINE"]),
+    fx_desc(StudioFxId::OilPaint, "OIL PAINT", "OIL PNT", FxCategory::Paint, false, None, Some(80), ["BRUSH", "RELIEF", "SAT"]),
+    fx_desc(StudioFxId::ThinFilm, "THIN-FILM", "THINFILM", FxCategory::Paint, true, None, Some(81), ["SHIFT", "SPEC", "MIX"]),
+    fx_desc(StudioFxId::Watercolor, "WATERCOLOR", "WATERCLR", FxCategory::Paint, false, None, Some(82), ["WASH", "EDGE", "PAPER"]),
+    fx_desc(StudioFxId::Waves, "SURFACE WAVES", "WAVES", FxCategory::Paint, true, None, Some(83), ["AMP", "FREQ", "CREST"]),
+    // GLITCH (13)
+    fx_desc(StudioFxId::Crt, "CRT SCAN", "CRT", FxCategory::Glitch, false, None, None, ["CURVE", "SCAN", "MASK"]),
+    fx_desc(StudioFxId::Vhs, "VHS TRACKING", "VHS", FxCategory::Glitch, true, None, Some(23), ["TRACK", "BLEED", "NOISE"]),
+    fx_desc(StudioFxId::Glitch, "DIGITAL GLITCH", "GLITCH", FxCategory::Glitch, true, None, Some(24), ["TEAR", "SHIFT", "RATE"]),
+    fx_desc(StudioFxId::Chroma, "CHROMA SPLIT", "CHROMA", FxCategory::Glitch, false, None, None, ["OFFSET", "ANGLE", "MIX"]),
+    fx_desc(StudioFxId::Grain, "FILM GRAIN", "GRAIN", FxCategory::Glitch, true, None, None, ["AMOUNT", "SIZE", "SOFT"]),
+    fx_desc(StudioFxId::Split, "A/B SPLIT WIPE", "SPLIT", FxCategory::Glitch, false, None, None, ["POS", "LINE", "MIX"]),
+    fx_desc(StudioFxId::Beacon, "RADAR BEACON", "BEACON", FxCategory::Glitch, true, None, Some(84), ["SWEEP", "EDGE", "DECAY"]),
+    fx_desc(StudioFxId::Datamosh, "DATAMOSH", "MOSH", FxCategory::Glitch, true, None, Some(85), ["BLOCK", "DRIFT", "SMEAR"]),
+    fx_desc(StudioFxId::DigitalDistortion, "DIGITAL DISTORT", "DIGI DST", FxCategory::Glitch, true, None, Some(86), ["CORRUPT", "RGB", "BANDS"]),
+    fx_desc(StudioFxId::Forensics, "FORENSICS ELA", "FORENSIC", FxCategory::Glitch, false, None, Some(87), ["GAIN", "GRID", "MIX"]),
+    fx_desc(StudioFxId::Lofi, "LOFI FILM", "LOFI", FxCategory::Glitch, false, None, Some(88), ["FADE", "WARM", "SOFT"]),
+    fx_desc(StudioFxId::PixelSort, "PIXEL SORT", "PX SORT", FxCategory::Glitch, false, None, Some(89), ["THRESH", "SPAN", "ANGLE"]),
+    fx_desc(StudioFxId::Scanline, "SCANLINE MON", "SCANLINE", FxCategory::Glitch, false, None, Some(90), ["PITCH", "DEPTH", "GLOW"]),
+    // WARP (9)
+    fx_desc(StudioFxId::Liquid, "LIQUID REFRACT", "LIQUID", FxCategory::Warp, true, None, Some(21), ["AMP", "DISP", "FLOW"]),
+    fx_desc(StudioFxId::Pinch, "RADIAL PINCH", "PINCH", FxCategory::Warp, false, None, Some(92), ["AMOUNT", "RADIUS", "SOFT"]),
+    fx_desc(StudioFxId::Polar, "POLAR COORDS", "POLAR", FxCategory::Warp, false, None, Some(93), ["ZOOM", "ROTATE", "SEAM"]),
+    fx_desc(StudioFxId::Ripple, "WATER RIPPLE", "RIPPLE", FxCategory::Warp, true, None, Some(94), ["AMP", "FREQ", "DECAY"]),
+    fx_desc(StudioFxId::Shear, "WAVE SHEAR", "SHEAR", FxCategory::Warp, false, None, Some(95), ["AMP", "FREQ", "ANGLE"]),
+    fx_desc(StudioFxId::Smudge, "PAINT SMUDGE", "SMUDGE", FxCategory::Warp, false, None, Some(96), ["LENGTH", "SCALE", "MIX"]),
+    fx_desc(StudioFxId::Spherize, "SPHERIZE LENS", "SPHERIZE", FxCategory::Warp, false, None, Some(97), ["POWER", "RADIUS", "SOFT"]),
+    fx_desc(StudioFxId::Twirl, "VORTEX TWIRL", "TWIRL", FxCategory::Warp, false, None, Some(98), ["ANGLE", "RADIUS", "FALL"]),
+    fx_desc(StudioFxId::ZigZag, "ZIGZAG WAVE", "ZIGZAG", FxCategory::Warp, false, None, Some(99), ["AMP", "FREQ", "ANGLE"]),
 ];
 
 pub fn studio_fx_from_u8(v: u8) -> Option<StudioFxId> {
-    ALL_STUDIO_FX.iter().find(|d| d.id as u8 == v).map(|d| d.id)
+    ALL_STUDIO_FX.get(v as usize).map(|d| d.id)
+}
+
+pub fn studio_fx_from_core_code(code: u8) -> Option<StudioFxId> {
+    ALL_STUDIO_FX
+        .iter()
+        .find(|d| d.core_mode_code == Some(code))
+        .map(|d| d.id)
 }
 
 pub fn studio_fx_in_category(cat: FxCategory) -> Vec<&'static StudioFxDesc> {
+    if cat == FxCategory::All {
+        return ALL_STUDIO_FX.iter().collect();
+    }
     ALL_STUDIO_FX.iter().filter(|d| d.category == cat).collect()
+}
+
+pub fn studio_fx_filtered(cat: FxCategory, search: &str) -> Vec<&'static StudioFxDesc> {
+    let q = search.trim().to_ascii_lowercase();
+    if cat != FxCategory::All || q.is_empty() {
+        return studio_fx_in_category(cat);
+    }
+    ALL_STUDIO_FX
+        .iter()
+        .filter(|d| {
+            d.label.to_ascii_lowercase().contains(&q)
+                || d.short_label.to_ascii_lowercase().contains(&q)
+                || d.category.label().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 pub fn studio_fx_desc(id: StudioFxId) -> &'static StudioFxDesc {
     ALL_STUDIO_FX
-        .iter()
-        .find(|d| d.id == id)
+        .get(id as usize)
         .unwrap_or(&ALL_STUDIO_FX[0])
 }
 
@@ -214,7 +430,7 @@ pub enum DepthModelUiState {
     Error,
 }
 
-/// Extended FX parameter state backing the tabbed 33-effect Studio slab (`ADR-0010 D3/D4`, `ADR-0011`).
+/// Extended FX parameter state backing the 5x2 103-effect Studio slab (v2.3.0).
 #[derive(Clone, Debug)]
 pub struct FxState {
     pub active_category: FxCategory,
@@ -237,12 +453,21 @@ pub struct FxState {
     pub ink_edge: f32,
     pub thermal_mix: f32,
     pub mosaic_size: f32,
+    // Universal Smart Motion & contextual per-effect controls + virtualized chip scroll/filter
+    pub motion: f32,
+    pub last_nonzero_motion: f32,
+    pub param_a: f32,
+    pub param_b: f32,
+    pub param_c: f32,
+    pub chip_scroll_y: f32,
+    pub fx_search: String,
+    pub fx_search_focused: bool,
 }
 
 impl Default for FxState {
     fn default() -> Self {
         Self {
-            active_category: FxCategory::Style,
+            active_category: FxCategory::Grid,
             selected_fx: StudioFxId::Ascii,
             live_fx: None,
             matrix_rain: false,
@@ -262,6 +487,14 @@ impl Default for FxState {
             ink_edge: 0.0,
             thermal_mix: 0.0,
             mosaic_size: 0.0,
+            motion: 0.0,
+            last_nonzero_motion: 0.65,
+            param_a: 0.5,
+            param_b: 0.5,
+            param_c: 0.5,
+            chip_scroll_y: 0.0,
+            fx_search: String::new(),
+            fx_search_focused: false,
         }
     }
 }
@@ -709,6 +942,9 @@ pub enum ActiveDrag {
     Crt,
     Chroma,
     SplitWipe,
+    FxMotion,
+    FxParam(u8),
+    FxChipScroll,
 }
 
 #[derive(Clone)]
@@ -1034,12 +1270,61 @@ impl GuiState {
     }
 
     pub fn set_fx_category(&mut self, cat: FxCategory) {
-        self.fx_state.active_category = cat;
+        if self.fx_state.active_category != cat {
+            self.fx_state.active_category = cat;
+            self.fx_state.chip_scroll_y = 0.0;
+            if cat != FxCategory::All {
+                self.fx_state.fx_search_focused = false;
+            }
+        }
+    }
+
+    pub fn set_fx_motion(&mut self, value: f32) {
+        let clamped = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+        let snapped = if clamped < 0.03 { 0.0 } else { clamped };
+        self.fx_state.motion = snapped;
+        if snapped >= 0.03 {
+            self.fx_state.last_nonzero_motion = snapped;
+        }
+    }
+
+    pub fn toggle_fx_motion(&mut self) {
+        if self.fx_state.motion > 0.001 {
+            self.fx_state.last_nonzero_motion = self.fx_state.motion.clamp(0.15, 1.0);
+            self.fx_state.motion = 0.0;
+        } else {
+            let fallback = studio_fx_desc(self.fx_state.selected_fx)
+                .default_motion
+                .max(self.fx_state.last_nonzero_motion)
+                .max(0.55);
+            self.fx_state.motion = fallback.clamp(0.15, 1.0);
+        }
+    }
+
+    pub fn push_fx_search_char(&mut self, ch: char) {
+        if self.fx_state.fx_search.chars().count() >= 48 || ch.is_control() {
+            return;
+        }
+        self.fx_state.fx_search.push(ch);
+        self.fx_state.chip_scroll_y = 0.0;
+    }
+
+    pub fn pop_fx_search_char(&mut self) {
+        if self.fx_state.fx_search.pop().is_some() {
+            self.fx_state.chip_scroll_y = 0.0;
+        }
+    }
+
+    pub fn clear_fx_search(&mut self) {
+        self.fx_state.fx_search.clear();
+        self.fx_state.chip_scroll_y = 0.0;
     }
 
     pub fn select_studio_fx(&mut self, id: StudioFxId) {
         let desc = studio_fx_desc(id);
-        self.fx_state.active_category = desc.category;
+        if self.fx_state.active_category != FxCategory::All {
+            self.fx_state.active_category = desc.category;
+        }
         match id {
             StudioFxId::Crt => self.post_crt = !self.post_crt,
             StudioFxId::Chroma => self.post_chroma = !self.post_chroma,
@@ -1049,12 +1334,14 @@ impl GuiState {
                 self.fx_state.selected_fx = id;
                 self.fx_state.live_fx = None;
                 self.fx_state.matrix_rain = true;
+                self.fx_state.motion = desc.default_motion;
                 self.fx_mode = FxMode::Clean;
             }
             _ => {
                 self.fx_state.selected_fx = id;
                 self.fx_state.live_fx = None;
                 self.fx_state.matrix_rain = false;
+                self.fx_state.motion = desc.default_motion;
                 if let Some(legacy) = desc.legacy_mode {
                     self.fx_mode = legacy;
                 } else {
@@ -1159,6 +1446,8 @@ impl GuiState {
     pub fn handle_escape(&mut self) {
         if self.active_drag != ActiveDrag::None {
             self.active_drag = ActiveDrag::None;
+        } else if self.fx_state.fx_search_focused {
+            self.fx_state.fx_search_focused = false;
         } else if self.wh_api_key_editing {
             self.cancel_wh_api_key_edit();
         } else if self.import_open {

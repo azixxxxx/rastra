@@ -3,6 +3,7 @@
 mod catalog_runtime;
 mod cli;
 mod commands;
+mod fx_qa;
 mod gui;
 mod selftest;
 

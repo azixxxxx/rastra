@@ -591,6 +591,26 @@ fn build_gui_state_and_sources(
     state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
     state.fx_state.live_fx = core_mode_to_live_fx_id(core_fx.mode);
     state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
+    state.fx_state.motion = if cfg.fx.motion.is_finite() {
+        cfg.fx.motion.clamp(0.0, 1.0)
+    } else {
+        core_fx.mode.default_motion()
+    };
+    state.fx_state.param_a = if cfg.fx.param_a.is_finite() {
+        cfg.fx.param_a.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state.fx_state.param_b = if cfg.fx.param_b.is_finite() {
+        cfg.fx.param_b.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state.fx_state.param_c = if cfg.fx.param_c.is_finite() {
+        cfg.fx.param_c.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     state.fx_state.active_category = if state.fx_state.live_fx.is_some() {
         bp_ui::FxCategory::Live
     } else {
@@ -1499,8 +1519,8 @@ fn persist_gui_config(
     ) {
         cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
     }
-    let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
-    cfg.fx = PersistedFxConfig::from(&fx_cfg);
+    let fx_v2 = build_studio_fx_v2(state, base_fx, fx_touched);
+    cfg.fx = PersistedFxConfig::from(&fx_v2);
     if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
         eprintln!("rastra: GUI config save failed: {e}");
     }
@@ -2058,7 +2078,15 @@ fn handle_slider_drag(
             state.split_pos = v;
             state.motion.split_pos.set_target(v, state.motion.reduced_motion);
         }
-        ActiveDrag::None => {}
+        ActiveDrag::FxMotion => {
+            state.set_fx_motion(ratio);
+        }
+        ActiveDrag::FxParam(slot) => match slot {
+            0 => state.fx_state.param_a = ratio,
+            1 => state.fx_state.param_b = ratio,
+            _ => state.fx_state.param_c = ratio,
+        },
+        ActiveDrag::FxChipScroll | ActiveDrag::None => {}
     }
 }
 
@@ -2531,15 +2559,26 @@ pub fn run_gui(
                     }
                 }
                 BP_EV_SCROLL => {
-                    let raw = (state.scroll_y - ev.dy * 24.0).max(0.0);
-                    state.scroll_y = match state.view {
-                        GuiView::Library => raw.min(state.masonry.max_scroll_y()),
-                        GuiView::Studio => {
-                            let max_studio = state.items.len().saturating_sub(5) as f32 * 30.0;
-                            raw.min(max_studio)
-                        }
-                        GuiView::Displays => 0.0,
-                    };
+                    let in_fx_slab = state.view == GuiView::Studio
+                        && last_cursor.is_some_and(|(cx, cy)| {
+                            let (sx, sy, sw, sh) = bp_ui::views::fx_slab_rect(&state);
+                            cx >= sx && cx <= sx + sw && cy >= sy && cy <= sy + sh
+                        });
+                    if in_fx_slab {
+                        let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
+                        state.fx_state.chip_scroll_y =
+                            (state.fx_state.chip_scroll_y - ev.dy * 24.0).clamp(0.0, max_chip);
+                    } else {
+                        let raw = (state.scroll_y - ev.dy * 24.0).max(0.0);
+                        state.scroll_y = match state.view {
+                            GuiView::Library => raw.min(state.masonry.max_scroll_y()),
+                            GuiView::Studio => {
+                                let max_studio = state.items.len().saturating_sub(5) as f32 * 30.0;
+                                raw.min(max_studio)
+                            }
+                            GuiView::Displays => 0.0,
+                        };
+                    }
                     if last_cursor.is_some() {
                         scroll_hover_dirty = true;
                     }
@@ -2581,6 +2620,11 @@ pub fn run_gui(
                         } else if state.import_open {
                             state.import_path.pop();
                         }
+                    }
+                    BP_KEY_BACKSP
+                        if state.view == GuiView::Studio && state.fx_state.fx_search_focused =>
+                    {
+                        state.pop_fx_search_char();
                     }
                     BP_KEY_ENTER => {
                         if state.view == GuiView::Library && state.wh_api_key_editing {
@@ -2684,22 +2728,34 @@ pub fn run_gui(
                 BP_EV_TEXT_INPUT => {
                     // A05-10 & D03-P1-06: hidden Library inputs never capture keystrokes in Studio/Displays,
                     // and Cmd/Ctrl shortcuts never inject literal characters (except Windows AltGr).
-                    if state.view == GuiView::Library
-                        && let Some(ch) = should_accept_text_input(ev.mods, ev.utf8_char)
-                    {
-                        if state.wh_api_key_editing {
-                            state.push_wh_api_key_char(ch);
-                        } else if state.search_open {
-                            state.push_query_char(ch);
-                        } else if state.import_open {
-                            state.push_import_char(ch);
+                    if let Some(ch) = should_accept_text_input(ev.mods, ev.utf8_char) {
+                        if state.view == GuiView::Library {
+                            if state.wh_api_key_editing {
+                                state.push_wh_api_key_char(ch);
+                            } else if state.search_open {
+                                state.push_query_char(ch);
+                            } else if state.import_open {
+                                state.push_import_char(ch);
+                            }
+                        } else if state.view == GuiView::Studio {
+                            if state.fx_state.fx_search_focused {
+                                state.push_fx_search_char(ch);
+                            } else if ch == '/' {
+                                state.set_fx_category(bp_ui::FxCategory::All);
+                                state.fx_state.fx_search_focused = true;
+                            }
                         }
                     }
                 }
                 BP_EV_MOUSE_MOVE => {
                     last_cursor = Some((px, py));
                     ui_ctx.set_pointer(px, py, state.active_drag != ActiveDrag::None);
-                    if state.active_drag != ActiveDrag::None {
+                    if state.active_drag == ActiveDrag::FxChipScroll {
+                        let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
+                        let ratio = ((py - active_slider_rect.0) / active_slider_rect.1.max(1.0))
+                            .clamp(0.0, 1.0);
+                        state.fx_state.chip_scroll_y = ratio * max_chip;
+                    } else if state.active_drag != ActiveDrag::None {
                         if state.active_drag != ActiveDrag::Speed {
                             fx_touched = true;
                         }
@@ -3047,6 +3103,43 @@ pub fn run_gui(
                                     &mut state, &mut detents, 0.0, vw, px, shift, host,
                                 );
                                 preview_dirty = true;
+                            }
+                            HitAction::ToggleFxMotion => {
+                                fx_touched = true;
+                                state.toggle_fx_motion();
+                                preview_dirty = true;
+                            }
+                            HitAction::DragFxMotion => {
+                                fx_touched = true;
+                                state.active_drag = ActiveDrag::FxMotion;
+                                active_slider_rect = (h.x, h.w);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
+                                preview_dirty = true;
+                            }
+                            HitAction::DragFxParam(slot) => {
+                                fx_touched = true;
+                                state.active_drag = ActiveDrag::FxParam(slot);
+                                active_slider_rect = (h.x, h.w);
+                                handle_slider_drag(
+                                    &mut state, &mut detents, h.x, h.w, px, shift, host,
+                                );
+                                preview_dirty = true;
+                            }
+                            HitAction::DragFxChipScroll => {
+                                state.active_drag = ActiveDrag::FxChipScroll;
+                                active_slider_rect = (h.y, h.h);
+                                let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
+                                let ratio = ((py - h.y) / h.h.max(1.0)).clamp(0.0, 1.0);
+                                state.fx_state.chip_scroll_y = ratio * max_chip;
+                            }
+                            HitAction::FocusFxSearch => {
+                                state.fx_state.fx_search_focused = true;
+                            }
+                            HitAction::ClearFxSearch => {
+                                state.clear_fx_search();
+                                state.fx_state.fx_search_focused = false;
                             }
                             HitAction::SetFilter(fi) => {
                                 state.set_filter(match fi {

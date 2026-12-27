@@ -19,8 +19,7 @@ use bp_core::config::PersistedFxConfig;
 use bp_core::depth_engine::{DEPTH_MAP_H, DEPTH_MAP_W};
 use bp_core::effects::{
     FX_PARAMS_BYTES, FxConfigV2, FxMode as CoreFxMode, fx_v2_is_active,
-    generate_fx_shader_for_os, generate_fx_shader_for_os_with_depth, is_animated_v2,
-    pack_fx_params_v2,
+    generate_fx_shader_for_mode, is_animated_v2, pack_fx_params_v2,
 };
 use bp_core::shader::{
     ShaderPayload, compile_custom_shader_for_os, compile_library_shader_for_os,
@@ -151,34 +150,11 @@ pub(crate) fn downsample_rgba_for_depth(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>
     (out, tw, th)
 }
 
-/// Map a 27-FX [`StudioFxId`] directly to its core [`CoreFxMode`], if it is a primary mode.
+/// Map any 97-FX [`StudioFxId`] directly to its core [`CoreFxMode`], if it is a primary mode.
 pub(crate) fn studio_fx_id_to_core_mode(id: StudioFxId) -> Option<CoreFxMode> {
-    match id {
-        StudioFxId::Clean => Some(CoreFxMode::None),
-        StudioFxId::Ascii => Some(CoreFxMode::Ascii),
-        StudioFxId::MatrixRain => Some(CoreFxMode::MatrixRain),
-        StudioFxId::Halftone => Some(CoreFxMode::Halftone),
-        StudioFxId::BayerDither => Some(CoreFxMode::BayerDither),
-        StudioFxId::BlueNoiseDither => Some(CoreFxMode::BlueNoiseDither),
-        StudioFxId::Quantize => Some(CoreFxMode::RetroQuantize),
-        StudioFxId::Mosaic => Some(CoreFxMode::PixelArt),
-        StudioFxId::Duotone => Some(CoreFxMode::Duotone),
-        StudioFxId::Posterize => Some(CoreFxMode::Posterize),
-        StudioFxId::InkSobel => Some(CoreFxMode::InkSobel),
-        StudioFxId::Thermal => Some(CoreFxMode::Thermal),
-        StudioFxId::GaussianBlur => Some(CoreFxMode::GaussianBlur),
-        StudioFxId::FrostedGlass => Some(CoreFxMode::FrostedGlass),
-        StudioFxId::TiltShift => Some(CoreFxMode::TiltShift),
-        StudioFxId::RadialBlur => Some(CoreFxMode::RadialBlur),
-        StudioFxId::Bloom => Some(CoreFxMode::Bloom),
-        StudioFxId::Halation => Some(CoreFxMode::Halation),
-        StudioFxId::Orton => Some(CoreFxMode::OrtonGlow),
-        StudioFxId::Liquid => Some(CoreFxMode::LiquidRefraction),
-        StudioFxId::Kaleidoscope => Some(CoreFxMode::Kaleidoscope),
-        StudioFxId::Vhs => Some(CoreFxMode::Vhs),
-        StudioFxId::Glitch => Some(CoreFxMode::Glitch),
-        StudioFxId::Crt | StudioFxId::Chroma | StudioFxId::Grain | StudioFxId::Split => None,
-    }
+    bp_ui::studio_fx_desc(id)
+        .core_mode_code
+        .map(|code| CoreFxMode::from_code(i32::from(code)))
 }
 
 /// Map a Living-Photo [`LiveFxId`] to its core [`CoreFxMode`].
@@ -208,36 +184,10 @@ pub(crate) fn core_mode_to_live_fx_id(m: CoreFxMode) -> Option<LiveFxId> {
 
 /// Map a core [`CoreFxMode`] back onto the corresponding [`StudioFxId`] for Studio UI sync.
 pub(crate) fn core_mode_to_studio_fx_id(m: CoreFxMode) -> StudioFxId {
-    match m {
-        CoreFxMode::None
-        | CoreFxMode::LivingScene
-        | CoreFxMode::WaterFlow
-        | CoreFxMode::Sunbeams
-        | CoreFxMode::Breeze
-        | CoreFxMode::Particles
-        | CoreFxMode::Twinkle => StudioFxId::Clean,
-        CoreFxMode::Ascii | CoreFxMode::BrailleLed => StudioFxId::Ascii,
-        CoreFxMode::MatrixRain => StudioFxId::MatrixRain,
-        CoreFxMode::Halftone => StudioFxId::Halftone,
-        CoreFxMode::BayerDither => StudioFxId::BayerDither,
-        CoreFxMode::BlueNoiseDither => StudioFxId::BlueNoiseDither,
-        CoreFxMode::RetroQuantize => StudioFxId::Quantize,
-        CoreFxMode::PixelArt => StudioFxId::Mosaic,
-        CoreFxMode::Duotone => StudioFxId::Duotone,
-        CoreFxMode::Posterize => StudioFxId::Posterize,
-        CoreFxMode::InkSobel => StudioFxId::InkSobel,
-        CoreFxMode::Thermal => StudioFxId::Thermal,
-        CoreFxMode::GaussianBlur => StudioFxId::GaussianBlur,
-        CoreFxMode::FrostedGlass => StudioFxId::FrostedGlass,
-        CoreFxMode::TiltShift => StudioFxId::TiltShift,
-        CoreFxMode::RadialBlur => StudioFxId::RadialBlur,
-        CoreFxMode::Bloom => StudioFxId::Bloom,
-        CoreFxMode::Halation => StudioFxId::Halation,
-        CoreFxMode::OrtonGlow => StudioFxId::Orton,
-        CoreFxMode::LiquidRefraction => StudioFxId::Liquid,
-        CoreFxMode::Kaleidoscope => StudioFxId::Kaleidoscope,
-        CoreFxMode::Vhs => StudioFxId::Vhs,
-        CoreFxMode::Glitch => StudioFxId::Glitch,
+    if let Ok(code) = u8::try_from(m.code()) {
+        bp_ui::studio_fx_from_core_code(code).unwrap_or(StudioFxId::Clean)
+    } else {
+        StudioFxId::Clean
     }
 }
 
@@ -258,32 +208,39 @@ pub(crate) fn build_studio_fx_v2(
     base: &PersistedFxConfig,
     fx_touched: bool,
 ) -> FxConfigV2 {
+    if !fx_touched {
+        let mut v2 = FxConfigV2::from(base);
+        v2.speed = state.fx_speed.clamp(0.1, 4.0);
+        return v2;
+    }
     let base_cfg = build_effective_fx_config(state, base, fx_touched);
     let mut v2 = FxConfigV2::from(&base_cfg);
-    if fx_touched {
-        let fs = &state.fx_state;
-        v2.matrix_rain = fs.matrix_rain || base_cfg.mode == CoreFxMode::MatrixRain;
-        v2.blur_radius = fs.blur_radius;
-        v2.frost_jitter = fs.frost_jitter;
-        v2.tilt_focus = fs.tilt_focus;
-        v2.radial_strength = fs.radial_strength;
-        if fs.bloom_strength > 0.0001 {
-            v2.base.bloom = v2.base.bloom.max(fs.bloom_strength);
-        }
-        v2.halation = fs.halation_strength;
-        v2.orton_mix = fs.orton_mix;
-        v2.liquid_amp = fs.liquid_amp;
-        v2.kaleido_segments = fs.kaleido_segments;
-        v2.vhs_amount = fs.vhs_amount;
-        if fs.glitch_amount > 0.0001 {
-            v2.base.glitch = v2.base.glitch.max(fs.glitch_amount);
-        }
-        v2.duotone_mix = fs.duotone_mix;
-        v2.posterize_levels = fs.posterize_levels;
-        v2.ink_edge = fs.ink_edge;
-        v2.thermal_mix = fs.thermal_mix;
-        v2.mosaic_size = fs.mosaic_size;
+    let fs = &state.fx_state;
+    v2.matrix_rain = fs.matrix_rain || base_cfg.mode == CoreFxMode::MatrixRain;
+    v2.blur_radius = fs.blur_radius;
+    v2.frost_jitter = fs.frost_jitter;
+    v2.tilt_focus = fs.tilt_focus;
+    v2.radial_strength = fs.radial_strength;
+    if fs.bloom_strength > 0.0001 {
+        v2.base.bloom = v2.base.bloom.max(fs.bloom_strength);
     }
+    v2.halation = fs.halation_strength;
+    v2.orton_mix = fs.orton_mix;
+    v2.liquid_amp = fs.liquid_amp;
+    v2.kaleido_segments = fs.kaleido_segments;
+    v2.vhs_amount = fs.vhs_amount;
+    if fs.glitch_amount > 0.0001 {
+        v2.base.glitch = v2.base.glitch.max(fs.glitch_amount);
+    }
+    v2.duotone_mix = fs.duotone_mix;
+    v2.posterize_levels = fs.posterize_levels;
+    v2.ink_edge = fs.ink_edge;
+    v2.thermal_mix = fs.thermal_mix;
+    v2.mosaic_size = fs.mosaic_size;
+    v2.motion = fs.motion.clamp(0.0, 1.0);
+    v2.param_a = fs.param_a.clamp(0.0, 1.0);
+    v2.param_b = fs.param_b.clamp(0.0, 1.0);
+    v2.param_c = fs.param_c.clamp(0.0, 1.0);
     v2.speed = state.fx_speed.clamp(0.1, 4.0);
     v2
 }
@@ -365,8 +322,7 @@ pub(crate) struct StudioPreviewEngine {
     reported_shader_error: Option<(String, Option<FileMetaStamp>, u64)>,
     #[cfg(test)]
     pub(crate) custom_compile_attempts: usize,
-    fx_shader_src: String,
-    fx_shader_depth_src: String,
+    is_windows: bool,
     sync_local_decode: bool,
     uploaded_hero: Option<(AssetId, u32, u32)>,
     hero_is_master: bool,
@@ -387,8 +343,7 @@ impl StudioPreviewEngine {
             reported_shader_error: None,
             #[cfg(test)]
             custom_compile_attempts: 0,
-            fx_shader_src: generate_fx_shader_for_os(is_windows),
-            fx_shader_depth_src: generate_fx_shader_for_os_with_depth(is_windows),
+            is_windows,
             sync_local_decode: false,
             uploaded_hero: None,
             hero_is_master: false,
@@ -696,6 +651,7 @@ impl StudioPreviewEngine {
                     &sid,
                     false,
                     state.fx_speed,
+                    fx_v2.base.mode,
                     fx_active,
                     depth_active,
                     fx_slice,
@@ -719,6 +675,7 @@ impl StudioPreviewEngine {
                     &path,
                     true,
                     state.fx_speed,
+                    fx_v2.base.mode,
                     fx_active,
                     depth_active,
                     fx_slice,
@@ -779,11 +736,9 @@ impl StudioPreviewEngine {
                     }
                     self.last_sig = Some(sig);
                 } else {
-                    let fx_src_opt = Some(if depth_active {
-                        self.fx_shader_depth_src.as_str()
-                    } else {
-                        self.fx_shader_src.as_str()
-                    });
+                    let fx_src_owned =
+                        generate_fx_shader_for_mode(fx_v2.base.mode, self.is_windows, depth_active);
+                    let fx_src_opt = Some(fx_src_owned.as_str());
                     if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
                         shader_src: None,
                         shader_params: &[],
@@ -930,6 +885,7 @@ impl StudioPreviewEngine {
         key: &str,
         is_custom_path: bool,
         speed: f32,
+        fx_mode: CoreFxMode,
         fx_active: bool,
         depth_active: bool,
         fx_params: &[u8],
@@ -1038,15 +994,10 @@ impl StudioPreviewEngine {
         let payload = self.shader_cache.get(key).ok_or(None)?;
         let src = shader_source_for_os(env.os_shader_tag(), payload);
         let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
-        let fx_src = if fx_active {
-            Some(if depth_active {
-                self.fx_shader_depth_src.as_str()
-            } else {
-                self.fx_shader_src.as_str()
-            })
-        } else {
-            None
-        };
+        let fx_src_owned = fx_active.then(|| {
+            generate_fx_shader_for_mode(fx_mode, self.is_windows, depth_active)
+        });
+        let fx_src = fx_src_owned.as_deref();
 
         if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
             shader_src: Some(src),

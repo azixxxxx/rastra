@@ -5,13 +5,14 @@
 use std::mem::{align_of, offset_of, size_of};
 
 use bp_core::effects::{
-    FX_PARAMS_BYTES, FX_PARAMS_SCHEMA, FX_PARAMS_V1_BYTES, FxConfig, FxConfigV2, FxMode,
-    FxPalette, FxParams, compile_fx_hlsl, compile_fx_hlsl_with_depth, compile_fx_msl,
-    compile_fx_msl_with_depth, fx_config_from_json, fx_config_to_json, fx_is_active,
-    fx_v2_is_active, generate_fx_hlsl, generate_fx_hlsl_with_depth, generate_fx_msl,
-    generate_fx_msl_with_depth, generate_fx_shader_for_os_with_depth, generate_fx_wgsl,
-    generate_fx_wgsl_with_depth, is_animated, is_animated_v2, pack_fx_params,
-    pack_fx_params_compat_v2, pack_fx_params_v2,
+    FX_C3W_ANIMATED_BIT, FX_PARAMS_BYTES, FX_PARAMS_SCHEMA, FX_PARAMS_V1_BYTES, FxConfig,
+    FxConfigV2, FxMode, FxPalette, FxParams, compile_fx_hlsl, compile_fx_hlsl_with_depth,
+    compile_fx_msl, compile_fx_msl_with_depth, fx_config_from_json, fx_config_to_json,
+    fx_is_active, fx_v2_is_active, fx_v2_is_animated, generate_fx_hlsl,
+    generate_fx_hlsl_for_mode, generate_fx_hlsl_with_depth, generate_fx_msl,
+    generate_fx_msl_for_mode, generate_fx_msl_with_depth, generate_fx_shader_for_os_with_depth,
+    generate_fx_wgsl, generate_fx_wgsl_for_mode, generate_fx_wgsl_with_depth, is_animated,
+    is_animated_v2, pack_fx_params, pack_fx_params_compat_v2, pack_fx_params_v2,
 };
 
 #[test]
@@ -59,9 +60,10 @@ fn fx_params_v2_layout_is_256_bytes_16_vec4s() {
 
 #[test]
 fn all_active_fx_modes_pack_roundtrip_and_classify_animation() {
-    // 29 active FX modes + Clean = 30 entries in FxMode::ALL (CMYK tombstoned to Halftone).
-    assert_eq!(FxMode::ALL.len(), 30);
-    assert_eq!(FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(), 29);
+    // 98 active FX modes + Clean = 99 entries in FxMode::ALL (code 6 tombstoned to Halftone).
+    assert_eq!(FxMode::ALL.len(), 99);
+    assert_eq!(FxMode::MODULAR_MODES.len(), 69);
+    assert_eq!(FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(), 98);
 
     // CMYK tombstone compatibility
     assert_eq!(FxMode::from_code(6), FxMode::Halftone);
@@ -86,6 +88,21 @@ fn all_active_fx_modes_pack_roundtrip_and_classify_animation() {
         FxMode::Breeze,
         FxMode::Particles,
         FxMode::Twinkle,
+        FxMode::Disco,
+        FxMode::AnimatedAscii,
+        FxMode::Droste,
+        FxMode::FlowField,
+        FxMode::NeonGrid,
+        FxMode::Dreamdust,
+        FxMode::LightWind,
+        FxMode::Warpbloom,
+        FxMode::MoltenMetal,
+        FxMode::ThinFilm,
+        FxMode::Waves,
+        FxMode::Beacon,
+        FxMode::Datamosh,
+        FxMode::DigitalDistortion,
+        FxMode::Ripple,
     ];
 
     for &mode in &FxMode::ALL {
@@ -298,6 +315,82 @@ fn apple_metal_compiler_validates_naga_fx_msl_tier1_and_tier2_depth() {
         assert!(
             out.status.success(),
             "xcrun metal rejected {label} FX MSL:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn modular_fx_pack_compiles_all_69_modes_and_honors_motion_animated_bit() {
+    assert_eq!(bp_core::fx_pack::fx_mode_count(), 69);
+
+    // Verify FX_C3W_ANIMATED_BIT + motion toggle on both naturally static and naturally animated modular modes.
+    let lego_static = FxConfigV2 {
+        base: FxConfig { mode: FxMode::Lego, ..FxConfig::default() },
+        motion: 0.0,
+        param_a: 0.25,
+        param_b: 0.65,
+        param_c: 0.85,
+        ..FxConfigV2::default()
+    };
+    assert!(!fx_v2_is_animated(&lego_static));
+    let p_static = FxParams::from_v2(&lego_static);
+    assert!(p_static.c3[3] < FX_C3W_ANIMATED_BIT);
+    assert_eq!(p_static.c14[2], 0.0);
+    assert_eq!(p_static.c14[3], 0.25);
+    assert_eq!(p_static.c15[0], 0.65);
+    assert_eq!(p_static.c15[1], 0.85);
+
+    let lego_anim = FxConfigV2 { motion: 0.75, ..lego_static };
+    assert!(fx_v2_is_animated(&lego_anim));
+    let p_anim = FxParams::from_v2(&lego_anim);
+    assert!(p_anim.c3[3] >= FX_C3W_ANIMATED_BIT);
+    assert_eq!(p_anim.c14[2], 0.75);
+
+    let disco_frozen = FxConfigV2 {
+        base: FxConfig { mode: FxMode::Disco, ..FxConfig::default() },
+        motion: 0.0,
+        ..FxConfigV2::default()
+    };
+    assert!(!fx_v2_is_animated(&disco_frozen), "motion=0.0 must freeze even naturally animated modular modes");
+    assert!(FxParams::from_v2(&disco_frozen).c3[3] < FX_C3W_ANIMATED_BIT);
+
+    for &mode in &FxMode::MODULAR_MODES {
+        let wgsl = generate_fx_wgsl_for_mode(mode);
+        assert!(wgsl.contains("fn fx_apply("), "missing fx_apply for {}", mode.slug());
+        assert!(wgsl.contains("fn fx_fs_main("), "missing fx_fs_main for {}", mode.slug());
+        let msl = generate_fx_msl_for_mode(mode);
+        let hlsl = generate_fx_hlsl_for_mode(mode);
+        for needle in ["fx_vs", "fx_fs", "fx_fs_main", "buffer(0)", "buffer(1)", "texture(0)", "sampler(0)"] {
+            assert!(msl.contains(needle), "modular MSL {} missing {needle}", mode.slug());
+        }
+        for needle in ["fx_vs", "fx_fs", "register(b0)", "register(b1)", "register(t0)", "register(s0)"] {
+            assert!(hlsl.contains(needle), "modular HLSL {} missing {needle}", mode.slug());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_metal_compiler_validates_modular_fx_msl_strict() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for mode in [FxMode::Lego, FxMode::ShapeDots, FxMode::ShapeMixed, FxMode::OilPaint] {
+        let msl = generate_fx_msl_for_mode(mode);
+        let mut child = Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "-x", "metal", "-Wall", "-Werror", "-c", "-", "-o", "/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xcrun metal");
+        child.stdin.as_mut().unwrap().write_all(msl.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "xcrun metal -Wall -Werror rejected modular MSL for {}:\n{}",
+            mode.slug(),
             String::from_utf8_lossy(&out.stderr)
         );
     }

@@ -3,11 +3,11 @@
 use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBuilder};
 use crate::ffi::*;
 use crate::state::{
-    is_error_status, live_fx_desc, studio_fx_desc, studio_fx_in_category, AspectFilter,
+    is_error_status, live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter,
     DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, GuiState, GuiView, ItemSource,
     KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenPurity,
     WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
-    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
+    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
     ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
@@ -305,12 +305,7 @@ fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, v
 fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
     let lw = snap_hairline_pt(1.0, b.scale);
 
-    // Responsive FX Slab width so Swiss Index NEVER overlaps FX Slab even at `vw = 640` (`A04-08`)
-    let fx_w = if vw < 720.0 {
-        FX_SLAB_W.min((vw - 260.0).max(320.0))
-    } else {
-        FX_SLAB_W
-    };
+    let fx_w = fx_slab_width(vw);
     let idx_x = if vw < 720.0 { 24.0 } else { 32.0 };
     let idx_right_gap = 16.0;
     let fx_x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - fx_w;
@@ -436,18 +431,48 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
     draw_fx_slab(state, b, pal, fx_x, fx_w, vh, lw);
 }
 
+pub fn fx_slab_width(vw: f32) -> f32 {
+    if vw < 720.0 {
+        FX_SLAB_W.min((vw - 260.0).max(320.0))
+    } else {
+        FX_SLAB_W
+    }
+}
+
+pub fn fx_slab_rect(state: &GuiState) -> (f32, f32, f32, f32) {
+    let vw = state.viewport_w.max(320.0);
+    let vh = state.viewport_h.max(240.0);
+    let w = fx_slab_width(vw);
+    let x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - w;
+    let lay = fx_slab_layout(state, vh);
+    let min_y = CMD_BLADE_TOP
+        + CMD_BLADE_H
+        + if state.status_is_visible() { 48.0 } else { 12.0 };
+    let y = (vh - 28.0 - lay.h).max(min_y);
+    (x, y, w, lay.h)
+}
+
+pub fn fx_chip_max_scroll_y(state: &GuiState) -> f32 {
+    let lay = fx_slab_layout(state, state.viewport_h.max(240.0));
+    let overflow_rows = lay.total_rows.saturating_sub(lay.visible_rows);
+    overflow_rows as f32 * (lay.chip_h + lay.chip_gap)
+}
+
 struct FxSlabLayout {
     h: f32,
     compact_v: bool,
     slider_rows: usize,
     chip_cols: usize,
-    chip_rows: usize,
+    total_rows: usize,
+    visible_rows: usize,
     chip_h: f32,
     chip_gap: f32,
+    show_search_row: bool,
     show_depth_row: bool,
     show_palette: bool,
     show_bayer: bool,
     show_post_bar: bool,
+    is_modular_fx: bool,
 }
 
 fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
@@ -455,75 +480,104 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     let top_margin = if state.status_is_visible() { 76.0 } else { 40.0 };
     let max_h = (vh - (CMD_BLADE_TOP + CMD_BLADE_H + top_margin)).max(240.0);
     let is_live = state.fx_state.active_category == FxCategory::Live;
+    let is_all = state.fx_state.active_category == FxCategory::All;
     let cat_count = if is_live {
         ALL_LIVE_FX.len()
     } else {
-        studio_fx_in_category(state.fx_state.active_category).len()
+        studio_fx_filtered(state.fx_state.active_category, &state.fx_state.fx_search).len()
     };
-    let chip_cols = match cat_count {
-        0..=4 => cat_count.max(1),
-        5 => 5,
-        6 => 3,
-        12 => 4,
-        _ => 5,
+    let chip_cols = if is_live { 3 } else { 4 };
+    let total_rows = cat_count.div_ceil(chip_cols).max(1);
+    let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
+    let is_modular_fx =
+        state.fx_state.live_fx.is_none() && sel_desc.core_mode_code.is_some_and(|c| c >= 31);
+    let base_sliders = if is_modular_fx {
+        4 + usize::from(state.fx_state.motion > 0.001)
+            + usize::from(state.post_crt)
+            + usize::from(state.post_chroma)
+    } else {
+        4 + usize::from(state.post_crt) + usize::from(state.post_chroma)
     };
-    let chip_rows = cat_count.div_ceil(chip_cols).max(1);
-    let base_sliders = 4 + usize::from(state.post_crt) + usize::from(state.post_chroma);
-    let want_bayer = state.fx_mode == FxMode::Dither && !is_live;
+    let want_bayer = state.fx_mode == FxMode::Dither && !is_live && !is_modular_fx;
 
-    let compute_h = |compact_v: bool, srows: usize, show_depth: bool, show_pal: bool, show_bay: bool, show_post: bool| -> f32 {
+    let compute_h = |compact_v: bool,
+                     vis_rows: usize,
+                     srows: usize,
+                     show_search: bool,
+                     show_depth: bool,
+                     show_pal: bool,
+                     show_bay: bool,
+                     show_post: bool|
+     -> f32 {
         let ch = if compact_v { 18.0 } else { 20.0 };
         let cg = if compact_v { 3.0 } else { 4.0 };
-        let s_step = if compact_v { 20.0 } else { 23.0 };
-        let chips_h = chip_rows as f32 * ch + chip_rows.saturating_sub(1) as f32 * cg;
-        let depth_h = if show_depth { if compact_v { 24.0 } else { 28.0 } } else { 0.0 };
-        let pad_t = 12.0;
-        let pad_b = 12.0;
-        let hdr = 22.0 + 8.0;
-        let cat_tabs = 24.0 + 6.0;
-        let div_chips = chips_h + depth_h + 8.0;
-        let sliders_h = srows as f32 * s_step + 6.0;
-        let pal_h = if show_pal { 26.0 } else { 0.0 };
-        let bay_h = if show_bay { 24.0 } else { 0.0 };
-        let post_h = if show_post { 26.0 } else { 0.0 };
-        pad_t + hdr + cat_tabs + div_chips + sliders_h + pal_h + bay_h + post_h + pad_b
+        let s_step = if compact_v { 19.0 } else { 22.0 };
+        let chips_h = vis_rows as f32 * ch + vis_rows.saturating_sub(1) as f32 * cg;
+        let search_h = if show_search {
+            if compact_v { 21.0 } else { 24.0 }
+        } else {
+            0.0
+        };
+        let depth_h = if show_depth {
+            if compact_v { 23.0 } else { 27.0 }
+        } else {
+            0.0
+        };
+        let pad_tb = if compact_v { 18.0 } else { 24.0 };
+        let hdr = if compact_v { 24.0 } else { 28.0 };
+        let cat_tabs = if compact_v { 38.0 } else { 44.0 };
+        let div_chips = search_h + chips_h + depth_h + if compact_v { 6.0 } else { 8.0 };
+        let sliders_h = srows as f32 * s_step + 4.0;
+        let pal_h = if show_pal { if compact_v { 22.0 } else { 26.0 } } else { 0.0 };
+        let bay_h = if show_bay { 22.0 } else { 0.0 };
+        let post_h = if show_post { if compact_v { 22.0 } else { 25.0 } } else { 0.0 };
+        pad_tb + hdr + cat_tabs + div_chips + sliders_h + pal_h + bay_h + post_h
     };
 
-    let mut compact_v = false;
+    let mut compact_v = max_h < 380.0;
+    let mut visible_rows = total_rows.min(if max_h < 380.0 { 2 } else { 3 });
+    let show_search_row = is_all;
     let show_depth_row = is_live;
     let mut show_palette = !is_live;
     let mut show_bayer = want_bayer;
     let mut show_post_bar = true;
     let mut slider_rows = base_sliders;
 
-    if compute_h(false, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         compact_v = true;
+        visible_rows = total_rows.min(2);
     }
-    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_bayer = false;
     }
-    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_palette = false;
     }
-    while slider_rows > 3 && compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    while slider_rows > 3 && compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         slider_rows -= 1;
     }
-    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_post_bar = false;
     }
-    let h = compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar).min(max_h);
+    while slider_rows > 2 && compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+        slider_rows -= 1;
+    }
+    let h = compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar).min(max_h);
     FxSlabLayout {
         h,
         compact_v,
         slider_rows,
         chip_cols,
-        chip_rows,
+        total_rows,
+        visible_rows,
         chip_h: if compact_v { 18.0 } else { 20.0 },
         chip_gap: if compact_v { 3.0 } else { 4.0 },
+        show_search_row,
         show_depth_row,
         show_palette,
         show_bayer,
         show_post_bar,
+        is_modular_fx,
     }
 }
 
@@ -554,11 +608,12 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         + if state.status_is_visible() { 48.0 } else { 12.0 };
     let y = (vh - 28.0 - h).max(min_y);
 
+    let pad_v = if lay.compact_v { 9.0 } else { 12.0 };
     let mut slab = elem_floating(UiBuilder::hash("fx_slab", 0), x, y, w, h, true, 12, false);
     slab.pad_l = 16;
     slab.pad_r = 16;
-    slab.pad_t = 12;
-    slab.pad_b = 12;
+    slab.pad_t = pad_v as u16;
+    slab.pad_b = pad_v as u16;
     slab.style.kind = BP_UI_CMD_GLASS;
     slab.style.flags = BP_UI_FLAG_TICKS_EXT;
     slab.style.bg = pal.glass_fill;
@@ -571,7 +626,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     b.open(&slab);
     let mut inner = elem_fill_w_hug_h(BP_DIR_COL);
     inner.h_type = BP_SIZE_FIXED;
-    inner.h_val = (h - 24.0).max(60.0);
+    inner.h_val = (h - pad_v * 2.0).max(60.0);
     b.open(&inner);
     b.close();
     b.close();
@@ -582,13 +637,33 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
 
     let ix = x + 16.0;
     let iw = w - 32.0;
-    let mut cy = y + 12.0;
+    let mut cy = y + pad_v;
+
+    let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
+    let active_owner_cat = if state.fx_state.live_fx.is_some() {
+        FxCategory::Live
+    } else {
+        sel_desc.category
+    };
+
+    // Resolve visible items for current category to display accurate range in header.
+    let cat_fx = if state.fx_state.active_category == FxCategory::Live {
+        Vec::new()
+    } else {
+        studio_fx_filtered(state.fx_state.active_category, &state.fx_state.fx_search)
+    };
+    let row_pitch = lay.chip_h + lay.chip_gap;
+    let max_start_row = lay.total_rows.saturating_sub(lay.visible_rows);
+    let start_row = if state.fx_state.chip_scroll_y.is_finite() {
+        ((state.fx_state.chip_scroll_y.max(0.0) / row_pitch.max(1.0)).floor() as usize).min(max_start_row)
+    } else {
+        0
+    };
 
     // Header
     let hdr_raw = if let Some(live) = state.fx_state.live_fx {
         format!("{} / LIVE FX", live_fx_desc(live).label)
     } else {
-        let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
         let hdr_base = if sel_desc.legacy_mode.is_none() {
             sel_desc.label
         } else {
@@ -596,47 +671,130 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         };
         format!("{hdr_base} / FX")
     };
-    let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.58, BP_FONT_SANS_SEMI, 10.6, 0.35);
-    b.raw_text(&hdr, ix, cy, iw * 0.60, 20.0, BP_FONT_SANS_SEMI, 10.6, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
-    b.raw_text("STUDIO · 33 FX", ix + iw * 0.60, cy, iw * 0.40, 20.0, BP_FONT_MONO_REG, 8.6, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
-    cy += 22.0;
+    let hdr_h = if lay.compact_v { 18.0 } else { 20.0 };
+    let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.56, BP_FONT_SANS_SEMI, 10.4, 0.35);
+    b.raw_text(&hdr, ix, cy, iw * 0.58, hdr_h, BP_FONT_SANS_SEMI, 10.4, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
+    let right_badge = if state.fx_state.active_category == FxCategory::Live {
+        format!("LIVE · {} FX", ALL_LIVE_FX.len())
+    } else if lay.total_rows > lay.visible_rows && !cat_fx.is_empty() {
+        let first = (start_row * lay.chip_cols + 1).min(cat_fx.len());
+        let last = ((start_row + lay.visible_rows) * lay.chip_cols).min(cat_fx.len());
+        format!("{} · {:02}-{:02}/{}", state.fx_state.active_category.label(), first, last, cat_fx.len())
+    } else {
+        format!("{} · {} FX", state.fx_state.active_category.label(), cat_fx.len())
+    };
+    b.raw_text(&right_badge, ix + iw * 0.58, cy, iw * 0.42, hdr_h, BP_FONT_MONO_REG, 8.2, pal.muted, 0.20, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    cy += hdr_h + 2.0;
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
-    cy += 8.0;
+    cy += if lay.compact_v { 4.0 } else { 6.0 };
 
     let border_idle = pal.hairline.with_alpha((pal.hairline.a * 1.45).clamp(0.46, 0.85));
-    // 5 Category tabs: STYLE | LIVE | BLUR | OPTICS | ANALOG
-    let tab_w = iw / ALL_FX_CATEGORIES.len() as f32;
-    b.raw_rect(ix, cy, iw, 22.0, BpUiColor::clear(), border_idle, 1.0);
+
+    // 5x2 Bauhaus Category Matrix: GRID|PRINT|GEO|GLASS|LIGHT / PAINT|GLITCH|WARP|LIVE|ALL
+    let tab_row_h = if lay.compact_v { 17.0 } else { 19.0 };
+    let mat_h = tab_row_h * 2.0;
+    let tab_w = iw / 5.0;
+    b.raw_rect(ix, cy, iw, mat_h, BpUiColor::clear(), border_idle, 1.0);
+    b.raw_line(ix, cy + tab_row_h, ix + iw, cy + tab_row_h, border_idle, lw, false, 0.0);
+    for col in 1..5 {
+        let vx = ix + col as f32 * tab_w;
+        b.raw_line(vx, cy, vx, cy + mat_h, border_idle, lw, false, 0.0);
+    }
     for (ti, &cat) in ALL_FX_CATEGORIES.iter().enumerate() {
-        let tx = ix + ti as f32 * tab_w;
+        let row = ti / 5;
+        let col = ti % 5;
+        let tx = ix + col as f32 * tab_w;
+        let ty = cy + row as f32 * tab_row_h;
         let active = cat == state.fx_state.active_category;
         if active {
-            b.raw_rect(tx + 1.0, cy + 1.0, tab_w - 2.0, 20.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
-            b.raw_rect(tx, cy + 20.0, tab_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
-        }
-        if ti > 0 {
-            b.raw_line(tx, cy + 4.0, tx, cy + 18.0, border_idle, lw, false, 0.0);
+            b.raw_rect(tx + 1.0, ty + 1.0, tab_w - 2.0, tab_row_h - 2.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
+            b.raw_rect(tx, ty + tab_row_h - 2.0, tab_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
+        } else if cat == active_owner_cat && state.fx_state.selected_fx != StudioFxId::Clean {
+            b.raw_rect(tx + tab_w - 6.0, ty + 3.0, 3.0, 3.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         b.raw_text(
             cat.label(),
             tx,
-            cy,
+            ty,
             tab_w,
-            22.0,
+            tab_row_h,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-            8.2,
+            7.8,
             if active { pal.ink } else { pal.muted },
-            0.25,
+            0.20,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
-        b.hit(HitAction::SetFxCategory(ti as u8), tx, cy, tab_w, 22.0);
+        b.hit(HitAction::SetFxCategory(ti as u8), tx, ty, tab_w, tab_row_h);
     }
-    cy += 28.0;
+    cy += mat_h + if lay.compact_v { 4.0 } else { 6.0 };
 
-    // Category FX grid (12 STYLE, 6 LIVE, 4 BLUR, 5 OPTICS, 6 ANALOG)
-    let cw = (iw - lay.chip_gap * (lay.chip_cols.saturating_sub(1) as f32)) / lay.chip_cols as f32;
+    // Quick-filter row inside ALL tab
+    if lay.show_search_row {
+        let sh = if lay.compact_v { 18.0 } else { 20.0 };
+        let focused = state.fx_state.fx_search_focused;
+        b.raw_rect(
+            ix,
+            cy,
+            iw,
+            sh,
+            if focused { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() },
+            if focused { pal.accent } else { border_idle },
+            1.0,
+        );
+        let clear_w = if state.fx_state.fx_search.is_empty() { 0.0 } else { 18.0 };
+        let count_txt = format!("{}/{}", cat_fx.len(), ALL_STUDIO_FX.len());
+        let count_w = 42.0;
+        let q_w = (iw - count_w - clear_w - 10.0).max(60.0);
+        let display_q = if state.fx_state.fx_search.is_empty() {
+            if focused { "TYPE FX NAME_|".to_string() } else { "FILTER 103 FX...".to_string() }
+        } else if focused {
+            format!("{}|", state.fx_state.fx_search.to_ascii_uppercase())
+        } else {
+            state.fx_state.fx_search.to_ascii_uppercase()
+        };
+        let fitted_q = truncate_with_ellipsis(&display_q, q_w, BP_FONT_MONO_REG, 8.0, 0.2);
+        b.raw_text(
+            &fitted_q,
+            ix + 6.0,
+            cy,
+            q_w,
+            sh,
+            BP_FONT_MONO_REG,
+            8.0,
+            if state.fx_state.fx_search.is_empty() && !focused { pal.muted } else { pal.ink },
+            0.2,
+            BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.raw_text(
+            &count_txt,
+            ix + iw - count_w - clear_w - 4.0,
+            cy,
+            count_w,
+            sh,
+            BP_FONT_MONO_REG,
+            7.6,
+            pal.muted,
+            0.15,
+            BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.hit(HitAction::FocusFxSearch, ix, cy, iw - clear_w, sh);
+        if clear_w > 0.0 {
+            let cx_btn = ix + iw - clear_w;
+            b.raw_text("×", cx_btn, cy, clear_w, sh, BP_FONT_SANS_BOLD, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(HitAction::ClearFxSearch, cx_btn, cy, clear_w, sh);
+        }
+        cy += sh + if lay.compact_v { 3.0 } else { 4.0 };
+    }
+
+    // Virtualized 3x4 (<= 12 visible chips) / 2x4 compact chip viewport with optional right scrollbar
+    let has_scroll = state.fx_state.active_category != FxCategory::Live && lay.total_rows > lay.visible_rows;
+    let scroll_gutter = if has_scroll { 8.0 } else { 0.0 };
+    let grid_w = iw - scroll_gutter;
+    let cw = (grid_w - lay.chip_gap * (lay.chip_cols.saturating_sub(1) as f32)) / lay.chip_cols as f32;
+    let grid_top_y = cy;
+
     if state.fx_state.active_category == FxCategory::Live {
-        for row in 0..lay.chip_rows {
+        for row in 0..lay.visible_rows {
             for col in 0..lay.chip_cols {
                 let idx = row * lay.chip_cols + col;
                 let Some(desc) = ALL_LIVE_FX.get(idx) else {
@@ -673,12 +831,12 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 );
                 b.hit(HitAction::select_live_fx(desc.id as u8), cx, cy, cw, lay.chip_h);
             }
-            cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
+            cy += lay.chip_h + if row + 1 < lay.visible_rows { lay.chip_gap } else { 0.0 };
         }
         // Tier 2 AI 2.5D Depth toggle row cleanly below the 6 LIVE chips
         if lay.show_depth_row {
             cy += if lay.compact_v { 4.0 } else { 6.0 };
-            let dh = if lay.compact_v { 20.0 } else { 22.0 };
+            let dh = if lay.compact_v { 19.0 } else { 21.0 };
             let ai_on = state.depth_ai_enabled && state.depth_model_state == DepthModelUiState::Ready;
             b.raw_rect(ix, cy, iw, dh, if ai_on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, border_idle, 1.0);
             if ai_on {
@@ -725,11 +883,15 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             }
             cy += dh;
         }
+    } else if cat_fx.is_empty() {
+        let empty_h = lay.visible_rows as f32 * lay.chip_h + lay.visible_rows.saturating_sub(1) as f32 * lay.chip_gap;
+        b.raw_text("NO MATCHING FX", ix, cy, iw, empty_h, BP_FONT_MONO_REG, 8.2, pal.muted, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        cy += empty_h;
     } else {
-        let cat_fx = studio_fx_in_category(state.fx_state.active_category);
-        for row in 0..lay.chip_rows {
+        for vrow in 0..lay.visible_rows {
+            let abs_row = start_row + vrow;
             for col in 0..lay.chip_cols {
-                let idx = row * lay.chip_cols + col;
+                let idx = abs_row * lay.chip_cols + col;
                 let Some(desc) = cat_fx.get(idx) else {
                     continue;
                 };
@@ -749,7 +911,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 }
                 let lbl_x = cx + if active { 9.0 } else { 2.0 };
                 let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
-                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
+                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.4, 0.15);
                 b.raw_text(
                     &lbl,
                     lbl_x,
@@ -757,34 +919,52 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     lbl_w,
                     lay.chip_h,
                     if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-                    7.6,
+                    7.4,
                     if active { pal.ink } else { pal.muted },
                     0.15,
                     BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
                 );
                 b.hit(HitAction::SelectStudioFx(desc.id as u8), cx, cy, cw, lay.chip_h);
             }
-            cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
+            cy += lay.chip_h + if vrow + 1 < lay.visible_rows { lay.chip_gap } else { 0.0 };
+        }
+        if has_scroll {
+            let track_h = (cy - grid_top_y).max(16.0);
+            let track_x = ix + iw - 4.0;
+            b.raw_rect(track_x, grid_top_y, 2.0, track_h, pal.hairline, BpUiColor::clear(), 0.0);
+            let thumb_h = (track_h * (lay.visible_rows as f32 / lay.total_rows as f32)).max(12.0).min(track_h);
+            let ratio = if max_start_row > 0 {
+                (start_row as f32 / max_start_row as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_y = grid_top_y + ratio * (track_h - thumb_h);
+            b.raw_rect(track_x - 1.0, thumb_y, 4.0, thumb_h, pal.ink, BpUiColor::clear(), 0.0);
+            b.hit(HitAction::DragFxChipScroll, ix + iw - 10.0, grid_top_y, 12.0, track_h);
         }
     }
-    cy += 8.0;
+    cy += if lay.compact_v { 6.0 } else { 8.0 };
 
-    // Contextual sliders (SCALE, DENSITY, SPEED, GRAIN + optional CRT / CHROMA)
-    let s_step = if lay.compact_v { 20.0 } else { 23.0 };
+    // Contextual sliders (MOTION + 3 per-effect params for modular FX, or SCALE/DENSITY/SPEED/GRAIN for legacy)
+    let s_step = if lay.compact_v { 19.0 } else { 22.0 };
     let mut emitted_sliders = 0usize;
-    let mut draw_slider = |label: &str, val_txt: &str, ratio: f32, detent: f32, action: HitAction| {
+    let mut draw_slider = |label: &str, val_txt: &str, ratio: f32, detent: f32, action: HitAction, label_action: Option<HitAction>| {
         if emitted_sliders >= lay.slider_rows {
             return;
         }
         emitted_sliders += 1;
-        b.raw_text(label, ix, cy + 4.0, 58.0, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, 0);
+        let lbl_col = if label_action.is_some() && ratio > 0.001 { pal.accent_text } else { pal.muted };
+        b.raw_text(label, ix, cy + 3.5, 58.0, 14.0, BP_FONT_MONO_REG, 8.8, lbl_col, 0.22, 0);
+        if let Some(lact) = label_action {
+            b.hit(lact, ix, cy, 58.0, s_step);
+        }
         let tx = ix + 62.0;
         let tw = (iw - 106.0).max(80.0);
-        let mid_y = cy + 9.5;
+        let mid_y = cy + 9.0;
         let r = ratio.clamp(0.0, 1.0);
         let d = detent.clamp(0.0, 1.0);
         let thumb_w = 5.0;
-        let thumb_h = 12.0;
+        let thumb_h = 11.0;
         let travel = (tw - thumb_w).max(1.0);
         let thumb_x = tx + r * travel;
         let dx = tx + d * travel + thumb_w * 0.5;
@@ -793,75 +973,97 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         b.raw_line(tx, mid_y, thumb_x, mid_y, pal.ink, lw, false, 0.0);
         let th_fill = if pal.is_dark { BpUiColor::srgb(88, 96, 108, 0.92) } else { BpUiColor::srgb(252, 250, 246, 0.94) };
         b.raw_rect(thumb_x, mid_y - thumb_h * 0.5, thumb_w, thumb_h, th_fill, pal.ink, 1.0);
-        b.raw_text(val_txt, ix + iw - 40.0, cy + 4.0, 40.0, 14.0, BP_FONT_MONO_REG, 9.5, pal.ink, 0.2, BP_UI_FLAG_TEXT_RIGHT);
-        // Align hit rect strictly to thumb center travel (`A04-18`).
+        b.raw_text(val_txt, ix + iw - 40.0, cy + 3.5, 40.0, 14.0, BP_FONT_MONO_REG, 9.0, pal.ink, 0.15, BP_UI_FLAG_TEXT_RIGHT);
         b.hit(action, tx + thumb_w * 0.5, cy, travel, s_step);
         cy += s_step;
     };
 
-    draw_slider("SCALE", &format!("{:.2}", state.fx_scale), (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale);
-    draw_slider("DENSITY", &format!("{:.0}", state.fx_density), (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity);
-    draw_slider("SPEED", &format!("{:.1}", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed);
-    draw_slider("GRAIN", &format!("{:.0}", state.fx_grain), state.fx_grain / 40.0, 16.0 / 40.0, HitAction::DragGrain);
-    if state.post_crt {
-        draw_slider("CRT", &format!("{:.0}", state.fx_crt * 100.0), state.fx_crt, 0.35, HitAction::DragCrt);
+    if lay.is_modular_fx {
+        let mot_txt = if state.fx_state.motion <= 0.001 {
+            "STATIC".to_string()
+        } else {
+            format!("{:.0}%", state.fx_state.motion * 100.0)
+        };
+        draw_slider("MOTION", &mot_txt, state.fx_state.motion, sel_desc.default_motion, HitAction::DragFxMotion, Some(HitAction::ToggleFxMotion));
+        draw_slider(sel_desc.param_labels[0], &format!("{:.0}%", state.fx_state.param_a * 100.0), state.fx_state.param_a, 0.5, HitAction::DragFxParam(0), None);
+        draw_slider(sel_desc.param_labels[1], &format!("{:.0}%", state.fx_state.param_b * 100.0), state.fx_state.param_b, 0.5, HitAction::DragFxParam(1), None);
+        draw_slider(sel_desc.param_labels[2], &format!("{:.0}%", state.fx_state.param_c * 100.0), state.fx_state.param_c, 0.5, HitAction::DragFxParam(2), None);
+        if state.fx_state.motion > 0.001 {
+            draw_slider("SPEED", &format!("{:.1}x", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
+        }
+        if state.post_crt {
+            draw_slider("CRT", &format!("{:.0}", state.fx_crt * 100.0), state.fx_crt, 0.35, HitAction::DragCrt, None);
+        }
+        if state.post_chroma {
+            draw_slider("CHROMA", &format!("{:.0}", state.fx_chroma * 100.0), state.fx_chroma, 0.25, HitAction::DragChroma, None);
+        }
+    } else {
+        draw_slider("SCALE", &format!("{:.2}", state.fx_scale), (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
+        draw_slider("DENSITY", &format!("{:.0}", state.fx_density), (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
+        draw_slider("SPEED", &format!("{:.1}", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
+        draw_slider("GRAIN", &format!("{:.0}", state.fx_grain), state.fx_grain / 40.0, 16.0 / 40.0, HitAction::DragGrain, None);
+        if state.post_crt {
+            draw_slider("CRT", &format!("{:.0}", state.fx_crt * 100.0), state.fx_crt, 0.35, HitAction::DragCrt, None);
+        }
+        if state.post_chroma {
+            draw_slider("CHROMA", &format!("{:.0}", state.fx_chroma * 100.0), state.fx_chroma, 0.25, HitAction::DragChroma, None);
+        }
     }
-    if state.post_chroma {
-        draw_slider("CHROMA", &format!("{:.0}", state.fx_chroma * 100.0), state.fx_chroma, 0.25, HitAction::DragChroma);
-    }
-    cy += 6.0;
+    cy += 4.0;
 
     if lay.show_palette {
+        let ph = if lay.compact_v { 20.0 } else { 22.0 };
         let pw = iw / ALL_FX_PALETTES.len() as f32;
-        b.raw_rect(ix, cy, iw, 22.0, BpUiColor::clear(), border_idle, 1.0);
+        b.raw_rect(ix, cy, iw, ph, BpUiColor::clear(), border_idle, 1.0);
         for (pi, &p) in ALL_FX_PALETTES.iter().enumerate() {
             let px = ix + pi as f32 * pw;
             let active = p == state.fx_palette;
             if active {
-                b.raw_rect(px + 1.0, cy + 1.0, pw - 2.0, 20.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
-                b.raw_rect(px + 6.0, cy + 9.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+                b.raw_rect(px + 1.0, cy + 1.0, pw - 2.0, ph - 2.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
+                b.raw_rect(px + 6.0, cy + (ph - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
             }
             if pi > 0 {
-                b.raw_line(px, cy + 4.0, px, cy + 18.0, border_idle, lw, false, 0.0);
+                b.raw_line(px, cy + 4.0, px, cy + ph - 4.0, border_idle, lw, false, 0.0);
             }
             b.raw_text(
                 p.label(),
                 px + if active { 6.0 } else { 0.0 },
                 cy,
                 pw - if active { 6.0 } else { 0.0 },
-                22.0,
+                ph,
                 if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-                8.2,
+                8.0,
                 if active { pal.ink } else { pal.muted },
                 0.2,
                 BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
             );
-            b.hit(HitAction::SetFxPalette(pi as u8), px, cy, pw, 22.0);
+            b.hit(HitAction::SetFxPalette(pi as u8), px, cy, pw, ph);
         }
-        cy += 26.0;
+        cy += ph + if lay.compact_v { 2.0 } else { 4.0 };
     }
 
     if lay.show_bayer {
         let bayers = [2u8, 4u8, 8u8];
         let bw = iw / 3.0;
-        b.raw_rect(ix, cy, iw, 20.0, BpUiColor::clear(), border_idle, 1.0);
+        b.raw_rect(ix, cy, iw, 19.0, BpUiColor::clear(), border_idle, 1.0);
         for (bi, &sz) in bayers.iter().enumerate() {
             let bx = ix + bi as f32 * bw;
             let active = state.fx_bayer == sz;
             if active {
-                b.raw_rect(bx + 1.0, cy + 1.0, bw - 2.0, 18.0, pal.ink.with_alpha(0.09), BpUiColor::clear(), 0.0);
+                b.raw_rect(bx + 1.0, cy + 1.0, bw - 2.0, 17.0, pal.ink.with_alpha(0.09), BpUiColor::clear(), 0.0);
             }
             if bi > 0 {
-                b.raw_line(bx, cy + 4.0, bx, cy + 16.0, pal.hairline, lw, false, 0.0);
+                b.raw_line(bx, cy + 4.0, bx, cy + 15.0, pal.hairline, lw, false, 0.0);
             }
             let txt = format!("BAYER {sz}x{sz}");
-            b.raw_text(&txt, bx, cy, bw, 20.0, BP_FONT_MONO_REG, 8.2, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(HitAction::SetFxBayer(sz), bx, cy, bw, 20.0);
+            b.raw_text(&txt, bx, cy, bw, 19.0, BP_FONT_MONO_REG, 8.0, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(HitAction::SetFxBayer(sz), bx, cy, bw, 19.0);
         }
-        cy += 24.0;
+        cy += 22.0;
     }
 
     if lay.show_post_bar {
+        let ph = if lay.compact_v { 20.0 } else { 22.0 };
         let posts = [
             ("CRT", state.post_crt, HitAction::TogglePostCrt),
             ("CHROMA", state.post_chroma, HitAction::TogglePostChroma),
@@ -876,27 +1078,27 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 tx,
                 cy,
                 tw,
-                22.0,
+                ph,
                 if on { pal.ink.with_alpha(0.09) } else { BpUiColor::clear() },
                 if on { pal.ink.with_alpha(0.55) } else { border_idle },
                 1.0,
             );
             if on {
-                b.raw_rect(tx + 7.0, cy + 9.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+                b.raw_rect(tx + 7.0, cy + (ph - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
             }
             b.raw_text(
                 lbl,
                 tx + if on { 7.0 } else { 0.0 },
                 cy,
                 tw - if on { 7.0 } else { 0.0 },
-                22.0,
+                ph,
                 if on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-                8.2,
+                8.0,
                 if on { pal.ink } else { pal.muted },
                 0.2,
                 BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
             );
-            b.hit(act, tx, cy, tw, 22.0);
+            b.hit(act, tx, cy, tw, ph);
         }
     }
 }

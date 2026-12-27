@@ -12,7 +12,7 @@
 #define BP_MAX_CACHE_BYTES (64u * 1024u * 1024u)
 
 #define BP_SHADER_CACHE_SLOTS 64u
-#define BP_FX_CACHE_SLOTS 4u
+#define BP_FX_CACHE_SLOTS 32u
 typedef struct BpShaderCache { uint64_t hash; ID3DBlob *blob; volatile LONG64 used_seq; } BpShaderCache;
 static BpShaderCache g_shader_cache[BP_SHADER_CACHE_SLOTS];
 static BpShaderCache g_fx_cache[BP_FX_CACHE_SLOTS];

@@ -103,7 +103,7 @@ bool bp_win_fx_has_grain(const BpWinFx *fx) {
     AcquireSRWLockShared((PSRWLOCK)&fx->lock);
     memcpy(v, fx->params, BP_FX_PARAMS_V2_BYTES);
     ReleaseSRWLockShared((PSRWLOCK)&fx->lock);
-    if (isfinite(v[7]) && v[7] > 0.0001f) return true;
+    if ((isfinite(v[7]) && v[7] > 0.0001f) || (isfinite(v[15]) && floorf(v[15] / 65536.0f) >= 1.0f)) return true;
     int mode = isfinite(v[0]) ? (int)floorf(v[0] + 0.5f) : 0;
     if (mode == 9 || (mode >= 21 && mode <= 30)) return true;
     if (isfinite(v[35]) && v[35] >= 0.5f) {

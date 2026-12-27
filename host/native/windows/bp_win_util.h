@@ -59,6 +59,7 @@ static inline bool bp_win_fx_bytes_spatial_animated(const uint8_t *params, size_
     if (!params || len < 64u) return false;
     float v[16];
     memcpy(v, params, 64u);
+    if (isfinite(v[15]) && floorf(v[15] / 65536.0f) >= 1.0f) return true;
     int mode = isfinite(v[0]) ? (int)floorf(v[0] + 0.5f) : 0;
     if (mode == 9 || (mode >= 21 && mode <= 30)) return true;
     if (len >= 256u) {
