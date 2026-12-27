@@ -1,158 +1,106 @@
-// MIT - Rastra v2.3.0 FX Mode 86: `digital_distortion` (DIGITAL DISTORT)
-// Razor-sharp 2D digital broadcast / bitstream glitch corruption with variable-width
-// macroblock tear slices, edge-focused 4-bit quantization & channel-inversion patches,
-// crisp RGB sub-channel pulse desync, and fine horizontal sync jitter.
+// MIT - Rastra v2.3.0 FX Mode 86: `digital_distortion`
+// Broadcast RGB phosphor scan-bar grating + structured translucent green/cyan/magenta
+// macroblocks + controlled horizontal sync tears preserving subject clarity (<= 5 mode taps).
 
-fn fx_quantize_4bit(c: vec3<f32>) -> vec3<f32> {
+fn dd_quantize_4bit(c: vec3<f32>) -> vec3<f32> {
     return floor(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 15.0 + vec3<f32>(0.5)) / 15.0;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
+    let res = ctx.res;
+    let inv_res = vec2<f32>(1.0) / res;
+    let px = ctx.uv * res;
+
+    let has_motion = ctx.motion > 0.0001;
+    let m_amt = select(0.0, ctx.motion, has_motion);
     let phase = fx_motion_phase(ctx.motion, ctx.speed);
-    let anim_on = select(0.0, 1.0, ctx.motion > 0.0001);
-    let m_amp = ctx.motion * anim_on;
 
-    let tear_amt = clamp(0.35 + 0.95 * ctx.param_a, 0.15, 1.35);
-    let corrupt_amt = clamp(0.35 + 0.95 * ctx.param_b, 0.15, 1.35);
-    let sync_amt = clamp(0.35 + 0.95 * ctx.param_c, 0.15, 1.35);
-    let grid_scale = clamp(ctx.scale, 0.4, 2.5);
+    let tear_amt = clamp(0.30 + 0.90 * ctx.param_a, 0.15, 1.30);
+    let block_amt = clamp(0.30 + 0.90 * ctx.param_b, 0.15, 1.30);
+    let bar_amt = clamp(0.28 + 0.72 * ctx.param_c, 0.15, 1.05);
+    let grid_scale = clamp(ctx.scale, 0.45, 2.2);
 
-    // Stepped digital broadcast ticks (strictly 0.0 when ctx.motion == 0.0).
-    let tick_coarse = floor(phase * 4.5) * anim_on;
-    let tick_med = floor(phase * 9.0) * anim_on;
-    let tick_fine = floor(phase * 18.0) * anim_on;
+    // Stepped broadcast interference ticks (strictly 0 when static).
+    let tick_c = select(0.0, floor(phase * 4.2), has_motion);
+    let tick_f = select(0.0, floor(phase * 11.0), has_motion);
+    let burst = mix(1.0, 0.78 + 0.58 * (0.5 + 0.5 * sin(phase * 3.1 + fx_hash21(vec2<f32>(tick_c, 3.7)) * FX_TAU)), m_amt);
 
-    // Rhythmic glitch burst envelope (1.0 when static, pulsed when animated).
-    let burst_seed = fx_hash21(vec2<f32>(tick_coarse, 2.71)) * FX_TAU;
-    let burst_wave = 0.5 + 0.5 * sin(phase * 3.2 + burst_seed);
-    let burst = mix(1.0, 0.80 + 0.65 * fx_sstep(0.28, 0.82, burst_wave), m_amp);
+    // 1. Controlled horizontal broadcast sync tears (sleek, structured bands).
+    let band_rows = max(10.0, floor(18.0 / grid_scale));
+    let by = floor(ctx.uv.y * band_rows);
+    let bh = fx_hash22(vec2<f32>(by, tick_c * 0.73 + 5.1));
+    let band_on = select(0.0, 1.0, bh.x > (0.76 - 0.08 * tear_amt));
+    let band_jump = (bh.y * 2.0 - 1.0) * (0.016 + 0.026 * tear_amt) * band_on * burst;
 
-    // 1. Coarse variable-width rectangular macroblock tear slices.
-    let coarse_rows = max(7.0, floor(13.0 / grid_scale));
-    let cy_f = ctx.uv.y * coarse_rows;
-    let cy = floor(cy_f);
-    let cy_local = cy_f - cy;
-    let crow_h = fx_hash22(vec2<f32>(cy, tick_coarse * 0.73 + 3.17));
-    let coarse_cols = floor(2.0 + crow_h.x * 5.0);
-    let cx_f = ctx.uv.x * coarse_cols + crow_h.y * 1.37;
-    let cx = floor(cx_f);
-    let cx_local = cx_f - cx;
-    let ch = fx_hash22(vec2<f32>(cx, cy) + vec2<f32>(tick_coarse * 1.31 + 5.7, tick_coarse * 0.59 + 13.3));
-    let coarse_on = select(0.0, 1.0, ch.x > (0.72 - 0.06 * tear_amt));
-    let coarse_jump = (ch.y * 2.0 - 1.0) * (0.052 + 0.068 * tear_amt) * coarse_on * burst;
-    let coarse_vjump = select(0.0, (crow_h.y - 0.5) * 0.020 * tear_amt * burst, ch.x > 0.90);
+    let fine_rows = clamp(floor(res.y / max(4.0 * ctx.px_scale, 3.0)), 64.0, 180.0);
+    let fy = floor(ctx.uv.y * fine_rows);
+    let fh = fx_hash22(vec2<f32>(fy, tick_f * 0.91 + 23.7));
+    let fine_kick = select(0.0, 1.0, fh.x > (0.88 - 0.05 * tear_amt));
+    let fine_jump = (fh.y * 2.0 - 1.0) * 0.012 * tear_amt * fine_kick * burst;
 
-    // 2. Medium variable-width rectangular macroblock tear slices.
-    let med_rows = max(16.0, floor(34.0 / grid_scale));
-    let my_f = ctx.uv.y * med_rows;
-    let my = floor(my_f);
-    let my_local = my_f - my;
-    let mrow_h = fx_hash22(vec2<f32>(my, tick_med * 0.89 + 17.4));
-    let med_cols = floor(3.0 + mrow_h.x * 7.0);
-    let mx_f = ctx.uv.x * med_cols + mrow_h.y * 2.13;
-    let mx = floor(mx_f);
-    let mh = fx_hash22(vec2<f32>(mx, my) + vec2<f32>(tick_med * 1.17 + 9.2, tick_coarse * 0.43 + 29.1));
-    let med_on = select(0.0, 1.0, mh.x > (0.74 - 0.06 * tear_amt));
-    let med_jump = (mh.y * 2.0 - 1.0) * (0.024 + 0.040 * tear_amt) * med_on * burst;
+    let tear_mask = clamp(band_on * 0.85 + fine_kick * 0.55, 0.0, 1.0);
+    let uv_tear = fx_mirror_uv(ctx.uv + vec2<f32>(band_jump + fine_jump, 0.0));
 
-    // 3. Fine horizontal sync jitter (thin broadcast scan-strips).
-    let sync_rows = clamp(floor(ctx.res.y / max(3.0 * ctx.px_scale, 2.0)), 96.0, 240.0);
-    let sy = floor(ctx.uv.y * sync_rows);
-    let sh = fx_hash22(vec2<f32>(sy, tick_fine * 0.97 + 41.3));
-    let sync_kick = select(0.0, 1.0, sh.x > (0.85 - 0.05 * sync_amt));
-    let micro_jitter = (sh.y - 0.5) * 0.0032 * sync_amt * (0.55 + 0.45 * burst);
-    let fine_jump = (sh.y * 2.0 - 1.0) * 0.018 * sync_amt * sync_kick * burst + micro_jitter;
+    // Structured broadcast macroblock coordinates (16..32px scaled).
+    let blk_px = clamp(22.0 * max(ctx.px_scale, 0.65) * grid_scale, 14.0, 44.0);
+    let blk_id = floor(px / vec2<f32>(blk_px * 1.45, blk_px * 0.85));
+    let blk_local = fract(px / vec2<f32>(blk_px * 1.45, blk_px * 0.85));
+    let blk_uv = fx_mirror_uv((blk_id + vec2<f32>(0.5, 0.5)) * vec2<f32>(blk_px * 1.45, blk_px * 0.85) * inv_res);
 
-    let total_x_jump = coarse_jump + med_jump + fine_jump;
-    let tear_mask = clamp(coarse_on * 0.85 + med_on * 0.65 + sync_kick * 0.45, 0.0, 1.0);
-    let uv_tear = clamp(
-        ctx.uv + vec2<f32>(total_x_jump, coarse_vjump),
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 1.0)
-    );
+    // 2. Crisp RGB sub-channel desync + 5 total mode taps.
+    let desync_x = (0.0028 + 0.0046 * tear_amt + 0.0055 * ctx.chroma) * (0.45 + 0.85 * tear_mask) * burst;
+    let desync_y = (bh.y - 0.5) * 0.0022 * tear_mask * burst;
 
-    // 4. Image-aware neighborhood analysis for edge-focused corruption & saliency.
-    let nb = fx_neighborhood(uv_tear, ctx.res);
-    let edge_sal = clamp(
-        fx_sstep(0.022, 0.13, nb.edge) * 0.78 + nb.saliency * 0.48 + nb.coherence * 0.22,
-        0.0,
-        1.0
-    );
+    let c_r = fx_sample(fx_mirror_uv(uv_tear + vec2<f32>(desync_x, desync_y))).r;
+    let c_mid = fx_sample(uv_tear);
+    let c_b = fx_sample(fx_mirror_uv(uv_tear - vec2<f32>(desync_x * 1.1, -desync_y * 0.5))).b;
+    let c_blk = fx_sample(blk_uv);
+    let c_edge = fx_sample(fx_mirror_uv(uv_tear + vec2<f32>(0.0, 2.0 * ctx.px_scale * inv_res.y)));
 
-    // 5. Crisp RGB sub-channel pulse desync.
-    let rgb_pulse = mix(
-        1.0,
-        0.72 + 0.68 * abs(sin(phase * 4.4 + my * 0.65 + ch.y * FX_TAU)),
-        m_amp
-    );
-    let px_step = max(1.0, ctx.px_scale) / max(ctx.res.x, 1.0);
-    let desync_mag = (0.0032 + 0.0058 * sync_amt + 0.0045 * ctx.chroma)
-        * (0.42 + 0.85 * edge_sal + 1.05 * tear_mask)
-        * rgb_pulse;
-    let desync_x = max(desync_mag, px_step * (1.2 + 2.8 * tear_mask));
-    let desync_y = (mh.y - 0.5) * 0.0038 * sync_amt * tear_mask * rgb_pulse;
+    var col = vec3<f32>(c_r, c_mid.g, c_b);
+    let edge_sal = clamp(length(c_mid - c_edge) * 3.6 + length(c_mid - c_blk) * 1.4, 0.0, 1.0);
 
-    let col_r = fx_sample(uv_tear + vec2<f32>(desync_x, desync_y)).r;
-    let col_g = nb.rgb.g;
-    let col_b = fx_sample(uv_tear - vec2<f32>(desync_x * 1.15, -desync_y * 0.5)).b;
-    var col = vec3<f32>(col_r, col_g, col_b);
+    // 3. Structured translucent green/cyan/magenta broadcast macroblocks clustered in coherent bands near edges.
+    let blk_row_h = fx_hash22(vec2<f32>(blk_id.y, tick_c * 0.61 + 17.3));
+    let blk_h = fx_hash22(blk_id + vec2<f32>(tick_c * 1.13 + 7.9, tick_f * 0.27 + 31.1));
+    let band_cluster = fx_sstep(0.44 - 0.14 * block_amt, 0.84, blk_row_h.x * 0.65 + blk_h.x * 0.35);
+    let blk_gate = select(0.0, 1.0, band_cluster * (0.28 + 1.05 * edge_sal + 0.52 * tear_mask) > (0.58 - 0.14 * block_amt));
 
-    // 6. Edge-focused 4-bit color quantization & horizontal rectangular corruption strips.
-    let strip_rows = max(24.0, floor(46.0 / grid_scale));
-    let py = floor(ctx.uv.y * strip_rows);
-    let prow_h = fx_hash22(vec2<f32>(py, tick_med * 0.79 + 31.1));
-    let strip_cols = floor(5.0 + prow_h.x * 10.0);
-    let px_id = floor(ctx.uv.x * strip_cols + prow_h.y * 1.9);
-    let ph = fx_hash22(vec2<f32>(px_id, py) + vec2<f32>(tick_med * 1.09 + 7.9, tick_coarse * 0.67 + 23.7));
-
-    // Focus corruption strips dynamically near salient edges and active macroblock tears,
-    // keeping quiet sky/water backgrounds clean instead of noisy confetti.
-    let edge_focus = fx_sstep(0.16, 0.54, edge_sal * 1.15 + nb.saliency * 0.35 + tear_mask * 0.28);
-    let strip_gate = select(0.0, 1.0, ph.x > (0.64 - 0.14 * edge_sal - 0.10 * corrupt_amt));
-
-    // Subtle 4-bit quantization across torn slices, active strips, and salient edges.
-    let q4 = fx_quantize_4bit(col);
-    let q_mix = clamp(0.12 + 0.48 * tear_mask + 0.42 * edge_focus * strip_gate + 0.24 * edge_sal * corrupt_amt, 0.0, 0.94);
-    col = mix(col, q4, q_mix);
-
-    // Guard dark backgrounds so corruption strips never crush shadows to black.
-    let bg_guard = fx_sstep(0.05, 0.24, nb.luma + edge_sal * 0.42);
-    let inv_mix = strip_gate * edge_focus * bg_guard * clamp(0.42 + 0.44 * corrupt_amt, 0.0, 0.88);
-
-    if (inv_mix > 0.001) {
-        var corrupted = q4;
-        if (ph.y > 0.68) {
-            // Selective red-channel inversion (razor-sharp cyan/red digital bit-flip).
-            corrupted = vec3<f32>(1.0 - q4.r, q4.g, clamp(q4.b * 1.14, 0.0, 1.0));
-        } else if (ph.y > 0.38) {
-            // Selective green-channel inversion (magenta/green bitstream error).
-            corrupted = vec3<f32>(clamp(q4.r * 1.10, 0.0, 1.0), 1.0 - q4.g, q4.b);
-        } else {
-            // Crisp RGB channel permutation (packet color-plane swap).
-            corrupted = vec3<f32>(q4.b, q4.r, q4.g);
+    if (blk_gate > 0.5) {
+        let q_blk = dd_quantize_4bit(mix(col, c_blk, 0.52));
+        var pkt_tint = vec3<f32>(0.173, 0.961, 0.604); // #2CF59A broadcast emerald-green
+        if (blk_h.y > 0.68) {
+            pkt_tint = vec3<f32>(0.141, 0.910, 1.000); // #24E8FF broadcast cyan
+        } else if (blk_h.y > 0.46) {
+            pkt_tint = vec3<f32>(1.000, 0.220, 0.596); // #FF3898 broadcast magenta
         }
-        // Keep corrupted strip luminance anchored near source so dark areas stay balanced.
-        let src_l = max(fx_luma(col), 0.05);
-        let cor_l = max(fx_luma(corrupted), 0.05);
-        let luma_bal = clamp(mix(1.0, src_l / cor_l, 0.42), 0.58, 1.42);
-        col = mix(col, clamp(corrupted * luma_bal, vec3<f32>(0.0), vec3<f32>(1.0)), inv_mix);
+        let blk_lum = max(fx_luma(q_blk), 0.10);
+        let tinted_blk = mix(q_blk, q_blk * 0.52 + pkt_tint * (0.28 + 0.42 * blk_lum), 0.56);
+        let blk_glow = fx_bright_pass(tinted_blk, 0.34) * 0.26;
+        col = mix(col, clamp(tinted_blk + blk_glow, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(0.46 + 0.24 * block_amt, 0.0, 0.72));
     }
 
-    // 7. Razor-sharp bitstream tear boundary & digital scan-tick accents (non-darkening).
-    let coarse_edge = select(
-        0.0,
-        1.0,
-        (coarse_on > 0.5) && (cy_local < 0.042 || cx_local < 0.012)
+    // 4. Translucent rainbow RGB phosphor scan-bar grating (energy-neutral mean = 1.0).
+    let triad_pitch = max(3.0 * ctx.px_scale, 3.0);
+    let sub_phase = (px.x / triad_pitch) * FX_TAU;
+    let rgb_cols = vec3<f32>(
+        0.5 + 0.5 * cos(sub_phase),
+        0.5 + 0.5 * cos(sub_phase - FX_TAU * 0.33333334),
+        0.5 + 0.5 * cos(sub_phase - FX_TAU * 0.66666667)
     );
-    let med_edge = select(0.0, 1.0, (med_on > 0.5) && (my_local < 0.070));
-    let seam = clamp(coarse_edge * 0.55 + med_edge * 0.35, 0.0, 0.75);
-    let seam_tint = select(vec3<f32>(0.18, 0.90, 1.0), vec3<f32>(1.0, 0.22, 0.68), ch.y > 0.5);
-    col = col + seam_tint * (seam * (0.08 + 0.16 * edge_sal) * (0.30 + 0.70 * bg_guard));
+    let hbar_pitch = max(2.2 * ctx.px_scale, 2.0);
+    let hbar_wave = 0.5 + 0.5 * cos((px.y / hbar_pitch) * FX_TAU + select(0.0, phase * 4.5, has_motion));
+    let scan_grate = mix(vec3<f32>(1.0), (vec3<f32>(0.76) + rgb_cols * 0.48) * (0.86 + 0.28 * hbar_wave), clamp(0.24 + 0.36 * bar_amt, 0.0, 0.62));
+    col = col * scan_grate;
 
-    // Gentle high-frequency digital scanline shimmer (centered around 1.0 so darks never crush).
-    let scan_parity = fract(sy * 0.5);
-    let scan_mod = 1.0 + (scan_parity - 0.5) * 0.055 * (0.30 + 0.70 * tear_mask);
-    col = col * scan_mod;
+    // 5. Crisp broadcast packet border & subtle rainbow scan highlight via fx_overlay_composite.
+    let pkt_bx = min(blk_local.x, 1.0 - blk_local.x) * (blk_px * 1.45);
+    let pkt_by = min(blk_local.y, 1.0 - blk_local.y) * (blk_px * 0.85);
+    let pkt_edge = blk_gate * (1.0 - fx_sstep(0.5, 1.5 * ctx.px_scale, min(pkt_bx, pkt_by)));
+    let edge_ink = mix(vec3<f32>(0.24, 0.96, 0.72), vec3<f32>(0.08, 0.32, 0.46), fx_sstep(0.55, 0.82, fx_luma(col)));
+    let hi_glow = fx_bright_pass(col, 0.44) * vec3<f32>(0.22, 0.32, 0.28) * (0.25 + 0.55 * blk_gate);
 
-    return fx_soft_shoulder(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let out_col = fx_overlay_composite(col, pkt_edge * 0.65, edge_ink, hi_glow, 1.0);
+    let final_col = mix(vec3<f32>(fx_luma(out_col)) * ctx.tint, out_col, ctx.color_mix);
+    return fx_soft_shoulder(final_col);
 }

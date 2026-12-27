@@ -1,129 +1,108 @@
 // MIT - Rastra v2.3.0 FX Mode 96: `smudge`
-// Painterly multi-step Liquid Smudge / Oil Finger-Smear warp.
-// Continuously advects UVs along a C2-smooth divergence-free curl-noise + image-tangent flow field,
-// then blends 6 weighted streamline trail taps with pigment-preserving Oklab chroma & impasto relief.
-
-fn fx_smudge_curl(uv_a: vec2<f32>, freq: f32, turb: f32, phase: f32, motion: f32) -> vec2<f32> {
-    let drift_a = vec2<f32>(phase * 0.34, -phase * 0.23) * motion;
-    let drift_b = vec2<f32>(-phase * 0.52, phase * 0.39) * motion;
-    let c_macro = fx_curl2(uv_a * freq + drift_a + vec2<f32>(3.17, 7.43));
-    let c_meso = fx_curl2(uv_a * (freq * 1.95) + drift_b + vec2<f32>(11.29, 2.61));
-    let raw = c_macro + c_meso * (0.28 + 0.38 * turb);
-    // Soft-normalize so curl zero-crossings stay C2-smooth with zero vortex pinches.
-    return raw * inverseSqrt(dot(raw, raw) + 0.45);
-}
+// Silky long directional wet-paint pigment melt trails (28-95px) with organic curl sway,
+// pigment-preserving Oklab chroma, and clean background preservation (<= 8 mode taps).
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let aspect = ctx.res.x / max(ctx.res.y, 1.0);
-    let inv_aspect = 1.0 / max(aspect, 0.0001);
-    let uv_a = vec2<f32>(ctx.uv.x * aspect, ctx.uv.y);
+    let res = ctx.res;
+    let inv_res = vec2<f32>(1.0) / res;
+    let px = ctx.uv * res;
 
-    // Strictly zero when ctx.motion == 0.0 for 100% bit-exact static output.
+    // Bit-exact static when ctx.motion == 0.0.
     let has_motion = ctx.motion > 0.0001;
-    let m = select(0.0, ctx.motion, has_motion);
-    let phase = select(0.0, ctx.time, has_motion);
+    let m_amt = select(0.0, ctx.motion, has_motion);
+    let phase = fx_motion_phase(ctx.motion, ctx.speed);
 
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
+    // Axis controlled by param_c: 0.5 = vertical melt (Ref #51), rotatable +/-90 deg with gentle animated flow wobble.
+    let flow_wobble = select(0.0, sin(phase * 1.15) * 0.24 * m_amt, has_motion);
+    let angle = (ctx.param_c - 0.5) * FX_PI + flow_wobble;
+    let dir = vec2<f32>(sin(angle), cos(angle));
+    let perp = vec2<f32>(dir.y, -dir.x);
 
-    let scale_f = clamp(ctx.scale, 0.35, 2.5);
-    let base_freq = (1.75 + 1.85 * ctx.param_b) / scale_f;
-    let turb = ctx.param_b;
-    let impasto_amt = ctx.param_c;
+    let scale_f = clamp(ctx.scale, 0.45, 2.2);
+    let perp_coord = dot(px, perp) / max(18.0 * ctx.px_scale * scale_f, 8.0);
+    let par_coord = dot(px, dir) / max(96.0 * ctx.px_scale * scale_f, 36.0);
 
-    // Divergence-free curl flow softly guided by local image contours.
-    let curl0 = fx_smudge_curl(uv_a, base_freq, turb, phase, m);
-    let tan_sign = select(-1.0, 1.0, dot(nb.tangent, curl0) >= 0.0);
-    let aligned_tan = nb.tangent * tan_sign * length(curl0);
-    let contour_w = clamp(nb.coherence * 0.28, 0.0, 0.28);
-    let flow0 = mix(curl0, aligned_tan, contour_w);
+    // Single smooth per-column brush-finger length & organic lateral sway (zero heavy curl loops).
+    let flow_drift = select(0.0, phase * 1.15 * m_amt, has_motion);
+    let finger_n = fx_vnoise2(vec2<f32>(perp_coord * 1.15, par_coord * 0.35 - flow_drift * 0.65) + vec2<f32>(4.7, 9.3));
+    let fine_n = fx_vnoise2(vec2<f32>(perp_coord * 3.1, par_coord * 0.55 - flow_drift * 0.95) + vec2<f32>(17.1, 2.9));
+    let sway_n = fx_vnoise2(vec2<f32>(perp_coord * 0.85 + flow_drift * 0.45, par_coord * 1.10 - flow_drift * 0.35) + vec2<f32>(11.4, 6.2)) - 0.5;
 
-    // Smooth stroke-pressure modulation (palette knife press & lift).
-    let press_drift = vec2<f32>(phase * 0.22, phase * 0.16) * m;
-    let pressure = 0.65 + 0.65 * fx_vnoise2(uv_a * (base_freq * 0.72) + press_drift + vec2<f32>(5.4, 9.1));
+    let breathe = 1.0 + select(0.0, 0.58 * sin(phase * 1.75 + finger_n * FX_TAU) * m_amt, has_motion);
+    let melt_px = (42.0 + 84.0 * ctx.param_a) * ctx.px_scale * scale_f * (0.48 + 0.96 * (finger_n * 0.68 + fine_n * 0.32)) * breathe;
+    let sway_px = (6.0 + 13.0 * ctx.param_b) * ctx.px_scale * (sway_n + select(0.0, 0.55 * sin(phase * 2.1 + par_coord * 3.8 + perp_coord * 0.9) * m_amt, has_motion));
 
-    // Continuous 3-step curved UV advection (liquid oil finger-push).
-    let warp_reach = (0.022 + 0.052 * ctx.param_a) * scale_f * pressure;
-    let warp_step = warp_reach / 3.0;
-    var warped_uv = ctx.uv;
-    var w_dir = flow0;
-    for (var s = 0; s < 3; s = s + 1) {
-        let d_uv = vec2<f32>(w_dir.x * inv_aspect, w_dir.y) * warp_step;
-        warped_uv = clamp(warped_uv + d_uv, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
-        let wa = vec2<f32>(warped_uv.x * aspect, warped_uv.y);
-        let next_c = fx_smudge_curl(wa, base_freq, turb, phase, m);
-        w_dir = mix(next_c, w_dir, 0.42);
-    }
+    // IGN half-step jitter keeps long melt trails buttery smooth with zero ghost stepping.
+    let jit = (fx_ign(px) - 0.5) * (0.65 / 8.0);
 
-    // 6-tap silky streamline smear centered around the advected UV (zero ghosting/stepping).
-    let trail_dir0 = fx_norm_safe(w_dir, vec2<f32>(1.0, 0.0));
-    let flow_mag = clamp(length(w_dir) * 1.35, 0.25, 1.15);
-    let trail_step = clamp(warp_reach * 0.075 * flow_mag, 0.0012, 0.0040);
-    let step_vec = vec2<f32>(trail_dir0.x * inv_aspect, trail_dir0.y) * trail_step;
+    let self_luma = fx_luma(ctx.rgb);
+    let self_vivid = max(ctx.rgb.r, max(ctx.rgb.g, ctx.rgb.b)) - min(ctx.rgb.r, min(ctx.rgb.g, ctx.rgb.b));
+    let bright_bg = fx_sstep(0.55, 0.86, self_luma) * (1.0 - fx_sstep(0.10, 0.32, self_vivid));
 
-    var trail_pos = clamp(
-        warped_uv - step_vec * 2.0,
-        vec2<f32>(0.001, 0.001),
-        vec2<f32>(0.999, 0.999)
-    );
-    var trail_dir = trail_dir0;
+    // 8 upstream streamline taps + reused ctx.rgb = 8 mode taps total!
+    var melt_acc = vec3<f32>(0.0);
+    var melt_w = 0.0;
+    var mean_l = self_luma;
+    var peak_col = ctx.rgb;
+    var trail_head = self_luma;
+    var trail_tail = self_luma;
 
-    var weights = array<f32, 6>(0.10, 0.18, 0.28, 0.21, 0.14, 0.09);
-    var acc = vec3<f32>(0.0);
-    var w_sum = 0.0;
-    var hi_peak = vec3<f32>(0.0);
-    var luma_head = 0.0;
-    var luma_tail = 0.0;
+    for (var i = 1; i <= 8; i = i + 1) {
+        let u = clamp((f32(i) / 8.0) + jit, 0.02, 1.0);
+        let lat = sin(u * FX_PI) * sway_px;
+        let off_px = -dir * (u * melt_px) + perp * lat;
+        let tap_uv = fx_mirror_uv(ctx.uv + off_px * inv_res);
+        let tap = fx_sample(tap_uv);
 
-    for (var i = 0; i < 6; i = i + 1) {
-        let tap = fx_sample_rgb(trail_pos, ctx.chroma);
-        let tap_luma = fx_luma(tap);
-        let tap_max = max(tap.r, max(tap.g, tap.b));
-        let tap_min = min(tap.r, min(tap.g, tap.b));
-        let tap_vivid = tap_max - tap_min;
+        let t_luma = fx_luma(tap);
+        let t_max = max(tap.r, max(tap.g, tap.b));
+        let t_min = min(tap.r, min(tap.g, tap.b));
+        let t_vivid = t_max - t_min;
+        let t_diff = length(tap - ctx.rgb);
+        mean_l = mean_l + t_luma;
 
-        if (i == 0) {
-            luma_tail = tap_luma;
+        if (i == 1) {
+            trail_head = t_luma;
         }
-        if (i == 5) {
-            luma_head = tap_luma;
+        if (i == 8) {
+            trail_tail = t_luma;
         }
 
-        // Pigment-preserving weighting: keep vivid hues & bright lights rich, never muddy grey.
-        let pigment_w = 1.0 + tap_vivid * 0.48 + fx_sstep(0.55, 0.95, tap_luma) * 0.30;
-        let w = weights[i] * pigment_w;
-        acc = acc + tap * w;
-        w_sum = w_sum + w;
-        hi_peak = max(hi_peak, tap * (0.94 + 0.06 * weights[i]));
+        // Dark-scene pigment pull: vivid/luminous upstream petals stream cleanly over dark backgrounds.
+        let dark_pull = fx_sstep(0.14, 0.66, t_vivid * 0.90 + t_luma * 0.72);
+        // Bright-scene pigment pull: vivid or higher-contrast features stream over bright backgrounds.
+        let bright_pull = fx_sstep(0.08, 0.50, t_vivid * 1.15 + t_diff * 0.82);
+        let pull = mix(dark_pull, bright_pull, bright_bg);
 
-        let pa = vec2<f32>(trail_pos.x * aspect, trail_pos.y);
-        let c_loc = fx_smudge_curl(pa, base_freq, turb, phase, m);
-        trail_dir = fx_norm_safe(mix(c_loc, trail_dir, 0.55), trail_dir);
-        let adv = vec2<f32>(trail_dir.x * inv_aspect, trail_dir.y) * trail_step;
-        trail_pos = clamp(trail_pos + adv, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
+        let decay = 1.0 - 0.62 * u;
+        let w = pull * decay * (0.35 + 0.95 * t_vivid + 0.35 * fx_sstep(0.30, 0.85, t_luma));
+        melt_acc = melt_acc + tap * w;
+        melt_w = melt_w + w;
+        if (t_vivid + t_luma * 0.5 > (max(peak_col.r, max(peak_col.g, peak_col.b)) - min(peak_col.r, min(peak_col.g, peak_col.b))) + fx_luma(peak_col) * 0.5) {
+            peak_col = mix(peak_col, tap, 0.45 * decay);
+        }
     }
+    mean_l = mean_l / 9.0;
 
-    var smeared = acc / max(w_sum, 1e-5);
+    // Combine crisp background with silky pigment melt ribbon.
+    let trail_rgb = select(ctx.rgb, melt_acc / max(melt_w, 1e-5), melt_w > 1e-4);
+    let trail_cov = clamp(fx_sstep(0.12, 1.45, melt_w) * (0.78 + 0.22 * ctx.param_a), 0.0, 0.94);
 
-    // Preserve luminous specular highlights cleanly without clipping.
-    let peak_luma = fx_luma(hi_peak);
-    let hi_mask = fx_sstep(0.62, 0.96, peak_luma) * (0.24 + 0.20 * impasto_amt);
-    smeared = mix(smeared, max(smeared, hi_peak), hi_mask);
+    // Keep quiet dark backgrounds deep & crisp when upstream has no luminous pigment.
+    var smeared = mix(ctx.rgb, mix(trail_rgb, peak_col, 0.22 * trail_cov), trail_cov);
+    smeared = fx_adaptive_exposure(smeared, mean_l);
 
-    // Restore Oklab chroma so wet oil pigments remain lush and luminous.
-    let lab_smear = fx_srgb_to_oklab(smeared);
-    let c_smear = length(lab_smear.yz);
-    let chroma_gain = clamp(1.0 + (0.12 + 0.16 * impasto_amt) * fx_sstep(0.02, 0.16, c_smear), 1.0, 1.28);
-    let vivid_col = fx_oklab_to_srgb(vec3<f32>(lab_smear.x, lab_smear.y * chroma_gain, lab_smear.z * chroma_gain));
+    // Preserve lush wet-paint Oklab chroma so smeared pigments never turn muddy grey.
+    let lab = fx_srgb_to_oklab(smeared);
+    let ch = length(lab.yz);
+    let ch_gain = clamp(1.0 + (0.14 + 0.14 * ctx.param_b) * fx_sstep(0.02, 0.15, ch), 1.0, 1.28);
+    let vivid = fx_oklab_to_srgb(vec3<f32>(lab.x, lab.y * ch_gain, lab.z * ch_gain));
 
-    // Tactile wet-oil impasto ridge along real paint transitions (zero Moire in smooth sky).
-    let paint_slope = clamp(luma_head - luma_tail, -0.5, 0.5);
-    let warped_a = vec2<f32>(warped_uv.x * aspect, warped_uv.y);
-    let sheen_n = fx_vnoise2(warped_a * (base_freq * 3.8) + press_drift * 1.4 + vec2<f32>(1.9, 6.3)) - 0.5;
-    let relief = paint_slope * (0.14 + 0.14 * impasto_amt) + sheen_n * (0.016 + 0.020 * impasto_amt) * fx_sstep(0.08, 0.55, fx_luma(vivid_col));
-    let oil_col = fx_soft_shoulder(vivid_col + vec3<f32>(relief));
+    // Delicate wet-paint silk sheen along pigment flow transitions.
+    let slope = clamp(trail_head - trail_tail, -0.45, 0.45);
+    let relief = slope * (0.09 + 0.10 * ctx.param_b) * trail_cov;
+    let oil_col = fx_soft_shoulder(vivid + vec3<f32>(relief));
 
-    // Color-mix blends between monochrome tinted oil and full-color pigments (zero unwarped ghosting).
     let mono_oil = ctx.tint * fx_luma(oil_col);
-    let out_col = mix(mono_oil, oil_col, clamp(ctx.color_mix, 0.0, 1.0));
-    return clamp(out_col, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(mix(mono_oil, oil_col, clamp(ctx.color_mix, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
 }

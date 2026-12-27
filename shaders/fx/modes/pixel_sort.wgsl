@@ -1,163 +1,154 @@
-// MIT - Rastra v2.3.0 FX Mode 89: `pixel_sort` (Smart Image-Aware Thresholded Pixel Sort)
-// Iconic glitch-art directional pixel sorting along crisp 1-2px jittered columns using a
-// 12-tap bounded span lookup with rank-weighted chroma grading and edge-anchored shadows.
+// MIT - Rastra v2.3.0 FX Mode 89: `pixel_sort`
+// Crisp horizontal-default pixel sorting along bright ridges & sunlit spans using sharp
+// rank selection (zero blurry ghosting) while anchoring dark foreground silhouettes cleanly (<= 9 mode taps).
 
-fn fx_pixel_sort_key(c: vec3<f32>) -> f32 {
+fn ps_key(c: vec3<f32>) -> f32 {
     let hi = max(c.r, max(c.g, c.b));
     let lo = min(c.r, min(c.g, c.b));
-    return clamp(fx_luma(c) + (hi - lo) * 0.24, 0.0, 1.25);
+    return clamp(fx_luma(c) * 0.78 + hi * 0.22 + (hi - lo) * 0.18, 0.0, 1.35);
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
+    let res = ctx.res;
+    let inv_res = vec2<f32>(1.0) / res;
 
-    // Directional sort basis: vertical at default param_c=0.5, angled up to +/-32 deg.
-    let angle = (ctx.param_c - 0.5) * 1.12;
-    let dir = vec2<f32>(sin(angle), cos(angle));
-    let perp = vec2<f32>(dir.y, -dir.x);
+    // Horizontal default at param_c = 0.5 (Ref #45), rotatable +/-90 deg.
+    let angle = (ctx.param_c - 0.5) * FX_PI;
+    let dir = vec2<f32>(cos(angle), sin(angle));
+    let perp = vec2<f32>(-dir.y, dir.x);
 
-    // Crisp 1-2px wide sort columns with per-column & cluster organic jitter.
-    let col_w = clamp(1.45 * ctx.px_scale * (0.75 + 0.5 * ctx.scale), 1.0, 2.5);
-    let px = ctx.uv * ctx.res;
-    let col_id = floor(dot(px, perp) / col_w);
-    let grp_id = floor(col_id * 0.25);
+    // Crisp 1-1.5px strand thickness with coherent row/group hash lengths.
+    let strand_w = clamp(1.35 * ctx.px_scale * (0.78 + 0.44 * ctx.scale), 1.0, 2.4);
+    let px = ctx.uv * res;
+    let row_id = floor(dot(px, perp) / strand_w);
+    let grp_id = floor(row_id * 0.25);
 
-    let h0 = fx_hash21(vec2<f32>(col_id, 19.37));
-    let h1 = fx_hash21(vec2<f32>(col_id, 73.91));
-    let h2 = fx_hash21(vec2<f32>(col_id, 149.13));
+    let h0 = fx_hash21(vec2<f32>(row_id, 19.37));
+    let h1 = fx_hash21(vec2<f32>(row_id, 73.91));
+    let h2 = fx_hash21(vec2<f32>(row_id, 149.13));
     let h_grp = fx_hash21(vec2<f32>(grp_id, 41.73));
 
-    // Smart image-aware motion: strictly 0.0 when ctx.motion == 0.0 for bit-exact static output.
+    // Bit-exact static when ctx.motion == 0.0.
     let has_motion = ctx.motion > 0.0001;
-    let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), has_motion);
+    let phase = fx_motion_phase(ctx.motion, ctx.speed);
     let wave_thr = select(
         0.0,
-        (sin(phase * 1.7 + col_id * 0.055 + h0 * FX_TAU) * 0.11
-            + sin(phase * 0.95 - ctx.uv.y * 4.2 + ctx.uv.x * 2.4) * 0.08) * ctx.motion,
+        (sin(phase * 1.65 + row_id * 0.048 + h0 * FX_TAU) * 0.12
+            + sin(phase * 0.95 - ctx.uv.x * 3.8 + ctx.uv.y * 2.2) * 0.08) * ctx.motion,
         has_motion
     );
     let flow_len = select(
         0.0,
-        (0.5 + 0.5 * sin(phase * 2.15 + h1 * FX_TAU + col_id * 0.032)) * 0.62 * ctx.motion,
+        (0.5 + 0.5 * sin(phase * 2.1 + h1 * FX_TAU + row_id * 0.028)) * 0.65 * ctx.motion,
         has_motion
     );
     let flow_rank = select(
         0.0,
-        sin(phase * 1.85 + h2 * FX_TAU - ctx.uv.y * 5.0) * 0.24 * ctx.motion,
+        sin(phase * 1.8 + h2 * FX_TAU - dot(ctx.uv, dir) * 4.5) * 0.28 * ctx.motion,
         has_motion
     );
 
-    // Adaptive luminance threshold & organic per-column drip length.
-    let col_len_mul = 0.42 + 0.88 * (h0 * 0.62 + h_grp * 0.38);
-    let thr_lo = clamp(
-        0.15 + 0.32 * (1.0 - ctx.param_a) + (h1 - 0.5) * 0.11 + wave_thr,
-        0.07,
-        0.72
-    );
-    let span_px = (68.0 + 156.0 * ctx.param_b) * ctx.px_scale * col_len_mul * (1.0 + flow_len);
-    let step_uv = (dir * span_px) / ctx.res;
+    // Tap 1: perpendicular neighbor for sharp dark-silhouette edge anchoring.
+    let c_perp = fx_sample(fx_mirror_uv(ctx.uv + perp * (1.5 * ctx.px_scale * inv_res)));
+    let perp_edge = length(ctx.rgb - c_perp);
 
-    // 12-tap bounded upstream span lookup along the sort column.
-    var cols: array<vec3<f32>, 12>;
-    var keys: array<f32, 12>;
-    var weights: array<f32, 12>;
-    let sub_jit = (h2 - 0.5) * (0.45 / 11.0);
+    // Organic per-row streak reach (bold horizontal streaks across bright ridges & sunlit reflections).
+    let row_len_mul = 0.50 + 1.00 * (h0 * 0.60 + h_grp * 0.40);
+    let span_px = (96.0 + 195.0 * ctx.param_b) * ctx.px_scale * row_len_mul * (1.0 + flow_len);
+    let step_uv = dir * span_px * inv_res;
 
-    for (var i = 0; i < 12; i = i + 1) {
-        let u_lin = f32(i) / 11.0;
-        let u = clamp(u_lin * 0.68 + u_lin * u_lin * 0.32 + select(0.0, sub_jit, i > 0), 0.0, 1.0);
-        let tap_uv = clamp(ctx.uv - step_uv * u, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-        let c_i = fx_sample(tap_uv);
-        let k_i = fx_pixel_sort_key(c_i);
+    // 9-sample span: i = 0 reuses ctx.rgb; i = 1..8 are 8 upstream taps (9 mode taps total!).
+    var cols: array<vec3<f32>, 9>;
+    var keys: array<f32, 9>;
+    var mean_l = 0.0;
+    let sub_jit = (h2 - 0.5) * (0.35 / 8.0);
 
-        // Bright & vivid sources cascade further downward; dark pixels stay anchored.
-        let reach = clamp((k_i - thr_lo) / max(1.0 - thr_lo, 0.14), 0.0, 1.0);
-        let above = fx_sstep(thr_lo - 0.03, thr_lo + 0.07, k_i);
-        let in_reach = 1.0 - fx_sstep(reach * 0.78, reach * 1.04 + 0.05, u);
-        let w_i = above * in_reach * (1.0 - 0.30 * u);
-
+    for (var i = 0; i < 9; i = i + 1) {
+        var c_i = ctx.rgb;
+        if (i > 0) {
+            let u_lin = f32(i) / 8.0;
+            let u = clamp(u_lin * 0.72 + u_lin * u_lin * 0.28 + sub_jit, 0.0, 1.0);
+            c_i = fx_sample(fx_mirror_uv(ctx.uv - step_uv * u));
+        }
         cols[i] = c_i;
-        keys[i] = k_i;
-        weights[i] = w_i;
+        keys[i] = ps_key(c_i);
+        mean_l = mean_l + fx_luma(c_i);
     }
+    mean_l = mean_l / 9.0;
 
-    // Reject isolated 1-tap spikes (e.g. 1-2px horizontal lines) via 3-tap median key & neighbor support.
-    var filt_keys: array<f32, 12>;
-    var filt_w: array<f32, 12>;
+    // Adaptive threshold: stays selective on both dark night scenes AND bright sunlit skies.
+    let base_thr = 0.14 + 0.30 * (1.0 - ctx.param_a) + (h1 - 0.5) * 0.10 + wave_thr;
+    let bright_shift = fx_sstep(0.55, 0.88, mean_l) * 0.34;
+    let thr_lo = clamp(base_thr + bright_shift, 0.07, 0.84);
+
+    // Single-pass sharp rank accumulation & peak detection.
     var w_sum = 0.0;
     var max_k = 0.0;
     var min_k = 2.0;
     var peak_u = 0.0;
     var best_col = ctx.rgb;
+    var weights: array<f32, 9>;
 
-    for (var i = 0; i < 12; i = i + 1) {
-        let ip = max(i - 1, 0);
-        let inx = min(i + 1, 11);
-        let kp = keys[ip];
-        let kc = keys[i];
-        let kn = keys[inx];
-        let k_med = max(min(kp, kc), min(max(kp, kc), kn));
-        let nbr_sup = clamp((weights[ip] + weights[inx]) * 0.85, 0.0, 1.0);
-        let wi = weights[i] * nbr_sup;
+    for (var i = 0; i < 9; i = i + 1) {
+        let u_lin = f32(i) / 8.0;
+        let u = u_lin * 0.72 + u_lin * u_lin * 0.28;
+        let k_i = keys[i];
+        let reach = clamp((k_i - thr_lo) / max(1.08 - thr_lo, 0.14), 0.0, 1.0);
+        let above = fx_sstep(thr_lo - 0.025, thr_lo + 0.065, k_i);
+        let in_reach = 1.0 - fx_sstep(reach * 0.80, reach * 1.05 + 0.04, u);
+        let wi = above * in_reach * (1.0 - 0.22 * u);
+        weights[i] = wi;
 
-        filt_keys[i] = k_med;
-        filt_w[i] = wi;
-
-        if (wi > 0.001) {
+        if (wi > 0.005) {
             w_sum = w_sum + wi;
-            let u_lin = f32(i) / 11.0;
-            let u = u_lin * 0.68 + u_lin * u_lin * 0.32;
-            if (k_med > max_k) {
-                max_k = k_med;
+            if (k_i > max_k) {
+                max_k = k_i;
                 peak_u = u;
                 best_col = cols[i];
             }
-            if (k_med < min_k) {
-                min_k = k_med;
+            if (k_i < min_k) {
+                min_k = k_i;
             }
         }
     }
 
-    if (w_sum < 0.25) {
+    if (w_sum < 0.20) {
         return ctx.rgb;
     }
 
-    // Rank-ordered target key along the dripping streak for sleek, smoothly graded chroma.
-    let fill_frac = clamp(w_sum / 5.0, 0.0, 1.0);
-    let rank_t = clamp(peak_u * 0.72 + (1.0 - fill_frac) * 0.24 + flow_rank, 0.0, 1.0);
-    let target_k = mix(max_k, min(min_k, max_k), rank_t * 0.78);
+    // Sharp rank-matched selection (tight 900.0 temperature kernel -> solid graphic streaks, zero fuzzy ghosting).
+    let fill_frac = clamp(w_sum / 4.2, 0.0, 1.0);
+    let rank_t = clamp(peak_u * 0.76 + (1.0 - fill_frac) * 0.20 + flow_rank, 0.0, 1.0);
+    let target_k = mix(max_k, min(min_k, max_k), rank_t * 0.82);
 
-    var ranked_col = vec3<f32>(0.0, 0.0, 0.0);
+    var ranked_col = vec3<f32>(0.0);
     var ranked_w = 0.0;
-    for (var i = 0; i < 12; i = i + 1) {
-        let wi = filt_w[i];
-        if (wi > 0.001) {
-            let dk = filt_keys[i] - target_k;
-            let dk_raw = keys[i] - filt_keys[i];
-            let spike_rej = 1.0 / (1.0 + dk_raw * dk_raw * 60.0);
-            let k_match = 1.0 / (0.006 + dk * dk * 165.0);
-            let rw = wi * k_match * spike_rej;
+    for (var i = 0; i < 9; i = i + 1) {
+        let wi = weights[i];
+        if (wi > 0.005) {
+            let dk = keys[i] - target_k;
+            let k_match = 1.0 / (0.0008 + dk * dk * 900.0);
+            let rw = wi * k_match;
             ranked_col = ranked_col + cols[i] * rw;
             ranked_w = ranked_w + rw;
         }
     }
 
     var sorted_col = select(best_col, ranked_col / max(ranked_w, 1e-5), ranked_w > 1e-5);
+    sorted_col = fx_adaptive_exposure(sorted_col, mean_l);
 
-    // Subtle 1-2px vertical strand definition & perceptual chroma polish.
-    let strand_sheen = 1.0 + (h0 - 0.5) * 0.14 + (1.0 - peak_u) * 0.06;
+    // Crisp 1px strand definition & optional tint modulation.
+    let strand_sheen = 1.0 + (h0 - 0.5) * 0.14 + (1.0 - peak_u) * 0.05;
     sorted_col = fx_soft_shoulder(sorted_col * strand_sheen);
-
-    // Optional tint/color_mix modulation for stylized palettes.
-    let tinted = sorted_col * (0.45 + 0.75 * ctx.tint);
+    let tinted = sorted_col * (0.48 + 0.72 * ctx.tint);
     sorted_col = mix(tinted, sorted_col, ctx.color_mix);
 
-    // Keep dark architectural shadows & sharp edges cleanly anchored without black crush.
-    let self_key = fx_pixel_sort_key(ctx.rgb);
-    let dark_anchor = 1.0 - fx_sstep(thr_lo * 0.55, thr_lo * 1.15, self_key);
-    let edge_anchor = fx_sstep(0.10, 0.30, nb.edge) * dark_anchor;
-    let cascade_strength = fx_sstep(0.35, 1.65, w_sum);
-    let sort_mix = clamp(cascade_strength * (1.0 - edge_anchor * 0.45) * (0.84 + 0.16 * fill_frac), 0.0, 0.96);
+    // Strict dark foreground silhouette anchor: never bleed bright streaks over sharp dark outlines.
+    let self_key = keys[0];
+    let is_dark_fg = 1.0 - fx_sstep(thr_lo * 0.45, thr_lo * 0.98, self_key);
+    let silhouette_lock = is_dark_fg * fx_sstep(0.06, 0.24, perp_edge + (thr_lo - self_key));
+    let cascade = fx_sstep(0.24, 1.35, w_sum);
+    let sort_mix = clamp(cascade * (1.0 - silhouette_lock * 0.88) * (0.86 + 0.14 * fill_frac), 0.0, 0.96);
 
     let out_col = fx_mix_oklab(ctx.rgb, sorted_col, sort_mix);
     return clamp(out_col, vec3<f32>(0.0), vec3<f32>(1.0));

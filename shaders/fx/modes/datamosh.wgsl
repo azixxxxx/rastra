@@ -1,7 +1,7 @@
 // MIT - Rastra v2.3.0 FX Mode 85: `datamosh`
-// Authentic MPEG-4 / DivX P-frame video compression datamosh:
-// 16x16 macroblock motion-vector corridors, multi-step P-frame advection,
-// 4:2:0 YCbCr chroma subsampling & drift, 8x8 DCT quantization, and corrupted macroblock bleed.
+// Editorial MPEG-4 P-frame datamosh: deep midnight violet-plum atmosphere,
+// chunky quantized peach/cream/violet 8-bit macroblocks along salient corridors,
+// 4:2:0 chroma lag, and crisp 1px dashed empty macroblock outlines (<= 6 mode taps).
 
 fn dm_rgb_to_ycbcr(c: vec3<f32>) -> vec3<f32> {
     let y = 0.299000 * c.r + 0.587000 * c.g + 0.114000 * c.b;
@@ -17,195 +17,163 @@ fn dm_ycbcr_to_rgb(ycc: vec3<f32>) -> vec3<f32> {
     return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-struct DmBlockMV {
-    mv_uv: vec2<f32>,
-    activity: f32,
-    corrupt: f32,
-    quant: f32,
-    chroma_shift: vec2<f32>,
-};
-
-fn dm_block_mv(
-    mb_id: vec2<f32>,
-    mb_px: f32,
-    res: vec2<f32>,
-    phase: f32,
-    motion: f32,
-    smear_amt: f32,
-    burst_rate: f32,
-) -> DmBlockMV {
-    let mb_uv = clamp((mb_id + vec2<f32>(0.5, 0.5)) * mb_px / res, vec2<f32>(0.0), vec2<f32>(1.0));
-    let nb = fx_neighborhood(mb_uv, res);
-
-    // Coherent GOP slice & 2x2 macroblock cluster hashes (sin-free polynomial).
-    let slice_id = vec2<f32>(floor(mb_id.x * 0.20), floor(mb_id.y * 0.50));
-    let band_id = vec2<f32>(floor(mb_id.x * 0.10), floor(mb_id.y * 0.3333));
-    let cluster_id = floor(mb_id * 0.5);
-    let h_mb = fx_hash22(mb_id + vec2<f32>(3.1, 7.7));
-    let h_cluster = fx_hash22(cluster_id + vec2<f32>(29.3, 11.7));
-    let h_slice = fx_hash22(slice_id + vec2<f32>(19.3, 5.9));
-    let h_band = fx_hash22(band_id + vec2<f32>(41.7, 13.1));
-
-    // Rhythmic P-frame burst stepping when motion > 0 (strictly 0 when static).
-    var burst_wave = 0.0;
-    var drift_mul = 1.0;
-    var time_corrupt = 0.0;
-    if (motion > 0.0001) {
-        let gop_t = phase * 2.2;
-        let gop_idx = floor(gop_t);
-        let gop_frac = fract(gop_t);
-        let step_ease = fx_sstep(0.0, 0.70, gop_frac);
-        let h_t0 = fx_hash22(slice_id + vec2<f32>(gop_idx * 17.3, gop_idx * 9.1));
-        let h_t1 = fx_hash22(slice_id + vec2<f32>((gop_idx + 1.0) * 17.3, (gop_idx + 1.0) * 9.1));
-        let h_dyn = mix(h_t0, h_t1, step_ease);
-        burst_wave = (h_dyn.x - 0.32) * 1.55 * motion;
-        let corridor_pulse = sin(phase * 1.6 + h_slice.y * FX_TAU + band_id.y * 0.35);
-        drift_mul = 1.0 + (0.60 * corridor_pulse + 0.70 * h_dyn.y) * motion;
-        time_corrupt = fx_sstep(0.62, 0.94, h_dyn.y) * 0.42 * motion;
+fn dm_editorial_palette(lum: f32, h: f32) -> vec3<f32> {
+    let plum = vec3<f32>(0.227, 0.129, 0.392);      // #3A2164 deep plum
+    let violet = vec3<f32>(0.643, 0.357, 1.000);    // #A45BFF neon violet
+    let peach = vec3<f32>(1.000, 0.800, 0.659);     // #FFCCA8 chunky peach
+    let cream = vec3<f32>(1.000, 0.949, 0.863);     // #FFF2DC luminous cream
+    let t = clamp(lum + (h - 0.5) * 0.24, 0.0, 1.0);
+    if (t < 0.32) {
+        return mix(plum, violet, fx_sstep(0.0, 0.32, t));
     }
-
-    // Blend image tangent/gradient flow with coherent horizontal-biased P-frame slice vectors.
-    let img_flow = fx_norm_safe(
-        nb.tangent * 0.74 + vec2<f32>(nb.grad.x * 1.95, nb.grad.y * 0.48),
-        vec2<f32>(1.0, 0.0)
-    );
-    let slice_flow = fx_norm_safe(
-        vec2<f32>((h_slice.x - 0.5) * 2.8 + (h_band.x - 0.5) * 1.4, (h_slice.y - 0.5) * 0.55),
-        vec2<f32>(1.0, 0.0)
-    );
-    let dir = fx_norm_safe(
-        mix(slice_flow, img_flow, 0.42 + 0.40 * nb.coherence),
-        vec2<f32>(1.0, 0.0)
-    );
-
-    // Saliency & edge energy: keeps dark quiet sky/water clean while driving sweeping P-frame corridors.
-    let lum_gate = fx_sstep(0.08, 0.34, nb.luma + nb.edge * 2.0 + nb.saliency * 0.9);
-    let feature_energy = clamp(
-        nb.edge * 2.9 + nb.saliency * 1.05 + nb.rms_contrast * 0.85,
-        0.0,
-        1.5
-    );
-
-    let slice_gate = fx_sstep(0.50 - 0.22 * burst_rate, 0.90, h_slice.x * 0.58 + h_band.y * 0.42 + burst_wave * 0.35);
-    let corridor = clamp(feature_energy * 0.82 + slice_gate * (0.22 + 0.78 * lum_gate) * fx_sstep(0.04, 0.25, feature_energy + nb.luma * 0.45), 0.0, 1.5);
-
-    // Coherent macroblock displacement in pixels along P-frame corridors.
-    let base_px = mb_px * (2.0 + 4.6 * smear_amt) * (0.65 + 0.55 * h_cluster.x + 0.20 * h_mb.x);
-    let disp_px = dir * (base_px * corridor * drift_mul);
-    let mv_uv = disp_px / res;
-
-    // Coherent cluster/slice corrupted macroblock mask (no isolated confetti speckles in flat dark areas).
-    let raw_corrupt = fx_sstep(0.72 - 0.18 * burst_rate, 0.96, h_cluster.y * 0.55 + h_slice.y * 0.45 + time_corrupt);
-    let energy_gate = fx_sstep(0.16, 0.52, feature_energy + nb.saliency * 0.6);
-    let corrupt = clamp(raw_corrupt * energy_gate * (0.35 + 0.65 * lum_gate), 0.0, 1.0);
-
-    // 8x8 DCT quantization intensity higher in active or sliced macroblocks.
-    let quant = clamp(0.14 + 0.48 * corridor + 0.44 * corrupt, 0.0, 1.0);
-
-    // Stale chroma drift offset (MPEG-4 P-frame chroma lag).
-    let chroma_shift = mv_uv * (0.60 + 0.95 * corrupt) + vec2<f32>(h_slice.x - 0.5, h_slice.y - 0.5) * (mb_px * 0.40 / res) * corrupt;
-
-    return DmBlockMV(mv_uv, clamp(corridor, 0.0, 1.0), corrupt, quant, chroma_shift);
+    if (t < 0.68) {
+        return mix(violet, peach, fx_sstep(0.32, 0.68, t));
+    }
+    return mix(peach, cream, fx_sstep(0.68, 1.0, t));
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let res = ctx.res;
+    let inv_res = vec2<f32>(1.0) / res;
+    let has_motion = ctx.motion > 0.0001;
+    let m_amt = select(0.0, ctx.motion, has_motion);
     let phase = fx_motion_phase(ctx.motion, ctx.speed);
 
-    // Crisp 16x16 macroblock grid scaled by resolution & ctx.scale.
-    let mb_px = clamp(16.0 * max(ctx.px_scale, 0.65) * clamp(ctx.scale, 0.5, 2.5), 10.0, 48.0);
-    let sub8_px = mb_px * 0.5;
-
-    let smear_amt = clamp(0.25 + 0.95 * ctx.param_a, 0.15, 1.35);
-    let chroma_corrupt = clamp(0.20 + 0.95 * ctx.param_b, 0.05, 1.35);
+    // 24x24 / 12x12 bold editorial macroblock grid scaled to output resolution.
+    let mb_px = clamp(26.0 * max(ctx.px_scale, 0.70) * clamp(ctx.scale, 0.5, 2.2), 16.0, 56.0);
+    let sub_px = mb_px * 0.5;
+    let smear_amt = clamp(0.28 + 0.92 * ctx.param_a, 0.15, 1.35);
+    let chroma_corrupt = clamp(0.25 + 0.90 * ctx.param_b, 0.10, 1.35);
     let burst_rate = clamp(ctx.param_c, 0.0, 1.0);
 
     let px = ctx.uv * res;
     let mb_id = floor(px / mb_px);
     let mb_local = fract(px / mb_px);
+    let mb_center_uv = clamp((mb_id + vec2<f32>(0.5, 0.5)) * mb_px * inv_res, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let mv0 = dm_block_mv(mb_id, mb_px, res, phase, ctx.motion, smear_amt, burst_rate);
+    // Taps 1-3: compute block stats ONCE (center, +X, +Y).
+    let c_mb = fx_sample(mb_center_uv);
+    let c_rx = fx_sample(fx_mirror_uv(mb_center_uv + vec2<f32>(mb_px * inv_res.x, 0.0)));
+    let c_dy = fx_sample(fx_mirror_uv(mb_center_uv + vec2<f32>(0.0, mb_px * inv_res.y)));
 
-    // Multi-step backward P-frame advection along piecewise-constant macroblock motion vectors.
-    var adv_uv = ctx.uv;
-    var total_act = mv0.activity;
-    for (var step_i = 0; step_i < 3; step_i = step_i + 1) {
-        let cur_mb = floor(clamp(adv_uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * res / mb_px);
-        let cur_mv = dm_block_mv(cur_mb, mb_px, res, phase, ctx.motion, smear_amt, burst_rate);
-        let step_weight = select(0.38, 0.52, step_i == 0);
-        adv_uv = clamp(adv_uv - cur_mv.mv_uv * step_weight, vec2<f32>(0.0), vec2<f32>(1.0));
-        total_act = max(total_act, cur_mv.activity * (1.0 - f32(step_i) * 0.18));
+    let l_mb = fx_luma(c_mb);
+    let g_mb = vec2<f32>(fx_luma(c_rx) - l_mb, fx_luma(c_dy) - l_mb);
+    let act_raw = length(c_mb - c_rx) + length(c_mb - c_dy);
+    let act = clamp(act_raw * 1.85 + length(g_mb) * 2.2, 0.0, 1.5);
+
+    // Coherent GOP slice & 2x2 cluster hashes (sin-free polynomial).
+    let slice_id = vec2<f32>(floor(mb_id.x * 0.25), floor(mb_id.y * 0.50));
+    let cluster_id = floor(mb_id * 0.5);
+    let h_mb = fx_hash22(mb_id + vec2<f32>(3.1, 7.7));
+    let h_cluster = fx_hash22(cluster_id + vec2<f32>(29.3, 11.7));
+    let h_slice = fx_hash22(slice_id + vec2<f32>(19.3, 5.9));
+
+    // Stepped P-frame GOP motion when ctx.motion > 0 (strictly 0 when static).
+    var gop_shift = 0.0;
+    var gop_gate = 0.0;
+    var drift_mul = 1.0;
+    if (has_motion) {
+        let gop_t = phase * 2.1;
+        let gop_idx = floor(gop_t);
+        let gop_ease = fx_sstep(0.0, 0.72, fract(gop_t));
+        let ht0 = fx_hash22(slice_id + vec2<f32>(gop_idx * 17.3, gop_idx * 9.1));
+        let ht1 = fx_hash22(slice_id + vec2<f32>((gop_idx + 1.0) * 17.3, (gop_idx + 1.0) * 9.1));
+        let h_dyn = mix(ht0, ht1, gop_ease);
+        gop_shift = (h_dyn.x - 0.5) * 2.2 * m_amt;
+        gop_gate = (h_dyn.y - 0.42) * 0.65 * m_amt;
+        drift_mul = 1.0 + (0.65 * sin(phase * 1.7 + h_slice.y * FX_TAU) + 0.55 * h_dyn.x) * m_amt;
     }
 
-    // Occasional macroblock block-copy duplication (classic dropped I-frame P-frame artifact).
-    let copy_h = fx_hash21(mb_id + vec2<f32>(71.3, 29.7));
-    var copy_shift = vec2<f32>(0.0, 0.0);
-    if (copy_h > 0.78 - 0.14 * burst_rate && mv0.activity > 0.28) {
-        let jump_blocks = vec2<f32>(
-            floor((fx_hash21(mb_id + vec2<f32>(13.1, 5.3)) - 0.5) * 4.0),
-            floor((fx_hash21(mb_id + vec2<f32>(2.7, 37.9)) - 0.5) * 2.0)
-        );
-        copy_shift = jump_blocks * mb_px / res;
-        if (ctx.motion > 0.0001) {
-            let step_drift = floor(phase * 3.0 + copy_h * 4.0);
-            let dir_sign = select(-1.0, 1.0, copy_h > 0.88);
-            copy_shift = copy_shift + vec2<f32>(dir_sign * fract(step_drift * 0.25) * 2.0 * mb_px / res.x, 0.0) * ctx.motion;
-        }
-    }
+    // Single cached P-frame advection vector (horizontal-biased slice corridor + block gradient).
+    let slice_dir = fx_norm_safe(
+        vec2<f32>((h_slice.x - 0.5) * 2.6 + gop_shift, (h_slice.y - 0.5) * 0.55),
+        vec2<f32>(1.0, 0.0)
+    );
+    let flow_dir = fx_norm_safe(mix(slice_dir, vec2<f32>(-g_mb.y, g_mb.x) * 3.0 + g_mb * 2.0, 0.32), slice_dir);
+    let lum_sal = fx_sstep(0.10, 0.55, l_mb + act * 0.85);
+    let corridor = clamp(act * 0.78 + fx_sstep(0.46 - 0.22 * burst_rate, 0.88, h_slice.x * 0.55 + h_cluster.x * 0.45 + gop_gate) * (0.28 + 0.72 * lum_sal), 0.0, 1.35);
 
-    let luma_uv = clamp(adv_uv + copy_shift, vec2<f32>(0.0), vec2<f32>(1.0));
-    let adv_rgb = fx_sample_rgb(luma_uv, ctx.chroma);
+    let disp_px = flow_dir * (mb_px * (1.8 + 3.6 * smear_amt) * (0.55 + 0.65 * h_cluster.x) * corridor * drift_mul);
+    let mv_uv = disp_px * inv_res;
 
-    // 8x8 DCT sub-block DC average for authentic MPEG-4 blockiness & quantization.
-    let sub8_id = floor(luma_uv * res / sub8_px);
-    let sub8_center_uv = clamp((sub8_id + vec2<f32>(0.5, 0.5)) * sub8_px / res, vec2<f32>(0.0), vec2<f32>(1.0));
-    let sub8_rgb = fx_sample(sub8_center_uv);
+    // Occasional macroblock block-copy jump on active clusters.
+    let copy_on = select(0.0, 1.0, h_mb.y > (0.76 - 0.14 * burst_rate) && corridor > 0.26);
+    let jump_uv = vec2<f32>(
+        floor((h_cluster.x - 0.5) * 4.0 + gop_shift),
+        floor((h_cluster.y - 0.5) * 2.0)
+    ) * (mb_px * inv_res) * copy_on;
 
-    // 4:2:0 YCbCr chroma subsampling (coarser grid, plus stale chroma drift).
-    let chroma_cell = mix(max(2.0 * ctx.px_scale, 2.0), sub8_px, clamp(0.35 + 0.65 * mv0.corrupt, 0.0, 1.0));
-    let chroma_uv_raw = clamp(luma_uv + mv0.chroma_shift * chroma_corrupt, vec2<f32>(0.0), vec2<f32>(1.0));
-    let chroma_uv_snap = clamp((floor(chroma_uv_raw * res / chroma_cell) + vec2<f32>(0.5, 0.5)) * chroma_cell / res, vec2<f32>(0.0), vec2<f32>(1.0));
-    let chroma_rgb = fx_sample(chroma_uv_snap);
+    let adv_uv = fx_mirror_uv(ctx.uv - mv_uv + jump_uv);
+    let sub_id = floor(adv_uv * res / sub_px);
+    let sub_uv = fx_mirror_uv((sub_id + vec2<f32>(0.5, 0.5)) * sub_px * inv_res);
+    let chroma_drift = mv_uv * (0.65 + 0.85 * chroma_corrupt) + vec2<f32>(h_slice.x - 0.5, h_slice.y - 0.5) * (mb_px * 0.45 * inv_res);
 
+    // Taps 4-6: advected detail, chunky 8-bit sub-block DC, and lagged 4:2:0 chroma (6 mode taps total).
+    let adv_rgb = fx_sample(adv_uv);
+    let sub_rgb = fx_sample(sub_uv);
+    let chroma_rgb = fx_sample(fx_mirror_uv(adv_uv + chroma_drift));
+
+    // Recombine advected luma + quantized AC + lagged chroma.
     let ycc_hi = dm_rgb_to_ycbcr(adv_rgb);
-    let ycc_dc = dm_rgb_to_ycbcr(sub8_rgb);
+    let ycc_dc = dm_rgb_to_ycbcr(sub_rgb);
     let ycc_ch = dm_rgb_to_ycbcr(chroma_rgb);
+    let q_amt = clamp(0.24 + 0.62 * corridor, 0.0, 1.0);
+    let q_levels = mix(20.0, 5.0, q_amt * clamp(chroma_corrupt * 0.78, 0.0, 1.0));
+    let ac_q = floor((ycc_hi.x - ycc_dc.x) * q_levels + 0.5) / q_levels;
+    let y_out = clamp(ycc_dc.x + mix(ycc_hi.x - ycc_dc.x, ac_q, 0.45 + 0.45 * q_amt), 0.0, 1.0);
+    let cb_out = floor(ycc_ch.y * q_levels + 0.5) / q_levels;
+    let cr_out = floor(ycc_ch.z * q_levels + 0.5) / q_levels;
+    let codec_rgb = dm_ycbcr_to_rgb(vec3<f32>(y_out, cb_out, cr_out));
 
-    // Quantize AC detail within 8x8 blocks (stronger on corrupted/active macroblocks).
-    let ac_luma = ycc_hi.x - ycc_dc.x;
-    let q_levels = mix(28.0, 6.0, clamp(mv0.quant * chroma_corrupt * 0.75, 0.0, 1.0));
-    let ac_q = floor(ac_luma * q_levels + 0.5) / q_levels;
-    let y_out = clamp(ycc_dc.x + mix(ac_luma, ac_q, clamp(0.35 + 0.55 * mv0.quant, 0.0, 0.92)), 0.0, 1.0);
+    // Editorial Ref #43 midnight violet-plum atmosphere preserving continuous subject readability.
+    let adapted = fx_adaptive_exposure(ctx.rgb, l_mb);
+    let is_bright_bg = fx_sstep(0.55, 0.86, l_mb);
+    let plum_wash = vec3<f32>(0.088, 0.056, 0.172) + adapted * vec3<f32>(0.76, 0.66, 0.96);
+    let bright_grade = mix(adapted, adapted * vec3<f32>(0.93, 0.88, 0.99), 0.48);
+    let atmo_base = mix(clamp(plum_wash, vec3<f32>(0.0), vec3<f32>(1.0)), bright_grade, is_bright_bg);
+    var col = mix(atmo_base, codec_rgb, clamp(0.32 + 0.58 * fx_sstep(0.08, 0.62, corridor), 0.0, 0.90));
 
-    // Subsampled & quantized Cb/Cr with optional corrupted DivX chroma bleed.
-    let c_levels = mix(24.0, 5.0, clamp(mv0.quant * chroma_corrupt * 0.8, 0.0, 1.0));
-    var cb_out = floor(ycc_ch.y * c_levels + 0.5) / c_levels;
-    var cr_out = floor(ycc_ch.z * c_levels + 0.5) / c_levels;
+    // Chunky peach/cream/violet 8-bit filled macroblocks around salient & bright features.
+    let sub_h = fx_hash22(sub_id + vec2<f32>(11.3, 43.7));
+    let fill_score = act * 0.85 + fx_sstep(0.24, 0.82, fx_luma(sub_rgb)) * 0.28 + h_cluster.y * 0.28 + gop_gate * 0.50;
+    let fill_thr = 0.78 - 0.16 * burst_rate;
+    let is_filled = select(0.0, 1.0, fill_score > fill_thr && act > 0.08 && sub_h.x > (0.38 - 0.12 * burst_rate));
 
-    // Authentic MPEG-4 emerald / magenta / cyan chroma corruption on flagged macroblock clusters.
-    if (mv0.corrupt > 0.02) {
-        let bleed_h = fx_hash22(floor(mb_id * 0.5) + vec2<f32>(53.1, 17.9));
-        let lum_protect = fx_sstep(0.08, 0.30, y_out);
-        let bleed_amt = mv0.corrupt * chroma_corrupt * 0.22 * lum_protect;
-        // Shift Cb/Cr toward classic DivX green (-Cb, -Cr) or magenta (+Cb, +Cr) or cyan (+Cb, -Cr).
-        let sign_cb = select(-1.0, 1.0, bleed_h.x > 0.48);
-        let sign_cr = select(-1.0, 1.0, bleed_h.y > 0.56);
-        cb_out = clamp(cb_out + sign_cb * bleed_amt, -0.48, 0.48);
-        cr_out = clamp(cr_out + sign_cr * bleed_amt * 0.85, -0.48, 0.48);
+    if (is_filled > 0.5) {
+        let ed_pal = dm_editorial_palette(fx_luma(sub_rgb), sub_h.y);
+        let quant_sub = floor(sub_rgb * 5.0 + vec3<f32>(0.5)) / 5.0;
+        let tile_col = mix(ed_pal, mix(ed_pal, quant_sub, 0.45), ctx.color_mix * 0.65);
+        // Keep subtle sub-block inner bevel for crisp 8-bit square definition.
+        let sl = fract(px / sub_px);
+        let s_edge = min(min(sl.x, 1.0 - sl.x), min(sl.y, 1.0 - sl.y)) * sub_px;
+        let bevel = 0.92 + 0.12 * fx_sstep(0.0, 1.5 * ctx.px_scale, s_edge);
+        col = mix(col, clamp(tile_col * bevel, vec3<f32>(0.0), vec3<f32>(1.0)), 0.82);
     }
 
-    var mosh_rgb = dm_ycbcr_to_rgb(vec3<f32>(y_out, cb_out, cr_out));
+    // Crisp 1px dashed empty macroblock outlines strictly near salient/active zones (quiet sky stays clean).
+    let dash_zone = select(
+        0.0,
+        1.0,
+        (is_filled < 0.5)
+            && (h_mb.x > (0.68 - 0.16 * burst_rate))
+            && (corridor > 0.24 || (act > 0.12 && h_cluster.y > 0.58))
+    );
+    let bx = min(mb_local.x, 1.0 - mb_local.x) * mb_px;
+    let by = min(mb_local.y, 1.0 - mb_local.y) * mb_px;
+    let border_d = min(bx, by);
+    let line_w = max(1.0, 1.15 * ctx.px_scale);
+    let on_border = 1.0 - fx_sstep(line_w * 0.5, line_w * 1.25, border_d);
+    let perim_px = select(mb_local.y * mb_px, mb_local.x * mb_px, by < bx);
+    let dash_pat = select(0.0, 1.0, fract(perim_px / max(6.0 * ctx.px_scale, 4.0)) < 0.52);
+    let dash_mask = dash_zone * on_border * dash_pat * (0.72 + 0.28 * fx_sstep(0.10, 0.55, corridor));
 
-    // Subtle crisp 16x16 macroblock seam & 8x8 DCT ringing on high-displacement blocks.
-    let edge_px = min(min(mb_local.x, 1.0 - mb_local.x), min(mb_local.y, 1.0 - mb_local.y)) * mb_px;
-    let mb_seam = (1.0 - fx_sstep(0.0, 1.25, edge_px)) * mv0.activity * (0.14 + 0.22 * mv0.corrupt);
-    let seam_lum = fx_sstep(0.08, 0.35, y_out);
-    mosh_rgb = clamp(mosh_rgb + (sub8_rgb - mosh_rgb) * (mb_seam * 0.55) + vec3<f32>(mb_seam * 0.06 * seam_lum), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Light peach/lavender dashes on dark scenes; deep indigo-plum dashes on bright backgrounds.
+    let dash_ink_dark = mix(vec3<f32>(1.0, 0.82, 0.68), vec3<f32>(0.76, 0.54, 1.0), h_mb.y);
+    let dash_ink_light = vec3<f32>(0.18, 0.08, 0.34);
+    let dash_ink = mix(dash_ink_dark, dash_ink_light, fx_sstep(0.48, 0.76, fx_luma(col)));
+    let dash_glow = dash_ink_dark * (0.22 * dash_zone * (1.0 - fx_sstep(0.0, 3.5 * ctx.px_scale, border_d)) * (1.0 - is_bright_bg));
 
-    // Respect ctx.color_mix & ctx.tint while keeping natural source palette at default color_mix.
-    let tinted = clamp(mosh_rgb * mix(vec3<f32>(1.0), ctx.tint * 1.15, (1.0 - ctx.color_mix) * 0.45), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    // Blend cleanly: strong datamosh on active corridors, subtle 4:2:0/block codec texture elsewhere.
-    let mix_amt = clamp(0.28 + 0.72 * fx_sstep(0.05, 0.55, total_act + mv0.corrupt * 0.5), 0.0, 1.0);
-    return fx_soft_shoulder(mix(ctx.rgb, tinted, mix_amt));
+    let comp = fx_overlay_composite(col, dash_mask, dash_ink, dash_glow, 1.0);
+    let tinted = mix(comp * mix(vec3<f32>(1.0), ctx.tint * 1.15, 0.45), comp, ctx.color_mix);
+    return fx_soft_shoulder(tinted);
 }
