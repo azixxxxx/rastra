@@ -4,20 +4,18 @@
 
 fn fx_post_bloom_tap(uv: vec2<f32>, res: vec2<f32>, bloom: f32, thr_lo: f32) -> vec3<f32> {
     let px = vec2<f32>(3.5 * fx_px_scale()) / max(res, vec2<f32>(1.0, 1.0));
-    let px2 = px * 2.8;
-    let s0 = fx_sample(uv + vec2<f32>(px.x, px.y));
-    let s1 = fx_sample(uv + vec2<f32>(-px.x, px.y));
-    let s2 = fx_sample(uv + vec2<f32>(px.x, -px.y));
-    let s3 = fx_sample(uv + vec2<f32>(-px.x, -px.y));
-    let s4 = fx_sample(uv + vec2<f32>(px2.x, 0.0));
-    let s5 = fx_sample(uv + vec2<f32>(-px2.x, 0.0));
-    let s6 = fx_sample(uv + vec2<f32>(0.0, px2.y));
-    let s7 = fx_sample(uv + vec2<f32>(0.0, -px2.y));
+    let px2 = px * 2.6;
+    let t = clamp(thr_lo, 0.14, 0.88);
+    let s0 = fx_bright_pass(fx_sample(uv + vec2<f32>(px.x, px.y)), t);
+    let s1 = fx_bright_pass(fx_sample(uv + vec2<f32>(-px.x, px.y)), t);
+    let s2 = fx_bright_pass(fx_sample(uv + vec2<f32>(px.x, -px.y)), t);
+    let s3 = fx_bright_pass(fx_sample(uv + vec2<f32>(-px.x, -px.y)), t);
+    let s4 = fx_bright_pass(fx_sample(uv + vec2<f32>(px2.x, 0.0)), t);
+    let s5 = fx_bright_pass(fx_sample(uv + vec2<f32>(-px2.x, 0.0)), t);
+    let s6 = fx_bright_pass(fx_sample(uv + vec2<f32>(0.0, px2.y)), t);
+    let s7 = fx_bright_pass(fx_sample(uv + vec2<f32>(0.0, -px2.y)), t);
     let acc = (s0 + s1 + s2 + s3) * 0.16 + (s4 + s5 + s6 + s7) * 0.09;
-    let lum = fx_luma(acc);
-    let lo = clamp(thr_lo, 0.1, 0.85);
-    let thr = fx_sstep(lo, min(lo + 0.42, 0.99), lum);
-    return acc * thr * (bloom * 1.65);
+    return acc * (bloom * 1.35);
 }
 
 fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
@@ -41,6 +39,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     let glitch = select(legacy_glitch, clamp(fx.c4.y, 0.0, 1.0), has_v2);
     let vignette = select(0.0, clamp(fx.c4.z, 0.0, 1.0), has_v2);
     let speed = select(1.0, clamp(fx.c8.z, 0.1, 4.0), has_v2);
+    let v2_motion = select(1.0, clamp(fx.c14.z, 0.0, 1.0), has_v2);
+    let post_t = select(0.0, wt, v2_motion > 0.0001 || !has_v2);
 
     var suv = uv;
     var inb = 1.0;
@@ -54,14 +54,13 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (glitch > 0.0001) {
         let slice_y = floor(suv.y * 28.0);
-        let sh = fx_hash21(vec2<f32>(slice_y, floor(wt * 16.0 * speed) * 0.37 + 3.7));
+        let sh = fx_hash21(vec2<f32>(slice_y, floor(post_t * 16.0 * speed) * 0.37 + 3.7));
         if (sh > 0.68) {
             let g_shift = (sh - 0.84) * 0.22 * glitch;
             suv.x = clamp(suv.x + g_shift, 0.0, 1.0);
         }
     }
 
-    let raw_col = fx_sample(uv);
     let cuv = clamp(suv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
     var ctx = fx_make_ctx(cuv);
     if (glitch > 0.0001) {
@@ -98,7 +97,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (grain > 0.0001) {
         let gp = floor(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * res);
-        let gr = fx_hash21(gp + vec2<f32>(floor(wt * 24.0) * 13.7, 7.3)) - 0.5;
+        let gr = fx_hash21(gp + vec2<f32>(floor(post_t * 24.0) * 13.7, 7.3)) - 0.5;
         col = col + vec3<f32>(gr) * (grain * 0.35);
     }
 
@@ -114,7 +113,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (split_on >= 0.5) {
         if (uv.x < split_pos) {
-            col = raw_col;
+            col = fx_sample(uv);
         }
         if (u32(floor(uv.x * res.x)) == u32(floor(clamp(split_pos, 0.0, 0.9999) * res.x))) {
             col = vec3<f32>(1.0, 1.0, 1.0);

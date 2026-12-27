@@ -623,6 +623,127 @@ fn fx_shape_grid(ctx: FxContext, shape_kind: i32) -> vec3<f32> {
     return clamp(mix(bg, fg, cov), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// --- Shared Studio-Grade Visual Craft Primitives (v2.3.0 Polish Council) ---
+
+fn fx_mirror_uv(uv: vec2<f32>) -> vec2<f32> {
+    let m = abs(vec2<f32>(1.0) - fract(uv * 0.5) * 2.0);
+    return clamp(vec2<f32>(1.0) - m, vec2<f32>(0.0005), vec2<f32>(0.9995));
+}
+
+fn fx_adaptive_exposure(rgb: vec3<f32>, local_mean_luma: f32) -> vec3<f32> {
+    let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let m = clamp(local_mean_luma, 0.0, 1.0);
+    let pk = max(c.r, max(c.g, c.b));
+    let lift = 0.78 * (1.0 - fx_sstep(0.06, 0.46, m));
+    let reserve = 0.12 * fx_sstep(0.54, 0.92, m);
+    return clamp(c * ((1.0 + lift * (1.0 - pk)) * (1.0 - reserve)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fx_bright_pass(c: vec3<f32>, t: f32) -> vec3<f32> {
+    let k = max(fx_luma(c), 0.72 * max(c.r, max(c.g, c.b)));
+    return c * fx_sstep(t - 0.09, t + 0.09, k);
+}
+
+fn fx_local_bloom(uv: vec2<f32>, radius_px: f32, threshold: f32) -> vec3<f32> {
+    let d = vec2<f32>(clamp(radius_px, 0.5, 12.0) * fx_px_scale()) / fx_res();
+    let a = vec2<f32>(d.x, -d.y);
+    let t = clamp(threshold, 0.12, 0.91);
+    let mid = fx_bright_pass(fx_sample(uv), t);
+    let q = fx_bright_pass(fx_sample(uv + d), t)
+          + fx_bright_pass(fx_sample(uv - d), t)
+          + fx_bright_pass(fx_sample(uv + a), t)
+          + fx_bright_pass(fx_sample(uv - a), t);
+    return mid * 0.36 + q * 0.16;
+}
+
+fn fx_overlay_composite(
+    src_rgb: vec3<f32>,
+    glyph_mask: f32,
+    glyph_rgb: vec3<f32>,
+    glow_rgb: vec3<f32>,
+    bg_keep: f32
+) -> vec3<f32> {
+    let b = clamp(src_rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * clamp(bg_keep, 0.0, 1.0);
+    let m = clamp(glyph_mask, 0.0, 1.0);
+    let ink = clamp(glyph_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let light = b + (vec3<f32>(1.0) - b) * ink;
+    let neg = fx_sstep(0.48, 0.76, fx_luma(b)) *
+              (1.0 - fx_sstep(0.16, 0.45, fx_luma(ink)));
+    let core = mix(b, mix(light, ink, neg), m);
+    let g = clamp(glow_rgb, vec3<f32>(0.0), vec3<f32>(0.65));
+    return clamp(core + (vec3<f32>(1.0) - core) * g * (1.0 - 0.85 * m), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fx_paper_substrate(uv: vec2<f32>, paper_rgb: vec3<f32>, grain_amt: f32) -> vec3<f32> {
+    let p = floor(uv * fx_res());
+    let tooth = fx_ign(p) - fx_ign(p + vec2<f32>(17.0, 31.0));
+    let fiber = fx_hash21(floor(p / vec2<f32>(5.0, 2.0))) - 0.5;
+    let v = (0.055 * tooth + 0.032 * fiber) * clamp(grain_amt, 0.0, 1.0);
+    return clamp(paper_rgb + vec3<f32>(v), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+struct FxFacet {
+    site: vec2<f32>,
+    edge: f32,
+    id: vec2<f32>,
+};
+
+fn fx_voronoi_crisp(p: vec2<f32>, jitter: f32) -> FxFacet {
+    let base = floor(p);
+    let j = 0.60 * clamp(jitter, 0.0, 1.0);
+    var d1 = 100.0;
+    var d2 = 100.0;
+    var s1 = base;
+    var s2 = base;
+    var key = base;
+    for (var y: i32 = -1; y <= 1; y = y + 1) {
+        for (var x: i32 = -1; x <= 1; x = x + 1) {
+            let k = base + vec2<f32>(f32(x), f32(y));
+            let s = k + vec2<f32>(0.5) + (fx_hash22(k) - vec2<f32>(0.5)) * j;
+            let v = s - p;
+            let ds = dot(v, v);
+            if (ds < d1) {
+                d2 = d1;
+                s2 = s1;
+                d1 = ds;
+                s1 = s;
+                key = k;
+            } else if (ds < d2) {
+                d2 = ds;
+                s2 = s;
+            }
+        }
+    }
+    let bis = 0.5 * (d2 - d1) / max(length(s2 - s1), 0.0001);
+    return FxFacet(s1, bis, key);
+}
+
+fn fx_glass_refract(uv: vec2<f32>, normal_2d: vec2<f32>, ior: f32, disp: f32) -> vec3<f32> {
+    let n = normal_2d * inverseSqrt(max(1.0, dot(normal_2d, normal_2d)));
+    let z = sqrt(max(0.0, 1.0 - dot(n, n)));
+    let ri = clamp(ior, 1.0, 2.0);
+    let eta = 1.0 / ri;
+    let ct = sqrt(max(0.0, 1.0 - eta * eta * dot(n, n)));
+    let bend = max(0.0, ct - eta * z);
+    let off = n * (24.0 * fx_px_scale() * bend) / fx_res();
+    let u = fx_mirror_uv(uv - off);
+    var c = fx_sample(u);
+    if (disp > 0.0001) {
+        let delta = off * (0.12 * clamp(disp, 0.0, 1.0) * (1.0 - z));
+        c = vec3<f32>(
+            fx_sample(fx_mirror_uv(u + delta)).r,
+            c.g,
+            fx_sample(fx_mirror_uv(u - delta)).b
+        );
+    }
+    let a = (ri - 1.0) / (ri + 1.0);
+    let q = 1.0 - z;
+    let f = a * a + (1.0 - a * a) * q * q * q * q * q;
+    let key = fx_sstep(0.28, 0.96, dot(n, vec2<f32>(-0.6, -0.8)));
+    let rim = f * (0.20 + 0.78 * key) * fx_sstep(1.0, 1.05, ri);
+    return clamp(mix(c, vec3<f32>(0.96, 0.985, 1.0), rim), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // Build canonical per-pixel FxContext consumed by every `shaders/fx/modes/<slug>.wgsl`.
 fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
     let res = fx_res();
