@@ -7,6 +7,7 @@
 #include <wincodec.h>
 
 typedef struct BpPreviewRing {
+    ID3D11Device *device;
     ID3D11Texture2D *staging[BP_PREVIEW_SLOTS];
     UINT width, height;
     SRWLOCK lock;
@@ -20,6 +21,11 @@ static void bp_preview_release_staging(void) {
         if (g_preview.staging[i]) ID3D11Texture2D_Release(g_preview.staging[i]);
         g_preview.staging[i] = NULL;
     }
+    if (g_preview.device) {
+        ID3D11Device_Release(g_preview.device);
+        g_preview.device = NULL;
+    }
+    g_preview.width = 0; g_preview.height = 0;
 }
 
 static BpErr bp_preview_hr(HRESULT hr) {
@@ -58,14 +64,19 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
         ID3D11DeviceContext_ClearRenderTargetView(ctx, d.rtv, clear);
         err = bp_win_shader_draw(d.shader, time_sec);
     }
-    if (err == BP_OK && (!g_preview.staging[slot] || g_preview.width != (UINT)width || g_preview.height != (UINT)height)) {
+    if (err == BP_OK && (g_preview.device != dev || !g_preview.staging[slot] ||
+        g_preview.width != (UINT)width || g_preview.height != (UINT)height)) {
         bp_preview_release_staging();
         for (uint32_t i = 0; i < BP_PREVIEW_SLOTS; i++) {
             td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &g_preview.staging[i]);
             if (FAILED(hr)) break;
         }
-        g_preview.width = (UINT)width; g_preview.height = (UINT)height;
+        if (SUCCEEDED(hr)) {
+            ID3D11Device_AddRef(dev);
+            g_preview.device = dev;
+            g_preview.width = (UINT)width; g_preview.height = (UINT)height;
+        } else bp_preview_release_staging();
         err = bp_preview_hr(hr);
     }
     if (err == BP_OK) {

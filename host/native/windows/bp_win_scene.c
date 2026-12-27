@@ -171,7 +171,7 @@ static BpErr bp_scene_gpu(BpWinSceneRenderer *r) {
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBlendState(d->device, &blend, &r->normal);
     blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA; blend.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBlendState(d->device, &blend, &r->add);
-    D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
+    D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
         .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .MaxAnisotropy = 1 };
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(d->device, &sd, &r->sampler);
@@ -190,9 +190,13 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     wchar_t dir_final[BP_WIN_MAX_PATH];
     if (!bp_scene_final(wide, dir_final, BP_WIN_MAX_PATH)) { free(wide); return BP_ERR_NOT_FOUND; }
     int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) { free(wide); return BP_ERR_IO; }
     char *dir = (char *)malloc((size_t)n);
     if (!dir) { free(wide); return BP_ERR_INTERNAL; }
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, dir, n, NULL, NULL); free(wide);
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, dir, n, NULL, NULL) <= 0) {
+        free(dir); free(wide); return BP_ERR_IO;
+    }
+    free(wide);
     wchar_t *wpath = bp_win_utf8_to_wide(path);
     HANDLE f = wpath ? CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
@@ -261,6 +265,8 @@ bool bp_win_scene_is_animated(const BpWinSceneRenderer *r) {
 BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
     if (!r || !r->display) return BP_ERR_INVALID_ARG;
     BpWinDisplay *d = r->display;
+    BpErr dev_err = bp_win_check_device(d);
+    if (dev_err != BP_OK) return dev_err;
     bool active = d->fx && bp_win_fx_is_active(d->fx);
     if (active) { BpErr fe = bp_win_fx_ensure_rt(d); if (fe != BP_OK) return fe; }
     ID3D11RenderTargetView *target = active ? d->fx_rt : d->rtv;
@@ -292,8 +298,13 @@ BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
         BpSceneCb cb = { .rect = { cx * 2.0f / (float)d->width - 1.0f, 1.0f - cy * 2.0f / (float)d->height,
             qw / (float)d->width, qh / (float)d->height }, .color = { l->rgb[0], l->rgb[1], l->rgb[2], l->alpha } };
         D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ID3D11DeviceContext_Map(d->context, (ID3D11Resource *)r->quad, 0,
-            D3D11_MAP_WRITE_DISCARD, 0, &m))) return BP_ERR_IO;
+        HRESULT hr = ID3D11DeviceContext_Map(d->context, (ID3D11Resource *)r->quad, 0,
+            D3D11_MAP_WRITE_DISCARD, 0, &m);
+        if (FAILED(hr)) {
+            BpErr map_err = bp_win_hr(hr);
+            if (map_err == BP_ERR_DEVICE_LOST) d->device_lost = true;
+            return map_err;
+        }
         memcpy(m.pData, &cb, sizeof(cb)); ID3D11DeviceContext_Unmap(d->context, (ID3D11Resource *)r->quad, 0);
         ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &l->srv);
         ID3D11DeviceContext_OMSetBlendState(d->context, l->additive ? r->add : r->normal, NULL, 0xffffffffu);

@@ -44,6 +44,40 @@ fn rebuild_pack_and_sync_standalone_files() {
     );
 }
 
+const CORE_16_STANDALONE: [&str; 16] = [
+    "aurora",
+    "monolith_shaft",
+    "limestone_silk_wave",
+    "alpine_mist",
+    "blueprint_flow",
+    "celadon_dew",
+    "nebula",
+    "obsidian_caustics",
+    "travertine_drift",
+    "kinetic_grid",
+    "nordic_fjord",
+    "solar_corona",
+    "cobalt_ripple",
+    "terracotta_dunes",
+    "glass_prism",
+    "zen_ink",
+];
+
+const COMMUNITY_12_STANDALONE: [&str; 12] = [
+    "monolith_beam",
+    "limestone_silk",
+    "alpine_mist_layers",
+    "blueprint_iso_grid",
+    "celadon_dew_ripples",
+    "bauhaus_kinetic_planes",
+    "swiss_horizon_dither",
+    "travertine_caustics",
+    "mineral_strata",
+    "paper_grain_field",
+    "orbital_arc_sweep",
+    "smoked_slate_aurora",
+];
+
 /// Sync all 16 legacy `shaders/*.wgsl` and 12 `shaders/community/*.wgsl` files on disk
 /// from our verified gallery-grade assembled shaders so zero P0/P1 bugs remain on disk.
 /// Run AFTER `rebuild_pack_and_sync_standalone_files` (once compiled with the new `pack.lz4`):
@@ -52,50 +86,111 @@ fn rebuild_pack_and_sync_standalone_files() {
 #[ignore]
 fn sync_standalone_legacy_wgsl_files() {
     let dir = repo_shaders_dir();
-    let core_16 = [
-        "aurora",
-        "monolith_shaft",
-        "limestone_silk_wave",
-        "alpine_mist",
-        "blueprint_flow",
-        "celadon_dew",
-        "nebula",
-        "obsidian_caustics",
-        "travertine_drift",
-        "kinetic_grid",
-        "nordic_fjord",
-        "solar_corona",
-        "cobalt_ripple",
-        "terracotta_dunes",
-        "glass_prism",
-        "zen_ink",
-    ];
-    for id in core_16 {
+    for id in CORE_16_STANDALONE {
         let src = builtin_wgsl_source(id).unwrap_or_else(|| panic!("missing WGSL for {id}"));
         fs::write(dir.join(format!("{id}.wgsl")), src)
             .unwrap_or_else(|e| panic!("write {id}.wgsl: {e}"));
     }
-
-    let community_12 = [
-        "monolith_beam",
-        "limestone_silk",
-        "alpine_mist_layers",
-        "blueprint_iso_grid",
-        "celadon_dew_ripples",
-        "bauhaus_kinetic_planes",
-        "swiss_horizon_dither",
-        "travertine_caustics",
-        "mineral_strata",
-        "paper_grain_field",
-        "orbital_arc_sweep",
-        "smoked_slate_aurora",
-    ];
-    for id in community_12 {
+    for id in COMMUNITY_12_STANDALONE {
         let src = builtin_wgsl_source(id).unwrap_or_else(|| panic!("missing WGSL for {id}"));
         fs::write(dir.join("community").join(format!("{id}.wgsl")), src)
             .unwrap_or_else(|e| panic!("write community/{id}.wgsl: {e}"));
     }
     println!("Synced 16 core + 12 community standalone WGSL files.");
+}
+
+#[test]
+fn standalone_wgsl_files_are_byte_identical_with_no_orphans() {
+    let dir = repo_shaders_dir();
+    let mut expected_root: BTreeSet<String> = CORE_16_STANDALONE
+        .iter()
+        .map(|id| format!("{id}.wgsl"))
+        .collect();
+    expected_root.insert("rastra_std.wgsl".to_owned());
+
+    for id in CORE_16_STANDALONE {
+        let path = dir.join(format!("{id}.wgsl"));
+        let disk = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let expected = builtin_wgsl_source(id).unwrap_or_else(|| panic!("missing WGSL for {id}"));
+        assert_eq!(
+            disk.as_slice(),
+            expected.as_bytes(),
+            "root standalone {} is out of sync with builtin_wgsl_source({id})",
+            path.display()
+        );
+    }
+
+    let mut actual_root = BTreeSet::new();
+    for entry in fs::read_dir(&dir).expect("read shaders/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("wgsl") {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 filename")
+                .to_owned();
+            actual_root.insert(name);
+        }
+    }
+    assert_eq!(
+        actual_root, expected_root,
+        "unexpected or missing .wgsl files in shaders/"
+    );
+
+    let community_dir = dir.join("community");
+    let expected_community: BTreeSet<String> = COMMUNITY_12_STANDALONE
+        .iter()
+        .map(|id| format!("{id}.wgsl"))
+        .collect();
+
+    for id in COMMUNITY_12_STANDALONE {
+        let path = community_dir.join(format!("{id}.wgsl"));
+        let disk = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let expected = builtin_wgsl_source(id).unwrap_or_else(|| panic!("missing WGSL for {id}"));
+        assert_eq!(
+            disk.as_slice(),
+            expected.as_bytes(),
+            "community standalone {} is out of sync with builtin_wgsl_source({id})",
+            path.display()
+        );
+    }
+
+    let mut actual_community = BTreeSet::new();
+    for entry in fs::read_dir(&community_dir).expect("read shaders/community/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("wgsl") {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 filename")
+                .to_owned();
+            actual_community.insert(name);
+        }
+    }
+    assert_eq!(
+        actual_community, expected_community,
+        "unexpected or missing .wgsl files in shaders/community/"
+    );
+
+    let kernels_dir = dir.join("kernels");
+    let expected_kernels: BTreeSet<String> =
+        KERNEL_FILES.iter().map(|name| (*name).to_owned()).collect();
+    let mut actual_kernels = BTreeSet::new();
+    for entry in fs::read_dir(&kernels_dir).expect("read shaders/kernels/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("wgsl") {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 filename")
+                .to_owned();
+            actual_kernels.insert(name);
+        }
+    }
+    assert_eq!(
+        actual_kernels, expected_kernels,
+        "unexpected or missing .wgsl files in shaders/kernels/"
+    );
 }
 
 #[test]

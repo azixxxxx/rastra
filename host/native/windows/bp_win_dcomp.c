@@ -218,8 +218,11 @@ BpErr bp_win_display_present(BpWinDisplay *display) {
     if (display->device_lost) return BP_ERR_DEVICE_LOST;
     BpErr err = bp_win_transition_draw(display);
     if (err != BP_OK) return err;
-    if (display->frame_latency_waiter && WaitForSingleObject(display->frame_latency_waiter, 100u) == WAIT_FAILED)
-        return BP_ERR_IO;
+    if (display->frame_latency_waiter) {
+        DWORD wait = WaitForSingleObjectEx(display->frame_latency_waiter, 100u, FALSE);
+        if (wait == WAIT_TIMEOUT) return BP_OK;
+        if (wait != WAIT_OBJECT_0) return BP_ERR_IO;
+    }
     HRESULT hr = IDXGISwapChain_Present(display->swapchain, 1, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         display->device_lost = true;

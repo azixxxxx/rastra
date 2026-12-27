@@ -126,9 +126,12 @@ static BpUiErr bp_blur(BpUiPresenter *p) {
     D3D11_RECT full = {0, 0, (LONG)p->width, (LONG)p->height}; ID3D11DeviceContext_RSSetScissorRects(p->ctx, 1, &full);
     UINT bw = p->width / 4u > 16u ? p->width / 4u : 16u, bh = p->height / 4u > 16u ? p->height / 4u : 16u;
     ID3D11RenderTargetView *rts[6] = {p->ba_rt, p->bb_rt, p->ba_rt, p->bb_rt, p->ba_rt, p->bb_rt};
-    ID3D11ShaderResourceView *srcs[6] = {p->target_srv, p->ba_srv, p->bb_srv, p->ba_srv, p->bb_srv, p->ba_srv}; for (UINT i = 0; i < 6; ++i) {
-        float d[4] = {i == 0 ? 1.0f / (float)p->width : 1.0f / (float)bw,
-            i == 0 ? 1.0f / (float)p->height : 1.0f / (float)bh, i < 3 ? 0.0f : 1.0f, 0};
+    ID3D11ShaderResourceView *srcs[6] = {p->target_srv, p->ba_srv, p->bb_srv, p->ba_srv, p->bb_srv, p->ba_srv};
+    float dx = 1.0f / (float)bw, dy = 1.0f / (float)bh;
+    for (UINT i = 0; i < 6; ++i) {
+        float ox = (i % 3u == 0u) ? (i == 0u ? 1.0f / (float)p->width : dx) : ((i % 3u == 1u) ? dx : 0.0f);
+        float oy = (i % 3u == 0u) ? (i == 0u ? 1.0f / (float)p->height : dy) : ((i % 3u == 2u) ? dy : 0.0f);
+        float d[4] = {ox, oy, i < 3u ? 0.0f : 1.0f, 0.0f};
         BpUiErr e = bp_cb(p, p->draw_cb, d, sizeof(d)); if (e) return e; ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null);
         ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &rts[i], NULL);
         D3D11_VIEWPORT vp = {0, 0, (float)bw, (float)bh, 0, 1}; ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp);

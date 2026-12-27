@@ -169,4 +169,5 @@ static inline bool bp_http_sha256_hex(const char *hex, uint8_t out[32]) {
 
 
 bool bp_win_http_safe_host(const wchar_t *host);
+bool bp_win_http_safe_ip_str(const wchar_t *ip_str);
 #endif

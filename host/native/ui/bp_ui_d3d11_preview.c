@@ -265,7 +265,8 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
     if (has_fx && !fx_prog) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return BP_UI_ERR_COMPILE; }
     bool need_base = has_sh && has_fx;
     e = bp_d3d_pv_ensure_targets(p, pv, width, height, need_base); if (e != BP_UI_OK) { bp_account(p); return e; }
-    BpD3dPvFrame fr = { {(float)width, (float)height}, time_sec, 1.0f, {0.5f, 0.5f}, 1.0f, 0.0f };
+    float dpr = p->scale > 0.0f ? p->scale : 1.0f;
+    BpD3dPvFrame fr = { {(float)width, (float)height}, time_sec, dpr, {0.5f, 0.5f}, 0.0f, 0.0f };
     if (FAILED(bp_d3d_pv_cb_write(p->ctx, pv->frame_cb, &fr, sizeof(fr), 32u))) return BP_UI_ERR_DEVICE;
     D3D11_VIEWPORT vp = { 0, 0, (float)width, (float)height, 0, 1 };
     ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp);

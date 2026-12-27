@@ -720,18 +720,37 @@ mod tests {
 }
 @fragment fn shader_fs() -> @location(0) vec4<f32> {
     var i: u32 = 0u;
-    loop { if (i >= 4u) { break; } i = i + 1u; }
+    loop {
+        i = i + 1u;
+        if (i == 0u) { break; }
+    }
     return vec4<f32>(f32(i), 0.0, 0.0, 1.0);
 }
 "#;
         let bindings = default_shader_msl_bindings();
         let unbounded =
             compile_wgsl_to_msl_with_map(wgsl, &["shader_vs", "shader_fs"], &bindings).unwrap();
-        let bounded = compile_custom_shader_for_os("bounded", wgsl, "macos", 1.0)
+        let bounded_os = compile_custom_shader_for_os("bounded", wgsl, "macos", 1.0)
             .unwrap()
             .msl;
-        assert_ne!(bounded, unbounded, "custom MSL must enable loop bounding");
-        assert!(bounded.contains("shader_fs"));
+        let bounded_both = compile_custom_shader("bounded", wgsl, 1.0).unwrap().msl;
+        assert_eq!(bounded_os, bounded_both);
+        assert_ne!(bounded_os, unbounded, "custom MSL must enable loop bounding");
+        assert!(
+            bounded_os.contains("LOOP_IS_BOUNDED"),
+            "custom MSL must inject naga LOOP_IS_BOUNDED guard:\n{bounded_os}"
+        );
+        assert!(
+            !unbounded.contains("LOOP_IS_BOUNDED"),
+            "unbounded helper must not inject LOOP_IS_BOUNDED"
+        );
+        let builtin = compile_library_shader_for_os("aurora", "macos", 1.0)
+            .unwrap()
+            .msl;
+        assert!(
+            !builtin.contains("LOOP_IS_BOUNDED"),
+            "built-in library shaders must keep force_loop_bounding disabled"
+        );
     }
 
     #[test]
