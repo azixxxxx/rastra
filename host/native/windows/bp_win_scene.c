@@ -269,6 +269,7 @@ BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
     if (dev_err != BP_OK) return dev_err;
     bool active = d->fx && bp_win_fx_is_active(d->fx);
     if (active) { BpErr fe = bp_win_fx_ensure_rt(d); if (fe != BP_OK) return fe; }
+    else if (d->fx_rt_tex || d->fx_rt || d->fx_rt_srv) bp_win_fx_release_rt(d);
     ID3D11RenderTargetView *target = active ? d->fx_rt : d->rtv;
     if (!target) return BP_ERR_INVALID_ARG;
     float clear[4] = { r->clear[0], r->clear[1], r->clear[2], 1 };

@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include "bp_win_util.h"
 #include <d3d10.h>
 #include <dxgi1_6.h>
@@ -71,37 +71,22 @@ static HRESULT bp_graphics_create(ID3D11Device **dev, ID3D11DeviceContext **ctx,
     *dev = NULL;
     *ctx = NULL;
     *out_video = false;
-    UINT video_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    UINT base_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+        (require_video ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u);
     IDXGIAdapter1 *adapter = bp_graphics_pick_adapter();
     HRESULT hr = E_FAIL;
     if (adapter) {
         hr = bp_graphics_try_create((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN,
-            video_flags, dev, ctx);
+            flags, dev, ctx);
+        IDXGIAdapter1_Release(adapter);
     }
     if (FAILED(hr)) {
-        hr = bp_graphics_try_create(NULL, D3D_DRIVER_TYPE_HARDWARE, video_flags, dev, ctx);
+        hr = bp_graphics_try_create(NULL, D3D_DRIVER_TYPE_HARDWARE, flags, dev, ctx);
     }
-    if (SUCCEEDED(hr)) {
-        *out_video = true;
-        if (adapter) IDXGIAdapter1_Release(adapter);
-        return hr;
-    }
-    if (!require_video) {
-        if (adapter) {
-            hr = bp_graphics_try_create((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN,
-                base_flags, dev, ctx);
-        }
-        if (FAILED(hr)) {
-            hr = bp_graphics_try_create(NULL, D3D_DRIVER_TYPE_HARDWARE, base_flags, dev, ctx);
-        }
-    }
-    if (adapter) IDXGIAdapter1_Release(adapter);
     if (FAILED(hr)) {
-        UINT warp_flags = require_video ? video_flags : base_flags;
-        hr = bp_graphics_try_create(NULL, D3D_DRIVER_TYPE_WARP, warp_flags, dev, ctx);
-        if (SUCCEEDED(hr)) *out_video = require_video;
+        hr = bp_graphics_try_create(NULL, D3D_DRIVER_TYPE_WARP, flags, dev, ctx);
     }
+    if (SUCCEEDED(hr)) *out_video = require_video;
     return hr;
 }
 
@@ -173,4 +158,11 @@ void bp_win_device_trim(void) {
         IDXGIDevice3_Release(dxgi);
     }
     ReleaseSRWLockExclusive(&g_graphics_lock);
+}
+
+void bp_win_trim_working_set(void) {
+    bp_win_device_trim();
+    if (!SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1)) {
+        fprintf(stderr, "rastra: working set trim failed: %lu\n", GetLastError());
+    }
 }

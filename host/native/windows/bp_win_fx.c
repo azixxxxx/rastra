@@ -117,13 +117,12 @@ void bp_win_fx_clear(BpWinDisplay *d) {
     if (!d) return;
     BpWinFx *fx = d->fx; d->fx = NULL;
     if (!fx) return;
-    if (fx->vs) ID3D11VertexShader_Release(fx->vs);
-    if (fx->fs) ID3D11PixelShader_Release(fx->fs);
-    if (fx->frame_cb) ID3D11Buffer_Release(fx->frame_cb);
-    if (fx->params_cb) ID3D11Buffer_Release(fx->params_cb);
+    if (fx->vs) ID3D11VertexShader_Release(fx->vs); if (fx->fs) ID3D11PixelShader_Release(fx->fs);
+    if (fx->frame_cb) ID3D11Buffer_Release(fx->frame_cb); if (fx->params_cb) ID3D11Buffer_Release(fx->params_cb);
     if (fx->sampler) ID3D11SamplerState_Release(fx->sampler);
     if (fx->def_depth_srv) ID3D11ShaderResourceView_Release(fx->def_depth_srv);
-    if (fx->def_depth_tex) ID3D11Texture2D_Release(fx->def_depth_tex); free(fx);
+    if (fx->def_depth_tex) ID3D11Texture2D_Release(fx->def_depth_tex);
+    free(fx);
 }
 static BpErr bp_fx_default_depth(BpWinDisplay *d, BpWinFx *fx) {
     if (fx->def_depth_tex && fx->def_depth_srv) return BP_OK;
@@ -132,13 +131,11 @@ static BpErr bp_fx_default_depth(BpWinDisplay *d, BpWinFx *fx) {
     D3D11_TEXTURE2D_DESC td = {1,1,1,1,DXGI_FORMAT_R8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
     uint8_t mid = 0x80u; D3D11_SUBRESOURCE_DATA init = { &mid, 1, 1 };
     HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &td, &init, &fx->def_depth_tex);
-    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device,
-        (ID3D11Resource *)fx->def_depth_tex, NULL, &fx->def_depth_srv);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device, (ID3D11Resource *)fx->def_depth_tex, NULL, &fx->def_depth_srv);
     if (FAILED(hr)) {
         if (fx->def_depth_srv) { ID3D11ShaderResourceView_Release(fx->def_depth_srv); fx->def_depth_srv = NULL; }
         if (fx->def_depth_tex) { ID3D11Texture2D_Release(fx->def_depth_tex); fx->def_depth_tex = NULL; }
-    }
-    return bp_fx_hr(hr);
+    } return bp_fx_hr(hr);
 }
 BpErr bp_win_fx_attach(BpWinDisplay *d, const char *src, size_t len, const uint8_t *params, size_t plen) {
     if (!d || !d->device || !d->context || !src || !len || len > 1024u * 1024u) return BP_ERR_INVALID_ARG;
@@ -177,22 +174,27 @@ BpErr bp_win_fx_update_params(BpWinDisplay *d, const uint8_t *params, size_t len
     ReleaseSRWLockExclusive(&fx->lock);
     return err;
 }
-BpErr bp_win_fx_ensure_rt(BpWinDisplay *d) {
-    if (!d || !d->device || !d->width || !d->height) return BP_ERR_INVALID_ARG;
-    if (d->fx_rt_tex && d->fx_rt && d->fx_rt_srv) return BP_OK;
+void bp_win_fx_release_rt(BpWinDisplay *d) {
+    if (!d) return;
+    if (d->context && (d->fx_rt || d->fx_rt_srv)) {
+        ID3D11ShaderResourceView *ns[2] = { NULL, NULL };
+        ID3D11DeviceContext_OMSetRenderTargets(d->context, 0, NULL, NULL);
+        ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 2, ns);
+    }
     if (d->fx_rt) { ID3D11RenderTargetView_Release(d->fx_rt); d->fx_rt = NULL; }
     if (d->fx_rt_srv) { ID3D11ShaderResourceView_Release(d->fx_rt_srv); d->fx_rt_srv = NULL; }
     if (d->fx_rt_tex) { ID3D11Texture2D_Release(d->fx_rt_tex); d->fx_rt_tex = NULL; }
+}
+BpErr bp_win_fx_ensure_rt(BpWinDisplay *d) {
+    if (!d || !d->device || !d->width || !d->height) return BP_ERR_INVALID_ARG;
+    if (d->fx_rt_tex && d->fx_rt && d->fx_rt_srv) return BP_OK;
+    bp_win_fx_release_rt(d);
     D3D11_TEXTURE2D_DESC td = { d->width, d->height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &td, NULL, &d->fx_rt_tex);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(d->device, (ID3D11Resource *)d->fx_rt_tex, NULL, &d->fx_rt);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(d->device, (ID3D11Resource *)d->fx_rt_tex, NULL, &d->fx_rt_srv);
-    if (FAILED(hr)) {
-        if (d->fx_rt) { ID3D11RenderTargetView_Release(d->fx_rt); d->fx_rt = NULL; }
-        if (d->fx_rt_srv) { ID3D11ShaderResourceView_Release(d->fx_rt_srv); d->fx_rt_srv = NULL; }
-        if (d->fx_rt_tex) { ID3D11Texture2D_Release(d->fx_rt_tex); d->fx_rt_tex = NULL; }
-    }
+    if (FAILED(hr)) bp_win_fx_release_rt(d);
     return bp_fx_hr(hr);
 }
 static BpErr bp_fx_bind_pass(BpWinDisplay *d, BpWinFx *fx,
@@ -340,11 +342,9 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         } else err = BP_ERR_IO;
     } else if (err == BP_OK) err = bp_fx_hr(hr);
     if (err == BP_OK) err = bp_win_write_png_atomic(pixels, width, height, out_png_path);
-    free(pixels); bp_win_fx_clear(&d);
-    if (d.rtv) ID3D11RenderTargetView_Release(d.rtv); if (d.fx_rt) ID3D11RenderTargetView_Release(d.fx_rt);
-    if (d.fx_rt_tex) ID3D11Texture2D_Release(d.fx_rt_tex); if (srv) ID3D11ShaderResourceView_Release(srv);
-    if (input) ID3D11Texture2D_Release(input); if (staging) ID3D11Texture2D_Release(staging);
-    if (d.rasterizer) ID3D11RasterizerState_Release(d.rasterizer);
+    free(pixels); bp_win_fx_clear(&d); if (d.rtv) ID3D11RenderTargetView_Release(d.rtv); bp_win_fx_release_rt(&d);
+    if (srv) ID3D11ShaderResourceView_Release(srv); if (input) ID3D11Texture2D_Release(input);
+    if (staging) ID3D11Texture2D_Release(staging); if (d.rasterizer) ID3D11RasterizerState_Release(d.rasterizer);
     if (ctx) ID3D11DeviceContext_Release(ctx); if (dev) ID3D11Device_Release(dev);
     return err;
 }

@@ -2,6 +2,9 @@
 #include "bp_win_util.h"
 #include <stdio.h>
 
+#define BP_WIN_COMPILER_IDLE_MS 5000ULL
+#define BP_WIN_TRIM_SETTLE_US 2000000ULL
+
 static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
     AcquireSRWLockExclusive(&daemon->lock);
     BpWinIpcCall *call = daemon->pending_ipc;
@@ -30,17 +33,51 @@ static void bp_win_mark_all_devices_lost(BpWinDaemon *daemon, ID3D11Device *dead
     bp_win_shared_device_invalidate(dead);
 }
 
+static bool bp_win_loop_is_static_idle(const BpWinDaemon *daemon, uint64_t recover_at_us) {
+    if (recover_at_us > 0 || daemon->transition.started_us || daemon->need_reattach ||
+        daemon->need_sync || daemon->need_policy) return false;
+    bool fx_anim = bp_win_daemon_fx_animated(daemon);
+    bool scene_anim = false, any_unpaused = false;
+    for (int i = 0; i < daemon->display_count; i++) {
+        const BpWinDisplay *d = &daemon->displays[i];
+        if (!d->paused) {
+            any_unpaused = true;
+            if ((daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) && d->image_dirty) return false;
+        }
+        if (daemon->mode == BP_MODE_SCENE && bp_win_scene_is_animated(d->scene)) scene_anim = true;
+    }
+    if (!any_unpaused || daemon->display_count == 0 || daemon->mode == BP_MODE_IDLE ||
+        daemon->mode == BP_MODE_WEB) return true;
+    bool img_anim = daemon->mode == BP_MODE_IMAGE && fx_anim;
+    return (daemon->mode == BP_MODE_IMAGE && !img_anim) ||
+        (daemon->mode == BP_MODE_SCENE && !fx_anim && !scene_anim);
+}
+
+static void bp_win_clamp_wait(bool *has_deadline, uint64_t *wait_us, uint64_t candidate_us) {
+    if (!*has_deadline || candidate_us < *wait_us) {
+        *wait_us = candidate_us;
+        *has_deadline = true;
+    }
+}
+
 BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t duration_sec) {
     uint64_t last_frame = started;
     uint64_t recover_at_us = 0;
     uint64_t recover_backoff_us = 100000ULL;
+    uint64_t trim_at_us = 0;
+    bool trimmed = false;
     BpErr result = BP_OK;
     while (result == BP_OK && !daemon->stopping) {
         bool fx_anim = bp_win_daemon_fx_animated(daemon);
         bool scene_anim = false;
         bool any_unpaused = false;
+        bool any_dirty = false;
         for (int i = 0; i < daemon->display_count; i++) {
-            if (!daemon->displays[i].paused) any_unpaused = true;
+            if (!daemon->displays[i].paused) {
+                any_unpaused = true;
+                if ((daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) &&
+                    daemon->displays[i].image_dirty) any_dirty = true;
+            }
             if (daemon->mode == BP_MODE_SCENE && bp_win_scene_is_animated(daemon->displays[i].scene)) {
                 scene_anim = true;
             }
@@ -58,22 +95,32 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             ? (spatial_fx ? spatial_fps : 24) : clamped_fps;
         uint64_t interval = 1000000ULL / (uint64_t)fps;
         uint64_t now_wait = bp_win_now_us();
+        bool static_idle = bp_win_loop_is_static_idle(daemon, recover_at_us);
+        if (!static_idle) { trimmed = false; trim_at_us = 0; }
+        else if (!trimmed && trim_at_us == 0) { trim_at_us = now_wait + BP_WIN_TRIM_SETTLE_US; }
         bool has_deadline = false;
         uint64_t wait_us = 0;
         if (recover_at_us > 0) {
-            wait_us = now_wait >= recover_at_us ? 0 : (recover_at_us - now_wait);
-            has_deadline = true;
+            bp_win_clamp_wait(&has_deadline, &wait_us, now_wait >= recover_at_us ? 0 : (recover_at_us - now_wait));
         } else if (render_frame) {
             uint64_t elapsed_frame = now_wait >= last_frame ? now_wait - last_frame : 0;
-            wait_us = elapsed_frame >= interval ? 0 : (interval - elapsed_frame);
-            has_deadline = true;
+            bp_win_clamp_wait(&has_deadline, &wait_us, elapsed_frame >= interval ? 0 : (interval - elapsed_frame));
+        } else if (any_dirty) {
+            bp_win_clamp_wait(&has_deadline, &wait_us, 0);
+        }
+        if (trim_at_us > 0) {
+            bp_win_clamp_wait(&has_deadline, &wait_us, now_wait >= trim_at_us ? 0 : (trim_at_us - now_wait));
+        }
+        uint64_t comp_wait_ms = bp_win_compiler_unload_wait_ms(BP_WIN_COMPILER_IDLE_MS);
+        if (comp_wait_ms != UINT64_MAX) {
+            uint64_t comp_wait_us = comp_wait_ms > UINT64_MAX / 1000ULL ? UINT64_MAX : comp_wait_ms * 1000ULL;
+            bp_win_clamp_wait(&has_deadline, &wait_us, comp_wait_us);
         }
         if (duration_sec > 0) {
             uint64_t total_us = (uint64_t)duration_sec * 1000000ULL;
             uint64_t elapsed_run = now_wait >= started ? now_wait - started : 0;
             uint64_t remain_us = elapsed_run >= total_us ? 0 : (total_us - elapsed_run);
-            if (!has_deadline || remain_us < wait_us) wait_us = remain_us;
-            has_deadline = true;
+            bp_win_clamp_wait(&has_deadline, &wait_us, remain_us);
         }
         DWORD timeout = (has_deadline && wait_us == 0) ? 0u : INFINITE;
         DWORD wait_count = 1;
@@ -116,6 +163,15 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         if (daemon->need_policy) { daemon->need_policy = false; bp_win_daemon_refresh_pause(daemon); }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
+        bool compiler_unloaded = bp_win_compiler_maybe_unload(BP_WIN_COMPILER_IDLE_MS);
+        if (!bp_win_loop_is_static_idle(daemon, recover_at_us)) {
+            trimmed = false;
+            trim_at_us = 0;
+        } else if (compiler_unloaded || (!trimmed && trim_at_us > 0 && now >= trim_at_us)) {
+            bp_win_trim_working_set();
+            trimmed = true;
+            trim_at_us = 0;
+        }
         if (daemon->mode == BP_MODE_IDLE) { recover_at_us = 0; continue; }
         if (recover_at_us > 0) {
             if (now < recover_at_us) continue;
@@ -162,6 +218,8 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             if (draw == BP_OK) {
                 daemon->render_us += bp_win_now_us() - render_start;
                 daemon->frames++;
+                trimmed = false;
+                trim_at_us = 0;
             } else if (draw == BP_ERR_DEVICE_LOST) {
                 bp_win_mark_all_devices_lost(daemon, d->device);
                 BpErr recovery = bp_win_daemon_apply(daemon);

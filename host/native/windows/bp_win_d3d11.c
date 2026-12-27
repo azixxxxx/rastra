@@ -209,6 +209,7 @@ BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
         if (err != BP_OK) return err;
         return bp_win_fx_draw(d, d->fx_rt_srv, time_sec);
     }
+    if (d->fx_rt_tex || d->fx_rt || d->fx_rt_srv) bp_win_fx_release_rt(d);
     return bp_win_shader_draw_to(renderer, time_sec, d->rtv);
 }
 
@@ -252,10 +253,8 @@ BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_le
     } else if (err == BP_OK) err = bp_fx_hr(hr);
     if (err == BP_OK) err = bp_win_write_png_atomic(pixels, width, height, out_png_path);
     free(pixels); bp_win_scene_destroy(scene); bp_win_fx_clear(&d);
+    bp_win_fx_release_rt(&d);
     if (d.rtv) ID3D11RenderTargetView_Release(d.rtv);
-    if (d.fx_rt) ID3D11RenderTargetView_Release(d.fx_rt);
-    if (d.fx_rt_srv) ID3D11ShaderResourceView_Release(d.fx_rt_srv);
-    if (d.fx_rt_tex) ID3D11Texture2D_Release(d.fx_rt_tex);
     if (target) ID3D11Texture2D_Release(target); if (staging) ID3D11Texture2D_Release(staging);
     if (d.rasterizer) ID3D11RasterizerState_Release(d.rasterizer);
     if (ctx) ID3D11DeviceContext_Release(ctx); if (dev) ID3D11Device_Release(dev);
