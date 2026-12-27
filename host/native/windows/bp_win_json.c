@@ -105,7 +105,11 @@ BpErr bp_win_json_policy(BpWinDaemon *daemon, const char *json, bool stage) {
 }
 
 static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
-    BpErr result = bp_win_json_policy(daemon, json, false);
+    bool image = daemon->mode == BP_MODE_IMAGE;
+    BpWinDaemon cfg = {0};
+    cfg.transition = daemon->transition;
+    cfg.tray_enabled = daemon->tray_enabled;
+    BpErr result = bp_win_json_policy(image ? &cfg : daemon, json, image);
     if (result != BP_OK) return result;
     size_t params_len = 0;
     bool p_found = false, p_invalid = false;
@@ -146,7 +150,38 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
         bp_win_json_fx_fields(json, daemon->fx_params, daemon->fx_params_len,
             &new_fx_src, &new_fx_len, &new_fx_params, &new_fx_plen, &has_fx);
     if (fx_err != BP_OK) result = fx_err;
-    if (result == BP_OK && has_fx) {
+    int32_t scale = daemon->scale_mode;
+    bp_json_scale(json, &scale);
+    float rs = bp_json_clamp_rs(bp_json_float(json, "render_scale", daemon->render_scale), daemon->render_scale);
+    bool explicit_scale = bp_json_value(json, "render_scale") != NULL;
+    if (result == BP_OK && image) {
+        // A baked display owns no renderer to mutate. Stage from the original
+        // source, preserving the previous pixels and config if any display fails.
+        cfg.fx_source = new_fx_src ? new_fx_src : daemon->fx_source;
+        cfg.fx_len = new_fx_src ? new_fx_len : daemon->fx_len;
+        cfg.fx_params = new_fx_params ? new_fx_params : daemon->fx_params;
+        cfg.fx_params_len = new_fx_params ? new_fx_plen : daemon->fx_params_len;
+        cfg.scale_mode = scale;
+        cfg.render_scale = rs;
+        cfg.auto_scale = daemon->auto_scale && !explicit_scale;
+        bp_win_copy_cstr(cfg.active_target, sizeof(cfg.active_target), daemon->active_target);
+        bp_win_copy_cstr(cfg.target_display, sizeof(cfg.target_display), daemon->target_display);
+        if (has_fx && !cfg.fx_len) result = BP_ERR_INVALID_ARG;
+        else if (has_fx || scale != daemon->scale_mode || rs != daemon->render_scale) {
+            BpWinTransitionState policy = cfg.transition;
+            cfg.transition.kind = BP_TRANSITION_NONE;
+            result = bp_win_apply_candidate(daemon, &cfg, "image");
+            if (result == BP_OK) {
+                policy.started_us = 0;
+                daemon->transition = policy;
+                if (new_fx_src) { free(daemon->fx_source); daemon->fx_source = new_fx_src; new_fx_src = NULL; }
+                if (new_fx_params) { free(daemon->fx_params); daemon->fx_params = new_fx_params; new_fx_params = NULL; }
+                daemon->fx_len = cfg.fx_len;
+                daemon->fx_params_len = cfg.fx_params_len;
+            }
+        }
+        if (result == BP_OK) result = bp_win_json_policy(daemon, json, false);
+    } else if (result == BP_OK && has_fx) {
         static const float k_def_fx[16] = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 };
         bool had_active = daemon->display_count > 0 && bp_win_fx_is_active(daemon->displays[0].fx);
         char *old_src = daemon->fx_source; size_t old_len = daemon->fx_len;
@@ -203,36 +238,18 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
             }
         }
     }
-    int32_t prev_scale = daemon->scale_mode;
-    int32_t scale = daemon->scale_mode;
-    bp_json_scale(json, &scale);
     daemon->scale_mode = scale;
     daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", daemon->fps_limit), daemon->fps_limit);
-    daemon->render_scale = bp_json_clamp_rs(
-        bp_json_float(json, "render_scale", daemon->render_scale), daemon->render_scale);
+    daemon->render_scale = rs;
+    if (explicit_scale) daemon->auto_scale = false;
     int64_t vol = bp_json_int(json, "volume", daemon->volume);
     daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
     bp_json_bool(json, "muted", &daemon->muted);
     bp_json_bool(json, "pause_fs", &daemon->pause_fs);
     bp_json_bool(json, "pause_bat", &daemon->pause_bat);
-    uint8_t *redecoded = NULL;
-    int32_t img_w = 0, img_h = 0;
-    if (daemon->mode == BP_MODE_IMAGE && scale != prev_scale && daemon->active_target[0] && daemon->display_count > 0) {
-        uint32_t max_w = 0, max_h = 0;
-        for (int i = 0; i < daemon->display_count; i++) {
-            if (daemon->displays[i].monitor.width > 0 && (uint32_t)daemon->displays[i].monitor.width > max_w)
-                max_w = (uint32_t)daemon->displays[i].monitor.width;
-            if (daemon->displays[i].monitor.height > 0 && (uint32_t)daemon->displays[i].monitor.height > max_h)
-                max_h = (uint32_t)daemon->displays[i].monitor.height;
-        }
-        if (bp_win_load_image_rgba_scaled(daemon->active_target, max_w, max_h, scale,
-            &redecoded, &img_w, &img_h) != BP_OK) {
-            redecoded = NULL;
-        }
-    }
-    for (int i = 0; i < daemon->display_count; i++) {
+    for (int i = 0; !image && i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
-        if (d->render_scale != daemon->render_scale) {
+        if (!daemon->auto_scale && d->render_scale != daemon->render_scale) {
             BpErr re = bp_win_display_resize(d, daemon->render_scale);
             if (re != BP_OK) result = re;
         }
@@ -240,19 +257,12 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
         if (daemon->mode == BP_MODE_SHADER && d->shader && p_found && params_len > 0) {
             BpErr ue = bp_win_shader_update_params(d->shader, daemon->params, daemon->params_len);
             if (ue != BP_OK) result = ue;
-        } else if (daemon->mode == BP_MODE_IMAGE && redecoded) {
-            BpErr ie = bp_win_image_attach(d, redecoded, (size_t)img_w * (size_t)img_h * 4u, img_w, img_h, daemon->scale_mode);
-            if (ie != BP_OK) result = ie;
-        } else if (daemon->mode == BP_MODE_IMAGE && d->shader) {
-            BpErr se = bp_win_shader_set_image_scale(d->shader, daemon->scale_mode);
-            if (se != BP_OK) result = se;
         } else if (daemon->mode == BP_MODE_VIDEO && d->media) {
             BpErr ae = bp_win_media_set_audio(d->media, daemon->volume, daemon->muted || i > 0);
             if (ae != BP_OK) result = ae;
             if (bp_win_media_update_layout(d->media, daemon->scale_mode) != BP_OK) result = BP_ERR_IO;
         }
     }
-    free(redecoded);
     bp_win_daemon_refresh_pause(daemon);
     return result;
 }

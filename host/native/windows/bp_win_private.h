@@ -17,6 +17,7 @@ struct BpWinShaderRenderer {
     uint32_t kind;
 };
 
+extern const char bp_transition_hlsl[];
 extern const char bp_win_k_image_hlsl[];
 size_t bp_win_k_image_hlsl_len(void);
 BpErr bp_win_hr(HRESULT hr);
@@ -56,4 +57,15 @@ void bp_win_fx_release_rt(BpWinDisplay *d);
 BpErr bp_win_load_image_rgba_scaled(const char *path, uint32_t target_w, uint32_t target_h,
     int32_t scale_mode, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height);
 
+BpErr bp_win_display_window(BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t scale_mode, bool dib);
+BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu);
+void bp_win_static_paint(BpWinDisplay *d);
+BpErr bp_win_display_show(BpWinDisplay *d);
+void bp_win_static_finish(BpWinDisplay *d);
+BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested);
+static inline float bp_win_display_dpr(const BpWinDisplay *d) {
+    return (d->monitor.scale_milli > 0 ? (float)d->monitor.scale_milli / 1000.0f : 1.0f) *
+        (d->render_scale > 0 ? d->render_scale : 1.0f);
+}
 #endif

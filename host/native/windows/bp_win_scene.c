@@ -159,7 +159,7 @@ static BpErr bp_scene_gpu(BpWinSceneRenderer *r) {
     if (vb) ID3D10Blob_Release(vb);
     if (fb) ID3D10Blob_Release(fb);
     D3D11_BUFFER_DESC bd = { sizeof(BpSceneCb), D3D11_USAGE_DYNAMIC,
-        D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0 };
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(d->device, &bd, NULL, &r->quad);
     D3D11_BLEND_DESC blend = {0};
     blend.RenderTarget[0].BlendEnable = TRUE; blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;

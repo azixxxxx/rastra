@@ -6,7 +6,7 @@
 BpErr bp_win_upload_bc_immutable(BpWinDisplay *d, uint32_t format, const uint8_t *data,
     size_t len, int32_t width, int32_t height) {
     if (!d || !d->device || !d->context || !data || width <= 0 || height <= 0 ||
-        (width % 4) || (height % 4) || width > BP_WIN_MAX_TEXTURE_DIM || height > BP_WIN_MAX_TEXTURE_DIM ||
+        (width % 4) || (height % 4) || (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM ||
         (format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC2_UNORM && format != DXGI_FORMAT_BC3_UNORM))
         return BP_ERR_INVALID_ARG;
     size_t blocks = format == DXGI_FORMAT_BC1_UNORM ? 8u : 16u;
@@ -180,6 +180,6 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
     if (display.rasterizer) ID3D11RasterizerState_Release(display.rasterizer);
     if (target) ID3D11Texture2D_Release(target);
     if (context) ID3D11DeviceContext_Release(context);
-    if (device) { ID3D11Device_Release(device); bp_win_shared_device_release(); }
+    bp_win_shared_device_release(device);
     return err;
 }

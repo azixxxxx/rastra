@@ -27,25 +27,9 @@ static bool bp_win_targets(const BpWinDaemon *daemon, const BpMonitorInfo *monit
     return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id)
         || !_stricmp(monitor->name, daemon->target_display);
 }
-static bool bp_can_reuse(const BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t mode) {
-    if (d->render_scale != scale || d->device_lost || !d->device || !d->rtv || !d->swapchain ||
-        ID3D11Device_GetDeviceRemovedReason(d->device) != S_OK || !IsWindow(d->hwnd)) return false;
-    return mode != BP_MODE_VIDEO && mode != BP_MODE_WEB && !d->media && !d->web &&
-        d->monitor.width == m->width && d->monitor.height == m->height &&
-        d->monitor.x == m->x && d->monitor.y == m->y && d->monitor.scale_milli == m->scale_milli;
-}
-
-static void bp_drop_content(BpWinDisplay *d) {
-    bp_win_image_clear(d);
-    if (d->shader) { bp_win_shader_destroy(d->shader); d->shader = NULL; }
-    if (d->scene) { bp_win_scene_destroy(d->scene); d->scene = NULL; }
-    bp_win_fx_clear(d);
-    if (d->sampler) { ID3D11SamplerState_Release(d->sampler); d->sampler = NULL; }
-}
-
 static BpErr bp_attach_content(BpWinDisplay *d, const BpWinDaemon *cfg, int32_t mode,
     int display_idx, const uint8_t *pixels, int32_t width, int32_t height) {
-    if (cfg->fx_len) {
+    if (cfg->fx_len && (mode != BP_MODE_IMAGE || bp_win_fx_bytes_active(cfg->fx_params, cfg->fx_params_len))) {
         BpErr err = bp_win_fx_attach(d, cfg->fx_source, cfg->fx_len, cfg->fx_params, cfg->fx_params_len);
         if (err != BP_OK) return err;
     }
@@ -87,6 +71,44 @@ static BpErr bp_target_mode(const BpWinDaemon *daemon, int32_t *out) {
     return BP_OK;
 }
 
+static BpErr bp_stage_display(BpWinDisplay *d, const BpMonitorInfo *m, const BpWinDisplay *old,
+    const BpWinDaemon *cfg, int32_t mode, int index, float time, const uint8_t *pixels, int width, int height) {
+    bool fx = cfg->fx_len && bp_win_fx_bytes_active(cfg->fx_params, cfg->fx_params_len);
+    bool still = mode == BP_MODE_IMAGE && !(fx && bp_win_fx_bytes_animated(cfg->fx_params, cfg->fx_params_len));
+    if (still && !fx && !old)
+        return bp_win_static_create(d, m, cfg->scale_mode, pixels, width, height, NULL);
+
+    float scale = cfg->auto_scale ? (mode == BP_MODE_SHADER && m->width >= 2560 ? 0.75f : 1.0f) : cfg->render_scale;
+    BpErr err = bp_win_display_create(d, m, still ? 1.0f : scale, cfg->scale_mode, mode == BP_MODE_VIDEO);
+    if (err != BP_OK) return err;
+    err = bp_attach_content(d, cfg, mode, index, pixels, width, height);
+    if (err != BP_OK || mode == BP_MODE_WEB || mode == BP_MODE_IDLE) return err;
+    if (mode == BP_MODE_VIDEO) return bp_win_media_prime(d->media);
+    if (old) err = bp_win_transition_capture(d, old, cfg->transition.kind);
+    if (err != BP_OK) return err;
+    err = mode == BP_MODE_SCENE ? bp_win_scene_draw(d->scene, time) : bp_win_shader_draw(d->shader, time);
+    if (err != BP_OK) return err;
+    if (still) {
+        // Read back before applying the transition overlay or flipping the back buffer.
+        BpWinDisplay *final = calloc(1, sizeof(*final));
+        if (!final) return BP_ERR_INTERNAL;
+        d->after_transition = final;
+        err = bp_win_static_create(final, m, cfg->scale_mode, NULL, 0, 0, d);
+        if (err != BP_OK) return err;
+        if (!d->transition_snapshot) {
+            d->after_transition = NULL;
+            bp_win_display_destroy(d);
+            *d = *final;
+            SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
+            free(final);
+            return BP_OK;
+        }
+    }
+    err = bp_win_display_present(d);
+    if (err == BP_OK) { d->image_dirty = false; d->presented_time = time; }
+    return err;
+}
+
 BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested) {
     int32_t mode;
     BpErr err = bp_target_mode(cfg, &mode);
@@ -106,11 +128,6 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
         wchar_t *wvid = bp_win_utf8_to_wide(target);
         DWORD va = wvid ? GetFileAttributesW(wvid) : INVALID_FILE_ATTRIBUTES; free(wvid);
         if (va == INVALID_FILE_ATTRIBUTES || (va & FILE_ATTRIBUTE_DIRECTORY)) return BP_ERR_NOT_FOUND;
-        ID3D11Device *video_device = NULL; ID3D11DeviceContext *video_context = NULL;
-        HRESULT vhr = bp_win_shared_device(&video_device, &video_context, true);
-        if (FAILED(vhr)) return BP_ERR_UNSUPPORTED;
-        ID3D11Device_Release(video_device); ID3D11DeviceContext_Release(video_context);
-        bp_win_shared_device_release();
     }
     uint8_t *pixels = NULL;
     int32_t width = 0, height = 0;
@@ -125,81 +142,49 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     }
 
     BpWinDisplay next[BP_WIN_MAX_MONITORS] = {0};
-    BpWinDisplay *previous[BP_WIN_MAX_MONITORS] = {0};
-    bool reused[BP_WIN_MAX_MONITORS] = {0};
-    int staged = 0;
+    bool transition = cfg != live && live->mode != BP_MODE_IDLE && live->mode != BP_MODE_WEB && live->mode != BP_MODE_VIDEO &&
+        mode != BP_MODE_VIDEO && mode != BP_MODE_WEB && cfg->transition.kind != BP_TRANSITION_NONE &&
+        cfg->transition.duration_ms && !bp_host_prefers_reduced_motion();
+    bool captured = false;
+    float time = (float)((bp_win_now_us() - live->start_us) / 1000000.0);
     for (int i = 0; i < count; i++) {
         BpMonitorInfo *m = &monitors.items[i];
-        BpWinDisplay *d = &next[i];
-        for (int j = 0; j < live->display_count; j++) {
-            BpWinDisplay *old = &live->displays[j];
-            if (strcmp(old->monitor.display_id, m->display_id)) continue;
-            previous[i] = old;
-            if (bp_can_reuse(old, m, cfg->render_scale, mode)) {
-                reused[j] = true;
-                *d = *old;
-                d->shader = NULL; d->scene = NULL; d->fx = NULL; d->sampler = NULL;
-                d->image = NULL; d->image_srv = NULL; d->transition_snapshot = NULL;
-                d->transition_capture = false;
-            }
-            break;
+        const BpWinDisplay *prior = NULL;
+        for (int j = 0; transition && j < live->display_count; j++) {
+            const BpWinDisplay *old = &live->displays[j];
+            if (!old->paused && !old->device_lost && !strcmp(old->monitor.display_id, m->display_id)) { prior = old; break; }
         }
-        if (!d->hwnd) {
-            err = bp_win_display_create(d, m, cfg->render_scale, cfg->scale_mode);
-            if (err != BP_OK) break;
-            ShowWindow(d->hwnd, SW_HIDE);
-        }
-        staged++;
-        d->scale_mode = cfg->scale_mode;
-        err = bp_attach_content(d, cfg, mode, i, pixels, width, height);
+        err = bp_stage_display(&next[i], m, prior, cfg, mode, i, time, pixels, width, height);
         if (err != BP_OK) break;
+        if (next[i].transition_snapshot) captured = true;
     }
     free(pixels);
-    if (err == BP_OK && cfg->tray_enabled != live->tray_enabled)
-        err = bp_win_tray_set(live, cfg->tray_enabled);
+    for (int i = 0; err == BP_OK && i < count; i++) err = bp_win_display_show(&next[i]);
+    if (err == BP_OK && cfg->tray_enabled != live->tray_enabled) err = bp_win_tray_set(live, cfg->tray_enabled);
     if (err != BP_OK) {
-        for (int i = 0; i < staged; i++) {
-            if (previous[i] && next[i].hwnd == previous[i]->hwnd) bp_drop_content(&next[i]);
-            else bp_win_display_destroy(&next[i]);
-        }
+        for (int i = 0; i < count; i++) bp_win_display_destroy(&next[i]);
         return err;
     }
 
-    // All fallible renderer work has succeeded. Capture the old frames only now.
     live->tray_enabled = cfg->tray_enabled;
     live->transition = cfg->transition;
-    if (mode != BP_MODE_VIDEO && mode != BP_MODE_WEB) bp_win_transition_begin(live);
-    else live->transition.started_us = 0;
-    for (int i = 0; i < count; i++) {
-        BpWinDisplay *old = previous[i], *d = &next[i];
-        if (!live->transition.started_us || !old || !old->transition_snapshot || old->device != d->device) continue;
-        d->transition_snapshot = old->transition_snapshot; old->transition_snapshot = NULL;
-        d->transition_kind = old->transition_kind;
-        d->transition_capture = true; d->transition_progress = 0.0f;
-    }
-    for (int i = 0; i < live->display_count; i++) {
-        if (reused[i]) bp_drop_content(&live->displays[i]);
-        else bp_win_display_destroy(&live->displays[i]);
-    }
+    live->transition.started_us = captured ? bp_win_now_us() : 0;
+    for (int i = 0; i < live->display_count; i++) bp_win_display_destroy(&live->displays[i]);
+    live->display_epoch++;
     live->display_count = count;
     live->mode = mode;
     for (int i = 0; i < count; i++) {
         BpWinDisplay *d = &live->displays[i];
         *d = next[i];
-        if (!bp_win_fx_is_active(d->fx)) bp_win_fx_release_rt(d);
+        if (d->dib || d->shader || d->scene || bp_win_media_frame_server(d->media)) live->frames++;
         SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
         if (d->shader) bp_win_shader_rebind(d->shader, d);
         if (d->media) bp_win_media_rebind(d->media, d);
         if (d->scene) bp_win_scene_rebind(d->scene, d);
         if (d->web) bp_win_web_rebind(d->web, d);
-        if (live->need_reattach && !bp_win_display_attach_desktop(d))
-            fprintf(stderr, "rastra: display reattach failed\n");
-        ShowWindow(d->hwnd, SW_SHOWNOACTIVATE);
-        d->paused = false; d->image_dirty = true;
         bp_win_display_set_animated(d, mode == BP_MODE_SHADER || mode == BP_MODE_VIDEO);
     }
     live->need_reattach = false;
-    bp_win_device_trim();
     return BP_OK;
 }
 
@@ -212,7 +197,10 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
         return BP_OK;
     }
     BpErr err = bp_win_apply_candidate(daemon, daemon, "");
-    if (err == BP_OK) bp_win_daemon_refresh_pause(daemon);
+    if (err == BP_OK) {
+        if (daemon->auto_scale) daemon->render_scale = daemon->displays[0].render_scale;
+        bp_win_daemon_refresh_pause(daemon);
+    }
     return err;
 }
 
@@ -236,14 +224,18 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
         BpWinDisplay *display = &daemon->displays[i];
         display->paused = global || (daemon->pause_fs && bp_win_display_fullscreen(display));
         if (display->shader) bp_win_shader_set_paused(display->shader, display->paused);
-        if (display->media) bp_win_media_set_paused(display->media, display->paused);
+        if (display->media && bp_win_media_set_paused(display->media, display->paused) != BP_OK)
+            fprintf(stderr, "rastra: video pause update failed on display %d\n", i);
         if (display->web && bp_win_web_update(display->web, web_props, display->paused) != BP_OK) {
             fprintf(stderr, "rastra: web pause update failed on display %d\n", i);
         }
     }
     for (int i = 0; i < daemon->display_count; i++) {
-        if (daemon->displays[i].paused) { bp_win_device_trim(); break; }
+        BpWinDisplay *d = &daemon->displays[i];
+        if (!d->paused && !d->dib && (d->animated || d->transition_snapshot || d->image_dirty ||
+            bp_win_fx_has_grain(d->fx) || (d->scene && bp_win_scene_is_animated(d->scene)))) return;
     }
+    bp_win_device_trim();
 }
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
     wchar_t wexe[BP_WIN_MAX_PATH];

@@ -24,7 +24,7 @@ struct BpWinMediaRenderer {
     bool mf_initialized;
     bool root_bound;
     bool frame_server;
-    LONG failed;
+    LONG failed, ready;
     LONG layout_dirty;
     ID3D11Texture2D *video_tex;
     ID3D11ShaderResourceView *video_srv;
@@ -97,14 +97,13 @@ static HRESULT STDMETHODCALLTYPE bp_media_event(IMFMediaEngineNotify *This, DWOR
                  event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA ||
                  event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) {
             InterlockedExchange(&r->layout_dirty, 1);
+            if (event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) InterlockedExchange(&r->ready, 1);
         }
     }
     ReleaseSRWLockShared(&n->lock);
     return S_OK;
 }
-
 static IMFMediaEngineNotifyVtbl g_notify_vtbl = { bp_media_qi, bp_media_addref, bp_media_release, bp_media_event };
-
 static BSTR bp_media_url(const char *path, bool *missing) {
     *missing = false;
     wchar_t *wide = bp_win_utf8_to_wide(path);
@@ -137,10 +136,10 @@ static BSTR bp_media_url(const char *path, bool *missing) {
     free(converted);
     return url;
 }
-
 BpErr bp_win_media_update_layout(BpWinMediaRenderer *r, int32_t scale_mode) {
     if (!r || !r->engine || !r->display) return BP_ERR_INVALID_ARG;
     r->scale_mode = scale_mode;
+    if (r->frame_server) return BP_OK; // TransferVideoFrame computes its own rectangles.
     DWORD vw = 0, vh = 0;
     if (FAILED(IMFMediaEngineEx_GetNativeVideoSize(r->engine, &vw, &vh)) || !vw || !vh) return BP_OK;
     int32_t dw = r->display->monitor.width, dh = r->display->monitor.height;
@@ -168,22 +167,19 @@ BpErr bp_win_media_update_layout(BpWinMediaRenderer *r, int32_t scale_mode) {
     }
     MFARGB border = { 0, 0, 0, 255 };
     HRESULT hr = IMFMediaEngineEx_UpdateVideoStream(r->engine, &src, &dst, &border);
-    if (SUCCEEDED(hr) && r->display->dcomp) IDCompositionDevice_Commit(r->display->dcomp);
+    if (SUCCEEDED(hr) && r->display->dcomp) hr = IDCompositionDevice_Commit(r->display->dcomp);
     return bp_media_hr(hr);
 }
-
 void bp_win_media_on_tick(BpWinMediaRenderer *r) {
     if (!r) return;
     if (InterlockedExchange(&r->layout_dirty, 0) != 0) {
         r->video_w = 0; r->video_h = 0; r->last_draw_us = 0;
-        bp_win_media_update_layout(r, r->scale_mode);
+        if (bp_win_media_update_layout(r, r->scale_mode) != BP_OK) InterlockedExchange(&r->failed, 1);
     }
 }
-
 bool bp_win_media_frame_server(const BpWinMediaRenderer *r) {
     return r && r->frame_server;
 }
-
 BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) {
     if (out_drawn) *out_drawn = false;
     if (!r || !r->display) return BP_ERR_INVALID_ARG;
@@ -237,18 +233,25 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
     if (err == BP_OK && out_drawn) *out_drawn = true;
     return err;
 }
-
 void bp_win_media_rebind(BpWinMediaRenderer *r, BpWinDisplay *display) {
     if (r) r->display = display;
 }
-void bp_win_media_bind_root(BpWinMediaRenderer *r) {
-    if (!r || !r->display) return;
-    if (r->frame_server) { bp_win_display_bind_swapchain_root(r->display); return; }
-    if (!r->display->dcomp_target || !r->display->dcomp || !r->container) return;
-    if (SUCCEEDED(IDCompositionTarget_SetRoot(r->display->dcomp_target, r->container))) {
-        r->root_bound = true;
-        IDCompositionDevice_Commit(r->display->dcomp);
-    }
+BpErr bp_win_media_prime(BpWinMediaRenderer *r) {
+    uint64_t deadline = GetTickCount64() + 5000;
+    do {
+        if (InterlockedCompareExchange(&r->failed, 0, 0)) return BP_ERR_IO;
+        if (InterlockedCompareExchange(&r->ready, 0, 0)) {
+            bp_win_media_on_tick(r);
+            if (InterlockedCompareExchange(&r->failed, 0, 0)) return BP_ERR_IO;
+            if (!r->frame_server) return BP_OK;
+            bool drawn = false;
+            BpErr err = bp_win_media_draw(r, 0, &drawn);
+            if (err != BP_OK) return err;
+            if (drawn) return bp_win_display_present(r->display);
+        }
+        Sleep(5);
+    } while (GetTickCount64() < deadline);
+    return BP_ERR_TIMEOUT;
 }
 void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (!r) return;
@@ -273,7 +276,6 @@ void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (r->mf_initialized) bp_media_mf_release();
     free(r);
 }
-
 BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale_mode,
     int32_t volume, bool muted, BpWinMediaRenderer **out) {
     if (out) *out = NULL;
@@ -331,7 +333,6 @@ BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale
     if (out) *out = r;
     return BP_OK;
 }
-
 BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool muted) {
     if (!renderer || !renderer->engine) return BP_ERR_INVALID_ARG;
     double v = (double)volume / 100.0;
@@ -341,7 +342,6 @@ BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool 
     if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_SetMuted(renderer->engine, muted ? TRUE : FALSE);
     return bp_media_hr(hr);
 }
-
 BpErr bp_win_media_set_paused(BpWinMediaRenderer *renderer, bool paused) {
     if (!renderer || !renderer->engine) return BP_ERR_INVALID_ARG;
     HRESULT hr = paused ? IMFMediaEngineEx_Pause(renderer->engine) : IMFMediaEngineEx_Play(renderer->engine);

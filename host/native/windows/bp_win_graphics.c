@@ -17,10 +17,16 @@ static const GUID BP_IID_IDXGIAdapter1 = {
 };
 
 static SRWLOCK g_graphics_lock;
-static ID3D11Device *g_graphics_device;
-static ID3D11DeviceContext *g_graphics_context;
-static LONG g_graphics_refs;
-static bool g_graphics_video;
+// A video upgrade or reset retires the current generation. Its existing
+// borrowers keep their own generation alive until their last release.
+typedef struct BpGraphics {
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    unsigned refs;
+    bool video;
+    struct BpGraphics *next;
+} BpGraphics;
+static BpGraphics *g_current, *g_generations;
 
 static IDXGIAdapter1 *bp_graphics_pick_adapter(void) {
     IDXGIFactory1 *fac1 = NULL;
@@ -90,20 +96,17 @@ static HRESULT bp_graphics_create(ID3D11Device **dev, ID3D11DeviceContext **ctx,
     return hr;
 }
 
-static void bp_graphics_drop(void) {
-    if (g_graphics_context) ID3D11DeviceContext_Release(g_graphics_context);
-    if (g_graphics_device) ID3D11Device_Release(g_graphics_device);
-    g_graphics_context = NULL;
-    g_graphics_device = NULL;
-    g_graphics_video = false;
+static void bp_graphics_trim(ID3D11Device *device) {
+    IDXGIDevice3 *dxgi = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice3, (void **)&dxgi))) {
+        IDXGIDevice3_Trim(dxgi);
+        IDXGIDevice3_Release(dxgi);
+    }
 }
 
 void bp_win_shared_device_invalidate(ID3D11Device *dead) {
     AcquireSRWLockExclusive(&g_graphics_lock);
-    if (g_graphics_device && (!dead || g_graphics_device == dead ||
-        ID3D11Device_GetDeviceRemovedReason(g_graphics_device) != S_OK)) {
-        bp_graphics_drop();
-    }
+    if (g_current && (!dead || dead == g_current->device)) g_current = NULL;
     ReleaseSRWLockExclusive(&g_graphics_lock);
 }
 
@@ -112,56 +115,59 @@ HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **contex
     *device = NULL;
     *context = NULL;
     AcquireSRWLockExclusive(&g_graphics_lock);
-    if (g_graphics_device && ID3D11Device_GetDeviceRemovedReason(g_graphics_device) != S_OK) {
-        bp_graphics_drop();
-    }
+    if (g_current && ID3D11Device_GetDeviceRemovedReason(g_current->device) != S_OK) g_current = NULL;
     HRESULT hr = S_OK;
-    if (g_graphics_device && video && !g_graphics_video) {
-        ID3D11Device *next_dev = NULL;
-        ID3D11DeviceContext *next_ctx = NULL;
-        bool next_video = false;
-        hr = bp_graphics_create(&next_dev, &next_ctx, true, &next_video);
-        if (SUCCEEDED(hr) && next_dev && next_video) {
-            bp_graphics_drop();
-            g_graphics_device = next_dev;
-            g_graphics_context = next_ctx;
-            g_graphics_video = true;
-        } else {
-            if (next_ctx) ID3D11DeviceContext_Release(next_ctx);
-            if (next_dev) ID3D11Device_Release(next_dev);
-            if (SUCCEEDED(hr)) hr = E_NOINTERFACE;
-        }
-    } else if (!g_graphics_device) {
-        hr = bp_graphics_create(&g_graphics_device, &g_graphics_context, video, &g_graphics_video);
+    if (!g_current || (video && !g_current->video)) {
+        BpGraphics *g = calloc(1, sizeof(*g));
+        hr = g ? bp_graphics_create(&g->device, &g->context, video, &g->video) : E_OUTOFMEMORY;
+        if (SUCCEEDED(hr)) {
+            g->next = g_generations;
+            g_current = g_generations = g;
+        } else free(g);
     }
-    if (SUCCEEDED(hr) && g_graphics_device && g_graphics_context) {
-        ID3D11Device_AddRef(g_graphics_device);
-        ID3D11DeviceContext_AddRef(g_graphics_context);
-        *device = g_graphics_device;
-        *context = g_graphics_context;
-        InterlockedIncrement(&g_graphics_refs);
+    if (SUCCEEDED(hr)) {
+        *device = g_current->device;
+        *context = g_current->context;
+        ID3D11Device_AddRef(*device);
+        ID3D11DeviceContext_AddRef(*context);
+        g_current->refs++;
     }
     ReleaseSRWLockExclusive(&g_graphics_lock);
     return hr;
 }
 
-void bp_win_shared_device_release(void) {
-    if (InterlockedDecrement(&g_graphics_refs) < 0) InterlockedIncrement(&g_graphics_refs);
+// Consume the caller's device reference. The caller releases its context first.
+void bp_win_shared_device_release(ID3D11Device *device) {
+    if (!device) return;
+    AcquireSRWLockExclusive(&g_graphics_lock);
+    BpGraphics **link = &g_generations;
+    while (*link && (*link)->device != device) link = &(*link)->next;
+    BpGraphics *g = *link;
+    bool last = g && --g->refs == 0;
+    if (last) {
+        *link = g->next;
+        if (g_current == g) g_current = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_graphics_lock);
+    if (!g) fprintf(stderr, "rastra: unknown graphics generation\n");
+    if (last) {
+        ID3D11DeviceContext_ClearState(g->context);
+        ID3D11DeviceContext_Flush(g->context);
+        bp_graphics_trim(device);
+        ID3D11DeviceContext_Release(g->context);
+        ID3D11Device_Release(g->device);
+        free(g);
+    }
+    ID3D11Device_Release(device);
 }
 
 void bp_win_device_trim(void) {
-    AcquireSRWLockExclusive(&g_graphics_lock);
-    IDXGIDevice3 *dxgi = NULL;
-    if (g_graphics_device && SUCCEEDED(ID3D11Device_QueryInterface(g_graphics_device,
-        &IID_IDXGIDevice3, (void **)&dxgi))) {
-        IDXGIDevice3_Trim(dxgi);
-        IDXGIDevice3_Release(dxgi);
-    }
-    ReleaseSRWLockExclusive(&g_graphics_lock);
+    AcquireSRWLockShared(&g_graphics_lock);
+    if (g_current) bp_graphics_trim(g_current->device);
+    ReleaseSRWLockShared(&g_graphics_lock);
 }
 
 void bp_win_trim_working_set(void) {
-    bp_win_device_trim();
     if (!SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1)) {
         fprintf(stderr, "rastra: working set trim failed: %lu\n", GetLastError());
     }

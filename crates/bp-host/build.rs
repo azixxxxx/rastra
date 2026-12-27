@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn discover_sources(dir: &Path, ext: &str, excluded: &[&str]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
@@ -21,6 +22,77 @@ fn discover_sources(dir: &Path, ext: &str, excluded: &[&str]) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+fn find_fxc() -> Option<PathBuf> {
+    if Command::new("fxc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("fxc.exe"));
+    }
+    let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut candidates: Vec<PathBuf> = fs::read_dir(kits_bin)
+        .ok()?
+        .filter_map(|e| e.ok().map(|v| v.path().join("x64").join("fxc.exe")))
+        .filter(|p| p.is_file())
+        .collect();
+    candidates.sort();
+    candidates.pop()
+}
+
+// The built-ins are plain adjacent C string literals. Keep a single source
+// for runtime compilation on machines without the Windows SDK compiler.
+fn build_windows_dxbc(win: &Path, out: &Path) -> bool {
+    let Some(fxc) = find_fxc() else { return false };
+    let mut header = String::new();
+    for (file, symbol, name, prefix) in [
+        ("bp_win_d3d11.c", "bp_win_k_image_hlsl", "image", "shader_"),
+        (
+            "bp_win_transition.c",
+            "bp_transition_hlsl",
+            "transition",
+            "",
+        ),
+    ] {
+        let c = fs::read_to_string(win.join(file)).expect("read built-in HLSL");
+        let marker = format!("const char {symbol}[] =");
+        let (_, body) = c.split_once(&marker).expect("missing built-in shader");
+        let (body, _) = body.split_once("\";").expect("unterminated shader");
+        let hlsl = body
+            .lines()
+            .map(|line| line.trim().trim_matches('"'))
+            .collect::<String>()
+            .replace("\\n", "\n");
+        let path = out.join(format!("{name}.hlsl"));
+        fs::write(&path, hlsl).expect("write built-in shader");
+        for (stage, profile) in [("vs", "vs_5_0"), ("fs", "ps_5_0")] {
+            let var = format!("bp_{name}_{stage}");
+            let obj = out.join(format!("{var}.cso"));
+            let ok = Command::new(&fxc)
+                .args(["/nologo", "/O2", "/T", profile, "/E"])
+                .arg(format!("{prefix}{stage}"))
+                .arg("/Fo")
+                .arg(&obj)
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return false;
+            }
+            let bytes = fs::read(obj).expect("read compiled shader");
+            if !bytes.starts_with(b"DXBC") {
+                return false;
+            }
+            header.push_str(&format!("static const unsigned char {var}[] = {{\n"));
+            for chunk in bytes.chunks(16) {
+                for b in chunk {
+                    header.push_str(&format!("0x{b:02x},"));
+                }
+                header.push('\n');
+            }
+            header.push_str("};\n");
+        }
+    }
+    fs::write(out.join("bp_win_dxbc_gen.h"), header).expect("write DXBC header");
+    true
 }
 
 fn main() {
@@ -132,6 +204,12 @@ fn main() {
             .define("_CRT_SECURE_NO_WARNINGS", None)
             .warnings(false);
 
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+        if build_windows_dxbc(&win_dir, &out) {
+            build.include(&out).define("BP_WIN_HAS_DXBC", None);
+        } else {
+            println!("cargo:warning=FXC unavailable or failed, using runtime HLSL compilation");
+        }
         let compiler = build.get_compiler();
         if compiler.is_like_msvc() {
             build.flag("/std:c11");

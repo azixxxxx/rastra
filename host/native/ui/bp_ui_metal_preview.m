@@ -2,7 +2,6 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <os/lock.h>
-#include "bp_ui.h"
 #include "bp_ui_metal_preview.h"
 #include "../bp_host.h"
 #include <math.h>
@@ -11,12 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-enum { BP_PV_FX_V1_BYTES = 64u, BP_PV_FX_V2_BYTES = 256u, BP_PV_SHADER_CACHE_CAP = 16u, BP_PV_FX_CACHE_CAP = 32u, BP_PV_FAILED_CACHE_CAP = 64u };
-typedef struct { float resolution[2], time, dt, mouse[2], speed, pad; } BpPreviewFrame;
-
+enum { BP_PV_FX_V1_BYTES = 64u, BP_PV_FX_V2_BYTES = 256u, BP_PV_SHADER_CACHE_CAP = 6u, BP_PV_FX_CACHE_CAP = 8u, BP_PV_FAILED_CACHE_CAP = 64u };
+typedef struct { float resolution[2], time, dpr, mouse[2], seed, pad; } BpPreviewFrame;
 @interface BpPreviewState : NSObject {
 @public
+    id<MTLRenderPipelineState> lastFx; uint8_t lastParams[BP_PV_FX_V2_BYTES];
     os_unfair_lock lock; id<MTLDevice> device;
     id<MTLTexture> baseTex, target, lumaTexture, depthTex, defDepthTex;
     id<MTLRenderPipelineState> copyPso; id<MTLComputePipelineState> lumaPso; id<MTLSamplerState> linSampler;
@@ -27,7 +25,6 @@ typedef struct { float resolution[2], time, dt, mouse[2], speed, pad; } BpPrevie
 }
 @end
 @implementation BpPreviewState @end
-
 static uint64_t bp_preview_ms(void) { return (uint64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL); }
 static uint64_t bp_pv_hash(const char *s, size_t n) {
     uint64_t h = 14695981039346656037ULL;
@@ -51,7 +48,6 @@ static const char *bp_pv_helper_msl =
     "vertex float4 cp_vs(uint vid[[vertex_id]]){float2 p=float2(float((vid<<1u)&2u),float(vid&2u));return float4(p*2.0-1.0,0.0,1.0);}\n"
     "fragment float4 cp_fs(float4 pos[[position]],constant float2 &res[[buffer(0)]],texture2d<float> tex[[texture(0)]],sampler samp[[sampler(0)]]){\n"
     " return float4(tex.sample(samp,clamp(pos.xy/max(res,float2(1.0)),float2(0.0),float2(1.0))).rgb,1.0);}\n";
-
 void *bp_ui_metal_preview_create(void) {
     BpPreviewState *st = [BpPreviewState new]; if (!st) return NULL;
     st->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
@@ -62,7 +58,7 @@ void *bp_ui_metal_preview_create(void) {
 }
 static void bp_preview_clear_locked(BpPreviewState *st) {
     atomic_fetch_add_explicit(&st->gen, 1u, memory_order_acq_rel);
-    st->baseTex = nil; st->target = nil; st->lumaTexture = nil;
+    st->lastFx = nil; st->baseTex = nil; st->target = nil; st->lumaTexture = nil;
     st->width = st->height = 0; st->bytes = 0; st->lastLumaMs = 0; st->hasLuma = false; bp_pv_store_luma(st, 0.0f);
 }
 void bp_ui_metal_preview_destroy(void *opaque) {
@@ -266,14 +262,19 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
         id<MTLRenderPipelineState> fxPso = hasFx
             ? bp_pv_get_pso(st, device, true, sync_mode, fx_src, fx_len, @"fx_vs", @"fx_fs", &fxPending) : nil;
         if (hasFx && !fxPso && !fxPending) return BP_UI_ERR_COMPILE;
-        if (shPending || fxPending) { if (out_luma) *out_luma = bp_pv_load_luma(st); return BP_UI_OK; }
+        uint8_t fxp[BP_PV_FX_V2_BYTES] = {0}; os_unfair_lock_lock(&st->lock);
+        if (!hasFx || !hasShader) st->lastFx = nil;
+        if (fxPending && shaderPso) { fxPso = st->lastFx; hasFx = fxPso != nil; memcpy(fxp, st->lastParams, sizeof(fxp)); }
+        if ((!hasFx || !hasShader) && st->baseTex) { st->baseTex = nil; st->bytes -= (uint64_t)st->width * st->height * 4u; }
+        os_unfair_lock_unlock(&st->lock);
+        if (shPending || (fxPending && !shaderPso)) { if (out_luma) *out_luma = bp_pv_load_luma(st); return BP_UI_OK; }
         id<MTLComputePipelineState> lumaPso = nil; id<MTLRenderPipelineState> copyPso = nil;
         id<MTLSamplerState> samp = nil; id<MTLTexture> depthTex = nil, baseTex = nil, targetTex = nil, lumaTex = nil;
         BpUiErr err = bp_pv_ensure_helpers(st, device, &lumaPso, &copyPso, &samp, &depthTex); if (err != BP_UI_OK) return err;
         bool needBase = hasShader && hasFx;
         err = bp_pv_ensure_targets(st, device, width, height, needBase, &baseTex, &targetTex, &lumaTex); if (err != BP_UI_OK) return err;
         id<MTLCommandBuffer> cmd = [queue commandBuffer]; if (!cmd) return BP_UI_ERR_DEVICE;
-        BpPreviewFrame frame = { {(float)width, (float)height}, time_sec, 1.0f, {0.5f, 0.5f}, 1.0f, 0.0f };
+        BpPreviewFrame frame = { {(float)width, (float)height}, time_sec, 1.0f, {0.5f, 0.5f}, 0.0f, 0.0f };
         if (hasShader) {
             MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = needBase ? baseTex : targetTex;
@@ -293,9 +294,13 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd]; if (!enc) return BP_UI_ERR_DEVICE;
             if (hasFx) {
-                uint8_t fxp[BP_PV_FX_V2_BYTES] = {0};
-                if (fx_params && fx_params_len) memcpy(fxp, fx_params, fx_params_len);
-                else { const float d[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0}; memcpy(fxp, d, 64u); }
+                if (!fxPending) {
+                    if (fx_params && fx_params_len) memcpy(fxp, fx_params, fx_params_len);
+                    else { const float d[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0}; memcpy(fxp, d, 64u); }
+                    if (hasShader) {
+                        os_unfair_lock_lock(&st->lock); st->lastFx = fxPso; memcpy(st->lastParams, fxp, sizeof(fxp)); os_unfair_lock_unlock(&st->lock);
+                    }
+                }
                 [enc setRenderPipelineState:fxPso]; [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
                 [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0]; [enc setFragmentBytes:fxp length:sizeof(fxp) atIndex:1];
                 [enc setFragmentTexture:pass2In atIndex:0]; [enc setFragmentTexture:depthTex atIndex:1]; [enc setFragmentSamplerState:samp atIndex:0];

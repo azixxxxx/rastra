@@ -23,7 +23,7 @@
 #define BP_UI_D3DCOMPILE_OPT_L1 0u
 #define BP_UI_D3D_MAX_DXBC_BYTES (16u * 1024u * 1024u)
 #define BP_UI_D3D_COMPILER_IDLE_MS 3000u
-#define BP_UI_DXBC_MAX_INFLIGHT 4u
+#define BP_UI_DXBC_MAX_INFLIGHT 2u
 
 typedef HRESULT (WINAPI *BpUiD3DCompileFn)(
     LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
@@ -181,13 +181,17 @@ static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
     BpUiDxbcJob *job = (BpUiDxbcJob *)ctx; BpUiDxbcPool *pool = job->pool;
     uint8_t *vs = NULL, *ps = NULL; size_t vs_len = 0u, ps_len = 0u;
     HRESULT hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->vs_entry, "vs_5_0", &vs, &vs_len);
-    if (SUCCEEDED(hr)) hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->ps_entry, "ps_5_0", &ps, &ps_len);
+    AcquireSRWLockShared(&pool->lock);
+    BpUiDxbcSlot *current = &pool->slots[job->is_fx ? 1 : 0];
+    bool wanted = !pool->destroyed && current->gen == job->gen && current->hash == job->hash && current->len == job->len;
+    ReleaseSRWLockShared(&pool->lock);
+    if (SUCCEEDED(hr) && wanted) hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->ps_entry, "ps_5_0", &ps, &ps_len);
     if (FAILED(hr)) { free(vs); free(ps); vs = ps = NULL; vs_len = ps_len = 0u; }
 
     AcquireSRWLockExclusive(&pool->lock);
     if (pool->inflight > 0u) pool->inflight -= 1u;
     BpUiDxbcSlot *s = &pool->slots[job->is_fx ? 1 : 0];
-    if (!pool->destroyed && pool->gen == job->gen && s->gen == job->gen
+    if (wanted && !pool->destroyed && pool->gen == job->gen && s->gen == job->gen
         && s->hash == job->hash && s->len == job->len && s->state == BP_SLOT_RUNNING) {
         if (SUCCEEDED(hr) && vs && ps) {
             s->vs = vs; s->vs_len = vs_len; s->ps = ps; s->ps_len = ps_len; s->state = BP_SLOT_READY;
@@ -217,6 +221,7 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
         ReleaseSRWLockExclusive(&pool->lock);
         return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
     }
+    bp_ui_dxbc_slot_clear(s); // Drop stale results even when both worker slots are occupied.
     if (pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING; }
 
     BpUiDxbcJob *job = (BpUiDxbcJob *)calloc(1u, sizeof(*job));
@@ -227,7 +232,6 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
     snprintf(job->vs_entry, sizeof(job->vs_entry), "%s", vs_entry);
     snprintf(job->ps_entry, sizeof(job->ps_entry), "%s", ps_entry);
 
-    bp_ui_dxbc_slot_clear(s);
     s->hash = hash; s->len = len; s->gen = pool->gen; s->state = BP_SLOT_RUNNING;
     pool->inflight += 1u; InterlockedIncrement(&pool->refs);
     ReleaseSRWLockExclusive(&pool->lock);

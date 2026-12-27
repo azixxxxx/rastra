@@ -2,7 +2,7 @@
 #include "bp_win_util.h"
 #include <stdio.h>
 
-#define BP_WIN_COMPILER_IDLE_MS 5000ULL
+#define BP_WIN_COMPILER_IDLE_MS 2000ULL
 #define BP_WIN_TRIM_SETTLE_US 2000000ULL
 
 static void bp_win_daemon_drain_ipc(BpWinDaemon *daemon) {
@@ -64,7 +64,7 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
     uint64_t last_frame = started;
     uint64_t recover_at_us = 0;
     uint64_t recover_backoff_us = 100000ULL;
-    uint64_t trim_at_us = 0;
+    uint64_t trim_at_us = 0, display_epoch = 0;
     bool trimmed = false;
     BpErr result = BP_OK;
     while (result == BP_OK && !daemon->stopping) {
@@ -107,6 +107,11 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             bp_win_clamp_wait(&has_deadline, &wait_us, elapsed_frame >= interval ? 0 : (interval - elapsed_frame));
         } else if (any_dirty) {
             bp_win_clamp_wait(&has_deadline, &wait_us, 0);
+        }
+        if (daemon->transition.started_us && !any_unpaused) {
+            uint64_t end = daemon->transition.started_us +
+                (daemon->transition.flywheel_ms + daemon->transition.duration_ms) * 1000ULL;
+            bp_win_clamp_wait(&has_deadline, &wait_us, end > now_wait ? end - now_wait : 0);
         }
         if (trim_at_us > 0) {
             bp_win_clamp_wait(&has_deadline, &wait_us, now_wait >= trim_at_us ? 0 : (trim_at_us - now_wait));
@@ -152,6 +157,9 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             daemon->need_sync = false;
             BpErr sync = bp_win_daemon_sync_displays(daemon);
             if (sync != BP_OK) {
+                // Explorer may broadcast TaskbarCreated before WorkerW exists.
+                if (daemon->need_reattach && daemon->display_count && !recover_at_us)
+                    recover_at_us = bp_win_now_us() + recover_backoff_us;
                 daemon->need_reattach = false;
                 fprintf(stderr, "rastra: display sync failed: %d\n", sync);
             } else {
@@ -159,15 +167,24 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
                 recover_backoff_us = 100000ULL;
             }
         }
+        if (display_epoch != daemon->display_epoch) {
+            display_epoch = daemon->display_epoch;
+            recover_at_us = 0;
+            recover_backoff_us = 100000ULL;
+            trimmed = false;
+            trim_at_us = 0;
+        }
         bool finished = daemon->transition.started_us && bp_win_transition_ready(daemon);
         if (daemon->need_policy) { daemon->need_policy = false; bp_win_daemon_refresh_pause(daemon); }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
         bool compiler_unloaded = bp_win_compiler_maybe_unload(BP_WIN_COMPILER_IDLE_MS);
+        if (compiler_unloaded) bp_win_device_trim();
         if (!bp_win_loop_is_static_idle(daemon, recover_at_us)) {
             trimmed = false;
             trim_at_us = 0;
         } else if (compiler_unloaded || (!trimmed && trim_at_us > 0 && now >= trim_at_us)) {
+            if (!compiler_unloaded) bp_win_device_trim();
             bp_win_trim_working_set();
             trimmed = true;
             trim_at_us = 0;
@@ -197,7 +214,7 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         bool disp_fx_anim = bp_win_fx_bytes_animated(daemon->fx_params, daemon->fx_params_len);
         for (int i = 0; i < daemon->display_count; i++) {
             BpWinDisplay *d = &daemon->displays[i];
-            if (d->paused || daemon->mode == BP_MODE_WEB) continue;
+            if (d->dib || d->paused || daemon->mode == BP_MODE_WEB) continue;
             bool local_fx_anim = bp_win_fx_has_grain(d->fx) || (bp_win_fx_is_active(d->fx) && disp_fx_anim);
             if ((daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) &&
                 !d->image_dirty && !local_fx_anim && !d->transition_snapshot &&
@@ -211,12 +228,15 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
                 draw = bp_win_media_draw(d->media, time_sec, &video_drawn);
             } else if (daemon->mode == BP_MODE_SCENE && d->scene) draw = bp_win_scene_draw(d->scene, time_sec);
             else if (daemon->mode == BP_MODE_IMAGE) draw = bp_win_image_draw_time(d, time_sec);
-            if (draw == BP_OK && (daemon->mode != BP_MODE_VIDEO || video_drawn)) draw = bp_win_display_present(d);
+            if (draw == BP_OK && daemon->mode == BP_MODE_VIDEO && !video_drawn) continue;
+            if (draw == BP_OK) draw = bp_win_display_present(d);
+            if (draw == BP_ERR_TIMEOUT) continue;
             if (draw == BP_OK && (daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE)) {
                 d->image_dirty = false;
             }
             if (draw == BP_OK) {
                 daemon->render_us += bp_win_now_us() - render_start;
+                d->presented_time = time_sec;
                 daemon->frames++;
                 trimmed = false;
                 trim_at_us = 0;
@@ -229,7 +249,7 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
                     recover_at_us = bp_win_now_us() + recover_backoff_us;
                 }
                 break;
-            }
+            } else fprintf(stderr, "rastra: display %d draw failed: %d\n", i, draw);
         }
     }
     return result;

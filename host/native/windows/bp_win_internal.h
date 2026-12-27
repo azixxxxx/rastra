@@ -43,7 +43,7 @@ typedef struct IDCompositionDeviceVtbl {
     ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionDevice *);
     ULONG (STDMETHODCALLTYPE *Release)(IDCompositionDevice *);
     HRESULT (STDMETHODCALLTYPE *Commit)(IDCompositionDevice *);
-    void *WaitForCommitCompletion;
+    HRESULT (STDMETHODCALLTYPE *WaitForCommitCompletion)(IDCompositionDevice *);
     void *GetFrameStatistics;
     HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(IDCompositionDevice *, HWND, BOOL, IDCompositionTarget **);
     HRESULT (STDMETHODCALLTYPE *CreateVisual)(IDCompositionDevice *, IDCompositionVisual **);
@@ -137,6 +137,11 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame ABI");
 struct BpWinDisplay {
     BpMonitorInfo monitor;
     HWND hwnd;
+    HBITMAP dib;
+    void *dib_bits;
+    BpWinDisplay *after_transition;
+    bool paint_failed;
+    float presented_time;
     IDCompositionDevice *dcomp;
     IDCompositionTarget *dcomp_target;
     IDCompositionVisual *visual;
@@ -190,6 +195,7 @@ struct BpWinDaemon {
     int32_t scale_mode;
     int32_t fps_limit;
     float render_scale;
+    bool auto_scale;
     int32_t volume;
     bool muted;
     bool pause_fs;
@@ -212,6 +218,7 @@ struct BpWinDaemon {
     BpWinIpcCall *pending_ipc;
     uint64_t start_us;
     uint64_t frames;
+    uint64_t display_epoch;
     uint64_t render_us;
     uint32_t last_switch_ms;
     char pipe_path[256];
@@ -233,10 +240,10 @@ struct BpWinIpcServer {
 
 // Persistent shared graphics device, preview ring, tray, transition and HTTP.
 HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **context, bool video);
-void bp_win_shared_device_release(void);
+void bp_win_shared_device_release(ID3D11Device *device);
 void bp_win_device_trim(void);
 void bp_win_display_set_animated(BpWinDisplay *display, bool animated);
-void bp_win_transition_begin(BpWinDaemon *daemon);
+BpErr bp_win_transition_capture(BpWinDisplay *d, const BpWinDisplay *old, uint32_t kind);
 BpErr bp_win_transition_draw(BpWinDisplay *display);
 bool bp_win_transition_ready(BpWinDaemon *daemon);
 void bp_win_transition_defaults(BpWinDaemon *daemon);
@@ -262,7 +269,7 @@ BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes, uint8
 // DirectComposition surface lifecycle and desktop attachment.
 HWND bp_win_supervisor_create(BpWinDaemon *daemon);
 void bp_win_supervisor_destroy(HWND supervisor);
-BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor, float render_scale, int32_t scale_mode);
+BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor, float render_scale, int32_t scale_mode, bool video);
 void bp_win_display_destroy(BpWinDisplay *display);
 BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale);
 BpErr bp_win_display_present(BpWinDisplay *display);
@@ -310,7 +317,7 @@ bool bp_win_media_frame_server(const BpWinMediaRenderer *renderer);
 BpErr bp_win_media_draw(BpWinMediaRenderer *renderer, float time_sec, bool *out_drawn);
 void bp_win_media_on_tick(BpWinMediaRenderer *renderer);
 void bp_win_media_rebind(BpWinMediaRenderer *renderer, BpWinDisplay *display);
-void bp_win_media_bind_root(BpWinMediaRenderer *renderer);
+BpErr bp_win_media_prime(BpWinMediaRenderer *media);
 
 // D3D11 layered scene compositor and dynamic WebView2 STA host.
 BpErr bp_win_scene_attach(BpWinDisplay *display, const char *path, BpWinSceneRenderer **out);

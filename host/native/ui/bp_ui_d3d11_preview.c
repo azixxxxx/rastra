@@ -20,12 +20,11 @@
 #include "../bp_host.h"
 #include "bp_ui_d3d11_compiler.h"
 #include "bp_ui_d3d11_preview.h"
-
-#define BP_D3D_PV_SHADER_CAP 8u
-#define BP_D3D_PV_FX_CAP 32u
+#define BP_D3D_PV_SHADER_CAP 6u
+#define BP_D3D_PV_FX_CAP 8u
 #define BP_D3D_PV_FX_V1 64u
 #define BP_D3D_PV_FX_V2 256u
-typedef struct { float res[2], time, dt, mouse[2], speed, pad; } BpD3dPvFrame;
+typedef struct { float res[2], time, dpr, mouse[2], seed, pad; } BpD3dPvFrame;
 typedef struct { uint64_t hash; size_t len; ID3D11VertexShader *vs; ID3D11PixelShader *ps; } BpD3dPvProg;
 typedef struct BpD3dPreview {
     ID3D11Device *dev;
@@ -43,6 +42,7 @@ typedef struct BpD3dPreview {
     uint64_t bytes, depth_bytes, last_luma_ms;
     float luma;
     bool has_luma, luma_pending;
+    BpD3dPvProg *last_fx; uint8_t last_params[BP_D3D_PV_FX_V2];
 } BpD3dPreview;
 
 static const char *bp_d3d_pv_helper_hlsl =
@@ -81,14 +81,14 @@ static void bp_d3d_pv_release_all(BpD3dPreview *pv) {
     for (UINT i = 0; i < BP_D3D_PV_FX_CAP; ++i) { REL(pv->fxs[i].vs); REL(pv->fxs[i].ps); pv->fxs[i].hash = 0; }
     REL(pv->frame_cb); REL(pv->shader_cb); REL(pv->fx_cb);
     REL(pv->lin); REL(pv->raster); REL(pv->helper_vs); REL(pv->copy_ps); REL(pv->luma_ps);
-    pv->dev = NULL; pv->shader_next = pv->fx_next = 0;
+    pv->last_fx = NULL; pv->dev = NULL; pv->shader_next = pv->fx_next = 0;
 }
 void *bp_ui_d3d11_preview_create(void) {
     BpD3dPreview *pv = (BpD3dPreview *)calloc(1u, sizeof(*pv)); if (!pv) return NULL;
     pv->pool = bp_ui_dxbc_pool_create(); if (!pv->pool) { free(pv); return NULL; }
     return pv;
 }
-void bp_ui_d3d11_preview_clear(void *state) { if (state) bp_d3d_pv_release_targets((BpD3dPreview *)state); }
+void bp_ui_d3d11_preview_clear(void *state) { if (state) { ((BpD3dPreview *)state)->last_fx = NULL; bp_d3d_pv_release_targets(state); } }
 void bp_ui_d3d11_preview_destroy(void *state) {
     if (!state) return; BpD3dPreview *pv = (BpD3dPreview *)state;
     bp_d3d_pv_release_all(pv); bp_ui_dxbc_pool_destroy(pv->pool); pv->pool = NULL; free(pv);
@@ -282,8 +282,14 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
     BpD3dPvProg *fx_prog = has_fx
         ? bp_d3d_pv_prog(pv, p->dev, true, p->headless, fx_src, fx_len, "fx_vs", "fx_fs", &fx_pend) : NULL;
     if (has_fx && !fx_prog && !fx_pend) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return BP_UI_ERR_COMPILE; }
-    if (sh_pend || fx_pend) { if (out_luma) *out_luma = pv->luma; bp_ui_d3d_compiler_trim(false); return BP_UI_OK; }
+    if (!has_fx || !has_sh) pv->last_fx = NULL;
+    if (fx_pend && sh_prog) { fx_prog = pv->last_fx; has_fx = fx_prog != NULL; }
     bool need_base = has_sh && has_fx;
+    if (!need_base && pv->base_tex) {
+        REL(pv->base_srv); REL(pv->base_rtv); REL(pv->base_tex);
+        pv->bytes = (uint64_t)pv->width * pv->height * 4u + 128u; bp_account(p);
+    }
+    if (sh_pend || (fx_pend && !sh_prog)) { if (out_luma) *out_luma = pv->luma; bp_ui_d3d_compiler_trim(false); return BP_UI_OK; }
     e = bp_d3d_pv_ensure_targets(p, pv, width, height, need_base); if (e != BP_UI_OK) { bp_account(p); return e; }
     float dpr = p->scale > 0.0f ? p->scale : 1.0f;
     BpD3dPvFrame fr = { {(float)width, (float)height}, time_sec, dpr, {0.5f, 0.5f}, 0.0f, 0.0f };
@@ -312,9 +318,11 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
         ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &pv->out_rtv, NULL);
         if (has_fx) {
             uint8_t fxp[BP_D3D_PV_FX_V2] = {0};
-            if (fx_params && fx_params_len) memcpy(fxp, fx_params, fx_params_len);
+            if (fx_pend) memcpy(fxp, pv->last_params, sizeof(fxp));
+            else if (fx_params && fx_params_len) memcpy(fxp, fx_params, fx_params_len);
             else { const float d[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0}; memcpy(fxp, d, 64u); }
             if (FAILED(bp_d3d_pv_cb_write(p->ctx, pv->fx_cb, fxp, BP_D3D_PV_FX_V2, BP_D3D_PV_FX_V2))) return BP_UI_ERR_DEVICE;
+            if (has_sh && !fx_pend) { pv->last_fx = fx_prog; memcpy(pv->last_params, fxp, sizeof(fxp)); }
             ID3D11DeviceContext_VSSetShader(p->ctx, fx_prog->vs, NULL, 0);
             ID3D11DeviceContext_PSSetShader(p->ctx, fx_prog->ps, NULL, 0);
             ID3D11DeviceContext_VSSetConstantBuffers(p->ctx, 0, 1, &pv->frame_cb);

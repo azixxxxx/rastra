@@ -37,7 +37,7 @@ HRESULT bp_rt(BpUiPresenter *p, UINT w, UINT h, DXGI_FORMAT fmt, UINT bind,
 void bp_account(BpUiPresenter *p) {
     UINT bw = p->width / 4u > 16u ? p->width / 4u : 16u; UINT bh = p->height / 4u > 16u ? p->height / 4u : 16u;
     p->bytes = (uint64_t)p->width * p->height * 4u + (uint64_t)bw * bh * 8u + p->atlas_dim * p->atlas_dim + 4096u + sizeof(p->glyphs);
-    if (p->swap && p->back) p->bytes += (uint64_t)p->width * p->height * 12u; for (uint32_t i = 1; i <= BP_UI_MAX_IMAGES; ++i)
+    if (p->swap && p->back) p->bytes += (uint64_t)p->width * p->height * 8u; for (uint32_t i = 1; i <= BP_UI_MAX_IMAGES; ++i)
         p->bytes += (uint64_t)p->images[i].w * p->images[i].h * 4u;
     p->bytes += bp_ui_d3d11_preview_bytes(p->preview);
 }
@@ -46,9 +46,12 @@ BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h) {
     if (p->target && p->width == w && p->height == h) return BP_UI_OK; ID3D11Texture2D *t = NULL, *a = NULL, *b = NULL;
     ID3D11RenderTargetView *tr = NULL, *ar = NULL, *br = NULL; ID3D11ShaderResourceView *ts = NULL, *as = NULL, *bs = NULL;
     UINT bw = w / 4u > 16u ? w / 4u : 16u, bh = h / 4u > 16u ? h / 4u : 16u; HRESULT hr = bp_rt(p, w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &t, &tr, &ts); if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &a, &ar, &as); if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &b, &br, &bs); if (FAILED(hr)) {
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &t, &tr, &ts);
+    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &a, &ar, &as);
+    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &b, &br, &bs);
+    if (FAILED(hr)) {
         REL(t); REL(a); REL(b); REL(tr); REL(ar); REL(br); REL(ts); REL(as); REL(bs); return bp_hr(hr);
     }
     REL(p->target); REL(p->target_rt); REL(p->target_srv); REL(p->ba); REL(p->ba_rt); REL(p->ba_srv); REL(p->bb); REL(p->bb_rt); REL(p->bb_srv);
@@ -296,6 +299,7 @@ void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t l
 BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t cmd_count, const char *text_buf,
                                 uint32_t text_len, float scale) {
     if (!p || !p->hwnd || !p->swap) return BP_UI_ERR_UNSUPPORTED;
+    if (!IsIconic(p->hwnd) && !SetTimer(p->hwnd, 2, 3000, NULL)) fprintf(stderr, "rastra UI: idle timer failed\n");
     if ((!cmds && cmd_count) || (!text_buf && text_len) || !(scale > 0.0f)
         || cmd_count > BP_UI_MAX_CMDS || text_len > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG;
     RECT r; GetClientRect(p->hwnd, &r); UINT w = (UINT)(r.right - r.left), h = (UINT)(r.bottom - r.top);

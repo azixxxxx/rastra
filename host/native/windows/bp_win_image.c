@@ -8,11 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wincodec.h>
+#ifdef BP_WIN_HAS_DXBC
+#include "bp_win_dxbc_gen.h"
+#endif
 
 #define BP_MAX_CACHE_BYTES (64u * 1024u * 1024u)
 
-#define BP_SHADER_CACHE_SLOTS 64u
-#define BP_FX_CACHE_SLOTS 32u
+#define BP_SHADER_CACHE_SLOTS 8u
+#define BP_FX_CACHE_SLOTS 8u
 typedef struct BpShaderCache { uint64_t hash; ID3DBlob *blob; volatile LONG64 used_seq; } BpShaderCache;
 static BpShaderCache g_shader_cache[BP_SHADER_CACHE_SLOTS];
 static BpShaderCache g_fx_cache[BP_FX_CACHE_SLOTS];
@@ -57,14 +60,13 @@ static LPVOID STDMETHODCALLTYPE bp_blob_pointer(ID3DBlob *This) { return ((BpSha
 static SIZE_T STDMETHODCALLTYPE bp_blob_size(ID3DBlob *This) { return ((BpShaderBlob *)This)->size; }
 static ID3D10BlobVtbl bp_blob_vtbl = { bp_blob_query, bp_blob_add, bp_blob_release, bp_blob_pointer, bp_blob_size };
 
-static ID3DBlob *bp_blob_copy(ID3DBlob *source) {
-    SIZE_T size = ID3D10Blob_GetBufferSize(source);
+static ID3DBlob *bp_blob_copy(const void *source, SIZE_T size) {
     if (!size) return NULL;
     BpShaderBlob *copy = (BpShaderBlob *)calloc(1, sizeof(*copy));
     if (!copy) return NULL;
     copy->bytes = (uint8_t *)malloc(size);
     if (!copy->bytes) { free(copy); return NULL; }
-    memcpy(copy->bytes, ID3D10Blob_GetBufferPointer(source), size);
+    memcpy(copy->bytes, source, size);
     copy->size = size; copy->base.lpVtbl = &bp_blob_vtbl; copy->refs = 1;
     return &copy->base;
 }
@@ -133,6 +135,15 @@ bool bp_win_compiler_maybe_unload(uint64_t idle_ms) {
 
 ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry, const char *profile) {
     if (!source || !entry || !profile) return NULL;
+#ifdef BP_WIN_HAS_DXBC
+    if (source == bp_win_k_image_hlsl) {
+        if (!strcmp(entry, "shader_vs")) return bp_blob_copy(bp_image_vs, sizeof(bp_image_vs));
+        if (!strcmp(entry, "shader_fs")) return bp_blob_copy(bp_image_fs, sizeof(bp_image_fs));
+    } else if (source == bp_transition_hlsl) {
+        if (!strcmp(entry, "vs")) return bp_blob_copy(bp_transition_vs, sizeof(bp_transition_vs));
+        if (!strcmp(entry, "fs")) return bp_blob_copy(bp_transition_fs, sizeof(bp_transition_fs));
+    }
+#endif
     char target[64];
     if (snprintf(target, sizeof(target), "%s:%s", profile, entry) < 0) return NULL;
     uint64_t hash = bp_shader_cache_hash(source, len, target);
@@ -158,7 +169,7 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
         fprintf(stderr, "rastra: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
         ID3D10Blob_Release(errors);
     }
-    ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(blob) : NULL;
+    ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob)) : NULL;
     if (blob) ID3D10Blob_Release(blob);
     bp_win_compiler_release();
     blob = owned;

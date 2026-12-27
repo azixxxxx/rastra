@@ -8,7 +8,7 @@
 #include <wincodec.h>
 #define BP_FX_PARAMS_V1_BYTES 64u
 #define BP_FX_PARAMS_V2_BYTES 256u
-typedef struct BpFxFrame { float res_x, res_y, time, dt, mouse_x, mouse_y, speed, pad; } BpFxFrame;
+typedef struct BpFxFrame { float res_x, res_y, time, dpr, mouse_x, mouse_y, speed, pad; } BpFxFrame;
 _Static_assert(sizeof(BpFxFrame) == 32, "FX Frame must be 32 bytes");
 struct BpWinFx {
     ID3D11VertexShader *vs; ID3D11PixelShader *fs; ID3D11Buffer *frame_cb; ID3D11Buffer *params_cb;
@@ -86,16 +86,7 @@ bool bp_win_fx_is_active(const BpWinFx *fx) {
     AcquireSRWLockShared((PSRWLOCK)&fx->lock);
     memcpy(v, fx->params, BP_FX_PARAMS_V2_BYTES);
     ReleaseSRWLockShared((PSRWLOCK)&fx->lock);
-    if (v[0] > 0.5f || v[4] > 0.5f || v[5] > 0.0001f || v[6] > 0.0001f || v[7] > 0.0001f || v[8] >= 0.5f
-        || v[15] > 0.5f || fabsf(v[11] - 1.0f) > 0.0001f || fabsf(v[12] - 1.0f) > 0.0001f
-        || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f) return true;
-    if (v[35] >= 0.5f) {
-        return v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
-            || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
-            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f
-            || bp_win_fx_v2_motion(v);
-    }
-    return false;
+    return bp_win_fx_values_active(v);
 }
 bool bp_win_fx_has_grain(const BpWinFx *fx) {
     if (!fx) return false;
@@ -103,15 +94,7 @@ bool bp_win_fx_has_grain(const BpWinFx *fx) {
     AcquireSRWLockShared((PSRWLOCK)&fx->lock);
     memcpy(v, fx->params, BP_FX_PARAMS_V2_BYTES);
     ReleaseSRWLockShared((PSRWLOCK)&fx->lock);
-    if ((isfinite(v[7]) && v[7] > 0.0001f) || (isfinite(v[15]) && floorf(v[15] / 65536.0f) >= 1.0f)) return true;
-    int mode = isfinite(v[0]) ? (int)floorf(v[0] + 0.5f) : 0;
-    if (mode == 9 || (mode >= 21 && mode <= 30)) return true;
-    if (isfinite(v[35]) && v[35] >= 0.5f) {
-        return (isfinite(v[17]) && v[17] > 0.0001f) || (isfinite(v[19]) && v[19] > 0.5f)
-            || (isfinite(v[26]) && v[26] > 0.0001f) || (isfinite(v[28]) && v[28] > 0.0001f)
-            || bp_win_fx_v2_motion(v);
-    }
-    return isfinite(v[15]) && floorf(v[15] / 256.0f) >= 1.0f;
+    return bp_win_fx_bytes_animated((const uint8_t *)v, sizeof(v));
 }
 void bp_win_fx_clear(BpWinDisplay *d) {
     if (!d) return;
@@ -201,7 +184,7 @@ static BpErr bp_fx_bind_pass(BpWinDisplay *d, BpWinFx *fx,
     ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *srv, float time_sec) {
     AcquireSRWLockShared(&fx->lock);
     if (!fx->vs || !fx->fs || !fx->def_depth_srv) { ReleaseSRWLockShared(&fx->lock); return BP_ERR_INVALID_ARG; }
-    BpFxFrame frame = { (float)d->width, (float)d->height, time_sec, 0, .5f, .5f, 1, 0 };
+    BpFxFrame frame = { (float)d->width, (float)d->height, time_sec, bp_win_display_dpr(d), .5f, .5f, 1, 0 };
     BpErr err = bp_fx_cb(d->device, d->context, &fx->frame_cb, &frame, sizeof(frame), 64u);
     if (err != BP_OK) { ReleaseSRWLockShared(&fx->lock); return err; }
     D3D11_VIEWPORT vp = { 0, 0, (float)d->width, (float)d->height, 0, 1 };

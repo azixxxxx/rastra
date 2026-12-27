@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char bp_transition_hlsl[] =
+const char bp_transition_hlsl[] =
     "cbuffer C : register(b0) { float progress; float kind; float width; float height; };"
     "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };"
     "VOut vs(uint id : SV_VertexID) { float2 p = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1);"
@@ -67,39 +67,37 @@ void bp_win_transition_defaults(BpWinDaemon *daemon) {
     ReleaseSRWLockShared(&g_transition_lock);
 }
 
-void bp_win_transition_begin(BpWinDaemon *daemon) {
-    if (!daemon) return;
-    bool enabled = daemon->mode != BP_MODE_IDLE && daemon->transition.kind != BP_TRANSITION_NONE &&
-        daemon->transition.duration_ms && !bp_host_prefers_reduced_motion();
-    bool any = false;
-    for (int i = 0; i < daemon->display_count; i++) {
-        BpWinDisplay *d = &daemon->displays[i];
-        bp_transition_release(d);
-        if (!enabled || d->paused || !d->rtv || !d->device || !d->context) continue;
-        ID3D11Texture2D *texture = NULL; ID3D11Texture2D *snapshot = NULL;
-        HRESULT hr = S_OK;
-        ID3D11RenderTargetView_GetResource(d->rtv, (ID3D11Resource **)&texture);
-        D3D11_TEXTURE2D_DESC desc;
-        if (!texture) hr = E_POINTER;
-        if (SUCCEEDED(hr)) ID3D11Texture2D_GetDesc(texture, &desc);
-        if (SUCCEEDED(hr)) {
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            hr = ID3D11Device_CreateTexture2D(d->device, &desc, NULL, &snapshot);
+// Capture into the candidate only. A failed stage must not mutate a
+// transition that is still running on the live display.
+BpErr bp_win_transition_capture(BpWinDisplay *d, const BpWinDisplay *old, uint32_t kind) {
+    D3D11_TEXTURE2D_DESC desc = { old->width, old->height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    D3D11_SUBRESOURCE_DATA init = { old->dib_bits, old->width * 4u, 0 };
+    ID3D11Resource *back = NULL;
+    if (!old->dib) {
+        if (!old->rtv || old->device != d->device) return BP_OK;
+        // After a flip the writable buffer may still be empty (single-frame
+        // scenes). Rebuild the last presented frame without flipping it.
+        BpErr draw = old->scene ? bp_win_scene_draw(old->scene, old->presented_time)
+                                : bp_win_shader_draw(old->shader, old->presented_time);
+        if (draw != BP_OK) return draw;
+        if (old->transition_snapshot) {
+            BpWinDisplay overlay = *old;
+            draw = bp_win_transition_draw(&overlay);
+            if (draw != BP_OK) return draw;
         }
-        if (SUCCEEDED(hr) && snapshot && texture)
-            ID3D11DeviceContext_CopyResource(d->context, (ID3D11Resource *)snapshot, (ID3D11Resource *)texture);
-        if (texture) ID3D11Texture2D_Release(texture);
-        if (FAILED(hr) || !snapshot) { if (snapshot) ID3D11Texture2D_Release(snapshot); continue; }
-        d->transition_snapshot = snapshot;
-        d->transition_capture = true;
-        d->transition_kind = daemon->transition.kind;
-        d->transition_progress = 0.0f;
-        any = true;
+        ID3D11RenderTargetView_GetResource(old->rtv, &back);
+        if (!back) return BP_ERR_DEVICE_LOST;
     }
-    daemon->transition.started_us = any ? bp_win_now_us() : 0;
+    HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &desc, old->dib ? &init : NULL, &d->transition_snapshot);
+    if (SUCCEEDED(hr) && back)
+        ID3D11DeviceContext_CopyResource(d->context, (ID3D11Resource *)d->transition_snapshot, back);
+    if (back) ID3D11Resource_Release(back);
+    if (FAILED(hr)) return bp_transition_hr(hr);
+    d->transition_capture = true;
+    d->transition_kind = kind;
+    d->transition_progress = 0.0f;
+    return BP_OK;
 }
 
 BpErr bp_win_transition_draw(BpWinDisplay *d) {
@@ -192,11 +190,12 @@ bool bp_win_transition_ready(BpWinDaemon *daemon) {
         if (p >= 1.0f) {
             bp_transition_release(d);
             d->image_dirty = true;
+            bp_win_static_finish(d);
         }
     }
     if (elapsed >= flywheel + dur) {
         daemon->transition.started_us = 0;
-        bp_win_device_trim();
+        bp_win_transition_shutdown();
         return true;
     }
     return false;

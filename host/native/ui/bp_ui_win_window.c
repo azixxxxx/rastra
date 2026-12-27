@@ -146,7 +146,7 @@ static HRESULT bp_swap_create(BpUiPresenter *p) {
     HRESULT hr = ID3D11Device_QueryInterface(p->dev, &BP_UI_IID_IDXGIDevice, (void **)&dx);
     if (SUCCEEDED(hr)) hr = IDXGIDevice_GetParent(dx, &BP_UI_IID_IDXGIAdapter, (void **)&ad);
     if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(ad, &BP_UI_IID_IDXGIFactory2, (void **)&fac); IDXGISwapChain1 *sc1 = NULL;
-    DXGI_SWAP_CHAIN_DESC1 d = {w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 3,
+    DXGI_SWAP_CHAIN_DESC1 d = {w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
         DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
     if (SUCCEEDED(hr)) hr = IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)p->dev, p->hwnd, &d, NULL, NULL, &sc1); REL(fac); REL(ad); REL(dx);
     if (SUCCEEDED(hr)) hr = IDXGISwapChain1_QueryInterface(sc1, &BP_UI_IID_IDXGISwapChain2, (void **)&p->swap); REL(sc1); if (FAILED(hr)) return hr;
@@ -188,7 +188,7 @@ static void bp_char(BpUiPresenter *p, WCHAR c) {
 static void bp_fullscreen(BpUiPresenter *p) {
     if (!p->fullscreen) {
         p->restore_style = (DWORD)GetWindowLongPtrW(p->hwnd, GWL_STYLE); GetWindowRect(p->hwnd, &p->restore_rect);
-        MONITORINFO mi = {sizeof(mi)}; GetMonitorInfoW(MonitorFromWindow(p->hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        MONITORINFO mi = { .cbSize = sizeof(mi) }; GetMonitorInfoW(MonitorFromWindow(p->hwnd, MONITOR_DEFAULTTONEAREST), &mi);
         SetWindowLongPtrW(p->hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         SetWindowPos(p->hwnd, NULL, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
             mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOZORDER); p->fullscreen = true;
@@ -198,6 +198,14 @@ static void bp_fullscreen(BpUiPresenter *p) {
             p->restore_rect.right - p->restore_rect.left, p->restore_rect.bottom - p->restore_rect.top, SWP_FRAMECHANGED | SWP_NOZORDER);
     }
     bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0);
+}
+static void bp_ui_idle_trim(BpUiPresenter *p) {
+    bp_ui_d3d_compiler_trim(true);
+    IDXGIDevice3 *dxgi = NULL;
+    if (p->dev && SUCCEEDED(ID3D11Device_QueryInterface(p->dev, &IID_IDXGIDevice3, (void **)&dxgi))) {
+        IDXGIDevice3_Trim(dxgi);
+        IDXGIDevice3_Release(dxgi);
+    }
 }
 static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpUiPresenter *p = (BpUiPresenter *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -222,7 +230,7 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case VK_LEFT:k=BP_KEY_LEFT;break;case VK_RIGHT:k=BP_KEY_RIGHT;break;case VK_SPACE:k=BP_KEY_SPACE;break; }
           bp_push(p, BP_EV_KEY_DOWN, k, 0, 0, 0, 0); return 0; }
     case WM_CHAR: bp_char(p, (WCHAR)wp); return 0;
-    case WM_SIZE: if (wp != SIZE_MINIMIZED) bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0); return 0;
+    case WM_SIZE: if (wp == SIZE_MINIMIZED) bp_ui_idle_trim(p); else bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0); return 0;
     case WM_DPICHANGED: {
         p->scale = (float)HIWORD(wp) / 96.0f; BpUiErr se = bp_ui_win_set_scale(p, p->scale);
         if (se != BP_UI_OK) fprintf(stderr, "rastra UI: DPI atlas resize failed: %d\n", (int)se);
@@ -237,7 +245,10 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ENTERSIZEMOVE: p->resize_timer = SetTimer(hwnd, 1, 16, NULL); return 0;
     case WM_EXITSIZEMOVE: if (p->resize_timer) KillTimer(hwnd, p->resize_timer); p->resize_timer = 0; bp_ui_win_present_cached(p); return 0;
-    case WM_TIMER: if (wp == 1) bp_ui_win_present_cached(p); return 0;
+    case WM_TIMER:
+        if (wp == 2) { KillTimer(hwnd, 2); bp_ui_idle_trim(p); }
+        else if (wp == 1) bp_ui_win_present_cached(p);
+        return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: ValidateRect(hwnd, NULL); return 0;
     case WM_CLOSE: bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); return 0;

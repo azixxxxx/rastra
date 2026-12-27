@@ -1,11 +1,14 @@
 #ifndef RASTRA_WIN_UTIL_H
 #define RASTRA_WIN_UTIL_H
 
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#ifdef _WIN32
 #include "bp_win_internal.h"
 #include <dwmapi.h>
-#include <math.h>
 #include <shellapi.h>
-#include <string.h>
 #include <wchar.h>
 
 void bp_win_shared_device_invalidate(ID3D11Device *dead);
@@ -50,9 +53,34 @@ static inline bool bp_win_exclusive_fullscreen_active(void) {
         (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE);
 }
 
+#endif
+
 static inline bool bp_win_fx_v2_motion(const float *v) {
+    // Slot 58 is living_horizon for legacy effects.
+    if (isfinite(v[35]) && v[35] >= 0.5f && isfinite(v[0]) && floorf(v[0] + 0.5f) >= 31.0f &&
+        isfinite(v[58]) && v[58] > 0.001f) return true;
     for (uint32_t i = 52u; i <= 57u; i++) if (isfinite(v[i]) && v[i] > 0.0001f) return true;
     return false;
+}
+
+static inline bool bp_win_fx_values_active(const float v[64]) {
+    if (v[0] > 0.5f || v[4] > 0.5f || v[5] > 0.0001f || v[6] > 0.0001f || v[7] > 0.0001f || v[8] >= 0.5f
+        || v[15] > 0.5f || fabsf(v[11] - 1.0f) > 0.0001f || fabsf(v[12] - 1.0f) > 0.0001f
+        || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f) return true;
+    if (v[35] >= 0.5f) {
+        return v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
+            || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
+            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f
+            || bp_win_fx_v2_motion(v);
+    }
+    return false;
+}
+
+static inline bool bp_win_fx_bytes_active(const uint8_t *params, size_t len) {
+    if (!params || (len != 64u && len != 256u)) return false;
+    float v[64] = {0};
+    memcpy(v, params, len);
+    return bp_win_fx_values_active(v);
 }
 
 static inline bool bp_win_fx_bytes_spatial_animated(const uint8_t *params, size_t len) {
@@ -87,6 +115,7 @@ static inline bool bp_win_fx_bytes_animated(const uint8_t *params, size_t len) {
     return false;
 }
 
+#ifdef _WIN32
 static inline bool bp_win_daemon_fx_animated(const BpWinDaemon *daemon) {
     if (!daemon || daemon->display_count <= 0) return false;
     bool any_active = false;
@@ -97,4 +126,5 @@ static inline bool bp_win_daemon_fx_animated(const BpWinDaemon *daemon) {
     return any_active && bp_win_fx_bytes_animated(daemon->fx_params, daemon->fx_params_len);
 }
 
+#endif
 #endif

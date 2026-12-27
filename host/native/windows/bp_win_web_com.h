@@ -11,8 +11,14 @@ typedef struct BpWebUnknownVtbl {
     ULONG (STDMETHODCALLTYPE *Release)(BpWebIUnknown *);
 } BpWebUnknownVtbl;
 typedef HRESULT (STDMETHODCALLTYPE *BpWebProc)(void);
-typedef struct BpWebCompletionVtbl { BpWebUnknownVtbl base; BpWebProc Invoke; } BpWebCompletionVtbl;
-typedef struct BpWebEventVtbl { BpWebUnknownVtbl base; BpWebProc Invoke; } BpWebEventVtbl;
+typedef struct BpWebCompletionVtbl {
+    BpWebUnknownVtbl base;
+    HRESULT (STDMETHODCALLTYPE *Invoke)(BpWebIUnknown *, HRESULT, void *);
+} BpWebCompletionVtbl;
+typedef struct BpWebEventVtbl {
+    BpWebUnknownVtbl base;
+    HRESULT (STDMETHODCALLTYPE *Invoke)(BpWebIUnknown *, void *, void *);
+} BpWebEventVtbl;
 typedef struct BpWebToken { int64_t value; } BpWebToken;
 typedef struct BpWebHandler {
     const void *vtbl; LONG refs; SRWLOCK lock; void *owner; const GUID *iid;
@@ -60,7 +66,9 @@ typedef struct BpWebCoreVtbl {
     BpWebProc NavigateToString;
     HRESULT (STDMETHODCALLTYPE *add_NavigationStarting)(void *, BpWebHandler *, BpWebToken *);
     HRESULT (STDMETHODCALLTYPE *remove_NavigationStarting)(void *, BpWebToken);
-    BpWebProc slots_mid[8];
+    BpWebProc slots_mid[6];
+    HRESULT (STDMETHODCALLTYPE *add_NavigationCompleted)(void *, BpWebHandler *, BpWebToken *);
+    HRESULT (STDMETHODCALLTYPE *remove_NavigationCompleted)(void *, BpWebToken);
     HRESULT (STDMETHODCALLTYPE *add_FrameNavigationStarting)(void *, BpWebHandler *, BpWebToken *);
     HRESULT (STDMETHODCALLTYPE *remove_FrameNavigationStarting)(void *, BpWebToken);
     BpWebProc slots_mid2[8];
@@ -71,6 +79,10 @@ typedef struct BpWebCoreVtbl {
     HRESULT (STDMETHODCALLTYPE *add_NewWindowRequested)(void *, BpWebHandler *, BpWebToken *);
     HRESULT (STDMETHODCALLTYPE *remove_NewWindowRequested)(void *, BpWebToken);
 } BpWebCoreVtbl;
+typedef struct BpWebCompletedArgsVtbl {
+    BpWebUnknownVtbl base;
+    HRESULT (STDMETHODCALLTYPE *get_IsSuccess)(void *, BOOL *);
+} BpWebCompletedArgsVtbl;
 typedef struct BpWebNavArgsVtbl {
     BpWebUnknownVtbl base;
     HRESULT (STDMETHODCALLTYPE *get_Uri)(void *, wchar_t **);

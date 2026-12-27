@@ -175,7 +175,7 @@ BpErr bp_win_shader_draw_to(BpWinShaderRenderer *renderer, float time_sec, ID3D1
     if (err != BP_OK) return err;
     if (!target) return BP_ERR_INVALID_ARG;
     BpShaderFrame frame = { (float)d->width, (float)d->height, time_sec,
-        (d->monitor.scale_milli > 0 ? (float)d->monitor.scale_milli / 1000.0f : 1.0f) * (d->render_scale > 0 ? d->render_scale : 1.0f),
+        bp_win_display_dpr(d),
         0.5f, 0.5f, 0.0f, 0.0f };
     err = bp_win_set_cb(d->context, renderer->frame_cb, sizeof(BpShaderFrame), &frame, sizeof(frame));
     if (err != BP_OK) return err;
@@ -216,8 +216,8 @@ BpErr bp_win_shader_draw(BpWinShaderRenderer *renderer, float time_sec) {
 BpErr bp_win_render_scene_png(const char *path, const char *fx_src, size_t fx_len,
     const uint8_t *fx_params, size_t fx_params_len, float time_sec, int32_t width, int32_t height,
     const char *out_png_path) {
-    if (!path || !out_png_path || width <= 0 || height <= 0 || width > BP_WIN_MAX_TEXTURE_DIM ||
-        height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > 256u * 1024u * 1024u ||
+    if (!path || !out_png_path || width <= 0 || height <= 0 || (UINT)width > BP_WIN_MAX_TEXTURE_DIM ||
+        (UINT)height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > 256u * 1024u * 1024u ||
         (fx_params ? fx_params_len != 64u : fx_params_len != 0u)) return BP_ERR_INVALID_ARG;
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     if (FAILED(bp_fx_device(&dev, &ctx))) return BP_ERR_DEVICE_LOST;

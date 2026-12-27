@@ -22,7 +22,7 @@ static void bp_preview_release_staging(void) {
         g_preview.staging[i] = NULL;
     }
     if (g_preview.device) {
-        ID3D11Device_Release(g_preview.device);
+        bp_win_shared_device_release(g_preview.device);
         g_preview.device = NULL;
     }
     g_preview.width = 0; g_preview.height = 0;
@@ -37,7 +37,7 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
     size_t params_len, int32_t width, int32_t height, float time_sec, uint32_t slot,
     uint8_t *out_rgba, size_t out_cap, size_t *out_len) {
     if (!out_len || slot >= BP_PREVIEW_SLOTS || !shader_len || shader_len > BP_HOST_MAX_SHADER_BYTES ||
-        width <= 0 || height <= 0 || width > BP_HOST_MAX_PREVIEW_DIM || height > BP_HOST_MAX_PREVIEW_DIM ||
+        width <= 0 || height <= 0 || (UINT)width > BP_HOST_MAX_PREVIEW_DIM || (UINT)height > BP_HOST_MAX_PREVIEW_DIM ||
         params_len > BP_HOST_MAX_PARAMS_BYTES || (params == NULL && params_len != 0) || !isfinite(time_sec))
         return BP_ERR_INVALID_ARG;
     size_t row = (size_t)width * 4u, bytes = row * (size_t)height;
@@ -46,6 +46,7 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
     if (bytes > out_cap) return BP_ERR_TOO_LARGE;
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     if (bp_preview_hr(bp_win_shared_device(&dev, &ctx, false)) != BP_OK) return BP_ERR_DEVICE_LOST;
+    bool retained = false;
     AcquireSRWLockExclusive(&g_preview.lock);
     BpWinDisplay d = {0}; ID3D11Texture2D *target = NULL;
     d.device = dev; d.context = ctx; d.width = (UINT)width; d.height = (UINT)height;
@@ -73,7 +74,7 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
             if (FAILED(hr)) break;
         }
         if (SUCCEEDED(hr)) {
-            ID3D11Device_AddRef(dev);
+            retained = true; // Transfer this generation lease to the staging ring.
             g_preview.device = dev;
             g_preview.width = (UINT)width; g_preview.height = (UINT)height;
         } else bp_preview_release_staging();
@@ -96,7 +97,7 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
     if (d.rtv) ID3D11RenderTargetView_Release(d.rtv);
     if (target) ID3D11Texture2D_Release(target);
     if (ctx) ID3D11DeviceContext_Release(ctx);
-    if (dev) { ID3D11Device_Release(dev); bp_win_shared_device_release(); }
+    if (!retained) bp_win_shared_device_release(dev);
     ReleaseSRWLockExclusive(&g_preview.lock);
     return err;
 }

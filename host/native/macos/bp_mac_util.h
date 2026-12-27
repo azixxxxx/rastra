@@ -35,6 +35,7 @@ static inline bool bp_mac_fx_is_spatial_animated(BpMacFxState *fx) {
     float v2_liquid = fx->_params.v[26];
     float v2_vhs = fx->_params.v[28];
     float has_v2 = fx->_params.v[35];
+    float motion = fx->_params.v[58];
     float living[6];
     memcpy(living, &fx->_params.v[52], sizeof(living));
     NSString *src = fx->_source;
@@ -44,6 +45,7 @@ static inline bool bp_mac_fx_is_spatial_animated(BpMacFxState *fx) {
     int mode = isfinite(mode_f) ? (int)floorf(mode_f + 0.5f) : 0;
     if (mode == 9 || (mode >= 21 && mode <= 30)) return true;
     if (isfinite(has_v2) && has_v2 >= 0.5f) {
+        if (mode >= 31 && isfinite(motion) && motion > 0.001f) return true;
         if ((isfinite(v2_glitch) && v2_glitch > 0.0001f)
             || (isfinite(v2_matrix) && v2_matrix > 0.5f)
             || (isfinite(v2_liquid) && v2_liquid > 0.0001f)

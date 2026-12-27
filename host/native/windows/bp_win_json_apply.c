@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested);
-
 static bool bp_json_web_target(const char *target) {
     size_t n = strlen(target);
     return (n >= 5 && !_stricmp(target + n - 5, ".html")) ||
@@ -52,6 +50,7 @@ static BpErr bp_parse_apply(const char *json, BpWinDaemon *cfg, char mode[16]) {
     cfg->volume = (int32_t)vol;
     cfg->render_scale = 1.0f;
     const char *rs = bp_json_value(json, "render_scale");
+    cfg->auto_scale = !rs;
     if (rs) {
         char *end = NULL;
         cfg->render_scale = strtof(rs, &end);
@@ -122,7 +121,8 @@ BpErr bp_win_json_apply(BpWinDaemon *daemon, const char *json) {
         daemon->scale_mode = cfg.scale_mode;
         daemon->fps_limit = cfg.fps_limit;
         daemon->volume = cfg.volume;
-        daemon->render_scale = cfg.render_scale;
+        daemon->auto_scale = cfg.auto_scale;
+        daemon->render_scale = cfg.auto_scale ? daemon->displays[0].render_scale : cfg.render_scale;
         daemon->muted = cfg.muted;
         daemon->pause_fs = cfg.pause_fs;
         daemon->pause_bat = cfg.pause_bat;

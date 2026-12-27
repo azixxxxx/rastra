@@ -155,10 +155,10 @@ static HRESULT STDMETHODCALLTYPE bp_web_ctrl_done(BpWebIUnknown *This, HRESULT h
     }
     ReleaseSRWLockShared(&h->lock); return S_OK;
 }
-static const BpWebEventVtbl g_nav_vtbl = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_nav };
-static const BpWebEventVtbl g_window_vtbl = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_window };
-static const BpWebCompletionVtbl g_env_done = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_env_done };
-static const BpWebCompletionVtbl g_ctrl_done = { { bp_web_qi, bp_web_addref, bp_web_release }, (BpWebProc)bp_web_ctrl_done };
+static const BpWebEventVtbl g_nav_vtbl = { { bp_web_qi, bp_web_addref, bp_web_release }, bp_web_nav };
+static const BpWebEventVtbl g_window_vtbl = { { bp_web_qi, bp_web_addref, bp_web_release }, bp_web_window };
+static const BpWebCompletionVtbl g_env_done = { { bp_web_qi, bp_web_addref, bp_web_release }, bp_web_env_done };
+static const BpWebCompletionVtbl g_ctrl_done = { { bp_web_qi, bp_web_addref, bp_web_release }, bp_web_ctrl_done };
 
 static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms, bool defer_quit) {
     HANDLE hs[2] = { ev, stop }; DWORD cnt = stop ? 2u : 1u;
@@ -182,6 +182,7 @@ static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms, bool defe
     return done;
 }
 
+#include "bp_win_web_ready.h"
 static DWORD WINAPI bp_web_thread(void *arg) {
     BpWinWeb *w = (BpWinWeb *)arg;
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) { w->failed = true; SetEvent(w->init_done); bp_web_unref(w); return 1; }
@@ -233,7 +234,7 @@ static DWORD WINAPI bp_web_thread(void *arg) {
                     wchar_t *init_js = bp_web_build_props_js(w->props);
                     if (init_js) { core->AddScriptToExecuteOnDocumentCreated(w->core, init_js, NULL); free(init_js); }
                     wchar_t *url = bp_win_utf8_to_wide(w->init_url);
-                    if (url) { core->Navigate(w->core, url); free(url); }
+                    w->failed = !url || !bp_web_navigate_ready(w, core, url); free(url);
                 } else w->failed = true;
             } else w->failed = true;
         } else w->failed = true;
