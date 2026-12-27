@@ -1,6 +1,6 @@
-//! Konachan.net zero-key opt-in community connector (`Anime, Scenery, JDM/Cars`).
+//! Konachan zero-key opt-in community connector (`Anime, Scenery, JDM/Cars`).
 //!
-//! Fetches `https://konachan.net/post.json` with strict SFW (`rating:safe`), desktop landscape
+//! Uses konachan.net for SFW (default) and konachan.com for broader queries, desktop landscape
 //! filtering (`width >= 1920 && height >= 1080 && width > height`), non-blocking fair-use rate
 //! limiting (`1 req/s`), and descriptive `User-Agent`. Third-party artist copyrights are
 //! unverified, so items are opt-in only and never enter the built-in MIT catalog.
@@ -10,15 +10,15 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::connectors::byok::ByokItem;
+use crate::connectors::byok::{marker_rating, ByokItem};
 use crate::connectors::truncate_utf8;
 use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, HttpFetcher, IMAGE_MAX_BYTES};
 use crate::index::MAX_DIM;
 use crate::json::{self, Value};
 use crate::license::Origin;
-use crate::url::{encode_query, is_allowed_host, is_konachan_asset_url, KONACHAN_HOSTS};
-use crate::{ExtraSourceKind, SourcePage};
+use crate::url::{encode_query, is_allowed_host, is_konachan_asset_url, KONACHAN_API_HOSTS};
+use crate::{ContentPurity, ContentRating, ExtraSourceKind, SourcePage};
 
 /// Konachan.net JSON post listing endpoint.
 pub const API_BASE: &str = "https://konachan.net/post.json";
@@ -45,20 +45,12 @@ const MAX_USER_TAGS: usize = 6;
 const MAX_TAG_BYTES: usize = 64;
 const MAX_POSTS_PER_PAGE: usize = 200;
 
-const BLOCKED_TAGS: [&str; 12] = [
-    "nsfw",
-    "explicit",
-    "questionable",
-    "hentai",
-    "nude",
-    "ecchi",
-    "r18",
-    "r-18",
-    "ero",
-    "gore",
-    "loli",
-    "shota",
-];
+fn domain(purity: ContentPurity) -> &'static str {
+    match purity {
+        ContentPurity::Sfw => "konachan.net",
+        ContentPurity::Sketchy | ContentPurity::Nsfw => "konachan.com",
+    }
+}
 
 /// Safe ordering options for Konachan post queries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -82,9 +74,11 @@ impl KonachanSort {
     }
 }
 
-/// Typed Konachan.net query builder that always enforces `rating:safe` and `width:>=1920`.
+/// Typed Konachan query with an SFW default and a mandatory desktop resolution floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KonachanQuery {
+    /// Maximum rating for both server selection and client-side filtering.
+    pub purity: ContentPurity,
     /// Optional user search tags (sanitized before URL construction).
     pub user_tags: Vec<String>,
     /// True when non-empty raw user tags produced zero valid ASCII tags; `fetch` must then
@@ -105,6 +99,7 @@ pub struct KonachanQuery {
 impl Default for KonachanQuery {
     fn default() -> Self {
         Self {
+            purity: ContentPurity::Sfw,
             user_tags: Vec::new(),
             unmatched_tags: false,
             min_width: DEFAULT_MIN_WIDTH,
@@ -119,9 +114,15 @@ impl Default for KonachanQuery {
 impl KonachanQuery {
     /// Construct a safe desktop wallpaper query from raw whitespace-separated user search tags.
     pub fn new(raw_tags: &str, page: u16) -> Self {
-        let user_tags = sanitize_user_tags(raw_tags);
+        Self::new_with_purity(raw_tags, page, ContentPurity::Sfw)
+    }
+
+    /// Set the maximum rating before sanitizing the user's search terms.
+    pub fn new_with_purity(raw_tags: &str, page: u16, purity: ContentPurity) -> Self {
+        let user_tags = sanitize_tags(raw_tags, purity);
         let unmatched_tags = !raw_tags.trim().is_empty() && user_tags.is_empty();
         Self {
+            purity,
             user_tags,
             unmatched_tags,
             page: page.max(1),
@@ -153,7 +154,11 @@ impl KonachanQuery {
         let min_w = self.min_width.clamp(DEFAULT_MIN_WIDTH, MAX_DIM);
         let min_h = self.min_height.clamp(DEFAULT_MIN_HEIGHT, MAX_DIM);
         let mut tags = Vec::with_capacity(4 + MAX_USER_TAGS);
-        tags.push("rating:safe".to_string());
+        match self.purity {
+            ContentPurity::Sfw => tags.push("rating:safe".to_string()),
+            ContentPurity::Sketchy => tags.push("-rating:explicit".to_string()),
+            ContentPurity::Nsfw => {}
+        }
         tags.push(format!("width:>={min_w}"));
         tags.push(self.sort.tag().to_string());
         if min_h > 0 {
@@ -162,7 +167,7 @@ impl KonachanQuery {
 
         let base_len = tags.len();
         for raw in &self.user_tags {
-            for clean in sanitize_user_tags(raw) {
+            for clean in sanitize_tags(raw, self.purity) {
                 if tags.len() >= base_len + MAX_USER_TAGS {
                     break;
                 }
@@ -178,7 +183,8 @@ impl KonachanQuery {
             .collect::<Vec<_>>()
             .join("+");
         format!(
-            "{API_BASE}?tags={encoded_tags}&limit={}&page={}",
+            "https://{}/post.json?tags={encoded_tags}&limit={}&page={}",
+            domain(self.purity),
             self.limit.clamp(1, 100),
             self.page.max(1)
         )
@@ -189,13 +195,22 @@ impl KonachanQuery {
 /// leading `-`/`+`/`~`, reject any meta-tag selector (`:`), drop explicit keywords, and cap
 /// both tag length and count.
 pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
+    sanitize_tags(raw, ContentPurity::Sfw)
+}
+
+fn sanitize_tags(raw: &str, purity: ContentPurity) -> Vec<String> {
     let mut out = Vec::new();
     if raw.trim().is_empty() {
         return out;
     }
     let translated;
     let source = if !raw.is_ascii() {
-        translated = crate::search::wallhaven_translate(raw);
+        // Drop selectors before translation can split or normalize them.
+        let terms = raw
+            .split_whitespace()
+            .filter(|t| !t.contains(':'))
+            .collect::<Vec<_>>();
+        translated = crate::search::wallhaven_translate(&terms.join(" "));
         translated.as_str()
     } else {
         raw
@@ -204,7 +219,7 @@ pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
         if out.len() >= MAX_USER_TAGS {
             break;
         }
-        if let Some(clean) = sanitize_ascii_tag(token) {
+        if let Some(clean) = sanitize_ascii_tag(token, purity) {
             if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&clean)) {
                 out.push(clean);
             }
@@ -213,7 +228,7 @@ pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
     out
 }
 
-fn sanitize_ascii_tag(token: &str) -> Option<String> {
+fn sanitize_ascii_tag(token: &str, purity: ContentPurity) -> Option<String> {
     // Keep printable non-delimiter booru tag characters only; prevents query/tag injection.
     let cleaned: String = token
         .chars()
@@ -232,23 +247,22 @@ fn sanitize_ascii_tag(token: &str) -> Option<String> {
     if stripped.is_empty() || stripped.contains(':') || stripped.len() > MAX_TAG_BYTES {
         return None;
     }
-    let lower = stripped.to_ascii_lowercase();
-    if BLOCKED_TAGS.contains(&lower.as_str()) {
+    if !purity.allows(marker_rating(stripped)?) {
         return None;
     }
     Some(stripped.to_string())
 }
 
-/// One typed page of Konachan.net SFW landscape wallpapers.
+/// One typed page of Konachan landscape wallpapers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KonachanPage {
-    /// Filtered SFW landscape wallpaper items.
+    /// Filtered landscape wallpaper items.
     pub items: Vec<ByokItem>,
     /// 1-based page number.
     pub page: u16,
     /// True when the server returned a full page and another page may exist.
     pub has_more: bool,
-    /// Number of raw posts returned by the API before client-side landscape/SFW filtering.
+    /// Number of raw posts returned by the API before client-side landscape/rating filtering.
     pub raw_count: usize,
 }
 
@@ -265,7 +279,7 @@ impl KonachanPage {
     }
 }
 
-/// Non-blocking fair-use rate limiter enforcing `<= 1 req/s` for Konachan.net.
+/// Non-blocking fair-use rate limiter enforcing `<= 1 req/s` for Konachan.
 ///
 /// The mutex is only held for timestamp updates and is NEVER held across network I/O or sleeps.
 #[derive(Debug, Default)]
@@ -330,7 +344,7 @@ pub fn with_global_rate_limiter<R>(f: impl FnOnce(&mut KonachanRateLimiter) -> R
     f(&mut guard)
 }
 
-/// Opt-in Konachan.net client with non-blocking `1 req/s` fair-use rate limiting.
+/// Opt-in Konachan client with non-blocking `1 req/s` fair-use rate limiting.
 #[derive(Debug)]
 pub struct KonachanClient {
     opt_in: bool,
@@ -359,7 +373,7 @@ impl KonachanClient {
         Ok(client)
     }
 
-    /// Fetch a page of SFW landscape wallpapers from Konachan.net.
+    /// Fetch a page of landscape wallpapers at the requested purity.
     pub fn fetch(
         &self,
         fetcher: &mut dyn HttpFetcher,
@@ -380,7 +394,7 @@ impl KonachanClient {
             });
         }
         let url = query.url();
-        if !is_allowed_host(&url, &KONACHAN_HOSTS) {
+        if !is_allowed_host(&url, &KONACHAN_API_HOSTS) {
             return Err(CatalogError::Url(
                 "Konachan: URL rejected by host allowlist".into(),
             ));
@@ -430,7 +444,7 @@ impl KonachanClient {
     }
 }
 
-/// Parse a Konachan.net `post.json` JSON array into a filtered [`KonachanPage`].
+/// Parse a Konachan `post.json` JSON array into a filtered [`KonachanPage`].
 pub fn parse_posts(body: &[u8], query: &KonachanQuery) -> Result<KonachanPage, CatalogError> {
     if body.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(CatalogError::SizeCap {
@@ -452,7 +466,7 @@ pub fn parse_posts(body: &[u8], query: &KonachanQuery) -> Result<KonachanPage, C
     let min_h = query.min_height.clamp(DEFAULT_MIN_HEIGHT, MAX_DIM);
     let mut items = Vec::new();
     for post in posts {
-        if let Some(item) = parse_post(post, min_w, min_h) {
+        if let Some(item) = parse_post(post, min_w, min_h, query.purity) {
             if !items.iter().any(|existing: &ByokItem| existing.id == item.id) {
                 items.push(item);
             }
@@ -468,9 +482,14 @@ pub fn parse_posts(body: &[u8], query: &KonachanQuery) -> Result<KonachanPage, C
     })
 }
 
-fn parse_post(post: &Value, min_w: u32, min_h: u32) -> Option<ByokItem> {
-    // Strictly enforce SFW rating ("s") on every parsed post.
-    if post.str_field("rating") != Some("s") {
+fn parse_post(post: &Value, min_w: u32, min_h: u32, purity: ContentPurity) -> Option<ByokItem> {
+    let rating = match post.str_field("rating")? {
+        "s" => ContentRating::Sfw,
+        "q" => ContentRating::Sketchy,
+        "e" => ContentRating::Nsfw,
+        _ => return None,
+    };
+    if !purity.allows(rating) {
         return None;
     }
     if let Some(status) = post.str_field("status") {
@@ -507,28 +526,28 @@ fn parse_post(post: &Value, min_w: u32, min_h: u32) -> Option<ByokItem> {
         .or_else(|| post.str_field("preview_url").filter(|u| is_konachan_asset_url(u)))
         .unwrap_or(master_url);
 
-    let tags_raw = post.str_field("tags").unwrap_or("");
-    let tag_list: Vec<&str> = tags_raw.split_whitespace().take(64).collect();
-    // Secondary SFW hygiene: reject posts carrying explicit tag markers even if misrated.
-    if tag_list.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        BLOCKED_TAGS.contains(&lower.as_str())
-    }) {
+    let tags_raw = match post.get("tags") {
+        Some(tags) => tags.as_str()?,
+        None => "",
+    };
+    // Inspect every tag before limiting the display title, even on misrated posts.
+    if !purity.allows(marker_rating(tags_raw)?) {
         return None;
     }
-
-    let title = build_title(&tag_list, id);
+    let host = domain(purity);
+    let title = build_title(tags_raw, id);
     let score = post
         .get("score")
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite())
         .map(|n| n.round() as i64);
     let attribution = match score {
-        Some(s) => format!("Konachan.net community upload #{id} (score {s}, unverified opt-in)"),
-        None => format!("Konachan.net community upload #{id} (unverified opt-in)"),
+        Some(s) => format!("{host} community upload #{id} (score {s}, unverified opt-in)"),
+        None => format!("{host} community upload #{id} (unverified opt-in)"),
     };
 
     Some(ByokItem {
+        rating,
         id: format!("konachan-{id}"),
         title,
         master_url: master_url.to_string(),
@@ -536,7 +555,7 @@ fn parse_post(post: &Value, min_w: u32, min_h: u32) -> Option<ByokItem> {
         width,
         height,
         source: KONACHAN_SOURCE.to_string(),
-        page_url: format!("https://konachan.net/post/show/{id}"),
+        page_url: format!("https://{host}/post/show/{id}"),
         license: KONACHAN_LICENSE.to_string(),
         attribution,
         // Opt-in unverified community tier; never Origin::Builtin.
@@ -544,12 +563,9 @@ fn parse_post(post: &Value, min_w: u32, min_h: u32) -> Option<ByokItem> {
     })
 }
 
-fn build_title(tags: &[&str], id: u64) -> String {
+fn build_title(tags: &str, id: u64) -> String {
     let mut words = Vec::new();
-    for tag in tags {
-        if words.len() >= 4 {
-            break;
-        }
+    for tag in tags.split_whitespace().take(4) {
         let clean = tag.replace('_', " ");
         let trimmed = clean.trim();
         if !trimmed.is_empty() {
@@ -560,5 +576,111 @@ fn build_title(tags: &[&str], id: u64) -> String {
         format!("Konachan Wallpaper {id}")
     } else {
         truncate_utf8(&words.join(", "), 120)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetcher::MemoryFetcher;
+    use crate::url::is_api_url;
+
+    fn post(id: u32, rating: &str, tags: &str) -> String {
+        format!(
+            r#"{{"id":{id},"rating":"{rating}","tags":"{tags}","width":1920,"height":1080,
+                    "file_url":"https://konachan.com/image/{id}.jpg"}}"#
+        )
+    }
+
+    #[test]
+    fn routes_filters_and_preserves_server_ratings() {
+        let body = format!(
+            "[{}]",
+            [
+                post(1, "s", "city"),
+                post(2, "q", "ecchi"),
+                post(3, "e", "explicit"),
+                post(4, "unknown", "city"),
+            ]
+            .join(",")
+        );
+        let ratings = [
+            ContentRating::Sfw,
+            ContentRating::Sketchy,
+            ContentRating::Nsfw,
+        ];
+        for (purity, host, selector, count) in [
+            (ContentPurity::Sfw, "konachan.net", "rating%3Asafe+", 1),
+            (
+                ContentPurity::Sketchy,
+                "konachan.com",
+                "-rating%3Aexplicit+",
+                2,
+            ),
+            (ContentPurity::Nsfw, "konachan.com", "", 3),
+        ] {
+            let mut query = KonachanQuery::new_with_purity(
+                "rating:explicit -RaTiNg:safe +rating:q ~rating:e city",
+                1,
+                purity,
+            );
+            assert_eq!(query.user_tags, ["city"]);
+            assert!(KonachanQuery::new_with_purity("rating:e -rating:s", 1, purity).unmatched_tags);
+            let url = query.url();
+            query.user_tags.push("-rating:explicit rating:e".into());
+            assert_eq!(query.url(), url);
+            assert!(url.starts_with(&format!("https://{host}/post.json?tags={selector}width")));
+            assert!(is_api_url(&url));
+            assert!(!is_api_url(&url.replace("https:", "http:")));
+            assert!(!is_api_url(&url.replace(host, "konachan.com.evil")));
+            let mut fetcher = MemoryFetcher::default();
+            fetcher.insert(&url, 200, body.as_bytes().to_vec());
+            let client = KonachanClient::with_limiter(true, Arc::default()).unwrap();
+            let page = client.fetch(&mut fetcher, &query).unwrap();
+            let actual: Vec<_> = page.items.iter().map(|item| item.rating).collect();
+            assert_eq!(actual, ratings[..count]);
+            assert!(page
+                .items
+                .iter()
+                .all(|i| i.page_url.starts_with(&format!("https://{host}/"))));
+        }
+    }
+
+    #[test]
+    fn blocks_forbidden_tags_beyond_display_limit_and_rechecks_misrated_posts() {
+        for purity in [
+            ContentPurity::Sfw,
+            ContentPurity::Sketchy,
+            ContentPurity::Nsfw,
+        ] {
+            for banned in [
+                "loli", "SHOTA", "cub", "child", "underage", "gore", "guro", "scat", "tag_loli",
+            ] {
+                let query = KonachanQuery::new_with_purity(banned, 1, purity);
+                assert!(query.unmatched_tags);
+                let body = format!(
+                    "[{}]",
+                    post(1, "s", &format!("{}{banned}", "city ".repeat(70)))
+                );
+                assert!(parse_posts(body.as_bytes(), &query)
+                    .unwrap()
+                    .items
+                    .is_empty());
+            }
+            let query = KonachanQuery::new_with_purity("аниме rating:e -rating:s", 1, purity);
+            assert_eq!(query.user_tags, ["anime"]);
+            for (tag, minimum) in [
+                ("questionable", ContentRating::Sketchy),
+                ("nude", ContentRating::Nsfw),
+            ] {
+                let body = format!("[{}]", post(1, "s", tag));
+                let page = parse_posts(body.as_bytes(), &query).unwrap();
+                assert_eq!(!page.items.is_empty(), purity.allows(minimum));
+                assert_eq!(
+                    !sanitize_tags(tag, purity).is_empty(),
+                    purity.allows(minimum)
+                );
+            }
+        }
     }
 }

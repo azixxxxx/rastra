@@ -291,6 +291,7 @@ pub fn to_byok_item(asset: &PolyHavenAsset, shot: &PolyHavenBackplate) -> ByokIt
         )
     };
     ByokItem {
+        rating: crate::ContentRating::Sfw,
         id: format!("polyhaven-{}-bp-{}", slugify(&asset.id), slugify(&shot.shot_id)),
         title: truncate_utf8(&format!("{} (Backplate {})", asset.name, shot.shot_id), 160),
         master_url: shot.url.clone(),

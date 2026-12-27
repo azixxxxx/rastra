@@ -9,7 +9,9 @@ use crate::json::{self, Value};
 pub use crate::search::PALETTE_29;
 use crate::search::{Aspect, Kind, Query, Resolution, SearchItem, SearchOutcome};
 use crate::url::{encode_query, is_allowed_host};
-use crate::{CatalogError, FetchRequest, FetchResponse, HttpFetcher, Origin};
+use crate::{
+    CatalogError, ContentPurity, ContentRating, FetchRequest, FetchResponse, HttpFetcher, Origin,
+};
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::BitOr;
@@ -305,13 +307,24 @@ impl Purity {
             self
         }
     }
+}
 
-    fn allows(self, value: &str) -> bool {
+impl From<Purity> for ContentPurity {
+    fn from(value: Purity) -> Self {
         match value {
-            "sfw" => true,
-            "sketchy" => self != Self::Safe,
-            "nsfw" => self == Self::IncludeNsfw,
-            _ => false,
+            Purity::Safe => Self::Sfw,
+            Purity::IncludeSketchy => Self::Sketchy,
+            Purity::IncludeNsfw => Self::Nsfw,
+        }
+    }
+}
+
+impl From<ContentPurity> for Purity {
+    fn from(value: ContentPurity) -> Self {
+        match value {
+            ContentPurity::Sfw => Self::Safe,
+            ContentPurity::Sketchy => Self::IncludeSketchy,
+            ContentPurity::Nsfw => Self::IncludeNsfw,
         }
     }
 }
@@ -698,8 +711,14 @@ impl Search {
             "people" => "people",
             _ => return None,
         };
+        let rating = match row.str_field("purity")? {
+            "sfw" => ContentRating::Sfw,
+            "sketchy" => ContentRating::Sketchy,
+            "nsfw" => ContentRating::Nsfw,
+            _ => return None,
+        };
         if !self.effective_categories().allows_name(category_name)
-            || !self.purity.allows(row.str_field("purity")?)
+            || !ContentPurity::from(self.purity).allows(rating)
         {
             return None;
         }
@@ -759,6 +778,7 @@ impl Search {
         }
         Some(Candidate {
             item: ByokItem {
+                rating,
                 id: format!("wallhaven-{id}"),
                 title: format!("Wallhaven {id}"),
                 width,
@@ -815,7 +835,7 @@ impl Search {
 /// Verified Wallhaven card carrying real server metadata (never synthesized from the query).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WallhavenCard {
-    /// Verified item.
+    /// Verified item, including the server-reported rating in `item.rating`.
     pub item: ByokItem,
     /// Server-reported category (`general` / `anime` / `people`).
     pub category: String,
@@ -1539,6 +1559,27 @@ mod tests {
         let (cards, _meta) = s.parse(body.as_bytes()).unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].item.id, "wallhaven-abc123");
+    }
+
+    #[test]
+    fn purity_roundtrips_and_preserves_each_card_rating() {
+        for purity in [Purity::Safe, Purity::IncludeSketchy, Purity::IncludeNsfw] {
+            let maximum = ContentPurity::from(purity);
+            assert_eq!(Purity::from(maximum), purity);
+            let mut search = Search::new("", 1);
+            search.purity = purity;
+            for (name, rating) in [
+                ("sfw", ContentRating::Sfw),
+                ("sketchy", ContentRating::Sketchy),
+                ("nsfw", ContentRating::Nsfw),
+            ] {
+                let row = json::parse(CARD.replace("sfw", name).as_bytes()).unwrap();
+                assert_eq!(
+                    search.card(&row).map(|card| card.item.rating),
+                    maximum.allows(rating).then_some(rating)
+                );
+            }
+        }
     }
 
     #[test]

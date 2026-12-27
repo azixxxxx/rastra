@@ -5535,6 +5535,7 @@ mod tests {
             s.set_query(query_str.to_string());
             let card = VerifiedWallhavenCard {
                 item: ByokItem {
+                    rating: bp_catalog::ContentRating::Sfw,
                     id: "wallhaven-abc123".into(),
                     title: "Wallhaven abc123".into(),
                     width: 3840,
@@ -5681,6 +5682,7 @@ mod tests {
 
         let make_card = |id: &str| VerifiedWallhavenCard {
             item: ByokItem {
+                rating: bp_catalog::ContentRating::Sfw,
                 id: id.into(),
                 title: format!("WH {id}"),
                 width: 3840,
@@ -5802,6 +5804,7 @@ mod tests {
             source: ExtraSourceKind::PolyHaven,
             query_text: String::new(),
             items: vec![ByokItem {
+                rating: bp_catalog::ContentRating::Sfw,
                 id: "polyhaven:alps_field:01".into(),
                 title: "Alps Field Backplate".into(),
                 width: 6000,
@@ -6115,6 +6118,7 @@ mod tests {
         let mut idx_map = rebuild_item_index_map(&s.items);
 
         let make_item = |id: &str, title: &str| ByokItem {
+            rating: bp_catalog::ContentRating::Sfw,
             id: id.into(),
             title: title.into(),
             width: 3840,
@@ -6282,6 +6286,7 @@ mod tests {
                 source: kind,
                 query_text: String::new(),
                 items: vec![ByokItem {
+                    rating: bp_catalog::ContentRating::Sfw,
                     id: id.into(),
                     title: format!("Item {id}"),
                     width: 3840,

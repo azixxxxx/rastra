@@ -36,12 +36,69 @@ pub use license::{is_license_allowed, license_rejection_reason, Origin};
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum content rating admitted by a discovery request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContentPurity {
+    /// Family-friendly content only.
+    #[default]
+    Sfw,
+    /// Also include suggestive content.
+    Sketchy,
+    /// Also include explicit content, subject to source-specific restrictions.
+    Nsfw,
+}
+
+/// Rating of one result, independent of the requested maximum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContentRating {
+    /// Family-friendly content.
+    #[default]
+    Sfw,
+    /// Suggestive content.
+    Sketchy,
+    /// Explicit content.
+    Nsfw,
+}
+
+impl ContentPurity {
+    /// Whether this request admits the given rating.
+    pub const fn allows(self, rating: ContentRating) -> bool {
+        match rating {
+            ContentRating::Sfw => true,
+            ContentRating::Sketchy => !matches!(self, Self::Sfw),
+            ContentRating::Nsfw => matches!(self, Self::Nsfw),
+        }
+    }
+
+    /// Stable configuration value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sfw => "sfw",
+            Self::Sketchy => "sketchy",
+            Self::Nsfw => "nsfw",
+        }
+    }
+}
+
+impl std::str::FromStr for ContentPurity {
+    type Err = CatalogError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sfw" => Ok(Self::Sfw),
+            "sketchy" => Ok(Self::Sketchy),
+            "nsfw" => Ok(Self::Nsfw),
+            _ => Err(CatalogError::Invalid("unknown content purity".into())),
+        }
+    }
+}
+
 /// Additional v2.1 wallpaper sources available alongside the built-in catalog and Wallhaven.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExtraSourceKind {
     /// Alpha Coders API v4.0 (free personal BYOK API key; all 6 wallpaper categories).
     AlphaCoders,
-    /// Konachan.net (zero-key opt-in community anime & scenery wallpaper board).
+    /// Konachan (zero-key opt-in community anime & scenery wallpaper board).
     Konachan,
     /// Poly Haven API (zero-key built-in `CC0-1.0` 6K–8K rectilinear backplates).
     PolyHaven,
@@ -139,18 +196,35 @@ pub struct ExtraSourceQuery {
     pub page: u16,
     /// Requested items (or Poly Haven sets) per page (`0` uses each connector's default).
     pub per_page: u16,
+    /// Maximum rating for community content. Defaults to SFW.
+    pub purity: ContentPurity,
 }
 
 impl Default for ExtraSourceQuery {
     fn default() -> Self {
-        Self { query: String::new(), page: 1, per_page: 0 }
+        Self {
+            query: String::new(),
+            page: 1,
+            per_page: 0,
+            purity: ContentPurity::Sfw,
+        }
     }
 }
 
 impl ExtraSourceQuery {
     /// Construct a query for `text` at 1-based `page`.
     pub fn new(text: impl Into<String>, page: u16) -> Self {
-        Self { query: text.into(), page: page.max(1), per_page: 0 }
+        Self {
+            query: text.into(),
+            page: page.max(1),
+            ..Self::default()
+        }
+    }
+
+    /// Select the maximum content rating for this request.
+    pub fn with_purity(mut self, purity: ContentPurity) -> Self {
+        self.purity = purity;
+        self
     }
 
     /// Set a custom per-page limit.
@@ -166,7 +240,7 @@ impl ExtraSourceQuery {
 pub struct ExtraSourceConfig {
     /// Optional user-supplied Alpha Coders API v4.0 personal key.
     pub alphacoders_api_key: Option<String>,
-    /// Explicit opt-in flag for Konachan.net (`Unverified Community Source`).
+    /// Explicit opt-in flag for Konachan (`Unverified Community Source`).
     pub konachan_opt_in: bool,
     /// Image variant for ESA/Webb/Hubble/ESO space feeds (`Large` 4K–16K or `Wallpaper5`).
     pub space_variant: connectors::space_feeds::SpaceImageVariant,
@@ -222,7 +296,7 @@ impl ExtraSourceDiscovery {
         self.config.alphacoders_api_key = api_key;
     }
 
-    /// Update the explicit user opt-in switch for Konachan.net.
+    /// Update the explicit user opt-in switch for Konachan.
     pub fn set_konachan_opt_in(&mut self, opt_in: bool) {
         self.config.konachan_opt_in = opt_in;
     }
@@ -261,7 +335,7 @@ impl ExtraSourceDiscovery {
     ) -> Result<SourcePage, CatalogError> {
         let page = query.page.max(1);
         let trimmed = query.query.trim();
-        let client = self.alphacoders_client()?;
+        let client = self.alphacoders_client()?.with_purity(query.purity);
         if trimmed.is_empty() {
             client.contents_with_transport(
                 transport,
@@ -284,7 +358,7 @@ impl ExtraSourceDiscovery {
         let trimmed = query.query.trim();
         match source {
             ExtraSourceKind::AlphaCoders => {
-                let client = self.alphacoders_client()?;
+                let client = self.alphacoders_client()?.with_purity(query.purity);
                 if trimmed.is_empty() {
                     client.contents(
                         fetcher,
@@ -296,8 +370,13 @@ impl ExtraSourceDiscovery {
                 }
             }
             ExtraSourceKind::Konachan => {
-                let client = connectors::konachan::KonachanClient::new(self.config.konachan_opt_in)?;
-                let mut kq = connectors::konachan::KonachanQuery::new(trimmed, page);
+                let client =
+                    connectors::konachan::KonachanClient::new(self.config.konachan_opt_in)?;
+                let mut kq = connectors::konachan::KonachanQuery::new_with_purity(
+                    trimmed,
+                    page,
+                    query.purity,
+                );
                 if query.per_page > 0 {
                     kq = kq.with_limit(query.per_page);
                 }
@@ -346,6 +425,33 @@ pub fn policy_summary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn purity_defaults_roundtrip_and_rating_limits() {
+        assert_eq!(ExtraSourceQuery::default().purity, ContentPurity::Sfw);
+        assert_eq!(ExtraSourceQuery::new("x", 1).purity, ContentPurity::Sfw);
+        assert_eq!(ContentRating::default(), ContentRating::Sfw);
+        let ratings = [
+            ContentRating::Sfw,
+            ContentRating::Sketchy,
+            ContentRating::Nsfw,
+        ];
+        for (i, purity) in [
+            ContentPurity::Sfw,
+            ContentPurity::Sketchy,
+            ContentPurity::Nsfw,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(ContentPurity::from_str(purity.as_str()).unwrap(), purity);
+            for (j, rating) in ratings.into_iter().enumerate() {
+                assert_eq!(purity.allows(rating), j <= i);
+            }
+        }
+        assert!("unknown".parse::<ContentPurity>().is_err());
+    }
 
     #[test]
     fn policy_summary_lists_whitelist() {

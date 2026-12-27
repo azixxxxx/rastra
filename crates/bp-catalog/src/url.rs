@@ -30,7 +30,7 @@ pub const CATALOG_HOSTS: [&str; 25] = [
 ];
 
 /// Connector API hosts.
-pub const API_HOSTS: [&str; 13] = [
+pub const API_HOSTS: [&str; 14] = [
     "api.artic.edu",
     "collectionapi.metmuseum.org",
     "images-api.nasa.gov",
@@ -40,6 +40,7 @@ pub const API_HOSTS: [&str; 13] = [
     "www.artic.edu",
     "api.alphacoders.com",
     "konachan.net",
+    "konachan.com",
     "api.polyhaven.com",
     "esawebb.org",
     "esahubble.org",
@@ -75,6 +76,9 @@ pub const ALPHACODERS_PAGE_HOSTS: [&str; 2] = ["wall.alphacoders.com", "alphacod
 
 /// Verified Konachan HTTPS asset and API hosts.
 pub const KONACHAN_HOSTS: [&str; 2] = ["konachan.net", "konachan.com"];
+
+/// Exact HTTPS hosts allowed for Konachan API requests.
+pub const KONACHAN_API_HOSTS: [&str; 2] = KONACHAN_HOSTS;
 
 /// Verified Poly Haven API host.
 pub const POLYHAVEN_API_HOSTS: [&str; 1] = ["api.polyhaven.com"];

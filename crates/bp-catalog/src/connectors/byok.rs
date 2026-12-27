@@ -6,6 +6,7 @@ use crate::fetcher::{FetchRequest, HttpFetcher};
 use crate::json::{self, Value};
 use crate::license::Origin;
 use crate::url::{encode_query, is_allowed_host, is_pixabay_asset_url};
+pub use crate::{ContentPurity, ContentRating};
 
 /// License label for Pixabay BYOK results.
 pub const PIXABAY_LICENSE: &str = "Pixabay Content License";
@@ -37,8 +38,37 @@ pub struct ByokItem {
     pub license: String,
     /// Attribution text.
     pub attribution: String,
+    /// Content classification reported or inferred by the connector.
+    pub rating: ContentRating,
     /// Origin.
     pub origin: Origin,
+}
+
+/// Highest rating indicated by whole tag components. A forbidden marker
+/// rejects the row outright, even when it follows an explicit marker.
+pub(super) fn marker_rating(text: &str) -> Option<ContentRating> {
+    let lower = text.to_ascii_lowercase();
+    let mut rating = ContentRating::Sfw;
+    let mut previous = "";
+    for token in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        let marker = match token {
+            "loli" | "lolicon" | "shota" | "shotacon" | "cub" | "child" | "children"
+            | "underage" | "minor" | "gore" | "guro" | "scat" | "bestiality" | "zoophilia"
+            | "rape" | "incest" => return None,
+            "nsfw" | "explicit" | "hentai" | "nude" | "nudity" | "r18" | "ero" => {
+                ContentRating::Nsfw
+            }
+            "18" if previous == "r" => ContentRating::Nsfw,
+            "ecchi" | "questionable" | "sketchy" => ContentRating::Sketchy,
+            _ => ContentRating::Sfw,
+        };
+        rating = rating.max(marker);
+        previous = token;
+    }
+    Some(rating)
 }
 
 /// Validate a Pixabay API key shape (never logged, never persisted in the catalog).
@@ -126,6 +156,7 @@ pub fn parse_pixabay(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
             page_url: page_url.to_string(),
             license: PIXABAY_LICENSE.to_string(),
             attribution: format!("{tags} - Pixabay contributor ({id})"),
+            rating: ContentRating::Sfw,
             origin: Origin::ByokPixabay,
         });
     }

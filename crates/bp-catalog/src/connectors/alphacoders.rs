@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::connectors::byok::ByokItem;
+use crate::connectors::byok::{marker_rating, ByokItem};
 use crate::connectors::{strip_html, truncate_utf8};
 use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, FetchResponse, HttpFetcher, IMAGE_MAX_BYTES};
@@ -22,7 +22,7 @@ use crate::url::{
     encode_query, is_allowed_host, is_alphacoders_asset_url, redact_url_for_log,
     ALPHACODERS_API_HOSTS, ALPHACODERS_PAGE_HOSTS,
 };
-use crate::{ExtraSourceKind, SourcePage};
+use crate::{ContentPurity, ContentRating, ExtraSourceKind, SourcePage};
 
 /// Alpha Coders API v4.0 base URL.
 pub const API_BASE: &str = "https://api.alphacoders.com/4.0";
@@ -50,41 +50,6 @@ const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ROWS_PER_PAGE: usize = 100;
 const MAX_TERM_CHARS: usize = 128;
-
-const BLOCKED_SFW_TAGS: [&str; 12] = [
-    "nsfw",
-    "explicit",
-    "questionable",
-    "hentai",
-    "nude",
-    "ecchi",
-    "r18",
-    "r-18",
-    "ero",
-    "gore",
-    "loli",
-    "shota",
-];
-
-/// True when text contains an explicit SFW-blocked tag marker as a delimited token.
-fn has_blocked_sfw_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if BLOCKED_SFW_TAGS.contains(&lower.trim()) {
-        return true;
-    }
-    let mut tokens: Vec<&str> = Vec::new();
-    for part in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        let part = part.trim_matches('-');
-        if part.is_empty() {
-            continue;
-        }
-        tokens.push(part);
-        if part.contains('-') {
-            tokens.extend(part.split('-').filter(|t| !t.is_empty()));
-        }
-    }
-    tokens.iter().any(|t| BLOCKED_SFW_TAGS.contains(t))
-}
 
 /// Sort mode for `GET /4.0/contents`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -534,6 +499,7 @@ fn redact_urls_inline(text: &str) -> String {
 /// Stateful Alpha Coders API v4.0 client. `Debug` always redacts `api_key`.
 pub struct AlphaCodersClient {
     api_key: String,
+    purity: ContentPurity,
     filter: AlphaCodersFilter,
     limiter: Option<Arc<Mutex<AlphaCodersRateLimiter>>>,
 }
@@ -553,7 +519,12 @@ impl AlphaCodersClient {
     pub fn new(api_key: impl Into<String>) -> Result<Self, CatalogError> {
         let key = api_key.into();
         validate_api_key(&key)?;
-        Ok(Self { api_key: key, filter: AlphaCodersFilter::default(), limiter: None })
+        Ok(Self {
+            api_key: key,
+            purity: ContentPurity::Sfw,
+            filter: AlphaCodersFilter::default(),
+            limiter: None,
+        })
     }
 
     /// Create a client bound to an isolated rate limiter (for deterministic testing or per-pool quotas).
@@ -561,9 +532,15 @@ impl AlphaCodersClient {
         api_key: impl Into<String>,
         limiter: Arc<Mutex<AlphaCodersRateLimiter>>,
     ) -> Result<Self, CatalogError> {
-        let key = api_key.into();
-        validate_api_key(&key)?;
-        Ok(Self { api_key: key, filter: AlphaCodersFilter::default(), limiter: Some(limiter) })
+        let mut client = Self::new(api_key)?;
+        client.limiter = Some(limiter);
+        Ok(client)
+    }
+
+    /// Override the default SFW limit for subsequent requests.
+    pub fn with_purity(mut self, purity: ContentPurity) -> Self {
+        self.purity = purity;
+        self
     }
 
     /// Override minimum resolution / landscape filter.
@@ -705,7 +682,13 @@ impl AlphaCodersClient {
                 got: resp.body.len() as u64,
             });
         }
-        parse_page(&resp.body, endpoint, self.filter, Some(&self.api_key))
+        parse_page_with_purity(
+            &resp.body,
+            endpoint,
+            self.filter,
+            Some(&self.api_key),
+            self.purity,
+        )
     }
 }
 
@@ -715,6 +698,18 @@ pub fn parse_page(
     endpoint: &AlphaCodersEndpoint,
     filter: AlphaCodersFilter,
     redact_secret: Option<&str>,
+) -> Result<SourcePage, CatalogError> {
+    parse_page_with_purity(body, endpoint, filter, redact_secret, ContentPurity::Sfw)
+}
+
+/// Parse a response at an explicit rating limit. Missing rating metadata is
+/// common on v4, so inspect titles and tags as well as dedicated rating fields.
+pub fn parse_page_with_purity(
+    body: &[u8],
+    endpoint: &AlphaCodersEndpoint,
+    filter: AlphaCodersFilter,
+    redact_secret: Option<&str>,
+    purity: ContentPurity,
 ) -> Result<SourcePage, CatalogError> {
     if body.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(CatalogError::SizeCap {
@@ -747,7 +742,7 @@ pub fn parse_page(
 
     let mut items = Vec::new();
     for row in rows {
-        if let Some(item) = parse_item(row, filter) {
+        if let Some(item) = parse_item(row, filter, purity) {
             if !items.iter().any(|existing: &ByokItem| existing.id == item.id) {
                 items.push(item);
             }
@@ -781,18 +776,45 @@ pub fn parse_page(
     })
 }
 
-fn parse_item(row: &Value, filter: AlphaCodersFilter) -> Option<ByokItem> {
-    // Enforce family-friendly SFW guard and desktop wallpaper content type.
-    if row.get("nsfw").and_then(Value::as_bool) == Some(true)
-        || row.get("is_nsfw").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    if let Some(rating) = row.str_field("rating") {
-        let lower = rating.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "sfw" | "safe" | "g" | "general" | "family") {
-            return None;
+fn item_rating(row: &Value) -> Option<ContentRating> {
+    let mut rating = match row.get("rating") {
+        None => ContentRating::Sfw,
+        Some(value) => match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "sfw" | "safe" | "g" | "general" | "family" => ContentRating::Sfw,
+            "sketchy" | "questionable" | "ecchi" | "q" => ContentRating::Sketchy,
+            "nsfw" | "explicit" | "nude" | "e" => ContentRating::Nsfw,
+            _ => return None,
+        },
+    };
+    for key in ["nsfw", "is_nsfw"] {
+        if let Some(flag) = row.get(key) {
+            if flag.as_bool()? {
+                rating = ContentRating::Nsfw;
+            }
         }
+    }
+    for key in ["name", "alt_text", "title"] {
+        if let Some(text) = row.str_field(key) {
+            rating = rating.max(marker_rating(text)?);
+        }
+    }
+    if let Some(tags) = row.get("tags") {
+        if let Some(text) = tags.as_str() {
+            rating = rating.max(marker_rating(text)?);
+        } else {
+            for tag in tags.as_array()? {
+                let name = tag.str_field("name").or_else(|| tag.as_str())?;
+                rating = rating.max(marker_rating(name)?);
+            }
+        }
+    }
+    Some(rating)
+}
+
+fn parse_item(row: &Value, filter: AlphaCodersFilter, purity: ContentPurity) -> Option<ByokItem> {
+    let rating = item_rating(row)?;
+    if !purity.allows(rating) {
+        return None;
     }
     if let Some(content_type) = row.str_field("content_type") {
         let lower = content_type.to_ascii_lowercase();
@@ -800,20 +822,6 @@ fn parse_item(row: &Value, filter: AlphaCodersFilter) -> Option<ByokItem> {
             return None;
         }
     }
-    // Secondary SFW hygiene: live API v4.0 omits `nsfw`/`rating`, so reject explicit tag/title
-    // markers as well (matching the Konachan tag hygiene).
-    let blocked_title = row.str_field("name").is_some_and(has_blocked_sfw_marker)
-        || row.str_field("alt_text").is_some_and(has_blocked_sfw_marker);
-    let blocked_tags = row.get("tags").and_then(Value::as_array).is_some_and(|tags| {
-        tags.iter().any(|t| {
-            let name = t.str_field("name").or_else(|| t.as_str()).unwrap_or("");
-            has_blocked_sfw_marker(name)
-        })
-    });
-    if blocked_title || blocked_tags {
-        return None;
-    }
-
     let id = parse_id(row)?;
     let width = parse_u32_flexible(row.get("width")?)?;
     let height = parse_u32_flexible(row.get("height")?)?;
@@ -864,6 +872,7 @@ fn parse_item(row: &Value, filter: AlphaCodersFilter) -> Option<ByokItem> {
     };
 
     Some(ByokItem {
+        rating,
         id: format!("alphacoders-{id}"),
         title,
         master_url: master_url.to_string(),
@@ -931,4 +940,91 @@ fn extract_title(row: &Value, id: &str) -> String {
         }
     }
     format!("Alpha Coders Wallpaper {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetcher::MemoryFetcher;
+    use crate::{ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceQuery};
+
+    #[test]
+    fn both_discovery_transports_apply_purity_and_keep_item_ratings() {
+        let key = "test_personal_key_123456";
+        let config = ExtraSourceConfig {
+            alphacoders_api_key: Some(key.into()),
+            ..Default::default()
+        };
+        let mut discovery =
+            ExtraSourceDiscovery::new(config).with_alphacoders_limiter(Arc::default());
+        let mut fetcher = MemoryFetcher::default();
+        let body = br#"{"contents":[
+          {"id":1,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/1.jpg"},
+          {"id":2,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/2.jpg","tags":[{"name":"Ecchi"}]},
+          {"id":3,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/3.jpg","rating":"safe","nsfw":true},
+          {"id":4,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/4.jpg","tags":["explicit","guro"]}
+        ]}"#;
+        for endpoint in [
+            AlphaCodersEndpoint::Contents {
+                sort: AlphaCodersSort::HighestRated,
+                page: 1,
+            },
+            AlphaCodersEndpoint::Search {
+                term: "city".into(),
+                page: 1,
+            },
+        ] {
+            fetcher.insert(&build_url(key, &endpoint).unwrap(), 200, body.to_vec());
+        }
+        let ratings = [
+            ContentRating::Sfw,
+            ContentRating::Sketchy,
+            ContentRating::Nsfw,
+        ];
+        for (purity, count) in [
+            (ContentPurity::Nsfw, 3),
+            (ContentPurity::Sketchy, 2),
+            (ContentPurity::Sfw, 1),
+        ] {
+            let query = ExtraSourceQuery::new("", 1).with_purity(purity);
+            let page = discovery
+                .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &query)
+                .unwrap();
+            let header_page = discovery
+                .fetch_alphacoders_with_transport(
+                    &mut FetcherAdapter(&mut fetcher),
+                    &ExtraSourceQuery::new("city", 1).with_purity(purity),
+                )
+                .unwrap();
+            assert_eq!(page.items, header_page.items);
+            assert_eq!(
+                page.items.iter().map(|i| i.rating).collect::<Vec<_>>(),
+                ratings[..count]
+            );
+        }
+    }
+
+    #[test]
+    fn combines_markers_and_rejects_forbidden_or_unknown_metadata() {
+        for (fields, expected) in [
+            (r#""rating":"questionable""#, Some(ContentRating::Sketchy)),
+            (r#""name":"Sketchy""#, Some(ContentRating::Sketchy)),
+            (r#""rating":"explicit""#, Some(ContentRating::Nsfw)),
+            (r#""tags":"city NSFW""#, Some(ContentRating::Nsfw)),
+            (r#""is_nsfw":true"#, Some(ContentRating::Nsfw)),
+            (
+                r#""rating":"sketchy","alt_text":"Nude""#,
+                Some(ContentRating::Nsfw),
+            ),
+            (r#""name":"R-18""#, Some(ContentRating::Nsfw)),
+            (r#""rating":"unclassified""#, None),
+            (r#""nsfw":"invalid""#, None),
+            (r#""tags":[{"name":"child"}]"#, None),
+            (r#""nsfw":true,"alt_text":"GORE""#, None),
+            (r#""tags":["explicit","underage"]"#, None),
+        ] {
+            let row = json::parse(format!("{{{fields}}}").as_bytes()).unwrap();
+            assert_eq!(item_rating(&row), expected, "{fields}");
+        }
+    }
 }

@@ -15,7 +15,7 @@ use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, HttpFetcher};
 use crate::license::Origin;
 use crate::url::{is_allowed_host, is_space_cdn_url, parse_https, SPACE_FEED_HOSTS};
-use crate::{ExtraSourceKind, SourcePage};
+use crate::{ContentRating, ExtraSourceKind, SourcePage};
 
 /// ESA/Webb official RSS 2.0 images feed.
 pub const ESA_WEBB_FEED_URL: &str = "https://esawebb.org/images/feed/";
@@ -33,6 +33,7 @@ pub const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const MAX_RSS_ITEMS: usize = 256;
+const SUMMARY_BYTES: usize = 400;
 /// Hard scan window for a single XML open tag (`<item ...>` / `<enclosure ...>`).
 const MAX_OPEN_TAG_BYTES: usize = 4096;
 
@@ -186,6 +187,7 @@ impl SpaceFeedItem {
             SpaceImageVariant::Wallpaper5 => self.wallpaper5_url.clone(),
         };
         ByokItem {
+            rating: ContentRating::Sfw,
             id: format!("{}-{}", self.observatory.id(), self.image_id.to_ascii_lowercase()),
             title: self.title.clone(),
             master_url,
@@ -576,6 +578,121 @@ fn parse_single_item(item_xml: &str) -> RssRawItem {
     }
 }
 
+/// Result of screening observatory metadata before admission to the feed cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceImageClass {
+    /// Eligible for the astrophotography feed.
+    Photo,
+    /// Non-photo marker or insufficient evidence for a secondary release image.
+    Reject(&'static str),
+}
+
+// Pad word boundaries so "graph" cannot match "photographed" or "spectrograph".
+// All hyphens and other punctuation separate words, including Unicode variants.
+fn space_words(text: &str) -> String {
+    let mut words = String::from(" ");
+    for c in text.chars() {
+        if matches!(c, '\'' | '’' | '‘' | 'ʼ' | '＇') {
+            words.push('\'');
+        } else if c.is_alphanumeric() {
+            words.push(c.to_ascii_lowercase());
+        } else if !words.ends_with(' ') {
+            words.push(' ');
+        }
+    }
+    words.push(' ');
+    words
+}
+
+/// Screen an image ID, title and the opening of its RSS description. Only
+/// secondary press-release images require positive evidence of a photograph.
+pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> SpaceImageClass {
+    use SpaceImageClass::{Photo, Reject};
+    let id = image_id.to_ascii_lowercase();
+    if id.contains("chart")
+        || ["ann", "iaup", "poster", "logo", "opo"]
+            .iter()
+            .any(|p| id.starts_with(p))
+    {
+        return Reject("technical image id");
+    }
+
+    let title = space_words(title);
+    let summary = if summary.len() <= SUMMARY_BYTES {
+        space_words(summary)
+    } else {
+        space_words(&truncate_utf8(summary, SUMMARY_BYTES))
+    };
+    let contains = |term: &str| {
+        let phrase = format!(" {term} ");
+        title.contains(&phrase) || summary.contains(&phrase)
+    };
+    // "spectrum" also covers MIRI, transmission and emission spectra.
+    for term in [
+        "spectrum",
+        "spectra",
+        "spectroscopy",
+        "nirspec",
+        "transit depth",
+        "ppm",
+        "light curve",
+        "wavelength",
+        "spectral plot",
+        "fingerprints of",
+        "graph",
+        "chart",
+        "diagram",
+        "infographic",
+        "schematic",
+        "histogram",
+        "plot of",
+        "data plot",
+        "constellation map",
+        "sky map",
+        "location of",
+        "ecliptic",
+        "in context",
+        "compass",
+        "scale bar",
+        "annotated",
+        "labelled",
+        "labeled",
+        "comparison",
+        "artist's impression",
+        "illustration",
+        "simulation",
+        "cleanroom",
+        "press conference",
+    ] {
+        if contains(term) {
+            return Reject(term);
+        }
+    }
+
+    let secondary = ["weic", "heic", "eso"].iter().any(|p| id.starts_with(p))
+        && matches!(id.as_bytes().last(), Some(b'b'..=b'z'));
+    if secondary
+        && ![
+            "image",
+            "view",
+            "mosaic",
+            "close up",
+            "field",
+            "nebula",
+            "galaxy",
+            "cluster",
+            "star",
+            "planet",
+            "observatory",
+        ]
+        .into_iter()
+        .any(contains)
+    {
+        return Reject("secondary image without photo cue");
+    }
+    Photo
+}
+
 /// Parse an observatory's RSS 2.0 XML feed into SSRF-verified [`SpaceFeedItem`] entries with
 /// derived 4K `large` and `wallpaper5` URLs and verbatim `CC-BY-4.0` credit lines.
 pub fn parse_observatory_feed(
@@ -626,6 +743,12 @@ pub fn parse_observatory_feed(
             continue;
         }
 
+        let clean_title = strip_html(&raw.title);
+        let summary = truncate_utf8(&strip_html(&raw.description), SUMMARY_BYTES);
+        if classify_space_image(&image_id, &clean_title, &summary) != SpaceImageClass::Photo {
+            continue;
+        }
+
         let prefix = observatory.cdn_prefix();
         let large_url = format!("https://{cdn_host}/{prefix}/large/{image_id}.jpg");
         let wallpaper5_url = format!("https://{cdn_host}/{prefix}/wallpaper5/{image_id}.jpg");
@@ -655,13 +778,11 @@ pub fn parse_observatory_feed(
                 )
             });
 
-        let clean_title = strip_html(&raw.title);
         let title = if clean_title.is_empty() {
             format!("{} {image_id}", observatory.display_name())
         } else {
             truncate_utf8(&clean_title, 180)
         };
-        let summary = truncate_utf8(&strip_html(&raw.description), 400);
         let credit = extract_verbatim_credit(observatory, &raw);
 
         out.push(SpaceFeedItem {
@@ -924,5 +1045,114 @@ impl SpaceFeedsClient {
             has_more,
             total: Some(total),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetcher::MemoryFetcher;
+    use SpaceImageClass::{Photo, Reject};
+
+    #[test]
+    fn rejects_reported_graphics_and_normalizes_punctuation() {
+        for title in [
+            "Aries / Pisces / Ecliptic constellation map",
+            "Fingerprints of Massive Stars (NIRSpec)",
+            "Hebe's Stars in Context",
+            "Transit depth [ppm] / Wavelength [micron]",
+            "Hebe’s Stars in Context",
+            "Artist’s impression of a planet",
+            "Artist\u{02bc}s impression of a planet",
+            "Light‑curve of a star",
+            "SCALE—BAR",
+            "MIRI spectrum",
+            "Transit depth",
+            "Annotated telescope view",
+            "Constellation map",
+            "NIRSpec",
+            "Fingerprints of stars",
+            "Wavelength [micron]",
+            "Planet [ppm]",
+        ] {
+            assert!(
+                matches!(classify_space_image("potw1", title, ""), Reject(_)),
+                "{title}"
+            );
+            assert!(
+                matches!(classify_space_image("weic1a", "Galaxy", title), Reject(_)),
+                "{title}"
+            );
+        }
+        for id in [
+            "ANN123",
+            "iaup99",
+            "heic-chart-a",
+            "poster1",
+            "logo12",
+            "opo123",
+        ] {
+            assert!(
+                matches!(classify_space_image(id, "Nebula", ""), Reject(_)),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_photos_and_requires_evidence_only_for_secondary_releases() {
+        for title in [
+            "Horsehead Nebula in the constellation Orion",
+            "Webb deep field",
+            "Infrared image of M51",
+            "Carina Nebula captured by Webb",
+            "Galaxy photographed with a spectrograph",
+            "Close‑up of M51",
+        ] {
+            assert_eq!(classify_space_image("weic23b", title, ""), Photo, "{title}");
+        }
+        for id in [
+            "potw22c", "potm99z", "weic12a", "heic99a", "eso10a", "eso1234",
+        ] {
+            assert_eq!(classify_space_image(id, "M51", ""), Photo);
+        }
+        for id in ["WEIC12B", "heic12c", "eso123z"] {
+            assert!(matches!(
+                classify_space_image(id, "M51", "Starlight"),
+                Reject(_)
+            ));
+            assert_eq!(classify_space_image(id, "M51", "A telescope view"), Photo);
+            assert!(matches!(
+                classify_space_image(id, "M51", "Galaxy with compass"),
+                Reject(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn rss_filters_before_cache_deduplication_and_title_truncation() {
+        let xml = format!(
+            r#"<rss><channel>
+            <item><title>{} diagram</title><link>https://esawebb.org/images/weic1a/</link></item>
+            <item><title>Galaxy</title><link>https://esawebb.org/images/weic1a/</link></item>
+            <item><title>Star</title><link>https://esawebb.org/images/weic1b/</link>
+                <description><![CDATA[<p>Finder chart</p>]]></description></item>
+            </channel></rss>"#,
+            "M51 ".repeat(50)
+        );
+        let mut f = MemoryFetcher::default();
+        let obs = SpaceObservatory::EsaWebb;
+        f.insert(obs.feed_url(), 200, xml.into_bytes());
+        let mut client = SpaceFeedsClient::new();
+        for _ in 0..2 {
+            let rows = client.fetch_observatory(&mut f, obs).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title, "Galaxy");
+            assert_eq!(
+                rows[0].to_byok_item(SpaceImageVariant::Large).rating,
+                ContentRating::Sfw
+            );
+        }
+        assert_eq!(f.requests.len(), 1);
     }
 }
