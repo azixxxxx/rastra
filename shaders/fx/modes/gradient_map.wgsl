@@ -20,16 +20,17 @@ fn gm_eval_5stop(
     s4: vec3<f32>
 ) -> vec3<f32> {
     let t = clamp(t_in, 0.0, 1.0) * 4.0;
+    var out = vec3<f32>(0.0);
     if (t < 1.0) {
-        return fx_mix_oklab(s0, s1, t);
+        out = fx_mix_oklab(s0, s1, t);
+    } else if (t < 2.0) {
+        out = fx_mix_oklab(s1, s2, t - 1.0);
+    } else if (t < 3.0) {
+        out = fx_mix_oklab(s2, s3, t - 2.0);
+    } else {
+        out = fx_mix_oklab(s3, s4, t - 3.0);
     }
-    if (t < 2.0) {
-        return fx_mix_oklab(s1, s2, t - 1.0);
-    }
-    if (t < 3.0) {
-        return fx_mix_oklab(s2, s3, t - 2.0);
-    }
-    return fx_mix_oklab(s3, s4, t - 3.0);
+    return out;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {

@@ -251,19 +251,21 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
         BpErr err = bp_win_ipc_err(GetLastError());
         free(path); bp_win_ipc_stop(server); return err;
     }
-    char def_pipe[260] = {0};
-    bool is_default = (bp_win_default_pipe_path(def_pipe, sizeof(def_pipe)) == BP_OK
-        && _stricmp(daemon->pipe_path, def_pipe) == 0);
-    wchar_t mutex_name[80];
-    if (is_default) {
-        swprintf(mutex_name, 80, L"%ls", BP_WIN_MUTEX_NAME);
-    } else {
-        uint64_t h = 14695981039346656037ULL;
-        for (const char *p = daemon->pipe_path; *p; p++) {
-            uint8_t c = (uint8_t)(*p >= 'A' && *p <= 'Z' ? (*p + 32) : *p);
-            h ^= c; h *= 1099511628211ULL;
-        }
-        swprintf(mutex_name, 80, L"%ls_%016llx", BP_WIN_MUTEX_NAME, (unsigned long long)h);
+    if (wcsncmp(path, L"\\\\.\\pipe\\", 9u) != 0 || path[9] == L'\0') {
+        LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG;
+    }
+    wchar_t *def_path = bp_win_pipe_wide(NULL);
+    if (!def_path) {
+        LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INTERNAL;
+    }
+    bool is_default = (CompareStringOrdinal(path, -1, def_path, -1, TRUE) == CSTR_EQUAL);
+    free(def_path);
+    wchar_t mutex_name[256] = {0};
+    int mn = is_default
+        ? swprintf(mutex_name, 256, L"%ls", BP_WIN_MUTEX_NAME)
+        : swprintf(mutex_name, 256, L"%ls_%ls", BP_WIN_MUTEX_NAME, path + 9);
+    if (mn <= 0 || mn >= 256) {
+        LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG;
     }
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
     SetLastError(ERROR_SUCCESS);

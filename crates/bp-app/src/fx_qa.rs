@@ -63,20 +63,70 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_call_positions(src: &str, ident: &str) -> Vec<usize> {
+/// Returns byte indices immediately following the opening `(` of every `ident(...)` call,
+/// tolerating arbitrary ASCII whitespace between the identifier and `(`.
+fn find_call_arg_starts(src: &str, ident: &str) -> Vec<usize> {
     let bytes = src.as_bytes();
-    let needle = format!("{ident}(");
     let mut out = Vec::new();
     let mut start = 0usize;
-    while let Some(rel) = src[start..].find(&needle) {
+    while let Some(rel) = src[start..].find(ident) {
         let pos = start + rel;
+        let end = pos + ident.len();
         let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
-        if prev_ok {
-            out.push(pos);
+        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            let mut j = end;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                out.push(j + 1);
+            }
         }
-        start = pos + needle.len();
+        start = end;
     }
     out
+}
+
+fn lint_wgsl_hazard_calls(clean: &str) -> Result<(), String> {
+    // Forbid raw `pow(` (allow `fx_pow_safe(` or `pow(max(`).
+    for arg_start in find_call_arg_starts(clean, "pow") {
+        let after = clean[arg_start..].trim_start();
+        if !after.starts_with("max(") {
+            return Err(
+                "HLSL fxc hazard: raw `pow(...)` forbidden; use `fx_pow_safe(x, e)`".into(),
+            );
+        }
+    }
+    // Forbid `sin(dot(` hash pattern (causes diagonal banding at 4K).
+    let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("sin(dot(") {
+        return Err(
+            "4K precision hazard: `sin(dot(...))` hash forbidden; use `fx_hash21`/`fx_hash22`"
+                .into(),
+        );
+    }
+    // Forbid `textureSample(` (causes HLSL X3511/X4014 in loops/branches).
+    if !find_call_arg_starts(clean, "textureSample").is_empty() {
+        return Err(
+            "HLSL fxc hazard: `textureSample(...)` forbidden; use `textureSampleLevel(..., 0.0)` or `fx_sample`"
+                .into(),
+        );
+    }
+    // Forbid constant-inverted `smoothstep(edge0, edge1, x)` with literal `edge0 >= edge1`.
+    for arg_start in find_call_arg_starts(clean, "smoothstep") {
+        let rest = &clean[arg_start..];
+        let mut parts = rest.split(',');
+        if let (Some(a_raw), Some(b_raw)) = (parts.next(), parts.next())
+            && let (Ok(a), Ok(b)) = (a_raw.trim().parse::<f32>(), b_raw.trim().parse::<f32>())
+            && a >= b
+        {
+            return Err(format!(
+                "HLSL/Metal UB: inverted `smoothstep({a}, {b}, ...)` forbidden; use `fx_sstep`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Static HLSL `fxc` / cross-backend hazard checker for per-effect WGSL modules.
@@ -98,44 +148,7 @@ pub fn lint_fx_wgsl_hazards(mode_wgsl: &str) -> Result<(), String> {
             ));
         }
     }
-    // Forbid raw `pow(` (allow `fx_pow_safe(` or `pow(max(`).
-    for pos in find_call_positions(&clean, "pow") {
-        let after = clean[pos + 4..].trim_start();
-        if !after.starts_with("max(") {
-            return Err(
-                "HLSL fxc hazard: raw `pow(...)` forbidden; use `fx_pow_safe(x, e)`".into(),
-            );
-        }
-    }
-    // Forbid `sin(dot(` hash pattern (causes diagonal banding at 4K).
-    let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("sin(dot(") {
-        return Err(
-            "4K precision hazard: `sin(dot(...))` hash forbidden; use `fx_hash21`/`fx_hash22`"
-                .into(),
-        );
-    }
-    // Forbid `textureSample(` (causes HLSL X3511/X4014 in loops/branches).
-    if !find_call_positions(&clean, "textureSample").is_empty() {
-        return Err(
-            "HLSL fxc hazard: `textureSample(...)` forbidden; use `textureSampleLevel(..., 0.0)` or `fx_sample`"
-                .into(),
-        );
-    }
-    // Forbid constant-inverted `smoothstep(edge0, edge1, x)` with literal `edge0 >= edge1`.
-    for pos in find_call_positions(&clean, "smoothstep") {
-        let rest = &clean[pos + 11..];
-        let mut parts = rest.split(',');
-        if let (Some(a_raw), Some(b_raw)) = (parts.next(), parts.next())
-            && let (Ok(a), Ok(b)) = (a_raw.trim().parse::<f32>(), b_raw.trim().parse::<f32>())
-            && a >= b
-        {
-            return Err(format!(
-                "HLSL/Metal UB: inverted `smoothstep({a}, {b}, ...)` forbidden; use `fx_sstep`"
-            ));
-        }
-    }
-    Ok(())
+    lint_wgsl_hazard_calls(&clean)
 }
 
 #[cfg(target_os = "macos")]
@@ -588,14 +601,23 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         let raw_pow = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(pow(ctx.luma, 2.0)); }";
         assert!(lint_fx_wgsl_hazards(raw_pow).is_err());
 
+        let spaced_pow = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(pow (ctx.luma, 2.0)); }";
+        assert!(lint_fx_wgsl_hazards(spaced_pow).is_err());
+
         let sin_hash = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(fract(sin(dot(ctx.uv, vec2<f32>(12.9, 78.2))) * 43758.5)); }";
         assert!(lint_fx_wgsl_hazards(sin_hash).is_err());
 
         let bad_sample = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return textureSample(source_tex, source_samp, ctx.uv).rgb; }";
         assert!(lint_fx_wgsl_hazards(bad_sample).is_err());
 
+        let spaced_sample = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return textureSample (source_tex, source_samp, ctx.uv).rgb; }";
+        assert!(lint_fx_wgsl_hazards(spaced_sample).is_err());
+
         let inv_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep(0.8, 0.2, ctx.luma)); }";
         assert!(lint_fx_wgsl_hazards(inv_ss).is_err());
+
+        let spaced_inv_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep (0.8, 0.2, ctx.luma)); }";
+        assert!(lint_fx_wgsl_hazards(spaced_inv_ss).is_err());
 
         let missing_fn = "fn helper() -> f32 { return 1.0; }";
         assert!(lint_fx_wgsl_hazards(missing_fn).is_err());
@@ -603,6 +625,10 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     #[test]
     fn all_69_shipped_modular_fx_pass_fxc_hazard_linter() {
+        lint_wgsl_hazard_calls(&strip_line_comments(fx_std_wgsl()))
+            .expect("fx_std.wgsl must pass FXC hazard linter");
+        lint_wgsl_hazard_calls(&strip_line_comments(fx_post_wgsl()))
+            .expect("fx_post.wgsl must pass FXC hazard linter");
         assert_eq!(FxMode::MODULAR_MODES.len(), 69);
         for mode in FxMode::MODULAR_MODES {
             let body = fx_mode_wgsl(mode.slug())
