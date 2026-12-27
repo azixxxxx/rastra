@@ -28,7 +28,7 @@ use crate::commands::{AppEnv, install_depth_model_verified};
 use crate::gui::apply_worker::{
     download_extra_source_master, download_wallhaven_master, resolve_verified_catalog_entry,
 };
-use crate::gui::studio_preview::decode_studio_image;
+use crate::gui::studio_preview::{decode_studio_image, extract_video_poster_frame};
 
 const RESOLVER_DROP_GRACE: Duration = Duration::from_millis(500);
 const FAILED_BACKOFF_BASE_SECS: u64 = 8;
@@ -78,11 +78,14 @@ fn rgba_sample_fingerprint(rgba: &[u8], width: u32, height: u32) -> u64 {
     h
 }
 
-/// Remote or cached source description handed to [`MasterResolver`] for Studio 4K upgrade.
+/// Local, video, cached, or remote source description handed to [`MasterResolver`] for
+/// off-thread Studio 4K decode / poster extraction (`D04-P1-8`).
 #[derive(Clone)]
 pub(crate) enum MasterSource {
-    #[cfg(test)]
     LocalFile(PathBuf),
+    VideoPoster {
+        video_path: PathBuf,
+    },
     CatalogV1(Entry),
     CatalogV2 {
         bucket_root: PathBuf,
@@ -162,7 +165,6 @@ struct MasterShared {
 
 struct DepthShared {
     pending_depth: Option<DepthJob>,
-    pending_install: Option<PathBuf>,
     shutdown: bool,
 }
 
@@ -177,10 +179,13 @@ impl Drop for DoneGuard {
     }
 }
 
-/// Dual-lane background worker:
-/// 1. `rastra-master-resolver` — resolves & decodes 4K Studio masters (drops stale jobs on card switch).
-/// 2. `rastra-depth-worker` — computes cached `512x288` R8 depth maps (`< 25 ms`) and handles
-///    on-demand `Depth-Anything-V2-Small` downloads without blocking Studio master loading.
+/// Triple-lane background worker:
+/// 1. `rastra-master-resolver` — resolves & decodes local/remote 4K Studio masters and video
+///    posters off the UI thread (`D04-P1-8`), dropping stale jobs on card switch.
+/// 2. `rastra-depth-worker` — computes cached `512x288` R8 depth maps (`< 25 ms`) with zero
+///    head-of-line blocking from model downloads (`D04-P2-10`).
+/// 3. `rastra-depth-installer` — dedicated on-demand thread for 180s `Depth-Anything-V2-Small`
+///    downloads & SHA-256 verification (`D04-P2-10`), with liveness & panic recovery (`D04-P2-4`).
 pub(crate) struct MasterResolver {
     master_gen: Arc<AtomicU64>,
     master_shared: Arc<(Mutex<MasterShared>, Condvar)>,
@@ -194,10 +199,15 @@ pub(crate) struct MasterResolver {
     depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
     depth_done: Arc<(Mutex<bool>, Condvar)>,
     depth_rx: Receiver<DepthOutcome>,
-    install_rx: Receiver<ModelInstallOutcome>,
     depth_handle: Option<JoinHandle<()>>,
     active_depth_asset: Option<(AssetId, u64)>,
     failed_depth: HashMap<AssetId, (Instant, u8)>,
+
+    install_tx: Sender<(u64, ModelInstallOutcome)>,
+    install_rx: Receiver<(u64, ModelInstallOutcome)>,
+    install_gen: u64,
+    install_done: Arc<(Mutex<bool>, Condvar)>,
+    install_handle: Option<JoinHandle<()>>,
     install_in_flight: bool,
 }
 
@@ -237,14 +247,14 @@ impl MasterResolver {
         let depth_shared = Arc::new((
             Mutex::new(DepthShared {
                 pending_depth: None,
-                pending_install: None,
                 shutdown: false,
             }),
             Condvar::new(),
         ));
         let depth_done = Arc::new((Mutex::new(false), Condvar::new()));
         let (depth_tx, depth_rx) = mpsc::channel::<DepthOutcome>();
-        let (install_tx, install_rx) = mpsc::channel::<ModelInstallOutcome>();
+        let (install_tx, install_rx) = mpsc::channel::<(u64, ModelInstallOutcome)>();
+        let install_done = Arc::new((Mutex::new(true), Condvar::new()));
 
         let d_gen_bg = Arc::clone(&depth_gen);
         let d_sh_bg = Arc::clone(&depth_shared);
@@ -253,7 +263,7 @@ impl MasterResolver {
             .name("rastra-depth-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(d_done_bg);
-                depth_worker_loop(d_gen_bg, d_sh_bg, depth_tx, install_tx);
+                depth_worker_loop(d_gen_bg, d_sh_bg, depth_tx);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -277,10 +287,14 @@ impl MasterResolver {
             depth_shared,
             depth_done,
             depth_rx,
-            install_rx,
             depth_handle,
             active_depth_asset: None,
             failed_depth: HashMap::new(),
+            install_tx,
+            install_rx,
+            install_gen: 0,
+            install_done,
+            install_handle: None,
             install_in_flight: false,
         }
     }
@@ -354,8 +368,21 @@ impl MasterResolver {
             } else {
                 self.failed_master.remove(&out.asset_id);
             }
+            return latest;
         }
-        latest
+        // D04-P2-4: worker liveness recovery so UI never wedges on "LOADING HD...".
+        if let Some(aid) = self.active_master_asset
+            && self.master_handle.as_ref().is_none_or(|h| h.is_finished())
+        {
+            self.active_master_asset = None;
+            record_failure(&mut self.failed_master, aid);
+            return Some(MasterOutcome {
+                generation: cur,
+                asset_id: aid,
+                result: Err("master resolver worker exited unexpectedly".to_string()),
+            });
+        }
+        None
     }
 
     /// Cancel any in-flight depth job (e.g., on 4K master upgrade, selection change, or Depth AI OFF).
@@ -432,35 +459,128 @@ impl MasterResolver {
             } else {
                 self.failed_depth.remove(&out.asset_id);
             }
+            return latest;
         }
-        latest
+        // D04-P2-4: worker liveness recovery if the depth thread exited unexpectedly.
+        if let Some((aid, _)) = self.active_depth_asset
+            && self.depth_handle.as_ref().is_none_or(|h| h.is_finished())
+        {
+            self.active_depth_asset = None;
+            record_failure(&mut self.failed_depth, aid);
+            return Some(DepthOutcome {
+                generation: cur,
+                asset_id: aid,
+                result: Err("depth worker exited unexpectedly".to_string()),
+            });
+        }
+        None
     }
 
-    /// Start background download & SHA-256 verification of `Depth-Anything-V2-Small`.
+    /// Start background download & SHA-256 verification of `Depth-Anything-V2-Small` on a
+    /// dedicated installer thread completely separate from `rastra-depth-worker` (`D04-P2-10`).
     pub(crate) fn schedule_model_install(&mut self, cache_root: PathBuf) -> bool {
-        if self.install_in_flight {
+        self.spawn_model_install_task(move || {
+            let host = LiveHost;
+            match install_depth_model_verified(&cache_root, &host) {
+                Ok(DepthModelStatus::Ready { .. }) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Ready,
+                    status_msg: "DEPTH AI MODEL READY".to_string(),
+                },
+                Ok(_) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Error,
+                    status_msg: "DEPTH AI ERR: UNEXPECTED STATUS".to_string(),
+                },
+                Err(e) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Error,
+                    status_msg: format!("DEPTH AI ERR: {e}"),
+                },
+            }
+        })
+    }
+
+    fn spawn_model_install_task<F>(&mut self, task: F) -> bool
+    where
+        F: FnOnce() -> ModelInstallOutcome + Send + 'static,
+    {
+        if self.install_in_flight
+            && self.install_handle.as_ref().is_some_and(|h| !h.is_finished())
+        {
             return false;
         }
-        if let Ok(mut st) = self.depth_shared.0.lock() {
-            st.pending_install = Some(cache_root);
-            self.install_in_flight = true;
-            self.depth_shared.1.notify_all();
-            true
-        } else {
-            false
+        if let Some(prev) = self.install_handle.take()
+            && prev.is_finished()
+        {
+            let _ = prev.join();
+        }
+        while self.install_rx.try_recv().is_ok() {}
+        let next_gen = self.install_gen.wrapping_add(1).max(1);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let tx = self.install_tx.clone();
+        match thread::Builder::new()
+            .name("rastra-depth-installer".to_string())
+            .spawn(move || {
+                let _guard = DoneGuard(done_bg);
+                let outcome =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                        Ok(out) => out,
+                        Err(_) => ModelInstallOutcome {
+                            ui_state: DepthModelUiState::Error,
+                            status_msg: "DEPTH AI ERR: INSTALLER PANICKED".to_string(),
+                        },
+                    };
+                if let Err(e) = tx.send((next_gen, outcome)) {
+                    eprintln!("rastra: depth install channel closed: {e}");
+                }
+            }) {
+            Ok(h) => {
+                self.install_gen = next_gen;
+                self.install_done = done;
+                self.install_handle = Some(h);
+                self.install_in_flight = true;
+                true
+            }
+            Err(e) => {
+                eprintln!("rastra: failed to spawn depth installer thread: {e}");
+                false
+            }
         }
     }
 
     /// Non-blocking drain of completed `Depth-Anything-V2-Small` installation.
     pub(crate) fn poll_model_install(&mut self) -> Option<ModelInstallOutcome> {
+        let cur_gen = self.install_gen;
         let mut latest = None;
-        while let Ok(out) = self.install_rx.try_recv() {
-            latest = Some(out);
+        while let Ok((g, out)) = self.install_rx.try_recv() {
+            if g == cur_gen {
+                latest = Some(out);
+            }
         }
         if latest.is_some() {
             self.install_in_flight = false;
+            if let Some(h) = self.install_handle.take() {
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    self.install_handle = Some(h);
+                }
+            }
+            return latest;
         }
-        latest
+        // D04-P2-4: liveness recovery if installer thread exited without sending an outcome.
+        if self.install_in_flight
+            && self.install_handle.as_ref().is_none_or(|h| h.is_finished())
+        {
+            self.install_in_flight = false;
+            if let Some(h) = self.install_handle.take() {
+                let _ = h.join();
+            }
+            return Some(ModelInstallOutcome {
+                ui_state: DepthModelUiState::Error,
+                status_msg: "DEPTH AI ERR: INSTALLER EXITED".to_string(),
+            });
+        }
+        None
     }
 }
 
@@ -508,13 +628,14 @@ impl Drop for MasterResolver {
         if let Ok(mut st) = self.depth_shared.0.lock() {
             st.shutdown = true;
             st.pending_depth = None;
-            st.pending_install = None;
             self.depth_shared.1.notify_all();
         }
         let mh = self.master_handle.take();
         let dh = self.depth_handle.take();
+        let ih = self.install_handle.take();
         wait_and_join(&self.master_done, mh, "master resolver");
         wait_and_join(&self.depth_done, dh, "depth worker");
+        wait_and_join(&self.install_done, ih, "depth installer");
     }
 }
 
@@ -529,8 +650,14 @@ fn resolve_master_job(
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
 ) -> Result<DecodedMaster, String> {
     let path_str = match &job.source {
-        #[cfg(test)]
         MasterSource::LocalFile(p) => p.to_string_lossy().into_owned(),
+        MasterSource::VideoPoster { video_path } => {
+            let cache_root = PathBuf::from(job.env.catalog_cache_dir());
+            let poster = extract_video_poster_frame(video_path, &cache_root).ok_or_else(|| {
+                format!("failed to extract video poster {}", video_path.display())
+            })?;
+            poster.to_string_lossy().into_owned()
+        }
         MasterSource::CatalogV1(entry) => resolve_verified_catalog_entry(entry, host, &job.env)?,
         MasterSource::CatalogV2 {
             bucket_root,
@@ -630,7 +757,12 @@ fn master_worker_loop(
         if is_stale(&gen_atom, job.generation) {
             continue;
         }
-        let res = resolve_master_job(&job, &gen_atom, &host, &mut shard_cache);
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolve_master_job(&job, &gen_atom, &host, &mut shard_cache)
+        })) {
+            Ok(r) => r,
+            Err(_) => Err("master resolver job panicked".to_string()),
+        };
         if !is_stale(&gen_atom, job.generation)
             && let Err(e) = tx.send(MasterOutcome {
                 generation: job.generation,
@@ -647,16 +779,14 @@ fn depth_worker_loop(
     gen_atom: Arc<AtomicU64>,
     shared: Arc<(Mutex<DepthShared>, Condvar)>,
     depth_tx: Sender<DepthOutcome>,
-    install_tx: Sender<ModelInstallOutcome>,
 ) {
-    let host = LiveHost;
     loop {
-        let (depth_job, install_root) = {
+        let depth_job = {
             let (lock, cv) = &*shared;
             let Ok(mut st) = lock.lock() else {
                 return;
             };
-            while st.pending_depth.is_none() && st.pending_install.is_none() && !st.shutdown {
+            while st.pending_depth.is_none() && !st.shutdown {
                 let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
                     return;
                 };
@@ -665,20 +795,25 @@ fn depth_worker_loop(
             if st.shutdown {
                 return;
             }
-            (st.pending_depth.take(), st.pending_install.take())
+            st.pending_depth.take()
         };
 
         if let Some(job) = depth_job
             && !is_stale(&gen_atom, job.generation)
         {
-            let res = load_or_generate_depth_r8(
-                &job.cache_dir,
-                &job.cache_key,
-                &job.rgba,
-                job.width,
-                job.height,
-            )
-            .map(|(r8, _path, _hit)| (r8, DEPTH_MAP_W, DEPTH_MAP_H));
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load_or_generate_depth_r8(
+                    &job.cache_dir,
+                    &job.cache_key,
+                    &job.rgba,
+                    job.width,
+                    job.height,
+                )
+                .map(|(r8, _path, _hit)| (r8, DEPTH_MAP_W, DEPTH_MAP_H))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("depth worker job panicked".to_string()),
+            };
             if !is_stale(&gen_atom, job.generation)
                 && let Err(e) = depth_tx.send(DepthOutcome {
                     generation: job.generation,
@@ -687,26 +822,6 @@ fn depth_worker_loop(
                 })
             {
                 eprintln!("rastra: depth worker channel closed: {e}");
-            }
-        }
-
-        if let Some(cache_root) = install_root {
-            let outcome = match install_depth_model_verified(&cache_root, &host) {
-                Ok(DepthModelStatus::Ready { .. }) => ModelInstallOutcome {
-                    ui_state: DepthModelUiState::Ready,
-                    status_msg: "DEPTH AI MODEL READY".to_string(),
-                },
-                Ok(_) => ModelInstallOutcome {
-                    ui_state: DepthModelUiState::Error,
-                    status_msg: "DEPTH AI ERR: UNEXPECTED STATUS".to_string(),
-                },
-                Err(e) => ModelInstallOutcome {
-                    ui_state: DepthModelUiState::Error,
-                    status_msg: format!("DEPTH AI ERR: {e}"),
-                },
-            };
-            if let Err(e) = install_tx.send(outcome) {
-                eprintln!("rastra: depth install channel closed: {e}");
             }
         }
     }
@@ -855,5 +970,92 @@ mod tests {
         assert!(resolver.schedule_depth(99, dir.clone(), "ok-asset".to_string(), rgba, 32, 18));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_install_runs_on_dedicated_lane_without_blocking_depth_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_depth_no_hol_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut resolver = MasterResolver::spawn();
+        // Launch a slow 600 ms model download on the dedicated installer lane.
+        assert!(resolver.spawn_model_install_task(|| {
+            thread::sleep(Duration::from_millis(600));
+            ModelInstallOutcome {
+                ui_state: DepthModelUiState::Ready,
+                status_msg: "DEPTH AI MODEL READY".to_string(),
+            }
+        }));
+        // Duplicate install while in-flight must be rejected.
+        assert!(!resolver.spawn_model_install_task(|| ModelInstallOutcome {
+            ui_state: DepthModelUiState::Error,
+            status_msg: "DUPLICATE".to_string(),
+        }));
+
+        // Immediately schedule a fast depth job; it MUST complete long before the 600 ms install.
+        let t0 = Instant::now();
+        let rgba = vec![96u8; 32 * 18 * 4];
+        assert!(resolver.schedule_depth(77, dir.clone(), "hol-test".to_string(), rgba, 32, 18));
+        let depth_deadline = Instant::now() + Duration::from_secs(3);
+        let mut depth_out = None;
+        while Instant::now() < depth_deadline {
+            if let Some(out) = resolver.poll_depth() {
+                depth_out = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let depth_elapsed = t0.elapsed();
+        assert!(depth_out.expect("depth completed").result.is_ok());
+        assert!(
+            depth_elapsed < Duration::from_millis(450),
+            "depth job was HOL-blocked by model install (took {depth_elapsed:?})"
+        );
+        assert!(
+            resolver.install_in_flight,
+            "model install should still be running on its own lane"
+        );
+
+        // Wait for the dedicated model installer to complete.
+        let install_deadline = Instant::now() + Duration::from_secs(3);
+        let mut install_out = None;
+        while Instant::now() < install_deadline {
+            if let Some(out) = resolver.poll_model_install() {
+                install_out = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            install_out.expect("install outcome").ui_state,
+            DepthModelUiState::Ready
+        );
+        assert!(!resolver.install_in_flight);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_install_panic_recovers_cleanly_without_wedging() {
+        let mut resolver = MasterResolver::spawn();
+        assert!(resolver.spawn_model_install_task(|| -> ModelInstallOutcome {
+            panic!("simulated installer panic");
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut outcome = None;
+        while Instant::now() < deadline {
+            if let Some(out) = resolver.poll_model_install() {
+                outcome = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let out = outcome.expect("panic must surface an Error outcome");
+        assert_eq!(out.ui_state, DepthModelUiState::Error);
+        assert!(!resolver.install_in_flight);
     }
 }

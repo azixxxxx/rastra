@@ -1372,6 +1372,97 @@ fn load_and_prune_gui_config(env: &AppEnv) -> WallpaperConfig {
     cfg
 }
 
+/// Trailing debounce window for coalescing rapid GUI preference changes into a single
+/// `config.json` `fsync` (`D03-P1-18`).
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Coalesces rapid GUI setting changes (theme, fit, FPS, render scale, monitor, pause toggles)
+/// into a single trailing `fsync` while flushing immediately on `APPLY`, API-key commit, and
+/// window close/exit (`D03-P1-18`).
+#[derive(Default)]
+struct DebouncedConfigSaver {
+    dirty_since: Option<Instant>,
+}
+
+impl DebouncedConfigSaver {
+    fn mark_dirty(&mut self, now: Instant) {
+        self.dirty_since = Some(now);
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    fn should_flush(&self, now: Instant) -> bool {
+        self.dirty_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= CONFIG_SAVE_DEBOUNCE)
+    }
+
+    fn flush_if_due(
+        &mut self,
+        now: Instant,
+        state: &GuiState,
+        base_fx: &PersistedFxConfig,
+        fx_touched: bool,
+        wh_key_origin: WallhavenKeyOrigin,
+        env: &AppEnv,
+    ) -> bool {
+        if !self.should_flush(now) {
+            return false;
+        }
+        self.flush_now(state, base_fx, fx_touched, None, wh_key_origin, env);
+        true
+    }
+
+    fn flush_if_dirty(
+        &mut self,
+        state: &GuiState,
+        base_fx: &PersistedFxConfig,
+        fx_touched: bool,
+        wh_key_origin: WallhavenKeyOrigin,
+        env: &AppEnv,
+    ) -> bool {
+        if !self.is_dirty() {
+            return false;
+        }
+        self.flush_now(state, base_fx, fx_touched, None, wh_key_origin, env);
+        true
+    }
+
+    fn flush_now(
+        &mut self,
+        state: &GuiState,
+        base_fx: &PersistedFxConfig,
+        fx_touched: bool,
+        target: Option<&str>,
+        wh_key_origin: WallhavenKeyOrigin,
+        env: &AppEnv,
+    ) {
+        self.dirty_since = None;
+        persist_gui_config(state, base_fx, fx_touched, target, wh_key_origin, env);
+    }
+}
+
+fn should_apply_depth_outcome(state: &GuiState, asset_id: AssetId) -> bool {
+    state.depth_ai_enabled && state.effective_selected_id() == Some(asset_id)
+}
+
+fn handle_toggle_depth_ai(
+    state: &mut GuiState,
+    master_resolver: &mut MasterResolver,
+    preview_engine: &mut StudioPreviewEngine,
+    pres: &mut Presenter,
+) {
+    state.toggle_depth_ai();
+    if !state.depth_ai_enabled {
+        master_resolver.cancel_depth();
+        if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+            eprintln!("rastra: clear depth texture failed (code {rc})");
+        }
+        preview_engine.set_uploaded_depth(None);
+    }
+}
+
 fn persist_gui_config(
     state: &GuiState,
     base_fx: &PersistedFxConfig,
@@ -1602,15 +1693,104 @@ fn append_wallhaven_items(
     added
 }
 
+/// Clear stale previous-query items belonging to extra sources (`source_filter == None` clears
+/// all 4 extra sources; `Some(kind)` clears only that source) while preserving shaders, curated
+/// catalog entries, local files, and Wallhaven cards (`D03-P1-19`).
+fn clear_extra_source_items(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    source_filter: Option<ExtraSourceKind>,
+) -> usize {
+    let prefix = source_filter.map(|k| format!("{}:", k.id()));
+    let old_ids: Vec<AssetId> = state
+        .items
+        .iter()
+        .filter(|it| {
+            sources_by_id
+                .get(&it.id)
+                .and_then(|s| s.extra_source_item.as_ref())
+                .is_some_and(|(key, _)| {
+                    prefix
+                        .as_deref()
+                        .is_none_or(|p| key.starts_with(p))
+                })
+        })
+        .map(|it| it.id)
+        .collect();
+    if old_ids.is_empty() {
+        return 0;
+    }
+    let removed = old_ids.len();
+    let old_set: HashSet<AssetId> = old_ids.iter().copied().collect();
+    for old_id in old_ids {
+        sources_by_id.remove(&old_id);
+    }
+    state.items.retain(|it| !old_set.contains(&it.id));
+    *item_idx_by_id = rebuild_item_index_map(&state.items);
+    if state.selected_idx >= state.items.len() {
+        state.selected_idx = 0;
+        state.selected_asset_id = state.items.first().map(|it| it.id);
+    } else if state
+        .selected_asset_id
+        .is_some_and(|id| !item_idx_by_id.contains_key(&id))
+    {
+        state.selected_asset_id = state.items.get(state.selected_idx).map(|it| it.id);
+    }
+    state.mark_library_dirty();
+    state.sync_layout();
+    removed
+}
+
 /// Merge normalized items from any of the 4 v2.1 extra sources (`PolyHaven`, `SpaceFeeds`,
-/// `Konachan`, `AlphaCoders`) with ID deduplication and mandatory license/attribution tags.
+/// `Konachan`, `AlphaCoders`) with ID deduplication, stale page-1 pruning (`D03-P1-19`), and
+/// mandatory license/attribution tags.
 fn merge_extra_source_items(
     state: &mut GuiState,
     sources_by_id: &mut HashMap<AssetId, LibrarySource>,
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     update: ExtraSourceUpdate,
 ) -> usize {
+    let source_prefix = format!("{}:", update.source.id());
+    let mut removed_any = false;
+    if update.page <= 1 {
+        let incoming_keys: HashSet<String> = update
+            .items
+            .iter()
+            .map(|item| format!("{source_prefix}{}", item.id))
+            .collect();
+        let stale_ids: Vec<AssetId> = state
+            .items
+            .iter()
+            .filter(|it| {
+                sources_by_id
+                    .get(&it.id)
+                    .and_then(|s| s.extra_source_item.as_ref())
+                    .is_some_and(|(key, _)| {
+                        key.starts_with(&source_prefix) && !incoming_keys.contains(key)
+                    })
+            })
+            .map(|it| it.id)
+            .collect();
+        if !stale_ids.is_empty() {
+            let stale_set: HashSet<AssetId> = stale_ids.iter().copied().collect();
+            for sid in stale_ids {
+                sources_by_id.remove(&sid);
+            }
+            state.items.retain(|it| !stale_set.contains(&it.id));
+            removed_any = true;
+        }
+    }
     if update.items.is_empty() {
+        if removed_any {
+            *item_idx_by_id = rebuild_item_index_map(&state.items);
+            if state.selected_idx >= state.items.len() {
+                state.selected_idx = 0;
+                state.selected_asset_id = state.items.first().map(|it| it.id);
+            }
+            state.mark_library_dirty();
+            state.sync_layout();
+        }
         return 0;
     }
     let mut existing_extra_ids: HashSet<String> = sources_by_id
@@ -1630,7 +1810,7 @@ fn merge_extra_source_items(
     let mut added = 0usize;
 
     for item in update.items {
-        let stable_key = format!("{}:{}", update.source.id(), item.id);
+        let stable_key = format!("{source_prefix}{}", item.id);
         if !existing_extra_ids.insert(stable_key.clone()) {
             continue;
         }
@@ -1685,8 +1865,12 @@ fn merge_extra_source_items(
         );
         added += 1;
     }
-    if added > 0 {
+    if added > 0 || removed_any {
         *item_idx_by_id = rebuild_item_index_map(&state.items);
+        if state.selected_idx >= state.items.len() {
+            state.selected_idx = 0;
+            state.selected_asset_id = state.items.first().map(|it| it.id);
+        }
         state.mark_library_dirty();
         state.sync_layout();
     }
@@ -2065,14 +2249,18 @@ pub fn run_gui(
     let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier, has_real_monitors) =
         build_gui_state_and_sources(ga, &cfg, host, env);
     let cache_root = PathBuf::from(env.catalog_cache_dir());
+    // D04-P2-1 / D04-P2-3: sweep stale `.downloading` markers on startup and use stat-based
+    // `model_status_fast` so GUI cold start never hashes 50 MiB ONNX weights on the UI thread.
+    let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
     state.depth_model_state =
-        core_depth_status_to_ui(&bp_core::depth_engine::model_status(&cache_root));
+        core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
     let mut item_idx_by_id = rebuild_item_index_map(&state.items);
     let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
     let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
     let mut fx_touched = false;
 
     if let Some(out_png) = &ga.headless_out {
+        preview_engine.set_sync_local_decode(true);
         let w_pt = ga.width.max(640);
         let h_pt = ga.height.max(420);
         let scale = ga.scale.clamp(1.0, 3.0);
@@ -2265,6 +2453,7 @@ pub fn run_gui(
     extra_worker.schedule_all_enabled(&last_extra_query, 1);
 
     let mut detents = DetentTracker::default();
+    let mut config_saver = DebouncedConfigSaver::default();
     let mut events = [BpUiEvent::default(); 64];
     let mut last_hits: Vec<HitRegion> = Vec::new();
     let mut last_window = VisibleWindow::default();
@@ -2402,7 +2591,7 @@ pub fn run_gui(
                                     .has_wallhaven_api_key()
                                     .then(|| state.wh_api_key_input.trim().to_string());
                                 wh_worker.set_api_key(next_key.clone());
-                                persist_gui_config(
+                                config_saver.flush_now(
                                     &state,
                                     &cfg.fx,
                                     fx_touched,
@@ -2448,8 +2637,14 @@ pub fn run_gui(
                             }
                             if q_trim != last_extra_query {
                                 last_extra_query = q_trim.clone();
-                                extra_worker.schedule_all_enabled(&q_trim, 1);
+                                clear_extra_source_items(
+                                    &mut state,
+                                    &mut sources_by_id,
+                                    &mut item_idx_by_id,
+                                    None,
+                                );
                             }
+                            extra_worker.schedule_all_enabled_immediate(&q_trim, 1);
                         } else if state.view == GuiView::Library && state.import_open {
                             // D03-P1-16: Enter on open Import bar never falls through to APPLY.
                             let path_in = state.import_path.trim().to_string();
@@ -2553,26 +2748,12 @@ pub fn run_gui(
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
                                     state.set_theme(tid);
-                                    persist_gui_config(
-                                        &state,
-                                        &cfg.fx,
-                                        fx_touched,
-                                        None,
-                                        wh_key_origin,
-                                        env,
-                                    );
+                                    config_saver.mark_dirty(now);
                                 }
                             }
                             HitAction::SetAutoAdapt(on) => {
                                 state.set_auto_adapt(on);
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::TogglePause => {
                                 daemon_ipc.request_pause(!state.daemon_paused);
@@ -2632,14 +2813,12 @@ pub fn run_gui(
                                 if let Some(ext) = h.action.extended() {
                                     match ext {
                                         ExtendedHitAction::ToggleDepthAi => {
-                                            state.toggle_depth_ai();
-                                            if !state.depth_ai_enabled {
-                                                master_resolver.cancel_depth();
-                                                if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
-                                                    eprintln!("rastra: clear depth texture failed (code {rc})");
-                                                }
-                                                preview_engine.set_uploaded_depth(None);
-                                            }
+                                            handle_toggle_depth_ai(
+                                                &mut state,
+                                                &mut master_resolver,
+                                                &mut preview_engine,
+                                                &mut pres,
+                                            );
                                             preview_dirty = true;
                                         }
                                         ExtendedHitAction::InstallDepthModel => {
@@ -2662,7 +2841,7 @@ pub fn run_gui(
                                                         .has_wallhaven_api_key()
                                                         .then(|| state.wh_api_key_input.trim().to_string());
                                                     wh_worker.set_api_key(next_key.clone());
-                                                    persist_gui_config(
+                                                    config_saver.flush_now(
                                                         &state,
                                                         &cfg.fx,
                                                         fx_touched,
@@ -2684,7 +2863,7 @@ pub fn run_gui(
                                             state.clear_wallhaven_key();
                                             wh_key_origin = WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
-                                            persist_gui_config(
+                                            config_saver.flush_now(
                                                 &state,
                                                 &cfg.fx,
                                                 fx_touched,
@@ -2968,28 +3147,14 @@ pub fn run_gui(
                                     && let Some(m) = state.monitors.get(idx)
                                 {
                                     state.target_display = m.id.clone();
-                                    persist_gui_config(
-                                        &state,
-                                        &cfg.fx,
-                                        fx_touched,
-                                        None,
-                                        wh_key_origin,
-                                        env,
-                                    );
+                                    config_saver.mark_dirty(now);
                                 } else {
                                     state.target_display = "all".to_string();
                                 }
                             }
                             HitAction::TargetAll => {
                                 state.target_display = "all".to_string();
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::SetFit(fi) => {
                                 state.fit_mode = match fi {
@@ -2997,14 +3162,7 @@ pub fn run_gui(
                                     2 => FitMode::Stretch,
                                     _ => FitMode::Fill,
                                 };
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::SetRenderScale(ri) => {
                                 state.render_scale = match ri {
@@ -3012,47 +3170,19 @@ pub fn run_gui(
                                     2 => 1.00,
                                     _ => 0.75,
                                 };
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::SetFps(fps) => {
                                 state.fps_limit = clamp_fps(fps as i32) as u32;
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::TogglePauseFs => {
                                 state.pause_fullscreen = !state.pause_fullscreen;
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                             HitAction::TogglePauseBat => {
                                 state.pause_battery = !state.pause_battery;
-                                persist_gui_config(
-                                    &state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    wh_key_origin,
-                                    env,
-                                );
+                                config_saver.mark_dirty(now);
                             }
                         }
                     }
@@ -3094,7 +3224,7 @@ pub fn run_gui(
                         preview_dirty = true;
                     }
                 }
-                persist_gui_config(
+                config_saver.flush_now(
                     &state,
                     &cfg.fx,
                     fx_touched,
@@ -3107,6 +3237,10 @@ pub fn run_gui(
 
         // Poll non-blocking 4K Studio MasterResolver, Tier-2 Depth Worker, and Depth Model installer.
         if let Some(master_out) = master_resolver.poll_master() {
+            let is_video = item_idx_by_id
+                .get(&master_out.asset_id)
+                .and_then(|&idx| state.items.get(idx))
+                .is_some_and(|it| it.kind == ItemKind::Video);
             match master_out.result {
                 Ok(decoded) => {
                     if state.effective_selected_id() == Some(master_out.asset_id) {
@@ -3118,7 +3252,12 @@ pub fn run_gui(
                             decoded.height,
                         ) {
                             if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
-                                src.cached_object_path = Some(decoded.local_path);
+                                if is_video {
+                                    src.local_image =
+                                        Some(decoded.local_path.to_string_lossy().into_owned());
+                                } else {
+                                    src.cached_object_path = Some(decoded.local_path);
+                                }
                             }
                             master_resolver.cancel_depth();
                             master_resolver.clear_depth_failure(master_out.asset_id);
@@ -3133,7 +3272,12 @@ pub fn run_gui(
                             }
                         }
                     } else if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
-                        src.cached_object_path = Some(decoded.local_path);
+                        if is_video {
+                            src.local_image =
+                                Some(decoded.local_path.to_string_lossy().into_owned());
+                        } else {
+                            src.cached_object_path = Some(decoded.local_path);
+                        }
                     }
                 }
                 Err(msg) if msg != "cancelled" => {
@@ -3144,19 +3288,17 @@ pub fn run_gui(
                 Err(_) => {}
             }
         }
-        if let Some(depth_out) = master_resolver.poll_depth() {
+        if let Some(depth_out) = master_resolver.poll_depth()
+            && should_apply_depth_outcome(&state, depth_out.asset_id)
+        {
             match depth_out.result {
                 Ok((r8, dw, dh)) => {
-                    if state.depth_ai_enabled
-                        && state.effective_selected_id() == Some(depth_out.asset_id)
-                    {
-                        if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
-                            eprintln!("rastra: upload_depth_r8 failed (code {rc})");
-                            master_resolver.note_depth_failure(depth_out.asset_id);
-                        } else {
-                            preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
-                            preview_dirty = true;
-                        }
+                    if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
+                        eprintln!("rastra: upload_depth_r8 failed (code {rc})");
+                        master_resolver.note_depth_failure(depth_out.asset_id);
+                    } else {
+                        preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
+                        preview_dirty = true;
                     }
                 }
                 Err(e) => {
@@ -3182,7 +3324,6 @@ pub fn run_gui(
             if wh_loaded_sig.as_ref() != Some(&cur_wh_sig) {
                 wh_loaded_sig = Some(cur_wh_sig);
                 wh_silent_startup = false;
-                let raw_q = state.query.trim().to_string();
                 replace_wallhaven_items(
                     &mut state,
                     &mut sources_by_id,
@@ -3198,10 +3339,6 @@ pub fn run_gui(
                 let spec = build_wallhaven_search_spec(&state);
                 wh_worker.schedule_page(spec, 1, false, None);
                 state.wallhaven_searching = true;
-                if raw_q != last_extra_query {
-                    last_extra_query = raw_q.clone();
-                    extra_worker.schedule_all_enabled(&raw_q, 1);
-                }
             }
         } else {
             if state.wallhaven_searching || state.wallhaven_loading_more {
@@ -3222,6 +3359,15 @@ pub fn run_gui(
                 state.wallhaven_last_page = 0;
                 state.wallhaven_total = 0;
             }
+        }
+
+        // D03-P1-19: ExtraSources query scheduling is decoupled from Wallhaven and debounced at
+        // 350 ms; clear stale previous-query extra-source items cleanly whenever the query changes.
+        let cur_extra_query = state.query.trim().to_string();
+        if cur_extra_query != last_extra_query {
+            last_extra_query = cur_extra_query.clone();
+            clear_extra_source_items(&mut state, &mut sources_by_id, &mut item_idx_by_id, None);
+            extra_worker.schedule_all_enabled(&cur_extra_query, 1);
         }
 
         // Non-blocking drain of ALL verified Wallhaven page batches (initial + infinite scroll appends).
@@ -3311,45 +3457,86 @@ pub fn run_gui(
         );
 
         // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
+        // D04-P1-8: local 4K image decode and `ffmpeg` video poster extraction run off-thread in
+        // `MasterResolver` alongside remote master downloads so Studio clicks never block UI rendering.
         if state.view == GuiView::Studio {
             let sel_id = state.effective_selected_id();
-            if let Some(aid) = sel_id
-                && let Some(src) = sources_by_id.get(&aid)
-                && preview_engine.needs_remote_master(aid, src, env)
-            {
-                let master_src = if let Some(entry) = &src.catalog_v1 {
-                    Some(MasterSource::CatalogV1(entry.clone()))
+            let master_plan: Option<(AssetId, MasterSource, bool)> = sel_id.and_then(|aid| {
+                if preview_engine.has_master_hero(aid) {
+                    return None;
+                }
+                let src = sources_by_id.get(&aid)?;
+                if match_builtin_shader_id(&src.target).is_some()
+                    || (ascii_lower(&src.target).ends_with(".wgsl")
+                        && Path::new(&src.target).is_file())
+                {
+                    return None;
+                }
+                let is_video = item_idx_by_id
+                    .get(&aid)
+                    .and_then(|&idx| state.items.get(idx))
+                    .is_some_and(|it| it.kind == ItemKind::Video);
+                if let Some(local_path) =
+                    StudioPreviewEngine::resolve_local_master_path(src, is_video, env)
+                {
+                    return Some((aid, MasterSource::LocalFile(local_path), false));
+                }
+                if is_video && Path::new(&src.target).is_file() {
+                    return Some((
+                        aid,
+                        MasterSource::VideoPoster {
+                            video_path: PathBuf::from(&src.target),
+                        },
+                        true,
+                    ));
+                }
+                if let Some(entry) = &src.catalog_v1 {
+                    Some((aid, MasterSource::CatalogV1(entry.clone()), true))
                 } else if let Some(v2_ref) = &src.catalog_v2 {
-                    v2_ctx.as_ref().map(|ctx| MasterSource::CatalogV2 {
-                        bucket_root: ctx.bucket_root.clone(),
-                        local_v2_dir: ctx.local_v2_dir.clone(),
-                        manifest: Arc::clone(&ctx.manifest),
-                        entry_id: v2_ref.entry_id.clone(),
-                        title: v2_ref.title.clone(),
-                        source: v2_ref.source.clone(),
-                        license: v2_ref.license.clone(),
-                        width: v2_ref.width,
-                        height: v2_ref.height,
-                        luma: v2_ref.luma,
-                        shard_id: v2_ref.shard_id,
-                        detail_index: v2_ref.detail_index,
+                    v2_ctx.as_ref().map(|ctx| {
+                        (
+                            aid,
+                            MasterSource::CatalogV2 {
+                                bucket_root: ctx.bucket_root.clone(),
+                                local_v2_dir: ctx.local_v2_dir.clone(),
+                                manifest: Arc::clone(&ctx.manifest),
+                                entry_id: v2_ref.entry_id.clone(),
+                                title: v2_ref.title.clone(),
+                                source: v2_ref.source.clone(),
+                                license: v2_ref.license.clone(),
+                                width: v2_ref.width,
+                                height: v2_ref.height,
+                                luma: v2_ref.luma,
+                                shard_id: v2_ref.shard_id,
+                                detail_index: v2_ref.detail_index,
+                            },
+                            true,
+                        )
                     })
                 } else if let Some((id, url)) = &src.wallhaven_item {
-                    Some(MasterSource::Wallhaven {
-                        id: id.clone(),
-                        master_url: url.clone(),
-                    })
+                    Some((
+                        aid,
+                        MasterSource::Wallhaven {
+                            id: id.clone(),
+                            master_url: url.clone(),
+                        },
+                        true,
+                    ))
                 } else if let Some((id, url)) = &src.extra_source_item {
-                    Some(MasterSource::ExtraSource {
-                        id: id.clone(),
-                        master_url: url.clone(),
-                    })
+                    Some((
+                        aid,
+                        MasterSource::ExtraSource {
+                            id: id.clone(),
+                            master_url: url.clone(),
+                        },
+                        true,
+                    ))
                 } else {
                     None
-                };
-                if let Some(ms) = master_src
-                    && master_resolver.schedule_master(aid, ms, env.clone())
-                {
+                }
+            });
+            if let Some((aid, ms, show_loading_toast)) = master_plan {
+                if master_resolver.schedule_master(aid, ms, env.clone()) && show_loading_toast {
                     state.set_status("LOADING HD...".to_string());
                 }
             } else {
@@ -3466,6 +3653,7 @@ pub fn run_gui(
             last_ipc_poll = now;
             daemon_ipc.request_telemetry();
         }
+        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, wh_key_origin, env);
 
         if state.view == GuiView::Library {
             let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
@@ -3500,6 +3688,8 @@ pub fn run_gui(
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
+    // D03-P1-18: flush any trailing dirty GUI config edits cleanly before exit.
+    config_saver.flush_if_dirty(&state, &cfg.fx, fx_touched, wh_key_origin, env);
     host.preview_release();
     exit_code
 }
@@ -4293,6 +4483,224 @@ mod tests {
             "startup split_pos motion must snap to persisted 0.80, got {}",
             state.motion.split_pos.value
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v221_debounced_config_saver_coalesces_rapid_edits_and_flushes_on_deadline_or_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_debounced_cfg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let initial = WallpaperConfig::default();
+        save_config_checked(&env.config_path(), &initial, None).unwrap();
+
+        let mut s = GuiState::new(GuiView::Displays, ThemeId::TwilightSlate, true);
+        let mut saver = DebouncedConfigSaver::default();
+        let t0 = Instant::now();
+
+        // Rapid setting clicks push trailing deadline forward without immediate disk write.
+        s.fps_limit = 30;
+        saver.mark_dirty(t0);
+        assert!(saver.is_dirty());
+        assert!(!saver.flush_if_due(
+            t0 + Duration::from_millis(200),
+            &s,
+            &initial.fx,
+            false,
+            WallhavenKeyOrigin::None,
+            &env,
+        ));
+        assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, initial.fps_limit);
+
+        // Second rapid click at +250 ms resets trailing 400 ms window.
+        s.fps_limit = 60;
+        saver.mark_dirty(t0 + Duration::from_millis(250));
+        assert!(!saver.flush_if_due(
+            t0 + Duration::from_millis(500),
+            &s,
+            &initial.fx,
+            false,
+            WallhavenKeyOrigin::None,
+            &env,
+        ));
+
+        // After >= 400 ms quiet period (250 + 400 = 650 ms), trailing flush writes once.
+        assert!(saver.flush_if_due(
+            t0 + Duration::from_millis(650),
+            &s,
+            &initial.fx,
+            false,
+            WallhavenKeyOrigin::None,
+            &env,
+        ));
+        assert!(!saver.is_dirty());
+        assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, 60);
+
+        // Dirty edit flushed immediately on window close/exit (`flush_if_dirty`).
+        s.fps_limit = 45;
+        saver.mark_dirty(t0 + Duration::from_millis(700));
+        assert!(saver.flush_if_dirty(&s, &initial.fx, false, WallhavenKeyOrigin::None, &env));
+        assert!(!saver.is_dirty());
+        assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, 45);
+        // Clean exit is a no-op.
+        assert!(!saver.flush_if_dirty(&s, &initial.fx, false, WallhavenKeyOrigin::None, &env));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v221_extra_sources_replaces_and_clears_stale_previous_query_items() {
+        use bp_catalog::connectors::byok::ByokItem;
+        use bp_catalog::license::Origin;
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.items.clear();
+        let mut sources = HashMap::new();
+        // Seed a built-in shader that must survive extra-source clearing/replacement.
+        let shader_id: AssetId = 10;
+        s.items.push(LibraryItem {
+            id: shader_id,
+            title: "AURORA".into(),
+            kind: ItemKind::Shader,
+            source: ItemSource::BuiltinShader,
+            width: 0,
+            height: 0,
+            tags: Vec::new(),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        });
+        sources.insert(
+            shader_id,
+            LibrarySource {
+                target: "shader:aurora".into(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 0,
+            },
+        );
+        let mut idx_map = rebuild_item_index_map(&s.items);
+
+        let make_item = |id: &str, title: &str| ByokItem {
+            id: id.into(),
+            title: title.into(),
+            width: 3840,
+            height: 2160,
+            master_url: format!("https://dl.polyhaven.org/file/{id}.jpg"),
+            thumb_url: format!("https://cdn.polyhaven.org/thumbs/{id}.png"),
+            page_url: format!("https://polyhaven.com/a/{id}"),
+            source: "Poly Haven".into(),
+            license: "CC0-1.0".into(),
+            attribution: "Powered by Poly Haven".into(),
+            origin: Origin::Builtin,
+        };
+
+        // Query 1: "alps"
+        let q1 = ExtraSourceUpdate {
+            generation: 1,
+            source: ExtraSourceKind::PolyHaven,
+            items: vec![make_item("alps_1", "Alps Field")],
+            attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
+            page: 1,
+            has_more: false,
+            error: None,
+        };
+        assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, q1), 1);
+        assert_eq!(s.items.len(), 2);
+
+        // Query 2 page 1 ("mars") replaces stale "alps_1" cleanly without accumulating.
+        let q2 = ExtraSourceUpdate {
+            generation: 2,
+            source: ExtraSourceKind::PolyHaven,
+            items: vec![make_item("mars_1", "Mars Ridge")],
+            attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
+            page: 1,
+            has_more: true,
+            error: None,
+        };
+        assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, q2), 1);
+        assert_eq!(s.items.len(), 2);
+        assert!(s.items.iter().any(|it| it.title == "MARS RIDGE"));
+        assert!(!s.items.iter().any(|it| it.title == "ALPS FIELD"));
+
+        // Page 2 appends without pruning page 1.
+        let q2_p2 = ExtraSourceUpdate {
+            generation: 2,
+            source: ExtraSourceKind::PolyHaven,
+            items: vec![make_item("mars_2", "Mars Crater")],
+            attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
+            page: 2,
+            has_more: false,
+            error: None,
+        };
+        assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, q2_p2), 1);
+        assert_eq!(s.items.len(), 3);
+
+        // Clearing all extra sources on query change removes only extra-source cards.
+        let removed = clear_extra_source_items(&mut s, &mut sources, &mut idx_map, None);
+        assert_eq!(removed, 2);
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].id, shader_id);
+    }
+
+    #[test]
+    fn v221_toggle_depth_ai_off_cancels_in_flight_job_and_ignores_stale_results() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_toggle_depth_off_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut pres = Presenter::new_headless(640, 360, 1.0).expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut resolver = MasterResolver::spawn();
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let aid: AssetId = s.items[0].id;
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(aid);
+        s.depth_ai_enabled = true;
+        engine.set_uploaded_depth(Some(aid));
+
+        let rgba = vec![128u8; 64 * 36 * 4];
+        assert!(resolver.schedule_depth(aid, dir.clone(), "depth-cancel-test".into(), rgba, 64, 36));
+        assert!(should_apply_depth_outcome(&s, aid));
+
+        // Toggle Depth AI OFF: cancels in-flight depth job and clears uploaded depth asset.
+        handle_toggle_depth_ai(&mut s, &mut resolver, &mut engine, &mut pres);
+        assert!(!s.depth_ai_enabled);
+        assert_eq!(engine.uploaded_depth_asset(), None);
+        assert!(
+            !should_apply_depth_outcome(&s, aid),
+            "stale poll_depth results must be ignored while depth_ai_enabled == false"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            resolver.poll_depth().is_none(),
+            "cancelled depth job must not surface stale DepthOutcome"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

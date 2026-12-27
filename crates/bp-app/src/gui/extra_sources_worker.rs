@@ -21,6 +21,8 @@ use bp_host::LiveHost;
 use crate::catalog_runtime::HostHttpFetcher;
 
 const EXTRA_TIMEOUT_MS: u32 = 12_000;
+/// Input debounce for typed ExtraSources queries (matches Wallhaven's 350 ms debounce, `D03-P1-19`).
+pub(crate) const EXTRA_SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(500);
 
 /// One normalized batch delivered from any of the 4 v2.1 extra sources.
@@ -41,6 +43,7 @@ struct PendingExtraJob {
     generation: u64,
     source: ExtraSourceKind,
     query: ExtraSourceQuery,
+    ready_at: Instant,
 }
 
 struct SharedState {
@@ -143,8 +146,32 @@ impl ExtraSourcesWorker {
         }
     }
 
-    /// Start a new query generation across all currently enabled extra sources (`page = 1`).
+    /// Start a new query generation across all currently enabled extra sources.
+    ///
+    /// Non-empty page-1 queries are debounced by [`EXTRA_SEARCH_DEBOUNCE`] (`350 ms`, matching
+    /// Wallhaven) so rapid typing cancels intermediate generations with zero HTTP requests
+    /// (`D03-P1-19`). Empty startup/cleared queries and `page > 1` pagination dispatch immediately.
     pub(crate) fn schedule_all_enabled(&mut self, query_text: &str, page: u16) -> u64 {
+        let trimmed = query_text.trim();
+        let delay = if page <= 1 && !trimmed.is_empty() {
+            EXTRA_SEARCH_DEBOUNCE
+        } else {
+            Duration::ZERO
+        };
+        self.schedule_all_enabled_with_delay(trimmed, page, delay)
+    }
+
+    /// Start a new query generation immediately (zero debounce, e.g. on explicit Search Enter).
+    pub(crate) fn schedule_all_enabled_immediate(&mut self, query_text: &str, page: u16) -> u64 {
+        self.schedule_all_enabled_with_delay(query_text.trim(), page, Duration::ZERO)
+    }
+
+    fn schedule_all_enabled_with_delay(
+        &mut self,
+        trimmed_query: &str,
+        page: u16,
+        delay: Duration,
+    ) -> u64 {
         let next_gen = {
             let mut cur = self.generation.load(Ordering::SeqCst);
             loop {
@@ -161,6 +188,7 @@ impl ExtraSourcesWorker {
             }
         };
         let sources = self.active_sources();
+        let ready_at = Instant::now() + delay;
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.clear();
             for source in sources {
@@ -171,12 +199,28 @@ impl ExtraSourcesWorker {
                 st.queue.push_back(PendingExtraJob {
                     generation: next_gen,
                     source,
-                    query: ExtraSourceQuery::new(query_text.trim(), page).with_per_page(per_page),
+                    query: ExtraSourceQuery::new(trimmed_query, page).with_per_page(per_page),
+                    ready_at,
                 });
             }
             self.shared.1.notify_all();
         }
         next_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_debounce_state(&self) -> (usize, Option<u64>, Option<Duration>) {
+        if let Ok(st) = self.shared.0.lock() {
+            let count = st.queue.len();
+            let front_gen = st.queue.front().map(|j| j.generation);
+            let rem = st
+                .queue
+                .front()
+                .map(|j| j.ready_at.saturating_duration_since(Instant::now()));
+            (count, front_gen, rem)
+        } else {
+            (0, None, None)
+        }
     }
 
     /// Non-blocking drain of all completed updates matching the active generation.
@@ -247,16 +291,33 @@ fn worker_loop(
             let Ok(mut st) = lock.lock() else {
                 return;
             };
-            while st.queue.is_empty() && st.config_update.is_none() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+            loop {
+                if st.shutdown {
                     return;
-                };
-                st = next;
+                }
+                if let Some(cfg) = st.config_update.take() {
+                    break (None, Some(cfg));
+                }
+                if let Some(front) = st.queue.front() {
+                    let now = Instant::now();
+                    if now >= front.ready_at {
+                        break (st.queue.pop_front(), None);
+                    }
+                    let wait_for = front
+                        .ready_at
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(250));
+                    let Ok((next, _)) = cv.wait_timeout(st, wait_for) else {
+                        return;
+                    };
+                    st = next;
+                } else {
+                    let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                        return;
+                    };
+                    st = next;
+                }
             }
-            if st.shutdown {
-                return;
-            }
-            (st.queue.pop_front(), st.config_update.take())
         };
 
         if let Some(cfg) = cfg_update {
@@ -365,5 +426,25 @@ mod tests {
                 ExtraSourceKind::AlphaCoders,
             ]
         );
+    }
+
+    #[test]
+    fn extra_sources_worker_debounces_non_empty_queries_and_cancels_superseded() {
+        let mut worker = ExtraSourcesWorker::spawn(ExtraSourceConfig::default());
+        let g1 = worker.schedule_all_enabled("c", 1);
+        let g2 = worker.schedule_all_enabled("cy", 1);
+        let g3 = worker.schedule_all_enabled("cyberpunk", 1);
+        assert!(g3 > g2 && g2 > g1);
+
+        // Superseded keystrokes are cleared; only the latest generation remains queued behind
+        // the 350 ms debounce window with zero immediate network dispatch.
+        let (queued_count, front_gen, remaining) = worker.pending_debounce_state();
+        assert_eq!(queued_count, worker.active_sources().len());
+        assert_eq!(front_gen, Some(g3));
+        assert!(
+            remaining.is_some_and(|d| d > Duration::from_millis(100) && d <= EXTRA_SEARCH_DEBOUNCE),
+            "expected active ~350 ms debounce window, got {remaining:?}"
+        );
+        assert!(worker.drain_updates().is_empty());
     }
 }
