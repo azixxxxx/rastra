@@ -80,6 +80,10 @@ pub enum ExtendedHitAction {
     ClearWallhavenKey,
     ToggleDepthAi,
     InstallDepthModel,
+    ToggleKonachanEnabled,
+    ToggleAlphaCodersKeyEdit,
+    ClearAlphaCodersKey,
+    FocusAlphaCodersKey,
     SelectLiveFx(u8),
     SetWallhavenSorting(u8),
     SetWallhavenTopRange(u8),
@@ -99,6 +103,10 @@ impl HitAction {
     const EXT_KEY_CLEAR: usize = usize::MAX - 2;
     const EXT_DEPTH_TOGGLE: usize = usize::MAX - 3;
     const EXT_DEPTH_INSTALL: usize = usize::MAX - 4;
+    const EXT_KONACHAN_TOGGLE: usize = usize::MAX - 5;
+    const EXT_AC_KEY_EDIT: usize = usize::MAX - 6;
+    const EXT_AC_KEY_CLEAR: usize = usize::MAX - 7;
+    const EXT_AC_KEY_FOCUS: usize = usize::MAX - 8;
     const EXT_LIVE_FX_HI: usize = usize::MAX - 0x0100;
     const EXT_LIVE_FX_LO: usize = usize::MAX - 0x01FF;
     const EXT_WH_SORT_HI: usize = usize::MAX - 0x0200;
@@ -121,6 +129,14 @@ impl HitAction {
     pub const ToggleDepthAi: HitAction = HitAction::SelectItem(Self::EXT_DEPTH_TOGGLE);
     #[allow(non_upper_case_globals)]
     pub const InstallDepthModel: HitAction = HitAction::SelectItem(Self::EXT_DEPTH_INSTALL);
+    #[allow(non_upper_case_globals)]
+    pub const ToggleKonachanEnabled: HitAction = HitAction::SelectItem(Self::EXT_KONACHAN_TOGGLE);
+    #[allow(non_upper_case_globals)]
+    pub const ToggleAlphaCodersKeyEdit: HitAction = HitAction::SelectItem(Self::EXT_AC_KEY_EDIT);
+    #[allow(non_upper_case_globals)]
+    pub const ClearAlphaCodersKey: HitAction = HitAction::SelectItem(Self::EXT_AC_KEY_CLEAR);
+    #[allow(non_upper_case_globals)]
+    pub const FocusAlphaCodersKey: HitAction = HitAction::SelectItem(Self::EXT_AC_KEY_FOCUS);
 
     #[inline]
     pub const fn select_live_fx(code: u8) -> HitAction {
@@ -168,6 +184,14 @@ impl HitAction {
             Some(ExtendedHitAction::ToggleDepthAi)
         } else if v == Self::EXT_DEPTH_INSTALL {
             Some(ExtendedHitAction::InstallDepthModel)
+        } else if v == Self::EXT_KONACHAN_TOGGLE {
+            Some(ExtendedHitAction::ToggleKonachanEnabled)
+        } else if v == Self::EXT_AC_KEY_EDIT {
+            Some(ExtendedHitAction::ToggleAlphaCodersKeyEdit)
+        } else if v == Self::EXT_AC_KEY_CLEAR {
+            Some(ExtendedHitAction::ClearAlphaCodersKey)
+        } else if v == Self::EXT_AC_KEY_FOCUS {
+            Some(ExtendedHitAction::FocusAlphaCodersKey)
         } else if v >= Self::EXT_LIVE_FX_LO && v <= Self::EXT_LIVE_FX_HI {
             Some(ExtendedHitAction::SelectLiveFx((Self::EXT_LIVE_FX_HI - v) as u8))
         } else if v >= Self::EXT_WH_SORT_LO && v <= Self::EXT_WH_SORT_HI {

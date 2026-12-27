@@ -263,6 +263,8 @@ pub struct WallpaperConfig {
     pub custom_dirs: Vec<String>,
     pub theme_id: String,
     pub theme_auto_adapt: bool,
+    #[serde(default)]
+    pub konachan_enabled: bool,
     #[serde(default, skip_serializing_if = "RedactedSecret::is_empty")]
     pub wallhaven_api_key: RedactedSecret,
     #[serde(default, skip_serializing_if = "RedactedSecret::is_empty")]
@@ -288,6 +290,7 @@ impl Default for WallpaperConfig {
             custom_dirs: Vec::new(),
             theme_id: "twilight_slate".to_string(),
             theme_auto_adapt: false,
+            konachan_enabled: false,
             wallhaven_api_key: RedactedSecret::default(),
             alphacoders_api_key: RedactedSecret::default(),
             fx: PersistedFxConfig::default(),
@@ -566,6 +569,7 @@ mod tests {
         assert!(c.custom_dirs.is_empty());
         assert_eq!(c.theme_id, "twilight_slate");
         assert!(!c.theme_auto_adapt);
+        assert!(!c.konachan_enabled);
         let f = &c.fx;
         assert_eq!(f.mode, "none");
         assert_eq!(f.density, 64.0);
@@ -606,6 +610,7 @@ mod tests {
             custom_dirs: vec!["/wallpapers".to_string()],
             theme_id: "celadon_sage".to_string(),
             theme_auto_adapt: true,
+            konachan_enabled: true,
             wallhaven_api_key: RedactedSecret("wh_secret_test_key".into()),
             alphacoders_api_key: RedactedSecret("ac_secret_test_key".into()),
             fx: PersistedFxConfig {
@@ -643,6 +648,7 @@ mod tests {
         assert!(raw.contains("\"bloom\":0.4"));
         assert!(raw.contains("\"glitch\":0.2"));
         assert!(raw.contains("\"theme_id\":\"celadon_sage\""));
+        assert!(raw.contains("\"konachan_enabled\":true"));
         let dbg = format!("{loaded:?}");
         assert!(!dbg.contains("wh_secret_test_key"));
         assert!(!dbg.contains("ac_secret_test_key"));
@@ -669,6 +675,7 @@ mod tests {
         assert_eq!(old.display_id, "all");
         assert_eq!(old.theme_id, "twilight_slate");
         assert!(!old.theme_auto_adapt);
+        assert!(!old.konachan_enabled);
         assert_eq!(old.render_scale, 1.0);
         assert_eq!(old.shader_speed, 1.0);
         assert_eq!(old.scale_mode, ScaleMode::Fill);

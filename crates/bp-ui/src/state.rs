@@ -16,6 +16,8 @@ pub const MAX_QUERY_CHARS: usize = 256;
 pub const MAX_IMPORT_PATH_BYTES: usize = 4096;
 /// Maximum length of personal Wallhaven API key input (`ADR-0011`).
 pub const MAX_WH_API_KEY_CHARS: usize = 64;
+/// Maximum length of personal Alpha Coders API key input (`ADR-0011`).
+pub const MAX_AC_API_KEY_CHARS: usize = 64;
 /// Visible Swiss Index rows and row pitch in Effects Studio (`views.rs`).
 pub const STUDIO_INDEX_VISIBLE_ROWS: usize = 5;
 pub const STUDIO_INDEX_ROW_H: f32 = 30.0;
@@ -577,22 +579,49 @@ impl ItemKind {
     }
 }
 
-/// Origin bucket for a Library entry (`ADR-0009 §5`).
+/// Origin bucket for a Library entry (`ADR-0009 §5` / `v2.3.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemSource {
     Curated,
+    Wallhaven,
+    PolyHaven,
+    Space,
+    Konachan,
+    AlphaCoders,
     BuiltinShader,
     Local,
-    Wallhaven,
 }
 
-/// Top-level Library blade tabs (`ALL | CURATED | WALLHAVEN | SHADERS`).
+/// Top-level Library blade tabs
+/// (`ALL | CURATED | WALLHAVEN | SPACE | POLY | ANIME | ALPHA | SHADERS`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FilterTab {
-    All,
-    Curated,
-    Wallhaven,
-    Shaders,
+    All = 0,
+    Curated = 1,
+    Wallhaven = 2,
+    Space = 3,
+    PolyHaven = 4,
+    Konachan = 5,
+    AlphaCoders = 6,
+    Shaders = 7,
+}
+
+pub const ALL_FILTER_TABS: [FilterTab; 8] = [
+    FilterTab::All,
+    FilterTab::Curated,
+    FilterTab::Wallhaven,
+    FilterTab::Space,
+    FilterTab::PolyHaven,
+    FilterTab::Konachan,
+    FilterTab::AlphaCoders,
+    FilterTab::Shaders,
+];
+
+impl FilterTab {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_FILTER_TABS.get(v as usize).copied()
+    }
 }
 
 /// Popover minimum resolution filter (`ADR-0009 §1`).
@@ -973,6 +1002,7 @@ pub struct GuiState {
     pub aspect_filter: AspectFilter,
     pub kind_filter: KindFilter,
     pub wallhaven_enabled: bool,
+    pub konachan_enabled: bool,
     pub wallhaven_category: WallhavenCategory,
     pub wallhaven_sorting: WallhavenSorting,
     pub wallhaven_top_range: WallhavenTopRange,
@@ -984,6 +1014,11 @@ pub struct GuiState {
     /// Uncommitted edit buffer for the Wallhaven API key input.
     pub wh_api_key_draft: String,
     pub wh_api_key_editing: bool,
+    /// Committed active Alpha Coders API key (only updated on explicit commit, never per keystroke).
+    pub ac_api_key_input: String,
+    /// Uncommitted edit buffer for the Alpha Coders API key input.
+    pub ac_api_key_draft: String,
+    pub ac_api_key_editing: bool,
     pub wallhaven_page: u32,
     pub wallhaven_last_page: u32,
     pub wallhaven_total: u32,
@@ -991,6 +1026,20 @@ pub struct GuiState {
     pub wallhaven_searching: bool,
     /// Raw trimmed query string that produced the current instant Wallhaven batch.
     pub wallhaven_results_query: Option<String>,
+    /// Raw trimmed query string that produced the current live Extra Sources batches.
+    pub extra_results_query: Option<String>,
+    pub extra_loading_space: bool,
+    pub extra_loading_poly: bool,
+    pub extra_loading_konachan: bool,
+    pub extra_loading_alphacoders: bool,
+    pub space_page: u16,
+    pub space_has_more: bool,
+    pub polyhaven_page: u16,
+    pub polyhaven_has_more: bool,
+    pub konachan_page: u16,
+    pub konachan_has_more: bool,
+    pub alphacoders_page: u16,
+    pub alphacoders_has_more: bool,
     pub query: String,
     pub filters_open: bool,
     pub search_open: bool,
@@ -1065,9 +1114,13 @@ impl std::fmt::Debug for GuiState {
             .field("filter", &self.filter)
             .field("query", &self.query)
             .field("color_filter", &self.color_filter)
+            .field("konachan_enabled", &self.konachan_enabled)
             .field("wh_api_key_input", &"<redacted>")
             .field("wh_api_key_draft", &"<redacted>")
             .field("wh_api_key_editing", &self.wh_api_key_editing)
+            .field("ac_api_key_input", &"<redacted>")
+            .field("ac_api_key_draft", &"<redacted>")
+            .field("ac_api_key_editing", &self.ac_api_key_editing)
             .field("active_drag", &self.active_drag)
             .field("fps_limit", &self.fps_limit)
             .field("daemon_fps", &self.daemon_fps)
@@ -1102,6 +1155,7 @@ impl GuiState {
             aspect_filter: AspectFilter::Any,
             kind_filter: KindFilter::All,
             wallhaven_enabled: true,
+            konachan_enabled: false,
             wallhaven_category: WallhavenCategory::All,
             wallhaven_sorting: WallhavenSorting::Toplist,
             wallhaven_top_range: WallhavenTopRange::Month1,
@@ -1111,12 +1165,28 @@ impl GuiState {
             wh_api_key_input: String::new(),
             wh_api_key_draft: String::new(),
             wh_api_key_editing: false,
+            ac_api_key_input: String::new(),
+            ac_api_key_draft: String::new(),
+            ac_api_key_editing: false,
             wallhaven_page: 0,
             wallhaven_last_page: 0,
             wallhaven_total: 0,
             wallhaven_loading_more: false,
             wallhaven_searching: false,
             wallhaven_results_query: None,
+            extra_results_query: None,
+            extra_loading_space: false,
+            extra_loading_poly: false,
+            extra_loading_konachan: false,
+            extra_loading_alphacoders: false,
+            space_page: 0,
+            space_has_more: false,
+            polyhaven_page: 0,
+            polyhaven_has_more: false,
+            konachan_page: 0,
+            konachan_has_more: false,
+            alphacoders_page: 0,
+            alphacoders_has_more: false,
             query: String::new(),
             filters_open: false,
             search_open: false,
@@ -1377,11 +1447,12 @@ impl GuiState {
                     } else {
                         0.0
                     };
-                    // Close Library-only overlays & discard uncommitted key draft when navigating away (`A03-14`).
+                    // Close Library-only overlays & discard uncommitted key drafts when navigating away (`A03-14`).
                     self.search_open = false;
                     self.import_open = false;
                     self.filters_open = false;
                     self.cancel_wh_api_key_edit();
+                    self.cancel_ac_api_key_edit();
                 }
                 GuiView::Studio => {
                     let max_studio = self.items.len().saturating_sub(STUDIO_INDEX_VISIBLE_ROWS) as f32
@@ -1450,6 +1521,8 @@ impl GuiState {
             self.fx_state.fx_search_focused = false;
         } else if self.wh_api_key_editing {
             self.cancel_wh_api_key_edit();
+        } else if self.ac_api_key_editing {
+            self.cancel_ac_api_key_edit();
         } else if self.import_open {
             self.import_open = false;
         } else if self.filters_open {
@@ -1507,16 +1580,32 @@ impl GuiState {
     }
 
     pub fn set_filter(&mut self, tab: FilterTab) {
-        let auto_enable = tab == FilterTab::Wallhaven && !self.wallhaven_enabled;
+        let auto_enable = (tab == FilterTab::Wallhaven && !self.wallhaven_enabled)
+            || (tab == FilterTab::Konachan && !self.konachan_enabled);
         if self.filter != tab || auto_enable {
             self.filter = tab;
             if tab == FilterTab::Wallhaven {
                 self.wallhaven_enabled = true;
+            } else if tab == FilterTab::Konachan {
+                self.konachan_enabled = true;
             }
             self.reset_scroll_and_hover();
             self.mark_library_dirty();
             self.sync_layout();
         }
+    }
+
+    pub fn set_konachan_enabled(&mut self, enabled: bool) {
+        if self.konachan_enabled != enabled {
+            self.konachan_enabled = enabled;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn toggle_konachan_enabled(&mut self) {
+        self.set_konachan_enabled(!self.konachan_enabled);
     }
 
     pub fn set_resolution_filter(&mut self, res: ResolutionFilter) {
@@ -1624,6 +1713,7 @@ impl GuiState {
 
     /// Begin editing the Wallhaven API key: snapshot the committed key into the draft buffer.
     pub fn start_wh_api_key_edit(&mut self) {
+        self.cancel_ac_api_key_edit();
         self.wh_api_key_draft = self.wh_api_key_input.clone();
         self.wh_api_key_editing = true;
         self.search_open = false;
@@ -1700,6 +1790,89 @@ impl GuiState {
         }
     }
 
+    pub fn has_alphacoders_api_key(&self) -> bool {
+        !self.ac_api_key_input.trim().is_empty()
+    }
+
+    /// Begin editing the Alpha Coders API key: snapshot the committed key into the draft buffer.
+    pub fn start_ac_api_key_edit(&mut self) {
+        self.cancel_wh_api_key_edit();
+        self.ac_api_key_draft = self.ac_api_key_input.clone();
+        self.ac_api_key_editing = true;
+        self.search_open = false;
+        self.import_open = false;
+    }
+
+    /// Commit the draft buffer as the active Alpha Coders API key. Returns `true` when the key changed.
+    pub fn commit_ac_api_key(&mut self) -> bool {
+        let next = self.ac_api_key_draft.trim().to_string();
+        let changed = next != self.ac_api_key_input;
+        self.ac_api_key_editing = false;
+        self.ac_api_key_input = next;
+        if changed {
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+        changed
+    }
+
+    /// Discard the uncommitted Alpha Coders draft without touching the committed key.
+    pub fn cancel_ac_api_key_edit(&mut self) {
+        self.ac_api_key_draft.clear();
+        self.ac_api_key_editing = false;
+    }
+
+    pub fn toggle_alphacoders_key_edit(&mut self) {
+        if self.ac_api_key_editing {
+            self.commit_ac_api_key();
+        } else {
+            self.start_ac_api_key_edit();
+        }
+    }
+
+    pub fn clear_alphacoders_key(&mut self) {
+        self.ac_api_key_input.clear();
+        self.ac_api_key_draft.clear();
+        self.ac_api_key_editing = false;
+        self.reset_scroll_and_hover();
+        self.mark_library_dirty();
+        self.sync_layout();
+    }
+
+    pub fn focus_alphacoders_key_input(&mut self) {
+        self.filters_open = true;
+        self.start_ac_api_key_edit();
+    }
+
+    pub fn push_ac_api_key_char(&mut self, ch: char) {
+        if !ch.is_ascii_graphic()
+            || self.ac_api_key_draft.chars().count() >= MAX_AC_API_KEY_CHARS
+        {
+            return;
+        }
+        self.ac_api_key_draft.push(ch);
+    }
+
+    pub fn pop_ac_api_key_char(&mut self) {
+        self.ac_api_key_draft.pop();
+    }
+
+    /// Masked bullet representation of the configured (or in-edit draft) Alpha Coders API key.
+    pub fn alphacoders_api_key_masked(&self) -> String {
+        let src = if self.ac_api_key_editing {
+            self.ac_api_key_draft.trim()
+        } else {
+            self.ac_api_key_input.trim()
+        };
+        let n = src.chars().count();
+        if n == 0 {
+            String::new()
+        } else {
+            "\u{2022}".repeat(n.min(16))
+        }
+    }
+
     /// Apply a decoded [`ExtendedHitAction`] directly onto `GuiState`.
     pub fn apply_extended_action(&mut self, act: ExtendedHitAction) -> bool {
         match act {
@@ -1709,6 +1882,22 @@ impl GuiState {
             }
             ExtendedHitAction::ClearWallhavenKey => {
                 self.clear_wallhaven_key();
+                true
+            }
+            ExtendedHitAction::ToggleKonachanEnabled => {
+                self.toggle_konachan_enabled();
+                true
+            }
+            ExtendedHitAction::ToggleAlphaCodersKeyEdit => {
+                self.toggle_alphacoders_key_edit();
+                true
+            }
+            ExtendedHitAction::ClearAlphaCodersKey => {
+                self.clear_alphacoders_key();
+                true
+            }
+            ExtendedHitAction::FocusAlphaCodersKey => {
+                self.focus_alphacoders_key_input();
                 true
             }
             ExtendedHitAction::ToggleDepthAi => {
@@ -1909,6 +2098,8 @@ impl GuiState {
         mix(&[self.filter as u8, self.res_filter as u8, self.aspect_filter as u8, self.kind_filter as u8]);
         mix(&[
             u8::from(self.wallhaven_enabled),
+            u8::from(self.konachan_enabled),
+            u8::from(self.has_alphacoders_api_key()),
             self.wallhaven_category as u8,
             self.wallhaven_sorting as u8,
             self.wallhaven_top_range as u8,
@@ -1926,6 +2117,13 @@ impl GuiState {
         if let Some(wq) = &self.wallhaven_results_query {
             mix(&[1]);
             mix(wq.trim().as_bytes());
+        } else {
+            mix(&[0]);
+        }
+        mix(&[0xfd]);
+        if let Some(eq) = &self.extra_results_query {
+            mix(&[1]);
+            mix(eq.trim().as_bytes());
         } else {
             mix(&[0]);
         }
@@ -1982,6 +2180,10 @@ impl GuiState {
                 || (!effective_wh_query.is_empty()
                     && q.eq_ignore_ascii_case(effective_wh_query.trim()))
         });
+        let extra_results_query_matches = self
+            .extra_results_query
+            .as_deref()
+            .is_some_and(|q| q.trim().eq_ignore_ascii_case(trimmed));
         let mut tag_refs: Vec<&str> = Vec::new();
         let raw: Vec<usize> = self
             .items
@@ -1989,9 +2191,18 @@ impl GuiState {
             .enumerate()
             .filter(|(_, it)| {
                 let source_ok = match self.filter {
-                    FilterTab::All => it.source != ItemSource::Wallhaven || self.wallhaven_enabled,
+                    FilterTab::All => match it.source {
+                        ItemSource::Wallhaven => self.wallhaven_enabled,
+                        ItemSource::Konachan => self.konachan_enabled,
+                        ItemSource::AlphaCoders => self.has_alphacoders_api_key(),
+                        _ => true,
+                    },
                     FilterTab::Curated => matches!(it.source, ItemSource::Curated | ItemSource::Local),
                     FilterTab::Wallhaven => self.wallhaven_enabled && it.source == ItemSource::Wallhaven,
+                    FilterTab::Space => it.source == ItemSource::Space,
+                    FilterTab::PolyHaven => it.source == ItemSource::PolyHaven,
+                    FilterTab::Konachan => self.konachan_enabled && it.source == ItemSource::Konachan,
+                    FilterTab::AlphaCoders => self.has_alphacoders_api_key() && it.source == ItemSource::AlphaCoders,
                     FilterTab::Shaders => it.kind == ItemKind::Shader || it.source == ItemSource::BuiltinShader,
                 };
                 if !source_ok {
@@ -2056,7 +2267,16 @@ impl GuiState {
                     category: it.category.as_deref(),
                     tags: &tag_refs,
                 };
-                if it.source == ItemSource::Wallhaven && it.tags.is_empty() && wh_results_query_matches {
+                let is_extra_source = matches!(
+                    it.source,
+                    ItemSource::PolyHaven
+                        | ItemSource::Space
+                        | ItemSource::Konachan
+                        | ItemSource::AlphaCoders
+                );
+                if (it.source == ItemSource::Wallhaven && it.tags.is_empty() && wh_results_query_matches)
+                    || (is_extra_source && extra_results_query_matches)
+                {
                     query.matches_filters(&row)
                 } else {
                     query.admits(&row)
@@ -2065,27 +2285,42 @@ impl GuiState {
             .map(|(i, _)| i)
             .collect();
 
-        // On the default `ALL` gallery with no search query, interleave Wallhaven, Curated/Local
-        // photography, and Built-in Shaders so the opening fold showcases rich photography + live
-        // GPU shaders immediately instead of burying images behind 95 consecutive shader tiles.
+        // On the default `ALL` gallery with no search query, interleave Wallhaven, Extra Sources
+        // (Space / PolyHaven / Konachan / AlphaCoders), Curated/Local photography, and Built-in
+        // Shaders so the opening fold showcases every active source immediately.
         if self.filter == FilterTab::All && parsed.is_none() && raw.len() > 4 {
             let mut local_or_curated = Vec::new();
             let mut wallhaven = Vec::new();
+            let mut extras = Vec::new();
             let mut shaders = Vec::new();
             for idx in &raw {
                 match self.items[*idx].source {
                     ItemSource::Wallhaven => wallhaven.push(*idx),
+                    ItemSource::PolyHaven
+                    | ItemSource::Space
+                    | ItemSource::Konachan
+                    | ItemSource::AlphaCoders => extras.push(*idx),
                     ItemSource::Curated | ItemSource::Local => local_or_curated.push(*idx),
                     ItemSource::BuiltinShader => shaders.push(*idx),
                 }
             }
-            if !shaders.is_empty() && (!local_or_curated.is_empty() || !wallhaven.is_empty()) {
+            if !shaders.is_empty()
+                && (!local_or_curated.is_empty() || !wallhaven.is_empty() || !extras.is_empty())
+            {
                 let mut mixed = Vec::with_capacity(raw.len());
-                let (mut ci, mut wi, mut si) = (0usize, 0usize, 0usize);
-                while ci < local_or_curated.len() || wi < wallhaven.len() || si < shaders.len() {
+                let (mut ci, mut wi, mut ei, mut si) = (0usize, 0usize, 0usize, 0usize);
+                while ci < local_or_curated.len()
+                    || wi < wallhaven.len()
+                    || ei < extras.len()
+                    || si < shaders.len()
+                {
                     if wi < wallhaven.len() {
                         mixed.push(wallhaven[wi]);
                         wi += 1;
+                    }
+                    if ei < extras.len() {
+                        mixed.push(extras[ei]);
+                        ei += 1;
                     }
                     if ci < local_or_curated.len() {
                         mixed.push(local_or_curated[ci]);
@@ -2098,6 +2333,10 @@ impl GuiState {
                     if wi < wallhaven.len() {
                         mixed.push(wallhaven[wi]);
                         wi += 1;
+                    }
+                    if ei < extras.len() {
+                        mixed.push(extras[ei]);
+                        ei += 1;
                     }
                     if ci < local_or_curated.len() {
                         mixed.push(local_or_curated[ci]);
