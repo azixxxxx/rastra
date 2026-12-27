@@ -39,6 +39,7 @@ use crate::gui::apply_worker::{
     existing_cached_master, extra_source_master_cache_path, wallhaven_master_cache_path,
 };
 use crate::gui::thumb_cache::{HERO_IMAGE_SLOT, THUMB_DECODE_H, THUMB_DECODE_W};
+use crate::gui::wake_signal::WakeSignal;
 use crate::gui::{LibrarySource, build_effective_fx_config};
 
 pub(crate) const STUDIO_PREVIEW_MIN_W: u32 = 640;
@@ -48,7 +49,7 @@ pub(crate) const STUDIO_PREVIEW_MAX_H: u32 = 1800;
 /// 4K Studio master decode ceiling (`ADR-0011`: eliminates "144p" upscaling forever).
 pub(crate) const STUDIO_IMAGE_MAX_W: u32 = 3840;
 pub(crate) const STUDIO_IMAGE_MAX_H: u32 = 2160;
-const MAX_CUSTOM_WGSL_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_CUSTOM_WGSL_BYTES: u64 = 512 * 1024;
 const BAKER_DROP_GRACE: Duration = Duration::from_millis(400);
 
 /// Compute physical pixel render dimensions for the Studio preview canvas (`ADR-0011`).
@@ -273,7 +274,7 @@ enum ResolvedPreviewSource {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FileMetaStamp {
+pub(crate) struct FileMetaStamp {
     len: u64,
     modified_ns: u128,
 }
@@ -285,7 +286,7 @@ struct CustomShaderError {
     message: String,
 }
 
-fn file_meta_stamp(path: &str) -> Option<FileMetaStamp> {
+pub(crate) fn file_meta_stamp(path: &str) -> Option<FileMetaStamp> {
     let meta = fs::metadata(path).ok()?;
     let modified_ns = meta
         .modified()
@@ -299,7 +300,7 @@ fn file_meta_stamp(path: &str) -> Option<FileMetaStamp> {
     })
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -308,7 +309,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn compact_shader_err(msg: &str) -> String {
+pub(crate) fn compact_shader_err(msg: &str) -> String {
     let first = msg.lines().next().unwrap_or("compile failed").trim();
     first.chars().take(72).collect()
 }
@@ -324,6 +325,7 @@ pub(crate) struct StudioPreviewEngine {
     pub(crate) custom_compile_attempts: usize,
     is_windows: bool,
     sync_local_decode: bool,
+    async_shader_compile: bool,
     uploaded_hero: Option<(AssetId, u32, u32)>,
     hero_is_master: bool,
     hero_luma: Option<(AssetId, f32, f32)>,
@@ -345,6 +347,7 @@ impl StudioPreviewEngine {
             custom_compile_attempts: 0,
             is_windows,
             sync_local_decode: false,
+            async_shader_compile: false,
             uploaded_hero: None,
             hero_is_master: false,
             hero_luma: None,
@@ -361,6 +364,101 @@ impl StudioPreviewEngine {
     /// 4K local decode & `ffmpeg` poster extraction always run off-thread in `MasterResolver`.
     pub(crate) fn set_sync_local_decode(&mut self, allow: bool) {
         self.sync_local_decode = allow;
+    }
+
+    /// Enable non-blocking off-thread shader compilation for live interactive Studio (`O2.4`).
+    /// When enabled, `render_studio` never blocks the UI thread on custom `.wgsl` file I/O,
+    /// Naga compilation, or transient CPU readback fallbacks.
+    pub(crate) fn set_async_shader_compile(&mut self, allow: bool) {
+        self.async_shader_compile = allow;
+    }
+
+    /// Return `(asset_id, key, is_custom_path)` when the current Studio selection is a shader
+    /// that can be compiled off-thread by `MasterResolver`.
+    pub(crate) fn shader_compile_target(
+        &self,
+        sel_id: Option<AssetId>,
+        state: &GuiState,
+        sources_by_id: &HashMap<AssetId, LibrarySource>,
+    ) -> Option<(AssetId, String, bool)> {
+        let Some(aid) = sel_id else {
+            return Some((0, default_theme_shader(state.theme_id).into(), false));
+        };
+        let Some(src) = sources_by_id.get(&aid) else {
+            return Some((aid, default_theme_shader(state.theme_id).into(), false));
+        };
+        if let Some(sid) = match_builtin_shader_id(&src.target) {
+            return Some((aid, sid.to_string(), false));
+        }
+        if ascii_lower(&src.target).ends_with(".wgsl") && Path::new(&src.target).is_file() {
+            return Some((aid, src.target.clone(), true));
+        }
+        None
+    }
+
+    /// Returns `true` when `key` is already compiled (or has a current cached custom error) so
+    /// the UI thread does not need to schedule another background compile job.
+    pub(crate) fn has_compiled_shader(&mut self, key: &str, is_custom_path: bool) -> bool {
+        if !is_custom_path {
+            return self.shader_cache.contains_key(key);
+        }
+        let cur_stamp = file_meta_stamp(key);
+        if let Some((cached_stamp, _, _)) = self.custom_shader_errors.get(key)
+            && *cached_stamp == cur_stamp
+        {
+            return true;
+        }
+        if let Some((prev_stamp, _)) = self.custom_shader_stamps.get(key)
+            && Some(*prev_stamp) != cur_stamp
+        {
+            self.shader_cache.remove(key);
+            return false;
+        }
+        self.shader_cache.contains_key(key)
+    }
+
+    /// Install an off-thread compiled shader payload or cached compile error (`O2.4`).
+    /// Returns `Some(status_msg)` if a new custom shader error should be surfaced in the toast.
+    pub(crate) fn install_compiled_shader(
+        &mut self,
+        key: String,
+        is_custom_path: bool,
+        stamp: Option<FileMetaStamp>,
+        content_hash: u64,
+        result: Result<ShaderPayload, String>,
+    ) -> Option<String> {
+        match result {
+            Ok(payload) => {
+                if is_custom_path {
+                    self.custom_shader_errors.remove(&key);
+                    if let Some(st) = stamp {
+                        self.custom_shader_stamps.insert(key.clone(), (st, content_hash));
+                    }
+                    if self
+                        .reported_shader_error
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| p == &key)
+                    {
+                        self.reported_shader_error = None;
+                    }
+                }
+                self.shader_cache.insert(key, payload);
+                self.last_sig = None;
+                None
+            }
+            Err(msg) => {
+                if is_custom_path {
+                    self.custom_shader_errors
+                        .insert(key.clone(), (stamp, content_hash, msg.clone()));
+                    let err_key = (key, stamp, content_hash);
+                    if self.reported_shader_error.as_ref() != Some(&err_key) {
+                        self.reported_shader_error = Some(err_key);
+                        return Some(format!("SHADER ERR: {msg}"));
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Returns `true` when `aid` is already uploaded at full master resolution in `HERO_IMAGE_SLOT`.
@@ -470,7 +568,8 @@ impl StudioPreviewEngine {
         true
     }
 
-    /// Render the initial hero backdrop for Studio / Displays / Library startup & headless mode.
+    /// Render the initial hero backdrop for headless mode (`sync_local_decode == true`) or
+    /// bind an instant zero-cost placeholder / resident thumbnail in interactive mode (`O2.4`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_initial_hero(
         &mut self,
@@ -482,6 +581,19 @@ impl StudioPreviewEngine {
         host: &dyn WallpaperHost,
         env: &AppEnv,
     ) {
+        if !self.sync_local_decode {
+            // Interactive startup (`O2.4`): NEVER run synchronous `render_studio()` or full-res
+            // `synth_*` CPU generation before first Present. Immediately reuse a resident
+            // thumbnail slot if present, or leave `hero_image_id = 0` for the instant GPU gradient.
+            if let Some(aid) = state.effective_selected_id()
+                && let Some(item) = state.items.iter().find(|it| it.id == aid)
+                && item.thumb_image_id >= 2
+            {
+                state.hero_image_id = item.thumb_image_id;
+            }
+            return;
+        }
+
         let w = (state.viewport_w as u32).clamp(320, 1280);
         let h = (state.viewport_h as u32).clamp(180, 720);
 
@@ -643,6 +755,16 @@ impl StudioPreviewEngine {
 
         match resolved {
             ResolvedPreviewSource::BuiltinShader(sid) => {
+                if self.async_shader_compile && !self.shader_cache.contains_key(&sid) {
+                    // Show resident thumbnail placeholder instantly while MasterResolver compiles off-thread.
+                    if let Some(aid) = sel_id
+                        && let Some(it) = state.items.iter().find(|it| it.id == aid)
+                        && it.thumb_image_id >= 2
+                    {
+                        state.hero_image_id = it.thumb_image_id;
+                    }
+                    return false;
+                }
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
                 self.hero_luma = None;
@@ -667,6 +789,15 @@ impl StudioPreviewEngine {
                 }
             }
             ResolvedPreviewSource::CustomShader(path) => {
+                if self.async_shader_compile && !self.has_compiled_shader(&path, true) {
+                    if let Some(aid) = sel_id
+                        && let Some(it) = state.items.iter().find(|it| it.id == aid)
+                        && it.thumb_image_id >= 2
+                    {
+                        state.hero_image_id = it.thumb_image_id;
+                    }
+                    return false;
+                }
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
                 self.hero_luma = None;
@@ -999,7 +1130,7 @@ impl StudioPreviewEngine {
         });
         let fx_src = fx_src_owned.as_deref();
 
-        if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
+        match pres.render_preview_ex(&PreviewRequest {
             shader_src: Some(src),
             shader_params: &params,
             source_image_id: 0,
@@ -1009,8 +1140,16 @@ impl StudioPreviewEngine {
             height: h,
             time_sec,
         }) {
-            self.preview_target_active = true;
-            return Ok((luma, luma));
+            Ok(luma) => {
+                self.preview_target_active = true;
+                return Ok((luma, luma));
+            }
+            Err(rc) if self.async_shader_compile && !self.sync_local_decode && rc != -2 => {
+                // O2.4: never trigger synchronous CPU readback fallback on a transient GPU
+                // pipeline miss during interactive preview; keep the last valid frame instead.
+                return Err(None);
+            }
+            Err(_) => {}
         }
 
         // Legacy fallback when presenter lacks zero-readback preview.
@@ -1229,7 +1368,16 @@ pub(crate) struct ShaderThumbBaker {
 }
 
 impl ShaderThumbBaker {
+    #[allow(dead_code)]
     pub(crate) fn spawn(cache_root: PathBuf, os_shader_tag: &'static str) -> Self {
+        Self::spawn_with_wake(cache_root, os_shader_tag, None)
+    }
+
+    pub(crate) fn spawn_with_wake(
+        cache_root: PathBuf,
+        os_shader_tag: &'static str,
+        wake: Option<Arc<WakeSignal>>,
+    ) -> Self {
         let shared = Arc::new((
             Mutex::new(BakerShared {
                 queue: VecDeque::new(),
@@ -1247,7 +1395,7 @@ impl ShaderThumbBaker {
             .name("rastra-shader-thumb-baker".to_string())
             .spawn(move || {
                 let _guard = BakerDoneGuard(done_bg);
-                baker_loop(shared_bg, tx, root_bg, os_shader_tag);
+                baker_loop(shared_bg, tx, root_bg, os_shader_tag, wake);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -1341,6 +1489,7 @@ fn baker_loop(
     tx: Sender<(AssetId, PathBuf)>,
     cache_root: PathBuf,
     os_shader_tag: &'static str,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     loop {
@@ -1363,10 +1512,13 @@ fn baker_loop(
         let Some((aid, shader_id)) = next_job else {
             continue;
         };
-        if let Some(png_path) = bake_shader_thumb_file(&cache_root, &shader_id, &host, os_shader_tag)
-            && tx.send((aid, png_path)).is_err()
-        {
-            return;
+        if let Some(png_path) = bake_shader_thumb_file(&cache_root, &shader_id, &host, os_shader_tag) {
+            if tx.send((aid, png_path)).is_err() {
+                return;
+            }
+            if let Some(w) = &wake {
+                w.notify();
+            }
         }
     }
 }

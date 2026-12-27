@@ -16,8 +16,12 @@ use std::time::{Duration, Instant};
 
 use bp_catalog::Entry;
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
+use bp_core::binary::read_file_capped;
 use bp_core::depth_engine::{
     DEPTH_MAP_H, DEPTH_MAP_W, DepthModelStatus, load_or_generate_depth_r8,
+};
+use bp_core::shader::{
+    ShaderPayload, compile_custom_shader_for_os, compile_library_shader_for_os,
 };
 use bp_host::{LiveHost, WallpaperHost};
 use bp_ui::state::DepthModelUiState;
@@ -28,7 +32,11 @@ use crate::commands::{AppEnv, install_depth_model_verified};
 use crate::gui::apply_worker::{
     download_extra_source_master, download_wallhaven_master, resolve_verified_catalog_entry,
 };
-use crate::gui::studio_preview::{decode_studio_image, extract_video_poster_frame};
+use crate::gui::studio_preview::{
+    FileMetaStamp, MAX_CUSTOM_WGSL_BYTES, compact_shader_err, decode_studio_image,
+    extract_video_poster_frame, file_meta_stamp, fnv1a_64,
+};
+use crate::gui::wake_signal::WakeSignal;
 
 const RESOLVER_DROP_GRACE: Duration = Duration::from_millis(500);
 const FAILED_BACKOFF_BASE_SECS: u64 = 8;
@@ -152,6 +160,26 @@ pub(crate) struct DepthOutcome {
     pub result: Result<(Vec<u8>, u32, u32), String>,
 }
 
+/// Queued off-thread Studio shader compile job (custom WGSL file read + Naga or built-in shader, `O2.4`).
+pub(crate) struct ShaderCompileJob {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub key: String,
+    pub is_custom_path: bool,
+    pub os_shader_tag: &'static str,
+}
+
+/// Completed off-thread Studio shader compilation result guarded by `(asset_id, generation)`.
+pub(crate) struct ShaderCompileOutcome {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub key: String,
+    pub is_custom_path: bool,
+    pub stamp: Option<FileMetaStamp>,
+    pub content_hash: u64,
+    pub result: Result<ShaderPayload, String>,
+}
+
 /// Completed background `Depth-Anything-V2-Small` installation outcome.
 pub(crate) struct ModelInstallOutcome {
     pub ui_state: DepthModelUiState,
@@ -165,6 +193,11 @@ struct MasterShared {
 
 struct DepthShared {
     pending_depth: Option<DepthJob>,
+    shutdown: bool,
+}
+
+struct ShaderShared {
+    pending: Option<ShaderCompileJob>,
     shutdown: bool,
 }
 
@@ -187,6 +220,8 @@ impl Drop for DoneGuard {
 /// 3. `rastra-depth-installer` — dedicated on-demand thread for 180s `Depth-Anything-V2-Small`
 ///    downloads & SHA-256 verification (`D04-P2-10`), with liveness & panic recovery (`D04-P2-4`).
 pub(crate) struct MasterResolver {
+    wake: Option<Arc<WakeSignal>>,
+
     master_gen: Arc<AtomicU64>,
     master_shared: Arc<(Mutex<MasterShared>, Condvar)>,
     master_done: Arc<(Mutex<bool>, Condvar)>,
@@ -194,6 +229,13 @@ pub(crate) struct MasterResolver {
     master_handle: Option<JoinHandle<()>>,
     active_master_asset: Option<AssetId>,
     failed_master: HashMap<AssetId, (Instant, u8)>,
+
+    shader_gen: Arc<AtomicU64>,
+    shader_shared: Arc<(Mutex<ShaderShared>, Condvar)>,
+    shader_done: Arc<(Mutex<bool>, Condvar)>,
+    shader_rx: Receiver<ShaderCompileOutcome>,
+    shader_handle: Option<JoinHandle<()>>,
+    active_shader_target: Option<(AssetId, String)>,
 
     depth_gen: Arc<AtomicU64>,
     depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
@@ -212,7 +254,12 @@ pub(crate) struct MasterResolver {
 }
 
 impl MasterResolver {
+    #[allow(dead_code)]
     pub(crate) fn spawn() -> Self {
+        Self::spawn_with_wake(None)
+    }
+
+    pub(crate) fn spawn_with_wake(wake: Option<Arc<WakeSignal>>) -> Self {
         let master_gen = Arc::new(AtomicU64::new(0));
         let master_shared = Arc::new((
             Mutex::new(MasterShared {
@@ -227,16 +274,48 @@ impl MasterResolver {
         let m_gen_bg = Arc::clone(&master_gen);
         let m_sh_bg = Arc::clone(&master_shared);
         let m_done_bg = Arc::clone(&master_done);
+        let m_wake_bg = wake.clone();
         let master_handle = match thread::Builder::new()
             .name("rastra-master-resolver".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(m_done_bg);
-                master_worker_loop(m_gen_bg, m_sh_bg, master_tx);
+                master_worker_loop(m_gen_bg, m_sh_bg, master_tx, m_wake_bg);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("rastra: failed to spawn master resolver thread: {e}");
                 if let Ok(mut d) = master_done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+
+        let shader_gen = Arc::new(AtomicU64::new(0));
+        let shader_shared = Arc::new((
+            Mutex::new(ShaderShared {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shader_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (shader_tx, shader_rx) = mpsc::channel::<ShaderCompileOutcome>();
+
+        let s_gen_bg = Arc::clone(&shader_gen);
+        let s_sh_bg = Arc::clone(&shader_shared);
+        let s_done_bg = Arc::clone(&shader_done);
+        let s_wake_bg = wake.clone();
+        let shader_handle = match thread::Builder::new()
+            .name("rastra-shader-compiler".to_string())
+            .spawn(move || {
+                let _guard = DoneGuard(s_done_bg);
+                shader_worker_loop(s_gen_bg, s_sh_bg, shader_tx, s_wake_bg);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn shader compiler thread: {e}");
+                if let Ok(mut d) = shader_done.0.lock() {
                     *d = true;
                 }
                 None
@@ -259,11 +338,12 @@ impl MasterResolver {
         let d_gen_bg = Arc::clone(&depth_gen);
         let d_sh_bg = Arc::clone(&depth_shared);
         let d_done_bg = Arc::clone(&depth_done);
+        let d_wake_bg = wake.clone();
         let depth_handle = match thread::Builder::new()
             .name("rastra-depth-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(d_done_bg);
-                depth_worker_loop(d_gen_bg, d_sh_bg, depth_tx);
+                depth_worker_loop(d_gen_bg, d_sh_bg, depth_tx, d_wake_bg);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -276,6 +356,7 @@ impl MasterResolver {
         };
 
         Self {
+            wake,
             master_gen,
             master_shared,
             master_done,
@@ -283,6 +364,12 @@ impl MasterResolver {
             master_handle,
             active_master_asset: None,
             failed_master: HashMap::new(),
+            shader_gen,
+            shader_shared,
+            shader_done,
+            shader_rx,
+            shader_handle,
+            active_shader_target: None,
             depth_gen,
             depth_shared,
             depth_done,
@@ -297,6 +384,94 @@ impl MasterResolver {
             install_handle: None,
             install_in_flight: false,
         }
+    }
+
+    pub(crate) fn current_master_generation(&self) -> u64 {
+        self.master_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn current_shader_generation(&self) -> u64 {
+        self.shader_gen.load(Ordering::SeqCst)
+    }
+
+    /// Schedule off-thread Naga/library/custom shader compilation for `(asset_id, key)`.
+    /// Deduplicates when the exact `(asset_id, key)` is already compiling; cancels stale work on switch.
+    pub(crate) fn schedule_shader(
+        &mut self,
+        asset_id: AssetId,
+        key: String,
+        is_custom_path: bool,
+        os_shader_tag: &'static str,
+    ) -> Option<u64> {
+        if self.shader_handle.as_ref().is_none_or(|h| h.is_finished()) {
+            return None;
+        }
+        if self
+            .active_shader_target
+            .as_ref()
+            .is_some_and(|(aid, k)| *aid == asset_id && k == &key)
+        {
+            return Some(self.current_shader_generation());
+        }
+        if let Ok(mut st) = self.shader_shared.0.lock() {
+            let generation = self
+                .shader_gen
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.active_shader_target = Some((asset_id, key.clone()));
+            st.pending = Some(ShaderCompileJob {
+                generation,
+                asset_id,
+                key,
+                is_custom_path,
+                os_shader_tag,
+            });
+            self.shader_shared.1.notify_all();
+            Some(generation)
+        } else {
+            None
+        }
+    }
+
+    /// Cancel any in-flight Studio shader compilation job.
+    pub(crate) fn cancel_shader(&mut self) {
+        if self.active_shader_target.is_some() {
+            self.shader_gen.fetch_add(1, Ordering::SeqCst);
+            self.active_shader_target = None;
+            if let Ok(mut st) = self.shader_shared.0.lock() {
+                st.pending = None;
+            }
+        }
+    }
+
+    /// Non-blocking drain of the latest completed shader compilation matching `shader_gen`.
+    pub(crate) fn poll_shader(&mut self) -> Option<ShaderCompileOutcome> {
+        let cur = self.shader_gen.load(Ordering::SeqCst);
+        let mut latest = None;
+        while let Ok(out) = self.shader_rx.try_recv() {
+            if out.generation == cur {
+                latest = Some(out);
+            }
+        }
+        if latest.is_some() {
+            self.active_shader_target = None;
+            return latest;
+        }
+        if let Some((aid, key)) = self.active_shader_target.clone()
+            && self.shader_handle.as_ref().is_none_or(|h| h.is_finished())
+        {
+            self.active_shader_target = None;
+            return Some(ShaderCompileOutcome {
+                generation: cur,
+                asset_id: aid,
+                key,
+                is_custom_path: false,
+                stamp: None,
+                content_hash: 0,
+                result: Err("shader compiler worker exited unexpectedly".to_string()),
+            });
+        }
+        None
     }
 
     /// Schedule a 4K master resolve + decode for `asset_id` (deduplicated if already active).
@@ -517,6 +692,7 @@ impl MasterResolver {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_bg = Arc::clone(&done);
         let tx = self.install_tx.clone();
+        let wake_bg = self.wake.clone();
         match thread::Builder::new()
             .name("rastra-depth-installer".to_string())
             .spawn(move || {
@@ -531,6 +707,8 @@ impl MasterResolver {
                     };
                 if let Err(e) = tx.send((next_gen, outcome)) {
                     eprintln!("rastra: depth install channel closed: {e}");
+                } else if let Some(w) = &wake_bg {
+                    w.notify();
                 }
             }) {
             Ok(h) => {
@@ -619,11 +797,17 @@ fn wait_and_join(done: &Arc<(Mutex<bool>, Condvar)>, handle: Option<JoinHandle<(
 impl Drop for MasterResolver {
     fn drop(&mut self) {
         self.master_gen.fetch_add(1, Ordering::SeqCst);
+        self.shader_gen.fetch_add(1, Ordering::SeqCst);
         self.depth_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut st) = self.master_shared.0.lock() {
             st.shutdown = true;
             st.pending = None;
             self.master_shared.1.notify_all();
+        }
+        if let Ok(mut st) = self.shader_shared.0.lock() {
+            st.shutdown = true;
+            st.pending = None;
+            self.shader_shared.1.notify_all();
         }
         if let Ok(mut st) = self.depth_shared.0.lock() {
             st.shutdown = true;
@@ -631,9 +815,11 @@ impl Drop for MasterResolver {
             self.depth_shared.1.notify_all();
         }
         let mh = self.master_handle.take();
+        let sh = self.shader_handle.take();
         let dh = self.depth_handle.take();
         let ih = self.install_handle.take();
         wait_and_join(&self.master_done, mh, "master resolver");
+        wait_and_join(&self.shader_done, sh, "shader compiler");
         wait_and_join(&self.depth_done, dh, "depth worker");
         wait_and_join(&self.install_done, ih, "depth installer");
     }
@@ -731,6 +917,7 @@ fn master_worker_loop(
     gen_atom: Arc<AtomicU64>,
     shared: Arc<(Mutex<MasterShared>, Condvar)>,
     tx: Sender<MasterOutcome>,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
@@ -763,14 +950,104 @@ fn master_worker_loop(
             Ok(r) => r,
             Err(_) => Err("master resolver job panicked".to_string()),
         };
-        if !is_stale(&gen_atom, job.generation)
-            && let Err(e) = tx.send(MasterOutcome {
+        if !is_stale(&gen_atom, job.generation) {
+            if let Err(e) = tx.send(MasterOutcome {
                 generation: job.generation,
                 asset_id: job.asset_id,
                 result: res,
-            })
-        {
-            eprintln!("rastra: master resolver channel closed: {e}");
+            }) {
+                eprintln!("rastra: master resolver channel closed: {e}");
+            } else if let Some(w) = &wake {
+                w.notify();
+            }
+        }
+    }
+}
+
+fn shader_worker_loop(
+    gen_atom: Arc<AtomicU64>,
+    shared: Arc<(Mutex<ShaderShared>, Condvar)>,
+    tx: Sender<ShaderCompileOutcome>,
+    wake: Option<Arc<WakeSignal>>,
+) {
+    loop {
+        let job = {
+            let (lock, cv) = &*shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            while st.pending.is_none() && !st.shutdown {
+                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                    return;
+                };
+                st = next;
+            }
+            if st.shutdown {
+                return;
+            }
+            let Some(j) = st.pending.take() else {
+                continue;
+            };
+            j
+        };
+        if is_stale(&gen_atom, job.generation) {
+            continue;
+        }
+        let (stamp, content_hash, result) = if job.is_custom_path {
+            let cur_stamp = file_meta_stamp(&job.key);
+            match read_file_capped(&job.key, MAX_CUSTOM_WGSL_BYTES) {
+                Ok(bytes) => {
+                    let hash = fnv1a_64(&bytes);
+                    match String::from_utf8(bytes) {
+                        Ok(wgsl) => {
+                            let compiled =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    compile_custom_shader_for_os(
+                                        &job.key,
+                                        &wgsl,
+                                        job.os_shader_tag,
+                                        1.0,
+                                    )
+                                })) {
+                                    Ok(Ok(payload)) => Ok(payload),
+                                    Ok(Err(e)) => Err(compact_shader_err(&e.to_string())),
+                                    Err(_) => Err("custom shader compile panicked".to_string()),
+                                };
+                            (cur_stamp, hash, compiled)
+                        }
+                        Err(e) => (
+                            cur_stamp,
+                            hash,
+                            Err(compact_shader_err(&format!("invalid UTF-8: {e}"))),
+                        ),
+                    }
+                }
+                Err(e) => (cur_stamp, 0, Err(compact_shader_err(&e.to_string()))),
+            }
+        } else {
+            let compiled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_library_shader_for_os(&job.key, job.os_shader_tag, 1.0)
+            })) {
+                Ok(Ok(payload)) => Ok(payload),
+                Ok(Err(e)) => Err(compact_shader_err(&e.to_string())),
+                Err(_) => Err("library shader compile panicked".to_string()),
+            };
+            (None, 0, compiled)
+        };
+        if !is_stale(&gen_atom, job.generation) {
+            if let Err(e) = tx.send(ShaderCompileOutcome {
+                generation: job.generation,
+                asset_id: job.asset_id,
+                key: job.key,
+                is_custom_path: job.is_custom_path,
+                stamp,
+                content_hash,
+                result,
+            }) {
+                eprintln!("rastra: shader compiler channel closed: {e}");
+            } else if let Some(w) = &wake {
+                w.notify();
+            }
         }
     }
 }
@@ -779,6 +1056,7 @@ fn depth_worker_loop(
     gen_atom: Arc<AtomicU64>,
     shared: Arc<(Mutex<DepthShared>, Condvar)>,
     depth_tx: Sender<DepthOutcome>,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     loop {
         let depth_job = {
@@ -814,14 +1092,16 @@ fn depth_worker_loop(
                 Ok(r) => r,
                 Err(_) => Err("depth worker job panicked".to_string()),
             };
-            if !is_stale(&gen_atom, job.generation)
-                && let Err(e) = depth_tx.send(DepthOutcome {
+            if !is_stale(&gen_atom, job.generation) {
+                if let Err(e) = depth_tx.send(DepthOutcome {
                     generation: job.generation,
                     asset_id: job.asset_id,
                     result: res,
-                })
-            {
-                eprintln!("rastra: depth worker channel closed: {e}");
+                }) {
+                    eprintln!("rastra: depth worker channel closed: {e}");
+                } else if let Some(w) = &wake {
+                    w.notify();
+                }
             }
         }
     }

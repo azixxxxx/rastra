@@ -7,6 +7,7 @@ mod master_resolver;
 mod studio_preview;
 mod thumb_cache;
 mod thumb_worker;
+mod wake_signal;
 mod wallhaven_worker;
 
 pub use crate::catalog_runtime::HostHttpFetcher;
@@ -15,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -60,7 +61,10 @@ use studio_preview::{
     live_fx_id_to_core_mode, shader_thumb_path, studio_fx_id_to_core_mode,
 };
 use thumb_cache::GpuThumbLru;
-use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
+use thumb_worker::{
+    MAX_THUMB_UPLOAD_BUDGET, MAX_THUMB_UPLOADS_PER_FRAME, ThumbJob, ThumbV2DetailRef, ThumbWorker,
+};
+use wake_signal::WakeSignal;
 use wallhaven_worker::{VerifiedWallhavenCard, WallhavenSearchSpec, WallhavenWorker};
 
 use crate::catalog_runtime::{
@@ -415,6 +419,13 @@ pub(crate) fn sanitize_production_display_id(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SyncVisibleOutcome {
+    resident: usize,
+    uploaded: usize,
+    has_pending: bool,
+}
+
 struct ThumbPipeline {
     lru: GpuThumbLru,
     worker: ThumbWorker,
@@ -422,9 +433,13 @@ struct ThumbPipeline {
 
 impl ThumbPipeline {
     fn new(cache_root: PathBuf) -> Self {
+        Self::new_with_wake(cache_root, None)
+    }
+
+    fn new_with_wake(cache_root: PathBuf, wake: Option<Arc<WakeSignal>>) -> Self {
         Self {
             lru: GpuThumbLru::with_default_budget(),
-            worker: ThumbWorker::spawn(cache_root),
+            worker: ThumbWorker::spawn_with_wake(cache_root, wake),
         }
     }
 
@@ -440,16 +455,56 @@ impl ThumbPipeline {
         allow_network: bool,
         instant_fade: bool,
     ) -> usize {
+        self.sync_visible_budgeted(
+            pres,
+            state,
+            window,
+            sources_by_id,
+            v2_ctx,
+            item_idx_by_id,
+            allow_network,
+            instant_fade,
+            None,
+        )
+        .resident
+    }
+
+    /// Synchronize visible thumbnail slots with an optional per-frame upload budget
+    /// `(max_uploads, max_duration)` (`O2.4`: `<= 2` uploads OR `<= 1 ms` per frame in live mode,
+    /// leaving remaining decoded frames in the bounded queue for subsequent frames).
+    #[allow(clippy::too_many_arguments)]
+    fn sync_visible_budgeted(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        window: &VisibleWindow,
+        sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+        v2_ctx: &mut Option<CatalogV2Context>,
+        item_idx_by_id: &HashMap<AssetId, usize>,
+        allow_network: bool,
+        instant_fade: bool,
+        upload_budget: Option<(usize, Duration)>,
+    ) -> SyncVisibleOutcome {
         if window.is_empty() {
-            return 0;
+            return SyncVisibleOutcome::default();
         }
         let prio_ids = window.thumbnail_priority_ids();
         let allowed_set: HashSet<AssetId> = prio_ids.iter().copied().collect();
         let pinned = pinned_onscreen_ids(window);
         self.lru.touch_visible(&prio_ids);
 
-        // 1. Non-blocking drain of bounded ready RGBA channel; drop stale frames.
-        for ready in self.worker.drain_ready(window.generation) {
+        // 1. Non-blocking drain of bounded ready RGBA queue; drop stale frames and enforce per-frame cap.
+        let mut uploaded = 0usize;
+        let upload_t0 = Instant::now();
+        loop {
+            if let Some((max_uploads, max_dur)) = upload_budget
+                && (uploaded >= max_uploads || upload_t0.elapsed() >= max_dur)
+            {
+                break;
+            }
+            let Some(ready) = self.worker.pop_ready(window.generation) else {
+                break;
+            };
             if !allowed_set.contains(&ready.asset_id) {
                 continue;
             }
@@ -472,6 +527,7 @@ impl ThumbPipeline {
             }
             match pres.upload_image(plan.slot, &ready.rgba, ready.width, ready.height) {
                 Ok(()) => {
+                    uploaded += 1;
                     self.lru.commit_insert(
                         ready.asset_id,
                         plan.slot,
@@ -499,6 +555,7 @@ impl ThumbPipeline {
                 }
             }
         }
+        let has_pending = self.worker.has_pending_ready(window.generation);
 
         // 2. Ensure resident slot IDs match items and queue missing visible thumbnails by priority.
         let mut jobs = Vec::new();
@@ -529,7 +586,11 @@ impl ThumbPipeline {
         if !jobs.is_empty() {
             self.worker.schedule(window.generation, jobs);
         }
-        resident
+        SyncVisibleOutcome {
+            resident,
+            uploaded,
+            has_pending,
+        }
     }
 
     fn invalidate_asset(
@@ -1287,7 +1348,12 @@ struct DaemonIpcWorker {
 }
 
 impl DaemonIpcWorker {
+    #[allow(dead_code)]
     fn spawn(socket_path: String) -> Self {
+        Self::spawn_with_wake(socket_path, None)
+    }
+
+    fn spawn_with_wake(socket_path: String, wake: Option<Arc<WakeSignal>>) -> Self {
         let (tx, cmd_rx) = mpsc::channel::<DaemonIpcCmd>();
         let (upd_tx, rx) = mpsc::channel::<DaemonIpcUpdate>();
         let poll_in_flight = Arc::new(AtomicBool::new(false));
@@ -1307,6 +1373,9 @@ impl DaemonIpcWorker {
                             in_flight_bg.store(false, Ordering::Release);
                             if upd_tx.send(DaemonIpcUpdate::Telemetry(snap)).is_err() {
                                 break;
+                            }
+                            if let Some(w) = &wake {
+                                w.notify();
                             }
                         }
                         DaemonIpcCmd::SetPaused(next_p) => {
@@ -1331,6 +1400,9 @@ impl DaemonIpcWorker {
                                 .is_err()
                             {
                                 break;
+                            }
+                            if let Some(w) = &wake {
+                                w.notify();
                             }
                         }
                     }
@@ -1413,6 +1485,654 @@ impl Drop for DaemonIpcWorker {
             drop(h);
         }
     }
+}
+
+/// Fast read-only Stage-1 config load (no filesystem pruning or fsync before first Present, `O2.1`).
+fn load_config_fast(env: &AppEnv) -> WallpaperConfig {
+    match load_config_checked(&env.config_path()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rastra: cannot read GUI config: {e}");
+            WallpaperConfig::default()
+        }
+    }
+}
+
+/// Apply common theme, FX, and playback preferences from `WallpaperConfig` onto `GuiState`.
+fn apply_base_config_to_gui_state(state: &mut GuiState, cfg: &WallpaperConfig, ga: &GuiArgs) {
+    state.viewport_w = ga.width as f32;
+    state.viewport_h = ga.height as f32;
+    state.ui_scale = ga.scale;
+    state.set_auto_adapt(cfg.theme_auto_adapt);
+    state.filters_open = ga.filters_open;
+
+    let core_fx = FxConfig::from(&cfg.fx);
+    state.fx_mode = core_fx_to_ui_mode(core_fx.mode);
+    state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
+    state.fx_state.live_fx = core_mode_to_live_fx_id(core_fx.mode);
+    state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
+    state.fx_state.motion = if cfg.fx.motion.is_finite() {
+        cfg.fx.motion.clamp(0.0, 1.0)
+    } else {
+        core_fx.mode.default_motion()
+    };
+    state.fx_state.param_a = if cfg.fx.param_a.is_finite() {
+        cfg.fx.param_a.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state.fx_state.param_b = if cfg.fx.param_b.is_finite() {
+        cfg.fx.param_b.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state.fx_state.param_c = if cfg.fx.param_c.is_finite() {
+        cfg.fx.param_c.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state.fx_state.active_category = if state.fx_state.live_fx.is_some() {
+        bp_ui::FxCategory::Live
+    } else {
+        bp_ui::state::studio_fx_desc(state.fx_state.selected_fx).category
+    };
+    state.fx_palette = match core_fx.palette {
+        CoreFxPalette::OneBit => FxPalette::OneBit,
+        CoreFxPalette::GameBoy => FxPalette::GameBoy,
+        CoreFxPalette::Cga => FxPalette::Cga,
+        CoreFxPalette::Pico8 => FxPalette::Pico8,
+        _ => FxPalette::Orig,
+    };
+    state.fx_bayer = core_fx.bayer_size.clamp(2, 8) as u8;
+    state.fx_scale = core_fx.scale.clamp(0.25, 2.0);
+    state.fx_density = core_fx.density.clamp(16.0, 128.0);
+    state.fx_speed = clamp_shader_speed(cfg.shader_speed);
+    state.post_crt = core_fx.crt > 0.001;
+    if state.post_crt {
+        state.fx_crt = core_fx.crt;
+    }
+    state.post_chroma = core_fx.chromatic > 0.001;
+    if state.post_chroma {
+        state.fx_chroma = core_fx.chromatic;
+    }
+    state.post_grain = core_fx.grain > 0.001;
+    state.fx_grain = if state.post_grain {
+        (core_fx.grain * 40.0).clamp(0.0, 40.0)
+    } else {
+        16.0
+    };
+    state.split_enabled = core_fx.split_enabled;
+    state.set_split_pos(core_fx.split_pos, true);
+    state.fit_mode = scale_mode_to_ui_fit(cfg.scale_mode);
+    state.render_scale = clamp_render_scale(cfg.render_scale);
+    state.fps_limit = clamp_fps(cfg.fps_limit) as u32;
+    state.pause_fullscreen = cfg.pause_on_fullscreen;
+    state.pause_battery = cfg.pause_on_battery;
+    state.konachan_enabled = cfg.konachan_enabled || env_konachan_opt_in();
+    if let Some(q) = &ga.query
+        && !q.trim().is_empty()
+    {
+        state.search_open = true;
+        state.query = q.clone();
+    }
+}
+
+/// Stage-1 instant startup state (`O2.1`): purely in-memory, zero catalog/FS/monitor/depth/network I/O.
+fn build_minimal_startup_state(
+    ga: &GuiArgs,
+    cfg: &WallpaperConfig,
+    reduced_motion: bool,
+) -> (GuiState, HashMap<AssetId, LibrarySource>) {
+    let view = parse_view_arg(&ga.view);
+    let theme_id = ga
+        .theme
+        .as_deref()
+        .map(parse_theme_arg)
+        .unwrap_or_else(|| ThemeId::from_id(&cfg.theme_id));
+    let mut state = GuiState::new(view, theme_id, reduced_motion);
+    apply_base_config_to_gui_state(&mut state, cfg, ga);
+    state.target_display = "all".to_string();
+
+    // Seed purely in-memory built-in shaders (no disk `is_file()` probes) so Frame 0 is immediately interactive.
+    let mut items = Vec::with_capacity(builtin_shader_metas().len());
+    let mut sources: HashMap<AssetId, LibrarySource> =
+        HashMap::with_capacity(builtin_shader_metas().len());
+    let mut used_ids: HashSet<AssetId> = HashSet::with_capacity(builtin_shader_metas().len());
+    let ratios = [0.76f32, 1.04, 0.68, 1.12, 0.88, 0.96, 0.82, 1.08];
+    for (idx, meta) in builtin_shader_metas().iter().enumerate() {
+        let target = format!("shader:{}", meta.id);
+        let id = unique_asset_id(&target, &mut used_ids);
+        items.push(LibraryItem {
+            id,
+            title: meta.name.to_ascii_uppercase(),
+            kind: ItemKind::Shader,
+            source: ItemSource::BuiltinShader,
+            width: 0,
+            height: 0,
+            tags: builtin_shader_tags(meta.id),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: ratios[idx % ratios.len()],
+        });
+        sources.insert(
+            id,
+            LibrarySource {
+                target,
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: idx,
+            },
+        );
+    }
+    if !items.is_empty() {
+        let active_low = ascii_lower(&cfg.active_id);
+        let sel = items
+            .iter()
+            .position(|it| {
+                sources
+                    .get(&it.id)
+                    .is_some_and(|s| !s.target.is_empty() && ascii_lower(&s.target) == active_low)
+            })
+            .unwrap_or(0);
+        state.selected_idx = sel;
+        state.selected_asset_id = Some(items[sel].id);
+        state.items = items;
+        state.mark_library_dirty();
+        state.sync_layout();
+    }
+    (state, sources)
+}
+
+/// Convert live [`MonitorInfo`] list into UI [`MonitorSpec`] records.
+fn monitors_to_specs(detected: &[MonitorInfo]) -> Vec<MonitorSpec> {
+    detected
+        .iter()
+        .enumerate()
+        .map(|(i, m)| MonitorSpec {
+            id: if m.display_id.is_empty() {
+                format!("display-{}", i + 1)
+            } else {
+                m.display_id.clone()
+            },
+            label: if m.is_primary {
+                "MAIN".to_string()
+            } else {
+                format!("EXT-{}", i + 1)
+            },
+            is_primary: m.is_primary,
+            x: m.x,
+            y: m.y,
+            width: m.width.max(1) as u32,
+            height: m.height.max(1) as u32,
+        })
+        .collect()
+}
+
+/// Apply a monitor snapshot without overwriting user display selections when still connected.
+fn apply_monitor_snapshot(
+    state: &mut GuiState,
+    has_real_monitors: &mut bool,
+    detected: &[MonitorInfo],
+    cfg_display_id: &str,
+    user_touched_display: bool,
+) {
+    *has_real_monitors = !detected.is_empty();
+    if *has_real_monitors {
+        state.monitors = monitors_to_specs(detected);
+    }
+    if user_touched_display {
+        state.target_display =
+            sanitize_production_display_id(&state.target_display, &state.monitors, *has_real_monitors);
+    } else {
+        state.target_display = resolve_gui_target_display(cfg_display_id, detected);
+    }
+}
+
+/// Tracks user interactions performed before Stage-2 background hydration completes (`O2.1`),
+/// guaranteeing hydration never overwrites user actions.
+#[derive(Clone, Debug, Default)]
+struct StartupUserEdits {
+    touched_selection: bool,
+    touched_display: bool,
+    touched_wh_key: bool,
+    touched_ac_key: bool,
+    touched_konachan: bool,
+    touched_depth: bool,
+}
+
+/// Immutable Stage-2 background hydration snapshot tagged with a monotonic `generation` ID (`O2.1`).
+struct HydrationSnapshot {
+    generation: u64,
+    pruned_cfg: WallpaperConfig,
+    items: Vec<LibraryItem>,
+    sources: HashMap<AssetId, LibrarySource>,
+    v2_ctx: Option<CatalogV2Context>,
+    #[allow(dead_code)]
+    catalog_tier: &'static str,
+    preferred_active_asset_id: Option<AssetId>,
+    monitors: Vec<MonitorInfo>,
+    depth_model_state: bp_ui::state::DepthModelUiState,
+    wh_key: Option<String>,
+    wh_key_origin: WallhavenKeyOrigin,
+    ac_key: Option<String>,
+    ac_key_origin: WallhavenKeyOrigin,
+}
+
+/// Build the full Library catalog, local file scan, pruned config, depth state, API keys,
+/// and monitor list completely off the UI thread (`O2.1`).
+fn build_hydration_snapshot(
+    generation: u64,
+    ga: &GuiArgs,
+    env: &AppEnv,
+    host: &dyn WallpaperHost,
+) -> HydrationSnapshot {
+    let pruned_cfg = load_and_prune_gui_config(env);
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
+    let depth_model_state =
+        core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
+    let (wh_key, wh_key_origin) = resolve_wallhaven_api_key_with_origin(&pruned_cfg, env);
+    let (ac_key, ac_key_origin) = resolve_alphacoders_api_key_with_origin(&pruned_cfg, env);
+    let monitors = host.list_monitors();
+    let (hydrated_state, sources, v2_ctx, catalog_tier, _) =
+        build_gui_state_and_sources(ga, &pruned_cfg, host, env);
+    let preferred_active_asset_id = hydrated_state.selected_asset_id;
+    HydrationSnapshot {
+        generation,
+        pruned_cfg,
+        items: hydrated_state.items,
+        sources,
+        v2_ctx,
+        catalog_tier,
+        preferred_active_asset_id,
+        monitors,
+        depth_model_state,
+        wh_key,
+        wh_key_origin,
+        ac_key,
+        ac_key_origin,
+    }
+}
+
+/// Merge an immutable [`HydrationSnapshot`] into live UI state while enforcing monotonic
+/// `generation` ordering and preserving every user interaction made since Frame 0 (`O2.1`).
+#[allow(clippy::too_many_arguments)]
+fn apply_hydration_snapshot(
+    snapshot: HydrationSnapshot,
+    applied_generation: &mut u64,
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    v2_ctx: &mut Option<CatalogV2Context>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    cfg: &mut WallpaperConfig,
+    secret_origins: &mut GuiSecretOrigins,
+    has_real_monitors: &mut bool,
+    edits: &StartupUserEdits,
+) -> bool {
+    if snapshot.generation <= *applied_generation {
+        return false;
+    }
+    *applied_generation = snapshot.generation;
+    *cfg = snapshot.pruned_cfg;
+
+    // Preserve already-uploaded GPU thumbnail slots & fade alpha across hydration swap.
+    let existing_thumbs: HashMap<AssetId, (u32, u32, f32)> = state
+        .items
+        .iter()
+        .filter(|it| it.thumb_image_id > 0 || it.lqip_image_id > 0)
+        .map(|it| (it.id, (it.thumb_image_id, it.lqip_image_id, it.sharp_alpha)))
+        .collect();
+
+    // Preserve any user-imported local items or already-loaded remote items added after Frame 0.
+    let mut extra_items: Vec<(LibraryItem, LibrarySource)> = Vec::new();
+    let snapshot_targets: HashSet<String> = snapshot
+        .sources
+        .values()
+        .filter(|s| !s.target.is_empty())
+        .map(|s| ascii_lower(&s.target))
+        .collect();
+    for it in state.items.drain(..) {
+        if snapshot.sources.contains_key(&it.id) {
+            continue;
+        }
+        if matches!(
+            it.source,
+            ItemSource::Local
+                | ItemSource::Wallhaven
+                | ItemSource::PolyHaven
+                | ItemSource::Space
+                | ItemSource::Konachan
+                | ItemSource::AlphaCoders
+        ) && let Some(src) = sources_by_id.remove(&it.id)
+        {
+            if !src.target.is_empty() && snapshot_targets.contains(&ascii_lower(&src.target)) {
+                continue;
+            }
+            extra_items.push((it, src));
+        }
+    }
+
+    let mut merged_items = snapshot.items;
+    let mut merged_sources = snapshot.sources;
+    for (it, src) in extra_items {
+        merged_sources.insert(it.id, src);
+        merged_items.push(it);
+    }
+    for it in &mut merged_items {
+        if let Some(&(tid, lqid, alpha)) = existing_thumbs.get(&it.id) {
+            it.thumb_image_id = tid;
+            it.lqip_image_id = lqid;
+            it.sharp_alpha = alpha;
+        }
+    }
+
+    state.items = merged_items;
+    *sources_by_id = merged_sources;
+    *v2_ctx = snapshot.v2_ctx;
+    *item_idx_by_id = rebuild_item_index_map(&state.items);
+
+    if !edits.touched_selection
+        && let Some(pref) = snapshot.preferred_active_asset_id
+        && let Some(&idx) = item_idx_by_id.get(&pref)
+    {
+        state.selected_idx = idx;
+        state.selected_asset_id = Some(pref);
+    } else {
+        state.reconcile_selection();
+    }
+
+    apply_monitor_snapshot(
+        state,
+        has_real_monitors,
+        &snapshot.monitors,
+        &cfg.display_id,
+        edits.touched_display,
+    );
+
+    if !edits.touched_depth {
+        state.depth_model_state = snapshot.depth_model_state;
+    }
+    if !edits.touched_wh_key {
+        state.wh_api_key_input = snapshot.wh_key.unwrap_or_default();
+        secret_origins.wallhaven = snapshot.wh_key_origin;
+    }
+    if !edits.touched_ac_key {
+        state.ac_api_key_input = snapshot.ac_key.unwrap_or_default();
+        secret_origins.alphacoders = snapshot.ac_key_origin;
+    }
+    if !edits.touched_konachan {
+        secret_origins.konachan_persist = cfg.konachan_enabled;
+    }
+
+    state.mark_library_dirty();
+    state.sync_layout();
+    true
+}
+
+/// One-shot Stage-2 startup hydration background worker (`O2.1`).
+struct StartupHydrationWorker {
+    rx: Receiver<HydrationSnapshot>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StartupHydrationWorker {
+    fn spawn(generation: u64, ga: GuiArgs, env: AppEnv, wake: Arc<WakeSignal>) -> Self {
+        let (tx, rx) = mpsc::channel::<HydrationSnapshot>();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let handle = match thread::Builder::new()
+            .name("rastra-startup-hydrate".to_string())
+            .spawn(move || {
+                let _guard = DaemonIpcDoneGuard(done_bg);
+                let host = LiveHost;
+                let snap = build_hydration_snapshot(generation, &ga, &env, &host);
+                if tx.send(snap).is_ok() {
+                    wake.notify();
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn startup hydration worker: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+        Self { rx, done, handle }
+    }
+
+    fn poll(&mut self) -> Option<HydrationSnapshot> {
+        let mut latest = None;
+        while let Ok(snap) = self.rx.try_recv() {
+            latest = Some(snap);
+        }
+        if latest.is_some()
+            && let Some(h) = self.handle.take()
+            && h.is_finished()
+        {
+            let _ = h.join();
+        }
+        latest
+    }
+}
+
+impl Drop for StartupHydrationWorker {
+    fn drop(&mut self) {
+        let Some(h) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut finished) = self.done.0.lock() {
+            let mut left = Duration::from_millis(200);
+            let mut ok = *finished;
+            while !ok && !left.is_zero() {
+                let t0 = Instant::now();
+                match self.done.1.wait_timeout(finished, left) {
+                    Ok((next, _)) => {
+                        finished = next;
+                        ok = *finished;
+                        left = left.saturating_sub(t0.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            let _ = h.join();
+        } else {
+            drop(h);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MonitorProbeState {
+    pending_gen: Option<u64>,
+    shutdown: bool,
+}
+
+/// Non-blocking background monitor enumeration worker for instant `DISPLAYS` navigation (`O2.3`).
+struct MonitorProbeWorker {
+    latest_gen: Arc<AtomicU64>,
+    shared: Arc<(Mutex<MonitorProbeState>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    rx: Receiver<(u64, Vec<MonitorInfo>)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MonitorProbeWorker {
+    fn spawn(wake: Arc<WakeSignal>) -> Self {
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new((Mutex::new(MonitorProbeState::default()), Condvar::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel::<(u64, Vec<MonitorInfo>)>();
+
+        let gen_bg = Arc::clone(&latest_gen);
+        let sh_bg = Arc::clone(&shared);
+        let done_bg = Arc::clone(&done);
+        let handle = match thread::Builder::new()
+            .name("rastra-monitor-probe".to_string())
+            .spawn(move || {
+                let _guard = DaemonIpcDoneGuard(done_bg);
+                let host = LiveHost;
+                loop {
+                    let req_gen = {
+                        let (lock, cv) = &*sh_bg;
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending_gen.is_none() && !st.shutdown {
+                            let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250))
+                            else {
+                                return;
+                            };
+                            st = next;
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        let Some(g) = st.pending_gen.take() else {
+                            continue;
+                        };
+                        g
+                    };
+                    let mons = host.list_monitors();
+                    if gen_bg.load(Ordering::SeqCst) == req_gen {
+                        if tx.send((req_gen, mons)).is_err() {
+                            return;
+                        }
+                        wake.notify();
+                    }
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn monitor probe worker: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+
+        Self {
+            latest_gen,
+            shared,
+            done,
+            rx,
+            handle,
+        }
+    }
+
+    fn request_refresh(&self) -> u64 {
+        let next_gen = self.latest_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.pending_gen = Some(next_gen);
+            self.shared.1.notify_one();
+        }
+        next_gen
+    }
+
+    fn poll_latest(&self) -> Option<Vec<MonitorInfo>> {
+        let cur = self.latest_gen.load(Ordering::SeqCst);
+        let mut latest = None;
+        while let Ok((g, mons)) = self.rx.try_recv() {
+            if g == cur {
+                latest = Some(mons);
+            }
+        }
+        latest
+    }
+}
+
+impl Drop for MonitorProbeWorker {
+    fn drop(&mut self) {
+        self.latest_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.shutdown = true;
+            st.pending_gen = None;
+            self.shared.1.notify_all();
+        }
+        let Some(h) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut finished) = self.done.0.lock() {
+            let mut left = Duration::from_millis(200);
+            let mut ok = *finished;
+            while !ok && !left.is_zero() {
+                let t0 = Instant::now();
+                match self.done.1.wait_timeout(finished, left) {
+                    Ok((next, _)) => {
+                        finished = next;
+                        ok = *finished;
+                        left = left.saturating_sub(t0.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            let _ = h.join();
+        } else {
+            drop(h);
+        }
+    }
+}
+
+/// Inputs governing event-driven UI loop pacing (`O2.2`: zero fixed 8/16/33 ms post-Present sleeps).
+#[derive(Clone, Copy, Debug)]
+struct FramePacerInput {
+    frame_dirty: bool,
+    has_pending_thumb_uploads: bool,
+    motion_active: bool,
+    fade_active: bool,
+    dragging: bool,
+    studio_preview_animated: bool,
+    daemon_paused: bool,
+    studio_next_tick_in: Option<Duration>,
+    recent_input: bool,
+    workers_active: bool,
+    frame_elapsed: Duration,
+}
+
+/// Compute the adaptive condvar wait timeout between main-loop iterations (`O2.2`).
+///
+/// - Returns `None` when another frame or bounded thumbnail upload is immediately due (`0 ms` lag).
+/// - Keeps active animations/drags within `<= 2 ms` budget if vsync did not block.
+/// - Preserves 30 FPS Studio cadence while keeping input-to-frame latency `< 4..=6 ms` (`< 8 ms` target)
+///   and 0% busy-spin CPU in static idle (waking instantaneously on any worker `WakeSignal`).
+fn compute_loop_wait(input: FramePacerInput) -> Option<Duration> {
+    if input.frame_dirty || input.has_pending_thumb_uploads {
+        return None;
+    }
+    if input.motion_active || input.fade_active || input.dragging {
+        let min_step = Duration::from_millis(2);
+        return (input.frame_elapsed < min_step).then(|| min_step - input.frame_elapsed);
+    }
+    if input.studio_preview_animated && !input.daemon_paused {
+        let next_tick = input.studio_next_tick_in.unwrap_or(Duration::from_millis(33));
+        return Some(next_tick.min(Duration::from_millis(4)));
+    }
+    if input.recent_input || input.workers_active {
+        return Some(Duration::from_millis(2));
+    }
+    Some(Duration::from_millis(6))
 }
 
 fn load_and_prune_gui_config(env: &AppEnv) -> WallpaperConfig {
@@ -2408,22 +3128,21 @@ pub fn run_gui(
         return 1;
     }
 
-    let cfg = load_and_prune_gui_config(env);
-    let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier, has_real_monitors) =
-        build_gui_state_and_sources(ga, &cfg, host, env);
-    let cache_root = PathBuf::from(env.catalog_cache_dir());
-    // D04-P2-1 / D04-P2-3: sweep stale `.downloading` markers on startup and use stat-based
-    // `model_status_fast` so GUI cold start never hashes 50 MiB ONNX weights on the UI thread.
-    let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
-    state.depth_model_state =
-        core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
-    let mut item_idx_by_id = rebuild_item_index_map(&state.items);
-    let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
-    let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
-    let mut fx_touched = false;
-
+    // Headless QA path remains 100% synchronous and deterministic (`O2.1`).
     if let Some(out_png) = &ga.headless_out {
+        let cfg = load_and_prune_gui_config(env);
+        let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier, _has_real_monitors) =
+            build_gui_state_and_sources(ga, &cfg, host, env);
+        let cache_root = PathBuf::from(env.catalog_cache_dir());
+        let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
+        state.depth_model_state =
+            core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
+        let item_idx_by_id = rebuild_item_index_map(&state.items);
+        let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
+        let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
         preview_engine.set_sync_local_decode(true);
+        let fx_touched = false;
+
         let w_pt = ga.width.max(640);
         let h_pt = ga.height.max(420);
         let scale = ga.scale.clamp(1.0, 3.0);
@@ -2550,7 +3269,18 @@ pub fn run_gui(
         return 0;
     }
 
-    // Live interactive window mode (`rastra` / `rastra gui`).
+    // Live interactive window mode (`rastra` / `rastra gui`) — Stage 1: Instant Window Open (`O2.1`).
+    // Open window, initialize Clay & presenter, and Present Frame 0 IMMEDIATELY using only minimal
+    // config (zero catalog JSON/LZ4, local scans, config pruning, monitor enum, depth check, or workers).
+    let start_t = Instant::now();
+    let mut cfg = load_config_fast(env);
+    let (mut state, mut sources_by_id) =
+        build_minimal_startup_state(ga, &cfg, host.prefers_reduced_motion());
+    let mut v2_ctx: Option<CatalogV2Context> = None;
+    let mut has_real_monitors = false;
+    let mut item_idx_by_id = rebuild_item_index_map(&state.items);
+    let mut fx_touched = false;
+
     let w_pt = ga.width.max(1120);
     let h_pt = ga.height.max(680);
     let mut ui_ctx = match UiContext::init(w_pt as f32, h_pt as f32) {
@@ -2573,30 +3303,52 @@ pub fn run_gui(
     state.ui_scale = sanitize_live_ui_scale(ws);
     state.sync_layout();
 
-    preview_engine.upload_initial_hero(
-        &mut pres,
-        &mut state,
-        &sources_by_id,
-        &cfg.fx,
-        fx_touched,
-        host,
-        env,
-    );
-    let daemon_ipc = DaemonIpcWorker::spawn(ga.socket_path.clone());
+    // Render and Present Frame 0 IMMEDIATELY (zero blocking `upload_initial_hero` / CPU synth).
+    let (mut last_hits, mut last_window) = {
+        let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, 1.0 / 60.0);
+        if let Err(rc) = pres.present(&frame, state.ui_scale) {
+            let _ = writeln!(err, "GUI initial present failed (code {rc})");
+            host.preview_release();
+            return 1;
+        }
+        (hits, window)
+    };
+    if std::env::var_os("RASTRA_PERF_LOG").is_some() {
+        let _ = writeln!(
+            out,
+            "GUI first interactive present: {:.2} ms",
+            start_t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    // Stage 2 (immediately after first Present): spawn background hydration + async workers (`O2.1`/`O2.2`).
+    let wake = Arc::new(WakeSignal::new());
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let mut hydration_worker =
+        StartupHydrationWorker::spawn(1, ga.clone(), env.clone(), Arc::clone(&wake));
+    let mut applied_hydration_gen: u64 = 0;
+    let mut hydration_done = false;
+    let mut user_edits = StartupUserEdits::default();
+    let monitor_probe = MonitorProbeWorker::spawn(Arc::clone(&wake));
+
+    let mut thumb_pipe = ThumbPipeline::new_with_wake(cache_root.clone(), Some(Arc::clone(&wake)));
+    let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
+    preview_engine.set_async_shader_compile(true);
+    let daemon_ipc = DaemonIpcWorker::spawn_with_wake(ga.socket_path.clone(), Some(Arc::clone(&wake)));
     daemon_ipc.request_telemetry();
 
-    let (initial_wh_key, wh_key_origin) = resolve_wallhaven_api_key_with_origin(&cfg, env);
-    let (_initial_ac_key, ac_key_origin) = resolve_alphacoders_api_key_with_origin(&cfg, env);
     let mut secret_origins = GuiSecretOrigins {
-        wallhaven: wh_key_origin,
-        alphacoders: ac_key_origin,
+        wallhaven: WallhavenKeyOrigin::None,
+        alphacoders: WallhavenKeyOrigin::None,
         konachan_persist: cfg.konachan_enabled,
     };
-    let apply_worker = ApplyWorker::spawn();
-    let mut master_resolver = MasterResolver::spawn();
-    let mut wh_worker = WallhavenWorker::spawn(initial_wh_key);
-    let mut extra_worker = ExtraSourcesWorker::spawn(build_extra_source_config(&state));
-    let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
+    let apply_worker = ApplyWorker::spawn_with_wake(Some(Arc::clone(&wake)));
+    let mut master_resolver = MasterResolver::spawn_with_wake(Some(Arc::clone(&wake)));
+    let mut wh_worker = WallhavenWorker::spawn_with_wake(None, Some(Arc::clone(&wake)));
+    let mut extra_worker =
+        ExtraSourcesWorker::spawn_with_wake(build_extra_source_config(&state), Some(Arc::clone(&wake)));
+    let mut shader_baker =
+        ShaderThumbBaker::spawn_with_wake(cache_root.clone(), env.os_shader_tag(), Some(Arc::clone(&wake)));
     let mut wh_loaded_sig: Option<WallhavenQuerySig> = None;
     let mut wh_seed: Option<String> = None;
     let mut wh_silent_startup = false;
@@ -2604,43 +3356,31 @@ pub fn run_gui(
     let mut extra_backoff_until = [Instant::now(); 4];
     let mut last_extra_query = state.query.trim().to_string();
     let mut active_pinned_catalog_id: Option<String> = None;
-
-    // Auto-start live Wallhaven Toplist page 1 alongside 95 Shaders + 69 Curated + Extra Sources
-    // on startup (silent offline degradation on ALL tab with empty query).
-    if state.wallhaven_enabled && matches!(state.filter, FilterTab::All | FilterTab::Wallhaven) {
-        wh_silent_startup = state.filter == FilterTab::All && state.query.trim().is_empty();
-        let spec = build_wallhaven_search_spec(&state);
-        wh_worker.schedule_page(spec, 1, false, None);
-        wh_loaded_sig = Some(wallhaven_query_signature(&state));
-        state.wallhaven_searching = true;
-    }
-    state.extra_loading_poly = true;
-    state.extra_loading_space = true;
-    state.extra_loading_konachan = state.konachan_enabled;
-    state.extra_loading_alphacoders = state.has_alphacoders_api_key();
-    extra_worker.schedule_all_enabled(&last_extra_query, 1);
+    let mut network_sources_booted = false;
 
     let mut detents = DetentTracker::default();
     let mut config_saver = DebouncedConfigSaver::default();
     let mut events = [BpUiEvent::default(); 64];
-    let mut last_hits: Vec<HitRegion> = Vec::new();
-    let mut last_window = VisibleWindow::default();
     let mut last_cursor: Option<(f32, f32)> = None;
     let mut scroll_hover_dirty = false;
     let mut active_slider_rect: (f32, f32) = (0.0, 1.0);
-    let mut preview_dirty = true;
-    let mut preview_animated = true;
-    let start_t = Instant::now();
+    let mut preview_dirty = state.view == GuiView::Studio;
+    let mut preview_animated = false;
+    let mut frame_dirty = false;
+    let mut last_input_at = start_t;
     let mut last_tick = start_t;
     let mut last_preview_tick = start_t - Duration::from_secs(1);
     let mut last_ipc_poll = start_t;
     let mut exit_code: u8 = 0;
 
     while !state.quit_requested {
-        let now = Instant::now();
+        let loop_t0 = Instant::now();
+        let now = loop_t0;
         let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
         last_tick = now;
+        let _ = wake.take();
 
+        // 1. Drain window geometry & user input FIRST (`O2.2`: input -> state -> layout -> present -> upload).
         // Per-frame live window size & DPI sync (`A01`/`A05`, `D03-P1-08/09`):
         // skip `0x0` minimized rects so layout does not collapse while minimized.
         let (live_w, live_h, live_s) = pres.window_size();
@@ -2657,10 +3397,15 @@ pub fn run_gui(
                 state.ui_scale = next_s;
                 state.sync_layout();
                 preview_dirty = true;
+                frame_dirty = true;
             }
         }
 
         let n = pres.poll_events(&mut events);
+        if n > 0 {
+            last_input_at = now;
+            frame_dirty = true;
+        }
         for ev in &events[..n] {
             let shift = (ev.mods & BP_MOD_SHIFT) != 0;
             let (px, py) = scale_event_point(ev.x, ev.y, state.ui_scale);
@@ -2754,6 +3499,7 @@ pub fn run_gui(
                         state.selected_idx = state.selected_idx.saturating_sub(1);
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
+                        user_edits.touched_selection = true;
                         master_resolver.cancel_depth();
                         preview_dirty = true;
                     }
@@ -2761,6 +3507,7 @@ pub fn run_gui(
                         state.selected_idx += 1;
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
+                        user_edits.touched_selection = true;
                         master_resolver.cancel_depth();
                         preview_dirty = true;
                     }
@@ -2784,6 +3531,7 @@ pub fn run_gui(
                         if state.view == GuiView::Library && state.wh_api_key_editing {
                             let changed = state.commit_wh_api_key();
                             if changed {
+                                user_edits.touched_wh_key = true;
                                 secret_origins.wallhaven = WallhavenKeyOrigin::UserEdited;
                                 let next_key = state
                                     .has_wallhaven_api_key()
@@ -2806,6 +3554,7 @@ pub fn run_gui(
                         } else if state.view == GuiView::Library && state.ac_api_key_editing {
                             let changed = state.commit_ac_api_key();
                             if changed {
+                                user_edits.touched_ac_key = true;
                                 secret_origins.alphacoders = WallhavenKeyOrigin::UserEdited;
                                 extra_worker.update_config(build_extra_source_config(&state));
                                 clear_extra_source_items(
@@ -2842,7 +3591,6 @@ pub fn run_gui(
                         } else if state.view == GuiView::Library && state.search_open {
                             // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
                             state.reset_scroll_and_hover();
-                            state.mark_library_dirty();
                             state.sync_layout();
                             let q_trim = state.query.trim().to_string();
                             let eff_q = state.effective_wallhaven_query();
@@ -3004,7 +3752,11 @@ pub fn run_gui(
                                 preview_engine.invalidate();
                                 preview_dirty = true;
                             }
-                            HitAction::TabDisplays => state.set_view(GuiView::Displays),
+                            HitAction::TabDisplays => {
+                                // O2.3: Render immediately from cached monitor snapshot; probe async.
+                                state.set_view(GuiView::Displays);
+                                monitor_probe.request_refresh();
+                            }
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
                                     state.set_theme(tid);
@@ -3038,11 +3790,13 @@ pub fn run_gui(
                             }
                             HitAction::SelectAsset(aid) => {
                                 state.select_asset(aid);
+                                user_edits.touched_selection = true;
                                 master_resolver.cancel_depth();
                                 preview_dirty = true;
                             }
                             HitAction::ApplyAsset(aid) => {
                                 if state.select_asset(aid).is_some() {
+                                    user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     preview_dirty = true;
                                     submit_apply_async(
@@ -3063,6 +3817,7 @@ pub fn run_gui(
                             }
                             HitAction::OpenAssetStudio(aid) => {
                                 if state.select_asset(aid).is_some() {
+                                    user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     state.set_view(GuiView::Studio);
                                     preview_engine.invalidate();
@@ -3073,6 +3828,7 @@ pub fn run_gui(
                                 if let Some(ext) = h.action.extended() {
                                     match ext {
                                         ExtendedHitAction::ToggleDepthAi => {
+                                            user_edits.touched_depth = true;
                                             handle_toggle_depth_ai(
                                                 &mut state,
                                                 &mut master_resolver,
@@ -3083,6 +3839,7 @@ pub fn run_gui(
                                         }
                                         ExtendedHitAction::InstallDepthModel => {
                                             if master_resolver.schedule_model_install(cache_root.clone()) {
+                                                user_edits.touched_depth = true;
                                                 state.depth_model_state =
                                                     bp_ui::state::DepthModelUiState::Downloading(10);
                                                 state.set_status("DOWNLOADING DEPTH AI MODEL...".to_string());
@@ -3096,6 +3853,7 @@ pub fn run_gui(
                                         ExtendedHitAction::ToggleWallhavenKeyEdit => {
                                             if state.wh_api_key_editing {
                                                 if state.commit_wh_api_key() {
+                                                    user_edits.touched_wh_key = true;
                                                     secret_origins.wallhaven =
                                                         WallhavenKeyOrigin::UserEdited;
                                                     let next_key = state
@@ -3122,6 +3880,7 @@ pub fn run_gui(
                                         }
                                         ExtendedHitAction::ClearWallhavenKey => {
                                             state.clear_wallhaven_key();
+                                            user_edits.touched_wh_key = true;
                                             secret_origins.wallhaven =
                                                 WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
@@ -3137,6 +3896,7 @@ pub fn run_gui(
                                         }
                                         ExtendedHitAction::ToggleKonachanEnabled => {
                                             state.toggle_konachan_enabled();
+                                            user_edits.touched_konachan = true;
                                             secret_origins.konachan_persist = true;
                                             extra_worker
                                                 .update_config(build_extra_source_config(&state));
@@ -3167,6 +3927,7 @@ pub fn run_gui(
                                         ExtendedHitAction::ToggleAlphaCodersKeyEdit => {
                                             if state.ac_api_key_editing {
                                                 if state.commit_ac_api_key() {
+                                                    user_edits.touched_ac_key = true;
                                                     secret_origins.alphacoders =
                                                         WallhavenKeyOrigin::UserEdited;
                                                     extra_worker.update_config(
@@ -3215,6 +3976,7 @@ pub fn run_gui(
                                         }
                                         ExtendedHitAction::ClearAlphaCodersKey => {
                                             state.clear_alphacoders_key();
+                                            user_edits.touched_ac_key = true;
                                             secret_origins.alphacoders =
                                                 WallhavenKeyOrigin::UserEdited;
                                             extra_worker
@@ -3255,6 +4017,7 @@ pub fn run_gui(
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
                                     state.ensure_studio_selection_visible();
+                                    user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     preview_dirty = true;
                                 }
@@ -3264,6 +4027,7 @@ pub fn run_gui(
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(aid);
                                     state.ensure_studio_selection_visible();
+                                    user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     preview_dirty = true;
                                     submit_apply_async(
@@ -3287,6 +4051,7 @@ pub fn run_gui(
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
                                     state.ensure_studio_selection_visible();
+                                    user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     state.set_view(GuiView::Studio);
                                     preview_engine.invalidate();
@@ -3481,6 +4246,7 @@ pub fn run_gui(
                                     }
                                     FilterTab::Konachan => {
                                         if !was_konachan {
+                                            user_edits.touched_konachan = true;
                                             secret_origins.konachan_persist = true;
                                             extra_worker.update_config(build_extra_source_config(
                                                 &state,
@@ -3621,6 +4387,7 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectMonitor(idx) => {
+                                user_edits.touched_display = true;
                                 if has_real_monitors
                                     && let Some(m) = state.monitors.get(idx)
                                 {
@@ -3631,6 +4398,7 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::TargetAll => {
+                                user_edits.touched_display = true;
                                 state.target_display = "all".to_string();
                                 config_saver.mark_dirty(now);
                             }
@@ -3669,8 +4437,72 @@ pub fn run_gui(
             }
         }
 
+        // 2. Drain non-blocking Stage-2 hydration, monitor probe, and background worker channels.
+        if !hydration_done
+            && let Some(snap) = hydration_worker.poll()
+        {
+            hydration_done = true;
+            if apply_hydration_snapshot(
+                snap,
+                &mut applied_hydration_gen,
+                &mut state,
+                &mut sources_by_id,
+                &mut v2_ctx,
+                &mut item_idx_by_id,
+                &mut cfg,
+                &mut secret_origins,
+                &mut has_real_monitors,
+                &user_edits,
+            ) {
+                if !user_edits.touched_wh_key {
+                    let wh_key = state
+                        .has_wallhaven_api_key()
+                        .then(|| state.wh_api_key_input.trim().to_string());
+                    wh_worker.set_api_key(wh_key);
+                }
+                if !user_edits.touched_ac_key || !user_edits.touched_konachan {
+                    extra_worker.update_config(build_extra_source_config(&state));
+                }
+                if !network_sources_booted {
+                    network_sources_booted = true;
+                    if state.wallhaven_enabled
+                        && matches!(state.filter, FilterTab::All | FilterTab::Wallhaven)
+                    {
+                        wh_silent_startup =
+                            state.filter == FilterTab::All && state.query.trim().is_empty();
+                        let spec = build_wallhaven_search_spec(&state);
+                        wh_worker.schedule_page(spec, 1, false, None);
+                        wh_loaded_sig = Some(wallhaven_query_signature(&state));
+                        state.wallhaven_searching = true;
+                    }
+                    last_extra_query = state.query.trim().to_string();
+                    state.extra_loading_poly = true;
+                    state.extra_loading_space = true;
+                    state.extra_loading_konachan = state.konachan_enabled;
+                    state.extra_loading_alphacoders = state.has_alphacoders_api_key();
+                    extra_worker.schedule_all_enabled(&last_extra_query, 1);
+                }
+                if state.view == GuiView::Studio {
+                    preview_dirty = true;
+                }
+                frame_dirty = true;
+            }
+        }
+
+        if let Some(detected_monitors) = monitor_probe.poll_latest() {
+            apply_monitor_snapshot(
+                &mut state,
+                &mut has_real_monitors,
+                &detected_monitors,
+                &cfg.display_id,
+                user_edits.touched_display,
+            );
+            frame_dirty = true;
+        }
+
         // Drain non-blocking daemon telemetry and TogglePause responses (`D03-P1-01/15`).
         for ipc_upd in daemon_ipc.drain_updates() {
+            frame_dirty = true;
             match ipc_upd {
                 DaemonIpcUpdate::Telemetry(snap) => apply_daemon_telemetry(&mut state, snap),
                 DaemonIpcUpdate::PauseResult { ok, paused } => {
@@ -3683,6 +4515,7 @@ pub fn run_gui(
 
         // Poll non-blocking background apply/download worker (`P1-08`).
         if let Some(outcome) = apply_worker.poll_latest() {
+            frame_dirty = true;
             state.ipc_busy = false;
             state.set_status(outcome.status);
             active_pinned_catalog_id = outcome.pinned_catalog_id;
@@ -3713,15 +4546,17 @@ pub fn run_gui(
             }
         }
 
-        // Poll non-blocking 4K Studio MasterResolver, Tier-2 Depth Worker, and Depth Model installer.
+        // Poll non-blocking 4K Studio MasterResolver, off-thread Shader Compiler, Tier-2 Depth Worker,
+        // and Depth Model installer — guarded by `(asset_id, generation)` (`O2.4`).
         if let Some(master_out) = master_resolver.poll_master() {
+            let gen_ok = master_out.generation == master_resolver.current_master_generation();
             let is_video = item_idx_by_id
                 .get(&master_out.asset_id)
                 .and_then(|&idx| state.items.get(idx))
                 .is_some_and(|it| it.kind == ItemKind::Video);
             match master_out.result {
                 Ok(decoded) => {
-                    if state.effective_selected_id() == Some(master_out.asset_id) {
+                    if gen_ok && state.effective_selected_id() == Some(master_out.asset_id) {
                         if preview_engine.install_resolved_master(
                             &mut pres,
                             master_out.asset_id,
@@ -3740,6 +4575,7 @@ pub fn run_gui(
                             master_resolver.cancel_depth();
                             master_resolver.clear_depth_failure(master_out.asset_id);
                             preview_dirty = true;
+                            frame_dirty = true;
                             if state.status == "LOADING HD..." {
                                 state.dismiss_status();
                             }
@@ -3747,6 +4583,7 @@ pub fn run_gui(
                             master_resolver.note_master_failure(master_out.asset_id);
                             if state.status == "LOADING HD..." {
                                 state.set_status("HD ERR: GPU UPLOAD FAILED".to_string());
+                                frame_dirty = true;
                             }
                         }
                     } else if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
@@ -3759,11 +4596,31 @@ pub fn run_gui(
                     }
                 }
                 Err(msg) if msg != "cancelled" => {
-                    if state.status == "LOADING HD..." {
+                    if gen_ok && state.status == "LOADING HD..." {
                         state.set_status(format!("HD ERR: {msg}"));
+                        frame_dirty = true;
                     }
                 }
                 Err(_) => {}
+            }
+        }
+        if let Some(shader_out) = master_resolver.poll_shader() {
+            let gen_ok = shader_out.generation == master_resolver.current_shader_generation();
+            let err_toast = preview_engine.install_compiled_shader(
+                shader_out.key,
+                shader_out.is_custom_path,
+                shader_out.stamp,
+                shader_out.content_hash,
+                shader_out.result,
+            );
+            let asset_matches = shader_out.asset_id == 0
+                || state.effective_selected_id() == Some(shader_out.asset_id);
+            if gen_ok && asset_matches {
+                if let Some(msg) = err_toast {
+                    state.set_status(msg);
+                }
+                preview_dirty = true;
+                frame_dirty = true;
             }
         }
         if let Some(depth_out) = master_resolver.poll_depth()
@@ -3777,6 +4634,7 @@ pub fn run_gui(
                     } else {
                         preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
                         preview_dirty = true;
+                        frame_dirty = true;
                     }
                 }
                 Err(e) => {
@@ -3791,11 +4649,15 @@ pub fn run_gui(
                 state.depth_ai_enabled = true;
                 preview_dirty = true;
             }
+            frame_dirty = true;
         }
 
         // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, or color change.
-        // Switching `FilterTab::All <-> Wallhaven` (or visiting `Shaders` and returning) preserves loaded pages (`D03-P1-14`).
-        let want_wallhaven = state.wallhaven_enabled
+        // Wait until Stage-2 hydration has booted network sources (or user explicitly opened Wallhaven tab/search).
+        let want_wallhaven = (network_sources_booted
+            || state.filter == FilterTab::Wallhaven
+            || !state.query.trim().is_empty())
+            && state.wallhaven_enabled
             && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
         let cur_wh_sig = wallhaven_query_signature(&state);
         if want_wallhaven {
@@ -3817,12 +4679,14 @@ pub fn run_gui(
                 let spec = build_wallhaven_search_spec(&state);
                 wh_worker.schedule_page(spec, 1, false, None);
                 state.wallhaven_searching = true;
+                frame_dirty = true;
             }
         } else {
             if state.wallhaven_searching || state.wallhaven_loading_more {
                 wh_worker.cancel();
                 state.wallhaven_searching = false;
                 state.wallhaven_loading_more = false;
+                frame_dirty = true;
             }
             if !state.wallhaven_enabled && wh_loaded_sig.is_some() {
                 wh_loaded_sig = None;
@@ -3836,13 +4700,14 @@ pub fn run_gui(
                 state.wallhaven_page = 0;
                 state.wallhaven_last_page = 0;
                 state.wallhaven_total = 0;
+                frame_dirty = true;
             }
         }
 
         // D03-P1-19: ExtraSources query scheduling is decoupled from Wallhaven and debounced at
         // 350 ms; clear stale previous-query extra-source items cleanly whenever the query changes.
         let cur_extra_query = state.query.trim().to_string();
-        if cur_extra_query != last_extra_query {
+        if network_sources_booted && cur_extra_query != last_extra_query {
             last_extra_query = cur_extra_query.clone();
             clear_extra_source_items(&mut state, &mut sources_by_id, &mut item_idx_by_id, None);
             state.space_page = 0;
@@ -3858,17 +4723,17 @@ pub fn run_gui(
             state.extra_loading_konachan = state.konachan_enabled;
             state.extra_loading_alphacoders = state.has_alphacoders_api_key();
             extra_worker.schedule_all_enabled(&cur_extra_query, 1);
+            frame_dirty = true;
         }
 
         // Non-blocking drain of ALL verified Wallhaven page batches (initial + infinite scroll appends).
         for update in wh_worker.drain_updates() {
+            frame_dirty = true;
             state.wallhaven_searching = !update.done;
             state.wallhaven_loading_more = false;
             if update.rate_limited {
                 wh_rate_limit_until = wh_rate_limit_until.max(now + Duration::from_secs(10));
             } else if update.append && update.page == 0 && update.done && update.items.is_empty() {
-                // Back off failed infinite-scroll fetches so a transient offline/5xx error does
-                // not spin in a tight retry loop while preserving `state.wallhaven_page`.
                 wh_rate_limit_until = wh_rate_limit_until.max(now + Duration::from_secs(5));
             }
             if update.page > 0 {
@@ -3884,7 +4749,6 @@ pub fn run_gui(
                 wh_seed = Some(seed);
             }
             if !update.status.is_empty() {
-                // Silent offline degradation for background startup preload on ALL tab.
                 if wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty() {
                     eprintln!("rastra: offline Wallhaven startup preload: {}", update.status);
                 } else {
@@ -3922,6 +4786,7 @@ pub fn run_gui(
 
         // Non-blocking drain of the 4 v2.1 extra sources (Poly Haven, ESA/ESO Space, Konachan, AlphaCoders).
         for extra_update in extra_worker.drain_updates() {
+            frame_dirty = true;
             let slot = extra_source_backoff_slot(extra_update.source);
             match extra_update.source {
                 ExtraSourceKind::PolyHaven => state.extra_loading_poly = false,
@@ -3977,6 +4842,21 @@ pub fn run_gui(
             }
         }
 
+        // Drain lazy background GPU shader thumbnails and promote real PNGs into Library cards.
+        for (aid, png_path) in shader_baker.drain_ready() {
+            if let Some(src) = sources_by_id.get_mut(&aid) {
+                src.local_image = Some(png_path.to_string_lossy().into_owned());
+                thumb_pipe.invalidate_asset(
+                    &mut pres,
+                    &mut state,
+                    aid,
+                    &item_idx_by_id,
+                    last_window.generation,
+                );
+                frame_dirty = true;
+            }
+        }
+
         // Check infinite scroll near bottom on layout/viewport updates too.
         maybe_trigger_wallhaven_infinite_scroll(
             &mut state,
@@ -3992,93 +4872,105 @@ pub fn run_gui(
             &extra_backoff_until,
         );
 
-        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
-        // D04-P1-8: local 4K image decode and `ffmpeg` video poster extraction run off-thread in
-        // `MasterResolver` alongside remote master downloads so Studio clicks never block UI rendering.
+        // Live WYSIWYG Studio Preview: Shader/Image/Video -> GPU FX pass + MasterResolver + Depth AI.
+        // O2.4: shader Naga/file compile & 4K image/video decode both run off-thread in MasterResolver
+        // while the resident thumbnail placeholder renders immediately.
         if state.view == GuiView::Studio {
             let sel_id = state.effective_selected_id();
-            let master_plan: Option<(AssetId, MasterSource, bool)> = sel_id.and_then(|aid| {
-                if preview_engine.has_master_hero(aid) {
-                    return None;
-                }
-                let src = sources_by_id.get(&aid)?;
-                if match_builtin_shader_id(&src.target).is_some()
-                    || (ascii_lower(&src.target).ends_with(".wgsl")
-                        && Path::new(&src.target).is_file())
-                {
-                    return None;
-                }
-                let is_video = item_idx_by_id
-                    .get(&aid)
-                    .and_then(|&idx| state.items.get(idx))
-                    .is_some_and(|it| it.kind == ItemKind::Video);
-                if let Some(local_path) =
-                    StudioPreviewEngine::resolve_local_master_path(src, is_video, env)
-                {
-                    return Some((aid, MasterSource::LocalFile(local_path), false));
-                }
-                if is_video && Path::new(&src.target).is_file() {
-                    return Some((
-                        aid,
-                        MasterSource::VideoPoster {
-                            video_path: PathBuf::from(&src.target),
-                        },
-                        true,
-                    ));
-                }
-                if let Some(entry) = &src.catalog_v1 {
-                    Some((aid, MasterSource::CatalogV1(entry.clone()), true))
-                } else if let Some(v2_ref) = &src.catalog_v2 {
-                    v2_ctx.as_ref().map(|ctx| {
-                        (
-                            aid,
-                            MasterSource::CatalogV2 {
-                                bucket_root: ctx.bucket_root.clone(),
-                                local_v2_dir: ctx.local_v2_dir.clone(),
-                                manifest: Arc::clone(&ctx.manifest),
-                                entry_id: v2_ref.entry_id.clone(),
-                                title: v2_ref.title.clone(),
-                                source: v2_ref.source.clone(),
-                                license: v2_ref.license.clone(),
-                                width: v2_ref.width,
-                                height: v2_ref.height,
-                                luma: v2_ref.luma,
-                                shard_id: v2_ref.shard_id,
-                                detail_index: v2_ref.detail_index,
-                            },
-                            true,
-                        )
-                    })
-                } else if let Some((id, url)) = &src.wallhaven_item {
-                    Some((
-                        aid,
-                        MasterSource::Wallhaven {
-                            id: id.clone(),
-                            master_url: url.clone(),
-                        },
-                        true,
-                    ))
-                } else if let Some((id, url)) = &src.extra_source_item {
-                    Some((
-                        aid,
-                        MasterSource::ExtraSource {
-                            id: id.clone(),
-                            master_url: url.clone(),
-                        },
-                        true,
-                    ))
-                } else {
-                    None
-                }
-            });
-            if let Some((aid, ms, show_loading_toast)) = master_plan {
-                if master_resolver.schedule_master(aid, ms, env.clone()) && show_loading_toast {
-                    state.set_status("LOADING HD...".to_string());
-                }
-            } else {
+            if let Some((aid, key, is_custom)) =
+                preview_engine.shader_compile_target(sel_id, &state, &sources_by_id)
+            {
                 master_resolver.cancel_master();
                 if state.status == "LOADING HD..." {
                     state.dismiss_status();
+                    frame_dirty = true;
+                }
+                if !preview_engine.has_compiled_shader(&key, is_custom) {
+                    master_resolver.schedule_shader(aid, key, is_custom, env.os_shader_tag());
+                } else {
+                    master_resolver.cancel_shader();
+                }
+            } else {
+                master_resolver.cancel_shader();
+                let master_plan: Option<(AssetId, MasterSource, bool)> = sel_id.and_then(|aid| {
+                    if preview_engine.has_master_hero(aid) {
+                        return None;
+                    }
+                    let src = sources_by_id.get(&aid)?;
+                    let is_video = item_idx_by_id
+                        .get(&aid)
+                        .and_then(|&idx| state.items.get(idx))
+                        .is_some_and(|it| it.kind == ItemKind::Video);
+                    if let Some(local_path) =
+                        StudioPreviewEngine::resolve_local_master_path(src, is_video, env)
+                    {
+                        return Some((aid, MasterSource::LocalFile(local_path), false));
+                    }
+                    if is_video && Path::new(&src.target).is_file() {
+                        return Some((
+                            aid,
+                            MasterSource::VideoPoster {
+                                video_path: PathBuf::from(&src.target),
+                            },
+                            true,
+                        ));
+                    }
+                    if let Some(entry) = &src.catalog_v1 {
+                        Some((aid, MasterSource::CatalogV1(entry.clone()), true))
+                    } else if let Some(v2_ref) = &src.catalog_v2 {
+                        v2_ctx.as_ref().map(|ctx| {
+                            (
+                                aid,
+                                MasterSource::CatalogV2 {
+                                    bucket_root: ctx.bucket_root.clone(),
+                                    local_v2_dir: ctx.local_v2_dir.clone(),
+                                    manifest: Arc::clone(&ctx.manifest),
+                                    entry_id: v2_ref.entry_id.clone(),
+                                    title: v2_ref.title.clone(),
+                                    source: v2_ref.source.clone(),
+                                    license: v2_ref.license.clone(),
+                                    width: v2_ref.width,
+                                    height: v2_ref.height,
+                                    luma: v2_ref.luma,
+                                    shard_id: v2_ref.shard_id,
+                                    detail_index: v2_ref.detail_index,
+                                },
+                                true,
+                            )
+                        })
+                    } else if let Some((id, url)) = &src.wallhaven_item {
+                        Some((
+                            aid,
+                            MasterSource::Wallhaven {
+                                id: id.clone(),
+                                master_url: url.clone(),
+                            },
+                            true,
+                        ))
+                    } else if let Some((id, url)) = &src.extra_source_item {
+                        Some((
+                            aid,
+                            MasterSource::ExtraSource {
+                                id: id.clone(),
+                                master_url: url.clone(),
+                            },
+                            true,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((aid, ms, show_loading_toast)) = master_plan {
+                    if master_resolver.schedule_master(aid, ms, env.clone()) && show_loading_toast {
+                        state.set_status("LOADING HD...".to_string());
+                        frame_dirty = true;
+                    }
+                } else {
+                    master_resolver.cancel_master();
+                    if state.status == "LOADING HD..." {
+                        state.dismiss_status();
+                        frame_dirty = true;
+                    }
                 }
             }
 
@@ -4102,6 +4994,7 @@ pub fn run_gui(
                     host,
                     env,
                 );
+                frame_dirty = true;
             }
 
             // Tier-2 AI 2.5D Depth Map scheduling when Depth AI toggle is ON.
@@ -4131,22 +5024,72 @@ pub fn run_gui(
             }
         }
 
-        // Drain lazy background GPU shader thumbnails and promote real PNGs into Library cards.
-        for (aid, png_path) in shader_baker.drain_ready() {
-            if let Some(src) = sources_by_id.get_mut(&aid) {
-                src.local_image = Some(png_path.to_string_lossy().into_owned());
-                thumb_pipe.invalidate_asset(
-                    &mut pres,
-                    &mut state,
-                    aid,
-                    &item_idx_by_id,
-                    last_window.generation,
-                );
+        if now.duration_since(last_ipc_poll) >= Duration::from_secs(2) {
+            last_ipc_poll = now;
+            daemon_ipc.request_telemetry();
+        }
+        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, secret_origins, env);
+
+        // Advance optical fade-in, hover, status TTL, and motion springs.
+        let mut fade_active = false;
+        if state.view == GuiView::Library {
+            let fade_step = dt / OPTICAL_FADE_LQIP_SEC;
+            for card in &last_window.cards {
+                if let Some(it) = state.items.get_mut(card.item_idx)
+                    && it.thumb_image_id > 0
+                    && it.sharp_alpha < 0.999
+                {
+                    it.sharp_alpha = (it.sharp_alpha + fade_step).min(1.0);
+                    fade_active = true;
+                }
+            }
+            if state.motion.tick_hover_asset(state.hovered_asset_id, dt).is_some() {
+                frame_dirty = true;
             }
         }
+        let status_was_visible = state.status_is_visible();
+        let _ = state.tick_status(dt);
+        let status_changed = status_was_visible != state.status_is_visible();
+        let motion_active = state.motion.step(dt, state.ipc_busy);
+        if motion_active || fade_active || status_changed || scroll_hover_dirty {
+            frame_dirty = true;
+        }
 
-        // Non-blocking async LRU thumbnail worker sync & 160ms optical fade-in in Library view.
-        let mut fade_active = false;
+        // 3. Layout & Present ONLY when dirty (`O2.2`: 0 GPU draws when static idle!).
+        if frame_dirty {
+            if state.view == GuiView::Library {
+                state.sync_layout();
+            }
+            let present_res = {
+                let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, dt);
+                last_hits = hits;
+                last_window = window;
+                pres.present(&frame, state.ui_scale)
+            };
+            let mut hover_dirty_next = false;
+            if scroll_hover_dirty {
+                scroll_hover_dirty = false;
+                if let Some((cx, cy)) = last_cursor {
+                    let prev_hovered = state.hovered_asset_id;
+                    let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
+                    state.set_hovered_asset(hovered);
+                    hover_dirty_next = state.hovered_asset_id != prev_hovered;
+                }
+            }
+            if let Err(rc) = present_res {
+                let _ = writeln!(err, "GUI present failed (code {rc})");
+                exit_code = 1;
+                break;
+            }
+            frame_dirty = motion_active
+                || fade_active
+                || state.active_drag != ActiveDrag::None
+                || hover_dirty_next
+                || preview_dirty;
+        }
+
+        // 4. Bounded background thumbnail uploads AFTER Present (`O2.2`/`O2.4`: <= 2 uploads or <= 1 ms/frame).
+        let mut has_pending_thumb_uploads = false;
         if state.view == GuiView::Library {
             let mut missing_shaders: Vec<(AssetId, String)> = Vec::new();
             for aid in last_window.thumbnail_priority_ids() {
@@ -4163,7 +5106,7 @@ pub fn run_gui(
             if !missing_shaders.is_empty() {
                 shader_baker.enqueue(&missing_shaders);
             }
-            let _ = thumb_pipe.sync_visible(
+            let sync_out = thumb_pipe.sync_visible_budgeted(
                 &mut pres,
                 &mut state,
                 &last_window,
@@ -4172,56 +5115,43 @@ pub fn run_gui(
                 &item_idx_by_id,
                 true,
                 false,
+                Some((MAX_THUMB_UPLOADS_PER_FRAME, MAX_THUMB_UPLOAD_BUDGET)),
             );
-            let fade_step = dt / OPTICAL_FADE_LQIP_SEC;
-            for card in &last_window.cards {
-                if let Some(it) = state.items.get_mut(card.item_idx)
-                    && it.thumb_image_id > 0
-                    && it.sharp_alpha < 0.999
-                {
-                    it.sharp_alpha = (it.sharp_alpha + fade_step).min(1.0);
-                    fade_active = true;
-                }
+            has_pending_thumb_uploads = sync_out.has_pending;
+            if sync_out.uploaded > 0 || sync_out.has_pending {
+                frame_dirty = true;
             }
         }
 
-        if now.duration_since(last_ipc_poll) >= Duration::from_secs(2) {
-            last_ipc_poll = now;
-            daemon_ipc.request_telemetry();
+        // 5. Event-driven wakeup wait (`O2.2`: zero fixed 8/16/33 ms post-Present sleeps).
+        let studio_animated_now = state.view == GuiView::Studio && preview_animated;
+        let studio_next_tick_in = studio_animated_now.then(|| {
+            Duration::from_millis(33).saturating_sub(now.duration_since(last_preview_tick))
+        });
+        let workers_active = !hydration_done
+            || state.ipc_busy
+            || state.wallhaven_searching
+            || state.wallhaven_loading_more
+            || state.extra_loading_space
+            || state.extra_loading_poly
+            || state.extra_loading_konachan
+            || state.extra_loading_alphacoders;
+        let wait_opt = compute_loop_wait(FramePacerInput {
+            frame_dirty,
+            has_pending_thumb_uploads,
+            motion_active,
+            fade_active,
+            dragging: state.active_drag != ActiveDrag::None,
+            studio_preview_animated: studio_animated_now,
+            daemon_paused: state.daemon_paused,
+            studio_next_tick_in,
+            recent_input: now.duration_since(last_input_at) < Duration::from_millis(250),
+            workers_active,
+            frame_elapsed: loop_t0.elapsed(),
+        });
+        if let Some(wait_dur) = wait_opt {
+            let _ = wake.wait_timeout(wait_dur);
         }
-        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, secret_origins, env);
-
-        if state.view == GuiView::Library {
-            let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
-        }
-        let status_active = state.tick_status(dt);
-        let motion_active = state.motion.step(dt, state.ipc_busy) || status_active;
-        let present_res = {
-            let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, dt);
-            last_hits = hits;
-            last_window = window;
-            pres.present(&frame, state.ui_scale)
-        };
-        if scroll_hover_dirty {
-            scroll_hover_dirty = false;
-            if let Some((cx, cy)) = last_cursor {
-                let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
-                state.set_hovered_asset(hovered);
-            }
-        }
-        if let Err(rc) = present_res {
-            let _ = writeln!(err, "GUI present failed (code {rc})");
-            exit_code = 1;
-            break;
-        }
-        let sleep_ms = if motion_active || fade_active || state.active_drag != ActiveDrag::None {
-            8
-        } else if state.view == GuiView::Studio && !state.daemon_paused {
-            16
-        } else {
-            33
-        };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     // D03-P1-18: flush any trailing dirty GUI config edits cleanly before exit.
@@ -5375,5 +6305,459 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o21_two_stage_hydration_generation_guard_preserves_user_interactions() {
+        let ga = GuiArgs::default();
+        let mut cfg = WallpaperConfig {
+            theme_id: "twilight_slate".to_string(),
+            display_id: "mon-2".to_string(),
+            ..WallpaperConfig::default()
+        };
+        let (mut state, mut sources) = build_minimal_startup_state(&ga, &cfg, true);
+        assert!(
+            !state.items.is_empty(),
+            "Stage-1 startup must seed in-memory built-in shaders for immediate interaction"
+        );
+        let mut v2_ctx = None;
+        let mut has_real_monitors = false;
+        let mut secret_origins = GuiSecretOrigins {
+            wallhaven: WallhavenKeyOrigin::None,
+            alphacoders: WallhavenKeyOrigin::None,
+            konachan_persist: false,
+        };
+        let mut applied_gen = 0u64;
+
+        // Simulate user interacting BEFORE Stage-2 hydration arrives:
+        // select item 2, upload a resident thumb on item 0, open Filters, type query,
+        // edit WH API key, pick a display, and import a local item.
+        let user_sel_id = state.items[2].id;
+        state.select_asset(user_sel_id);
+        state.items[0].thumb_image_id = 7;
+        state.items[0].sharp_alpha = 0.85;
+        let thumb_preserved_id = state.items[0].id;
+        state.filters_open = true;
+        state.set_query("nebula".to_string());
+        state.wh_api_key_input = "user-edited-key".to_string();
+        state.target_display = "mon-1".to_string();
+
+        let imported_id: AssetId = 0xfeed_beef;
+        state.items.push(LibraryItem {
+            id: imported_id,
+            title: "USER IMPORT".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Local,
+            width: 1920,
+            height: 1080,
+            tags: Vec::new(),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        });
+        sources.insert(
+            imported_id,
+            LibrarySource {
+                target: "/tmp/user_import.png".into(),
+                local_image: Some("/tmp/user_import.png".into()),
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 99,
+            },
+        );
+        let mut item_idx = rebuild_item_index_map(&state.items);
+
+        let edits = StartupUserEdits {
+            touched_selection: true,
+            touched_display: true,
+            touched_wh_key: true,
+            touched_ac_key: false,
+            touched_konachan: false,
+            touched_depth: false,
+        };
+
+        let base_three = state.items[..3].to_vec();
+        let make_snapshot = |gen_id: u64, extra_curated_id: AssetId| {
+            let mut snap_items = base_three.clone();
+            for it in &mut snap_items {
+                it.thumb_image_id = 0;
+                it.sharp_alpha = 1.0;
+            }
+            snap_items.push(LibraryItem {
+                id: extra_curated_id,
+                title: "CURATED V2".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                width: 3840,
+                height: 2160,
+                tags: vec!["nebula".into()],
+                category: None,
+                luma: Some(0.3),
+                colors: vec![0x112233],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            });
+            let mut snap_sources = HashMap::new();
+            for it in &snap_items {
+                snap_sources.insert(
+                    it.id,
+                    LibrarySource {
+                        target: format!("target:{}", it.id),
+                        local_image: None,
+                        cached_object_path: None,
+                        thumb_url: None,
+                        catalog_v1: None,
+                        catalog_v2: None,
+                        wallhaven_item: None,
+                        extra_source_item: None,
+                        fallback_variant: 0,
+                    },
+                );
+            }
+            HydrationSnapshot {
+                generation: gen_id,
+                pruned_cfg: WallpaperConfig {
+                    display_id: "mon-2".to_string(),
+                    ..WallpaperConfig::default()
+                },
+                items: snap_items,
+                sources: snap_sources,
+                v2_ctx: None,
+                catalog_tier: "v2",
+                preferred_active_asset_id: Some(extra_curated_id),
+                monitors: vec![
+                    MonitorInfo {
+                        index: 0,
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                        scale_factor: 2.0,
+                        is_primary: true,
+                        name: "Main".into(),
+                        display_id: "mon-1".into(),
+                    },
+                    MonitorInfo {
+                        index: 1,
+                        x: 2560,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_factor: 1.0,
+                        is_primary: false,
+                        name: "Ext".into(),
+                        display_id: "mon-2".into(),
+                    },
+                ],
+                depth_model_state: bp_ui::state::DepthModelUiState::Ready,
+                wh_key: Some("hydrated-old-key".to_string()),
+                wh_key_origin: WallhavenKeyOrigin::Config,
+                ac_key: Some("hydrated-ac-key".to_string()),
+                ac_key_origin: WallhavenKeyOrigin::Config,
+            }
+        };
+
+        // Generation 2 applies cleanly and preserves all user interactions.
+        assert!(apply_hydration_snapshot(
+            make_snapshot(2, 0xaaaa),
+            &mut applied_gen,
+            &mut state,
+            &mut sources,
+            &mut v2_ctx,
+            &mut item_idx,
+            &mut cfg,
+            &mut secret_origins,
+            &mut has_real_monitors,
+            &edits,
+        ));
+        assert_eq!(applied_gen, 2);
+        assert!(has_real_monitors);
+        assert_eq!(state.selected_asset_id, Some(user_sel_id), "hydration must not overwrite user selection");
+        assert!(state.filters_open, "hydration must preserve open popovers");
+        assert_eq!(state.query, "nebula", "hydration must preserve user search query");
+        assert_eq!(state.wh_api_key_input, "user-edited-key", "hydration must not overwrite user WH key");
+        assert_eq!(state.ac_api_key_input, "hydrated-ac-key", "untouched AC key should hydrate");
+        assert_eq!(state.target_display, "mon-1", "hydration must preserve user display choice");
+        assert!(item_idx.contains_key(&imported_id), "hydration must preserve user-imported items");
+        assert!(item_idx.contains_key(&0xaaaa), "hydration must merge curated catalog items");
+        let preserved = state.items.iter().find(|it| it.id == thumb_preserved_id).unwrap();
+        assert_eq!(preserved.thumb_image_id, 7, "hydration must preserve resident GPU thumb slots");
+
+        // Stale generation 1 and duplicate generation 2 MUST be rejected.
+        assert!(!apply_hydration_snapshot(
+            make_snapshot(1, 0xbbbb),
+            &mut applied_gen,
+            &mut state,
+            &mut sources,
+            &mut v2_ctx,
+            &mut item_idx,
+            &mut cfg,
+            &mut secret_origins,
+            &mut has_real_monitors,
+            &edits,
+        ));
+        assert!(!apply_hydration_snapshot(
+            make_snapshot(2, 0xcccc),
+            &mut applied_gen,
+            &mut state,
+            &mut sources,
+            &mut v2_ctx,
+            &mut item_idx,
+            &mut cfg,
+            &mut secret_origins,
+            &mut has_real_monitors,
+            &edits,
+        ));
+        assert!(!item_idx.contains_key(&0xbbbb));
+        assert!(!item_idx.contains_key(&0xcccc));
+    }
+
+    #[test]
+    fn o22_frame_pacer_has_zero_fixed_post_present_sleeps_and_stays_under_8ms() {
+        // Dirty frame or pending bounded thumb uploads -> 0 ms wait (None).
+        assert_eq!(
+            compute_loop_wait(FramePacerInput {
+                frame_dirty: true,
+                has_pending_thumb_uploads: false,
+                motion_active: false,
+                fade_active: false,
+                dragging: false,
+                studio_preview_animated: false,
+                daemon_paused: false,
+                studio_next_tick_in: None,
+                recent_input: false,
+                workers_active: false,
+                frame_elapsed: Duration::ZERO,
+            }),
+            None
+        );
+        assert_eq!(
+            compute_loop_wait(FramePacerInput {
+                frame_dirty: false,
+                has_pending_thumb_uploads: true,
+                motion_active: false,
+                fade_active: false,
+                dragging: false,
+                studio_preview_animated: false,
+                daemon_paused: false,
+                studio_next_tick_in: None,
+                recent_input: false,
+                workers_active: false,
+                frame_elapsed: Duration::ZERO,
+            }),
+            None
+        );
+        // Active animation / drag -> <= 2 ms cap.
+        let anim_wait = compute_loop_wait(FramePacerInput {
+            frame_dirty: false,
+            has_pending_thumb_uploads: false,
+            motion_active: true,
+            fade_active: false,
+            dragging: false,
+            studio_preview_animated: false,
+            daemon_paused: false,
+            studio_next_tick_in: None,
+            recent_input: false,
+            workers_active: false,
+            frame_elapsed: Duration::from_micros(500),
+        })
+        .expect("short pacing wait");
+        assert!(anim_wait <= Duration::from_millis(2));
+
+        // Animated Studio preview -> <= 4 ms wait (< 8 ms input-to-frame budget).
+        let studio_wait = compute_loop_wait(FramePacerInput {
+            frame_dirty: false,
+            has_pending_thumb_uploads: false,
+            motion_active: false,
+            fade_active: false,
+            dragging: false,
+            studio_preview_animated: true,
+            daemon_paused: false,
+            studio_next_tick_in: Some(Duration::from_millis(30)),
+            recent_input: false,
+            workers_active: false,
+            frame_elapsed: Duration::ZERO,
+        })
+        .expect("studio wait");
+        assert!(studio_wait <= Duration::from_millis(4));
+
+        // Static idle -> <= 6 ms condvar wait (no 33 ms artificial sleep, < 8 ms wake budget).
+        let idle_wait = compute_loop_wait(FramePacerInput {
+            frame_dirty: false,
+            has_pending_thumb_uploads: false,
+            motion_active: false,
+            fade_active: false,
+            dragging: false,
+            studio_preview_animated: false,
+            daemon_paused: false,
+            studio_next_tick_in: None,
+            recent_input: false,
+            workers_active: false,
+            frame_elapsed: Duration::ZERO,
+        })
+        .expect("idle wait");
+        assert!(idle_wait <= Duration::from_millis(6));
+    }
+
+    #[test]
+    fn o24_sync_visible_budgeted_caps_uploads_per_frame_and_preserves_queue() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let Ok(mut pres) = Presenter::new_headless(256, 256, 1.0) else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "rastra_o24_budgeted_pipe_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut pipe = ThumbPipeline::new(root.join("cache"));
+        let mut state = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        let mut sources = HashMap::new();
+        state.items = (1u64..=8)
+            .map(|id| {
+                sources.insert(
+                    id,
+                    LibrarySource {
+                        target: format!("shader:s{id}"),
+                        local_image: None,
+                        cached_object_path: None,
+                        thumb_url: None,
+                        catalog_v1: None,
+                        catalog_v2: None,
+                        wallhaven_item: None,
+                        extra_source_item: None,
+                        fallback_variant: id as usize,
+                    },
+                );
+                LibraryItem {
+                    id,
+                    title: format!("TILE {id}"),
+                    kind: ItemKind::Shader,
+                    source: ItemSource::BuiltinShader,
+                    width: 0,
+                    height: 0,
+                    tags: Vec::new(),
+                    category: None,
+                    luma: None,
+                    colors: Vec::new(),
+                    thumb_image_id: 0,
+                    lqip_image_id: 0,
+                    sharp_alpha: 0.0,
+                    height_ratio: 0.75,
+                }
+            })
+            .collect();
+        state.mark_library_dirty();
+        state.sync_layout();
+        let win = state.masonry.visible_window(0.0, 760.0, 0.0);
+        let idx_map = rebuild_item_index_map(&state.items);
+        let mut v2_ctx = None;
+
+        // Kick off worker scheduling with budget of 0 uploads first so all 8 decode into queue.
+        let _ = pipe.sync_visible_budgeted(
+            &mut pres,
+            &mut state,
+            &win,
+            &mut sources,
+            &mut v2_ctx,
+            &idx_map,
+            false,
+            true,
+            Some((0, Duration::from_secs(1))),
+        );
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline {
+            if pipe.worker.has_pending_ready(win.generation) {
+                thread::sleep(Duration::from_millis(60));
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now enforce per-frame budget of <= MAX_THUMB_UPLOADS_PER_FRAME (2):
+        // every single call MUST upload <= 2 thumbnails until all 8 become resident.
+        let mut total_uploaded = 0usize;
+        let mut steps = 0usize;
+        let pump_deadline = Instant::now() + Duration::from_secs(3);
+        while total_uploaded < 8 && Instant::now() < pump_deadline {
+            let out = pipe.sync_visible_budgeted(
+                &mut pres,
+                &mut state,
+                &win,
+                &mut sources,
+                &mut v2_ctx,
+                &idx_map,
+                false,
+                true,
+                Some((MAX_THUMB_UPLOADS_PER_FRAME, Duration::from_secs(1))),
+            );
+            assert!(
+                out.uploaded <= MAX_THUMB_UPLOADS_PER_FRAME,
+                "single frame uploaded {} > cap {}",
+                out.uploaded,
+                MAX_THUMB_UPLOADS_PER_FRAME
+            );
+            total_uploaded += out.uploaded;
+            steps += 1;
+            if out.resident >= 8 {
+                break;
+            }
+            if !out.has_pending {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(total_uploaded, 8, "all 8 thumbnails must eventually upload across frames");
+        assert!(steps >= 4, "8 thumbnails with cap=2 must span at least 4 frames (got {steps})");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn o24_interactive_upload_initial_hero_skips_sync_synth_and_reuses_thumb() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let Ok(mut pres) = Presenter::new_headless(256, 256, 1.0) else {
+            return;
+        };
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let aid = state.items[0].id;
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+        state.items[0].thumb_image_id = 5;
+        let sources = HashMap::new();
+        let host = bp_host::MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: std::env::temp_dir().to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+
+        // Interactive mode (`sync_local_decode == false`) reuses resident thumb immediately without CPU synth.
+        engine.upload_initial_hero(
+            &mut pres,
+            &mut state,
+            &sources,
+            &PersistedFxConfig::default(),
+            false,
+            &host,
+            &env,
+        );
+        assert_eq!(state.hero_image_id, 5, "must immediately bind resident thumb placeholder");
     }
 }

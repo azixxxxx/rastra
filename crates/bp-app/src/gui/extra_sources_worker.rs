@@ -19,6 +19,7 @@ use bp_catalog::{ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceKind, Extra
 use bp_host::LiveHost;
 
 use crate::catalog_runtime::HostHttpFetcher;
+use crate::gui::wake_signal::WakeSignal;
 
 const EXTRA_TIMEOUT_MS: u32 = 12_000;
 /// Input debounce for typed ExtraSources queries (matches Wallhaven's 350 ms debounce, `D03-P1-19`).
@@ -93,7 +94,15 @@ pub(crate) struct ExtraSourcesWorker {
 }
 
 impl ExtraSourcesWorker {
+    #[allow(dead_code)]
     pub(crate) fn spawn(config: ExtraSourceConfig) -> Self {
+        Self::spawn_with_wake(config, None)
+    }
+
+    pub(crate) fn spawn_with_wake(
+        config: ExtraSourceConfig,
+        wake: Option<Arc<WakeSignal>>,
+    ) -> Self {
         let generations = Arc::new([
             AtomicU64::new(1),
             AtomicU64::new(1),
@@ -119,7 +128,7 @@ impl ExtraSourcesWorker {
             .name("rastra-extra-sources".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(gen_bg, sh_bg, tx, init_cfg);
+                worker_loop(gen_bg, sh_bg, tx, init_cfg, wake);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -338,6 +347,7 @@ fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     tx: Sender<ExtraSourceUpdate>,
     init_cfg: ExtraSourceConfig,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut discovery = ExtraSourceDiscovery::new(init_cfg);
@@ -415,10 +425,12 @@ fn worker_loop(
             },
         };
 
-        if generations[slot].load(Ordering::SeqCst) == job.generation
-            && let Err(e) = tx.send(update)
-        {
-            eprintln!("rastra: extra sources channel closed: {e}");
+        if generations[slot].load(Ordering::SeqCst) == job.generation {
+            if let Err(e) = tx.send(update) {
+                eprintln!("rastra: extra sources channel closed: {e}");
+            } else if let Some(w) = &wake {
+                w.notify();
+            }
         }
     }
 }

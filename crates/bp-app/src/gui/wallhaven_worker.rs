@@ -25,6 +25,7 @@ use bp_catalog::CatalogError;
 use bp_host::LiveHost;
 
 use crate::catalog_runtime::HostHttpFetcher;
+use crate::gui::wake_signal::WakeSignal;
 
 /// Timeout per Wallhaven API JSON request (`12s`).
 const WALLHAVEN_TIMEOUT_MS: u32 = 12_000;
@@ -204,7 +205,15 @@ fn normalize_key(key: Option<String>) -> Option<String> {
 }
 
 impl WallhavenWorker {
+    #[allow(dead_code)]
     pub fn spawn(api_key: Option<String>) -> Self {
+        Self::spawn_with_wake(api_key, None)
+    }
+
+    pub(crate) fn spawn_with_wake(
+        api_key: Option<String>,
+        wake: Option<Arc<WakeSignal>>,
+    ) -> Self {
         let default_api_key = normalize_key(api_key);
         let edits = Edits::default();
         let shared = Arc::new((
@@ -225,7 +234,7 @@ impl WallhavenWorker {
             .name("rastra-wallhaven-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(shared_bg, tx_bg, init_key);
+                worker_loop(shared_bg, tx_bg, init_key, wake);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -481,9 +490,15 @@ impl Drop for WallhavenWorker {
     }
 }
 
-fn send_logged(tx: &Sender<WallhavenUpdate>, update: WallhavenUpdate) {
+fn send_logged(
+    tx: &Sender<WallhavenUpdate>,
+    wake: Option<&Arc<WakeSignal>>,
+    update: WallhavenUpdate,
+) {
     if let Err(e) = tx.send(update) {
         eprintln!("rastra: Wallhaven update channel closed: {e}");
+    } else if let Some(w) = wake {
+        w.notify();
     }
 }
 
@@ -531,6 +546,7 @@ fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     tx: Sender<WallhavenUpdate>,
     api_key: Option<String>,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut active_key = normalize_key(api_key);
@@ -622,6 +638,7 @@ fn worker_loop(
                 // Do NOT advance `state.wallhaven_page` on fetch error (`page: 0`).
                 send_logged(
                     &tx,
+                    wake.as_ref(),
                     WallhavenUpdate {
                         generation: pending.generation,
                         raw_query: pending.raw_query.clone(),
@@ -655,6 +672,7 @@ fn worker_loop(
                     if exact {
                         send_logged(
                             &tx,
+                            wake.as_ref(),
                             WallhavenUpdate {
                                 generation: pending.generation,
                                 raw_query: pending.raw_query.clone(),
@@ -699,6 +717,7 @@ fn worker_loop(
 
         send_logged(
             &tx,
+            wake.as_ref(),
             WallhavenUpdate {
                 generation: pending.generation,
                 raw_query: pending.raw_query,

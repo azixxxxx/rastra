@@ -16,8 +16,7 @@ use crate::theme::{
     ALL_THEMES,
 };
 use crate::virtual_grid::{
-    MasonryLayout, VisibleWindow, DEFAULT_OVERSCAN_PX, MASONRY_TOP_INSET, MIN_VIEWPORT_H,
-    MIN_VIEWPORT_W,
+    VisibleWindow, DEFAULT_OVERSCAN_PX, MASONRY_TOP_INSET, MIN_VIEWPORT_H, MIN_VIEWPORT_W,
 };
 use crate::{Frame, UiContext};
 
@@ -140,17 +139,12 @@ pub fn build_frame_with_window<'a>(
     let pal = active_palette(state);
     let lw = snap_hairline_pt(1.0, scale);
 
-    // Compute ONE VisibleWindow per frame for Library using the precomputed MasonryLayout.
+    // Compute ONE VisibleWindow per frame for Library directly from the precomputed MasonryLayout.
+    // Never rebuild a throwaway MasonryLayout inside draw on signature mismatch (`O2.3`).
     let lib_window = if state.view == GuiView::Library {
-        let sig = state.layout_signature();
-        if state.masonry.matches(sig, vw, vh) {
-            state.masonry.visible_window(state.scroll_y, vh, DEFAULT_OVERSCAN_PX)
-        } else {
-            let mut temp = MasonryLayout::default();
-            let filtered = state.filtered_indices();
-            temp.rebuild(&state.items, &filtered, vw, vh, sig);
-            temp.visible_window(state.scroll_y, vh, DEFAULT_OVERSCAN_PX)
-        }
+        state
+            .masonry
+            .visible_window(state.scroll_y, vh, DEFAULT_OVERSCAN_PX)
     } else {
         VisibleWindow::default()
     };

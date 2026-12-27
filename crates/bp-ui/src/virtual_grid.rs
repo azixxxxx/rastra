@@ -178,10 +178,20 @@ impl MasonryLayout {
     }
 
     pub fn matches(&self, signature: u64, viewport_w: f32, viewport_h: f32) -> bool {
+        let vw = if viewport_w.is_finite() {
+            viewport_w.max(MIN_VIEWPORT_W)
+        } else {
+            1280.0
+        };
+        let vh = if viewport_h.is_finite() {
+            viewport_h.max(MIN_VIEWPORT_H)
+        } else {
+            760.0
+        };
         self.generation > 0
             && self.signature == signature
-            && (self.viewport_w - viewport_w).abs() < 0.01
-            && (self.viewport_h - viewport_h).abs() < 0.01
+            && (self.viewport_w - vw).abs() < 0.01
+            && (self.viewport_h - vh).abs() < 0.01
     }
 
     /// Recompute cumulative Y coordinates across all 4 columns (shortest-column placement).
