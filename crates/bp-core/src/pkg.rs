@@ -1,5 +1,6 @@
 //! Wallpaper Engine `.pkg` archive parser (`PKGV0001`/`PKGV0002`) with zero-copy index reads.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -7,7 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::binary::{
-    MAX_JSON_FILE_BYTES, ParseError, ascii_lower, push_i32_le, push_i32_str, read_i32_le, read_i32_str,
+    MAX_JSON_FILE_BYTES, ParseError, ascii_lower, push_i32_le, push_i32_str, read_i32_le,
+    read_i32_str,
 };
 
 /// Maximum allowed entry count inside a single Wallpaper Engine `.pkg` archive.
@@ -82,6 +84,7 @@ pub struct PkgIndex {
     pub magic: String,
     pub header_size: u64,
     pub entries: Vec<PkgEntrySpan>,
+    path_index: HashMap<String, usize>,
 }
 
 /// Input entry used by `build_pkg` for roundtrip testing and archive creation.
@@ -122,14 +125,16 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
             normalized.push(ch);
         }
     }
-    let clean = String::from_utf8(normalized)
-        .map_err(|_| pkg_err("invalid UTF-8 in path", 0))?;
+    let clean = String::from_utf8(normalized).map_err(|_| pkg_err("invalid UTF-8 in path", 0))?;
     let mut out_parts: Vec<&str> = Vec::new();
     for part in clean.split('/') {
         if part.is_empty() || part == "." {
             // Skip redundant empty or exact current-dir segments.
         } else if part == ".." {
-            return Err(pkg_err(format!("path traversal segment rejected: {raw}"), 0));
+            return Err(pkg_err(
+                format!("path traversal segment rejected: {raw}"),
+                0,
+            ));
         } else {
             // Win32 silently strips trailing ASCII spaces and dots; reject any segment that
             // ends with them or collapses to empty / "." / ".." after stripping.
@@ -147,17 +152,48 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
             if part.len() > 255 {
                 return Err(pkg_err(format!("segment exceeds 255 bytes: {raw}"), 0));
             }
-            if part.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b':')) {
-                return Err(pkg_err(format!("unsafe or reserved character in segment: {raw}"), 0));
+            if part.bytes().any(|b| {
+                b < 0x20 || b == 0x7f || matches!(b, b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b':')
+            }) {
+                return Err(pkg_err(
+                    format!("unsafe or reserved character in segment: {raw}"),
+                    0,
+                ));
             }
-            let stem = part.split('.').next().unwrap_or(part).trim_end_matches([' ', '.']);
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or(part)
+                .trim_end_matches([' ', '.']);
             if matches!(
                 stem.to_ascii_uppercase().as_str(),
-                "CON" | "PRN" | "AUX" | "NUL"
-                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
             ) {
-                return Err(pkg_err(format!("Win32 reserved device name rejected: {raw}"), 0));
+                return Err(pkg_err(
+                    format!("Win32 reserved device name rejected: {raw}"),
+                    0,
+                ));
             }
             out_parts.push(part);
         }
@@ -167,7 +203,10 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String, PkgError> {
     }
     let joined = out_parts.join("/");
     if joined.len() as u64 > PKG_MAX_PATH_LEN {
-        return Err(pkg_err(format!("normalized archive path exceeds {PKG_MAX_PATH_LEN} bytes"), 0));
+        return Err(pkg_err(
+            format!("normalized archive path exceeds {PKG_MAX_PATH_LEN} bytes"),
+            0,
+        ));
     }
     Ok(joined)
 }
@@ -224,11 +263,15 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
     let data_start = pos;
     let total_len = data.len() as u64;
     let mut seen_paths = std::collections::HashSet::with_capacity(count);
+    let mut path_index: HashMap<String, usize> = HashMap::with_capacity(count);
     let mut entries: Vec<PkgEntrySpan> = Vec::with_capacity(count);
     for i in 0..count {
         let folded = ascii_lower(&paths[i]).replace('\u{017f}', "s");
         if !seen_paths.insert(folded.clone()) {
-            return Err(pkg_err(format!("duplicate archive entry rejected: {}", paths[i]), data_start));
+            return Err(pkg_err(
+                format!("duplicate archive entry rejected: {}", paths[i]),
+                data_start,
+            ));
         }
         let off = offsets[i];
         let len = lengths[i];
@@ -248,7 +291,10 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
         let name = folded.rsplit('/').next().unwrap_or_default();
         if len > MAX_JSON_FILE_BYTES && (name == "scene.json" || name == "project.json") {
             return Err(pkg_err(
-                format!("{} exceeds size cap ({len} > {MAX_JSON_FILE_BYTES} bytes)", paths[i]),
+                format!(
+                    "{} exceeds size cap ({len} > {MAX_JSON_FILE_BYTES} bytes)",
+                    paths[i]
+                ),
                 abs_start,
             ));
         }
@@ -257,29 +303,27 @@ pub fn parse_pkg_index(data: &[u8]) -> Result<PkgIndex, PkgError> {
             abs_offset: abs_start,
             length: len,
         });
+        path_index.insert(folded, i);
     }
     Ok(PkgIndex {
         magic,
         header_size: data_start,
         entries,
+        path_index,
     })
 }
 
 /// Find a zero-copy entry span by normalized path, case-insensitive for ASCII.
 pub fn pkg_index_find<'a>(idx: &'a PkgIndex, path: &str) -> Option<&'a PkgEntrySpan> {
-    let want = ascii_lower(path);
-    idx.entries
-        .iter()
-        .find(|span| ascii_lower(&span.path) == want)
+    let normalized = sanitize_entry_path(path).ok()?;
+    let want = ascii_lower(&normalized).replace('\u{017f}', "s");
+    let index = *idx.path_index.get(&want)?;
+    idx.entries.get(index)
 }
 
 /// Return a read-only payload slice for `path` without copying it.
 pub fn pkg_index_read<'a>(idx: &PkgIndex, data: &'a [u8], path: &str) -> Option<&'a [u8]> {
-    let want = ascii_lower(path);
-    let span = idx
-        .entries
-        .iter()
-        .find(|span| ascii_lower(&span.path) == want)?;
+    let span = pkg_index_find(idx, path)?;
     let start = usize::try_from(span.abs_offset).ok()?;
     let len = usize::try_from(span.length).ok()?;
     let end = start.checked_add(len)?;
@@ -342,7 +386,10 @@ pub fn build_pkg(magic: &str, inputs: &[PkgInput]) -> Result<Vec<u8>, PkgError> 
     }
     if inputs.len() > PKG_MAX_ENTRIES {
         return Err(pkg_err(
-            format!("entry count {} exceeds limit {PKG_MAX_ENTRIES}", inputs.len()),
+            format!(
+                "entry count {} exceeds limit {PKG_MAX_ENTRIES}",
+                inputs.len()
+            ),
             0,
         ));
     }
@@ -401,7 +448,9 @@ pub fn write_contained_file(
         }
         parent = child.canonicalize()?;
         if !parent.starts_with(&root) {
-            return Err(io::Error::other(format!("entry escapes output directory: {rel}")));
+            return Err(io::Error::other(format!(
+                "entry escapes output directory: {rel}"
+            )));
         }
     }
     let dest = parent.join(name);
@@ -447,8 +496,12 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
     {
         return Err(pkg_err(format!("unsafe output directory: {out_dir}"), 0));
     }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| pkg_err(format!("failed to create output directory {out_dir}: {e}"), 0))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        pkg_err(
+            format!("failed to create output directory {out_dir}: {e}"),
+            0,
+        )
+    })?;
     let canon_root = std::fs::canonicalize(out_dir).map_err(|e| {
         pkg_err(
             format!("failed to canonicalize output directory {out_dir}: {e}"),
@@ -467,12 +520,14 @@ pub fn extract_pkg(data: &[u8], out_dir: &str) -> Result<u64, PkgError> {
         let payload = data
             .get(start..end)
             .ok_or_else(|| pkg_err("entry payload out of bounds", span.abs_offset))?;
-        write_contained_file(&canon_root, &span.path, |file| file.write_all(payload)).map_err(|e| {
+        write_contained_file(&canon_root, &span.path, |file| file.write_all(payload)).map_err(
+            |e| {
             pkg_err(
                 format!("failed to write extracted entry {}: {e}", span.path),
                 span.abs_offset,
             )
-        })?;
+            },
+        )?;
         written += 1;
     }
     Ok(written)
@@ -503,15 +558,23 @@ mod tests {
     fn contained_writes_reject_traversal_and_preserve_existing_files_on_failure() {
         let root = temp_dir("contained");
         fs::create_dir(&root).unwrap();
-        for path in ["../escape.png", r"nested\..\escape.png", "/escape.png", "C:/escape.png"] {
+        for path in [
+            "../escape.png",
+            r"nested\..\escape.png",
+            "/escape.png",
+            "C:/escape.png",
+        ] {
             assert!(write_contained_file(&root, path, |_| Ok(())).is_err());
         }
         let dest = root.join("image.png");
         fs::write(&dest, b"old").unwrap();
-        assert!(write_contained_file(&root, "image.png", |f| {
+        assert!(
+            write_contained_file(&root, "image.png", |f| {
             f.write_all(b"partial")?;
             Err(io::Error::other("encoder failed"))
-        }).is_err());
+            })
+            .is_err()
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -636,6 +699,8 @@ mod tests {
         let bin = build_pkg("PKGV0001", &inputs).expect("build");
         let idx = parse_pkg_index(&bin).expect("index");
         assert!(pkg_index_find(&idx, "TEXTURES/SKY.TEX").is_some());
+        assert!(pkg_index_find(&idx, "textures\\sky.tex").is_some());
+        assert_eq!(idx.path_index.len(), idx.entries.len());
         assert!(pkg_index_find(&idx, "missing.tex").is_none());
         assert!(pkg_index_read(&idx, &bin, "missing.tex").is_none());
         // Wrong backing buffer length must not panic.
@@ -781,9 +846,15 @@ mod tests {
             "dir/bad?name.png",
             "dir/ctrl\x07.png",
         ] {
-            assert!(sanitize_entry_path(bad).is_err(), "expected err for {bad:?}");
+            assert!(
+                sanitize_entry_path(bad).is_err(),
+                "expected err for {bad:?}"
+            );
         }
-        assert_eq!(sanitize_entry_path("dir/console.png").unwrap(), "dir/console.png");
+        assert_eq!(
+            sanitize_entry_path("dir/console.png").unwrap(),
+            "dir/console.png"
+        );
     }
 
     #[test]
@@ -797,7 +868,10 @@ mod tests {
 
         let homoglyph = build_pkg(
             "PKGV0002",
-            &[input("scene.json", b"{}"), input("\u{017f}cene.json", b"{}")],
+            &[
+                input("scene.json", b"{}"),
+                input("\u{017f}cene.json", b"{}"),
+            ],
         )
         .unwrap();
         assert!(parse_pkg_index(&homoglyph).is_err());

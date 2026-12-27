@@ -102,11 +102,15 @@ impl GpuThumbLru {
     }
 
     /// Touch all currently visible resident thumbnails so they stay freshest in LRU order.
+    /// `visible_ids` is ordered highest-priority (center on-screen) first, so iterate in
+    /// reverse to assign the highest `last_used` ticks to center on-screen cards.
     pub fn touch_visible(&mut self, visible_ids: &[AssetId]) {
-        for &id in visible_ids {
-            if let Some(entry) = self.by_asset.get_mut(&id) {
-                self.clock = self.clock.wrapping_add(1).max(1);
-                entry.last_used = self.clock;
+        for &id in visible_ids.iter().rev() {
+            if self.by_asset.contains_key(&id) {
+                let tick = self.next_clock();
+                if let Some(entry) = self.by_asset.get_mut(&id) {
+                    entry.last_used = tick;
+                }
             }
         }
     }
@@ -378,5 +382,21 @@ mod tests {
         lru.abort_plan(&p3);
         assert!(!lru.contains(11));
         assert_eq!(lru.used_bytes(), 1024);
+    }
+
+    #[test]
+    fn touch_visible_keeps_center_cards_fresher_than_overscan() {
+        let mut lru = GpuThumbLru::new(2048);
+        let empty_pin = HashSet::new();
+        for id in [10u64, 20u64] {
+            let p = lru.prepare_insert(id, 1024, &empty_pin).expect("fit");
+            lru.commit_insert(id, p.slot, 16, 16, 1);
+        }
+        // priority_ids = [center=10, overscan=20]: center must survive eviction before overscan.
+        lru.touch_visible(&[10, 20]);
+        let p = lru.prepare_insert(30, 1024, &empty_pin).expect("evict");
+        assert_eq!(p.evicted.len(), 1);
+        assert_eq!(p.evicted[0].0, 20, "overscan card 20 must be evicted before center card 10");
+        assert!(lru.contains(10));
     }
 }

@@ -87,6 +87,9 @@ impl KonachanSort {
 pub struct KonachanQuery {
     /// Optional user search tags (sanitized before URL construction).
     pub user_tags: Vec<String>,
+    /// True when non-empty raw user tags produced zero valid ASCII tags; `fetch` must then
+    /// return an empty page instead of silently falling back to an unfiltered top feed.
+    pub unmatched_tags: bool,
     /// Minimum desktop width in pixels (clamped to `>= 1920`).
     pub min_width: u32,
     /// Minimum desktop height in pixels (clamped to `>= 1080`).
@@ -103,6 +106,7 @@ impl Default for KonachanQuery {
     fn default() -> Self {
         Self {
             user_tags: Vec::new(),
+            unmatched_tags: false,
             min_width: DEFAULT_MIN_WIDTH,
             min_height: DEFAULT_MIN_HEIGHT,
             sort: KonachanSort::Score,
@@ -115,8 +119,11 @@ impl Default for KonachanQuery {
 impl KonachanQuery {
     /// Construct a safe desktop wallpaper query from raw whitespace-separated user search tags.
     pub fn new(raw_tags: &str, page: u16) -> Self {
+        let user_tags = sanitize_user_tags(raw_tags);
+        let unmatched_tags = !raw_tags.trim().is_empty() && user_tags.is_empty();
         Self {
-            user_tags: sanitize_user_tags(raw_tags),
+            user_tags,
+            unmatched_tags,
             page: page.max(1),
             ..Self::default()
         }
@@ -144,14 +151,19 @@ impl KonachanQuery {
     /// Build the verified HTTPS `post.json` URL with safe per-tag percent encoding.
     pub fn url(&self) -> String {
         let min_w = self.min_width.clamp(DEFAULT_MIN_WIDTH, MAX_DIM);
-        let mut tags = Vec::with_capacity(3 + MAX_USER_TAGS);
+        let min_h = self.min_height.clamp(DEFAULT_MIN_HEIGHT, MAX_DIM);
+        let mut tags = Vec::with_capacity(4 + MAX_USER_TAGS);
         tags.push("rating:safe".to_string());
         tags.push(format!("width:>={min_w}"));
         tags.push(self.sort.tag().to_string());
+        if min_h > 0 {
+            tags.push(format!("height:>={min_h}"));
+        }
 
+        let base_len = tags.len();
         for raw in &self.user_tags {
             for clean in sanitize_user_tags(raw) {
-                if tags.len() >= 3 + MAX_USER_TAGS {
+                if tags.len() >= base_len + MAX_USER_TAGS {
                     break;
                 }
                 if !tags.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
@@ -173,47 +185,58 @@ impl KonachanQuery {
     }
 }
 
-/// Sanitize user-supplied tags: strip injection characters, drop any `rating:` / meta overrides
-/// and explicit keywords, and cap both tag length and count.
+/// Sanitize user-supplied tags: translate non-ASCII queries, strip injection characters and
+/// leading `-`/`+`/`~`, reject any meta-tag selector (`:`), drop explicit keywords, and cap
+/// both tag length and count.
 pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for token in raw.split_whitespace() {
+    if raw.trim().is_empty() {
+        return out;
+    }
+    let translated;
+    let source = if !raw.is_ascii() {
+        translated = crate::search::wallhaven_translate(raw);
+        translated.as_str()
+    } else {
+        raw
+    };
+    for token in source.split_whitespace() {
         if out.len() >= MAX_USER_TAGS {
             break;
         }
-        // Keep printable non-delimiter booru tag characters only; prevents query/tag injection.
-        let cleaned: String = token
-            .chars()
-            .filter(|c| {
-                c.is_ascii_graphic()
-                    && !matches!(
-                        c,
-                        '&' | '?' | '#' | '%' | '\\' | '"' | '\'' | '<' | '>' | '`' | ';'
-                    )
-            })
-            .collect();
-        if cleaned.is_empty() || cleaned.len() > MAX_TAG_BYTES {
-            continue;
-        }
-        let lower = cleaned.to_ascii_lowercase();
-        let bare = lower.trim_start_matches('-');
-        if bare.starts_with("rating:")
-            || bare.starts_with("order:")
-            || bare.starts_with("width:")
-            || bare.starts_with("height:")
-            || bare.starts_with("limit:")
-            || bare.starts_with("page:")
-            || bare.starts_with("score:")
-            || bare.starts_with("status:")
-            || BLOCKED_TAGS.contains(&bare)
-        {
-            continue;
-        }
-        if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&cleaned)) {
-            out.push(cleaned);
+        if let Some(clean) = sanitize_ascii_tag(token) {
+            if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&clean)) {
+                out.push(clean);
+            }
         }
     }
     out
+}
+
+fn sanitize_ascii_tag(token: &str) -> Option<String> {
+    // Keep printable non-delimiter booru tag characters only; prevents query/tag injection.
+    let cleaned: String = token
+        .chars()
+        .filter(|c| {
+            c.is_ascii_graphic()
+                && !matches!(
+                    c,
+                    '&' | '?' | '#' | '%' | '\\' | '"' | '\'' | '<' | '>' | '`' | ';'
+                )
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let stripped = cleaned.trim_start_matches(['-', '+', '~']);
+    if stripped.is_empty() || stripped.contains(':') || stripped.len() > MAX_TAG_BYTES {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if BLOCKED_TAGS.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(stripped.to_string())
 }
 
 /// One typed page of Konachan.net SFW landscape wallpapers.
@@ -346,6 +369,15 @@ impl KonachanClient {
             return Err(CatalogError::License(
                 "Konachan opt-in is required before fetching".into(),
             ));
+        }
+        if query.unmatched_tags {
+            // Non-empty user query produced zero valid tags: never fall back to an unfiltered feed.
+            return Ok(KonachanPage {
+                items: Vec::new(),
+                page: query.page.max(1),
+                has_more: false,
+                raw_count: 0,
+            });
         }
         let url = query.url();
         if !is_allowed_host(&url, &KONACHAN_HOSTS) {
@@ -507,8 +539,8 @@ fn parse_post(post: &Value, min_w: u32, min_h: u32) -> Option<ByokItem> {
         page_url: format!("https://konachan.net/post/show/{id}"),
         license: KONACHAN_LICENSE.to_string(),
         attribution,
-        // Opt-in unverified community tier (same tier as Wallhaven); never Origin::Builtin.
-        origin: Origin::OptInWallhaven,
+        // Opt-in unverified community tier; never Origin::Builtin.
+        origin: Origin::OptInKonachan,
     })
 }
 

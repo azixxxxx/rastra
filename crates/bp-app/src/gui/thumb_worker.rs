@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
+use bp_catalog::url::{is_byok_asset_url, is_catalog_asset_url, parse_https, redact_url_for_log};
 use bp_catalog::{FetchRequest, HttpFetcher};
 use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost, has_cap};
 use bp_ui::artwork;
@@ -88,29 +89,56 @@ struct HostLimiter {
 }
 
 impl HostLimiter {
-    fn acquire(&self, url: &str) -> HostPermit {
-        let host = url
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or(url)
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+    fn acquire(
+        &self,
+        url: &str,
+        shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+        generation: u64,
+    ) -> Option<HostPermit> {
+        let host = parse_https(url)
+            .map(|(host, _)| host.to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                let authority = url
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(url)
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                let no_user = authority
+                    .rsplit_once('@')
+                    .map(|(_, h)| h)
+                    .unwrap_or(authority);
+                no_user
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            });
         let (lock, cv) = &*self.state;
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
+                return None;
+            }
             let count = map.get(&host).copied().unwrap_or(0);
             if count < MAX_CONCURRENT_PER_HOST {
                 map.insert(host.clone(), count + 1);
                 break;
             }
-            map = cv.wait(map).unwrap_or_else(|e| e.into_inner());
+            let (next, _) = cv
+                .wait_timeout(map, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            map = next;
         }
-        HostPermit {
+        Some(HostPermit {
             state: Arc::clone(&self.state),
             host,
-        }
+        })
+    }
+
+    fn notify_all(&self) {
+        self.state.1.notify_all();
     }
 }
 
@@ -125,6 +153,9 @@ impl Drop for HostPermit {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = map.get_mut(&self.host) {
             *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.host);
+            }
         }
         cv.notify_all();
     }
@@ -134,6 +165,7 @@ struct SharedState {
     generation: u64,
     queue: VecDeque<ThumbJob>,
     in_flight: HashSet<(u64, AssetId)>,
+    asset_epochs: HashMap<AssetId, u64>,
     shutdown: bool,
 }
 
@@ -175,9 +207,9 @@ pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
+    limiter: HostLimiter,
     done: Arc<(Mutex<usize>, Condvar)>,
     ready_rx: Receiver<ReadyThumb>,
-    in_flight_or_queued: HashSet<(u64, AssetId)>,
     current_generation: u64,
     handles: Vec<JoinHandle<()>>,
 }
@@ -190,6 +222,7 @@ impl ThumbWorker {
                 generation: 0,
                 queue: VecDeque::new(),
                 in_flight: HashSet::new(),
+                asset_epochs: HashMap::new(),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -240,9 +273,9 @@ impl ThumbWorker {
             shared,
             ready_space,
             failures,
+            limiter,
             done,
             ready_rx: rx,
-            in_flight_or_queued: HashSet::new(),
             current_generation: 0,
             handles,
         }
@@ -253,56 +286,50 @@ impl ThumbWorker {
     /// so fast scrolling never wastes bandwidth on scrolled-past thumbnails.
     pub fn schedule(&mut self, generation: u64, jobs: Vec<ThumbJob>) {
         let now = Instant::now();
-        if generation != self.current_generation {
+        let gen_changed = generation != self.current_generation;
+        if gen_changed {
             self.current_generation = generation;
-            self.in_flight_or_queued.clear();
             let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
             fail.retain(|(g, _), _| *g == generation);
         }
-        let fresh: VecDeque<ThumbJob> = jobs
+        let fresh: Vec<ThumbJob> = jobs
             .into_iter()
             .filter(|job| job.generation == generation)
             .collect();
-        let fresh_ids: HashSet<AssetId> = fresh.iter().map(|j| j.asset_id).collect();
         {
             let (lock, cv) = &*self.shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if generation != st.generation {
                 st.generation = generation;
                 st.queue.clear();
+                st.asset_epochs.clear();
+            } else {
+                // Rebuild queue in exact `fresh` center-first priority order.
+                st.queue.clear();
             }
-            // Drop queued jobs no longer visible (in-flight jobs keep running to completion).
-            st.queue.retain(|j| j.generation == generation && fresh_ids.contains(&j.asset_id));
-            let queued_ids: HashSet<AssetId> = st.queue.iter().map(|j| j.asset_id).collect();
-            let in_flight_snapshot: HashSet<(u64, AssetId)> = st.in_flight.clone();
-            let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            let fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen_ids: HashSet<AssetId> = HashSet::with_capacity(fresh.len());
             for job in fresh {
                 let key = (generation, job.asset_id);
-                if st.in_flight.contains(&key) || queued_ids.contains(&job.asset_id) {
+                if st.in_flight.contains(&key) || !seen_ids.insert(job.asset_id) {
                     continue;
                 }
-                // Respect exponential backoff after transient failures.
-                if let Some((retry_at, _attempts)) = fail.get(&key).copied() {
-                    if now < retry_at {
-                        continue;
-                    }
-                    fail.remove(&key);
+                // Respect exponential backoff after transient failures; keep attempts intact
+                // until a retry succeeds so `[5, 15, 60]` backoff advances across retries.
+                if let Some((retry_at, _attempts)) = fail.get(&key).copied()
+                    && now < retry_at
+                {
+                    continue;
                 }
                 st.queue.push_back(job);
             }
             drop(fail);
-            // Mirror tracking on the GUI side (in-flight + actually queued).
-            self.in_flight_or_queued.clear();
-            self.in_flight_or_queued.extend(in_flight_snapshot);
-            for job in st.queue.iter() {
-                self.in_flight_or_queued
-                    .insert((job.generation, job.asset_id));
-            }
             if !st.queue.is_empty() {
                 cv.notify_all();
             }
+        }
+        if gen_changed {
+            self.limiter.notify_all();
         }
     }
 
@@ -311,8 +338,6 @@ impl ThumbWorker {
     pub fn drain_ready(&mut self, expected_generation: u64) -> Vec<ReadyThumb> {
         let mut ready = Vec::with_capacity(READY_CHANNEL_CAP);
         while let Ok(frame) = self.ready_rx.try_recv() {
-            self.in_flight_or_queued
-                .remove(&(frame.generation, frame.asset_id));
             if frame.generation == expected_generation {
                 ready.push(frame);
             }
@@ -322,9 +347,16 @@ impl ThumbWorker {
         ready
     }
 
-    /// Clear tracking for a specific `AssetId` (e.g. after LRU eviction so re-entry reloads it).
+    /// Clear tracking for a specific `AssetId` (e.g. after LRU eviction or shader bake completion)
+    /// and invalidate any queued or in-flight stale job for that asset.
     pub fn forget_asset(&mut self, generation: u64, id: AssetId) {
-        self.in_flight_or_queued.remove(&(generation, id));
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue
+                .retain(|j| !(j.generation == generation && j.asset_id == id));
+            let epoch = st.asset_epochs.entry(id).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+        }
         let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         fail.remove(&(generation, id));
     }
@@ -348,6 +380,7 @@ impl Drop for ThumbWorker {
             self.shared.1.notify_all();
         }
         self.ready_space.notify_all();
+        self.limiter.notify_all();
         let mut exited = false;
         if let Ok(mut remaining) = self.done.0.lock() {
             let mut wait_left = WORKER_DROP_GRACE;
@@ -413,7 +446,7 @@ fn worker_loop(
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
     loop {
-        let job = {
+        let (job, start_epoch) = {
             let (lock, cv) = &*shared;
             let Ok(mut st) = lock.lock() else {
                 return;
@@ -438,22 +471,38 @@ fn worker_loop(
             let Some(job) = picked else {
                 continue;
             };
+            let epoch = st.asset_epochs.get(&job.asset_id).copied().unwrap_or(0);
             st.in_flight.insert((job.generation, job.asset_id));
-            job
+            (job, epoch)
         };
 
-        let outcome = execute_job(&job, &host, &cache_root, &mut shard_cache, &limiter);
-        if let Ok(mut st) = shared.0.lock() {
-            st.in_flight.remove(&(job.generation, job.asset_id));
+        let outcome = execute_job(&job, &host, &cache_root, &mut shard_cache, &limiter, Some(&shared));
+        // Update backoff/failure state BEFORE releasing `in_flight` so `schedule()` never sees a
+        // window where an expired retry_at is dispatched before `attempts` is incremented.
+        match &outcome {
+            JobOutcome::TransientFailure => {
+                if !is_stale_or_shutdown(&shared, job.generation) {
+                    record_failure(&failures, job.generation, job.asset_id);
+                }
+            }
+            JobOutcome::Ready(_) => {
+                let mut fail = failures.lock().unwrap_or_else(|e| e.into_inner());
+                fail.remove(&(job.generation, job.asset_id));
+            }
         }
+        let invalidated = if let Ok(mut st) = shared.0.lock() {
+            st.in_flight.remove(&(job.generation, job.asset_id));
+            st.shutdown
+                || st.generation != job.generation
+                || st.asset_epochs.get(&job.asset_id).copied().unwrap_or(0) != start_epoch
+        } else {
+            true
+        };
 
         match outcome {
-            JobOutcome::TransientFailure => {
-                record_failure(&failures, job.generation, job.asset_id);
-                continue;
-            }
+            JobOutcome::TransientFailure => continue,
             JobOutcome::Ready(frame) => {
-                if is_stale_or_shutdown(&shared, job.generation) {
+                if invalidated {
                     continue;
                 }
                 if !try_send_until_room_or_stale(&shared, &ready_space, &tx, frame)
@@ -508,6 +557,7 @@ fn execute_job(
     cache_root: &Path,
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
     limiter: &HostLimiter,
+    shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
 ) -> JobOutcome {
     let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
 
@@ -585,13 +635,27 @@ fn execute_job(
             }
         }
         if job.allow_network && has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
-            let _permit = limiter.acquire(url);
+            let Some(_permit) = limiter.acquire(url, shared, job.generation) else {
+                return JobOutcome::TransientFailure;
+            };
             if download_thumb_via_host(host, url, &thumb_dir, &thumb_file) {
                 if let Some(p_str) = thumb_file.to_str()
                     && let Some(frame) = decode_path_to_ready(job, p_str, host)
                 {
                     return JobOutcome::Ready(frame);
                 }
+                // Un-decodable HTTP 200 payload (e.g. HTML error/CAPTCHA/truncated file):
+                // delete the corrupt .bin and return TransientFailure so backoff kicks in
+                // instead of permanently caching a fake procedural tile.
+                if let Err(e) = fs::remove_file(&thumb_file)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "rastra: failed to remove undecodable thumbnail {}: {e}",
+                        thumb_file.display()
+                    );
+                }
+                return JobOutcome::TransientFailure;
             } else {
                 // Remote fetch failed transiently: retry with backoff instead of caching a fake tile.
                 return JobOutcome::TransientFailure;
@@ -636,7 +700,11 @@ fn download_thumb_via_host(
     thumb_dir: &Path,
     dest: &Path,
 ) -> bool {
-    if !url.starts_with("https://") {
+    if !is_catalog_asset_url(url) && !is_byok_asset_url(url) {
+        eprintln!(
+            "rastra: thumbnail URL host rejected ({})",
+            redact_url_for_log(url)
+        );
         return false;
     }
     if let Err(e) = fs::create_dir_all(thumb_dir) {
@@ -676,7 +744,10 @@ fn download_thumb_via_host(
         }
         Ok(_) => false,
         Err(e) => {
-            eprintln!("rastra: thumbnail fetch failed ({url}): {e}");
+            eprintln!(
+                "rastra: thumbnail fetch failed ({}): {e}",
+                redact_url_for_log(url)
+            );
             false
         }
     };
@@ -732,11 +803,16 @@ fn prune_thumb_dir_throttled(dir: &Path, max_bytes: u64) {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let last = LAST_PRUNE_SECS.load(Ordering::Relaxed);
+    let last = LAST_PRUNE_SECS.load(Ordering::Acquire);
     if now.saturating_sub(last) < 30 {
         return;
     }
-    LAST_PRUNE_SECS.store(now, Ordering::Relaxed);
+    if LAST_PRUNE_SECS
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
     prune_thumb_dir(dir, max_bytes);
 }
 
@@ -748,6 +824,9 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
             return;
         }
     };
+    let fresh_cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(30))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let mut total = 0u64;
     for entry in entries {
@@ -758,8 +837,15 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
                 continue;
             }
         };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
         let path = entry.path();
-        if !path.is_file() {
+        // Never prune active `.part` temp files (handled solely by `sweep_stale_thumb_parts`).
+        if path.extension().is_some_and(|e| e == "part") {
             continue;
         }
         match entry.metadata() {
@@ -767,7 +853,9 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
                 let len = meta.len();
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 total = total.saturating_add(len);
-                files.push((modified, len, path));
+                if modified < fresh_cutoff {
+                    files.push((modified, len, path));
+                }
             }
             Err(e) => {
                 eprintln!("rastra: failed to stat thumbnail {}: {e}", path.display());
@@ -871,7 +959,7 @@ mod tests {
         root: &Path,
         shard_cache: &mut HashMap<String, Arc<V2Details>>,
     ) -> Option<ReadyThumb> {
-        match execute_job(job, host, root, shard_cache, &HostLimiter::default()) {
+        match execute_job(job, host, root, shard_cache, &HostLimiter::default(), None) {
             JobOutcome::Ready(frame) => Some(frame),
             JobOutcome::TransientFailure => None,
         }
@@ -975,7 +1063,7 @@ mod tests {
         let thumb_dir = root.join("thumbs");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&thumb_dir).expect("mkdir thumbs");
-        let url = "https://example.com/thumb.jpg";
+        let url = "https://images-assets.nasa.gov/image/test/thumb.jpg";
         let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
         fs::write(&thumb_file, b"CORRUPT_PARTIAL_BYTES").expect("write corrupt");
 
@@ -1137,5 +1225,88 @@ mod tests {
         assert_eq!(host.thumb_fetches.load(Ordering::SeqCst), 1);
         assert_eq!(frame.rgba[0], 210);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undecodable_http_200_thumb_is_deleted_and_returns_transient_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_thumb_undecodable_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let url = "https://images-assets.nasa.gov/image/bad200/thumb.jpg";
+        let thumb_file = root
+            .join("thumbs")
+            .join(format!("{:016x}.bin", asset_id_from_key(url)));
+        let host = MockThumbHost {
+            decode_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            fail_first_decode: false,
+            download_payload: b"<html>captcha</html>".to_vec(),
+        };
+        let job = ThumbJob {
+            asset_id: 55,
+            generation: 1,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: Some(url.to_string()),
+            v2_detail: None,
+            fallback_variant: 0,
+            allow_network: true,
+        };
+        let mut shard_cache = HashMap::new();
+        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &HostLimiter::default(), None);
+        assert!(
+            matches!(outcome, JobOutcome::TransientFailure),
+            "undecodable HTTP 200 must return TransientFailure, not a fake synth tile"
+        );
+        assert!(!thumb_file.exists(), "undecodable .bin must be deleted");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disallowed_thumb_host_is_rejected_before_network() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_thumb_ssrf_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let host = MockThumbHost {
+            decode_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            fail_first_decode: false,
+            download_payload: b"VALID_THUMB_BYTES".to_vec(),
+        };
+        let job = ThumbJob {
+            asset_id: 56,
+            generation: 1,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: Some("https://internal.corp.example/secret?token=abc".to_string()),
+            v2_detail: None,
+            fallback_variant: 0,
+            allow_network: true,
+        };
+        let mut shard_cache = HashMap::new();
+        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &HostLimiter::default(), None);
+        assert!(matches!(outcome, JobOutcome::TransientFailure));
+        assert_eq!(host.download_calls.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exponential_backoff_advances_attempts_across_retries() {
+        let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
+        record_failure(&failures, 1, 77);
+        let (t1, a1) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        assert_eq!(a1, 1);
+        record_failure(&failures, 1, 77);
+        let (t2, a2) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        assert_eq!(a2, 2);
+        assert!(t2 > t1 + Duration::from_secs(5), "second backoff should jump from 5s to 15s");
+        record_failure(&failures, 1, 77);
+        let (t3, a3) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        assert_eq!(a3, 3);
+        assert!(t3 > t2 + Duration::from_secs(30), "third backoff should jump from 15s to 60s");
     }
 }

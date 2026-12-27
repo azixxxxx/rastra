@@ -428,7 +428,9 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
     col = col + K_C2 * (inner_rim * 0.88 + rs_pow_safe(corona, 2.35) * 0.58) * inten;
 
     // Subtle earthshine / crescent rim inside the dark eclipse disc
-    let crescent = rs_sstep(0.15, 0.95, dot(normalize(p + vec2<f32>(1e-5, 0.0)), vec2<f32>(K_P1.z, K_P1.w)))
+    let pv = p + vec2<f32>(1e-5, 0.0);
+    let pdir = pv / max(length(pv), 1e-6);
+    let crescent = rs_sstep(0.15, 0.95, dot(pdir, vec2<f32>(K_P1.z, K_P1.w)))
         * rs_sstep(radius * 0.72, radius, r);
     let disc_col = K_C0 * 0.48 + K_C1 * crescent * K_P1.y;
     col = mix(col, disc_col, clamp(disc * 0.97, 0.0, 1.0));

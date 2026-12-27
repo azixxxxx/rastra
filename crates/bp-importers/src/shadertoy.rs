@@ -15,9 +15,7 @@
 
 use crate::errors::{ImportError, Result};
 use crate::glsl;
-use crate::isf::{
-    CANONICAL_ENTRY_POINTS_WGSL, CANONICAL_FRAME_WGSL, CANONICAL_PARAMS_WGSL,
-};
+use crate::isf::{CANONICAL_ENTRY_POINTS_WGSL, CANONICAL_FRAME_WGSL, CANONICAL_PARAMS_WGSL};
 use crate::validate;
 
 /// Shadertoy built-in uniform names and their WGSL replacements.
@@ -80,77 +78,7 @@ pub fn replace_shadertoy_builtins_pub(body: &str) -> String {
 /// P1.6 fix: `void main` must NOT match `void mainImage`.
 /// Returns (start_of_function, open_brace_pos, close_brace_pos).
 fn find_function(source: &str, name: &str) -> Option<(usize, usize, usize)> {
-    let mut search_from = 0;
-
-    while let Some(pos) = source[search_from..].find(name) {
-        let abs_pos = search_from + pos;
-        let after_name = abs_pos + name.len();
-
-        let boundary_ok = after_name >= source.len()
-            || !source[after_name..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        let before_ok = abs_pos == 0
-            || !source[..abs_pos]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        if !boundary_ok || !before_ok {
-            search_from = abs_pos + 1;
-            continue;
-        }
-
-        let brace_start = source[abs_pos..].find('{')? + abs_pos;
-        let line_start = source[..abs_pos].rfind('\n').map_or(0, |p| p + 1);
-        let func_start = line_start;
-
-        let mut depth = 0usize;
-        let mut i = brace_start;
-        let bytes = source.as_bytes();
-        while i < bytes.len() {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((func_start, brace_start, i));
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        return None;
-    }
-    None
+    glsl::find_function_definition(source, name)
 }
 
 /// Extract top-level code outside the mainImage function (helper functions, constants).
@@ -213,10 +141,22 @@ fn extract_main_image_body(source: &str) -> Result<String> {
 /// Check for unsupported Shadertoy constructs in the source.
 fn check_unsupported(source: &str) -> Result<()> {
     let unsupported = [
-        ("iChannel0", "texture channel iChannel0 requires sampler infrastructure"),
-        ("iChannel1", "texture channel iChannel1 requires sampler infrastructure"),
-        ("iChannel2", "texture channel iChannel2 requires sampler infrastructure"),
-        ("iChannel3", "texture channel iChannel3 requires sampler infrastructure"),
+        (
+            "iChannel0",
+            "texture channel iChannel0 requires sampler infrastructure",
+        ),
+        (
+            "iChannel1",
+            "texture channel iChannel1 requires sampler infrastructure",
+        ),
+        (
+            "iChannel2",
+            "texture channel iChannel2 requires sampler infrastructure",
+        ),
+        (
+            "iChannel3",
+            "texture channel iChannel3 requires sampler infrastructure",
+        ),
         ("texture2D(", "texture2D() requires sampler infrastructure"),
         ("texture(", "texture() requires sampler infrastructure"),
         ("mainVR(", "mainVR() is not supported"),
@@ -298,7 +238,9 @@ pub fn convert_shadertoy_to_wgsl(source: &str) -> Result<String> {
     wgsl.push_str("fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n");
     wgsl.push_str("    var frag_color: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n");
     // P2.8: Y-flip — Shadertoy fragCoord uses bottom-left origin, WGSL uses top-left
-    wgsl.push_str("    let frag_coord: vec2<f32> = vec2<f32>(pos.x, frame.resolution.y - pos.y);\n");
+    wgsl.push_str(
+        "    let frag_coord: vec2<f32> = vec2<f32>(pos.x, frame.resolution.y - pos.y);\n",
+    );
     wgsl.push_str(&indent(&wgsl_body, "    "));
     wgsl.push_str("\n    return frag_color;\n}\n");
 
@@ -374,8 +316,23 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     #[test]
     fn find_function_word_boundary() {
         let src = "void mainImage(out vec4 c, in vec2 p) { }";
-        assert!(find_function(src, "main").is_none(), "main must not match mainImage");
+        assert!(
+            find_function(src, "main").is_none(),
+            "main must not match mainImage"
+        );
         assert!(find_function(src, "mainImage").is_some());
+    }
+
+    #[test]
+    fn find_function_ignores_comments_and_strings() {
+        let src = r#"// main effect helper
+float helper(float x) { return x; }
+/* mainImage { fake } */
+void mainImage(out vec4 c, in vec2 p) { c = vec4(helper(1.0), 0.0, 0.0, 1.0); }
+"#;
+        let (_, open, close) = find_function(src, "mainImage").expect("real mainImage");
+        assert!(src[open..close].contains("helper(1.0)"));
+        assert!(find_function(src, "main").is_none());
     }
 
     // P1.6 regression: helper functions outside mainImage are preserved
@@ -438,7 +395,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         // P0.1: canonical ABI checks
         assert!(wgsl.contains("struct Frame"), "Frame struct");
         assert!(wgsl.contains("dpr: f32"), "canonical dpr field");
-        assert!(wgsl.contains("pointer: vec2<f32>"), "canonical pointer field");
+        assert!(
+            wgsl.contains("pointer: vec2<f32>"),
+            "canonical pointer field"
+        );
         assert!(wgsl.contains("seed: f32"), "canonical seed field");
         assert!(wgsl.contains("struct Params"), "Params struct");
         assert!(wgsl.contains("fn shader_vs"), "vertex entry point");
@@ -446,7 +406,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         assert!(wgsl.contains("frame.time"), "iTime mapped");
         assert!(wgsl.contains("frame.resolution"), "iResolution mapped");
         // P2.8: Y-flip
-        assert!(wgsl.contains("frame.resolution.y - pos.y"), "Y-flip present");
+        assert!(
+            wgsl.contains("frame.resolution.y - pos.y"),
+            "Y-flip present"
+        );
     }
 
     #[test]
@@ -462,6 +425,19 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         assert!(result.is_ok(), "conversion failed: {:?}", result.err());
         let wgsl = result.unwrap();
         assert!(wgsl.contains("hash"), "helper preserved in WGSL output");
+    }
+
+    #[test]
+    fn shadertoy_rejects_unary_chain_bomb_without_stack_overflow() {
+        let src = format!(
+            "void mainImage(out vec4 c, in vec2 p) {{ if ({}{}true) {{ c = vec4(1.0); }} }}",
+            "!".repeat(20_000),
+            ""
+        );
+        assert!(matches!(
+            convert_shadertoy_to_wgsl(&src),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
     }
 
     #[test]
@@ -507,7 +483,8 @@ void mainImage(out vec4 O, in vec2 U) {
         void mainImage(out vec4 c, in vec2 u) { c = vec4(1.0); }"#;
         assert!(convert_shadertoy_to_wgsl(bad_comment).is_err());
 
-        let bad_nesting = r#"void mainImage(out vec4 c, in vec2 u) { float x = (1.0]; c = vec4(x); }"#;
+        let bad_nesting =
+            r#"void mainImage(out vec4 c, in vec2 u) { float x = (1.0]; c = vec4(x); }"#;
         assert!(convert_shadertoy_to_wgsl(bad_nesting).is_err());
     }
 }

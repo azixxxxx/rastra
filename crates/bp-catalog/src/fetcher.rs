@@ -86,7 +86,7 @@ impl FetchRequest {
 }
 
 /// Fetch response body (already bounded by the host transport).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FetchResponse {
     /// HTTP status code.
     pub status: u16,
@@ -94,6 +94,16 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     /// Final URL after redirects (empty when unknown).
     pub final_url: String,
+}
+
+impl std::fmt::Debug for FetchResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .field("final_url", &crate::url::redact_url_for_log(&self.final_url))
+            .finish()
+    }
 }
 
 /// Minimal synchronous HTTP transport trait. Zero TLS crates in Rust: `bp-host` implements this
@@ -336,5 +346,19 @@ mod tests {
         assert!(!dbg.contains("lowercase_secret_67890"), "leaked lowercase key in Debug: {dbg}");
         assert!(dbg.contains("<redacted>"));
         assert!(dbg.contains("application/json"));
+    }
+
+    #[test]
+    fn fetch_response_debug_redacts_final_url_and_summarizes_body() {
+        let resp = FetchResponse {
+            status: 200,
+            body: vec![1u8, 2, 3, 4],
+            final_url: "https://pixabay.com/api/?key=SECRET_VALUE_123&q=space".into(),
+        };
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("SECRET_VALUE_123"), "leaked key in Debug: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("body_len: 4"), "{dbg}");
+        assert!(!dbg.contains("[1, 2, 3"), "body must not be dumped: {dbg}");
     }
 }

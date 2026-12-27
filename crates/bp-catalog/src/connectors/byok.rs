@@ -5,7 +5,7 @@ use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, HttpFetcher};
 use crate::json::{self, Value};
 use crate::license::Origin;
-use crate::url::{encode_query, is_allowed_host, is_byok_asset_url};
+use crate::url::{encode_query, is_allowed_host, is_pixabay_asset_url};
 
 /// License label for Pixabay BYOK results.
 pub const PIXABAY_LICENSE: &str = "Pixabay Content License";
@@ -62,6 +62,18 @@ pub fn pixabay_url(key: &str, query: &str, page: u16, per_page: u16) -> Result<S
     ))
 }
 
+/// Scale `(width, height)` proportionally so the longest edge does not exceed `max_edge`.
+fn scale_to_max_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest == 0 || longest <= max_edge {
+        return (width, height);
+    }
+    let scale = |v: u32| -> u32 {
+        ((u64::from(v) * u64::from(max_edge)) / u64::from(longest)).min(u64::from(u32::MAX)) as u32
+    };
+    (scale(width), scale(height))
+}
+
 /// Parse a Pixabay API response into BYOK items.
 pub fn parse_pixabay(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
     let root = json::parse(body)?;
@@ -72,20 +84,33 @@ pub fn parse_pixabay(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
     let mut out = Vec::new();
     for hit in hits {
         let Some(id) = hit.get("id").and_then(Value::as_u64) else { continue };
-        let width = hit.get("imageWidth").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-        let height = hit.get("imageHeight").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let orig_width = hit.get("imageWidth").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let orig_height = hit.get("imageHeight").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        // Select the asset variant BEFORE validating/recording dimensions: `imageURL` is the
+        // original master, while `fullHDURL` and `largeImageURL` are capped at 1920px / 1280px.
+        let (master_url, width, height) = if let Some(url) =
+            hit.str_field("imageURL").filter(|u| is_pixabay_asset_url(u))
+        {
+            (url, orig_width, orig_height)
+        } else if let Some(url) =
+            hit.str_field("fullHDURL").filter(|u| is_pixabay_asset_url(u))
+        {
+            let (w, h) = scale_to_max_edge(orig_width, orig_height, 1920);
+            (url, w, h)
+        } else if let Some(url) =
+            hit.str_field("largeImageURL").filter(|u| is_pixabay_asset_url(u))
+        {
+            let (w, h) = scale_to_max_edge(orig_width, orig_height, 1280);
+            (url, w, h)
+        } else {
+            continue;
+        };
         if width < crate::index::MIN_WIDTH || height < crate::index::MIN_HEIGHT {
             continue;
         }
-        let master = hit
-            .str_field("imageURL")
-            .filter(|u| is_byok_asset_url(u))
-            .or_else(|| hit.str_field("fullHDURL").filter(|u| is_byok_asset_url(u)))
-            .or_else(|| hit.str_field("largeImageURL").filter(|u| is_byok_asset_url(u)));
-        let Some(master_url) = master else { continue };
         let thumb = hit
             .str_field("previewURL")
-            .filter(|u| is_byok_asset_url(u))
+            .filter(|u| is_pixabay_asset_url(u))
             .unwrap_or(master_url);
         let tags = hit.str_field("tags").unwrap_or("Pixabay photo");
         let page_url = hit.str_field("pageURL").unwrap_or("");
@@ -115,9 +140,25 @@ pub fn pixabay_search(
     page: u16,
 ) -> Result<Vec<ByokItem>, CatalogError> {
     let url = pixabay_url(key, query, page, 20)?;
-    let resp = fetcher.fetch(&FetchRequest::get(&url, 2 * 1024 * 1024))?;
+    const MAX_PIXABAY_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+    let resp = fetcher
+        .fetch(&FetchRequest::get(&url, MAX_PIXABAY_RESPONSE_BYTES))
+        .map_err(|err| {
+            let safe = crate::connectors::alphacoders::sanitize_error_text(&err.to_string(), key);
+            CatalogError::Fetch(if safe.is_empty() {
+                "pixabay: transport failed".into()
+            } else {
+                format!("pixabay: {safe}")
+            })
+        })?;
     if resp.status != 200 {
         return Err(CatalogError::Fetch(format!("pixabay: HTTP {}", resp.status)));
+    }
+    if resp.body.len() as u64 > MAX_PIXABAY_RESPONSE_BYTES {
+        return Err(CatalogError::SizeCap {
+            cap: MAX_PIXABAY_RESPONSE_BYTES,
+            got: resp.body.len() as u64,
+        });
     }
     parse_pixabay(&resp.body)
 }
@@ -191,5 +232,71 @@ mod tests {
         assert!(url.contains("q=swiss%20alps"));
         assert!(url.contains("min_width=3840"));
         assert!(!url.contains("safesecret"));
+    }
+
+    #[test]
+    fn pixabay_accepts_documented_get_urls_and_rejects_downscaled_fallbacks() {
+        // Official documented live shape: masters served from https://pixabay.com/get/...
+        let body = br#"{"total":3,"hits":[
+            {"id":100,"pageURL":"https://pixabay.com/photos/x-100/","tags":"alps, mist",
+             "previewURL":"https://cdn.pixabay.com/photo/2020/01/01/x_150.jpg",
+             "imageURL":"https://pixabay.com/get/ed6a9364a9fd0a76647.jpg",
+             "fullHDURL":"https://pixabay.com/get/ed6a9369fd0a76647_1920.jpg",
+             "largeImageURL":"https://pixabay.com/get/ed6a99fd0a76647_1280.jpg",
+             "imageWidth":3840,"imageHeight":2160},
+            {"id":101,"pageURL":"https://pixabay.com/photos/y-101/","tags":"only large",
+             "previewURL":"https://cdn.pixabay.com/photo/2020/01/01/y_150.jpg",
+             "largeImageURL":"https://pixabay.com/get/onlylarge_1280.jpg",
+             "imageWidth":3840,"imageHeight":2160},
+            {"id":102,"pageURL":"https://pixabay.com/photos/z-102/","tags":"only fullhd",
+             "previewURL":"https://cdn.pixabay.com/photo/2020/01/01/z_150.jpg",
+             "fullHDURL":"https://pixabay.com/get/onlyfullhd_1920.jpg",
+             "imageWidth":3840,"imageHeight":2160}
+        ]}"#;
+        let items = parse_pixabay(body).unwrap();
+        assert_eq!(items.len(), 1, "1280px/1920px fallbacks must not be advertised as 4K");
+        assert_eq!(items[0].id, "pixabay-100");
+        assert_eq!(items[0].master_url, "https://pixabay.com/get/ed6a9364a9fd0a76647.jpg");
+        assert_eq!(items[0].thumb_url, "https://cdn.pixabay.com/photo/2020/01/01/x_150.jpg");
+        assert_eq!(items[0].width, 3840);
+        assert_eq!(items[0].height, 2160);
+    }
+
+    #[test]
+    fn pixabay_scales_fallback_dimensions_to_variant_max_edge() {
+        assert_eq!(scale_to_max_edge(3840, 2160, 1280), (1280, 720));
+        assert_eq!(scale_to_max_edge(3840, 2160, 1920), (1920, 1080));
+        assert_eq!(scale_to_max_edge(1080, 1920, 1280), (720, 1280));
+        assert_eq!(scale_to_max_edge(800, 600, 1280), (800, 600));
+        assert_eq!(scale_to_max_edge(0, 0, 1280), (0, 0));
+    }
+
+    #[test]
+    fn pixabay_search_redacts_key_and_enforces_body_cap() {
+        struct LeakyFetcher;
+        impl HttpFetcher for LeakyFetcher {
+            fn fetch(&mut self, req: &FetchRequest) -> Result<crate::fetcher::FetchResponse, CatalogError> {
+                Err(CatalogError::Fetch(format!(
+                    "TLS failed for {} with key={}",
+                    req.url, "12345678-abcdef"
+                )))
+            }
+        }
+        let err = pixabay_search(&mut LeakyFetcher, "12345678-abcdef", "alps", 1).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("12345678-abcdef"), "leaked key in error: {msg}");
+
+        struct BigFetcher;
+        impl HttpFetcher for BigFetcher {
+            fn fetch(&mut self, _req: &FetchRequest) -> Result<crate::fetcher::FetchResponse, CatalogError> {
+                Ok(crate::fetcher::FetchResponse {
+                    status: 200,
+                    body: vec![b' '; 2 * 1024 * 1024 + 1],
+                    final_url: String::new(),
+                })
+            }
+        }
+        let err = pixabay_search(&mut BigFetcher, "12345678-abcdef", "alps", 1).unwrap_err();
+        assert!(matches!(err, CatalogError::SizeCap { .. }));
     }
 }

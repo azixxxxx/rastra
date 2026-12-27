@@ -153,7 +153,7 @@ pub fn parse_https(url: &str) -> Option<(String, String)> {
 
 fn path_has_traversal(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") {
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
         return true;
     }
     for seg in path.split('/') {
@@ -194,7 +194,23 @@ pub fn is_api_url(url: &str) -> bool {
 
 /// True for a BYOK or opt-in community asset URL.
 pub fn is_byok_asset_url(url: &str) -> bool {
-    is_allowed_host(url, &BYOK_HOSTS) || is_alphacoders_asset_url(url)
+    is_allowed_host(url, &BYOK_HOSTS) || is_alphacoders_asset_url(url) || is_pixabay_asset_url(url)
+}
+
+/// True for a verified Pixabay asset URL: `cdn.pixabay.com` previews plus `pixabay.com/get/...`
+/// master/large assets (the documented live URLs returned by the Pixabay API).
+pub fn is_pixabay_asset_url(url: &str) -> bool {
+    let Some((host, tail)) = parse_https(url) else {
+        return false;
+    };
+    if host == "cdn.pixabay.com" {
+        return true;
+    }
+    if host == "pixabay.com" {
+        let path = tail.split(['?', '#']).next().unwrap_or("");
+        return path.starts_with("/get/") && path.len() > "/get/".len();
+    }
+    false
 }
 
 /// True for an `https://` URL on a verified Alpha Coders image/media CDN host
@@ -295,7 +311,7 @@ pub fn redact_url_for_log(url: &str) -> String {
         None => (query, None),
     };
     let sensitive = |name: &str| -> bool {
-        let lower = name.to_ascii_lowercase();
+        let lower = percent_decode(name).to_ascii_lowercase();
         matches!(
             lower.as_str(),
             "key" | "apikey" | "api_key" | "token" | "access_token" | "sig" | "signature"
@@ -324,6 +340,27 @@ pub fn redact_url_for_log(url: &str) -> String {
         out.push_str(f);
     }
     out
+}
+
+/// Percent-decode `%XX` escapes for query-parameter name matching (best effort).
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved kept).
@@ -372,6 +409,9 @@ mod tests {
             "https://evil.com/%2e%2E/",
             "https://evil.com/.%2e/",
             "https://evil.com/a/%2e.",
+            "https://evil.com/a/..%2f..%2fetc/passwd",
+            "https://evil.com/a/..%5c..%5cetc",
+            "https://evil.com/a/%2F..%2Fb",
         ] {
             assert!(parse_https(bad).is_none(), "expected reject: {bad}");
         }
@@ -390,6 +430,13 @@ mod tests {
         assert!(!is_catalog_asset_url("https://images.pexels.com/photos/1.jpeg"));
         assert!(!is_catalog_asset_url("https://images.unsplash.com/photo-1.jpg"));
         assert!(is_byok_asset_url("https://cdn.pixabay.com/photo/2020/01/01/x.jpg"));
+        assert!(is_pixabay_asset_url("https://cdn.pixabay.com/photo/2020/01/01/x.jpg"));
+        assert!(is_pixabay_asset_url("https://pixabay.com/get/ed6a99fd0a76647_1280.jpg"));
+        assert!(is_byok_asset_url("https://pixabay.com/get/ed6a99fd0a76647_1280.jpg"));
+        assert!(!is_pixabay_asset_url("https://pixabay.com/photos/x-42/"));
+        assert!(!is_pixabay_asset_url("https://pixabay.com/get/"));
+        assert!(!is_pixabay_asset_url("https://pixabay.com.evil.com/get/x.jpg"));
+        assert!(!is_pixabay_asset_url("http://pixabay.com/get/x.jpg"));
         assert!(is_api_url("https://api.artic.edu/api/v1/artworks/search"));
         assert!(is_api_url("https://collectionapi.metmuseum.org/public/collection/v1/objects/1"));
         assert!(is_alphacoders_asset_url("https://images8.alphacoders.com/123/123456.jpg"));
@@ -442,6 +489,12 @@ mod tests {
         assert!(!redacted.contains("pix_secret_123"), "{redacted}");
         assert!(!redacted.contains("tok456"), "{redacted}");
         assert!(redacted.contains("q=space"), "{redacted}");
+        let encoded = redact_url_for_log(
+            "https://pixabay.com/api/?%6bey=SECRET_PERCENT&%61uth=SECRET_AUTH&q=ok",
+        );
+        assert!(!encoded.contains("SECRET_PERCENT"), "{encoded}");
+        assert!(!encoded.contains("SECRET_AUTH"), "{encoded}");
+        assert!(encoded.contains("q=ok"), "{encoded}");
         assert_eq!(
             redact_url_for_log("https://images-assets.nasa.gov/image/x/x~orig.jpg"),
             "https://images-assets.nasa.gov/image/x/x~orig.jpg"

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use bp_catalog::cache::{CachePut, unix_now};
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
+use bp_catalog::license::is_license_allowed;
 use bp_catalog::url::{is_allowed_host, is_byok_asset_url, is_catalog_asset_url};
 use bp_catalog::{CacheConfig, DiskCache, Entry, IMAGE_MAX_BYTES, verify_file};
 use bp_core::config::ScaleMode;
@@ -114,6 +115,7 @@ pub struct ApplyWorker {
     latest_gen: Arc<AtomicU64>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    tx: Sender<ApplyOutcome>,
     rx: Receiver<ApplyOutcome>,
     handle: Option<JoinHandle<()>>,
 }
@@ -134,11 +136,12 @@ impl ApplyWorker {
         let gen_bg = Arc::clone(&latest_gen);
         let shared_bg = Arc::clone(&shared);
         let done_bg = Arc::clone(&done);
+        let tx_bg = tx.clone();
         let handle = match thread::Builder::new()
             .name("rastra-apply-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(gen_bg, shared_bg, tx);
+                worker_loop(gen_bg, shared_bg, tx_bg);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -154,6 +157,7 @@ impl ApplyWorker {
             latest_gen,
             shared,
             done,
+            tx,
             rx,
             handle,
         }
@@ -163,6 +167,21 @@ impl ApplyWorker {
     pub fn submit(&self, mut job: ApplyJob) -> u64 {
         let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         job.generation = generation;
+        let worker_dead = self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d);
+        if worker_dead {
+            let outcome = ApplyOutcome {
+                generation,
+                asset_id: job.asset_id,
+                ok: false,
+                status: "APPLY ERR: WORKER UNAVAILABLE".to_string(),
+                applied_target: None,
+                pinned_catalog_id: job.prev_pinned_catalog_id,
+            };
+            if let Err(e) = self.tx.send(outcome) {
+                eprintln!("rastra: apply outcome channel closed: {e}");
+            }
+            return generation;
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             st.pending = Some(job);
             self.shared.1.notify_all();
@@ -261,8 +280,10 @@ fn worker_loop(
         }
 
         let outcome = execute_apply_job(&job, &latest_gen, &host, &mut shard_cache);
-        if latest_gen.load(Ordering::SeqCst) == job.generation {
-            let _ = tx.send(outcome);
+        if latest_gen.load(Ordering::SeqCst) == job.generation
+            && let Err(e) = tx.send(outcome)
+        {
+            eprintln!("rastra: apply outcome channel closed: {e}");
         }
     }
 }
@@ -308,6 +329,41 @@ fn sanitize_id(id: &str) -> String {
         .collect()
 }
 
+/// Atomically publish `obj_path` at `resolved_path` via unique temp hardlink/copy + rename so
+/// concurrent callers can never open an existing hardlinked inode with `O_TRUNC`.
+fn publish_resolved_atomically(obj_path: &Path, resolved_path: &Path) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = resolved_path
+        .parent()
+        .ok_or_else(|| "invalid resolved path".to_string())?;
+    let name = resolved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let link_res = fs::hard_link(obj_path, &tmp);
+    if link_res.is_err()
+        && let Err(e) = fs::copy(obj_path, &tmp)
+    {
+        if let Err(rm_err) = fs::remove_file(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to clean temp resolved copy: {rm_err}");
+        }
+        return Err(format!("cache link/copy failed: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, resolved_path) {
+        if let Err(rm_err) = fs::remove_file(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to remove temp resolved file: {rm_err}");
+        }
+        return Err(format!("cache resolved rename failed: {e}"));
+    }
+    Ok(())
+}
+
 /// Resolve a catalog `Entry` into a verified local file path with `P2-11` cached-file SHA-256
 /// re-verification. Pin transitions are committed transactionally by
 /// [`commit_catalog_pin_transition`] only AFTER apply succeeds.
@@ -316,6 +372,16 @@ pub(crate) fn resolve_verified_catalog_entry(
     host: &dyn WallpaperHost,
     env: &AppEnv,
 ) -> Result<String, String> {
+    // D05-P1-05: enforce host allowlist, license whitelist, and digest format BEFORE any network I/O.
+    if !is_catalog_asset_url(&entry.master_url) {
+        return Err("catalog master URL host rejected".to_string());
+    }
+    if !is_license_allowed(&entry.license) {
+        return Err(format!("catalog license rejected: {}", entry.license));
+    }
+    let expected = decode_sha256_hex(&entry.sha256)
+        .ok_or_else(|| "invalid catalog entry sha256".to_string())?;
+
     let cache_root = PathBuf::from(env.catalog_cache_dir());
     let mut cache = DiskCache::open(CacheConfig::default_at(&cache_root))
         .map_err(|e| format!("cache open failed: {e}"))?;
@@ -324,6 +390,15 @@ pub(crate) fn resolve_verified_catalog_entry(
         .cap_for_kind(&entry.kind)
         .map_err(|e| format!("invalid catalog kind: {e}"))?;
     let now = unix_now();
+
+    let resolved_dir = cache_root.join("resolved");
+    let default_ext = if entry.kind == "video" { "mp4" } else { "jpg" };
+    let sha_tag = &entry.sha256[..16];
+    let resolved_path = resolved_dir.join(format!(
+        "{}-{sha_tag}.{}",
+        sanitize_id(&entry.id),
+        media_ext_for_url(&entry.master_url, default_ext)
+    ));
 
     // P2-11: verify cached file digest before reusing it; redownload if missing or corrupted.
     let cached_verified = cache.path_for(&entry.id).and_then(|existing| {
@@ -342,6 +417,11 @@ pub(crate) fn resolve_verified_catalog_entry(
             {
                 eprintln!("rastra: failed to remove corrupt cached file: {e}");
             }
+            if let Err(e) = fs::remove_file(&resolved_path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("rastra: failed to remove stale resolved file: {e}");
+            }
             None
         }
     });
@@ -352,9 +432,10 @@ pub(crate) fn resolve_verified_catalog_entry(
         if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
             return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
         }
-        let expected = decode_sha256_hex(&entry.sha256)
-            .ok_or_else(|| "invalid catalog entry sha256".to_string())?;
-        let dest = cache_root.join("objects").join(&entry.sha256);
+        let objects_dir = cache_root.join("objects");
+        fs::create_dir_all(&objects_dir)
+            .map_err(|e| format!("cache objects dir failed: {e}"))?;
+        let dest = objects_dir.join(&entry.sha256);
         let dest_str = dest.to_string_lossy().into_owned();
         let dl = host
             .http_download_ex(&entry.master_url, &dest_str, cap, 120_000, Some(&expected), &[])
@@ -363,43 +444,41 @@ pub(crate) fn resolve_verified_catalog_entry(
             return Err(format!("download HTTP {}", dl.http_status));
         }
         let mut fetcher = HostHttpFetcher::new(host);
-        let outcome = cache
-            .put(&mut fetcher, &CachePut::from_entry(entry), now)
-            .map_err(|e| format!("cache index commit failed: {e}"))?;
-        verify_file(&outcome.path, &entry.sha256, cap)
-            .map_err(|e| format!("post-download digest check failed: {e}"))?;
+        let outcome = match cache.put(&mut fetcher, &CachePut::from_entry(entry), now) {
+            Ok(o) => o,
+            Err(e) => {
+                if let Err(rm_err) = fs::remove_file(&dest)
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("rastra: failed to remove unindexed download: {rm_err}");
+                }
+                return Err(format!("cache index commit failed: {e}"));
+            }
+        };
         outcome.path
     };
 
-    let resolved_dir = cache_root.join("resolved");
     fs::create_dir_all(&resolved_dir).map_err(|e| format!("cache resolved dir failed: {e}"))?;
-    let default_ext = if entry.kind == "video" { "mp4" } else { "jpg" };
-    let resolved_path = resolved_dir.join(format!(
-        "{}.{}",
-        sanitize_id(&entry.id),
-        media_ext_for_url(&entry.master_url, default_ext)
-    ));
-    if !resolved_path.is_file() && fs::hard_link(&obj_path, &resolved_path).is_err() {
-        fs::copy(&obj_path, &resolved_path)
-            .map_err(|e| format!("cache link/copy failed: {e}"))?;
+    let need_publish = !resolved_path.is_file()
+        || verify_file(&resolved_path, &entry.sha256, cap).is_err();
+    if need_publish {
+        publish_resolved_atomically(&obj_path, &resolved_path)?;
     }
     Ok(resolved_path.to_string_lossy().into_owned())
 }
 
-/// Transactionally commit catalog pin state after a wallpaper apply succeeds:
-/// pin the newly applied catalog entry (if any) and only then unpin the replaced entry.
+/// Transactionally commit catalog pin state in a single atomic `index.json` save after apply
+/// succeeds: pin `new_pinned_id` (if any) and unpin every other catalog entry (eliminates
+/// cross-restart and overlapping-apply pin leaks).
 fn commit_catalog_pin_transition(
-    prev_pinned_id: Option<&str>,
+    _prev_pinned_id: Option<&str>,
     new_pinned_id: Option<&str>,
     env: &AppEnv,
 ) {
-    if prev_pinned_id.is_none() && new_pinned_id.is_none() {
-        return;
-    }
-    if prev_pinned_id == new_pinned_id {
-        return;
-    }
     let cache_root = PathBuf::from(env.catalog_cache_dir());
+    if new_pinned_id.is_none() && !cache_root.join("index.json").is_file() {
+        return;
+    }
     let mut cache = match DiskCache::open(CacheConfig::default_at(&cache_root)) {
         Ok(c) => c,
         Err(e) => {
@@ -407,16 +486,8 @@ fn commit_catalog_pin_transition(
             return;
         }
     };
-    if let Some(new_id) = new_pinned_id
-        && let Err(e) = cache.set_pinned(new_id, true)
-    {
-        eprintln!("rastra: failed to pin active catalog item {new_id}: {e}");
-    }
-    if let Some(prev) = prev_pinned_id
-        && Some(prev) != new_pinned_id
-        && let Err(e) = cache.set_pinned(prev, false)
-    {
-        eprintln!("rastra: failed to unpin previous catalog item {prev}: {e}");
+    if let Err(e) = cache.replace_pins(new_pinned_id) {
+        eprintln!("rastra: failed to commit catalog pin transition ({new_pinned_id:?}): {e}");
     }
 }
 
@@ -472,11 +543,18 @@ pub(crate) fn download_wallhaven_master(
         return Err(format!("Wallhaven download HTTP {}", res.http_status));
     }
     if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
+        let _ = fs::remove_file(&dest);
         return Err("Wallhaven download integrity incomplete".to_string());
     }
     // Verify file on disk matches the streaming SHA-256 computed by the native transport.
-    verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES)
-        .map_err(|e| format!("Wallhaven downloaded file verification failed: {e}"))?;
+    if let Err(e) = verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES) {
+        if let Err(rm_err) = fs::remove_file(&dest)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to remove unverified Wallhaven master: {rm_err}");
+        }
+        return Err(format!("Wallhaven downloaded file verification failed: {e}"));
+    }
     Ok(dest_str)
 }
 
@@ -510,10 +588,19 @@ pub(crate) fn download_extra_source_master(
         return Err(format!("Extra source download HTTP {}", res.http_status));
     }
     if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
+        let _ = fs::remove_file(&dest);
         return Err("Extra source download integrity incomplete".to_string());
     }
-    verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES)
-        .map_err(|e| format!("Extra source downloaded file verification failed: {e}"))?;
+    if let Err(e) = verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES) {
+        if let Err(rm_err) = fs::remove_file(&dest)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to remove unverified extra-source master: {rm_err}");
+        }
+        return Err(format!(
+            "Extra source downloaded file verification failed: {e}"
+        ));
+    }
     Ok(dest_str)
 }
 
@@ -640,8 +727,28 @@ fn execute_apply_job(
         &job.env,
     ) {
         Ok(req) => {
+            if is_stale(latest_gen, job.generation) {
+                return ApplyOutcome {
+                    generation: job.generation,
+                    asset_id: job.asset_id,
+                    ok: false,
+                    status: "CANCELLED".to_string(),
+                    applied_target: None,
+                    pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
+                };
+            }
             let exe = host.current_exe_path();
             let resp = ipc_send_with_autospawn(&job.socket_path, &exe, &req, host);
+            if is_stale(latest_gen, job.generation) {
+                return ApplyOutcome {
+                    generation: job.generation,
+                    asset_id: job.asset_id,
+                    ok: false,
+                    status: "CANCELLED".to_string(),
+                    applied_target: None,
+                    pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
+                };
+            }
             if resp.ok {
                 commit_catalog_pin_transition(
                     job.prev_pinned_catalog_id.as_deref(),
@@ -979,6 +1086,49 @@ mod tests {
         assert_eq!(local_ok.pinned_catalog_id, None);
         assert!(!is_pinned("item-b"), "item-b must be unpinned after local apply succeeds");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disallowed_catalog_host_is_rejected_before_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-apply-ssrf-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let bad_entry = Entry {
+            id: "evil-1".into(),
+            title: "Evil".into(),
+            source: "Evil".into(),
+            collection: "Test".into(),
+            kind: "image".into(),
+            master_url: "https://evil.example/payload.jpg".into(),
+            thumb_480_url: "https://evil.example/thumb.jpg".into(),
+            lqip_b64: String::new(),
+            sha256: "a".repeat(64),
+            dhash64: "0123456789abcdef".into(),
+            width: 3840,
+            height: 2160,
+            luma: 0.4,
+            license: "US-PD".into(),
+            attribution: "Test".into(),
+            default_fx: "none".into(),
+        };
+        let mock_host = bp_host::MockHost::default();
+        let err = resolve_verified_catalog_entry(&bad_entry, &mock_host, &env)
+            .expect_err("disallowed host must fail before download");
+        assert!(
+            err.contains("host rejected"),
+            "expected host rejection before network, got: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

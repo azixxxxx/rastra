@@ -96,11 +96,7 @@ pub fn license_allowed_for_origin(license: &str, origin: Origin) -> bool {
             )
             | (
                 Origin::OptInWallhaven,
-                Some(
-                    LicenseClass::WallhavenUnverified
-                        | LicenseClass::KonachanUnverified
-                        | LicenseClass::BuiltinWhitelist
-                )
+                Some(LicenseClass::WallhavenUnverified | LicenseClass::BuiltinWhitelist)
             )
             | (
                 Origin::OptInKonachan,
@@ -160,7 +156,7 @@ mod tests {
         assert!(license_allowed_for_origin("Alpha Coders Personal BYOK", Origin::ByokAlphaCoders));
         assert!(!license_allowed_for_origin("Alpha Coders Personal BYOK", Origin::OptInKonachan));
         assert!(license_allowed_for_origin("Konachan Unverified", Origin::OptInKonachan));
-        assert!(license_allowed_for_origin("Konachan Unverified", Origin::OptInWallhaven));
+        assert!(!license_allowed_for_origin("Konachan Unverified", Origin::OptInWallhaven));
         assert!(!license_allowed_for_origin("CC-BY-SA-4.0", Origin::ByokPixabay));
         assert!(!license_allowed_for_origin("CC-BY-SA-4.0", Origin::ByokAlphaCoders));
     }

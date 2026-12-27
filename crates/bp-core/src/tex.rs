@@ -2,8 +2,8 @@
 //! direct `BC1`/`BC2`/`BC3` compressed GPU pass-through (`ADR-0006`).
 
 use crate::binary::{
-    ParseError, parse_err, push_i32_le, push_nul_str, push_u32_le, read_i32_le, read_nul_str,
-    read_u32_le,
+    MAX_TEX_FILE_BYTES, ParseError, parse_err, push_i32_le, push_nul_str, push_u32_le, read_i32_le,
+    read_nul_str, read_u32_le,
 };
 
 /// Maximum mipmap count accepted in a `.tex` image.
@@ -161,9 +161,7 @@ fn tex_validate_raster_dims(w: u32, h: u32, offset: u64) -> Result<(), ParseErro
 fn tex_account_bytes(total: &mut u64, n: u64, offset: u64) -> Result<(), ParseError> {
     if n > TEX_MAX_TOTAL_DECOMPRESSED - *total {
         return Err(parse_err(
-            format!(
-                "total decompressed tex bytes exceed limit {TEX_MAX_TOTAL_DECOMPRESSED}"
-            ),
+            format!("total decompressed tex bytes exceed limit {TEX_MAX_TOTAL_DECOMPRESSED}"),
             offset,
         ));
     }
@@ -326,10 +324,7 @@ fn preflight_tex_mipmaps(
             }
             if meta.is_lz4 && meta.expected_len > TEX_MAX_DECOMPRESSED {
                 return Err(parse_err(
-                    format!(
-                        "decompressed size {} exceeds limit",
-                        meta.expected_len
-                    ),
+                    format!("decompressed size {} exceeds limit", meta.expected_len),
                     meta.payload_pos,
                 ));
             }
@@ -340,9 +335,7 @@ fn preflight_tex_mipmaps(
             };
             tex_account_bytes(&mut total, accounted, meta.payload_pos)?;
             let total_len = data.len() as u64;
-            if meta.payload_pos > total_len
-                || meta.payload_len > total_len - meta.payload_pos
-            {
+            if meta.payload_pos > total_len || meta.payload_len > total_len - meta.payload_pos {
                 return Err(parse_err("truncated mipmap payload", meta.payload_pos));
             }
             *pos = meta.payload_pos + meta.payload_len;
@@ -351,7 +344,7 @@ fn preflight_tex_mipmaps(
     Ok(total)
 }
 
-fn copy_tex_payload(data: &[u8], meta: TexMipMeta) -> Result<Vec<u8>, ParseError> {
+fn tex_payload_slice(data: &[u8], meta: TexMipMeta) -> Result<&[u8], ParseError> {
     let total_len = data.len() as u64;
     if meta.payload_pos > total_len || meta.payload_len > total_len - meta.payload_pos {
         return Err(parse_err("truncated mipmap payload", meta.payload_pos));
@@ -363,19 +356,17 @@ fn copy_tex_payload(data: &[u8], meta: TexMipMeta) -> Result<Vec<u8>, ParseError
     let end = start
         .checked_add(len)
         .ok_or_else(|| parse_err("mipmap payload span overflow", meta.payload_pos))?;
-    let bytes = data
-        .get(start..end)
-        .ok_or_else(|| parse_err("truncated mipmap payload", meta.payload_pos))?;
-    Ok(bytes.to_vec())
+    data.get(start..end)
+        .ok_or_else(|| parse_err("truncated mipmap payload", meta.payload_pos))
 }
 
 fn maybe_decompress_lz4(
-    raw: Vec<u8>,
+    raw: &[u8],
     is_lz4: bool,
     expected_len: u64,
 ) -> Result<Vec<u8>, ParseError> {
     if !is_lz4 {
-        return Ok(raw);
+        return Ok(raw.to_vec());
     }
     if expected_len > TEX_MAX_DECOMPRESSED {
         return Err(parse_err(
@@ -383,9 +374,9 @@ fn maybe_decompress_lz4(
             0,
         ));
     }
-    let expected = usize::try_from(expected_len)
-        .map_err(|_| parse_err("decompressed size overflow", 0))?;
-    let decoded = lz4_flex::block::decompress(&raw, expected)
+    let expected =
+        usize::try_from(expected_len).map_err(|_| parse_err("decompressed size overflow", 0))?;
+    let decoded = lz4_flex::block::decompress(raw, expected)
         .map_err(|e| parse_err(format!("LZ4 decompress failed: {e}"), 0))?;
     if decoded.len() as u64 != expected_len {
         return Err(parse_err(
@@ -401,20 +392,19 @@ fn maybe_decompress_lz4(
 
 /// Parse a Wallpaper Engine `.tex` binary buffer (`TEXV0005` / `TEXI0001` / `TEXB0001..0004`).
 pub fn parse_tex(data: &[u8]) -> Result<TexFile, ParseError> {
+    parse_tex_with_budget(data, MAX_TEX_FILE_BYTES as usize)
+}
+
+/// Parse `.tex` while enforcing a caller-supplied cumulative decoded-byte budget.
+pub fn parse_tex_with_budget(data: &[u8], max_total_bytes: usize) -> Result<TexFile, ParseError> {
     let mut pos = 0u64;
     let magic1 = read_nul_str(data, &mut pos, 16)?;
     if magic1 != "TEXV0005" {
-        return Err(parse_err(
-            format!("unsupported tex magic1: {magic1}"),
-            0,
-        ));
+        return Err(parse_err(format!("unsupported tex magic1: {magic1}"), 0));
     }
     let magic2 = read_nul_str(data, &mut pos, 16)?;
     if magic2 != "TEXI0001" {
-        return Err(parse_err(
-            format!("unsupported tex magic2: {magic2}"),
-            pos,
-        ));
+        return Err(parse_err(format!("unsupported tex magic2: {magic2}"), pos));
     }
 
     let fmt_i = read_i32_le(data, pos)?;
@@ -491,13 +481,14 @@ pub fn parse_tex(data: &[u8]) -> Result<TexFile, ParseError> {
 
     let mipmaps_pos = pos;
     let mut preflight_pos = pos;
-    let _total_bytes = preflight_tex_mipmaps(
-        data,
-        &mut preflight_pos,
-        version,
-        image_format,
-        img_count,
-    )?;
+    let total_bytes =
+        preflight_tex_mipmaps(data, &mut preflight_pos, version, image_format, img_count)?;
+    if total_bytes > max_total_bytes as u64 {
+        return Err(parse_err(
+            format!("total decompressed tex bytes exceed caller budget {max_total_bytes}"),
+            mipmaps_pos,
+        ));
+    }
     pos = mipmaps_pos;
 
     let mut images: Vec<TexImage> = Vec::with_capacity(img_count);
@@ -518,7 +509,7 @@ pub fn parse_tex(data: &[u8]) -> Result<TexFile, ParseError> {
         let mut mipmaps: Vec<TexMipmap> = Vec::with_capacity(mip_count);
         for _ in 0..mip_count {
             let meta = read_tex_mip_meta(data, &mut pos, version)?;
-            let raw = copy_tex_payload(data, meta)?;
+            let raw = tex_payload_slice(data, meta)?;
             pos = meta.payload_pos + meta.payload_len;
             let bytes = maybe_decompress_lz4(raw, meta.is_lz4, meta.expected_len)?;
             mipmaps.push(TexMipmap {
@@ -553,9 +544,7 @@ fn rgb565_to_rgb8(c: u16) -> (u8, u8, u8) {
 fn build_bc1_palette(c0: u16, c1: u16, allow_transparent: bool) -> [u8; 16] {
     let (r0, g0, b0) = rgb565_to_rgb8(c0);
     let (r1, g1, b1) = rgb565_to_rgb8(c1);
-    let mut p: [u8; 16] = [
-        r0, g0, b0, 255, r1, g1, b1, 255, 0, 0, 0, 255, 0, 0, 0, 255,
-    ];
+    let mut p: [u8; 16] = [r0, g0, b0, 255, r1, g1, b1, 255, 0, 0, 0, 255, 0, 0, 0, 255];
     if c0 > c1 || !allow_transparent {
         p[8] = ((2 * r0 as u32 + r1 as u32) / 3) as u8;
         p[9] = ((2 * g0 as u32 + g1 as u32) / 3) as u8;
@@ -634,12 +623,7 @@ fn decode_dxt_blocks(src: &[u8], w: u32, h: u32, format: TexFormat) -> Result<Ve
                 .ok_or_else(|| parse_err("DXT block out of bounds", 0))?;
             let c0 = u16::from_le_bytes([color_src[0], color_src[1]]);
             let c1 = u16::from_le_bytes([color_src[2], color_src[3]]);
-            let bits = u32::from_le_bytes([
-                color_src[4],
-                color_src[5],
-                color_src[6],
-                color_src[7],
-            ]);
+            let bits = u32::from_le_bytes([color_src[4], color_src[5], color_src[6], color_src[7]]);
             let pal = build_bc1_palette(c0, c1, format == TexFormat::Dxt1);
 
             let mut alpha_pal: [u8; 8] = [255; 8];
@@ -718,12 +702,7 @@ fn bc_format_for(format: TexFormat) -> Option<BcFormat> {
     }
 }
 
-fn validate_bc_blocks(
-    bc: BcFormat,
-    w: u32,
-    h: u32,
-    blocks: &[u8],
-) -> Result<u64, ParseError> {
+fn validate_bc_blocks(bc: BcFormat, w: u32, h: u32, blocks: &[u8]) -> Result<u64, ParseError> {
     tex_validate_raster_dims(w, h, 0)?;
     let wu = w as u64;
     let hu = h as u64;
@@ -755,7 +734,8 @@ pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
         .and_then(|img| img.mipmaps.first())
         .ok_or_else(|| parse_err("tex file has no mipmaps", 0))?;
     if tex.image_format == FIF_UNKNOWN
-        && let Some(bc) = bc_format_for(tex.header.format) {
+        && let Some(bc) = bc_format_for(tex.header.format)
+    {
             let need = validate_bc_blocks(bc, mip.width, mip.height, &mip.bytes)?;
             return Ok(DecodedTex::CompressedBc {
                 format: bc,
@@ -967,6 +947,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_tex_with_budget_rejects_before_allocation() {
+        let raw = solid_rgba_bytes(8, 8);
+        let bin = build_tex_v2(TexFormat::Rgba8888, 8, 8, &raw, true);
+        assert!(parse_tex_with_budget(&bin, raw.len() - 1).is_err());
+        assert!(parse_tex_with_budget(&bin, raw.len()).is_ok());
+        assert!(parse_tex(&bin).is_ok());
+    }
+
+    #[test]
     fn tex_dxt1_and_dxt5_decode_solid_block() {
         let dxt1: Vec<u8> = vec![0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0];
         let bin1 = build_tex_v2(TexFormat::Dxt1, 4, 4, &dxt1, false);
@@ -984,9 +973,7 @@ mod tests {
             other => panic!("expected Rgba from DXT1, got {other:?}"),
         }
 
-        let dxt5: Vec<u8> = vec![
-            128, 0, 0, 0, 0, 0, 0, 0, 0x1F, 0x00, 0x00, 0x00, 0, 0, 0, 0,
-        ];
+        let dxt5: Vec<u8> = vec![128, 0, 0, 0, 0, 0, 0, 0, 0x1F, 0x00, 0x00, 0x00, 0, 0, 0, 0];
         let bin5 = build_tex_v2(TexFormat::Dxt5, 4, 4, &dxt5, false);
         let t5 = decode_tex_primary(&parse_tex(&bin5).expect("parse")).expect("decode");
         match t5 {

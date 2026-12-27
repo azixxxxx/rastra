@@ -8,7 +8,9 @@
 //! can never escape the bucket directory. Non-manifest buckets do not persist raw keys
 //! (search queries and tag proofs stay private).
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::CatalogError;
@@ -127,6 +129,8 @@ pub struct BoundedBucket {
     items: Vec<BucketItem>,
     dirty: bool,
     pending: usize,
+    /// Key hashes removed/evicted locally since the last metadata save (merge tombstones).
+    removed: HashSet<String>,
 }
 
 impl BoundedBucket {
@@ -136,68 +140,41 @@ impl BoundedBucket {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'-') {
             return Err(CatalogError::Invalid(format!("invalid bucket name '{name}'")));
         }
-        let dir = cache_root.join("buckets").join(name);
-        fs::create_dir_all(dir.join("files"))?;
-        let meta_path = dir.join("meta.json");
-        let mut recovered = false;
-        let mut items = if meta_path.exists() {
-            let meta = fs::metadata(&meta_path)?;
-            let parsed = if meta.len() > 4 * 1024 * 1024 {
-                Err(CatalogError::Invalid("bucket metadata exceeds 4 MiB cap".into()))
-            } else {
-                fs::read(&meta_path)
-                    .map_err(CatalogError::from)
-                    .and_then(|bytes| parse_bucket_meta(&bytes, name))
+        let buckets_root = cache_root.join("buckets");
+        fs::create_dir_all(&buckets_root)?;
+        let dir = buckets_root.join(name);
+        fs::create_dir_all(&dir)?;
+        super::ensure_safe_dir(&dir)?;
+        super::ensure_safe_dir(&dir.join("files"))?;
+        let lock_path = dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            let raw = read_bucket_items(&dir, name)?;
+            let before = raw.len();
+            let items = prune_missing_items(&dir, raw);
+            let dirty = items.len() != before;
+            let mut bucket = Self {
+                name: name.to_string(),
+                dir: dir.clone(),
+                max_bytes: spec.max_bytes,
+                max_items: spec.max_items,
+                max_item_bytes: spec.max_item_bytes,
+                default_ttl: spec.default_ttl,
+                autosave: spec.autosave,
+                store_keys: spec.store_keys,
+                items,
+                dirty,
+                pending: 0,
+                removed: HashSet::new(),
             };
-            match parsed {
-                Ok(items) => items,
-                Err(e) => {
-                    // Quarantine corrupt metadata and reinitialize an empty index (self-healing).
-                    let backup = dir.join(format!("meta.json.corrupt.{}", crate::cache::unix_now()));
-                    eprintln!(
-                        "rastra: bucket {name} metadata corrupt ({e}); quarantining to {}",
-                        backup.display()
-                    );
-                    if let Err(re) = fs::rename(&meta_path, &backup) {
-                        eprintln!("rastra: failed to quarantine corrupt bucket metadata: {re}");
-                        let _ = fs::remove_file(&meta_path);
-                    }
-                    recovered = true;
-                    Vec::new()
-                }
+            if bucket.evict_lru(None) {
+                bucket.dirty = true;
             }
-        } else {
-            Vec::new()
-        };
-        let files = dir.join("files");
-        let before = items.len();
-        items.retain(|i| {
-            fs::metadata(files.join(&i.key_hash))
-                .map(|m| m.is_file() && m.len() == i.bytes)
-                .unwrap_or(false)
-        });
-        let pruned = before != items.len();
-        let mut bucket = Self {
-            name: name.to_string(),
-            dir,
-            max_bytes: spec.max_bytes,
-            max_items: spec.max_items,
-            max_item_bytes: spec.max_item_bytes,
-            default_ttl: spec.default_ttl,
-            autosave: spec.autosave,
-            store_keys: spec.store_keys,
-            items,
-            dirty: recovered || pruned,
-            pending: 0,
-        };
-        let evicted = bucket.evict_lru(None);
-        if evicted {
-            bucket.dirty = true;
-        }
-        if bucket.dirty {
-            bucket.save()?;
-        }
-        Ok(bucket)
+            if bucket.dirty {
+                bucket.save_locked()?;
+            }
+            Ok(bucket)
+        })
     }
 
     /// Bucket directory.
@@ -253,40 +230,59 @@ impl BoundedBucket {
     pub fn get(&mut self, key: &str, now: u64) -> Result<Option<Vec<u8>>, CatalogError> {
         validate_key(key)?;
         let key_hash = sha256_hex(key.as_bytes());
-        let Some(idx) = self.find_index(&key_hash) else { return Ok(None) };
-        if self.items[idx].expires_at.is_some_and(|e| e <= now) {
-            self.remove_at(idx)?;
-            self.maybe_save()?;
-            return Ok(None);
-        }
-        let path = self.file_path(&key_hash);
-        let meta_len = fs::metadata(&path).map_err(|e| CatalogError::Io(format!("stat {}: {e}", path.display())))?.len();
-        if meta_len > self.max_item_bytes {
-            self.remove_at(idx)?;
-            self.maybe_save()?;
-            return Ok(None);
-        }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let lock_path = self.dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&self.dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            let base = self.sync_base()?;
+            self.items = base;
+            let Some(idx) = self.find_index(&key_hash) else { return Ok(None) };
+            if self.items[idx].expires_at.is_some_and(|e| e <= now) {
                 self.remove_at(idx)?;
                 self.maybe_save()?;
                 return Ok(None);
             }
-            Err(e) => return Err(CatalogError::Io(format!("read {}: {e}", path.display()))),
-        };
-        let expected = self.items[idx].sha256.clone();
-        if sha256_hex(&bytes) != expected {
-            self.remove_at(idx)?;
-            self.maybe_save()?;
-            return Ok(None);
-        }
-        if self.items[idx].atime != now {
-            // Defer metadata writes for read-only atime bumps (flushed on Drop / next mutation).
-            self.items[idx].atime = now;
-            self.dirty = true;
-        }
-        Ok(Some(bytes))
+            let path = self.file_path(&key_hash);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => Some(m),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(CatalogError::Io(format!("stat {}: {e}", path.display())));
+                }
+            };
+            let Some(meta) = meta else {
+                // Self-heal a missing or non-regular file instead of failing with Io(NotFound).
+                self.remove_at(idx)?;
+                self.maybe_save()?;
+                return Ok(None);
+            };
+            if meta.len() > self.max_item_bytes {
+                self.remove_at(idx)?;
+                self.maybe_save()?;
+                return Ok(None);
+            }
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.remove_at(idx)?;
+                    self.maybe_save()?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(CatalogError::Io(format!("read {}: {e}", path.display()))),
+            };
+            let expected = self.items[idx].sha256.clone();
+            if sha256_hex(&bytes) != expected {
+                self.remove_at(idx)?;
+                self.maybe_save()?;
+                return Ok(None);
+            }
+            if self.items[idx].atime != now {
+                // Defer metadata writes for read-only atime bumps (flushed on Drop / next mutation).
+                self.items[idx].atime = now;
+                self.dirty = true;
+            }
+            Ok(Some(bytes))
+        })
     }
 
     /// Store bytes under `key` with optional separate `origin`.
@@ -303,11 +299,11 @@ impl BoundedBucket {
         let key_hash = sha256_hex(key.as_bytes());
         let sha256 = sha256_hex(data);
         let files = self.dir.join("files");
+        super::ensure_safe_dir(&files)?;
         let dest = files.join(&key_hash);
         let tmp = files.join(format!("{key_hash}.{}.part", crate::fetcher::unique_temp_tag()));
         let write_result = (|| -> Result<(), CatalogError> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
             Ok(())
@@ -316,100 +312,125 @@ impl BoundedBucket {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
-        }
-        let stored_at = self
-            .find_index(&key_hash)
-            .map(|i| self.items[i].stored_at)
-            .unwrap_or(now);
-        let expires_at = self.default_ttl.map(|ttl| now.saturating_add(ttl));
-        let protect_hash = key_hash.clone();
-        self.items.retain(|i| i.key_hash != key_hash);
-        self.items.push(BucketItem {
-            key: self.store_keys.then(|| key.to_string()),
-            key_hash,
-            sha256,
-            bytes: data.len() as u64,
-            stored_at,
-            expires_at,
-            atime: now,
-            origin: origin.map(str::to_string),
-        });
-        self.evict_lru(Some(&protect_hash));
-        self.dirty = true;
-        self.pending += 1;
-        if !self.autosave && self.pending >= THUMBNAIL_BATCH_THRESHOLD {
-            self.flush()?;
-        } else {
-            self.maybe_save()?;
-        }
-        Ok(())
+        let lock_path = self.dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&self.dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            let base = self.sync_base()?;
+            self.items = base;
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
+            }
+            let stored_at = self
+                .find_index(&key_hash)
+                .map(|i| self.items[i].stored_at)
+                .unwrap_or(now);
+            let expires_at = self.default_ttl.map(|ttl| now.saturating_add(ttl));
+            let protect_hash = key_hash.clone();
+            self.removed.remove(&key_hash);
+            self.items.retain(|i| i.key_hash != key_hash);
+            self.items.push(BucketItem {
+                key: self.store_keys.then(|| key.to_string()),
+                key_hash,
+                sha256,
+                bytes: data.len() as u64,
+                stored_at,
+                expires_at,
+                atime: now,
+                origin: origin.map(str::to_string),
+            });
+            self.evict_lru(Some(&protect_hash));
+            self.dirty = true;
+            self.pending += 1;
+            if !self.autosave && self.pending >= THUMBNAIL_BATCH_THRESHOLD {
+                self.save_locked()?;
+            } else {
+                self.maybe_save()?;
+            }
+            Ok(())
+        })
     }
 
     /// Remove one key (missing keys are a no-op).
     pub fn remove(&mut self, key: &str) -> Result<(), CatalogError> {
         validate_key(key)?;
         let key_hash = sha256_hex(key.as_bytes());
-        if let Some(idx) = self.find_index(&key_hash) {
-            self.remove_at(idx)?;
-            self.maybe_save()?;
-        }
-        Ok(())
+        let lock_path = self.dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&self.dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            let base = self.sync_base()?;
+            self.items = base;
+            if let Some(idx) = self.find_index(&key_hash) {
+                self.remove_at(idx)?;
+                self.maybe_save()?;
+            }
+            Ok(())
+        })
     }
 
     /// Persist metadata immediately (flush for batched buckets).
     pub fn flush(&mut self) -> Result<(), CatalogError> {
-        self.pending = 0;
-        if self.dirty {
-            self.save()?;
-        }
-        Ok(())
+        let lock_path = self.dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&self.dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            self.pending = 0;
+            if self.dirty {
+                self.save_locked()?;
+            }
+            Ok(())
+        })
     }
 
     /// Remove expired items and orphan files, then enforce byte/item caps.
     pub fn gc(&mut self, now: u64) -> Result<BucketGc, CatalogError> {
-        let before_items = self.items.len();
-        let mut freed_bytes = 0u64;
-        let mut idx = 0;
-        while idx < self.items.len() {
-            if self.items[idx].expires_at.is_some_and(|e| e <= now) {
-                freed_bytes = freed_bytes.saturating_add(self.items[idx].bytes);
-                self.remove_at(idx)?;
-            } else {
-                idx += 1;
+        let lock_path = self.dir.join(".bucket.lock");
+        let lock_key = super::lock_key(&self.dir);
+        super::with_path_lock(&lock_path, &lock_key, || {
+            let base = self.sync_base()?;
+            self.items = base;
+            let before_items = self.items.len();
+            let mut freed_bytes = 0u64;
+            let mut idx = 0;
+            while idx < self.items.len() {
+                if self.items[idx].expires_at.is_some_and(|e| e <= now) {
+                    freed_bytes = freed_bytes.saturating_add(self.items[idx].bytes);
+                    self.remove_at(idx)?;
+                } else {
+                    idx += 1;
+                }
             }
-        }
-        let files = self.dir.join("files");
-        let referenced: Vec<String> = self.items.iter().map(|i| i.key_hash.clone()).collect();
-        let mut removed_files = 0usize;
-        let stale_before = crate::cache::unix_now().saturating_sub(600);
-        if files.is_dir() {
+            let files = self.dir.join("files");
+            super::ensure_safe_dir(&files)?;
+            let referenced: HashSet<String> = self.items.iter().map(|i| i.key_hash.clone()).collect();
+            let mut removed_files = 0usize;
+            let stale_before = crate::cache::unix_now().saturating_sub(600);
             for entry in fs::read_dir(&files)? {
-                let path = entry?.path();
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                // Never follow symlinks/reparse points inside managed cache directories.
+                if !file_type.is_file() {
+                    continue;
+                }
+                let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                if !path.is_file() {
-                    continue;
-                }
                 let is_part = name.ends_with(".part");
-                let is_orphan = !referenced.iter().any(|r| r == name);
-                if !is_part && !is_orphan {
-                    continue;
-                }
                 if is_part {
                     // Never delete an in-flight `.part` written by a concurrent worker.
-                    let modified = fs::metadata(&path)
-                        .and_then(|m| m.modified())
+                    let modified = entry
+                        .metadata()
                         .ok()
+                        .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     if modified > stale_before {
                         continue;
                     }
+                } else if !is_hex_lower(name, 64) || referenced.contains(name) {
+                    // Only ever delete content-addressed orphans (`[0-9a-f]{64}`).
+                    continue;
                 }
-                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 match fs::remove_file(&path) {
                     Ok(()) => {
                         removed_files += 1;
@@ -419,24 +440,35 @@ impl BoundedBucket {
                     Err(e) => return Err(CatalogError::Io(format!("gc {}: {e}", path.display()))),
                 }
             }
-        }
-        let before_evict_bytes = self.total_bytes();
-        self.evict_lru(None);
-        freed_bytes = freed_bytes.saturating_add(before_evict_bytes.saturating_sub(self.total_bytes()));
-        self.dirty = true;
-        self.save()?;
-        let total_bytes = self.total_bytes();
-        Ok(BucketGc {
-            removed_items: before_items.saturating_sub(self.items.len()),
-            removed_files,
-            freed_bytes,
-            total_bytes,
+            let before_evict_bytes = self.total_bytes();
+            self.evict_lru(None);
+            freed_bytes = freed_bytes.saturating_add(before_evict_bytes.saturating_sub(self.total_bytes()));
+            self.dirty = true;
+            self.save_locked()?;
+            let total_bytes = self.total_bytes();
+            Ok(BucketGc {
+                removed_items: before_items.saturating_sub(self.items.len()),
+                removed_files,
+                freed_bytes,
+                total_bytes,
+            })
         })
+    }
+
+    /// Latest on-disk items merged with any unsaved local state (for batched buckets).
+    fn sync_base(&self) -> Result<Vec<BucketItem>, CatalogError> {
+        let disk = prune_missing_items(&self.dir, read_bucket_items(&self.dir, &self.name)?);
+        if self.autosave {
+            Ok(disk)
+        } else {
+            Ok(merge_items(disk, &self.items, &self.removed))
+        }
     }
 
     fn remove_at(&mut self, idx: usize) -> Result<(), CatalogError> {
         let item = self.items.remove(idx);
         let path = self.file_path(&item.key_hash);
+        self.removed.insert(item.key_hash.clone());
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -450,87 +482,56 @@ impl BoundedBucket {
     }
 
     fn evict_lru(&mut self, protect_key: Option<&str>) -> bool {
-        let mut changed = false;
-        loop {
-            let over_bytes = self.total_bytes() > self.max_bytes;
-            let over_items = self.items.len() > self.max_items;
-            if !over_bytes && !over_items {
-                break;
-            }
-            let candidate = self
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| {
-                    if protect_key == Some(i.key_hash.as_str()) {
-                        return false;
-                    }
-                    // Pin v2 manifest/index entries so lazily cached details shards never evict them.
-                    if self.store_keys {
-                        if let Some(k) = i.key.as_deref() {
-                            if k.starts_with("v2/manifest") || k.starts_with("v2/index-") {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                })
-                .min_by(|(_, a), (_, b)| a.atime.cmp(&b.atime).then_with(|| a.key_hash.cmp(&b.key_hash)))
-                .map(|(i, _)| i);
-            let Some(idx) = candidate else { break };
-            // `remove_at` removes the metadata entry before attempting unlink; never remove twice.
-            if let Err(e) = self.remove_at(idx) {
-                eprintln!("rastra: bucket eviction unlink failed (metadata dropped): {e}");
-            }
-            changed = true;
+        let before_len = self.items.len();
+        let before_bytes = self.total_bytes();
+        evict_lru_vec(
+            &self.dir,
+            &mut self.items,
+            self.max_bytes,
+            self.max_items,
+            self.store_keys,
+            protect_key,
+            &mut self.removed,
+        );
+        let changed = before_len != self.items.len() || before_bytes != self.total_bytes();
+        if changed {
+            self.dirty = true;
         }
         changed
     }
 
     fn maybe_save(&mut self) -> Result<(), CatalogError> {
         if self.autosave && self.dirty {
-            self.save()?;
+            self.save_locked()?;
         }
         Ok(())
     }
 
-    fn save(&mut self) -> Result<(), CatalogError> {
-        let mut out = String::new();
-        out.push_str("{\"schema\":");
-        json::write_json_string(BUCKET_SCHEMA, &mut out);
-        out.push_str(",\"items\":[");
-        for (i, item) in self.items.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            if let Some(k) = &item.key {
-                out.push_str("\"key\":");
-                json::write_json_string(k, &mut out);
-                out.push(',');
-            }
-            out.push_str("\"key_hash\":");
-            json::write_json_string(&item.key_hash, &mut out);
-            out.push_str(",\"sha256\":");
-            json::write_json_string(&item.sha256, &mut out);
-            out.push_str(&format!(",\"bytes\":{},\"stored_at\":{}", item.bytes, item.stored_at));
-            match item.expires_at {
-                Some(e) => out.push_str(&format!(",\"expires_at\":{e}")),
-                None => out.push_str(",\"expires_at\":null"),
-            }
-            out.push_str(&format!(",\"atime\":{}", item.atime));
-            if let Some(o) = &item.origin {
-                out.push_str(",\"origin\":");
-                json::write_json_string(o, &mut out);
-            }
-            out.push('}');
+    /// Save metadata under the already-held bucket lock: reload disk state, merge local
+    /// mutations/tombstones, and commit via a unique `create_new` temp file + rename.
+    fn save_locked(&mut self) -> Result<(), CatalogError> {
+        let disk = prune_missing_items(&self.dir, read_bucket_items(&self.dir, &self.name)?);
+        let mut merged = merge_items(disk, &self.items, &self.removed);
+        evict_lru_vec(
+            &self.dir,
+            &mut merged,
+            self.max_bytes,
+            self.max_items,
+            self.store_keys,
+            None,
+            &mut self.removed,
+        );
+        let out = serialize_bucket_meta(&merged);
+        if out.len() > 4 * 1024 * 1024 {
+            return Err(CatalogError::SizeCap {
+                cap: 4 * 1024 * 1024,
+                got: out.len() as u64,
+            });
         }
-        out.push_str("]}\n");
         let meta = self.dir.join("meta.json");
         let tmp = self.dir.join(format!("meta.json.{}.tmp", crate::fetcher::unique_temp_tag()));
         let write_res = (|| -> Result<(), CatalogError> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(out.as_bytes())?;
             f.sync_all()?;
             Ok(())
@@ -543,7 +544,10 @@ impl BoundedBucket {
             let _ = fs::remove_file(&tmp);
             return Err(CatalogError::Io(format!("commit {}: {e}", meta.display())));
         }
+        self.items = merged;
+        self.removed.clear();
         self.dirty = false;
+        self.pending = 0;
         Ok(())
     }
 }
@@ -551,11 +555,169 @@ impl BoundedBucket {
 impl Drop for BoundedBucket {
     fn drop(&mut self) {
         if self.dirty {
-            if let Err(e) = self.save() {
+            // Flush under the bucket lock with reload-merge so a stale snapshot never overwrites
+            // newer metadata written by another process.
+            if let Err(e) = self.flush() {
                 eprintln!("rastra: failed to flush bucket {} metadata on drop: {e}", self.name);
             }
         }
     }
+}
+
+fn read_bucket_items(dir: &Path, name: &str) -> Result<Vec<BucketItem>, CatalogError> {
+    let meta_path = dir.join("meta.json");
+    let parsed = match fs::File::open(&meta_path) {
+        Ok(file) => {
+            let len = file.metadata()?.len();
+            if len > 4 * 1024 * 1024 {
+                Err(CatalogError::Invalid("bucket metadata exceeds 4 MiB cap".into()))
+            } else {
+                let mut buf = Vec::with_capacity(len as usize);
+                file.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+                if buf.len() > 4 * 1024 * 1024 {
+                    Err(CatalogError::Invalid("bucket metadata exceeds 4 MiB cap".into()))
+                } else {
+                    parse_bucket_meta(&buf, name)
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CatalogError::Io(format!("open {}: {e}", meta_path.display()))),
+    };
+    match parsed {
+        Ok(items) => Ok(items),
+        Err(e @ (CatalogError::Json(_) | CatalogError::Invalid(_))) => {
+            // Quarantine corrupt metadata and reinitialize an empty index (self-healing).
+            let backup = dir.join(format!("meta.json.corrupt.{}", crate::cache::unix_now()));
+            eprintln!(
+                "rastra: bucket {name} metadata corrupt ({e}); quarantining to {}",
+                backup.display()
+            );
+            if let Err(re) = fs::rename(&meta_path, &backup) {
+                eprintln!("rastra: failed to quarantine corrupt bucket metadata: {re}");
+                let _ = fs::remove_file(&meta_path);
+            }
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn prune_missing_items(dir: &Path, items: Vec<BucketItem>) -> Vec<BucketItem> {
+    let files = dir.join("files");
+    items
+        .into_iter()
+        .filter(|i| {
+            fs::symlink_metadata(files.join(&i.key_hash))
+                .map(|m| m.file_type().is_file() && !m.file_type().is_symlink() && m.len() == i.bytes)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn merge_items(
+    mut disk: Vec<BucketItem>,
+    local: &[BucketItem],
+    removed: &HashSet<String>,
+) -> Vec<BucketItem> {
+    disk.retain(|i| !removed.contains(&i.key_hash));
+    for item in local {
+        if removed.contains(&item.key_hash) {
+            continue;
+        }
+        if let Some(pos) = disk.iter().position(|d| d.key_hash == item.key_hash) {
+            let d = &disk[pos];
+            if d.sha256 != item.sha256 && d.atime > item.atime {
+                continue;
+            }
+            disk[pos] = item.clone();
+        } else {
+            disk.push(item.clone());
+        }
+    }
+    disk
+}
+
+fn evict_lru_vec(
+    dir: &Path,
+    items: &mut Vec<BucketItem>,
+    max_bytes: u64,
+    max_items: usize,
+    store_keys: bool,
+    protect_key: Option<&str>,
+    removed: &mut HashSet<String>,
+) {
+    loop {
+        let total = items.iter().fold(0u64, |acc, i| acc.saturating_add(i.bytes));
+        let over_bytes = total > max_bytes;
+        let over_items = items.len() > max_items;
+        if !over_bytes && !over_items {
+            break;
+        }
+        let candidate = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                if protect_key == Some(i.key_hash.as_str()) {
+                    return false;
+                }
+                // Pin v2 manifest/index entries so lazily cached details shards never evict them.
+                if store_keys {
+                    if let Some(k) = i.key.as_deref() {
+                        if k.starts_with("v2/manifest") || k.starts_with("v2/index-") {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .min_by(|(_, a), (_, b)| a.atime.cmp(&b.atime).then_with(|| a.key_hash.cmp(&b.key_hash)))
+            .map(|(i, _)| i);
+        let Some(idx) = candidate else { break };
+        let item = items.remove(idx);
+        removed.insert(item.key_hash.clone());
+        let path = dir.join("files").join(&item.key_hash);
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("rastra: bucket eviction unlink failed (metadata dropped): {e}");
+            }
+        }
+    }
+}
+
+fn serialize_bucket_meta(items: &[BucketItem]) -> String {
+    let mut out = String::new();
+    out.push_str("{\"schema\":");
+    json::write_json_string(BUCKET_SCHEMA, &mut out);
+    out.push_str(",\"items\":[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        if let Some(k) = &item.key {
+            out.push_str("\"key\":");
+            json::write_json_string(k, &mut out);
+            out.push(',');
+        }
+        out.push_str("\"key_hash\":");
+        json::write_json_string(&item.key_hash, &mut out);
+        out.push_str(",\"sha256\":");
+        json::write_json_string(&item.sha256, &mut out);
+        out.push_str(&format!(",\"bytes\":{},\"stored_at\":{}", item.bytes, item.stored_at));
+        match item.expires_at {
+            Some(e) => out.push_str(&format!(",\"expires_at\":{e}")),
+            None => out.push_str(",\"expires_at\":null"),
+        }
+        out.push_str(&format!(",\"atime\":{}", item.atime));
+        if let Some(o) = &item.origin {
+            out.push_str(",\"origin\":");
+            json::write_json_string(o, &mut out);
+        }
+        out.push('}');
+    }
+    out.push_str("]}\n");
+    out
 }
 
 fn validate_key(key: &str) -> Result<(), CatalogError> {
@@ -923,6 +1085,8 @@ pub fn thumbnail_license_ok(license: &str) -> bool {
     is_license_allowed(license)
         || license_allowed_for_origin(license, Origin::OptInWallhaven)
         || license_allowed_for_origin(license, Origin::ByokPixabay)
+        || license_allowed_for_origin(license, Origin::ByokAlphaCoders)
+        || license_allowed_for_origin(license, Origin::OptInKonachan)
 }
 
 #[cfg(test)]
@@ -930,6 +1094,7 @@ mod tests {
     use super::*;
     use crate::fetcher::MemoryFetcher;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -1024,9 +1189,11 @@ mod tests {
         assert!(b.total_bytes() <= 1000, "byte cap enforced");
         // Per-item cap.
         assert!(matches!(b.put("big", None, &vec![0u8; 401], 99), Err(CatalogError::SizeCap { .. })));
-        // Orphan and stale part files are removed by gc.
+        // Orphan and stale part files are removed by gc; arbitrary files are preserved.
         let files = root.join("buckets/manifest/files");
-        fs::write(files.join("deadbeef"), b"orphan").unwrap();
+        fs::write(files.join("deadbeef"), b"keep").unwrap();
+        let orphan_hex = "b".repeat(64);
+        fs::write(files.join(&orphan_hex), b"orphan").unwrap();
         let part = files.join("x.part");
         fs::write(&part, b"part").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -1039,6 +1206,8 @@ mod tests {
         let gc = b.gc(100).unwrap();
         assert_eq!(gc.removed_files, 2);
         assert!(gc.freed_bytes > 0);
+        assert!(files.join("deadbeef").exists(), "arbitrary files must never be deleted");
+        assert!(!files.join(&orphan_hex).exists());
         // Key-storing bucket persists keys for pruning.
         assert!(b.keys().iter().any(|k| k == "k4"));
         // Reopen keeps within caps.
@@ -1129,5 +1298,117 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().starts_with("meta.json.corrupt."));
         assert!(quarantined, "corrupt meta must be quarantined");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn get_missing_file_self_heals_instead_of_returning_io_error() {
+        let root = temp_root("missingfile");
+        let mut b = ManifestBucket::open(&root).unwrap();
+        b.put("k", b"payload", 1).unwrap();
+        let hash = sha256_hex(b"k");
+        fs::remove_file(root.join("buckets/manifest/files").join(&hash)).unwrap();
+        assert_eq!(b.get("k", 2).unwrap(), None, "missing file must self-heal as cache miss");
+        assert_eq!(b.len(), 0);
+        // Reopen confirms pruned metadata.
+        let reopened = ManifestBucket::open(&root).unwrap();
+        assert_eq!(reopened.len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_bucket_puts_preserve_all_entries() {
+        let root = temp_root("concurrentbucket");
+        let spec = BucketSpec {
+            name: "manifest",
+            max_bytes: 10_000_000,
+            max_items: 256,
+            max_item_bytes: 10_000,
+            default_ttl: None,
+            autosave: true,
+            store_keys: true,
+        };
+        let _ = BoundedBucket::open(&root, &spec).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4u8 {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            let spec = spec.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut b = BoundedBucket::open(&root, &spec).unwrap();
+                barrier.wait();
+                for j in 0..3u8 {
+                    let key = format!("t{t}-k{j}");
+                    let data = vec![t * 10 + j + 1; 128 + usize::from(j)];
+                    b.put(&key, None, &data, 100 + u64::from(t) * 10 + u64::from(j)).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reopened = BoundedBucket::open(&root, &spec).unwrap();
+        assert_eq!(reopened.len(), 12, "lost bucket updates: {:?}", reopened.keys());
+        for t in 0..4u8 {
+            for j in 0..3u8 {
+                assert!(reopened.keys().iter().any(|k| k == &format!("t{t}-k{j}")));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bucket_gc_rejects_symlinked_files_dir_and_skips_symlinked_entries() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("bucketsymlink");
+        let mut b = ManifestBucket::open(&root).unwrap();
+        b.put("k", b"payload", 1).unwrap();
+
+        let victim_dir = temp_root("bucketvictim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        let files = root.join("buckets/manifest/files");
+        let link_name = "c".repeat(64);
+        symlink(&victim, files.join(&link_name)).unwrap();
+        b.gc(2).unwrap();
+        assert!(victim.exists(), "bucket gc must not follow symlinks inside files/");
+        assert!(fs::symlink_metadata(files.join(&link_name)).is_ok());
+
+        let real_files = root.join("buckets/manifest/files_real");
+        fs::rename(&files, &real_files).unwrap();
+        symlink(&victim_dir, &files).unwrap();
+        let err = b.gc(3).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        assert!(victim.exists(), "symlinked files dir must not be enumerated/deleted");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&victim_dir);
+    }
+
+    #[test]
+    fn batched_bucket_drop_merges_with_newer_disk_state() {
+        let root = temp_root("batchmerge");
+        let mut a = ThumbnailBucket::open(&root).unwrap();
+        let mut b = ThumbnailBucket::open(&root).unwrap();
+        a.put_bytes("k1", "https://images.metmuseum.org", b"one", 10).unwrap();
+        b.put_bytes("k2", "https://images.metmuseum.org", b"two", 11).unwrap();
+        drop(a);
+        drop(b);
+        let mut reopened = ThumbnailBucket::open(&root).unwrap();
+        assert_eq!(reopened.get("k1", 20).unwrap().as_deref(), Some(&b"one"[..]));
+        assert_eq!(reopened.get("k2", 20).unwrap().as_deref(), Some(&b"two"[..]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbnail_license_guard_covers_all_opt_in_and_byok_tiers() {
+        assert!(thumbnail_license_ok("CC0-1.0"));
+        assert!(thumbnail_license_ok("Wallhaven Unverified"));
+        assert!(thumbnail_license_ok("Konachan Unverified"));
+        assert!(thumbnail_license_ok("Alpha Coders Personal BYOK"));
+        assert!(thumbnail_license_ok("Pixabay Content License"));
+        assert!(!thumbnail_license_ok("CC-BY-SA-4.0"));
+        assert!(!thumbnail_license_ok("Proprietary"));
     }
 }

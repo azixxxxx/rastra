@@ -28,6 +28,87 @@ pub const SHADER_FRAME_BYTES: usize = 32;
 /// Locked shader `Params` uniform size in bytes (`speed, intensity, scale, hue_shift`).
 pub const SHADER_PARAMS_BYTES: usize = 16;
 
+/// Maximum source size accepted from untrusted custom WGSL.
+pub const SHADER_MAX_SOURCE_BYTES: usize = 512 * 1024;
+const SHADER_MAX_NESTING_DEPTH: usize = 64;
+const SHADER_MAX_UNARY_CHAIN: usize = 64;
+
+/// Reject recursive-parser bombs before invoking `naga` on untrusted WGSL.
+fn prefilter_wgsl_structure(source: &str) -> Result<(), ShaderError> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut unary = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut nested = 1usize;
+            while i < bytes.len() && nested > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    nested += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    nested -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            unary = 0;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'{' | b'[' => {
+                depth += 1;
+                if depth > SHADER_MAX_NESTING_DEPTH {
+                    return Err(ShaderError::InvalidArg(format!(
+                        "WGSL nesting depth exceeds {SHADER_MAX_NESTING_DEPTH}"
+                    )));
+                }
+                unary = 0;
+            }
+            b')' | b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                unary = 0;
+            }
+            b'!' | b'~' | b'-' | b'+' | b'*' | b'&' => {
+                unary += 1;
+                if unary > SHADER_MAX_UNARY_CHAIN {
+                    return Err(ShaderError::InvalidArg(format!(
+                        "WGSL unary operator chain exceeds {SHADER_MAX_UNARY_CHAIN}"
+                    )));
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => unary = 0,
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Header comment prepended to generated HLSL so `bp_win_d3d11.c`'s `bp_win_has_frame()`
 /// detects the existing `cbuffer Frame` declaration and skips duplicate injection.
 pub const HLSL_FRAME_GUARD_COMMENT: &str = "// cbuffer Frame provided by naga at register(b0)\n";
@@ -146,6 +227,12 @@ pub(crate) fn parse_and_validate_wgsl(
     if source.trim().is_empty() {
         return Err(ShaderError::InvalidArg("WGSL source is empty".to_owned()));
     }
+    if source.len() > SHADER_MAX_SOURCE_BYTES {
+        return Err(ShaderError::InvalidArg(format!(
+            "WGSL source exceeds {SHADER_MAX_SOURCE_BYTES} bytes"
+        )));
+    }
+    prefilter_wgsl_structure(source)?;
     let module =
         wgsl::parse_str(source).map_err(|err| ShaderError::Parse(err.emit_to_string(source)))?;
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
@@ -160,6 +247,15 @@ pub(crate) fn compile_wgsl_to_msl_with_map(
     source: &str,
     entry_points: &[&str],
     resources: &[(u32, u32, msl::BindTarget)],
+) -> Result<String, ShaderError> {
+    compile_wgsl_to_msl_with_map_impl(source, entry_points, resources, false)
+}
+
+pub(crate) fn compile_wgsl_to_msl_with_map_impl(
+    source: &str,
+    entry_points: &[&str],
+    resources: &[(u32, u32, msl::BindTarget)],
+    force_loop_bounding: bool,
 ) -> Result<String, ShaderError> {
     let (module, info) = parse_and_validate_wgsl(source)?;
 
@@ -186,7 +282,7 @@ pub(crate) fn compile_wgsl_to_msl_with_map(
         fake_missing_bindings: false,
         bounds_check_policies: naga::proc::BoundsCheckPolicies::default(),
         zero_initialize_workgroup_memory: true,
-        force_loop_bounding: false,
+        force_loop_bounding,
     };
 
     let (msl_src, _translation_info) =
@@ -239,6 +335,11 @@ pub(crate) fn compile_wgsl_to_hlsl_with_map(
     } else {
         Ok(body)
     }
+}
+
+fn compile_custom_wgsl_to_msl(wgsl: &str) -> Result<String, ShaderError> {
+    let bindings = default_shader_msl_bindings();
+    compile_wgsl_to_msl_with_map_impl(wgsl, &["shader_vs", "shader_fs"], &bindings, true)
 }
 
 fn default_shader_msl_bindings() -> [(u32, u32, msl::BindTarget); 2] {
@@ -310,7 +411,8 @@ pub fn validate_shader_entry_points(wgsl: &str) -> Result<(), ShaderError> {
         .any(|ep| ep.stage == ShaderStage::Fragment && ep.name == "shader_fs");
     if !has_vs || !has_fs {
         return Err(ShaderError::Validation(
-            "shader must define vertex `shader_vs` and fragment `shader_fs` entry points".to_owned(),
+            "shader must define vertex `shader_vs` and fragment `shader_fs` entry points"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -373,9 +475,13 @@ pub fn compile_custom_shader(
     speed: f32,
 ) -> Result<ShaderPayload, ShaderError> {
     validate_shader_entry_points(wgsl)?;
-    let msl = compile_wgsl_to_msl(wgsl)?;
+    let msl = compile_custom_wgsl_to_msl(wgsl)?;
     let hlsl = compile_wgsl_to_hlsl(wgsl)?;
-    let clean_id = if id.trim().is_empty() { "custom" } else { id.trim() };
+    let clean_id = if id.trim().is_empty() {
+        "custom"
+    } else {
+        id.trim()
+    };
     Ok(ShaderPayload {
         id: clean_id.to_owned(),
         name: clean_id.to_owned(),
@@ -398,9 +504,13 @@ pub fn compile_custom_shader_for_os(
     let (msl, hlsl) = if is_windows_tag(os_tag) {
         (String::new(), compile_wgsl_to_hlsl(wgsl)?)
     } else {
-        (compile_wgsl_to_msl(wgsl)?, String::new())
+        (compile_custom_wgsl_to_msl(wgsl)?, String::new())
     };
-    let clean_id = if id.trim().is_empty() { "custom" } else { id.trim() };
+    let clean_id = if id.trim().is_empty() {
+        "custom"
+    } else {
+        id.trim()
+    };
     Ok(ShaderPayload {
         id: clean_id.to_owned(),
         name: clean_id.to_owned(),
@@ -510,20 +620,47 @@ mod tests {
             assert_eq!(payload.id, *id);
             assert_eq!(payload.params_bytes.len(), SHADER_PARAMS_BYTES);
 
-            assert!(payload.msl.contains("shader_vs"), "{id} MSL missing shader_vs");
-            assert!(payload.msl.contains("shader_fs"), "{id} MSL missing shader_fs");
-            assert!(payload.msl.contains("buffer(0)"), "{id} MSL missing buffer(0)");
-            assert!(payload.msl.contains("buffer(1)"), "{id} MSL missing buffer(1)");
+            assert!(
+                payload.msl.contains("shader_vs"),
+                "{id} MSL missing shader_vs"
+            );
+            assert!(
+                payload.msl.contains("shader_fs"),
+                "{id} MSL missing shader_fs"
+            );
+            assert!(
+                payload.msl.contains("buffer(0)"),
+                "{id} MSL missing buffer(0)"
+            );
+            assert!(
+                payload.msl.contains("buffer(1)"),
+                "{id} MSL missing buffer(1)"
+            );
 
             assert!(
                 payload.hlsl.starts_with(HLSL_FRAME_GUARD_COMMENT),
                 "{id} HLSL missing cbuffer Frame guard comment"
             );
-            assert!(payload.hlsl.contains("cbuffer Frame"), "{id} HLSL missing cbuffer Frame marker");
-            assert!(payload.hlsl.contains("shader_vs"), "{id} HLSL missing shader_vs");
-            assert!(payload.hlsl.contains("shader_fs"), "{id} HLSL missing shader_fs");
-            assert!(payload.hlsl.contains("register(b0)"), "{id} HLSL missing register(b0)");
-            assert!(payload.hlsl.contains("register(b1)"), "{id} HLSL missing register(b1)");
+            assert!(
+                payload.hlsl.contains("cbuffer Frame"),
+                "{id} HLSL missing cbuffer Frame marker"
+            );
+            assert!(
+                payload.hlsl.contains("shader_vs"),
+                "{id} HLSL missing shader_vs"
+            );
+            assert!(
+                payload.hlsl.contains("shader_fs"),
+                "{id} HLSL missing shader_fs"
+            );
+            assert!(
+                payload.hlsl.contains("register(b0)"),
+                "{id} HLSL missing register(b0)"
+            );
+            assert!(
+                payload.hlsl.contains("register(b1)"),
+                "{id} HLSL missing register(b1)"
+            );
         }
     }
 
@@ -554,6 +691,47 @@ mod tests {
         let win = compile_custom_shader_for_os("win_ink", wgsl, "windows", 1.5).unwrap();
         assert!(win.msl.is_empty());
         assert!(!win.hlsl.is_empty());
+    }
+
+    #[test]
+    fn untrusted_wgsl_prefilter_rejects_recursion_bombs_and_size_limit() {
+        for op in ["!", "~", "("] {
+            let source = format!(
+                "@fragment fn shader_fs() -> @location(0) vec4<f32> {{ return vec4<f32>({}true); }}",
+                op.repeat(20_000)
+            );
+            assert!(matches!(
+                parse_and_validate_wgsl(&source),
+                Err(ShaderError::InvalidArg(_))
+            ));
+        }
+        let oversized = format!("// {}", "x".repeat(SHADER_MAX_SOURCE_BYTES));
+        assert!(matches!(
+            parse_and_validate_wgsl(&oversized),
+            Err(ShaderError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn custom_msl_uses_force_loop_bounding() {
+        let wgsl = r#"
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs() -> @location(0) vec4<f32> {
+    var i: u32 = 0u;
+    loop { if (i >= 4u) { break; } i = i + 1u; }
+    return vec4<f32>(f32(i), 0.0, 0.0, 1.0);
+}
+"#;
+        let bindings = default_shader_msl_bindings();
+        let unbounded =
+            compile_wgsl_to_msl_with_map(wgsl, &["shader_vs", "shader_fs"], &bindings).unwrap();
+        let bounded = compile_custom_shader_for_os("bounded", wgsl, "macos", 1.0)
+            .unwrap()
+            .msl;
+        assert_ne!(bounded, unbounded, "custom MSL must enable loop bounding");
+        assert!(bounded.contains("shader_fs"));
     }
 
     #[test]
@@ -589,13 +767,28 @@ mod tests {
     fn builtin_wgsl_source_trims_ignores_case_and_resolves_legacy_aliases() {
         assert!(builtin_wgsl_source("  AURORA ").is_some());
         assert!(builtin_wgsl_source("Zen_Ink").is_some());
-        assert_eq!(resolve_shader_id("celadon_dew_ripples"), Some("celadon_dew"));
+        assert_eq!(
+            resolve_shader_id("celadon_dew_ripples"),
+            Some("celadon_dew")
+        );
         assert!(builtin_wgsl_source("celadon_dew_ripples").is_some());
-        assert_eq!(resolve_shader_id("warm_linen_folds"), Some("limestone_silk"));
+        assert_eq!(
+            resolve_shader_id("warm_linen_folds"),
+            Some("limestone_silk")
+        );
         assert_eq!(resolve_shader_id("travertine_silk"), Some("limestone_silk"));
-        assert_eq!(resolve_shader_id("parchment_pleats"), Some("alabaster_drape"));
-        assert_eq!(resolve_shader_id("bauhaus_oculus"), Some("turrell_skyspace"));
-        assert_eq!(resolve_shader_id("kyoto_stone_ripples"), Some("zen_sand_garden"));
+        assert_eq!(
+            resolve_shader_id("parchment_pleats"),
+            Some("alabaster_drape")
+        );
+        assert_eq!(
+            resolve_shader_id("bauhaus_oculus"),
+            Some("turrell_skyspace")
+        );
+        assert_eq!(
+            resolve_shader_id("kyoto_stone_ripples"),
+            Some("zen_sand_garden")
+        );
         assert!(builtin_wgsl_source("unknown_shader").is_none());
     }
 
@@ -732,7 +925,17 @@ mod tests {
 
         let payload = compile_library_shader("aurora", 1.0).unwrap();
         let mut child = Command::new("xcrun")
-            .args(["-sdk", "macosx", "metal", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+            .args([
+                "-sdk",
+                "macosx",
+                "metal",
+                "-x",
+                "metal",
+                "-c",
+                "-",
+                "-o",
+                "/dev/null",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -762,7 +965,17 @@ mod tests {
         for id in library_ids() {
             let payload = compile_library_shader(id, 1.0).unwrap();
             let mut child = Command::new("xcrun")
-                .args(["-sdk", "macosx", "metal", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-x",
+                    "metal",
+                    "-c",
+                    "-",
+                    "-o",
+                    "/dev/null",
+                ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

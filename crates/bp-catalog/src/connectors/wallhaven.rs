@@ -1279,7 +1279,12 @@ impl Client {
             }
             429 => {
                 let mut gate = lock_limit();
-                gate.cooldown = Some((Instant::now(), retry.unwrap_or(MINUTE).max(SPACING)));
+                gate.cooldown = Some((
+                    Instant::now(),
+                    retry
+                        .unwrap_or(MINUTE)
+                        .clamp(SPACING, Duration::from_secs(3600)),
+                ));
                 return Err(failure("HTTP 429"));
             }
             200 => {}

@@ -334,14 +334,22 @@ fn bucket_registry() -> &'static Mutex<HashMap<PathBuf, SharedBucket>> {
 }
 
 fn shared_manifest_bucket(root: &Path) -> Result<SharedBucket, CatalogError> {
-    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    fs::create_dir_all(root).map_err(|e| {
+        CatalogError::Io(format!("create manifest bucket dir {}: {e}", root.display()))
+    })?;
+    let key = fs::canonicalize(root).map_err(|e| {
+        CatalogError::Io(format!(
+            "canonicalize manifest bucket dir {}: {e}",
+            root.display()
+        ))
+    })?;
     let mut map = bucket_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(bucket) = map.get(&key) {
         return Ok(Arc::clone(bucket));
     }
-    let bucket = ManifestBucket::open(root)?;
+    let bucket = ManifestBucket::open(&key)?;
     let arc: SharedBucket = Arc::new(Mutex::new(bucket));
     map.insert(key, Arc::clone(&arc));
     Ok(arc)
@@ -1156,6 +1164,24 @@ mod tests {
         .unwrap();
         assert_eq!(e1.master_url, "https://images-assets.nasa.gov/image/rev1/a.jpg");
         assert_eq!(e2.master_url, "https://images-assets.nasa.gov/image/rev2/b.jpg");
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn shared_manifest_bucket_returns_same_arc_on_clean_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_shared_bucket_clean_{}",
+            std::process::id()
+        ));
+        cleanup_temp_dir(&root);
+        let bucket_root = root.join("v2_meta");
+        assert!(!bucket_root.exists());
+        let b1 = shared_manifest_bucket(&bucket_root).expect("first open creates and canonicalizes");
+        let b2 = shared_manifest_bucket(&bucket_root).expect("second open hits same canonical key");
+        assert!(
+            Arc::ptr_eq(&b1, &b2),
+            "clean cache must never split into two competing ManifestBucket instances"
+        );
         cleanup_temp_dir(&root);
     }
 }

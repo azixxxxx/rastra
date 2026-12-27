@@ -51,6 +51,41 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ROWS_PER_PAGE: usize = 100;
 const MAX_TERM_CHARS: usize = 128;
 
+const BLOCKED_SFW_TAGS: [&str; 12] = [
+    "nsfw",
+    "explicit",
+    "questionable",
+    "hentai",
+    "nude",
+    "ecchi",
+    "r18",
+    "r-18",
+    "ero",
+    "gore",
+    "loli",
+    "shota",
+];
+
+/// True when text contains an explicit SFW-blocked tag marker as a delimited token.
+fn has_blocked_sfw_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if BLOCKED_SFW_TAGS.contains(&lower.trim()) {
+        return true;
+    }
+    let mut tokens: Vec<&str> = Vec::new();
+    for part in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let part = part.trim_matches('-');
+        if part.is_empty() {
+            continue;
+        }
+        tokens.push(part);
+        if part.contains('-') {
+            tokens.extend(part.split('-').filter(|t| !t.is_empty()));
+        }
+    }
+    tokens.iter().any(|t| BLOCKED_SFW_TAGS.contains(t))
+}
+
 /// Sort mode for `GET /4.0/contents`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AlphaCodersSort {
@@ -59,10 +94,6 @@ pub enum AlphaCodersSort {
     HighestRated,
     /// Most recently submitted desktop wallpapers.
     Newest,
-    /// Most viewed desktop wallpapers.
-    MostViewed,
-    /// Most favorited desktop wallpapers.
-    MostFavorited,
 }
 
 impl AlphaCodersSort {
@@ -71,8 +102,6 @@ impl AlphaCodersSort {
         match self {
             Self::HighestRated => "highest_rated",
             Self::Newest => "newest",
-            Self::MostViewed => "most_viewed",
-            Self::MostFavorited => "most_favorited",
         }
     }
 }
@@ -747,6 +776,19 @@ fn parse_item(row: &Value, filter: AlphaCodersFilter) -> Option<ByokItem> {
             return None;
         }
     }
+    // Secondary SFW hygiene: live API v4.0 omits `nsfw`/`rating`, so reject explicit tag/title
+    // markers as well (matching the Konachan tag hygiene).
+    let blocked_title = row.str_field("name").is_some_and(has_blocked_sfw_marker)
+        || row.str_field("alt_text").is_some_and(has_blocked_sfw_marker);
+    let blocked_tags = row.get("tags").and_then(Value::as_array).is_some_and(|tags| {
+        tags.iter().any(|t| {
+            let name = t.str_field("name").or_else(|| t.as_str()).unwrap_or("");
+            has_blocked_sfw_marker(name)
+        })
+    });
+    if blocked_title || blocked_tags {
+        return None;
+    }
 
     let id = parse_id(row)?;
     let width = parse_u32_flexible(row.get("width")?)?;
@@ -816,10 +858,8 @@ fn parse_id(row: &Value) -> Option<String> {
     let v = row.get("content_id").or_else(|| row.get("id"))?;
     let id = if let Some(n) = v.as_u64() {
         n.to_string()
-    } else if let Some(s) = v.as_str() {
-        s.trim().to_string()
     } else {
-        return None;
+        v.as_str()?.trim().to_string()
     };
     if !(1..=32).contains(&id.len())
         || !id
