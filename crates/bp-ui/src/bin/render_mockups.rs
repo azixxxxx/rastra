@@ -1,7 +1,10 @@
 #[cfg(bp_ui_has_presenter)]
 use std::path::PathBuf;
 #[cfg(bp_ui_has_presenter)]
-use bp_ui::{artwork, theme::sample_bottom_left_luma, FxMode, GuiState, GuiView, ThemeId, UiContext};
+use bp_ui::{
+    artwork, theme::sample_bottom_left_luma, DepthModelUiState, FilterTab, FxCategory, FxMode,
+    GuiState, GuiView, LiveFxId, ThemeId, UiContext, WallhavenTopic,
+};
 
 #[cfg(bp_ui_has_presenter)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -100,6 +103,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s5.motion.split_pos.set_target(0.50, true);
     s5.set_drag_over(true);
     render_one(&mut ui, &mut pres, &s5, w_px, h_px, scale, out_dir.join("studio-split-drop.png"))?;
+
+    // 6. v2.1 Proof: Studio Twilight LIVE tab + Tier 2 AI 2.5D Depth + dismissible toast
+    let mut s6 = s1.clone();
+    s6.set_fx_category(FxCategory::Live);
+    s6.select_live_fx(LiveFxId::Living);
+    s6.depth_model_state = DepthModelUiState::Ready;
+    s6.depth_ai_enabled = true;
+    s6.set_status("APPLIED LIVING PHOTO · 60 FPS".to_string());
+    render_one(&mut ui, &mut pres, &s6, w_px, h_px, scale, out_dir.join("v21-studio-live.png"))?;
+
+    // 7. v2.1 Proof: Library Wallhaven tab + Topic Strip + Filter Popover + API Key + Pagination Pill + Search Loupe
+    let mut s7 = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+    for (idx, it) in s7.items.iter_mut().enumerate() {
+        it.thumb_image_id = tile_ids[idx % tile_ids.len()];
+        it.sharp_alpha = 1.0;
+        it.source = bp_ui::state::ItemSource::Wallhaven;
+        it.category = Some("general".into());
+    }
+    s7.set_filter(FilterTab::Wallhaven);
+    s7.set_wallhaven_topic(WallhavenTopic::Cyberpunk);
+    s7.filters_open = true;
+    s7.wh_api_key_input = "demo-api-key-1234".into();
+    s7.wallhaven_page = 2;
+    s7.wallhaven_last_page = 100;
+    s7.wallhaven_total = 2400;
+    s7.wallhaven_loading_more = true;
+    s7.sync_layout();
+    render_one(&mut ui, &mut pres, &s7, w_px, h_px, scale, out_dir.join("v21-library-wallhaven.png"))?;
 
     println!("gpu_bytes_total={}", pres.gpu_bytes());
     Ok(())

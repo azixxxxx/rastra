@@ -3,9 +3,12 @@
 use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBuilder};
 use crate::ffi::*;
 use crate::state::{
-    studio_fx_desc, studio_fx_in_category, AspectFilter, FilterTab, FitMode, FxMode, GuiState,
-    GuiView, ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory,
-    ALL_FX_CATEGORIES, ALL_FX_PALETTES,
+    is_error_status, live_fx_desc, studio_fx_desc, studio_fx_in_category, AspectFilter,
+    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, GuiState, GuiView, ItemSource,
+    KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenPurity,
+    WallhavenSorting, ALL_FX_CATEGORIES, ALL_FX_PALETTES, ALL_LIVE_FX, ALL_WALLHAVEN_PURITIES,
+    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
+    WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
 use crate::theme::{
@@ -25,8 +28,9 @@ pub const CMD_BLADE_TOP: f32 = 24.0;
 pub const LIBRARY_TOP_INSET: f32 = MASONRY_TOP_INSET;
 pub const FILTER_BLADE_W: f32 = 646.0;
 pub const FILTER_BLADE_H: f32 = 40.0;
-pub const FILTER_POPOVER_W: f32 = 446.0;
-pub const FILTER_POPOVER_H: f32 = 230.0;
+pub const TOPIC_STRIP_H: f32 = 26.0;
+pub const FILTER_POPOVER_W: f32 = 468.0;
+pub const FILTER_POPOVER_H: f32 = 316.0;
 pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
 
@@ -64,20 +68,49 @@ fn active_palette(state: &GuiState) -> ThemePalette {
     }
 }
 
-fn status_is_visible(state: &GuiState) -> bool {
-    !state.status_dismissed && !state.status.trim().is_empty()
+fn format_thousands(n: u32) -> String {
+    let raw = n.to_string();
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (i, &ch) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+    out
 }
 
-fn is_error_status(msg: &str) -> bool {
-    let up = msg.to_ascii_uppercase();
-    up.contains("ERR")
-        || up.contains("FAIL")
-        || up.contains("INVALID")
-        || up.contains("HTTP 4")
-        || up.contains("HTTP 5")
-        || up.contains("BLOCK")
-        || up.contains("DENY")
-        || up.contains("TIMEOUT")
+/// Draw a pixel-aligned 11x11 pt octagonal Bauhaus magnifying glass + 45-degree handle
+/// using crisp physical-pixel snapped `BP_UI_CMD_RECT` primitives (zero font dependency).
+fn draw_search_loupe(b: &mut UiBuilder, ox: f32, oy: f32, col: BpUiColor) {
+    let s = b.scale.max(1.0);
+    let snap = |v: f32| (v * s).round() / s;
+    let sx = snap(ox);
+    let sy = snap(oy);
+    let clear = BpUiColor::clear();
+    // 8x8 octagonal lens ring
+    b.raw_rect(snap(sx + 2.0), sy, 4.0, 1.0, col, clear, 0.0);
+    b.raw_rect(snap(sx + 2.0), snap(sy + 7.0), 4.0, 1.0, col, clear, 0.0);
+    b.raw_rect(sx, snap(sy + 2.0), 1.0, 4.0, col, clear, 0.0);
+    b.raw_rect(snap(sx + 7.0), snap(sy + 2.0), 1.0, 4.0, col, clear, 0.0);
+    // 4 crisp 45-degree octagonal chamfers
+    b.raw_rect(snap(sx + 1.0), snap(sy + 1.0), 1.0, 1.0, col, clear, 0.0);
+    b.raw_rect(snap(sx + 6.0), snap(sy + 1.0), 1.0, 1.0, col, clear, 0.0);
+    b.raw_rect(snap(sx + 1.0), snap(sy + 6.0), 1.0, 1.0, col, clear, 0.0);
+    b.raw_rect(snap(sx + 6.0), snap(sy + 6.0), 1.0, 1.0, col, clear, 0.0);
+    // 45-degree handle extending cleanly from (7,7) to (10,10) inside the 11x11 pt box
+    if s >= 1.5 {
+        for k in 0..=6 {
+            let d = 7.0 + k as f32 * 0.5;
+            b.raw_rect(snap(sx + d), snap(sy + d), 1.0, 1.0, col, clear, 0.0);
+        }
+    } else {
+        for k in 0..=3 {
+            let d = 7.0 + k as f32;
+            b.raw_rect(snap(sx + d), snap(sy + d), 1.0, 1.0, col, clear, 0.0);
+        }
+    }
 }
 
 /// Build an entire UI frame via `clay.h` static arena and return hit regions + lifetime-bound [`Frame`].
@@ -156,8 +189,8 @@ pub fn build_frame_with_window<'a>(
     // Shared persistent Top Command Blade across all 3 views
     draw_top_command_blade(state, &mut b, &pal, vw);
 
-    // Crisp 0px Bauhaus status toast/pill whenever `state.status` is non-empty (`A05-07` UI side).
-    if status_is_visible(state) {
+    // Crisp 0px Bauhaus status toast/pill whenever `state.status_is_visible()` is true (`ADR-0011`).
+    if state.status_is_visible() {
         draw_status_toast(state, &mut b, &pal, vw, vh, lw);
     }
 
@@ -202,11 +235,11 @@ fn draw_status_toast(
     b.cur_z = 20;
     let is_err = is_error_status(raw);
     let max_tw = (vw - 64.0).clamp(220.0, 560.0);
-    let text_max = (max_tw - 38.0).max(120.0);
+    let text_max = (max_tw - 54.0).max(110.0);
     let msg = raw.to_uppercase();
     let fitted = truncate_with_ellipsis(&msg, text_max, BP_FONT_MONO_SEMI, 8.8, 0.25);
     let est_w = crate::text_fit::estimate_text_width(&fitted, BP_FONT_MONO_SEMI, 8.8, 0.25);
-    let tw = (est_w + 38.0).clamp(180.0, max_tw);
+    let tw = (est_w + 54.0).clamp(186.0, max_tw);
     let th = 26.0;
     let tx = (vw - tw) * 0.5;
     let ty = if state.view == GuiView::Displays {
@@ -219,7 +252,22 @@ fn draw_status_toast(
     b.raw_ticks(tx, ty, tw, th, if is_err { pal.accent } else { pal.tick_ink }, 4.0, lw, false);
     b.hit(HitAction::DismissStatus, tx, ty, tw, th);
     b.raw_rect(tx + 11.0, ty + 10.5, 5.0, 5.0, if is_err { pal.accent } else { pal.ink }, BpUiColor::clear(), 0.0);
-    b.raw_text(&fitted, tx + 23.0, ty + 7.5, text_max, 12.0, BP_FONT_MONO_SEMI, 8.8, pal.ink, 0.25, 0);
+    b.raw_text(&fitted, tx + 23.0, ty, text_max, th, BP_FONT_MONO_SEMI, 8.8, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+    // Subtle clickable `×` dismiss affordance on the right edge
+    let x_div = tx + tw - 24.0;
+    b.raw_line(x_div, ty + 6.0, x_div, ty + th - 6.0, pal.hairline.with_alpha(0.65), lw, false, 0.0);
+    b.raw_text(
+        "\u{00D7}",
+        x_div + 2.0,
+        ty,
+        20.0,
+        th,
+        BP_FONT_SANS_MED,
+        10.5,
+        pal.muted,
+        0.0,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
 }
 
 fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
@@ -266,7 +314,7 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         let badge_w = 136.0;
         let badge_h = 24.0;
         let bx = (sx - badge_w * 0.5).clamp(16.0, vw - badge_w - 16.0);
-        let by = if status_is_visible(state) {
+        let by = if state.status_is_visible() {
             CMD_BLADE_TOP + CMD_BLADE_H + 46.0
         } else {
             CMD_BLADE_TOP + CMD_BLADE_H + 20.0
@@ -277,7 +325,7 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         b.hit(HitAction::DragSplitWipe, sx - 16.0, 0.0, 32.0, vh);
         let x_px = (state.motion.split_pos.value.clamp(0.0, 1.0) * vw).round() as u32;
         let label = format!("RAW | X:{x_px:04} | FX");
-        b.raw_text(&label, bx, by + 6.0, badge_w, 14.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.4, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text(&label, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     }
 
     // 2. Responsive FX Slab width so Swiss Index NEVER overlaps FX Slab even at `vw = 640` (`A04-08`)
@@ -380,6 +428,7 @@ struct FxSlabLayout {
     chip_rows: usize,
     chip_h: f32,
     chip_gap: f32,
+    show_depth_row: bool,
     show_palette: bool,
     show_bayer: bool,
     show_post_bar: bool,
@@ -387,27 +436,34 @@ struct FxSlabLayout {
 
 fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     let max_h = (vh - (CMD_BLADE_TOP + CMD_BLADE_H + 40.0)).max(240.0);
-    let cat_count = studio_fx_in_category(state.fx_state.active_category).len();
+    let is_live = state.fx_state.active_category == FxCategory::Live;
+    let cat_count = if is_live {
+        ALL_LIVE_FX.len()
+    } else {
+        studio_fx_in_category(state.fx_state.active_category).len()
+    };
     let chip_cols = match cat_count {
         0..=4 => cat_count.max(1),
         5 => 5,
         6 => 3,
+        12 => 4,
         _ => 5,
     };
     let chip_rows = cat_count.div_ceil(chip_cols).max(1);
     let base_sliders = 4 + usize::from(state.post_crt) + usize::from(state.post_chroma);
-    let want_bayer = state.fx_mode == FxMode::Dither;
+    let want_bayer = state.fx_mode == FxMode::Dither && !is_live;
 
-    let compute_h = |compact_v: bool, srows: usize, show_pal: bool, show_bay: bool, show_post: bool| -> f32 {
+    let compute_h = |compact_v: bool, srows: usize, show_depth: bool, show_pal: bool, show_bay: bool, show_post: bool| -> f32 {
         let ch = if compact_v { 18.0 } else { 20.0 };
         let cg = if compact_v { 3.0 } else { 4.0 };
         let s_step = if compact_v { 20.0 } else { 23.0 };
         let chips_h = chip_rows as f32 * ch + chip_rows.saturating_sub(1) as f32 * cg;
+        let depth_h = if show_depth { if compact_v { 24.0 } else { 28.0 } } else { 0.0 };
         let pad_t = 12.0;
         let pad_b = 12.0;
         let hdr = 22.0 + 8.0;
         let cat_tabs = 24.0 + 6.0;
-        let div_chips = chips_h + 8.0;
+        let div_chips = chips_h + depth_h + 8.0;
         let sliders_h = srows as f32 * s_step + 6.0;
         let pal_h = if show_pal { 26.0 } else { 0.0 };
         let bay_h = if show_bay { 24.0 } else { 0.0 };
@@ -416,27 +472,28 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     };
 
     let mut compact_v = false;
-    let mut show_palette = true;
+    let show_depth_row = is_live;
+    let mut show_palette = !is_live;
     let mut show_bayer = want_bayer;
     let mut show_post_bar = true;
     let mut slider_rows = base_sliders;
 
-    if compute_h(false, slider_rows, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(false, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         compact_v = true;
     }
-    if compute_h(compact_v, slider_rows, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_bayer = false;
     }
-    if compute_h(compact_v, slider_rows, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_palette = false;
     }
-    while slider_rows > 3 && compute_h(compact_v, slider_rows, show_palette, show_bayer, show_post_bar) > max_h {
+    while slider_rows > 3 && compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         slider_rows -= 1;
     }
-    if compute_h(compact_v, slider_rows, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
         show_post_bar = false;
     }
-    let h = compute_h(compact_v, slider_rows, show_palette, show_bayer, show_post_bar).min(max_h);
+    let h = compute_h(compact_v, slider_rows, show_depth_row, show_palette, show_bayer, show_post_bar).min(max_h);
     FxSlabLayout {
         h,
         compact_v,
@@ -445,6 +502,7 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
         chip_rows,
         chip_h: if compact_v { 18.0 } else { 20.0 },
         chip_gap: if compact_v { 3.0 } else { 4.0 },
+        show_depth_row,
         show_palette,
         show_bayer,
         show_post_bar,
@@ -453,16 +511,20 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
 
 fn studio_fx_is_active(state: &GuiState, id: StudioFxId) -> bool {
     match id {
-        StudioFxId::Clean => state.fx_mode == FxMode::Clean && state.fx_state.selected_fx == StudioFxId::Clean,
-        StudioFxId::Ascii => state.fx_mode == FxMode::Ascii,
-        StudioFxId::Halftone => state.fx_mode == FxMode::Halftone,
-        StudioFxId::BayerDither => state.fx_mode == FxMode::Dither,
-        StudioFxId::Quantize => state.fx_mode == FxMode::Quantize,
+        StudioFxId::Clean => {
+            state.fx_state.live_fx.is_none()
+                && state.fx_mode == FxMode::Clean
+                && state.fx_state.selected_fx == StudioFxId::Clean
+        }
+        StudioFxId::Ascii => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Ascii,
+        StudioFxId::Halftone => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Halftone,
+        StudioFxId::BayerDither => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Dither,
+        StudioFxId::Quantize => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Quantize,
         StudioFxId::Crt => state.post_crt,
         StudioFxId::Chroma => state.post_chroma,
         StudioFxId::Grain => state.post_grain,
         StudioFxId::Split => state.split_enabled,
-        other => state.fx_state.selected_fx == other,
+        other => state.fx_state.live_fx.is_none() && state.fx_state.selected_fx == other,
     }
 }
 
@@ -502,22 +564,26 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     let mut cy = y + 12.0;
 
     // Header
-    let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
-    let hdr_base = if sel_desc.legacy_mode.is_none() {
-        sel_desc.label
+    let hdr_raw = if let Some(live) = state.fx_state.live_fx {
+        format!("{} / LIVE FX", live_fx_desc(live).label)
     } else {
-        state.fx_mode.header_label()
+        let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
+        let hdr_base = if sel_desc.legacy_mode.is_none() {
+            sel_desc.label
+        } else {
+            state.fx_mode.header_label()
+        };
+        format!("{hdr_base} / FX")
     };
-    let hdr_raw = format!("{hdr_base} / FX");
-    let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.56, BP_FONT_SANS_SEMI, 10.8, 0.35);
-    b.raw_text(&hdr, ix, cy + 3.0, iw * 0.58, 16.0, BP_FONT_SANS_SEMI, 10.8, pal.ink, 0.35, 0);
-    b.raw_text("STUDIO · 28 FX", ix + iw * 0.60, cy + 4.0, iw * 0.40, 14.0, BP_FONT_MONO_REG, 8.8, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
+    let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.58, BP_FONT_SANS_SEMI, 10.6, 0.35);
+    b.raw_text(&hdr, ix, cy, iw * 0.60, 20.0, BP_FONT_SANS_SEMI, 10.6, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
+    b.raw_text("STUDIO · 33 FX", ix + iw * 0.60, cy, iw * 0.40, 20.0, BP_FONT_MONO_REG, 8.6, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
     cy += 22.0;
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += 8.0;
 
     let border_idle = pal.hairline.with_alpha((pal.hairline.a * 1.45).clamp(0.46, 0.85));
-    // Category tabs: STYLE | BLUR | OPTICS | ANALOG
+    // 5 Category tabs: STYLE | LIVE | BLUR | OPTICS | ANALOG
     let tab_w = iw / ALL_FX_CATEGORIES.len() as f32;
     b.raw_rect(ix, cy, iw, 22.0, BpUiColor::clear(), border_idle, 1.0);
     for (ti, &cat) in ALL_FX_CATEGORIES.iter().enumerate() {
@@ -533,60 +599,152 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         b.raw_text(
             cat.label(),
             tx,
-            cy + 5.5,
+            cy,
             tab_w,
-            11.0,
+            22.0,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-            8.4,
+            8.2,
             if active { pal.ink } else { pal.muted },
-            0.3,
-            BP_UI_FLAG_TEXT_CENTER,
+            0.25,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         b.hit(HitAction::SetFxCategory(ti as u8), tx, cy, tab_w, 22.0);
     }
     cy += 28.0;
 
-    // Category FX grid (fits all 13 STYLE, 4 BLUR, 5 OPTICS, 6 ANALOG effects cleanly)
-    let cat_fx = studio_fx_in_category(state.fx_state.active_category);
+    // Category FX grid (12 STYLE, 6 LIVE, 4 BLUR, 5 OPTICS, 6 ANALOG)
     let cw = (iw - lay.chip_gap * (lay.chip_cols.saturating_sub(1) as f32)) / lay.chip_cols as f32;
-    for row in 0..lay.chip_rows {
-        for col in 0..lay.chip_cols {
-            let idx = row * lay.chip_cols + col;
-            let Some(desc) = cat_fx.get(idx) else {
-                continue;
-            };
-            let cx = ix + col as f32 * (cw + lay.chip_gap);
-            let active = studio_fx_is_active(state, desc.id);
-            b.raw_rect(
-                cx,
-                cy,
-                cw,
-                lay.chip_h,
-                if active { pal.ink.with_alpha(0.10) } else { BpUiColor::clear() },
-                if active { pal.ink.with_alpha(0.55) } else { border_idle },
-                1.0,
-            );
-            if active {
-                b.raw_rect(cx + 4.0, cy + (lay.chip_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+    if state.fx_state.active_category == FxCategory::Live {
+        for row in 0..lay.chip_rows {
+            for col in 0..lay.chip_cols {
+                let idx = row * lay.chip_cols + col;
+                let Some(desc) = ALL_LIVE_FX.get(idx) else {
+                    continue;
+                };
+                let cx = ix + col as f32 * (cw + lay.chip_gap);
+                let active = state.fx_state.live_fx == Some(desc.id);
+                b.raw_rect(
+                    cx,
+                    cy,
+                    cw,
+                    lay.chip_h,
+                    if active { pal.ink.with_alpha(0.10) } else { BpUiColor::clear() },
+                    if active { pal.ink.with_alpha(0.55) } else { border_idle },
+                    1.0,
+                );
+                if active {
+                    b.raw_rect(cx + 4.0, cy + (lay.chip_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+                }
+                let lbl_x = cx + if active { 9.0 } else { 2.0 };
+                let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
+                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
+                b.raw_text(
+                    &lbl,
+                    lbl_x,
+                    cy,
+                    lbl_w,
+                    lay.chip_h,
+                    if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+                    7.6,
+                    if active { pal.ink } else { pal.muted },
+                    0.15,
+                    BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+                );
+                b.hit(HitAction::select_live_fx(desc.id as u8), cx, cy, cw, lay.chip_h);
             }
-            let lbl_x = cx + if active { 9.0 } else { 2.0 };
-            let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
-            let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
-            b.raw_text(
-                &lbl,
-                lbl_x,
-                cy + (lay.chip_h - 9.0) * 0.5,
-                lbl_w,
-                10.0,
-                if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-                7.6,
-                if active { pal.ink } else { pal.muted },
-                0.15,
-                BP_UI_FLAG_TEXT_CENTER,
-            );
-            b.hit(HitAction::SelectStudioFx(desc.id as u8), cx, cy, cw, lay.chip_h);
+            cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
         }
-        cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
+        // Tier 2 AI 2.5D Depth toggle row cleanly below the 6 LIVE chips
+        if lay.show_depth_row {
+            cy += if lay.compact_v { 4.0 } else { 6.0 };
+            let dh = if lay.compact_v { 20.0 } else { 22.0 };
+            let ai_on = state.depth_ai_enabled && state.depth_model_state == DepthModelUiState::Ready;
+            b.raw_rect(ix, cy, iw, dh, if ai_on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, border_idle, 1.0);
+            if ai_on {
+                b.raw_rect(ix + 7.0, cy + (dh - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+            }
+            let btn_w = (iw * 0.44).clamp(112.0, 152.0);
+            let lbl_x = ix + if ai_on { 15.0 } else { 8.0 };
+            let lbl_w = (iw - btn_w - if ai_on { 20.0 } else { 14.0 }).max(70.0);
+            let row_lbl = truncate_with_ellipsis("AI 2.5D DEPTH", lbl_w, BP_FONT_MONO_SEMI, 8.2, 0.25);
+            b.raw_text(&row_lbl, lbl_x, cy, lbl_w, dh, BP_FONT_MONO_SEMI, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+
+            let bx = ix + iw - btn_w;
+            match state.depth_model_state {
+                DepthModelUiState::Ready => {
+                    let (fill, ink, cap) = if state.depth_ai_enabled {
+                        (pal.accent, pal.accent_ink, "ON · READY")
+                    } else {
+                        (pal.ink.with_alpha(0.08), pal.ink, "OFF · READY")
+                    };
+                    b.raw_rect(bx, cy, btn_w, dh, fill, if state.depth_ai_enabled { BpUiColor::clear() } else { border_idle }, if state.depth_ai_enabled { 0.0 } else { 1.0 });
+                    b.raw_text(cap, bx, cy, btn_w, dh, BP_FONT_SANS_BOLD, 8.0, ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.hit(HitAction::ToggleDepthAi, ix, cy, iw, dh);
+                }
+                DepthModelUiState::NotInstalled => {
+                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
+                    b.raw_text("INSTALL (~50M)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
+                }
+                DepthModelUiState::Downloading(pct) => {
+                    let p = pct.min(100);
+                    let prog_w = (btn_w * (p as f32 / 100.0)).clamp(0.0, btn_w);
+                    b.raw_rect(bx, cy, btn_w, dh, BpUiColor::clear(), pal.accent, 1.0);
+                    if prog_w > 1.0 {
+                        b.raw_rect(bx, cy, prog_w, dh, pal.accent.with_alpha(0.32), BpUiColor::clear(), 0.0);
+                    }
+                    let cap = format!("DL {p}%...");
+                    b.raw_text(&cap, bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                }
+                DepthModelUiState::Error => {
+                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
+                    b.raw_text("RETRY INSTALL", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.accent_text, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
+                }
+            }
+            cy += dh;
+        }
+    } else {
+        let cat_fx = studio_fx_in_category(state.fx_state.active_category);
+        for row in 0..lay.chip_rows {
+            for col in 0..lay.chip_cols {
+                let idx = row * lay.chip_cols + col;
+                let Some(desc) = cat_fx.get(idx) else {
+                    continue;
+                };
+                let cx = ix + col as f32 * (cw + lay.chip_gap);
+                let active = studio_fx_is_active(state, desc.id);
+                b.raw_rect(
+                    cx,
+                    cy,
+                    cw,
+                    lay.chip_h,
+                    if active { pal.ink.with_alpha(0.10) } else { BpUiColor::clear() },
+                    if active { pal.ink.with_alpha(0.55) } else { border_idle },
+                    1.0,
+                );
+                if active {
+                    b.raw_rect(cx + 4.0, cy + (lay.chip_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+                }
+                let lbl_x = cx + if active { 9.0 } else { 2.0 };
+                let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
+                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
+                b.raw_text(
+                    &lbl,
+                    lbl_x,
+                    cy,
+                    lbl_w,
+                    lay.chip_h,
+                    if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+                    7.6,
+                    if active { pal.ink } else { pal.muted },
+                    0.15,
+                    BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+                );
+                b.hit(HitAction::SelectStudioFx(desc.id as u8), cx, cy, cw, lay.chip_h);
+            }
+            cy += lay.chip_h + if row + 1 < lay.chip_rows { lay.chip_gap } else { 0.0 };
+        }
     }
     cy += 8.0;
 
@@ -648,14 +806,14 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             b.raw_text(
                 p.label(),
                 px + if active { 6.0 } else { 0.0 },
-                cy + 5.5,
+                cy,
                 pw - if active { 6.0 } else { 0.0 },
-                12.0,
+                22.0,
                 if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
                 8.2,
                 if active { pal.ink } else { pal.muted },
                 0.2,
-                BP_UI_FLAG_TEXT_CENTER,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
             );
             b.hit(HitAction::SetFxPalette(pi as u8), px, cy, pw, 22.0);
         }
@@ -676,7 +834,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 b.raw_line(bx, cy + 4.0, bx, cy + 16.0, pal.hairline, lw, false, 0.0);
             }
             let txt = format!("BAYER {sz}x{sz}");
-            b.raw_text(&txt, bx, cy + 4.5, bw, 12.0, BP_FONT_MONO_REG, 8.2, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER);
+            b.raw_text(&txt, bx, cy, bw, 20.0, BP_FONT_MONO_REG, 8.2, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.hit(HitAction::SetFxBayer(sz), bx, cy, bw, 20.0);
         }
         cy += 24.0;
@@ -708,14 +866,14 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             b.raw_text(
                 lbl,
                 tx + if on { 7.0 } else { 0.0 },
-                cy + 5.5,
+                cy,
                 tw - if on { 7.0 } else { 0.0 },
-                12.0,
+                22.0,
                 if on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
                 8.2,
                 if on { pal.ink } else { pal.muted },
                 0.2,
-                BP_UI_FLAG_TEXT_CENTER,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
             );
             b.hit(act, tx, cy, tw, 22.0);
         }
@@ -872,9 +1030,9 @@ fn draw_library_overlays(
             };
             b.raw_glass(bx, by, bw, bh, badge_fill, badge_border, lw, pal.grain_alpha, 0.45, 0.16, true);
             b.raw_rect(bx + bw - 16.0, by + 11.0, 6.0, 6.0, pal.accent, BpUiColor::clear(), 0.0);
-            b.raw_text("▶ APPLY", bx + 4.0, by + bh * 0.5 - 5.5, (apply_w - 6.0).max(24.0), 13.0, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER);
+            b.raw_text("▶ APPLY", bx + 4.0, by, (apply_w - 6.0).max(24.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.raw_line(split_x, by + bh * 0.5 - 6.0, split_x, by + bh * 0.5 + 6.0, pal.ink.with_alpha(0.72), lw, false, 0.0);
-            b.raw_text("FX", split_x + 2.0, by + bh * 0.5 - 5.5, (fx_w - 4.0).max(16.0), 13.0, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER);
+            b.raw_text("FX", split_x + 2.0, by, (fx_w - 4.0).max(16.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.blocker(bx, by, bw, bh);
             b.hit(HitAction::ApplyAsset(card.asset_id), bx, by, apply_w, bh);
             b.hit(HitAction::OpenAssetStudio(card.asset_id), split_x, by, fx_w, bh);
@@ -885,7 +1043,7 @@ fn draw_library_overlays(
             let tag_h = 18.0;
             let tag_txt = truncate_with_ellipsis("UNVERIFIED · WH", tag_w - 8.0, BP_FONT_MONO_REG, 7.8, 0.2);
             b.raw_glass(card.x + 8.0, card.y + 8.0, tag_w, tag_h, pal.glass_fill.with_alpha(0.76), pal.hairline, lw, pal.grain_alpha, 0.25, 0.12, false);
-            b.raw_text(&tag_txt, card.x + 8.0, card.y + 12.5, tag_w, 10.0, BP_FONT_MONO_REG, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER);
+            b.raw_text(&tag_txt, card.x + 8.0, card.y + 8.0, tag_w, tag_h, BP_FONT_MONO_REG, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         }
     }
 
@@ -951,14 +1109,14 @@ fn draw_library_overlays(
         b.raw_text(
             lbl,
             tx + if active { 10.0 } else { 0.0 },
-            fy + 13.5,
+            fy + 7.0,
             (tw - if active { 10.0 } else { 0.0 }).max(16.0),
-            14.0,
+            26.0,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
             font_sz,
             if active { pal.ink } else { inactive_ink },
             0.3,
-            BP_UI_FLAG_TEXT_CENTER,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         b.hit(HitAction::SetFilter(code), tx, fy, tw, FILTER_BLADE_H);
         tx += tw + 4.0;
@@ -973,14 +1131,14 @@ fn draw_library_overlays(
     b.raw_text(
         "FILTERS",
         flt_x + if flt_active { 10.0 } else { 0.0 },
-        fy + 13.5,
+        fy + 7.0,
         (flt_w - if flt_active { 10.0 } else { 0.0 }).max(16.0),
-        14.0,
+        26.0,
         if flt_active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
         font_sz,
         if flt_active { pal.ink } else { inactive_ink },
         0.3,
-        BP_UI_FLAG_TEXT_CENTER,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
     b.hit(HitAction::ToggleFilters, flt_x, fy, flt_w, FILTER_BLADE_H);
 
@@ -991,27 +1149,22 @@ fn draw_library_overlays(
     if state.search_open || !state.query.trim().is_empty() {
         b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, active_fill, if state.search_open { pal.accent } else { pal.hairline }, 1.0);
     }
-    let mag_x = sr_x + 8.0;
-    let mag_y = fy + 14.5;
+    let mag_x = sr_x + if compact { (sr_w - 11.0) * 0.5 } else { 8.0 };
+    let mag_y = fy + (FILTER_BLADE_H - 11.0) * 0.5;
     let mag_col = if state.search_open || !state.query.trim().is_empty() { pal.ink } else { inactive_ink };
-    b.raw_rect(mag_x, mag_y, 7.5, 7.5, BpUiColor::clear(), mag_col, 1.0);
-    let step_s = snap_hairline_pt(2.0, b.scale);
-    for s in 0..4 {
-        let d = s as f32 * 0.8;
-        b.raw_rect(mag_x + 7.0 + d, mag_y + 7.0 + d, step_s, step_s, mag_col, BpUiColor::clear(), 0.0);
-    }
+    draw_search_loupe(b, mag_x, mag_y, mag_col);
     if !compact {
         b.raw_text(
             "SEARCH",
-            sr_x + 21.0,
-            fy + 13.5,
+            sr_x + 22.0,
+            fy + 7.0,
             sr_w - 25.0,
-            14.0,
+            26.0,
             if state.search_open { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
             font_sz,
             mag_col,
             0.3,
-            BP_UI_FLAG_TEXT_CENTER,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
     }
     b.hit(HitAction::ToggleSearch, sr_x, fy, sr_w, FILTER_BLADE_H);
@@ -1032,28 +1185,70 @@ fn draw_library_overlays(
     b.raw_text(
         if compact { "+" } else { "+ IMPORT" },
         imp_x,
-        fy + 13.5,
+        fy + 7.0,
         imp_w,
-        14.0,
+        26.0,
         BP_FONT_SANS_SEMI,
         font_sz,
         pal.ink,
         0.3,
-        BP_UI_FLAG_TEXT_CENTER,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
     b.hit(HitAction::ToggleImport, imp_x, fy, imp_w, FILTER_BLADE_H);
 
-    // 4. Floating `FILTERS` popover + `SEARCH` / `IMPORT` bars above the blade (z=16..17).
-    let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if status_is_visible(state) { 42.0 } else { 12.0 };
+    // 3b. Subtle Wallhaven Pagination Indicator in Library ONLY (NEVER a global toast, `ADR-0011`).
     let mut next_overlay_bottom = fy - 10.0;
+    let show_wh_pager = matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
+        && (state.wallhaven_total > 0 || state.wallhaven_loading_more || state.wallhaven_page > 0);
+    if show_wh_pager {
+        let loaded = state.items.iter().filter(|it| it.source == ItemSource::Wallhaven).count() as u32;
+        let pager_txt = if state.wallhaven_total > 0 && state.wallhaven_loading_more {
+            format!("WALLHAVEN · {} / {} · LOADING...", format_thousands(loaded), format_thousands(state.wallhaven_total))
+        } else if state.wallhaven_total > 0 {
+            format!("WALLHAVEN · {} / {}", format_thousands(loaded), format_thousands(state.wallhaven_total))
+        } else if state.wallhaven_loading_more {
+            format!("WALLHAVEN · P{} · LOADING...", state.wallhaven_page.max(1))
+        } else {
+            format!("WALLHAVEN · P{}/{}", state.wallhaven_page.max(1), state.wallhaven_last_page.max(1))
+        };
+        let est = crate::text_fit::estimate_text_width(&pager_txt, BP_FONT_MONO_REG, 8.2, 0.25);
+        let pw = (est + 26.0).clamp(132.0, 260.0);
+        let ph = 24.0;
+        let right_space = vw - (fx + fw) - 36.0;
+        if right_space >= pw {
+            let px = vw - 24.0 - pw;
+            let py = fy + (FILTER_BLADE_H - ph) * 0.5;
+            b.cur_z = 14;
+            b.raw_glass(px, py, pw, ph, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.72)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+            b.raw_rect(px + 9.0, py + (ph - 4.0) * 0.5, 4.0, 4.0, if state.wallhaven_loading_more { pal.accent } else { pal.muted }, BpUiColor::clear(), 0.0);
+            b.raw_text(&pager_txt, px + 18.0, py, pw - 22.0, ph, BP_FONT_MONO_REG, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+            b.blocker(px, py, pw, ph);
+        }
+    }
+
+    // 3c. Sleek 26px Wallhaven Topic Chip Strip above the Filter Blade when on `WALLHAVEN` tab.
+    if state.filter == FilterTab::Wallhaven {
+        let strip_w = fw.min(vw - 48.0).max(320.0);
+        let strip_x = (vw - strip_w) * 0.5;
+        let strip_y = fy - 8.0 - TOPIC_STRIP_H;
+        draw_wallhaven_topic_strip(state, b, pal, strip_x, strip_y, strip_w, lw);
+        next_overlay_bottom = strip_y - 10.0;
+    }
+
+    // 4. Floating `FILTERS` popover + `SEARCH` / `IMPORT` bars above the blade/strip (z=16..17).
+    let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 12.0 };
     let bar_h = 38.0;
     let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
-    let popover_leaves_room = next_overlay_bottom - FILTER_POPOVER_H - 10.0 - bar_h >= min_top;
-    let show_popover = state.filters_open && (want_bars == 0 || popover_leaves_room);
+    let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
+    let pop_h = if avail_pop_h >= FILTER_POPOVER_H {
+        FILTER_POPOVER_H
+    } else {
+        262.0f32.min(avail_pop_h)
+    };
+    let show_popover = state.filters_open && pop_h >= 210.0;
 
     if show_popover {
         let pop_w = FILTER_POPOVER_W.min(vw - 48.0).max(300.0);
-        let pop_h = FILTER_POPOVER_H;
         let flt_center = flt_x + flt_w * 0.5;
         let pop_x = (flt_center - pop_w * 0.5).clamp(24.0, (vw - 24.0 - pop_w).max(24.0));
         let pop_y = (next_overlay_bottom - pop_h).max(min_top);
@@ -1072,7 +1267,7 @@ fn draw_library_overlays(
         } else {
             tail_with_ellipsis(raw_text, text_max, BP_FONT_MONO_REG, size, ls)
         };
-        b.raw_text(&shown, x + 14.0, y + 12.0, text_max, 16.0, BP_FONT_MONO_REG, size, if is_empty { pal.muted } else { pal.ink }, ls, 0);
+        b.raw_text(&shown, x + 14.0, y, text_max, bar_h, BP_FONT_MONO_REG, size, if is_empty { pal.muted } else { pal.ink }, ls, BP_UI_FLAG_TEXT_VCENTER);
         if !is_empty {
             let caret_off = crate::text_fit::estimate_text_width(&shown, BP_FONT_MONO_REG, size, ls).min(text_max);
             b.raw_rect(x + 14.0 + caret_off + 1.5, y + 11.0, lw.max(1.0), 15.0, pal.accent, BpUiColor::clear(), 0.0);
@@ -1110,6 +1305,68 @@ fn draw_library_overlays(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_wallhaven_topic_strip(
+    state: &GuiState,
+    b: &mut UiBuilder,
+    pal: &ThemePalette,
+    x: f32,
+    y: f32,
+    w: f32,
+    lw: f32,
+) {
+    let mut strip = elem_floating(UiBuilder::hash("wh_topics", 0), x, y, w, TOPIC_STRIP_H, false, 14, false);
+    strip.style.kind = BP_UI_CMD_GLASS;
+    strip.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.72));
+    strip.style.border_or_bg2 = pal.hairline;
+    strip.style.border_w = lw;
+    strip.style.grain_alpha = pal.grain_alpha;
+    strip.style.rim_alpha = pal.rim_alpha;
+    strip.style.shadow_alpha = pal.shadow_alpha;
+    b.open(&strip);
+    b.close();
+
+    b.cur_z = 15;
+    b.blocker(x, y, w, TOPIC_STRIP_H);
+
+    let pad = 6.0;
+    let gap = 3.0;
+    let count = ALL_WALLHAVEN_TOPICS.len();
+    let chip_w = ((w - pad * 2.0 - gap * (count.saturating_sub(1) as f32)) / count as f32).max(26.0);
+    let chip_h = TOPIC_STRIP_H - 6.0;
+    let cy = y + 3.0;
+    let active_fill = if pal.is_dark { pal.ink.with_alpha(0.14) } else { BpUiColor::srgb(255, 255, 255, 0.72) };
+    let inactive_ink = if pal.is_dark { pal.ink.with_alpha(0.74) } else { pal.muted };
+
+    for (ti, &topic) in ALL_WALLHAVEN_TOPICS.iter().enumerate() {
+        let cx = x + pad + ti as f32 * (chip_w + gap);
+        if cx + chip_w > x + w - pad + 1.0 {
+            break;
+        }
+        let active = state.wallhaven_topic == topic;
+        if active {
+            b.raw_rect(cx, cy, chip_w, chip_h, active_fill, pal.hairline, 1.0);
+            b.raw_rect(cx + 4.0, cy + (chip_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+        }
+        let lbl_x = cx + if active { 8.0 } else { 1.0 };
+        let lbl_w = (chip_w - if active { 9.0 } else { 2.0 }).max(14.0);
+        let lbl = truncate_with_ellipsis(topic.label(), lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
+        b.raw_text(
+            &lbl,
+            lbl_x,
+            cy,
+            lbl_w,
+            chip_h,
+            if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+            7.6,
+            if active { pal.ink } else { inactive_ink },
+            0.15,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.hit(HitAction::set_wallhaven_topic(ti as u8), cx, y, chip_w, TOPIC_STRIP_H);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_filters_popover(
     state: &GuiState,
     b: &mut UiBuilder,
@@ -1136,70 +1393,215 @@ fn draw_filters_popover(
     b.cur_z = 17;
     b.blocker(x, y, w, h);
 
+    let compact_pop = h < 300.0;
+    let row_h = if compact_pop { 19.0 } else { 21.0 };
+    let row_step = if compact_pop { 22.0 } else { 26.0 };
     let ix = x + 16.0;
     let iw = w - 32.0;
-    let mut cy = y + 12.0;
+    let mut cy = y + 10.0;
 
-    b.raw_text("FILTERS / CATALOG", ix, cy + 2.0, iw * 0.65, 14.0, BP_FONT_SANS_BOLD, 10.5, pal.ink, 0.35, 0);
+    b.raw_text("FILTERS / WALLHAVEN & CATALOG", ix, cy, iw * 0.72, 18.0, BP_FONT_SANS_BOLD, 10.2, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
     let can_reset = state.has_any_filter();
     let rst_w = 56.0;
     let rst_x = ix + iw - rst_w;
-    b.raw_rect(rst_x, cy - 1.0, rst_w, 18.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, 1.0);
-    b.raw_text("RESET", rst_x, cy + 3.0, rst_w, 10.0, BP_FONT_MONO_SEMI, 8.5, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER);
-    b.hit(HitAction::ResetFilters, rst_x, cy - 1.0, rst_w, 18.0);
-    cy += 23.0;
+    b.raw_rect(rst_x, cy, rst_w, 18.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, 1.0);
+    b.raw_text("RESET", rst_x, cy, rst_w, 18.0, BP_FONT_MONO_SEMI, 8.4, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    b.hit(HitAction::ResetFilters, rst_x, cy, rst_w, 18.0);
+    cy += 22.0;
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
-    cy += 10.0;
+    cy += if compact_pop { 6.0 } else { 8.0 };
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, "RES:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", true, &[
         ("ANY", state.res_filter == ResolutionFilter::Any, false, HitAction::SetResolutionFilter(0)),
         ("1080P+", state.res_filter == ResolutionFilter::Fhd1080p, true, HitAction::SetResolutionFilter(1)),
         ("2K+", state.res_filter == ResolutionFilter::Qhd2k, true, HitAction::SetResolutionFilter(2)),
         ("4K+", state.res_filter == ResolutionFilter::Uhd4k, true, HitAction::SetResolutionFilter(3)),
     ]);
-    cy += 30.0;
+    cy += row_step;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, "ASPECT:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "ASPECT:", true, &[
         ("ANY", state.aspect_filter == AspectFilter::Any, false, HitAction::SetAspectFilter(0)),
         ("16:9", state.aspect_filter == AspectFilter::Ratio16x9, true, HitAction::SetAspectFilter(1)),
         ("16:10", state.aspect_filter == AspectFilter::Ratio16x10, true, HitAction::SetAspectFilter(2)),
         ("21:9", state.aspect_filter == AspectFilter::Ratio21x9, true, HitAction::SetAspectFilter(3)),
     ]);
-    cy += 30.0;
+    cy += row_step;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, "KIND:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "KIND:", true, &[
         ("ALL", state.kind_filter == KindFilter::All, false, HitAction::SetKindFilter(0)),
         ("IMAGES", state.kind_filter == KindFilter::Images, true, HitAction::SetKindFilter(1)),
         ("VIDEO", state.kind_filter == KindFilter::Video, true, HitAction::SetKindFilter(2)),
         ("SCENES", state.kind_filter == KindFilter::Scenes, true, HitAction::SetKindFilter(3)),
     ]);
-    cy += 30.0;
+    cy += row_step;
 
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
-    cy += 11.0;
+    cy += if compact_pop { 6.0 } else { 8.0 };
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, "WALLHAVEN:", true, &[
-        ("OFF", !state.wallhaven_enabled, false, HitAction::SetWallhavenEnabled(false)),
-        ("ON", state.wallhaven_enabled, true, HitAction::SetWallhavenEnabled(true)),
-    ]);
-    cy += 30.0;
-
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, "WH CAT:", state.wallhaven_enabled, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "WH CAT:", true, &[
         ("ALL", state.wallhaven_category == WallhavenCategory::All, false, HitAction::SetWallhavenCategory(0)),
-        ("GEN", state.wallhaven_category == WallhavenCategory::General, state.wallhaven_enabled, HitAction::SetWallhavenCategory(1)),
-        ("ANIME", state.wallhaven_category == WallhavenCategory::Anime, state.wallhaven_enabled, HitAction::SetWallhavenCategory(2)),
-        ("PPL", state.wallhaven_category == WallhavenCategory::People, state.wallhaven_enabled, HitAction::SetWallhavenCategory(3)),
+        ("GEN", state.wallhaven_category == WallhavenCategory::General, true, HitAction::SetWallhavenCategory(1)),
+        ("ANIME", state.wallhaven_category == WallhavenCategory::Anime, true, HitAction::SetWallhavenCategory(2)),
+        ("PPL", state.wallhaven_category == WallhavenCategory::People, true, HitAction::SetWallhavenCategory(3)),
     ]);
-    cy += 33.0;
+    cy += row_step;
 
-    let note_col = if pal.is_dark { pal.ink.with_alpha(0.68) } else { pal.muted };
-    let note_raw = if state.wallhaven_enabled {
-        "SFW ONLY (PURITY=100) · UNVERIFIED COMMUNITY SOURCE"
-    } else {
-        "OFFLINE CURATED + SHADERS · WALLHAVEN OPT-IN OFF"
-    };
-    let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 8.2, 0.25);
-    b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 8.2, note_col, 0.25, 0);
+    let sort_opts: Vec<(&str, bool, bool, HitAction)> = ALL_WALLHAVEN_SORTINGS
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s.label(), state.wallhaven_sorting == s, i > 0, HitAction::set_wallhaven_sorting(i as u8)))
+        .collect();
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "SORT:", true, &sort_opts);
+    cy += row_step;
+
+    let range_enabled = state.wallhaven_sorting == WallhavenSorting::Toplist;
+    let range_opts: Vec<(&str, bool, bool, HitAction)> = ALL_WALLHAVEN_TOP_RANGES
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| (r.label(), state.wallhaven_top_range == r, range_enabled, HitAction::set_wallhaven_top_range(i as u8)))
+        .collect();
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RANGE:", range_enabled, &range_opts);
+    cy += row_step;
+
+    // Purity selector (`NSFW` unlocks only when personal API key is set)
+    let has_key = state.has_wallhaven_api_key();
+    let lbl_w = 72.0f32.min(iw * 0.24);
+    let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
+    b.raw_text("PURITY:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+    let sx = ix + lbl_w + 6.0;
+    let sw = (iw - lbl_w - 6.0).max(80.0);
+    let pow = sw / ALL_WALLHAVEN_PURITIES.len() as f32;
+    b.raw_rect(sx, cy, sw, row_h, BpUiColor::clear(), pal.hairline, 1.0);
+    for (pi, &pur) in ALL_WALLHAVEN_PURITIES.iter().enumerate() {
+        let ox = sx + pi as f32 * pow;
+        let locked = pur == WallhavenPurity::Nsfw && !has_key;
+        let active = state.wallhaven_purity == pur && !locked;
+        if active {
+            let fill = if pur == WallhavenPurity::Sfw { pal.ink.with_alpha(0.14) } else { pal.accent };
+            b.raw_rect(ox, cy, pow, row_h, fill, BpUiColor::clear(), 0.0);
+        }
+        if pi > 0 && !active {
+            b.raw_line(ox, cy + 4.0, ox, cy + row_h - 4.0, pal.hairline, lw, false, 0.0);
+        }
+        let txt = if locked { "NSFW [KEY]" } else { pur.label() };
+        let col = if locked {
+            pal.muted.with_alpha(0.45)
+        } else if active && pur != WallhavenPurity::Sfw {
+            pal.accent_ink
+        } else {
+            pal.ink
+        };
+        b.raw_text(
+            txt,
+            ox,
+            cy,
+            pow,
+            row_h,
+            if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+            if locked { 7.6 } else { 8.4 },
+            col,
+            0.2,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        if !locked {
+            b.hit(HitAction::set_wallhaven_purity(pi as u8), ox, cy, pow, row_h);
+        }
+    }
+    cy += row_step;
+
+    // Color swatches row (when room allows)
+    if cy + row_h + 36.0 <= y + h {
+        b.raw_text("COLOR:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+        let any_w = 34.0;
+        let any_active = state.color_filter.is_none();
+        b.raw_rect(sx, cy, any_w, row_h, if any_active { pal.ink.with_alpha(0.12) } else { BpUiColor::clear() }, pal.hairline, 1.0);
+        b.raw_text("ANY", sx, cy, any_w, row_h, BP_FONT_MONO_REG, 7.8, if any_active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::set_color_filter(None), sx, cy, any_w, row_h);
+
+        let sw_x0 = sx + any_w + 6.0;
+        let sw_avail = (sx + sw - sw_x0).max(80.0);
+        let sw_gap = 4.0;
+        let sw_count = WALLHAVEN_COLOR_SWATCHES.len();
+        let sw_size = ((sw_avail - sw_gap * (sw_count.saturating_sub(1) as f32)) / sw_count as f32)
+            .min(row_h - 3.0)
+            .max(10.0);
+        let sw_y = cy + (row_h - sw_size) * 0.5;
+        for (ci, &rgb) in WALLHAVEN_COLOR_SWATCHES.iter().enumerate() {
+            let cx = sw_x0 + ci as f32 * (sw_size + sw_gap);
+            let r = ((rgb >> 16) & 0xFF) as u8;
+            let g = ((rgb >> 8) & 0xFF) as u8;
+            let bl = (rgb & 0xFF) as u8;
+            let selected = state.color_filter == Some(rgb);
+            if selected {
+                b.raw_rect(cx - 1.5, sw_y - 1.5, sw_size + 3.0, sw_size + 3.0, BpUiColor::clear(), pal.accent, 1.5);
+            }
+            b.raw_rect(cx, sw_y, sw_size, sw_size, BpUiColor::srgb(r, g, bl, 1.0), pal.hairline, 1.0);
+            b.hit(HitAction::set_color_filter(Some(rgb)), cx - 1.0, cy, sw_size + 2.0, row_h);
+        }
+        cy += row_step;
+    }
+
+    // Personal Wallhaven API Key input row
+    if cy + row_h + 12.0 <= y + h {
+        b.raw_text("API KEY:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+        let clr_w = if has_key { 38.0 } else { 0.0 };
+        let key_w = (sw - if has_key { clr_w + 5.0 } else { 0.0 }).max(80.0);
+        let key_border = if state.wh_api_key_editing { pal.accent } else { pal.hairline };
+        let key_fill = if state.wh_api_key_editing {
+            pal.ink.with_alpha(0.10)
+        } else {
+            BpUiColor::clear()
+        };
+        b.raw_rect(sx, cy, key_w, row_h, key_fill, key_border, 1.0);
+        let masked = state.wallhaven_api_key_masked();
+        let display_txt = if !masked.is_empty() {
+            masked
+        } else if state.wh_api_key_editing {
+            "TYPE OR PASTE KEY... (ESC)".to_string()
+        } else {
+            "PERSONAL KEY (OPTIONAL)".to_string()
+        };
+        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.2, 0.35);
+        b.raw_text(
+            &key_txt,
+            sx + 7.0,
+            cy,
+            key_w - 14.0,
+            row_h,
+            BP_FONT_MONO_REG,
+            8.2,
+            if has_key { pal.ink } else { pal.muted },
+            0.35,
+            BP_UI_FLAG_TEXT_VCENTER,
+        );
+        if state.wh_api_key_editing {
+            let caret_x = sx + 7.0 + if has_key {
+                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.2, 0.35).min(key_w - 16.0) + 1.5
+            } else {
+                0.0
+            };
+            b.raw_rect(caret_x, cy + 4.0, lw.max(1.0), row_h - 8.0, pal.accent, BpUiColor::clear(), 0.0);
+        }
+        b.hit(HitAction::ToggleWallhavenKeyEdit, sx, cy, key_w, row_h);
+        if has_key {
+            let clx = sx + key_w + 5.0;
+            b.raw_rect(clx, cy, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
+            b.raw_text("CLR", clx, cy, clr_w, row_h, BP_FONT_MONO_SEMI, 8.0, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(HitAction::ClearWallhavenKey, clx, cy, clr_w, row_h);
+        }
+        cy += row_step;
+    }
+
+    if cy + 10.0 <= y + h {
+        let note_col = if pal.is_dark { pal.ink.with_alpha(0.68) } else { pal.muted };
+        let note_raw = if has_key {
+            "PERSONAL WALLHAVEN KEY ACTIVE · NSFW & FULL QUOTA UNLOCKED"
+        } else {
+            "LIVE WALLHAVEN TOPLIST + 95 SHADERS · ADD API KEY TO UNLOCK NSFW"
+        };
+        let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.8, 0.22);
+        b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.8, note_col, 0.22, BP_UI_FLAG_TEXT_VCENTER);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1210,11 +1612,12 @@ fn draw_compact_seg_row(
     x: f32,
     y: f32,
     w: f32,
+    h: f32,
     label: &str,
     enabled: bool,
     opts: &[(&str, bool, bool, HitAction)],
 ) {
-    let lbl_w = 82.0f32.min(w * 0.28);
+    let lbl_w = 72.0f32.min(w * 0.24);
     let lbl_col = if !enabled {
         pal.muted.with_alpha(0.55)
     } else if pal.is_dark {
@@ -1222,12 +1625,12 @@ fn draw_compact_seg_row(
     } else {
         pal.muted
     };
-    b.raw_text(label, x, y + 6.0, lbl_w, 12.0, BP_FONT_MONO_REG, 8.8, lbl_col, 0.25, 0);
+    b.raw_text(label, x, y, lbl_w, h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
     let sx = x + lbl_w + 6.0;
     let sw = (w - lbl_w - 6.0).max(80.0);
     let ow = sw / opts.len().max(1) as f32;
     let frame_col = if enabled { pal.hairline } else { pal.hairline.with_alpha(0.45) };
-    b.raw_rect(sx, y, sw, 22.0, BpUiColor::clear(), frame_col, 1.0);
+    b.raw_rect(sx, y, sw, h, BpUiColor::clear(), frame_col, 1.0);
     for (i, &(lbl, active, use_accent, act)) in opts.iter().enumerate() {
         let ox = sx + i as f32 * ow;
         if active {
@@ -1238,10 +1641,10 @@ fn draw_compact_seg_row(
             } else {
                 pal.ink.with_alpha(0.14)
             };
-            b.raw_rect(ox, y, ow, 22.0, fill, BpUiColor::clear(), 0.0);
+            b.raw_rect(ox, y, ow, h, fill, BpUiColor::clear(), 0.0);
         }
         if i > 0 && !active && !opts[i - 1].1 {
-            b.raw_line(ox, y + 4.0, ox, y + 18.0, frame_col, lw, false, 0.0);
+            b.raw_line(ox, y + 4.0, ox, y + h - 4.0, frame_col, lw, false, 0.0);
         }
         let text_col = if !enabled {
             pal.muted.with_alpha(0.55)
@@ -1253,17 +1656,17 @@ fn draw_compact_seg_row(
         b.raw_text(
             lbl,
             ox,
-            y + 6.0,
+            y,
             ow,
-            11.0,
+            h,
             if active && enabled { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-            8.6,
+            8.4,
             text_col,
-            0.22,
-            BP_UI_FLAG_TEXT_CENTER,
+            0.2,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         if enabled {
-            b.hit(act, ox, y, ow, 22.0);
+            b.hit(act, ox, y, ow, h);
         }
     }
 }
@@ -1324,19 +1727,19 @@ fn draw_library_empty_state(
         let bw = 176.0f32.min((cw - 48.0) * 0.56);
         let bx = cx + 18.0;
         b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
-        b.raw_text("ENABLE WALLHAVEN", bx, btn_y + 8.5, bw, 12.0, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text("ENABLE WALLHAVEN", bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(HitAction::EnableWallhaven, bx, btn_y, bw, btn_h);
 
         let rx = bx + bw + 10.0;
         let rw = (cx + cw - 18.0 - rx).max(88.0);
         b.raw_rect(rx, btn_y, rw, btn_h, BpUiColor::clear(), pal.hairline, 1.0);
-        b.raw_text("RESET FILTERS", rx, btn_y + 8.5, rw, 12.0, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text("RESET FILTERS", rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(HitAction::ResetFilters, rx, btn_y, rw, btn_h);
     } else {
         let rw = 152.0;
         let rx = cx + (cw - rw) * 0.5;
         b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.08), pal.hairline, 1.0);
-        b.raw_text("RESET FILTERS", rx, btn_y + 8.5, rw, 12.0, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text("RESET FILTERS", rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(HitAction::ResetFilters, rx, btn_y, rw, btn_h);
     }
 }
@@ -1463,7 +1866,7 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.raw_rect(ox, ry, half_w, row_h, if on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, ctrl_border, 1.0);
         if on { b.raw_rect(ox + 6.0, ry + (row_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0); }
         let cap = truncate_with_ellipsis(lbl, half_w - 16.0, BP_FONT_MONO_REG, 8.2, 0.2);
-        b.raw_text(&cap, ox + 8.0, ry + (row_h - 10.0) * 0.5, half_w - 12.0, 12.0, BP_FONT_MONO_REG, 8.2, if on { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text(&cap, ox + 8.0, ry, half_w - 12.0, row_h, BP_FONT_MONO_REG, 8.2, if on { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(act, ox, ry, half_w, row_h);
     }
 
@@ -1542,8 +1945,8 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.raw_rect(sw_x + 46.0, ay + 2.0, 46.0, 24.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
     }
     b.raw_line(sw_x + 46.0, ay + 2.0, sw_x + 46.0, ay + 26.0, pal.hairline, lw_px, false, 0.0);
-    b.raw_text("ON", sw_x, ay + 8.0, 46.0, 12.0, BP_FONT_MONO_SEMI, 9.5, if state.auto_adapt { pal.accent_ink } else { pal.ink }, 0.25, BP_UI_FLAG_TEXT_CENTER);
-    b.raw_text("OFF", sw_x + 46.0, ay + 8.0, 46.0, 12.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER);
+    b.raw_text("ON", sw_x, ay + 2.0, 46.0, 24.0, BP_FONT_MONO_SEMI, 9.5, if state.auto_adapt { pal.accent_ink } else { pal.ink }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    b.raw_text("OFF", sw_x + 46.0, ay + 2.0, 46.0, 24.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     b.hit(HitAction::SetAutoAdapt(true), sw_x, ay + 2.0, 46.0, 24.0);
     b.hit(HitAction::SetAutoAdapt(false), sw_x + 46.0, ay + 2.0, 46.0, 24.0);
 }
@@ -1624,7 +2027,7 @@ fn draw_monitor_wireframe(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 #[allow(clippy::too_many_arguments)]
 fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, lw: f32, x: f32, y: f32, w: f32, h: f32, label: &str, opts: &[(&str, bool, HitAction)]) {
     let frame_border = pal.hairline.with_alpha((pal.hairline.a * 1.55).clamp(0.46, 0.88));
-    b.raw_text(label, x, y + (h - 11.0) * 0.5, 114.0, 14.0, BP_FONT_MONO_REG, 9.2, pal.muted, 0.25, 0);
+    b.raw_text(label, x, y, 114.0, h, BP_FONT_MONO_REG, 9.2, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
     let sx = x + 118.0;
     let sw = (w - 118.0).max(80.0);
     let ow = sw / opts.len().max(1) as f32;
@@ -1640,14 +2043,14 @@ fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, lw: f32, x: f32, y: f32, 
         b.raw_text(
             lbl,
             ox,
-            y + (h - 10.5) * 0.5,
+            y,
             ow,
-            12.0,
+            h,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             9.0,
             if active { pal.accent_ink } else { pal.ink },
             0.2,
-            BP_UI_FLAG_TEXT_CENTER,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         b.hit(act, ox, y, ow, h);
     }
@@ -1663,7 +2066,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     // Brand block: 10x10 sharp accent square + RASTRA bold grotesk
     b.raw_rect(bx + 16.0, by + 15.0, 10.0, 10.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("RASTRA", bx + 34.0, by + 13.0, 112.0, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, 0);
+    b.raw_text("RASTRA", bx + 34.0, by, 112.0, CMD_BLADE_H, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, BP_UI_FLAG_TEXT_VCENTER);
 
     // Nav tabs: LIBRARY | STUDIO | DISPLAYS + sliding 2px underline spring
     let nav_x = bx + 178.0;
@@ -1673,7 +2076,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         ("DISPLAYS", 140.0, 66.0, state.view == GuiView::Displays, HitAction::TabDisplays),
     ];
     for (ti, &(lbl, ox, tw, active, act)) in tabs.iter().enumerate() {
-        b.raw_text(lbl, nav_x + ox, by + 13.5, tw, 14.0, if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED }, 10.5, if active { pal.ink } else { pal.muted }, 0.4, BP_UI_FLAG_TEXT_CENTER);
+        b.raw_text(lbl, nav_x + ox, by, tw, CMD_BLADE_H, if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED }, 10.5, if active { pal.ink } else { pal.muted }, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(act, nav_x + ox, by, tw, CMD_BLADE_H);
         if ti < 2 {
             let dvx = nav_x + ox + tw + 7.0;
@@ -1704,12 +2107,12 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     let apply_x = sw_start - 74.0;
     b.raw_rect(apply_x, by + 8.0, 52.0, 24.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("APPLY", apply_x, by + 14.0, 52.0, 14.0, BP_FONT_SANS_BOLD, 10.0, pal.accent_ink, 0.35, BP_UI_FLAG_TEXT_CENTER);
+    b.raw_text("APPLY", apply_x, by + 8.0, 52.0, 24.0, BP_FONT_SANS_BOLD, 10.0, pal.accent_ink, 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     b.hit(HitAction::Apply, apply_x, by + 6.0, 52.0, 28.0);
 
     let pause_x = apply_x - 32.0;
     b.raw_rect(pause_x, by + 8.0, 24.0, 24.0, BpUiColor::srgb(255, 255, 255, 0.10), pal.hairline, 1.0);
-    b.raw_text(if state.daemon_paused { "▶" } else { "||" }, pause_x, by + 14.0, 24.0, 14.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER);
+    b.raw_text(if state.daemon_paused { "▶" } else { "||" }, pause_x, by + 8.0, 24.0, 24.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     b.hit(HitAction::TogglePause, pause_x, by + 6.0, 24.0, 28.0);
 
     // Hide telemetry below `bw < 690` so it never collides with `DISPLAYS` tab (`A04-17`).
@@ -1722,7 +2125,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
             "D1".to_string()
         };
         let tele_txt = format!("{disp_tag} · {} FPS", state.fps_limit);
-        b.raw_text(&tele_txt, pause_x - 98.0, by + 14.5, 86.0, 14.0, BP_FONT_MONO_REG, 9.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT);
+        b.raw_text(&tele_txt, pause_x - 98.0, by, 86.0, CMD_BLADE_H, BP_FONT_MONO_REG, 9.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
     }
 }
 
