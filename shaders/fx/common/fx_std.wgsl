@@ -153,16 +153,16 @@ fn fx_sample(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn fx_sample_rgb(uv: vec2<f32>, chroma: f32) -> vec3<f32> {
-    let base = fx_sample(uv);
+    var col = fx_sample(uv);
     if (chroma > 0.0001) {
         let off = (uv - vec2<f32>(0.5, 0.5)) * (0.025 * chroma);
-        return vec3<f32>(
+        col = vec3<f32>(
             fx_sample(uv + off).r,
-            base.g,
+            col.g,
             fx_sample(uv - off).b
         );
     }
-    return base;
+    return col;
 }
 
 fn fx_sample_depth(uv: vec2<f32>, pseudo_z: f32, depth_mode: f32) -> f32 {
@@ -316,12 +316,10 @@ fn fx_color_info(c: vec3<f32>) -> FxColorInfo {
 fn fx_soft_shoulder(c_in: vec3<f32>) -> vec3<f32> {
     let c = max(c_in, vec3<f32>(0.0));
     let peak = max(c.r, max(c.g, c.b));
-    if (peak <= 0.86) {
-        return c;
-    }
-    let excess = peak - 0.86;
+    let excess = max(peak - 0.86, 0.0);
     let rolled = 0.86 + (0.14 * excess) / (excess + 0.14);
-    return clamp(c * (rolled / max(peak, 1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let gain = select(1.0, rolled / max(peak, 1e-5), peak > 0.86);
+    return clamp(c * gain, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Purely spatial triangular-PDF dither (+/- 0.75/255) eliminating 8-bit gradient banding.

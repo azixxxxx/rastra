@@ -251,9 +251,23 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
         BpErr err = bp_win_ipc_err(GetLastError());
         free(path); bp_win_ipc_stop(server); return err;
     }
+    char def_pipe[260] = {0};
+    bool is_default = (bp_win_default_pipe_path(def_pipe, sizeof(def_pipe)) == BP_OK
+        && _stricmp(daemon->pipe_path, def_pipe) == 0);
+    wchar_t mutex_name[80];
+    if (is_default) {
+        swprintf(mutex_name, 80, L"%ls", BP_WIN_MUTEX_NAME);
+    } else {
+        uint64_t h = 14695981039346656037ULL;
+        for (const char *p = daemon->pipe_path; *p; p++) {
+            uint8_t c = (uint8_t)(*p >= 'A' && *p <= 'Z' ? (*p + 32) : *p);
+            h ^= c; h *= 1099511628211ULL;
+        }
+        swprintf(mutex_name, 80, L"%ls_%016llx", BP_WIN_MUTEX_NAME, (unsigned long long)h);
+    }
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
     SetLastError(ERROR_SUCCESS);
-    HANDLE mutex = CreateMutexW(&sa, TRUE, BP_WIN_MUTEX_NAME);
+    HANDLE mutex = CreateMutexW(&sa, TRUE, mutex_name);
     DWORD mutex_err = GetLastError();
     if (!mutex || mutex_err == ERROR_ALREADY_EXISTS) {
         if (mutex) CloseHandle(mutex);

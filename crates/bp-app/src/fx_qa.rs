@@ -602,6 +602,17 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     }
 
     #[test]
+    fn all_69_shipped_modular_fx_pass_fxc_hazard_linter() {
+        assert_eq!(FxMode::MODULAR_MODES.len(), 69);
+        for mode in FxMode::MODULAR_MODES {
+            let body = fx_mode_wgsl(mode.slug())
+                .unwrap_or_else(|| panic!("missing packed WGSL for {}", mode.slug()));
+            lint_fx_wgsl_hazards(body)
+                .unwrap_or_else(|e| panic!("{} failed FXC hazard linter: {e}", mode.slug()));
+        }
+    }
+
+    #[test]
     fn fx_qa_cli_runs_end_to_end_gpu_on_modular_mode() {
         let host = bp_host::LiveHost;
         let env = AppEnv::from_system();
