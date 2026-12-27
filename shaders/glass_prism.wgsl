@@ -1,7 +1,7 @@
-// MIT — Rastra v2.0 Shared WGSL Standard Library (`shaders/rastra_std.wgsl`)
+// MIT — Rastra v2.1 Shared WGSL Standard Library (`shaders/rastra_std.wgsl`)
 // Canonical Frame/Params ABI, sin-free hashes, simplex/value/ridged noise, curl warp,
-// Voronoi, 2D SDF primitives, Oklab color mixing, AgX/ACES tonemapping, fwidth AA,
-// min(res) aspect framing, safe smoothstep, and mandatory triangular IGN dithering.
+// Voronoi, 2D SDF primitives, Oklab color mixing, AgX/ACES tonemapping, optical fwidth AA,
+// min(res) aspect framing, safe smoothstep, and native-pixel triangular IGN dithering.
 
 const RS_PI: f32 = 3.14159265359;
 const RS_TAU: f32 = 6.28318530718;
@@ -83,27 +83,34 @@ fn rs_rot2(a: f32) -> mat2x2<f32> {
     return mat2x2<f32>(c, -s, s, c);
 }
 
-// fwidth-based anti-aliased edge, hairline, and grid/isoline helpers.
+// Optical DPR multiplier keeping hairlines crisp on both 1x and 2x HiDPI/4K panels.
+fn rs_dpr_optical() -> f32 {
+    return mix(1.0, clamp(max(frame.dpr, 1.0), 1.0, 2.5), 0.55);
+}
+
+// fwidth-based anti-aliased edge, hairline, and grid/isoline helpers (crisp ±0.5 px filter).
 fn rs_aa_step(edge: f32, x: f32) -> f32 {
-    let w = max(fwidth(x), 1e-4);
+    let w = max(fwidth(x), 1e-4) * 0.5;
     return rs_sstep(edge - w, edge + w, x);
 }
 
 fn rs_aa_fill(sd: f32) -> f32 {
-    let w = max(fwidth(sd), 1e-4);
+    let w = max(fwidth(sd), 1e-4) * 0.5;
     return 1.0 - rs_sstep(-w, w, sd);
 }
 
 fn rs_aa_line(dist: f32, half_px: f32) -> f32 {
     let fw = max(fwidth(dist), 1e-4);
     let d_px = abs(dist) / fw;
-    return 1.0 - rs_sstep(max(half_px - 0.65, 0.0), half_px + 0.65, d_px);
+    let h = half_px * rs_dpr_optical();
+    return 1.0 - rs_sstep(max(h - 0.5, 0.0), h + 0.5, d_px);
 }
 
 fn rs_aa_grid(coord: f32, half_px: f32) -> f32 {
     let fw = max(fwidth(coord), 1e-4);
     let d = abs(fract(coord - 0.5) - 0.5) / fw;
-    return 1.0 - rs_sstep(max(half_px - 0.65, 0.0), half_px + 0.65, d);
+    let h = half_px * rs_dpr_optical();
+    return 1.0 - rs_sstep(max(h - 0.5, 0.0), h + 0.5, d);
 }
 
 // Sin-free deterministic hashes (identical across Apple Metal and Windows D3D11).
@@ -180,6 +187,28 @@ fn rs_fbm4(p_in: vec2<f32>) -> f32 {
     return clamp(acc, 0.0, 1.0);
 }
 
+// 5-octave high-resolution simplex FBM in [0, 1] for razor-sharp 2880x1800 / 4K detail.
+fn rs_fbm5(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.50;
+    for (var i = 0; i < 5; i = i + 1) {
+        acc = acc + amp * (rs_snoise(p) * 0.5 + 0.5);
+        p = vec2<f32>(p.x * 1.88 - p.y * 0.72, p.x * 0.72 + p.y * 1.88) + vec2<f32>(7.1, 3.7);
+        amp = amp * 0.49;
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
+// Band-limited high-frequency micro-detail in [-1, 1] that stays crisp at 4K without aliasing thumbs.
+fn rs_micro_detail(p: vec2<f32>, freq: f32) -> f32 {
+    let q = p * freq;
+    let fw = length(fwidth(q));
+    let atten = 1.0 - rs_sstep(0.45, 1.35, fw);
+    let n = rs_snoise(q) * 0.65 + rs_snoise(q * 2.07 + vec2<f32>(4.3, -2.9)) * 0.35;
+    return n * atten;
+}
+
 fn rs_ridge3(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var acc = 0.0;
@@ -193,9 +222,9 @@ fn rs_ridge3(p_in: vec2<f32>) -> f32 {
     return clamp(acc, 0.0, 1.0);
 }
 
-// Divergence-free 2D curl vector field & domain warp.
+// Divergence-free 2D curl vector field & domain warp (tight finite-diff eps for crisp 4K flow).
 fn rs_curl(p: vec2<f32>) -> vec2<f32> {
-    let e = 0.035;
+    let e = 0.012;
     let dx = (rs_snoise(p + vec2<f32>(e, 0.0)) - rs_snoise(p - vec2<f32>(e, 0.0))) / (2.0 * e);
     let dy = (rs_snoise(p + vec2<f32>(0.0, e)) - rs_snoise(p - vec2<f32>(0.0, e))) / (2.0 * e);
     return vec2<f32>(dy, -dx);
@@ -337,13 +366,13 @@ fn rs_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
     return min(x, rolled);
 }
 
-// Mandatory triangular-PDF Interleaved Gradient Noise anti-banding dither (DPR-invariant).
+// Mandatory triangular-PDF Interleaved Gradient Noise anti-banding dither (native physical pixels).
 fn rs_ign(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 fn rs_dither_tri(uv: vec2<f32>) -> f32 {
-    let px = floor(uv * rs_res() / max(frame.dpr, 1.0));
+    let px = floor(uv * rs_res());
     return (rs_ign(px) - rs_ign(px + vec2<f32>(17.0, 31.0))) / 255.0;
 }
 

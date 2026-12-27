@@ -3,11 +3,15 @@
 //! no network, no TLS, no external crates inside this crate.
 
 pub mod aerials;
+pub mod alphacoders;
 pub mod artic;
 pub mod byok;
+pub mod konachan;
 pub mod met;
 pub mod nasa;
 pub mod packtap;
+pub mod polyhaven;
+pub mod space_feeds;
 pub mod wallhaven;
 pub mod wikimedia;
 pub mod workshop;

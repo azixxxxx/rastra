@@ -165,18 +165,43 @@ impl wallhaven::Transport for HostHttpFetcher<'_> {
 /// Read optional user Wallhaven API key from `RASTRA_WALLHAVEN_API_KEY`, config, or
 /// `<config_dir>/wallhaven.key`. Never logged or placed into URLs.
 pub fn resolve_wallhaven_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Option<String> {
-    if let Ok(raw) = std::env::var("RASTRA_WALLHAVEN_API_KEY") {
+    resolve_secret_key(
+        "RASTRA_WALLHAVEN_API_KEY",
+        cfg.wallhaven_api_key.as_opt_str(),
+        "wallhaven.key",
+        env,
+    )
+}
+
+/// Read optional user Alpha Coders BYOK API key from `RASTRA_ALPHACODERS_API_KEY`, config, or
+/// `<config_dir>/alphacoders.key`. Never logged or placed into URLs.
+pub fn resolve_alphacoders_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Option<String> {
+    resolve_secret_key(
+        "RASTRA_ALPHACODERS_API_KEY",
+        cfg.alphacoders_api_key.as_opt_str(),
+        "alphacoders.key",
+        env,
+    )
+}
+
+fn resolve_secret_key(
+    env_var: &str,
+    cfg_value: Option<&str>,
+    key_filename: &str,
+    env: &AppEnv,
+) -> Option<String> {
+    if let Ok(raw) = std::env::var(env_var) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    if let Some(k) = cfg.wallhaven_api_key.as_opt_str() {
+    if let Some(k) = cfg_value {
         return Some(k.to_string());
     }
     let cfg_path = PathBuf::from(env.config_path());
     if let Some(parent) = cfg_path.parent() {
-        let key_file = parent.join("wallhaven.key");
+        let key_file = parent.join(key_filename);
         if key_file.is_file() {
             #[cfg(unix)]
             {
@@ -724,8 +749,9 @@ pub fn v2_entry_color_u32(rgb: [u8; 3]) -> u32 {
     (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
 }
 
-/// Curated verified concept tags for all 100 built-in WGSL shaders (never derived from raw
-/// unverified strings). Co-located with the exact `bp_core::shader::builtin_shader_metas()` set.
+/// Curated verified concept tags for all built-in WGSL shaders (never derived from raw
+/// unverified strings). Co-located with the active `bp_core::shader::builtin_shader_metas()` set
+/// (covers all 95 surviving v2.1 shaders and legacy aliases across all 10 visual schools).
 pub fn builtin_shader_tags(id: &str) -> Vec<String> {
     let explicit: Option<&[&str]> = match id {
         "aurora" => Some(&["aurora borealis", "sky", "night"]),

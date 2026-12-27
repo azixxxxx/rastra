@@ -35,6 +35,11 @@ use bp_core::config::{
     PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config,
     load_config_checked, save_config_checked, scale_mode_from_str,
 };
+use bp_core::depth_engine::{
+    DEPTH_MODEL_MAX_BYTES, DepthModelManifest, DepthModelStatus, clear_downloading_marker,
+    commit_verified_model, model_dir, model_status, remove_model, set_downloading_marker,
+    status_to_json,
+};
 use bp_core::effects::{
     FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, generate_fx_hlsl,
     generate_fx_msl, generate_fx_shader_for_os, pack_fx_params, pack_fx_params_compat_v2,
@@ -72,8 +77,8 @@ use crate::catalog_runtime::{
 };
 use crate::cli::{
     AutostartAction, CacheAction, CacheArgs, CatalogArgs, CatalogSearchArgs, CliCmd, DaemonArgs,
-    FxIpcArgs, NextArgs, PlayArgs, SmokeRenderArgs, StopArgs, clamp_fps, clamp_render_scale,
-    clamp_shader_speed, parse_cli,
+    DepthModelAction, DepthModelArgs, FxIpcArgs, NextArgs, PlayArgs, SmokeRenderArgs, StopArgs,
+    clamp_fps, clamp_render_scale, clamp_shader_speed, parse_cli,
 };
 
 // Command handlers return an exit code, including on broken stdout/stderr.
@@ -680,7 +685,7 @@ pub fn ipc_send_with_autospawn(
     };
     let frame = ipc_frame(&json);
     match host.ipc_request(socket_path, &frame) {
-        Err(bp_host::BP_ERR_IPC_DISCONNECT) => (),
+        Err(bp_host::BP_ERR_IPC_DISCONNECT) | Err(bp_host::BP_ERR_NOT_FOUND) => (),
         other => return decode_ipc_reply(req.id, other),
     }
     // A client supplying the new wallpaper must not race the startup restore.
@@ -792,6 +797,7 @@ fn print_help(out: &mut dyn Write) -> u8 {
         out,
         "  rastra cache status|gc [--root <dir>] [--quota-mib N]"
     );
+    emit!(out, "  {}", crate::cli::DEPTH_MODEL_USAGE);
     emit!(
         out,
         "  rastra import <dir|shader.fs|.glsl|.wgsl|.hex|.gpl> [--out <path>]"
@@ -3212,6 +3218,167 @@ fn cmd_video(
     Ok(())
 }
 
+fn decode_depth_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Download, SHA-256 verify, and atomically commit the optional `Depth-Anything-V2-Small` model.
+/// Shared by both `rastra depth-model install` and the Studio `INSTALL` UI button.
+pub(crate) fn install_depth_model_verified(
+    cache_root: &Path,
+    host: &dyn WallpaperHost,
+) -> Result<DepthModelStatus, String> {
+    let current = model_status(cache_root);
+    if current.is_ready() {
+        return Ok(current);
+    }
+    if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
+        return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
+    }
+    let manifest = DepthModelManifest::default_manifest();
+    let expected = decode_depth_sha256_hex(&manifest.sha256)
+        .ok_or_else(|| "invalid depth model manifest sha256".to_string())?;
+    let dir = model_dir(cache_root);
+    fs::create_dir_all(&dir).map_err(|e| format!("create depth model dir failed: {e}"))?;
+    if let Err(e) = set_downloading_marker(cache_root, 10) {
+        eprintln!("rastra: failed to write depth download marker: {e}");
+    }
+    let staged = dir.join(format!("{}.{}.part", manifest.filename, std::process::id()));
+    let staged_str = staged.to_string_lossy().into_owned();
+    let dl = host.http_download_ex(
+        &manifest.download_url,
+        &staged_str,
+        DEPTH_MODEL_MAX_BYTES,
+        180_000,
+        Some(&expected),
+        &[],
+    );
+    let res = match dl {
+        Ok(info) if info.err_code == BP_OK && (info.http_status == 0 || info.http_status == 200) => {
+            if let Err(e) = set_downloading_marker(cache_root, 95) {
+                eprintln!("rastra: failed to update depth download marker: {e}");
+            }
+            commit_verified_model(cache_root, &staged, &manifest.sha256, &manifest.download_url)
+        }
+        Ok(info) => Err(format!(
+            "depth model download failed (HTTP {}, code {})",
+            info.http_status, info.err_code
+        )),
+        Err(code) => Err(format!(
+            "depth model download failed ({})",
+            bp_err_code_str(code)
+        )),
+    };
+    if res.is_err() {
+        clear_downloading_marker(cache_root);
+        if let Err(e) = fs::remove_file(&staged)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to clean staged depth model {}: {e}", staged.display());
+        }
+    }
+    res
+}
+
+fn cmd_depth_model(
+    da: &DepthModelArgs,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let cache_root = Path::new(&env.catalog_cache_dir()).to_path_buf();
+    match da.action {
+        DepthModelAction::Status => {
+            let st = model_status(&cache_root);
+            if da.json {
+                emit!(out, "{}", status_to_json(&st, &cache_root));
+            } else {
+                match &st {
+                    DepthModelStatus::NotInstalled => {
+                        emit!(
+                            out,
+                            "depth-model: not_installed (run `rastra depth-model install` to fetch ~47 MiB Depth-Anything-V2-Small)"
+                        );
+                    }
+                    DepthModelStatus::Downloading { progress_pct } => {
+                        emit!(out, "depth-model: downloading ({progress_pct}%)");
+                    }
+                    DepthModelStatus::Ready {
+                        model_path,
+                        bytes,
+                        backend,
+                        ..
+                    } => {
+                        emit!(
+                            out,
+                            "depth-model: ready ({bytes} bytes, backend={backend}, path={})",
+                            model_path.display()
+                        );
+                    }
+                    DepthModelStatus::Error { message } => {
+                        emit!(out, "depth-model: error ({message})");
+                    }
+                }
+            }
+            0
+        }
+        DepthModelAction::Install => match install_depth_model_verified(&cache_root, host) {
+            Ok(st) => {
+                if da.json {
+                    emit!(out, "{}", status_to_json(&st, &cache_root));
+                } else if let DepthModelStatus::Ready {
+                    model_path,
+                    bytes,
+                    backend,
+                    ..
+                } = st
+                {
+                    emit!(
+                        out,
+                        "Installed depth-anything-v2-small ({bytes} bytes, backend={backend}) -> {}",
+                        model_path.display()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                if da.json {
+                    let st = DepthModelStatus::Error { message: e.clone() };
+                    emit!(out, "{}", status_to_json(&st, &cache_root));
+                } else {
+                    emit!(err, "rastra depth-model install failed: {e}");
+                }
+                1
+            }
+        },
+        DepthModelAction::Remove => match remove_model(&cache_root) {
+            Ok(removed) => {
+                let st = model_status(&cache_root);
+                if da.json {
+                    emit!(out, "{}", status_to_json(&st, &cache_root));
+                } else if removed {
+                    emit!(out, "Removed depth-anything-v2-small model cache.");
+                } else {
+                    emit!(out, "Depth model was not installed.");
+                }
+                0
+            }
+            Err(e) => {
+                emit!(err, "rastra depth-model remove failed: {e}");
+                1
+            }
+        },
+    }
+}
+
 /// Dispatch parsed CLI arguments against `host` and `env`.
 pub fn dispatch_cli(
     args: &[String],
@@ -3252,6 +3419,7 @@ pub fn dispatch_cli(
         CliCmd::Scan { dir } => cmd_scan(&dir, env, out),
         CliCmd::Catalog(ca) => cmd_catalog(&ca, host, env, out, err),
         CliCmd::Cache(ca) => cmd_cache(&ca, env, out, err),
+        CliCmd::DepthModel(da) => cmd_depth_model(&da, host, env, out, err),
         CliCmd::Import { target, out_path } => {
             cmd_import(&target, out_path.as_deref(), env, out, err)
         }
@@ -3283,7 +3451,13 @@ pub fn dispatch_cli(
 
 #[cfg(test)]
 mod restore_tests {
-    use super::restore_owner_matches;
+    use super::{ipc_send_with_autospawn, restore_owner_matches};
+    use bp_core::ipc::IpcRequest;
+    use bp_host::{
+        BP_CAP_IPC_NATIVE, BP_ERR_NOT_FOUND, BP_ERR_UNSUPPORTED, BpErr, MonitorInfo,
+        RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts, WallpaperHost,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn restore_requires_successful_status_from_this_process() {
@@ -3300,5 +3474,60 @@ mod restore_tests {
         ] {
             assert!(!restore_owner_matches(reply, 2, 42));
         }
+    }
+
+    #[test]
+    fn ipc_autospawns_daemon_on_bp_err_not_found() {
+        struct NotFoundThenReadyHost {
+            spawned: AtomicBool,
+            spawn_calls: AtomicUsize,
+        }
+        impl WallpaperHost for NotFoundThenReadyHost {
+            fn host_caps(&self) -> u64 { BP_CAP_IPC_NATIVE }
+            fn platform_os(&self) -> i32 { 2 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { "/bin/rastra".into() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> {
+                if !self.spawned.load(Ordering::SeqCst) {
+                    Err(BP_ERR_NOT_FOUND)
+                } else {
+                    Ok(r#"{"v":1,"id":7,"ok":true,"data":{}}"#.into())
+                }
+            }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> {
+                self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+                self.spawned.store(true, Ordering::SeqCst);
+                Ok(4242)
+            }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        }
+
+        let host = NotFoundThenReadyHost {
+            spawned: AtomicBool::new(false),
+            spawn_calls: AtomicUsize::new(0),
+        };
+        let req = IpcRequest {
+            v: 1,
+            id: 7,
+            cmd: "apply".into(),
+            target: "shader:aurora".into(),
+            ..IpcRequest::default()
+        };
+        let resp = ipc_send_with_autospawn("", "/bin/rastra", &req, &host);
+        assert!(resp.ok, "expected apply to succeed after auto-spawn on BP_ERR_NOT_FOUND: {resp:?}");
+        assert_eq!(host.spawn_calls.load(Ordering::SeqCst), 1);
     }
 }

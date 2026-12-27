@@ -641,7 +641,11 @@ fn validate_put(put: &CachePut) -> Result<(), CatalogError> {
         let byok_ok = (put.license == "Pixabay Content License"
             && license_allowed_for_origin(&put.license, Origin::ByokPixabay))
             || (put.license == "Wallhaven Unverified"
-                && license_allowed_for_origin(&put.license, Origin::OptInWallhaven));
+                && license_allowed_for_origin(&put.license, Origin::OptInWallhaven))
+            || (put.license == crate::connectors::alphacoders::ALPHACODERS_LICENSE
+                && license_allowed_for_origin(&put.license, Origin::ByokAlphaCoders))
+            || (put.license == crate::connectors::konachan::KONACHAN_LICENSE
+                && license_allowed_for_origin(&put.license, Origin::OptInKonachan));
         if !byok_ok {
             return Err(CatalogError::License(format!("cache rejected license '{}'", put.license)));
         }
@@ -948,6 +952,66 @@ mod tests {
         assert!(matches!(cache.put(&mut fetcher, &put, 1), Err(CatalogError::License(_))));
         assert_eq!(cache.config().cap_for_kind("video").unwrap(), 256 * 1024 * 1024);
         assert_eq!(cache.config().cap_for_kind("image").unwrap(), 64 * 1024 * 1024);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caches_v21_extra_sources_with_strict_host_and_license_checks() {
+        let root = temp_root("v21_sources");
+        let mut cache = DiskCache::open(CacheConfig::from_quota_mib(&root, 512).unwrap()).unwrap();
+        let mut fetcher = MemoryFetcher::default();
+        let cases = [
+            (
+                "alphacoders-1001",
+                "https://images8.alphacoders.com/100/1001.jpg",
+                crate::connectors::alphacoders::ALPHACODERS_LICENSE,
+                b"alphacoders-bytes".as_slice(),
+            ),
+            (
+                "konachan-220877",
+                "https://konachan.net/image/09d2/220877.png",
+                crate::connectors::konachan::KONACHAN_LICENSE,
+                b"konachan-bytes".as_slice(),
+            ),
+            (
+                "polyhaven-sky-bp-1",
+                "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Backplates/sky/jpg_pretty/1.jpg",
+                crate::connectors::polyhaven::POLYHAVEN_LICENSE,
+                b"polyhaven-bytes".as_slice(),
+            ),
+            (
+                "esawebb-weic2623a",
+                "https://cdn.esawebb.org/archives/images/large/weic2623a.jpg",
+                crate::connectors::space_feeds::SPACE_LICENSE,
+                b"esawebb-bytes".as_slice(),
+            ),
+        ];
+        for (i, (key, url, license, body)) in cases.iter().enumerate() {
+            fetcher.insert(url, 200, body.to_vec());
+            let put = CachePut {
+                key: (*key).into(),
+                url: (*url).into(),
+                expected_sha256: sha256_hex(body),
+                kind: "image".into(),
+                license: (*license).into(),
+                attribution: "test".into(),
+                headers: Vec::new(),
+            };
+            let out = cache.put(&mut fetcher, &put, (i as u64) + 1).expect(key);
+            assert!(out.downloaded, "{key}");
+            assert!(cache.path_for(key).is_some(), "{key}");
+        }
+        // AlphaCoders license on non-BYOK host must still fail closed.
+        let bad = CachePut {
+            key: "bad-ac".into(),
+            url: "https://evil.example/ac.jpg".into(),
+            expected_sha256: sha256_hex(b"bad"),
+            kind: "image".into(),
+            license: crate::connectors::alphacoders::ALPHACODERS_LICENSE.into(),
+            attribution: "test".into(),
+            headers: Vec::new(),
+        };
+        assert!(matches!(cache.put(&mut fetcher, &bad, 99), Err(CatalogError::Url(_))));
         let _ = fs::remove_dir_all(&root);
     }
 }

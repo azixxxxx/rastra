@@ -249,6 +249,8 @@ pub struct WallpaperConfig {
     pub theme_auto_adapt: bool,
     #[serde(default, skip_serializing_if = "RedactedSecret::is_empty")]
     pub wallhaven_api_key: RedactedSecret,
+    #[serde(default, skip_serializing_if = "RedactedSecret::is_empty")]
+    pub alphacoders_api_key: RedactedSecret,
     pub fx: PersistedFxConfig,
 }
 
@@ -260,7 +262,7 @@ impl Default for WallpaperConfig {
             display_id: "all".to_string(),
             scale_mode: ScaleMode::Fill,
             fps_limit: 60,
-            render_scale: 0.75,
+            render_scale: 1.0,
             shader_speed: 1.0,
             volume: 50,
             muted: true,
@@ -271,6 +273,7 @@ impl Default for WallpaperConfig {
             theme_id: "twilight_slate".to_string(),
             theme_auto_adapt: false,
             wallhaven_api_key: RedactedSecret::default(),
+            alphacoders_api_key: RedactedSecret::default(),
             fx: PersistedFxConfig::default(),
         }
     }
@@ -464,7 +467,7 @@ mod tests {
         assert_eq!(c.display_id, "all");
         assert_eq!(c.scale_mode, ScaleMode::Fill);
         assert_eq!(c.fps_limit, 60);
-        assert_eq!(c.render_scale, 0.75);
+        assert_eq!(c.render_scale, 1.0);
         assert_eq!(c.shader_speed, 1.0);
         assert_eq!(c.volume, 50);
         assert!(c.muted);
@@ -513,7 +516,8 @@ mod tests {
             custom_dirs: vec!["/wallpapers".to_string()],
             theme_id: "celadon_sage".to_string(),
             theme_auto_adapt: true,
-            wallhaven_api_key: RedactedSecret::default(),
+            wallhaven_api_key: RedactedSecret("wh_secret_test_key".into()),
+            alphacoders_api_key: RedactedSecret("ac_secret_test_key".into()),
             fx: PersistedFxConfig {
                 mode: "halftone".to_string(),
                 density: 100.0,
@@ -545,6 +549,15 @@ mod tests {
         assert!(raw.contains("\"bloom\":0.4"));
         assert!(raw.contains("\"glitch\":0.2"));
         assert!(raw.contains("\"theme_id\":\"celadon_sage\""));
+        let dbg = format!("{loaded:?}");
+        assert!(!dbg.contains("wh_secret_test_key"));
+        assert!(!dbg.contains("ac_secret_test_key"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config with API keys must be 0600 on Unix");
+        }
     }
 
     #[test]
@@ -562,7 +575,7 @@ mod tests {
         assert_eq!(old.display_id, "all");
         assert_eq!(old.theme_id, "twilight_slate");
         assert!(!old.theme_auto_adapt);
-        assert_eq!(old.render_scale, 0.75);
+        assert_eq!(old.render_scale, 1.0);
         assert_eq!(old.shader_speed, 1.0);
         assert_eq!(old.scale_mode, ScaleMode::Fill);
         assert!(old.muted);

@@ -68,7 +68,7 @@ BpErr bp_host_ipc_request(
             if (errno != EINPROGRESS && errno != EAGAIN) {
                 int saved = errno;
                 close(fd);
-                return bp_mac_errno_to_err(saved);
+                return saved == ENOENT ? BP_ERR_IPC_DISCONNECT : bp_mac_errno_to_err(saved);
             }
             for (;;) {
                 uint64_t now = bp_mac_monotonic_ns();
@@ -85,7 +85,8 @@ BpErr bp_host_ipc_request(
             socklen_t slen = sizeof(so_err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
                 close(fd);
-                return bp_mac_errno_to_err(so_err ? so_err : ECONNREFUSED);
+                int err = so_err ? so_err : ECONNREFUSED;
+                return err == ENOENT ? BP_ERR_IPC_DISCONNECT : bp_mac_errno_to_err(err);
             }
         }
         struct xucred cred;

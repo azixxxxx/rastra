@@ -102,7 +102,7 @@ bool bp_win_fx_is_active(const BpWinFx *fx) {
     if (v[35] >= 0.5f) {
         return v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
             || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
-            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f;
+            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f || v[52] > 0.0001f;
     }
     return false;
 }
@@ -115,7 +115,7 @@ bool bp_win_fx_has_grain(const BpWinFx *fx) {
     ReleaseSRWLockShared((PSRWLOCK)&fx->lock);
     if (isfinite(v[7]) && v[7] > 0.0001f) return true;
     int mode = isfinite(v[0]) ? (int)floorf(v[0] + 0.5f) : 0;
-    if (mode == 9 || mode == 21 || mode == 22 || mode == 23 || mode == 24) return true;
+    if (mode == 9 || (mode >= 21 && mode <= 30)) return true;
     if (isfinite(v[35]) && v[35] >= 0.5f) {
         return (isfinite(v[17]) && v[17] > 0.0001f) || (isfinite(v[19]) && v[19] > 0.5f)
             || (isfinite(v[26]) && v[26] > 0.0001f) || (isfinite(v[28]) && v[28] > 0.0001f);

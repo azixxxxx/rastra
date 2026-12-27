@@ -1,0 +1,726 @@
+//! Non-blocking background 4K Master Resolver, Tier-2 AI 2.5D Depth Map Generator, and
+//! on-demand `Depth-Anything-V2-Small` Model Installer (`ADR-0011`).
+//!
+//! Shares exact on-disk cache paths with `ApplyWorker` (`<cache>/wallhaven/<id>.<ext>`,
+//! `<cache>/extra_sources/<id>.<ext>`, and verified `DiskCache` catalog entries) so opening
+//! a card in Studio upgrades smoothly from the `640x360` Library thumb to a crisp 4K
+//! (`<= 3840x2160`) master off the UI thread, and clicking `APPLY` reuses that exact file.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bp_catalog::Entry;
+use bp_catalog::index::index_v2::{V2Details, V2Manifest};
+use bp_core::depth_engine::{
+    DEPTH_MAP_H, DEPTH_MAP_W, DepthModelStatus, load_or_generate_depth_r8,
+};
+use bp_host::{LiveHost, WallpaperHost};
+use bp_ui::state::DepthModelUiState;
+use bp_ui::virtual_grid::AssetId;
+
+use crate::catalog_runtime::resolve_v2_detail;
+use crate::commands::{AppEnv, install_depth_model_verified};
+use crate::gui::apply_worker::{
+    download_extra_source_master, download_wallhaven_master, resolve_verified_catalog_entry,
+};
+use crate::gui::studio_preview::decode_studio_image;
+
+const RESOLVER_DROP_GRACE: Duration = Duration::from_millis(500);
+
+/// Remote or cached source description handed to [`MasterResolver`] for Studio 4K upgrade.
+#[derive(Clone)]
+pub(crate) enum MasterSource {
+    #[cfg(test)]
+    LocalFile(PathBuf),
+    CatalogV1(Entry),
+    CatalogV2 {
+        bucket_root: PathBuf,
+        local_v2_dir: Option<PathBuf>,
+        manifest: Arc<V2Manifest>,
+        entry_id: String,
+        title: String,
+        source: String,
+        license: String,
+        width: u32,
+        height: u32,
+        luma: f64,
+        shard_id: u16,
+        detail_index: u16,
+    },
+    Wallhaven {
+        id: String,
+        master_url: String,
+    },
+    ExtraSource {
+        id: String,
+        master_url: String,
+    },
+}
+
+/// Queued 4K master fetch + decode job.
+pub(crate) struct MasterJob {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub source: MasterSource,
+    pub env: AppEnv,
+}
+
+/// Decoded 4K master frame (or failure) returned to the GUI thread.
+pub(crate) struct MasterOutcome {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub result: Result<DecodedMaster, String>,
+}
+
+/// Decoded full-resolution Studio image ready for `HERO_IMAGE_SLOT` upload.
+pub(crate) struct DecodedMaster {
+    pub local_path: PathBuf,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Queued one-shot `512x288` R8 depth-map generation job.
+pub(crate) struct DepthJob {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub cache_dir: PathBuf,
+    pub cache_key: String,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Completed `512x288` R8 depth map ready for `Presenter::upload_depth_r8`.
+pub(crate) struct DepthOutcome {
+    pub generation: u64,
+    pub asset_id: AssetId,
+    pub result: Result<(Vec<u8>, u32, u32), String>,
+}
+
+/// Completed background `Depth-Anything-V2-Small` installation outcome.
+pub(crate) struct ModelInstallOutcome {
+    pub ui_state: DepthModelUiState,
+    pub status_msg: String,
+}
+
+struct MasterShared {
+    pending: Option<MasterJob>,
+    shutdown: bool,
+}
+
+struct DepthShared {
+    pending_depth: Option<DepthJob>,
+    pending_install: Option<PathBuf>,
+    shutdown: bool,
+}
+
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Dual-lane background worker:
+/// 1. `rastra-master-resolver` — resolves & decodes 4K Studio masters (drops stale jobs on card switch).
+/// 2. `rastra-depth-worker` — computes cached `512x288` R8 depth maps (`< 25 ms`) and handles
+///    on-demand `Depth-Anything-V2-Small` downloads without blocking Studio master loading.
+pub(crate) struct MasterResolver {
+    master_gen: Arc<AtomicU64>,
+    master_shared: Arc<(Mutex<MasterShared>, Condvar)>,
+    master_done: Arc<(Mutex<bool>, Condvar)>,
+    master_rx: Receiver<MasterOutcome>,
+    master_handle: Option<JoinHandle<()>>,
+    active_master_asset: Option<AssetId>,
+    failed_master: Option<(AssetId, std::time::Instant)>,
+
+    depth_gen: Arc<AtomicU64>,
+    depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
+    depth_done: Arc<(Mutex<bool>, Condvar)>,
+    depth_rx: Receiver<DepthOutcome>,
+    install_rx: Receiver<ModelInstallOutcome>,
+    depth_handle: Option<JoinHandle<()>>,
+    active_depth_asset: Option<AssetId>,
+    install_in_flight: bool,
+}
+
+impl MasterResolver {
+    pub(crate) fn spawn() -> Self {
+        let master_gen = Arc::new(AtomicU64::new(0));
+        let master_shared = Arc::new((
+            Mutex::new(MasterShared {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let master_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (master_tx, master_rx) = mpsc::channel::<MasterOutcome>();
+
+        let m_gen_bg = Arc::clone(&master_gen);
+        let m_sh_bg = Arc::clone(&master_shared);
+        let m_done_bg = Arc::clone(&master_done);
+        let master_handle = match thread::Builder::new()
+            .name("rastra-master-resolver".to_string())
+            .spawn(move || {
+                let _guard = DoneGuard(m_done_bg);
+                master_worker_loop(m_gen_bg, m_sh_bg, master_tx);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn master resolver thread: {e}");
+                if let Ok(mut d) = master_done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+
+        let depth_gen = Arc::new(AtomicU64::new(0));
+        let depth_shared = Arc::new((
+            Mutex::new(DepthShared {
+                pending_depth: None,
+                pending_install: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let depth_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (depth_tx, depth_rx) = mpsc::channel::<DepthOutcome>();
+        let (install_tx, install_rx) = mpsc::channel::<ModelInstallOutcome>();
+
+        let d_gen_bg = Arc::clone(&depth_gen);
+        let d_sh_bg = Arc::clone(&depth_shared);
+        let d_done_bg = Arc::clone(&depth_done);
+        let depth_handle = match thread::Builder::new()
+            .name("rastra-depth-worker".to_string())
+            .spawn(move || {
+                let _guard = DoneGuard(d_done_bg);
+                depth_worker_loop(d_gen_bg, d_sh_bg, depth_tx, install_tx);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn depth worker thread: {e}");
+                if let Ok(mut d) = depth_done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+
+        Self {
+            master_gen,
+            master_shared,
+            master_done,
+            master_rx,
+            master_handle,
+            active_master_asset: None,
+            failed_master: None,
+            depth_gen,
+            depth_shared,
+            depth_done,
+            depth_rx,
+            install_rx,
+            depth_handle,
+            active_depth_asset: None,
+            install_in_flight: false,
+        }
+    }
+
+    /// Schedule a 4K master resolve + decode for `asset_id` (deduplicated if already active).
+    /// Returns `true` if a new background job was queued.
+    pub(crate) fn schedule_master(
+        &mut self,
+        asset_id: AssetId,
+        source: MasterSource,
+        env: AppEnv,
+    ) -> bool {
+        if self.active_master_asset == Some(asset_id) {
+            return false;
+        }
+        if let Some((failed_id, when)) = self.failed_master {
+            if failed_id == asset_id && when.elapsed() < std::time::Duration::from_secs(8) {
+                return false;
+            }
+            if failed_id != asset_id {
+                self.failed_master = None;
+            }
+        }
+        let generation = self
+            .master_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.active_master_asset = Some(asset_id);
+        if let Ok(mut st) = self.master_shared.0.lock() {
+            st.pending = Some(MasterJob {
+                generation,
+                asset_id,
+                source,
+                env,
+            });
+            self.master_shared.1.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card).
+    pub(crate) fn cancel_master(&mut self) {
+        self.failed_master = None;
+        if self.active_master_asset.is_some() {
+            self.master_gen.fetch_add(1, Ordering::SeqCst);
+            self.active_master_asset = None;
+            if let Ok(mut st) = self.master_shared.0.lock() {
+                st.pending = None;
+            }
+        }
+    }
+
+    /// Non-blocking drain of the latest completed 4K master matching the active generation.
+    pub(crate) fn poll_master(&mut self) -> Option<MasterOutcome> {
+        let cur = self.master_gen.load(Ordering::SeqCst);
+        let mut latest = None;
+        while let Ok(out) = self.master_rx.try_recv() {
+            if out.generation == cur {
+                latest = Some(out);
+            }
+        }
+        if let Some(ref out) = latest {
+            self.active_master_asset = None;
+            if out.result.is_err() {
+                self.failed_master = Some((out.asset_id, std::time::Instant::now()));
+            } else {
+                self.failed_master = None;
+            }
+        }
+        latest
+    }
+
+    /// Queue off-thread `512x288` R8 depth-map generation for `asset_id`.
+    pub(crate) fn schedule_depth(
+        &mut self,
+        asset_id: AssetId,
+        cache_dir: PathBuf,
+        cache_key: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.active_depth_asset == Some(asset_id) {
+            return false;
+        }
+        let generation = self.depth_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.active_depth_asset = Some(asset_id);
+        if let Ok(mut st) = self.depth_shared.0.lock() {
+            st.pending_depth = Some(DepthJob {
+                generation,
+                asset_id,
+                cache_dir,
+                cache_key,
+                rgba,
+                width,
+                height,
+            });
+            self.depth_shared.1.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking drain of the latest completed `512x288` R8 depth map.
+    pub(crate) fn poll_depth(&mut self) -> Option<DepthOutcome> {
+        let cur = self.depth_gen.load(Ordering::SeqCst);
+        let mut latest = None;
+        while let Ok(out) = self.depth_rx.try_recv() {
+            if out.generation == cur {
+                latest = Some(out);
+            }
+        }
+        if latest.is_some() {
+            self.active_depth_asset = None;
+        }
+        latest
+    }
+
+    /// Start background download & SHA-256 verification of `Depth-Anything-V2-Small`.
+    pub(crate) fn schedule_model_install(&mut self, cache_root: PathBuf) -> bool {
+        if self.install_in_flight {
+            return false;
+        }
+        if let Ok(mut st) = self.depth_shared.0.lock() {
+            st.pending_install = Some(cache_root);
+            self.install_in_flight = true;
+            self.depth_shared.1.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking drain of completed `Depth-Anything-V2-Small` installation.
+    pub(crate) fn poll_model_install(&mut self) -> Option<ModelInstallOutcome> {
+        let mut latest = None;
+        while let Ok(out) = self.install_rx.try_recv() {
+            latest = Some(out);
+        }
+        if latest.is_some() {
+            self.install_in_flight = false;
+        }
+        latest
+    }
+}
+
+fn wait_and_join(done: &Arc<(Mutex<bool>, Condvar)>, handle: Option<JoinHandle<()>>, label: &str) {
+    let Some(h) = handle else {
+        return;
+    };
+    let exited = if let Ok(mut finished) = done.0.lock() {
+        let mut left = RESOLVER_DROP_GRACE;
+        let mut ok = *finished;
+        while !ok && !left.is_zero() {
+            let t0 = Instant::now();
+            match done.1.wait_timeout(finished, left) {
+                Ok((next, _)) => {
+                    finished = next;
+                    ok = *finished;
+                    left = left.saturating_sub(t0.elapsed());
+                }
+                Err(_) => break,
+            }
+        }
+        ok
+    } else {
+        false
+    };
+    if exited {
+        if h.join().is_err() {
+            eprintln!("rastra: {label} panicked on shutdown");
+        }
+    } else {
+        eprintln!("rastra: {label} still finishing on exit; detaching");
+        drop(h);
+    }
+}
+
+impl Drop for MasterResolver {
+    fn drop(&mut self) {
+        self.master_gen.fetch_add(1, Ordering::SeqCst);
+        self.depth_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut st) = self.master_shared.0.lock() {
+            st.shutdown = true;
+            st.pending = None;
+            self.master_shared.1.notify_all();
+        }
+        if let Ok(mut st) = self.depth_shared.0.lock() {
+            st.shutdown = true;
+            st.pending_depth = None;
+            st.pending_install = None;
+            self.depth_shared.1.notify_all();
+        }
+        let mh = self.master_handle.take();
+        let dh = self.depth_handle.take();
+        wait_and_join(&self.master_done, mh, "master resolver");
+        wait_and_join(&self.depth_done, dh, "depth worker");
+    }
+}
+
+fn is_stale(gen_atom: &AtomicU64, expected: u64) -> bool {
+    gen_atom.load(Ordering::SeqCst) != expected
+}
+
+fn resolve_master_job(
+    job: &MasterJob,
+    gen_atom: &AtomicU64,
+    host: &dyn WallpaperHost,
+    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+) -> Result<DecodedMaster, String> {
+    let path_str = match &job.source {
+        #[cfg(test)]
+        MasterSource::LocalFile(p) => p.to_string_lossy().into_owned(),
+        MasterSource::CatalogV1(entry) => resolve_verified_catalog_entry(entry, host, &job.env)?,
+        MasterSource::CatalogV2 {
+            bucket_root,
+            local_v2_dir,
+            manifest,
+            entry_id,
+            title,
+            source,
+            license,
+            width,
+            height,
+            luma,
+            shard_id,
+            detail_index,
+        } => {
+            let detail = resolve_v2_detail(
+                bucket_root,
+                local_v2_dir.as_deref(),
+                manifest,
+                *shard_id,
+                *detail_index,
+                shard_cache,
+                Some(host),
+            )?;
+            if is_stale(gen_atom, job.generation) {
+                return Err("cancelled".to_string());
+            }
+            let entry = Entry {
+                id: entry_id.clone(),
+                title: title.clone(),
+                source: source.clone(),
+                collection: "Curated v2".to_string(),
+                kind: "image".to_string(),
+                master_url: detail.master_url,
+                thumb_480_url: detail.thumb_url,
+                lqip_b64: String::new(),
+                sha256: detail.sha256,
+                dhash64: format!("{:016x}", detail.dhash64),
+                width: *width,
+                height: *height,
+                luma: *luma,
+                license: license.clone(),
+                attribution: detail.attribution,
+                default_fx: detail.default_fx,
+            };
+            resolve_verified_catalog_entry(&entry, host, &job.env)?
+        }
+        MasterSource::Wallhaven { id, master_url } => {
+            download_wallhaven_master(id, master_url, host, &job.env)?
+        }
+        MasterSource::ExtraSource { id, master_url } => {
+            download_extra_source_master(id, master_url, host, &job.env)?
+        }
+    };
+
+    if is_stale(gen_atom, job.generation) {
+        return Err("cancelled".to_string());
+    }
+    let path = PathBuf::from(&path_str);
+    let (rgba, width, height) = decode_studio_image(&path, host)
+        .ok_or_else(|| format!("failed to decode 4K master {}", path.display()))?;
+    Ok(DecodedMaster {
+        local_path: path,
+        rgba,
+        width,
+        height,
+    })
+}
+
+fn master_worker_loop(
+    gen_atom: Arc<AtomicU64>,
+    shared: Arc<(Mutex<MasterShared>, Condvar)>,
+    tx: Sender<MasterOutcome>,
+) {
+    let host = LiveHost;
+    let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
+    loop {
+        let job = {
+            let (lock, cv) = &*shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            while st.pending.is_none() && !st.shutdown {
+                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                    return;
+                };
+                st = next;
+            }
+            if st.shutdown {
+                return;
+            }
+            let Some(j) = st.pending.take() else {
+                continue;
+            };
+            j
+        };
+        if is_stale(&gen_atom, job.generation) {
+            continue;
+        }
+        let res = resolve_master_job(&job, &gen_atom, &host, &mut shard_cache);
+        if !is_stale(&gen_atom, job.generation)
+            && let Err(e) = tx.send(MasterOutcome {
+                generation: job.generation,
+                asset_id: job.asset_id,
+                result: res,
+            })
+        {
+            eprintln!("rastra: master resolver channel closed: {e}");
+        }
+    }
+}
+
+fn depth_worker_loop(
+    gen_atom: Arc<AtomicU64>,
+    shared: Arc<(Mutex<DepthShared>, Condvar)>,
+    depth_tx: Sender<DepthOutcome>,
+    install_tx: Sender<ModelInstallOutcome>,
+) {
+    let host = LiveHost;
+    loop {
+        let (depth_job, install_root) = {
+            let (lock, cv) = &*shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            while st.pending_depth.is_none() && st.pending_install.is_none() && !st.shutdown {
+                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                    return;
+                };
+                st = next;
+            }
+            if st.shutdown {
+                return;
+            }
+            (st.pending_depth.take(), st.pending_install.take())
+        };
+
+        if let Some(job) = depth_job
+            && !is_stale(&gen_atom, job.generation)
+        {
+            let res = load_or_generate_depth_r8(
+                &job.cache_dir,
+                &job.cache_key,
+                &job.rgba,
+                job.width,
+                job.height,
+            )
+            .map(|(r8, _path, _hit)| (r8, DEPTH_MAP_W, DEPTH_MAP_H));
+            if !is_stale(&gen_atom, job.generation)
+                && let Err(e) = depth_tx.send(DepthOutcome {
+                    generation: job.generation,
+                    asset_id: job.asset_id,
+                    result: res,
+                })
+            {
+                eprintln!("rastra: depth worker channel closed: {e}");
+            }
+        }
+
+        if let Some(cache_root) = install_root {
+            let outcome = match install_depth_model_verified(&cache_root, &host) {
+                Ok(DepthModelStatus::Ready { .. }) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Ready,
+                    status_msg: "DEPTH AI MODEL READY".to_string(),
+                },
+                Ok(_) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Error,
+                    status_msg: "DEPTH AI ERR: UNEXPECTED STATUS".to_string(),
+                },
+                Err(e) => ModelInstallOutcome {
+                    ui_state: DepthModelUiState::Error,
+                    status_msg: format!("DEPTH AI ERR: {e}"),
+                },
+            };
+            if let Err(e) = install_tx.send(outcome) {
+                eprintln!("rastra: depth install channel closed: {e}");
+            }
+        }
+    }
+}
+
+/// Convert core [`DepthModelStatus`] into UI badge state [`DepthModelUiState`].
+pub(crate) fn core_depth_status_to_ui(status: &DepthModelStatus) -> DepthModelUiState {
+    match status {
+        DepthModelStatus::NotInstalled => DepthModelUiState::NotInstalled,
+        DepthModelStatus::Downloading { progress_pct } => {
+            DepthModelUiState::Downloading(*progress_pct)
+        }
+        DepthModelStatus::Ready { .. } => DepthModelUiState::Ready,
+        DepthModelStatus::Error { .. } => DepthModelUiState::Error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn master_resolver_decodes_local_image_and_generates_cached_r8_depth_off_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_master_resolver_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a valid 128x72 synthetic PNG on disk.
+        let img_path = dir.join("sample_4k_stub.png");
+        let mut img = image::RgbaImage::new(128, 72);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = ((x * 2) & 0xff) as u8;
+            let g = ((y * 3) & 0xff) as u8;
+            *px = image::Rgba([r, g, 120, 255]);
+        }
+        img.save(&img_path).unwrap();
+
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+
+        let mut resolver = MasterResolver::spawn();
+        assert!(resolver.schedule_master(
+            42,
+            MasterSource::LocalFile(img_path.clone()),
+            env.clone()
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut master = None;
+        while Instant::now() < deadline {
+            if let Some(out) = resolver.poll_master() {
+                master = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let outcome = master.expect("master resolver produced decoded image");
+        assert_eq!(outcome.asset_id, 42);
+        let decoded = outcome.result.expect("decoded master ok");
+        assert_eq!((decoded.width, decoded.height), (128, 72));
+        assert_eq!(decoded.rgba.len(), 128 * 72 * 4);
+
+        // Now test off-thread 512x288 R8 depth map generation.
+        let cache_dir = PathBuf::from(env.catalog_cache_dir());
+        assert!(resolver.schedule_depth(
+            42,
+            cache_dir.clone(),
+            "asset-42".to_string(),
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut depth = None;
+        while Instant::now() < deadline {
+            if let Some(out) = resolver.poll_depth() {
+                depth = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let depth_out = depth.expect("depth worker produced R8 depth map");
+        assert_eq!(depth_out.asset_id, 42);
+        let (r8, dw, dh) = depth_out.result.expect("depth generation ok");
+        assert_eq!((dw, dh), (DEPTH_MAP_W, DEPTH_MAP_H));
+        assert_eq!(r8.len(), (DEPTH_MAP_W * DEPTH_MAP_H) as usize);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

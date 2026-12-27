@@ -1,13 +1,17 @@
-//! Parity and ABI contract tests for Rastra v2.0 `FxParams` (`256 B`, `16 x float4`)
-//! and all 28 Studio & Desktop effects (`ADR-0010 D4`).
+//! Parity and ABI contract tests for Rastra v2.1 `FxParams` (`256 B`, `16 x float4`),
+//! Adaptive Matrix Rain, tombstoned CMYK, and all 6 Living-Photo FX (`mode 25..=30`,
+//! Tier 1 pure WGSL + Tier 2 `depth_tex` hook) (`ADR-0010 D4`, `ADR-0011`).
 
 use std::mem::{align_of, offset_of, size_of};
 
 use bp_core::effects::{
     FX_PARAMS_BYTES, FX_PARAMS_SCHEMA, FX_PARAMS_V1_BYTES, FxConfig, FxConfigV2, FxMode,
-    FxPalette, FxParams, compile_fx_hlsl, compile_fx_msl, fx_config_from_json, fx_config_to_json,
-    fx_is_active, fx_v2_is_active, generate_fx_hlsl, generate_fx_msl, generate_fx_wgsl,
-    is_animated, is_animated_v2, pack_fx_params, pack_fx_params_compat_v2, pack_fx_params_v2,
+    FxPalette, FxParams, compile_fx_hlsl, compile_fx_hlsl_with_depth, compile_fx_msl,
+    compile_fx_msl_with_depth, fx_config_from_json, fx_config_to_json, fx_is_active,
+    fx_v2_is_active, generate_fx_hlsl, generate_fx_hlsl_with_depth, generate_fx_msl,
+    generate_fx_msl_with_depth, generate_fx_shader_for_os_with_depth, generate_fx_wgsl,
+    generate_fx_wgsl_with_depth, is_animated, is_animated_v2, pack_fx_params,
+    pack_fx_params_compat_v2, pack_fx_params_v2,
 };
 
 #[test]
@@ -47,12 +51,28 @@ fn fx_params_v2_layout_is_256_bytes_16_vec4s() {
             "WGSL FxParams missing vec4<f32> field {field}"
         );
     }
+    assert!(
+        !wgsl.contains("fx_cmyk_dot"),
+        "removed CMYK helper must not remain in WGSL"
+    );
 }
 
 #[test]
-fn all_28_studio_fx_pack_roundtrip_and_classify_animation() {
-    // 23 primary modes + Clean + BrailleLed = 25 FxMode variants, plus 5 composable post modifiers.
-    assert_eq!(FxMode::ALL.len(), 25);
+fn all_active_fx_modes_pack_roundtrip_and_classify_animation() {
+    // 29 active FX modes + Clean = 30 entries in FxMode::ALL (CMYK tombstoned to Halftone).
+    assert_eq!(FxMode::ALL.len(), 30);
+    assert_eq!(FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(), 29);
+
+    // CMYK tombstone compatibility
+    assert_eq!(FxMode::from_code(6), FxMode::Halftone);
+    assert_eq!(FxMode::from_label("cmyk"), FxMode::Halftone);
+    assert_eq!(FxMode::from_label("halftone_cmyk"), FxMode::Halftone);
+    assert_eq!(FxMode::from_label("cmyk_halftone"), FxMode::Halftone);
+    let legacy_cmyk = fx_config_from_json("{\"mode\":\"halftone_cmyk\"}").unwrap();
+    assert_eq!(legacy_cmyk.mode, FxMode::Halftone);
+
+    // Matrix Rain defaults to auto-adaptive palette ([0, 0, 0])
+    assert_eq!(FxConfigV2::default().matrix_color, [0.0, 0.0, 0.0]);
 
     let expected_animated = [
         FxMode::MatrixRain,
@@ -60,6 +80,12 @@ fn all_28_studio_fx_pack_roundtrip_and_classify_animation() {
         FxMode::Kaleidoscope,
         FxMode::Vhs,
         FxMode::Glitch,
+        FxMode::LivingScene,
+        FxMode::WaterFlow,
+        FxMode::Sunbeams,
+        FxMode::Breeze,
+        FxMode::Particles,
+        FxMode::Twinkle,
     ];
 
     for &mode in &FxMode::ALL {
@@ -86,13 +112,60 @@ fn all_28_studio_fx_pack_roundtrip_and_classify_animation() {
             want_anim,
             "unexpected is_animated for {mode:?}"
         );
+        let v2_cfg = FxConfigV2::from(&cfg);
+        assert_eq!(
+            is_animated_v2(&v2_cfg),
+            want_anim,
+            "unexpected is_animated_v2 for {mode:?}"
+        );
         assert_eq!(fx_is_active(&cfg), mode != FxMode::None);
+        assert_eq!(fx_v2_is_active(&v2_cfg), mode != FxMode::None);
+
+        // Label & code roundtrip
+        assert_eq!(FxMode::from_code(mode.code()), mode);
+        assert_eq!(FxMode::from_label(mode.as_str()), mode);
 
         // JSON roundtrip preserves mode string cleanly.
         let js = fx_config_to_json(&cfg).expect("to_json");
         let back = fx_config_from_json(&js).expect("from_json");
         assert_eq!(back, cfg);
     }
+
+    // Living-Photo c13..c15 parameter packing & Tier 2 depth_mode flag
+    let living_v2 = FxConfigV2 {
+        base: FxConfig {
+            mode: FxMode::LivingScene,
+            ..FxConfig::default()
+        },
+        living_parallax: 0.72,
+        living_water: 0.44,
+        living_sunbeams: 0.55,
+        living_breeze: 0.38,
+        living_particles: 0.62,
+        living_twinkle: 0.48,
+        living_horizon: 0.58,
+        living_particle_kind: 2.0,
+        living_light_sweep: 0.40,
+        living_depth_strength: 0.85,
+        living_focus_plane: 0.45,
+        depth_mode: 1.0,
+        ..FxConfigV2::default()
+    };
+    assert!(is_animated_v2(&living_v2));
+    assert!(fx_v2_is_active(&living_v2));
+    let lp = FxParams::from_v2(&living_v2);
+    assert_eq!(lp.c0[0], 25.0);
+    assert_eq!(lp.c13, [0.72, 0.44, 0.55, 0.38]);
+    assert_eq!(lp.c14, [0.62, 0.48, 0.58, 2.0]);
+    assert_eq!(lp.c15, [0.40, 0.85, 0.45, 1.0]);
+
+    // Label aliases for all 6 Living-Photo FX
+    assert_eq!(FxMode::from_label("living"), FxMode::LivingScene);
+    assert_eq!(FxMode::from_label("water"), FxMode::WaterFlow);
+    assert_eq!(FxMode::from_label("godrays"), FxMode::Sunbeams);
+    assert_eq!(FxMode::from_label("wind"), FxMode::Breeze);
+    assert_eq!(FxMode::from_label("embers"), FxMode::Particles);
+    assert_eq!(FxMode::from_label("stars"), FxMode::Twinkle);
 
     // Composable post modifiers: CRT, Chroma, Split, Vignette are static (0.00% static CPU);
     // Grain & Glitch are animated.
@@ -145,6 +218,7 @@ fn canonical_fx_wgsl_compiles_via_naga_to_msl_and_hlsl_with_exact_bindings() {
     ] {
         assert!(msl.contains(needle), "MSL missing {needle}");
     }
+    assert!(!msl.contains("texture(1)"), "Tier-1 FX MSL must stay 1-texture compatible");
 
     // HLSL SM 5.0 bindings.
     for needle in [
@@ -158,27 +232,73 @@ fn canonical_fx_wgsl_compiles_via_naga_to_msl_and_hlsl_with_exact_bindings() {
     ] {
         assert!(hlsl.contains(needle), "HLSL missing {needle}");
     }
+    assert!(!hlsl.contains("register(t1)"), "Tier-1 FX HLSL must stay 1-texture compatible");
+}
+
+#[test]
+fn depth_enabled_fx_wgsl_compiles_via_naga_to_msl_texture1_and_hlsl_t1() {
+    let wgsl = generate_fx_wgsl_with_depth();
+    assert!(wgsl.contains("@group(0) @binding(4) var depth_tex: texture_2d<f32>;"));
+
+    let msl = compile_fx_msl_with_depth().expect("naga depth WGSL -> MSL 2.4");
+    let hlsl = compile_fx_hlsl_with_depth().expect("naga depth WGSL -> HLSL SM 5.0");
+
+    assert_eq!(msl, generate_fx_msl_with_depth());
+    assert_eq!(hlsl, generate_fx_hlsl_with_depth());
+    assert_eq!(generate_fx_shader_for_os_with_depth(false), msl);
+    assert_eq!(generate_fx_shader_for_os_with_depth(true), hlsl);
+
+    for needle in [
+        "fx_vs",
+        "fx_fs",
+        "fx_fs_main",
+        "buffer(0)",
+        "buffer(1)",
+        "texture(0)",
+        "texture(1)",
+        "sampler(0)",
+        "c15",
+    ] {
+        assert!(msl.contains(needle), "depth MSL missing {needle}");
+    }
+
+    for needle in [
+        "fx_vs",
+        "fx_fs",
+        "register(b0)",
+        "register(b1)",
+        "register(t0)",
+        "register(t1)",
+        "register(s0)",
+        "c15",
+    ] {
+        assert!(hlsl.contains(needle), "depth HLSL missing {needle}");
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn apple_metal_compiler_validates_naga_fx_msl() {
+fn apple_metal_compiler_validates_naga_fx_msl_tier1_and_tier2_depth() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let msl = generate_fx_msl();
-    let mut child = Command::new("xcrun")
-        .args(["-sdk", "macosx", "metal", "-x", "metal", "-c", "-", "-o", "/dev/null"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn xcrun metal");
-    child.stdin.as_mut().unwrap().write_all(msl.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "xcrun metal rejected FX MSL:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    for (label, msl) in [
+        ("tier1", generate_fx_msl()),
+        ("tier2_depth", generate_fx_msl_with_depth()),
+    ] {
+        let mut child = Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xcrun metal");
+        child.stdin.as_mut().unwrap().write_all(msl.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "xcrun metal rejected {label} FX MSL:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

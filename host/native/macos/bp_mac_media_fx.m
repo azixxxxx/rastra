@@ -12,7 +12,8 @@
 @end
 
 static NSTimer *bp_media_fx_start_timer(BpMediaFxTarget *t) {
-    NSTimeInterval dt = !t.videoMode && bp_mac_fx_is_animated(t.fxState) ? 1.0 / 24.0 : 1.0 / 60.0;
+    NSTimeInterval dt = !t.videoMode && bp_mac_fx_is_animated(t.fxState)
+        && !bp_mac_fx_is_spatial_animated(t.fxState) ? 1.0 / 24.0 : 1.0 / 60.0;
     NSTimer *tm = [NSTimer timerWithTimeInterval:dt target:t selector:@selector(step:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
     return tm;
@@ -134,7 +135,7 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     t.window = window;
     t.fxState = fx;
     t.videoMode = video;
-    t.renderScale = 0.75f;
+    t.renderScale = 1.0f;
     t.startTime = CACurrentMediaTime();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CAMetalLayer *layer = [CAMetalLayer layer];
@@ -146,8 +147,8 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     layer.contentsScale = window.screen ? window.screen.backingScaleFactor : 1.0;
     layer.drawableSize = CGSizeMake(
-        fmax(1, round(layer.frame.size.width * layer.contentsScale * 0.75)),
-        fmax(1, round(layer.frame.size.height * layer.contentsScale * 0.75)));
+        fmax(1, round(layer.frame.size.width * layer.contentsScale * t.renderScale)),
+        fmax(1, round(layer.frame.size.height * layer.contentsScale * t.renderScale)));
     t.metalLayer = layer;
     t.metalLayer.hidden = !bp_mac_fx_is_active(fx);
     t.queue = [device newCommandQueue];

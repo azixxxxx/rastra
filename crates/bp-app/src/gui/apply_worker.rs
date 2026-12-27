@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bp_catalog::cache::{CachePut, unix_now};
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
-use bp_catalog::url::is_allowed_host;
+use bp_catalog::url::{is_allowed_host, is_byok_asset_url, is_catalog_asset_url};
 use bp_catalog::{CacheConfig, DiskCache, Entry, IMAGE_MAX_BYTES, verify_file};
 use bp_core::config::ScaleMode;
 use bp_core::effects::FxConfigV2;
@@ -23,6 +23,8 @@ use bp_host::{BP_CAP_HTTP_STREAM, BP_OK, LiveHost, WallpaperHost, has_cap};
 
 use crate::catalog_runtime::{HostHttpFetcher, resolve_v2_detail};
 use crate::commands::{AppEnv, ipc_send_with_autospawn, prepare_apply_request_v2};
+
+use bp_ui::virtual_grid::AssetId;
 
 const WORKER_DROP_GRACE: Duration = Duration::from_millis(600);
 
@@ -53,11 +55,17 @@ pub enum ApplyTargetSource {
         id: String,
         master_url: String,
     },
+    /// Verified v2.1 extra source item (`PolyHaven`, `SpaceFeeds`, `Konachan`, `AlphaCoders`).
+    ExtraSource {
+        id: String,
+        master_url: String,
+    },
 }
 
 /// One queued apply job.
 pub struct ApplyJob {
     pub generation: u64,
+    pub asset_id: AssetId,
     pub title: String,
     pub source: ApplyTargetSource,
     pub display_id: String,
@@ -78,6 +86,7 @@ pub struct ApplyJob {
 /// Completed background apply result returned to the GUI thread.
 pub struct ApplyOutcome {
     pub generation: u64,
+    pub asset_id: AssetId,
     pub ok: bool,
     pub status: String,
     pub applied_target: Option<String>,
@@ -411,7 +420,31 @@ fn commit_catalog_pin_transition(
     }
 }
 
-fn download_wallhaven_master(
+/// Deterministic on-disk cache path for a Wallhaven full-resolution master.
+pub(crate) fn wallhaven_master_cache_path(id: &str, master_url: &str, env: &AppEnv) -> PathBuf {
+    let dir = PathBuf::from(env.catalog_cache_dir()).join("wallhaven");
+    let ext = media_ext_for_url(master_url, "jpg");
+    dir.join(format!("{}.{ext}", sanitize_id(id)))
+}
+
+/// Deterministic on-disk cache path for an ExtraSource full-resolution master.
+pub(crate) fn extra_source_master_cache_path(id: &str, master_url: &str, env: &AppEnv) -> PathBuf {
+    let dir = PathBuf::from(env.catalog_cache_dir()).join("extra_sources");
+    let ext = media_ext_for_url(master_url, "jpg");
+    dir.join(format!("{}.{ext}", sanitize_id(id)))
+}
+
+/// Return an already-cached local master file if present & within size limits (zero network).
+pub(crate) fn existing_cached_master(path: &Path) -> Option<PathBuf> {
+    if path.is_file() && fs::metadata(path).is_ok_and(|m| m.len() > 0 && m.len() <= IMAGE_MAX_BYTES)
+    {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn download_wallhaven_master(
     id: &str,
     master_url: &str,
     host: &dyn WallpaperHost,
@@ -420,16 +453,15 @@ fn download_wallhaven_master(
     if !is_allowed_host(master_url, &["w.wallhaven.cc"]) {
         return Err("Wallhaven master URL host rejected".to_string());
     }
+    let dest = wallhaven_master_cache_path(id, master_url, env);
+    if let Some(existing) = existing_cached_master(&dest) {
+        return Ok(existing.to_string_lossy().into_owned());
+    }
     if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
         return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
     }
-    let dir = PathBuf::from(env.catalog_cache_dir()).join("wallhaven");
-    fs::create_dir_all(&dir).map_err(|e| format!("wallhaven cache dir failed: {e}"))?;
-    let ext = media_ext_for_url(master_url, "jpg");
-    let dest = dir.join(format!("{}.{ext}", sanitize_id(id)));
-    if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 0 && m.len() <= IMAGE_MAX_BYTES)
-    {
-        return Ok(dest.to_string_lossy().into_owned());
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("wallhaven cache dir failed: {e}"))?;
     }
     let dest_str = dest.to_string_lossy().into_owned();
     // Never pass X-API-Key to CDN host `w.wallhaven.cc`.
@@ -445,6 +477,43 @@ fn download_wallhaven_master(
     // Verify file on disk matches the streaming SHA-256 computed by the native transport.
     verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES)
         .map_err(|e| format!("Wallhaven downloaded file verification failed: {e}"))?;
+    Ok(dest_str)
+}
+
+/// Download & verify a full-resolution master from any of the 4 v2.1 extra sources
+/// (`PolyHaven`, `SpaceFeeds`, `Konachan`, `AlphaCoders`). Shared between Studio & Apply.
+pub(crate) fn download_extra_source_master(
+    id: &str,
+    master_url: &str,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+) -> Result<String, String> {
+    if !is_catalog_asset_url(master_url) && !is_byok_asset_url(master_url) {
+        return Err("Extra source master URL host rejected".to_string());
+    }
+    let dest = extra_source_master_cache_path(id, master_url, env);
+    if let Some(existing) = existing_cached_master(&dest) {
+        return Ok(existing.to_string_lossy().into_owned());
+    }
+    if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
+        return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("extra source cache dir failed: {e}"))?;
+    }
+    let dest_str = dest.to_string_lossy().into_owned();
+    // Never send API credentials to asset CDN hosts.
+    let res = host
+        .http_download_ex(master_url, &dest_str, IMAGE_MAX_BYTES, 90_000, None, &[])
+        .map_err(|code| format!("Extra source download failed ({code})"))?;
+    if res.err_code != BP_OK || (res.http_status != 0 && res.http_status != 200) {
+        return Err(format!("Extra source download HTTP {}", res.http_status));
+    }
+    if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
+        return Err("Extra source download integrity incomplete".to_string());
+    }
+    verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES)
+        .map_err(|e| format!("Extra source downloaded file verification failed: {e}"))?;
     Ok(dest_str)
 }
 
@@ -514,11 +583,15 @@ fn execute_apply_job(
         ApplyTargetSource::Wallhaven { id, master_url } => {
             download_wallhaven_master(id, master_url, host, &job.env)
         }
+        ApplyTargetSource::ExtraSource { id, master_url } => {
+            download_extra_source_master(id, master_url, host, &job.env)
+        }
     };
 
     if is_stale(latest_gen, job.generation) {
         return ApplyOutcome {
             generation: job.generation,
+            asset_id: job.asset_id,
             ok: false,
             status: "CANCELLED".to_string(),
             applied_target: None,
@@ -531,6 +604,7 @@ fn execute_apply_job(
         Err(e) => {
             return ApplyOutcome {
                 generation: job.generation,
+                asset_id: job.asset_id,
                 ok: false,
                 status: format!("CATALOG ERR: {e}"),
                 applied_target: None,
@@ -542,6 +616,7 @@ fn execute_apply_job(
     if is_stale(latest_gen, job.generation) {
         return ApplyOutcome {
             generation: job.generation,
+            asset_id: job.asset_id,
             ok: false,
             status: "CANCELLED".to_string(),
             applied_target: None,
@@ -575,6 +650,7 @@ fn execute_apply_job(
                 );
                 ApplyOutcome {
                     generation: job.generation,
+                    asset_id: job.asset_id,
                     ok: true,
                     status: format!("APPLIED {}", job.title),
                     applied_target: Some(effective_target),
@@ -583,6 +659,7 @@ fn execute_apply_job(
             } else {
                 ApplyOutcome {
                     generation: job.generation,
+                    asset_id: job.asset_id,
                     ok: false,
                     status: format!("APPLY ERR: {}", resp.error_code),
                     applied_target: None,
@@ -592,6 +669,7 @@ fn execute_apply_job(
         }
         Err(e) => ApplyOutcome {
             generation: job.generation,
+            asset_id: job.asset_id,
             ok: false,
             status: format!("PREPARE ERR: {}", e.code),
             applied_target: None,
@@ -815,6 +893,7 @@ mod tests {
         };
         let mk_job = |source: ApplyTargetSource, prev: Option<&str>| ApplyJob {
             generation: 1,
+            asset_id: 1,
             title: "Test".into(),
             source,
             display_id: "all".into(),

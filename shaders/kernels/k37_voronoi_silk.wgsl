@@ -10,30 +10,33 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
     let warp = rs_curl(p * 0.35 + vec2<f32>(t * 0.05, -t * 0.04)) * K_P0.w;
     let v = rs_voronoi(p + warp, t, 0.44);
 
-    // Smooth dome profile inside each organic cell + soft membrane edge
-    let cell_dome = rs_sstep(0.0, 0.68, v.y);
-    let seam = exp(-v.y * K_P0.z);
+    // Crisp membrane silhouette + domed subsurface relief + band-limited silk micro-grain
+    let cell_dome = rs_sstep(0.02, 0.56, v.y);
+    let fw_v = max(length(fwidth(p + warp)), 1e-4) * rs_dpr_optical();
+    let seam_line = 1.0 - rs_sstep(0.0, fw_v * 2.0, v.y);
+    let seam = clamp(exp(-v.y * (K_P0.z * 1.35)) * 0.68 + seam_line * 0.62, 0.0, 1.15);
     let tint_var = 0.85 + 0.30 * v.z;
+    let silk_micro = rs_micro_detail(p_unit, 30.0) * 0.016;
 
-    var col = rs_mix_oklab(K_C0, K_C1 * clamp(tint_var, 0.78, 1.12), cell_dome);
+    var col = rs_mix_oklab(K_C0, K_C1 * clamp(tint_var, 0.78, 1.12), cell_dome) + vec3<f32>(silk_micro);
 
     if (K_MODE == 1) {
-        // Obsidian Honeycomb: matte dark cellular relief with recessed silver-gold seams
-        col = col + K_C2 * seam * 0.42 * min(inten, 1.5);
-        col = col + K_CA * rs_pow_safe(seam, 2.2) * K_P1.x * min(inten, 1.5);
+        // Obsidian Honeycomb: matte dark cellular relief with razor-crisp recessed silver-gold seams
+        col = col + K_C2 * seam * 0.46 * min(inten, 1.5);
+        col = col + K_CA * (rs_pow_safe(seam, 2.0) * 0.75 + seam_line * 0.42) * K_P1.x * min(inten, 1.5);
         col = col * (0.76 + 0.24 * rs_vignette(uv, 0.28, 1.15));
         col = rs_tonemap_aces(col * 1.14);
     } else if (K_MODE == 2) {
         // Amber Ambergris Cells: translucent backlit subsurface honey-alabaster glow
         let backlight = exp(-length(p_unit) * 1.75);
         let subsurf = (1.0 - v.x * 0.85) * (0.45 + 0.55 * backlight);
-        col = rs_mix_oklab(K_C0, K_C2, clamp(subsurf * 0.78 * min(inten, 1.4), 0.0, 0.92));
-        col = mix(col, K_CA, clamp(seam * 0.45 * min(inten, 1.4), 0.0, 0.65));
+        col = rs_mix_oklab(K_C0, K_C2, clamp(subsurf * 0.80 * min(inten, 1.4), 0.0, 0.92));
+        col = mix(col, K_CA, clamp((seam * 0.42 + seam_line * 0.28) * min(inten, 1.4), 0.0, 0.72));
     } else {
-        // Pearl-Limestone Cellular Silk: gentle museum daylight across organic membranes
-        let spec = rs_pow_safe(1.0 - min(v.x, 1.0), 3.0) * 0.24 * min(inten, 1.4);
-        col = rs_mix_oklab(col, K_C2, clamp(spec + cell_dome * 0.22, 0.0, 0.65));
-        col = mix(col, K_CA, clamp(seam * K_P1.x * min(inten, 1.4), 0.0, 0.45));
+        // Pearl-Limestone Cellular Silk: crisp museum daylight across organic membranes
+        let spec = rs_pow_safe(1.0 - min(v.x, 1.0), 4.5) * 0.32 * min(inten, 1.4);
+        col = rs_mix_oklab(col, K_C2, clamp(spec + cell_dome * 0.22, 0.0, 0.68));
+        col = mix(col, K_CA, clamp((seam * 0.72 + seam_line * 0.38) * K_P1.x * min(inten, 1.4), 0.0, 0.52));
     }
 
     return rs_finish(col, uv);

@@ -1,4 +1,4 @@
-//! `bp-catalog`: legally-clean `MIT` 4K/8K open content platform for Rastra `v2.0.0`.
+//! `bp-catalog`: legally-clean `MIT` 4K/8K open content platform for Rastra `v2.1.0`.
 //!
 //! Zero external crates: strict JSON, SHA-256, LRU disk cache, connectors, and the
 //! signed/verified `catalog/v1/index.json` schema are implemented in pure Rust over an
@@ -36,6 +36,260 @@ pub use license::{is_license_allowed, license_rejection_reason, Origin};
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Additional v2.1 wallpaper sources available alongside the built-in catalog and Wallhaven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtraSourceKind {
+    /// Alpha Coders API v4.0 (free personal BYOK API key; all 6 wallpaper categories).
+    AlphaCoders,
+    /// Konachan.net (zero-key opt-in community anime & scenery wallpaper board).
+    Konachan,
+    /// Poly Haven API (zero-key built-in `CC0-1.0` 6K–8K rectilinear backplates).
+    PolyHaven,
+    /// ESA/Webb + ESA/Hubble + ESO RSS 2.0 feeds (zero-key built-in `CC-BY-4.0` space imagery).
+    SpaceFeeds,
+}
+
+impl ExtraSourceKind {
+    /// All four v2.1 extra content sources in canonical display order.
+    pub const ALL: [Self; 4] = [
+        Self::PolyHaven,
+        Self::SpaceFeeds,
+        Self::AlphaCoders,
+        Self::Konachan,
+    ];
+
+    /// Stable lowercase identifier for UI state, IPC, and config serialization.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::AlphaCoders => "alphacoders",
+            Self::Konachan => "konachan",
+            Self::PolyHaven => "polyhaven",
+            Self::SpaceFeeds => "space_feeds",
+        }
+    }
+
+    /// Human-readable display name for Library source tabs.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::AlphaCoders => "Alpha Coders",
+            Self::Konachan => "Konachan",
+            Self::PolyHaven => "Poly Haven",
+            Self::SpaceFeeds => "ESA / ESO Space",
+        }
+    }
+
+    /// True when the source requires a user-supplied personal API key (BYOK).
+    pub fn requires_api_key(self) -> bool {
+        matches!(self, Self::AlphaCoders)
+    }
+
+    /// True when the source carries third-party community copyrights and requires explicit opt-in.
+    pub fn requires_opt_in(self) -> bool {
+        matches!(self, Self::AlphaCoders | Self::Konachan)
+    }
+
+    /// True when every returned item uses an MIT-safe built-in whitelist license (`CC0-1.0`/`CC-BY-4.0`).
+    pub fn is_builtin_mit_safe(self) -> bool {
+        matches!(self, Self::PolyHaven | Self::SpaceFeeds)
+    }
+
+    /// Concise license policy label for UI badges.
+    pub fn license_summary(self) -> &'static str {
+        match self {
+            Self::AlphaCoders => connectors::alphacoders::ALPHACODERS_LICENSE,
+            Self::Konachan => connectors::konachan::KONACHAN_LICENSE,
+            Self::PolyHaven => connectors::polyhaven::POLYHAVEN_LICENSE,
+            Self::SpaceFeeds => connectors::space_feeds::SPACE_LICENSE,
+        }
+    }
+
+    /// Mandatory UI attribution banner required by the source's API/license terms, if any.
+    pub fn required_attribution_banner(self) -> Option<&'static str> {
+        match self {
+            Self::PolyHaven => Some(connectors::polyhaven::POLYHAVEN_CREDIT),
+            Self::SpaceFeeds => {
+                Some("Credit: ESA/Webb, NASA & CSA; ESA/Hubble & NASA; ESO (CC-BY-4.0)")
+            }
+            Self::AlphaCoders | Self::Konachan => None,
+        }
+    }
+}
+
+/// Unified paginated discovery page returned by any v2.1 extra source connector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePage {
+    /// Connector that produced this page.
+    pub source: ExtraSourceKind,
+    /// Normalized wallpaper items ready for Library cards and verified caching.
+    pub items: Vec<connectors::byok::ByokItem>,
+    /// 1-based page number.
+    pub page: u16,
+    /// True when a subsequent page is likely available.
+    pub has_more: bool,
+    /// Total matching items/sets when known by the source.
+    pub total: Option<u64>,
+}
+
+/// Unified query parameters for [`ExtraSourceDiscovery::fetch_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraSourceQuery {
+    /// Optional search query or tag filter (empty = curated/top browse feed).
+    pub query: String,
+    /// 1-based page number (clamped to `>= 1`).
+    pub page: u16,
+    /// Requested items (or Poly Haven sets) per page (`0` uses each connector's default).
+    pub per_page: u16,
+}
+
+impl Default for ExtraSourceQuery {
+    fn default() -> Self {
+        Self { query: String::new(), page: 1, per_page: 0 }
+    }
+}
+
+impl ExtraSourceQuery {
+    /// Construct a query for `text` at 1-based `page`.
+    pub fn new(text: impl Into<String>, page: u16) -> Self {
+        Self { query: text.into(), page: page.max(1), per_page: 0 }
+    }
+
+    /// Set a custom per-page limit.
+    pub fn with_per_page(mut self, per_page: u16) -> Self {
+        self.per_page = per_page;
+        self
+    }
+}
+
+/// Runtime credentials and opt-in switches for [`ExtraSourceDiscovery`].
+/// `Debug` strictly redacts `alphacoders_api_key`.
+#[derive(Clone, Default)]
+pub struct ExtraSourceConfig {
+    /// Optional user-supplied Alpha Coders API v4.0 personal key.
+    pub alphacoders_api_key: Option<String>,
+    /// Explicit opt-in flag for Konachan.net (`Unverified Community Source`).
+    pub konachan_opt_in: bool,
+    /// Image variant for ESA/Webb/Hubble/ESO space feeds (`Large` 4K–16K or `Wallpaper5`).
+    pub space_variant: connectors::space_feeds::SpaceImageVariant,
+}
+
+impl std::fmt::Debug for ExtraSourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtraSourceConfig")
+            .field(
+                "alphacoders_api_key",
+                &self.alphacoders_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("konachan_opt_in", &self.konachan_opt_in)
+            .field("space_variant", &self.space_variant)
+            .finish()
+    }
+}
+
+/// Stateful unified discovery facade over all four v2.1 extra sources (`AlphaCoders`,
+/// `Konachan`, `PolyHaven`, `SpaceFeeds`). Holds in-memory TTL caches for Poly Haven and
+/// observatory RSS feeds while enforcing rate-limit and opt-in policies.
+#[derive(Debug, Default)]
+pub struct ExtraSourceDiscovery {
+    config: ExtraSourceConfig,
+    polyhaven: connectors::polyhaven::PolyHavenClient,
+    space_feeds: connectors::space_feeds::SpaceFeedsClient,
+}
+
+impl ExtraSourceDiscovery {
+    /// Construct a new discovery facade with the given opt-in and BYOK configuration.
+    pub fn new(config: ExtraSourceConfig) -> Self {
+        Self {
+            config,
+            polyhaven: connectors::polyhaven::PolyHavenClient::new(),
+            space_feeds: connectors::space_feeds::SpaceFeedsClient::new(),
+        }
+    }
+
+    /// Update or clear the user's personal Alpha Coders API key.
+    pub fn set_alphacoders_key(&mut self, api_key: Option<String>) {
+        self.config.alphacoders_api_key = api_key;
+    }
+
+    /// Update the explicit user opt-in switch for Konachan.net.
+    pub fn set_konachan_opt_in(&mut self, opt_in: bool) {
+        self.config.konachan_opt_in = opt_in;
+    }
+
+    /// Update the image variant returned for ESA/Webb/Hubble/ESO feeds.
+    pub fn set_space_variant(&mut self, variant: connectors::space_feeds::SpaceImageVariant) {
+        self.config.space_variant = variant;
+    }
+
+    /// Clear cached Poly Haven and Space RSS metadata.
+    pub fn clear_caches(&mut self) {
+        self.polyhaven.clear_cache();
+        self.space_feeds.clear_cache();
+    }
+
+    /// Fetch one normalized [`SourcePage`] from any of the four v2.1 extra sources.
+    pub fn fetch_page(
+        &mut self,
+        fetcher: &mut dyn HttpFetcher,
+        source: ExtraSourceKind,
+        query: &ExtraSourceQuery,
+    ) -> Result<SourcePage, CatalogError> {
+        let page = query.page.max(1);
+        let trimmed = query.query.trim();
+        match source {
+            ExtraSourceKind::AlphaCoders => {
+                let key = self.config.alphacoders_api_key.as_deref().ok_or_else(|| {
+                    CatalogError::License(
+                        "Alpha Coders requires a personal BYOK API key".into(),
+                    )
+                })?;
+                let client = connectors::alphacoders::AlphaCodersClient::new(key)?;
+                if trimmed.is_empty() {
+                    client.contents(
+                        fetcher,
+                        connectors::alphacoders::AlphaCodersSort::HighestRated,
+                        page,
+                    )
+                } else {
+                    client.search(fetcher, trimmed, page)
+                }
+            }
+            ExtraSourceKind::Konachan => {
+                let client = connectors::konachan::KonachanClient::new(self.config.konachan_opt_in)?;
+                let mut kq = connectors::konachan::KonachanQuery::new(trimmed, page);
+                if query.per_page > 0 {
+                    kq = kq.with_limit(query.per_page);
+                }
+                Ok(client.fetch(fetcher, &kq)?.into_source_page())
+            }
+            ExtraSourceKind::PolyHaven => {
+                let sets_per_page = if query.per_page > 0 {
+                    query.per_page
+                } else {
+                    connectors::polyhaven::DEFAULT_SETS_PER_PAGE
+                };
+                self.polyhaven.fetch_page(
+                    fetcher,
+                    trimmed,
+                    page,
+                    sets_per_page,
+                    connectors::polyhaven::DEFAULT_SHOTS_PER_SET,
+                )
+            }
+            ExtraSourceKind::SpaceFeeds => {
+                let per_page = if query.per_page > 0 { query.per_page } else { 24 };
+                self.space_feeds.fetch_page(
+                    fetcher,
+                    &connectors::space_feeds::SpaceObservatory::ALL,
+                    trimmed,
+                    page,
+                    per_page,
+                    self.config.space_variant,
+                )
+            }
+        }
+    }
+}
+
 /// Human-readable policy summary used by `rastra catalog --policy`.
 pub fn policy_summary() -> String {
     let mut out = String::from("license_whitelist:");
@@ -61,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_v2_0() {
-        assert_eq!(VERSION, "2.0.0");
+    fn version_is_v2_1() {
+        assert_eq!(VERSION, "2.1.0");
     }
 }

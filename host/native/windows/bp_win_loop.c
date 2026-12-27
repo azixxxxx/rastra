@@ -52,7 +52,10 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             (daemon->transition.started_us ||
              (!static_frame && daemon->mode != BP_MODE_IDLE && daemon->mode != BP_MODE_WEB));
         int32_t clamped_fps = daemon->fps_limit < 15 ? 15 : (daemon->fps_limit > 120 ? 120 : daemon->fps_limit);
-        int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && fx_anim && !scene_anim)) ? 24 : clamped_fps;
+        bool spatial_fx = bp_win_fx_bytes_spatial_animated(daemon->fx_params, daemon->fx_params_len);
+        int32_t spatial_fps = clamped_fps < 60 ? clamped_fps : 60;
+        int64_t fps = (img_anim || (daemon->mode == BP_MODE_SCENE && fx_anim && !scene_anim))
+            ? (spatial_fx ? spatial_fps : 24) : clamped_fps;
         uint64_t interval = 1000000ULL / (uint64_t)fps;
         uint64_t now_wait = bp_win_now_us();
         bool has_deadline = false;

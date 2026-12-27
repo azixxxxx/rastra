@@ -20,6 +20,10 @@ pub enum LicenseClass {
     PixabayByok,
     /// Wallhaven community media, only allowed for explicit opt-in unverified sources.
     WallhavenUnverified,
+    /// Alpha Coders personal BYOK API key media, never allowed in built-in catalog.
+    AlphaCodersByok,
+    /// Konachan community media, only allowed for explicit opt-in unverified sources.
+    KonachanUnverified,
 }
 
 /// Where an entry came from. BYOK classes are never accepted in the built-in index.
@@ -31,6 +35,10 @@ pub enum Origin {
     ByokPixabay,
     /// Off-by-default opt-in Wallhaven source.
     OptInWallhaven,
+    /// User-supplied Alpha Coders API v4.0 key.
+    ByokAlphaCoders,
+    /// Off-by-default opt-in Konachan source.
+    OptInKonachan,
 }
 
 /// True when `license` is exactly one of the seven whitelist strings (no whitespace tolerance).
@@ -70,6 +78,8 @@ pub fn classify_license(license: &str) -> Option<LicenseClass> {
     match license {
         "Pixabay Content License" => Some(LicenseClass::PixabayByok),
         "Wallhaven Unverified" => Some(LicenseClass::WallhavenUnverified),
+        "Alpha Coders Personal BYOK" => Some(LicenseClass::AlphaCodersByok),
+        "Konachan Unverified" => Some(LicenseClass::KonachanUnverified),
         _ => None,
     }
 }
@@ -81,8 +91,20 @@ pub fn license_allowed_for_origin(license: &str, origin: Origin) -> bool {
         (Origin::Builtin, Some(LicenseClass::BuiltinWhitelist))
             | (Origin::ByokPixabay, Some(LicenseClass::PixabayByok | LicenseClass::BuiltinWhitelist))
             | (
+                Origin::ByokAlphaCoders,
+                Some(LicenseClass::AlphaCodersByok | LicenseClass::BuiltinWhitelist)
+            )
+            | (
                 Origin::OptInWallhaven,
-                Some(LicenseClass::WallhavenUnverified | LicenseClass::BuiltinWhitelist)
+                Some(
+                    LicenseClass::WallhavenUnverified
+                        | LicenseClass::KonachanUnverified
+                        | LicenseClass::BuiltinWhitelist
+                )
+            )
+            | (
+                Origin::OptInKonachan,
+                Some(LicenseClass::KonachanUnverified | LicenseClass::BuiltinWhitelist)
             )
     )
 }
@@ -130,10 +152,17 @@ mod tests {
     fn byok_never_allowed_in_builtin() {
         assert!(!license_allowed_for_origin("Pixabay Content License", Origin::Builtin));
         assert!(!license_allowed_for_origin("Wallhaven Unverified", Origin::Builtin));
+        assert!(!license_allowed_for_origin("Alpha Coders Personal BYOK", Origin::Builtin));
+        assert!(!license_allowed_for_origin("Konachan Unverified", Origin::Builtin));
         assert!(license_allowed_for_origin("Pixabay Content License", Origin::ByokPixabay));
         assert!(!license_allowed_for_origin("Pixabay Content License", Origin::OptInWallhaven));
         assert!(license_allowed_for_origin("Wallhaven Unverified", Origin::OptInWallhaven));
+        assert!(license_allowed_for_origin("Alpha Coders Personal BYOK", Origin::ByokAlphaCoders));
+        assert!(!license_allowed_for_origin("Alpha Coders Personal BYOK", Origin::OptInKonachan));
+        assert!(license_allowed_for_origin("Konachan Unverified", Origin::OptInKonachan));
+        assert!(license_allowed_for_origin("Konachan Unverified", Origin::OptInWallhaven));
         assert!(!license_allowed_for_origin("CC-BY-SA-4.0", Origin::ByokPixabay));
+        assert!(!license_allowed_for_origin("CC-BY-SA-4.0", Origin::ByokAlphaCoders));
     }
 
     #[test]

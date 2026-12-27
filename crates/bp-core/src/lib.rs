@@ -1,4 +1,4 @@
-//! Rastra core library (Rust `v2.0.0`, `ADR-0006`, `ADR-0009`, `ADR-0010`).
+//! Rastra core library (Rust `v2.1.0`, `ADR-0006`, `ADR-0009`, `ADR-0010`, `ADR-0011`).
 //!
 //! Pure-Rust parsers for Wallpaper Engine `.pkg`/`.tex`/`project.json`/`scene.json`,
 //! `WallpaperConfig` & `FxConfig` persistence, `bp-ipc` v1 wire protocol, `autostart`,
@@ -9,6 +9,7 @@ pub mod autostart;
 pub mod binary;
 pub mod catalog_builtin;
 pub mod config;
+pub mod depth_engine;
 pub mod effects;
 pub mod ipc;
 pub mod pkg;
@@ -85,7 +86,7 @@ impl From<&effects::FxConfig> for config::PersistedFxConfig {
     }
 }
 
-/// Return catalog items for all 16 built-in curated WGSL architectural shaders.
+/// Return catalog items for all 95 built-in curated WGSL architectural shaders.
 pub fn builtin_shader_items() -> Vec<project::WallpaperItem> {
     shader::builtin_shader_metas()
         .iter()
@@ -135,9 +136,9 @@ mod integration_tests {
     }
 
     #[test]
-    fn builtin_shader_items_returns_100_entries() {
+    fn builtin_shader_items_returns_95_entries() {
         let items = builtin_shader_items();
-        assert_eq!(items.len(), 100);
+        assert_eq!(items.len(), 95);
         assert_eq!(items[0].id, "shader:aurora");
         assert!(items.iter().any(|it| it.id == "shader:blueprint_iso_grid"));
         assert!(shader::resolve_shader_id("smoked_slate_aurora").is_some());

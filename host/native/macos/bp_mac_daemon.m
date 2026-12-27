@@ -12,7 +12,7 @@
         _targetDisplay = @"all";
         _scaleMode = BP_SCALE_FILL;
         _fpsLimit = 60;
-        _renderScale = 0.75f;
+        _renderScale = 1.0f;
         _volume = 50;
         _muted = YES;
         _pauseFs = YES;

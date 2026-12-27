@@ -6,14 +6,21 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use bp_core::effects::{FxConfig, FxMode, generate_fx_shader_for_os, pack_fx_params};
+use bp_core::depth_engine::{DEPTH_MAP_H, DEPTH_MAP_W, compute_depth_map_r8};
+use bp_core::effects::{
+    FxConfig, FxConfigV2, FxMode, generate_fx_shader_for_os,
+    generate_fx_shader_for_os_with_depth, pack_fx_params, pack_fx_params_v2,
+};
 use bp_core::shader::{compile_library_shader_for_os, pack_shader_params, shader_source_for_os};
 use bp_ui::theme::ThemeId;
 use bp_ui::{GuiState, GuiView, Presenter, PreviewRequest, UiContext};
 
 const W: u32 = 640;
 const H: u32 = 360;
+/// `UiContext::init` owns a process-global exclusive Clay arena; serialize tests in this binary.
+static CLAY_LOCK: Mutex<()> = Mutex::new(());
 
 fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
     assert_eq!(a.len(), b.len());
@@ -110,6 +117,7 @@ fn g_fx_live_transforms_shader_and_image_sources_across_all_gate_modes() {
     fs::create_dir_all(&tmp_dir).expect("create tmp dir");
     let png_path = tmp_dir.join("frame.png");
 
+    let _clay_guard = CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ui = UiContext::init(W as f32, H as f32).expect("clay init");
     let mut pres = Presenter::new_headless(W, H, 1.0).expect("headless presenter");
 
@@ -248,6 +256,236 @@ fn g_fx_live_transforms_shader_and_image_sources_across_all_gate_modes() {
             );
         }
     }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+fn build_bright_yellow_test_image(w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let wave = ((fx * 18.0).sin() * (fy * 12.0).cos()) * 0.08;
+            let r = ((0.95 + wave).clamp(0.75, 1.0) * 255.0) as u8;
+            let g = ((0.88 + wave).clamp(0.68, 0.98) * 255.0) as u8;
+            let b = ((0.12 + 0.04 * fx).clamp(0.05, 0.22) * 255.0) as u8;
+            let o = ((y * w + x) * 4) as usize;
+            rgba[o] = r;
+            rgba[o + 1] = g;
+            rgba[o + 2] = b;
+            rgba[o + 3] = 255;
+        }
+    }
+    rgba
+}
+
+fn center_canvas_channel_means(rgba: &[u8], w: u32, h: u32) -> (f32, f32, f32) {
+    // Sample open center Studio canvas away from top blade, left Swiss index, and right FX slab.
+    let x0 = (w as f32 * 0.28) as u32;
+    let x1 = (w as f32 * 0.66) as u32;
+    let y0 = (h as f32 * 0.22) as u32;
+    let y1 = (h as f32 * 0.80) as u32;
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = ((y * w + x) * 4) as usize;
+            assert_eq!(rgba[o + 3], 255, "center canvas alpha must be opaque");
+            r_sum += rgba[o] as f64 / 255.0;
+            g_sum += rgba[o + 1] as f64 / 255.0;
+            b_sum += rgba[o + 2] as f64 / 255.0;
+            n += 1;
+        }
+    }
+    let denom = n.max(1) as f64;
+    ((r_sum / denom) as f32, (g_sum / denom) as f32, (b_sum / denom) as f32)
+}
+
+#[test]
+fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
+    if !bp_ui::has_native_presenter() {
+        return;
+    }
+
+    let is_windows = cfg!(target_os = "windows");
+    let fx_src = generate_fx_shader_for_os(is_windows);
+    let fx_depth_src = generate_fx_shader_for_os_with_depth(is_windows);
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rastra-g-fx-live-v21-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let png_path = tmp_dir.join("frame_v21.png");
+
+    let _clay_guard = CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = UiContext::init(W as f32, H as f32).expect("clay init");
+    let mut pres = Presenter::new_headless(W, H, 1.0).expect("headless presenter");
+
+    // 1. Adaptive Matrix Rain on a bright yellow test image: MUST preserve warm source hues
+    //    (mean_R > mean_B and mean_R > 0.35), never collapsing to monochrome neon green!
+    let yellow_img = build_bright_yellow_test_image(W, H);
+    pres.upload_image(1, &yellow_img, W, H)
+        .expect("upload bright yellow test image");
+    let mut matrix_v2 = FxConfigV2::from(&FxConfig {
+        mode: FxMode::MatrixRain,
+        scale: 1.0,
+        density: 48.0,
+        ..FxConfig::default()
+    });
+    matrix_v2.matrix_rain = true;
+    matrix_v2.speed = 1.0;
+    let matrix_params = pack_fx_params_v2(&matrix_v2);
+    let matrix_luma = pres
+        .render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_src),
+            fx_params: &matrix_params,
+            width: W,
+            height: H,
+            time_sec: 1.8,
+        })
+        .expect("adaptive matrix preview");
+    assert!(matrix_luma.is_finite() && matrix_luma > 0.15);
+    let matrix_rgba = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+    let (mean_r, _mean_g, mean_b) = center_canvas_channel_means(&matrix_rgba, W, H);
+    assert!(
+        mean_r > mean_b && mean_r > 0.35,
+        "Adaptive Matrix on bright yellow image must preserve warm yellow/red hue: mean_R={mean_r:.3}, mean_B={mean_b:.3}"
+    );
+
+    // 2. Living-Photo Tier-1 FX (LivingScene, WaterFlow, Sunbeams, Particles, Twinkle):
+    //    produce distinct non-black animated frames at t = 0.2s vs t = 2.4s.
+    let rich_img = build_rich_test_image(W, H);
+    pres.upload_image(1, &rich_img, W, H)
+        .expect("upload rich test image");
+
+    for (name, mode) in [
+        ("living_scene", FxMode::LivingScene),
+        ("water_flow", FxMode::WaterFlow),
+        ("sunbeams", FxMode::Sunbeams),
+        ("particles", FxMode::Particles),
+        ("twinkle", FxMode::Twinkle),
+    ] {
+        let mut v2 = FxConfigV2::from(&FxConfig {
+            mode,
+            scale: 1.0,
+            density: 64.0,
+            ..FxConfig::default()
+        });
+        v2.speed = 1.4;
+        let fxp = pack_fx_params_v2(&v2);
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 0.2,
+        })
+        .unwrap_or_else(|rc| panic!("{name} t=0.2 failed: {rc}"));
+        let frame_a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let (mean_a, std_a) = image_stats(&frame_a);
+        assert!(
+            mean_a > 0.04 && std_a > 0.015,
+            "{name} t=0.2 black/flat: mean={mean_a:.3} std={std_a:.3}"
+        );
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.4,
+        })
+        .unwrap_or_else(|rc| panic!("{name} t=2.4 failed: {rc}"));
+        let frame_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let (mean_b_luma, std_b) = image_stats(&frame_b);
+        assert!(
+            mean_b_luma > 0.04 && std_b > 0.015,
+            "{name} t=2.4 black/flat: mean={mean_b_luma:.3} std={std_b:.3}"
+        );
+
+        let diff = mean_abs_diff(&frame_a, &frame_b);
+        let changed_px = frame_a
+            .chunks_exact(4)
+            .zip(frame_b.chunks_exact(4))
+            .filter(|(pa, pb)| pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2])
+            .count();
+        assert!(
+            diff >= 0.03 && changed_px >= 200,
+            "{name} frames at t=0.2s vs t=2.4s are not visibly animated: MAE={diff:.3}, changed_px={changed_px}"
+        );
+    }
+
+    // 3. Tier-2 AI 2.5D Depth Engine: upload_depth_r8 + render_preview_ex with depth shader
+    //    (`texture(1)` / `t1`, `depth_mode = 1.0`).
+    let depth_r8 = compute_depth_map_r8(&rich_img, W, H).expect("compute 512x288 R8 depth map");
+    assert_eq!(depth_r8.len(), (DEPTH_MAP_W * DEPTH_MAP_H) as usize);
+    pres.upload_depth_r8(Some(&depth_r8), DEPTH_MAP_W, DEPTH_MAP_H)
+        .expect("upload_depth_r8 succeeds");
+
+    let mut depth_v2 = FxConfigV2::from(&FxConfig {
+        mode: FxMode::LivingScene,
+        scale: 1.0,
+        density: 64.0,
+        ..FxConfig::default()
+    });
+    depth_v2.speed = 1.4;
+    depth_v2.depth_mode = 1.0;
+    depth_v2.living_depth_strength = 0.90;
+    let depth_params = pack_fx_params_v2(&depth_v2);
+
+    let dl0 = pres
+        .render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_depth_src),
+            fx_params: &depth_params,
+            width: W,
+            height: H,
+            time_sec: 0.2,
+        })
+        .expect("Tier-2 depth preview t=0.2");
+    assert!(dl0.is_finite() && dl0 > 0.05);
+    let depth_frame_a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+
+    let dl1 = pres
+        .render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_depth_src),
+            fx_params: &depth_params,
+            width: W,
+            height: H,
+            time_sec: 2.4,
+        })
+        .expect("Tier-2 depth preview t=2.4");
+    assert!(dl1.is_finite() && dl1 > 0.05);
+    let depth_frame_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+    let (dm, ds) = image_stats(&depth_frame_b);
+    assert!(dm > 0.04 && ds > 0.015, "Tier-2 depth frame black/flat: mean={dm:.3} std={ds:.3}");
+    let depth_diff = mean_abs_diff(&depth_frame_a, &depth_frame_b);
+    assert!(
+        depth_diff > 0.35,
+        "Tier-2 depth preview frames not animated: MAE={depth_diff:.3}"
+    );
+
+    // Clear depth texture back to 1x1 default fallback cleanly.
+    pres.upload_depth_r8(None, 0, 0)
+        .expect("clearing depth texture succeeds");
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -14,7 +14,7 @@ fn sanitize_f32(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
 }
 
 pub fn clamp_render_scale(v: f32) -> f32 {
-    sanitize_f32(v, 0.75, 0.5, 1.0)
+    sanitize_f32(v, 1.0, 0.5, 1.0)
 }
 
 pub fn clamp_shader_speed(v: f32) -> f32 {
@@ -241,7 +241,7 @@ impl PlayArgs {
             display_id: "all".to_string(),
             scale_mode: ScaleMode::Fill,
             fps_limit: 60,
-            render_scale: 0.75,
+            render_scale: 1.0,
             shader_speed: 1.0,
             volume: 50,
             muted: true,
@@ -326,7 +326,7 @@ impl Default for GuiArgs {
         Self {
             headless_out: None,
             frames: 15,
-            view: "studio".to_string(),
+            view: "library".to_string(),
             theme: None,
             width: 1280,
             height: 760,
@@ -404,6 +404,45 @@ pub struct VideoArgs {
 pub const SUBMIT_USAGE: &str = "rastra submit-video <path> --title <TITLE> --license <cc0-1.0|cc-by-4.0> [--author <AUTHOR>] [--tags <CSV>] [--out-dir <DIR>] [--json]";
 pub const IMPORT_USAGE: &str = "rastra import-video <path> [--title <TITLE>] [--json]";
 pub const SHADER_USAGE: &str = "rastra shader-qa [--render-dir <DIR>] [--json]";
+pub const DEPTH_MODEL_USAGE: &str = "rastra depth-model status|install|remove [--json]";
+
+/// Parsed action for `depth-model status|install|remove`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthModelAction {
+    Status,
+    Install,
+    Remove,
+}
+
+/// Parsed command-line options for `depth-model`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthModelArgs {
+    pub action: DepthModelAction,
+    pub json: bool,
+}
+
+fn parse_depth_model_args(args: &[String], start: usize) -> CliCmd {
+    if args.get(start).is_some_and(|s| s == "--help" || s == "-h") {
+        return CliCmd::Usage(DEPTH_MODEL_USAGE);
+    }
+    let Some(sub) = args.get(start) else {
+        return CliCmd::Error(DEPTH_MODEL_USAGE.to_string());
+    };
+    let action = match ascii_lower(sub.trim()).as_str() {
+        "status" => DepthModelAction::Status,
+        "install" => DepthModelAction::Install,
+        "remove" => DepthModelAction::Remove,
+        _ => return CliCmd::Error(DEPTH_MODEL_USAGE.to_string()),
+    };
+    let mut json = false;
+    for flag in &args[start + 1..] {
+        match flag.as_str() {
+            "--json" if !json => json = true,
+            _ => return CliCmd::Error(DEPTH_MODEL_USAGE.to_string()),
+        }
+    }
+    CliCmd::DepthModel(DepthModelArgs { action, json })
+}
 
 fn parse_video(args: &[String], submit: bool) -> CliCmd {
     let usage = if submit { SUBMIT_USAGE } else { IMPORT_USAGE };
@@ -483,6 +522,7 @@ pub enum CliCmd {
     },
     Catalog(CatalogArgs),
     Cache(CacheArgs),
+    DepthModel(DepthModelArgs),
     Import {
         target: String,
         out_path: Option<String>,
@@ -1184,6 +1224,7 @@ pub fn parse_cli(args: &[String]) -> CliCmd {
         },
         "catalog" => parse_catalog_args(args, 1),
         "cache" => parse_cache_args(args, 1),
+        "depth-model" => parse_depth_model_args(args, 1),
         "import" => parse_import_args(args, 1),
         "inspect" => match args.get(1) {
             Some(path) => CliCmd::Inspect { path: path.clone() },

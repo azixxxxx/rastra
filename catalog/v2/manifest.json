@@ -1,80 +1,48 @@
 {
   "schema": "rastra.catalog.v2",
-  "revision": 1,
-  "generated_at": "2026-12-26T00:00:00Z",
-  "entry_count": 535,
-  "index_lz4_sha256": "29b77095d82a29d42d445b5dd68e692c79bc360e82c721f84aa5c84e6fd92f86",
-  "index_lz4_bytes": 39953,
-  "index_raw_bytes": 65496,
+  "revision": 2,
+  "generated_at": "2026-12-27T00:00:00Z",
+  "entry_count": 69,
+  "index_lz4_sha256": "177d3f79c2f1ccc6826d4186e7e099742e3f8acf3b335996a3a6af85bf89f467",
+  "index_lz4_bytes": 6156,
+  "index_raw_bytes": 8354,
   "details_shards": [
     {
       "shard": 0,
       "file": "details-00.lz4",
-      "sha256": "df8f98eadbfc5a5b7b257f500779f5950a3c4e852ced09bd05e485621d3a605c",
-      "lz4_bytes": 9436,
-      "raw_bytes": 30155,
-      "entry_count": 67
+      "sha256": "7f5c2e572b81e392aafd7502c77be480b5ee639f6a8f26db24e2caddf58ec5c3",
+      "lz4_bytes": 2478,
+      "raw_bytes": 5748,
+      "entry_count": 18
     },
     {
       "shard": 1,
       "file": "details-01.lz4",
-      "sha256": "eceaa38a7db2407a923cc0e8b4e83bcc8624f228382c61ff991945e0d0844170",
-      "lz4_bytes": 9170,
-      "raw_bytes": 31016,
-      "entry_count": 67
+      "sha256": "54ea9c5ce344e3c471e8a8a1ea0ca38a25299e5a06fa0b1858540a6a0d531362",
+      "lz4_bytes": 2747,
+      "raw_bytes": 6899,
+      "entry_count": 18
     },
     {
       "shard": 2,
       "file": "details-02.lz4",
-      "sha256": "5139365555465843beda9cd2eef32bc5a2a5722537aa619416b3c426aee3a22e",
-      "lz4_bytes": 9408,
-      "raw_bytes": 30819,
-      "entry_count": 67
+      "sha256": "89fec1492ba75bf429826d7dff3660b1b1ab421547a8ef4c51bb5c20e2efe40d",
+      "lz4_bytes": 2739,
+      "raw_bytes": 8259,
+      "entry_count": 18
     },
     {
       "shard": 3,
       "file": "details-03.lz4",
-      "sha256": "3fffb536b10787353da9bc5e119832fc349591f23caabcf1f7ba9925daeb69b8",
-      "lz4_bytes": 9392,
-      "raw_bytes": 32424,
-      "entry_count": 67
-    },
-    {
-      "shard": 4,
-      "file": "details-04.lz4",
-      "sha256": "44187f821cff1b8fbe5a7e86e905922f25fc8b9c907e2f4703bf1691db279de4",
-      "lz4_bytes": 9064,
-      "raw_bytes": 29474,
-      "entry_count": 67
-    },
-    {
-      "shard": 5,
-      "file": "details-05.lz4",
-      "sha256": "b187ff336f5924c4fd042db0efd52f682c92bc1a1a11d26493b550cb6ff44f7d",
-      "lz4_bytes": 9428,
-      "raw_bytes": 31310,
-      "entry_count": 67
-    },
-    {
-      "shard": 6,
-      "file": "details-06.lz4",
-      "sha256": "e6e6b6b5a55d48431d8e5c21605a73faa8ebecb8715bead4c1d4442bd7bc52fe",
-      "lz4_bytes": 9177,
-      "raw_bytes": 30714,
-      "entry_count": 67
-    },
-    {
-      "shard": 7,
-      "file": "details-07.lz4",
-      "sha256": "f10b2b7d39fc67da5e86dfb6a921a2b2d07696e5bd5c1d07f4f8f79307c252cd",
-      "lz4_bytes": 8944,
-      "raw_bytes": 31332,
-      "entry_count": 66
+      "sha256": "697ec18f506382ba61afdfa2954e1d225afb5168b694b0beeec843370590c02b",
+      "lz4_bytes": 2537,
+      "raw_bytes": 6751,
+      "entry_count": 15
     }
   ],
   "signature": {
     "alg": "sha256-digest",
     "key_id": "catalog-v2",
-    "value_hex": "2357623eb3de34ec8cd132cf9c1f0a96bd0fd916dc6e5477638b3a11d6d691d8"
+    "value_hex": "e570c2d1f3141cd49d6641e21e2f14ae8a2d47cf3891d88f5587110f5fea60bb"
   }
 }

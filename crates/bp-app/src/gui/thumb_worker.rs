@@ -3,7 +3,7 @@
 //! Pipeline:
 //! `VisibleWindow` priority queue -> `4` parallel worker threads (bounded per-host network
 //! concurrency `<= 2`) -> pre-resolved cached path / bounded `<cache>/thumbs` / `HostHttpFetcher`
-//! (`5s` timeout for both thumbs & v2 shards) -> `bp_host_decode_scaled_rgba` (`384x216`)
+//! (`5s` timeout for both thumbs & v2 shards) -> `bp_host_decode_scaled_rgba` (`640x360`)
 //! -> bounded RGBA channel (`READY_CHANNEL_CAP = 16`) -> UI thread `Presenter::upload_image`.
 //!
 //! Never calls `DiskCache::open(...)` on a worker thread because `DiskCache::open`

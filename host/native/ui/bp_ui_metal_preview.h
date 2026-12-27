@@ -12,5 +12,7 @@ BpUiErr bp_ui_metal_preview_render_ex(void *state, id<MTLDevice> device, id<MTLC
     id<MTLTexture> source_tex, const char *fx_src, size_t fx_len,
     const uint8_t *fx_params, size_t fx_params_len,
     uint32_t width, uint32_t height, float time_sec, float *out_luma);
+BpUiErr bp_ui_metal_preview_upload_depth_r8(void *state, id<MTLDevice> device,
+    const uint8_t *r8, uint32_t width, uint32_t height);
 id<MTLTexture> bp_ui_metal_preview_texture(void *state);
 uint64_t bp_ui_metal_preview_bytes(void *state);

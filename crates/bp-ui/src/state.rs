@@ -1,3 +1,4 @@
+use crate::clay::ExtendedHitAction;
 use crate::motion::GuiMotion;
 use crate::theme::{resolve_theme_palette, ThemeId};
 use crate::virtual_grid::{asset_id_from_key, AssetId, MasonryLayout};
@@ -13,18 +14,39 @@ pub enum GuiView {
 pub const MAX_QUERY_CHARS: usize = 256;
 /// Maximum byte length of manual import path input (`A04-16`).
 pub const MAX_IMPORT_PATH_BYTES: usize = 4096;
+/// Maximum length of personal Wallhaven API key input (`ADR-0011`).
+pub const MAX_WH_API_KEY_CHARS: usize = 64;
 
-/// Studio FX category tabs ready for 24+ effects (`ADR-0010 D3/D4`).
+/// Default toast TTL durations (`ADR-0011`).
+pub const STATUS_TTL_INFO_SEC: f32 = 3.5;
+pub const STATUS_TTL_ERROR_SEC: f32 = 8.0;
+
+/// Returns `true` when a status toast string represents an error condition.
+pub fn is_error_status(msg: &str) -> bool {
+    let up = msg.to_ascii_uppercase();
+    up.contains("ERR")
+        || up.contains("FAIL")
+        || up.contains("INVALID")
+        || up.contains("HTTP 4")
+        || up.contains("HTTP 5")
+        || up.contains("BLOCK")
+        || up.contains("DENY")
+        || up.contains("TIMEOUT")
+}
+
+/// Studio FX category tabs (`STYLE | LIVE | BLUR | OPTICS | ANALOG`, `ADR-0010 D3/D4`, `ADR-0011`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FxCategory {
     Style,
+    Live,
     Blur,
     Optics,
     Analog,
 }
 
-pub const ALL_FX_CATEGORIES: [FxCategory; 4] = [
+pub const ALL_FX_CATEGORIES: [FxCategory; 5] = [
     FxCategory::Style,
+    FxCategory::Live,
     FxCategory::Blur,
     FxCategory::Optics,
     FxCategory::Analog,
@@ -38,6 +60,7 @@ impl FxCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Style => "STYLE",
+            Self::Live => "LIVE",
             Self::Blur => "BLUR",
             Self::Optics => "OPTICS",
             Self::Analog => "ANALOG",
@@ -45,16 +68,15 @@ impl FxCategory {
     }
 }
 
-/// Complete catalog of 28 Studio & Desktop effects (`ADR-0010 D4`).
+/// Complete catalog of 27 Studio & Desktop effects (`ADR-0010 D4`, `ADR-0011`; CMYK removed).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioFxId {
-    // STYLE (13)
+    // STYLE (12)
     Clean,
     Ascii,
     MatrixRain,
     Halftone,
-    CmykHalftone,
     BayerDither,
     BlueNoiseDither,
     Quantize,
@@ -94,13 +116,12 @@ pub struct StudioFxDesc {
     pub legacy_mode: Option<FxMode>,
 }
 
-pub const ALL_STUDIO_FX: [StudioFxDesc; 28] = [
-    // STYLE
+pub const ALL_STUDIO_FX: [StudioFxDesc; 27] = [
+    // STYLE (12; CmykHalftone removed per ADR-0011)
     StudioFxDesc { id: StudioFxId::Clean, label: "CLEAN", short_label: "CLEAN", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Clean) },
     StudioFxDesc { id: StudioFxId::Ascii, label: "ASCII MATRIX", short_label: "ASCII", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Ascii) },
     StudioFxDesc { id: StudioFxId::MatrixRain, label: "MATRIX RAIN", short_label: "MATRIX", category: FxCategory::Style, animated: true, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Halftone, label: "HALFTONE", short_label: "HALFTONE", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Halftone) },
-    StudioFxDesc { id: StudioFxId::CmykHalftone, label: "CMYK HALFTONE", short_label: "CMYK", category: FxCategory::Style, animated: false, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::BayerDither, label: "BAYER DITHER", short_label: "DITHER", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Dither) },
     StudioFxDesc { id: StudioFxId::BlueNoiseDither, label: "BLUE-NOISE", short_label: "B-NOISE", category: FxCategory::Style, animated: false, legacy_mode: None },
     StudioFxDesc { id: StudioFxId::Quantize, label: "RETRO QUANTIZE", short_label: "QUANT", category: FxCategory::Style, animated: false, legacy_mode: Some(FxMode::Quantize) },
@@ -130,7 +151,7 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 28] = [
 ];
 
 pub fn studio_fx_from_u8(v: u8) -> Option<StudioFxId> {
-    ALL_STUDIO_FX.get(v as usize).map(|d| d.id)
+    ALL_STUDIO_FX.iter().find(|d| d.id as u8 == v).map(|d| d.id)
 }
 
 pub fn studio_fx_in_category(cat: FxCategory) -> Vec<&'static StudioFxDesc> {
@@ -144,11 +165,58 @@ pub fn studio_fx_desc(id: StudioFxId) -> &'static StudioFxDesc {
         .unwrap_or(&ALL_STUDIO_FX[0])
 }
 
-/// Extended FX parameter state backing the tabbed 24+ effects Studio slab (`ADR-0010 D3/D4`).
+/// Living-Photo Tier 1 GPU FX modes (`ADR-0011`, core FX codes `25..=30`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LiveFxId {
+    Living = 25,
+    Water = 26,
+    Sunbeams = 27,
+    Breeze = 28,
+    Particles = 29,
+    Twinkle = 30,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LiveFxDesc {
+    pub id: LiveFxId,
+    pub label: &'static str,
+    pub short_label: &'static str,
+    pub animated: bool,
+}
+
+pub const ALL_LIVE_FX: [LiveFxDesc; 6] = [
+    LiveFxDesc { id: LiveFxId::Living, label: "LIVING PHOTO", short_label: "LIVING", animated: true },
+    LiveFxDesc { id: LiveFxId::Water, label: "WATER FLOW", short_label: "WATER", animated: true },
+    LiveFxDesc { id: LiveFxId::Sunbeams, label: "SUNBEAMS", short_label: "SUNBEAMS", animated: true },
+    LiveFxDesc { id: LiveFxId::Breeze, label: "BREEZE", short_label: "BREEZE", animated: true },
+    LiveFxDesc { id: LiveFxId::Particles, label: "PARTICLES", short_label: "PARTICLES", animated: true },
+    LiveFxDesc { id: LiveFxId::Twinkle, label: "TWINKLE", short_label: "TWINKLE", animated: true },
+];
+
+pub fn live_fx_from_u8(v: u8) -> Option<LiveFxId> {
+    ALL_LIVE_FX.iter().find(|d| d.id as u8 == v).map(|d| d.id)
+}
+
+pub fn live_fx_desc(id: LiveFxId) -> &'static LiveFxDesc {
+    ALL_LIVE_FX.iter().find(|d| d.id == id).unwrap_or(&ALL_LIVE_FX[0])
+}
+
+/// On-demand Tier 2 AI 2.5D Depth model status (`ADR-0011`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthModelUiState {
+    NotInstalled,
+    Downloading(u8),
+    Ready,
+    Error,
+}
+
+/// Extended FX parameter state backing the tabbed 33-effect Studio slab (`ADR-0010 D3/D4`, `ADR-0011`).
 #[derive(Clone, Debug)]
 pub struct FxState {
     pub active_category: FxCategory,
     pub selected_fx: StudioFxId,
+    pub live_fx: Option<LiveFxId>,
     pub matrix_rain: bool,
     pub blur_radius: f32,
     pub frost_jitter: f32,
@@ -173,6 +241,7 @@ impl Default for FxState {
         Self {
             active_category: FxCategory::Style,
             selected_fx: StudioFxId::Ascii,
+            live_fx: None,
             matrix_rain: false,
             blur_radius: 0.0,
             frost_jitter: 0.0,
@@ -386,6 +455,200 @@ impl WallhavenCategory {
     }
 }
 
+/// Wallhaven search sorting order (`ADR-0011`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WallhavenSorting {
+    Toplist,
+    Hot,
+    Latest,
+    Favorites,
+    Random,
+    Relevance,
+}
+
+pub const ALL_WALLHAVEN_SORTINGS: [WallhavenSorting; 6] = [
+    WallhavenSorting::Toplist,
+    WallhavenSorting::Hot,
+    WallhavenSorting::Latest,
+    WallhavenSorting::Favorites,
+    WallhavenSorting::Random,
+    WallhavenSorting::Relevance,
+];
+
+impl WallhavenSorting {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_WALLHAVEN_SORTINGS.get(v as usize).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Toplist => "TOP",
+            Self::Hot => "HOT",
+            Self::Latest => "NEW",
+            Self::Favorites => "FAV",
+            Self::Random => "RND",
+            Self::Relevance => "REL",
+        }
+    }
+
+    pub fn api_value(self) -> &'static str {
+        match self {
+            Self::Toplist => "toplist",
+            Self::Hot => "hot",
+            Self::Latest => "date_added",
+            Self::Favorites => "favorites",
+            Self::Random => "random",
+            Self::Relevance => "relevance",
+        }
+    }
+}
+
+/// Wallhaven toplist window (`ADR-0011`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WallhavenTopRange {
+    Day1,
+    Week1,
+    Month1,
+    Month6,
+    Year1,
+}
+
+pub const ALL_WALLHAVEN_TOP_RANGES: [WallhavenTopRange; 5] = [
+    WallhavenTopRange::Day1,
+    WallhavenTopRange::Week1,
+    WallhavenTopRange::Month1,
+    WallhavenTopRange::Month6,
+    WallhavenTopRange::Year1,
+];
+
+impl WallhavenTopRange {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_WALLHAVEN_TOP_RANGES.get(v as usize).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Day1 => "1D",
+            Self::Week1 => "1W",
+            Self::Month1 => "1M",
+            Self::Month6 => "6M",
+            Self::Year1 => "1Y",
+        }
+    }
+
+    pub fn api_value(self) -> &'static str {
+        match self {
+            Self::Day1 => "1d",
+            Self::Week1 => "1w",
+            Self::Month1 => "1M",
+            Self::Month6 => "6M",
+            Self::Year1 => "1y",
+        }
+    }
+}
+
+/// Quick topic chip strip rendered above the Filter Blade on the `WALLHAVEN` tab (`ADR-0011`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WallhavenTopic {
+    All,
+    Landscape,
+    Space,
+    Cyberpunk,
+    Anime,
+    Minimal,
+    Dark,
+    Architecture,
+    Nature,
+}
+
+pub const ALL_WALLHAVEN_TOPICS: [WallhavenTopic; 9] = [
+    WallhavenTopic::All,
+    WallhavenTopic::Landscape,
+    WallhavenTopic::Space,
+    WallhavenTopic::Cyberpunk,
+    WallhavenTopic::Anime,
+    WallhavenTopic::Minimal,
+    WallhavenTopic::Dark,
+    WallhavenTopic::Architecture,
+    WallhavenTopic::Nature,
+];
+
+impl WallhavenTopic {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_WALLHAVEN_TOPICS.get(v as usize).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Landscape => "LANDSCAPE",
+            Self::Space => "SPACE",
+            Self::Cyberpunk => "CYBERPUNK",
+            Self::Anime => "ANIME",
+            Self::Minimal => "MINIMAL",
+            Self::Dark => "DARK",
+            Self::Architecture => "ARCH",
+            Self::Nature => "NATURE",
+        }
+    }
+
+    pub fn query_term(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Landscape => Some("landscape"),
+            Self::Space => Some("space"),
+            Self::Cyberpunk => Some("cyberpunk"),
+            Self::Anime => Some("anime"),
+            Self::Minimal => Some("minimalism"),
+            Self::Dark => Some("dark"),
+            Self::Architecture => Some("architecture"),
+            Self::Nature => Some("nature"),
+        }
+    }
+}
+
+/// Wallhaven purity filter (`NSFW` unlocks only when a personal Wallhaven API key is present).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WallhavenPurity {
+    Sfw,
+    Sketchy,
+    Nsfw,
+}
+
+pub const ALL_WALLHAVEN_PURITIES: [WallhavenPurity; 3] = [
+    WallhavenPurity::Sfw,
+    WallhavenPurity::Sketchy,
+    WallhavenPurity::Nsfw,
+];
+
+impl WallhavenPurity {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        ALL_WALLHAVEN_PURITIES.get(v as usize).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sfw => "SFW",
+            Self::Sketchy => "SKETCHY",
+            Self::Nsfw => "NSFW",
+        }
+    }
+
+    pub fn api_mask(self) -> &'static str {
+        match self {
+            Self::Sfw => "100",
+            Self::Sketchy => "110",
+            Self::Nsfw => "111",
+        }
+    }
+}
+
+/// Curated Wallhaven palette swatches matching Wallhaven API `colors` hex values (`ADR-0011`).
+pub const WALLHAVEN_COLOR_SWATCHES: [u32; 10] = [
+    0x000000, 0x424153, 0xFFFFFF, 0xCC3333, 0xFF6600,
+    0xE7D8B1, 0x669900, 0x0066CC, 0x663399, 0xEA4C88,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FitMode {
     Fill,
@@ -472,6 +735,17 @@ pub struct GuiState {
     pub kind_filter: KindFilter,
     pub wallhaven_enabled: bool,
     pub wallhaven_category: WallhavenCategory,
+    pub wallhaven_sorting: WallhavenSorting,
+    pub wallhaven_top_range: WallhavenTopRange,
+    pub wallhaven_topic: WallhavenTopic,
+    pub wallhaven_purity: WallhavenPurity,
+    pub color_filter: Option<u32>,
+    pub wh_api_key_input: String,
+    pub wh_api_key_editing: bool,
+    pub wallhaven_page: u32,
+    pub wallhaven_last_page: u32,
+    pub wallhaven_total: u32,
+    pub wallhaven_loading_more: bool,
     pub wallhaven_searching: bool,
     /// Raw trimmed query string that produced the current instant Wallhaven batch.
     pub wallhaven_results_query: Option<String>,
@@ -506,6 +780,8 @@ pub struct GuiState {
     pub fx_grain: f32,
     pub split_enabled: bool,
     pub split_pos: f32,
+    pub depth_ai_enabled: bool,
+    pub depth_model_state: DepthModelUiState,
 
     // Displays & Daemon state
     pub monitors: Vec<MonitorSpec>,
@@ -522,6 +798,8 @@ pub struct GuiState {
     pub ipc_busy: bool,
     pub status: String,
     pub status_dismissed: bool,
+    pub status_ttl_sec: f32,
+    pub status_scope: Option<GuiView>,
 
     // Interaction & motion
     pub active_drag: ActiveDrag,
@@ -557,8 +835,19 @@ impl GuiState {
             res_filter: ResolutionFilter::Any,
             aspect_filter: AspectFilter::Any,
             kind_filter: KindFilter::All,
-            wallhaven_enabled: false,
+            wallhaven_enabled: true,
             wallhaven_category: WallhavenCategory::All,
+            wallhaven_sorting: WallhavenSorting::Toplist,
+            wallhaven_top_range: WallhavenTopRange::Month1,
+            wallhaven_topic: WallhavenTopic::All,
+            wallhaven_purity: WallhavenPurity::Sfw,
+            color_filter: None,
+            wh_api_key_input: String::new(),
+            wh_api_key_editing: false,
+            wallhaven_page: 0,
+            wallhaven_last_page: 0,
+            wallhaven_total: 0,
+            wallhaven_loading_more: false,
             wallhaven_searching: false,
             wallhaven_results_query: None,
             query: String::new(),
@@ -588,10 +877,12 @@ impl GuiState {
             fx_grain: 16.0,
             split_enabled: false,
             split_pos: 0.50,
+            depth_ai_enabled: false,
+            depth_model_state: DepthModelUiState::NotInstalled,
             monitors: default_monitors(),
             target_display: "d1".to_string(),
             fit_mode: FitMode::Fill,
-            render_scale: 0.75,
+            render_scale: 1.0,
             fps_limit: 60,
             pause_fullscreen: true,
             pause_battery: true,
@@ -602,6 +893,8 @@ impl GuiState {
             ipc_busy: false,
             status: String::new(),
             status_dismissed: false,
+            status_ttl_sec: 0.0,
+            status_scope: None,
             active_drag: ActiveDrag::None,
             motion: GuiMotion::new(pal, reduced_motion),
             quit_requested: false,
@@ -649,12 +942,63 @@ impl GuiState {
     }
 
     pub fn set_status(&mut self, msg: String) {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            self.status.clear();
+            self.status_dismissed = true;
+            self.status_ttl_sec = 0.0;
+            self.status_scope = None;
+            return;
+        }
+        let ttl = if trimmed.ends_with("...") || trimmed.ends_with('\u{2026}') {
+            f32::INFINITY
+        } else if is_error_status(trimmed) {
+            STATUS_TTL_ERROR_SEC
+        } else {
+            STATUS_TTL_INFO_SEC
+        };
         self.status = msg;
         self.status_dismissed = false;
+        self.status_ttl_sec = ttl;
+        self.status_scope = Some(self.view);
     }
 
     pub fn dismiss_status(&mut self) {
         self.status_dismissed = true;
+        self.status_ttl_sec = 0.0;
+    }
+
+    /// Returns `true` when the toast has remaining TTL, is not dismissed, and is in scope.
+    pub fn status_is_visible(&self) -> bool {
+        if self.status_dismissed || self.status.trim().is_empty() {
+            return false;
+        }
+        if self.status_ttl_sec.is_nan() || self.status_ttl_sec <= 0.0 {
+            return false;
+        }
+        if let Some(scope) = self.status_scope {
+            if scope != self.view && !is_error_status(&self.status) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Decrement toast TTL by `dt_sec`. Returns `true` while active or on the exact expiry frame.
+    pub fn tick_status(&mut self, dt_sec: f32) -> bool {
+        if !self.status_is_visible() {
+            return false;
+        }
+        if self.status_ttl_sec.is_infinite() {
+            return true;
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec } else { 0.0 };
+        self.status_ttl_sec = (self.status_ttl_sec - dt).max(0.0);
+        if self.status_ttl_sec <= 0.0 {
+            self.status_dismissed = true;
+            return true;
+        }
+        true
     }
 
     pub fn set_fx_category(&mut self, cat: FxCategory) {
@@ -671,11 +1015,13 @@ impl GuiState {
             StudioFxId::Split => self.split_enabled = !self.split_enabled,
             StudioFxId::MatrixRain => {
                 self.fx_state.selected_fx = id;
+                self.fx_state.live_fx = None;
                 self.fx_state.matrix_rain = true;
                 self.fx_mode = FxMode::Clean;
             }
             _ => {
                 self.fx_state.selected_fx = id;
+                self.fx_state.live_fx = None;
                 self.fx_state.matrix_rain = false;
                 if let Some(legacy) = desc.legacy_mode {
                     self.fx_mode = legacy;
@@ -683,6 +1029,22 @@ impl GuiState {
                     self.fx_mode = FxMode::Clean;
                 }
             }
+        }
+    }
+
+    pub fn select_live_fx(&mut self, id: LiveFxId) {
+        self.fx_state.active_category = FxCategory::Live;
+        self.fx_state.live_fx = Some(id);
+        self.fx_state.selected_fx = StudioFxId::Clean;
+        self.fx_state.matrix_rain = false;
+        self.fx_mode = FxMode::Clean;
+    }
+
+    pub fn toggle_depth_ai(&mut self) {
+        if self.depth_model_state == DepthModelUiState::Ready {
+            self.depth_ai_enabled = !self.depth_ai_enabled;
+        } else {
+            self.depth_ai_enabled = false;
         }
     }
 
@@ -700,6 +1062,7 @@ impl GuiState {
                     self.search_open = false;
                     self.import_open = false;
                     self.filters_open = false;
+                    self.wh_api_key_editing = false;
                 }
                 GuiView::Studio => {
                     let max_studio = self.items.len().saturating_sub(5) as f32 * 30.0;
@@ -710,6 +1073,9 @@ impl GuiState {
                     };
                 }
                 GuiView::Displays => {}
+            }
+            if self.status_scope.is_some_and(|sc| sc != v) && !is_error_status(&self.status) {
+                self.dismiss_status();
             }
             self.view = v;
             self.scroll_y = match v {
@@ -733,10 +1099,12 @@ impl GuiState {
         self.motion.set_tab_target(x, w);
     }
 
-    /// `Escape` closes top-most overlay first (`Drag -> Import -> Filters -> Search -> Drop`); NEVER quits.
+    /// `Escape` closes top-most overlay or visible toast (`Drag -> KeyEdit -> Import -> Filters -> Search -> Drop -> Toast`); NEVER quits.
     pub fn handle_escape(&mut self) {
         if self.active_drag != ActiveDrag::None {
             self.active_drag = ActiveDrag::None;
+        } else if self.wh_api_key_editing {
+            self.wh_api_key_editing = false;
         } else if self.import_open {
             self.import_open = false;
         } else if self.filters_open {
@@ -746,6 +1114,8 @@ impl GuiState {
         } else if self.drag_over_window {
             self.drag_over_window = false;
             self.motion.drop_overlay_alpha.set_target(0.0, self.motion.reduced_motion);
+        } else if self.status_is_visible() {
+            self.dismiss_status();
         }
         // Intentionally never sets `quit_requested = true`.
     }
@@ -755,17 +1125,22 @@ impl GuiState {
         self.motion.drop_overlay_alpha.set_target(if active { 1.0 } else { 0.0 }, self.motion.reduced_motion);
     }
 
-    /// Returns `true` when any secondary popover filter or opt-in toggle is active.
+    /// Returns `true` when any secondary popover filter differs from default.
     pub fn has_active_popover_filters(&self) -> bool {
         self.res_filter != ResolutionFilter::Any
             || self.aspect_filter != AspectFilter::Any
             || self.kind_filter != KindFilter::All
-            || self.wallhaven_enabled
+            || self.wallhaven_category != WallhavenCategory::All
+            || self.wallhaven_sorting != WallhavenSorting::Toplist
+            || self.wallhaven_top_range != WallhavenTopRange::Month1
+            || self.wallhaven_purity != WallhavenPurity::Sfw
+            || self.color_filter.is_some()
     }
 
-    /// Returns `true` when any tab, popover filter, or query constrains the catalog.
+    /// Returns `true` when any tab, topic, popover filter, or query constrains the catalog.
     pub fn has_any_filter(&self) -> bool {
         self.filter != FilterTab::All
+            || self.wallhaven_topic != WallhavenTopic::All
             || !self.query.trim().is_empty()
             || self.has_active_popover_filters()
     }
@@ -847,6 +1222,166 @@ impl GuiState {
         }
     }
 
+    pub fn set_wallhaven_sorting(&mut self, sorting: WallhavenSorting) {
+        if self.wallhaven_sorting != sorting {
+            self.wallhaven_sorting = sorting;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn set_wallhaven_top_range(&mut self, range: WallhavenTopRange) {
+        if self.wallhaven_top_range != range {
+            self.wallhaven_top_range = range;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn set_wallhaven_topic(&mut self, topic: WallhavenTopic) {
+        if self.wallhaven_topic != topic {
+            self.wallhaven_topic = topic;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn has_wallhaven_api_key(&self) -> bool {
+        !self.wh_api_key_input.trim().is_empty()
+    }
+
+    pub fn set_wallhaven_purity(&mut self, purity: WallhavenPurity) {
+        let resolved = if purity == WallhavenPurity::Nsfw && !self.has_wallhaven_api_key() {
+            WallhavenPurity::Sfw
+        } else {
+            purity
+        };
+        if self.wallhaven_purity != resolved {
+            self.wallhaven_purity = resolved;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn set_color_filter(&mut self, color: Option<u32>) {
+        let next = if color.is_some() && self.color_filter == color { None } else { color };
+        if self.color_filter != next {
+            self.color_filter = next;
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    pub fn toggle_wallhaven_key_edit(&mut self) {
+        self.wh_api_key_editing = !self.wh_api_key_editing;
+        if self.wh_api_key_editing {
+            self.search_open = false;
+            self.import_open = false;
+        }
+    }
+
+    pub fn clear_wallhaven_key(&mut self) {
+        self.wh_api_key_input.clear();
+        self.wh_api_key_editing = false;
+        if self.wallhaven_purity == WallhavenPurity::Nsfw {
+            self.wallhaven_purity = WallhavenPurity::Sfw;
+        }
+        self.mark_library_dirty();
+        self.sync_layout();
+    }
+
+    pub fn push_wh_api_key_char(&mut self, ch: char) {
+        if !ch.is_ascii_graphic() || self.wh_api_key_input.chars().count() >= MAX_WH_API_KEY_CHARS {
+            return;
+        }
+        self.wh_api_key_input.push(ch);
+    }
+
+    pub fn pop_wh_api_key_char(&mut self) {
+        self.wh_api_key_input.pop();
+        if !self.has_wallhaven_api_key() && self.wallhaven_purity == WallhavenPurity::Nsfw {
+            self.wallhaven_purity = WallhavenPurity::Sfw;
+        }
+    }
+
+    /// Masked bullet representation of the configured Wallhaven API key (`••••`, never cleartext).
+    pub fn wallhaven_api_key_masked(&self) -> String {
+        let n = self.wh_api_key_input.trim().chars().count();
+        if n == 0 {
+            String::new()
+        } else {
+            "\u{2022}".repeat(n.min(16))
+        }
+    }
+
+    /// Apply a decoded [`ExtendedHitAction`] directly onto `GuiState`.
+    pub fn apply_extended_action(&mut self, act: ExtendedHitAction) -> bool {
+        match act {
+            ExtendedHitAction::ToggleWallhavenKeyEdit => {
+                self.toggle_wallhaven_key_edit();
+                true
+            }
+            ExtendedHitAction::ClearWallhavenKey => {
+                self.clear_wallhaven_key();
+                true
+            }
+            ExtendedHitAction::ToggleDepthAi => {
+                self.toggle_depth_ai();
+                true
+            }
+            ExtendedHitAction::InstallDepthModel => true,
+            ExtendedHitAction::SelectLiveFx(code) => {
+                if let Some(id) = live_fx_from_u8(code) {
+                    self.select_live_fx(id);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExtendedHitAction::SetWallhavenSorting(code) => {
+                if let Some(s) = WallhavenSorting::from_u8(code) {
+                    self.set_wallhaven_sorting(s);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExtendedHitAction::SetWallhavenTopRange(code) => {
+                if let Some(r) = WallhavenTopRange::from_u8(code) {
+                    self.set_wallhaven_top_range(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExtendedHitAction::SetWallhavenTopic(code) => {
+                if let Some(t) = WallhavenTopic::from_u8(code) {
+                    self.set_wallhaven_topic(t);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExtendedHitAction::SetWallhavenPurity(code) => {
+                if let Some(p) = WallhavenPurity::from_u8(code) {
+                    self.set_wallhaven_purity(p);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExtendedHitAction::SetColorFilter(rgb) => {
+                self.set_color_filter(rgb);
+                true
+            }
+        }
+    }
+
     pub fn set_query(&mut self, mut q: String) {
         if q.chars().count() > MAX_QUERY_CHARS {
             let cut = q.char_indices().nth(MAX_QUERY_CHARS).map_or(q.len(), |(i, _)| i);
@@ -890,8 +1425,13 @@ impl GuiState {
         self.res_filter = ResolutionFilter::Any;
         self.aspect_filter = AspectFilter::Any;
         self.kind_filter = KindFilter::All;
-        self.wallhaven_enabled = false;
+        self.wallhaven_enabled = true;
         self.wallhaven_category = WallhavenCategory::All;
+        self.wallhaven_sorting = WallhavenSorting::Toplist;
+        self.wallhaven_top_range = WallhavenTopRange::Month1;
+        self.wallhaven_topic = WallhavenTopic::All;
+        self.wallhaven_purity = WallhavenPurity::Sfw;
+        self.color_filter = None;
         self.wallhaven_results_query = None;
         self.query.clear();
         self.reset_scroll_and_hover();
@@ -950,7 +1490,20 @@ impl GuiState {
         mix(&self.library_rev.to_le_bytes());
         mix(&(self.items.len() as u64).to_le_bytes());
         mix(&[self.filter as u8, self.res_filter as u8, self.aspect_filter as u8, self.kind_filter as u8]);
-        mix(&[u8::from(self.wallhaven_enabled), self.wallhaven_category as u8]);
+        mix(&[
+            u8::from(self.wallhaven_enabled),
+            self.wallhaven_category as u8,
+            self.wallhaven_sorting as u8,
+            self.wallhaven_top_range as u8,
+            self.wallhaven_topic as u8,
+            self.wallhaven_purity as u8,
+        ]);
+        if let Some(c) = self.color_filter {
+            mix(&[1]);
+            mix(&c.to_le_bytes());
+        } else {
+            mix(&[0]);
+        }
         mix(self.query.trim().as_bytes());
         mix(&[0xfe]);
         if let Some(wq) = &self.wallhaven_results_query {

@@ -40,8 +40,8 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
         col = mix(col, K_CA, clamp((edge_line * 0.82 + edge_soft) * K_P1.x * min(inten, 1.5), 0.0, 0.92));
     }
 
-    // Subtle DPR-invariant static architectural wall micro-grain (no 6.67s jumping!)
-    let micro = (rs_hash12(floor(uv * rs_res() / max(frame.dpr, 1.0))) - 0.5) * K_P0.w;
+    // Subtle native-pixel static architectural wall micro-grain (crisp on Retina/4K)
+    let micro = (rs_hash12(floor(uv * rs_res())) - 0.5) * K_P0.w;
     col = col + vec3<f32>(micro);
 
     return rs_finish(col, uv);

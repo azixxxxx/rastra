@@ -321,12 +321,12 @@ fn prepare_apply_request_for_windows_emits_hlsl() {
 }
 
 #[test]
-fn next_cycles_across_100_shaders_and_wraps() {
+fn next_cycles_across_95_shaders_and_wraps() {
     let cfg = WallpaperConfig::default();
     let cands = collect_next_candidates(&cfg, true);
-    assert_eq!(cands.len(), 100);
+    assert_eq!(cands.len(), 95);
     assert_eq!(pick_next_target("shader:aurora", &cands), Some(cands[1].clone()));
-    assert_eq!(pick_next_target(&cands[99], &cands), Some(cands[0].clone()));
+    assert_eq!(pick_next_target(&cands[94], &cands), Some(cands[0].clone()));
     assert_eq!(pick_next_target("unknown", &cands), Some(cands[0].clone()));
 }
 
@@ -352,7 +352,8 @@ fn dispatch_next_updates_config_and_preserves_fx() {
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let updated = load_config(&cfg_path);
     assert_eq!(updated.active_id, "shader:monolith_shaft");
-    assert_eq!(updated.fx.mode, "halftone_cmyk");
+    // Tombstoned CMYK normalizes cleanly onto Halftone on config load.
+    assert_eq!(updated.fx.mode, "halftone");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -399,7 +400,7 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let host = MockHost::default();
 
     for (args, expected) in [
-        (vec_s(&["--version"]), "rastra 2.0.0"),
+        (vec_s(&["--version"]), "rastra 2.1.0"),
         (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),
@@ -680,7 +681,7 @@ fn parse_cli_sanitizes_non_finite_fx_and_speed_for_json_persistence() {
     assert!(!raw.contains("null"), "config must never contain null floats:\n{raw}");
     let parsed: WallpaperConfig = serde_json::from_str(&raw).expect("valid WallpaperConfig JSON");
     assert!((parsed.shader_speed - 1.0).abs() < 1e-5);
-    assert!((parsed.render_scale - 0.75).abs() < 1e-5);
+    assert!((parsed.render_scale - 1.0).abs() < 1e-5);
     assert!((parsed.fx.density - 64.0).abs() < 1e-5);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1255,6 +1256,79 @@ fragment float4 shader_fs(float4 p [[position]]) {
         pr[0] > 180 && pr[1] < 60,
         "expected uploaded red RGBA pixel after clearing previewTexture, got {pr:?}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_depth_model_status_and_remove_json() {
+    let dir = make_temp_dir("depth_model_cli");
+    let env = AppEnv {
+        os_tag: 1,
+        home: dir.to_string_lossy().into_owned(),
+        appdata: String::new(),
+        local_appdata: String::new(),
+        system_root: String::new(),
+    };
+    let host = bp_host::MockHost::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    // 1. Fresh cache reports not_installed + bundled=false.
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "status", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let v: serde_json::Value = serde_json::from_slice(&out).expect("valid depth-model json");
+    assert_eq!(v["model_id"], "depth-anything-v2-small");
+    assert_eq!(v["status"], "not_installed");
+    assert_eq!(v["bundled"], false);
+
+    // 2. Commit a verified staged artifact -> status reports ready.
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let staged = dir.join("staged_model.onnx");
+    let payload = b"rastra-depth-model-test-payload";
+    fs::write(&staged, payload).unwrap();
+    let sha = bp_core::depth_engine::sha256_bytes(payload);
+    bp_core::depth_engine::commit_verified_model(
+        &cache_root,
+        &staged,
+        &sha,
+        "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx",
+    )
+    .expect("commit verified model");
+
+    out.clear();
+    err.clear();
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "status", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0);
+    let v2: serde_json::Value = serde_json::from_slice(&out).expect("valid ready json");
+    assert_eq!(v2["status"], "ready");
+    assert_eq!(v2["bytes"], payload.len() as u64);
+
+    // 3. `depth-model remove --json` removes cache and returns to not_installed.
+    out.clear();
+    err.clear();
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "remove", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0);
+    let v3: serde_json::Value = serde_json::from_slice(&out).expect("valid remove json");
+    assert_eq!(v3["status"], "not_installed");
 
     let _ = fs::remove_dir_all(&dir);
 }

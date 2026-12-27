@@ -24,7 +24,8 @@ static bool bp_ends_with(const char *s, size_t len, const char *suf) {
     return len >= slen && strcmp(s + len - slen, suf) == 0;
 }
 static bool bp_win_targets(const BpWinDaemon *daemon, const BpMonitorInfo *monitor) {
-    return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id);
+    return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id)
+        || !_stricmp(monitor->name, daemon->target_display);
 }
 static bool bp_can_reuse(const BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t mode) {
     if (d->render_scale != scale || d->device_lost || !d->device || !d->rtv || !d->swapchain ||
@@ -288,7 +289,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (!daemon) return BP_ERR_INTERNAL;
     InitializeSRWLock(&daemon->lock);
     daemon->mode = BP_MODE_IDLE; daemon->scale_mode = BP_SCALE_FILL;
-    daemon->fps_limit = 60; daemon->render_scale = 0.75f;
+    daemon->fps_limit = 60; daemon->render_scale = 1.0f;
     daemon->volume = 50; daemon->muted = true;
     daemon->pause_fs = true; daemon->pause_bat = true;
     bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), "all");

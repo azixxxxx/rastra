@@ -2,6 +2,8 @@
 //! `bp-importers`, and `bp-host` ABI v3.1 (`ADR-0006`, `ADR-0008`, `ADR-0009`, `docs/DESIGN.md`).
 
 mod apply_worker;
+mod extra_sources_worker;
+mod master_resolver;
 mod studio_preview;
 mod thumb_cache;
 mod thumb_worker;
@@ -16,43 +18,49 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bp_catalog::Entry;
-use bp_catalog::connectors::wallhaven::Category as WhCategory;
+use bp_catalog::connectors::wallhaven::{
+    Categories as WhCategories, Purity as WhPurity, Sorting as WhSorting, TopRange as WhTopRange,
+};
 use bp_catalog::index::index_v2::{CatalogTier, V2Details, V2Manifest};
+use bp_catalog::{Entry, ExtraSourceConfig, ExtraSourceKind};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
 use bp_core::config::{
-    PersistedFxConfig, ScaleMode, WallpaperConfig, load_config_checked, save_config_checked,
+    PersistedFxConfig, RedactedSecret, ScaleMode, WallpaperConfig, load_config_checked,
+    save_config_checked,
 };
 use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalette};
 use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
 use bp_core::shader::builtin_shader_metas;
-use bp_host::{BP_CAP_IPC_NATIVE, WallpaperHost, has_cap};
-use bp_ui::clay::{HitAction, HitRegion};
+use bp_host::{BP_CAP_IPC_NATIVE, MonitorInfo, WallpaperHost, has_cap};
+use bp_ui::clay::{ExtendedHitAction, HitAction, HitRegion};
 use bp_ui::ffi::*;
 use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
     ALL_FX_PALETTES, ActiveDrag, AspectFilter, FilterTab, FitMode, FxMode, FxPalette, GuiState,
     GuiView, ItemKind, ItemSource, KindFilter, LibraryItem, MonitorSpec, ResolutionFilter,
-    StudioFxId, WallhavenCategory,
+    StudioFxId, WallhavenCategory, WallhavenPurity, WallhavenSorting, WallhavenTopRange,
+    WallhavenTopic,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
+use extra_sources_worker::{ExtraSourceUpdate, ExtraSourcesWorker, extra_source_tags};
+use master_resolver::{MasterResolver, MasterSource, core_depth_status_to_ui};
 use studio_preview::{
     ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
-    core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id, shader_thumb_path,
-    studio_fx_id_to_core_mode,
+    core_mode_to_live_fx_id, core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id,
+    live_fx_id_to_core_mode, shader_thumb_path, studio_fx_id_to_core_mode,
 };
 use thumb_cache::GpuThumbLru;
 use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
-use wallhaven_worker::{VerifiedWallhavenCard, WallhavenWorker};
+use wallhaven_worker::{VerifiedWallhavenCard, WallhavenSearchSpec, WallhavenWorker};
 
 use crate::catalog_runtime::{
-    builtin_shader_tags, load_catalog, resolve_v2_detail, resolve_wallhaven_api_key,
-    v2_entry_color_u32,
+    builtin_shader_tags, load_catalog, resolve_alphacoders_api_key, resolve_v2_detail,
+    resolve_wallhaven_api_key, v2_entry_color_u32,
 };
 use crate::cli::{GuiArgs, clamp_fps, clamp_render_scale, clamp_shader_speed};
 use crate::commands::{AppEnv, import_single_file, ipc_send_raw, match_builtin_shader_id};
@@ -80,7 +88,7 @@ fn core_fx_to_ui_mode(m: CoreFxMode) -> FxMode {
     match m {
         CoreFxMode::None => FxMode::Clean,
         CoreFxMode::Ascii | CoreFxMode::BrailleLed => FxMode::Ascii,
-        CoreFxMode::Halftone | CoreFxMode::HalftoneCmyk => FxMode::Halftone,
+        CoreFxMode::Halftone => FxMode::Halftone,
         CoreFxMode::BayerDither | CoreFxMode::BlueNoiseDither => FxMode::Dither,
         CoreFxMode::RetroQuantize | CoreFxMode::PixelArt => FxMode::Quantize,
         _ => FxMode::Clean,
@@ -120,7 +128,9 @@ pub(crate) fn build_effective_fx_config(
             | StudioFxId::BayerDither
             | StudioFxId::Quantize
     );
-    if !is_legacy_fx
+    if let Some(live_fx) = s.fx_state.live_fx {
+        cfg.mode = live_fx_id_to_core_mode(live_fx);
+    } else if !is_legacy_fx
         && let Some(core_mode) = studio_fx_id_to_core_mode(sel_fx)
     {
         cfg.mode = core_mode;
@@ -212,6 +222,7 @@ pub(crate) struct LibrarySource {
     catalog_v1: Option<Entry>,
     catalog_v2: Option<V2SourceRef>,
     wallhaven_item: Option<(String, String)>,
+    pub(crate) extra_source_item: Option<(String, String)>,
     pub(crate) fallback_variant: usize,
 }
 
@@ -342,6 +353,63 @@ fn prepare_visible_thumb_job(
     }
 }
 
+/// Maximum strictly on-screen thumbnails pinned simultaneously (`V21-B P2-1`):
+/// `32 * 921,600 B = 28.125 MiB <= 32 MiB` budget so offscreen prefetch cards occupy
+/// unpinned LRU slots and never trigger `BudgetPinned` requeue loops.
+const MAX_PINNED_ONSCREEN_THUMBS: usize = 32;
+
+/// Compute the strictly on-screen pinned set (`<= 32`) for a [`VisibleWindow`].
+fn pinned_onscreen_ids(window: &VisibleWindow) -> HashSet<AssetId> {
+    window
+        .cards
+        .iter()
+        .filter(|c| c.on_screen)
+        .take(MAX_PINNED_ONSCREEN_THUMBS)
+        .map(|c| c.asset_id)
+        .collect()
+}
+
+/// Defense-in-depth display target resolution (`APPLY ERR: BP_ERR_NOT_FOUND` fix):
+/// preserves `"all"`, validates non-`"all"` persisted IDs against live detected monitors,
+/// and never lets demo placeholder IDs (`"d1"`/`"d2"`) leak into production apply calls.
+pub(crate) fn resolve_gui_target_display(
+    cfg_display_id: &str,
+    detected: &[MonitorInfo],
+) -> String {
+    let trimmed = cfg_display_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return "all".to_string();
+    }
+    if detected.is_empty() {
+        return "all".to_string();
+    }
+    if detected
+        .iter()
+        .any(|m| !m.display_id.is_empty() && m.display_id == trimmed)
+    {
+        return trimmed.to_string();
+    }
+    "all".to_string()
+}
+
+/// Sanitize `state.target_display` right before sending an IPC `apply` request so demo
+/// `"d1"`/`"d2"` placeholders or unplugged monitor IDs always fall back safely to `"all"`.
+pub(crate) fn sanitize_production_display_id(
+    target_display: &str,
+    monitors: &[MonitorSpec],
+    has_real_monitors: bool,
+) -> String {
+    let trimmed = target_display.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || !has_real_monitors {
+        return "all".to_string();
+    }
+    if monitors.iter().any(|m| m.id == trimmed) {
+        trimmed.to_string()
+    } else {
+        "all".to_string()
+    }
+}
+
 struct ThumbPipeline {
     lru: GpuThumbLru,
     worker: ThumbWorker,
@@ -371,12 +439,13 @@ impl ThumbPipeline {
             return 0;
         }
         let prio_ids = window.thumbnail_priority_ids();
-        let pinned: HashSet<AssetId> = prio_ids.iter().copied().collect();
+        let allowed_set: HashSet<AssetId> = prio_ids.iter().copied().collect();
+        let pinned = pinned_onscreen_ids(window);
         self.lru.touch_visible(&prio_ids);
 
-        // 1. Non-blocking drain of bounded 2-frame ready RGBA channel; drop stale frames.
+        // 1. Non-blocking drain of bounded ready RGBA channel; drop stale frames.
         for ready in self.worker.drain_ready(window.generation) {
-            if !pinned.contains(&ready.asset_id) {
+            if !allowed_set.contains(&ready.asset_id) {
                 continue;
             }
             let incoming_bytes = (ready.width as u64)
@@ -497,6 +566,7 @@ fn build_gui_state_and_sources(
     HashMap<AssetId, LibrarySource>,
     Option<CatalogV2Context>,
     &'static str,
+    bool,
 ) {
     let view = parse_view_arg(&ga.view);
     let theme_id = ga
@@ -516,6 +586,7 @@ fn build_gui_state_and_sources(
     let core_fx = FxConfig::from(&cfg.fx);
     state.fx_mode = core_fx_to_ui_mode(core_fx.mode);
     state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
+    state.fx_state.live_fx = core_mode_to_live_fx_id(core_fx.mode);
     state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
     state.fx_palette = match core_fx.palette {
         CoreFxPalette::OneBit => FxPalette::OneBit,
@@ -549,16 +620,20 @@ fn build_gui_state_and_sources(
     state.fps_limit = clamp_fps(cfg.fps_limit) as u32;
     state.pause_fullscreen = cfg.pause_on_fullscreen;
     state.pause_battery = cfg.pause_on_battery;
+    if let Some(key) = resolve_wallhaven_api_key(cfg, env) {
+        state.wh_api_key_input = key;
+    }
 
-    // Populate real detected monitors from ABI v3 host.
+    // Populate real detected monitors from ABI v3 host; never replace "all" with demo "d1".
     let detected = host.list_monitors();
-    if !detected.is_empty() {
+    let has_real_monitors = !detected.is_empty();
+    if has_real_monitors {
         state.monitors = detected
             .iter()
             .enumerate()
             .map(|(i, m)| MonitorSpec {
                 id: if m.display_id.is_empty() {
-                    format!("d{}", i + 1)
+                    format!("display-{}", i + 1)
                 } else {
                     m.display_id.clone()
                 },
@@ -575,15 +650,7 @@ fn build_gui_state_and_sources(
             })
             .collect();
     }
-    state.target_display = if cfg.display_id.is_empty() || cfg.display_id == "all" {
-        state
-            .monitors
-            .first()
-            .map(|m| m.id.clone())
-            .unwrap_or_else(|| "all".to_string())
-    } else {
-        cfg.display_id.clone()
-    };
+    state.target_display = resolve_gui_target_display(&cfg.display_id, &detected);
 
     // Populate real Library items: 28 built-in WGSL shaders + imported shaders + local dirs +
     // external `catalog/v2/` (5,399 curated items via `load_v2_or_v1`, or 60-item built-in v1 fallback).
@@ -628,6 +695,7 @@ fn build_gui_state_and_sources(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: None,
+                extra_source_item: None,
                 fallback_variant: idx,
             },
         );
@@ -683,6 +751,7 @@ fn build_gui_state_and_sources(
                     catalog_v1: None,
                     catalog_v2: None,
                     wallhaven_item: None,
+                    extra_source_item: None,
                     fallback_variant: variant,
                 },
             );
@@ -741,6 +810,7 @@ fn build_gui_state_and_sources(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: None,
+                extra_source_item: None,
                 fallback_variant: variant,
             },
         );
@@ -793,6 +863,7 @@ fn build_gui_state_and_sources(
                     catalog_v1: None,
                     catalog_v2: None,
                     wallhaven_item: None,
+                    extra_source_item: None,
                     fallback_variant: variant,
                 },
             );
@@ -871,6 +942,7 @@ fn build_gui_state_and_sources(
                             detail_index: entry.detail_index,
                         }),
                         wallhaven_item: None,
+                        extra_source_item: None,
                         fallback_variant: variant,
                     },
                 );
@@ -932,6 +1004,7 @@ fn build_gui_state_and_sources(
                         catalog_v1: Some(entry.clone()),
                         catalog_v2: None,
                         wallhaven_item: None,
+                        extra_source_item: None,
                         fallback_variant: variant,
                     },
                 );
@@ -963,7 +1036,7 @@ fn build_gui_state_and_sources(
         state.sync_layout();
     }
 
-    (state, sources, v2_ctx, tier_name)
+    (state, sources, v2_ctx, tier_name, has_real_monitors)
 }
 
 fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mut GuiState) {
@@ -1070,6 +1143,7 @@ fn persist_gui_config(
     cfg.pause_on_battery = state.pause_battery;
     cfg.theme_id = state.theme_id.as_id().to_string();
     cfg.theme_auto_adapt = state.auto_adapt;
+    cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
     let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_cfg);
     if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
@@ -1090,6 +1164,7 @@ fn submit_apply_async(
     socket_path: &str,
     env: &AppEnv,
     active_pinned_catalog_id: Option<&str>,
+    has_real_monitors: bool,
 ) {
     let Some(src) = sources_by_id.get(&asset_id) else {
         return;
@@ -1122,23 +1197,32 @@ fn submit_apply_async(
             detail_index: v2_ref.detail_index,
         }
     } else if let Some((id, master_url)) = &src.wallhaven_item {
-        state.status = format!("DOWNLOADING {title}...");
+        state.set_status(format!("DOWNLOADING {title}..."));
         ApplyTargetSource::Wallhaven {
             id: id.clone(),
             master_url: master_url.clone(),
         }
+    } else if let Some((id, master_url)) = &src.extra_source_item {
+        state.set_status(format!("DOWNLOADING {title}..."));
+        ApplyTargetSource::ExtraSource {
+            id: id.clone(),
+            master_url: master_url.clone(),
+        }
     } else {
-        state.status = format!("APPLYING {title}...");
+        state.set_status(format!("APPLYING {title}..."));
         ApplyTargetSource::Local(src.target.clone())
     };
 
     state.ipc_busy = true;
     let fx = build_studio_fx_v2(state, &base_cfg.fx, fx_touched);
+    let safe_display =
+        sanitize_production_display_id(&state.target_display, &state.monitors, has_real_monitors);
     apply_worker.submit(ApplyJob {
         generation: 0,
+        asset_id,
         title,
         source,
-        display_id: state.target_display.clone(),
+        display_id: safe_display,
         scale_mode: ui_fit_to_scale_mode(state.fit_mode),
         fps_limit: clamp_fps(state.fps_limit as i32),
         render_scale: state.render_scale,
@@ -1165,19 +1249,46 @@ fn replace_wallhaven_items(
     let old_ids: Vec<AssetId> = state
         .items
         .iter()
-        .filter(|it| it.source == ItemSource::Wallhaven)
+        .filter(|it| {
+            it.source == ItemSource::Wallhaven
+                && sources_by_id
+                    .get(&it.id)
+                    .is_some_and(|s| s.wallhaven_item.is_some())
+        })
         .map(|it| it.id)
         .collect();
+    let old_set: HashSet<AssetId> = old_ids.iter().copied().collect();
     for old_id in old_ids {
         sources_by_id.remove(&old_id);
     }
-    state
-        .items
-        .retain(|it| it.source != ItemSource::Wallhaven);
+    state.items.retain(|it| !old_set.contains(&it.id));
     state.wallhaven_results_query = results_query;
+    append_wallhaven_items(state, sources_by_id, item_idx_by_id, cards, None);
+}
 
+/// Append a subsequent Wallhaven infinite-scroll page with Wallhaven-ID deduplication while
+/// preserving `scroll_y`, selection, and resident thumbnail GPU slots.
+fn append_wallhaven_items(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    cards: Vec<VerifiedWallhavenCard>,
+    results_query: Option<String>,
+) -> usize {
+    if let Some(rq) = results_query {
+        state.wallhaven_results_query = Some(rq);
+    }
+    let mut existing_wh_ids: HashSet<String> = sources_by_id
+        .values()
+        .filter_map(|s| s.wallhaven_item.as_ref().map(|(id, _)| id.clone()))
+        .collect();
     let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
+    let mut added = 0usize;
+
     for card in cards {
+        if !existing_wh_ids.insert(card.item.id.clone()) {
+            continue;
+        }
         let ratio = if card.item.width > 0 && card.item.height > 0 {
             (card.item.height as f32 / card.item.width as f32).clamp(0.58, 1.28)
         } else {
@@ -1211,9 +1322,11 @@ fn replace_wallhaven_items(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: Some((card.item.id, card.item.master_url)),
+                extra_source_item: None,
                 fallback_variant: variant,
             },
         );
+        added += 1;
     }
     *item_idx_by_id = rebuild_item_index_map(&state.items);
     if state.selected_idx >= state.items.len() {
@@ -1222,46 +1335,238 @@ fn replace_wallhaven_items(
     }
     state.mark_library_dirty();
     state.sync_layout();
+    added
 }
 
-fn wallhaven_query_signature(state: &GuiState) -> (bool, FilterTab, String, ResolutionFilter, AspectFilter, WallhavenCategory) {
-    (
-        state.wallhaven_enabled,
-        state.filter,
-        state.query.trim().to_string(),
-        state.res_filter,
-        state.aspect_filter,
-        state.wallhaven_category,
-    )
+/// Merge normalized items from any of the 4 v2.1 extra sources (`PolyHaven`, `SpaceFeeds`,
+/// `Konachan`, `AlphaCoders`) with ID deduplication and mandatory license/attribution tags.
+fn merge_extra_source_items(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    update: ExtraSourceUpdate,
+) -> usize {
+    if update.items.is_empty() {
+        return 0;
+    }
+    let mut existing_extra_ids: HashSet<String> = sources_by_id
+        .values()
+        .filter_map(|s| s.extra_source_item.as_ref().map(|(id, _)| id.clone()))
+        .collect();
+    let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
+    let item_source = if update.source.is_builtin_mit_safe() {
+        ItemSource::Curated
+    } else {
+        ItemSource::Wallhaven
+    };
+    let category = match update.source {
+        ExtraSourceKind::Konachan => Some("anime".to_string()),
+        _ => Some("general".to_string()),
+    };
+    let mut added = 0usize;
+
+    for item in update.items {
+        let stable_key = format!("{}:{}", update.source.id(), item.id);
+        if !existing_extra_ids.insert(stable_key.clone()) {
+            continue;
+        }
+        let ratio = if item.width > 0 && item.height > 0 {
+            (item.height as f32 / item.width as f32).clamp(0.58, 1.28)
+        } else {
+            0.75
+        };
+        let id = unique_asset_id(&format!("extra:{stable_key}"), &mut used_ids);
+        let variant = state.items.len();
+        let mut tags = extra_source_tags(update.source, &item);
+        if let Some(banner) = update.attribution
+            && !tags.iter().any(|t| t == banner)
+        {
+            tags.push(banner.to_string());
+        }
+        let title = item
+            .title
+            .chars()
+            .take(24)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        state.items.push(LibraryItem {
+            id,
+            title,
+            kind: ItemKind::Image,
+            source: item_source,
+            width: item.width,
+            height: item.height,
+            tags,
+            category: category.clone(),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: ratio,
+        });
+        sources_by_id.insert(
+            id,
+            LibrarySource {
+                target: item.master_url.clone(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: (!item.thumb_url.is_empty()).then_some(item.thumb_url),
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: Some((stable_key, item.master_url)),
+                fallback_variant: variant,
+            },
+        );
+        added += 1;
+    }
+    if added > 0 {
+        *item_idx_by_id = rebuild_item_index_map(&state.items);
+        state.mark_library_dirty();
+        state.sync_layout();
+    }
+    added
 }
 
-fn build_wallhaven_query_text(state: &GuiState) -> String {
+#[derive(Clone, PartialEq, Eq)]
+struct WallhavenQuerySig {
+    enabled: bool,
+    filter: FilterTab,
+    query: String,
+    res: ResolutionFilter,
+    aspect: AspectFilter,
+    category: WallhavenCategory,
+    sorting: WallhavenSorting,
+    top_range: WallhavenTopRange,
+    topic: WallhavenTopic,
+    purity: WallhavenPurity,
+    color: Option<u32>,
+    api_key_hash: u64,
+}
+
+fn hash_secret_fingerprint(s: &str) -> u64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    asset_id_from_key(trimmed)
+}
+
+fn wallhaven_query_signature(state: &GuiState) -> WallhavenQuerySig {
+    WallhavenQuerySig {
+        enabled: state.wallhaven_enabled,
+        filter: state.filter,
+        query: state.query.trim().to_string(),
+        res: state.res_filter,
+        aspect: state.aspect_filter,
+        category: state.wallhaven_category,
+        sorting: state.wallhaven_sorting,
+        top_range: state.wallhaven_top_range,
+        topic: state.wallhaven_topic,
+        purity: state.wallhaven_purity,
+        color: state.color_filter,
+        api_key_hash: hash_secret_fingerprint(&state.wh_api_key_input),
+    }
+}
+
+fn build_wallhaven_search_spec(state: &GuiState) -> WallhavenSearchSpec {
     let mut parts = Vec::new();
     let trimmed = state.query.trim();
     if !trimmed.is_empty() {
         parts.push(trimmed.to_string());
     }
-    match state.res_filter {
-        ResolutionFilter::Fhd1080p => parts.push("1080p".to_string()),
-        ResolutionFilter::Qhd2k => parts.push("2k".to_string()),
-        ResolutionFilter::Uhd4k => parts.push("4k".to_string()),
-        ResolutionFilter::Any => {}
+    if let Some(term) = state.wallhaven_topic.query_term()
+        && !ascii_lower(trimmed).contains(term)
+    {
+        parts.push(term.to_string());
     }
-    match state.aspect_filter {
-        AspectFilter::Ratio16x9 => parts.push("16:9".to_string()),
-        AspectFilter::Ratio16x10 => parts.push("16:10".to_string()),
-        AspectFilter::Ratio21x9 => parts.push("21:9".to_string()),
-        AspectFilter::Any => {}
+    let raw_query = parts.join(" ");
+
+    let sorting = match state.wallhaven_sorting {
+        WallhavenSorting::Toplist => WhSorting::Toplist,
+        WallhavenSorting::Hot => WhSorting::Hot,
+        WallhavenSorting::Latest => WhSorting::DateAdded,
+        WallhavenSorting::Favorites => WhSorting::Favorites,
+        WallhavenSorting::Random => WhSorting::Random,
+        WallhavenSorting::Relevance => WhSorting::Relevance,
+    };
+    let top_range = match state.wallhaven_top_range {
+        WallhavenTopRange::Day1 => WhTopRange::Day1,
+        WallhavenTopRange::Week1 => WhTopRange::Week1,
+        WallhavenTopRange::Month1 => WhTopRange::Month1,
+        WallhavenTopRange::Month6 => WhTopRange::Month6,
+        WallhavenTopRange::Year1 => WhTopRange::Year1,
+    };
+    let categories = match state.wallhaven_category {
+        WallhavenCategory::All => WhCategories::ALL,
+        WallhavenCategory::General => WhCategories::GENERAL,
+        WallhavenCategory::Anime => WhCategories::ANIME,
+        WallhavenCategory::People => WhCategories::PEOPLE,
+    };
+    let api_key = state.has_wallhaven_api_key().then(|| state.wh_api_key_input.trim().to_string());
+    let purity = match state.wallhaven_purity {
+        WallhavenPurity::Sfw => WhPurity::Safe,
+        WallhavenPurity::Sketchy => WhPurity::IncludeSketchy,
+        WallhavenPurity::Nsfw => {
+            if api_key.is_some() {
+                WhPurity::IncludeNsfw
+            } else {
+                WhPurity::Safe
+            }
+        }
+    };
+    let atleast = match state.res_filter {
+        ResolutionFilter::Any => Some((1920, 1080)),
+        ResolutionFilter::Fhd1080p => Some((1920, 1080)),
+        ResolutionFilter::Qhd2k => Some((2560, 1440)),
+        ResolutionFilter::Uhd4k => Some((3840, 2160)),
+    };
+    let ratio = match state.aspect_filter {
+        AspectFilter::Any => None,
+        AspectFilter::Ratio16x9 => Some("16x9".to_string()),
+        AspectFilter::Ratio16x10 => Some("16x10".to_string()),
+        AspectFilter::Ratio21x9 => Some("21x9".to_string()),
+    };
+
+    WallhavenSearchSpec {
+        raw_query,
+        sorting,
+        top_range,
+        categories,
+        purity,
+        atleast,
+        ratio,
+        color: state.color_filter,
+        api_key,
     }
-    parts.join(" ")
 }
 
-fn map_wh_category(cat: WallhavenCategory) -> WhCategory {
-    match cat {
-        WallhavenCategory::All => WhCategory::All,
-        WallhavenCategory::General => WhCategory::General,
-        WallhavenCategory::Anime => WhCategory::Anime,
-        WallhavenCategory::People => WhCategory::People,
+/// Schedule next Wallhaven page automatically when within `1.5 * viewport_h` of bottom.
+fn maybe_trigger_wallhaven_infinite_scroll(
+    state: &mut GuiState,
+    wh_worker: &mut WallhavenWorker,
+    wh_seed: &Option<String>,
+    now: Instant,
+    rate_limit_until: Instant,
+) {
+    if state.view != GuiView::Library
+        || !state.wallhaven_enabled
+        || !matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
+        || state.wallhaven_page == 0
+        || state.wallhaven_page >= state.wallhaven_last_page
+        || state.wallhaven_loading_more
+        || wh_worker.is_busy()
+        || now < rate_limit_until
+    {
+        return;
+    }
+    let remaining_px = state.masonry.max_scroll_y() - state.scroll_y;
+    if remaining_px <= 1.5 * state.viewport_h.max(420.0) {
+        let next_page = state.wallhaven_page.saturating_add(1).min(u16::MAX as u32) as u16;
+        let spec = build_wallhaven_search_spec(state);
+        state.wallhaven_loading_more = true;
+        wh_worker.schedule_page(spec, next_page, true, wh_seed.clone());
     }
 }
 
@@ -1463,6 +1768,7 @@ fn import_dropped_or_picked_path(
             catalog_v1: None,
             catalog_v2: None,
             wallhaven_item: None,
+            extra_source_item: None,
             fallback_variant: idx,
         },
     );
@@ -1491,9 +1797,11 @@ pub fn run_gui(
     }
 
     let cfg = load_and_prune_gui_config(env);
-    let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier) =
+    let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier, has_real_monitors) =
         build_gui_state_and_sources(ga, &cfg, host, env);
     let cache_root = PathBuf::from(env.catalog_cache_dir());
+    state.depth_model_state =
+        core_depth_status_to_ui(&bp_core::depth_engine::model_status(&cache_root));
     let mut item_idx_by_id = rebuild_item_index_map(&state.items);
     let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
     let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
@@ -1661,10 +1969,32 @@ pub fn run_gui(
     sync_daemon_telemetry(&ga.socket_path, host, &mut state);
 
     let apply_worker = ApplyWorker::spawn();
+    let mut master_resolver = MasterResolver::spawn();
     let mut wh_worker = WallhavenWorker::spawn(resolve_wallhaven_api_key(&cfg, env));
+    let konachan_opt_in = std::env::var("RASTRA_KONACHAN_OPT_IN")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut extra_worker = ExtraSourcesWorker::spawn(ExtraSourceConfig {
+        alphacoders_api_key: resolve_alphacoders_api_key(&cfg, env),
+        konachan_opt_in,
+        ..ExtraSourceConfig::default()
+    });
     let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
     let mut last_wh_sig = wallhaven_query_signature(&state);
+    let mut wh_seed: Option<String> = None;
+    let mut wh_silent_startup = false;
+    let mut wh_rate_limit_until = Instant::now();
+    let mut last_extra_query = state.query.trim().to_string();
     let mut active_pinned_catalog_id: Option<String> = None;
+
+    // Auto-start live Wallhaven Toplist page 1 alongside 95 Shaders + 69 Curated + Extra Sources
+    // on startup (silent offline degradation on ALL tab with empty query).
+    if state.wallhaven_enabled && matches!(state.filter, FilterTab::All | FilterTab::Wallhaven) {
+        wh_silent_startup = state.filter == FilterTab::All && state.query.trim().is_empty();
+        let spec = build_wallhaven_search_spec(&state);
+        wh_worker.schedule_page(spec, 1, false, None);
+        state.wallhaven_searching = true;
+    }
+    extra_worker.schedule_all_enabled(&last_extra_query, 1);
 
     let mut detents = DetentTracker::default();
     let mut events = [BpUiEvent::default(); 64];
@@ -1713,6 +2043,13 @@ pub fn run_gui(
                     state.viewport_h = rh.max(420) as f32;
                     state.ui_scale = rs.clamp(1.0, 3.0);
                     state.sync_layout();
+                    maybe_trigger_wallhaven_infinite_scroll(
+                        &mut state,
+                        &mut wh_worker,
+                        &wh_seed,
+                        now,
+                        wh_rate_limit_until,
+                    );
                 }
                 BP_EV_DROP_ENTER => state.set_drag_over(true),
                 BP_EV_DROP_LEAVE => state.set_drag_over(false),
@@ -1742,6 +2079,13 @@ pub fn run_gui(
                     if last_cursor.is_some() {
                         scroll_hover_dirty = true;
                     }
+                    maybe_trigger_wallhaven_infinite_scroll(
+                        &mut state,
+                        &mut wh_worker,
+                        &wh_seed,
+                        now,
+                        wh_rate_limit_until,
+                    );
                 }
                 BP_EV_KEY_DOWN => match ev.key_code {
                     BP_KEY_ESCAPE => state.handle_escape(),
@@ -1756,22 +2100,37 @@ pub fn run_gui(
                         preview_dirty = true;
                     }
                     BP_KEY_BACKSP if state.view == GuiView::Library => {
-                        if state.search_open {
+                        if state.wh_api_key_editing {
+                            state.pop_wh_api_key_char();
+                        } else if state.search_open {
                             state.pop_query_char();
                         } else if state.import_open {
                             state.import_path.pop();
                         }
                     }
                     BP_KEY_ENTER => {
-                        // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
-                        if state.view == GuiView::Library && state.search_open {
+                        if state.view == GuiView::Library && state.wh_api_key_editing {
+                            state.wh_api_key_editing = false;
+                            let next_key = state
+                                .has_wallhaven_api_key()
+                                .then(|| state.wh_api_key_input.trim().to_string());
+                            wh_worker.set_api_key(next_key.clone());
+                            persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                            state.set_status(if next_key.is_some() {
+                                "WALLHAVEN API KEY SAVED".to_string()
+                            } else {
+                                "WALLHAVEN API KEY CLEARED".to_string()
+                            });
+                        } else if state.view == GuiView::Library && state.search_open {
+                            // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
                             state.reset_scroll_and_hover();
                             state.mark_library_dirty();
                             state.sync_layout();
                             let q_trim = state.query.trim().to_string();
                             if state.wallhaven_enabled
-                                && (!q_trim.is_empty() || state.filter == FilterTab::Wallhaven)
+                                && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
                             {
+                                wh_silent_startup = false;
                                 if state.wallhaven_results_query.as_deref() != Some(q_trim.as_str())
                                 {
                                     replace_wallhaven_items(
@@ -1782,10 +2141,17 @@ pub fn run_gui(
                                         None,
                                     );
                                 }
-                                let q_text = build_wallhaven_query_text(&state);
-                                let cat = map_wh_category(state.wallhaven_category);
-                                wh_worker.schedule_with_raw(&q_text, &q_trim, cat, 1);
+                                wh_seed = None;
+                                state.wallhaven_page = 0;
+                                state.wallhaven_last_page = 0;
+                                state.wallhaven_loading_more = false;
+                                let spec = build_wallhaven_search_spec(&state);
+                                wh_worker.schedule_page(spec, 1, false, None);
                                 state.wallhaven_searching = true;
+                            }
+                            if q_trim != last_extra_query {
+                                last_extra_query = q_trim.clone();
+                                extra_worker.schedule_all_enabled(&q_trim, 1);
                             }
                         } else if state.view == GuiView::Library
                             && state.import_open
@@ -1818,6 +2184,7 @@ pub fn run_gui(
                                 &ga.socket_path,
                                 env,
                                 active_pinned_catalog_id.as_deref(),
+                                has_real_monitors,
                             );
                         }
                     }
@@ -1830,10 +2197,12 @@ pub fn run_gui(
                         && !ch.is_control()
                         && !(0xF700..=0xF8FF).contains(&ev.utf8_char)
                     {
-                        if state.search_open {
+                        if state.wh_api_key_editing {
+                            state.push_wh_api_key_char(ch);
+                        } else if state.search_open {
                             state.push_query_char(ch);
                         } else if state.import_open {
-                            state.import_path.push(ch);
+                            state.push_import_char(ch);
                         }
                     }
                 }
@@ -1861,7 +2230,11 @@ pub fn run_gui(
                 }
                 BP_EV_MOUSE_UP => {
                     ui_ctx.set_pointer(px, py, false);
-                    state.active_drag = ActiveDrag::None;
+                    if state.active_drag != ActiveDrag::None {
+                        state.active_drag = ActiveDrag::None;
+                        // Snap Studio preview back from 0.75x drag scale to 1.0x full native res.
+                        preview_dirty = true;
+                    }
                 }
                 BP_EV_MOUSE_DOWN => {
                     ui_ctx.set_pointer(px, py, true);
@@ -1926,6 +2299,7 @@ pub fn run_gui(
                                         &ga.socket_path,
                                         env,
                                         active_pinned_catalog_id.as_deref(),
+                                        has_real_monitors,
                                     );
                                 }
                             }
@@ -1948,6 +2322,7 @@ pub fn run_gui(
                                         &ga.socket_path,
                                         env,
                                         active_pinned_catalog_id.as_deref(),
+                                        has_real_monitors,
                                     );
                                 }
                             }
@@ -1959,7 +2334,56 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectItem(i) => {
-                                if let Some(it) = state.items.get(i) {
+                                if let Some(ext) = h.action.extended() {
+                                    match ext {
+                                        ExtendedHitAction::ToggleDepthAi => {
+                                            state.toggle_depth_ai();
+                                            if !state.depth_ai_enabled {
+                                                if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+                                                    eprintln!("rastra: clear depth texture failed (code {rc})");
+                                                }
+                                                preview_engine.set_uploaded_depth(None);
+                                            }
+                                            preview_dirty = true;
+                                        }
+                                        ExtendedHitAction::InstallDepthModel => {
+                                            if master_resolver.schedule_model_install(cache_root.clone()) {
+                                                state.depth_model_state =
+                                                    bp_ui::state::DepthModelUiState::Downloading(10);
+                                                state.set_status("DOWNLOADING DEPTH AI MODEL...".to_string());
+                                            }
+                                        }
+                                        ExtendedHitAction::SelectLiveFx(_) => {
+                                            fx_touched = true;
+                                            state.apply_extended_action(ext);
+                                            preview_dirty = true;
+                                        }
+                                        ExtendedHitAction::ToggleWallhavenKeyEdit => {
+                                            let was_editing = state.wh_api_key_editing;
+                                            state.toggle_wallhaven_key_edit();
+                                            if was_editing && !state.wh_api_key_editing {
+                                                let next_key = state
+                                                    .has_wallhaven_api_key()
+                                                    .then(|| state.wh_api_key_input.trim().to_string());
+                                                wh_worker.set_api_key(next_key);
+                                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                            }
+                                        }
+                                        ExtendedHitAction::ClearWallhavenKey => {
+                                            state.clear_wallhaven_key();
+                                            wh_worker.set_api_key(None);
+                                            persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                            state.set_status("WALLHAVEN API KEY CLEARED".to_string());
+                                        }
+                                        ExtendedHitAction::SetWallhavenSorting(_)
+                                        | ExtendedHitAction::SetWallhavenTopRange(_)
+                                        | ExtendedHitAction::SetWallhavenTopic(_)
+                                        | ExtendedHitAction::SetWallhavenPurity(_)
+                                        | ExtendedHitAction::SetColorFilter(_) => {
+                                            state.apply_extended_action(ext);
+                                        }
+                                    }
+                                } else if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
                                     preview_dirty = true;
@@ -1982,6 +2406,7 @@ pub fn run_gui(
                                         &ga.socket_path,
                                         env,
                                         active_pinned_catalog_id.as_deref(),
+                                        has_real_monitors,
                                     );
                                 }
                             }
@@ -2206,9 +2631,13 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectMonitor(idx) => {
-                                if let Some(m) = state.monitors.get(idx) {
+                                if has_real_monitors
+                                    && let Some(m) = state.monitors.get(idx)
+                                {
                                     state.target_display = m.id.clone();
                                     persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                } else {
+                                    state.target_display = "all".to_string();
                                 }
                             }
                             HitAction::TargetAll => {
@@ -2253,10 +2682,23 @@ pub fn run_gui(
         // Poll non-blocking background apply/download worker (`P1-08`).
         if let Some(outcome) = apply_worker.poll_latest() {
             state.ipc_busy = false;
-            state.status = outcome.status;
+            state.set_status(outcome.status);
             active_pinned_catalog_id = outcome.pinned_catalog_id;
             if outcome.ok {
                 state.daemon_running = true;
+                if let Some(applied_path) = outcome.applied_target.as_deref()
+                    && Path::new(applied_path).is_file()
+                    && let Some(src) = sources_by_id.get_mut(&outcome.asset_id)
+                {
+                    // Link downloaded 4K master back into Studio so switching to Studio is instant.
+                    src.cached_object_path = Some(PathBuf::from(applied_path));
+                    if state.view == GuiView::Studio
+                        && state.selected_asset_id == Some(outcome.asset_id)
+                    {
+                        preview_engine.invalidate();
+                        preview_dirty = true;
+                    }
+                }
                 persist_gui_config(
                     &state,
                     &cfg.fx,
@@ -2267,31 +2709,94 @@ pub fn run_gui(
             }
         }
 
-        // Schedule / cancel debounced live Wallhaven search on query, filter, or tab change.
+        // Poll non-blocking 4K Studio MasterResolver, Tier-2 Depth Worker, and Depth Model installer.
+        if let Some(master_out) = master_resolver.poll_master() {
+            match master_out.result {
+                Ok(decoded) => {
+                    if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
+                        src.cached_object_path = Some(decoded.local_path);
+                    }
+                    if state.selected_asset_id == Some(master_out.asset_id) {
+                        if preview_engine.install_resolved_master(
+                            &mut pres,
+                            master_out.asset_id,
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                        ) {
+                            preview_dirty = true;
+                        }
+                        if state.status == "LOADING HD..." {
+                            state.dismiss_status();
+                        }
+                    }
+                }
+                Err(msg) if msg != "cancelled" => {
+                    if state.status == "LOADING HD..." {
+                        state.set_status(format!("HD ERR: {msg}"));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(depth_out) = master_resolver.poll_depth() {
+            match depth_out.result {
+                Ok((r8, dw, dh)) => {
+                    if state.selected_asset_id == Some(depth_out.asset_id) {
+                        if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
+                            eprintln!("rastra: upload_depth_r8 failed (code {rc})");
+                        } else {
+                            preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
+                            preview_dirty = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rastra: depth map generation failed: {e}");
+                }
+            }
+        }
+        if let Some(install_out) = master_resolver.poll_model_install() {
+            state.depth_model_state = install_out.ui_state;
+            state.set_status(install_out.status_msg);
+            if state.depth_model_state == bp_ui::state::DepthModelUiState::Ready {
+                state.depth_ai_enabled = true;
+                preview_dirty = true;
+            }
+        }
+
+        // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, color, or tab change.
         let cur_wh_sig = wallhaven_query_signature(&state);
         if cur_wh_sig != last_wh_sig {
             last_wh_sig = cur_wh_sig;
             let want_wallhaven = state.wallhaven_enabled
-                && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
-                && (state.filter == FilterTab::Wallhaven || !state.query.trim().is_empty());
+                && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
             if want_wallhaven {
+                wh_silent_startup = false;
                 let raw_q = state.query.trim().to_string();
-                if state.wallhaven_results_query.as_deref() != Some(raw_q.as_str()) {
-                    replace_wallhaven_items(
-                        &mut state,
-                        &mut sources_by_id,
-                        &mut item_idx_by_id,
-                        Vec::new(),
-                        None,
-                    );
-                }
-                let q_text = build_wallhaven_query_text(&state);
-                let cat = map_wh_category(state.wallhaven_category);
-                wh_worker.schedule_with_raw(&q_text, &raw_q, cat, 1);
+                replace_wallhaven_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    Vec::new(),
+                    None,
+                );
+                wh_seed = None;
+                state.wallhaven_page = 0;
+                state.wallhaven_last_page = 0;
+                state.wallhaven_total = 0;
+                state.wallhaven_loading_more = false;
+                let spec = build_wallhaven_search_spec(&state);
+                wh_worker.schedule_page(spec, 1, false, None);
                 state.wallhaven_searching = true;
+                if raw_q != last_extra_query {
+                    last_extra_query = raw_q.clone();
+                    extra_worker.schedule_all_enabled(&raw_q, 1);
+                }
             } else {
                 wh_worker.cancel();
                 state.wallhaven_searching = false;
+                state.wallhaven_loading_more = false;
                 if !state.wallhaven_enabled {
                     replace_wallhaven_items(
                         &mut state,
@@ -2300,45 +2805,193 @@ pub fn run_gui(
                         Vec::new(),
                         None,
                     );
+                    state.wallhaven_page = 0;
+                    state.wallhaven_last_page = 0;
+                    state.wallhaven_total = 0;
                 }
             }
         }
 
-        // Non-blocking drain of verified Wallhaven results.
-        if let Some(update) = wh_worker.drain_latest() {
+        // Non-blocking drain of ALL verified Wallhaven page batches (initial + infinite scroll appends).
+        for update in wh_worker.drain_updates() {
             state.wallhaven_searching = !update.done;
-            state.set_status(update.status);
-            replace_wallhaven_items(
+            state.wallhaven_loading_more = false;
+            if update.rate_limited {
+                wh_rate_limit_until = now + Duration::from_secs(10);
+            }
+            if update.page > 0 {
+                state.wallhaven_page = update.page;
+            }
+            if update.last_page > 0 {
+                state.wallhaven_last_page = update.last_page;
+            }
+            if update.total > 0 {
+                state.wallhaven_total = update.total.min(u32::MAX as u64) as u32;
+            }
+            if let Some(seed) = update.seed {
+                wh_seed = Some(seed);
+            }
+            if !update.status.is_empty() {
+                // Silent offline degradation for background startup preload on ALL tab.
+                if wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty() {
+                    eprintln!("rastra: offline Wallhaven startup preload: {}", update.status);
+                } else {
+                    state.set_status(update.status);
+                }
+            }
+            if update.done {
+                wh_silent_startup = false;
+            }
+            if update.append {
+                append_wallhaven_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    update.items,
+                    Some(update.raw_query),
+                );
+            } else {
+                replace_wallhaven_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    update.items,
+                    Some(update.raw_query),
+                );
+            }
+            maybe_trigger_wallhaven_infinite_scroll(
                 &mut state,
-                &mut sources_by_id,
-                &mut item_idx_by_id,
-                update.items,
-                Some(update.raw_query),
+                &mut wh_worker,
+                &wh_seed,
+                now,
+                wh_rate_limit_until,
             );
         }
 
-        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 28-FX zero-readback GPU pass.
-        if state.view == GuiView::Studio
-            && (preview_dirty
+        // Non-blocking drain of the 4 v2.1 extra sources (Poly Haven, ESA/ESO Space, Konachan, AlphaCoders).
+        for extra_update in extra_worker.drain_updates() {
+            if let Some(err_msg) = &extra_update.error {
+                eprintln!(
+                    "rastra: extra source {} offline/unavailable: {err_msg}",
+                    extra_update.source.id()
+                );
+            } else {
+                merge_extra_source_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    extra_update,
+                );
+            }
+        }
+
+        // Check infinite scroll near bottom on layout/viewport updates too.
+        maybe_trigger_wallhaven_infinite_scroll(
+            &mut state,
+            &mut wh_worker,
+            &wh_seed,
+            now,
+            wh_rate_limit_until,
+        );
+
+        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
+        if state.view == GuiView::Studio {
+            let sel_id = state
+                .selected_asset_id
+                .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
+            if let Some(aid) = sel_id
+                && let Some(src) = sources_by_id.get(&aid)
+                && preview_engine.needs_remote_master(aid, src, env)
+            {
+                let master_src = if let Some(entry) = &src.catalog_v1 {
+                    Some(MasterSource::CatalogV1(entry.clone()))
+                } else if let Some(v2_ref) = &src.catalog_v2 {
+                    v2_ctx.as_ref().map(|ctx| MasterSource::CatalogV2 {
+                        bucket_root: ctx.bucket_root.clone(),
+                        local_v2_dir: ctx.local_v2_dir.clone(),
+                        manifest: Arc::clone(&ctx.manifest),
+                        entry_id: v2_ref.entry_id.clone(),
+                        title: v2_ref.title.clone(),
+                        source: v2_ref.source.clone(),
+                        license: v2_ref.license.clone(),
+                        width: v2_ref.width,
+                        height: v2_ref.height,
+                        luma: v2_ref.luma,
+                        shard_id: v2_ref.shard_id,
+                        detail_index: v2_ref.detail_index,
+                    })
+                } else if let Some((id, url)) = &src.wallhaven_item {
+                    Some(MasterSource::Wallhaven {
+                        id: id.clone(),
+                        master_url: url.clone(),
+                    })
+                } else if let Some((id, url)) = &src.extra_source_item {
+                    Some(MasterSource::ExtraSource {
+                        id: id.clone(),
+                        master_url: url.clone(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(ms) = master_src
+                    && master_resolver.schedule_master(aid, ms, env.clone())
+                {
+                    state.set_status("LOADING HD...".to_string());
+                }
+            } else {
+                master_resolver.cancel_master();
+                if state.status == "LOADING HD..." {
+                    state.dismiss_status();
+                }
+            }
+
+            if preview_dirty
                 || (preview_animated
                     && !state.daemon_paused
-                    && now.duration_since(last_preview_tick) >= Duration::from_millis(33)))
-        {
-            let force_now = preview_dirty;
-            preview_dirty = false;
-            last_preview_tick = now;
-            let t = start_t.elapsed().as_secs_f32();
-            preview_animated = preview_engine.render_studio(
-                &mut pres,
-                &mut state,
-                &sources_by_id,
-                &cfg.fx,
-                fx_touched,
-                t,
-                force_now,
-                host,
-                env,
-            );
+                    && now.duration_since(last_preview_tick) >= Duration::from_millis(33))
+            {
+                let force_now = preview_dirty;
+                preview_dirty = false;
+                last_preview_tick = now;
+                let t = start_t.elapsed().as_secs_f32();
+                preview_animated = preview_engine.render_studio(
+                    &mut pres,
+                    &mut state,
+                    &sources_by_id,
+                    &cfg.fx,
+                    fx_touched,
+                    t,
+                    force_now,
+                    host,
+                    env,
+                );
+            }
+
+            // Tier-2 AI 2.5D Depth Map scheduling when Depth AI toggle is ON.
+            if state.depth_ai_enabled
+                && let Some(aid) = sel_id
+                && preview_engine.uploaded_depth_asset() != Some(aid)
+                && let Some((rgba, dw, dh)) = preview_engine.hero_depth_sample(aid)
+            {
+                let cache_key = sources_by_id
+                    .get(&aid)
+                    .map(|s| {
+                        if !s.target.is_empty() {
+                            s.target.clone()
+                        } else {
+                            format!("asset-{aid:016x}")
+                        }
+                    })
+                    .unwrap_or_else(|| format!("asset-{aid:016x}"));
+                master_resolver.schedule_depth(
+                    aid,
+                    cache_root.clone(),
+                    cache_key,
+                    rgba.to_vec(),
+                    dw,
+                    dh,
+                );
+            }
         }
 
         // Drain lazy background GPU shader thumbnails and promote real PNGs into Library cards.
@@ -2403,7 +3056,8 @@ pub fn run_gui(
         if state.view == GuiView::Library {
             let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
         }
-        let motion_active = state.motion.step(dt, state.ipc_busy);
+        let status_active = state.tick_status(dt);
+        let motion_active = state.motion.step(dt, state.ipc_busy) || status_active;
         let present_res = {
             let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, dt);
             last_hits = hits;
@@ -2492,6 +3146,7 @@ mod tests {
                 detail_index: 0,
             }),
             wallhaven_item: None,
+            extra_source_item: None,
             fallback_variant: 0,
         };
 
@@ -2792,6 +3447,8 @@ mod tests {
         let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
         let mut sources = HashMap::new();
         let mut idx_map = rebuild_item_index_map(&s.items);
+        assert!(s.wallhaven_enabled);
+        s.set_wallhaven_enabled(false);
         assert!(!s.wallhaven_enabled);
 
         // Clicking WALLHAVEN tab auto-enables Wallhaven without any hidden toggle.
@@ -2880,7 +3537,7 @@ mod tests {
         let host = bp_host::MockHost::default();
         let ga = GuiArgs::default();
         let startup_cfg = load_and_prune_gui_config(&env);
-        let (startup_state, startup_sources, _, _) =
+        let (startup_state, startup_sources, _, _, _) =
             build_gui_state_and_sources(&ga, &startup_cfg, &host, &env);
         let loaded_vid = startup_state
             .items
@@ -2900,5 +3557,203 @@ mod tests {
         assert!(reloaded.local_videos.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v21_pin_cap_prevents_budget_pinned_with_48_640x360_cards() {
+        use bp_ui::virtual_grid::VisibleCard;
+        use thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
+
+        let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 921,600 B
+        let mut lru = GpuThumbLru::with_default_budget();
+        let mut cards = Vec::new();
+        for i in 0..48usize {
+            cards.push(VisibleCard {
+                item_idx: i,
+                asset_id: (i + 1) as AssetId,
+                col: i % 4,
+                x: (i % 4) as f32 * 300.0,
+                y: (i / 4) as f32 * 200.0,
+                w: 280.0,
+                h: 180.0,
+                on_screen: i < 36, // even if 36 report on_screen, pin cap clamps strictly to 32!
+                dist_from_center: i as f32 * 10.0,
+            });
+        }
+        let win = VisibleWindow {
+            generation: 1,
+            cards,
+            ..VisibleWindow::default()
+        };
+        let pinned = pinned_onscreen_ids(&win);
+        assert!(
+            pinned.len() <= MAX_PINNED_ONSCREEN_THUMBS,
+            "pin cap exceeded: {}",
+            pinned.len()
+        );
+        // Inserting all 48 cards (on-screen + offscreen overscan) must NEVER hit BudgetPinned.
+        for id in 1u64..=48 {
+            let plan = lru
+                .prepare_insert(id, thumb_bytes, &pinned)
+                .expect("640x360 card within 32 MiB must never hit BudgetPinned");
+            lru.commit_insert(id, plan.slot, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+            assert!(lru.used_bytes() <= lru.budget_bytes());
+        }
+        for pid in &pinned {
+            assert!(lru.contains(*pid), "pinned on-screen card {pid} evicted");
+        }
+    }
+
+    #[test]
+    fn v21_append_wallhaven_items_dedups_and_preserves_scroll_selection_and_thumbs() {
+        use bp_catalog::connectors::byok::ByokItem;
+        use bp_catalog::Origin;
+
+        let make_card = |id: &str| VerifiedWallhavenCard {
+            item: ByokItem {
+                id: id.into(),
+                title: format!("WH {id}"),
+                width: 3840,
+                height: 2160,
+                master_url: format!("https://w.wallhaven.cc/full/aa/wallhaven-{id}.jpg"),
+                thumb_url: format!("https://th.wallhaven.cc/lg/aa/{id}.jpg"),
+                page_url: format!("https://wallhaven.cc/w/{id}"),
+                source: "Wallhaven".into(),
+                license: "Unverified".into(),
+                attribution: "Wallhaven".into(),
+                origin: Origin::OptInWallhaven,
+            },
+            category: "general".into(),
+            tags: Vec::new(),
+            colors: vec![0x0066cc],
+        };
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1280.0;
+        s.viewport_h = 760.0;
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&s.items);
+
+        // Page 1: 24 cards.
+        let p1: Vec<_> = (1..=24).map(|n| make_card(&format!("p1_{n}"))).collect();
+        replace_wallhaven_items(&mut s, &mut sources, &mut idx_map, p1, Some(String::new()));
+        s.set_filter(FilterTab::Wallhaven);
+        let kept_id = s.items.iter().find(|it| it.source == ItemSource::Wallhaven).unwrap().id;
+        s.select_asset(kept_id);
+        let kept_idx = *idx_map.get(&kept_id).unwrap();
+        s.items[kept_idx].thumb_image_id = 7;
+        s.scroll_y = 420.0;
+        s.library_scroll_y = 420.0;
+
+        // Page 2: 2 duplicates from page 1 + 22 fresh cards -> adds exactly 22.
+        let mut p2: Vec<_> = vec![make_card("p1_1"), make_card("p1_24")];
+        p2.extend((1..=22).map(|n| make_card(&format!("p2_{n}"))));
+        let added = append_wallhaven_items(&mut s, &mut sources, &mut idx_map, p2, Some(String::new()));
+        assert_eq!(added, 22);
+        assert_eq!(s.selected_asset_id, Some(kept_id));
+        assert!((s.scroll_y - 420.0).abs() < 0.01, "scroll_y changed: {}", s.scroll_y);
+        assert_eq!(
+            s.items[*idx_map.get(&kept_id).unwrap()].thumb_image_id,
+            7,
+            "resident thumbnail texture must be preserved across infinite-scroll append"
+        );
+    }
+
+    #[test]
+    fn v21_target_display_keeps_all_validates_live_monitors_and_blocks_demo_ids() {
+        let live_mons = vec![
+            MonitorInfo {
+                index: 0,
+                display_id: "display-69733382".into(),
+                name: "Built-in".into(),
+                x: 0,
+                y: 0,
+                width: 3024,
+                height: 1964,
+                scale_factor: 2.0,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                display_id: "display-99112233".into(),
+                name: "Studio Display".into(),
+                x: 3024,
+                y: 0,
+                width: 5120,
+                height: 2880,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+        // Keeps "all" intact.
+        assert_eq!(resolve_gui_target_display("all", &live_mons), "all");
+        assert_eq!(resolve_gui_target_display("", &live_mons), "all");
+        // Valid live monitor preserved.
+        assert_eq!(
+            resolve_gui_target_display("display-99112233", &live_mons),
+            "display-99112233"
+        );
+        // Stale or demo IDs fall back cleanly to "all".
+        assert_eq!(resolve_gui_target_display("d1", &live_mons), "all");
+        assert_eq!(resolve_gui_target_display("d2", &live_mons), "all");
+        assert_eq!(resolve_gui_target_display("unplugged-999", &live_mons), "all");
+        assert_eq!(resolve_gui_target_display("display-69733382", &[]), "all");
+
+        // Production apply sanitizer never leaks demo "d1"/"d2" IDs.
+        let demo = bp_ui::state::default_monitors();
+        assert_eq!(sanitize_production_display_id("d1", &demo, false), "all");
+        assert_eq!(sanitize_production_display_id("d2", &demo, false), "all");
+        let real_specs = vec![MonitorSpec {
+            id: "display-69733382".into(),
+            label: "MAIN".into(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 3024,
+            height: 1964,
+        }];
+        assert_eq!(
+            sanitize_production_display_id("display-69733382", &real_specs, true),
+            "display-69733382"
+        );
+        assert_eq!(sanitize_production_display_id("d1", &real_specs, true), "all");
+    }
+
+    #[test]
+    fn v21_extra_source_items_preserve_attributions_and_dedup() {
+        use bp_catalog::connectors::byok::ByokItem;
+        use bp_catalog::Origin;
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&s.items);
+        let update = ExtraSourceUpdate {
+            generation: 1,
+            source: ExtraSourceKind::PolyHaven,
+            items: vec![ByokItem {
+                id: "polyhaven:alps_field:01".into(),
+                title: "Alps Field Backplate".into(),
+                width: 6000,
+                height: 4000,
+                master_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Backplates/alps_field/jpg_pretty/01.jpg".into(),
+                thumb_url: "https://cdn.polyhaven.org/asset_img/thumbs/alps_field.png".into(),
+                page_url: "https://polyhaven.com/a/alps_field".into(),
+                source: "Poly Haven".into(),
+                license: "CC0-1.0".into(),
+                attribution: "Powered by Poly Haven".into(),
+                origin: Origin::Builtin,
+            }],
+            attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
+            page: 1,
+            has_more: false,
+            error: None,
+        };
+        assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, update.clone()), 1);
+        // Re-merging identical page deduplicates cleanly.
+        assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, update), 0);
+        let added = s.items.last().unwrap();
+        assert_eq!(added.source, ItemSource::Curated);
+        assert!(added.tags.iter().any(|t| t == "Powered by Poly Haven"));
+        assert!(sources.get(&added.id).and_then(|src| src.extra_source_item.as_ref()).is_some());
     }
 }
