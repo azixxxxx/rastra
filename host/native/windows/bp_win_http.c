@@ -31,8 +31,40 @@ static bool bp_http_host_pinned(const wchar_t *host) {
     return bp_http_api_key_pinned("https", utf8);
 }
 
-static bool bp_http_add_headers(HINTERNET request, const BpHttpHeader *headers, uint32_t count) {
+static bool bp_http_copy_url_parts(const wchar_t *url, wchar_t *host, size_t host_cap,
+    wchar_t *path, size_t path_cap, INTERNET_PORT *port) {
+    URL_COMPONENTS parts = {0}; parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = (DWORD)-1; parts.dwUrlPathLength = (DWORD)-1; parts.dwExtraInfoLength = (DWORD)-1;
+    parts.dwUserNameLength = (DWORD)-1; parts.dwPasswordLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url, 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS ||
+        parts.dwUserNameLength || parts.dwPasswordLength || !parts.dwHostNameLength ||
+        parts.dwHostNameLength >= host_cap || parts.dwUrlPathLength + parts.dwExtraInfoLength >= path_cap || !parts.nPort) return false;
+    wmemcpy(host, parts.lpszHostName, parts.dwHostNameLength); host[parts.dwHostNameLength] = 0;
+    if (parts.dwUrlPathLength) wmemcpy(path, parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) wmemcpy(path + parts.dwUrlPathLength, parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    path[parts.dwUrlPathLength + parts.dwExtraInfoLength] = 0;
+    if (!path[0]) path[0] = L'/';
+    *port = parts.nPort; return true;
+}
+
+static bool bp_http_redirect_target(const wchar_t *from_host, const wchar_t *location,
+    wchar_t *host, wchar_t *path, INTERNET_PORT *port) {
+    wchar_t absolute[8456] = {0}; const wchar_t *url = location;
+    if (location[0] == L'/') {
+        if (swprintf_s(absolute, 8456, L"https://%ls%ls", from_host, location) < 0) return false;
+        url = absolute;
+    }
+    if (!bp_http_copy_url_parts(url, host, 256u, path, 8192u, port)) return false;
+    char from_utf8[256] = {0}, to_utf8[256] = {0};
+    if (!WideCharToMultiByte(CP_UTF8, 0, from_host, -1, from_utf8, sizeof(from_utf8), NULL, NULL) ||
+        !WideCharToMultiByte(CP_UTF8, 0, host, -1, to_utf8, sizeof(to_utf8), NULL, NULL) ||
+        !bp_http_hf_redirect_allowed(from_utf8, "https", to_utf8) || !bp_win_http_safe_host(host)) return false;
+    return true;
+}
+
+static bool bp_http_add_headers(HINTERNET request, const BpHttpHeader *headers, uint32_t count, bool strip_sensitive) {
     for (uint32_t i = 0; i < count; i++) {
+        if (strip_sensitive && bp_http_header_strip_on_redirect(headers[i].name)) continue;
         wchar_t *name = bp_win_utf8_to_wide(headers[i].name);
         wchar_t *value = bp_win_utf8_to_wide(headers[i].value);
         if (!name || !value) {
@@ -77,19 +109,11 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
     if (!url || !dest_path || !*dest_path || !max_bytes || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES ||
         _strnicmp(url, "https://", 8u) || !bp_http_headers_valid(headers, header_count)) return BP_ERR_INVALID_ARG;
     wchar_t *wide_url = bp_win_utf8_to_wide(url);
-    URL_COMPONENTS parts = {0}; parts.dwStructSize = sizeof(parts);
-    parts.dwHostNameLength = (DWORD)-1; parts.dwUrlPathLength = (DWORD)-1; parts.dwExtraInfoLength = (DWORD)-1;
-    parts.dwUserNameLength = (DWORD)-1; parts.dwPasswordLength = (DWORD)-1;
-    if (!wide_url || !WinHttpCrackUrl(wide_url, 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS ||
-        parts.dwUserNameLength || parts.dwPasswordLength || !parts.dwHostNameLength ||
-        parts.dwHostNameLength >= 256 || parts.dwUrlPathLength + parts.dwExtraInfoLength >= 8192 || !parts.nPort) {
+    wchar_t host[256] = {0}, path[8192] = {0}; INTERNET_PORT port = 0;
+    if (!wide_url || !bp_http_copy_url_parts(wide_url, host, sizeof(host) / sizeof(host[0]),
+        path, sizeof(path) / sizeof(path[0]), &port)) {
         free(wide_url); return BP_ERR_INVALID_ARG;
     }
-    wchar_t host[256] = {0}, path[8192] = {0};
-    wmemcpy(host, parts.lpszHostName, parts.dwHostNameLength);
-    if (parts.dwUrlPathLength) wmemcpy(path, parts.lpszUrlPath, parts.dwUrlPathLength);
-    if (parts.dwExtraInfoLength) wmemcpy(path + parts.dwUrlPathLength, parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    if (!path[0]) path[0] = L'/';
     free(wide_url);
     if ((bp_http_has_api_key(headers, header_count) && !bp_http_host_pinned(host)) ||
         !bp_win_http_safe_host(host)) return BP_ERR_INVALID_ARG;
@@ -106,7 +130,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         user = (TOKEN_USER *)malloc(token_bytes);
         if (user && GetTokenInformation(token, TokenUser, user, token_bytes, &token_bytes) &&
             ConvertSidToStringSidW(user->User.Sid, &sid)) {
-            swprintf_s(sddl, 320, L"D:P(A;;FA;;;%s)", sid);
+            swprintf_s(sddl, 320, L"D:P(A;;FA;;;%ls)", sid);
             ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL);
         }
     }
@@ -142,11 +166,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
             WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) != FALSE;
         if (!session_ok) last_err = GetLastError();
     }
-    HINTERNET connect = session_ok ? WinHttpConnect(session, host, parts.nPort, 0) : NULL;
-    if (session_ok && !connect) last_err = GetLastError();
-    HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH) : NULL;
-    if (connect && !request) last_err = GetLastError();
+    HINTERNET connect = NULL, request = NULL;
     BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL; PUCHAR object = NULL;
     DWORD object_len = 0, written = 0;
     bool crypto = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0;
@@ -155,8 +175,14 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
     if (crypto) crypto = object && BCryptCreateHash(alg, &hash, object, object_len, NULL, 0, 0) >= 0;
     uint32_t timeout = timeout_ms ? timeout_ms : 120000u;
     if (timeout > INT_MAX) timeout = INT_MAX;
-    bool opts_ok = false;
-    if (session_ok && request) {
+    DWORD status = 0; bool queried = false; uint32_t hops = 0;
+    if (session_ok) while (true) {
+        status = 0; queried = false; bool opts_ok = false;
+        connect = WinHttpConnect(session, host, port, 0);
+        if (!connect) { last_err = GetLastError(); break; }
+        request = WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
+        if (!request) { last_err = GetLastError(); break; }
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
         DWORD disable_cookies = WINHTTP_DISABLE_COOKIES;
@@ -164,16 +190,26 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
             WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable_cookies, sizeof(disable_cookies)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
             WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
-        if (opts_ok) opts_ok = bp_http_add_headers(request, headers, header_count);
-        if (!opts_ok) last_err = GetLastError();
+        if (opts_ok) opts_ok = bp_http_add_headers(request, headers, header_count, hops > 0);
+        if (!opts_ok) { last_err = GetLastError(); break; }
+        bool sent = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+        bool received = sent && WinHttpReceiveResponse(request, NULL);
+        DWORD status_len = sizeof(status);
+        queried = received && WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            NULL, &status, &status_len, WINHTTP_NO_HEADER_INDEX);
+        if (!queried) { last_err = GetLastError(); break; }
+        bool is_redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if (!is_redirect || hops >= BP_HTTP_MAX_HF_REDIRECTS) break;
+        wchar_t location[8192] = {0}; DWORD location_len = sizeof(location);
+        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, NULL, location, &location_len, WINHTTP_NO_HEADER_INDEX)) break;
+        wchar_t next_host[256] = {0}, next_path[8192] = {0}; INTERNET_PORT next_port = 0;
+        if (!bp_http_redirect_target(host, location, next_host, next_path, &next_port)) break;
+        WinHttpCloseHandle(request); WinHttpCloseHandle(connect); request = NULL; connect = NULL;
+        wmemcpy(host, next_host, wcslen(next_host) + 1u); wmemcpy(path, next_path, wcslen(next_path) + 1u);
+        port = next_port; hops++;
     }
-    DWORD status = 0, status_len = sizeof(status);
     uint8_t digest[32] = {0};
     uint64_t total = 0; uint8_t buffer[65536];
-    bool sent = opts_ok && WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
-    bool received = sent && WinHttpReceiveResponse(request, NULL);
-    bool queried = received && WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        NULL, &status, &status_len, WINHTTP_NO_HEADER_INDEX);
     if (queried) {
         out_result->http_status = (uint16_t)status;
         wchar_t retry[64] = {0}; DWORD retry_len = sizeof(retry);
@@ -183,7 +219,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
                 out_result->retry_after_sec = bp_http_parse_retry_after(utf8);
         }
         err = bp_http_status_error(out_result->http_status);
-    } else err = bp_http_map(opts_ok ? GetLastError() : last_err);
+    } else err = bp_http_map(last_err);
     if (queried && err == BP_OK && !crypto) err = BP_ERR_IO;
     if (queried && err == BP_OK) {
         DWORD length = 0, length_len = sizeof(length);

@@ -91,7 +91,7 @@ HRESULT WINAPI DCompositionCreateDevice(IUnknown *dxgi_device, REFIID iid, void 
 
 #define BP_WIN_MAX_MONITORS 16
 #define BP_WIN_MAX_PATH 1024
-#define BP_WIN_IPC_TIMEOUT_MS 2000
+#define BP_WIN_IPC_TIMEOUT_MS 4000
 #define BP_WIN_MAX_TEXTURE_DIM 16384u
 
 typedef struct BpWinDaemon BpWinDaemon;

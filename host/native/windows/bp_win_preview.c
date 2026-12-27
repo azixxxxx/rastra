@@ -112,11 +112,13 @@ static BpErr bp_preview_orient(uint8_t *pixels, UINT w, UINT h, UINT orientation
 
 BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t max_height,
     uint8_t **out_rgba, size_t *out_len, int32_t *out_width, int32_t *out_height) {
+    if (out_rgba) *out_rgba = NULL;
+    if (out_len) *out_len = 0;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
     if (!path || !max_width || !max_height || max_width > BP_HOST_MAX_IMAGE_DIM ||
         max_height > BP_HOST_MAX_IMAGE_DIM || (!out_rgba && !out_len && !out_width && !out_height) ||
         (out_rgba && (!out_len || !out_width || !out_height))) return BP_ERR_INVALID_ARG;
-    if (out_rgba) *out_rgba = NULL;
-    if (out_len) *out_len = 0; if (out_width) *out_width = 0; if (out_height) *out_height = 0;
     wchar_t *wide = bp_win_utf8_to_wide(path);
     DWORD attrs = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
     if (!wide || attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -139,7 +141,7 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
     if (SUCCEEDED(hr) && (width > BP_HOST_MAX_IMAGE_DIM || height > BP_HOST_MAX_IMAGE_DIM)) { too_large = true; hr = E_FAIL; }
     UINT orientation = 1;
     if (SUCCEEDED(hr)) {
-        hr = IWICBitmapFrameDecode_QueryInterface(frame, &IID_IWICMetadataQueryReader, (void **)&reader);
+        hr = IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &reader);
         if (FAILED(hr)) hr = S_OK;
     }
     if (SUCCEEDED(hr) && reader) {
@@ -158,8 +160,10 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
         if (orientation < 1 || orientation > 8) hr = WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
     double scale = 1.0;
-    if (width > max_width) scale = (double)max_width / width;
-    if (height > max_height && (double)max_height / height < scale) scale = (double)max_height / height;
+    bool rotated = orientation >= 5 && orientation <= 8;
+    UINT fit_width = rotated ? max_height : max_width, fit_height = rotated ? max_width : max_height;
+    if (width > fit_width) scale = (double)fit_width / width;
+    if (height > fit_height && (double)fit_height / height < scale) scale = (double)fit_height / height;
     UINT sw = (UINT)(width * scale), sh = (UINT)(height * scale);
     if (sw == 0 && width > 0) sw = 1;
     if (sh == 0 && height > 0) sh = 1;
@@ -197,7 +201,8 @@ BpErr bp_host_decode_scaled_rgba(const char *path, uint32_t max_width, uint32_t 
         return too_large ? BP_ERR_TOO_LARGE : (hr == E_INVALIDARG ? BP_ERR_INVALID_ARG : BP_ERR_IO);
     }
     if (out_rgba) { *out_rgba = pixels; *out_len = (size_t)ow * oh * 4u; }
-    *out_width = (int32_t)ow; *out_height = (int32_t)oh;
+    if (out_width) *out_width = (int32_t)ow;
+    if (out_height) *out_height = (int32_t)oh;
     return BP_OK;
 }
 

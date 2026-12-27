@@ -93,7 +93,8 @@ NSString *bp_mac_resolve_socket_path(const char *socket_path) {
 }
 
 NSString *bp_mac_default_lock_path(void) {
-    NSString *home = NSHomeDirectory() ?: @"/tmp";
+    const char *envHome = getenv("HOME");
+    NSString *home = (envHome && envHome[0]) ? [NSString stringWithUTF8String:envHome] : (NSHomeDirectory() ?: @"/tmp");
     return [home stringByAppendingPathComponent:@"Library/Application Support/Rastra/daemon.lock"];
 }
 
@@ -189,6 +190,7 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
         if (c) [weakServer.clients removeObject:c];
     });
     dispatch_source_set_event_handler(src, ^{
+        @autoreleasepool {
         BpIpcClient *c = weakClient;
         if (!c || !c.source || dispatch_source_testcancel(c.source)) return;
         uint8_t tmp[4096];
@@ -199,8 +201,7 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
                     const char *errLine = "{\"v\":1,\"id\":0,\"ok\":false,\"error\":{\"code\":\"BP_ERR_INVALID_ARG\",\"msg\":\"frame exceeds 1 MiB limit\"}}\n";
                     uint64_t dl = bp_mac_monotonic_ns() + 500ULL * 1000000ULL;
                     (void)bp_mac_write_all_bounded(cfd, (const uint8_t *)errLine, strlen(errLine), dl);
-                    dispatch_source_cancel(c.source);
-                    return;
+                    dispatch_source_cancel(c.source); return;
                 }
                 [c.buf appendBytes:tmp length:(NSUInteger)r];
                 if (!memchr(tmp, '\n', (size_t)r)) continue;
@@ -211,25 +212,21 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
                     NSUInteger lineLen = (NSUInteger)(nl - bytes);
                     NSData *line = [NSData dataWithBytes:bytes length:lineLen];
                     [c.buf replaceBytesInRange:NSMakeRange(0, lineLen + 1) withBytes:NULL length:0];
-
                     NSData *resp = bp_mac_daemon_handle_request(state, line);
                     NSMutableData *wire = resp ? [resp mutableCopy] : [NSMutableData data];
-                    if (wire.length == 0 || ((const uint8_t *)wire.bytes)[wire.length - 1] != '\n') {
-                        [wire appendBytes:"\n" length:1];
-                    }
+                    if (wire.length == 0 || ((const uint8_t *)wire.bytes)[wire.length - 1] != '\n') [wire appendBytes:"\n" length:1];
                     uint64_t dl = bp_mac_monotonic_ns() + 500ULL * 1000000ULL;
                     if (!bp_mac_write_all_bounded(cfd, (const uint8_t *)wire.bytes, wire.length, dl)) {
-                        dispatch_source_cancel(c.source);
-                        return;
+                        dispatch_source_cancel(c.source); return;
                     }
                     armDeadline();
                 }
             } else {
                 if (r < 0 && errno == EINTR) continue;
                 if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-                dispatch_source_cancel(c.source);
-                return;
+                dispatch_source_cancel(c.source); return;
             }
+        }
         }
     });
     dispatch_resume(src);

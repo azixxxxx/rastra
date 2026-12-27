@@ -322,7 +322,19 @@ void bp_mac_metal_teardown(BpMetalRenderer *renderer) {
         fprintf(stderr, "rastra: Metal render thread did not stop; layers detached, objects retained for safety\n");
         return;
     }
-    for (BpMetalTarget *t in renderer.targets) { [t.layer removeFromSuperlayer]; t.layer = nil; }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (BpMetalTarget *t in renderer.targets) {
+        [t.layer removeFromSuperlayer];
+        t.layer = nil;
+        os_unfair_lock_lock(&t->_lock);
+        if (t->_sourceUsers == 0 && t.sourceTexture) [t.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
+        t.sourceTexture = nil; t.pipeline = nil; t->_fxState = nil;
+        os_unfair_lock_unlock(&t->_lock);
+        t.queue = nil;
+    }
+    [CATransaction commit];
+    [CATransaction flush];
     [renderer.targets removeAllObjects];
     renderer.renderThread = nil;
 }

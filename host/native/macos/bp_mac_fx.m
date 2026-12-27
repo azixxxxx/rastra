@@ -47,10 +47,11 @@ static BOOL bp_fx_params_effect(const BpFxParams *p) {
         || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f) {
         return YES;
     }
-    if (v[35] >= 0.5f) {
-        return v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
+    if (isfinite(v[35]) && v[35] >= 0.5f) {
+        if (v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
             || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
-            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f || v[52] > 0.0001f;
+            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f) return YES;
+        for (int i = 52; i <= 57; i++) if (isfinite(v[i]) && v[i] > 0.0001f) return YES;
     }
     return NO;
 }
@@ -94,16 +95,6 @@ static id<MTLRenderPipelineState> bp_fx_get_or_compile(
     if (fx->_hash == hash && fx->_source != nil) fx->_cache[key] = pso;
     os_unfair_lock_unlock(&fx->_lock);
     return pso;
-}
-
-BpMacFxState *bp_mac_fx_create(BpErr *out_err) {
-    if (out_err) *out_err = BP_OK;
-    BpMacFxState *fx = [[BpMacFxState alloc] init];
-    if (!fx->_device || !fx->_sampler) {
-        if (out_err) *out_err = BP_ERR_UNSUPPORTED;
-        return nil;
-    }
-    return fx;
 }
 
 BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source) {
@@ -158,7 +149,7 @@ bool bp_mac_fx_is_active(BpMacFxState *fx) {
 }
 
 static void bp_fx_draw_pass(id<MTLSamplerState> sampler, id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pso,
-    id<MTLTexture> source, id<MTLTexture> destination, const BpFxParams *params,
+    id<MTLTexture> source, id<MTLTexture> depthTex, id<MTLTexture> destination, const BpFxParams *params,
     float time_sec, float dpr, float mouse_x, float mouse_y) {
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = destination;
@@ -173,6 +164,7 @@ static void bp_fx_draw_pass(id<MTLSamplerState> sampler, id<MTLCommandBuffer> cm
     [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
     [enc setFragmentBytes:params length:sizeof(*params) atIndex:1];
     [enc setFragmentTexture:source atIndex:0];
+    if (depthTex) [enc setFragmentTexture:depthTex atIndex:1];
     [enc setFragmentSamplerState:sampler atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
@@ -187,6 +179,7 @@ void bp_mac_fx_encode(BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture>
     uint64_t hash = fx->_hash;
     id<MTLDevice> dev = fx->_device;
     id<MTLSamplerState> samp = fx->_sampler;
+    id<MTLTexture> depthTex = fx->_defaultDepthTex;
     BpFxParams params = fx->_params;
     os_unfair_lock_unlock(&fx->_lock);
 
@@ -203,22 +196,10 @@ void bp_mac_fx_encode(BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture>
         }
         NSString *defSrc = [NSString stringWithUTF8String:bp_fx_default_msl];
         id<MTLRenderPipelineState> ppso = bp_fx_compile_pso(dev, defSrc, destination.pixelFormat);
-        if (ppso) bp_fx_draw_pass(samp, cmd, ppso, source, destination, &params, time_sec, dpr, mouse_x, mouse_y);
+        if (ppso) bp_fx_draw_pass(samp, cmd, ppso, source, depthTex, destination, &params, time_sec, dpr, mouse_x, mouse_y);
         return;
     }
-    bp_fx_draw_pass(samp, cmd, pso, source, destination, &params, time_sec, dpr, mouse_x, mouse_y);
-}
-
-void bp_mac_fx_teardown(BpMacFxState *fx) {
-    if (!fx) return;
-    os_unfair_lock_lock(&fx->_lock);
-    [fx->_cache removeAllObjects];
-    fx->_source = nil;
-    fx->_hash = 0;
-    fx->_params = bp_fx_defaults();
-    fx->_hasParams = NO;
-    fx->_active = NO;
-    os_unfair_lock_unlock(&fx->_lock);
+    bp_fx_draw_pass(samp, cmd, pso, source, depthTex, destination, &params, time_sec, dpr, mouse_x, mouse_y);
 }
 
 static bool bp_mac_write_png_atomic_fd(const uint8_t *rgba, int32_t width, int32_t height, const char *out_path) {
@@ -273,6 +254,7 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
     static os_unfair_lock s_off_lock = OS_UNFAIR_LOCK_INIT;
     static id<MTLDevice> s_off_dev = nil;
     static id<MTLSamplerState> s_off_samp = nil;
+    static id<MTLTexture> s_off_depth = nil;
     static NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *s_off_cache = nil;
 
     @autoreleasepool {
@@ -286,19 +268,22 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         os_unfair_lock_lock(&s_off_lock);
         id<MTLDevice> dev = s_off_dev;
         id<MTLSamplerState> samp = s_off_samp;
+        id<MTLTexture> depthTex = s_off_depth;
         os_unfair_lock_unlock(&s_off_lock);
-        if (!dev || !samp) {
+        if (!dev || !samp || !depthTex) {
             id<MTLDevice> newDev = MTLCreateSystemDefaultDevice();
             MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
             sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
             id<MTLSamplerState> newSamp = newDev ? [newDev newSamplerStateWithDescriptor:sd] : nil;
-            if (!newDev || !newSamp) { free(out); return BP_ERR_UNSUPPORTED; }
+            id<MTLTexture> newDepth = bp_mac_fx_make_default_depth_tex(newDev);
+            if (!newDev || !newSamp || !newDepth) { free(out); return BP_ERR_UNSUPPORTED; }
             os_unfair_lock_lock(&s_off_lock);
             if (!s_off_dev) {
-                s_off_dev = newDev; s_off_samp = newSamp; s_off_cache = [NSMutableDictionary dictionary];
+                s_off_dev = newDev; s_off_samp = newSamp; s_off_depth = newDepth;
+                s_off_cache = [NSMutableDictionary dictionary];
             }
-            dev = s_off_dev; samp = s_off_samp;
+            dev = s_off_dev; samp = s_off_samp; depthTex = s_off_depth;
             os_unfair_lock_unlock(&s_off_lock);
         }
 
@@ -329,7 +314,7 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         if (!cmd) { free(out); return BP_ERR_DEVICE_LOST; }
         if (active) {
-            bp_fx_draw_pass(samp, cmd, pso, src, dst, &v2, time_sec, 1.0f, 0.5f, 0.5f);
+            bp_fx_draw_pass(samp, cmd, pso, src, depthTex, dst, &v2, time_sec, 1.0f, 0.5f, 0.5f);
         } else {
             id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
             [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)

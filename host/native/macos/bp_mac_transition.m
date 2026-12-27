@@ -1,4 +1,5 @@
 #include "bp_mac_internal.h"
+#include "bp_mac_util.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,13 +28,13 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
 - (instancetype)init { if ((self = [super init])) _textureLock = OS_UNFAIR_LOCK_INIT; return self; }
 - (void)makeTextureVolatileIfIdle {
     os_unfair_lock_lock(&_textureLock);
-    if (_textureUsers == 0 && !_active && _oldTexture) [_oldTexture setPurgeableState:MTLPurgeableStateVolatile];
+    if (_textureUsers == 0 && !_active && _oldTexture) { [_oldTexture setPurgeableState:MTLPurgeableStateVolatile]; _oldTexture = nil; }
     os_unfair_lock_unlock(&_textureLock);
 }
 - (void)releaseTextureUser {
     os_unfair_lock_lock(&_textureLock);
     if (_textureUsers > 0) _textureUsers -= 1;
-    if (_textureUsers == 0 && !_active && _oldTexture) [_oldTexture setPurgeableState:MTLPurgeableStateVolatile];
+    if (_textureUsers == 0 && !_active && _oldTexture) { [_oldTexture setPurgeableState:MTLPurgeableStateVolatile]; _oldTexture = nil; }
     os_unfair_lock_unlock(&_textureLock);
 }
 @end
@@ -153,18 +154,17 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
             target.oldTexture = [self.device newTextureWithDescriptor:desc];
             if (!target.oldTexture) return NO;
         }
-        size_t row = width * 4u;
-        uint8_t *pixels = calloc(row * height, 1u);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef context = pixels && cs ? CGBitmapContextCreate(pixels, width, height, 8, row, cs,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
-        if (!context) { if (cs) CGColorSpaceRelease(cs); free(pixels); return NO; }
-        CGContextClearRect(context, CGRectMake(0,0,width,height));
-        CGContextDrawImage(context, draw, image);
-        CGContextRelease(context); CGColorSpaceRelease(cs);
+        uint32_t siw = 0, sih = 0;
+        uint8_t *srcRgba = bp_mac_cgimage_to_rgba_bytes(image, &siw, &sih);
+        if (!srcRgba || !siw || !sih) { bp_mac_vm_free(srcRgba, (size_t)siw * sih * 4u); return NO; }
+        size_t row = width * 4u, pbytes = row * height;
+        uint8_t *pixels = bp_mac_vm_alloc(pbytes);
+        if (!pixels) { bp_mac_vm_free(srcRgba, (size_t)siw * sih * 4u); return NO; }
+        bp_mac_blit_rgba_to_bgra_rect(srcRgba, siw, sih, pixels, width, height, draw);
+        bp_mac_vm_free(srcRgba, (size_t)siw * sih * 4u);
         [target.oldTexture setPurgeableState:MTLPurgeableStateNonVolatile];
         [target.oldTexture replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 withBytes:pixels bytesPerRow:row];
-        free(pixels);
+        bp_mac_vm_free(pixels, pbytes);
         return YES;
     }
     return NO;
@@ -297,6 +297,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
         target.layer.hidden = YES;
         [target makeTextureVolatileIfIdle];
     }
+    bp_mac_purge_volatile_memory();
 }
 @end
 

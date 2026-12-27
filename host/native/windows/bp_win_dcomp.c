@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define BP_TRAY_SET_MSG (WM_APP + 2u)
+
 const IID IID_IDCompositionDevice = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
 
 static UINT g_taskbar_created;
@@ -27,6 +29,7 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
         SetEvent(daemon->wake_event);
         return 0;
     }
+    if (daemon && msg == BP_TRAY_SET_MSG) return (LRESULT)bp_win_tray_set(daemon, wp != 0);
     if (daemon && msg == WM_POWERBROADCAST) {
         daemon->need_policy = true;
         SetEvent(daemon->wake_event);
@@ -306,7 +309,7 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
     if (FAILED(bp_win_create_graphics(display))) { bp_win_display_destroy(display); return BP_ERR_DEVICE_LOST; }
     BpErr rc = bp_win_display_resize(display, display->render_scale);
     if (rc != BP_OK) { bp_win_display_destroy(display); return rc; }
-    bp_win_display_attach_desktop(display);
+    if (!bp_win_display_attach_desktop(display)) { bp_win_display_destroy(display); return BP_ERR_IO; }
     return BP_OK;
 }
 

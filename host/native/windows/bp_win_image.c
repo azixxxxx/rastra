@@ -40,7 +40,8 @@ static HRESULT STDMETHODCALLTYPE bp_blob_query(ID3DBlob *This, REFIID iid, void 
 static ULONG STDMETHODCALLTYPE bp_blob_add(ID3DBlob *This) { return (ULONG)InterlockedIncrement(&((BpShaderBlob *)This)->refs); }
 static ULONG STDMETHODCALLTYPE bp_blob_release(ID3DBlob *This) {
     BpShaderBlob *blob = (BpShaderBlob *)This;
-    if (InterlockedDecrement(&blob->refs) != 0) return (ULONG)blob->refs;
+    LONG left = InterlockedDecrement(&blob->refs);
+    if (left != 0) return (ULONG)left;
     free(blob->bytes); free(blob); return 0u;
 }
 static LPVOID STDMETHODCALLTYPE bp_blob_pointer(ID3DBlob *This) { return ((BpShaderBlob *)This)->bytes; }
@@ -58,6 +59,27 @@ static ID3DBlob *bp_blob_copy(ID3DBlob *source) {
     return &copy->base;
 }
 
+typedef HRESULT (WINAPI *BpD3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+    LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+static SRWLOCK g_compiler_lock;
+static HMODULE g_compiler_mod;
+static BpD3DCompileFn g_d3d_compile;
+
+static BpD3DCompileFn bp_win_get_d3d_compile(void) {
+    AcquireSRWLockShared(&g_compiler_lock);
+    BpD3DCompileFn fn = g_d3d_compile;
+    ReleaseSRWLockShared(&g_compiler_lock);
+    if (fn) return fn;
+    AcquireSRWLockExclusive(&g_compiler_lock);
+    if (!g_compiler_mod) {
+        g_compiler_mod = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (g_compiler_mod) g_d3d_compile = (BpD3DCompileFn)GetProcAddress(g_compiler_mod, "D3DCompile");
+    }
+    fn = g_d3d_compile;
+    ReleaseSRWLockExclusive(&g_compiler_lock);
+    return fn;
+}
+
 ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry, const char *profile) {
     if (!source || !entry || !profile) return NULL;
     char target[64];
@@ -72,14 +94,11 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     }
     ReleaseSRWLockShared(&g_shader_cache_lock);
     if (cached) return cached;
-    typedef HRESULT (WINAPI *BpD3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
-        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
-    HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!compiler) return NULL;
-    BpD3DCompileFn compile = (BpD3DCompileFn)GetProcAddress(compiler, "D3DCompile");
+    BpD3DCompileFn compile = bp_win_get_d3d_compile();
+    if (!compile) return NULL;
     ID3DBlob *blob = NULL, *errors = NULL;
-    HRESULT hr = compile ? compile(source, len, NULL, NULL, NULL, entry, profile,
-        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors) : E_FAIL;
+    HRESULT hr = compile(source, len, NULL, NULL, NULL, entry, profile,
+        D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &blob, &errors);
     if (errors) {
         fprintf(stderr, "rastra: HLSL %s: %s\n", entry, (const char *)errors->lpVtbl->GetBufferPointer(errors));
         ID3D10Blob_Release(errors);
@@ -87,7 +106,6 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(blob) : NULL;
     if (blob) ID3D10Blob_Release(blob);
     blob = owned;
-    FreeLibrary(compiler);
     if (FAILED(hr) || !blob) {
         if (blob) ID3D10Blob_Release(blob);
         return NULL;

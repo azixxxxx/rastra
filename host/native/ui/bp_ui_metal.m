@@ -56,7 +56,15 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
 }
 @implementation BpUiMetalPresenter
 - (void)push:(uint32_t)type key:(uint32_t)key x:(float)x y:(float)y dx:(float)dx dy:(float)dy {
-    if (events.count >= 256u) return; BpUiEvent e = {type, key, 0, 0, x, y, dx, dy};
+    if ((type == BP_EV_MOUSE_MOVE || type == BP_EV_RESIZE) && events.count > 0) {
+        BpUiEvent last; [events.lastObject getValue:&last];
+        if (last.type == type) {
+            last.x = x; last.y = y; last.dx += dx; last.dy += dy;
+            events[events.count - 1] = [NSValue valueWithBytes:&last objCType:@encode(BpUiEvent)]; return;
+        }
+    }
+    if (events.count >= 256u) [events removeObjectAtIndex:0];
+    BpUiEvent e = {type, key, 0, 0, x, y, dx, dy};
     NSEvent *event = NSApp.currentEvent; NSUInteger m = event.modifierFlags;
     e.mods = ((m & NSEventModifierFlagShift) ? BP_MOD_SHIFT : 0) | ((m & NSEventModifierFlagControl) ? BP_MOD_CTRL : 0)
         | ((m & NSEventModifierFlagOption) ? BP_MOD_ALT : 0) | ((m & NSEventModifierFlagCommand) ? BP_MOD_SUPER : 0);
@@ -180,20 +188,31 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
             continue;
         }
         float x = c->x * sc, y = c->y * sc, w = c->w * sc, h = c->h * sc, sw = fmaxf(1, roundf(c->p0 * sc));
-        if (c->kind == BP_UI_CMD_LINE) { x -= sw * 0.5f; y -= sw * 0.5f; w = fabsf(w) + sw; h = fabsf(h) + sw; }
-        if (dn + 8 > drawCap) return BP_UI_ERR_OOM; if (c->kind == BP_UI_CMD_IMAGE) {
+        if (c->kind == BP_UI_CMD_LINE) {
+            if (w < 0.0f) { x += w; w = -w; } if (h < 0.0f) { y += h; h = -h; }
+            x -= sw * 0.5f; y -= sw * 0.5f; w += sw; h += sw;
+        }
+        if (dn + 8 > drawCap) { [enc endEncoding]; return BP_UI_ERR_OOM; }
+        if (c->kind == BP_UI_CMD_IMAGE) {
             id<MTLTexture> img = c->image_id == 1 ? (bp_ui_metal_preview_texture(preview) ?: images[@(c->image_id)]) : images[@(c->image_id)];
             if (!(c->flags & BP_UI_FLAG_IMAGE_BLUR) && !img) { fprintf(stderr, "rastra UI: missing image_id=%u\n", c->image_id); continue; }
             ds[dn] = (BpDraw){{x, y, w, h}, {c->color.r, c->color.g, c->color.b, c->color.a},
                 {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {c->p0, c->p1, c->p2, c->p3}, c->kind, c->flags, 0, 0};
             [enc setFragmentTexture:img ?: blurB atIndex:2]; bp_flush(enc, db, &batchStart, ++dn); continue;
         }
+        if (c->kind == BP_UI_CMD_TICKS) {
+            float arm = fmaxf(1.0f, c->p0 * sc), tk = fmaxf(1.0f, roundf(c->p1 * sc)), tpad = ceilf(arm * 0.5f + tk);
+            ds[dn++] = (BpDraw){{x - tpad, y - tpad, w + tpad * 2.0f, h + tpad * 2.0f}, {c->color.r, c->color.g, c->color.b, c->color.a},
+                {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {arm, tk, tpad, 0.0f}, c->kind, c->flags, 0, 0};
+            continue;
+        }
         if (c->kind == BP_UI_CMD_GLASS && c->p3 > 0) {
             float pad = 10 * sc; ds[dn++] = (BpDraw){{x - pad, y - pad, w + pad * 2, h + pad * 2}, {0}, {0}, {0, 0, 0, c->p3}, 21, 0, 0, 0};
         }
-        float border = (c->kind == BP_UI_CMD_RECT || c->kind == BP_UI_CMD_GLASS) ? c->p0 * sc : c->p0;
+        float p0 = (c->kind == BP_UI_CMD_LINE) ? sw : ((c->kind == BP_UI_CMD_RECT || c->kind == BP_UI_CMD_GLASS) ? c->p0 * sc : c->p0);
+        float p1 = (c->kind == BP_UI_CMD_LINE) ? c->p2 * sc : c->p1;
         ds[dn++] = (BpDraw){{x, y, w, h}, {c->color.r, c->color.g, c->color.b, c->color.a},
-            {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {border, c->p1, c->p2, c->p3}, c->kind, c->flags, 0, 0};
+            {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {p0, p1, c->p2, c->p3}, c->kind, c->flags, 0, 0};
     }
     bp_flush(enc, db, &batchStart, dn); [enc endEncoding]; if (drawable) {
         __block dispatch_semaphore_t sem = inflight; [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -246,7 +265,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
         [e setRenderPipelineState:blurPso]; [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:lin atIndex:0];
         float ox = (pass % 3 == 0) ? (pass == 0 ? 1.0f / src.width : dx) : ((pass % 3 == 1) ? dx : 0);
         float oy = (pass % 3 == 0) ? (pass == 0 ? 1.0f / src.height : dy) : ((pass % 3 == 2) ? dy : 0);
-        [e setFragmentBytes:(float[]){ox, oy, pass < 3 ? 0.0f : 1.0f, (float)dst.width, (float)dst.height} length:20 atIndex:0];
+        float pb[6] = {ox, oy, pass < 3 ? 0.0f : 1.0f, 0.0f, (float)dst.width, (float)dst.height};
+        [e setFragmentBytes:pb length:sizeof(pb) atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
         id<MTLTexture> next = dst == blurA ? blurB : blurA; src = dst; dst = next;
     }
@@ -300,15 +320,6 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, c
         if (image_id == 1) bp_ui_metal_preview_clear(p->preview); p->images[@(image_id)] = tex; [p recalcBytes]; return BP_UI_OK;
     }
 }
-void bp_ui_presenter_free_image(BpUiPresenter *opaque, uint32_t image_id) {
-    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p) return;
-        if (image_id == 1) bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
-}
-BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *opaque, const uint8_t *r8, uint32_t w, uint32_t h) {
-    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
-        if (!p || !p->device || !p->preview) return BP_UI_ERR_INVALID_ARG;
-        BpUiErr e = bp_ui_metal_preview_upload_depth_r8(p->preview, p->device, r8, w, h); [p recalcBytes]; return e; }
-}
 void bp_ui_presenter_measure_text(BpUiPresenter *opaque, const char *s, uint32_t len, uint16_t fid, float fs, float ls, float *ow, float *oh) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
         if (!ow || !oh) return; *ow = *oh = 0; if (!p || !s || fid >= BP_FONT_COUNT || !(fs > 0)) return;
@@ -330,21 +341,6 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque, const BpUiCmd *c, uint32_
         if (dispatch_semaphore_wait(p->inflight, dispatch_time(DISPATCH_TIME_NOW, 32 * NSEC_PER_MSEC)) != 0) return BP_UI_OK;
         id<CAMetalDrawable> d = [p->layer nextDrawable]; if (!d) { dispatch_semaphore_signal(p->inflight); return BP_UI_OK; }
         err = [p renderTo:d.texture cmds:c count:n text:t len:tl scale:sc drawable:d]; if (err != BP_UI_OK) dispatch_semaphore_signal(p->inflight);
-        [p recalcBytes]; return err;
-    }
-}
-BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *shader_src, size_t shader_len,
-    const uint8_t *params, size_t params_len, uint32_t source_image_id, const char *fx_src, size_t fx_len,
-    const uint8_t *fx_params, size_t fx_params_len, uint32_t w, uint32_t h, float time, float *luma) {
-    @autoreleasepool {
-        BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
-        if (!p || !p->device || !p->queue || !p->preview) return BP_UI_ERR_UNSUPPORTED;
-        if (source_image_id > BP_UI_MAX_IMAGES) return BP_UI_ERR_INVALID_ARG;
-        id<MTLTexture> srcTex = source_image_id ? p->images[@(source_image_id)] : nil;
-        if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
-        BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
-            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, luma);
-        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; } else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;
     }
 }

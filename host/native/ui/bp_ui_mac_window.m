@@ -15,6 +15,40 @@
 @property (nonatomic, weak) BpUiMetalPresenter *presenter;
 @end
 @implementation BpUiWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    NSUInteger m = e.modifierFlags;
+    if ((m & NSEventModifierFlagCommand) != 0) {
+        NSString *ch = e.charactersIgnoringModifiers.lowercaseString;
+        if ([ch isEqualToString:@"q"] || [ch isEqualToString:@"w"]) {
+            [self.presenter push:BP_EV_CLOSE key:0 x:0 y:0 dx:0 dy:0]; return YES;
+        }
+        if ([ch isEqualToString:@"f"] && (m & NSEventModifierFlagControl) != 0) {
+            [self toggleFullScreen:nil]; return YES;
+        }
+        if ([ch isEqualToString:@"v"] && (m & (NSEventModifierFlagControl | NSEventModifierFlagOption)) == 0) {
+            NSString *clip = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+            BpUiMetalPresenter *p = self.presenter;
+            if (p && clip.length) {
+                uint32_t emitted = 0;
+                for (NSUInteger i = 0; i < clip.length && emitted < 256u;) {
+                    unichar c1 = [clip characterAtIndex:i++]; uint32_t cp = c1;
+                    if (c1 >= 0xD800u && c1 <= 0xDBFFu && i < clip.length) {
+                        unichar c2 = [clip characterAtIndex:i];
+                        if (c2 >= 0xDC00u && c2 <= 0xDFFFu) { cp = 0x10000u + ((c1 - 0xD800u) << 10) + (c2 - 0xDC00u); ++i; }
+                        else cp = 0xFFFDu;
+                    } else if (c1 >= 0xD800u && c1 <= 0xDFFFu) cp = 0xFFFDu;
+                    if (cp < 0x20u || cp == 0x7Fu) continue;
+                    if (p->events.count >= 256u) [p->events removeObjectAtIndex:0];
+                    BpUiEvent v = {BP_EV_TEXT_INPUT, BP_KEY_CHAR, 0, cp, 0, 0, 0, 0};
+                    [p->events addObject:[NSValue valueWithBytes:&v objCType:@encode(BpUiEvent)]];
+                    ++emitted;
+                }
+            }
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:e];
+}
 - (void)keyDown:(NSEvent *)e { [self.presenter keyDown:e]; }
 - (void)mouseMoved:(NSEvent *)e { [self.presenter mouseMoved:e]; }
 - (void)mouseDragged:(NSEvent *)e { [self.presenter mouseDragged:e]; }
@@ -42,20 +76,21 @@
     case 53:k=BP_KEY_ESCAPE;break; case 36:case 76:k=BP_KEY_ENTER;break; case 48:k=BP_KEY_TAB;break;
     case 51:k=BP_KEY_BACKSP;break; case 126:k=BP_KEY_UP;break; case 125:k=BP_KEY_DOWN;break;
     case 123:k=BP_KEY_LEFT;break; case 124:k=BP_KEY_RIGHT;break; case 49:k=BP_KEY_SPACE;break;
-    case 122: [self->window toggleFullScreen:nil]; return;
+    case 103: [self->window toggleFullScreen:nil]; return;
     }
     [self push:BP_EV_KEY_DOWN key:k x:0 y:0 dx:0 dy:0];
+    NSUInteger m = e.modifierFlags;
+    if ((m & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0) return;
     NSString *s = e.characters;
-    for (NSUInteger i = 0; i < s.length && events.count < 256u;) {
+    uint32_t mods = ((m & NSEventModifierFlagShift) ? BP_MOD_SHIFT : 0) | ((m & NSEventModifierFlagOption) ? BP_MOD_ALT : 0);
+    for (NSUInteger i = 0; i < s.length;) {
         unichar c1 = [s characterAtIndex:i++]; uint32_t cp = c1;
         if (c1 >= 0xD800u && c1 <= 0xDBFFu && i < s.length) {
             unichar c2 = [s characterAtIndex:i];
             if (c2 >= 0xDC00u && c2 <= 0xDFFFu) { cp = 0x10000u + ((c1 - 0xD800u) << 10) + (c2 - 0xDC00u); ++i; }
             else cp = 0xFFFDu;
         } else if (c1 >= 0xD800u && c1 <= 0xDFFFu) cp = 0xFFFDu;
-        NSEvent *event = NSApp.currentEvent; NSUInteger m = event.modifierFlags;
-        uint32_t mods = ((m & NSEventModifierFlagShift) ? BP_MOD_SHIFT : 0) | ((m & NSEventModifierFlagControl) ? BP_MOD_CTRL : 0)
-            | ((m & NSEventModifierFlagOption) ? BP_MOD_ALT : 0) | ((m & NSEventModifierFlagCommand) ? BP_MOD_SUPER : 0);
+        if (events.count >= 256u) [events removeObjectAtIndex:0];
         BpUiEvent v = {BP_EV_TEXT_INPUT, BP_KEY_CHAR, mods, cp, 0, 0, 0, 0};
         [events addObject:[NSValue valueWithBytes:&v objCType:@encode(BpUiEvent)]];
     }
@@ -75,7 +110,9 @@
 }
 - (void)scrollWheel:(NSEvent *)e {
     float y = (float)(window.contentView.bounds.size.height - e.locationInWindow.y) * scale;
-    [self push:BP_EV_SCROLL key:0 x:e.locationInWindow.x * scale y:y dx:e.scrollingDeltaX dy:e.scrollingDeltaY];
+    float dx = (float)e.scrollingDeltaX, dy = (float)e.scrollingDeltaY;
+    if (e.hasPreciseScrollingDeltas) { dx /= 24.0f; dy /= 24.0f; }
+    [self push:BP_EV_SCROLL key:0 x:e.locationInWindow.x * scale y:y dx:dx dy:dy];
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s {
     (void)s; [self push:BP_EV_DROP_ENTER key:0 x:0 y:0 dx:0 dy:0]; return NSDragOperationCopy;
@@ -85,12 +122,12 @@
     NSArray<NSPasteboardItem *> *items = s.draggingPasteboard.pasteboardItems; uint32_t added = 0;
     for (NSPasteboardItem *item in items) {
         NSString *path = [item stringForType:NSPasteboardTypeFileURL]; if (!path) continue;
-        NSURL *u = [NSURL URLWithString:path]; if (!u.isFileURL || !u.path) continue;
-        if (drops.count < BP_UI_MAX_DROP_PATHS && [u.path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1 <= BP_UI_DROP_PATH_CAP) {
-            [drops addObject:u.path]; ++added;
+        NSURL *u = [NSURL URLWithString:path]; NSURL *fu = u.filePathURL ?: u; if (!fu.isFileURL || !fu.path) continue;
+        if (drops.count < BP_UI_MAX_DROP_PATHS && [fu.path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1 <= BP_UI_DROP_PATH_CAP) {
+            [drops addObject:fu.path]; ++added;
         }
     }
-    if (added) [self push:BP_EV_DROP_FILES key:0 x:0 y:0 dx:0 dy:0];
+    [self push:(added ? BP_EV_DROP_FILES : BP_EV_DROP_LEAVE) key:0 x:0 y:0 dx:0 dy:0];
     return added > 0;
 }
 @end
@@ -210,8 +247,16 @@ BpUiErr bp_ui_presenter_render_headless_png(BpUiPresenter *opaque, const BpUiCmd
     }
 }
 uint64_t bp_ui_presenter_gpu_bytes(BpUiPresenter *opaque) {
+    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; return p ? p->bytes : 0; }
+}
+void bp_ui_presenter_free_image(BpUiPresenter *opaque, uint32_t image_id) {
+    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p) return;
+        if (image_id == 1) bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
+}
+BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *opaque, const uint8_t *r8, uint32_t w, uint32_t h) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
-        return p ? p->bytes + bp_ui_metal_preview_bytes(p->preview) : 0; }
+        if (!p || !p->device || !p->preview) return BP_UI_ERR_INVALID_ARG;
+        BpUiErr e = bp_ui_metal_preview_upload_depth_r8(p->preview, p->device, r8, w, h); [p recalcBytes]; return e; }
 }
 BpUiErr bp_ui_presenter_render_preview(BpUiPresenter *opaque, const char *src, size_t sl, const uint8_t *params, size_t pl,
         uint32_t w, uint32_t h, float time, float *luma) {
@@ -223,6 +268,21 @@ BpUiErr bp_ui_presenter_render_preview(BpUiPresenter *opaque, const char *src, s
         if (!p->device || !p->queue || !p->preview) return BP_UI_ERR_UNSUPPORTED;
         BpUiErr err = bp_ui_metal_preview_render(p->preview, p->device, p->queue, src, sl, params, pl, w, h, time, luma);
         if (err == BP_UI_OK) [p->images removeObjectForKey:@(1)]; else bp_ui_metal_preview_clear(p->preview);
+        [p recalcBytes]; return err;
+    }
+}
+BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *shader_src, size_t shader_len,
+    const uint8_t *params, size_t params_len, uint32_t source_image_id, const char *fx_src, size_t fx_len,
+    const uint8_t *fx_params, size_t fx_params_len, uint32_t w, uint32_t h, float time, float *luma) {
+    @autoreleasepool {
+        BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
+        if (!p || !p->device || !p->queue || !p->preview) return BP_UI_ERR_UNSUPPORTED;
+        if (source_image_id > BP_UI_MAX_IMAGES) return BP_UI_ERR_INVALID_ARG;
+        id<MTLTexture> srcTex = source_image_id ? p->images[@(source_image_id)] : nil;
+        if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
+        BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
+            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, luma);
+        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; } else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;
     }
 }

@@ -196,6 +196,7 @@ bool bp_win_transition_ready(BpWinDaemon *daemon) {
     }
     if (elapsed >= flywheel + dur) {
         daemon->transition.started_us = 0;
+        bp_win_device_trim();
         return true;
     }
     return false;

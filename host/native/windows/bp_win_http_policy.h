@@ -10,6 +10,7 @@
 // Portable ABI v3.1 policy shared by the macOS and Windows transport TUs.
 #define BP_HTTP_MAX_HEADERS 32u
 #define BP_HTTP_MAX_RETRY_AFTER 3600u
+#define BP_HTTP_MAX_HF_REDIRECTS 3u
 
 static inline char bp_http_lower(char c) {
     return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
@@ -20,6 +21,51 @@ static inline bool bp_http_equal_ci(const char *a, const char *b) {
         if (bp_http_lower(*a++) != bp_http_lower(*b++)) return false;
     }
     return *a == *b;
+}
+
+static inline bool bp_http_equal_ci_span(const char *a, const char *b, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (bp_http_lower(a[i]) != bp_http_lower(b[i])) return false;
+    }
+    return true;
+}
+
+static inline bool bp_http_host_is_hf_origin(const char *host) {
+    if (!host) return false;
+    static const char expected[] = "huggingface.co";
+    size_t len = strlen(host), expected_len = sizeof(expected) - 1u;
+    if (len && host[len - 1u] == '.') len--;
+    return len == expected_len && bp_http_equal_ci_span(host, expected, len);
+}
+
+static inline bool bp_http_host_is_hf_cdn(const char *host) {
+    if (!host) return false;
+    static const char suffix[] = ".hf.co";
+    size_t len = strlen(host), suffix_len = sizeof(suffix) - 1u;
+    if (len && host[len - 1u] == '.') len--;
+    if (len <= suffix_len || !bp_http_equal_ci_span(host + len - suffix_len, suffix, suffix_len)) return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = host[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok || (c == '.' && (!i || i + 1u == len || host[i - 1u] == '.'))) return false;
+    }
+    size_t prefix_len = len - suffix_len;
+    if (prefix_len >= 7u && bp_http_equal_ci_span(host, "cdn-lfs", 7u)) return true;
+    if (prefix_len >= 10u && bp_http_equal_ci_span(host, "cas-bridge", 10u)) return true;
+    if (prefix_len > 4u && bp_http_equal_ci_span(host + prefix_len - 4u, ".cdn", 4u)) return true;
+    return false;
+}
+
+static inline bool bp_http_hf_redirect_allowed(const char *from_host, const char *to_scheme, const char *to_host) {
+    if (!to_scheme || !bp_http_equal_ci(to_scheme, "https")) return false;
+    bool from_hf = bp_http_host_is_hf_origin(from_host) || bp_http_host_is_hf_cdn(from_host);
+    bool to_hf = bp_http_host_is_hf_origin(to_host) || bp_http_host_is_hf_cdn(to_host);
+    return from_hf && to_hf;
+}
+
+static inline bool bp_http_header_strip_on_redirect(const char *name) {
+    return name && (bp_http_equal_ci(name, "Authorization") || bp_http_equal_ci(name, "X-API-Key") ||
+        bp_http_equal_ci(name, "Cookie"));
 }
 
 static inline bool bp_http_token_char(unsigned char c) {

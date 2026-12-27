@@ -24,15 +24,35 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { bp_mac_daemon_refresh_pause(state); }]];
     [observers addObject:[nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
-            BOOL topologyChanged = NO;
-            (void)bp_mac_daemon_sync_windows(state, state.targetDisplay, &topologyChanged);
-            if (topologyChanged && state.mode != BP_MODE_IDLE) {
+            NSArray<NSScreen *> *screens = bp_mac_target_screens_by_id(state.targetDisplay);
+            if (screens.count == 0) {
+                bp_mac_transition_end();
+                if (state.metalRenderer) {
+                    bp_mac_metal_set_global_paused(state.metalRenderer, YES);
+                    bp_mac_metal_teardown(state.metalRenderer);
+                    state.metalRenderer = nil;
+                }
+                if (state.mediaRenderer) {
+                    bp_mac_media_set_global_paused(state.mediaRenderer, YES);
+                    bp_mac_media_teardown(state.mediaRenderer);
+                    state.mediaRenderer = nil;
+                }
+                (void)bp_mac_daemon_sync_windows(state, state.targetDisplay, NULL);
+                bp_mac_daemon_close_retired_windows(state);
+                return;
+            }
+            NSMutableSet<NSString *> *wanted = [NSMutableSet setWithCapacity:screens.count];
+            for (NSScreen *scr in screens) [wanted addObject:bp_mac_screen_display_id(scr)];
+            NSSet<NSString *> *current = [NSSet setWithArray:state.windowsByDisplay.allKeys];
+            BOOL topologyChanged = ![wanted isEqualToSet:current];
+            BOOL needsRestore = (state.mode != BP_MODE_IDLE && !state.metalRenderer && !state.mediaRenderer);
+            if ((topologyChanged || needsRestore) && state.mode != BP_MODE_IDLE) {
                 BpErr error = bp_mac_daemon_apply_current(state);
                 if (error != BP_OK) {
                     fprintf(stderr, "rastra: display reload failed: %s\n", bp_mac_err_code_str(error));
                 }
-                bp_mac_daemon_close_retired_windows(state);
             } else {
+                (void)bp_mac_daemon_sync_windows(state, state.targetDisplay, NULL);
                 bp_mac_daemon_close_retired_windows(state);
                 if (state.metalRenderer) bp_mac_metal_resize(state.metalRenderer, state.renderScale);
                 if (state.mediaRenderer) bp_mac_media_set_render_scale(state.mediaRenderer, state.renderScale);

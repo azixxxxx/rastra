@@ -23,6 +23,8 @@
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) uint16_t httpStatus;
 @property (nonatomic, assign) uint32_t retryAfter;
+@property (nonatomic, assign) uint32_t redirectHops;
+@property (nonatomic, copy) NSString *currentHost;
 - (void)initChecksum;
 - (void)checksum:(uint8_t *)digest;
 - (void)finish;
@@ -43,17 +45,38 @@
     }
     dispatch_semaphore_signal(self.done);
 }
-- (void)abort:(BpErr)error { @synchronized (self) { if (_error == BP_OK) _error = error; } [self finish]; }
+- (void)abort:(BpErr)error { @synchronized (self) { if (!_finished && _error == BP_OK) _error = error; } [self finish]; }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
  newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    (void)session; (void)task; (void)request;
-    uint16_t status = 0;
+    (void)session; (void)task;
+    uint16_t status = (uint16_t)response.statusCode;
+    NSMutableURLRequest *nextReq = nil;
     @synchronized (self) {
-        status = (uint16_t)response.statusCode;
         _httpStatus = status;
         NSString *retry = [response valueForHTTPHeaderField:@"Retry-After"];
         _retryAfter = retry ? bp_http_parse_retry_after(retry.UTF8String) : 0u;
+        BOOL isRedir = (status == 301 || status == 302 || status == 303 || status == 307 || status == 308);
+        NSURL *nextUrl = request.URL;
+        NSURLComponents *nextComp = nil;
+        if (!_finished && isRedir && _redirectHops < BP_HTTP_MAX_HF_REDIRECTS
+            && nextUrl.absoluteString.length > 0 && bp_mac_http_url_valid(nextUrl.absoluteString, &nextComp)) {
+            const char *fromHost = response.URL.host.UTF8String ?: _currentHost.UTF8String;
+            if (bp_http_hf_redirect_allowed(fromHost, nextComp.scheme.UTF8String, nextComp.host.UTF8String)) {
+                _redirectHops += 1u;
+                _currentHost = nextComp.host;
+                nextReq = [NSMutableURLRequest requestWithURL:nextComp.URL];
+                nextReq.HTTPMethod = @"GET";
+                nextReq.HTTPShouldHandleCookies = NO;
+                NSDictionary<NSString *, NSString *> *hdrs = request.allHTTPHeaderFields;
+                for (NSString *k in hdrs) {
+                    if (!bp_http_header_strip_on_redirect(k.UTF8String) && !bp_http_equal_ci(k.UTF8String, "Host")) {
+                        [nextReq setValue:hdrs[k] forHTTPHeaderField:k];
+                    }
+                }
+            }
+        }
     }
+    if (nextReq) { completionHandler(nextReq); return; }
     [self abort:bp_http_status_error(status)];
     completionHandler(nil);
 }
@@ -148,6 +171,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         }
         BpDownloadState *state = [[BpDownloadState alloc] init];
         state.templatePath = destination.path;
+        state.currentHost = components.host;
         state.cap = max_bytes;
         [state initChecksum];
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];

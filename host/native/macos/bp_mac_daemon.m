@@ -1,4 +1,5 @@
 #include "bp_mac_internal.h"
+#include "bp_mac_util.h"
 
 #include <signal.h>
 
@@ -109,6 +110,7 @@ void bp_mac_daemon_refresh_pause(BpDaemonState *state) {
 }
 
 BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
+    @autoreleasepool {
     if (bp_mac_target_screens_by_id(state.targetDisplay).count == 0) {
         bp_mac_transition_end();
         return BP_ERR_NOT_FOUND;
@@ -187,6 +189,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
         if (oldMedia) bp_mac_media_teardown(oldMedia);
         bp_mac_daemon_close_retired_windows(state);
         bp_mac_daemon_refresh_pause(state);
+        bp_mac_purge_volatile_memory();
         state.lastSwitchMs = (uint32_t)((bp_mac_monotonic_ns() - t0) / 1000000ULL);
     } else {
         bp_mac_transition_end();
@@ -207,6 +210,7 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
         if (err == BP_OK) err = BP_ERR_INTERNAL;
     }
     return err;
+    }
 }
 
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {

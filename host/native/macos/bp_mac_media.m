@@ -173,23 +173,8 @@ BpMediaRenderer *bp_mac_media_attach_image_file(
         if (out_err) *out_err = BP_ERR_INVALID_ARG;
         return nil;
     }
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        if (out_err) *out_err = BP_ERR_NOT_FOUND;
-        return nil;
-    }
-    NSURL *url = [NSURL fileURLWithPath:path];
-    CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
-    if (!bp_mac_image_source_dims_ok(src)) {
-        if (src) CFRelease(src);
-        if (out_err) *out_err = src ? BP_ERR_TOO_LARGE : BP_ERR_IO;
-        return nil;
-    }
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    CFRelease(src);
-    if (!img) {
-        if (out_err) *out_err = BP_ERR_IO;
-        return nil;
-    }
+    CGImageRef img = bp_mac_decode_desktop_cgimage(path, windows, out_err);
+    if (!img) return nil;
     BpMediaRenderer *renderer = bp_mac_media_attach_cgimage(windows, img, scale_mode);
     CGImageRelease(img);
     return renderer;
@@ -250,14 +235,19 @@ void bp_mac_media_set_render_scale(BpMediaRenderer *renderer, float render_scale
 
 void bp_mac_media_teardown(BpMediaRenderer *renderer) {
     if (!renderer) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     for (BpMediaTarget *t in renderer.targets) {
         if (t.player) [t.player pause];
-        if (t.displayLink) [t.displayLink invalidate];
-        if (t.playerLayer) [t.playerLayer removeFromSuperlayer];
-        if (t.metalLayer) [t.metalLayer removeFromSuperlayer];
+        if (t.displayLink) { [t.displayLink invalidate]; t.displayLink = nil; }
+        if (t.playerLayer) { [t.playerLayer removeFromSuperlayer]; t.playerLayer = nil; }
+        if (t.metalLayer) { [t.metalLayer removeFromSuperlayer]; t.metalLayer = nil; }
         bp_mac_web_teardown_target(t);
         t.webDelegate = nil;
-        if (t.imageLayer) [t.imageLayer removeFromSuperlayer];
+        if (t.imageLayer) { t.imageLayer.contents = nil; [t.imageLayer removeFromSuperlayer]; t.imageLayer = nil; }
+        [t cleanupResources];
     }
+    [CATransaction commit];
+    [CATransaction flush];
     [renderer.targets removeAllObjects];
 }

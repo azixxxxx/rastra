@@ -193,6 +193,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
         bp_win_display_set_animated(d, mode == BP_MODE_SHADER || mode == BP_MODE_VIDEO);
     }
     live->need_reattach = false;
+    bp_win_device_trim();
     return BP_OK;
 }
 

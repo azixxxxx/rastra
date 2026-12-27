@@ -50,6 +50,11 @@ static inline bool bp_win_exclusive_fullscreen_active(void) {
         (qns == QUNS_RUNNING_D3D_FULL_SCREEN || qns == QUNS_PRESENTATION_MODE);
 }
 
+static inline bool bp_win_fx_v2_motion(const float *v) {
+    for (uint32_t i = 52u; i <= 57u; i++) if (isfinite(v[i]) && v[i] > 0.0001f) return true;
+    return false;
+}
+
 static inline bool bp_win_fx_bytes_spatial_animated(const uint8_t *params, size_t len) {
     if (!params || len < 64u) return false;
     float v[16];
@@ -61,7 +66,8 @@ static inline bool bp_win_fx_bytes_spatial_animated(const uint8_t *params, size_
         memcpy(ext, params, 256u);
         if (isfinite(ext[35]) && ext[35] >= 0.5f) {
             return (isfinite(ext[17]) && ext[17] > 0.0001f) || (isfinite(ext[19]) && ext[19] > 0.5f)
-                || (isfinite(ext[26]) && ext[26] > 0.0001f) || (isfinite(ext[28]) && ext[28] > 0.0001f);
+                || (isfinite(ext[26]) && ext[26] > 0.0001f) || (isfinite(ext[28]) && ext[28] > 0.0001f)
+                || bp_win_fx_v2_motion(ext);
         }
     }
     return false;
@@ -73,7 +79,10 @@ static inline bool bp_win_fx_bytes_animated(const uint8_t *params, size_t len) {
     float v[16];
     memcpy(v, params, 64u);
     if (isfinite(v[7]) && v[7] > 0.0001f) return true;
-    if (isfinite(v[15]) && floorf(v[15] / 256.0f) >= 1.0f) return true;
+    float has_v2 = 0.0f;
+    if (len >= 256u) { float ext[64]; memcpy(ext, params, 256u); has_v2 = ext[35]; }
+    if (!(len >= 256u && isfinite(has_v2) && has_v2 >= 0.5f) &&
+        isfinite(v[15]) && floorf(v[15] / 256.0f) >= 1.0f) return true;
     return false;
 }
 

@@ -34,16 +34,17 @@ bool bp_mac_canonical_self_exe(char *out, size_t cap) {
 }
 
 int32_t bp_host_current_exe_path(uint8_t *out_buf, size_t out_cap) {
-    if (!out_buf || out_cap == 0) return BP_ERR_INVALID_ARG;
+    if (!out_buf || out_cap < 2u || out_cap > (size_t)INT_MAX) return BP_ERR_INVALID_ARG;
     char canon[PATH_MAX];
     if (bp_mac_canonical_self_exe(canon, sizeof(canon))) {
         size_t len = strnlen(canon, sizeof(canon));
-        if (len + 1u > out_cap) return BP_ERR_IO;
+        if (len + 1u > out_cap) return BP_ERR_TOO_LARGE;
         memcpy(out_buf, canon, len + 1u);
         return (int32_t)len;
     }
-    uint32_t sz = (uint32_t)(out_cap > UINT32_MAX ? UINT32_MAX : out_cap);
-    if (_NSGetExecutablePath((char *)out_buf, &sz) != 0) return BP_ERR_IO;
+    uint32_t sz = (uint32_t)out_cap;
+    int rc = _NSGetExecutablePath((char *)out_buf, &sz);
+    if (rc != 0) return (sz > (uint32_t)out_cap) ? BP_ERR_TOO_LARGE : BP_ERR_IO;
     return (int32_t)strnlen((const char *)out_buf, out_cap);
 }
 

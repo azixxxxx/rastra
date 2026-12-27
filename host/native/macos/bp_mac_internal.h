@@ -185,6 +185,7 @@ void bp_mac_web_teardown_target(BpMediaTarget *target);
 @property (nonatomic, assign) BOOL effectivePaused;
 @property (nonatomic, assign) float renderScale;
 - (void)requestRedraw;
+- (void)cleanupResources;
 @end
 
 @interface BpMediaRenderer : NSObject

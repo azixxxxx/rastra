@@ -77,14 +77,14 @@ static BpGlyph *bp_glyph(BpUiPresenter *p, uint32_t cp, uint16_t fid, int px) {
             BpGlyph *g = &p->glyphs[(h + n) & (BP_UI_GLYPH_SLOTS - 1u)];
             if (g->used && g->fid == fid && g->px == (uint16_t)px && g->cp == cp) return g; if (!g->used) {
                 BpDwGlyph r; if (!bp_dw_rasterize(p->dw, fid, cp, px, &r, p->glyph_scratch)) return NULL;
-                if (r.w > 1024 || r.h > 1024) return NULL;
+                if ((UINT)r.w > p->atlas_dim || (UINT)r.h > p->atlas_dim) return NULL;
                 if (p->atlas_x + (UINT)r.w > p->atlas_dim) { p->atlas_x = 0; p->atlas_y += p->atlas_row + 1u; p->atlas_row = 0; }
                 if (p->atlas_y + (UINT)r.h > p->atlas_dim) {
                     memset(p->glyphs, 0, sizeof(p->glyphs)); p->atlas_x = p->atlas_y = p->atlas_row = 0;
                     float z[4] = {0, 0, 0, 0}; ID3D11ShaderResourceView *null = NULL;
                     ID3D11DeviceContext_PSSetShaderResources(p->ctx, 3, 1, &null);
                     ID3D11DeviceContext_ClearRenderTargetView(p->ctx, p->atlas_rt, z);
-                    ID3D11DeviceContext_PSSetShaderResources(p->ctx, 3, 1, &p->atlas_srv); h = 0; break;
+                    ID3D11DeviceContext_PSSetShaderResources(p->ctx, 3, 1, &p->atlas_srv); break;
                 }
                 r.x = (int)p->atlas_x; r.y = (int)p->atlas_y; if (r.w && r.h) {
                     D3D11_BOX box = {(UINT)r.x, (UINT)r.y, 0, (UINT)(r.x + r.w), (UINT)(r.y + r.h), 1};
@@ -215,7 +215,11 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
         }
         if (c->kind == BP_UI_CMD_TEXT) { e = bp_text(p, c, text, tl, scale); if (e) return e; continue; }
         float x = c->x * scale, y = c->y * scale, w = c->w * scale, h = c->h * scale; float sw = fmaxf(1.0f, roundf(c->p0 * scale));
-        if (c->kind == BP_UI_CMD_LINE) { x -= sw * 0.5f; y -= sw * 0.5f; w = fabsf(w) + sw; h = fabsf(h) + sw; }
+        if (c->kind == BP_UI_CMD_LINE) {
+            if (w < 0.0f) { x += w; w = -w; }
+            if (h < 0.0f) { y += h; h = -h; }
+            x -= sw * 0.5f; y -= sw * 0.5f; w += sw; h += sw;
+        }
         if (c->kind == BP_UI_CMD_GLASS) {
             float pad = 10.0f * scale; x -= pad; y -= pad; w += pad * 2.0f; h += pad * 2.0f + 3.0f * scale;
         }
@@ -245,6 +249,7 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
     ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null); ID3D11DeviceContext_PSSetShaderResources(p->ctx, 2, 1, &null); return BP_UI_OK;
 }
 BpUiErr bp_ui_win_cache_frame(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl) {
+    if (cmds == p->cache_cmds && text == p->cache_text && n == p->cache_count && tl == p->cache_text_len) return BP_UI_OK;
     BpUiCmd *nc = NULL; char *nt = NULL;
     if (n) { nc = malloc((size_t)n * sizeof(*nc)); if (!nc) return BP_UI_ERR_OOM; memcpy(nc, cmds, (size_t)n * sizeof(*nc)); }
     if (tl) { nt = malloc(tl); if (!nt) { free(nc); return BP_UI_ERR_OOM; } memcpy(nt, text, tl); }
@@ -295,7 +300,8 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t 
         return BP_UI_ERR_DEVICE;
     }
     if (FAILED(hr)) return bp_hr(hr); BpUiErr e = bp_ensure(p, w, h); if (e) return e;
-    e = bp_ui_win_cache_frame(p, cmds, cmd_count, text_buf, text_len); if (e) return e; DWORD wait = WaitForSingleObjectEx(p->waitable, 1000, FALSE);
+    if (!p->in_timer_repaint) { e = bp_ui_win_cache_frame(p, cmds, cmd_count, text_buf, text_len); if (e) return e; }
+    DWORD wait = WaitForSingleObjectEx(p->waitable, 1000, FALSE);
     if (wait == WAIT_TIMEOUT || wait == WAIT_FAILED) return BP_UI_OK; if (wait != WAIT_OBJECT_0) return BP_UI_OK;
     e = bp_render(p, cmds, cmd_count, text_buf, text_len, scale); if (e) return e;
     ID3D11DeviceContext_CopyResource(p->ctx, (ID3D11Resource *)p->back, (ID3D11Resource *)p->target); hr = IDXGISwapChain2_Present(p->swap, 1, 0);

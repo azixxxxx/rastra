@@ -105,7 +105,8 @@ BpErr bp_mac_scene_render_png(NSString *path, int32_t width, int32_t height,
 @end
 
 static NSTimer *bp_scene_start_timer(BpMacSceneTarget *t) {
-    NSTimeInterval dt = t.scene.staticFrame && bp_mac_fx_is_animated(t.fxState) ? 1.0 / 24.0 : 1.0 / 60.0;
+    NSTimeInterval dt = (t.scene.staticFrame && bp_mac_fx_is_animated(t.fxState)
+        && !bp_mac_fx_is_spatial_animated(t.fxState)) ? 1.0 / 24.0 : 1.0 / 60.0;
     NSTimer *tm = [NSTimer timerWithTimeInterval:dt target:t selector:@selector(step:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
     return tm;
