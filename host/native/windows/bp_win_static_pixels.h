@@ -6,6 +6,7 @@
 // The WIC decoder has already applied orientation and downsampling. Match the
 // image shader's pixel centers for a second monitor, crop or upscale.
 static inline void bp_static_pixels(uint8_t *dst, int w, int h, const uint8_t *src, int sw, int sh, int mode) {
+    if (!dst || !src || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
     double sx = (double)sw / w, sy = (double)sh / h;
     if (mode == BP_SCALE_FILL) sx = sy = fmin(sx, sy);
     if (mode == BP_SCALE_FIT) sx = sy = fmax(sx, sy);

@@ -12,6 +12,8 @@
 #include <wchar.h>
 
 void bp_win_shared_device_invalidate(ID3D11Device *dead);
+bool bp_win_session_locked(void);
+void bp_win_supervisor_sync(void);
 bool bp_win_json_uint_token(const char *raw);
 BpErr bp_win_json_fx_fields(const char *json, const uint8_t *base, size_t base_len,
     char **src, size_t *src_len, uint8_t **params, size_t *params_len, bool *has);
@@ -24,7 +26,8 @@ static inline bool bp_win_is_shell_or_desktop_window(HWND hwnd) {
     if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
     return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") ||
         !wcscmp(cls, L"SHELLDLL_DefView") || !wcscmp(cls, L"Shell_TrayWnd") ||
-        !wcscmp(cls, L"Shell_SecondaryTrayWnd");
+        !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"RastraDisplayHost") ||
+        !wcscmp(cls, L"RastraSupervisor");
 }
 
 static inline bool bp_win_window_covers_monitor(HWND fg, HMONITOR target_mon, HWND ignore_hwnd) {
@@ -36,6 +39,13 @@ static inline bool bp_win_window_covers_monitor(HWND fg, HMONITOR target_mon, HW
     }
     LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
     if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) return false;
+    if (ex & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(fg, NULL, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) {
+            return false;
+        }
+    }
     HMONITOR mon = target_mon ? target_mon : MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
     if (!mon) return false;
     MONITORINFO mi = { .cbSize = sizeof(mi) };
@@ -46,6 +56,7 @@ static inline bool bp_win_window_covers_monitor(HWND fg, HMONITOR target_mon, HW
 }
 
 static inline bool bp_win_exclusive_fullscreen_active(void) {
+    if (bp_win_session_locked()) return true;
     HWND fg = GetForegroundWindow();
     if (bp_win_is_shell_or_desktop_window(fg)) return false;
     QUERY_USER_NOTIFICATION_STATE qns = QUNS_ACCEPTS_NOTIFICATIONS;
@@ -55,23 +66,29 @@ static inline bool bp_win_exclusive_fullscreen_active(void) {
 
 #endif
 
+static inline bool bp_win_fgt(float x, float t) { return isfinite(x) && x > t; }
+static inline bool bp_win_fge(float x, float t) { return isfinite(x) && x >= t; }
+static inline bool bp_win_fne1(float x) { return isfinite(x) && fabsf(x - 1.0f) > 0.0001f; }
+
 static inline bool bp_win_fx_v2_motion(const float *v) {
     // Slot 58 is living_horizon for legacy effects.
-    if (isfinite(v[35]) && v[35] >= 0.5f && isfinite(v[0]) && floorf(v[0] + 0.5f) >= 31.0f &&
-        isfinite(v[58]) && v[58] > 0.001f) return true;
-    for (uint32_t i = 52u; i <= 57u; i++) if (isfinite(v[i]) && v[i] > 0.0001f) return true;
+    if (bp_win_fge(v[35], 0.5f) && isfinite(v[0]) && floorf(v[0] + 0.5f) >= 31.0f &&
+        bp_win_fgt(v[58], 0.001f)) return true;
+    for (uint32_t i = 52u; i <= 57u; i++) if (bp_win_fgt(v[i], 0.0001f)) return true;
     return false;
 }
 
 static inline bool bp_win_fx_values_active(const float v[64]) {
-    if (v[0] > 0.5f || v[4] > 0.5f || v[5] > 0.0001f || v[6] > 0.0001f || v[7] > 0.0001f || v[8] >= 0.5f
-        || v[15] > 0.5f || fabsf(v[11] - 1.0f) > 0.0001f || fabsf(v[12] - 1.0f) > 0.0001f
-        || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f) return true;
-    if (v[35] >= 0.5f) {
-        return v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
-            || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
-            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f
-            || bp_win_fx_v2_motion(v);
+    if (bp_win_fgt(v[0], 0.5f) || bp_win_fgt(v[4], 0.5f) || bp_win_fgt(v[5], 0.0001f) ||
+        bp_win_fgt(v[6], 0.0001f) || bp_win_fgt(v[7], 0.0001f) || bp_win_fge(v[8], 0.5f) ||
+        bp_win_fgt(v[15], 0.5f) || bp_win_fne1(v[11]) || bp_win_fne1(v[12]) ||
+        bp_win_fne1(v[13]) || bp_win_fne1(v[14])) return true;
+    if (bp_win_fge(v[35], 0.5f)) {
+        return bp_win_fgt(v[16], 0.0001f) || bp_win_fgt(v[17], 0.0001f) || bp_win_fgt(v[18], 0.0001f) ||
+            bp_win_fgt(v[19], 0.5f) || bp_win_fgt(v[20], 0.0001f) || bp_win_fgt(v[21], 0.0001f) ||
+            bp_win_fgt(v[23], 0.0001f) || bp_win_fgt(v[24], 0.0001f) || bp_win_fgt(v[25], 0.0001f) ||
+            bp_win_fgt(v[26], 0.0001f) || bp_win_fgt(v[28], 0.0001f) || bp_win_fgt(v[29], 0.0001f) ||
+            bp_win_fgt(v[31], 0.0001f) || bp_win_fgt(v[32], 0.0001f) || bp_win_fx_v2_motion(v);
     }
     return false;
 }
@@ -118,8 +135,9 @@ static inline bool bp_win_fx_bytes_animated(const uint8_t *params, size_t len) {
 #ifdef _WIN32
 static inline bool bp_win_daemon_fx_animated(const BpWinDaemon *daemon) {
     if (!daemon || daemon->display_count <= 0) return false;
+    int n = daemon->display_count < BP_WIN_MAX_MONITORS ? daemon->display_count : BP_WIN_MAX_MONITORS;
     bool any_active = false;
-    for (int i = 0; i < daemon->display_count; i++) {
+    for (int i = 0; i < n; i++) {
         if (bp_win_fx_is_active(daemon->displays[i].fx)) any_active = true;
         if (bp_win_fx_has_grain(daemon->displays[i].fx)) return true;
     }

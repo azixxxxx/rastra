@@ -227,13 +227,14 @@ fn main() {
         // (Removed from Windows branch; only macOS ObjC categories need +whole-archive.)
         build.compile("bp_host_native");
 
+        // `dcomp.dll` is loaded on-demand via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`
+        // in `bp_win_dcomp.c` so STATIC_DIB never imports it; `powrprof` is unused.
         let libs = [
             "user32",
             "gdi32",
             "d3d11",
             "dxgi",
             "dxguid",
-            "dcomp",
             "mfplat",
             "mfuuid",
             "ole32",
@@ -249,10 +250,13 @@ fn main() {
             "psapi",
             "winhttp",
             "ws2_32",
-            "powrprof",
         ];
         for lib in libs {
             println!("cargo:rustc-link-lib={lib}");
+        }
+        // Provide `delayimp.lib` so final MSVC binaries (`bp-app`) can pass `/DELAYLOAD:*`.
+        if compiler.is_like_msvc() {
+            println!("cargo:rustc-link-lib=delayimp");
         }
     }
 }
