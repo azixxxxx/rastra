@@ -1,7 +1,7 @@
-// MIT — Rastra v2.0 Shared WGSL Standard Library (`shaders/rastra_std.wgsl`)
+// MIT — Rastra v2.1 Shared WGSL Standard Library (`shaders/rastra_std.wgsl`)
 // Canonical Frame/Params ABI, sin-free hashes, simplex/value/ridged noise, curl warp,
-// Voronoi, 2D SDF primitives, Oklab color mixing, AgX/ACES tonemapping, fwidth AA,
-// min(res) aspect framing, safe smoothstep, and mandatory triangular IGN dithering.
+// Voronoi, 2D SDF primitives, Oklab color mixing, AgX/ACES tonemapping, optical fwidth AA,
+// min(res) aspect framing, safe smoothstep, and native-pixel triangular IGN dithering.
 
 const RS_PI: f32 = 3.14159265359;
 const RS_TAU: f32 = 6.28318530718;
@@ -83,27 +83,34 @@ fn rs_rot2(a: f32) -> mat2x2<f32> {
     return mat2x2<f32>(c, -s, s, c);
 }
 
-// fwidth-based anti-aliased edge, hairline, and grid/isoline helpers.
+// Optical DPR multiplier keeping hairlines crisp on both 1x and 2x HiDPI/4K panels.
+fn rs_dpr_optical() -> f32 {
+    return mix(1.0, clamp(max(frame.dpr, 1.0), 1.0, 2.5), 0.55);
+}
+
+// fwidth-based anti-aliased edge, hairline, and grid/isoline helpers (crisp ±0.5 px filter).
 fn rs_aa_step(edge: f32, x: f32) -> f32 {
-    let w = max(fwidth(x), 1e-4);
+    let w = max(fwidth(x), 1e-4) * 0.5;
     return rs_sstep(edge - w, edge + w, x);
 }
 
 fn rs_aa_fill(sd: f32) -> f32 {
-    let w = max(fwidth(sd), 1e-4);
+    let w = max(fwidth(sd), 1e-4) * 0.5;
     return 1.0 - rs_sstep(-w, w, sd);
 }
 
 fn rs_aa_line(dist: f32, half_px: f32) -> f32 {
     let fw = max(fwidth(dist), 1e-4);
     let d_px = abs(dist) / fw;
-    return 1.0 - rs_sstep(max(half_px - 0.65, 0.0), half_px + 0.65, d_px);
+    let h = half_px * rs_dpr_optical();
+    return 1.0 - rs_sstep(max(h - 0.5, 0.0), h + 0.5, d_px);
 }
 
 fn rs_aa_grid(coord: f32, half_px: f32) -> f32 {
     let fw = max(fwidth(coord), 1e-4);
     let d = abs(fract(coord - 0.5) - 0.5) / fw;
-    return 1.0 - rs_sstep(max(half_px - 0.65, 0.0), half_px + 0.65, d);
+    let h = half_px * rs_dpr_optical();
+    return 1.0 - rs_sstep(max(h - 0.5, 0.0), h + 0.5, d);
 }
 
 // Sin-free deterministic hashes (identical across Apple Metal and Windows D3D11).
@@ -180,6 +187,28 @@ fn rs_fbm4(p_in: vec2<f32>) -> f32 {
     return clamp(acc, 0.0, 1.0);
 }
 
+// 5-octave high-resolution simplex FBM in [0, 1] for razor-sharp 2880x1800 / 4K detail.
+fn rs_fbm5(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.50;
+    for (var i = 0; i < 5; i = i + 1) {
+        acc = acc + amp * (rs_snoise(p) * 0.5 + 0.5);
+        p = vec2<f32>(p.x * 1.88 - p.y * 0.72, p.x * 0.72 + p.y * 1.88) + vec2<f32>(7.1, 3.7);
+        amp = amp * 0.49;
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
+// Band-limited high-frequency micro-detail in [-1, 1] that stays crisp at 4K without aliasing thumbs.
+fn rs_micro_detail(p: vec2<f32>, freq: f32) -> f32 {
+    let q = p * freq;
+    let fw = length(fwidth(q));
+    let atten = 1.0 - rs_sstep(0.45, 1.35, fw);
+    let n = rs_snoise(q) * 0.65 + rs_snoise(q * 2.07 + vec2<f32>(4.3, -2.9)) * 0.35;
+    return n * atten;
+}
+
 fn rs_ridge3(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var acc = 0.0;
@@ -193,9 +222,9 @@ fn rs_ridge3(p_in: vec2<f32>) -> f32 {
     return clamp(acc, 0.0, 1.0);
 }
 
-// Divergence-free 2D curl vector field & domain warp.
+// Divergence-free 2D curl vector field & domain warp (tight finite-diff eps for crisp 4K flow).
 fn rs_curl(p: vec2<f32>) -> vec2<f32> {
-    let e = 0.035;
+    let e = 0.012;
     let dx = (rs_snoise(p + vec2<f32>(e, 0.0)) - rs_snoise(p - vec2<f32>(e, 0.0))) / (2.0 * e);
     let dy = (rs_snoise(p + vec2<f32>(0.0, e)) - rs_snoise(p - vec2<f32>(0.0, e))) / (2.0 * e);
     return vec2<f32>(dy, -dx);
@@ -337,13 +366,13 @@ fn rs_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
     return min(x, rolled);
 }
 
-// Mandatory triangular-PDF Interleaved Gradient Noise anti-banding dither (DPR-invariant).
+// Mandatory triangular-PDF Interleaved Gradient Noise anti-banding dither (native physical pixels).
 fn rs_ign(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 fn rs_dither_tri(uv: vec2<f32>) -> f32 {
-    let px = floor(uv * rs_res() / max(frame.dpr, 1.0));
+    let px = floor(uv * rs_res());
     return (rs_ign(px) - rs_ign(px + vec2<f32>(17.0, 31.0))) / 255.0;
 }
 
@@ -383,43 +412,48 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
     var col = K_C0;
 
     if (K_MODE == 1) {
-        // Carrara Veins: honed luminous white marble with delicate drifting graphite mineral veins
+        // Carrara Veins: honed luminous white marble with crisp crystalline graphite veins
         let w = rs_domain_warp(p * 1.15, t * 0.18, 0.55);
-        let f = rs_fbm4(w + vec2<f32>(t * 0.015, -t * 0.01));
-        let v_main = 1.0 - rs_sstep(0.0, 0.14, abs(sin((w.x * 1.3 + w.y * 0.85 + f * 2.8) * RS_PI)));
-        let v_fine = 1.0 - rs_sstep(0.0, 0.06, abs(sin((w.x * 2.6 - w.y * 1.5 + f * 4.2) * RS_PI)));
+        let f = rs_fbm5(w + vec2<f32>(t * 0.015, -t * 0.01));
+        let ph_main = sin((w.x * 1.3 + w.y * 0.85 + f * 2.8) * RS_PI);
+        let ph_fine = sin((w.x * 2.6 - w.y * 1.5 + f * 4.2) * RS_PI);
+        let v_main = clamp((1.0 - rs_sstep(0.0, 0.10, abs(ph_main))) * 0.65 + rs_aa_line(ph_main, 0.95) * 0.55, 0.0, 1.0);
+        let v_fine = clamp((1.0 - rs_sstep(0.0, 0.045, abs(ph_fine))) * 0.55 + rs_aa_line(ph_fine, 0.72) * 0.68, 0.0, 1.0);
         let cloud = rs_sstep(0.25, 0.85, f);
-        col = rs_mix_oklab(K_C0, K_C1, clamp(cloud * 0.28 + v_main * 0.42 * min(inten, 1.4), 0.0, 0.85));
-        col = rs_mix_oklab(col, K_C2, clamp(v_fine * 0.48 * min(inten, 1.4), 0.0, 0.78));
-        col = mix(col, K_CA, clamp(v_main * v_fine * K_P1.x * min(inten, 1.4), 0.0, 0.45));
+        let grain = rs_micro_detail(p, 22.0) * 0.014;
+        col = rs_mix_oklab(K_C0, K_C1, clamp(cloud * 0.28 + v_main * 0.44 * min(inten, 1.4), 0.0, 0.86)) + vec3<f32>(grain);
+        col = rs_mix_oklab(col, K_C2, clamp(v_fine * 0.52 * min(inten, 1.4), 0.0, 0.82));
+        col = mix(col, K_CA, clamp(v_main * v_fine * K_P1.x * min(inten, 1.4), 0.0, 0.48));
     } else if (K_MODE == 2) {
-        // Malachite Bands: concentric polished banded emerald mineral rings
+        // Malachite Bands: concentric polished banded emerald mineral rings with crisp mineral striations
         let q = rs_domain_warp(p * 1.05, t * 0.16, 0.48);
         let d1 = length(q - vec2<f32>(-0.42, 0.12));
         let d2 = length(q - vec2<f32>(0.48, -0.18));
-        let field = min(d1, d2) * 5.2 + rs_fbm3(q * 1.8) * 1.4 - t * 0.08;
+        let field = min(d1, d2) * 5.2 + rs_fbm4(q * 1.8) * 1.4 - t * 0.08;
         let b1 = 0.5 + 0.5 * sin(field * RS_TAU);
         let b2 = 0.5 + 0.5 * sin(field * RS_TAU * 2.3 + 1.1);
+        let striation = rs_aa_grid(field * 2.0, 0.55) * 0.20;
         let ring_t = clamp(b1 * 0.65 + b2 * 0.35, 0.0, 1.0);
         col = rs_mix_oklab(K_C0, K_C1, ring_t);
-        col = rs_mix_oklab(col, K_C2, rs_sstep(0.66, 0.96, b1) * 0.52 * min(inten, 1.4));
-        let gloss = rs_sstep(0.45, 0.95, 1.0 - abs(uv.x - 0.5 + uv.y * 0.3)) * 0.09;
+        col = rs_mix_oklab(col, K_C2, clamp((rs_sstep(0.66, 0.95, b1) * 0.52 + striation) * min(inten, 1.4), 0.0, 0.86));
+        let gloss = rs_sstep(0.45, 0.95, 1.0 - abs(uv.x - 0.5 + uv.y * 0.3)) * 0.10;
         col = col + K_CA * gloss * min(inten, 1.4);
     } else {
-        // Travertine Drift (FIXED horizontal sedimentary pores — zero vertical streaks!)
-        let warp = rs_fbm4(vec2<f32>(p.x * 0.85 + t * 0.025, p.y * 2.4));
+        // Travertine Drift (crisp horizontal sedimentary pores + 5-octave honed limestone grain)
+        let warp = rs_fbm5(vec2<f32>(p.x * 0.85 + t * 0.025, p.y * 2.4));
         let band = sin(p.y * 11.5 + warp * 4.8 + t * 0.08) * 0.5 + 0.5;
         let sub = sin(p.y * 24.0 - warp * 3.1 + p.x * 1.2) * 0.5 + 0.5;
 
         // Horizontal elongated travertine micro-pores (x freq SMALLER than y freq -> horizontal!)
         let pore_aa = clamp(1.0 - fwidth(p.y * 36.0) * 0.12, 0.0, 1.0);
-        let pores = rs_sstep(0.68, 0.92, rs_vnoise(vec2<f32>(p.x * 9.0 + warp * 1.6, p.y * 38.0))) * pore_aa;
+        let pores = rs_sstep(0.68, 0.90, rs_vnoise(vec2<f32>(p.x * 9.0 + warp * 1.6, p.y * 38.0))) * pore_aa;
+        let stone_micro = rs_micro_detail(p, 24.0) * 0.016;
 
-        col = rs_mix_oklab(K_C0, K_C1, clamp(band * 0.68 + sub * 0.32, 0.0, 1.0));
-        col = rs_mix_oklab(col, K_C2, clamp(rs_sstep(0.62, 0.95, band * sub) * 0.38 * inten, 0.0, 0.55));
-        col = mix(col, K_C0 * 0.72, clamp(pores * 0.32 * min(inten, 1.4), 0.0, 0.45));
-        let vein = rs_aa_grid(p.y * 2.2 + warp * 1.1, 0.80);
-        col = mix(col, K_CA, clamp(vein * K_P1.x * min(inten, 1.4), 0.0, 0.55));
+        col = rs_mix_oklab(K_C0, K_C1, clamp(band * 0.68 + sub * 0.32, 0.0, 1.0)) + vec3<f32>(stone_micro);
+        col = rs_mix_oklab(col, K_C2, clamp(rs_sstep(0.62, 0.94, band * sub) * 0.40 * inten, 0.0, 0.58));
+        col = mix(col, K_C0 * 0.70, clamp(pores * 0.36 * min(inten, 1.4), 0.0, 0.48));
+        let vein = rs_aa_grid(p.y * 2.2 + warp * 1.1, 0.75);
+        col = mix(col, K_CA, clamp(vein * K_P1.x * min(inten, 1.4), 0.0, 0.58));
     }
 
     return rs_finish(col, uv);

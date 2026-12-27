@@ -303,6 +303,13 @@ fn static_wgsl_quality_invariants_hold_across_all_sources() {
     let dir = repo_shaders_dir();
     let prelude = fs::read_to_string(dir.join("rastra_std.wgsl")).expect("read prelude");
     assert!(prelude.contains("rs_dither_tri"), "prelude missing triangular dither");
+    assert!(prelude.contains("rs_fbm5"), "prelude missing 5-octave high-res FBM");
+    assert!(prelude.contains("rs_micro_detail"), "prelude missing band-limited micro-detail");
+    assert!(prelude.contains("rs_dpr_optical"), "prelude missing optical DPR AA helper");
+    assert!(
+        !prelude.contains("rs_res() / max(frame.dpr"),
+        "rs_dither_tri must dither in native physical pixels"
+    );
     assert!(prelude.contains("rs_mix_oklab"), "prelude missing Oklab color mixing");
     assert!(prelude.contains("rs_tonemap_aces"), "prelude missing ACES tonemapping");
     assert!(prelude.contains("rs_sstep"), "prelude missing safe smoothstep");
