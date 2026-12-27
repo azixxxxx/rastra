@@ -27,8 +27,9 @@ pub use state::{
     studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, DepthModelUiState, FilterTab,
     FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView, LibraryItem, LiveFxDesc, LiveFxId,
     MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic,
-    ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
-    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES,
+    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
+    WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -2208,5 +2209,224 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
             assert!(hits_q.iter().any(|h| h.action == HitAction::ClearFxSearch));
             s.clear_fx_search();
         }
+    }
+
+    #[test]
+    fn v23_library_eight_source_tabs_layout_filters_and_clay_budget() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 1. Verify all 8 FilterTab variants round-trip through from_u8(0..=7) and reject >= 8.
+        assert_eq!(ALL_FILTER_TABS.len(), 8);
+        for (idx, &tab) in ALL_FILTER_TABS.iter().enumerate() {
+            assert_eq!(tab as u8, idx as u8);
+            assert_eq!(FilterTab::from_u8(idx as u8), Some(tab));
+        }
+        assert_eq!(FilterTab::from_u8(8), None);
+
+        // 2. Seed one item per ItemSource and verify exact per-tab filtering.
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let template = s.items[1].clone();
+        let make_item = |key: &str, title: &str, source: ItemSource, kind: ItemKind| {
+            let mut it = template.clone();
+            it.id = crate::virtual_grid::asset_id_from_key(key);
+            it.title = title.into();
+            it.source = source;
+            it.kind = kind;
+            it.width = if kind == ItemKind::Shader { 0 } else { 3840 };
+            it.height = if kind == ItemKind::Shader { 0 } else { 2160 };
+            it.tags = vec!["test".into()];
+            it
+        };
+        s.items = vec![
+            make_item("s:cur", "CURATED", ItemSource::Curated, ItemKind::Image),
+            make_item("s:loc", "LOCAL", ItemSource::Local, ItemKind::Image),
+            make_item("s:wh", "WALLHAVEN", ItemSource::Wallhaven, ItemKind::Image),
+            make_item("s:spc", "SPACE", ItemSource::Space, ItemKind::Image),
+            make_item("s:ph", "POLY", ItemSource::PolyHaven, ItemKind::Image),
+            make_item("s:kon", "ANIME", ItemSource::Konachan, ItemKind::Image),
+            make_item("s:ac", "ALPHA", ItemSource::AlphaCoders, ItemKind::Image),
+            make_item("s:sh", "SHADER", ItemSource::BuiltinShader, ItemKind::Shader),
+        ];
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+
+        // AlphaCoders is gated until an API key is configured.
+        s.set_filter(FilterTab::AlphaCoders);
+        assert!(s.filtered_indices().is_empty(), "ALPHA tab must gate items when key is absent");
+        s.ac_api_key_input = "test_ac_key".into();
+        s.mark_library_dirty();
+
+        let expected: &[(FilterTab, &[usize])] = &[
+            (FilterTab::Curated, &[0, 1]),
+            (FilterTab::Wallhaven, &[2]),
+            (FilterTab::Space, &[3]),
+            (FilterTab::PolyHaven, &[4]),
+            (FilterTab::Konachan, &[5]),
+            (FilterTab::AlphaCoders, &[6]),
+            (FilterTab::Shaders, &[7]),
+        ];
+        for &(tab, want) in expected {
+            s.set_filter(tab);
+            assert_eq!(s.filtered_indices(), want, "wrong filtered_indices for {tab:?}");
+        }
+        s.set_filter(FilterTab::All);
+        let all = s.filtered_indices();
+        assert_eq!(all.len(), 8, "ALL tab must include every source");
+        for i in 0..8 {
+            assert!(all.contains(&i), "ALL tab missing item {i}");
+        }
+
+        // 3. Render all 8 tabs at 1280x760 and 640x420 (both filters closed & open):
+        //    - All 8 SetFilter(0..=7) hitboxes present, strictly within viewport, zero overlap
+        //    - Desktop labels ("WALLHAVEN", "SHADERS") at 1280x760; compact ("WH", "SHDR") at 640x420
+        //    - Clay raw command count strictly < 320 (below 512 raw cap)
+        for &(vw, vh, compact) in &[(1280.0f32, 760.0f32, false), (640.0, 420.0, true)] {
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.sync_layout();
+            for &filters_open in &[false, true] {
+                s.filters_open = filters_open;
+                for &tab in &ALL_FILTER_TABS {
+                    s.set_filter(tab);
+                    let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                    assert!(
+                        frame.cmd_count() < 320,
+                        "cmd_count={} exceeded 320 at {vw}x{vh} tab={tab:?} filters_open={filters_open}",
+                        frame.cmd_count()
+                    );
+                    let mut tab_hits: Vec<HitRegion> = (0u8..8)
+                        .map(|fi| {
+                            *hits
+                                .iter()
+                                .find(|h| h.action == HitAction::SetFilter(fi))
+                                .unwrap_or_else(|| {
+                                    panic!("missing SetFilter({fi}) at {vw}x{vh} tab={tab:?}")
+                                })
+                        })
+                        .collect();
+                    tab_hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    for (i, h) in tab_hits.iter().enumerate() {
+                        assert!(
+                            h.x >= 0.0 && h.x + h.w <= vw + 0.5 && h.w > 10.0,
+                            "tab {i} out of bounds at {vw}x{vh}: x={} w={}",
+                            h.x,
+                            h.w
+                        );
+                        assert!(
+                            h.y >= 0.0 && h.y + h.h <= vh + 0.5,
+                            "tab {i} clipped vertically at {vw}x{vh}: y={} h={}",
+                            h.y,
+                            h.h
+                        );
+                        if i > 0 {
+                            let prev = tab_hits[i - 1];
+                            assert!(
+                                h.x >= prev.x + prev.w - 0.5,
+                                "tabs {} and {} overlap at {vw}x{vh}: prev_end={} cur_x={}",
+                                i - 1,
+                                i,
+                                prev.x + prev.w,
+                                h.x
+                            );
+                        }
+                    }
+                    let txt = String::from_utf8_lossy(frame.text_bytes());
+                    for req in ["ALL", "CURATED", "SPACE", "POLY", "ANIME", "ALPHA"] {
+                        assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
+                    }
+                    if compact {
+                        assert!(txt.contains("WH") && txt.contains("SHDR"));
+                    } else {
+                        assert!(txt.contains("WALLHAVEN") && txt.contains("SHADERS"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v23_konachan_auto_enable_and_alphacoders_key_draft_commit_redaction() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+
+        // 1. Konachan defaults to disabled; clicking ANIME tab auto-enables Konachan SFW.
+        assert!(!s.konachan_enabled);
+        s.set_filter(FilterTab::Konachan);
+        assert!(s.konachan_enabled, "ANIME tab must auto-enable Konachan SFW");
+
+        // Toggling via ExtendedHitAction turns Konachan off and back on.
+        assert!(s.apply_extended_action(ExtendedHitAction::ToggleKonachanEnabled));
+        assert!(!s.konachan_enabled);
+        assert!(s.apply_extended_action(ExtendedHitAction::ToggleKonachanEnabled));
+        assert!(s.konachan_enabled);
+
+        // 2. ALPHA tab without API key renders key-required CTA with FocusAlphaCodersKey hit.
+        s.items.retain(|it| it.source != ItemSource::AlphaCoders);
+        s.set_filter(FilterTab::AlphaCoders);
+        s.filters_open = false;
+        let (frame_empty, hits_empty) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_empty = String::from_utf8_lossy(frame_empty.text_bytes());
+        assert!(
+            txt_empty.contains("ALPHA CODERS KEY REQUIRED"),
+            "missing ALPHA key-required empty state"
+        );
+        assert!(
+            hits_empty.iter().any(|h| h.action == HitAction::FocusAlphaCodersKey),
+            "missing FocusAlphaCodersKey CTA hit"
+        );
+
+        // Triggering FocusAlphaCodersKey opens FILTERS popover and enters AC key edit mode.
+        assert!(s.apply_extended_action(ExtendedHitAction::FocusAlphaCodersKey));
+        assert!(s.filters_open);
+        assert!(s.ac_api_key_editing);
+        assert!(!s.wh_api_key_editing);
+
+        // 3. Draft/cancel/commit/clear/masking + mutual exclusion with Wallhaven key editing.
+        for ch in "acSecretKey99".chars() {
+            s.push_ac_api_key_char(ch);
+        }
+        assert!(!s.has_alphacoders_api_key(), "typing stays in draft until committed");
+        assert_eq!(s.alphacoders_api_key_masked().chars().count(), 13);
+
+        // Debug output must redact both committed and draft Alpha Coders keys.
+        s.ac_api_key_input = "acCommitted77".into();
+        let dbg = format!("{s:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("acSecretKey99"), "draft AC key leaked in Debug");
+        assert!(!dbg.contains("acCommitted77"), "committed AC key leaked in Debug");
+
+        // Escape cancels draft and preserves committed key.
+        s.handle_escape();
+        assert!(!s.ac_api_key_editing);
+        assert!(s.ac_api_key_draft.is_empty());
+        assert_eq!(s.ac_api_key_input, "acCommitted77");
+
+        // Starting WH edit cancels AC edit and vice versa.
+        s.start_ac_api_key_edit();
+        assert!(s.ac_api_key_editing);
+        s.start_wh_api_key_edit();
+        assert!(s.wh_api_key_editing && !s.ac_api_key_editing);
+        s.start_ac_api_key_edit();
+        assert!(s.ac_api_key_editing && !s.wh_api_key_editing);
+
+        // Popover renders masked AC key bullets, never cleartext, and exposes Konachan + AC controls.
+        s.push_ac_api_key_char('Z');
+        assert!(s.commit_ac_api_key());
+        assert_eq!(s.ac_api_key_input, "acCommitted77Z");
+        s.filters_open = true;
+        let (frame_pop, hits_pop) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_pop = String::from_utf8_lossy(frame_pop.text_bytes());
+        assert!(!txt_pop.contains("acCommitted77Z"), "AC key must never render in cleartext");
+        assert!(txt_pop.contains("ANIME:") && txt_pop.contains("AC KEY:") && txt_pop.contains("WH KEY:"));
+        assert!(hits_pop.iter().any(|h| h.action == HitAction::ToggleKonachanEnabled));
+        assert!(hits_pop.iter().any(|h| h.action == HitAction::ToggleAlphaCodersKeyEdit));
+        assert!(hits_pop.iter().any(|h| h.action == HitAction::ClearAlphaCodersKey));
+
+        // Clear removes committed & draft AC key cleanly.
+        assert!(s.apply_extended_action(ExtendedHitAction::ClearAlphaCodersKey));
+        assert!(!s.has_alphacoders_api_key());
+        assert!(s.ac_api_key_draft.is_empty());
     }
 }

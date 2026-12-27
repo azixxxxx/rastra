@@ -26,11 +26,11 @@ pub const CMD_BLADE_W: f32 = 820.0;
 pub const CMD_BLADE_H: f32 = 40.0;
 pub const CMD_BLADE_TOP: f32 = 24.0;
 pub const LIBRARY_TOP_INSET: f32 = MASONRY_TOP_INSET;
-pub const FILTER_BLADE_W: f32 = 646.0;
+pub const FILTER_BLADE_W: f32 = 780.0;
 pub const FILTER_BLADE_H: f32 = 40.0;
 pub const TOPIC_STRIP_H: f32 = 26.0;
-pub const FILTER_POPOVER_W: f32 = 468.0;
-pub const FILTER_POPOVER_H: f32 = 316.0;
+pub const FILTER_POPOVER_W: f32 = 480.0;
+pub const FILTER_POPOVER_H: f32 = 336.0;
 pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
 
@@ -1273,12 +1273,20 @@ fn draw_library_overlays(
             b.hit(HitAction::OpenAssetStudio(card.asset_id), split_x, by, fx_w, bh);
         }
 
-        if item.source == ItemSource::Wallhaven {
-            let tag_w = 104.0f32.min(card.w - 16.0).max(60.0);
+        let source_badge = match item.source {
+            ItemSource::Wallhaven => Some("UNVERIFIED · WH"),
+            ItemSource::Space => Some("ESA / ESO · CC-BY"),
+            ItemSource::PolyHaven => Some("POLY HAVEN · CC0"),
+            ItemSource::Konachan => Some("KONACHAN · SFW"),
+            ItemSource::AlphaCoders => Some("ALPHA · BYOK"),
+            _ => None,
+        };
+        if let Some(badge) = source_badge {
+            let tag_w = 114.0f32.min(card.w - 16.0).max(60.0);
             let tag_h = 18.0;
-            let tag_txt = truncate_with_ellipsis("UNVERIFIED · WH", tag_w - 8.0, BP_FONT_MONO_REG, 7.8, 0.2);
+            let tag_txt = truncate_with_ellipsis(badge, tag_w - 8.0, BP_FONT_MONO_REG, 7.6, 0.2);
             b.raw_glass(card.x + 8.0, card.y + 8.0, tag_w, tag_h, pal.glass_fill.with_alpha(0.76), pal.hairline, lw, pal.grain_alpha, 0.25, 0.12, false);
-            b.raw_text(&tag_txt, card.x + 8.0, card.y + 8.0, tag_w, tag_h, BP_FONT_MONO_REG, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.raw_text(&tag_txt, card.x + 8.0, card.y + 8.0, tag_w, tag_h, BP_FONT_MONO_REG, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         }
     }
 
@@ -1287,29 +1295,56 @@ fn draw_library_overlays(
         draw_library_empty_state(state, b, pal, vw, vh, lw);
     }
 
-    // 3. Bottom-center compact 40px floating Filter Blade (compute `flt_x` / `flt_w` first for exact popover anchoring, `A04-23`).
-    let fw = FILTER_BLADE_W.min(vw - 48.0).max(320.0);
+    // 3. Bottom-center compact 40px floating Filter Blade with all 8 source tabs
+    //    (compute `flt_x` / `flt_w` first for exact popover anchoring, `A04-23`).
+    let compact = vw <= 960.0;
+    let target_fw = if compact { 566.0 } else { FILTER_BLADE_W };
+    let fw = target_fw.min(vw - 24.0).max(320.0);
     let fx = (vw - fw) * 0.5;
     let fy = vh - 24.0 - FILTER_BLADE_H;
-    let compact = fw < 620.0;
-    let tabs = [
-        ("ALL", FilterTab::All, 0u8, if compact { 44.0 } else { 52.0 }),
-        ("CURATED", FilterTab::Curated, 1u8, if compact { 66.0 } else { 82.0 }),
-        ("WALLHAVEN", FilterTab::Wallhaven, 2u8, if compact { 76.0 } else { 98.0 }),
-        ("SHADERS", FilterTab::Shaders, 3u8, if compact { 64.0 } else { 80.0 }),
-    ];
-    let right_reserve = if compact { 180.0 } else { 290.0 };
-    let max_tabs_x = fx + fw - right_reserve;
-    let mut tab_cursor = fx + 10.0;
-    for &(_, _, _, tw) in &tabs {
-        if compact && tab_cursor + tw > max_tabs_x {
-            continue;
-        }
-        tab_cursor += tw + 4.0;
+
+    let base_tabs: [(&str, FilterTab, u8, f32); 8] = if compact {
+        [
+            ("ALL", FilterTab::All, 0u8, 38.0),
+            ("CURATED", FilterTab::Curated, 1u8, 58.0),
+            ("WH", FilterTab::Wallhaven, 2u8, 36.0),
+            ("SPACE", FilterTab::Space, 3u8, 50.0),
+            ("POLY", FilterTab::PolyHaven, 4u8, 44.0),
+            ("ANIME", FilterTab::Konachan, 5u8, 50.0),
+            ("ALPHA", FilterTab::AlphaCoders, 6u8, 50.0),
+            ("SHDR", FilterTab::Shaders, 7u8, 46.0),
+        ]
+    } else {
+        [
+            ("ALL", FilterTab::All, 0u8, 40.0),
+            ("CURATED", FilterTab::Curated, 1u8, 68.0),
+            ("WALLHAVEN", FilterTab::Wallhaven, 2u8, 84.0),
+            ("SPACE", FilterTab::Space, 3u8, 54.0),
+            ("POLY", FilterTab::PolyHaven, 4u8, 46.0),
+            ("ANIME", FilterTab::Konachan, 5u8, 54.0),
+            ("ALPHA", FilterTab::AlphaCoders, 6u8, 54.0),
+            ("SHADERS", FilterTab::Shaders, 7u8, 68.0),
+        ]
+    };
+    let tab_gap = if compact { 2.0 } else { 3.0 };
+    let left_pad = if compact { 8.0 } else { 10.0 };
+    let right_pad = if compact { 8.0 } else { 10.0 };
+    let flt_w = if compact { 58.0 } else { 72.0 };
+    let sr_w = if compact { 28.0 } else { 74.0 };
+    let imp_min_w = if compact { 32.0 } else { 74.0 };
+    let div_total = if compact { 31.0 } else { 35.0 };
+    let tabs_avail = (fw - left_pad - right_pad - flt_w - sr_w - imp_min_w - div_total - tab_gap * 7.0).max(120.0);
+    let base_sum: f32 = base_tabs.iter().map(|t| t.3).sum();
+    let tab_scale = if base_sum > tabs_avail { tabs_avail / base_sum } else { 1.0 };
+    let tabs: [(&str, FilterTab, u8, f32); 8] = base_tabs.map(|(lbl, ft, code, tw)| {
+        (lbl, ft, code, (tw * tab_scale).floor().max(18.0))
+    });
+    let mut tab_cursor = fx + left_pad;
+    for (ti, &(_, _, _, tw)) in tabs.iter().enumerate() {
+        tab_cursor += tw + if ti + 1 < tabs.len() { tab_gap } else { 0.0 };
     }
-    let flt_div_x = tab_cursor + 2.0;
-    let flt_x = flt_div_x + 7.0;
-    let flt_w = if compact { 58.0 } else { 84.0 };
+    let flt_div_x = tab_cursor + if compact { 4.0 } else { 5.0 };
+    let flt_x = flt_div_x + if compact { 5.0 } else { 6.0 };
 
     let mut fb = elem_floating(UiBuilder::hash("flt_blade", 0), fx, fy, fw, FILTER_BLADE_H, false, 14, false);
     fb.style.kind = BP_UI_CMD_GLASS;
@@ -1327,60 +1362,63 @@ fn draw_library_overlays(
     b.cur_z = 15;
     b.blocker(fx, fy, fw, FILTER_BLADE_H);
 
-    let mut tx = fx + 10.0;
+    let mut tx = fx + left_pad;
     let active_fill = if pal.is_dark { pal.ink.with_alpha(0.14) } else { BpUiColor::srgb(255, 255, 255, 0.72) };
     let inactive_ink = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
-    let font_sz = if compact { 8.5 } else { 9.8 };
+    let font_sz = if compact { 7.8 } else { 9.2 };
+    let font_ls = if compact { 0.15 } else { 0.25 };
+    let dot_sz = if compact { 4.0 } else { 5.0 };
+    let dot_off = if compact { 5.0 } else { 6.0 };
+    let active_text_shift = if compact { 7.0 } else { 9.0 };
 
-    for &(lbl, ft, code, tw) in &tabs {
-        if compact && tx + tw > max_tabs_x {
-            continue;
-        }
+    for (ti, &(lbl, ft, code, tw)) in tabs.iter().enumerate() {
         let active = state.filter == ft;
         if active {
             b.raw_rect(tx, fy + 7.0, tw, 26.0, active_fill, pal.hairline, 1.0);
-            b.raw_rect(tx + 7.0, fy + 17.5, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_rect(tx + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
         }
+        let text_x = tx + if active { active_text_shift } else { 0.0 };
+        let text_w = (tw - if active { active_text_shift } else { 0.0 }).max(14.0);
+        let shown_lbl = truncate_with_ellipsis(lbl, text_w - 2.0, if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED }, font_sz, font_ls);
         b.raw_text(
-            lbl,
-            tx + if active { 10.0 } else { 0.0 },
+            &shown_lbl,
+            text_x,
             fy + 7.0,
-            (tw - if active { 10.0 } else { 0.0 }).max(16.0),
+            text_w,
             26.0,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
             font_sz,
             if active { pal.ink } else { inactive_ink },
-            0.3,
+            font_ls,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         b.hit(HitAction::SetFilter(code), tx, fy, tw, FILTER_BLADE_H);
-        tx += tw + 4.0;
+        tx += tw + if ti + 1 < tabs.len() { tab_gap } else { 0.0 };
     }
 
     b.raw_line(flt_div_x, fy + 10.0, flt_div_x, fy + 30.0, pal.hairline, lw, false, 0.0);
     let flt_active = state.filters_open || state.has_active_popover_filters();
     if flt_active {
         b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, active_fill, if state.filters_open { pal.accent } else { pal.hairline }, 1.0);
-        b.raw_rect(flt_x + 7.0, fy + 17.5, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+        b.raw_rect(flt_x + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
     }
     b.raw_text(
         "FILTERS",
-        flt_x + if flt_active { 10.0 } else { 0.0 },
+        flt_x + if flt_active { active_text_shift } else { 0.0 },
         fy + 7.0,
-        (flt_w - if flt_active { 10.0 } else { 0.0 }).max(16.0),
+        (flt_w - if flt_active { active_text_shift } else { 0.0 }).max(16.0),
         26.0,
         if flt_active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
         font_sz,
         if flt_active { pal.ink } else { inactive_ink },
-        0.3,
+        font_ls,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
     b.hit(HitAction::ToggleFilters, flt_x, fy, flt_w, FILTER_BLADE_H);
 
-    let sr_div = flt_x + flt_w + 6.0;
+    let sr_div = flt_x + flt_w + if compact { 5.0 } else { 6.0 };
     b.raw_line(sr_div, fy + 10.0, sr_div, fy + 30.0, pal.hairline, lw, false, 0.0);
-    let sr_x = sr_div + 7.0;
-    let sr_w = if compact { 28.0 } else { 82.0 };
+    let sr_x = sr_div + if compact { 5.0 } else { 6.0 };
     if state.search_open || !state.query.trim().is_empty() {
         b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, active_fill, if state.search_open { pal.accent } else { pal.hairline }, 1.0);
     }
@@ -1391,23 +1429,23 @@ fn draw_library_overlays(
     if !compact {
         b.raw_text(
             "SEARCH",
-            sr_x + 22.0,
+            sr_x + 21.0,
             fy + 7.0,
-            sr_w - 25.0,
+            sr_w - 24.0,
             26.0,
             if state.search_open { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
             font_sz,
             mag_col,
-            0.3,
+            font_ls,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
     }
     b.hit(HitAction::ToggleSearch, sr_x, fy, sr_w, FILTER_BLADE_H);
 
-    let imp_div = sr_x + sr_w + 6.0;
+    let imp_div = sr_x + sr_w + if compact { 5.0 } else { 6.0 };
     b.raw_line(imp_div, fy + 10.0, imp_div, fy + 30.0, pal.hairline, lw, false, 0.0);
-    let imp_x = imp_div + 7.0;
-    let imp_w = (fx + fw - imp_x - 10.0).max(40.0);
+    let imp_x = imp_div + if compact { 5.0 } else { 6.0 };
+    let imp_w = (fx + fw - imp_x - right_pad).max(28.0);
     b.raw_rect(
         imp_x,
         fy + 7.0,
@@ -1426,37 +1464,84 @@ fn draw_library_overlays(
         BP_FONT_SANS_SEMI,
         font_sz,
         pal.ink,
-        0.3,
+        font_ls,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
     b.hit(HitAction::ToggleImport, imp_x, fy, imp_w, FILTER_BLADE_H);
 
-    // 3b. Subtle Wallhaven Pagination Indicator in Library ONLY (NEVER a global toast, `ADR-0011`).
+    // 3b. Subtle Source Pagination / Attribution Pill in Library ONLY (NEVER a global toast, `ADR-0011`).
     let mut next_overlay_bottom = fy - 10.0;
-    let show_wh_pager = matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
-        && (state.wallhaven_total > 0 || state.wallhaven_loading_more || state.wallhaven_page > 0);
-    if show_wh_pager {
-        let loaded = state.items.iter().filter(|it| it.source == ItemSource::Wallhaven).count() as u32;
-        let pager_txt = if state.wallhaven_total > 0 && state.wallhaven_loading_more {
-            format!("WALLHAVEN · {} / {} · LOADING...", format_thousands(loaded), format_thousands(state.wallhaven_total))
-        } else if state.wallhaven_total > 0 {
-            format!("WALLHAVEN · {} / {}", format_thousands(loaded), format_thousands(state.wallhaven_total))
-        } else if state.wallhaven_loading_more {
-            format!("WALLHAVEN · P{} · LOADING...", state.wallhaven_page.max(1))
-        } else {
-            format!("WALLHAVEN · P{}/{}", state.wallhaven_page.max(1), state.wallhaven_last_page.max(1))
-        };
-        let est = crate::text_fit::estimate_text_width(&pager_txt, BP_FONT_MONO_REG, 8.2, 0.25);
-        let pw = (est + 26.0).clamp(132.0, 260.0);
+    let source_pill: Option<(String, bool)> = match state.filter {
+        FilterTab::Wallhaven | FilterTab::All
+            if state.wallhaven_total > 0
+                || state.wallhaven_loading_more
+                || state.wallhaven_page > 0 =>
+        {
+            let loaded = state.items.iter().filter(|it| it.source == ItemSource::Wallhaven).count() as u32;
+            let txt = if state.wallhaven_total > 0 && state.wallhaven_loading_more {
+                format!("WALLHAVEN · {} / {} · LOADING...", format_thousands(loaded), format_thousands(state.wallhaven_total))
+            } else if state.wallhaven_total > 0 {
+                format!("WALLHAVEN · {} / {}", format_thousands(loaded), format_thousands(state.wallhaven_total))
+            } else if state.wallhaven_loading_more {
+                format!("WALLHAVEN · P{} · LOADING...", state.wallhaven_page.max(1))
+            } else {
+                format!("WALLHAVEN · P{}/{}", state.wallhaven_page.max(1), state.wallhaven_last_page.max(1))
+            };
+            Some((txt, state.wallhaven_loading_more))
+        }
+        FilterTab::Space => {
+            let n = state.items.iter().filter(|it| it.source == ItemSource::Space).count() as u32;
+            let txt = if state.extra_loading_space {
+                format!("ESA/ESO CC-BY · {} · LOADING...", format_thousands(n))
+            } else {
+                format!("ESA/ESO CC-BY · {}", format_thousands(n))
+            };
+            Some((txt, state.extra_loading_space))
+        }
+        FilterTab::PolyHaven => {
+            let n = state.items.iter().filter(|it| it.source == ItemSource::PolyHaven).count() as u32;
+            let txt = if state.extra_loading_poly {
+                format!("POLY HAVEN CC0 · {} · LOADING...", format_thousands(n))
+            } else {
+                format!("POWERED BY POLY HAVEN · {}", format_thousands(n))
+            };
+            Some((txt, state.extra_loading_poly))
+        }
+        FilterTab::Konachan => {
+            let n = state.items.iter().filter(|it| it.source == ItemSource::Konachan).count() as u32;
+            let txt = if state.extra_loading_konachan {
+                format!("KONACHAN SFW · {} · LOADING...", format_thousands(n))
+            } else {
+                format!("KONACHAN SFW · {}", format_thousands(n))
+            };
+            Some((txt, state.extra_loading_konachan))
+        }
+        FilterTab::AlphaCoders => {
+            let n = state.items.iter().filter(|it| it.source == ItemSource::AlphaCoders).count() as u32;
+            let txt = if !state.has_alphacoders_api_key() {
+                "ALPHA CODERS · KEY REQUIRED".to_string()
+            } else if state.extra_loading_alphacoders {
+                format!("ALPHA CODERS · {} · LOADING...", format_thousands(n))
+            } else {
+                format!("ALPHA CODERS · {}", format_thousands(n))
+            };
+            Some((txt, state.extra_loading_alphacoders || !state.has_alphacoders_api_key()))
+        }
+        _ => None,
+    };
+    if let Some((pager_txt, dot_accent)) = source_pill {
+        let est = crate::text_fit::estimate_text_width(&pager_txt, BP_FONT_MONO_REG, 8.0, 0.2);
+        let pw = (est + 24.0).clamp(124.0, 224.0);
         let ph = 24.0;
-        let right_space = vw - (fx + fw) - 36.0;
+        let right_space = vw - (fx + fw) - 26.0;
         if right_space >= pw {
-            let px = vw - 24.0 - pw;
+            let px = vw - 18.0 - pw;
             let py = fy + (FILTER_BLADE_H - ph) * 0.5;
             b.cur_z = 14;
             b.raw_glass(px, py, pw, ph, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.72)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-            b.raw_rect(px + 9.0, py + (ph - 4.0) * 0.5, 4.0, 4.0, if state.wallhaven_loading_more { pal.accent } else { pal.muted }, BpUiColor::clear(), 0.0);
-            b.raw_text(&pager_txt, px + 18.0, py, pw - 22.0, ph, BP_FONT_MONO_REG, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+            b.raw_rect(px + 9.0, py + (ph - 4.0) * 0.5, 4.0, 4.0, if dot_accent { pal.accent } else { pal.muted }, BpUiColor::clear(), 0.0);
+            let shown = truncate_with_ellipsis(&pager_txt, pw - 22.0, BP_FONT_MONO_REG, 8.0, 0.2);
+            b.raw_text(&shown, px + 17.0, py, pw - 21.0, ph, BP_FONT_MONO_REG, 8.0, pal.ink, 0.2, BP_UI_FLAG_TEXT_VCENTER);
             b.blocker(px, py, pw, ph);
         }
     }
@@ -1475,11 +1560,7 @@ fn draw_library_overlays(
     let bar_h = 38.0;
     let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
     let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
-    let pop_h = if avail_pop_h >= FILTER_POPOVER_H {
-        FILTER_POPOVER_H
-    } else {
-        262.0f32.min(avail_pop_h)
-    };
+    let pop_h = avail_pop_h.min(FILTER_POPOVER_H);
     let show_popover = state.filters_open && pop_h >= 210.0;
 
     if show_popover {
@@ -1628,23 +1709,25 @@ fn draw_filters_popover(
     b.cur_z = 17;
     b.blocker(x, y, w, h);
 
-    let compact_pop = h < 300.0;
-    let row_h = if compact_pop { 19.0 } else { 21.0 };
-    let row_step = if compact_pop { 22.0 } else { 26.0 };
+    let compact_pop = h < 332.0;
+    let tight_pop = h < 276.0;
+    let row_h = if tight_pop { 16.5 } else if compact_pop { 18.0 } else { 20.0 };
+    let row_step = if tight_pop { 18.5 } else if compact_pop { 20.5 } else { 23.5 };
+    let div_pad = if tight_pop { 4.0 } else if compact_pop { 5.0 } else { 6.0 };
     let ix = x + 16.0;
     let iw = w - 32.0;
-    let mut cy = y + 10.0;
+    let mut cy = y + if tight_pop { 8.0 } else { 10.0 };
 
-    b.raw_text("FILTERS / WALLHAVEN & CATALOG", ix, cy, iw * 0.72, 18.0, BP_FONT_SANS_BOLD, 10.2, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
+    b.raw_text("FILTERS / SOURCES & CATALOG", ix, cy, iw * 0.72, 16.0, BP_FONT_SANS_BOLD, 10.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
     let can_reset = state.has_any_filter();
     let rst_w = 56.0;
     let rst_x = ix + iw - rst_w;
-    b.raw_rect(rst_x, cy, rst_w, 18.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, 1.0);
-    b.raw_text("RESET", rst_x, cy, rst_w, 18.0, BP_FONT_MONO_SEMI, 8.4, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-    b.hit(HitAction::ResetFilters, rst_x, cy, rst_w, 18.0);
-    cy += 22.0;
+    b.raw_rect(rst_x, cy, rst_w, 16.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, 1.0);
+    b.raw_text("RESET", rst_x, cy, rst_w, 16.0, BP_FONT_MONO_SEMI, 8.2, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    b.hit(HitAction::ResetFilters, rst_x, cy, rst_w, 16.0);
+    cy += if tight_pop { 19.0 } else { 21.0 };
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
-    cy += if compact_pop { 6.0 } else { 8.0 };
+    cy += div_pad;
 
     draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", true, &[
         ("ANY", state.res_filter == ResolutionFilter::Any, false, HitAction::SetResolutionFilter(0)),
@@ -1671,7 +1754,7 @@ fn draw_filters_popover(
     cy += row_step;
 
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
-    cy += if compact_pop { 6.0 } else { 8.0 };
+    cy += div_pad;
 
     draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "WH CAT:", true, &[
         ("ALL", state.wallhaven_category == WallhavenCategory::All, false, HitAction::SetWallhavenCategory(0)),
@@ -1744,8 +1827,9 @@ fn draw_filters_popover(
     }
     cy += row_step;
 
-    // Color swatches row (when room allows)
-    if cy + row_h + 36.0 <= y + h {
+    // Color swatches row (when room allows — reserve space for Extra Sources & API keys on tight heights)
+    let reserve_after_color = if tight_pop { row_step * 3.0 + div_pad + 4.0 } else { row_step * 2.0 + 16.0 };
+    if cy + row_h + reserve_after_color <= y + h {
         b.raw_text("COLOR:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let any_w = 34.0;
         let any_active = state.color_filter.is_none();
@@ -1776,67 +1860,133 @@ fn draw_filters_popover(
         cy += row_step;
     }
 
-    // Personal Wallhaven API Key input row
-    if cy + row_h + 12.0 <= y + h {
-        b.raw_text("API KEY:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
-        let clr_w = if has_key { 38.0 } else { 0.0 };
-        let key_w = (sw - if has_key { clr_w + 5.0 } else { 0.0 }).max(80.0);
-        let key_border = if state.wh_api_key_editing { pal.accent } else { pal.hairline };
-        let key_fill = if state.wh_api_key_editing {
+    // Extra Sources & BYOK Keys section divider
+    if cy + div_pad + row_h <= y + h - 4.0 {
+        b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
+        cy += div_pad;
+    }
+
+    // One-click Konachan SFW (>= 1920px) opt-in toggle chip
+    if cy + row_h <= y + h - 4.0 {
+        b.raw_text("ANIME:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+        let k_on = state.konachan_enabled;
+        let chip_fill = if k_on { pal.accent } else { pal.ink.with_alpha(0.06) };
+        let chip_border = if k_on { pal.accent } else { pal.hairline };
+        let chip_ink = if k_on { pal.accent_ink } else { pal.ink };
+        b.raw_rect(sx, cy, sw, row_h, chip_fill, chip_border, 1.0);
+        let k_raw = if k_on {
+            "KONACHAN SFW (>=1920P) · ON"
+        } else {
+            "KONACHAN SFW (>=1920P) · OFF"
+        };
+        let k_txt = truncate_with_ellipsis(k_raw, sw - 12.0, BP_FONT_MONO_SEMI, 8.0, 0.2);
+        b.raw_text(&k_txt, sx + 6.0, cy, sw - 12.0, row_h, if k_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, chip_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::ToggleKonachanEnabled, sx, cy, sw, row_h);
+        cy += row_step;
+    }
+
+    // Helper closure for masked API-key rows (Wallhaven & Alpha Coders share identical UX)
+    let draw_key_row = |b: &mut UiBuilder,
+                        cy_row: f32,
+                        label: &str,
+                        has_k: bool,
+                        editing: bool,
+                        masked: String,
+                        edit_act: HitAction,
+                        clear_act: HitAction| {
+        b.raw_text(label, ix, cy_row, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+        let clr_w = if has_k { 38.0 } else { 0.0 };
+        let key_w = (sw - if has_k { clr_w + 5.0 } else { 0.0 }).max(80.0);
+        let key_border = if editing { pal.accent } else { pal.hairline };
+        let key_fill = if editing {
             pal.ink.with_alpha(0.10)
         } else {
             BpUiColor::clear()
         };
-        b.raw_rect(sx, cy, key_w, row_h, key_fill, key_border, 1.0);
-        let masked = state.wallhaven_api_key_masked();
+        b.raw_rect(sx, cy_row, key_w, row_h, key_fill, key_border, 1.0);
         let has_display_key = !masked.is_empty();
         let display_txt = if has_display_key {
             masked
-        } else if state.wh_api_key_editing {
+        } else if editing {
             "TYPE OR PASTE KEY... (ESC)".to_string()
         } else {
             "PERSONAL KEY (OPTIONAL)".to_string()
         };
-        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.2, 0.35);
+        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.0, 0.3);
         b.raw_text(
             &key_txt,
             sx + 7.0,
-            cy,
+            cy_row,
             key_w - 14.0,
             row_h,
             BP_FONT_MONO_REG,
-            8.2,
+            8.0,
             if has_display_key { pal.ink } else { pal.muted },
-            0.35,
+            0.3,
             BP_UI_FLAG_TEXT_VCENTER,
         );
-        if state.wh_api_key_editing {
+        if editing {
             let caret_x = sx + 7.0 + if has_display_key {
-                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.2, 0.35).min(key_w - 16.0) + 1.5
+                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.0, 0.3).min(key_w - 16.0) + 1.5
             } else {
                 0.0
             };
-            b.raw_rect(caret_x, cy + 4.0, lw.max(1.0), row_h - 8.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_rect(caret_x, cy_row + 3.5, lw.max(1.0), (row_h - 7.0).max(8.0), pal.accent, BpUiColor::clear(), 0.0);
         }
-        b.hit(HitAction::ToggleWallhavenKeyEdit, sx, cy, key_w, row_h);
-        if has_key {
+        b.hit(edit_act, sx, cy_row, key_w, row_h);
+        if has_k {
             let clx = sx + key_w + 5.0;
-            b.raw_rect(clx, cy, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
-            b.raw_text("CLR", clx, cy, clr_w, row_h, BP_FONT_MONO_SEMI, 8.0, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(HitAction::ClearWallhavenKey, clx, cy, clr_w, row_h);
+            b.raw_rect(clx, cy_row, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
+            b.raw_text("CLR", clx, cy_row, clr_w, row_h, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(clear_act, clx, cy_row, clr_w, row_h);
         }
+    };
+
+    // Personal Wallhaven API Key input row
+    let has_ac_key = state.has_alphacoders_api_key();
+    let prioritize_ac = state.ac_api_key_editing && cy + row_step * 2.0 > y + h - 4.0;
+    if !prioritize_ac && cy + row_h <= y + h - 4.0 {
+        draw_key_row(
+            b,
+            cy,
+            "WH KEY:",
+            has_key,
+            state.wh_api_key_editing,
+            state.wallhaven_api_key_masked(),
+            HitAction::ToggleWallhavenKeyEdit,
+            HitAction::ClearWallhavenKey,
+        );
+        cy += row_step;
+    }
+
+    // Personal Alpha Coders API Key input row
+    if cy + row_h <= y + h - 4.0 {
+        draw_key_row(
+            b,
+            cy,
+            "AC KEY:",
+            has_ac_key,
+            state.ac_api_key_editing,
+            state.alphacoders_api_key_masked(),
+            HitAction::ToggleAlphaCodersKeyEdit,
+            HitAction::ClearAlphaCodersKey,
+        );
         cy += row_step;
     }
 
     if cy + 10.0 <= y + h {
         let note_col = if pal.is_dark { pal.ink.with_alpha(0.68) } else { pal.muted };
-        let note_raw = if has_key {
-            "PERSONAL WALLHAVEN KEY ACTIVE · NSFW & FULL QUOTA UNLOCKED"
+        let note_raw = if has_key && has_ac_key {
+            "WALLHAVEN + ALPHA CODERS KEYS ACTIVE · ALL EXTRA SOURCES READY"
+        } else if has_ac_key {
+            "ALPHA CODERS KEY ACTIVE · ADD WH KEY TO UNLOCK WALLHAVEN NSFW"
+        } else if has_key {
+            "WALLHAVEN KEY ACTIVE · ADD AC KEY TO BROWSE ALPHA CODERS TAB"
         } else {
-            "LIVE WALLHAVEN TOPLIST + 95 SHADERS · ADD API KEY TO UNLOCK NSFW"
+            "SPACE & POLY BUILT-IN · ADD WH/AC KEYS FOR NSFW & ALPHA TAB"
         };
-        let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.8, 0.22);
-        b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.8, note_col, 0.22, BP_UI_FLAG_TEXT_VCENTER);
+        let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.6, 0.2);
+        b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.6, note_col, 0.2, BP_UI_FLAG_TEXT_VCENTER);
     }
 }
 
@@ -1936,16 +2086,54 @@ fn draw_library_empty_state(
     b.cur_z = 11;
     b.blocker(cx, cy, cw, ch);
 
+    let loading_extra = match state.filter {
+        FilterTab::Space => state.extra_loading_space,
+        FilterTab::PolyHaven => state.extra_loading_poly,
+        FilterTab::Konachan => state.extra_loading_konachan,
+        FilterTab::AlphaCoders => state.extra_loading_alphacoders,
+        _ => false,
+    };
+    let need_ac_key = state.filter == FilterTab::AlphaCoders && !state.has_alphacoders_api_key();
+    let need_konachan = state.filter == FilterTab::Konachan && !state.konachan_enabled;
+
     b.raw_rect(cx + 18.0, cy + 20.0, 6.0, 6.0, pal.accent, BpUiColor::clear(), 0.0);
-    let title = if state.wallhaven_searching { "SEARCHING WALLHAVEN..." } else { "NO EXACT MATCHES" };
+    let title = if state.wallhaven_searching && state.filter == FilterTab::Wallhaven {
+        "SEARCHING WALLHAVEN..."
+    } else if loading_extra {
+        match state.filter {
+            FilterTab::Space => "LOADING ESA / ESO SPACE...",
+            FilterTab::PolyHaven => "LOADING POLY HAVEN...",
+            FilterTab::Konachan => "LOADING KONACHAN SFW...",
+            FilterTab::AlphaCoders => "LOADING ALPHA CODERS...",
+            _ => "LOADING...",
+        }
+    } else if need_ac_key {
+        "ALPHA CODERS KEY REQUIRED"
+    } else if state.wallhaven_searching {
+        "SEARCHING WALLHAVEN..."
+    } else {
+        "NO EXACT MATCHES"
+    };
     b.raw_text(title, cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.5, pal.ink, 0.45, 0);
 
-    let reason_raw = if state.wallhaven_searching {
+    let reason_raw = if state.wallhaven_searching && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All) {
         if state.query.trim().is_empty() {
             "LOADING WALLHAVEN TOPLIST...".to_string()
         } else {
             format!("FETCHING WALLHAVEN FOR \"{}\"", state.query.trim().to_uppercase())
         }
+    } else if loading_extra {
+        match state.filter {
+            FilterTab::Space => "FETCHING ESA WEBB, HUBBLE & ESO IMAGERY...".to_string(),
+            FilterTab::PolyHaven => "FETCHING POLY HAVEN CC0 6K-8K BACKPLATES...".to_string(),
+            FilterTab::Konachan => "FETCHING KONACHAN SFW (>=1920P) WALLPAPERS...".to_string(),
+            FilterTab::AlphaCoders => "FETCHING ALPHA CODERS WALLPAPERS...".to_string(),
+            _ => "LOADING...".to_string(),
+        }
+    } else if need_ac_key {
+        "ADD YOUR ALPHA CODERS API KEY IN FILTERS (AC KEY)".to_string()
+    } else if need_konachan {
+        "KONACHAN SFW ANIME FEED IS DISABLED (OPT-IN)".to_string()
     } else if !state.query.trim().is_empty() {
         format!("NO VERIFIED ITEMS MATCH \"{}\"", state.query.trim().to_uppercase())
     } else if state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled {
@@ -1959,12 +2147,21 @@ fn draw_library_empty_state(
 
     let btn_y = cy + 84.0;
     let btn_h = 28.0;
-    if !state.wallhaven_enabled {
+    let cta: Option<(&str, HitAction)> = if need_ac_key {
+        Some(("ADD ALPHA KEY", HitAction::FocusAlphaCodersKey))
+    } else if need_konachan {
+        Some(("ENABLE KONACHAN", HitAction::ToggleKonachanEnabled))
+    } else if !state.wallhaven_enabled {
+        Some(("ENABLE WALLHAVEN", HitAction::EnableWallhaven))
+    } else {
+        None
+    };
+    if let Some((cta_lbl, cta_act)) = cta {
         let bw = 176.0f32.min((cw - 48.0) * 0.56);
         let bx = cx + 18.0;
         b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
-        b.raw_text("ENABLE WALLHAVEN", bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-        b.hit(HitAction::EnableWallhaven, bx, btn_y, bw, btn_h);
+        b.raw_text(cta_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(cta_act, bx, btn_y, bw, btn_h);
 
         let rx = bx + bw + 10.0;
         let rw = (cx + cw - 18.0 - rx).max(88.0);

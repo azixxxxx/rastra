@@ -50,7 +50,9 @@ use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
-use extra_sources_worker::{ExtraSourceUpdate, ExtraSourcesWorker, extra_source_tags};
+use extra_sources_worker::{
+    ExtraSourceUpdate, ExtraSourcesWorker, extra_source_tags, source_slot as extra_source_backoff_slot,
+};
 use master_resolver::{MasterResolver, MasterSource, core_depth_status_to_ui};
 use studio_preview::{
     ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
@@ -648,8 +650,12 @@ fn build_gui_state_and_sources(
     state.fps_limit = clamp_fps(cfg.fps_limit) as u32;
     state.pause_fullscreen = cfg.pause_on_fullscreen;
     state.pause_battery = cfg.pause_on_battery;
+    state.konachan_enabled = cfg.konachan_enabled || env_konachan_opt_in();
     if let Some(key) = resolve_wallhaven_api_key(cfg, env) {
         state.wh_api_key_input = key;
+    }
+    if let Some(key) = resolve_alphacoders_api_key(cfg, env) {
+        state.ac_api_key_input = key;
     }
 
     // Populate real detected monitors from ABI v3 host; never replace "all" with demo "d1".
@@ -1076,6 +1082,11 @@ enum WallhavenKeyOrigin {
     UserEdited,
 }
 
+fn env_konachan_opt_in() -> bool {
+    std::env::var("RASTRA_KONACHAN_OPT_IN")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn resolve_wallhaven_api_key_with_origin(
     cfg: &WallpaperConfig,
     env: &AppEnv,
@@ -1093,6 +1104,42 @@ fn resolve_wallhaven_api_key_with_origin(
         return (Some(k), WallhavenKeyOrigin::KeyFile);
     }
     (None, WallhavenKeyOrigin::None)
+}
+
+fn resolve_alphacoders_api_key_with_origin(
+    cfg: &WallpaperConfig,
+    env: &AppEnv,
+) -> (Option<String>, WallhavenKeyOrigin) {
+    if let Ok(raw) = std::env::var("RASTRA_ALPHACODERS_API_KEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (Some(trimmed.to_string()), WallhavenKeyOrigin::Env);
+        }
+    }
+    if let Some(k) = cfg.alphacoders_api_key.as_opt_str() {
+        return (Some(k.to_string()), WallhavenKeyOrigin::Config);
+    }
+    if let Some(k) = resolve_alphacoders_api_key(cfg, env) {
+        return (Some(k), WallhavenKeyOrigin::KeyFile);
+    }
+    (None, WallhavenKeyOrigin::None)
+}
+
+fn build_extra_source_config(state: &GuiState) -> ExtraSourceConfig {
+    ExtraSourceConfig {
+        alphacoders_api_key: state
+            .has_alphacoders_api_key()
+            .then(|| state.ac_api_key_input.trim().to_string()),
+        konachan_opt_in: state.konachan_enabled,
+        ..ExtraSourceConfig::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuiSecretOrigins {
+    wallhaven: WallhavenKeyOrigin,
+    alphacoders: WallhavenKeyOrigin,
+    konachan_persist: bool,
 }
 
 fn sanitize_live_ui_scale(scale: f32) -> f32 {
@@ -1424,13 +1471,13 @@ impl DebouncedConfigSaver {
         state: &GuiState,
         base_fx: &PersistedFxConfig,
         fx_touched: bool,
-        wh_key_origin: WallhavenKeyOrigin,
+        origins: GuiSecretOrigins,
         env: &AppEnv,
     ) -> bool {
         if !self.should_flush(now) {
             return false;
         }
-        self.flush_now(state, base_fx, fx_touched, None, wh_key_origin, env);
+        self.flush_now(state, base_fx, fx_touched, None, origins, env);
         true
     }
 
@@ -1439,13 +1486,13 @@ impl DebouncedConfigSaver {
         state: &GuiState,
         base_fx: &PersistedFxConfig,
         fx_touched: bool,
-        wh_key_origin: WallhavenKeyOrigin,
+        origins: GuiSecretOrigins,
         env: &AppEnv,
     ) -> bool {
         if !self.is_dirty() {
             return false;
         }
-        self.flush_now(state, base_fx, fx_touched, None, wh_key_origin, env);
+        self.flush_now(state, base_fx, fx_touched, None, origins, env);
         true
     }
 
@@ -1455,11 +1502,11 @@ impl DebouncedConfigSaver {
         base_fx: &PersistedFxConfig,
         fx_touched: bool,
         target: Option<&str>,
-        wh_key_origin: WallhavenKeyOrigin,
+        origins: GuiSecretOrigins,
         env: &AppEnv,
     ) {
         self.dirty_since = None;
-        persist_gui_config(state, base_fx, fx_touched, target, wh_key_origin, env);
+        persist_gui_config(state, base_fx, fx_touched, target, origins, env);
     }
 }
 
@@ -1488,7 +1535,7 @@ fn persist_gui_config(
     base_fx: &PersistedFxConfig,
     fx_touched: bool,
     target: Option<&str>,
-    wh_key_origin: WallhavenKeyOrigin,
+    origins: GuiSecretOrigins,
     env: &AppEnv,
 ) {
     let cfg_path = env.config_path();
@@ -1512,12 +1559,21 @@ fn persist_gui_config(
     cfg.pause_on_battery = state.pause_battery;
     cfg.theme_id = state.theme_id.as_id().to_string();
     cfg.theme_auto_adapt = state.auto_adapt;
-    // Never copy env-var or `wallhaven.key` secrets into `config.json` on unrelated saves (`D03-P1-05`).
+    if origins.konachan_persist {
+        cfg.konachan_enabled = state.konachan_enabled;
+    }
+    // Never copy env-var or `*.key` secrets into `config.json` on unrelated saves (`D03-P1-05`).
     if matches!(
-        wh_key_origin,
+        origins.wallhaven,
         WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
     ) {
         cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
+    }
+    if matches!(
+        origins.alphacoders,
+        WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
+    ) {
+        cfg.alphacoders_api_key = RedactedSecret(state.ac_api_key_input.trim().to_string());
     }
     let fx_v2 = build_studio_fx_v2(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_v2);
@@ -1738,6 +1794,9 @@ fn clear_extra_source_items(
         })
         .map(|it| it.id)
         .collect();
+    if source_filter.is_none() {
+        state.extra_results_query = None;
+    }
     if old_ids.is_empty() {
         return 0;
     }
@@ -1818,11 +1877,13 @@ fn merge_extra_source_items(
         .filter_map(|s| s.extra_source_item.as_ref().map(|(id, _)| id.clone()))
         .collect();
     let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
-    let item_source = if update.source.is_builtin_mit_safe() {
-        ItemSource::Curated
-    } else {
-        ItemSource::Wallhaven
+    let item_source = match update.source {
+        ExtraSourceKind::PolyHaven => ItemSource::PolyHaven,
+        ExtraSourceKind::SpaceFeeds => ItemSource::Space,
+        ExtraSourceKind::Konachan => ItemSource::Konachan,
+        ExtraSourceKind::AlphaCoders => ItemSource::AlphaCoders,
     };
+    state.extra_results_query = Some(update.query_text.clone());
     let category = match update.source {
         ExtraSourceKind::Konachan => Some("anime".to_string()),
         _ => Some("general".to_string()),
@@ -2033,6 +2094,80 @@ fn maybe_trigger_wallhaven_infinite_scroll(
         let spec = build_wallhaven_search_spec(state);
         state.wallhaven_loading_more = true;
         wh_worker.schedule_page(spec, next_page, true, wh_seed.clone());
+    }
+}
+
+/// Schedule next page for Space / PolyHaven / Konachan / AlphaCoders when near bottom of scroll.
+fn maybe_trigger_extra_infinite_scroll(
+    state: &mut GuiState,
+    extra_worker: &mut ExtraSourcesWorker,
+    now: Instant,
+    backoff_until: &[Instant; 4],
+) {
+    if state.view != GuiView::Library {
+        return;
+    }
+    let remaining_px = state.masonry.max_scroll_y() - state.scroll_y;
+    if remaining_px > 1.5 * state.viewport_h.max(420.0) {
+        return;
+    }
+    let (source, next_page) = match state.filter {
+        FilterTab::PolyHaven
+            if state.polyhaven_page > 0
+                && state.polyhaven_has_more
+                && !state.extra_loading_poly =>
+        {
+            (
+                ExtraSourceKind::PolyHaven,
+                state.polyhaven_page.saturating_add(1),
+            )
+        }
+        FilterTab::Space
+            if state.space_page > 0 && state.space_has_more && !state.extra_loading_space =>
+        {
+            (
+                ExtraSourceKind::SpaceFeeds,
+                state.space_page.saturating_add(1),
+            )
+        }
+        FilterTab::Konachan
+            if state.konachan_enabled
+                && state.konachan_page > 0
+                && state.konachan_has_more
+                && !state.extra_loading_konachan =>
+        {
+            (
+                ExtraSourceKind::Konachan,
+                state.konachan_page.saturating_add(1),
+            )
+        }
+        FilterTab::AlphaCoders
+            if state.has_alphacoders_api_key()
+                && state.alphacoders_page > 0
+                && state.alphacoders_has_more
+                && !state.extra_loading_alphacoders =>
+        {
+            (
+                ExtraSourceKind::AlphaCoders,
+                state.alphacoders_page.saturating_add(1),
+            )
+        }
+        _ => return,
+    };
+    if now < backoff_until[extra_source_backoff_slot(source)] {
+        return;
+    }
+    let q = state.query.trim().to_string();
+    if extra_worker
+        .schedule_source_immediate(source, &q, next_page)
+        .is_some()
+    {
+        match source {
+            ExtraSourceKind::PolyHaven => state.extra_loading_poly = true,
+            ExtraSourceKind::SpaceFeeds => state.extra_loading_space = true,
+            ExtraSourceKind::Konachan => state.extra_loading_konachan = true,
+            ExtraSourceKind::AlphaCoders => state.extra_loading_alphacoders = true,
+        }
     }
 }
 
@@ -2450,22 +2585,23 @@ pub fn run_gui(
     let daemon_ipc = DaemonIpcWorker::spawn(ga.socket_path.clone());
     daemon_ipc.request_telemetry();
 
-    let (initial_wh_key, mut wh_key_origin) = resolve_wallhaven_api_key_with_origin(&cfg, env);
+    let (initial_wh_key, wh_key_origin) = resolve_wallhaven_api_key_with_origin(&cfg, env);
+    let (_initial_ac_key, ac_key_origin) = resolve_alphacoders_api_key_with_origin(&cfg, env);
+    let mut secret_origins = GuiSecretOrigins {
+        wallhaven: wh_key_origin,
+        alphacoders: ac_key_origin,
+        konachan_persist: cfg.konachan_enabled,
+    };
     let apply_worker = ApplyWorker::spawn();
     let mut master_resolver = MasterResolver::spawn();
     let mut wh_worker = WallhavenWorker::spawn(initial_wh_key);
-    let konachan_opt_in = std::env::var("RASTRA_KONACHAN_OPT_IN")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut extra_worker = ExtraSourcesWorker::spawn(ExtraSourceConfig {
-        alphacoders_api_key: resolve_alphacoders_api_key(&cfg, env),
-        konachan_opt_in,
-        ..ExtraSourceConfig::default()
-    });
+    let mut extra_worker = ExtraSourcesWorker::spawn(build_extra_source_config(&state));
     let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
     let mut wh_loaded_sig: Option<WallhavenQuerySig> = None;
     let mut wh_seed: Option<String> = None;
     let mut wh_silent_startup = false;
     let mut wh_rate_limit_until = Instant::now();
+    let mut extra_backoff_until = [Instant::now(); 4];
     let mut last_extra_query = state.query.trim().to_string();
     let mut active_pinned_catalog_id: Option<String> = None;
 
@@ -2478,6 +2614,10 @@ pub fn run_gui(
         wh_loaded_sig = Some(wallhaven_query_signature(&state));
         state.wallhaven_searching = true;
     }
+    state.extra_loading_poly = true;
+    state.extra_loading_space = true;
+    state.extra_loading_konachan = state.konachan_enabled;
+    state.extra_loading_alphacoders = state.has_alphacoders_api_key();
     extra_worker.schedule_all_enabled(&last_extra_query, 1);
 
     let mut detents = DetentTracker::default();
@@ -2541,6 +2681,12 @@ pub fn run_gui(
                             now,
                             wh_rate_limit_until,
                         );
+                        maybe_trigger_extra_infinite_scroll(
+                            &mut state,
+                            &mut extra_worker,
+                            now,
+                            &extra_backoff_until,
+                        );
                     }
                 }
                 BP_EV_DROP_ENTER => state.set_drag_over(true),
@@ -2589,6 +2735,12 @@ pub fn run_gui(
                         now,
                         wh_rate_limit_until,
                     );
+                    maybe_trigger_extra_infinite_scroll(
+                        &mut state,
+                        &mut extra_worker,
+                        now,
+                        &extra_backoff_until,
+                    );
                 }
                 BP_EV_KEY_DOWN => match ev.key_code {
                     BP_KEY_ESCAPE => {
@@ -2615,6 +2767,8 @@ pub fn run_gui(
                     BP_KEY_BACKSP if state.view == GuiView::Library => {
                         if state.wh_api_key_editing {
                             state.pop_wh_api_key_char();
+                        } else if state.ac_api_key_editing {
+                            state.pop_ac_api_key_char();
                         } else if state.search_open {
                             state.pop_query_char();
                         } else if state.import_open {
@@ -2630,7 +2784,7 @@ pub fn run_gui(
                         if state.view == GuiView::Library && state.wh_api_key_editing {
                             let changed = state.commit_wh_api_key();
                             if changed {
-                                wh_key_origin = WallhavenKeyOrigin::UserEdited;
+                                secret_origins.wallhaven = WallhavenKeyOrigin::UserEdited;
                                 let next_key = state
                                     .has_wallhaven_api_key()
                                     .then(|| state.wh_api_key_input.trim().to_string());
@@ -2640,7 +2794,7 @@ pub fn run_gui(
                                     &cfg.fx,
                                     fx_touched,
                                     None,
-                                    wh_key_origin,
+                                    secret_origins,
                                     env,
                                 );
                                 state.set_status(if next_key.is_some() {
@@ -2648,6 +2802,42 @@ pub fn run_gui(
                                 } else {
                                     "WALLHAVEN API KEY CLEARED".to_string()
                                 });
+                            }
+                        } else if state.view == GuiView::Library && state.ac_api_key_editing {
+                            let changed = state.commit_ac_api_key();
+                            if changed {
+                                secret_origins.alphacoders = WallhavenKeyOrigin::UserEdited;
+                                extra_worker.update_config(build_extra_source_config(&state));
+                                clear_extra_source_items(
+                                    &mut state,
+                                    &mut sources_by_id,
+                                    &mut item_idx_by_id,
+                                    Some(ExtraSourceKind::AlphaCoders),
+                                );
+                                state.alphacoders_page = 0;
+                                state.alphacoders_has_more = false;
+                                config_saver.flush_now(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.has_alphacoders_api_key() {
+                                    let q_now = state.query.trim().to_string();
+                                    state.extra_loading_alphacoders = extra_worker
+                                        .schedule_source_immediate(
+                                            ExtraSourceKind::AlphaCoders,
+                                            &q_now,
+                                            1,
+                                        )
+                                        .is_some();
+                                    state.set_status("ALPHA CODERS API KEY SAVED".to_string());
+                                } else {
+                                    state.extra_loading_alphacoders = false;
+                                    state.set_status("ALPHA CODERS API KEY CLEARED".to_string());
+                                }
                             }
                         } else if state.view == GuiView::Library && state.search_open {
                             // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
@@ -2687,7 +2877,19 @@ pub fn run_gui(
                                     &mut item_idx_by_id,
                                     None,
                                 );
+                                state.space_page = 0;
+                                state.space_has_more = false;
+                                state.polyhaven_page = 0;
+                                state.polyhaven_has_more = false;
+                                state.konachan_page = 0;
+                                state.konachan_has_more = false;
+                                state.alphacoders_page = 0;
+                                state.alphacoders_has_more = false;
                             }
+                            state.extra_loading_poly = true;
+                            state.extra_loading_space = true;
+                            state.extra_loading_konachan = state.konachan_enabled;
+                            state.extra_loading_alphacoders = state.has_alphacoders_api_key();
                             extra_worker.schedule_all_enabled_immediate(&q_trim, 1);
                         } else if state.view == GuiView::Library && state.import_open {
                             // D03-P1-16: Enter on open Import bar never falls through to APPLY.
@@ -2732,6 +2934,8 @@ pub fn run_gui(
                         if state.view == GuiView::Library {
                             if state.wh_api_key_editing {
                                 state.push_wh_api_key_char(ch);
+                            } else if state.ac_api_key_editing {
+                                state.push_ac_api_key_char(ch);
                             } else if state.search_open {
                                 state.push_query_char(ch);
                             } else if state.import_open {
@@ -2892,7 +3096,8 @@ pub fn run_gui(
                                         ExtendedHitAction::ToggleWallhavenKeyEdit => {
                                             if state.wh_api_key_editing {
                                                 if state.commit_wh_api_key() {
-                                                    wh_key_origin = WallhavenKeyOrigin::UserEdited;
+                                                    secret_origins.wallhaven =
+                                                        WallhavenKeyOrigin::UserEdited;
                                                     let next_key = state
                                                         .has_wallhaven_api_key()
                                                         .then(|| state.wh_api_key_input.trim().to_string());
@@ -2902,7 +3107,7 @@ pub fn run_gui(
                                                         &cfg.fx,
                                                         fx_touched,
                                                         None,
-                                                        wh_key_origin,
+                                                        secret_origins,
                                                         env,
                                                     );
                                                     state.set_status(if next_key.is_some() {
@@ -2917,17 +3122,126 @@ pub fn run_gui(
                                         }
                                         ExtendedHitAction::ClearWallhavenKey => {
                                             state.clear_wallhaven_key();
-                                            wh_key_origin = WallhavenKeyOrigin::UserEdited;
+                                            secret_origins.wallhaven =
+                                                WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
                                             config_saver.flush_now(
                                                 &state,
                                                 &cfg.fx,
                                                 fx_touched,
                                                 None,
-                                                wh_key_origin,
+                                                secret_origins,
                                                 env,
                                             );
                                             state.set_status("WALLHAVEN API KEY CLEARED".to_string());
+                                        }
+                                        ExtendedHitAction::ToggleKonachanEnabled => {
+                                            state.toggle_konachan_enabled();
+                                            secret_origins.konachan_persist = true;
+                                            extra_worker
+                                                .update_config(build_extra_source_config(&state));
+                                            config_saver.mark_dirty(now);
+                                            if state.konachan_enabled {
+                                                let q_now = state.query.trim().to_string();
+                                                state.extra_loading_konachan = extra_worker
+                                                    .schedule_source_immediate(
+                                                        ExtraSourceKind::Konachan,
+                                                        &q_now,
+                                                        1,
+                                                    )
+                                                    .is_some();
+                                                state.set_status("KONACHAN SFW ENABLED".to_string());
+                                            } else {
+                                                clear_extra_source_items(
+                                                    &mut state,
+                                                    &mut sources_by_id,
+                                                    &mut item_idx_by_id,
+                                                    Some(ExtraSourceKind::Konachan),
+                                                );
+                                                state.konachan_page = 0;
+                                                state.konachan_has_more = false;
+                                                state.extra_loading_konachan = false;
+                                                state.set_status("KONACHAN SFW DISABLED".to_string());
+                                            }
+                                        }
+                                        ExtendedHitAction::ToggleAlphaCodersKeyEdit => {
+                                            if state.ac_api_key_editing {
+                                                if state.commit_ac_api_key() {
+                                                    secret_origins.alphacoders =
+                                                        WallhavenKeyOrigin::UserEdited;
+                                                    extra_worker.update_config(
+                                                        build_extra_source_config(&state),
+                                                    );
+                                                    clear_extra_source_items(
+                                                        &mut state,
+                                                        &mut sources_by_id,
+                                                        &mut item_idx_by_id,
+                                                        Some(ExtraSourceKind::AlphaCoders),
+                                                    );
+                                                    state.alphacoders_page = 0;
+                                                    state.alphacoders_has_more = false;
+                                                    config_saver.flush_now(
+                                                        &state,
+                                                        &cfg.fx,
+                                                        fx_touched,
+                                                        None,
+                                                        secret_origins,
+                                                        env,
+                                                    );
+                                                    if state.has_alphacoders_api_key() {
+                                                        let q_now = state.query.trim().to_string();
+                                                        state.extra_loading_alphacoders =
+                                                            extra_worker
+                                                                .schedule_source_immediate(
+                                                                    ExtraSourceKind::AlphaCoders,
+                                                                    &q_now,
+                                                                    1,
+                                                                )
+                                                                .is_some();
+                                                        state.set_status(
+                                                            "ALPHA CODERS API KEY SAVED".to_string(),
+                                                        );
+                                                    } else {
+                                                        state.extra_loading_alphacoders = false;
+                                                        state.set_status(
+                                                            "ALPHA CODERS API KEY CLEARED"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                state.start_ac_api_key_edit();
+                                            }
+                                        }
+                                        ExtendedHitAction::ClearAlphaCodersKey => {
+                                            state.clear_alphacoders_key();
+                                            secret_origins.alphacoders =
+                                                WallhavenKeyOrigin::UserEdited;
+                                            extra_worker
+                                                .update_config(build_extra_source_config(&state));
+                                            clear_extra_source_items(
+                                                &mut state,
+                                                &mut sources_by_id,
+                                                &mut item_idx_by_id,
+                                                Some(ExtraSourceKind::AlphaCoders),
+                                            );
+                                            state.alphacoders_page = 0;
+                                            state.alphacoders_has_more = false;
+                                            state.extra_loading_alphacoders = false;
+                                            config_saver.flush_now(
+                                                &state,
+                                                &cfg.fx,
+                                                fx_touched,
+                                                None,
+                                                secret_origins,
+                                                env,
+                                            );
+                                            state.set_status(
+                                                "ALPHA CODERS API KEY CLEARED".to_string(),
+                                            );
+                                        }
+                                        ExtendedHitAction::FocusAlphaCodersKey => {
+                                            state.focus_alphacoders_key_input();
                                         }
                                         ExtendedHitAction::SetWallhavenSorting(_)
                                         | ExtendedHitAction::SetWallhavenTopRange(_)
@@ -3142,17 +3456,84 @@ pub fn run_gui(
                                 state.fx_state.fx_search_focused = false;
                             }
                             HitAction::SetFilter(fi) => {
-                                state.set_filter(match fi {
-                                    1 => FilterTab::Curated,
-                                    2 => FilterTab::Wallhaven,
-                                    3 => FilterTab::Shaders,
-                                    _ => FilterTab::All,
-                                });
+                                let tab = FilterTab::from_u8(fi).unwrap_or(FilterTab::All);
+                                let was_konachan = state.konachan_enabled;
+                                state.set_filter(tab);
+                                let q_now = state.query.trim().to_string();
+                                match tab {
+                                    FilterTab::Space if !state.extra_loading_space => {
+                                        state.extra_loading_space = extra_worker
+                                            .schedule_source_immediate(
+                                                ExtraSourceKind::SpaceFeeds,
+                                                &q_now,
+                                                1,
+                                            )
+                                            .is_some();
+                                    }
+                                    FilterTab::PolyHaven if !state.extra_loading_poly => {
+                                        state.extra_loading_poly = extra_worker
+                                            .schedule_source_immediate(
+                                                ExtraSourceKind::PolyHaven,
+                                                &q_now,
+                                                1,
+                                            )
+                                            .is_some();
+                                    }
+                                    FilterTab::Konachan => {
+                                        if !was_konachan {
+                                            secret_origins.konachan_persist = true;
+                                            extra_worker.update_config(build_extra_source_config(
+                                                &state,
+                                            ));
+                                            config_saver.mark_dirty(now);
+                                        }
+                                        let has_konachan_items = state
+                                            .items
+                                            .iter()
+                                            .any(|it| it.source == ItemSource::Konachan);
+                                        if (!was_konachan || !has_konachan_items)
+                                            && !state.extra_loading_konachan
+                                        {
+                                            state.extra_loading_konachan = extra_worker
+                                                .schedule_source_immediate(
+                                                    ExtraSourceKind::Konachan,
+                                                    &q_now,
+                                                    1,
+                                                )
+                                                .is_some();
+                                        }
+                                    }
+                                    FilterTab::AlphaCoders => {
+                                        if !state.has_alphacoders_api_key() {
+                                            state.focus_alphacoders_key_input();
+                                            state.set_status(
+                                                "ADD ALPHA CODERS API KEY IN FILTERS TO BROWSE"
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            let has_ac_items = state
+                                                .items
+                                                .iter()
+                                                .any(|it| it.source == ItemSource::AlphaCoders);
+                                            if !has_ac_items && !state.extra_loading_alphacoders {
+                                                state.extra_loading_alphacoders = extra_worker
+                                                    .schedule_source_immediate(
+                                                        ExtraSourceKind::AlphaCoders,
+                                                        &q_now,
+                                                        1,
+                                                    )
+                                                    .is_some();
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                             HitAction::ToggleFilters => {
                                 state.filters_open = !state.filters_open;
                                 if !state.filters_open {
                                     state.cancel_wh_api_key_edit();
+                                    state.cancel_ac_api_key_edit();
                                 }
                             }
                             HitAction::SetResolutionFilter(ri) => {
@@ -3201,6 +3582,7 @@ pub fn run_gui(
                                 if state.search_open {
                                     state.import_open = false;
                                     state.cancel_wh_api_key_edit();
+                                    state.cancel_ac_api_key_edit();
                                 }
                             }
                             HitAction::FocusSearch => {
@@ -3208,14 +3590,17 @@ pub fn run_gui(
                                 state.search_open = true;
                                 state.import_open = false;
                                 state.cancel_wh_api_key_edit();
+                                state.cancel_ac_api_key_edit();
                             }
                             HitAction::FocusImport => {
                                 state.import_open = true;
                                 state.search_open = false;
                                 state.cancel_wh_api_key_edit();
+                                state.cancel_ac_api_key_edit();
                             }
                             HitAction::ToggleImport => {
                                 state.cancel_wh_api_key_edit();
+                                state.cancel_ac_api_key_edit();
                                 if let Ok(picked) = host.open_file_dialog(
                                     Some("Import Wallpaper or Shader"),
                                     Some("png,jpg,jpeg,mp4,mov,webm,mkv,m4v,wgsl,fs,glsl,hex,gpl,pkg"),
@@ -3322,7 +3707,7 @@ pub fn run_gui(
                     &cfg.fx,
                     fx_touched,
                     outcome.applied_target.as_deref(),
-                    wh_key_origin,
+                    secret_origins,
                     env,
                 );
             }
@@ -3460,6 +3845,18 @@ pub fn run_gui(
         if cur_extra_query != last_extra_query {
             last_extra_query = cur_extra_query.clone();
             clear_extra_source_items(&mut state, &mut sources_by_id, &mut item_idx_by_id, None);
+            state.space_page = 0;
+            state.space_has_more = false;
+            state.polyhaven_page = 0;
+            state.polyhaven_has_more = false;
+            state.konachan_page = 0;
+            state.konachan_has_more = false;
+            state.alphacoders_page = 0;
+            state.alphacoders_has_more = false;
+            state.extra_loading_poly = true;
+            state.extra_loading_space = true;
+            state.extra_loading_konachan = state.konachan_enabled;
+            state.extra_loading_alphacoders = state.has_alphacoders_api_key();
             extra_worker.schedule_all_enabled(&cur_extra_query, 1);
         }
 
@@ -3525,12 +3922,52 @@ pub fn run_gui(
 
         // Non-blocking drain of the 4 v2.1 extra sources (Poly Haven, ESA/ESO Space, Konachan, AlphaCoders).
         for extra_update in extra_worker.drain_updates() {
+            let slot = extra_source_backoff_slot(extra_update.source);
+            match extra_update.source {
+                ExtraSourceKind::PolyHaven => state.extra_loading_poly = false,
+                ExtraSourceKind::SpaceFeeds => state.extra_loading_space = false,
+                ExtraSourceKind::Konachan => state.extra_loading_konachan = false,
+                ExtraSourceKind::AlphaCoders => state.extra_loading_alphacoders = false,
+            }
             if let Some(err_msg) = &extra_update.error {
+                extra_backoff_until[slot] = now + Duration::from_secs(10);
                 eprintln!(
                     "rastra: extra source {} offline/unavailable: {err_msg}",
                     extra_update.source.id()
                 );
+                let active_tab_matches = matches!(
+                    (state.filter, extra_update.source),
+                    (FilterTab::Space, ExtraSourceKind::SpaceFeeds)
+                        | (FilterTab::PolyHaven, ExtraSourceKind::PolyHaven)
+                        | (FilterTab::Konachan, ExtraSourceKind::Konachan)
+                        | (FilterTab::AlphaCoders, ExtraSourceKind::AlphaCoders)
+                );
+                if active_tab_matches {
+                    state.set_status(format!(
+                        "{} ERR: {}",
+                        extra_update.source.display_name().to_ascii_uppercase(),
+                        err_msg
+                    ));
+                }
             } else {
+                match extra_update.source {
+                    ExtraSourceKind::PolyHaven => {
+                        state.polyhaven_page = extra_update.page;
+                        state.polyhaven_has_more = extra_update.has_more;
+                    }
+                    ExtraSourceKind::SpaceFeeds => {
+                        state.space_page = extra_update.page;
+                        state.space_has_more = extra_update.has_more;
+                    }
+                    ExtraSourceKind::Konachan => {
+                        state.konachan_page = extra_update.page;
+                        state.konachan_has_more = extra_update.has_more;
+                    }
+                    ExtraSourceKind::AlphaCoders => {
+                        state.alphacoders_page = extra_update.page;
+                        state.alphacoders_has_more = extra_update.has_more;
+                    }
+                }
                 merge_extra_source_items(
                     &mut state,
                     &mut sources_by_id,
@@ -3547,6 +3984,12 @@ pub fn run_gui(
             &wh_seed,
             now,
             wh_rate_limit_until,
+        );
+        maybe_trigger_extra_infinite_scroll(
+            &mut state,
+            &mut extra_worker,
+            now,
+            &extra_backoff_until,
         );
 
         // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
@@ -3746,7 +4189,7 @@ pub fn run_gui(
             last_ipc_poll = now;
             daemon_ipc.request_telemetry();
         }
-        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, wh_key_origin, env);
+        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, secret_origins, env);
 
         if state.view == GuiView::Library {
             let _ = state.motion.tick_hover_asset(state.hovered_asset_id, dt);
@@ -3782,7 +4225,7 @@ pub fn run_gui(
     }
 
     // D03-P1-18: flush any trailing dirty GUI config edits cleanly before exit.
-    config_saver.flush_if_dirty(&state, &cfg.fx, fx_touched, wh_key_origin, env);
+    config_saver.flush_if_dirty(&state, &cfg.fx, fx_touched, secret_origins, env);
     host.preview_release();
     exit_code
 }
@@ -4427,6 +4870,7 @@ mod tests {
         let update = ExtraSourceUpdate {
             generation: 1,
             source: ExtraSourceKind::PolyHaven,
+            query_text: String::new(),
             items: vec![ByokItem {
                 id: "polyhaven:alps_field:01".into(),
                 title: "Alps Field Backplate".into(),
@@ -4449,7 +4893,7 @@ mod tests {
         // Re-merging identical page deduplicates cleanly.
         assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, update), 0);
         let added = s.items.last().unwrap();
-        assert_eq!(added.source, ItemSource::Curated);
+        assert_eq!(added.source, ItemSource::PolyHaven);
         assert!(added.tags.iter().any(|t| t == "Powered by Poly Haven"));
         assert!(sources.get(&added.id).and_then(|src| src.extra_source_item.as_ref()).is_some());
     }
@@ -4525,24 +4969,67 @@ mod tests {
 
         let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
         s.wh_api_key_input = "env-secret-should-not-leak".to_string();
+        s.ac_api_key_input = "ac-env-secret-should-not-leak".to_string();
 
-        // Saving with Env or KeyFile provenance must NOT write the secret into config.json.
-        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::Env, &env);
+        // Saving with Env or KeyFile provenance must NOT write secrets into config.json.
+        persist_gui_config(
+            &s,
+            &initial.fx,
+            false,
+            None,
+            GuiSecretOrigins {
+                wallhaven: WallhavenKeyOrigin::Env,
+                alphacoders: WallhavenKeyOrigin::Env,
+                konachan_persist: false,
+            },
+            &env,
+        );
         let after_env = load_config_checked(&env.config_path()).unwrap();
         assert!(after_env.wallhaven_api_key.as_opt_str().is_none());
+        assert!(after_env.alphacoders_api_key.as_opt_str().is_none());
 
-        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::KeyFile, &env);
+        persist_gui_config(
+            &s,
+            &initial.fx,
+            false,
+            None,
+            GuiSecretOrigins {
+                wallhaven: WallhavenKeyOrigin::KeyFile,
+                alphacoders: WallhavenKeyOrigin::KeyFile,
+                konachan_persist: false,
+            },
+            &env,
+        );
         let after_kf = load_config_checked(&env.config_path()).unwrap();
         assert!(after_kf.wallhaven_api_key.as_opt_str().is_none());
+        assert!(after_kf.alphacoders_api_key.as_opt_str().is_none());
 
         // Saving after explicit user edit persists cleanly.
         s.wh_api_key_input = "user-entered-key-999".to_string();
-        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::UserEdited, &env);
+        s.ac_api_key_input = "ac-user-entered-key-777".to_string();
+        s.konachan_enabled = true;
+        persist_gui_config(
+            &s,
+            &initial.fx,
+            false,
+            None,
+            GuiSecretOrigins {
+                wallhaven: WallhavenKeyOrigin::UserEdited,
+                alphacoders: WallhavenKeyOrigin::UserEdited,
+                konachan_persist: true,
+            },
+            &env,
+        );
         let after_user = load_config_checked(&env.config_path()).unwrap();
         assert_eq!(
             after_user.wallhaven_api_key.as_opt_str(),
             Some("user-entered-key-999")
         );
+        assert_eq!(
+            after_user.alphacoders_api_key.as_opt_str(),
+            Some("ac-user-entered-key-777")
+        );
+        assert!(after_user.konachan_enabled);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4605,12 +5092,17 @@ mod tests {
         s.fps_limit = 30;
         saver.mark_dirty(t0);
         assert!(saver.is_dirty());
+        let no_origins = GuiSecretOrigins {
+            wallhaven: WallhavenKeyOrigin::None,
+            alphacoders: WallhavenKeyOrigin::None,
+            konachan_persist: false,
+        };
         assert!(!saver.flush_if_due(
             t0 + Duration::from_millis(200),
             &s,
             &initial.fx,
             false,
-            WallhavenKeyOrigin::None,
+            no_origins,
             &env,
         ));
         assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, initial.fps_limit);
@@ -4623,7 +5115,7 @@ mod tests {
             &s,
             &initial.fx,
             false,
-            WallhavenKeyOrigin::None,
+            no_origins,
             &env,
         ));
 
@@ -4633,7 +5125,7 @@ mod tests {
             &s,
             &initial.fx,
             false,
-            WallhavenKeyOrigin::None,
+            no_origins,
             &env,
         ));
         assert!(!saver.is_dirty());
@@ -4642,11 +5134,11 @@ mod tests {
         // Dirty edit flushed immediately on window close/exit (`flush_if_dirty`).
         s.fps_limit = 45;
         saver.mark_dirty(t0 + Duration::from_millis(700));
-        assert!(saver.flush_if_dirty(&s, &initial.fx, false, WallhavenKeyOrigin::None, &env));
+        assert!(saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env));
         assert!(!saver.is_dirty());
         assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, 45);
         // Clean exit is a no-op.
-        assert!(!saver.flush_if_dirty(&s, &initial.fx, false, WallhavenKeyOrigin::None, &env));
+        assert!(!saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4710,6 +5202,7 @@ mod tests {
         let q1 = ExtraSourceUpdate {
             generation: 1,
             source: ExtraSourceKind::PolyHaven,
+            query_text: "alps".into(),
             items: vec![make_item("alps_1", "Alps Field")],
             attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
             page: 1,
@@ -4723,6 +5216,7 @@ mod tests {
         let q2 = ExtraSourceUpdate {
             generation: 2,
             source: ExtraSourceKind::PolyHaven,
+            query_text: "mars".into(),
             items: vec![make_item("mars_1", "Mars Ridge")],
             attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
             page: 1,
@@ -4738,6 +5232,7 @@ mod tests {
         let q2_p2 = ExtraSourceUpdate {
             generation: 2,
             source: ExtraSourceKind::PolyHaven,
+            query_text: "mars".into(),
             items: vec![make_item("mars_2", "Mars Crater")],
             attribution: ExtraSourceKind::PolyHaven.required_attribution_banner(),
             page: 2,
@@ -4793,6 +5288,91 @@ mod tests {
             resolver.poll_depth().is_none(),
             "cancelled depth job must not surface stale DepthOutcome"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v23_extra_sources_startup_hydration_and_1_to_1_item_source_mapping() {
+        use bp_catalog::connectors::byok::ByokItem;
+        use bp_catalog::license::Origin;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_v23_extra_sources_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let mut cfg = WallpaperConfig {
+            konachan_enabled: true,
+            ..WallpaperConfig::default()
+        };
+        cfg.alphacoders_api_key =
+            bp_core::config::RedactedSecret("ac_cfg_secret_123".to_string());
+        save_config_checked(&env.config_path(), &cfg, None).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(env.config_path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.json with API key must enforce 0600 permissions");
+        }
+
+        let host = bp_host::MockHost::default();
+        let ga = GuiArgs::default();
+        let (mut s, mut sources, _, _, _) =
+            build_gui_state_and_sources(&ga, &cfg, &host, &env);
+        assert!(s.konachan_enabled, "startup must hydrate konachan_enabled from config");
+        // Only check config key if env var is unset in test process.
+        if std::env::var("RASTRA_ALPHACODERS_API_KEY").is_err() {
+            let (resolved_key, origin) = resolve_alphacoders_api_key_with_origin(&cfg, &env);
+            assert_eq!(resolved_key.as_deref(), Some("ac_cfg_secret_123"));
+            assert_eq!(origin, WallhavenKeyOrigin::Config);
+            assert_eq!(s.ac_api_key_input, "ac_cfg_secret_123");
+        }
+
+        // Verify all 4 ExtraSourceKind variants map 1-to-1 to distinct ItemSource variants.
+        let mut idx_map = rebuild_item_index_map(&s.items);
+        let pairs = [
+            (ExtraSourceKind::PolyHaven, ItemSource::PolyHaven, "ph:1", "Poly Haven"),
+            (ExtraSourceKind::SpaceFeeds, ItemSource::Space, "sp:1", "ESA / ESO"),
+            (ExtraSourceKind::Konachan, ItemSource::Konachan, "kn:1", "Konachan"),
+            (ExtraSourceKind::AlphaCoders, ItemSource::AlphaCoders, "ac:1", "Alpha Coders"),
+        ];
+        for (kind, expected_src, id, label) in pairs {
+            let upd = ExtraSourceUpdate {
+                generation: 1,
+                source: kind,
+                query_text: String::new(),
+                items: vec![ByokItem {
+                    id: id.into(),
+                    title: format!("Item {id}"),
+                    width: 3840,
+                    height: 2160,
+                    master_url: format!("https://example.org/{id}.jpg"),
+                    thumb_url: format!("https://example.org/{id}_t.jpg"),
+                    page_url: format!("https://example.org/{id}"),
+                    source: label.into(),
+                    license: "CC0-1.0".into(),
+                    attribution: label.into(),
+                    origin: Origin::Builtin,
+                }],
+                attribution: kind.required_attribution_banner(),
+                page: 1,
+                has_more: true,
+                error: None,
+            };
+            assert_eq!(merge_extra_source_items(&mut s, &mut sources, &mut idx_map, upd), 1);
+            let last = s.items.last().expect("merged item");
+            assert_eq!(last.source, expected_src, "wrong ItemSource for {kind:?}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

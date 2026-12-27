@@ -30,13 +30,32 @@ const WORKER_DROP_GRACE: Duration = Duration::from_millis(500);
 pub(crate) struct ExtraSourceUpdate {
     pub generation: u64,
     pub source: ExtraSourceKind,
+    pub query_text: String,
     pub items: Vec<ByokItem>,
     pub attribution: Option<&'static str>,
-    #[allow(dead_code)]
     pub page: u16,
-    #[allow(dead_code)]
     pub has_more: bool,
     pub error: Option<String>,
+}
+
+pub(crate) fn source_slot(source: ExtraSourceKind) -> usize {
+    match source {
+        ExtraSourceKind::PolyHaven => 0,
+        ExtraSourceKind::SpaceFeeds => 1,
+        ExtraSourceKind::Konachan => 2,
+        ExtraSourceKind::AlphaCoders => 3,
+    }
+}
+
+fn bump_generation(slot: &AtomicU64) -> u64 {
+    let mut cur = slot.load(Ordering::SeqCst);
+    loop {
+        let cand = cur.wrapping_add(1).max(1);
+        match slot.compare_exchange_weak(cur, cand, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break cand,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 struct PendingExtraJob {
@@ -65,7 +84,7 @@ impl Drop for DoneGuard {
 
 /// Non-blocking cancellable worker fetching pages from `ExtraSourceDiscovery`.
 pub(crate) struct ExtraSourcesWorker {
-    generation: Arc<AtomicU64>,
+    generations: Arc<[AtomicU64; 4]>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
     rx: Receiver<ExtraSourceUpdate>,
@@ -75,7 +94,12 @@ pub(crate) struct ExtraSourcesWorker {
 
 impl ExtraSourcesWorker {
     pub(crate) fn spawn(config: ExtraSourceConfig) -> Self {
-        let generation = Arc::new(AtomicU64::new(1));
+        let generations = Arc::new([
+            AtomicU64::new(1),
+            AtomicU64::new(1),
+            AtomicU64::new(1),
+            AtomicU64::new(1),
+        ]);
         let shared = Arc::new((
             Mutex::new(SharedState {
                 queue: VecDeque::new(),
@@ -87,7 +111,7 @@ impl ExtraSourcesWorker {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let (tx, rx) = mpsc::channel::<ExtraSourceUpdate>();
 
-        let gen_bg = Arc::clone(&generation);
+        let gen_bg = Arc::clone(&generations);
         let sh_bg = Arc::clone(&shared);
         let done_bg = Arc::clone(&done);
         let init_cfg = config.clone();
@@ -108,7 +132,7 @@ impl ExtraSourcesWorker {
         };
 
         Self {
-            generation,
+            generations,
             shared,
             done,
             rx,
@@ -135,10 +159,19 @@ impl ExtraSourcesWorker {
     }
 
     /// Update opt-in / BYOK credentials on the live worker without exposing secrets in logs.
-    #[allow(dead_code)]
     pub(crate) fn update_config(&mut self, config: ExtraSourceConfig) {
         self.config = config.clone();
         let active = self.active_sources();
+        for src in [
+            ExtraSourceKind::PolyHaven,
+            ExtraSourceKind::SpaceFeeds,
+            ExtraSourceKind::Konachan,
+            ExtraSourceKind::AlphaCoders,
+        ] {
+            if !active.contains(&src) {
+                bump_generation(&self.generations[source_slot(src)]);
+            }
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.retain(|j| active.contains(&j.source));
             st.config_update = Some(config);
@@ -166,29 +199,51 @@ impl ExtraSourcesWorker {
         self.schedule_all_enabled_with_delay(query_text.trim(), page, Duration::ZERO)
     }
 
+    /// Schedule an immediate fetch for a single active source (tab switch refresh or infinite scroll)
+    /// without cancelling other sources' in-flight work.
+    pub(crate) fn schedule_source_immediate(
+        &mut self,
+        source: ExtraSourceKind,
+        query_text: &str,
+        page: u16,
+    ) -> Option<u64> {
+        if !self.active_sources().contains(&source) {
+            return None;
+        }
+        let per_page = match source {
+            ExtraSourceKind::PolyHaven => 6,
+            _ => 18,
+        };
+        let trimmed = query_text.trim();
+        let Ok(mut st) = self.shared.0.lock() else {
+            return None;
+        };
+        let next_gen = bump_generation(&self.generations[source_slot(source)]);
+        st.queue.retain(|j| j.source != source);
+        st.queue.push_back(PendingExtraJob {
+            generation: next_gen,
+            source,
+            query: ExtraSourceQuery::new(trimmed, page.max(1)).with_per_page(per_page),
+            ready_at: Instant::now(),
+        });
+        self.shared.1.notify_all();
+        Some(next_gen)
+    }
+
     fn schedule_all_enabled_with_delay(
         &mut self,
         trimmed_query: &str,
         page: u16,
         delay: Duration,
     ) -> u64 {
-        let next_gen = {
-            let mut cur = self.generation.load(Ordering::SeqCst);
-            loop {
-                let cand = cur.wrapping_add(1).max(1);
-                match self.generation.compare_exchange_weak(
-                    cur,
-                    cand,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break cand,
-                    Err(observed) => cur = observed,
-                }
-            }
-        };
         let sources = self.active_sources();
+        let mut last_gen = 1u64;
         let ready_at = Instant::now() + delay;
+        let mut gens = [0u64; 4];
+        for (i, slot) in self.generations.iter().enumerate() {
+            gens[i] = bump_generation(slot);
+            last_gen = gens[i];
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.clear();
             for source in sources {
@@ -197,7 +252,7 @@ impl ExtraSourcesWorker {
                     _ => 18,
                 };
                 st.queue.push_back(PendingExtraJob {
-                    generation: next_gen,
+                    generation: gens[source_slot(source)],
                     source,
                     query: ExtraSourceQuery::new(trimmed_query, page).with_per_page(per_page),
                     ready_at,
@@ -205,7 +260,7 @@ impl ExtraSourcesWorker {
             }
             self.shared.1.notify_all();
         }
-        next_gen
+        last_gen
     }
 
     #[cfg(test)]
@@ -223,11 +278,11 @@ impl ExtraSourcesWorker {
         }
     }
 
-    /// Non-blocking drain of all completed updates matching the active generation.
+    /// Non-blocking drain of all completed updates matching each source's active generation.
     pub(crate) fn drain_updates(&self) -> Vec<ExtraSourceUpdate> {
-        let cur = self.generation.load(Ordering::SeqCst);
         let mut out = Vec::new();
         while let Ok(u) = self.rx.try_recv() {
+            let cur = self.generations[source_slot(u.source)].load(Ordering::SeqCst);
             if u.generation == cur {
                 out.push(u);
             }
@@ -238,7 +293,9 @@ impl ExtraSourcesWorker {
 
 impl Drop for ExtraSourcesWorker {
     fn drop(&mut self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        for slot in self.generations.iter() {
+            slot.fetch_add(1, Ordering::SeqCst);
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             st.shutdown = true;
             st.queue.clear();
@@ -277,7 +334,7 @@ impl Drop for ExtraSourcesWorker {
 }
 
 fn worker_loop(
-    generation: Arc<AtomicU64>,
+    generations: Arc<[AtomicU64; 4]>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     tx: Sender<ExtraSourceUpdate>,
     init_cfg: ExtraSourceConfig,
@@ -329,7 +386,8 @@ fn worker_loop(
         let Some(job) = job else {
             continue;
         };
-        if generation.load(Ordering::SeqCst) != job.generation {
+        let slot = source_slot(job.source);
+        if generations[slot].load(Ordering::SeqCst) != job.generation {
             continue;
         }
 
@@ -338,6 +396,7 @@ fn worker_loop(
             Ok(page) => ExtraSourceUpdate {
                 generation: job.generation,
                 source: job.source,
+                query_text: job.query.query.clone(),
                 items: page.items,
                 attribution: job.source.required_attribution_banner(),
                 page: page.page,
@@ -347,6 +406,7 @@ fn worker_loop(
             Err(e) => ExtraSourceUpdate {
                 generation: job.generation,
                 source: job.source,
+                query_text: job.query.query.clone(),
                 items: Vec::new(),
                 attribution: job.source.required_attribution_banner(),
                 page: job.query.page,
@@ -355,7 +415,7 @@ fn worker_loop(
             },
         };
 
-        if generation.load(Ordering::SeqCst) == job.generation
+        if generations[slot].load(Ordering::SeqCst) == job.generation
             && let Err(e) = tx.send(update)
         {
             eprintln!("rastra: extra sources channel closed: {e}");
@@ -446,5 +506,46 @@ mod tests {
             "expected active ~350 ms debounce window, got {remaining:?}"
         );
         assert!(worker.drain_updates().is_empty());
+    }
+
+    #[test]
+    fn extra_sources_worker_per_source_schedule_respects_gating_and_isolates_generations() {
+        let mut worker = ExtraSourcesWorker::spawn(ExtraSourceConfig::default());
+        // Disabled opt-in / BYOK sources must refuse scheduling until enabled/configured.
+        assert_eq!(
+            worker.schedule_source_immediate(ExtraSourceKind::Konachan, "anime", 1),
+            None
+        );
+        assert_eq!(
+            worker.schedule_source_immediate(ExtraSourceKind::AlphaCoders, "nebula", 1),
+            None
+        );
+
+        // Queue debounced PolyHaven + Space, then supersede ONLY Space: PolyHaven stays intact.
+        let g_all = worker.schedule_all_enabled("galaxy", 1);
+        assert!(g_all > 0);
+        let ph_gen_before = worker.generations[source_slot(ExtraSourceKind::PolyHaven)]
+            .load(Ordering::SeqCst);
+        let sp_gen_before = worker.generations[source_slot(ExtraSourceKind::SpaceFeeds)]
+            .load(Ordering::SeqCst);
+
+        worker.update_config(ExtraSourceConfig {
+            konachan_opt_in: true,
+            alphacoders_api_key: Some("ac_test_key".into()),
+            ..ExtraSourceConfig::default()
+        });
+        let g_kon = worker
+            .schedule_source_immediate(ExtraSourceKind::Konachan, "anime", 1)
+            .expect("Konachan enabled after update_config");
+        assert!(g_kon > 0);
+        // Scheduling Konachan must NEVER bump PolyHaven or SpaceFeeds generations.
+        assert_eq!(
+            worker.generations[source_slot(ExtraSourceKind::PolyHaven)].load(Ordering::SeqCst),
+            ph_gen_before
+        );
+        assert_eq!(
+            worker.generations[source_slot(ExtraSourceKind::SpaceFeeds)].load(Ordering::SeqCst),
+            sp_gen_before
+        );
     }
 }
