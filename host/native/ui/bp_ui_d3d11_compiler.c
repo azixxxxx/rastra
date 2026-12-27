@@ -143,7 +143,7 @@ void bp_ui_d3d_compiler_trim(bool force) {
 
 enum { BP_SLOT_EMPTY = 0, BP_SLOT_RUNNING = 1, BP_SLOT_READY = 2, BP_SLOT_FAILED = 3 };
 typedef struct BpUiDxbcSlot {
-    uint64_t hash, gen; size_t len, vs_len, ps_len; uint8_t state; uint8_t *vs, *ps;
+    uint64_t hash, gen; size_t len, vs_len, ps_len; HRESULT hr; uint8_t state; uint8_t *vs, *ps;
 } BpUiDxbcSlot;
 struct BpUiDxbcPool {
     SRWLOCK lock; volatile LONG refs; bool destroyed; uint32_t inflight; uint64_t gen; BpUiDxbcSlot slots[2];
@@ -196,7 +196,7 @@ static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
         if (SUCCEEDED(hr) && vs && ps) {
             s->vs = vs; s->vs_len = vs_len; s->ps = ps; s->ps_len = ps_len; s->state = BP_SLOT_READY;
             vs = ps = NULL;
-        } else s->state = BP_SLOT_FAILED;
+        } else { s->state = BP_SLOT_FAILED; s->hr = hr; }
     }
     ReleaseSRWLockExclusive(&pool->lock);
     free(vs); free(ps); free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
@@ -217,9 +217,13 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
             s->vs = s->ps = NULL; memset(s, 0, sizeof(*s));
             ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_READY;
         }
-        uint8_t st = s->state;
-        ReleaseSRWLockExclusive(&pool->lock);
-        return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
+        if (s->state == BP_SLOT_FAILED && s->hr == E_OUTOFMEMORY) {
+            bp_ui_dxbc_slot_clear(s);
+        } else {
+            uint8_t st = s->state;
+            ReleaseSRWLockExclusive(&pool->lock);
+            return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
+        }
     }
     bp_ui_dxbc_slot_clear(s); // Drop stale results even when both worker slots are occupied.
     if (pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING; }

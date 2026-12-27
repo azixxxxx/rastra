@@ -306,7 +306,7 @@ static inline bool bp_dw_rasterize_one(BpDwSystem *s, uint16_t id, uint32_t cp, 
     MAT2 mat = {{0, 1}, {0, 0}, {0, 0}, {0, 1}}; GLYPHMETRICS gm = {0};
     DWORD bytes = GetGlyphOutlineW(dc, ch, GGO_GRAY8_BITMAP, &gm, 0, NULL, &mat);
     int bw = (int)gm.gmBlackBoxX, bh = (int)gm.gmBlackBoxY, pitch = (bw + 3) & ~3;
-    if (bytes != GDI_ERROR && bytes && bw > 0 && bh > 0 && bw <= 254 && bh <= 254 && bytes <= 254u * 254u && (DWORD)(pitch * bh) <= 254u * 254u) {
+    if (bytes != GDI_ERROR && bytes && bw > 0 && bh > 0 && bw <= 254 && bh <= 254 && (DWORD)(pitch * bh) <= bytes && bytes <= 256u * 254u) {
         BYTE *gray = (BYTE *)malloc(bytes);
         if (gray && GetGlyphOutlineW(dc, ch, GGO_GRAY8_BITMAP, &gm, bytes, gray, &mat) != GDI_ERROR) {
             g->w = bw + 2; g->h = bh + 2; g->ax = (float)gm.gmptGlyphOrigin.x - 1.0f; g->ay = -(float)gm.gmptGlyphOrigin.y - 1.0f;
