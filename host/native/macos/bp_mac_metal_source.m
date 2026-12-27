@@ -26,11 +26,31 @@
 }
 - (void)releaseSourceTexture:(id<MTLTexture>)texture {
     if (!texture) return;
+    id<MTLTexture> dead = nil;
     os_unfair_lock_lock(&_lock);
     if (_sourceUsers > 0) _sourceUsers -= 1;
     if (_sourceUsers == 0 && self.sourceTexture == texture) {
-        [texture setPurgeableState:MTLPurgeableStateVolatile];
+        if (_displayPaused || _globalPaused || !bp_mac_fx_is_active(_fxState)) {
+            [texture setPurgeableState:MTLPurgeableStateEmpty];
+            dead = self.sourceTexture;
+            self.sourceTexture = nil;
+        } else {
+            [texture setPurgeableState:MTLPurgeableStateVolatile];
+        }
     }
     os_unfair_lock_unlock(&_lock);
+    (void)dead;
+}
+- (void)trimSourceTextureIfIdle {
+    id<MTLTexture> dead = nil;
+    os_unfair_lock_lock(&_lock);
+    if (_sourceUsers == 0 && self.sourceTexture
+        && (_displayPaused || _globalPaused || !bp_mac_fx_is_active(_fxState))) {
+        [self.sourceTexture setPurgeableState:MTLPurgeableStateEmpty];
+        dead = self.sourceTexture;
+        self.sourceTexture = nil;
+    }
+    os_unfair_lock_unlock(&_lock);
+    (void)dead;
 }
 @end

@@ -126,6 +126,8 @@ BpErr bp_mac_daemon_apply_current(BpDaemonState *state) {
             err = bp_mac_fx_set_params(newFx, state.activeFxParams);
             if (err != BP_OK) { bp_mac_transition_end(); return err; }
         }
+        // Release validated-but-Clean FX pipeline so idle static/shader RSS stays lean.
+        if (!bp_mac_fx_is_active(newFx)) newFx = nil;
     }
     NSDictionary<NSString *, BpWallpaperWindow *> *prevWindows = [state.windowsByDisplay copy];
     NSArray<BpWallpaperWindow *> *prevRetired = [state.retiredWindows copy];

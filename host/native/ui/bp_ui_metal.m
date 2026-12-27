@@ -1,9 +1,5 @@
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
-#import <ImageIO/ImageIO.h>
-#import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -14,6 +10,7 @@
 #include "../bp_host.h"
 #include "bp_ui_assets.h"
 #include "bp_ui_metal_shaders.h"
+#include "bp_ui_metallib_gen.h"
 #include "bp_ui_metal_preview.h"
 
 @interface BpGlyphBox : NSObject @property MTLRegion region; @property float ax, ay, advance, inkL, inkR; @end
@@ -38,6 +35,12 @@ static double bp_advance(CTFontRef f, uint32_t cp) {
     }
     CTLineRef line = bp_text_line(f, cp); if (!line) return 0;
     double w = 1000000.0 - CTLineGetPenOffsetForFlush(line, 1.0, 1000000.0); CFRelease(line); return w;
+}
+static void bp_clear_tex(id<MTLCommandBuffer> cmd, id<MTLTexture> tex, double a) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, a);
+    [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
 }
 static void bp_flush(id<MTLRenderCommandEncoder> enc, id<MTLBuffer> db, uint32_t *batchStart, uint32_t end) {
     if (end > *batchStart) {
@@ -82,24 +85,12 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     bd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; bd.storageMode = MTLStorageModePrivate;
     a = [device newTextureWithDescriptor:bd]; b = [device newTextureWithDescriptor:bd];
     if (!a || !b) { fprintf(stderr, "rastra UI: Metal blur allocation failed\n"); return BP_UI_ERR_DEVICE; }
-    id<MTLCommandBuffer> clearCmd = [queue commandBuffer]; id<MTLRenderCommandEncoder> clearEnc = nil; if (needTarget) {
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = t;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-        clearEnc = [clearCmd renderCommandEncoderWithDescriptor:rp]; [clearEnc endEncoding];
-    }
-    for (id<MTLTexture> tex in @[a, b]) {
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = tex;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-        clearEnc = [clearCmd renderCommandEncoderWithDescriptor:rp]; [clearEnc endEncoding];
-    }
-    [clearCmd commit]; [clearCmd waitUntilCompleted]; target = t; blurA = a; blurB = b; width = w; height = h; [self recalcBytes]; return BP_UI_OK;
+    target = t; blurA = a; blurB = b; width = w; height = h; blurNeedsClear = YES; [self recalcBytes]; return BP_UI_OK;
 }
 - (void)recalcBytes {
     bytes = (headless && target ? (uint64_t)width * height * 4u : 0u) + (uint64_t)blurA.width * blurA.height * 8u
         + (uint64_t)atlasDim * atlasDim + 4096u + bp_ui_metal_preview_bytes(preview);
-    if (!headless && layer) { NSSize s = layer.drawableSize; bytes += (uint64_t)s.width * (uint64_t)s.height * 8u; }
+    if (!headless && layer) { NSSize s = layer.drawableSize; bytes += (uint64_t)s.width * (uint64_t)s.height * 12u; }
     for (id key in images) { id<MTLTexture> t = images[key]; bytes += (uint64_t)t.width * t.height * 4u; }
 }
 - (void)prepareAtlas:(float)sc {
@@ -108,11 +99,7 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:dim height:dim mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> fresh = [device newTextureWithDescriptor:td]; if (!fresh) return;
-    id<MTLCommandBuffer> cmd = [queue commandBuffer]; MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = fresh; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp]; [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
-    atlas = fresh; atlasDim = dim; atlasX = atlasY = atlasRowH = 0; atlasResetPending = NO; [glyphs removeAllObjects];
+    atlas = fresh; atlasDim = dim; atlasX = atlasY = atlasRowH = 0; atlasResetPending = NO; atlasNeedsClear = YES; [glyphs removeAllObjects];
 }
 - (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n
                text:(const char *)text len:(uint32_t)tl scale:(float)sc drawable:(id<CAMetalDrawable>)drawable {
@@ -126,6 +113,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     id<MTLBuffer> db = [device newBufferWithLength:drawCap * sizeof(BpDraw) options:MTLResourceStorageModeShared]; if (!db) return BP_UI_ERR_OOM;
     BpDraw *ds = db.contents; uint32_t dn = 0, batchStart = 0, depth = 0, rawDepth = 0; MTLScissorRect clips[16], cur = {0, 0, width, height};
     id<MTLCommandBuffer> cmd = [queue commandBuffer]; if (!cmd) { fprintf(stderr, "rastra UI: commandBuffer nil\n"); return BP_UI_ERR_DEVICE; }
+    if (atlasNeedsClear && atlas) { bp_clear_tex(cmd, atlas, 0.0); atlasNeedsClear = NO; }
+    if (blurNeedsClear && blurA && blurB) { bp_clear_tex(cmd, blurA, 1.0); bp_clear_tex(cmd, blurB, 1.0); blurNeedsClear = NO; }
     for (uint32_t ci = 0; ci < n; ci++) {
         const BpUiCmd *c = &cmds[ci]; if (c->kind != BP_UI_CMD_TEXT) continue;
         for (uint32_t j = c->text_off; j < c->text_off + c->text_len;) {
@@ -215,9 +204,11 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
             {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {p0, p1, c->p2, c->p3}, c->kind, c->flags, 0, 0};
     }
     bp_flush(enc, db, &batchStart, dn); [enc endEncoding]; if (drawable) {
-        __block dispatch_semaphore_t sem = inflight; [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        __block dispatch_semaphore_t sem = inflight; __weak BpUiMetalPresenter *weakSelf = self;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status != MTLCommandBufferStatusCompleted) fprintf(stderr, "rastra UI: GPU frame: %s\n", cb.error.localizedDescription.UTF8String);
-            dispatch_semaphore_signal(sem);
+            dispatch_semaphore_signal(sem); BpUiMetalPresenter *s = weakSelf;
+            if (s && s->framePending && !s->destroyed) dispatch_async(dispatch_get_main_queue(), ^{ [s presentCachedIfPending]; });
         }]; [cmd presentDrawable:(id<MTLDrawable>)drawable]; [cmd commit]; return BP_UI_OK;
     }
     [cmd commit]; [cmd waitUntilCompleted]; if (cmd.status != MTLCommandBufferStatusCompleted) {
@@ -276,19 +267,24 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
  BpUiMetalPresenter *bp_ui_metal_create(uint32_t w, uint32_t h, float sc, BOOL headless) {
     BpUiMetalPresenter *p = [BpUiMetalPresenter new]; if (!p) return nil; p->preview = bp_ui_metal_preview_create(); if (!p->preview) BP_UI_METAL_FAIL();
     p->device = MTLCreateSystemDefaultDevice(); if (!p->device) BP_UI_METAL_FAIL();
-    p->inflight = dispatch_semaphore_create(2); p->queue = [p->device newCommandQueue];
+    p->inflightCount = 2u; p->inflight = dispatch_semaphore_create(p->inflightCount); p->queue = [p->device newCommandQueue];
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = MTLSamplerMinMagFilterLinear; sd.magFilter = sd.minFilter;
     p->lin = [p->device newSamplerStateWithDescriptor:sd];
     sd = [MTLSamplerDescriptor new]; sd.minFilter = MTLSamplerMinMagFilterNearest; sd.magFilter = sd.minFilter;
     sd.sAddressMode = MTLSamplerAddressModeRepeat; sd.tAddressMode = MTLSamplerAddressModeRepeat; p->near = [p->device newSamplerStateWithDescriptor:sd];
-    NSError *error = nil; p->library = [p->device newLibraryWithSource:[NSString stringWithUTF8String:bp_ui_metal_msl] options:nil error:&error];
+    NSError *error = nil;
+#if BP_UI_HAS_METALLIB
+    dispatch_data_t libData = dispatch_data_create(bp_ui_metal_metallib, sizeof(bp_ui_metal_metallib), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    p->library = [p->device newLibraryWithData:libData error:&error];
+#endif
+    if (!p->library) p->library = [p->device newLibraryWithSource:[NSString stringWithUTF8String:bp_ui_metal_msl] options:nil error:&error];
     if (!p->library) { fprintf(stderr, "rastra UI: MSL compile: %s\n", error.localizedDescription.UTF8String); BP_UI_METAL_FAIL(); }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [p->library newFunctionWithName:@"ui_vs"]; pd.fragmentFunction = [p->library newFunctionWithName:@"ui_fs"];
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; pd.colorAttachments[0].blendingEnabled = YES;
-    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne; pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+    ca.pixelFormat = MTLPixelFormatBGRA8Unorm; ca.blendingEnabled = YES;
+    ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha; ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    ca.sourceAlphaBlendFactor = MTLBlendFactorOne; ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     p->pso = [p->device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!p->pso) { fprintf(stderr, "rastra UI: pipeline: %s\n", error.localizedDescription.UTF8String); BP_UI_METAL_FAIL(); }
     pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [p->library newFunctionWithName:@"blur_vs"];
@@ -299,9 +295,9 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared; p->noise = [p->device newTextureWithDescriptor:td];
     uint8_t n[4096]; bp_ui_generate_blue_noise_64(n); [p->noise replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:n bytesPerRow:64];
     p->images = [NSMutableDictionary dictionary]; p->fonts = [NSMutableDictionary dictionary]; p->glyphs = [NSMutableDictionary dictionary];
-    p->events = [NSMutableArray array]; p->drops = [NSMutableArray array]; p->width = w; p->height = h;
-    p->scale = sc > 0 ? sc : 1; p->headless = headless; [p prepareAtlas:p->scale];
-    if (!p->queue || !p->lin || !p->near || !p->noise || !p->atlas || [p ensure:w h:h] != BP_UI_OK) BP_UI_METAL_FAIL(); return p;
+    p->events = [NSMutableArray array]; p->drops = [NSMutableArray array]; p->width = w; p->height = h; p->scale = sc > 0 ? sc : 1; p->headless = headless;
+    if (!p->queue || !p->lin || !p->near || !p->noise) BP_UI_METAL_FAIL();
+    if (headless) { [p prepareAtlas:p->scale]; if (!p->atlas || [p ensure:w h:h] != BP_UI_OK) BP_UI_METAL_FAIL(); } return p;
 }
 #undef BP_UI_METAL_FAIL
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -309,8 +305,10 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, c
         BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
         if (!p || !rgba || !image_id || image_id > BP_UI_MAX_IMAGES || !w || !h || w > 16384 || h > 16384 || (uint64_t)w * h > 16777216)
             return BP_UI_ERR_INVALID_ARG;
+        id<MTLTexture> existing = p->images[@(image_id)];
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
-        d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate; id<MTLTexture> tex = [p->device newTextureWithDescriptor:d];
+        d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = (existing && existing.width == w && existing.height == h) ? existing : [p->device newTextureWithDescriptor:d];
         d.storageMode = MTLStorageModeShared; id<MTLTexture> staging = tex ? [p->device newTextureWithDescriptor:d] : nil;
         if (!tex || !staging) return BP_UI_ERR_OOM;
         [staging replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4u];
@@ -332,15 +330,21 @@ void bp_ui_presenter_measure_text(BpUiPresenter *opaque, const char *s, uint32_t
 BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque, const BpUiCmd *c, uint32_t n, const char *t, uint32_t tl, float sc) {
     @autoreleasepool {
         BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p || !p->layer) return BP_UI_ERR_UNSUPPORTED;
+        if ((!c && n) || (!t && tl) || !(sc > 0.0f) || n > BP_UI_MAX_CMDS || tl > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG;
         if (p->window.isMiniaturized || (p->window.occlusionState & NSWindowOcclusionStateVisible) == 0) return BP_UI_OK;
         NSSize bounds = p->window.contentView.bounds.size; if (bounds.width <= 0 || bounds.height <= 0) return BP_UI_OK;
         p->scale = p->window.backingScaleFactor; p->layer.contentsScale = p->scale; sc = p->scale;
         p->layer.drawableSize = CGSizeMake(ceilf(bounds.width * p->scale), ceilf(bounds.height * p->scale));
         if (p->layer.drawableSize.width <= 0 || p->layer.drawableSize.height <= 0) return BP_UI_OK;
         BpUiErr err = [p ensure:(uint32_t)p->layer.drawableSize.width h:(uint32_t)p->layer.drawableSize.height]; if (err) return err;
-        if (dispatch_semaphore_wait(p->inflight, dispatch_time(DISPATCH_TIME_NOW, 32 * NSEC_PER_MSEC)) != 0) return BP_UI_OK;
-        id<CAMetalDrawable> d = [p->layer nextDrawable]; if (!d) { dispatch_semaphore_signal(p->inflight); return BP_UI_OK; }
-        err = [p renderTo:d.texture cmds:c count:n text:t len:tl scale:sc drawable:d]; if (err != BP_UI_OK) dispatch_semaphore_signal(p->inflight);
-        [p recalcBytes]; return err;
+        BOOL busy = dispatch_semaphore_wait(p->inflight, DISPATCH_TIME_NOW) != 0;
+        id<CAMetalDrawable> d = busy ? nil : [p->layer nextDrawable];
+        if (!d) {
+            if (!busy) dispatch_semaphore_signal(p->inflight);
+            if ([p cacheFrameCmds:c count:n text:t len:tl] == BP_UI_OK) p->framePending = YES;
+            return BP_UI_OK;
+        }
+        p->framePending = NO; err = [p renderTo:d.texture cmds:c count:n text:t len:tl scale:sc drawable:d];
+        if (err != BP_UI_OK) dispatch_semaphore_signal(p->inflight); [p recalcBytes]; return err;
     }
 }

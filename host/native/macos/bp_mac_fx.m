@@ -106,7 +106,8 @@ BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source) {
     BOOL same = [fx->_source isEqualToString:resolved];
     id<MTLDevice> dev = fx->_device;
     if (same) {
-        fx->_active = fx->_source.length > 0 && fx->_hasParams && bp_fx_params_effect(&fx->_params);
+        bool act = fx->_source.length > 0 && fx->_hasParams && bp_fx_params_effect(&fx->_params);
+        atomic_store_explicit(&fx->_active, act, memory_order_release);
         os_unfair_lock_unlock(&fx->_lock);
         return BP_OK;
     }
@@ -120,7 +121,8 @@ BpErr bp_mac_fx_set_source(BpMacFxState *fx, NSString *source) {
     fx->_hash = newHash;
     [fx->_cache removeAllObjects];
     fx->_cache[k] = pso;
-    fx->_active = fx->_source.length > 0 && fx->_hasParams && bp_fx_params_effect(&fx->_params);
+    bool act = fx->_source.length > 0 && fx->_hasParams && bp_fx_params_effect(&fx->_params);
+    atomic_store_explicit(&fx->_active, act, memory_order_release);
     os_unfair_lock_unlock(&fx->_lock);
     return BP_OK;
 }
@@ -135,17 +137,16 @@ BpErr bp_mac_fx_set_params(BpMacFxState *fx, NSData *params) {
     os_unfair_lock_lock(&fx->_lock);
     fx->_params = v2;
     fx->_hasParams = YES;
-    fx->_active = fx->_source.length > 0 && bp_fx_params_effect(&v2);
+    bool act = fx->_source.length > 0 && bp_fx_params_effect(&v2);
+    atomic_store_explicit(&fx->_active, act, memory_order_release);
+    if (!act) [fx->_cache removeAllObjects];
     os_unfair_lock_unlock(&fx->_lock);
     return BP_OK;
 }
 
 bool bp_mac_fx_is_active(BpMacFxState *fx) {
     if (!fx) return false;
-    os_unfair_lock_lock(&fx->_lock);
-    bool active = fx->_active;
-    os_unfair_lock_unlock(&fx->_lock);
-    return active;
+    return atomic_load_explicit(&fx->_active, memory_order_acquire);
 }
 
 static void bp_fx_draw_pass(id<MTLSamplerState> sampler, id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pso,
@@ -174,7 +175,7 @@ void bp_mac_fx_encode(BpMacFxState *fx, id<MTLCommandBuffer> cmd, id<MTLTexture>
     id<MTLTexture> destination, float time_sec, float dpr, float mouse_x, float mouse_y) {
     if (!fx || !cmd || !source || !destination) return;
     os_unfair_lock_lock(&fx->_lock);
-    BOOL active = fx->_active && fx->_source != nil;
+    BOOL active = atomic_load_explicit(&fx->_active, memory_order_acquire) && fx->_source != nil;
     NSString *src = active ? fx->_source : nil;
     uint64_t hash = fx->_hash;
     id<MTLDevice> dev = fx->_device;

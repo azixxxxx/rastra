@@ -20,6 +20,7 @@
 #include <string.h>
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include "bp_ui_d3d11_compiler.h"
 #include "bp_ui_d3d11_preview.h"
 #include "bp_ui_dwrite_c.h"
 BpUiErr bp_hr(HRESULT hr) {
@@ -36,7 +37,7 @@ HRESULT bp_rt(BpUiPresenter *p, UINT w, UINT h, DXGI_FORMAT fmt, UINT bind,
 void bp_account(BpUiPresenter *p) {
     UINT bw = p->width / 4u > 16u ? p->width / 4u : 16u; UINT bh = p->height / 4u > 16u ? p->height / 4u : 16u;
     p->bytes = (uint64_t)p->width * p->height * 4u + (uint64_t)bw * bh * 8u + p->atlas_dim * p->atlas_dim + 4096u + sizeof(p->glyphs);
-    if (p->swap && p->back) p->bytes += (uint64_t)p->width * p->height * 8u; for (uint32_t i = 1; i <= BP_UI_MAX_IMAGES; ++i)
+    if (p->swap && p->back) p->bytes += (uint64_t)p->width * p->height * 12u; for (uint32_t i = 1; i <= BP_UI_MAX_IMAGES; ++i)
         p->bytes += (uint64_t)p->images[i].w * p->images[i].h * 4u;
     p->bytes += bp_ui_d3d11_preview_bytes(p->preview);
 }
@@ -295,6 +296,8 @@ void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t l
 BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t cmd_count, const char *text_buf,
                                 uint32_t text_len, float scale) {
     if (!p || !p->hwnd || !p->swap) return BP_UI_ERR_UNSUPPORTED;
+    if ((!cmds && cmd_count) || (!text_buf && text_len) || !(scale > 0.0f)
+        || cmd_count > BP_UI_MAX_CMDS || text_len > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG;
     RECT r; GetClientRect(p->hwnd, &r); UINT w = (UINT)(r.right - r.left), h = (UINT)(r.bottom - r.top);
     if (!w || !h || IsIconic(p->hwnd)) return BP_UI_OK; HRESULT hr = bp_ui_win_back_resize(p, w, h);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
@@ -304,10 +307,22 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t 
     }
     if (FAILED(hr)) return bp_hr(hr); BpUiErr e = bp_ensure(p, w, h); if (e) return e;
     if (!p->in_timer_repaint) { e = bp_ui_win_cache_frame(p, cmds, cmd_count, text_buf, text_len); if (e) return e; }
-    DWORD wait = WaitForSingleObjectEx(p->waitable, 1000, FALSE);
-    if (wait == WAIT_TIMEOUT || wait == WAIT_FAILED) return BP_UI_OK; if (wait != WAIT_OBJECT_0) return BP_UI_OK;
-    e = bp_render(p, cmds, cmd_count, text_buf, text_len, scale); if (e) return e;
+    // Non-blocking frame-slot check (0 ms): preserve dirty frame instead of stalling UI thread.
+    DWORD wait = WaitForSingleObjectEx(p->waitable, 0, FALSE);
+    if (wait != WAIT_OBJECT_0) { p->frame_pending = true; bp_ui_d3d_compiler_trim(false); return BP_UI_OK; }
+    p->frame_pending = false;
+    e = bp_render(p, cmds, cmd_count, text_buf, text_len, scale);
+    if (e != BP_UI_OK) {
+        // Pair consumed waitable permit with Present so DXGI latency semaphore never deadlocks.
+        HRESULT phr = IDXGISwapChain2_Present(p->swap, 0, 0);
+        bp_ui_d3d_compiler_trim(false);
+        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+            return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
+        }
+        return e;
+    }
     ID3D11DeviceContext_CopyResource(p->ctx, (ID3D11Resource *)p->back, (ID3D11Resource *)p->target); hr = IDXGISwapChain2_Present(p->swap, 1, 0);
+    bp_ui_d3d_compiler_trim(false);
     if (hr == DXGI_STATUS_OCCLUDED) return BP_UI_OK; if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         fprintf(stderr, "rastra UI: Present device lost: 0x%08lx\n", (unsigned long)ID3D11Device_GetDeviceRemovedReason(p->dev));
         return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;

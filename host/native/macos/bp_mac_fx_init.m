@@ -28,6 +28,7 @@ id<MTLTexture> bp_mac_fx_make_default_depth_tex(id<MTLDevice> dev) {
         _sampler = [_device newSamplerStateWithDescriptor:sd];
         _defaultDepthTex = bp_mac_fx_make_default_depth_tex(_device);
         _cache = [NSMutableDictionary dictionary];
+        atomic_init(&_active, false);
         _params = (BpFxParams){ .v = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 } };
     }
     return self;
@@ -54,6 +55,6 @@ void bp_mac_fx_teardown(BpMacFxState *fx) {
     const float v[16] = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 };
     memcpy(fx->_params.v, v, sizeof(v));
     fx->_hasParams = NO;
-    fx->_active = NO;
+    atomic_store_explicit(&fx->_active, false, memory_order_release);
     os_unfair_lock_unlock(&fx->_lock);
 }

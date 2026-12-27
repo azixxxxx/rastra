@@ -294,7 +294,7 @@ typedef struct BpTransitionUniform { float progress; uint32_t kind; float width;
     if (self.link) { [self.link invalidate]; self.link = nil; }
     for (BpTransitionTarget *target in self.targets) {
         os_unfair_lock_lock(&target->_textureLock); target.active = NO; os_unfair_lock_unlock(&target->_textureLock);
-        target.layer.hidden = YES;
+        target.layer.hidden = YES; target.layer.drawableSize = CGSizeMake(1.0, 1.0);
         [target makeTextureVolatileIfIdle];
     }
     bp_mac_purge_volatile_memory();

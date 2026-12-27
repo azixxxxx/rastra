@@ -15,7 +15,6 @@
 #include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
-#include <d3dcompiler.h>
 #include <wincodec.h>
 #include <objbase.h>
 #include <math.h>
@@ -24,8 +23,8 @@
 #include <string.h>
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
+#include "bp_ui_d3d11_compiler.h"
 #include "bp_ui_d3d11_preview.h"
-#include "bp_ui_d3d11_shaders.h"
 #include "bp_ui_dwrite_c.h"
 
 static volatile LONG g_png_seq;
@@ -37,15 +36,7 @@ static const IID BP_UI_IID_IDXGIDevice = {
     0x50c83a1cu, 0xe072u, 0x4c48u, { 0x87u, 0xb0u, 0x36u, 0x30u, 0xfau, 0x36u, 0xa6u, 0xd0u }
 }; static const IID BP_UI_IID_IDXGISwapChain2 = {
     0xa8be2ac4u, 0x199fu, 0x4946u, { 0xb3u, 0x31u, 0x79u, 0x59u, 0x9fu, 0xb9u, 0x8du, 0xe7u }
-}; static HRESULT bp_shader(BpUiPresenter *p, const char *entry, const char *profile, IUnknown **out, BOOL vertex) {
-    ID3DBlob *blob = NULL, *err = NULL; HRESULT hr = D3DCompile(bp_ui_d3d11_hlsl, strlen(bp_ui_d3d11_hlsl), "bp_ui.hlsl", NULL, NULL,
-        entry, profile, 0, 0, &blob, &err);
-    if (FAILED(hr) && err) fprintf(stderr, "rastra UI HLSL: %s\n", (const char *)err->lpVtbl->GetBufferPointer(err)); REL(err);
-    if (SUCCEEDED(hr) && vertex) hr = ID3D11Device_CreateVertexShader(p->dev,
-        blob->lpVtbl->GetBufferPointer(blob), blob->lpVtbl->GetBufferSize(blob), NULL, (ID3D11VertexShader **)out);
-    if (SUCCEEDED(hr) && !vertex) hr = ID3D11Device_CreatePixelShader(p->dev,
-        blob->lpVtbl->GetBufferPointer(blob), blob->lpVtbl->GetBufferSize(blob), NULL, (ID3D11PixelShader **)out); REL(blob); return hr;
-}
+};
 void bp_ui_win_destroy_gpu(BpUiPresenter *p) {
     if (!p) return; bp_ui_d3d11_preview_destroy(p->preview); p->preview = NULL;
     for (uint32_t i = 0; i <= BP_UI_MAX_IMAGES; ++i) { REL(p->images[i].tex); REL(p->images[i].srv); }
@@ -54,7 +45,8 @@ void bp_ui_win_destroy_gpu(BpUiPresenter *p) {
     REL(p->ba); REL(p->ba_rt); REL(p->ba_srv); REL(p->bb); REL(p->bb_rt); REL(p->bb_srv);
     REL(p->noise); REL(p->noise_srv); REL(p->atlas); REL(p->atlas_rt); REL(p->atlas_srv); REL(p->ui_vs); REL(p->blur_vs); REL(p->ui_ps); REL(p->blur_ps);
     REL(p->frame_cb); REL(p->draw_cb); REL(p->lin); REL(p->nearest); REL(p->raster); REL(p->blend); REL(p->ctx); REL(p->dev);
-    p->width = p->height = p->atlas_dim = 0; memset(p->images, 0, sizeof(p->images));
+    p->width = p->height = p->atlas_dim = 0; p->frame_pending = false; memset(p->images, 0, sizeof(p->images));
+    bp_ui_d3d_compiler_trim(true);
 }
 BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p) {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -66,10 +58,8 @@ BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p) {
         hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, flags, levels, 2, D3D11_SDK_VERSION, &p->dev, &level, &p->ctx);
     }
     if (SUCCEEDED(hr) && !p->dw) { p->dw = calloc(1, sizeof(*p->dw)); if (!p->dw) hr = E_OUTOFMEMORY; }
-    if (SUCCEEDED(hr)) hr = bp_dw_init(p->dw); if (SUCCEEDED(hr)) hr = bp_shader(p, "ui_vs", "vs_5_0", (IUnknown **)&p->ui_vs, TRUE);
-    if (SUCCEEDED(hr)) hr = bp_shader(p, "blur_vs", "vs_5_0", (IUnknown **)&p->blur_vs, TRUE);
-    if (SUCCEEDED(hr)) hr = bp_shader(p, "ui_fs", "ps_5_0", (IUnknown **)&p->ui_ps, FALSE);
-    if (SUCCEEDED(hr)) hr = bp_shader(p, "blur_fs", "ps_5_0", (IUnknown **)&p->blur_ps, FALSE);
+    if (SUCCEEDED(hr)) hr = bp_dw_init(p->dw);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_create_ui_shaders(p->dev, &p->ui_vs, &p->blur_vs, &p->ui_ps, &p->blur_ps);
     D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(p->dev, &bd, NULL, &p->frame_cb); bd.ByteWidth = (UINT)sizeof(BpDraw);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(p->dev, &bd, NULL, &p->draw_cb); D3D11_SAMPLER_DESC sd = {0};
@@ -156,11 +146,11 @@ static HRESULT bp_swap_create(BpUiPresenter *p) {
     HRESULT hr = ID3D11Device_QueryInterface(p->dev, &BP_UI_IID_IDXGIDevice, (void **)&dx);
     if (SUCCEEDED(hr)) hr = IDXGIDevice_GetParent(dx, &BP_UI_IID_IDXGIAdapter, (void **)&ad);
     if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(ad, &BP_UI_IID_IDXGIFactory2, (void **)&fac); IDXGISwapChain1 *sc1 = NULL;
-    DXGI_SWAP_CHAIN_DESC1 d = {w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
+    DXGI_SWAP_CHAIN_DESC1 d = {w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 3,
         DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
     if (SUCCEEDED(hr)) hr = IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)p->dev, p->hwnd, &d, NULL, NULL, &sc1); REL(fac); REL(ad); REL(dx);
     if (SUCCEEDED(hr)) hr = IDXGISwapChain1_QueryInterface(sc1, &BP_UI_IID_IDXGISwapChain2, (void **)&p->swap); REL(sc1); if (FAILED(hr)) return hr;
-    IDXGISwapChain2_SetMaximumFrameLatency(p->swap, 1);
+    IDXGISwapChain2_SetMaximumFrameLatency(p->swap, 2);
     p->waitable = IDXGISwapChain2_GetFrameLatencyWaitableObject(p->swap); if (!p->waitable) return E_FAIL;
     return IDXGISwapChain2_GetBuffer(p->swap, 0, &IID_ID3D11Texture2D, (void **)&p->back);
 }
@@ -317,7 +307,8 @@ BpUiErr bp_ui_win_present_cached(BpUiPresenter *p) {
 }
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap) {
     if (!p || !out || !cap) return 0; if (p->hwnd) { MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); else { TranslateMessage(&msg); DispatchMessageW(&msg); } } }
+        if (msg.message == WM_QUIT) bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); else { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+        if (p->frame_pending && !p->in_timer_repaint) (void)bp_ui_win_present_cached(p); }
     uint32_t n = p->ev_count < cap ? p->ev_count : cap; for (uint32_t i = 0; i < n; ++i) out[i] = p->events[(p->ev_head + i) % BP_UI_EV_SLOTS];
     p->ev_head = (p->ev_head + n) % BP_UI_EV_SLOTS; p->ev_count -= n; return n;
 }

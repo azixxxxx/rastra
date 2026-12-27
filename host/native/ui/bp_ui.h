@@ -283,7 +283,7 @@ struct BpUiPresenter {
     BpUiEvent events[BP_UI_EV_SLOTS]; uint32_t ev_head, ev_count;
     char drops[BP_UI_MAX_DROP_PATHS][BP_UI_DROP_PATH_CAP]; uint32_t drop_count;
     HWND hwnd; HANDLE waitable; UINT_PTR resize_timer; UINT width, height, atlas_x, atlas_y, atlas_row, atlas_dim;
-    float scale; uint64_t bytes; bool headless, has_last_pos, fullscreen, cache_valid, in_timer_repaint;
+    float scale; uint64_t bytes; bool headless, has_last_pos, fullscreen, cache_valid, in_timer_repaint, frame_pending;
     WCHAR high_surrogate; int32_t last_x, last_y; RECT restore_rect; DWORD restore_style;
     uint8_t glyph_scratch[256u * 256u];
     BpUiCmd *cache_cmds; uint32_t cache_count; char *cache_text; uint32_t cache_text_len;
@@ -316,8 +316,10 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
     id<MTLTexture> target, blurA, blurB, noise, atlas;
     dispatch_semaphore_t inflight;
     NSMutableDictionary *images, *fonts, *glyphs; NSMutableArray *events, *drops;
-    NSWindow *window; CAMetalLayer *layer; uint32_t width, height, atlasX, atlasY, atlasRowH, atlasDim;
-    float scale; uint64_t bytes; BOOL headless, atlasResetPending; void *preview;
+    NSWindow *window; CAMetalLayer *layer; uint32_t width, height, atlasX, atlasY, atlasRowH, atlasDim, inflightCount;
+    float scale; uint64_t bytes; BOOL headless, atlasResetPending, blurNeedsClear, atlasNeedsClear, framePending, destroyed;
+    BpUiCmd *cacheCmds; uint32_t cacheCount; char *cacheText; uint32_t cacheTextLen;
+    void *preview;
 }
 - (BpUiErr)ensure:(uint32_t)w h:(uint32_t)h;
 - (BpUiErr)renderTo:(id<MTLTexture>)rt cmds:(const BpUiCmd *)cmds count:(uint32_t)n
@@ -329,6 +331,8 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
 - (void)blur:(id<MTLCommandBuffer>)cmd from:(id<MTLTexture>)source;
 @end
 @interface BpUiMetalPresenter (WindowEvents)
+- (BpUiErr)cacheFrameCmds:(const BpUiCmd *)cmds count:(uint32_t)n text:(const char *)text len:(uint32_t)tl;
+- (void)presentCachedIfPending;
 - (void)windowDidResize:(NSNotification *)n;
 - (void)windowDidChangeBackingProperties:(NSNotification *)n;
 - (BOOL)windowShouldClose:(NSWindow *)w;

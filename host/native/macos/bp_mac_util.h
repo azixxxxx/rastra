@@ -27,7 +27,7 @@ static inline void bp_mac_vm_free(void *ptr, size_t bytes) {
 static inline bool bp_mac_fx_is_spatial_animated(BpMacFxState *fx) {
     if (!fx) return false;
     os_unfair_lock_lock(&fx->_lock);
-    bool active = fx->_active;
+    bool active = atomic_load_explicit(&fx->_active, memory_order_acquire);
     float mode_f = fx->_params.v[0];
     float packed_bg = fx->_params.v[15];
     float v2_glitch = fx->_params.v[17];
@@ -63,7 +63,7 @@ static inline bool bp_mac_fx_is_animated(BpMacFxState *fx) {
     if (!fx) return false;
     if (bp_mac_fx_is_spatial_animated(fx)) return true;
     os_unfair_lock_lock(&fx->_lock);
-    bool active = fx->_active;
+    bool active = atomic_load_explicit(&fx->_active, memory_order_acquire);
     float grain = fx->_params.v[7];
     float packed_bg = fx->_params.v[15];
     float has_v2 = fx->_params.v[35];

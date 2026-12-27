@@ -61,6 +61,8 @@
             sourceTexture = [self acquireSourceForDestination:drawable.texture];
             if (sourceTexture) destination = sourceTexture;
             else fxActive = NO;
+        } else if (self.sourceTexture) {
+            [self trimSourceTextureIfIdle];
         }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = destination;
@@ -243,10 +245,12 @@ void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params) {
 }
 void bp_mac_metal_set_fx_state(BpMetalRenderer *renderer, BpMacFxState *fx) {
     if (!renderer) return;
+    bool active = bp_mac_fx_is_active(fx);
     for (BpMetalTarget *t in renderer.targets) {
         os_unfair_lock_lock(&t->_lock);
         t->_fxState = fx;
         os_unfair_lock_unlock(&t->_lock);
+        if (!active) [t trimSourceTextureIfIdle];
     }
 }
 void bp_mac_metal_set_fps(BpMetalRenderer *renderer, int32_t fps_limit) {
@@ -272,6 +276,7 @@ void bp_mac_metal_set_display_paused(BpMetalRenderer *renderer, NSString *displa
             t->_displayPaused = paused ? YES : NO;
             [t syncLinkPauseLocked];
             os_unfair_lock_unlock(&t->_lock);
+            if (paused) [t trimSourceTextureIfIdle];
         }
     }
 }
@@ -282,6 +287,7 @@ void bp_mac_metal_set_global_paused(BpMetalRenderer *renderer, bool paused) {
         t->_globalPaused = paused ? YES : NO;
         [t syncLinkPauseLocked];
         os_unfair_lock_unlock(&t->_lock);
+        if (paused) [t trimSourceTextureIfIdle];
     }
 }
 void bp_mac_metal_resize(BpMetalRenderer *renderer, float render_scale) {
@@ -328,7 +334,7 @@ void bp_mac_metal_teardown(BpMetalRenderer *renderer) {
         [t.layer removeFromSuperlayer];
         t.layer = nil;
         os_unfair_lock_lock(&t->_lock);
-        if (t->_sourceUsers == 0 && t.sourceTexture) [t.sourceTexture setPurgeableState:MTLPurgeableStateVolatile];
+        if (t->_sourceUsers == 0 && t.sourceTexture) [t.sourceTexture setPurgeableState:MTLPurgeableStateEmpty];
         t.sourceTexture = nil; t.pipeline = nil; t->_fxState = nil;
         os_unfair_lock_unlock(&t->_lock);
         t.queue = nil;

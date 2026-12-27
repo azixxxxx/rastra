@@ -29,6 +29,7 @@
 @interface BpMetalTarget (BpSourceTexture)
 - (id<MTLTexture>)acquireSourceForDestination:(id<MTLTexture>)destination;
 - (void)releaseSourceTexture:(id<MTLTexture>)texture;
+- (void)trimSourceTextureIfIdle;
 @end
 
 @interface BpMetalRenderer : NSObject {
