@@ -1,32 +1,31 @@
-# HANDOFF - 2026-12-27 - Rastra v2.1.0 GA Integration Verified (macOS arm64)
+# HANDOFF - 2026-12-27 - Rastra v2.2.0 GA Released (macOS arm64 + Windows 11 x64)
 
-Target: `v2.1.0` GA (`ADR-0011`, `ADR-0010`, `ADR-0006`) | Branch: `origin/feat/v210-ga-studio-4k-depth-ai` | License: `MIT` | MSRV: `1.88`.
+Target: `v2.2.0` GA (`main`, tag `v2.2.0`) | License: `MIT` | MSRV: `1.88` (verified on `rustc 1.95.0` macOS & `rustc 1.100.1` Win11).
 
-## Summary of Rastra v2.1.0 GA (V21-D Integration)
+## Summary of Rastra v2.2.0 GA (15 Full-Codebase Audits `D01`-`D15` + 3h Soak `S01` + Predator Win11)
 
-- **Full-Res 4K Studio Preview + Async `MasterResolver`**: removed `640x360` Studio cap; Studio now renders at native physical canvas pixels (`[640..=2880] x [360..=1800]`, transient `0.75x` during slider drag, `1.0x` on release) with `3840x2160` 4K decode ceiling and non-blocking background `MasterResolver` shared between Studio and Apply (`LOADING HD...` -> seamless 4K upgrade, linking applied masters back into Studio).
-- **Adaptive Matrix + Dual Living-Photo + Tier-2 AI 2.5D Depth Engine**: warm hue-preserving Adaptive Matrix Rain, 6 Tier-1 Living-Photo FX (`LIVING | WATER | SUNBEAMS | BREEZE | PARTICLES | TWINKLE`), deprecated `CMYK` removed (`95` shaders, `33` Studio FX), `render_scale = 1.0` default; pure-Rust `bp_core::depth_engine` (`rastra depth-model status|install|remove [--json]`, on-demand SHA-256 verified `Depth-Anything-V2-Small`, cached `512x288` R8 depth maps) wired to real GPU `texture(1)` / `t1` binding in Metal & D3D11 preview pipelines.
-- **Default `ALL` Tab + Infinite Wallhaven + Personal API Keys + 4 Extra Sources**: GUI launches on `Library / ALL` with live Wallhaven Toplist page 1 + infinite-scroll pagination (Wallhaven-ID dedup preserving scroll/selection/resident thumbs, silent offline degradation), persisted `0600` redacted `wallhaven_api_key` & `alphacoders_api_key`, full V21-C `ExtendedHitAction` + toast TTL wiring, `<= 32` on-screen pin cap (V21-B P2-1), and `ExtraSourcesWorker` for Poly Haven (`CC0-1.0`), ESA/Webb/Hubble/ESO (`CC-BY-4.0`), Konachan (opt-in), and Alpha Coders (BYOK).
-- **Defense-in-Depth Fixes & Wave-1 Audit Closures**: auto-spawn daemon on `BP_ERR_NOT_FOUND` + `BP_ERR_IPC_DISCONNECT`, keep `"all"` display target and block demo `"d1"`/`"d2"` IDs in production `apply`, strict 4-license curated whitelist (`curate-catalog.py`), multi-occurrence case-insensitive `api_key` redaction, clamped `sunbeams` pulse.
+- **Native macOS & Windows 11 P0/P1 Hardening (Wave F1 + Win11 Final Fix)**:
+  - **macOS Metal**: fixed `D12-P0-1` 24B `struct Blur` alignment, rendered `+` corner ticks (`BP_UI_CMD_TICKS`), dashed/negative lines, `F11`/`Cmd+Q/W/V` paste, 24x trackpad scroll, event coalescing, monitor disconnect safety, `depthTex` `texture(1)`, `v[52..57]`, and eliminated the `CGContextDrawImage`/`RIPImageCache` 4K RSS leak (30-switch 4K soak plateau: **`85.6 -> 87.75 MiB`**, dropping to **`59.25 MiB`** on shader vs `666 MiB` leak in `v2.1.0`).
+  - **Windows 11 D3D11/WinHTTP/IPC**: closed `D14-P0-1` resize UAF, `D14-P0-2` D3D11 glass `3*scale` shift (0 px error across 5 views + HiDPI), `D04-P0-1` bounded HTTPS 302 redirect (`huggingface.co -> *.hf.co`) on WinHTTP & NSURLSession, WIC EXIF & `WorkerW`/tray/glyph fixes, and eliminated `BP_ERR_IPC_BUSY` via dedicated 4-slot `g_fx_cache` + 64-slot true-LRU `g_shader_cache` + `BP_WIN_IPC_TIMEOUT_MS=15000` (`0/30` busy, `fx_fs` compiled `1` time).
+- **UI Clay/Views, Input, Studio 4K & Depth Engine (Wave F2)**:
+  - Clay `abort_frame`/auto-close/10x `letterSpacing`+cache-key/`SCISSOR_END`, `color_filter`, Swiss Index wheel scroll, `640x420` overlay non-overlap, async `DaemonIpcWorker` (preserves `fps_limit`), Wallhaven API key draft/commit/focus/no-env-leak, `query+topic` & tab-switch page preservation, Win `ui_scale` `0.5..=8.0`, uniform aspect-preserving Studio 4K/5K preview (`2880x1620`), `.r8` depth cache key + `cancel_depth()` + retry backoff + honest `MultiScaleR8`.
+- **Catalog, Workers, Untrusted Parsers & FX Parity (Wave F3 + F4)**:
+  - `Query::matches_filters` -> `wallhaven_filters` (`dark`/`light`/`#cc0000`/`-tag`), Pixabay `pixabay.com/get/`, `space_feeds.rs` `O(n^2)` DoS fix + partial feed isolation, safe `std::fs::File::lock()` OS locks (0 `unsafe`), symlink-safe GC, atomic `resolved/` rename, POSIX `\` import stem guard (cross-platform), `naga` `SIGABRT` prefilter & `try_match_fn_signature` (`9.3s -> 225us`), `SCENE_MAX_OBJECTS=256`, `PixelArt`/`TiltShift` 64B/256B, `k11` `normalize(0)` + `pack.lz4`, macOS bundle `Contents/Resources/catalog/v2`.
 
-## Observed Gate Verification (macOS arm64)
+## Observed Gate Verification (macOS arm64 + Predator Windows 11 x64)
 
-| Gate | Status | Observed Proof |
+| Gate | macOS arm64 | Predator Windows 11 x64 (`rustc 1.100.1`) |
 |---|---|---|
-| **G-LOC** (`native-hygiene`) | PASS | **63/63** `.c`/`.m` files `<= 350` LOC (max `350`) AND `<= 160` cols (max `160`), **0 violations** |
-| **Catalog Verify (v1 & v2)** | PASS | `curate-catalog.py --verify`: `59` entries (`71,956 B`); `--v2 --verify`: `69` entries (`CC-BY-4.0: 51`, `CC0-1.0: 8`, `Public Domain: 3`, `US-PD: 7`) |
-| **G0 / G1 / G2 (macOS)** | PASS | `cargo check --workspace --all-targets --offline` OK; `cargo test --workspace --offline`: **519 passed, 0 failed, 7 ignored** (incl. `studio_fx_live` Adaptive Matrix + 5 Living-Photo + Tier-2 Depth); `clippy -D warnings` = **0** |
-| **G3 / G5 (macOS arm64)** | PASS | `target/release/rastra` = **`3,015,376` B (`2.88 MiB` `<= 5.5 MiB`)**; `--version` = `rastra 2.1.0`; `shader-qa --json` = **`95/95 PASS`**; `depth-model status --json` = `not_installed, bundled=false`; `--selftest-resize` = **`4/4 PASS`** |
-| **G7 Visual QA (macOS)** | PASS | Inspected `/tmp/v210_studio_mac.png` (Library ALL), `/tmp/v210_studio_view_mac.png` (Retina 2560x1520 Studio + 33 FX / LIVE tab), and `/tmp/v210_resize_mac/{window,hidpi,maximized,restore}.png`: zero voids/overlaps/clipping |
-| **Process / Git Hygiene** | PASS | `pgrep -fl rastra` empty; zero `scripts/__pycache__`; MIT license; zero AI trailers |
+| **G-LOC** (`native-hygiene`) | **PASS**: 63/63 `.c`/`.m` `<= 350` LOC & `<= 160` cols, 0 violations | Same HEAD |
+| **G0 / G1 (`cargo test`)** | **PASS**: `602+` passed, **0 failed** | **PASS**: **586 passed, 0 failed, 7 ignored** |
+| **G2 (`clippy -D warnings`)** | **PASS**: **0 warnings** | **PASS**: **0 warnings** |
+| **G3 / G4 Release Binary** | **`rastra 2.2.0` (`2.9 MiB` <= 5.5 MiB)** | **`rastra.exe 2.2.0` (`3.368 MiB` <= 5.5 MiB, 0 warnings)** |
+| **G6 Independent Audits** | Mistral 5 Flash `max` **`APPROVED`** + DeepSeek V4.1 Flash **`APPROVED`** | Delta `cd25d0f` Mistral 5 Flash `max` **`APPROVED`** |
+| **G7 Visual QA + Live Depth + `shader-qa`** | PASS (`+` ticks, 24B Kawase, `4/4` resize, HF 302 `49.6 MiB` `ready`) | **CLOSED** (`D14-P0-2` 0 px shift, `D04-P0-1` `49.6 MiB` `ready`, **`95/95` shader-qa**) |
+| **Live Soak / Stress** | **3h `S01` (`v2.1.0` baseline)**: `180.02m`, `900/900` sw (`0` fail), `900/900` IPC, `39` FDs, `0` crashes; **`v2.2.0` 30-sw 4K RSS**: plateau `85.6->87.75 MiB -> 59.25 MiB` (`1 ms` warm) | **`v2.2.0` 30-sw soak**: **`0/30` `BP_ERR_IPC_BUSY`**, `fx_fs` compiled **`1`x**, warm p50 **`90.55 ms`** (`last_switch_ms=5`), RSS plateau `233-236 -> 183 MiB`, `CLEAN_EXIT=True` |
 
-## Incremental Commits (`feat/v210-ga-studio-4k-depth-ai`)
+## Process & Repo Hygiene
 
-1. `459f246` - 4-way integration of Wave-1 (`V21-A`, `V21-B`, `V21-C`, `V21-E`) + Wave-1 audit fixes
-2. `02d1974` - Full-res 4K Studio preview, async `MasterResolver`, and Tier-2 AI 2.5D Depth Engine
-3. `e7da229` - Infinite Wallhaven, BYOK keys, 4 extra sources, pin cap, `BP_ERR_NOT_FOUND` defense, `G-FX-Live` v2.1
-4. Release bump - Version `2.1.0` + `Cargo.lock` + `HANDOFF.md`
-
-## Next Action
-
-- Run Predator Windows 11 x64 G4 build + `cargo test` + D3D11 `studio_fx_live` + `windows-smoke.ps1` + G6 independent reviews on `origin/feat/v210-ga-studio-4k-depth-ai`.
+- `pgrep -fl rastra` (macOS) & `Get-Process rastra` (Win11): empty (`0` processes).
+- MIT license preserved; zero AI attribution trailers; all merged `feat/v220-*` worktrees cleaned up.
+- Next action: ready for `v2.2.0` GitHub Release / next milestone planning.
