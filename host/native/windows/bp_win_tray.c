@@ -83,6 +83,7 @@ static void bp_tray_open_wallpaper(BpWinDaemon *owner) {
 }
 
 static bool bp_tray_notify(UINT action, NOTIFYICONDATAW *data) {
+    if (!bp_win_dll_ready(L"shell32.dll")) return false;
     if (Shell_NotifyIconW(action, data)) return true;
     fprintf(stderr, "rastra: tray notification %u failed: %lu\n", action, GetLastError());
     return false;
@@ -144,7 +145,7 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (!got_pt) {
             NOTIFYICONIDENTIFIER nii = { .cbSize = sizeof(nii), .hWnd = hwnd, .uID = BP_TRAY_ID };
             RECT rc = {0};
-            if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc))) {
+            if (bp_win_dll_ready(L"shell32.dll") && SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc))) {
                 pt.x = (rc.left + rc.right) / 2; pt.y = (rc.top + rc.bottom) / 2;
             } else (void)GetCursorPos(&pt);
         }

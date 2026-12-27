@@ -54,7 +54,8 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
     BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (daemon && g_taskbar_created && msg == g_taskbar_created) {
         APPBARDATA bar = { .cbSize = sizeof(bar) };
-        if (!SHAppBarMessage(ABM_GETTASKBARPOS, &bar)) fprintf(stderr, "rastra: taskbar query failed: %lu\n", GetLastError());
+        if (bp_win_dll_ready(L"shell32.dll") && !SHAppBarMessage(ABM_GETTASKBARPOS, &bar))
+            fprintf(stderr, "rastra: taskbar query failed: %lu\n", GetLastError());
         daemon->need_reattach = true;
         SetEvent(daemon->wake_event);
         return 0;

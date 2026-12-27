@@ -202,7 +202,7 @@ fn main() {
             .define("_UNICODE", None)
             .define("COBJMACROS", None)
             .define("_CRT_SECURE_NO_WARNINGS", None)
-            .warnings(false);
+            .extra_warnings(false);
 
         let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
         if build_windows_dxbc(&win_dir, &out) {

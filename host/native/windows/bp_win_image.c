@@ -317,8 +317,18 @@ BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes,
 
 BpErr bp_win_load_image_rgba_scaled(const char *path, uint32_t target_w, uint32_t target_h,
     int32_t scale_mode, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
-    return bp_win_wic_decode(path, 256u * 1024u * 1024u, target_w, target_h, scale_mode, true,
+    if (!path || !out_pixels || !out_width || !out_height) return BP_ERR_INVALID_ARG;
+    if (bp_win_image_cache_get(path, target_w, target_h, scale_mode, out_pixels, out_width, out_height))
+        return BP_OK;
+    uint64_t fsize = 0, mtime = 0;
+    bool has_stat = bp_win_image_cache_stat(path, &fsize, &mtime);
+    BpErr err = bp_win_wic_decode(path, 256u * 1024u * 1024u, target_w, target_h, scale_mode, true,
         out_pixels, out_width, out_height);
+    if (err == BP_OK && has_stat) {
+        bp_win_image_cache_put(path, target_w, target_h, scale_mode, fsize, mtime,
+            *out_pixels, *out_width, *out_height);
+    }
+    return err;
 }
 
 BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {

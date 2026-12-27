@@ -75,4 +75,22 @@ fn main() {
         "Windows resource compiler failed for assets/icon.rc (exit: {status})"
     );
     println!("cargo:rustc-link-arg-bin=rastra={}", res_out.display());
+
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=delayimp");
+        for dll in [
+            "d3d11.dll",
+            "dxgi.dll",
+            "mfplat.dll",
+            "winhttp.dll",
+            "ws2_32.dll",
+            "bcrypt.dll",
+            "dwrite.dll",
+            "shell32.dll",
+            "oleaut32.dll",
+            "dwmapi.dll",
+        ] {
+            println!("cargo:rustc-link-arg-bin=rastra=/DELAYLOAD:{dll}");
+        }
+    }
 }

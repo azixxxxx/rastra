@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define BP_UI_ABI_VERSION 1u
-#define BP_UI_CLAY_ARENA_BYTES (252u * 1024u)
+#define BP_UI_CLAY_ARENA_BYTES (384u * 1024u)
 #define BP_UI_MAX_IMAGES 128u
 #define BP_UI_ATLAS_DIM 1024u
 #define BP_UI_ATLAS_DIM_HIDPI 2048u
@@ -363,7 +363,7 @@ typedef void (*BpUiMeasureTextFn)(
 
 // -----------------------------------------------------------------------------
 // Clay layout engine wrapper (host/native/ui/bp_ui_clay.c)
-// Zero malloc during layout; strictly < 256 KiB static Clay arena.
+// Zero malloc during layout; strictly <= 384 KiB static Clay arena.
 // -----------------------------------------------------------------------------
 BpUiErr bp_ui_clay_init(float width_pt, float height_pt, BpUiMeasureTextFn measure_fn, void *measure_ctx);
 uint32_t bp_ui_clay_arena_capacity(void);

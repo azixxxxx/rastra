@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include "bp_win_http_policy.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -35,7 +35,7 @@ static bool bp_http_private6(const uint8_t *b) {
 }
 
 bool bp_win_http_safe_ip_str(const wchar_t *ip_str) {
-    if (!ip_str || !*ip_str) return false;
+    if (!ip_str || !*ip_str || !bp_win_dll_ready(L"ws2_32.dll")) return false;
     while (*ip_str == L' ' || *ip_str == L'\t') ip_str++;
     wchar_t buf[128];
     size_t len = 0;
@@ -83,7 +83,7 @@ bool bp_win_http_safe_ip_str(const wchar_t *ip_str) {
 }
 
 bool bp_win_http_safe_host(const wchar_t *host) {
-    if (!host || !*host) return false;
+    if (!host || !*host || !bp_win_dll_ready(L"ws2_32.dll")) return false;
     size_t hlen = wcslen(host);
     if (hlen > 0 && host[hlen - 1u] == L'.') hlen--;
     if (!hlen || (hlen == 9u && !_wcsnicmp(host, L"localhost", 9u)) ||

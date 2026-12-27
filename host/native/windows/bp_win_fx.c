@@ -226,6 +226,7 @@ BpErr bp_win_fx_draw(BpWinDisplay *d, ID3D11ShaderResourceView *input, float tim
     return (!d || !d->fx || !input || !d->rtv) ? BP_ERR_INVALID_ARG : bp_fx_bind_pass(d, d->fx, d->rtv, input, time_sec);
 }
 HRESULT bp_fx_device(ID3D11Device **dev, ID3D11DeviceContext **ctx) {
+    if (!bp_win_dll_ready(L"d3d11.dll")) return E_FAIL;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT; D3D_FEATURE_LEVEL level;
     const char *fw = getenv("BP_FX_FORCE_WARP");

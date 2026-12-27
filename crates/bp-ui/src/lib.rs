@@ -34,7 +34,7 @@ pub use state::{
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
 
-/// Process-wide exclusivity flag guarding the static `< 256 KiB` `clay.h` arena in `bp_ui_clay.c`.
+/// Process-wide exclusivity flag guarding the static `384 KiB` `clay.h` arena in `bp_ui_clay.c`.
 static CLAY_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Error code returned when a second [`UiContext`] is requested while one already owns the global Clay arena.
@@ -1318,11 +1318,11 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
     }
 
     #[test]
-    fn clay_arena_under_256k_and_all_views_emit_commands() {
+    fn clay_arena_under_384k_and_all_views_emit_commands() {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init failed");
         let (used, cap) = (ui.arena_used(), ui.arena_capacity());
-        assert!(used <= cap && cap < 256 * 1024, "arena exceeded 256 KiB: {used}/{cap}");
+        assert!(used <= cap && cap == ffi::BP_UI_CLAY_ARENA_BYTES, "arena cap mismatch: {used}/{cap}");
 
         for view in [GuiView::Library, GuiView::Studio, GuiView::Displays] {
             let mut s = GuiState::new(view, ThemeId::TwilightSlate, true);

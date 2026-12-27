@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tile_ids.push(id);
     }
 
-    println!("clay_arena={arena_used}/{arena_cap} bytes (< 256 KiB)");
+    println!("clay_arena={arena_used}/{arena_cap} bytes (<= 384 KiB)");
 
     // 1. Studio Twilight (01-studio-twilight.jpg)
     let mut s1 = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);

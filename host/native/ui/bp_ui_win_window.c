@@ -1,12 +1,6 @@
-#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00u
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
 #define NOMINMAX
-#endif
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
@@ -44,6 +38,7 @@ void bp_ui_win_destroy_gpu(BpUiPresenter *p) {
     bp_ui_d3d_compiler_trim(true);
 }
 BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p) {
+    if (!bp_ui_win_dll_ready(L"d3d11.dll") || !bp_ui_win_dll_ready(L"dxgi.dll")) return BP_UI_ERR_DEVICE;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL level; UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT; const char *warp = getenv("BP_UI_FORCE_WARP"); HRESULT hr = warp && *warp
         ? D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, flags, levels, 2, D3D11_SDK_VERSION, &p->dev, &level, &p->ctx)
@@ -258,6 +253,7 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); return 0;
     case WM_DESTROY: if (p->hwnd == hwnd) p->hwnd = NULL; return 0;
     case WM_DROPFILES: {
+        if (!bp_ui_win_dll_ready(L"shell32.dll")) return 0;
         HDROP drop = (HDROP)wp; UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0);
         for (UINT i = 0; i < count && p->drop_count < BP_UI_MAX_DROP_PATHS; ++i) {
             UINT n = DragQueryFileW(drop, i, NULL, 0); WCHAR *wide = (WCHAR *)malloc(((size_t)n + 1u) * sizeof(WCHAR));
@@ -303,12 +299,13 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt, uint32_t height_
     if (FAILED(bp_swap_create(p))) { fprintf(stderr, "rastra UI: swapchain creation failed\n"); bp_ui_presenter_destroy(p); return NULL; }
     GetClientRect(p->hwnd, &r);
     if (bp_ensure(p, (UINT)(r.right - r.left), (UINT)(r.bottom - r.top)) != BP_UI_OK) { bp_ui_presenter_destroy(p); return NULL; }
-    DragAcceptFiles(p->hwnd, TRUE); ShowWindow(p->hwnd, SW_SHOWNORMAL); return p;
+    if (bp_ui_win_dll_ready(L"shell32.dll")) DragAcceptFiles(p->hwnd, TRUE); ShowWindow(p->hwnd, SW_SHOWNORMAL); return p;
 }
 void bp_ui_presenter_destroy(BpUiPresenter *p) {
     if (!p) return; p->cache_valid = false; if (p->resize_timer) KillTimer(p->hwnd, p->resize_timer);
     if (p->hwnd && !DestroyWindow(p->hwnd)) {
-        fprintf(stderr, "rastra UI: DestroyWindow failed: %lu\n", (unsigned long)GetLastError()); SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);
+        fprintf(stderr, "rastra UI: DestroyWindow failed: %lu\n", (unsigned long)GetLastError());
+        SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);
     }
     if (p->waitable) CloseHandle(p->waitable); REL(p->swap); bp_ui_win_destroy_gpu(p); free(p->cache_cmds); free(p->cache_text); free(p);
 }

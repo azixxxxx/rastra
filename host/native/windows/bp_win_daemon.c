@@ -328,6 +328,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (lock_written) bp_win_delete_lock(daemon->lock_path);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
+    bp_win_graphics_expire(true); bp_win_image_cache_trim();
     bp_win_transition_shutdown(); bp_win_tray_destroy(daemon);
     if (daemon->supervisor && g_base_supervisor_proc) {
         SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)g_base_supervisor_proc); g_base_supervisor_proc = NULL;

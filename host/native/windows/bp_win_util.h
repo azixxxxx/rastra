@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #ifdef _WIN32
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <wchar.h>
@@ -34,7 +34,7 @@ static inline bool bp_win_window_covers_monitor(HWND fg, HMONITOR target_mon, HW
     if (!fg || fg == ignore_hwnd || bp_win_is_shell_or_desktop_window(fg)) return false;
     if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
     int cloak = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak != 0) {
+    if (bp_win_dll_ready(L"dwmapi.dll") && SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak != 0) {
         return false;
     }
     LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);

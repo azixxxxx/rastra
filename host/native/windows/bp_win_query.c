@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include "bp_win_util.h"
 
 #include <bcrypt.h>
@@ -190,7 +190,8 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
                 } else {
                     BCRYPT_HASH_HANDLE hash = NULL;
                     BYTE digest[32];
-                    if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+                    if (bp_win_dll_ready(L"bcrypt.dll") &&
+                        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, NULL, 0, NULL, 0, 0) >= 0) {
                         if (BCryptHashData(hash, (PUCHAR)name.monitorDevicePath,
                             (ULONG)(wcslen(name.monitorDevicePath) * sizeof(wchar_t)), 0) >= 0 &&
                             BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {

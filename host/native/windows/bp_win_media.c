@@ -1,5 +1,5 @@
 // IMFMediaEngineEx rendering-mode backend for Rastra.
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include <mfmediaengine.h>
 #include <combaseapi.h>
 #include <objbase.h>
@@ -18,7 +18,6 @@ struct BpWinMediaRenderer {
 };
 static SRWLOCK g_mf_lock;
 static uint32_t g_mf_refs;
-static HMODULE g_mfplat;
 static BpErr bp_media_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
@@ -40,25 +39,17 @@ static BpErr bp_media_check_device(BpWinDisplay *d) {
     return bp_media_err(d, hr);
 }
 static HRESULT bp_media_mf_acquire(void) {
+    if (!bp_win_dll_ready(L"mfplat.dll")) return E_FAIL;
     AcquireSRWLockExclusive(&g_mf_lock);
     HRESULT hr = S_OK;
-    if (g_mf_refs == 0u) {
-        hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-        if (SUCCEEDED(hr)) {
-            g_mfplat = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!g_mfplat) { MFShutdown(); hr = E_FAIL; }
-        }
-    }
+    if (g_mf_refs == 0u) hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (SUCCEEDED(hr)) g_mf_refs++;
     ReleaseSRWLockExclusive(&g_mf_lock);
     return hr;
 }
 static void bp_media_mf_release(void) {
     AcquireSRWLockExclusive(&g_mf_lock);
-    if (g_mf_refs > 0u && --g_mf_refs == 0u) {
-        MFShutdown();
-        if (g_mfplat) { FreeLibrary(g_mfplat); g_mfplat = NULL; }
-    }
+    if (g_mf_refs > 0u && --g_mf_refs == 0u) MFShutdown();
     ReleaseSRWLockExclusive(&g_mf_lock);
 }
 static HRESULT STDMETHODCALLTYPE bp_media_qi(IMFMediaEngineNotify *This, REFIID riid, void **ppv) {
@@ -97,6 +88,7 @@ static HRESULT STDMETHODCALLTYPE bp_media_event(IMFMediaEngineNotify *This, DWOR
 static IMFMediaEngineNotifyVtbl g_notify_vtbl = { bp_media_qi, bp_media_addref, bp_media_release, bp_media_event };
 static BSTR bp_media_url(const char *path, bool *missing) {
     *missing = false;
+    if (!bp_win_dll_ready(L"oleaut32.dll")) return NULL;
     wchar_t *wide = bp_win_utf8_to_wide(path);
     if (!wide) return NULL;
     bool remote = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;

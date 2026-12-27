@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include "bp_ui_d3d11_compiler.h"
 #include "bp_ui_d3d11_dxbc_gen.h"
 #include "bp_ui_d3d11_shaders.h"
@@ -249,4 +250,42 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
         return BP_UI_DXBC_FAILED;
     }
     return BP_UI_DXBC_PENDING;
+}
+
+typedef struct BpUiDelaySlot { wchar_t name[32]; HMODULE mod; } BpUiDelaySlot;
+static SRWLOCK g_ui_delay_lock = SRWLOCK_INIT;
+static BpUiDelaySlot g_ui_delay_slots[16];
+static size_t g_ui_delay_count;
+
+bool bp_ui_win_dll_ready(const wchar_t *name) {
+    if (!name || !*name) return false;
+    size_t len = wcslen(name);
+    if (len >= 32u) return false;
+    AcquireSRWLockShared(&g_ui_delay_lock);
+    for (size_t i = 0; i < g_ui_delay_count; ++i) {
+        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) {
+            bool ok = g_ui_delay_slots[i].mod != NULL;
+            ReleaseSRWLockShared(&g_ui_delay_lock); return ok;
+        }
+    }
+    ReleaseSRWLockShared(&g_ui_delay_lock);
+    AcquireSRWLockExclusive(&g_ui_delay_lock);
+    for (size_t i = 0; i < g_ui_delay_count; ++i) {
+        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) {
+            bool ok = g_ui_delay_slots[i].mod != NULL;
+            ReleaseSRWLockExclusive(&g_ui_delay_lock); return ok;
+        }
+    }
+    HMODULE mod = GetModuleHandleW(name);
+    if (!mod) mod = LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (mod) {
+        HMODULE pinned = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name, &pinned) && pinned) mod = pinned;
+    }
+    if (mod && g_ui_delay_count < 16u) {
+        wmemcpy(g_ui_delay_slots[g_ui_delay_count].name, name, len + 1u);
+        g_ui_delay_slots[g_ui_delay_count++].mod = mod;
+    }
+    ReleaseSRWLockExclusive(&g_ui_delay_lock);
+    return mod != NULL;
 }

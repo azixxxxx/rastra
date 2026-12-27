@@ -23,7 +23,7 @@ Target budgets for the Rust + naga + clay.h architecture. Measured values are fi
 ### Key Optimization Levers (ADR-0006)
 
 1. **Binary diet**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows.
-2. **clay.h UI**: C99 single-header layout engine with `< 256 KiB` static arena, zero `malloc` — eliminates the `137 MB` `pkg/ui` runtime floor.
+2. **clay.h UI**: C99 single-header layout engine with `384 KiB` static arena, zero `malloc` — eliminates the `137 MB` `pkg/ui` runtime floor.
 3. **naga shader pipeline**: compile-time WGSL -> MSL/HLSL translation with precompiled `.metallib`/DXBC caches — no runtime JIT spikes.
 4. **ABI v3 zero-copy**: `bp_host_render_preview_rgba` in-memory ring (`0 B/s` SSD), `bp_host_decode_scaled_rgba` hardware 1/8 DCT downscale, `bp_host_http_download` streaming with on-the-fly SHA-256.
 5. **Daemon hygiene**: `IDXGIDevice3::Trim()` on pause (Win `<= 18 MiB`), E-core QoS on macOS, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` on Windows.

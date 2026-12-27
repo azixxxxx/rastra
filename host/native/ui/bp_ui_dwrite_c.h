@@ -147,6 +147,7 @@ typedef struct BpDwFactoryVtbl {
 struct BpDwFactory { const BpDwFactoryVtbl *lpVtbl; };
 
 STDAPI DWriteCreateFactory(BpDwFactoryType factoryType, REFIID iid, IUnknown **factory);
+bool bp_ui_win_dll_ready(const wchar_t *name);
 
 static const IID BP_UI_IID_IDWriteFactory = {
     0xb859ee5au, 0xd838u, 0x4b5bu, { 0xa2u, 0xe8u, 0x1au, 0xdcu, 0x7du, 0x93u, 0xdbu, 0x48u }
@@ -196,6 +197,7 @@ static inline void bp_dw_load_face(BpDwFontCollection *col, const WCHAR *name, B
 }
 static inline HRESULT bp_dw_init(BpDwSystem *s) {
     memset(s, 0, sizeof(*s));
+    if (!bp_ui_win_dll_ready(L"dwrite.dll")) { s->gdi_fallback = true; return S_OK; }
     HRESULT hr = DWriteCreateFactory(BP_DW_FACTORY_SHARED, &BP_UI_IID_IDWriteFactory, (IUnknown **)&s->factory);
     if (SUCCEEDED(hr) && s->factory) hr = s->factory->lpVtbl->GetSystemFontCollection(s->factory, &s->collection, FALSE);
     for (int id = 0; SUCCEEDED(hr) && id < BP_FONT_COUNT; ++id) {

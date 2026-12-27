@@ -70,7 +70,7 @@ flowchart LR
 
 ### `crates/bp-ui/` — clay.h UI engine
 
-- **`clay.h`** (C99 single-header, `< 256 KiB` static arena, zero `malloc`) layout engine
+- **`clay.h`** (C99 single-header, `384 KiB` static arena, zero `malloc`) layout engine
 - `gui_motion` (`120Hz` critically-damped Bauhaus springs, `180ms` theme crossfade, on-canvas `A/B Split`, magnetic detents, Drag-and-Drop drafting overlay)
 - Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_d3d11.c}` (`2x BGRA8` swapchain, `1/4`-res Kawase blur, `64x64` blue-noise grain, `1024x1024` `R8` glyph atlas)
 

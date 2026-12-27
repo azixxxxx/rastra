@@ -134,6 +134,11 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             uint64_t comp_wait_us = comp_wait_ms > UINT64_MAX / 1000ULL ? UINT64_MAX : comp_wait_ms * 1000ULL;
             bp_win_clamp_wait(&has_deadline, &wait_us, comp_wait_us);
         }
+        uint64_t gfx_wait_ms = bp_win_graphics_expire_wait_ms();
+        if (gfx_wait_ms != UINT64_MAX) {
+            uint64_t gfx_wait_us = gfx_wait_ms > UINT64_MAX / 1000ULL ? UINT64_MAX : gfx_wait_ms * 1000ULL;
+            bp_win_clamp_wait(&has_deadline, &wait_us, gfx_wait_us);
+        }
         if (duration_sec > 0) {
             uint64_t total_us = (uint64_t)duration_sec * 1000000ULL;
             uint64_t elapsed_run = now_wait >= started ? now_wait - started : 0;
@@ -195,10 +200,13 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now >= started && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
         bool compiler_unloaded = bp_win_compiler_maybe_unload(BP_WIN_COMPILER_IDLE_MS);
+        bool gfx_expired = bp_win_graphics_expire(false);
         if (!bp_win_loop_is_static_idle(daemon, recover_at_us)) {
             trimmed = false;
             trim_at_us = 0;
-        } else if (compiler_unloaded || (!trimmed && trim_at_us > 0 && now >= trim_at_us)) {
+        } else if (compiler_unloaded || gfx_expired || (!trimmed && trim_at_us > 0 && now >= trim_at_us)) {
+            bp_win_graphics_expire(false);
+            bp_win_image_cache_trim();
             bp_win_device_trim();
             bp_win_trim_working_set();
             trimmed = true;

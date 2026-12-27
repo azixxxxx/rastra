@@ -27,54 +27,61 @@ static BpDCompCreateFn bp_win_dcomp_create_fn(void) {
     return fn;
 }
 
+static void bp_win_release_graphics(BpWinDisplay *display);
+
 static HRESULT bp_win_create_graphics(BpWinDisplay *display, bool video) {
+    IDXGIDevice *dxgi = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory2 *factory = NULL;
+    IDXGISwapChain2 *flip = NULL;
     HRESULT hr = bp_win_shared_device(&display->device, &display->context, video);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) goto fail;
     D3D11_RASTERIZER_DESC raster = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE,
         .DepthClipEnable = TRUE };
     hr = ID3D11Device_CreateRasterizerState(display->device, &raster, &display->rasterizer);
-    if (FAILED(hr)) return hr;
-    IDXGIDevice *dxgi = NULL;
+    if (FAILED(hr)) goto fail;
     hr = ID3D11Device_QueryInterface(display->device, &IID_IDXGIDevice, (void **)&dxgi);
-    if (SUCCEEDED(hr)) {
-        IDXGIAdapter *adapter = NULL;
-        hr = IDXGIDevice_GetParent(dxgi, &IID_IDXGIAdapter, (void **)&adapter);
-        if (SUCCEEDED(hr)) {
-            IDXGIFactory2 *factory = NULL;
-            hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
-            if (SUCCEEDED(hr)) {
-                DXGI_SWAP_CHAIN_DESC1 desc = { .Width = display->width, .Height = display->height,
-                    .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
-                    .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
-                    .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
-                    .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT };
-                hr = IDXGIFactory2_CreateSwapChainForComposition(factory,
-                    (IUnknown *)display->device, &desc, NULL, &display->swapchain);
-                if (SUCCEEDED(hr)) {
-                    IDXGISwapChain2 *flip = NULL;
-                    hr = IDXGISwapChain1_QueryInterface(display->swapchain, &IID_IDXGISwapChain2, (void **)&flip);
-                    if (SUCCEEDED(hr)) {
-                        display->frame_latency_waiter = IDXGISwapChain2_GetFrameLatencyWaitableObject(flip);
-                        hr = display->frame_latency_waiter ? S_OK : E_FAIL;
-                        IDXGISwapChain2_Release(flip);
-                    }
-                }
-                IDXGIFactory2_Release(factory);
-            }
-            IDXGIAdapter_Release(adapter);
-        }
-        if (SUCCEEDED(hr)) {
-            BpDCompCreateFn dcomp_create = bp_win_dcomp_create_fn();
-            hr = dcomp_create ? dcomp_create((IUnknown *)dxgi, &IID_IDCompositionDevice, (void **)&display->dcomp) : E_NOINTERFACE;
-        }
-        IDXGIDevice_Release(dxgi);
-    }
-    if (SUCCEEDED(hr)) hr = IDCompositionDevice_CreateTargetForHwnd(display->dcomp,
-        display->hwnd, TRUE, &display->dcomp_target);
-    if (SUCCEEDED(hr)) hr = IDCompositionDevice_CreateVisual(display->dcomp, &display->visual);
-    if (SUCCEEDED(hr)) hr = IDCompositionVisual_SetContent(display->visual, (IUnknown *)display->swapchain);
-    if (SUCCEEDED(hr)) hr = IDCompositionTarget_SetRoot(display->dcomp_target, display->visual);
-    if (SUCCEEDED(hr)) hr = IDCompositionDevice_Commit(display->dcomp);
+    if (FAILED(hr)) goto fail;
+    hr = IDXGIDevice_GetParent(dxgi, &IID_IDXGIAdapter, (void **)&adapter);
+    if (FAILED(hr)) goto fail;
+    hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+    if (FAILED(hr)) goto fail;
+    DXGI_SWAP_CHAIN_DESC1 desc = { .Width = display->width, .Height = display->height,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+        .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT };
+    hr = IDXGIFactory2_CreateSwapChainForComposition(factory,
+        (IUnknown *)display->device, &desc, NULL, &display->swapchain);
+    if (FAILED(hr)) goto fail;
+    hr = IDXGISwapChain1_QueryInterface(display->swapchain, &IID_IDXGISwapChain2, (void **)&flip);
+    if (FAILED(hr)) goto fail;
+    display->frame_latency_waiter = IDXGISwapChain2_GetFrameLatencyWaitableObject(flip);
+    if (!display->frame_latency_waiter) { hr = E_FAIL; goto fail; }
+    BpDCompCreateFn dcomp_create = bp_win_dcomp_create_fn();
+    hr = dcomp_create ? dcomp_create((IUnknown *)dxgi, &IID_IDCompositionDevice, (void **)&display->dcomp) : E_NOINTERFACE;
+    if (FAILED(hr)) goto fail;
+    hr = IDCompositionDevice_CreateTargetForHwnd(display->dcomp, display->hwnd, TRUE, &display->dcomp_target);
+    if (FAILED(hr)) goto fail;
+    hr = IDCompositionDevice_CreateVisual(display->dcomp, &display->visual);
+    if (FAILED(hr)) goto fail;
+    hr = IDCompositionVisual_SetContent(display->visual, (IUnknown *)display->swapchain);
+    if (FAILED(hr)) goto fail;
+    hr = IDCompositionTarget_SetRoot(display->dcomp_target, display->visual);
+    if (FAILED(hr)) goto fail;
+    hr = IDCompositionDevice_Commit(display->dcomp);
+    if (FAILED(hr)) goto fail;
+    IDXGISwapChain2_Release(flip);
+    IDXGIFactory2_Release(factory);
+    IDXGIAdapter_Release(adapter);
+    IDXGIDevice_Release(dxgi);
+    return S_OK;
+fail:
+    if (flip) IDXGISwapChain2_Release(flip);
+    if (factory) IDXGIFactory2_Release(factory);
+    if (adapter) IDXGIAdapter_Release(adapter);
+    if (dxgi) IDXGIDevice_Release(dxgi);
+    bp_win_release_graphics(display);
     return hr;
 }
 

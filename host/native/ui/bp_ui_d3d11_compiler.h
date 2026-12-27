@@ -32,6 +32,7 @@ HRESULT bp_ui_d3d_create_ui_shaders(
     ID3D11PixelShader **out_blur_ps
 );
 void bp_ui_d3d_compiler_trim(bool force);
+bool bp_ui_win_dll_ready(const wchar_t *name);
 
 BpUiDxbcPool *bp_ui_dxbc_pool_create(void);
 void bp_ui_dxbc_pool_invalidate(BpUiDxbcPool *pool);

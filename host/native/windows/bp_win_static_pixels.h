@@ -2,11 +2,23 @@
 #define RASTRA_WIN_STATIC_PIXELS_H
 #include "bp_host.h"
 #include <math.h>
+#include <string.h>
 
 // The WIC decoder has already applied orientation and downsampling. Match the
 // image shader's pixel centers for a second monitor, crop or upscale.
 static inline void bp_static_pixels(uint8_t *dst, int w, int h, const uint8_t *src, int sw, int sh, int mode) {
     if (!dst || !src || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    if (sw == w && sh == h) {
+        size_t n = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t px;
+            memcpy(&px, src + i * 4u, 4u);
+            uint32_t bgra = (px & 0x0000FF00u) | ((px & 0x000000FFu) << 16) |
+                ((px & 0x00FF0000u) >> 16) | 0xFF000000u;
+            memcpy(dst + i * 4u, &bgra, 4u);
+        }
+        return;
+    }
     double sx = (double)sw / w, sy = (double)sh / h;
     if (mode == BP_SCALE_FILL) sx = sy = fmin(sx, sy);
     if (mode == BP_SCALE_FIT) sx = sy = fmax(sx, sy);

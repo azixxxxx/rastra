@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 #include "bp_win_http_policy.h"
 #include <bcrypt.h>
 #include <winhttp.h>
@@ -157,6 +157,9 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
     if (has_expected && !bp_http_sha256_hex(expected_sha256, expected)) return BP_ERR_INVALID_ARG;
     if (!url || !dest_path || !*dest_path || !max_bytes || max_bytes > BP_HOST_MAX_DOWNLOAD_BYTES ||
         _strnicmp(url, "https://", 8u) || !bp_http_headers_valid(headers, header_count)) return BP_ERR_INVALID_ARG;
+    if (!bp_win_dll_ready(L"winhttp.dll") || !bp_win_dll_ready(L"ws2_32.dll") || !bp_win_dll_ready(L"bcrypt.dll")) {
+        out_result->err_code = BP_ERR_UNSUPPORTED; return BP_ERR_UNSUPPORTED;
+    }
     wchar_t *wide_url = bp_win_utf8_to_wide(url);
     wchar_t host[256] = {0}, path[8192] = {0}; INTERNET_PORT port = 0;
     if (!wide_url || !bp_http_copy_url_parts(wide_url, host, sizeof(host) / sizeof(host[0]),

@@ -29,7 +29,7 @@ pub const MIN_VIEWPORT_W: f32 = 640.0;
 pub const MIN_VIEWPORT_H: f32 = 420.0;
 
 /// Fixed `clay.h` arena & command ceilings (`host/native/ui/bp_ui_clay.c`).
-pub const CLAY_ARENA_CAP_BYTES: u32 = 252 * 1024;
+pub const CLAY_ARENA_CAP_BYTES: u32 = 384 * 1024;
 pub const CLAY_MAX_ELEMS: usize = 256;
 pub const CLAY_MAX_RAW_CMDS: usize = 512;
 pub const CLAY_MAX_FINAL_CMDS: usize = 2048;
