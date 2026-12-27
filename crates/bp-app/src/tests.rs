@@ -399,8 +399,9 @@ fn dispatch_version_help_doctor_shaders_monitors_catalog() {
     let env = mock_env(&dir);
     let host = MockHost::default();
 
+    let expected_version = format!("rastra {}", env!("CARGO_PKG_VERSION"));
     for (args, expected) in [
-        (vec_s(&["--version"]), "rastra 2.1.0"),
+        (vec_s(&["--version"]), expected_version.as_str()),
         (vec_s(&["help"]), "rastra next"),
         (vec_s(&["doctor"]), "BP_CAP_LIVE_SHADERS=1"),
         (vec_s(&["shaders"]), "monolith_shaft"),

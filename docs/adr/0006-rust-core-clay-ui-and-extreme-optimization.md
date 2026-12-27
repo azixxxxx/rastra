@@ -1,5 +1,7 @@
 # ADR-0006: Rust Core + `naga` + `clay.h` UI + Extreme Native Optimization (`v1.0.0` GA)
 
+> **License Note**: Superseded on license by MIT commit `8c01708` (active license is MIT in `LICENSE`).
+
 - **Status**: Accepted (2026-12-25)
 - **Deciders**: Azim Sukhanov (Project Owner), Architecture Council (Gemini Neon, Gemini Carbon, Gemini Helium)
 - **Supersedes**: Blood `v0.0.19` toolchain & `pkg/ui` GUI sections of `ADR-0001`, `ADR-0003`, `ADR-0005` (retains 3-layer separation, single binary, native IPC security, DirectComposition/Metal backends, and `MITNC-1.0` license from `ADR-0004`).

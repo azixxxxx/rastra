@@ -100,6 +100,12 @@ fn render_studio_canvas_rgba(
 
 #[test]
 fn g_fx_live_transforms_shader_and_image_sources_across_all_gate_modes() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(
+        bp_ui::has_native_presenter(),
+        "native GPU presenter must be available on macOS/Windows"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if !bp_ui::has_native_presenter() {
         return;
     }
@@ -306,6 +312,12 @@ fn center_canvas_channel_means(rgba: &[u8], w: u32, h: u32) -> (f32, f32, f32) {
 
 #[test]
 fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(
+        bp_ui::has_native_presenter(),
+        "native GPU presenter must be available on macOS/Windows"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if !bp_ui::has_native_presenter() {
         return;
     }
@@ -358,7 +370,7 @@ fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
         "Adaptive Matrix on bright yellow image must preserve warm yellow/red hue: mean_R={mean_r:.3}, mean_B={mean_b:.3}"
     );
 
-    // 2. Living-Photo Tier-1 FX (LivingScene, WaterFlow, Sunbeams, Particles, Twinkle):
+    // 2. Living-Photo Tier-1 FX (LivingScene, WaterFlow, Sunbeams, Breeze, Particles, Twinkle):
     //    produce distinct non-black animated frames at t = 0.2s vs t = 2.4s.
     let rich_img = build_rich_test_image(W, H);
     pres.upload_image(1, &rich_img, W, H)
@@ -368,6 +380,7 @@ fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
         ("living_scene", FxMode::LivingScene),
         ("water_flow", FxMode::WaterFlow),
         ("sunbeams", FxMode::Sunbeams),
+        ("breeze", FxMode::Breeze),
         ("particles", FxMode::Particles),
         ("twinkle", FxMode::Twinkle),
     ] {

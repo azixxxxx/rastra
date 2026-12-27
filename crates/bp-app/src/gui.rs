@@ -3229,7 +3229,11 @@ pub fn run_gui(
             state.wallhaven_searching = !update.done;
             state.wallhaven_loading_more = false;
             if update.rate_limited {
-                wh_rate_limit_until = now + Duration::from_secs(10);
+                wh_rate_limit_until = wh_rate_limit_until.max(now + Duration::from_secs(10));
+            } else if update.append && update.page == 0 && update.done && update.items.is_empty() {
+                // Back off failed infinite-scroll fetches so a transient offline/5xx error does
+                // not spin in a tight retry loop while preserving `state.wallhaven_page`.
+                wh_rate_limit_until = wh_rate_limit_until.max(now + Duration::from_secs(5));
             }
             if update.page > 0 {
                 state.wallhaven_page = update.page;

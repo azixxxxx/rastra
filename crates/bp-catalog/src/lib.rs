@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_v2_1() {
-        assert_eq!(VERSION, "2.1.0");
+    fn version_matches_cargo_pkg() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 }

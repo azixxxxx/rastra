@@ -1,5 +1,7 @@
 # ADR-0009: Rastra v1.1.0 — 10k Catalog v2, Precision Smart Search, Wallhaven Live Connector & Virtualized Library
 
+> **License Note**: Superseded on license by MIT commit `8c01708` (active license is MIT in `LICENSE`).
+
 - **Status**: Accepted (`2026-12-26`, reviewed by Gemini Neon + GPT-6.3 Astra Architecture Council)
 - **Baseline**: `main` @ `52b93f5` (`v1.0.0` GA, `355` macOS / `347` Win11 tests, `rastra` `2.33 MiB` / `rastra.exe` `2.60 MiB`)
 - **License**: `LicenseRef-MITNC-1.0` (strictly excluding Anthropic/Claude; zero `CC BY-NC-SA`/`CC-BY-SA` in bundled or curated packs)

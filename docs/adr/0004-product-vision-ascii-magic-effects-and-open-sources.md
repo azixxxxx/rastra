@@ -1,5 +1,7 @@
 # ADR-0004: Product Vision, MITNC-1.0 License, ASCII Magic-Style GPU Effects, and Open Distribution
 
+> **License Note**: Superseded on license by MIT commit `8c01708` (active license is MIT in `LICENSE`).
+
 - **Status**: Accepted (2026-12-23)
 - **Deciders**: Azim Sukhanov (Project Owner)
 

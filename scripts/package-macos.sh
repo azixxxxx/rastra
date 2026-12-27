@@ -38,7 +38,7 @@ tar_name="rastra-${VERSION}-macos-arm64.tar.gz"
 dmg_path="${release_dir}/${dmg_name}"
 tar_path="${release_dir}/${tar_name}"
 
-# Keep catalog/ on the executable ancestor search path used by catalog_runtime.
+# Keep catalog/ in Contents/Resources/ for macOS .app bundles and alongside CLI tarballs.
 copy_catalog() {
     mkdir -p "$1/catalog/v1" "$1/catalog/v2"
     cp catalog/v1/index.json "$1/catalog/v1/"
@@ -62,7 +62,7 @@ PYTHON
 }
 dist/rastra catalog --verify catalog/v1/index.json
 dist/rastra catalog --verify catalog/v2/manifest.json
-copy_catalog "$app_bundle/Contents"
+copy_catalog "$app_bundle/Contents/Resources"
 
 # Validate Info.plist and strip extended attributes before ad-hoc signing.
 plutil -lint "$app_bundle/Contents/Info.plist" >/dev/null
@@ -102,7 +102,7 @@ mountpoint="$stage_root/mounted"
 mkdir "$mountpoint"
 hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" "$dmg_path"
 mounted="$mountpoint"
-verify_catalog "$mounted/Rastra.app/Contents"
+verify_catalog "$mounted/Rastra.app/Contents/Resources"
 codesign --verify --deep --strict "$mounted/Rastra.app"
 hdiutil detach "$mounted"
 mounted=""

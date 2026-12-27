@@ -261,7 +261,7 @@ impl Default for FxState {
             posterize_levels: 5.0,
             ink_edge: 0.0,
             thermal_mix: 0.0,
-            mosaic_size: 8.0,
+            mosaic_size: 0.0,
         }
     }
 }

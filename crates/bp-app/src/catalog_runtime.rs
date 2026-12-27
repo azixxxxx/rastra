@@ -271,21 +271,34 @@ pub fn catalog_v2_search_dirs(env: &AppEnv) -> Vec<PathBuf> {
         }
     }
 
-    // 2. Exe-adjacent portable directory. Release builds trust ONLY the immediate exe directory;
+    // 2. Exe-adjacent portable directory & macOS .app Contents/Resources/catalog/v2.
+    //    Release builds trust ONLY the immediate exe dir and standard bundle Resources;
     //    the 6-ancestor dev walk (Cargo `target/.../out` -> repo `catalog/v2`) is debug-only.
     if let Ok(exe) = std::env::current_exe() {
         #[cfg(debug_assertions)]
-        push_exe_ancestor_catalog_v2_dirs(&exe, &mut dirs);
-        #[cfg(not(debug_assertions))]
-        if let Some(dir) = exe.parent() {
-            dirs.push(dir.join("catalog").join("v2"));
+        {
+            push_release_exe_catalog_v2_dirs(&exe, &mut dirs);
+            push_exe_ancestor_catalog_v2_dirs(&exe, &mut dirs);
         }
+        #[cfg(not(debug_assertions))]
+        push_release_exe_catalog_v2_dirs(&exe, &mut dirs);
     }
 
     // 3. Working-directory fallback is dev-only (never trusted in release builds).
     #[cfg(debug_assertions)]
     dirs.push(PathBuf::from("catalog").join("v2"));
     dirs
+}
+
+pub(crate) fn push_release_exe_catalog_v2_dirs(exe: &Path, dirs: &mut Vec<PathBuf>) {
+    if let Some(dir) = exe.parent() {
+        dirs.push(dir.join("catalog").join("v2"));
+        if dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+            && let Some(contents) = dir.parent()
+        {
+            dirs.push(contents.join("Resources").join("catalog").join("v2"));
+        }
+    }
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -881,6 +894,25 @@ mod tests {
             dirs.contains(&PathBuf::from("/repo/catalog/v2")),
             "expected 6-ancestor walk to reach /repo/catalog/v2, got: {dirs:?}"
         );
+    }
+
+    #[test]
+    fn release_exe_search_includes_macos_bundle_resources_only() {
+        let app_exe = Path::new("/Applications/Rastra.app/Contents/MacOS/rastra");
+        let mut dirs = Vec::new();
+        push_release_exe_catalog_v2_dirs(app_exe, &mut dirs);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/Applications/Rastra.app/Contents/MacOS/catalog/v2"),
+                PathBuf::from("/Applications/Rastra.app/Contents/Resources/catalog/v2"),
+            ]
+        );
+
+        let cli_exe = Path::new("/usr/local/bin/rastra");
+        let mut cli_dirs = Vec::new();
+        push_release_exe_catalog_v2_dirs(cli_exe, &mut cli_dirs);
+        assert_eq!(cli_dirs, vec![PathBuf::from("/usr/local/bin/catalog/v2")]);
     }
 
     #[test]
