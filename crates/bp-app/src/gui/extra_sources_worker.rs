@@ -145,13 +145,21 @@ impl ExtraSourcesWorker {
 
     /// Start a new query generation across all currently enabled extra sources (`page = 1`).
     pub(crate) fn schedule_all_enabled(&mut self, query_text: &str, page: u16) -> u64 {
-        let next_gen = self
-            .generation
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| {
-                Some(g.wrapping_add(1).max(1))
-            })
-            .map(|prev| prev.wrapping_add(1).max(1))
-            .unwrap_or(1);
+        let next_gen = {
+            let mut cur = self.generation.load(Ordering::SeqCst);
+            loop {
+                let cand = cur.wrapping_add(1).max(1);
+                match self.generation.compare_exchange_weak(
+                    cur,
+                    cand,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break cand,
+                    Err(observed) => cur = observed,
+                }
+            }
+        };
         let sources = self.active_sources();
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.clear();

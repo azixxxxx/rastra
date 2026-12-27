@@ -2,6 +2,7 @@
 
 #include <bcrypt.h>
 #include <d3dcompiler.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,14 +11,18 @@
 
 #define BP_MAX_CACHE_BYTES (64u * 1024u * 1024u)
 
-#define BP_SHADER_CACHE_SLOTS 8u
-typedef struct BpShaderCache { uint64_t hash; ID3DBlob *blob; } BpShaderCache;
+#define BP_SHADER_CACHE_SLOTS 64u
+#define BP_FX_CACHE_SLOTS 4u
+typedef struct BpShaderCache { uint64_t hash; ID3DBlob *blob; volatile LONG64 used_seq; } BpShaderCache;
 static BpShaderCache g_shader_cache[BP_SHADER_CACHE_SLOTS];
+static BpShaderCache g_fx_cache[BP_FX_CACHE_SLOTS];
+static volatile LONG64 g_shader_cache_seq = 0;
 static SRWLOCK g_shader_cache_lock;
 
 static uint64_t bp_shader_cache_hash(const char *src, size_t len, const char *target) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; i++) { h ^= (uint8_t)src[i]; h *= 1099511628211ULL; }
+    h ^= 0xffULL; h *= 1099511628211ULL;
     for (size_t i = 0; target[i]; i++) { h ^= (uint8_t)target[i]; h *= 1099511628211ULL; }
     return h;
 }
@@ -85,11 +90,15 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     char target[64];
     if (snprintf(target, sizeof(target), "%s:%s", profile, entry) < 0) return NULL;
     uint64_t hash = bp_shader_cache_hash(source, len, target);
+    bool is_fx = strncmp(entry, "fx_", 3u) == 0;
+    BpShaderCache *slots = is_fx ? g_fx_cache : g_shader_cache;
+    UINT count = is_fx ? BP_FX_CACHE_SLOTS : BP_SHADER_CACHE_SLOTS;
     AcquireSRWLockShared(&g_shader_cache_lock);
     ID3DBlob *cached = NULL;
-    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) if (g_shader_cache[i].hash == hash && g_shader_cache[i].blob) {
-        cached = g_shader_cache[i].blob;
+    for (UINT i = 0; i < count; i++) if (slots[i].hash == hash && slots[i].blob) {
+        cached = slots[i].blob;
         ID3D10Blob_AddRef(cached);
+        InterlockedExchange64(&slots[i].used_seq, InterlockedIncrement64(&g_shader_cache_seq));
         break;
     }
     ReleaseSRWLockShared(&g_shader_cache_lock);
@@ -111,20 +120,18 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
         return NULL;
     }
     AcquireSRWLockExclusive(&g_shader_cache_lock);
-    UINT victim = 0;
-    for (UINT i = 0; i < BP_SHADER_CACHE_SLOTS; i++) {
-        if (g_shader_cache[i].blob && g_shader_cache[i].hash == hash) {
-            victim = i;
-            break;
-        }
-        if (!g_shader_cache[i].blob) {
-            victim = i;
-            break;
-        }
+    UINT match = count, empty = count, victim = 0;
+    LONG64 oldest = LLONG_MAX;
+    for (UINT i = 0; i < count; i++) {
+        if (slots[i].blob && slots[i].hash == hash) { match = i; break; }
+        if (!slots[i].blob) { if (empty == count) empty = i; }
+        else if (slots[i].used_seq < oldest) { oldest = slots[i].used_seq; victim = i; }
     }
-    if (g_shader_cache[victim].blob) ID3D10Blob_Release(g_shader_cache[victim].blob);
-    g_shader_cache[victim].hash = hash;
-    g_shader_cache[victim].blob = blob;
+    UINT slot = match < count ? match : (empty < count ? empty : victim);
+    if (slots[slot].blob) ID3D10Blob_Release(slots[slot].blob);
+    slots[slot].hash = hash;
+    slots[slot].blob = blob;
+    slots[slot].used_seq = InterlockedIncrement64(&g_shader_cache_seq);
     ID3D10Blob_AddRef(blob);
     ReleaseSRWLockExclusive(&g_shader_cache_lock);
     return blob;

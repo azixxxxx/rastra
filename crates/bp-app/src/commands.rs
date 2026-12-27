@@ -1428,6 +1428,21 @@ fn cmd_cache(ca: &CacheArgs, env: &AppEnv, out: &mut dyn Write, err: &mut dyn Wr
     }
 }
 
+fn validate_shader_import_stem(stem: &str) -> Result<String, String> {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains(['/', '\\', ':', '\0'])
+        || stem.chars().any(char::is_control)
+    {
+        return Err(format!("invalid shader import filename stem: {stem}"));
+    }
+    match sanitize_entry_path(&format!("{stem}.wgsl")) {
+        Ok(s) if !s.contains(['/', '\\']) => Ok(s),
+        _ => Err(format!("unsafe shader import filename stem: {stem}")),
+    }
+}
+
 pub fn import_single_file(
     target: &str,
     out_path: Option<&str>,
@@ -1543,19 +1558,10 @@ pub fn import_single_file(
     let dest = if let Some(p) = out_path {
         p.to_string()
     } else {
-        if stem.is_empty()
-            || stem == "."
-            || stem == ".."
-            || stem.contains(['/', '\\', ':', '\0'])
-            || stem.chars().any(char::is_control)
-        {
-            emit!(err, "invalid shader import filename stem: {stem}");
-            return 1;
-        }
-        let safe_name = match sanitize_entry_path(&format!("{stem}.wgsl")) {
-            Ok(s) if !s.contains(['/', '\\']) => s,
-            _ => {
-                emit!(err, "unsafe shader import filename stem: {stem}");
+        let safe_name = match validate_shader_import_stem(stem) {
+            Ok(s) => s,
+            Err(msg) => {
+                emit!(err, "{msg}");
                 return 1;
             }
         };
@@ -3580,6 +3586,7 @@ mod restore_tests {
         assert_eq!(host.spawn_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn import_single_file_rejects_posix_backslash_traversal_stem() {
         let dir = std::env::temp_dir().join(format!(
@@ -3618,6 +3625,31 @@ mod restore_tests {
         );
         assert!(!dir.join(".config").join("evil.wgsl").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_shader_import_stem_rejects_traversal_and_separators() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            r"..\..\evil",
+            "../evil",
+            "sub/evil",
+            r"sub\evil",
+            "C:evil",
+            "bad\0name",
+            "bad\x07name",
+        ] {
+            assert!(
+                super::validate_shader_import_stem(bad).is_err(),
+                "expected stem {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            super::validate_shader_import_stem("clean_shader").as_deref(),
+            Ok("clean_shader.wgsl")
+        );
     }
 
     #[test]

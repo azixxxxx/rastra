@@ -431,8 +431,10 @@ fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
 
         let diff = mean_abs_diff(&frame_a, &frame_b);
         let changed_px = frame_a
-            .chunks_exact(4)
-            .zip(frame_b.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frame_b.as_chunks::<4>().0.iter())
             .filter(|(pa, pb)| pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2])
             .count();
         assert!(
