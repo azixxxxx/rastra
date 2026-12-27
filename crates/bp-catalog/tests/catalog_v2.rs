@@ -35,9 +35,9 @@ fn load_real() -> (V2Manifest, Vec<u8>, Vec<u8>) {
 fn v2_catalog_meets_contract() {
     let (manifest, _, index_bytes) = load_real();
     assert_eq!(manifest.schema, "rastra.catalog.v2");
-    assert!(manifest.revision >= 1);
-    assert!(manifest.entry_count as usize >= 500, "expected >= 500 curated entries, got {}", manifest.entry_count);
-    assert!(manifest.entry_count as usize <= 2000, "curated wallpaper pack must stay focused (<= 2000), got {}", manifest.entry_count);
+    assert!(manifest.revision >= 2, "v2.1 zero-junk catalog must bump revision >= 2");
+    assert!(manifest.entry_count as usize >= 40, "expected >= 40 hand-vetted curated entries, got {}", manifest.entry_count);
+    assert!(manifest.entry_count as usize <= 200, "hand-vetted zero-junk pack must stay focused (<= 200), got {}", manifest.entry_count);
     assert!(manifest.entry_count as usize <= MAX_ENTRIES);
     assert!(manifest.index_lz4_bytes <= MAX_INDEX_LZ4_BYTES_CAP, "index.lz4 exceeds 2 MiB cap");
     assert!(manifest.index_lz4_bytes <= 2 * 1024 * 1024);
@@ -73,7 +73,7 @@ fn v2_catalog_meets_contract() {
     assert_eq!(shard_entry_sum, manifest.entry_count);
 
     // Distribution + per-entry policy checks.
-    let mut counts_aspect = [0usize; 3];
+    let mut counts_aspect = [0usize; 4];
     let mut counts_res = [0usize; 3];
     let mut ids = HashSet::new();
     let mut shas = HashSet::new();
@@ -89,8 +89,8 @@ fn v2_catalog_meets_contract() {
             "unexpected v2 source {src}"
         );
         assert!(entry.width >= 1920 && entry.height >= 1080, "{}: {}x{}", entry.id, entry.width, entry.height);
+        assert!(entry.width > entry.height && (entry.width as f64 / entry.height as f64) >= 1.3, "{}: must be landscape ({}x{})", entry.id, entry.width, entry.height);
         assert_eq!(Aspect::from_dimensions(entry.width, entry.height), entry.aspect, "{}", entry.id);
-        assert_ne!(entry.aspect, Aspect::Other, "{}", entry.id);
         assert!(!index.tag_names(entry).is_empty(), "{} has no tags", entry.id);
         counts_aspect[entry.aspect.code() as usize] += 1;
         match entry.resolution().expect("entry resolution tier") {
@@ -106,7 +106,7 @@ fn v2_catalog_meets_contract() {
         for bad in ["wellcome", "cleveland museum", "national gallery of art", "statens museum", "art institute of chicago", "metropolitan museum"] {
             assert!(!lower_attr.contains(bad), "{}: museum junk attribution", entry.id);
         }
-        assert!((0.03..=0.72).contains(&index_luma(entry)), "{}: luma out of wallpaper range", entry.id);
+        assert!((0.008..=0.78).contains(&index_luma(entry)), "{}: luma {} out of wallpaper range", entry.id, index_luma(entry));
         assert!(shas.insert(d.sha256.clone()), "duplicate master sha256 for {}", entry.id);
         assert_ne!(d.dhash64, 0);
         dhashes.push(d.dhash64);

@@ -1,54 +1,39 @@
 {
   "schema": "rastra.catalog.v2.report",
-  "generated_at": "2026-12-26T00:00:00Z",
-  "entry_count": 535,
-  "index_lz4_bytes": 39953,
-  "index_raw_bytes": 65496,
-  "index_lz4_sha256": "29b77095d82a29d42d445b5dd68e692c79bc360e82c721f84aa5c84e6fd92f86",
-  "details_shards": 8,
-  "details_lz4_bytes": 74019,
-  "details_raw_bytes": 247244,
+  "revision": 2,
+  "generated_at": "2026-12-27T00:00:00Z",
+  "source_allowlist": "catalog/approved.json",
+  "entry_count": 69,
+  "index_lz4_bytes": 6156,
+  "index_raw_bytes": 8354,
+  "index_lz4_sha256": "177d3f79c2f1ccc6826d4186e7e099742e3f8acf3b335996a3a6af85bf89f467",
+  "details_shards": 4,
+  "details_lz4_bytes": 10501,
+  "details_raw_bytes": 27657,
   "by_resolution": {
-    "1080p+": 10,
-    "2K+": 156,
-    "4K+": 369
+    "1080p+": 5,
+    "2K+": 5,
+    "4K+": 59
   },
   "by_aspect": {
-    "16:10": 172,
-    "16:9": 344,
-    "21:9": 19
+    "16:10": 6,
+    "16:9": 4,
+    "21:9": 4,
+    "other": 55
   },
   "by_source": {
-    "ESA/Hubble": 2,
-    "NASA Image and Video Library": 1,
-    "Wikimedia Commons": 532
+    "ESA/Hubble": 14,
+    "NASA Image and Video Library": 9,
+    "Wikimedia Commons": 46
   },
   "by_license": {
-    "CC-BY-4.0": 350,
-    "CC0-1.0": 157,
-    "Public Domain": 27,
-    "US-PD": 1
-  },
-  "dedup": {
-    "method": "4x16-bit chunk buckets + exact 64-bit Hamming verification (pigeonhole)",
-    "max_hamming": 6,
-    "duplicates_rejected": 2
-  },
-  "rejected": {
-    "aspect": 36,
-    "dhash_degenerate": 1,
-    "dims": 49,
-    "filter_blurry": 2,
-    "filter_border": 11,
-    "filter_dark": 24,
-    "filter_dark_border": 1,
-    "filter_grayscale": 272,
-    "filter_paper": 2,
-    "master_error": 62,
-    "master_format": 4,
-    "pruned_military_press_clutter": 224
+    "CC-BY-4.0": 51,
+    "CC0-1.0": 8,
+    "Public Domain": 3,
+    "US-PD": 7
   },
   "policy": {
+    "curation_mode": "hand-vetted allowlist only (zero bulk scraping)",
     "license_whitelist": [
       "Apache-2.0",
       "BSD-3-Clause",
@@ -58,18 +43,15 @@
       "Public Domain",
       "US-PD"
     ],
-    "aspect_tolerances": {
-      "16:9": "±1%",
-      "16:10": "±1%",
-      "21:9": "±3% (2.370)"
-    },
     "min_master": "1920x1080",
+    "deep_space_min_luma": 0.008,
     "sources": [
       "Wikimedia Commons",
       "ESA/Hubble",
       "NASA Image and Video Library"
     ],
     "excluded": [
+      "Bulk Wikimedia street/vehicle/building dumps",
       "Pexels",
       "Unsplash",
       "Pixabay",
@@ -77,9 +59,7 @@
       "CC-BY-SA",
       "CC-BY-NC",
       "CC-BY-ND",
-      "museum object scans",
-      "Wellcome medical scans",
-      "press photos"
+      "Museum object scans & paintings"
     ]
   }
 }
