@@ -121,7 +121,10 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
     DWORD open_err = ERROR_SUCCESS;
     HANDLE pipe = bp_win_open_pipe(path, deadline, &open_err);
     free(path);
-    if (pipe == INVALID_HANDLE_VALUE) return bp_win_ipc_err(open_err);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) return BP_ERR_IPC_DISCONNECT;
+        return bp_win_ipc_err(open_err);
+    }
     BpWinIpcOp *op = bp_win_op_new();
     uint8_t *wire = (uint8_t *)malloc(req_len + 1u);
     if (!op || !wire) {
