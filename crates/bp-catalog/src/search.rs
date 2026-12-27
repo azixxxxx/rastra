@@ -250,8 +250,10 @@ impl Query {
     }
 
     /// Public hard-filter check for instant server-filtered Wallhaven results (`ADR-0010 D6`).
+    /// Uses Wallhaven card semantics where `dark`/`light` is filtered server-side via `q=` and
+    /// cards carry `luma: None`.
     pub fn matches_filters(&self, row: &SearchItem<'_>) -> bool {
-        self.filters(row)
+        self.wallhaven_filters(row)
     }
 
     /// Verified category is sufficient evidence for the local anime filter.

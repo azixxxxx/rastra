@@ -10,16 +10,23 @@ use serde::{Deserialize, Serialize};
 use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style};
 
 /// How a wallpaper scales onto a monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScaleMode {
     #[default]
-    #[serde(alias = "Fill", alias = "FILL")]
     Fill,
-    #[serde(alias = "Fit", alias = "FIT")]
     Fit,
-    #[serde(alias = "Stretch", alias = "STRETCH")]
     Stretch,
+}
+
+impl<'de> Deserialize<'de> for ScaleMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(scale_mode_from_str(&raw))
+    }
 }
 
 impl ScaleMode {
@@ -125,7 +132,8 @@ impl RedactedSecret {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LocalVideoEntry {
     pub id: String,
     pub title: String,
@@ -361,30 +369,78 @@ pub fn save_config(path: &str, cfg: &WallpaperConfig) -> io::Result<()> {
     save_config_checked(path, cfg, None)
 }
 
-/// Exclusive sibling doubles as a writer lock. Check the original snapshot under
-/// that lock before publishing a read-modify-write transaction by atomic rename.
+fn validate_config_finite(cfg: &WallpaperConfig) -> io::Result<()> {
+    let fx = &cfg.fx;
+    let floats = [
+        cfg.render_scale,
+        cfg.shader_speed,
+        fx.density,
+        fx.scale,
+        fx.crt,
+        fx.chromatic,
+        fx.grain,
+        fx.bloom,
+        fx.glitch,
+        fx.split_pos,
+        fx.color_mix,
+        fx.contrast,
+        fx.tint_r,
+        fx.tint_g,
+        fx.tint_b,
+    ];
+    if floats.iter().any(|v| !v.is_finite()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "config contains non-finite float",
+        ));
+    }
+    Ok(())
+}
+
+/// Synchronize config writes using a cross-platform OS advisory lock (`File::lock`: `flock` on
+/// Unix, `LockFileEx` on Windows) plus an in-process mutex, then atomically stage to a unique
+/// temp file and rename over `path`. Automatically recovers if an earlier process crashed.
+#[allow(clippy::incompatible_msrv)] // File::lock/unlock stabilized in Rust 1.89; workspace uses rustc 1.95+ with zero unsafe.
 pub fn save_config_checked(
     path: &str,
     cfg: &WallpaperConfig,
     expected: Option<&WallpaperConfig>,
 ) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    validate_config_finite(cfg)?;
+
     let dest = Path::new(path);
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    let mut name = dest.as_os_str().to_owned();
-    name.push(".pending");
-    let tmp = Path::new(&name);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+
+    static IN_PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _in_proc_guard = IN_PROCESS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut lock_name = dest.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock_path = Path::new(&lock_name);
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        lock_opts.mode(0o600);
     }
-    let mut file = options.open(tmp).map_err(|e| {
-        io::Error::new(e.kind(), format!("cannot create config .pending file: {e}"))
-    })?;
+    let lock_file = lock_opts
+        .open(lock_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open config lock file: {e}")))?;
+    lock_file
+        .lock()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot lock config file: {e}")))?;
+
     let result = (|| {
         let current = load_config_checked(path)?;
         if expected.is_some_and(|c| *c != current) {
@@ -397,16 +453,38 @@ pub fn save_config_checked(
                 "config exceeds 4 MiB",
             ));
         }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, dest)
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = dest.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = Path::new(&tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(tmp).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot create config temp file: {e}"))
+        })?;
+        let write_res = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(tmp, dest)
+        })();
+        if write_res.is_err()
+            && let Err(e) = fs::remove_file(tmp)
+            && e.kind() != ErrorKind::NotFound
+        {
+            eprintln!("rastra: config cleanup failed: {e}");
+        }
+        write_res
     })();
-    if result.is_err()
-        && let Err(e) = fs::remove_file(tmp)
-    {
-        eprintln!("rastra: config cleanup failed: {e}");
-    }
+
+    let _ = lock_file.unlock();
     result
 }
 
@@ -741,7 +819,20 @@ mod tests {
             serde_json::to_string(&ScaleMode::Fill).expect("serialize"),
             "\"fill\""
         );
-        assert!(serde_json::from_str::<ScaleMode>("\"bogus\"").is_err());
+        // D06-P2-4: unknown future variants fall back safely to Fill instead of breaking config load.
+        assert_eq!(
+            serde_json::from_str::<ScaleMode>("\"cover\"").expect("fallback"),
+            ScaleMode::Fill
+        );
+        assert_eq!(
+            serde_json::from_str::<ScaleMode>("\"bogus\"").expect("fallback"),
+            ScaleMode::Fill
+        );
+        let partial_video: LocalVideoEntry =
+            serde_json::from_str(r#"{"id":"v1","path":"/tmp/a.mp4"}"#).expect("partial video");
+        assert_eq!(partial_video.id, "v1");
+        assert_eq!(partial_video.path, "/tmp/a.mp4");
+        assert_eq!(partial_video.file_size_bytes, 0);
     }
 
     #[test]
@@ -822,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn save_refuses_corrupt_stale_and_concurrent_writes() {
+    fn save_refuses_corrupt_stale_non_finite_and_recovers_stale_pending() {
         let tmp = TempDir::new("config-conflicts");
         let path = tmp.0.join("config.json");
         let file = path.to_str().unwrap();
@@ -834,14 +925,33 @@ mod tests {
         save_config(file, &saved).unwrap();
         assert!(save_config_checked(file, &stale, Some(&stale)).is_err());
         assert_eq!(load_config_checked(file).unwrap(), saved);
-        let lock = tmp.0.join("config.json.pending");
-        fs::write(&lock, "busy").unwrap();
-        assert!(save_config(file, &stale).is_err());
-        assert_eq!(fs::read_to_string(&lock).unwrap(), "busy");
-        fs::remove_file(&lock).unwrap();
+
+        // D06-P1-2: stale legacy `.pending` file must NOT cause permanent config save DoS.
+        let legacy_pending = tmp.0.join("config.json.pending");
+        fs::write(&legacy_pending, "stale-crash-file").unwrap();
+        save_config(file, &saved).expect("save must succeed despite stale .pending");
+        fs::remove_file(&legacy_pending).unwrap();
+
+        // D06-P2-3: non-finite f32 values must be rejected before serialization.
+        let nan_cfg = WallpaperConfig {
+            shader_speed: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(
+            save_config(file, &nan_cfg).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let mut inf_fx = WallpaperConfig::default();
+        inf_fx.fx.bloom = f32::INFINITY;
+        assert_eq!(
+            save_config(file, &inf_fx).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(load_config_checked(file).unwrap(), saved);
+
+        // Corrupt existing config must still refuse blind overwrite.
         fs::write(file, b"{bad").unwrap();
         assert!(save_config(file, &stale).is_err());
         assert_eq!(fs::read(file).unwrap(), b"{bad");
-        assert!(!lock.exists());
     }
 }

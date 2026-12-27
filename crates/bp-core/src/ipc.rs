@@ -372,6 +372,27 @@ fn raw_object_field(
     Ok(raw)
 }
 
+fn validate_ipc_request_ranges(
+    render_scale: f32,
+    fps: i32,
+    volume: i32,
+    scale: &str,
+) -> Result<(), IpcError> {
+    if !render_scale.is_finite() || !(0.5..=1.0).contains(&render_scale) {
+        return Err(ipc_invalid("render_scale must be finite and in 0.5..=1.0"));
+    }
+    if !(15..=120).contains(&fps) {
+        return Err(ipc_invalid("fps must be in 15..=120"));
+    }
+    if !(0..=100).contains(&volume) {
+        return Err(ipc_invalid("volume must be in 0..=100"));
+    }
+    if !matches!(scale, "fill" | "fit" | "stretch") {
+        return Err(ipc_invalid("scale must be fill, fit, or stretch"));
+    }
+    Ok(())
+}
+
 /// Decode one NDJSON frame without its trailing newline.
 pub fn decode_ipc_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
     if let Some(e) = validate_ipc_frame(frame) {
@@ -387,9 +408,7 @@ pub fn decode_ipc_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
     if wire.cmd == "apply" && wire.target.is_empty() {
         return Err(ipc_invalid("apply requires target"));
     }
-    if wire.render_scale < 0.5 || wire.render_scale > 1.0 {
-        return Err(ipc_invalid("render_scale must be in 0.5..1.0"));
-    }
+    validate_ipc_request_ranges(wire.render_scale, wire.fps, wire.volume, &wire.scale)?;
     let params_json = raw_object_field(frame, "params", "{}")?;
     let fx_json = raw_object_field(frame, "fx", "{}")?;
     Ok(IpcRequest {
@@ -489,9 +508,7 @@ fn bool_str(v: bool) -> &'static str {
 
 /// Encode one request. `params_json` must already be a valid JSON object.
 pub fn encode_ipc_request(r: &IpcRequest) -> Result<String, IpcError> {
-    if !r.render_scale.is_finite() {
-        return Err(ipc_invalid("render_scale must be finite"));
-    }
+    validate_ipc_request_ranges(r.render_scale, r.fps, r.volume, &r.scale)?;
     let compact_params = normalize_object_json(&r.params_json, "params")?;
     let emit_fx = !r.fx_json.is_empty() && r.fx_json != "{}";
     let compact_fx = if emit_fx {

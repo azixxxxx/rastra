@@ -258,3 +258,90 @@ fn ten_thousand_rows_never_pad_a_single_verified_hit() {
         SearchOutcome::Matches(vec![9999])
     );
 }
+
+#[test]
+fn wallhaven_cards_without_luma_pass_dark_and_light_hard_filters() {
+    let card = SearchItem {
+        width: 3840,
+        height: 2160,
+        kind: Kind::Image,
+        luma: None,
+        colors: &[],
+        category: Some("general"),
+        tags: &[],
+    };
+    for q in ["dark", "light", "темные", "светлые", "dark forest"] {
+        let parsed = Query::parse(q);
+        assert!(parsed.matches_filters(&card), "{q} must not drop Wallhaven cards");
+    }
+    // Local verified search still requires measured luma for dark/light.
+    assert!(!Query::parse("dark").admits(&card));
+    assert!(!Query::parse("light").admits(&card));
+}
+
+#[test]
+fn leading_hex_color_preserves_hash_and_fails_closed_on_invalid() {
+    assert_eq!(normalize("#cc0000"), "#cc0000");
+    let red = Query::parse("#cc0000");
+    assert_eq!(red.color, Some(0xcc0000));
+    let red_item = SearchItem {
+        colors: &[0xcc0000],
+        ..row(&["landscape"])
+    };
+    assert!(red.admits(&red_item));
+
+    for bad in ["#0066cd", "#zzzzzz"] {
+        assert_eq!(normalize(bad), bad);
+        let q = Query::parse(bad);
+        assert_eq!(q.color, None, "{bad}");
+        assert!(q.terms().is_empty(), "{bad} must not become a tag term");
+        assert!(!q.admits(&row(&["landscape"])), "{bad} must fail closed");
+        assert!(!q.matches_filters(&SearchItem {
+            luma: None,
+            ..row(&["landscape"])
+        }));
+    }
+}
+
+#[test]
+fn negated_tokens_never_create_positive_filters() {
+    for (text, expected_q) in [
+        ("-blue", "-blue"),
+        ("-4k", "-4k"),
+        ("-anime", "-anime"),
+        ("-dark", "-dark"),
+    ] {
+        let q = Query::parse(text);
+        assert_eq!(q.color, None, "{text}");
+        assert_eq!(q.resolution, None, "{text}");
+        assert!(!q.anime, "{text}");
+        assert_eq!(q.dark, None, "{text}");
+        assert!(q.terms().is_empty(), "{text}");
+        assert_eq!(q.wallhaven_query(), expected_q, "{text}");
+    }
+    // Mixed negation keeps positive tokens working.
+    let q = Query::parse("-anime -4k mountains");
+    assert!(!q.anime);
+    assert_eq!(q.resolution, None);
+    assert_eq!(q.terms().len(), 1);
+    assert_eq!(q.terms()[0].name, "mountain");
+    assert_eq!(q.wallhaven_query(), "-4k -anime mountains");
+}
+
+#[test]
+fn wallhaven_translate_matches_color_leading_phrases_before_filters() {
+    assert_eq!(bp_catalog::search::wallhaven_translate("черная дыра"), "black hole");
+    assert_eq!(bp_catalog::search::wallhaven_translate("black hole"), "black hole");
+    assert_eq!(
+        bp_catalog::search::wallhaven_translate("black and white"),
+        "monochrome"
+    );
+    assert_eq!(
+        bp_catalog::search::wallhaven_translate("черно-белые"),
+        "monochrome"
+    );
+    assert_eq!(
+        bp_catalog::search::wallhaven_translate("северное сияние, 4k"),
+        "aurora borealis"
+    );
+}

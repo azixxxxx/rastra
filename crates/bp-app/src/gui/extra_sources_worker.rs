@@ -135,7 +135,9 @@ impl ExtraSourcesWorker {
     #[allow(dead_code)]
     pub(crate) fn update_config(&mut self, config: ExtraSourceConfig) {
         self.config = config.clone();
+        let active = self.active_sources();
         if let Ok(mut st) = self.shared.0.lock() {
+            st.queue.retain(|j| active.contains(&j.source));
             st.config_update = Some(config);
             self.shared.1.notify_all();
         }
@@ -143,7 +145,13 @@ impl ExtraSourcesWorker {
 
     /// Start a new query generation across all currently enabled extra sources (`page = 1`).
     pub(crate) fn schedule_all_enabled(&mut self, query_text: &str, page: u16) -> u64 {
-        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+        let next_gen = self
+            .generation
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| {
+                Some(g.wrapping_add(1).max(1))
+            })
+            .map(|prev| prev.wrapping_add(1).max(1))
+            .unwrap_or(1);
         let sources = self.active_sources();
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.clear();

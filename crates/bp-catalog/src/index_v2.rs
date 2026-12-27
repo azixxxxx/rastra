@@ -561,16 +561,20 @@ impl V2Manifest {
                     }
                 }
                 let alg = v.str_field("alg").unwrap_or("").to_string();
-                if !matches!(alg.as_str(), "sha256-digest" | "ed25519") {
-                    return Err(CatalogError::Signature(format!("unsupported alg '{alg}'")));
-                }
+                let alg_len = match alg.as_str() {
+                    "sha256-digest" => 64,
+                    "ed25519" => 128,
+                    _ => return Err(CatalogError::Signature(format!("unsupported alg '{alg}'"))),
+                };
                 let key_id = v.str_field("key_id").unwrap_or("").to_string();
                 let value_hex = v.str_field("value_hex").unwrap_or("").to_string();
                 if key_id.is_empty() || key_id.len() > 64 {
                     return Err(CatalogError::Signature("invalid key_id".into()));
                 }
-                if !is_hex_lower(&value_hex, 64) && !is_hex_lower(&value_hex, 128) {
-                    return Err(CatalogError::Signature("signature value must be lowercase hex".into()));
+                if !is_hex_lower(&value_hex, alg_len) {
+                    return Err(CatalogError::Signature(format!(
+                        "signature value for '{alg}' must be {alg_len} lowercase hex chars"
+                    )));
                 }
                 Some(Signature { alg, key_id, value_hex })
             }
@@ -622,6 +626,17 @@ impl V2Manifest {
             .ok_or_else(|| CatalogError::Signature("v2 manifest missing signature block".into()))?;
         match sig.alg.as_str() {
             "sha256-digest" => {
+                if verifier.is_some() {
+                    return Err(CatalogError::Signature(
+                        "v2 manifest signature algorithm downgrade rejected: verifier requires ed25519"
+                            .into(),
+                    ));
+                }
+                if !is_hex_lower(&sig.value_hex, 64) {
+                    return Err(CatalogError::Signature(
+                        "v2 sha256-digest signature must be 64 lowercase hex chars".into(),
+                    ));
+                }
                 let digest = self.canonical_digest();
                 if sig.value_hex != digest {
                     return Err(CatalogError::Signature(format!(
@@ -632,6 +647,11 @@ impl V2Manifest {
                 Ok(())
             }
             "ed25519" => {
+                if !is_hex_lower(&sig.value_hex, 128) {
+                    return Err(CatalogError::Signature(
+                        "v2 ed25519 signature must be 128 lowercase hex chars".into(),
+                    ));
+                }
                 let v = verifier.ok_or_else(|| CatalogError::Signature("ed25519 v2 manifest requires a verifier".into()))?;
                 if !v.verify(&sig.key_id, self.canonical_payload().as_bytes(), &sig.value_hex) {
                     return Err(CatalogError::Signature("v2 manifest ed25519 signature invalid".into()));
@@ -1337,6 +1357,44 @@ mod tests {
             }
         }
         assert!(m.verify(Some(&Reject)).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_sha256_downgrade_and_alg_bound_hex_length() {
+        struct Reject;
+        impl SignatureVerifier for Reject {
+            fn verify(&self, _k: &str, _m: &[u8], _s: &str) -> bool {
+                false
+            }
+        }
+        let (m, _, _) = sample_bundle();
+        assert_eq!(m.signature.as_ref().unwrap().alg, "sha256-digest");
+        assert!(m.verify(None).is_ok());
+        assert!(matches!(m.verify(Some(&Reject)), Err(CatalogError::Signature(_))));
+
+        // ed25519 with 64-hex value must fail parse.
+        let mut ed_short = m.clone();
+        ed_short.signature = Some(Signature {
+            alg: "ed25519".into(),
+            key_id: "test".into(),
+            value_hex: "a".repeat(64),
+        });
+        assert!(matches!(
+            V2Manifest::parse(ed_short.to_json().as_bytes()),
+            Err(CatalogError::Signature(_))
+        ));
+
+        // sha256-digest with 128-hex value must fail parse.
+        let mut digest_long = m.clone();
+        digest_long.signature = Some(Signature {
+            alg: "sha256-digest".into(),
+            key_id: "test".into(),
+            value_hex: "a".repeat(128),
+        });
+        assert!(matches!(
+            V2Manifest::parse(digest_long.to_json().as_bytes()),
+            Err(CatalogError::Signature(_))
+        ));
     }
 
     #[test]

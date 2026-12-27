@@ -33,6 +33,8 @@ pub const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const MAX_RSS_ITEMS: usize = 256;
+/// Hard scan window for a single XML open tag (`<item ...>` / `<enclosure ...>`).
+const MAX_OPEN_TAG_BYTES: usize = 4096;
 
 /// Supported observatory RSS 2.0 feeds (100% `CC-BY-4.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -304,6 +306,11 @@ pub fn parse_rss_items(xml_bytes: &[u8]) -> Result<Vec<RssRawItem>, CatalogError
             continue;
         }
         if let Some(open_end) = match_open_tag(text, pos, "item") {
+            // Self-closing `<item/>` has no body and must not scan to EOF for a closing tag.
+            if text[pos..open_end].trim_end().ends_with("/>") {
+                pos = open_end;
+                continue;
+            }
             let content_start = open_end;
             let (body, next_pos) = find_closing_tag(text, content_start, "item");
             items.push(parse_single_item(body));
@@ -336,16 +343,19 @@ fn match_open_tag(text: &str, pos: usize, tag_name: &str) -> Option<usize> {
     if delim != b'>' && !delim.is_ascii_whitespace() && delim != b'/' {
         return None;
     }
-    // Scan to closing `>`, respecting quoted attribute values.
+    // Scan to closing `>`, respecting quoted attribute values. Bounded to
+    // MAX_OPEN_TAG_BYTES and aborted at an unquoted `<` so malformed `<item ` runs stay O(1).
+    let limit = bytes.len().min(name_end.saturating_add(MAX_OPEN_TAG_BYTES));
     let mut i = name_end;
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
+    while i < limit {
         let b = bytes[i];
         match quote {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
             None if b == b'>' => return Some(i + 1),
+            None if b == b'<' => return None,
             None => {}
         }
         i += 1;
@@ -411,17 +421,13 @@ fn extract_tag_text(item_xml: &str, tag_name: &str) -> Option<String> {
         let rel = bytes[pos..].iter().position(|&b| b == b'<')?;
         pos += rel;
         if item_xml[pos..].starts_with("<!--") {
-            match item_xml[pos + 4..].find("-->") {
-                Some(end) => pos += 4 + end + 3,
-                None => return None,
-            }
+            let end = item_xml[pos + 4..].find("-->")?;
+            pos += 4 + end + 3;
             continue;
         }
         if item_xml[pos..].starts_with("<![CDATA[") {
-            match item_xml[pos + 9..].find("]]>") {
-                Some(end) => pos += 9 + end + 3,
-                None => return None,
-            }
+            let end = item_xml[pos + 9..].find("]]>")?;
+            pos += 9 + end + 3;
             continue;
         }
         if let Some(open_end) = match_open_tag(item_xml, pos, tag_name) {
@@ -623,7 +629,14 @@ pub fn parse_observatory_feed(
         let prefix = observatory.cdn_prefix();
         let large_url = format!("https://{cdn_host}/{prefix}/large/{image_id}.jpg");
         let wallpaper5_url = format!("https://{cdn_host}/{prefix}/wallpaper5/{image_id}.jpg");
+        // Never reuse a `/large/` or `/original/` enclosure as the preview URL.
         let screen_url = verified_enclosure
+            .filter(|u| {
+                parse_https(u).is_some_and(|(_, tail)| {
+                    let path = tail.split(['?', '#']).next().unwrap_or("");
+                    path.contains("/screen/")
+                })
+            })
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://{cdn_host}/{prefix}/screen/{image_id}.jpg"));
         if !is_space_cdn_url(&large_url)
@@ -831,8 +844,21 @@ impl SpaceFeedsClient {
         };
 
         let mut per_obs = Vec::with_capacity(selected.len());
+        let mut last_err: Option<CatalogError> = None;
+        let mut succeeded = 0usize;
         for &obs in selected {
-            per_obs.push(self.fetch_observatory(fetcher, obs)?);
+            match self.fetch_observatory(fetcher, obs) {
+                Ok(items) => {
+                    succeeded += 1;
+                    per_obs.push(items);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if succeeded == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                CatalogError::Fetch("Space feeds: no observatory feed succeeded".into())
+            }));
         }
 
         // Round-robin interleave so page 1 represents Webb, Hubble, and ESO together.

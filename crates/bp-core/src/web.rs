@@ -19,8 +19,8 @@ pub fn sanitize_web_props_json(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("empty web props JSON".to_string());
     }
-    let parsed: Value = serde_json::from_str(trimmed)
-        .map_err(|_| "invalid web props JSON".to_string())?;
+    let parsed: Value =
+        serde_json::from_str(trimmed).map_err(|_| "invalid web props JSON".to_string())?;
     if !parsed.is_object() {
         return Err("web props JSON must be an object".to_string());
     }
@@ -62,10 +62,7 @@ fn has_control_chars(s: &str) -> bool {
 
 fn is_windows_drive_path(t: &str) -> bool {
     let b = t.as_bytes();
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn validate_https_target(t: &str) -> Result<String, String> {
@@ -145,7 +142,8 @@ fn validate_local_http_target(t: &str) -> Result<String, String> {
             return Ok(t.to_string());
         }
         if let Some(port_str) = auth.strip_prefix(p)
-            && let Some(port_str) = port_str.strip_prefix(':') {
+            && let Some(port_str) = port_str.strip_prefix(':')
+        {
                 if port_str.is_empty() || port_str.len() > 5 {
                     return Err("invalid port in local http web target".to_string());
                 }
@@ -190,9 +188,7 @@ pub fn validate_web_target(target: &str) -> Result<String, String> {
         return validate_local_http_target(t);
     }
     if low.starts_with("//") || low.starts_with("/\\") || low.starts_with('\\') {
-        return Err(
-            "protocol-relative, UNC, or rooted-backslash web target rejected".to_string(),
-        );
+        return Err("protocol-relative, UNC, or rooted-backslash web target rejected".to_string());
     }
     if low.ends_with(".html") || low.ends_with(".htm") {
         if t.contains("://") {
@@ -205,7 +201,14 @@ pub fn validate_web_target(target: &str) -> Result<String, String> {
         } else if t.contains(':') {
             return Err("scheme-like local web target rejected".to_string());
         }
-        if t.split(['/', '\\']).any(|seg| seg == "..") {
+        let mut segments = t.split(['/', '\\']);
+        if t.starts_with('/') {
+            segments.next();
+        }
+        if segments.any(|seg| {
+            let trimmed = seg.trim_end_matches([' ', '.']);
+            trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed != seg
+        }) {
             return Err("path traversal rejected in local web target".to_string());
         }
         return Ok(t.to_string());
@@ -226,7 +229,9 @@ pub fn build_web_props_js(sanitized_props_json: &str) -> String {
 /// Build the JS snippet setting the shared Web pause flag.
 pub fn build_web_pause_js(paused: bool) -> String {
     let flag = if paused { "true" } else { "false" };
-    format!("window.__BP_PAUSED__ = {flag}; window.__RASTRA_PAUSED__ = {flag}; window.__BLOODPAPER_PAUSED__ = {flag};")
+    format!(
+        "window.__BP_PAUSED__ = {flag}; window.__RASTRA_PAUSED__ = {flag}; window.__BLOODPAPER_PAUSED__ = {flag};"
+    )
 }
 
 #[cfg(test)]
@@ -364,6 +369,11 @@ mod tests {
         assert!(validate_web_target("https://example.com:abc/").is_err());
         assert!(validate_web_target("https://example.com:99999/").is_err());
         assert!(validate_web_target("../../secret.html").is_err());
+        assert!(validate_web_target(".. /secret.html").is_err());
+        assert!(validate_web_target("a/.. ./secret.html").is_err());
+        assert!(validate_web_target("a/file. /secret.html").is_err());
+        assert!(validate_web_target("a/./secret.html").is_err());
+        assert!(validate_web_target("a//secret.html").is_err());
         assert!(validate_web_target("C:\\wallpapers\\index.html:evil.html").is_err());
     }
 

@@ -13,6 +13,10 @@ use crate::errors::{ImportError, Result};
 const MAX_IDENT_LEN: usize = 128;
 /// Maximum nesting depth for braces/parens (recursion safety).
 const MAX_NESTING_DEPTH: usize = 64;
+/// Maximum consecutive unary operator chain accepted before recursive parsing.
+const MAX_UNARY_CHAIN: usize = 64;
+/// Maximum bytes scanned while matching one function signature.
+const MAX_FN_SIGNATURE_SCAN: usize = 4096;
 /// Maximum number of translation passes over the source.
 const MAX_TRANSLATION_PASSES: usize = 8;
 /// Maximum output size after mod expansion (prevents exponential blowup DoS).
@@ -131,8 +135,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
         if i + 1 < n {
             let two: String = chars[i..=i + 1].iter().collect();
             match two.as_str() {
-                "<=" | ">=" | "==" | "!=" | "&&" | "||" | "++" | "--" | "+=" | "-="
-                | "*=" | "/=" | "<<" | ">>" => {
+                "<=" | ">=" | "==" | "!=" | "&&" | "||" | "++" | "--" | "+=" | "-=" | "*="
+                | "/=" | "<<" | ">>" => {
                     tokens.push(Token::Operator(two));
                     i += 2;
                     continue;
@@ -158,6 +162,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
 /// Check that braces, parens, and brackets are balanced and properly nested.
 fn check_balance(tokens: &[Token]) -> Result<()> {
     let mut stack: Vec<char> = Vec::new();
+    let mut unary_chain = 0usize;
     for tok in tokens {
         match tok {
             Token::Punct(c @ ('(' | '{' | '[')) => {
@@ -167,6 +172,7 @@ fn check_balance(tokens: &[Token]) -> Result<()> {
                     )));
                 }
                 stack.push(*c);
+                unary_chain = 0;
             }
             Token::Punct(c @ (')' | '}' | ']')) => {
                 let want = match c {
@@ -179,8 +185,26 @@ fn check_balance(tokens: &[Token]) -> Result<()> {
                         "mismatched closing delimiter '{c}'"
                     )));
                 }
+                unary_chain = 0;
             }
-            _ => {}
+            Token::Punct('!' | '~' | '-' | '+' | '*' | '&') => {
+                unary_chain += 1;
+                if unary_chain > MAX_UNARY_CHAIN {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "unary operator chain exceeds {MAX_UNARY_CHAIN}"
+                    )));
+                }
+            }
+            Token::Operator(op) if op.chars().all(|c| matches!(c, '!' | '~' | '-' | '+' | '*' | '&')) => {
+                unary_chain += op.len();
+                if unary_chain > MAX_UNARY_CHAIN {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "unary operator chain exceeds {MAX_UNARY_CHAIN}"
+                    )));
+                }
+            }
+            Token::Whitespace(_) | Token::Comment(_) | Token::Preprocessor(_) => {}
+            _ => unary_chain = 0,
         }
     }
     if !stack.is_empty() {
@@ -190,6 +214,69 @@ fn check_balance(tokens: &[Token]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Allocation-free delimiter precheck used before signature conversion.
+fn quick_balanced_delimiters(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut stack: Vec<u8> = Vec::with_capacity(MAX_NESTING_DEPTH);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'{' | b'[' => {
+                if stack.len() >= MAX_NESTING_DEPTH {
+                    return false;
+                }
+                stack.push(bytes[i]);
+            }
+            b')' | b'}' | b']' => {
+                let want = match bytes[i] {
+                    b')' => b'(',
+                    b'}' => b'{',
+                    _ => b'[',
+                };
+                if stack.pop() != Some(want) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.is_empty()
 }
 
 /// Map a GLSL type name to its WGSL equivalent.
@@ -222,11 +309,42 @@ fn map_type(glsl_ty: &str) -> Option<&'static str> {
 fn is_direct_builtin(name: &str) -> bool {
     matches!(
         name,
-        "sin" | "cos" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "sqrt"
-            | "pow" | "exp" | "exp2" | "log" | "log2" | "floor" | "ceil" | "fract"
-            | "abs" | "sign" | "min" | "max" | "clamp" | "mix" | "step" | "smoothstep"
-            | "length" | "distance" | "dot" | "cross" | "normalize" | "reflect"
-            | "refract" | "faceforward" | "radians" | "degrees" | "inversesqrt"
+        "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "sqrt"
+            | "pow"
+            | "exp"
+            | "exp2"
+            | "log"
+            | "log2"
+            | "floor"
+            | "ceil"
+            | "fract"
+            | "abs"
+            | "sign"
+            | "min"
+            | "max"
+            | "clamp"
+            | "mix"
+            | "step"
+            | "smoothstep"
+            | "length"
+            | "distance"
+            | "dot"
+            | "cross"
+            | "normalize"
+            | "reflect"
+            | "refract"
+            | "faceforward"
+            | "radians"
+            | "degrees"
+            | "inversesqrt"
     )
 }
 
@@ -372,16 +490,160 @@ pub(crate) fn rewrite_identifiers(
         }
         out.push(ch);
         if !ch.is_whitespace() {
-            prev_sig = if ch.is_ascii() { Some(ch as u8) } else { Some(0) };
+            prev_sig = if ch.is_ascii() {
+                Some(ch as u8)
+            } else {
+                Some(0)
+            };
         }
         i += ch.len_utf8();
     }
     out
 }
 
+/// Find `void name(...) { ... }` outside comments and string literals.
+pub(crate) fn find_function_definition(source: &str, name: &str) -> Option<(usize, usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut identifiers: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            identifiers.push((start, i));
+            continue;
+        }
+        i += 1;
+    }
+
+    for (idx, &(start, end)) in identifiers.iter().enumerate() {
+        if &source[start..end] != name {
+            continue;
+        }
+        if idx == 0 || &source[identifiers[idx - 1].0..identifiers[idx - 1].1] != "void" {
+            continue;
+        }
+        let mut pos = end;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'(' {
+            continue;
+        }
+        let mut depth = 0usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        pos += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'{' {
+            continue;
+        }
+        let brace_start = pos;
+        let line_start = source[..start].rfind('\n').map_or(0, |p| p + 1);
+        let mut brace_depth = 0usize;
+        while pos < bytes.len() {
+            if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+                let quote = bytes[pos];
+                pos += 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                    } else if bytes[pos] == quote {
+                        pos += 1;
+                        break;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            match bytes[pos] {
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        return Some((line_start, brace_start, pos));
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+    }
+    None
+}
+
 /// Convert GLSL function signatures to WGSL in O(N) time (`A14-P1-03`, `A14-P1-05`).
 /// Preserves comments, checks leading identifier boundaries, and handles `void` return types.
 pub fn convert_function_signatures(source: &str) -> String {
+    // Validate structure once before signature conversion. Malformed input is returned
+    // unchanged so the normal transpiler reports the typed error without an O(N²) scan.
+    if !quick_balanced_delimiters(source) {
+        return source.to_string();
+    }
     let mut result = String::with_capacity(source.len());
     let chars: Vec<char> = source.chars().collect();
     let n = chars.len();
@@ -487,6 +749,9 @@ fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
     let mut depth = 1;
     let mut param_start = pos;
     while pos < n && depth > 0 {
+        if pos - type_start > MAX_FN_SIGNATURE_SCAN {
+            return None;
+        }
         match chars[pos] {
             '(' => depth += 1,
             ')' => {
@@ -500,6 +765,8 @@ fn try_match_fn_signature(chars: &[char]) -> Option<(usize, String)> {
                     break;
                 }
             }
+            ';' if depth > 0 => return None,
+            '{' if depth > 0 => return None,
             ',' if depth == 1 => {
                 let param_str: String = chars[param_start..pos].iter().collect();
                 params.push(param_str);
@@ -607,7 +874,10 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
     while i < n {
         let tok = &tokens[i];
 
-        if matches!(tok, Token::Whitespace(_) | Token::Comment(_) | Token::Preprocessor(_)) {
+        if matches!(
+            tok,
+            Token::Whitespace(_) | Token::Comment(_) | Token::Preprocessor(_)
+        ) {
             out.push(tok.clone());
             i += 1;
             continue;
@@ -695,7 +965,9 @@ fn translate_pass(tokens: &[Token]) -> Result<Vec<Token>> {
             let prev = prev_non_ws(tokens, i);
             let is_type_position = matches!(
                 prev,
-                Some(Token::Punct(':')) | Some(Token::Punct(',')) | Some(Token::Punct('{'))
+                Some(Token::Punct(':'))
+                    | Some(Token::Punct(','))
+                    | Some(Token::Punct('{'))
                     | Some(Token::Punct(';'))
             ) || matches!(prev, Some(Token::Operator(op)) if op == "->");
 
@@ -793,9 +1065,7 @@ fn expand_mod_pass(wgsl_source: &str) -> String {
     while i < len {
         // P1.5: skip line comments
         if wgsl_source[i..].starts_with("//") {
-            let end = wgsl_source[i..]
-                .find('\n')
-                .map_or(len, |p| i + p);
+            let end = wgsl_source[i..].find('\n').map_or(len, |p| i + p);
             result.push_str(&wgsl_source[i..end]);
             i = end;
             continue;
@@ -903,6 +1173,45 @@ mod tests {
     }
 
     #[test]
+    fn balance_rejects_unary_operator_chain_bomb() {
+        for op in ["!", "~", "-", "+", "*", "&"] {
+            let source = format!(
+                "void main() {{ if ({}{}true) {{ }} }}",
+                op.repeat(20_000),
+                ""
+            );
+            let tokens = tokenize(&source).expect("tokenize");
+            assert!(matches!(
+                check_balance(&tokens),
+                Err(ImportError::SafetyLimitExceeded(_))
+            ));
+        }
+        let spaced = format!(
+            "void main() {{ if ({}) {{ }} }}",
+            vec!["! /* gap */"; 65].join(" ")
+        );
+        let tokens = tokenize(&spaced).expect("tokenize spaced chain");
+        assert!(matches!(
+            check_balance(&tokens),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_signature_storm_is_bounded() {
+        let source = "float f(".repeat(500 * 1024 / 8);
+        let started = std::time::Instant::now();
+        let converted = convert_function_signatures(&source);
+        let elapsed = started.elapsed();
+        assert_eq!(converted, source);
+        println!("malformed signature storm: {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "signature storm took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn map_type_float() {
         assert_eq!(map_type("float"), Some("f32"));
         assert_eq!(map_type("vec3"), Some("vec3<f32>"));
@@ -914,7 +1223,10 @@ mod tests {
     fn expand_mod_simple() {
         let input = "var x = bp_mod(a, b);";
         let output = expand_mod_calls(input);
-        assert!(output.contains("(a) - (b) * floor((a) / (b))"), "got: {output}");
+        assert!(
+            output.contains("(a) - (b) * floor((a) / (b))"),
+            "got: {output}"
+        );
     }
 
     #[test]
@@ -929,7 +1241,10 @@ mod tests {
     fn expand_mod_utf8_comment() {
         let input = "// привет\nbp_mod(a, b)";
         let output = expand_mod_calls(input);
-        assert!(output.contains("привет"), "UTF-8 comment preserved: {output}");
+        assert!(
+            output.contains("привет"),
+            "UTF-8 comment preserved: {output}"
+        );
         assert!(!output.contains("bp_mod("), "bp_mod expanded: {output}");
     }
 
@@ -947,16 +1262,28 @@ mod tests {
     fn expand_mod_skips_line_comment() {
         let input = "// bp_mod(x, y) is a comment\nvar a = bp_mod(1.0, 2.0);";
         let output = expand_mod_calls(input);
-        assert!(output.contains("// bp_mod(x, y) is a comment"), "comment preserved: {output}");
-        assert!(!output.contains("bp_mod(1.0"), "real bp_mod expanded: {output}");
+        assert!(
+            output.contains("// bp_mod(x, y) is a comment"),
+            "comment preserved: {output}"
+        );
+        assert!(
+            !output.contains("bp_mod(1.0"),
+            "real bp_mod expanded: {output}"
+        );
     }
 
     #[test]
     fn expand_mod_skips_block_comment() {
         let input = "/* bp_mod(x, y) */ var a = bp_mod(1.0, 2.0);";
         let output = expand_mod_calls(input);
-        assert!(output.contains("/* bp_mod(x, y) */"), "block comment preserved: {output}");
-        assert!(!output.contains("bp_mod(1.0"), "real bp_mod expanded: {output}");
+        assert!(
+            output.contains("/* bp_mod(x, y) */"),
+            "block comment preserved: {output}"
+        );
+        assert!(
+            !output.contains("bp_mod(1.0"),
+            "real bp_mod expanded: {output}"
+        );
     }
 
     // P1.5 regression: arguments are parenthesized
@@ -992,10 +1319,7 @@ mod tests {
     fn source_too_large() {
         let big = "x".repeat(crate::errors::MAX_SHADER_SOURCE_BYTES + 1);
         let result = transpile_glsl_body(&big);
-        assert!(matches!(
-            result,
-            Err(ImportError::SourceTooLarge { .. })
-        ));
+        assert!(matches!(result, Err(ImportError::SourceTooLarge { .. })));
     }
 
     #[test]

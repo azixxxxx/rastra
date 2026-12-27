@@ -2,8 +2,11 @@
 //! Default quota 2 GiB, configurable 512 MiB..20 GiB, active-wallpaper pinning,
 //! 64 MiB image / 256 MiB video caps, streaming SHA-256 verification, atomic `.part` commit.
 
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::CatalogError;
@@ -22,6 +25,104 @@ pub const MAX_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// Cache index schema.
 pub const CACHE_SCHEMA: &str = "rastra.cache.v1";
 const MAX_CACHE_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum cached attribution text length (matches catalog index `attribution` limit).
+const MAX_ATTRIBUTION_BYTES: usize = 512;
+
+static ROOT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// Canonical lock identity for a cache root or bucket directory.
+fn lock_key(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn root_mutex(key: &Path) -> Arc<Mutex<()>> {
+    let map = ROOT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(key.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File, CatalogError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            return Err(CatalogError::Io(format!(
+                "lock path {} must not be a symlink or reparse point",
+                path.display()
+            )));
+        }
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| CatalogError::Io(format!("open lock {}: {e}", path.display())))
+}
+
+/// Run `f` under both a process-wide per-path mutex and a cross-process OS advisory file lock.
+///
+/// `std::fs::File::lock()` uses `flock` on Unix and `LockFileEx` on Windows (zero `unsafe`).
+/// The project builds on Rust 1.95 where these APIs are stable.
+#[allow(clippy::incompatible_msrv)]
+fn with_path_lock<T>(
+    lock_path: &Path,
+    key: &Path,
+    f: impl FnOnce() -> Result<T, CatalogError>,
+) -> Result<T, CatalogError> {
+    let mutex = root_mutex(key);
+    let _in_process = mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = open_lock_file(lock_path)?;
+    file.lock()
+        .map_err(|e| CatalogError::Io(format!("lock {}: {e}", lock_path.display())))?;
+    let result = f();
+    let _ = file.unlock();
+    result
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Validate a managed directory is a real directory (not a symlink or Windows reparse point).
+fn ensure_safe_dir(path: &Path) -> Result<(), CatalogError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
+                return Err(CatalogError::Io(format!(
+                    "managed directory {} must be a real directory",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            Ok(())
+        }
+        Err(e) => Err(CatalogError::Io(format!("stat {}: {e}", path.display()))),
+    }
+}
+
+/// True for an existing regular file (never follows symlinks).
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
 
 #[path = "v2_cache.rs"]
 pub mod buckets;
@@ -206,51 +307,30 @@ pub struct DiskCache {
 impl DiskCache {
     /// Open or initialize the cache at `config.root`.
     pub fn open(config: CacheConfig) -> Result<Self, CatalogError> {
-        fs::create_dir_all(config.root.join("objects"))?;
-        let index_path = config.root.join("index.json");
-        let mut dirty = false;
-        let mut entries = if index_path.exists() {
-            let meta = fs::metadata(&index_path)?;
-            let parsed = if meta.len() > MAX_CACHE_INDEX_BYTES {
-                Err(CatalogError::Invalid("cache index exceeds size cap".into()))
-            } else {
-                fs::read(&index_path)
-                    .map_err(CatalogError::from)
-                    .and_then(|b| parse_cache_index(&b))
-            };
-            match parsed {
-                Ok(e) => e,
-                Err(e) => {
-                    let backup = config.root.join(format!("index.json.corrupt.{}", unix_now()));
-                    eprintln!(
-                        "rastra: disk cache index corrupt ({e}); quarantining to {}",
-                        backup.display()
-                    );
-                    if let Err(re) = fs::rename(&index_path, &backup) {
-                        eprintln!("rastra: failed to quarantine corrupt cache index: {re}");
-                        let _ = fs::remove_file(&index_path);
-                    }
-                    dirty = true;
-                    Vec::new()
-                }
+        fs::create_dir_all(&config.root)?;
+        ensure_safe_dir(&config.root.join("objects"))?;
+        let lock_path = config.root.join(".cache.lock");
+        let key = lock_key(&config.root);
+        let cache = with_path_lock(&lock_path, &key, || {
+            let root = &config.root;
+            let mut dirty = false;
+            let mut entries = read_index_for_write(root)?;
+            let objects = root.join("objects");
+            let before = entries.len();
+            entries.retain(|e| is_regular_file(&objects.join(&e.sha256)));
+            if entries.len() != before {
+                dirty = true;
             }
-        } else {
-            Vec::new()
-        };
-        let objects = config.root.join("objects");
-        let before = entries.len();
-        entries.retain(|e| objects.join(&e.sha256).is_file());
-        if entries.len() != before {
-            dirty = true;
-        }
-        let mut cache = Self { config, entries };
-        if cache.unique_bytes() > cache.config.quota_bytes {
-            cache.evict_lru(None)?;
-            dirty = true;
-        }
-        if dirty {
-            cache.save()?;
-        }
+            let mut cache = Self { config: config.clone(), entries };
+            if cache.unique_bytes() > cache.config.quota_bytes {
+                cache.evict_lru(None)?;
+                dirty = true;
+            }
+            if dirty {
+                save_entries(root, &cache.entries)?;
+            }
+            Ok(cache)
+        })?;
         Ok(cache)
     }
 
@@ -274,15 +354,14 @@ impl DiskCache {
     pub fn path_for(&self, key: &str) -> Option<PathBuf> {
         let meta = self.entries.iter().find(|e| e.key == key)?;
         let path = self.object_path(&meta.sha256);
-        path.is_file().then_some(path)
+        is_regular_file(&path).then_some(path)
     }
 
     fn unique_bytes(&self) -> u64 {
-        let mut shas: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut total = 0u64;
         for e in &self.entries {
-            if !shas.contains(&e.sha256.as_str()) {
-                shas.push(&e.sha256);
+            if seen.insert(e.sha256.as_str()) {
                 total = total.saturating_add(e.bytes);
             }
         }
@@ -293,7 +372,17 @@ impl DiskCache {
         if self.entries.iter().any(|e| e.sha256 == sha256) {
             return Ok(());
         }
-        remove_file_checked(&self.object_path(sha256), "remove unreferenced object")
+        remove_object_file(&self.config.root, sha256)
+    }
+
+    /// Reload the latest `index.json` from disk under the cache lock.
+    fn reload_locked(&mut self) -> Result<(), CatalogError> {
+        let root = self.config.root.clone();
+        let mut entries = read_index_for_write(&root)?;
+        let objects = root.join("objects");
+        entries.retain(|e| is_regular_file(&objects.join(&e.sha256)));
+        self.entries = entries;
+        Ok(())
     }
 
     /// Current status snapshot.
@@ -311,24 +400,77 @@ impl DiskCache {
 
     /// Pin or unpin an entry (active wallpaper is pinned so GC never evicts it).
     pub fn set_pinned(&mut self, key: &str, pinned: bool) -> Result<(), CatalogError> {
-        let meta = self
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key)
-            .ok_or_else(|| CatalogError::NotFound(format!("cache key '{key}'")))?;
-        meta.pinned = pinned;
-        self.save()
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        let key = key.to_string();
+        with_path_lock(&lock_path, &lock_key, || {
+            self.reload_locked()?;
+            let meta = self
+                .entries
+                .iter_mut()
+                .find(|e| e.key == key)
+                .ok_or_else(|| CatalogError::NotFound(format!("cache key '{key}'")))?;
+            meta.pinned = pinned;
+            save_entries(&root, &self.entries)
+        })
+    }
+
+    /// Atomically replace the pinned entry set in one index write.
+    ///
+    /// Unpins every entry and pins `new_pinned` (if it exists in the cache). Returns `Ok(())`
+    /// even when `new_pinned` is `None` or absent, after unpinning all other entries.
+    pub fn replace_pins(&mut self, new_pinned: Option<&str>) -> Result<(), CatalogError> {
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        let target = new_pinned.map(str::to_string);
+        with_path_lock(&lock_path, &lock_key, || {
+            self.reload_locked()?;
+            for entry in &mut self.entries {
+                entry.pinned = target.as_deref().is_some_and(|k| entry.key == k);
+            }
+            save_entries(&root, &self.entries)
+        })
     }
 
     /// Update access time for LRU ordering.
     pub fn touch(&mut self, key: &str, now_unix: u64) -> Result<(), CatalogError> {
-        let meta = self
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key)
-            .ok_or_else(|| CatalogError::NotFound(format!("cache key '{key}'")))?;
-        meta.atime = now_unix;
-        self.save()
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        let key = key.to_string();
+        with_path_lock(&lock_path, &lock_key, || {
+            self.reload_locked()?;
+            let meta = self
+                .entries
+                .iter_mut()
+                .find(|e| e.key == key)
+                .ok_or_else(|| CatalogError::NotFound(format!("cache key '{key}'")))?;
+            meta.atime = now_unix;
+            save_entries(&root, &self.entries)
+        })
+    }
+
+    /// Remove a corrupt cached object and all metadata entries referencing it, under lock.
+    pub fn remove_corrupt_object(&mut self, sha256: &str) -> Result<(), CatalogError> {
+        if !is_hex_lower(sha256, 64) {
+            return Err(CatalogError::Invalid("sha256 must be 64 lowercase hex".into()));
+        }
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        let sha = sha256.to_string();
+        with_path_lock(&lock_path, &lock_key, || {
+            self.reload_locked()?;
+            remove_object_file(&root, &sha)?;
+            let before = self.entries.len();
+            self.entries.retain(|e| e.sha256 != sha);
+            if self.entries.len() != before {
+                save_entries(&root, &self.entries)?;
+            }
+            Ok(())
+        })
     }
 
     /// Download (or reuse) a verified object, then evict unpinned LRU entries to fit the quota.
@@ -341,24 +483,30 @@ impl DiskCache {
         validate_put(put)?;
         let cap = self.config.cap_for_kind(&put.kind)?;
         let dest = self.object_path(&put.expected_sha256);
+        ensure_safe_dir(&self.config.root.join("objects"))?;
         let mut downloaded = false;
         let mut bytes = 0u64;
         let mut have_valid = false;
-        if dest.is_file() {
-            let meta_len = fs::metadata(&dest)?.len();
+        let mut part_to_commit: Option<PathBuf> = None;
+        if is_regular_file(&dest) {
+            let meta_len = fs::symlink_metadata(&dest)?.len();
             if meta_len > cap {
-                return Err(CatalogError::SizeCap { cap, got: meta_len });
-            }
-            match crate::fetcher::verify_file(&dest, &put.expected_sha256, cap) {
-                Ok(b) => {
-                    bytes = b;
-                    have_valid = true;
+                remove_file_checked(&dest, "remove oversized cached object")?;
+            } else {
+                match crate::fetcher::verify_file(&dest, &put.expected_sha256, cap) {
+                    Ok(b) => {
+                        bytes = b;
+                        have_valid = true;
+                    }
+                    Err(CatalogError::HashMismatch { .. }) => {
+                        remove_file_checked(&dest, "remove corrupt cached object")?;
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(CatalogError::HashMismatch { .. }) => {
-                    remove_file_checked(&dest, "remove corrupt cached object")?;
-                }
-                Err(e) => return Err(e),
             }
+        } else if fs::symlink_metadata(&dest).is_ok() {
+            // Non-regular entry (e.g. symlink) at the content-addressed path: unlink only the link.
+            remove_file_checked(&dest, "remove non-regular cached object")?;
         }
         if !have_valid {
             let mut req = FetchRequest::get(&put.url, cap).with_header("User-Agent", "RastraCatalog/1.1");
@@ -394,8 +542,10 @@ impl DiskCache {
             }
             let part = crate::fetcher::unique_part_path(&dest);
             let write_result = (|| -> Result<(u64, String), CatalogError> {
-                use std::io::Write;
-                let mut file = fs::File::create(&part)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)?;
                 let mut hasher = Sha256::new();
                 for chunk in resp.body.chunks(32 * 1024) {
                     hasher.update(chunk);
@@ -417,127 +567,164 @@ impl DiskCache {
                 remove_file_checked(&part, "cleanup mismatched part file")?;
                 return Err(CatalogError::HashMismatch { expected: put.expected_sha256.clone(), actual });
             }
-            fs::rename(&part, &dest)?;
+            // Commit `.part -> object` only under the cache lock so a concurrent GC can never
+            // observe the freshly downloaded object as unreferenced before metadata is saved.
+            part_to_commit = Some(part);
             bytes = written;
             downloaded = true;
         }
-        let old_entry = self.entries.iter().find(|e| e.key == put.key).cloned();
-        // Plan phase: fail early when even evicting every unpinned victim cannot fit the quota.
-        let new_sha = put.expected_sha256.as_str();
-        let mut seen: Vec<&str> = Vec::new();
-        let mut pinned_bytes = 0u64;
-        let mut evictable_bytes = 0u64;
-        for e in self.entries.iter().filter(|e| e.key != put.key) {
-            if !seen.contains(&e.sha256.as_str()) {
-                seen.push(&e.sha256);
-                if e.pinned {
-                    pinned_bytes = pinned_bytes.saturating_add(e.bytes);
-                } else {
-                    evictable_bytes = evictable_bytes.saturating_add(e.bytes);
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        let evicted = with_path_lock(&lock_path, &lock_key, || {
+            if let Some(part) = part_to_commit.as_ref() {
+                if let Err(e) = fs::rename(part, &dest) {
+                    let _ = fs::remove_file(part);
+                    return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
                 }
             }
-        }
-        let new_object_bytes = if seen.contains(&new_sha) { 0 } else { bytes };
-        if pinned_bytes.saturating_add(new_object_bytes) > self.config.quota_bytes {
-            // Never destroy victims when the put cannot possibly fit.
-            if !seen.contains(&new_sha) {
-                let _ = self.remove_object_if_unreferenced(&put.expected_sha256);
+            self.reload_locked()?;
+            let old_entry = self.entries.iter().find(|e| e.key == put.key).cloned();
+            let new_sha = put.expected_sha256.as_str();
+            // Plan phase: aggregate shared-SHA256 storage once (`bytes`, `any_pinned`).
+            let mut agg: HashMap<&str, (u64, bool)> = HashMap::new();
+            for e in self.entries.iter().filter(|e| e.key != put.key) {
+                let slot = agg.entry(e.sha256.as_str()).or_insert((e.bytes, false));
+                if e.bytes > slot.0 {
+                    slot.0 = e.bytes;
+                }
+                slot.1 |= e.pinned;
             }
-            return Err(CatalogError::SizeCap { cap: self.config.quota_bytes, got: bytes });
-        }
-        let _ = evictable_bytes;
-        let pinned = old_entry.as_ref().is_some_and(|e| e.pinned);
-        self.entries.retain(|e| e.key != put.key);
-        self.entries.push(CacheMeta {
-            key: put.key.clone(),
-            sha256: put.expected_sha256.clone(),
-            bytes,
-            kind: put.kind.clone(),
-            license: put.license.clone(),
-            attribution: put.attribution.clone(),
-            atime: now_unix,
-            pinned,
-        });
-        let evicted = self.evict_lru(Some(&put.key))?;
-        if self.unique_bytes() > self.config.quota_bytes {
-            // Roll back cleanly: restore the previous key mapping and drop only the new object.
+            let pinned_bytes = agg
+                .values()
+                .filter(|(_, pinned)| *pinned)
+                .fold(0u64, |acc, (b, _)| acc.saturating_add(*b));
+            let new_object_bytes = if agg.contains_key(new_sha) { 0 } else { bytes };
+            if pinned_bytes.saturating_add(new_object_bytes) > self.config.quota_bytes {
+                // Never destroy victims when the put cannot possibly fit.
+                if !agg.contains_key(new_sha) {
+                    let _ = remove_object_file(&root, new_sha);
+                }
+                return Err(CatalogError::SizeCap { cap: self.config.quota_bytes, got: bytes });
+            }
+            let pinned = old_entry.as_ref().is_some_and(|e| e.pinned);
             self.entries.retain(|e| e.key != put.key);
+            self.entries.push(CacheMeta {
+                key: put.key.clone(),
+                sha256: put.expected_sha256.clone(),
+                bytes,
+                kind: put.kind.clone(),
+                license: put.license.clone(),
+                attribution: put.attribution.clone(),
+                atime: now_unix,
+                pinned,
+            });
+            let evicted = self.evict_lru(Some(&put.key))?;
+            if self.unique_bytes() > self.config.quota_bytes {
+                // Roll back cleanly: restore the previous key mapping and drop only the new object.
+                self.entries.retain(|e| e.key != put.key);
+                if let Some(old) = old_entry.clone() {
+                    self.entries.push(old);
+                }
+                let _ = self.remove_object_if_unreferenced(new_sha);
+                return Err(CatalogError::SizeCap { cap: self.config.quota_bytes, got: bytes });
+            }
+            if let Err(e) = save_entries(&root, &self.entries) {
+                let _ = self.remove_object_if_unreferenced(new_sha);
+                return Err(e);
+            }
             if let Some(old) = old_entry {
-                self.entries.push(old);
+                if old.sha256 != put.expected_sha256 {
+                    let _ = self.remove_object_if_unreferenced(&old.sha256);
+                }
             }
-            self.remove_object_if_unreferenced(&put.expected_sha256)?;
-            return Err(CatalogError::SizeCap { cap: self.config.quota_bytes, got: bytes });
-        }
-        self.save()?;
-        if let Some(old) = old_entry {
-            if old.sha256 != put.expected_sha256 {
-                self.remove_object_if_unreferenced(&old.sha256)?;
-            }
-        }
+            Ok(evicted)
+        })?;
         Ok(CachePutOutcome { path: dest, bytes, sha256: put.expected_sha256.clone(), downloaded, evicted })
     }
 
     /// Remove stale `.part` files, missing entries, unreferenced objects, and evict to quota.
     pub fn gc(&mut self, _now_unix: u64) -> Result<GcReport, CatalogError> {
-        let objects = self.config.root.join("objects");
-        let mut freed_bytes = 0u64;
-        let mut removed_parts = 0usize;
-        let stale_before = unix_now().saturating_sub(600);
-        if objects.is_dir() {
+        let root = self.config.root.clone();
+        let lock_path = root.join(".cache.lock");
+        let lock_key = lock_key(&root);
+        with_path_lock(&lock_path, &lock_key, || {
+            let objects = root.join("objects");
+            ensure_safe_dir(&objects)?;
+            self.reload_locked()?;
+            let mut freed_bytes = 0u64;
+            let mut removed_parts = 0usize;
+            let stale_before = unix_now().saturating_sub(600);
             for entry in fs::read_dir(&objects)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "part") {
-                    // Skip `.part` files younger than the staleness threshold (active downloads).
-                    let modified = fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    if modified > stale_before {
-                        continue;
-                    }
-                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    remove_file_checked(&path, "remove stale part file")?;
-                    removed_parts += 1;
-                    freed_bytes = freed_bytes.saturating_add(size);
-                }
-            }
-        }
-        let before = self.entries.len();
-        self.entries.retain(|e| objects.join(&e.sha256).is_file());
-        let mut removed_entries = before - self.entries.len();
-        let before_evict_bytes = self.unique_bytes();
-        let evicted = self.evict_lru(None)?;
-        removed_entries += evicted.len();
-        freed_bytes = freed_bytes.saturating_add(before_evict_bytes.saturating_sub(self.unique_bytes()));
-        let referenced: Vec<String> = self.entries.iter().map(|e| e.sha256.clone()).collect();
-        let mut removed_objects = 0usize;
-        if objects.is_dir() {
-            for entry in fs::read_dir(&objects)? {
-                let path = entry?.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                if path.extension().is_some_and(|e| e == "part") || !path.is_file() {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                // Never follow symlinks/reparse points inside managed cache directories.
+                if !file_type.is_file() {
                     continue;
                 }
-                if !referenced.iter().any(|r| r == name) {
-                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if !name.ends_with(".part") {
+                    continue;
+                }
+                // Skip `.part` files younger than the staleness threshold (active downloads).
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if modified > stale_before {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                remove_file_checked(&path, "remove stale part file")?;
+                removed_parts += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+            let before = self.entries.len();
+            self.entries.retain(|e| is_regular_file(&objects.join(&e.sha256)));
+            let mut removed_entries = before - self.entries.len();
+            let before_evict_bytes = self.unique_bytes();
+            let evicted = self.evict_lru(None)?;
+            removed_entries += evicted.len();
+            freed_bytes = freed_bytes.saturating_add(before_evict_bytes.saturating_sub(self.unique_bytes()));
+            let referenced: HashSet<&str> = self.entries.iter().map(|e| e.sha256.as_str()).collect();
+            let mut removed_objects = 0usize;
+            for entry in fs::read_dir(&objects)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if !file_type.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if name.ends_with(".part") {
+                    continue;
+                }
+                // Only ever delete content-addressed object names (`[0-9a-f]{64}`).
+                if !is_hex_lower(name, 64) {
+                    continue;
+                }
+                if !referenced.contains(name) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     remove_file_checked(&path, "remove orphan object")?;
                     removed_objects += 1;
                     freed_bytes = freed_bytes.saturating_add(size);
                 }
             }
-        }
-        self.save()?;
-        let total_bytes = self.unique_bytes();
-        Ok(GcReport {
-            removed_entries,
-            removed_objects,
-            removed_parts,
-            freed_bytes,
-            total_bytes,
-            quota_bytes: self.config.quota_bytes,
-            pinned: self.entries.iter().filter(|e| e.pinned).count(),
+            save_entries(&root, &self.entries)?;
+            let total_bytes = self.unique_bytes();
+            Ok(GcReport {
+                removed_entries,
+                removed_objects,
+                removed_parts,
+                freed_bytes,
+                total_bytes,
+                quota_bytes: self.config.quota_bytes,
+                pinned: self.entries.iter().filter(|e| e.pinned).count(),
+            })
         })
     }
 
@@ -561,52 +748,111 @@ impl DiskCache {
         }
         Ok(evicted)
     }
+}
 
-    fn save(&self) -> Result<(), CatalogError> {
-        let path = self.config.root.join("index.json");
-        let tmp = self
-            .config
-            .root
-            .join(format!("index.json.{}.tmp", crate::fetcher::unique_temp_tag()));
-        let mut out = String::new();
-        out.push_str("{\"schema\":");
-        json::write_json_string(CACHE_SCHEMA, &mut out);
-        out.push_str(",\"entries\":[");
-        for (i, e) in self.entries.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+/// Read `index.json` for a mutating operation; corrupt (Json/Invalid) indexes are quarantined,
+/// while transient I/O errors propagate without wiping the cache.
+fn read_index_for_write(root: &Path) -> Result<Vec<CacheMeta>, CatalogError> {
+    let index_path = root.join("index.json");
+    let parsed = match fs::File::open(&index_path) {
+        Ok(file) => {
+            let len = file.metadata()?.len();
+            if len > MAX_CACHE_INDEX_BYTES {
+                Err(CatalogError::Invalid("cache index exceeds size cap".into()))
+            } else {
+                let mut buf = Vec::with_capacity(len as usize);
+                file.take(MAX_CACHE_INDEX_BYTES + 1).read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_CACHE_INDEX_BYTES {
+                    Err(CatalogError::Invalid("cache index exceeds size cap".into()))
+                } else {
+                    parse_cache_index(&buf)
+                }
             }
-            out.push('{');
-            out.push_str("\"key\":");
-            json::write_json_string(&e.key, &mut out);
-            out.push_str(",\"sha256\":");
-            json::write_json_string(&e.sha256, &mut out);
-            out.push_str(&format!(",\"bytes\":{},\"kind\":", e.bytes));
-            json::write_json_string(&e.kind, &mut out);
-            out.push_str(",\"license\":");
-            json::write_json_string(&e.license, &mut out);
-            out.push_str(",\"attribution\":");
-            json::write_json_string(&e.attribution, &mut out);
-            out.push_str(&format!(",\"atime\":{},\"pinned\":{}}}", e.atime, e.pinned));
         }
-        out.push_str("]}\n");
-        let write_res = (|| -> Result<(), CatalogError> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(out.as_bytes())?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CatalogError::Io(format!("open {}: {e}", index_path.display()))),
+    };
+    match parsed {
+        Ok(entries) => Ok(entries),
+        Err(e @ (CatalogError::Json(_) | CatalogError::Invalid(_))) => {
+            let backup = root.join(format!("index.json.corrupt.{}", unix_now()));
+            eprintln!(
+                "rastra: disk cache index corrupt ({e}); quarantining to {}",
+                backup.display()
+            );
+            if let Err(re) = fs::rename(&index_path, &backup) {
+                eprintln!("rastra: failed to quarantine corrupt cache index: {re}");
+                let _ = fs::remove_file(&index_path);
+            }
+            Ok(Vec::new())
         }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(CatalogError::Io(format!("commit {}: {e}", path.display())));
-        }
-        Ok(())
+        Err(e) => Err(e),
     }
+}
+
+fn serialize_index(entries: &[CacheMeta]) -> String {
+    let mut out = String::new();
+    out.push_str("{\"schema\":");
+    json::write_json_string(CACHE_SCHEMA, &mut out);
+    out.push_str(",\"entries\":[");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        out.push_str("\"key\":");
+        json::write_json_string(&e.key, &mut out);
+        out.push_str(",\"sha256\":");
+        json::write_json_string(&e.sha256, &mut out);
+        out.push_str(&format!(",\"bytes\":{},\"kind\":", e.bytes));
+        json::write_json_string(&e.kind, &mut out);
+        out.push_str(",\"license\":");
+        json::write_json_string(&e.license, &mut out);
+        out.push_str(",\"attribution\":");
+        json::write_json_string(&e.attribution, &mut out);
+        out.push_str(&format!(",\"atime\":{},\"pinned\":{}}}", e.atime, e.pinned));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+/// Atomically write `index.json` via a unique `create_new` temp file + `sync_all` + rename.
+/// Caller must hold the cache lock.
+fn save_entries(root: &Path, entries: &[CacheMeta]) -> Result<(), CatalogError> {
+    let out = serialize_index(entries);
+    if out.len() as u64 > MAX_CACHE_INDEX_BYTES {
+        return Err(CatalogError::SizeCap {
+            cap: MAX_CACHE_INDEX_BYTES,
+            got: out.len() as u64,
+        });
+    }
+    let path = root.join("index.json");
+    let tmp = root.join(format!("index.json.{}.tmp", crate::fetcher::unique_temp_tag()));
+    let write_res = (|| -> Result<(), CatalogError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CatalogError::Io(format!("commit {}: {e}", path.display())));
+    }
+    Ok(())
+}
+
+fn remove_object_file(root: &Path, sha256: &str) -> Result<(), CatalogError> {
+    if !is_hex_lower(sha256, 64) {
+        return Err(CatalogError::Invalid("sha256 must be 64 lowercase hex".into()));
+    }
+    remove_file_checked(&root.join("objects").join(sha256), "remove object")
 }
 
 fn remove_file_checked(path: &Path, context: &str) -> Result<(), CatalogError> {
@@ -620,6 +866,17 @@ fn remove_file_checked(path: &Path, context: &str) -> Result<(), CatalogError> {
 fn validate_put(put: &CachePut) -> Result<(), CatalogError> {
     if put.key.is_empty() || put.key.len() > 128 {
         return Err(CatalogError::Invalid("cache key must be 1..128 bytes".into()));
+    }
+    if put.key.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return Err(CatalogError::Invalid("cache key contains control characters".into()));
+    }
+    if put.attribution.len() > MAX_ATTRIBUTION_BYTES {
+        return Err(CatalogError::Invalid(format!(
+            "cache attribution exceeds {MAX_ATTRIBUTION_BYTES} bytes"
+        )));
+    }
+    if put.attribution.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return Err(CatalogError::Invalid("cache attribution contains control characters".into()));
     }
     if !is_hex_lower(&put.expected_sha256, 64) {
         return Err(CatalogError::Invalid("expected_sha256 must be 64 lowercase hex".into()));
@@ -827,14 +1084,17 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        fs::write(root.join("objects").join("orphan"), b"orphan-bytes").unwrap();
+        fs::write(root.join("objects").join("orphan"), b"keep-arbitrary").unwrap();
+        let orphan_hex = "a".repeat(64);
+        fs::write(root.join("objects").join(&orphan_hex), b"orphan-bytes").unwrap();
         let report = cache.gc(20).unwrap();
         assert_eq!(report.removed_parts, 1);
         assert_eq!(report.removed_objects, 1);
         assert_eq!(report.total_bytes, 4096);
         assert!(report.freed_bytes >= 12);
         assert!(!stale.exists());
-        assert!(!root.join("objects").join("orphan").exists());
+        assert!(!root.join("objects").join(&orphan_hex).exists());
+        assert!(root.join("objects").join("orphan").exists(), "non-object files must never be deleted");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1012,6 +1272,202 @@ mod tests {
             headers: Vec::new(),
         };
         assert!(matches!(cache.put(&mut fetcher, &bad, 99), Err(CatalogError::Url(_))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_pins_atomically_swaps_pinned_set() {
+        let root = temp_root("replacepins");
+        let config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        let mut cache = DiskCache::open(config.clone()).unwrap();
+        let mut fetcher = MemoryFetcher::default();
+        for i in 0..3u8 {
+            let body = vec![i + 1; 1024];
+            let put = put_for(&format!("k{i}"), &body, "image");
+            fetcher.insert(&put.url, 200, body);
+            cache.put(&mut fetcher, &put, 10 + u64::from(i)).unwrap();
+        }
+        cache.set_pinned("k0", true).unwrap();
+        cache.replace_pins(Some("k2")).unwrap();
+        assert_eq!(cache.status().pinned, 1);
+        assert!(cache.entries().iter().find(|e| e.key == "k2").unwrap().pinned);
+        assert!(!cache.entries().iter().find(|e| e.key == "k0").unwrap().pinned);
+
+        let reopened = DiskCache::open(config).unwrap();
+        assert_eq!(reopened.status().pinned, 1);
+        assert!(reopened.entries().iter().find(|e| e.key == "k2").unwrap().pinned);
+
+        let mut cache2 = reopened;
+        cache2.replace_pins(Some("missing")).unwrap();
+        assert_eq!(cache2.status().pinned, 0);
+        cache2.replace_pins(None).unwrap();
+        assert_eq!(cache2.status().pinned, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_disk_cache_put_pin_and_gc_preserve_all_entries() {
+        let root = temp_root("concurrent");
+        let config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        let _ = DiskCache::open(config.clone()).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4u8 {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut cache =
+                    DiskCache::open(CacheConfig::from_quota_mib(&root, 512).unwrap()).unwrap();
+                let mut fetcher = MemoryFetcher::default();
+                let mut puts = Vec::new();
+                for j in 0..3u8 {
+                    let body = vec![t * 10 + j + 1; 1024 + usize::from(j)];
+                    let put = put_for(&format!("t{t}-k{j}"), &body, "image");
+                    fetcher.insert(&put.url, 200, body);
+                    puts.push(put);
+                }
+                barrier.wait();
+                for (j, put) in puts.iter().enumerate() {
+                    cache
+                        .put(&mut fetcher, put, 100 + u64::from(t) * 10 + j as u64)
+                        .unwrap();
+                    if j == 0 {
+                        cache.set_pinned(&put.key, true).unwrap();
+                    }
+                }
+                cache.gc(200).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reopened = DiskCache::open(config).unwrap();
+        assert_eq!(
+            reopened.entries().len(),
+            12,
+            "lost updates: {:?}",
+            reopened.entries().iter().map(|e| e.key.clone()).collect::<Vec<_>>()
+        );
+        for e in reopened.entries() {
+            assert!(reopened.path_for(&e.key).is_some(), "missing object for {}", e.key);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_rejects_symlinked_objects_dir_and_never_follows_symlinked_files() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("symlink");
+        let config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        let mut cache = DiskCache::open(config).unwrap();
+        let mut fetcher = MemoryFetcher::default();
+        let body = vec![5u8; 1024];
+        let put = put_for("k0", &body, "image");
+        fetcher.insert(&put.url, 200, body);
+        cache.put(&mut fetcher, &put, 1).unwrap();
+
+        let victim_dir = temp_root("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        let link_name = "b".repeat(64);
+        symlink(&victim, root.join("objects").join(&link_name)).unwrap();
+        cache.gc(2).unwrap();
+        assert!(victim.exists(), "gc must not follow symlinks inside objects/");
+        assert!(fs::symlink_metadata(root.join("objects").join(&link_name)).is_ok());
+
+        let real_objects = root.join("objects_real");
+        fs::rename(root.join("objects"), &real_objects).unwrap();
+        symlink(&victim_dir, root.join("objects")).unwrap();
+        let err = cache.gc(3).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        assert!(victim.exists(), "symlinked objects dir must not be enumerated/deleted");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&victim_dir);
+    }
+
+    #[test]
+    fn shared_sha_pin_planning_rejects_before_evicting_shared_unpinned_entry() {
+        let root = temp_root("sharedpin");
+        let mut config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        config.quota_bytes = 2048;
+        let mut cache = DiskCache::open(config).unwrap();
+        let mut fetcher = MemoryFetcher::default();
+        let body = vec![3u8; 1024];
+        let put_a = put_for("k1", &body, "image");
+        fetcher.insert(&put_a.url, 200, body.clone());
+        cache.put(&mut fetcher, &put_a, 1).unwrap();
+        let put_b = put_for("k2", &body, "image");
+        fetcher.insert(&put_b.url, 200, body.clone());
+        cache.put(&mut fetcher, &put_b, 2).unwrap();
+        cache.set_pinned("k2", true).unwrap();
+
+        let big_body = vec![9u8; 2048];
+        let big = put_for("big", &big_body, "image");
+        fetcher.insert(&big.url, 200, big_body);
+        let err = cache.put(&mut fetcher, &big, 3).unwrap_err();
+        assert!(matches!(err, CatalogError::SizeCap { .. }));
+        assert!(cache.path_for("k1").is_some(), "unpinned shared entry must survive failed put");
+        assert!(cache.path_for("k2").is_some());
+        assert!(cache.entries().iter().any(|e| e.key == "k2" && e.pinned));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_rejects_index_over_size_cap_without_creating_file() {
+        let root = temp_root("indexcap");
+        fs::create_dir_all(root.join("objects")).unwrap();
+        let entries: Vec<CacheMeta> = (0..9000)
+            .map(|i| CacheMeta {
+                key: format!("key-{i}"),
+                sha256: format!("{:064x}", i),
+                bytes: 1,
+                kind: "image".into(),
+                license: "CC0-1.0".into(),
+                attribution: "x".repeat(500),
+                atime: 1,
+                pinned: false,
+            })
+            .collect();
+        let err = save_entries(&root, &entries).unwrap_err();
+        assert!(matches!(err, CatalogError::SizeCap { .. }));
+        assert!(!root.join("index.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_propagates_io_errors_without_quarantining_index() {
+        let root = temp_root("ioidx");
+        fs::create_dir_all(root.join("objects")).unwrap();
+        fs::create_dir_all(root.join("index.json")).unwrap();
+        let config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        let err = DiskCache::open(config).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)), "{err:?}");
+        assert!(root.join("index.json").is_dir(), "transient Io must not quarantine/delete index");
+        let quarantined = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("index.json.corrupt."));
+        assert!(!quarantined);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_corrupt_object_unlinks_and_prunes_referencing_entries() {
+        let root = temp_root("rmcorrupt");
+        let config = CacheConfig::from_quota_mib(&root, 512).unwrap();
+        let mut cache = DiskCache::open(config).unwrap();
+        let mut fetcher = MemoryFetcher::default();
+        let body = vec![8u8; 1024];
+        let put = put_for("k0", &body, "image");
+        fetcher.insert(&put.url, 200, body);
+        cache.put(&mut fetcher, &put, 1).unwrap();
+        let sha = put.expected_sha256.clone();
+        fs::write(root.join("objects").join(&sha), b"corrupt").unwrap();
+        cache.remove_corrupt_object(&sha).unwrap();
+        assert!(cache.entries().is_empty());
+        assert!(!root.join("objects").join(&sha).exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,18 +7,20 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::binary::{
-    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES,
-    MAX_TEX_FILE_BYTES, ascii_lower, join_path_style, read_file_capped, read_to_string_capped,
-    read_u32_le,
+    MAX_IMAGE_FILE_BYTES, MAX_JSON_FILE_BYTES, MAX_PKG_FILE_BYTES, MAX_TEX_FILE_BYTES, ascii_lower,
+    join_path_style, read_file_capped, read_to_string_capped, read_u32_le,
 };
 use crate::pkg::{parse_pkg_index, pkg_index_read, sanitize_entry_path};
-use crate::tex::{DecodedTex, decode_tex_primary, decompress_bc_to_rgba, parse_tex};
+use crate::tex::{DecodedTex, decode_tex_primary, decompress_bc_to_rgba, parse_tex_with_budget};
 
 /// Maximum cumulative decoded RGBA bytes across all layers of one scene (256 MiB).
 pub const SCENE_MAX_TEX_BYTES: u64 = 268_435_456;
 
 /// Maximum number of visible image layers accepted in one scene.
 pub const SCENE_MAX_LAYERS: usize = 64;
+
+/// Maximum number of object records resolved in one scene.
+pub const SCENE_MAX_OBJECTS: usize = SCENE_MAX_LAYERS * 4;
 
 /// Maximum accepted layer width or height.
 const SCENE_MAX_DIM: u32 = 16384;
@@ -96,8 +98,7 @@ struct ResolvedTexture {
 
 fn scene_path_parent(path: &str) -> String {
     let bytes = path.as_bytes();
-    let windows_style = path.contains('\\')
-        || (bytes.len() >= 2 && bytes.get(1) == Some(&b':'));
+    let windows_style = path.contains('\\') || (bytes.len() >= 2 && bytes.get(1) == Some(&b':'));
     let mut sep_idx = None;
     for i in (0..bytes.len()).rev() {
         if bytes[i] == b'/' || bytes[i] == b'\\' {
@@ -124,10 +125,15 @@ fn parse_json_value(text: &str, label: &str) -> Result<Value, String> {
 
 fn val_f64(v: &Value, def: f64) -> f64 {
     if let Some(n) = v.as_f64() {
-        return n;
+        return if n.is_finite() { n } else { def };
     }
     if let Some(s) = v.as_str() {
-        return s.trim().parse::<f64>().unwrap_or(def);
+        return s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .unwrap_or(def);
     }
     def
 }
@@ -153,8 +159,16 @@ fn parse_pair_str(s: &str, dx: f64, dy: f64) -> (f64, f64) {
     if parts.len() < 2 {
         return (dx, dy);
     }
-    let x = parts[0].parse::<f64>().unwrap_or(dx);
-    let y = parts[1].parse::<f64>().unwrap_or(dy);
+    let x = parts[0]
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(dx);
+    let y = parts[1]
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(dy);
     (x, y)
 }
 
@@ -163,9 +177,21 @@ fn parse_triple_str(s: &str, dr: f64, dg: f64, db: f64) -> (f64, f64, f64) {
     if parts.len() < 3 {
         return (dr, dg, db);
     }
-    let r = parts[0].parse::<f64>().unwrap_or(dr);
-    let g = parts[1].parse::<f64>().unwrap_or(dg);
-    let b = parts[2].parse::<f64>().unwrap_or(db);
+    let r = parts[0]
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(dr);
+    let g = parts[1]
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(dg);
+    let b = parts[2]
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(db);
     (r, g, b)
 }
 
@@ -235,7 +261,10 @@ fn parse_scene_doc(text: &str) -> Result<ParsedScene, String> {
             clear_g = g;
             clear_b = b;
         }
-        if let Some(op) = general.get("orthogonalprojection").and_then(Value::as_object) {
+        if let Some(op) = general
+            .get("orthogonalprojection")
+            .and_then(Value::as_object)
+        {
             if let Some(wv) = op.get("width") {
                 let w = val_f64(wv, ortho_w);
                 if w > 0.0 {
@@ -264,6 +293,12 @@ fn parse_scene_doc(text: &str) -> Result<ParsedScene, String> {
 
     let mut objects: Vec<RawObject> = Vec::new();
     if let Some(objs) = root.get("objects").and_then(Value::as_array) {
+        if objs.len() > SCENE_MAX_OBJECTS {
+            return Err(format!(
+                "scene object count {} exceeds limit {SCENE_MAX_OBJECTS}",
+                objs.len()
+            ));
+        }
         for (i, obj) in objs.iter().enumerate() {
             let Some(map) = obj.as_object() else {
                 continue;
@@ -285,6 +320,9 @@ fn parse_scene_doc(text: &str) -> Result<ParsedScene, String> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if image.trim().is_empty() {
+                continue;
+            }
             let (ox, oy) = map
                 .get("origin")
                 .map(|v| val_pair(v, ortho_w * 0.5, ortho_h * 0.5))
@@ -348,12 +386,18 @@ fn sanitize_scene_path(raw: &str) -> Result<String, String> {
     sanitize_entry_path(raw).map_err(|e| format!("unsafe scene asset path: {}", e.msg))
 }
 
-fn pkg_read_text(idx: &crate::pkg::PkgIndex, data: &[u8], raw_path: &str) -> Result<String, String> {
+fn pkg_read_text(
+    idx: &crate::pkg::PkgIndex,
+    data: &[u8],
+    raw_path: &str,
+) -> Result<String, String> {
     let path = sanitize_scene_path(raw_path)?;
     let payload = pkg_index_read(idx, data, &path)
         .ok_or_else(|| format!("scene.pkg missing entry: {path}"))?;
     if payload.len() as u64 > MAX_JSON_FILE_BYTES {
-        return Err(format!("scene.pkg entry exceeds size cap ({MAX_JSON_FILE_BYTES} bytes): {path}"));
+        return Err(format!(
+            "scene.pkg entry exceeds size cap ({MAX_JSON_FILE_BYTES} bytes): {path}"
+        ));
     }
     let text = std::str::from_utf8(payload)
         .map_err(|_| format!("scene.pkg entry is not valid UTF-8: {path}"))?;
@@ -389,7 +433,8 @@ fn texture_field(root: &Value) -> String {
         return s.to_string();
     }
     if let Some(arr) = root.get("textures").and_then(Value::as_array)
-        && let Some(s) = arr.first().and_then(Value::as_str) {
+        && let Some(s) = arr.first().and_then(Value::as_str)
+    {
             return s.to_string();
         }
     String::new()
@@ -530,12 +575,7 @@ fn read_u32_be_at(data: &[u8], pos: usize) -> u32 {
     if pos + 4 > data.len() {
         return 0;
     }
-    u32::from_be_bytes([
-        data[pos],
-        data[pos + 1],
-        data[pos + 2],
-        data[pos + 3],
-    ])
+    u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
 }
 
 fn read_u16_be_at(data: &[u8], pos: usize) -> u16 {
@@ -601,10 +641,8 @@ fn precheck_jpeg_dims(bytes: &[u8], path: &str) -> Result<(u32, u32), String> {
         if seg_len < 2 {
             break;
         }
-        let is_sof = (0xC0..=0xCF).contains(&marker)
-            && marker != 0xC4
-            && marker != 0xC8
-            && marker != 0xCC;
+        let is_sof =
+            (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
         if is_sof {
             if pos + 7 > bytes.len() {
                 break;
@@ -705,10 +743,16 @@ fn decode_scene_texture(
     let low = ascii_lower(path);
     if low.ends_with(".tex") {
         let (tw, th) = precheck_tex_dims(bytes, path)?;
+        // TEXB0003 encoded PNG/JPEG commonly carries 0x0 header dimensions.
+        // Real dimensions and the cumulative budget are checked after decoding.
+        if tw != 0 && th != 0 {
         let _pre = check_tex_budget(tw, th, total_so_far, path)?;
-        let tex = parse_tex(bytes).map_err(|e| format!("invalid tex {path}: {}", e.msg))?;
-        let decoded = decode_tex_primary(&tex)
-            .map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
+        }
+        let remaining = SCENE_MAX_TEX_BYTES.saturating_sub(total_so_far) as usize;
+        let tex = parse_tex_with_budget(bytes, remaining)
+            .map_err(|e| format!("invalid tex {path}: {}", e.msg))?;
+        let decoded =
+            decode_tex_primary(&tex).map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
         match decoded {
             DecodedTex::Rgba {
                 width,
@@ -781,8 +825,7 @@ fn build_layer(
 
 /// Load a 2D scene from a Wallpaper Engine `.pkg` buffer using zero-copy index reads.
 pub fn load_scene_from_pkg(pkg_bytes: &[u8]) -> Result<SceneDocument, String> {
-    let idx =
-        parse_pkg_index(pkg_bytes).map_err(|e| format!("invalid scene pkg: {}", e.msg))?;
+    let idx = parse_pkg_index(pkg_bytes).map_err(|e| format!("invalid scene pkg: {}", e.msg))?;
     let scene_payload = pkg_index_read(&idx, pkg_bytes, "scene.json")
         .ok_or_else(|| "scene.pkg has no scene.json".to_string())?;
     let scene_text = std::str::from_utf8(scene_payload)
@@ -800,6 +843,11 @@ pub fn load_scene_from_pkg(pkg_bytes: &[u8]) -> Result<SceneDocument, String> {
     } = parsed;
     let mut layers: Vec<SceneLayer> = Vec::new();
     let mut total: u64 = 0;
+    if objects.len() > SCENE_MAX_OBJECTS {
+        return Err(format!(
+            "scene object count exceeds limit {SCENE_MAX_OBJECTS}"
+        ));
+    }
     for obj in objects {
         let res = resolve_pkg_object(&idx, pkg_bytes, &obj)?;
         if res.path.is_empty() {
@@ -844,6 +892,11 @@ fn load_scene_from_dir_text(scene_text: &str, base_dir: &str) -> Result<SceneDoc
     } = parsed;
     let mut layers: Vec<SceneLayer> = Vec::new();
     let mut total: u64 = 0;
+    if objects.len() > SCENE_MAX_OBJECTS {
+        return Err(format!(
+            "scene object count exceeds limit {SCENE_MAX_OBJECTS}"
+        ));
+    }
     for obj in objects {
         let res = resolve_dir_object(base_dir, &obj)?;
         if res.path.is_empty() {
@@ -982,9 +1035,7 @@ pub fn parse_scene_bundle_json(json: &str) -> Result<SceneDocument, String> {
     }
 
     let version_ok = match root.get("v") {
-        Some(v) => {
-            v.as_u64() == Some(1) || v.as_f64() == Some(1.0)
-        }
+        Some(v) => v.as_u64() == Some(1) || v.as_f64() == Some(1.0),
         None => false,
     };
     if !version_ok {
@@ -1053,14 +1104,8 @@ pub fn parse_scene_bundle_json(json: &str) -> Result<SceneDocument, String> {
             .unwrap_or("")
             .to_string();
         let file_ok = validate_bundle_layer_file(&file)?;
-        let wf = layer
-            .get("width")
-            .map(|v| val_f64(v, 0.0))
-            .unwrap_or(0.0);
-        let hf = layer
-            .get("height")
-            .map(|v| val_f64(v, 0.0))
-            .unwrap_or(0.0);
+        let wf = layer.get("width").map(|v| val_f64(v, 0.0)).unwrap_or(0.0);
+        let hf = layer.get("height").map(|v| val_f64(v, 0.0)).unwrap_or(0.0);
         if wf.is_nan()
             || hf.is_nan()
             || wf <= 0.0
@@ -1073,9 +1118,7 @@ pub fn parse_scene_bundle_json(json: &str) -> Result<SceneDocument, String> {
             ));
         }
         if wf > 4_294_967_295.0 || hf > 4_294_967_295.0 {
-            return Err(format!(
-                "scene bundle layer dimensions overflow: {file_ok}"
-            ));
+            return Err(format!("scene bundle layer dimensions overflow: {file_ok}"));
         }
         let w = wf as u32;
         let h = hf as u32;
@@ -1093,10 +1136,7 @@ pub fn parse_scene_bundle_json(json: &str) -> Result<SceneDocument, String> {
             .get("scale")
             .map(|v| val_pair(v, 1.0, 1.0))
             .unwrap_or((1.0, 1.0));
-        let alpha = layer
-            .get("alpha")
-            .map(|v| val_f64(v, 1.0))
-            .unwrap_or(1.0);
+        let alpha = layer.get("alpha").map(|v| val_f64(v, 1.0)).unwrap_or(1.0);
         let (color_r, color_g, color_b) = layer
             .get("color")
             .map(|v| val_triple(v, 1.0, 1.0, 1.0))
@@ -1179,7 +1219,9 @@ pub fn export_scene_bundle(scene: &SceneDocument, cache_dir: &str) -> Result<Str
     let exists = match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if !meta.is_dir() {
-                return Err(format!("scene cache path is not a regular directory: {dir}"));
+                return Err(format!(
+                    "scene cache path is not a regular directory: {dir}"
+                ));
             }
             true
         }
@@ -1637,7 +1679,8 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             if self.0.exists()
-                && let Err(e) = std::fs::remove_dir_all(&self.0) {
+                && let Err(e) = std::fs::remove_dir_all(&self.0)
+            {
                     eprintln!("temp cleanup failed: {e}");
                 }
         }
@@ -2053,7 +2096,9 @@ mod tests {
         assert_eq!(written_json, json);
         let png_bytes =
             std::fs::read(join_path_style(&cache_dir, "layer_00.png")).expect("read png");
-        let img = image::load_from_memory(&png_bytes).expect("decode png").to_rgba8();
+        let img = image::load_from_memory(&png_bytes)
+            .expect("decode png")
+            .to_rgba8();
         assert_eq!(img.width(), 2);
         assert_eq!(img.height(), 2);
         assert_eq!(img.as_raw().len(), 16);
@@ -2072,7 +2117,10 @@ mod tests {
         assert_eq!(dir_loaded.layers.len(), 2);
         assert_eq!(
             load_scene_from_path(&tmp.join("missing")).expect_err("missing"),
-            format!("scene path not found or unsupported: {}", tmp.join("missing"))
+            format!(
+                "scene path not found or unsupported: {}",
+                tmp.join("missing")
+            )
         );
         assert!(load_scene_from_path("  ").is_err());
     }
@@ -2080,7 +2128,11 @@ mod tests {
     #[test]
     fn scene_bundle_validation_rejects_bad_version_paths_layers_and_blends() {
         let bad_v = "{\"v\":2,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[]}";
-        assert!(parse_scene_bundle_json(bad_v).expect_err("version").contains("version"));
+        assert!(
+            parse_scene_bundle_json(bad_v)
+                .expect_err("version")
+                .contains("version")
+        );
 
         let bad_paths = [
             "../layer_00.png",
@@ -2099,26 +2151,31 @@ mod tests {
         }
 
         let bad_blend = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":1,\"height\":1,\"blend\":\"multiply\"}]}";
-        assert!(parse_scene_bundle_json(bad_blend)
+        assert!(
+            parse_scene_bundle_json(bad_blend)
             .expect_err("blend")
-            .contains("blend"));
+                .contains("blend")
+        );
 
         let zero_w = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"layers\":[{\"file\":\"layer_00.png\",\"width\":0,\"height\":1}]}";
-        assert!(parse_scene_bundle_json(zero_w)
+        assert!(
+            parse_scene_bundle_json(zero_w)
             .expect_err("dims")
-            .contains("dimensions"));
+                .contains("dimensions")
+        );
 
         assert!(parse_scene_bundle_json("{\"v\":1").is_err());
-        let bad_parallax =
-            "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"parallax_enabled\":\"yes\",\"layers\":[]}";
+        let bad_parallax = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"parallax_enabled\":\"yes\",\"layers\":[]}";
         assert!(parse_scene_bundle_json(bad_parallax).is_err());
         let bad_amount =
             "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10],\"parallax_amount\":\"x\",\"layers\":[]}";
         assert!(parse_scene_bundle_json(bad_amount).is_err());
         let bad_ortho = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[0,10],\"layers\":[]}";
-        assert!(parse_scene_bundle_json(bad_ortho)
+        assert!(
+            parse_scene_bundle_json(bad_ortho)
             .expect_err("ortho")
-            .contains("positive"));
+                .contains("positive")
+        );
         let missing_clear = "{\"v\":1,\"ortho\":[10,10],\"layers\":[]}";
         assert!(parse_scene_bundle_json(missing_clear).is_err());
         let missing_layers = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[10,10]}";
@@ -2139,7 +2196,11 @@ mod tests {
             ));
         }
         many.push_str("]}");
-        assert!(parse_scene_bundle_json(&many).expect_err("many").contains("64"));
+        assert!(
+            parse_scene_bundle_json(&many)
+                .expect_err("many")
+                .contains("64")
+        );
 
         let minimal = "{\"v\":1,\"clear\":[0,0,0],\"ortho\":[100,50],\"parallax_enabled\":false,\"parallax_amount\":0.0,\"layers\":[]}";
         let min_scene = parse_scene_bundle_json(minimal).expect("minimal");
@@ -2150,28 +2211,47 @@ mod tests {
             "{{\"v\":1,\"clear\":[0,0,0],\"ortho\":[1,1],\"layers\":[],\"pad\":\"{}\"}}",
             "x".repeat(1_048_576)
         );
-        assert!(parse_scene_bundle_json(&oversized)
+        assert!(
+            parse_scene_bundle_json(&oversized)
             .expect_err("oversized")
-            .contains("1 MiB"));
+                .contains("1 MiB")
+        );
     }
 
     #[test]
     fn json_size_cap_applies_to_loose_and_packed_scene_metadata() {
         let oversized = vec![b' '; MAX_JSON_FILE_BYTES as usize + 1];
         for name in ["scene.json", "nested/PROJECT.JSON"] {
-            let pkg = build_pkg("PKGV0001", &[PkgInput {
+            let pkg = build_pkg(
+                "PKGV0001",
+                &[PkgInput {
                 path: name.into(),
                 data: oversized.clone(),
-            }]).unwrap();
+                }],
+            )
+            .unwrap();
             assert!(load_scene_from_pkg(&pkg).unwrap_err().contains("size cap"));
-            assert!(crate::project::parse_scene_pkg(&pkg).unwrap_err().to_string().contains("size cap"));
+            assert!(
+                crate::project::parse_scene_pkg(&pkg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("size cap")
+            );
         }
-        let pkg = build_pkg("PKGV0001", &[PkgInput {
+        let pkg = build_pkg(
+            "PKGV0001",
+            &[PkgInput {
             path: "model.json".into(),
             data: oversized.clone(),
-        }]).unwrap();
+            }],
+        )
+        .unwrap();
         let idx = parse_pkg_index(&pkg).unwrap();
-        assert!(pkg_read_text(&idx, &pkg, "model.json").unwrap_err().contains("size cap"));
+        assert!(
+            pkg_read_text(&idx, &pkg, "model.json")
+                .unwrap_err()
+                .contains("size cap")
+        );
         let path = std::env::temp_dir().join(format!("bp_scene_cap_{}.json", std::process::id()));
         std::fs::write(&path, oversized).unwrap();
         let result = load_scene_from_path(path.to_str().unwrap());
@@ -2230,8 +2310,7 @@ mod tests {
         std::fs::create_dir_all(join_path_style(&loose, "materials")).expect("materials");
         std::fs::create_dir_all(join_path_style(&loose, "textures")).expect("textures");
         std::fs::write(join_path_style(&loose, "scene.json"), scene_json).expect("scene json");
-        std::fs::write(join_path_style(&loose, "models/sky.json"), model_json)
-            .expect("model json");
+        std::fs::write(join_path_style(&loose, "models/sky.json"), model_json).expect("model json");
         std::fs::write(join_path_style(&loose, "materials/sky.json"), material_json)
             .expect("material json");
         std::fs::write(join_path_style(&loose, "textures/sky.tex"), &tex).expect("tex");
@@ -2253,10 +2332,10 @@ mod tests {
         crate::binary::push_nul_str(&mut texb3, "TEXI0001");
         crate::binary::push_i32_le(&mut texb3, 0);
         crate::binary::push_u32_le(&mut texb3, 0);
-        crate::binary::push_u32_le(&mut texb3, 2);
-        crate::binary::push_u32_le(&mut texb3, 2);
-        crate::binary::push_u32_le(&mut texb3, 2);
-        crate::binary::push_u32_le(&mut texb3, 2);
+        crate::binary::push_u32_le(&mut texb3, 0);
+        crate::binary::push_u32_le(&mut texb3, 0);
+        crate::binary::push_u32_le(&mut texb3, 0);
+        crate::binary::push_u32_le(&mut texb3, 0);
         crate::binary::push_u32_le(&mut texb3, 0);
         crate::binary::push_nul_str(&mut texb3, "TEXB0003");
         crate::binary::push_i32_le(&mut texb3, 1);
@@ -2293,6 +2372,42 @@ mod tests {
     }
 
     #[test]
+    fn scene_object_cap_and_empty_image_skip_are_enforced() {
+        let object = r#"{"image":" "}"#;
+        let at_limit = format!(
+            "{{\"objects\":[{}]}}",
+            vec![object; SCENE_MAX_OBJECTS].join(",")
+        );
+        let parsed = parse_scene_doc(&at_limit).expect("at limit");
+        assert!(parsed.objects.is_empty(), "empty images must be skipped");
+        let over_limit = format!(
+            "{{\"objects\":[{}]}}",
+            vec![object; SCENE_MAX_OBJECTS + 1].join(",")
+        );
+        assert!(
+            parse_scene_doc(&over_limit)
+                .err()
+                .expect("scene must fail")
+                .contains("object count")
+        );
+    }
+
+    #[test]
+    fn scene_numeric_strings_reject_non_finite_values() {
+        for value in ["NaN", "inf", "-inf", "1e999"] {
+            assert_eq!(val_f64(&Value::String(value.into()), 7.0), 7.0);
+            assert_eq!(
+                parse_pair_str(&format!("{value} 2"), 7.0, 8.0),
+                (7.0, 2.0)
+            );
+            assert_eq!(
+                parse_triple_str(&format!("1 {value} 3"), 7.0, 8.0, 9.0),
+                (1.0, 8.0, 3.0)
+            );
+        }
+    }
+
+    #[test]
     fn scene_prechecks_png_jpeg_and_tex_headers_before_decode() {
         let png = encode_png(3, 2, &solid_rgba(3, 2, 1, 2, 3, 255));
         assert_eq!(precheck_png_dims(&png, "a.png").expect("png dims"), (3, 2));
@@ -2311,7 +2426,10 @@ mod tests {
             .write_to(&mut cursor, image::ImageFormat::Jpeg)
             .expect("encode jpeg");
         let jpg = cursor.into_inner();
-        assert_eq!(precheck_jpeg_dims(&jpg, "a.jpg").expect("jpeg dims"), (3, 2));
+        assert_eq!(
+            precheck_jpeg_dims(&jpg, "a.jpg").expect("jpeg dims"),
+            (3, 2)
+        );
         assert!(precheck_jpeg_dims(&[0, 0, 0, 0], "a.jpg").is_err());
         assert!(precheck_jpeg_dims(&[0xFF, 0xD8, 0xFF, 0xD9], "a.jpg").is_err());
 
@@ -2326,25 +2444,27 @@ mod tests {
         let err = decode_encoded_bytes(&huge_png, "huge.png", 0).expect_err("budget first");
         assert!(err.contains("budget"));
 
-        let good = build_tex_v2(TexFormat::Rgba8888, 2, 2, &solid_rgba(2, 2, 0, 0, 0, 255), false);
+        let good = build_tex_v2(
+            TexFormat::Rgba8888,
+            2,
+            2,
+            &solid_rgba(2, 2, 0, 0, 0, 255),
+            false,
+        );
         assert_eq!(precheck_tex_dims(&good, "t.tex").expect("tex dims"), (2, 2));
         assert!(precheck_tex_dims(&good[..20], "t.tex").is_err());
         assert!(check_tex_budget(0, 2, 0, "t.tex").is_err());
-        assert!(check_tex_budget(SCENE_MAX_DIM + 1, 2, 0, "t.tex")
+        assert!(
+            check_tex_budget(SCENE_MAX_DIM + 1, 2, 0, "t.tex")
             .expect_err("too wide")
-            .contains("limit"));
-        assert_eq!(
-            check_tex_budget(2, 2, 0, "t.tex").expect("budget"),
-            16
+                .contains("limit")
         );
-        assert!(check_tex_budget(
-            2,
-            2,
-            SCENE_MAX_TEX_BYTES,
-            "t.tex"
-        )
+        assert_eq!(check_tex_budget(2, 2, 0, "t.tex").expect("budget"), 16);
+        assert!(
+            check_tex_budget(2, 2, SCENE_MAX_TEX_BYTES, "t.tex")
         .expect_err("exhausted")
-        .contains("budget"));
+                .contains("budget")
+        );
     }
 
     #[test]
@@ -2359,9 +2479,11 @@ mod tests {
         let mut many = blend_scene("normal", 0.0, [1, 2, 3, 4], 1.0, 1.0, 1.0);
         let layer = many.layers[0].clone();
         many.layers = vec![layer; SCENE_MAX_LAYERS + 1];
-        assert!(export_scene_bundle(&many, &tmp.join("cache2"))
+        assert!(
+            export_scene_bundle(&many, &tmp.join("cache2"))
             .expect_err("too many")
-            .contains("64"));
+                .contains("64")
+        );
 
         let file_as_dir = tmp.join("file.txt");
         std::fs::write(&file_as_dir, b"x").expect("write file");

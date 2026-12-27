@@ -442,7 +442,7 @@ impl Default for FxConfigV2 {
             posterize_levels: 5.0,
             ink_edge: 0.0,
             thermal_mix: 0.0,
-            mosaic_size: 8.0,
+            mosaic_size: 0.0,
             speed: 1.0,
             duotone_dark: [0.055, 0.09, 0.18],
             duotone_light: [0.95, 0.64, 0.34],
@@ -548,6 +548,15 @@ fn clamp_nan_lo(v: f32, lo: f32, hi: f32) -> f32 {
 #[inline]
 fn clamp_nan_def(v: f32, def: f32, lo: f32, hi: f32) -> f32 {
     if !v.is_finite() { def } else { v.clamp(lo, hi) }
+}
+
+#[inline]
+fn clamp_mosaic_size(v: f32) -> f32 {
+    if v.is_finite() && v >= 2.0 {
+        v.clamp(2.0, 64.0)
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -715,7 +724,7 @@ impl FxParams {
             ],
             c8: [
                 clamp_nan_lo(v2.thermal_mix, 0.0, 1.0),
-                clamp_nan_def(v2.mosaic_size, 8.0, 2.0, 64.0),
+                clamp_mosaic_size(v2.mosaic_size),
                 clamp_nan_def(v2.speed, 1.0, 0.1, 4.0),
                 1.0, // flags bit 0: has_v2_ext
             ],
@@ -791,6 +800,9 @@ impl FxParams {
             for (ci, slot) in row.iter_mut().enumerate() {
                 let off = ri * 16 + ci * 4;
                 *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                if !slot.is_finite() {
+                    return None;
+                }
             }
         }
         Some(Self {
@@ -903,7 +915,8 @@ fn fx_wrap_time(t: f32) -> f32 {
 }
 
 fn fx_hash21(p: vec2<f32>) -> f32 {
-    let q = fract(p * vec2<f32>(123.34, 456.21));
+    let pm = p - floor(p / 289.0) * 289.0;
+    let q = fract(pm * vec2<f32>(123.34, 456.21));
     let r = q + dot(q, q + vec2<f32>(45.32, 45.32));
     return fract(r.x * r.y);
 }
@@ -1842,7 +1855,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     } else if (mode == 16) {
         // Tilt-Shift miniature depth-of-field blur
         let focus = select(0.5, clamp(fx.c5.z, 0.0, 1.0), has_v2);
-        let band = select(0.16, clamp(fx.c9.w, 0.04, 0.45), has_v2 && fx.c9.w > 0.01);
+        let band = select(0.18, clamp(fx.c9.w, 0.04, 0.45), has_v2 && fx.c9.w > 0.01);
         let blur_w = smoothstep(band, band + 0.30, abs(cuv.y - focus));
         let blurred = fx_gaussian_13(cuv, res, 2.0 + blur_w * (11.0 * scale));
         let l = fx_luma(blurred);
@@ -2109,9 +2122,30 @@ pub fn generate_fx_wgsl_with_depth() -> String {
 pub fn compile_fx_msl() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl();
     let resources = [
-        (0, 0, msl::BindTarget { buffer: Some(0), ..msl::BindTarget::default() }),
-        (0, 1, msl::BindTarget { buffer: Some(1), ..msl::BindTarget::default() }),
-        (0, 2, msl::BindTarget { texture: Some(0), ..msl::BindTarget::default() }),
+        (
+            0,
+            0,
+            msl::BindTarget {
+                buffer: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            1,
+            msl::BindTarget {
+                buffer: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            2,
+            msl::BindTarget {
+                texture: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
         (
             0,
             3,
@@ -2128,9 +2162,30 @@ pub fn compile_fx_msl() -> Result<String, ShaderError> {
 pub fn compile_fx_msl_with_depth() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl_with_depth();
     let resources = [
-        (0, 0, msl::BindTarget { buffer: Some(0), ..msl::BindTarget::default() }),
-        (0, 1, msl::BindTarget { buffer: Some(1), ..msl::BindTarget::default() }),
-        (0, 2, msl::BindTarget { texture: Some(0), ..msl::BindTarget::default() }),
+        (
+            0,
+            0,
+            msl::BindTarget {
+                buffer: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            1,
+            msl::BindTarget {
+                buffer: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            2,
+            msl::BindTarget {
+                texture: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
         (
             0,
             3,
@@ -2139,7 +2194,14 @@ pub fn compile_fx_msl_with_depth() -> Result<String, ShaderError> {
                 ..msl::BindTarget::default()
             },
         ),
-        (0, 4, msl::BindTarget { texture: Some(1), ..msl::BindTarget::default() }),
+        (
+            0,
+            4,
+            msl::BindTarget {
+                texture: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
     ];
     compile_wgsl_to_msl_with_map(&wgsl, &["fx_vs", "fx_fs"], &resources)
 }
@@ -2148,10 +2210,42 @@ pub fn compile_fx_msl_with_depth() -> Result<String, ShaderError> {
 pub fn compile_fx_hlsl() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl();
     let bindings = [
-        (0, 0, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 1, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
-        (0, 2, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 3, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
+        (
+            0,
+            0,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            1,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            2,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            3,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
     ];
     compile_wgsl_to_hlsl_with_map(&wgsl, &bindings, false)
 }
@@ -2160,11 +2254,51 @@ pub fn compile_fx_hlsl() -> Result<String, ShaderError> {
 pub fn compile_fx_hlsl_with_depth() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl_with_depth();
     let bindings = [
-        (0, 0, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 1, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
-        (0, 2, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 3, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 4, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
+        (
+            0,
+            0,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            1,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            2,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            3,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            4,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
     ];
     compile_wgsl_to_hlsl_with_map(&wgsl, &bindings, false)
 }
@@ -2250,14 +2384,59 @@ pub fn compile_fused_shader_fx(source_wgsl: &str) -> Result<(String, String), Sh
          }\n",
     );
     let msl_bindings = [
-        (0, 0, msl::BindTarget { buffer: Some(0), ..msl::BindTarget::default() }),
-        (0, 1, msl::BindTarget { buffer: Some(1), ..msl::BindTarget::default() }),
-        (0, 2, msl::BindTarget { buffer: Some(2), ..msl::BindTarget::default() }),
+        (
+            0,
+            0,
+            msl::BindTarget {
+                buffer: Some(0),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            1,
+            msl::BindTarget {
+                buffer: Some(1),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (
+            0,
+            2,
+            msl::BindTarget {
+                buffer: Some(2),
+                ..msl::BindTarget::default()
+            },
+        ),
     ];
     let hlsl_bindings = [
-        (0, 0, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
-        (0, 1, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
-        (0, 2, hlsl::BindTarget { space: 0, register: 2, binding_array_size: None }),
+        (
+            0,
+            0,
+            hlsl::BindTarget {
+                space: 0,
+                register: 0,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            1,
+            hlsl::BindTarget {
+                space: 0,
+                register: 1,
+                binding_array_size: None,
+            },
+        ),
+        (
+            0,
+            2,
+            hlsl::BindTarget {
+                space: 0,
+                register: 2,
+                binding_array_size: None,
+            },
+        ),
     ];
     let msl = compile_wgsl_to_msl_with_map(&wgsl, &["shader_vs", "shader_fs"], &msl_bindings)?;
     let hlsl = compile_wgsl_to_hlsl_with_map(&wgsl, &hlsl_bindings, true)?;
@@ -2275,13 +2454,15 @@ mod tests {
         assert_eq!(FX_PARAMS_BYTES, 256);
         assert_eq!(FX_FRAME_BYTES, 32);
         let expected_v1_prefix: [u8; 64] = [
-            0, 0, 0, 0, 0, 0, 128, 66, 0, 0, 64, 63, 0, 0, 128, 64,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 63, 154, 153, 89, 63, 0, 0, 128, 63,
-            0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 128, 66, 0, 0, 64, 63, 0, 0, 128, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 154, 153, 89, 63, 0, 0, 128, 63, 0, 0, 128,
+            63, 0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 0, 0,
         ];
         assert_eq!(&b[..64], expected_v1_prefix.as_slice());
-        assert_eq!(pack_fx_params_compat_v2(&FxConfig::default()), expected_v1_prefix.to_vec());
+        assert_eq!(
+            pack_fx_params_compat_v2(&FxConfig::default()),
+            expected_v1_prefix.to_vec()
+        );
     }
 
     #[test]
@@ -2304,7 +2485,10 @@ mod tests {
     #[test]
     fn fx_modes_and_palettes_roundtrip_all_variants() {
         assert_eq!(FxMode::ALL.len(), 30);
-        assert_eq!(FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(), 29);
+        assert_eq!(
+            FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(),
+            29
+        );
         assert_eq!(FxPalette::ALL.len(), 7);
         for m in FxMode::ALL {
             assert_eq!(FxMode::from_code(m.code()), m);
@@ -2327,9 +2511,18 @@ mod tests {
     fn fx_is_active_and_animated_cover_all_stages() {
         assert!(!fx_is_active(&FxConfig::default()));
         assert!(!is_animated(&FxConfig::default()));
-        assert!(!is_animated(&FxConfig { mode: FxMode::Ascii, ..FxConfig::default() }));
-        assert!(!is_animated(&FxConfig { mode: FxMode::GaussianBlur, ..FxConfig::default() }));
-        assert!(!is_animated(&FxConfig { mode: FxMode::Bloom, ..FxConfig::default() }));
+        assert!(!is_animated(&FxConfig {
+            mode: FxMode::Ascii,
+            ..FxConfig::default()
+        }));
+        assert!(!is_animated(&FxConfig {
+            mode: FxMode::GaussianBlur,
+            ..FxConfig::default()
+        }));
+        assert!(!is_animated(&FxConfig {
+            mode: FxMode::Bloom,
+            ..FxConfig::default()
+        }));
         for m in [
             FxMode::MatrixRain,
             FxMode::LiquidRefraction,
@@ -2343,13 +2536,28 @@ mod tests {
             FxMode::Particles,
             FxMode::Twinkle,
         ] {
-            let cfg = FxConfig { mode: m, ..FxConfig::default() };
+            let cfg = FxConfig {
+                mode: m,
+                ..FxConfig::default()
+            };
             assert!(is_animated(&cfg), "expected is_animated true for {m:?}");
-            assert!(is_animated_v2(&FxConfigV2::from(&cfg)), "expected is_animated_v2 true for {m:?}");
-            assert!(fx_v2_is_active(&FxConfigV2::from(&cfg)), "expected fx_v2_is_active true for {m:?}");
+            assert!(
+                is_animated_v2(&FxConfigV2::from(&cfg)),
+                "expected is_animated_v2 true for {m:?}"
+            );
+            assert!(
+                fx_v2_is_active(&FxConfigV2::from(&cfg)),
+                "expected fx_v2_is_active true for {m:?}"
+            );
         }
-        assert!(is_animated(&FxConfig { grain: 0.2, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { glitch: 0.2, ..FxConfig::default() }));
+        assert!(is_animated(&FxConfig {
+            grain: 0.2,
+            ..FxConfig::default()
+        }));
+        assert!(is_animated(&FxConfig {
+            glitch: 0.2,
+            ..FxConfig::default()
+        }));
     }
 
     #[test]
@@ -2363,6 +2571,64 @@ mod tests {
         let v2 = fx_config_from_json("{\"mode\":\"matrix_rain\",\"palette\":\"pico-8\"}").unwrap();
         assert_eq!(v2.mode, FxMode::MatrixRain);
         assert_eq!(v2.palette, FxPalette::Pico8);
+    }
+
+    #[test]
+    fn fx_params_from_bytes_rejects_non_finite_values() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for offset in [0, 60, 64, 128, 252] {
+                let mut bytes = [0u8; FX_PARAMS_BYTES];
+                bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                assert!(FxParams::from_bytes(&bytes).is_none());
+            }
+        }
+        assert!(FxParams::from_bytes(&[0u8; FX_PARAMS_V1_BYTES]).is_some());
+    }
+
+    #[test]
+    fn pixel_art_and_tilt_shift_64b_256b_parity() {
+        for mode in [FxMode::PixelArt, FxMode::TiltShift] {
+            let cfg = FxConfig {
+                mode,
+                ..FxConfig::default()
+            };
+            let full = FxParams::from_bytes(&pack_fx_params(&cfg)).expect("256B");
+            let compat = FxParams::from_bytes(&pack_fx_params_compat_v2(&cfg)).expect("64B");
+            assert_eq!(full.c0, compat.c0);
+            assert_eq!(full.c1, compat.c1);
+            assert_eq!(full.c2, compat.c2);
+            assert_eq!(full.c3, compat.c3);
+        }
+        let pixel = FxParams::from_config(&FxConfig {
+            mode: FxMode::PixelArt,
+            ..FxConfig::default()
+        });
+        assert_eq!(pixel.c8[1], 0.0);
+        let tilt = FxParams::from_config(&FxConfig {
+            mode: FxMode::TiltShift,
+            ..FxConfig::default()
+        });
+        assert_eq!(tilt.c9[3], 0.18);
+        assert!(generate_fx_wgsl().contains("select(0.18, clamp(fx.c9.w"));
+    }
+
+    #[test]
+    fn fx_hash21_stays_non_degenerate_at_large_coordinates() {
+        fn hash21(px: f32, py: f32) -> f32 {
+            let x = px - (px / 289.0).floor() * 289.0;
+            let y = py - (py / 289.0).floor() * 289.0;
+            let qx = (x * 123.34).fract();
+            let qy = (y * 456.21).fract();
+            let dot = qx * (qx + 45.32) + qy * (qy + 45.32);
+            ((qx + dot) * (qy + dot)).fract()
+        }
+        for wt in [100_000.0, 800.0, 1023.0] {
+            let values: std::collections::BTreeSet<u32> = (0..20)
+                .map(|i| (hash21(i as f32 * 0.73, -wt * 4.0 - i as f32) * 1000.0) as u32)
+                .collect();
+            assert!(values.len() >= 18, "hash collapsed at wt={wt}: {values:?}");
+        }
+        assert!(generate_fx_wgsl().contains("let pm = p - floor(p / 289.0) * 289.0;"));
     }
 
     #[test]

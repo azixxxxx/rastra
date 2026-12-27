@@ -40,7 +40,7 @@ pub fn normalize(text: &str) -> String {
             }
             // Keep `#` only as the start of a hex-color token; stray `#` is treated as a separator.
             if c == '#'
-                && out.ends_with(' ')
+                && (out.is_empty() || out.ends_with(' '))
                 && chars.peek().is_some_and(|n| n.is_ascii_alphanumeric())
             {
                 out.push('#');
@@ -246,18 +246,31 @@ impl Query {
             return query;
         }
         query.wallhaven_q = wallhaven_translate(text);
-        let normalized = normalize(text);
-        let words: Vec<_> = normalized.split_whitespace().collect();
-        if words.is_empty() && !text.trim().is_empty() {
+        let tokens = normalized_tokens(text);
+        if tokens.is_empty() && !text.trim().is_empty() {
             query.conflict = true;
         }
-        let mut remaining = words.as_slice();
-        while !remaining.is_empty() {
-            let word = remaining[0];
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let (word, negated) = (tokens[idx].0.as_str(), tokens[idx].1);
+            if negated {
+                // Leading `-` negates a token: forward to Wallhaven `q=` only, never add a
+                // positive local filter/term (`-blue`, `-4k`, `-anime`, `-dark`).
+                idx += 1;
+                continue;
+            }
             let mut used = 1;
             let mut term = None;
-            for n in (1..=remaining.len().min(4)).rev() {
-                let phrase = remaining[..n].join(" ");
+            let max_n = tokens.len().saturating_sub(idx).min(4);
+            for n in (1..=max_n).rev() {
+                if tokens[idx..idx + n].iter().any(|(_, neg)| *neg) {
+                    continue;
+                }
+                let phrase = tokens[idx..idx + n]
+                    .iter()
+                    .map(|(w, _)| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if let Some(&(forms, id)) = ENTITIES
                     .iter()
                     .find(|(forms, _)| forms.split('|').any(|f| f.eq_ignore_ascii_case(&phrase)))
@@ -283,7 +296,7 @@ impl Query {
                     break;
                 }
             }
-            remaining = &remaining[used..];
+            idx += used;
             if term.is_none() && query.filter_word(word) {
                 continue;
             }
@@ -306,6 +319,22 @@ impl Query {
     }
 }
 
+/// Normalize `text` into `(word, negated)` pairs, preserving a leading `-` per raw token
+/// before punctuation stripping turns it into a separator.
+fn normalized_tokens(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let (negated, body) = match raw.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, raw),
+        };
+        for word in normalize(body).split_whitespace() {
+            out.push((word.to_string(), negated));
+        }
+    }
+    out
+}
+
 /// Lightweight RU -> EN helper for Wallhaven natural-language queries.
 ///
 /// Translates Cyrillic keywords via the bilingual concept/entity tables, strips local filter
@@ -316,18 +345,22 @@ pub fn wallhaven_translate(text: &str) -> String {
         return String::new();
     }
     let lowered = text.to_lowercase().replace('ё', "е");
-    // Split on whitespace but keep Wallhaven prefix punctuation on each token.
-    let raw_tokens: Vec<&str> = lowered.split_whitespace().collect();
-    let mut tokens: Vec<(String, String)> = Vec::with_capacity(raw_tokens.len());
-    for tok in raw_tokens {
-        let (prefix, body) = split_wallhaven_prefix(tok);
-        tokens.push((prefix.to_string(), body.to_string()));
+    let mut tokens: Vec<(String, String)> = Vec::new();
+    for raw in lowered.split_whitespace() {
+        let (prefix, body) = split_wallhaven_prefix(raw);
+        // Expand internal hyphens so hyphenated compounds match bilingual concept phrases.
+        for piece in body.split('-').filter(|p| !p.is_empty()) {
+            let cleaned = clean_wallhaven_token(piece);
+            if cleaned.is_empty() {
+                continue;
+            }
+            tokens.push((prefix.to_string(), cleaned));
+        }
     }
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        let (prefix, body) = &tokens[i];
-        let body_norm = body.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '-');
+        let (prefix, body) = (&tokens[i].0, &tokens[i].1);
         // Preserve native Wallhaven selectors verbatim (`id:123`, `like:abc`, `@user`).
         if prefix.is_empty()
             && (body.starts_with("id:") || body.starts_with("like:") || body.starts_with('@'))
@@ -336,28 +369,21 @@ pub fn wallhaven_translate(text: &str) -> String {
             i += 1;
             continue;
         }
-        if prefix.is_empty() && (is_filter_token(body_norm) || is_filter_token(body)) {
-            i += 1;
-            continue;
-        }
-        // Greedy longest phrase match (up to 4 tokens) for bilingual entities/concepts.
+        // Greedy longest phrase match (up to 4 tokens) BEFORE filter-token stripping so
+        // phrases starting with a color word (`black hole`, `черная дыра`, `black and white`)
+        // are not truncated to a bare color filter.
         let mut matched = false;
         if prefix.is_empty() {
-            for n in (1..=tokens.len().saturating_sub(i).min(4)).rev() {
-                let phrase = tokens[i..i + n]
-                    .iter()
-                    .map(|(p, b)| {
-                        if p.is_empty() {
-                            b.as_str()
-                        } else {
-                            ""
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                if phrase.iter().any(|p| p.is_empty()) {
+            let max_n = tokens.len().saturating_sub(i).min(4);
+            for n in (1..=max_n).rev() {
+                if tokens[i..i + n].iter().any(|(p, _)| !p.is_empty()) {
                     continue;
                 }
-                let joined = phrase.join(" ");
+                let joined = tokens[i..i + n]
+                    .iter()
+                    .map(|(_, b)| b.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if let Some(eng) = entity_search_form(&joined) {
                     out.push(eng.to_string());
                     i += n;
@@ -375,17 +401,21 @@ pub fn wallhaven_translate(text: &str) -> String {
         if matched {
             continue;
         }
+        if prefix.is_empty() && is_filter_token(body) {
+            i += 1;
+            continue;
+        }
         // Single-token translation.
-        let translated = if let Some(tone) = tone_search_term(body_norm) {
+        let translated = if let Some(tone) = tone_search_term(body) {
             tone.to_string()
-        } else if let Some(eng) = entity_search_form(body_norm) {
+        } else if let Some(eng) = entity_search_form(body) {
             eng.to_string()
-        } else if let Some(eng) = concept(body_norm) {
+        } else if let Some(eng) = concept(body) {
             naturalize_concept(eng).to_string()
-        } else if body_norm.chars().any(|c| ('а'..='я').contains(&c)) {
-            transliterate(body_norm)
+        } else if body.chars().any(|c| ('а'..='я').contains(&c)) {
+            transliterate(body)
         } else {
-            body_norm.to_string()
+            body.clone()
         };
         if translated.is_empty() {
             i += 1;
@@ -397,6 +427,11 @@ pub fn wallhaven_translate(text: &str) -> String {
     // Order-invariant deterministic q= for cache-hit stability (Wallhaven ANDs terms).
     out.sort();
     out.join(" ")
+}
+
+fn clean_wallhaven_token(tok: &str) -> String {
+    tok.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '@')
+        .to_string()
 }
 
 /// Naturalize a few singular concept canonicals to the plural Wallhaven search phrasing.

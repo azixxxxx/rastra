@@ -462,11 +462,23 @@ impl PolyHavenClient {
         let selected: Vec<PolyHavenAsset> = filtered[start..end].iter().map(|a| (*a).clone()).collect();
 
         let mut items = Vec::new();
+        let mut last_err: Option<CatalogError> = None;
+        let mut succeeded = 0usize;
         for asset in &selected {
-            let shots = self.list_asset_shots(fetcher, &asset.id)?;
-            for shot in shots.iter().take(shots_cap) {
-                items.push(to_byok_item(asset, shot));
+            match self.list_asset_shots(fetcher, &asset.id) {
+                Ok(shots) => {
+                    succeeded += 1;
+                    for shot in shots.iter().take(shots_cap) {
+                        items.push(to_byok_item(asset, shot));
+                    }
+                }
+                Err(err) => last_err = Some(err),
             }
+        }
+        if succeeded == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                CatalogError::Fetch("Poly Haven: no asset manifests fetched".into())
+            }));
         }
 
         Ok(SourcePage {

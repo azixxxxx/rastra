@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bp_catalog::cache::{format_status, unix_now};
 use bp_catalog::connectors::wallhaven::{
@@ -49,7 +49,9 @@ use bp_core::ipc::{
     IpcError, IpcRequest, IpcResponse, decode_ipc_response, encode_ipc_request, ipc_failure,
     ipc_frame,
 };
-use bp_core::pkg::{extract_pkg, parse_pkg_index, pkg_index_find, write_contained_file};
+use bp_core::pkg::{
+    extract_pkg, parse_pkg_index, pkg_index_find, sanitize_entry_path, write_contained_file,
+};
 use bp_core::project::{
     WallpaperType, discover_workshop_roots, parse_project_json, parse_scene_json, parse_scene_pkg,
     scan_directory,
@@ -115,6 +117,11 @@ pub struct AppEnv {
 
 impl AppEnv {
     pub fn from_system() -> Self {
+        #[cfg(target_os = "windows")]
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "windows"))]
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .unwrap_or_default();
@@ -238,6 +245,12 @@ pub fn force_stop_from_lock(lock_path: &str, host: &dyn WallpaperHost) -> (u8, S
             );
         }
     };
+    if text.trim().is_empty() {
+        return (
+            0,
+            format!("Daemon lock file at {lock_path} is empty (no running daemon)."),
+        );
+    }
     let Some(meta) = parse_daemon_lock_meta(&text) else {
         return (1, format!("invalid daemon lock metadata in {lock_path}"));
     };
@@ -313,11 +326,14 @@ fn scene_cache_key(target: &str) -> String {
 }
 
 fn is_abs_target_path(p: &str) -> bool {
-    if p.starts_with('/') || p.starts_with('\\') {
+    if p.starts_with('/') || p.starts_with("\\\\") {
         return true;
     }
     let bytes = p.as_bytes();
-    bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'/' || bytes[2] == b'\\')
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 /// Convert a relative filesystem path to an absolute path so daemon autostart restore
@@ -702,9 +718,17 @@ pub fn ipc_send_with_autospawn(
         cmd: "status".into(),
         ..IpcRequest::default()
     };
+    let deadline = Instant::now() + Duration::from_secs(2);
     for _ in 0..40 {
-        if ipc_send_raw(socket_path, &status, host).ok {
+        let probe = ipc_send_raw(socket_path, &status, host);
+        if probe.ok {
             return decode_ipc_reply(req.id, host.ipc_request(socket_path, &frame));
+        }
+        if probe.error_code == "BP_ERR_PERMISSION" || probe.error_code == "BP_ERR_IPC_BUSY" {
+            return ipc_failure(req.id, &probe.error_code, &probe.error_msg);
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1519,12 +1543,28 @@ pub fn import_single_file(
     let dest = if let Some(p) = out_path {
         p.to_string()
     } else {
+        if stem.is_empty()
+            || stem == "."
+            || stem == ".."
+            || stem.contains(['/', '\\', ':', '\0'])
+            || stem.chars().any(char::is_control)
+        {
+            emit!(err, "invalid shader import filename stem: {stem}");
+            return 1;
+        }
+        let safe_name = match sanitize_entry_path(&format!("{stem}.wgsl")) {
+            Ok(s) if !s.contains(['/', '\\']) => s,
+            _ => {
+                emit!(err, "unsafe shader import filename stem: {stem}");
+                return 1;
+            }
+        };
         let base = env.imported_shaders_dir();
         if let Err(e) = fs::create_dir_all(&base) {
             emit!(err, "failed to create imported shaders dir {base}: {e}");
             return 1;
         }
-        join_path_style(&base, &format!("{stem}.wgsl"))
+        join_path_style(&base, &safe_name)
     };
     if let Some(parent) = Path::new(&dest).parent()
         && !parent.as_os_str().is_empty()
@@ -2341,17 +2381,21 @@ fn cmd_daemon(
         if !da.no_restore {
             let cfg_path = env.config_path();
             if Path::new(&cfg_path).exists() {
-                let cfg = cli_try!(err, load_config_checked(&cfg_path));
-                match build_restore_request_from_config(&cfg, env) {
-                    Ok(req) => {
-                        restore_handle = Some(spawn_daemon_restore_worker(
-                            da.socket_path.clone(),
-                            req,
-                            Arc::clone(&cancel),
-                        ));
-                    }
+                match load_config_checked(&cfg_path) {
+                    Ok(cfg) => match build_restore_request_from_config(&cfg, env) {
+                        Ok(req) => {
+                            restore_handle = Some(spawn_daemon_restore_worker(
+                                da.socket_path.clone(),
+                                req,
+                                Arc::clone(&cancel),
+                            ));
+                        }
+                        Err(e) => {
+                            emit!(err, "warning: skipping daemon restore: {e}");
+                        }
+                    },
                     Err(e) => {
-                        emit!(err, "warning: skipping daemon restore: {e}");
+                        emit!(err, "warning: skipping daemon restore (corrupt config): {e}");
                     }
                 }
             }
@@ -2403,10 +2447,15 @@ fn cmd_daemon(
             cmd: "status".to_string(),
             ..IpcRequest::default()
         };
+        let deadline = Instant::now() + Duration::from_secs(2);
         for _ in 0..40 {
-            if ipc_send_raw(&da.socket_path, &status_req, host).ok {
+            let probe = ipc_send_raw(&da.socket_path, &status_req, host);
+            if probe.ok {
                 emit!(out, "Started Rastra daemon (--no-restore).");
                 return 0;
+            }
+            if Instant::now() >= deadline {
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -2520,7 +2569,7 @@ fn cmd_play_daemon(
     let original = cli_try!(err, load_config_checked(&cfg_path));
     let prev_cfg = original.clone();
     let effective_fx = if pa.fx.any_set {
-        pa.fx.to_fx_config()
+        pa.fx.patch(FxConfig::from(&prev_cfg.fx))
     } else {
         FxConfig::from(&prev_cfg.fx)
     };
@@ -3529,5 +3578,72 @@ mod restore_tests {
         let resp = ipc_send_with_autospawn("", "/bin/rastra", &req, &host);
         assert!(resp.ok, "expected apply to succeed after auto-spawn on BP_ERR_NOT_FOUND: {resp:?}");
         assert_eq!(host.spawn_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn import_single_file_rejects_posix_backslash_traversal_stem() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_import_trav_{}_{}",
+            std::process::id(),
+            super::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join(r"..\..\evil.wgsl");
+        let wgsl = bp_core::shader::builtin_wgsl_source("aurora").unwrap();
+        std::fs::write(&src_path, wgsl).unwrap();
+
+        let env = super::AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = super::import_single_file(
+            src_path.to_str().unwrap(),
+            None,
+            &env,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 1, "traversal filename stem must be rejected");
+        let err_s = String::from_utf8_lossy(&err);
+        assert!(
+            err_s.contains("invalid shader import filename stem")
+                || err_s.contains("unsafe shader import filename stem"),
+            "unexpected error: {err_s}"
+        );
+        assert!(!dir.join(".config").join("evil.wgsl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_stop_from_lock_treats_empty_lock_as_clean_exit_0() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_empty_lock_{}_{}",
+            std::process::id(),
+            super::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("daemon.lock");
+        std::fs::write(&lock, "").unwrap();
+        let host = bp_host::MockHost::default();
+        let (rc, msg) = super::force_stop_from_lock(lock.to_str().unwrap(), &host);
+        assert_eq!(rc, 0, "empty daemon.lock must return exit 0, got: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_abs_target_path_rejects_drive_relative_and_non_alpha_drive() {
+        assert!(super::is_abs_target_path("/usr/bin/a"));
+        assert!(super::is_abs_target_path(r"\\server\share\a.mp4"));
+        assert!(super::is_abs_target_path(r"C:\Users\a.mp4"));
+        assert!(super::is_abs_target_path("D:/media/a.mp4"));
+        assert!(!super::is_abs_target_path(r"\drive_relative\a.mp4"));
+        assert!(!super::is_abs_target_path("1:/not_a_drive.mp4"));
     }
 }

@@ -419,7 +419,7 @@ fn konachan_parsing_landscape_sfw_ssrf_and_rate_limiter() {
     assert_eq!(page.items[0].id, "konachan-220877");
     assert_eq!(page.items[0].source, KONACHAN_SOURCE);
     assert_eq!(page.items[0].license, KONACHAN_LICENSE);
-    assert_eq!(page.items[0].origin, Origin::OptInWallhaven);
+    assert_eq!(page.items[0].origin, Origin::OptInKonachan);
     assert!(is_konachan_asset_url(&page.items[0].master_url));
     assert_eq!(page.items[0].thumb_url, "https://konachan.net/sample/09d2/220877.jpg");
     assert!(page.items[0].attribution.contains("score 1718"));
@@ -923,4 +923,134 @@ fn live_konachan_polyhaven_space_feeds() {
     println!("Alpha Coders live probe response error: {ac_err}");
     assert!(ac_err.contains("invalid API key"), "unexpected response: {ac_err}");
     assert!(!ac_err.contains(probe_key), "probe key leaked: {ac_err}");
+}
+
+// ============================================================================
+// 7. Regression Tests for D10/D11 Fixes
+// ============================================================================
+
+#[test]
+fn space_feeds_rss_parser_is_linear_on_malformed_open_tags_and_handles_self_closing_items() {
+    let payload = "<item ".repeat(512 * 1024 / 6);
+    let start = Instant::now();
+    let items = space_feeds::parse_rss_items(payload.as_bytes()).unwrap();
+    let elapsed = start.elapsed();
+    assert!(items.is_empty());
+    assert!(elapsed < Duration::from_millis(100), "quadratic parse took {elapsed:?}");
+
+    let xml = b"<rss><item/><item><title>ok</title><link>https://esawebb.org/images/weic2623a/</link></item></rss>";
+    let parsed = space_feeds::parse_rss_items(xml).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "ok");
+}
+
+#[test]
+fn space_feeds_isolates_single_feed_failures_and_never_uses_large_enclosure_as_screen() {
+    let webb = br#"<rss><channel><item><title>Webb One</title><link>https://esawebb.org/images/weic2623a/</link><enclosure url="https://cdn.esawebb.org/archives/images/large/weic2623a.jpg" type="image/jpeg"/></item></channel></rss>"#;
+    let hubble = br#"<rss><channel><item><title>Hubble One</title><link>https://esahubble.org/images/heic2615a/</link><enclosure url="https://cdn.esahubble.org/archives/images/screen/heic2615a.jpg" type="image/jpeg"/></item></channel></rss>"#;
+
+    let parsed = space_feeds::parse_observatory_feed(SpaceObservatory::EsaWebb, webb).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].screen_url, "https://cdn.esawebb.org/archives/images/screen/weic2623a.jpg");
+    assert_ne!(parsed[0].screen_url, parsed[0].large_url);
+
+    // ESO feed missing -> Webb + Hubble must still be returned.
+    let mut fetcher = MemoryFetcher::default();
+    fetcher.insert(ESA_WEBB_FEED_URL, 200, webb.to_vec());
+    fetcher.insert(ESA_HUBBLE_FEED_URL, 200, hubble.to_vec());
+    let mut client = SpaceFeedsClient::new();
+    let page = client
+        .fetch_page(&mut fetcher, &SpaceObservatory::ALL, "", 1, 10, SpaceImageVariant::Large)
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+
+    // All feeds failing must still return Err.
+    let mut empty = MemoryFetcher::default();
+    let mut client2 = SpaceFeedsClient::new();
+    assert!(client2
+        .fetch_page(&mut empty, &SpaceObservatory::ALL, "", 1, 10, SpaceImageVariant::Large)
+        .is_err());
+}
+
+#[test]
+fn polyhaven_isolates_single_asset_manifest_failures() {
+    let assets = br#"{
+        "a_one": {"name":"Alpha","backplates":true,"download_count":20,"thumbnail_url":"https://cdn.polyhaven.com/asset_img/thumbs/a_one.png"},
+        "b_two": {"name":"Beta","backplates":true,"download_count":10,"thumbnail_url":"https://cdn.polyhaven.com/asset_img/thumbs/b_two.png"}
+    }"#;
+    let b_files = br#"{"backplates":{"01":{"jpg_pretty":{"url":"https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Backplates/b_two/jpg_pretty/01.jpg","size":9000000}}}}"#;
+    let mut fetcher = MemoryFetcher::default();
+    fetcher.insert(POLYHAVEN_ASSETS_URL, 200, assets.to_vec());
+    fetcher.insert("https://api.polyhaven.com/files/b_two", 200, b_files.to_vec());
+    // files/a_one missing -> individual error isolated.
+    let mut client = PolyHavenClient::new();
+    let page = client.fetch_page(&mut fetcher, "", 1, 6, 2).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].id.contains("b-two"));
+
+    // All asset manifests failing must still return Err.
+    let mut fetcher_all_fail = MemoryFetcher::default();
+    fetcher_all_fail.insert(POLYHAVEN_ASSETS_URL, 200, assets.to_vec());
+    let mut client2 = PolyHavenClient::new();
+    assert!(client2.fetch_page(&mut fetcher_all_fail, "", 1, 6, 2).is_err());
+}
+
+#[test]
+fn alphacoders_secondary_sfw_filter_and_restricted_sort_enum() {
+    let payload = br#"{
+        "success": true,
+        "contents": [
+            {"content_id":2001,"content_type":"wallpaper","name":"Sunset Ridge","width":3840,"height":2160,"src":"https://images8.alphacoders.com/100/2001.jpg"},
+            {"content_id":2002,"content_type":"wallpaper","name":"Nude Study","width":3840,"height":2160,"src":"https://images8.alphacoders.com/100/2002.jpg"},
+            {"content_id":2003,"content_type":"wallpaper","name":"Clean Title","tags":[{"name":"nude"}],"width":3840,"height":2160,"src":"https://images8.alphacoders.com/100/2003.jpg"},
+            {"content_id":2004,"content_type":"wallpaper","alt_text":"Explicit Beach","width":3840,"height":2160,"src":"https://images8.alphacoders.com/100/2004.jpg"},
+            {"content_id":2005,"content_type":"wallpaper","name":"Quiet Lake","tags":[{"name":"Sunset"}],"width":3840,"height":2160,"src":"https://images8.alphacoders.com/100/2005.jpg"}
+        ]
+    }"#;
+    let endpoint = AlphaCodersEndpoint::Contents { sort: AlphaCodersSort::Newest, page: 1 };
+    let page = alphacoders::parse_page(payload, &endpoint, AlphaCodersFilter::default(), None).unwrap();
+    let ids: Vec<&str> = page.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec!["alphacoders-2001", "alphacoders-2005"]);
+    // Exhaustive match proves only documented sort values exist.
+    match AlphaCodersSort::HighestRated {
+        AlphaCodersSort::HighestRated | AlphaCodersSort::Newest => {}
+    }
+    assert_eq!(AlphaCodersSort::HighestRated.as_param(), "highest_rated");
+    assert_eq!(AlphaCodersSort::Newest.as_param(), "newest");
+}
+
+#[test]
+fn konachan_sanitization_cyrillic_unmatched_and_height_constraint() {
+    assert_eq!(
+        konachan::sanitize_user_tags("~rating:explicit +rating:explicit -rating:safe rating:explicit scenery"),
+        vec!["scenery".to_string()]
+    );
+    assert_eq!(
+        konachan::sanitize_user_tags("-scenery +night ~sky"),
+        vec!["scenery".to_string(), "night".to_string(), "sky".to_string()]
+    );
+
+    let url = KonachanQuery::new("scenery", 1).url();
+    assert!(url.contains("height%3A%3E%3D1080"), "{url}");
+    let hi = KonachanQuery::new("scenery", 1).with_min_resolution(3840, 2160).url();
+    assert!(hi.contains("width%3A%3E%3D3840"), "{hi}");
+    assert!(hi.contains("height%3A%3E%3D2160"), "{hi}");
+
+    let anime = KonachanQuery::new("аниме", 1);
+    assert_eq!(anime.user_tags, vec!["anime".to_string()]);
+    assert!(!anime.unmatched_tags);
+    assert!(anime.url().contains("anime"));
+    let hole = KonachanQuery::new("черная дыра", 1);
+    assert_eq!(hole.user_tags, vec!["black".to_string(), "hole".to_string()]);
+
+    let filtered = KonachanQuery::new("~rating:explicit", 1);
+    assert!(filtered.unmatched_tags);
+    let client = KonachanClient::new(true).unwrap();
+    let mut fetcher = MemoryFetcher::default();
+    let page = client.fetch(&mut fetcher, &filtered).unwrap();
+    assert!(page.items.is_empty());
+    assert!(fetcher.requests.is_empty(), "unmatched query must not hit unfiltered feed");
+
+    let color_only = KonachanQuery::new("синие", 1);
+    assert!(color_only.unmatched_tags);
 }

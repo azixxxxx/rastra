@@ -156,7 +156,6 @@ pub struct WallhavenUpdate {
 struct PendingSearch {
     generation: u64,
     raw_query: String,
-    page_requested: u32,
     append: bool,
     api_key: Option<String>,
     search: Search,
@@ -298,15 +297,10 @@ impl WallhavenWorker {
         seed: Option<String>,
     ) -> u64 {
         let page_clamped = page.max(1);
+        let worker_dead = self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d);
         if append {
             if self.generation == 0 {
                 self.generation = 1;
-            }
-            // Enforce single in-flight page request for the current query generation.
-            if let Ok(st) = self.shared.0.lock()
-                && (st.pending.is_some() || st.in_flight_generation == Some(self.generation))
-            {
-                return self.generation;
             }
         } else {
             self.generation = self.generation.wrapping_add(1).max(1);
@@ -316,18 +310,13 @@ impl WallhavenWorker {
         let gen_id = self.generation;
         let raw_owned = spec.raw_query.trim().to_string();
         let effective_key = normalize_key(spec.api_key);
-        let job = if append || raw_owned.is_empty() {
-            self.edits.schedule_immediate(search.clone())
-        } else {
-            self.edits.schedule(search.clone())
-        };
 
-        if self.handle.is_none() {
+        if worker_dead {
             self.send_update(WallhavenUpdate {
                 generation: gen_id,
                 raw_query: raw_owned,
                 items: Vec::new(),
-                page: u32::from(page_clamped),
+                page: 0,
                 last_page: 0,
                 total: 0,
                 seed,
@@ -338,14 +327,20 @@ impl WallhavenWorker {
             });
             return gen_id;
         }
+        // Perform the `append` busy check and `Edits::schedule*` in a single critical section
+        // so duplicate append triggers never cancel an in-flight page via TOCTOU.
         if let Ok(mut st) = self.shared.0.lock() {
             if append && (st.pending.is_some() || st.in_flight_generation == Some(gen_id)) {
                 return gen_id;
             }
+            let job = if append || raw_owned.is_empty() {
+                self.edits.schedule_immediate(search.clone())
+            } else {
+                self.edits.schedule(search.clone())
+            };
             st.pending = Some(PendingSearch {
                 generation: gen_id,
                 raw_query: raw_owned,
-                page_requested: u32::from(page_clamped),
                 append,
                 api_key: effective_key,
                 search,
@@ -404,7 +399,6 @@ impl WallhavenWorker {
             st.pending = Some(PendingSearch {
                 generation: gen_id,
                 raw_query: raw_owned,
-                page_requested: u32::from(page_clamped),
                 append: false,
                 api_key: self.default_api_key.clone(),
                 search,
@@ -540,6 +534,7 @@ fn worker_loop(
 ) {
     let host = LiveHost;
     let mut active_key = normalize_key(api_key);
+    let mut rejected_key: Option<String> = None;
     let mut key_warning: Option<String> = None;
     let mut client = match Client::with_api_key(true, active_key.clone()) {
         Ok(c) => c,
@@ -582,11 +577,20 @@ fn worker_loop(
         };
 
         // Sync dynamic personal API key changes cleanly without logging secrets.
+        // Never re-arm a key that Wallhaven already rejected with HTTP 401 until the user edits it.
         let desired_key = normalize_key(pending.api_key);
-        if desired_key != active_key {
-            match client.set_api_key(desired_key.as_deref()) {
+        let effective_desired = if desired_key.is_some() && desired_key == rejected_key {
+            None
+        } else {
+            if desired_key != rejected_key {
+                rejected_key = None;
+            }
+            desired_key
+        };
+        if effective_desired != active_key {
+            match client.set_api_key(effective_desired.as_deref()) {
                 Ok(()) => {
-                    active_key = desired_key;
+                    active_key = effective_desired;
                     key_warning = None;
                 }
                 Err(e) => {
@@ -610,23 +614,25 @@ fn worker_loop(
             Err(e) => {
                 let rate_limited = is_rate_limit_error(&e);
                 let msg = e.to_string();
+                let clean_msg = msg.strip_prefix("Wallhaven: ").unwrap_or(&msg);
                 if msg.contains("HTTP 401") {
-                    active_key = None;
+                    rejected_key = active_key.take();
                 }
                 clear_in_flight(&shared);
+                // Do NOT advance `state.wallhaven_page` on fetch error (`page: 0`).
                 send_logged(
                     &tx,
                     WallhavenUpdate {
                         generation: pending.generation,
                         raw_query: pending.raw_query.clone(),
                         items: Vec::new(),
-                        page: pending.page_requested,
+                        page: 0,
                         last_page: 0,
                         total: 0,
                         seed: pending.search.seed().map(str::to_owned),
                         append: pending.append,
                         rate_limited,
-                        status: format!("WALLHAVEN: {msg}"),
+                        status: format!("WALLHAVEN: {clean_msg}"),
                         done: true,
                     },
                 );
@@ -840,7 +846,7 @@ mod tests {
         let updates = worker.drain_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].generation, 2);
-        assert_eq!(updates[0].page, 1);
+        assert_eq!(updates[0].page, 0);
         assert!(!updates[0].append);
     }
 }

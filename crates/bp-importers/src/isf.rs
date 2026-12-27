@@ -155,8 +155,19 @@ fn is_valid_wgsl_ident(name: &str) -> bool {
     }
     !matches!(
         name,
-        "fn" | "let" | "var" | "const" | "return" | "if" | "else" | "for" | "while" | "struct"
-            | "frame" | "params" | "frag_color" | "frag_coord"
+        "fn" | "let"
+            | "var"
+            | "const"
+            | "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "struct"
+            | "frame"
+            | "params"
+            | "frag_color"
+            | "frag_coord"
     )
 }
 
@@ -189,9 +200,9 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
         }
 
         for entry in inputs_arr {
-            let entry_obj = entry.as_object().ok_or_else(|| {
-                ImportError::IsfInputsInvalid("entry is not an object".into())
-            })?;
+            let entry_obj = entry
+                .as_object()
+                .ok_or_else(|| ImportError::IsfInputsInvalid("entry is not an object".into()))?;
 
             let name = entry_obj
                 .get("NAME")
@@ -229,19 +240,19 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
             }
 
             let default = entry_obj.get("DEFAULT").cloned();
-            let min = match entry_obj.get("MIN") {
+            let min =
+                match entry_obj.get("MIN") {
                 None | Some(serde_json::Value::Null) => None,
-                Some(v) => Some(
-                    v.as_f64()
-                        .ok_or_else(|| ImportError::IsfInputsInvalid("MIN must be numeric".into()))?,
-                ),
+                    Some(v) => Some(v.as_f64().ok_or_else(|| {
+                        ImportError::IsfInputsInvalid("MIN must be numeric".into())
+                    })?),
             };
-            let max = match entry_obj.get("MAX") {
+            let max =
+                match entry_obj.get("MAX") {
                 None | Some(serde_json::Value::Null) => None,
-                Some(v) => Some(
-                    v.as_f64()
-                        .ok_or_else(|| ImportError::IsfInputsInvalid("MAX must be numeric".into()))?,
-                ),
+                    Some(v) => Some(v.as_f64().ok_or_else(|| {
+                        ImportError::IsfInputsInvalid("MAX must be numeric".into())
+                    })?),
             };
 
             inputs.push(IsfInput {
@@ -261,7 +272,9 @@ fn parse_metadata(json_str: &str) -> Result<IsfMetadata> {
                 .as_array()
                 .ok_or_else(|| ImportError::IsfMetadataInvalid("PASSES must be an array".into()))?;
             if arr.is_empty() {
-                return Err(ImportError::IsfMetadataInvalid("PASSES must not be empty".into()));
+                return Err(ImportError::IsfMetadataInvalid(
+                    "PASSES must not be empty".into(),
+                ));
             }
             arr.len()
         }
@@ -315,7 +328,11 @@ fn generate_params_struct(inputs: &[IsfInput]) -> Result<String> {
     let mut out = String::from("struct Params {\n");
     for input in inputs {
         let wgsl_ty = isf_input_to_wgsl_type(&input.input_type)?;
-        out.push_str(&format!("    {}: {},\n", sanitize_ident(&input.name), wgsl_ty));
+        out.push_str(&format!(
+            "    {}: {},\n",
+            sanitize_ident(&input.name),
+            wgsl_ty
+        ));
     }
     out.push_str("};\n\n@group(0) @binding(1) var<uniform> params: Params;\n");
     Ok(out)
@@ -410,86 +427,7 @@ fn sanitize_wgsl_comment(raw: &str) -> String {
 /// character after the name is NOT alphanumeric or underscore.
 /// Returns (start_of_function, open_brace_pos, close_brace_pos).
 fn find_function(source: &str, name: &str) -> Option<(usize, usize, usize)> {
-    let mut search_from = 0;
-
-    while let Some(pos) = source[search_from..].find(name) {
-        let abs_pos = search_from + pos;
-        let after_name = abs_pos + name.len();
-
-        // Word boundary: next char must not be alphanumeric or underscore
-        let boundary_ok = after_name >= source.len()
-            || !source[after_name..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        // Also check the char before is not alphanumeric/underscore (word start)
-        let before_ok = abs_pos == 0
-            || !source[..abs_pos]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-
-        if !boundary_ok || !before_ok {
-            search_from = abs_pos + 1;
-            continue;
-        }
-
-        // Find opening brace after the function name (skip params)
-        let brace_start = source[abs_pos..].find('{')? + abs_pos;
-
-        // Find the start of the line containing the function name
-        let line_start = source[..abs_pos].rfind('\n').map_or(0, |p| p + 1);
-        let func_start = line_start;
-
-        // Find matching close brace (skip comments and strings)
-        let mut depth = 0usize;
-        let mut i = brace_start;
-        let bytes = source.as_bytes();
-        while i < bytes.len() {
-            // Skip line comments
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            // Skip block comments
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-            // Skip string literals
-            if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((func_start, brace_start, i));
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        return None;
-    }
-    None
+    glsl::find_function_definition(source, name)
 }
 
 /// Extract top-level code outside the main function (helper functions, constants).
@@ -781,15 +719,35 @@ mod tests {
     #[test]
     fn find_function_word_boundary() {
         let src = "void mainImage(out vec4 c, in vec2 p) { }";
-        assert!(find_function(src, "main").is_none(), "main must not match mainImage");
-        assert!(find_function(src, "mainImage").is_some(), "mainImage should match");
+        assert!(
+            find_function(src, "main").is_none(),
+            "main must not match mainImage"
+        );
+        assert!(
+            find_function(src, "mainImage").is_some(),
+            "mainImage should match"
+        );
+    }
+
+    #[test]
+    fn find_function_ignores_comments_and_strings() {
+        let src = r#"// main effect helper
+float helper(float x) { return x; }
+/* main { fake } */
+void main() { gl_FragColor = vec4(helper(1.0), 0.0, 0.0, 1.0); }
+"#;
+        let (_, open, close) = find_function(src, "main").expect("real main");
+        assert!(src[open..close].contains("helper(1.0)"));
     }
 
     // P1.6 regression: helper functions outside main are preserved
     #[test]
     fn extract_top_level_preserves_helpers() {
         let top = extract_top_level_code(ISF_WITH_HELPER, "main");
-        assert!(top.contains("helper_fn"), "helper function preserved: {top}");
+        assert!(
+            top.contains("helper_fn"),
+            "helper function preserved: {top}"
+        );
     }
 
     // P0.3 regression: bool input rewritten to params.x >= 0.5
@@ -830,7 +788,10 @@ mod tests {
         // P0.1: canonical ABI checks
         assert!(wgsl.contains("struct Frame"), "Frame struct present");
         assert!(wgsl.contains("dpr: f32"), "canonical dpr field");
-        assert!(wgsl.contains("pointer: vec2<f32>"), "canonical pointer field");
+        assert!(
+            wgsl.contains("pointer: vec2<f32>"),
+            "canonical pointer field"
+        );
         assert!(wgsl.contains("seed: f32"), "canonical seed field");
         assert!(wgsl.contains("fn shader_vs"), "vertex entry point");
         assert!(wgsl.contains("fn shader_fs"), "fragment entry point");
@@ -839,7 +800,10 @@ mod tests {
         // P0.3: input appears as Params struct field
         assert!(wgsl.contains("speed: f32"), "input as Params field: {wgsl}");
         // P2.8: Y-flip
-        assert!(wgsl.contains("frame.resolution.y - pos.y"), "Y-flip present");
+        assert!(
+            wgsl.contains("frame.resolution.y - pos.y"),
+            "Y-flip present"
+        );
     }
 
     // P1.6 regression: helper functions preserved in output
@@ -848,7 +812,10 @@ mod tests {
         let result = convert_isf_to_wgsl(ISF_WITH_HELPER);
         assert!(result.is_ok(), "conversion failed: {:?}", result.err());
         let wgsl = result.unwrap();
-        assert!(wgsl.contains("helper_fn"), "helper preserved in WGSL output");
+        assert!(
+            wgsl.contains("helper_fn"),
+            "helper preserved in WGSL output"
+        );
     }
 
     // P0.3 regression: bool input produces f32 field + >= 0.5 comparison
@@ -857,8 +824,14 @@ mod tests {
         let result = convert_isf_to_wgsl(ISF_WITH_BOOL_INPUT);
         assert!(result.is_ok(), "conversion failed: {:?}", result.err());
         let wgsl = result.unwrap();
-        assert!(wgsl.contains("enabled: f32"), "bool input as f32 field: {wgsl}");
-        assert!(wgsl.contains("params.enabled >= 0.5"), "bool comparison: {wgsl}");
+        assert!(
+            wgsl.contains("enabled: f32"),
+            "bool input as f32 field: {wgsl}"
+        );
+        assert!(
+            wgsl.contains("params.enabled >= 0.5"),
+            "bool comparison: {wgsl}"
+        );
     }
 
     // P0.3 regression: color input produces vec4<f32> field
@@ -867,14 +840,33 @@ mod tests {
         let result = convert_isf_to_wgsl(ISF_WITH_COLOR_INPUT);
         assert!(result.is_ok(), "conversion failed: {:?}", result.err());
         let wgsl = result.unwrap();
-        assert!(wgsl.contains("tint: vec4<f32>"), "color as vec4<f32>: {wgsl}");
+        assert!(
+            wgsl.contains("tint: vec4<f32>"),
+            "color as vec4<f32>: {wgsl}"
+        );
     }
 
     #[test]
     fn convert_isf_source_too_large() {
-        let big = format!("/*{{}}*/ {}", "x".repeat(crate::errors::MAX_SHADER_SOURCE_BYTES + 1));
+        let big = format!(
+            "/*{{}}*/ {}",
+            "x".repeat(crate::errors::MAX_SHADER_SOURCE_BYTES + 1)
+        );
         let result = convert_isf_to_wgsl(&big);
         assert!(matches!(result, Err(ImportError::SourceTooLarge { .. })));
+    }
+
+    #[test]
+    fn isf_rejects_unary_chain_bomb_without_stack_overflow() {
+        let src = format!(
+            "/*{{}}*/ void main() {{ if ({}{}true) {{ gl_FragColor = vec4(1.0); }} }}",
+            "~".repeat(20_000),
+            ""
+        );
+        assert!(matches!(
+            convert_isf_to_wgsl(&src),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
     }
 
     #[test]
@@ -886,7 +878,10 @@ mod tests {
     #[test]
     fn isf_empty_name_does_not_loop_or_oom() {
         let bad = r#"/*{"INPUTS":[{"NAME":"","TYPE":"float"}]}*/ void main() { gl_FragColor = vec4(1.0); }"#;
-        assert!(matches!(convert_isf_to_wgsl(bad), Err(ImportError::IsfInputsInvalid(_))));
+        assert!(matches!(
+            convert_isf_to_wgsl(bad),
+            Err(ImportError::IsfInputsInvalid(_))
+        ));
         assert_eq!(replace_word("vec4(1.0)", "", "params."), "vec4(1.0)");
     }
 
@@ -899,7 +894,10 @@ mod tests {
             );
             let wgsl = convert_isf_to_wgsl(&src).expect("sanitized comment must validate");
             let module = validate::validate_shader_module(&wgsl).unwrap();
-            assert!(!module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("injected_evil")));
+            assert!(!module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("injected_evil")));
         }
     }
 

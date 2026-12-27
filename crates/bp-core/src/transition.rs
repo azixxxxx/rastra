@@ -1,17 +1,16 @@
 //! `350ms` zero-allocation GPU desktop transition shaders (`ADR-0006`).
 //!
-//! Supports three architectural dissolve styles:
-//! - `Dew` (`0`): organic radial Morning-Dew ripple dissolve
-//! - `Wipe` (`1`): angled directional soft architectural wipe
-//! - `Bayer` (`2`): exact `8x8` ordered Bayer pixel dissolve
+//! Supports four host-compatible transition codes:
+//! - `None` (`0`): no transition
+//! - `Dew` (`1`): organic radial Morning-Dew ripple dissolve
+//! - `Wipe` (`2`): angled directional soft architectural wipe
+//! - `Bayer` (`3`): exact `8x8` ordered Bayer pixel dissolve
 
 use naga::back::hlsl;
 use naga::back::msl;
 use serde::{Deserialize, Serialize};
 
-use crate::shader::{
-    ShaderError, compile_wgsl_to_hlsl_with_map, compile_wgsl_to_msl_with_map,
-};
+use crate::shader::{ShaderError, compile_wgsl_to_hlsl_with_map, compile_wgsl_to_msl_with_map};
 
 /// Locked desktop wallpaper transition duration in milliseconds (`ADR-0006`).
 pub const TRANSITION_DURATION_MS: u32 = 350;
@@ -27,9 +26,10 @@ pub const TRANSITION_PARAMS_BYTES: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
     #[default]
-    Dew = 0,
-    Wipe = 1,
-    Bayer = 2,
+    None = 0,
+    Dew = 1,
+    Wipe = 2,
+    Bayer = 3,
 }
 
 impl TransitionKind {
@@ -39,9 +39,10 @@ impl TransitionKind {
 
     pub fn from_code(code: u32) -> Self {
         match code {
-            1 => Self::Wipe,
-            2 => Self::Bayer,
-            _ => Self::Dew,
+            1 => Self::Dew,
+            2 => Self::Wipe,
+            3 => Self::Bayer,
+            _ => Self::None,
         }
     }
 }
@@ -151,6 +152,9 @@ fn trans_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     var mask = p;
     if (kind == 0) {
+        return c_from;
+    }
+    if (kind == 1) {
         // Morning-Dew radial organic dissolve (normalized to [0, 1], atan2(0,0)-safe).
         let aspect = res.x / res.y;
         let dv = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
@@ -160,7 +164,7 @@ fn trans_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let norm_r = clamp((r + organic + 0.085) / 1.17, 0.0, 1.0);
         let edge = p * (1.0 + soft * 2.2) - soft;
         mask = 1.0 - smoothstep(edge - soft, edge + soft, norm_r);
-    } else if (kind == 1) {
+    } else if (kind == 2) {
         // Directional architectural soft wipe (normalized over full aspect diagonal).
         let dir = vec2<f32>(cos(trans.angle), sin(trans.angle));
         let span = max(abs(dir.x) + abs(dir.y), 1e-4);
@@ -277,15 +281,29 @@ mod tests {
 
     #[test]
     fn transition_kind_code_roundtrip_and_fallback() {
-        assert_eq!(TransitionKind::from_code(TransitionKind::Dew.code()), TransitionKind::Dew);
-        assert_eq!(TransitionKind::from_code(TransitionKind::Wipe.code()), TransitionKind::Wipe);
-        assert_eq!(TransitionKind::from_code(TransitionKind::Bayer.code()), TransitionKind::Bayer);
-        assert_eq!(TransitionKind::from_code(99), TransitionKind::Dew);
+        assert_eq!(TransitionKind::None.code(), 0);
+        assert_eq!(TransitionKind::Dew.code(), 1);
+        assert_eq!(TransitionKind::Wipe.code(), 2);
+        assert_eq!(TransitionKind::Bayer.code(), 3);
+        for kind in [
+            TransitionKind::None,
+            TransitionKind::Dew,
+            TransitionKind::Wipe,
+            TransitionKind::Bayer,
+        ] {
+            assert_eq!(TransitionKind::from_code(kind.code()), kind);
+        }
+        assert_eq!(TransitionKind::from_code(99), TransitionKind::None);
     }
 
     #[test]
     fn transition_kind_serde_roundtrip() {
-        for kind in [TransitionKind::Dew, TransitionKind::Wipe, TransitionKind::Bayer] {
+        for kind in [
+            TransitionKind::None,
+            TransitionKind::Dew,
+            TransitionKind::Wipe,
+            TransitionKind::Bayer,
+        ] {
             let js = serde_json::to_string(&kind).unwrap();
             let back: TransitionKind = serde_json::from_str(&js).unwrap();
             assert_eq!(back, kind);
@@ -307,7 +325,7 @@ mod tests {
         let b = pack_transition_params(&p);
         let read_f = |off: usize| f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
         assert_eq!(read_f(0), 1.0);
-        assert_eq!(read_f(4), 1.0);
+        assert_eq!(read_f(4), 2.0);
         assert_eq!(read_f(8), 0.0);
         assert_eq!(read_f(12), 0.001);
         assert_eq!(read_f(16), 1.0);
@@ -333,8 +351,9 @@ mod tests {
         assert!(wgsl.contains("from_tex"));
         assert!(wgsl.contains("to_tex"));
         assert!(wgsl.contains("trans_samp"));
-        assert!(wgsl.contains("kind == 0"));
         assert!(wgsl.contains("kind == 1"));
+        assert!(wgsl.contains("kind == 2"));
+        assert!(wgsl.contains("if (kind == 0)"));
     }
 
     #[test]
@@ -352,7 +371,7 @@ mod tests {
         let b = pack_transition_params(&p);
         assert_eq!(b.len(), 32);
         assert_eq!(f32::from_le_bytes(b[0..4].try_into().unwrap()), 0.42);
-        assert_eq!(f32::from_le_bytes(b[4..8].try_into().unwrap()), 2.0);
+        assert_eq!(f32::from_le_bytes(b[4..8].try_into().unwrap()), 3.0);
         assert_eq!(f32::from_le_bytes(b[8..12].try_into().unwrap()), 1.57);
         assert_eq!(f32::from_le_bytes(b[12..16].try_into().unwrap()), 0.08);
         assert_eq!(f32::from_le_bytes(b[16..20].try_into().unwrap()), 2560.0);
@@ -389,13 +408,28 @@ mod tests {
 
         let msl = generate_transition_msl().unwrap();
         let mut child = Command::new("xcrun")
-            .args(["-sdk", "macosx", "metal", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+            .args([
+                "-sdk",
+                "macosx",
+                "metal",
+                "-x",
+                "metal",
+                "-c",
+                "-",
+                "-o",
+                "/dev/null",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn xcrun metal");
-        child.stdin.as_mut().unwrap().write_all(msl.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(msl.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
