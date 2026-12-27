@@ -6,10 +6,13 @@
 #include <string.h>
 
 #define BP_TRAY_ID 0x4250u
+#define BP_TRAY_RETRY_TIMER 0x4251u
 #define BP_TRAY_MSG (WM_APP + 1u)
 #define BP_TRAY_SET_MSG (WM_APP + 2u)
 static UINT g_taskbar_message;
 static volatile LONG g_tray_staged = 1;
+static bool g_tray_icon_added;
+static int g_tray_retry_left;
 
 bool bp_win_tray_should_enable(void) { return InterlockedCompareExchange(&g_tray_staged, 0, 0) != 0; }
 
@@ -94,10 +97,12 @@ static bool bp_tray_add(HWND supervisor) {
     if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     wcscpy_s(nid.szTip, 128, L"Rastra");
     if (!bp_tray_notify(NIM_ADD, &nid)) return false;
+    g_tray_icon_added = true;
     nid.uVersion = NOTIFYICON_VERSION_4;
     if (bp_tray_notify(NIM_SETVERSION, &nid)) return true;
     nid.uVersion = 0;
-    if (!bp_tray_notify(NIM_DELETE, &nid)) fprintf(stderr, "rastra: tray rollback failed: %lu\n", GetLastError());
+    if (bp_tray_notify(NIM_DELETE, &nid)) g_tray_icon_added = false;
+    else fprintf(stderr, "rastra: tray rollback failed: %lu\n", GetLastError());
     return false;
 }
 
@@ -108,8 +113,16 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     if (msg == BP_TRAY_SET_MSG && owner) {
         return (LRESULT)bp_win_tray_set(owner, wp != 0);
     }
+    if (msg == WM_TIMER && wp == BP_TRAY_RETRY_TIMER) {
+        if (!owner || !owner->tray_enabled || bp_tray_add(hwnd) || --g_tray_retry_left <= 0)
+            KillTimer(hwnd, BP_TRAY_RETRY_TIMER);
+        return 0;
+    }
     if (g_taskbar_message && msg == g_taskbar_message) {
-        if (owner && owner->tray_enabled) bp_tray_add(hwnd);
+        if (owner && owner->tray_enabled && !bp_tray_add(hwnd)) {
+            g_tray_retry_left = 10;
+            SetTimer(hwnd, BP_TRAY_RETRY_TIMER, 500u, NULL);
+        }
         if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
         return 0;
     }
@@ -126,8 +139,15 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AppendMenuW(menu, MF_STRING | (owner && owner->manual_paused ? MF_CHECKED : 0), 2, L"Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, 3, L"Quit Rastra");
-        POINT pt;
-        GetCursorPos(&pt);
+        POINT pt = {0};
+        bool got_pt = (ev != (NIN_SELECT | NINF_KEY)) && GetCursorPos(&pt);
+        if (!got_pt) {
+            NOTIFYICONIDENTIFIER nii = { .cbSize = sizeof(nii), .hWnd = hwnd, .uID = BP_TRAY_ID };
+            RECT rc = {0};
+            if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc))) {
+                pt.x = (rc.left + rc.right) / 2; pt.y = (rc.top + rc.bottom) / 2;
+            } else (void)GetCursorPos(&pt);
+        }
         SetForegroundWindow(hwnd);
         UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
         PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -151,12 +171,14 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
     if (!daemon || !daemon->supervisor || !IsWindow(daemon->supervisor)) return BP_ERR_INVALID_ARG;
     if (!enabled) {
-        if (!daemon->tray_enabled) return BP_OK;
+        KillTimer(daemon->supervisor, BP_TRAY_RETRY_TIMER);
+        if (!daemon->tray_enabled && !g_tray_icon_added) return BP_OK;
         NOTIFYICONDATAW nid = {0};
         nid.cbSize = sizeof(nid);
         nid.hWnd = daemon->supervisor;
         nid.uID = BP_TRAY_ID;
         if (!bp_tray_notify(NIM_DELETE, &nid)) return BP_ERR_IO;
+        g_tray_icon_added = false;
         daemon->tray_enabled = false;
         if (daemon->supervisor_proc) {
             SetLastError(0);
@@ -196,15 +218,22 @@ BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
 }
 
 void bp_win_tray_destroy(BpWinDaemon *daemon) {
-    if (!daemon || !daemon->supervisor || !daemon->tray_enabled) return;
-    NOTIFYICONDATAW nid = {0};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = daemon->supervisor;
-    nid.uID = BP_TRAY_ID;
-    if (!bp_tray_notify(NIM_DELETE, &nid)) {
-        fprintf(stderr, "rastra: tray cleanup failed: %lu\n", GetLastError());
+    if (!daemon || !daemon->supervisor) return;
+    KillTimer(daemon->supervisor, BP_TRAY_RETRY_TIMER);
+    if (daemon->tray_enabled || g_tray_icon_added) {
+        NOTIFYICONDATAW nid = {0};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = daemon->supervisor;
+        nid.uID = BP_TRAY_ID;
+        if (bp_tray_notify(NIM_DELETE, &nid)) g_tray_icon_added = false;
+        else fprintf(stderr, "rastra: tray cleanup failed: %lu\n", GetLastError());
     }
     daemon->tray_enabled = false;
+    if (daemon->supervisor_proc) {
+        SetLastError(0);
+        if (SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc) ||
+            GetLastError() == 0) daemon->supervisor_proc = NULL;
+    }
 }
 
 BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {

@@ -90,4 +90,37 @@ static bool bp_web_encode_file_uri(const wchar_t *full, char *out, size_t cap) {
     bp_win_copy_cstr(out, cap, uri);
     return true;
 }
+
+static bool bp_web_under_root(const wchar_t *canonical, const wchar_t *root) {
+    size_t rn = wcslen(root);
+    if (!rn || _wcsnicmp(canonical, root, rn) != 0) return false;
+    return root[rn - 1u] == L'\\' || canonical[rn] == L'\\' || canonical[rn] == 0;
+}
+
+static HANDLE bp_web_open_browser_proc(UINT32 pid) {
+    if (!pid) return NULL;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!proc) return NULL;
+    wchar_t img[BP_WIN_MAX_PATH];
+    DWORD len = BP_WIN_MAX_PATH;
+    static const wchar_t suffix[] = L"\\msedgewebview2.exe";
+    const size_t slen = (sizeof(suffix) / sizeof(suffix[0])) - 1u;
+    if (!QueryFullProcessImageNameW(proc, 0, img, &len) || len < slen ||
+        _wcsicmp(img + len - slen, suffix) != 0) {
+        CloseHandle(proc);
+        return NULL;
+    }
+    return proc;
+}
+
+static void bp_web_wait_browser_exit(HANDLE *proc) {
+    if (!proc || !*proc) return;
+    DWORD wr = WaitForSingleObject(*proc, 3000u);
+    if (wr == WAIT_TIMEOUT) {
+        fprintf(stderr, "rastra: WebView2 browser process lingered after Close; terminating\n");
+        if (TerminateProcess(*proc, 0)) (void)WaitForSingleObject(*proc, 1000u);
+    }
+    CloseHandle(*proc);
+    *proc = NULL;
+}
 #endif

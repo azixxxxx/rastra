@@ -22,10 +22,15 @@ static bool bp_http_private6(const uint8_t *b) {
         ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0)) &&
         bp_http_private4(b + 12)) return true;
     if (b[0] == 0x20 && b[1] == 0x02 && bp_http_private4(b + 2)) return true;
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
+        uint8_t teredo[4] = { (uint8_t)(b[12] ^ 0xffu), (uint8_t)(b[13] ^ 0xffu),
+            (uint8_t)(b[14] ^ 0xffu), (uint8_t)(b[15] ^ 0xffu) };
+        if (bp_http_private4(teredo)) return true;
+    }
     if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
-        b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
-        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 &&
-        bp_http_private4(b + 12)) return true;
+        ((b[4] == 0 && b[5] == 0) || (b[4] == 0 && b[5] == 1)) &&
+        b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 &&
+        b[10] == 0 && b[11] == 0 && bp_http_private4(b + 12)) return true;
     return false;
 }
 
@@ -78,23 +83,32 @@ bool bp_win_http_safe_ip_str(const wchar_t *ip_str) {
 }
 
 bool bp_win_http_safe_host(const wchar_t *host) {
-    if (!_wcsicmp(host, L"localhost") || !_wcsicmp(host, L"localhost.localdomain")) return false;
+    if (!host || !*host) return false;
+    size_t hlen = wcslen(host);
+    if (hlen > 0 && host[hlen - 1u] == L'.') hlen--;
+    if (!hlen || (hlen == 9u && !_wcsnicmp(host, L"localhost", 9u)) ||
+        (hlen > 10u && !_wcsnicmp(host + hlen - 10u, L".localhost", 10u)) ||
+        (hlen == 21u && !_wcsnicmp(host, L"localhost.localdomain", 21u))) return false;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     ADDRINFOW hints = {0}, *addresses = NULL;
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     if (GetAddrInfoW(host, NULL, &hints, &addresses)) { WSACleanup(); return false; }
-    bool safe = true;
+    bool safe = true, seen = false;
     for (ADDRINFOW *item = addresses; item; item = item->ai_next) {
         if (item->ai_family == AF_INET) {
+            seen = true;
             const uint8_t *b = (const uint8_t *)&((const struct sockaddr_in *)item->ai_addr)->sin_addr;
             if (bp_http_private4(b)) { safe = false; break; }
         } else if (item->ai_family == AF_INET6) {
+            seen = true;
             const IN6_ADDR *ip = &((const struct sockaddr_in6 *)item->ai_addr)->sin6_addr;
             if (bp_http_private6(ip->s6_addr)) { safe = false; break; }
+        } else {
+            safe = false; break;
         }
     }
     FreeAddrInfoW(addresses);
     WSACleanup();
-    return safe;
+    return safe && seen;
 }

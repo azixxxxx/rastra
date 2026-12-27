@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define BP_WIN_IO_CHUNK 65536u
+#define BP_WIN_PROBE_TIMEOUT_MS 2000u
 
 BpErr bp_win_ipc_err(DWORD err) {
     switch (err) {
@@ -94,11 +95,38 @@ BpErr bp_win_write_all(HANDLE pipe, BpWinIpcOp *op, HANDLE stop, uint64_t deadli
     return BP_OK;
 }
 
+static TOKEN_USER *bp_win_token_user(HANDLE proc) {
+    HANDLE tok = NULL; DWORD need = 0; TOKEN_USER *user = NULL;
+    if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return NULL;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &need);
+    if (need > 0) user = (TOKEN_USER *)malloc(need);
+    if (user && !GetTokenInformation(tok, TokenUser, user, need, &need)) { free(user); user = NULL; }
+    CloseHandle(tok);
+    return user;
+}
+
+static bool bp_win_pipe_server_same_user(HANDLE pipe) {
+    ULONG spid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &spid) || !spid) return false;
+    if ((DWORD)spid == GetCurrentProcessId()) return true;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)spid);
+    if (!proc) return false;
+    TOKEN_USER *srv = bp_win_token_user(proc), *me = bp_win_token_user(GetCurrentProcess());
+    bool same = srv && me && EqualSid(srv->User.Sid, me->User.Sid);
+    free(srv); free(me); CloseHandle(proc);
+    return same;
+}
+
 static HANDLE bp_win_open_pipe(const wchar_t *path, uint64_t deadline, DWORD *out_err) {
     while (true) {
         HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0u, NULL, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
-        if (pipe != INVALID_HANDLE_VALUE) { *out_err = ERROR_SUCCESS; return pipe; }
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (!bp_win_pipe_server_same_user(pipe)) {
+                CloseHandle(pipe); *out_err = ERROR_ACCESS_DENIED; return INVALID_HANDLE_VALUE;
+            }
+            *out_err = ERROR_SUCCESS; return pipe;
+        }
         DWORD err = GetLastError();
         if (err != ERROR_PIPE_BUSY) { *out_err = err; return INVALID_HANDLE_VALUE; }
         uint64_t now = GetTickCount64();
@@ -110,14 +138,14 @@ static HANDLE bp_win_open_pipe(const wchar_t *path, uint64_t deadline, DWORD *ou
     }
 }
 
-BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, size_t req_len,
-    uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
+static BpErr bp_win_ipc_request_ms(const char *socket_path, const uint8_t *req_bytes, size_t req_len,
+    uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len, DWORD timeout_ms) {
     if (out_resp_len) *out_resp_len = 0;
     if (!req_bytes || req_len == 0 || req_len > BP_IPC_MAX_FRAME_BYTES ||
         !resp_buf || resp_cap == 0 || !out_resp_len) return BP_ERR_INVALID_ARG;
     wchar_t *path = bp_win_pipe_wide(socket_path);
     if (!path) return BP_ERR_INVALID_ARG;
-    uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
+    uint64_t deadline = GetTickCount64() + timeout_ms;
     DWORD open_err = ERROR_SUCCESS;
     HANDLE pipe = bp_win_open_pipe(path, deadline, &open_err);
     free(path);
@@ -163,6 +191,12 @@ BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, siz
     return err;
 }
 
+BpErr bp_host_ipc_request(const char *socket_path, const uint8_t *req_bytes, size_t req_len,
+    uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
+    return bp_win_ipc_request_ms(socket_path, req_bytes, req_len, resp_buf, resp_cap,
+        out_resp_len, BP_WIN_IPC_TIMEOUT_MS);
+}
+
 static bool bp_win_json_ok_true(const uint8_t *buf, size_t len) {
     for (size_t i = 0; i + 4u <= len; i++) {
         if (memcmp(buf + i, "\"ok\"", 4u) != 0) continue;
@@ -184,8 +218,8 @@ static BpErr bp_win_probe(const char *path) {
     uint8_t *reply = (uint8_t *)malloc(cap);
     if (!reply) return BP_ERR_INTERNAL;
     size_t len = 0;
-    BpErr err = bp_host_ipc_request(path, (const uint8_t *)probe, sizeof(probe) - 1u,
-        reply, cap, &len);
+    BpErr err = bp_win_ipc_request_ms(path, (const uint8_t *)probe, sizeof(probe) - 1u,
+        reply, cap, &len, BP_WIN_PROBE_TIMEOUT_MS);
     bool ok = err == BP_OK && bp_win_json_ok_true(reply, len);
     free(reply);
     return ok ? BP_OK : BP_ERR_IPC_DISCONNECT;
@@ -221,7 +255,7 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
     BpErr err = bp_host_spawn_detached(exe_path, packed, off, &pid);
     free(packed);
     if (err != BP_OK) return err;
-    uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
+    uint64_t deadline = GetTickCount64() + BP_WIN_PROBE_TIMEOUT_MS;
     do {
         if (bp_win_probe(socket_path) == BP_OK) return BP_OK;
         if (GetTickCount64() >= deadline) break;

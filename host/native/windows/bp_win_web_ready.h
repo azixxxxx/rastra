@@ -32,4 +32,31 @@ static bool bp_web_navigate_ready(BpWinWeb *w, const BpWebCoreVtbl *core, const 
     bp_web_handler_detach(&handler);
     return ok;
 }
+
+static bool bp_web_configure_core(BpWinWeb *w, const BpWebCoreVtbl *core, HANDLE *browser_proc) {
+    UINT32 bpid = 0;
+    if (SUCCEEDED(core->get_BrowserProcessId(w->core, &bpid)) && bpid)
+        *browser_proc = bp_web_open_browser_proc(bpid);
+    bool locked = SUCCEEDED(core->get_Settings(w->core, &w->settings)) && w->settings;
+    if (locked) {
+        const BpWebSettingsVtbl *sv = *(const BpWebSettingsVtbl **)w->settings;
+        locked = SUCCEEDED(sv->put_IsWebMessageEnabled(w->settings, FALSE)) &&
+            SUCCEEDED(sv->put_AreDefaultScriptDialogsEnabled(w->settings, FALSE)) &&
+            SUCCEEDED(sv->put_AreDevToolsEnabled(w->settings, FALSE)) &&
+            SUCCEEDED(sv->put_AreDefaultContextMenusEnabled(w->settings, FALSE));
+    }
+    w->nav_h = bp_web_handler_new(&g_nav_vtbl, w, &bp_web_iid_nav);
+    w->win_h = bp_web_handler_new(&g_window_vtbl, w, &bp_web_iid_window);
+    locked = locked && w->nav_h && w->win_h &&
+        SUCCEEDED(core->add_NavigationStarting(w->core, w->nav_h, &w->nav_tok)) &&
+        SUCCEEDED(core->add_FrameNavigationStarting(w->core, w->nav_h, &w->frame_tok)) &&
+        SUCCEEDED(core->add_NewWindowRequested(w->core, w->win_h, &w->win_tok));
+    wchar_t *init_js = locked ? bp_web_build_props_js(w->props) : NULL;
+    if (locked) locked = init_js && SUCCEEDED(core->AddScriptToExecuteOnDocumentCreated(w->core, init_js, NULL));
+    free(init_js);
+    wchar_t *url = locked ? bp_win_utf8_to_wide(w->init_url) : NULL;
+    bool ok = locked && url && bp_web_navigate_ready(w, core, url);
+    free(url);
+    return ok;
+}
 #endif

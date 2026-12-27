@@ -5,6 +5,7 @@
 
 #define BP_WEB_MSG (WM_APP + 0x521)
 #define BP_WEB_UPDATE 1
+static volatile LONG g_web_active = 0;
 
 typedef HRESULT (STDAPICALLTYPE *BpWebCreateLoaderFn)(PCWSTR, PCWSTR, IUnknown *, BpWebHandler *);
 typedef HRESULT (STDAPICALLTYPE *BpWebCreateInternalFn)(bool, int, PCWSTR, IUnknown *, BpWebHandler *);
@@ -116,8 +117,7 @@ static bool bp_web_allowed(BpWinWeb *w, const wchar_t *uri) {
         wchar_t cand[BP_WIN_MAX_PATH], canonical[BP_WIN_MAX_PATH];
         if (!bp_web_file_path_from_uri(uri, cand, BP_WIN_MAX_PATH)) return false;
         if (!bp_web_final_path(cand, canonical, BP_WIN_MAX_PATH)) return false;
-        size_t rn = wcslen(w->root);
-        return _wcsnicmp(canonical, w->root, rn) == 0 && (canonical[rn] == L'\\' || canonical[rn] == 0);
+        return bp_web_under_root(canonical, w->root);
     }
     wchar_t sch[12], host[256]; int port = 0;
     return bp_web_parse_origin(uri, sch, 12, host, 256, &port) &&
@@ -187,6 +187,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     BpWinWeb *w = (BpWinWeb *)arg;
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) { w->failed = true; SetEvent(w->init_done); bp_web_unref(w); return 1; }
     BpWebHandler *eh = NULL, *ch = NULL;
+    HANDLE browser_proc = NULL;
+    bool counted = false;
     WNDCLASSEXW wc = { .cbSize = sizeof(wc), .hInstance = GetModuleHandleW(NULL), .lpfnWndProc = DefWindowProcW, .lpszClassName = L"RastraWebHost" };
     RegisterClassExW(&wc);
     int ww = w->init_w > 0 ? w->init_w : 640, wh = w->init_h > 0 ? w->init_h : 360;
@@ -217,24 +219,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
                 RECT rc = { 0, 0, ww, wh }; cv->put_IsVisible(w->controller, TRUE); cv->put_Bounds(w->controller, rc);
                 if (SUCCEEDED(cv->get_CoreWebView2(w->controller, &w->core)) && w->core) {
                     const BpWebCoreVtbl *core = *(const BpWebCoreVtbl **)w->core;
-                    if (SUCCEEDED(core->get_Settings(w->core, &w->settings)) && w->settings) {
-                        const BpWebSettingsVtbl *sv = *(const BpWebSettingsVtbl **)w->settings;
-                        sv->put_IsWebMessageEnabled(w->settings, FALSE);
-                        sv->put_AreDefaultScriptDialogsEnabled(w->settings, FALSE);
-                        sv->put_AreDevToolsEnabled(w->settings, FALSE);
-                        sv->put_AreDefaultContextMenusEnabled(w->settings, FALSE);
-                    }
-                    w->nav_h = bp_web_handler_new(&g_nav_vtbl, w, &bp_web_iid_nav);
-                    w->win_h = bp_web_handler_new(&g_window_vtbl, w, &bp_web_iid_window);
-                    if (w->nav_h) {
-                        core->add_NavigationStarting(w->core, w->nav_h, &w->nav_tok);
-                        core->add_FrameNavigationStarting(w->core, w->nav_h, &w->frame_tok);
-                    }
-                    if (w->win_h) core->add_NewWindowRequested(w->core, w->win_h, &w->win_tok);
-                    wchar_t *init_js = bp_web_build_props_js(w->props);
-                    if (init_js) { core->AddScriptToExecuteOnDocumentCreated(w->core, init_js, NULL); free(init_js); }
-                    wchar_t *url = bp_win_utf8_to_wide(w->init_url);
-                    w->failed = !url || !bp_web_navigate_ready(w, core, url); free(url);
+                    InterlockedIncrement(&g_web_active); counted = true;
+                    w->failed = !bp_web_configure_core(w, core, &browser_proc);
                 } else w->failed = true;
             } else w->failed = true;
         } else w->failed = true;
@@ -275,6 +261,8 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     if (w->env) IUnknown_Release((IUnknown *)w->env);
     if (w->hwnd) DestroyWindow(w->hwnd);
     if (w->host_hwnd) DestroyWindow(w->host_hwnd);
+    if (counted && InterlockedDecrement(&g_web_active) == 0) bp_web_wait_browser_exit(&browser_proc);
+    if (browser_proc) CloseHandle(browser_proc);
     CoUninitialize();
     if (w->module) FreeLibrary(w->module);
     bp_web_unref(w); return 0;
@@ -295,10 +283,10 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
         if (attrs == INVALID_FILE_ATTRIBUTES) return BP_ERR_NOT_FOUND;
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) return BP_ERR_INVALID_ARG;
         if (!bp_web_final_path(abs_p, full, BP_WIN_MAX_PATH)) return BP_ERR_IO;
-        wchar_t *sl = wcsrchr(abs_p, L'\\'); if (!sl) return BP_ERR_INVALID_ARG; *sl = 0;
+        wchar_t *sl = wcsrchr(abs_p, L'\\'); if (!sl) return BP_ERR_INVALID_ARG;
+        if (sl == abs_p + 2 && abs_p[1] == L':') sl[1] = 0; else *sl = 0;
         if (!bp_web_final_path(abs_p, root_final, BP_WIN_MAX_PATH)) return BP_ERR_IO;
-        size_t rn = wcslen(root_final);
-        if (_wcsnicmp(full, root_final, rn) != 0 || full[rn] != L'\\') return BP_ERR_INVALID_ARG;
+        if (!bp_web_under_root(full, root_final)) return BP_ERR_INVALID_ARG;
     } else {
         wchar_t *wurl = bp_win_utf8_to_wide(url);
         bool ok = wurl && bp_web_parse_origin(wurl, sch, 12, host, 256, &port) &&
@@ -340,10 +328,16 @@ void bp_win_web_destroy(BpWinWeb *w) {
 }
 BpErr bp_win_web_update(BpWinWeb *w, const char *props, bool paused) {
     if (!w || !props || strlen(props) > 65536u) return BP_ERR_INVALID_ARG;
-    if (!strcmp(w->props, props) && w->paused == paused) return BP_OK;
-    char *copy = _strdup(props); if (!copy) return BP_ERR_INTERNAL;
-    bp_win_copy_cstr(w->props, sizeof(w->props), props); w->paused = paused;
-    if (!PostThreadMessageW(w->tid, BP_WEB_MSG, BP_WEB_UPDATE, (LPARAM)copy)) free(copy);
-    PostThreadMessageW(w->tid, BP_WEB_MSG, paused ? 2 : 3, 0);
+    bool props_diff = strcmp(w->props, props) != 0, pause_diff = w->paused != paused;
+    if (!props_diff && !pause_diff) return BP_OK;
+    if (props_diff) {
+        char *copy = _strdup(props); if (!copy) return BP_ERR_INTERNAL;
+        if (!PostThreadMessageW(w->tid, BP_WEB_MSG, BP_WEB_UPDATE, (LPARAM)copy)) { free(copy); return BP_ERR_IO; }
+        bp_win_copy_cstr(w->props, sizeof(w->props), props);
+    }
+    if (pause_diff) {
+        if (!PostThreadMessageW(w->tid, BP_WEB_MSG, paused ? 2 : 3, 0)) return BP_ERR_IO;
+        w->paused = paused;
+    }
     return BP_OK;
 }

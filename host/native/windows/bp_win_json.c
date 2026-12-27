@@ -6,16 +6,32 @@
 #include <stdlib.h>
 #include <string.h>
 
-static float bp_json_clamp_rs(float raw, float fallback) {
-    float v = isfinite(raw) ? raw : fallback;
-    return v < 0.5f ? 0.5f : (v > 1.0f ? 1.0f : v);
+static bool bp_json_opt_bool(const char *json, const char *key, bool *out) {
+    return !bp_json_value(json, key) || bp_json_bool(json, key, out);
 }
 
-static int32_t bp_json_clamp_fps(int64_t raw, int32_t fallback) {
-    if (raw <= 0) return fallback < 15 ? 60 : (fallback > 120 ? 120 : fallback);
-    if (raw < 15) return 15;
-    if (raw > 120) return 120;
-    return (int32_t)raw;
+static bool bp_json_opt_float_range(const char *json, const char *key, float lo, float hi, float *out, bool *seen) {
+    const char *raw = bp_json_value(json, key);
+    if (seen) *seen = raw != NULL;
+    if (!raw) return true;
+    while (isspace((unsigned char)*raw)) raw++;
+    char *end = NULL;
+    float v = strtof(raw, &end);
+    if (end == raw || !isfinite(v) || v < lo || v > hi) return false;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end != ',' && *end != '}' && *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+static bool bp_json_opt_int_range(const char *json, const char *key, int64_t lo, int64_t hi, int32_t *out) {
+    const char *raw = bp_json_value(json, key);
+    if (!raw) return true;
+    if (!bp_win_json_uint_token(raw)) return false;
+    int64_t v = bp_json_int(json, key, -1);
+    if (v < lo || v > hi) return false;
+    *out = (int32_t)v;
+    return true;
 }
 
 bool bp_win_json_uint_token(const char *raw) {
@@ -55,7 +71,16 @@ BpErr bp_win_json_fx_fields(const char *json, const uint8_t *base, size_t base_l
     bool pf = false, pi = false, of = false, oi = false;
     uint8_t *packed = bp_json_bytes_key(json, "packed_fx", &plen, &pf, &pi);
     if (pf && plen == 0) { free(packed); packed = NULL; pf = false; }
-    uint8_t *object = bp_json_fx(json, base, base_len, &olen, &of, &oi);
+    uint8_t *object = NULL;
+    if (!pf) object = bp_json_fx(json, base, base_len, &olen, &of, &oi);
+    else {
+        const char *fx_raw = bp_json_value(json, "fx");
+        if (fx_raw) {
+            while (isspace((unsigned char)*fx_raw)) fx_raw++;
+            bool is_null = !strncmp(fx_raw, "null", 4) && (!fx_raw[4] || fx_raw[4] == ',' || fx_raw[4] == '}' || isspace((unsigned char)fx_raw[4]));
+            if (*fx_raw != '{' && !is_null) oi = true;
+        }
+    }
     if (pi || oi || (pf && plen != 64u && plen != 256u)) {
         free(source); free(packed); free(object);
         return BP_ERR_INVALID_ARG;
@@ -109,8 +134,18 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
     BpWinDaemon cfg = {0};
     cfg.transition = daemon->transition;
     cfg.tray_enabled = daemon->tray_enabled;
-    BpErr result = bp_win_json_policy(image ? &cfg : daemon, json, image);
+    BpErr result = bp_win_json_policy(&cfg, json, true);
     if (result != BP_OK) return result;
+    int32_t scale = daemon->scale_mode, fps = daemon->fps_limit, vol = daemon->volume;
+    float rs = daemon->render_scale;
+    bool explicit_scale = false, muted = daemon->muted, pause_fs = daemon->pause_fs, pause_bat = daemon->pause_bat;
+    if ((bp_json_value(json, "scale") && !bp_json_scale(json, &scale)) ||
+        !bp_json_opt_float_range(json, "render_scale", 0.5f, 1.0f, &rs, &explicit_scale) ||
+        !bp_json_opt_int_range(json, "fps", 15, 120, &fps) ||
+        !bp_json_opt_int_range(json, "volume", 0, 100, &vol) ||
+        !bp_json_opt_bool(json, "muted", &muted) ||
+        !bp_json_opt_bool(json, "pause_fs", &pause_fs) ||
+        !bp_json_opt_bool(json, "pause_bat", &pause_bat)) return BP_ERR_INVALID_ARG;
     size_t params_len = 0;
     bool p_found = false, p_invalid = false;
     uint8_t *params = bp_json_bytes(json, &params_len, &p_found, &p_invalid);
@@ -122,26 +157,24 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
             p_found = true; p_invalid = false;
         }
     }
-    uint8_t *props_heap = NULL;
     if (bp_json_value(json, "props_json")) {
-        props_heap = (uint8_t *)calloc(65537u, 1u);
+        uint8_t *props_heap = (uint8_t *)calloc(65537u, 1u);
         if (!props_heap) result = BP_ERR_INTERNAL;
-    }
-    bool has_props = props_heap && bp_json_string(json, "props_json", (char *)props_heap, 65537u);
-    if (has_props) {
-        const char *s = (const char *)props_heap;
-        while (isspace((unsigned char)*s)) s++;
-        size_t sl = strlen(s);
-        while (sl && isspace((unsigned char)s[sl - 1u])) sl--;
-        if (sl < 2u || s[0] != '{' || s[sl - 1u] != '}') result = BP_ERR_INVALID_ARG;
+        else if (!bp_json_string(json, "props_json", (char *)props_heap, 65537u)) result = BP_ERR_INVALID_ARG;
         else {
-            free(params); params = NULL; p_found = true; p_invalid = false; params_len = sl;
-            params = (uint8_t *)malloc(params_len + 1u);
-            if (params) { memcpy(params, s, params_len); params[params_len] = 0; }
-            else result = BP_ERR_INTERNAL;
+            const char *s = (const char *)props_heap;
+            while (isspace((unsigned char)*s)) s++;
+            size_t sl = strlen(s);
+            while (sl && isspace((unsigned char)s[sl - 1u])) sl--;
+            if (sl < 2u || s[0] != '{' || s[sl - 1u] != '}') result = BP_ERR_INVALID_ARG;
+            else if (daemon->mode == BP_MODE_WEB) {
+                free(params); params = (uint8_t *)malloc(sl + 1u);
+                if (params) { memcpy(params, s, sl); params[sl] = 0; params_len = sl; p_found = true; p_invalid = false; }
+                else result = BP_ERR_INTERNAL;
+            }
         }
+        free(props_heap);
     }
-    free(props_heap);
     char *new_fx_src = NULL;
     size_t new_fx_len = 0, new_fx_plen = 0;
     uint8_t *new_fx_params = NULL;
@@ -150,10 +183,6 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
         bp_win_json_fx_fields(json, daemon->fx_params, daemon->fx_params_len,
             &new_fx_src, &new_fx_len, &new_fx_params, &new_fx_plen, &has_fx);
     if (fx_err != BP_OK) result = fx_err;
-    int32_t scale = daemon->scale_mode;
-    bp_json_scale(json, &scale);
-    float rs = bp_json_clamp_rs(bp_json_float(json, "render_scale", daemon->render_scale), daemon->render_scale);
-    bool explicit_scale = bp_json_value(json, "render_scale") != NULL;
     if (result == BP_OK && image) {
         // A baked display owns no renderer to mutate. Stage from the original
         // source, preserving the previous pixels and config if any display fails.
@@ -226,6 +255,10 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
     }
     free(new_fx_src); free(new_fx_params);
     if (result != BP_OK) { free(params); return result; }
+    if (!image) {
+        result = bp_win_json_policy(daemon, json, false);
+        if (result != BP_OK) { free(params); return result; }
+    }
     if (p_found && params_len > 0) {
         free(daemon->params); daemon->params = params; daemon->params_len = params_len; params = NULL;
     }
@@ -238,15 +271,9 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
             }
         }
     }
-    daemon->scale_mode = scale;
-    daemon->fps_limit = bp_json_clamp_fps(bp_json_int(json, "fps", daemon->fps_limit), daemon->fps_limit);
-    daemon->render_scale = rs;
+    daemon->scale_mode = scale; daemon->fps_limit = fps; daemon->render_scale = rs;
     if (explicit_scale) daemon->auto_scale = false;
-    int64_t vol = bp_json_int(json, "volume", daemon->volume);
-    daemon->volume = (int32_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
-    bp_json_bool(json, "muted", &daemon->muted);
-    bp_json_bool(json, "pause_fs", &daemon->pause_fs);
-    bp_json_bool(json, "pause_bat", &daemon->pause_bat);
+    daemon->volume = vol; daemon->muted = muted; daemon->pause_fs = pause_fs; daemon->pause_bat = pause_bat;
     for (int i = 0; !image && i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
         if (!daemon->auto_scale && d->render_scale != daemon->render_scale) {

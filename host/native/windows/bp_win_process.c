@@ -1,5 +1,6 @@
 #include "bp_win_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -100,7 +101,10 @@ BpErr bp_host_force_stop(int64_t pid, const char *expected_exe, int64_t expected
     if (open_err != BP_OK) return open_err;
     BOOL ok = TerminateProcess(process, 0);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
-    if (!ok && WaitForSingleObject(process, 0) == WAIT_OBJECT_0) ok = TRUE;
+    if (ok) {
+        if (WaitForSingleObject(process, 2000u) != WAIT_OBJECT_0)
+            fprintf(stderr, "rastra: force_stop wait timed out for pid %lld\n", (long long)pid);
+    } else if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) ok = TRUE;
     CloseHandle(process);
     return ok ? BP_OK : bp_win_err_to_bp(err);
 }
@@ -118,6 +122,10 @@ BpErr bp_host_terminate_pid(int64_t pid) {
     if (!ok) { CloseHandle(process); return BP_ERR_PERMISSION; }
     ok = TerminateProcess(process, 0);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok) {
+        if (WaitForSingleObject(process, 2000u) != WAIT_OBJECT_0)
+            fprintf(stderr, "rastra: terminate_pid wait timed out for pid %lld\n", (long long)pid);
+    } else if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) ok = TRUE;
     CloseHandle(process);
     return ok ? BP_OK : bp_win_err_to_bp(err);
 }

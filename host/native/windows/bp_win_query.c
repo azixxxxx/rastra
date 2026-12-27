@@ -268,7 +268,10 @@ int32_t bp_host_is_low_power_mode(void) {
     return GetSystemPowerStatus(&s) && s.SystemStatusFlag == 1;
 }
 int32_t bp_host_current_exe_path(uint8_t *out, size_t cap) {
-    if (!out || cap == 0) return BP_ERR_INVALID_ARG;
+    if (!out || cap < 2u || cap > (size_t)INT_MAX) {
+        if (out && cap) out[0] = 0;
+        return BP_ERR_INVALID_ARG;
+    }
     out[0] = 0;
     wchar_t path[BP_WIN_MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, BP_WIN_MAX_PATH);
@@ -322,6 +325,8 @@ BpErr bp_host_save_rgba_png(const uint8_t *rgba, size_t len, int32_t width, int3
                 }
                 pixels = converted;
             }
+        } else if (format_ok && !IsEqualGUID(&actual, &GUID_WICPixelFormat32bppRGBA)) {
+            format_ok = false;
         }
         bool wrote = format_ok && pixels &&
             SUCCEEDED(IWICBitmapFrameEncode_WritePixels(frame, (UINT)height, (UINT)row,

@@ -75,7 +75,9 @@ typedef struct BpWebCoreVtbl {
     HRESULT (STDMETHODCALLTYPE *AddScriptToExecuteOnDocumentCreated)(void *, const wchar_t *, void *);
     BpWebProc RemoveScriptToExecuteOnDocumentCreated;
     HRESULT (STDMETHODCALLTYPE *ExecuteScript)(void *, const wchar_t *, void *);
-    BpWebProc slots3[14];
+    BpWebProc slots3_pre[7];
+    HRESULT (STDMETHODCALLTYPE *get_BrowserProcessId)(void *, UINT32 *);
+    BpWebProc slots3_post[6];
     HRESULT (STDMETHODCALLTYPE *add_NewWindowRequested)(void *, BpWebHandler *, BpWebToken *);
     HRESULT (STDMETHODCALLTYPE *remove_NewWindowRequested)(void *, BpWebToken);
 } BpWebCoreVtbl;

@@ -2,9 +2,7 @@
 #include "bp_win_util.h"
 #include <dwmapi.h>
 #include <powrprof.h>
-static const GUID BP_GUID_POWER_SAVING = {
-    0xe00958c0, 0xc213, 0x4ace, { 0xbf, 0xec, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 }
-};
+static const GUID BP_GUID_POWER_SAVING = { 0xe00958c0, 0xc213, 0x4ace, { 0xbf, 0xec, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } };
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,9 +190,7 @@ BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
     if (!daemon) return BP_ERR_INVALID_ARG;
     if (daemon->mode == BP_MODE_IDLE && !daemon->active_target[0]) {
         for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
-        daemon->display_count = 0;
-        daemon->need_reattach = false;
-        return BP_OK;
+        daemon->display_count = 0; daemon->need_reattach = false; return BP_OK;
     }
     BpErr err = bp_win_apply_candidate(daemon, daemon, "");
     if (err == BP_OK) {
@@ -238,14 +234,10 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
     bp_win_device_trim();
 }
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
-    wchar_t wexe[BP_WIN_MAX_PATH];
-    DWORD wlen = BP_WIN_MAX_PATH;
-    char exe[BP_WIN_MAX_PATH] = "";
-    if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, wexe, &wlen)) {
+    wchar_t wexe[BP_WIN_MAX_PATH]; DWORD wlen = BP_WIN_MAX_PATH; char exe[BP_WIN_MAX_PATH] = "";
+    if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, wexe, &wlen))
         WideCharToMultiByte(CP_UTF8, 0, wexe, (int)wlen, exe, sizeof(exe) - 1, NULL, NULL);
-    } else {
-        bp_host_current_exe_path((uint8_t *)exe, sizeof(exe));
-    }
+    else bp_host_current_exe_path((uint8_t *)exe, sizeof(exe));
     char esc_exe[BP_WIN_MAX_PATH * 2], esc_pipe[512];
     bp_win_json_escape(esc_exe, sizeof(esc_exe), exe);
     bp_win_json_escape(esc_pipe, sizeof(esc_pipe), daemon->pipe_path);
@@ -253,22 +245,38 @@ static bool bp_win_write_lock(BpWinDaemon *daemon) {
     if (!wlock) return false;
     wchar_t *slash = wcsrchr(wlock, L'\\');
     if (slash) { *slash = L'\0'; CreateDirectoryW(wlock, NULL); *slash = L'\\'; }
-    FILE *file = _wfopen(wlock, L"wb");
-    free(wlock);
+    FILE *file = _wfopen(wlock, L"wb"); free(wlock);
     if (!file) return false;
     fprintf(file, "{\"v\":1,\"pid\":%lu,\"start_us\":%llu,\"exe\":\"%s\",\"socket\":\"%s\"}\n",
-        GetCurrentProcessId(), (unsigned long long)bp_win_process_start_us(GetCurrentProcess()),
-        esc_exe, esc_pipe);
+        GetCurrentProcessId(), (unsigned long long)bp_win_process_start_us(GetCurrentProcess()), esc_exe, esc_pipe);
     return fclose(file) == 0;
 }
 static void bp_win_delete_lock(const char *lock_path) {
-    wchar_t *wlock = bp_win_utf8_to_wide(lock_path);
-    if (wlock) { DeleteFileW(wlock); free(wlock); }
+    wchar_t *wlock = bp_win_utf8_to_wide(lock_path); if (wlock) { DeleteFileW(wlock); free(wlock); }
+}
+static SRWLOCK g_ctrl_lock = SRWLOCK_INIT;
+static BpWinDaemon *g_ctrl_daemon = NULL;
+static WNDPROC g_base_supervisor_proc = NULL;
+static BOOL WINAPI bp_win_console_ctrl(DWORD ctrl) {
+    if (ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT && ctrl != CTRL_CLOSE_EVENT &&
+        ctrl != CTRL_LOGOFF_EVENT && ctrl != CTRL_SHUTDOWN_EVENT) return FALSE;
+    AcquireSRWLockShared(&g_ctrl_lock);
+    if (g_ctrl_daemon) { g_ctrl_daemon->stopping = true; SetEvent(g_ctrl_daemon->wake_event); }
+    ReleaseSRWLockShared(&g_ctrl_lock); return TRUE;
+}
+static LRESULT CALLBACK bp_win_daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    BpWinDaemon *daemon = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (msg == WM_QUERYENDSESSION) return TRUE;
+    if (msg == WM_ENDSESSION) {
+        if (wp && daemon) { daemon->stopping = true; bp_win_tray_destroy(daemon); SetEvent(daemon->wake_event); }
+        return 0;
+    }
+    return g_base_supervisor_proc ? CallWindowProcW(g_base_supervisor_proc, hwnd, msg, wp, lp)
+        : DefWindowProcW(hwnd, msg, wp, lp);
 }
 static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param);
-static void CALLBACK bp_win_foreground_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object,
-    LONG child, DWORD thread, DWORD time) {
-    (void)hook; (void)event; (void)hwnd; (void)object; (void)child; (void)thread; (void)time;
+static void CALLBACK bp_win_foreground_event(HWINEVENTHOOK h, DWORD e, HWND w, LONG o, LONG c, DWORD t, DWORD tm) {
+    (void)h; (void)e; (void)w; (void)o; (void)c; (void)t; (void)tm;
     BpWinDaemon *daemon = NULL; EnumWindows(bp_win_supervisor_find, (LPARAM)&daemon);
     if (daemon) { daemon->need_policy = true; SetEvent(daemon->wake_event); }
 }
@@ -276,23 +284,18 @@ static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param) {
     wchar_t name[64] = {0}; GetClassNameW(hwnd, name, 64);
     DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId() || wcscmp(name, L"RastraSupervisor")) return TRUE;
-    *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    return FALSE;
+    *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA); return FALSE;
 }
-
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     BpWinDaemon *daemon = (BpWinDaemon *)calloc(1, sizeof(*daemon));
     if (!daemon) return BP_ERR_INTERNAL;
     InitializeSRWLock(&daemon->lock);
     daemon->mode = BP_MODE_IDLE; daemon->scale_mode = BP_SCALE_FILL;
     daemon->fps_limit = 60; daemon->render_scale = 1.0f;
-    daemon->volume = 50; daemon->muted = true;
-    daemon->pause_fs = true; daemon->pause_bat = true;
+    daemon->volume = 50; daemon->muted = true; daemon->pause_fs = true; daemon->pause_bat = true;
     bp_win_copy_cstr(daemon->target_display, sizeof(daemon->target_display), "all");
     if (bp_win_default_pipe_path(daemon->pipe_path, sizeof(daemon->pipe_path)) != BP_OK ||
-        bp_win_default_lock_path(daemon->lock_path, sizeof(daemon->lock_path)) != BP_OK) {
-        free(daemon); return BP_ERR_IO;
-    }
+        bp_win_default_lock_path(daemon->lock_path, sizeof(daemon->lock_path)) != BP_OK) { free(daemon); return BP_ERR_IO; }
     if (socket_path && socket_path[0]) bp_win_copy_cstr(daemon->pipe_path, sizeof(daemon->pipe_path), socket_path);
     DPI_AWARENESS_CONTEXT prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -300,41 +303,44 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
         free(daemon); return BP_ERR_IO;
     }
-    bool com_init = SUCCEEDED(hr);
-    bool lock_written = false;
+    bool com_init = SUCCEEDED(hr), lock_written = false, ctrl_installed = false;
     daemon->frame_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     daemon->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (daemon->wake_event) {
+        AcquireSRWLockExclusive(&g_ctrl_lock); g_ctrl_daemon = daemon; ReleaseSRWLockExclusive(&g_ctrl_lock);
+        ctrl_installed = SetConsoleCtrlHandler(bp_win_console_ctrl, TRUE) != FALSE;
+    }
     daemon->supervisor = bp_win_supervisor_create(daemon);
-    if (daemon->supervisor) daemon->power_notify = RegisterPowerSettingNotification(daemon->supervisor,
-        &BP_GUID_POWER_SAVING, DEVICE_NOTIFY_WINDOW_HANDLE);
-    else daemon->power_notify = NULL;
+    if (daemon->supervisor) {
+        g_base_supervisor_proc = (WNDPROC)SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_win_daemon_wnd_proc);
+        daemon->power_notify = RegisterPowerSettingNotification(daemon->supervisor, &BP_GUID_POWER_SAVING, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
     daemon->foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
         NULL, bp_win_foreground_event, 0, 0, WINEVENT_OUTOFCONTEXT);
     bp_win_transition_defaults(daemon);
     if (daemon->supervisor && bp_win_tray_should_enable()) daemon->tray_enabled = bp_win_tray_set(daemon, true) == BP_OK;
-    uint64_t started = bp_win_now_us();
-    daemon->start_us = started;
+    uint64_t started = bp_win_now_us(); daemon->start_us = started;
     daemon->ipc = (BpWinIpcServer *)calloc(1, sizeof(*daemon->ipc));
     BpErr result = daemon->wake_event && daemon->supervisor && daemon->ipc ?
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
-    if (result == BP_OK) {
-        lock_written = bp_win_write_lock(daemon);
-        if (!lock_written) result = BP_ERR_IO;
-    }
+    if (result == BP_OK && !(lock_written = bp_win_write_lock(daemon))) result = BP_ERR_IO;
     if (result == BP_OK) result = bp_win_daemon_run_loop(daemon, started, duration_sec);
+    if (lock_written) bp_win_delete_lock(daemon->lock_path);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
-    bp_win_transition_shutdown();
-    bp_win_tray_destroy(daemon);
+    bp_win_transition_shutdown(); bp_win_tray_destroy(daemon);
+    if (daemon->supervisor && g_base_supervisor_proc) {
+        SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)g_base_supervisor_proc); g_base_supervisor_proc = NULL;
+    }
     bp_win_supervisor_destroy(daemon->supervisor);
+    if (ctrl_installed) SetConsoleCtrlHandler(bp_win_console_ctrl, FALSE);
+    AcquireSRWLockExclusive(&g_ctrl_lock); if (g_ctrl_daemon == daemon) g_ctrl_daemon = NULL; ReleaseSRWLockExclusive(&g_ctrl_lock);
     if (daemon->foreground_hook) UnhookWinEvent(daemon->foreground_hook);
     if (daemon->power_notify) UnregisterPowerSettingNotification(daemon->power_notify);
     if (daemon->frame_timer) CloseHandle(daemon->frame_timer);
     if (daemon->wake_event) CloseHandle(daemon->wake_event);
     if (daemon->mutex) { ReleaseMutex(daemon->mutex); CloseHandle(daemon->mutex); }
-    if (com_init) CoUninitialize();
-    if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
-    free(daemon->shader_source); free(daemon->params); free(daemon->fx_source); free(daemon->fx_params); free(daemon->ipc);
-    if (lock_written) bp_win_delete_lock(daemon->lock_path);
-    free(daemon); return result;
+    if (com_init) CoUninitialize(); if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
+    free(daemon->shader_source); free(daemon->params); free(daemon->fx_source); free(daemon->fx_params);
+    free(daemon->ipc); free(daemon); return result;
 }

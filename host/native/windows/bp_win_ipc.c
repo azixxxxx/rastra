@@ -10,6 +10,7 @@
 #define BP_WIN_IO_CHUNK 65536u
 #define BP_WIN_REQ_INIT_CAP 65536u
 #define BP_WIN_RESPONSE_CAP 65536u
+#define BP_WIN_IPC_READ_TIMEOUT_MS 2000u
 
 static PSECURITY_DESCRIPTOR bp_win_user_sd(void) {
     HANDLE token = NULL; TOKEN_USER *user = NULL; DWORD need = 0; LPWSTR sid = NULL;
@@ -125,7 +126,7 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         server->request_cap = BP_WIN_REQ_INIT_CAP;
     }
     size_t used = 0;
-    uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
+    uint64_t deadline = GetTickCount64() + BP_WIN_IPC_READ_TIMEOUT_MS;
     while (WaitForSingleObject(server->stop_event, 0) == WAIT_TIMEOUT) {
         if (used == BP_IPC_MAX_FRAME_BYTES + 1u) {
             bp_win_send_error(pipe, op, server->stop_event, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit");
@@ -141,17 +142,22 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
                 bp_win_wait_client_close(pipe, op, server->stop_event);
                 break;
             }
-            server->request = grown;
-            server->request_cap = next_cap;
+            server->request = grown; server->request_cap = next_cap;
         }
         uint64_t now = GetTickCount64();
-        if (now >= deadline) break;
-        DWORD got = 0;
-        DWORD want = (DWORD)(server->request_cap - used);
+        if (now >= deadline) {
+            bp_win_send_error(pipe, op, server->stop_event, BP_ERR_IPC_BUSY, "request timeout");
+            break;
+        }
+        DWORD got = 0, want = (DWORD)(server->request_cap - used);
         bp_win_op_reset(op);
         BOOL ok = ReadFile(pipe, server->request + used, want, NULL, &op->ov);
         if (!ok && GetLastError() != ERROR_IO_PENDING) break;
         BpErr err = bp_win_op_wait(pipe, op, server->stop_event, (DWORD)(deadline - now), &got);
+        if (err == BP_ERR_IPC_BUSY) {
+            bp_win_send_error(pipe, op, server->stop_event, BP_ERR_IPC_BUSY, "request timeout");
+            break;
+        }
         if (err != BP_OK || got == 0) break;
         size_t prev_used = used;
         used += got;
@@ -181,6 +187,27 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         server->request = NULL;
         server->request_cap = 0;
     }
+}
+
+static bool bp_win_client_il_allowed(HANDLE pipe) {
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid) || !pid) return true;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return GetLastError() == ERROR_ACCESS_DENIED;
+    HANDLE tok = NULL; bool ok = true;
+    if (OpenProcessToken(proc, TOKEN_QUERY, &tok)) {
+        DWORD need = 0;
+        GetTokenInformation(tok, TokenIntegrityLevel, NULL, 0, &need);
+        TOKEN_MANDATORY_LABEL *lbl = need ? (TOKEN_MANDATORY_LABEL *)malloc(need) : NULL;
+        if (lbl && GetTokenInformation(tok, TokenIntegrityLevel, lbl, need, &need) && lbl->Label.Sid) {
+            UCHAR sub = *GetSidSubAuthorityCount(lbl->Label.Sid);
+            if (sub > 0 && *GetSidSubAuthority(lbl->Label.Sid, (DWORD)(sub - 1u)) < SECURITY_MANDATORY_MEDIUM_RID)
+                ok = false;
+        }
+        free(lbl); CloseHandle(tok);
+    }
+    CloseHandle(proc);
+    return ok;
 }
 
 static void bp_win_close_pipe_locked(BpWinIpcServer *server, HANDLE *pipe) {
@@ -223,7 +250,7 @@ static DWORD WINAPI bp_win_ipc_thread(void *arg) {
             bp_win_close_pipe_locked(server, &pipe);
             continue;
         }
-        bp_win_serve_client(server, pipe, op);
+        if (bp_win_client_il_allowed(pipe)) bp_win_serve_client(server, pipe, op);
         (void)DisconnectNamedPipe(pipe);
     }
     bp_win_close_pipe_locked(server, &pipe);
@@ -235,9 +262,7 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     if (!server || !daemon) return BP_ERR_INVALID_ARG;
     ZeroMemory(server, sizeof(*server));
     server->response = (uint8_t *)malloc(BP_WIN_RESPONSE_CAP);
-    if (!server->response) {
-        return BP_ERR_INTERNAL;
-    }
+    if (!server->response) return BP_ERR_INTERNAL;
     InitializeSRWLock(&server->pipe_lock);
     server->daemon = daemon;
     if (daemon->pipe_path[0] == '\0') {
@@ -247,26 +272,19 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     wchar_t *path = bp_win_pipe_wide(daemon->pipe_path);
     if (!path) { bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG; }
     PSECURITY_DESCRIPTOR sd = bp_win_user_sd();
-    if (!sd) {
-        BpErr err = bp_win_ipc_err(GetLastError());
-        free(path); bp_win_ipc_stop(server); return err;
-    }
+    if (!sd) { BpErr err = bp_win_ipc_err(GetLastError()); free(path); bp_win_ipc_stop(server); return err; }
     if (wcsncmp(path, L"\\\\.\\pipe\\", 9u) != 0 || path[9] == L'\0') {
         LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG;
     }
     wchar_t *def_path = bp_win_pipe_wide(NULL);
-    if (!def_path) {
-        LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INTERNAL;
-    }
+    if (!def_path) { LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INTERNAL; }
     bool is_default = (CompareStringOrdinal(path, -1, def_path, -1, TRUE) == CSTR_EQUAL);
     free(def_path);
     wchar_t mutex_name[256] = {0};
     int mn = is_default
         ? swprintf(mutex_name, 256, L"%ls", BP_WIN_MUTEX_NAME)
         : swprintf(mutex_name, 256, L"%ls_%ls", BP_WIN_MUTEX_NAME, path + 9);
-    if (mn <= 0 || mn >= 256) {
-        LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG;
-    }
+    if (mn <= 0 || mn >= 256) { LocalFree(sd); free(path); bp_win_ipc_stop(server); return BP_ERR_INVALID_ARG; }
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
     SetLastError(ERROR_SUCCESS);
     HANDLE mutex = CreateMutexW(&sa, TRUE, mutex_name);
@@ -282,22 +300,17 @@ BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     HANDLE pipe = (server->stop_event && server->ready_event) ? bp_win_new_pipe(path, sd) : INVALID_HANDLE_VALUE;
     DWORD pipe_err = (server->stop_event && server->ready_event) ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
     LocalFree(sd); free(path);
-    if (pipe == INVALID_HANDLE_VALUE || !pipe) {
-        bp_win_ipc_stop(server);
-        return bp_win_ipc_err(pipe_err);
-    }
+    if (pipe == INVALID_HANDLE_VALUE || !pipe) { bp_win_ipc_stop(server); return bp_win_ipc_err(pipe_err); }
     server->pipe = pipe;
     server->thread = CreateThread(NULL, 0u, bp_win_ipc_thread, server, 0u, NULL);
     if (!server->thread) {
-        DWORD err = GetLastError();
-        CloseHandle(pipe); server->pipe = NULL;
-        bp_win_ipc_stop(server);
-        return bp_win_ipc_err(err);
+        DWORD err = GetLastError(); CloseHandle(pipe); server->pipe = NULL;
+        bp_win_ipc_stop(server); return bp_win_ipc_err(err);
     }
     server->running = true;
-    if (WaitForSingleObject(server->ready_event, BP_WIN_IPC_TIMEOUT_MS) != WAIT_OBJECT_0) {
-        bp_win_ipc_stop(server);
-        return BP_ERR_IPC_DISCONNECT;
+    HANDLE start_waits[2] = { server->ready_event, server->thread };
+    if (WaitForMultipleObjects(2, start_waits, FALSE, BP_WIN_IPC_READ_TIMEOUT_MS) != WAIT_OBJECT_0) {
+        bp_win_ipc_stop(server); return BP_ERR_IPC_DISCONNECT;
     }
     return BP_OK;
 }
