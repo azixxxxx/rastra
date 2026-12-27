@@ -51,8 +51,11 @@ fn fx_params_v2_layout_is_256_bytes_16_vec4s() {
 
 #[test]
 fn all_28_studio_fx_pack_roundtrip_and_classify_animation() {
-    // 23 primary modes + Clean + BrailleLed = 25 FxMode variants, plus 5 composable post modifiers.
-    assert_eq!(FxMode::ALL.len(), 25);
+    // 24 active modes (CMYK tombstoned to Halftone) plus 5 composable post modifiers.
+    assert_eq!(FxMode::ALL.len(), 24);
+    assert_eq!(FxMode::from_code(6), FxMode::Halftone);
+    assert_eq!(FxMode::from_label("cmyk"), FxMode::Halftone);
+    assert_eq!(FxMode::from_label("halftone_cmyk"), FxMode::Halftone);
 
     let expected_animated = [
         FxMode::MatrixRain,

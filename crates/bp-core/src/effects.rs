@@ -54,14 +54,19 @@ pub const FX_PARAMS_SCHEMA: [(&str, usize); 16] = [
 /// Primary GPU stylization / blur / optics / analog mode codes packed into `FxParams.c0[0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::manual_non_exhaustive)]
 pub enum FxMode {
     #[default]
     None = 0,
     Ascii = 1,
+    #[serde(alias = "halftone_cmyk", alias = "cmyk", alias = "cmyk_halftone")]
     Halftone = 2,
     BayerDither = 3,
     RetroQuantize = 4,
     BrailleLed = 5,
+    #[doc(hidden)]
+    #[deprecated(note = "CMYK halftone was removed in Rastra v2.1; maps to Halftone")]
+    #[serde(rename = "__removed_halftone_cmyk", skip_deserializing)]
     HalftoneCmyk = 6,
     BlueNoiseDither = 7,
     PixelArt = 8,
@@ -84,15 +89,14 @@ pub enum FxMode {
 }
 
 impl FxMode {
-    /// All 25 primary modes (0..=24) covering Clean, all 23 primary Studio FX, and BrailleLed.
-    pub const ALL: [Self; 25] = [
+    /// Active primary modes (`HalftoneCmyk` tombstoned to `Halftone` in v2.1).
+    pub const ALL: [Self; 24] = [
         Self::None,
         Self::Ascii,
         Self::Halftone,
         Self::BayerDither,
         Self::RetroQuantize,
         Self::BrailleLed,
-        Self::HalftoneCmyk,
         Self::BlueNoiseDither,
         Self::PixelArt,
         Self::MatrixRain,
@@ -113,8 +117,12 @@ impl FxMode {
         Self::Glitch,
     ];
 
+    #[allow(deprecated)]
     pub const fn code(self) -> i32 {
-        self as i32
+        match self {
+            Self::HalftoneCmyk => Self::Halftone as i32,
+            other => other as i32,
+        }
     }
 
     /// True if this mode consumes `frame.time` and requires continuous desktop redraws.
@@ -129,15 +137,15 @@ impl FxMode {
         )
     }
 
+    #[allow(deprecated)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Ascii => "ascii",
-            Self::Halftone => "halftone",
+            Self::Halftone | Self::HalftoneCmyk => "halftone",
             Self::BayerDither => "bayer_dither",
             Self::RetroQuantize => "retro_quantize",
             Self::BrailleLed => "braille_led",
-            Self::HalftoneCmyk => "halftone_cmyk",
             Self::BlueNoiseDither => "blue_noise_dither",
             Self::PixelArt => "pixel_art",
             Self::MatrixRain => "matrix_rain",
@@ -160,6 +168,9 @@ impl FxMode {
     }
 
     pub fn from_code(code: i32) -> Self {
+        if code == 6 {
+            return Self::Halftone;
+        }
         Self::ALL
             .iter()
             .copied()
@@ -170,11 +181,11 @@ impl FxMode {
     pub fn from_label(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "ascii" | "ascii_matrix" => Self::Ascii,
-            "halftone" | "half_tone" => Self::Halftone,
+            "halftone" | "half_tone" | "cmyk" | "halftone_cmyk" | "halftonecmyk"
+            | "cmyk_halftone" => Self::Halftone,
             "bayer" | "bayerdither" | "bayer_dither" | "dither" => Self::BayerDither,
             "retro" | "retroquantize" | "retro_quantize" | "quantize" => Self::RetroQuantize,
             "braille" | "braille_led" | "led" => Self::BrailleLed,
-            "cmyk" | "halftone_cmyk" | "halftonecmyk" | "cmyk_halftone" => Self::HalftoneCmyk,
             "blue_noise" | "bluenoise" | "blue_noise_dither" | "bluenoisedither" => {
                 Self::BlueNoiseDither
             }
@@ -397,7 +408,8 @@ impl Default for FxConfigV2 {
             speed: 1.0,
             duotone_dark: [0.055, 0.09, 0.18],
             duotone_light: [0.95, 0.64, 0.34],
-            matrix_color: [0.10, 0.96, 0.42],
+            // `[0.0, 0.0, 0.0]` signals palette-adaptive mode (auto-tinted from wallpaper hue).
+            matrix_color: [0.0, 0.0, 0.0],
             halation_tint: [1.0, 0.28, 0.08],
         }
     }
@@ -658,9 +670,9 @@ impl FxParams {
                 0.0,
             ],
             c11: [
-                clamp_nan_def(v2.matrix_color[0], 0.10, 0.0, 1.0),
-                clamp_nan_def(v2.matrix_color[1], 0.96, 0.0, 1.0),
-                clamp_nan_def(v2.matrix_color[2], 0.42, 0.0, 1.0),
+                clamp_nan_def(v2.matrix_color[0], 0.0, 0.0, 1.0),
+                clamp_nan_def(v2.matrix_color[1], 0.0, 0.0, 1.0),
+                clamp_nan_def(v2.matrix_color[2], 0.0, 0.0, 1.0),
                 clamp_nan_def(v2.speed, 1.0, 0.1, 4.0),
             ],
             c12: [
@@ -845,18 +857,109 @@ fn fx_glyph_row(idx: u32) -> u32 {
     return g[min(idx, 69u)];
 }
 
-fn fx_matrix_row(idx: u32) -> u32 {
-    var m = array<u32, 56>(
-        31u, 2u, 4u, 8u, 16u, 31u, 0u,
-        14u, 17u, 1u, 14u, 1u, 17u, 14u,
-        31u, 4u, 4u, 31u, 4u, 4u, 4u,
-        17u, 17u, 31u, 4u, 4u, 8u, 16u,
-        31u, 16u, 30u, 2u, 2u, 18u, 12u,
-        4u, 14u, 21u, 4u, 4u, 4u, 31u,
-        17u, 10u, 4u, 31u, 4u, 10u, 17u,
-        31u, 1u, 15u, 1u, 1u, 17u, 14u
-    );
-    return m[min(idx, 55u)];
+fn fx_seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// Anti-aliased procedural katakana/digital-rain glyph SDF in local cell space [0, 1]^2.
+fn fx_matrix_glyph_aa(l: vec2<f32>, glyph_id: u32, cell_px: f32) -> f32 {
+    let p = vec2<f32>((l.x - 0.5) * 1.15, l.y - 0.5);
+    var d = 10.0;
+    let id = glyph_id % 12u;
+    if (id == 0u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.34), vec2<f32>(0.24, -0.34)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.24, -0.34), vec2<f32>(-0.18, 0.34)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.14, 0.02), vec2<f32>(0.24, 0.02)));
+    } else if (id == 1u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.26, -0.32), vec2<f32>(0.26, -0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.0, -0.32), vec2<f32>(0.0, 0.34)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, 0.0), vec2<f32>(0.22, 0.0)));
+    } else if (id == 2u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, -0.34), vec2<f32>(-0.22, 0.04)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.22, -0.34), vec2<f32>(0.22, 0.06)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, 0.02), vec2<f32>(0.22, 0.02)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.04, 0.02), vec2<f32>(-0.14, 0.35)));
+    } else if (id == 3u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.32), vec2<f32>(0.24, -0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.32), vec2<f32>(-0.24, 0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, 0.0), vec2<f32>(0.18, 0.0)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.18, 0.0), vec2<f32>(0.18, 0.32)));
+    } else if (id == 4u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.26), vec2<f32>(0.24, -0.26)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.18, 0.04), vec2<f32>(0.24, 0.04)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.22, -0.26), vec2<f32>(0.06, 0.35)));
+    } else if (id == 5u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.0, -0.36), vec2<f32>(0.0, 0.36)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, -0.14), vec2<f32>(0.0, -0.36)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.0, -0.36), vec2<f32>(0.22, -0.14)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, 0.34), vec2<f32>(0.24, 0.34)));
+    } else if (id == 6u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, -0.32), vec2<f32>(0.22, 0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.22, -0.32), vec2<f32>(-0.22, 0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.26, 0.0), vec2<f32>(0.26, 0.0)));
+    } else if (id == 7u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.32), vec2<f32>(0.24, -0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.24, -0.32), vec2<f32>(0.24, 0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.18, 0.0), vec2<f32>(0.24, 0.0)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, 0.32), vec2<f32>(0.24, 0.32)));
+    } else if (id == 8u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.18, -0.34), vec2<f32>(-0.18, 0.34)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.18, -0.34), vec2<f32>(0.18, 0.24)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.18, 0.24), vec2<f32>(0.02, 0.36)));
+    } else if (id == 9u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, -0.30), vec2<f32>(0.24, -0.30)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.24, 0.30), vec2<f32>(0.24, 0.30)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.0, -0.30), vec2<f32>(0.0, 0.30)));
+    } else if (id == 10u) {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, -0.32), vec2<f32>(0.22, -0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.08, -0.32), vec2<f32>(-0.22, 0.32)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.12, -0.32), vec2<f32>(0.24, 0.32)));
+    } else {
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.22, -0.32), vec2<f32>(0.22, -0.14)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(0.22, -0.14), vec2<f32>(-0.20, 0.14)));
+        d = min(d, fx_seg_dist(p, vec2<f32>(-0.20, 0.14), vec2<f32>(0.22, 0.34)));
+    }
+    let stroke = 0.068;
+    let aa = clamp(1.35 / max(cell_px, 6.0), 0.018, 0.11);
+    return 1.0 - smoothstep(stroke - aa, stroke + aa, d);
+}
+
+// Compute adaptive luminous glyph hue from local wallpaper color (or explicit palette/override).
+fn fx_matrix_adaptive_color(
+    local_c: vec3<f32>,
+    pal_id: i32,
+    tint: vec3<f32>,
+    explicit_c: vec3<f32>,
+    has_explicit: bool,
+) -> vec3<f32> {
+    if (pal_id == 2) {
+        // Explicit GameBoy / GB palette -> classic phosphor Matrix emerald green
+        return vec3<f32>(0.12, 0.96, 0.44);
+    }
+    if (pal_id == 1) {
+        return vec3<f32>(0.92, 0.96, 1.0);
+    }
+    if (pal_id == 6) {
+        return clamp(mix(tint, vec3<f32>(1.0), 0.15), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let lum = fx_luma(local_c);
+    let sat = clamp(mix(vec3<f32>(lum), local_c, 1.52), vec3<f32>(0.0), vec3<f32>(1.0));
+    let max_c = max(sat.r, max(sat.g, sat.b));
+    let min_c = min(sat.r, min(sat.g, sat.b));
+    let chroma_span = max_c - min_c;
+    let vivid = clamp(sat / max(max_c, 0.08), vec3<f32>(0.0), vec3<f32>(1.0));
+    let neutral_pearl = vec3<f32>(0.84, 0.91, 0.98);
+    let auto_hue = mix(neutral_pearl, mix(vivid, vec3<f32>(1.0), 0.16), smoothstep(0.05, 0.24, chroma_span));
+    if (pal_id != 0) {
+        return mix(fx_palette_map(auto_hue, pal_id, tint), vec3<f32>(1.0), 0.12);
+    }
+    if (has_explicit) {
+        return explicit_c;
+    }
+    return auto_hue;
 }
 
 fn fx_bayer8(idx: u32) -> u32 {
@@ -987,16 +1090,6 @@ fn fx_palette_map(c: vec3<f32>, pal_id: i32, tint: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-fn fx_cmyk_dot(px: vec2<f32>, cell: f32, angle: f32, val: f32) -> f32 {
-    let ca = cos(angle);
-    let sa = sin(angle);
-    let q = vec2<f32>(px.x * ca - px.y * sa, px.x * sa + px.y * ca) / max(cell, 1.0);
-    let l = (q - floor(q)) - vec2<f32>(0.5, 0.5);
-    let rad = 0.56 * sqrt(clamp(val, 0.0, 1.0));
-    let aa = max(0.75 / max(cell, 1.0), 0.005);
-    return 1.0 - smoothstep(rad - aa, rad + aa, length(l));
-}
-
 fn fx_gaussian_13(uv: vec2<f32>, res: vec2<f32>, radius_px: f32) -> vec3<f32> {
     let step_uv = vec2<f32>(radius_px, radius_px) / res;
     var acc = fx_sample(uv) * 0.18;
@@ -1122,8 +1215,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         let fg = mix(tint * (0.45 + 0.85 * lum), src * 1.25, mixv);
         let bg = mix(vec3<f32>(0.02, 0.02, 0.02), src * 0.14, mixv);
         col = select(bg, fg, bit != 0u);
-    } else if (mode == 2) {
-        // 45-degree rotated Halftone dots
+    } else if (mode == 2 || mode == 6) {
+        // 45-degree rotated Halftone dots (legacy code 6 tombstoned to Halftone)
         let cell = max(3.0, res.x * scale / density * 0.75);
         let q = cuv * res / cell;
         let s45 = 0.70710678;
@@ -1184,26 +1277,6 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         let dot_m = (1.0 - smoothstep(0.26, 0.42, length(sf))) * dot_on;
         let fg = mix(tint * (0.55 + 0.75 * lum), src * 1.35, mixv);
         col = mix(vec3<f32>(0.03, 0.035, 0.04), fg, dot_m);
-    } else if (mode == 6) {
-        // 4-angle CMYK Halftone
-        let cell = max(3.5, res.x * scale / density * 0.72);
-        let px = cuv * res;
-        let src = fx_sample_rgb(suv, chroma);
-        let k_val = 1.0 - max(src.r, max(src.g, src.b));
-        let inv_k = 1.0 / max(1.0 - k_val, 0.001);
-        let c_val = clamp((1.0 - src.r - k_val) * inv_k, 0.0, 1.0);
-        let m_val = clamp((1.0 - src.g - k_val) * inv_k, 0.0, 1.0);
-        let y_val = clamp((1.0 - src.b - k_val) * inv_k, 0.0, 1.0);
-        let dc = fx_cmyk_dot(px, cell, 0.26179939, c_val);
-        let dm = fx_cmyk_dot(px, cell, 1.30899694, m_val);
-        let dy = fx_cmyk_dot(px, cell, 0.0, y_val);
-        let dk = fx_cmyk_dot(px, cell, 0.78539816, k_val);
-        var print_c = vec3<f32>(0.95, 0.94, 0.90);
-        print_c = print_c * (vec3<f32>(1.0) - vec3<f32>(0.88, 0.14, 0.04) * dc);
-        print_c = print_c * (vec3<f32>(1.0) - vec3<f32>(0.06, 0.86, 0.16) * dm);
-        print_c = print_c * (vec3<f32>(1.0) - vec3<f32>(0.02, 0.08, 0.92) * dy);
-        print_c = print_c * (vec3<f32>(1.0) - vec3<f32>(0.92, 0.92, 0.92) * dk);
-        col = mix(mix(print_c, tint * fx_luma(print_c), 0.25), print_c, mixv);
     } else if (mode == 7) {
         // 64x64 Blue-Noise Dither
         let px_scale = max(1.0, floor(scale * 2.0));
@@ -1234,37 +1307,80 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
             col = fx_palette_map(src, pal_id, tint);
         }
     } else if (mode == 9) {
-        // Matrix Rain: falling katakana/ASCII columns with luma mask & phosphor trail
-        let cell = max(6.0, res.x * scale / max(density * 0.85, 24.0));
-        let g = cuv * res / cell;
-        let cid = floor(g);
-        let l = g - cid;
-        let center = (cid + vec2<f32>(0.5, 0.5)) * cell / res;
-        let src = fx_sample_rgb(center, chroma);
-        let lum = clamp(fx_luma(src), 0.0, 1.0);
-        let col_seed = fx_hash21(vec2<f32>(cid.x, 19.73));
-        let col_spd = (2.8 + col_seed * 6.5) * speed;
-        let drop_len = 10.0 + floor(fx_hash21(vec2<f32>(cid.x, 7.13)) * 14.0);
-        let head_y = fract((wt * col_spd * 0.065) + col_seed * 7.3) * (res.y / cell + drop_len);
-        let dist_behind = head_y - cid.y;
-        let in_trail = step(0.0, dist_behind) * step(dist_behind, drop_len);
-        let trail = clamp(1.0 - dist_behind / drop_len, 0.0, 1.0) * in_trail;
-        let head = exp(-max(dist_behind, 0.0) * 1.45) * in_trail;
-        let glyph_tick = floor(wt * 6.0 * speed + cid.y * 0.37 + col_seed * 29.0);
-        let gi = u32(floor(fx_hash21(vec2<f32>(cid.x + glyph_tick * 0.13, cid.y * 1.7)) * 8.0)) % 8u;
-        let gx = i32(floor(l.x * 7.0));
-        let gy = i32(floor(l.y * 8.0));
-        var bit = 0u;
-        if (gx >= 1 && gx <= 5 && gy >= 0 && gy <= 6) {
-            let row = fx_matrix_row(gi * 7u + u32(gy));
-            bit = (row >> u32(5 - gx)) & 1u;
+        // Cinematic Palette-Adaptive Matrix Rain (ADR-0011):
+        // Keeps 68-82% of crisp full-res wallpaper clarity, adapts glyph hue to local scene
+        // color by default (ORIG), allows classic green only via explicit Palette override,
+        // and renders 2-layer parallax anti-aliased SDF glyphs with edge/luma awareness.
+        let orig = fx_sample_rgb(suv, chroma);
+        let orig_lum = clamp(fx_luma(orig), 0.0, 1.0);
+
+        // Local 4-tap structural edge strength so rain gently frames details & silhouettes
+        let epx = vec2<f32>(1.5, 1.5) / res;
+        let ex = abs(fx_luma(fx_sample(cuv + vec2<f32>(epx.x, 0.0))) - fx_luma(fx_sample(cuv - vec2<f32>(epx.x, 0.0))));
+        let ey = abs(fx_luma(fx_sample(cuv + vec2<f32>(0.0, epx.y))) - fx_luma(fx_sample(cuv - vec2<f32>(0.0, epx.y))));
+        let edge_mag = clamp((ex + ey) * 2.8, 0.0, 1.0);
+
+        // Preserve 70-82% of full-res wallpaper with subtle cinematic depth framing
+        let has_explicit = has_v2 && dot(fx.c11.xyz, fx.c11.xyz) > 0.001;
+        let bg_keep = mix(0.76, 0.70, clamp(scale * 0.45, 0.0, 1.0));
+        var base_col = orig * mix(bg_keep, bg_keep + 0.08, orig_lum);
+        if (pal_id == 2) {
+            base_col = mix(base_col, base_col * vec3<f32>(0.78, 1.04, 0.84), 0.35);
         }
-        let m_col = select(vec3<f32>(0.10, 0.96, 0.42), fx.c11.xyz, has_v2 && dot(fx.c11.xyz, fx.c11.xyz) > 0.01);
-        let glyph_m = select(0.0, 1.0, bit != 0u);
-        let mask = 0.25 + 0.95 * lum;
-        let phosphor = m_col * (trail * mask * 1.15) + vec3<f32>(0.85, 1.0, 0.92) * (head * 1.25);
-        let bg = src * 0.18 + m_col * (trail * 0.08);
-        col = clamp(bg + phosphor * glyph_m, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let base_cell = clamp(res.y * (0.017 + 0.011 * scale) * (64.0 / max(density, 20.0)), 11.0, 44.0);
+        var rain_light = vec3<f32>(0.0);
+        var rain_ink = 0.0;
+        var rain_ink_col = vec3<f32>(0.0);
+
+        // Layer 0: distant fine parallax stream; Layer 1: foreground crisp hero stream
+        for (var layer = 0; layer < 2; layer = layer + 1) {
+            let fl = f32(layer);
+            let cell = base_cell * select(0.72, 1.08, layer == 1);
+            let g = cuv * res / vec2<f32>(cell * 0.82, cell);
+            let cid = floor(g);
+            let l = g - cid;
+            let cell_uv = clamp((cid + vec2<f32>(0.5, 0.5)) * vec2<f32>(cell * 0.82, cell) / res, vec2<f32>(0.0), vec2<f32>(1.0));
+            let local_src = mix(fx_sample(cell_uv), orig, 0.45);
+            let local_lum = clamp(fx_luma(local_src), 0.0, 1.0);
+
+            let col_seed = fx_hash21(vec2<f32>(cid.x + fl * 53.7, 19.73 + fl * 31.1));
+            let active_prob = select(0.64, 0.54, layer == 1);
+            let col_active = step(1.0 - active_prob, fx_hash21(vec2<f32>(cid.x + fl * 17.3, 41.9)));
+
+            let col_spd = (1.9 + col_seed * 4.2) * speed * select(0.58, 1.0, layer == 1);
+            let drop_len = select(9.0, 12.0, layer == 1) + floor(fx_hash21(vec2<f32>(cid.x, 7.13 + fl * 19.0)) * 13.0);
+            let rows_vis = res.y / cell + drop_len * 1.45;
+            let head_y = fract(wt * col_spd * 0.052 + col_seed * 11.7) * rows_vis - drop_len * 0.2;
+            let dist_behind = head_y - cid.y;
+            let in_trail = step(0.0, dist_behind) * step(dist_behind, drop_len) * col_active;
+
+            let t_lin = clamp(1.0 - dist_behind / drop_len, 0.0, 1.0);
+            let trail = t_lin * sqrt(t_lin) * in_trail;
+            let head = exp(-max(dist_behind, 0.0) * 2.15) * in_trail;
+
+            let glyph_tick = floor(wt * (3.8 + fl * 2.4) * speed + cid.y * 0.41 + col_seed * 29.0);
+            let glyph_id = u32(floor(fx_hash21(vec2<f32>(cid.x + glyph_tick * 0.17, cid.y * 1.93 + fl * 11.0)) * 12.0));
+            let g_aa = fx_matrix_glyph_aa(l, glyph_id, cell);
+
+            let m_hue = fx_matrix_adaptive_color(local_src, pal_id, tint, fx.c11.xyz, has_explicit);
+            let layer_w = select(0.42, 0.88, layer == 1);
+            let scene_mod = 0.58 + 0.34 * local_lum + 0.36 * edge_mag;
+            let head_spec = mix(m_hue, vec3<f32>(1.0, 0.99, 0.96), 0.72) * (head * 1.15);
+            let stroke_col = m_hue * (trail * scene_mod * 0.95) + head_spec;
+
+            rain_light = rain_light + stroke_col * (g_aa * layer_w) + m_hue * (trail * 0.045 * layer_w);
+            // On very bright scenes, add subtle architectural darkened tint so glyphs stay crisp
+            let bright_w = smoothstep(0.62, 0.92, orig_lum) * g_aa * trail * layer_w;
+            rain_ink = clamp(rain_ink + bright_w * 0.48, 0.0, 0.65);
+            rain_ink_col = mix(rain_ink_col, m_hue * 0.42, clamp(bright_w, 0.0, 1.0));
+        }
+
+        // Screen-like highlight rolloff prevents clipping while preserving crisp wallpaper detail
+        let lit = vec3<f32>(1.0) - (vec3<f32>(1.0) - clamp(base_col, vec3<f32>(0.0), vec3<f32>(1.0)))
+            * (vec3<f32>(1.0) - clamp(rain_light * 0.82, vec3<f32>(0.0), vec3<f32>(0.92)));
+        col = mix(lit, rain_ink_col, rain_ink * 0.62);
+        col = clamp(col + rain_light * 0.18, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mode == 10) {
         // Duotone architectural luma ramp
         let lum = smoothstep(0.05, 0.95, fx_luma(col));
@@ -1386,7 +1502,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         col = clamp(vec3<f32>(r, g, b) * scan + vec3<f32>(static_band), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    if (mode != 3 && mode != 4 && mode != 7 && mode != 8 && pal_id != 0) {
+    if (mode != 3 && mode != 4 && mode != 7 && mode != 8 && mode != 9 && pal_id != 0) {
         col = fx_palette_map(col, pal_id, tint);
     }
 
@@ -1601,13 +1717,19 @@ mod tests {
 
     #[test]
     fn fx_modes_and_palettes_roundtrip_all_variants() {
-        assert_eq!(FxMode::ALL.len(), 25);
+        assert_eq!(FxMode::ALL.len(), 24);
         assert_eq!(FxPalette::ALL.len(), 7);
-        for (i, m) in FxMode::ALL.iter().enumerate() {
-            assert_eq!(m.code(), i as i32);
-            assert_eq!(FxMode::from_code(i as i32), *m);
-            assert_eq!(FxMode::from_label(m.as_str()), *m);
+        for m in FxMode::ALL {
+            assert_eq!(FxMode::from_code(m.code()), m);
+            assert_eq!(FxMode::from_label(m.as_str()), m);
         }
+        // Tombstoned CMYK routes cleanly to Halftone across code, label, and JSON.
+        assert_eq!(FxMode::from_code(6), FxMode::Halftone);
+        assert_eq!(FxMode::from_label("cmyk"), FxMode::Halftone);
+        assert_eq!(FxMode::from_label("halftone_cmyk"), FxMode::Halftone);
+        let cmyk_json = fx_config_from_json("{\"mode\":\"halftone_cmyk\"}").unwrap();
+        assert_eq!(cmyk_json.mode, FxMode::Halftone);
+        assert_eq!(FxConfigV2::default().matrix_color, [0.0, 0.0, 0.0]);
         for (i, p) in FxPalette::ALL.iter().enumerate() {
             assert_eq!(p.code(), i as i32);
             assert_eq!(FxPalette::from_label(p.as_str()), *p);
