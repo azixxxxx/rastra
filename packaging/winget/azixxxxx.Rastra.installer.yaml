@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: azixxxxx.Rastra
-PackageVersion: 2.2.1
+PackageVersion: 2.3.0
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.22621.0
@@ -12,9 +12,9 @@ NestedInstallerFiles:
     PortableCommandAlias: rastra
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/azixxxxx/rastra/releases/download/v2.2.1/rastra-2.2.1-windows-x64.zip
+    InstallerUrl: https://github.com/azixxxxx/rastra/releases/download/v2.3.0/rastra-2.3.0-windows-x64.zip
     # Placeholder SHA-256: inject the real ZIP digest at release time via:
-    #   python3 scripts/update-manifests.py --version 2.2.1 --checksums dist/release/SHA256SUMS.txt
+    #   python3 scripts/update-manifests.py --version 2.3.0 --checksums dist/release/SHA256SUMS.txt
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

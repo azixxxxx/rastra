@@ -1167,6 +1167,7 @@ fn validate_arguments(args: &[String]) -> Result<(), String> {
                     | "--policy"
                     | "--verify"
                     | "--wallhaven"
+                    | "--all"
                     | "--muted"
                     | "--unmuted"
                     | "--no-pause-fullscreen"
