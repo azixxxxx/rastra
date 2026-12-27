@@ -248,13 +248,13 @@ pub(crate) fn build_studio_fx_v2(
     v2
 }
 
-/// Cache file path for a GPU-rendered built-in shader thumbnail (`384x216`).
+/// Cache file path for a GPU-rendered built-in shader thumbnail (`640x360`, v2.1.0 sharpened).
 pub(crate) fn shader_thumb_path(cache_root: &Path, shader_id: &str) -> PathBuf {
     let safe: String = shader_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
-    cache_root.join("shader_thumbs_v2").join(format!("{safe}.png"))
+    cache_root.join("shader_thumbs_v3").join(format!("{safe}.png"))
 }
 
 #[derive(Clone, PartialEq, Eq)]

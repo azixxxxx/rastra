@@ -14,8 +14,8 @@ use bp_catalog::connectors::wallhaven;
 use bp_catalog::index::index_v2::{
     CatalogTier, DetailsEntry, MAX_DETAILS_LZ4_BYTES, MAX_INDEX_LZ4_BYTES_CAP,
     MAX_V2_MANIFEST_BYTES, ShardRef, V2Details, V2Endpoints, V2Index, V2Loaded, V2Manifest,
-    base_url_of, decode_details, decode_index, install_v2, load_installed_v2, load_v2_or_v1,
-    shard_bucket_key,
+    base_url_of, builtin_v2_index_bytes, builtin_v2_manifest_bytes, builtin_v2_shard_bytes,
+    decode_details, decode_index, install_v2, load_installed_v2, load_v2_or_v1, shard_bucket_key,
 };
 use bp_catalog::{
     CatalogError, FetchRequest, FetchResponse, HttpFetcher, Index, builtin_index,
@@ -398,15 +398,30 @@ fn shard_lru_insert(key: String, details: Arc<V2Details>) {
 }
 
 struct LocalV2Candidate {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
     manifest_bytes: Vec<u8>,
     index_bytes: Vec<u8>,
     manifest: V2Manifest,
     index: V2Index,
 }
 
+fn load_builtin_v2_candidate() -> Option<LocalV2Candidate> {
+    let m_bytes = builtin_v2_manifest_bytes().to_vec();
+    let i_bytes = builtin_v2_index_bytes().to_vec();
+    let manifest = V2Manifest::parse(&m_bytes).ok()?;
+    manifest.verify(None).ok()?;
+    let index = decode_index(&manifest, &i_bytes).ok()?;
+    Some(LocalV2Candidate {
+        dir: None,
+        manifest_bytes: m_bytes,
+        index_bytes: i_bytes,
+        manifest,
+        index,
+    })
+}
+
 fn find_best_local_v2(env: &AppEnv) -> Option<LocalV2Candidate> {
-    let mut best: Option<LocalV2Candidate> = None;
+    let mut best: Option<LocalV2Candidate> = load_builtin_v2_candidate();
     for dir in catalog_v2_search_dirs(env) {
         let m_path = dir.join("manifest.json");
         let i_path = dir.join("index.lz4");
@@ -446,12 +461,15 @@ fn find_best_local_v2(env: &AppEnv) -> Option<LocalV2Candidate> {
             }
         };
         let replace = match &best {
-            Some(cur) => manifest.revision > cur.manifest.revision,
+            Some(cur) => {
+                manifest.revision > cur.manifest.revision
+                    || (manifest.revision == cur.manifest.revision && cur.dir.is_none())
+            }
             None => true,
         };
         if replace {
             best = Some(LocalV2Candidate {
-                dir,
+                dir: Some(dir),
                 manifest_bytes: m_bytes,
                 index_bytes: i_bytes,
                 manifest,
@@ -494,7 +512,7 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
                         manifest: cand.manifest,
                         index: cand.index,
                     }),
-                    local_v2_dir: Some(cand.dir),
+                    local_v2_dir: cand.dir,
                     bucket_root,
                 };
             }
@@ -520,10 +538,12 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
                 now,
             )
         {
-            eprintln!(
-                "rastra: skipped invalid local catalog/v2 at {}: {e}",
-                cand.dir.display()
-            );
+            let loc = cand
+                .dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "<builtin-v2>".to_string());
+            eprintln!("rastra: skipped invalid local catalog/v2 at {loc}: {e}");
         }
     }
 
@@ -536,7 +556,7 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
             if v2.manifest.revision == cand.manifest.revision
                 && v2.manifest.canonical_digest() == cand.manifest.canonical_digest() =>
         {
-            Some(cand.dir.clone())
+            cand.dir.clone()
         }
         _ => None,
     };
@@ -710,6 +730,28 @@ pub fn resolve_v2_detail_with_timeout(
                 }
             }
         }
+    }
+
+    // 2b. Check embedded verified `catalog/v2/details-XX.lz4` shard (release offline path).
+    // `decode_details` enforces the active manifest's exact SHA-256, so mismatched revisions
+    // cleanly skip to the network path.
+    if let Some(bytes) = builtin_v2_shard_bytes(shard_id)
+        && let Ok(decoded) = decode_details(shard, bytes)
+    {
+        if let Some(b) = &bucket {
+            let mut guard = lock_bucket(b);
+            if let Err(e) = guard.put(&key, bytes, now) {
+                eprintln!(
+                    "rastra: failed to cache builtin details shard {}: {e}",
+                    shard.file
+                );
+            }
+        }
+        let arc = Arc::new(decoded);
+        let out = pick(&arc);
+        shard_lru_insert(lru_key, Arc::clone(&arc));
+        shard_cache.insert(shard_id, arc);
+        return out;
     }
 
     // 3. Lazy network fetch via native `HostHttpFetcher` with bounded timeout (no bucket lock held).
@@ -963,6 +1005,68 @@ mod tests {
         assert_eq!(host.calls.load(Ordering::SeqCst), 1);
         assert_eq!(host.timeout_seen.load(Ordering::SeqCst), 5_000);
         assert_eq!(entry.thumb_url, "https://images-assets.nasa.gov/image/test/test~thumb.jpg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_catalog_auto_upgrades_stale_rev1_bucket_to_builtin_v2_rev2() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_v2_rev1_upgrade_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let env = AppEnv {
+            os_tag: 1,
+            home: root.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let bucket_root = PathBuf::from(env.catalog_cache_dir()).join("v2_meta");
+        fs::create_dir_all(&bucket_root).unwrap();
+
+        // Pre-seed bucket with a valid revision=1 manifest + index (simulating v2.0.0 cache).
+        let mut stale_manifest = V2Manifest::parse(builtin_v2_manifest_bytes()).unwrap();
+        stale_manifest.revision = 1;
+        stale_manifest.signature = Some(bp_catalog::index::Signature {
+            alg: "sha256-digest".into(),
+            key_id: "catalog-v2".into(),
+            value_hex: stale_manifest.canonical_digest(),
+        });
+        {
+            let bucket = shared_manifest_bucket(&bucket_root).unwrap();
+            let mut guard = lock_bucket(&bucket);
+            install_v2(
+                &mut guard,
+                stale_manifest.to_json().as_bytes(),
+                builtin_v2_index_bytes(),
+                unix_now(),
+            )
+            .unwrap();
+        }
+
+        let loaded = load_catalog(&env);
+        match &loaded.tier {
+            CatalogTier::V2(v2) => {
+                assert!(v2.manifest.revision >= 2, "must upgrade from stale rev1");
+                assert_eq!(v2.index.len(), 69, "must load the 69 hand-vetted v2 entries");
+                let mut sc = HashMap::new();
+                let d0 = resolve_v2_detail_with_timeout(
+                    &loaded.bucket_root,
+                    None,
+                    &v2.manifest,
+                    0,
+                    0,
+                    &mut sc,
+                    None,
+                    1_000,
+                )
+                .expect("embedded v2 details shard must resolve offline without local_v2_dir");
+                assert!(d0.master_url.starts_with("https://"));
+            }
+            CatalogTier::V1(_) => panic!("expected upgraded V2 catalog"),
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

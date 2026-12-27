@@ -280,18 +280,18 @@ pub fn sample_bottom_left_luma(rgba: &[u8], w: u32, h: u32) -> f32 {
 /// Pick crisp adaptive ink color for the unboxed bottom-left Swiss Index given quadrant luma.
 pub fn adaptive_index_ink(quad_luma: f32) -> (BpUiColor, BpUiColor, BpUiColor) {
     if quad_luma > 0.54 {
-        // Light bottom-left quadrant: dark ink + subtle warm light scrim.
+        // Light bottom-left quadrant: dark ink + calm warm light scrim.
         (
-            BpUiColor::srgb(22, 24, 26, 0.96),
-            BpUiColor::srgb(68, 74, 82, 0.88),
-            BpUiColor::srgb(242, 238, 232, 0.44),
+            BpUiColor::srgb(20, 22, 26, 0.98),
+            BpUiColor::srgb(58, 64, 72, 0.92),
+            BpUiColor::srgb(242, 238, 232, 0.68),
         )
     } else {
-        // Dark bottom-left quadrant: light ink + subtle dark scrim.
+        // Dark bottom-left quadrant: light ink + dense dark scrim (keeps ASCII/shader text crisp).
         (
-            BpUiColor::srgb(242, 244, 247, 0.98),
-            BpUiColor::srgb(190, 198, 210, 0.86),
-            BpUiColor::srgb(14, 17, 22, 0.60),
+            BpUiColor::srgb(244, 246, 249, 0.99),
+            BpUiColor::srgb(204, 212, 224, 0.90),
+            BpUiColor::srgb(12, 15, 20, 0.80),
         )
     }
 }

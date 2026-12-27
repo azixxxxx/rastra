@@ -1475,55 +1475,75 @@ fn fx_living_twinkle_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, am
     let clum = fx_luma(c);
     var star_acc = vec3<f32>(0.0);
 
-    // Gather crisp 4-point diffraction arms from nearby bright high-contrast light peaks
+    // Gather crisp 4-point diffraction arms strictly from nearby local bright peaks (never flat sky/fog)
     for (var s = 1; s <= 5; s = s + 1) {
         let fs = f32(s);
-        let arm_w = exp(-fs * 0.52);
-        let off_x = vec2<f32>(fs * 2.2 * px.x, 0.0);
-        let off_y = vec2<f32>(0.0, fs * 2.2 * px.y);
+        let arm_w = exp(-fs * 0.56);
+        let off_x = vec2<f32>(fs * 2.0 * px.x, 0.0);
+        let off_y = vec2<f32>(0.0, fs * 2.0 * px.y);
 
         let sxp = fx_sample(uv + off_x);
         let sxn = fx_sample(uv - off_x);
         let syp = fx_sample(uv + off_y);
         let syn = fx_sample(uv - off_y);
 
-        let cell_p = floor((uv + off_x) * res * 0.16);
-        let cell_n = floor((uv - off_x) * res * 0.16);
-        let cell_u = floor((uv + off_y) * res * 0.16);
-        let cell_d = floor((uv - off_y) * res * 0.16);
+        let cell_p = floor((uv + off_x) * res * 0.14);
+        let cell_n = floor((uv - off_x) * res * 0.14);
+        let cell_u = floor((uv + off_y) * res * 0.14);
+        let cell_d = floor((uv - off_y) * res * 0.14);
 
-        let sp = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_p) * 3.4) * speed + fx_hash21(cell_p + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let sn = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_n) * 3.4) * speed + fx_hash21(cell_n + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let su = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_u) * 3.4) * speed + fx_hash21(cell_u + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let sd = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_d) * 3.4) * speed + fx_hash21(cell_d + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let tp = 0.35 + 0.65 * (sp * sp);
-        let tn = 0.35 + 0.65 * (sn * sn);
-        let tu = 0.35 + 0.65 * (su * su);
-        let td = 0.35 + 0.65 * (sd * sd);
+        let sp = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_p) * 3.0) * speed + fx_hash21(cell_p + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let sn = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_n) * 3.0) * speed + fx_hash21(cell_n + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let su = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_u) * 3.0) * speed + fx_hash21(cell_u + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let sd = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_d) * 3.0) * speed + fx_hash21(cell_d + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let tp = 0.25 + 0.75 * (sp * sp);
+        let tn = 0.25 + 0.75 * (sn * sn);
+        let tu = 0.25 + 0.75 * (su * su);
+        let td = 0.25 + 0.75 * (sd * sd);
 
-        let hp = smoothstep(0.68, 0.96, fx_luma(sxp)) * smoothstep(0.05, 0.24, fx_luma(sxp) - clum + 0.08);
-        let hn = smoothstep(0.68, 0.96, fx_luma(sxn)) * smoothstep(0.05, 0.24, fx_luma(sxn) - clum + 0.08);
-        let hu = smoothstep(0.68, 0.96, fx_luma(syp)) * smoothstep(0.05, 0.24, fx_luma(syp) - clum + 0.08);
-        let hd = smoothstep(0.68, 0.96, fx_luma(syn)) * smoothstep(0.05, 0.24, fx_luma(syn) - clum + 0.08);
+        let hp = smoothstep(0.72, 0.96, fx_luma(sxp)) * smoothstep(0.08, 0.28, fx_luma(sxp) - clum);
+        let hn = smoothstep(0.72, 0.96, fx_luma(sxn)) * smoothstep(0.08, 0.28, fx_luma(sxn) - clum);
+        let hu = smoothstep(0.72, 0.96, fx_luma(syp)) * smoothstep(0.08, 0.28, fx_luma(syp) - clum);
+        let hd = smoothstep(0.72, 0.96, fx_luma(syn)) * smoothstep(0.08, 0.28, fx_luma(syn) - clum);
 
-        star_acc = star_acc + (sxp * (hp * tp) + sxn * (hn * tn) + syp * (hu * tu) + syn * (hd * td)) * (arm_w * 0.26);
+        star_acc = star_acc + (sxp * (hp * tp) + sxn * (hn * tn) + syp * (hu * tu) + syn * (hd * td)) * (arm_w * 0.28);
     }
 
-    // Center point-light pulse on high-contrast specular/star/streetlight cores
+    // Center point-light pulse strictly on isolated specular/star/streetlight cores (zero flat-sky noise)
     let avg_nb = (
-        fx_luma(fx_sample(uv + vec2<f32>(px.x * 3.0, 0.0)))
-        + fx_luma(fx_sample(uv - vec2<f32>(px.x * 3.0, 0.0)))
-        + fx_luma(fx_sample(uv + vec2<f32>(0.0, px.y * 3.0)))
-        + fx_luma(fx_sample(uv - vec2<f32>(0.0, px.y * 3.0)))
+        fx_luma(fx_sample(uv + vec2<f32>(px.x * 3.5, 0.0)))
+        + fx_luma(fx_sample(uv - vec2<f32>(px.x * 3.5, 0.0)))
+        + fx_luma(fx_sample(uv + vec2<f32>(0.0, px.y * 3.5)))
+        + fx_luma(fx_sample(uv - vec2<f32>(0.0, px.y * 3.5)))
     ) * 0.25;
-    let peak_contrast = smoothstep(0.05, 0.22, clum - avg_nb);
-    let peak_bright = smoothstep(0.58, 0.92, clum);
-    let cid = floor(uv * res * 0.16);
+    let peak_contrast = smoothstep(0.08, 0.26, clum - avg_nb);
+    let peak_bright = smoothstep(0.62, 0.94, clum);
+    let cid = floor(uv * res * 0.14);
     let ph_c = fx_hash21(cid + vec2<f32>(3.3, 19.7));
-    let scin = 0.5 + 0.5 * sin(wt * (2.8 + ph_c * 3.6) * speed + ph_c * 6.2831853);
-    let core_boost = c * (peak_bright * (0.35 + 0.65 * peak_contrast) * (scin * scin) * 0.85);
+    let scin = 0.5 + 0.5 * sin(wt * (2.6 + ph_c * 3.2) * speed + ph_c * 6.2831853);
+    let core_boost = c * (peak_bright * peak_contrast * (scin * scin) * 0.95);
 
-    return clamp((star_acc + core_boost) * amp, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Sparse delicate 4-point star/bokeh glints (strongest in dark sky, subtle rare sparkles elsewhere; zero flat-fog grain)
+    let dark_sky = (1.0 - smoothstep(0.12, 0.38, clum)) * (1.0 - smoothstep(0.45, 0.72, uv.y));
+    let glint_weight = 0.36 + 0.58 * dark_sky;
+    let asp = vec2<f32>(res.x / max(res.y, 1.0), 1.0);
+    let sg = uv * asp * 14.0;
+    let scell = floor(sg);
+    let sf = (sg - scell) - vec2<f32>(0.5);
+    let h1 = fx_hash21(scell + vec2<f32>(17.3, 41.9));
+    let h2 = fx_hash21(scell + vec2<f32>(73.1, 11.7));
+    let star_off = vec2<f32>(h1 - 0.5, h2 - 0.5) * 0.54;
+    let dstar = sf - star_off;
+    let star_present = smoothstep(0.80, 0.96, fx_hash21(scell + vec2<f32>(5.7, 89.3)));
+    let star_pulse = 0.5 + 0.5 * sin(wt * (1.8 + h1 * 2.8) * speed + h2 * 6.2831853);
+    let star_core = exp(-dot(dstar, dstar) * 260.0);
+    let star_cross = (exp(-abs(dstar.x) * 38.0) * exp(-abs(dstar.y) * 7.5)
+        + exp(-abs(dstar.y) * 38.0) * exp(-abs(dstar.x) * 7.5)) * 0.56;
+    let glint_col = mix(vec3<f32>(1.0, 0.98, 0.94), vec3<f32>(0.90, 0.96, 1.0), dark_sky);
+    let night_glint = glint_col
+        * ((star_core + star_cross) * star_present * (star_pulse * star_pulse) * glint_weight);
+
+    return clamp((star_acc + core_boost + night_glint) * amp, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {

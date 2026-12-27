@@ -1546,7 +1546,8 @@ impl GuiState {
         let trimmed = self.query.trim();
         let parsed = (!trimmed.is_empty()).then(|| bp_catalog::search::Query::parse(trimmed));
         let mut tag_refs: Vec<&str> = Vec::new();
-        self.items
+        let raw: Vec<usize> = self
+            .items
             .iter()
             .enumerate()
             .filter(|(_, it)| {
@@ -1616,7 +1617,51 @@ impl GuiState {
                 }
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        // On the default `ALL` gallery with no search query, interleave Wallhaven, Curated/Local
+        // photography, and Built-in Shaders so the opening fold showcases rich photography + live
+        // GPU shaders immediately instead of burying images behind 95 consecutive shader tiles.
+        if self.filter == FilterTab::All && parsed.is_none() && raw.len() > 4 {
+            let mut local_or_curated = Vec::new();
+            let mut wallhaven = Vec::new();
+            let mut shaders = Vec::new();
+            for idx in &raw {
+                match self.items[*idx].source {
+                    ItemSource::Wallhaven => wallhaven.push(*idx),
+                    ItemSource::Curated | ItemSource::Local => local_or_curated.push(*idx),
+                    ItemSource::BuiltinShader => shaders.push(*idx),
+                }
+            }
+            if !shaders.is_empty() && (!local_or_curated.is_empty() || !wallhaven.is_empty()) {
+                let mut mixed = Vec::with_capacity(raw.len());
+                let (mut ci, mut wi, mut si) = (0usize, 0usize, 0usize);
+                while ci < local_or_curated.len() || wi < wallhaven.len() || si < shaders.len() {
+                    if wi < wallhaven.len() {
+                        mixed.push(wallhaven[wi]);
+                        wi += 1;
+                    }
+                    if ci < local_or_curated.len() {
+                        mixed.push(local_or_curated[ci]);
+                        ci += 1;
+                    }
+                    if si < shaders.len() {
+                        mixed.push(shaders[si]);
+                        si += 1;
+                    }
+                    if wi < wallhaven.len() {
+                        mixed.push(wallhaven[wi]);
+                        wi += 1;
+                    }
+                    if ci < local_or_curated.len() {
+                        mixed.push(local_or_curated[ci]);
+                        ci += 1;
+                    }
+                }
+                return mixed;
+            }
+        }
+        raw
     }
 }
 

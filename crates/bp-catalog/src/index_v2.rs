@@ -65,6 +65,28 @@ pub const MANIFEST_BUCKET_KEY: &str = "v2/manifest.json";
 /// Bucket key holding the last-known-good v2 manifest backup.
 pub const PREV_MANIFEST_BUCKET_KEY: &str = "v2/manifest.prev.json";
 
+/// Embedded verified `catalog/v2/manifest.json` so release binaries always carry the latest
+/// hand-vetted curated catalog revision and auto-upgrade stale cached revisions offline.
+pub fn builtin_v2_manifest_bytes() -> &'static [u8] {
+    include_bytes!("../../../catalog/v2/manifest.json")
+}
+
+/// Embedded verified `catalog/v2/index.lz4` matching [`builtin_v2_manifest_bytes`].
+pub fn builtin_v2_index_bytes() -> &'static [u8] {
+    include_bytes!("../../../catalog/v2/index.lz4")
+}
+
+/// Embedded verified `catalog/v2/details-XX.lz4` shard matching [`builtin_v2_manifest_bytes`].
+pub fn builtin_v2_shard_bytes(shard_id: u16) -> Option<&'static [u8]> {
+    match shard_id {
+        0 => Some(include_bytes!("../../../catalog/v2/details-00.lz4")),
+        1 => Some(include_bytes!("../../../catalog/v2/details-01.lz4")),
+        2 => Some(include_bytes!("../../../catalog/v2/details-02.lz4")),
+        3 => Some(include_bytes!("../../../catalog/v2/details-03.lz4")),
+        _ => None,
+    }
+}
+
 /// Aspect-ratio bucket verified from real master dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aspect {
@@ -1357,5 +1379,23 @@ mod tests {
             Err(CatalogError::Url(_))
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_v2_pack_verifies_and_decodes_all_shards() {
+        let manifest = V2Manifest::parse(builtin_v2_manifest_bytes()).expect("builtin v2 manifest");
+        manifest.verify(None).expect("builtin v2 manifest digest");
+        assert!(manifest.revision >= 2);
+        let index = decode_index(&manifest, builtin_v2_index_bytes()).expect("builtin v2 index");
+        assert_eq!(index.len(), manifest.entry_count as usize);
+        let mut total_details = 0usize;
+        for shard in &manifest.details_shards {
+            let bytes = builtin_v2_shard_bytes(shard.shard)
+                .unwrap_or_else(|| panic!("missing builtin v2 shard {}", shard.shard));
+            let decoded = decode_details(shard, bytes).expect("builtin v2 shard decode");
+            assert_eq!(decoded.entries.len(), shard.entry_count as usize);
+            total_details += decoded.entries.len();
+        }
+        assert_eq!(total_details, manifest.entry_count as usize);
     }
 }
