@@ -16,6 +16,9 @@ pub const MAX_QUERY_CHARS: usize = 256;
 pub const MAX_IMPORT_PATH_BYTES: usize = 4096;
 /// Maximum length of personal Wallhaven API key input (`ADR-0011`).
 pub const MAX_WH_API_KEY_CHARS: usize = 64;
+/// Visible Swiss Index rows and row pitch in Effects Studio (`views.rs`).
+pub const STUDIO_INDEX_VISIBLE_ROWS: usize = 5;
+pub const STUDIO_INDEX_ROW_H: f32 = 30.0;
 
 /// Default toast TTL durations (`ADR-0011`).
 pub const STATUS_TTL_INFO_SEC: f32 = 3.5;
@@ -708,7 +711,7 @@ pub enum ActiveDrag {
     SplitWipe,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GuiState {
     pub view: GuiView,
     pub theme_id: ThemeId,
@@ -740,7 +743,10 @@ pub struct GuiState {
     pub wallhaven_topic: WallhavenTopic,
     pub wallhaven_purity: WallhavenPurity,
     pub color_filter: Option<u32>,
+    /// Committed active Wallhaven API key (only updated on explicit commit, never per keystroke).
     pub wh_api_key_input: String,
+    /// Uncommitted edit buffer for the Wallhaven API key input.
+    pub wh_api_key_draft: String,
     pub wh_api_key_editing: bool,
     pub wallhaven_page: u32,
     pub wallhaven_last_page: u32,
@@ -789,6 +795,8 @@ pub struct GuiState {
     pub fit_mode: FitMode,
     pub render_scale: f32,
     pub fps_limit: u32,
+    /// Live daemon telemetry FPS reported over IPC (never overwrites the user's `fps_limit`).
+    pub daemon_fps: Option<u32>,
     pub pause_fullscreen: bool,
     pub pause_battery: bool,
     pub daemon_running: bool,
@@ -807,6 +815,28 @@ pub struct GuiState {
     pub quit_requested: bool,
     pub apply_requested: bool,
     pub haptic_count: u32,
+}
+
+impl std::fmt::Debug for GuiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuiState")
+            .field("view", &self.view)
+            .field("theme_id", &self.theme_id)
+            .field("viewport_w", &self.viewport_w)
+            .field("viewport_h", &self.viewport_h)
+            .field("items_len", &self.items.len())
+            .field("selected_idx", &self.selected_idx)
+            .field("filter", &self.filter)
+            .field("query", &self.query)
+            .field("color_filter", &self.color_filter)
+            .field("wh_api_key_input", &"<redacted>")
+            .field("wh_api_key_draft", &"<redacted>")
+            .field("wh_api_key_editing", &self.wh_api_key_editing)
+            .field("active_drag", &self.active_drag)
+            .field("fps_limit", &self.fps_limit)
+            .field("daemon_fps", &self.daemon_fps)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GuiState {
@@ -843,6 +873,7 @@ impl GuiState {
             wallhaven_purity: WallhavenPurity::Sfw,
             color_filter: None,
             wh_api_key_input: String::new(),
+            wh_api_key_draft: String::new(),
             wh_api_key_editing: false,
             wallhaven_page: 0,
             wallhaven_last_page: 0,
@@ -884,6 +915,7 @@ impl GuiState {
             fit_mode: FitMode::Fill,
             render_scale: 1.0,
             fps_limit: 60,
+            daemon_fps: None,
             pause_fullscreen: true,
             pause_battery: true,
             daemon_running: true,
@@ -901,7 +933,7 @@ impl GuiState {
             apply_requested: false,
             haptic_count: 0,
         };
-        s.sync_tab_spring();
+        s.sync_tab_spring_snap();
         s.sync_layout();
         s
     }
@@ -1058,14 +1090,15 @@ impl GuiState {
                     } else {
                         0.0
                     };
-                    // Close Library-only overlays when navigating away (`A03-14`).
+                    // Close Library-only overlays & discard uncommitted key draft when navigating away (`A03-14`).
                     self.search_open = false;
                     self.import_open = false;
                     self.filters_open = false;
-                    self.wh_api_key_editing = false;
+                    self.cancel_wh_api_key_edit();
                 }
                 GuiView::Studio => {
-                    let max_studio = self.items.len().saturating_sub(5) as f32 * 30.0;
+                    let max_studio = self.items.len().saturating_sub(STUDIO_INDEX_VISIBLE_ROWS) as f32
+                        * STUDIO_INDEX_ROW_H;
                     self.studio_scroll_y = if self.scroll_y.is_finite() {
                         self.scroll_y.clamp(0.0, max_studio)
                     } else {
@@ -1074,15 +1107,27 @@ impl GuiState {
                 }
                 GuiView::Displays => {}
             }
+            self.active_drag = ActiveDrag::None;
             if self.status_scope.is_some_and(|sc| sc != v) && !is_error_status(&self.status) {
                 self.dismiss_status();
             }
             self.view = v;
             self.scroll_y = match v {
-                GuiView::Library => self.library_scroll_y.clamp(0.0, self.masonry.max_scroll_y()),
+                GuiView::Library => {
+                    if self.library_scroll_y.is_finite() {
+                        self.library_scroll_y.clamp(0.0, self.masonry.max_scroll_y())
+                    } else {
+                        0.0
+                    }
+                }
                 GuiView::Studio => {
-                    let max_studio = self.items.len().saturating_sub(5) as f32 * 30.0;
-                    self.studio_scroll_y.clamp(0.0, max_studio)
+                    let max_studio = self.items.len().saturating_sub(STUDIO_INDEX_VISIBLE_ROWS) as f32
+                        * STUDIO_INDEX_ROW_H;
+                    if self.studio_scroll_y.is_finite() {
+                        self.studio_scroll_y.clamp(0.0, max_studio)
+                    } else {
+                        0.0
+                    }
                 }
                 GuiView::Displays => 0.0,
             };
@@ -1090,13 +1135,24 @@ impl GuiState {
         self.sync_tab_spring();
     }
 
-    pub fn sync_tab_spring(&mut self) {
-        let (x, w) = match self.view {
+    fn tab_underline_metrics(view: GuiView) -> (f32, f32) {
+        match view {
             GuiView::Library => (0.0, 58.0),
             GuiView::Studio => (72.0, 54.0),
             GuiView::Displays => (140.0, 66.0),
-        };
+        }
+    }
+
+    pub fn sync_tab_spring(&mut self) {
+        let (x, w) = Self::tab_underline_metrics(self.view);
         self.motion.set_tab_target(x, w);
+    }
+
+    /// Snap the tab underline spring directly to the active view (no cold-start slide from Library).
+    pub fn sync_tab_spring_snap(&mut self) {
+        let (x, w) = Self::tab_underline_metrics(self.view);
+        self.motion.tab_underline_x.set_target(x, true);
+        self.motion.tab_underline_w.set_target(w, true);
     }
 
     /// `Escape` closes top-most overlay or visible toast (`Drag -> KeyEdit -> Import -> Filters -> Search -> Drop -> Toast`); NEVER quits.
@@ -1104,7 +1160,7 @@ impl GuiState {
         if self.active_drag != ActiveDrag::None {
             self.active_drag = ActiveDrag::None;
         } else if self.wh_api_key_editing {
-            self.wh_api_key_editing = false;
+            self.cancel_wh_api_key_edit();
         } else if self.import_open {
             self.import_open = false;
         } else if self.filters_open {
@@ -1277,41 +1333,77 @@ impl GuiState {
         }
     }
 
+    /// Begin editing the Wallhaven API key: snapshot the committed key into the draft buffer.
+    pub fn start_wh_api_key_edit(&mut self) {
+        self.wh_api_key_draft = self.wh_api_key_input.clone();
+        self.wh_api_key_editing = true;
+        self.search_open = false;
+        self.import_open = false;
+    }
+
+    /// Commit the draft buffer as the active Wallhaven API key. Returns `true` when the key changed.
+    pub fn commit_wh_api_key(&mut self) -> bool {
+        let next = self.wh_api_key_draft.trim().to_string();
+        let changed = next != self.wh_api_key_input;
+        self.wh_api_key_editing = false;
+        self.wh_api_key_input = next;
+        if !self.has_wallhaven_api_key() && self.wallhaven_purity == WallhavenPurity::Nsfw {
+            self.set_wallhaven_purity(WallhavenPurity::Sfw);
+        }
+        if changed {
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+        changed
+    }
+
+    /// Discard the uncommitted draft without touching the committed key.
+    pub fn cancel_wh_api_key_edit(&mut self) {
+        self.wh_api_key_draft.clear();
+        self.wh_api_key_editing = false;
+    }
+
     pub fn toggle_wallhaven_key_edit(&mut self) {
-        self.wh_api_key_editing = !self.wh_api_key_editing;
         if self.wh_api_key_editing {
-            self.search_open = false;
-            self.import_open = false;
+            self.commit_wh_api_key();
+        } else {
+            self.start_wh_api_key_edit();
         }
     }
 
     pub fn clear_wallhaven_key(&mut self) {
         self.wh_api_key_input.clear();
+        self.wh_api_key_draft.clear();
         self.wh_api_key_editing = false;
         if self.wallhaven_purity == WallhavenPurity::Nsfw {
-            self.wallhaven_purity = WallhavenPurity::Sfw;
+            self.set_wallhaven_purity(WallhavenPurity::Sfw);
         }
+        self.reset_scroll_and_hover();
         self.mark_library_dirty();
         self.sync_layout();
     }
 
     pub fn push_wh_api_key_char(&mut self, ch: char) {
-        if !ch.is_ascii_graphic() || self.wh_api_key_input.chars().count() >= MAX_WH_API_KEY_CHARS {
+        if !ch.is_ascii_graphic()
+            || self.wh_api_key_draft.chars().count() >= MAX_WH_API_KEY_CHARS
+        {
             return;
         }
-        self.wh_api_key_input.push(ch);
+        self.wh_api_key_draft.push(ch);
     }
 
     pub fn pop_wh_api_key_char(&mut self) {
-        self.wh_api_key_input.pop();
-        if !self.has_wallhaven_api_key() && self.wallhaven_purity == WallhavenPurity::Nsfw {
-            self.wallhaven_purity = WallhavenPurity::Sfw;
-        }
+        self.wh_api_key_draft.pop();
     }
 
-    /// Masked bullet representation of the configured Wallhaven API key (`••••`, never cleartext).
+    /// Masked bullet representation of the configured (or in-edit draft) Wallhaven API key.
     pub fn wallhaven_api_key_masked(&self) -> String {
-        let n = self.wh_api_key_input.trim().chars().count();
+        let src = if self.wh_api_key_editing {
+            self.wh_api_key_draft.trim()
+        } else {
+            self.wh_api_key_input.trim()
+        };
+        let n = src.chars().count();
         if n == 0 {
             String::new()
         } else {
@@ -1466,10 +1558,46 @@ impl GuiState {
         self.items.get(self.selected_idx).or_else(|| self.items.first()).map(|it| it.id)
     }
 
+    /// Combined user query + active Wallhaven topic term used for instant Wallhaven batches.
+    pub fn effective_wallhaven_query(&self) -> String {
+        let trimmed = self.query.trim();
+        match self.wallhaven_topic.query_term() {
+            Some(term) if !trimmed.is_empty() => format!("{trimmed} {term}"),
+            Some(term) => term.to_string(),
+            None => trimmed.to_string(),
+        }
+    }
+
+    /// Scroll the Studio Swiss Index just enough to keep `selected_idx` inside the 5 visible rows.
+    pub fn ensure_studio_selection_visible(&mut self) {
+        if self.view != GuiView::Studio || self.items.is_empty() {
+            return;
+        }
+        let total = self.items.len();
+        let max_rows = total.min(STUDIO_INDEX_VISIBLE_ROWS);
+        let max_start = total.saturating_sub(max_rows);
+        let sel = self.selected_idx.min(total - 1);
+        let cur_start = if self.scroll_y.is_finite() {
+            ((self.scroll_y.max(0.0) / STUDIO_INDEX_ROW_H).floor() as usize).min(max_start)
+        } else {
+            0
+        };
+        let target_start = if sel >= cur_start.saturating_add(max_rows) {
+            sel.saturating_sub(max_rows.saturating_sub(1)).min(max_start)
+        } else if sel < cur_start {
+            sel.min(max_start)
+        } else {
+            return;
+        };
+        self.scroll_y = target_start as f32 * STUDIO_INDEX_ROW_H;
+        self.studio_scroll_y = self.scroll_y;
+    }
+
     pub fn select_asset(&mut self, id: AssetId) -> Option<usize> {
         let idx = self.items.iter().position(|it| it.id == id)?;
         self.selected_idx = idx;
         self.selected_asset_id = Some(id);
+        self.ensure_studio_selection_visible();
         Some(idx)
     }
 
@@ -1533,9 +1661,22 @@ impl GuiState {
         } else {
             0.0
         };
+        let max_studio = self.items.len().saturating_sub(STUDIO_INDEX_VISIBLE_ROWS) as f32
+            * STUDIO_INDEX_ROW_H;
+        self.studio_scroll_y = if self.studio_scroll_y.is_finite() {
+            self.studio_scroll_y.clamp(0.0, max_studio)
+        } else {
+            0.0
+        };
         if self.view == GuiView::Library {
             self.scroll_y = if self.scroll_y.is_finite() {
                 self.scroll_y.clamp(0.0, max_s)
+            } else {
+                0.0
+            };
+        } else if self.view == GuiView::Studio {
+            self.scroll_y = if self.scroll_y.is_finite() {
+                self.scroll_y.clamp(0.0, max_studio)
             } else {
                 0.0
             };
@@ -1545,6 +1686,13 @@ impl GuiState {
     pub fn filtered_indices(&self) -> Vec<usize> {
         let trimmed = self.query.trim();
         let parsed = (!trimmed.is_empty()).then(|| bp_catalog::search::Query::parse(trimmed));
+        let effective_wh_query = self.effective_wallhaven_query();
+        let wh_results_query_matches = self.wallhaven_results_query.as_deref().is_some_and(|q| {
+            let q = q.trim();
+            q.eq_ignore_ascii_case(trimmed)
+                || (!effective_wh_query.is_empty()
+                    && q.eq_ignore_ascii_case(effective_wh_query.trim()))
+        });
         let mut tag_refs: Vec<&str> = Vec::new();
         let raw: Vec<usize> = self
             .items
@@ -1583,6 +1731,21 @@ impl GuiState {
                     if !self.aspect_filter.matches(it.width, it.height) {
                         return false;
                     }
+                    if let Some(want) = self.color_filter {
+                        let (wr, wg, wb) = rgb_channels(want);
+                        let matched = it.colors.iter().any(|&c| {
+                            c == want || {
+                                let (r, g, b) = rgb_channels(c);
+                                let dr = i32::from(r) - i32::from(wr);
+                                let dg = i32::from(g) - i32::from(wg);
+                                let db = i32::from(b) - i32::from(wb);
+                                dr * dr + dg * dg + db * db <= 52 * 52
+                            }
+                        });
+                        if !matched {
+                            return false;
+                        }
+                    }
                 }
                 let Some(query) = &parsed else {
                     return true;
@@ -1604,13 +1767,7 @@ impl GuiState {
                     category: it.category.as_deref(),
                     tags: &tag_refs,
                 };
-                if it.source == ItemSource::Wallhaven
-                    && it.tags.is_empty()
-                    && self
-                        .wallhaven_results_query
-                        .as_deref()
-                        .is_some_and(|q| q.trim().eq_ignore_ascii_case(trimmed))
-                {
+                if it.source == ItemSource::Wallhaven && it.tags.is_empty() && wh_results_query_matches {
                     query.matches_filters(&row)
                 } else {
                     query.admits(&row)
@@ -1663,6 +1820,14 @@ impl GuiState {
         }
         raw
     }
+}
+
+fn rgb_channels(rgb: u32) -> (u8, u8, u8) {
+    (
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    )
 }
 
 type DefaultItemSpec = (&'static str, ItemKind, ItemSource, u32, u32, f32, &'static [&'static str]);

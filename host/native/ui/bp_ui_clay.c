@@ -15,13 +15,11 @@
 #elif defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
-
 #include "bp_ui.h"
 #include "bp_ui_assets.h"
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
-
 #define BP_MAX_ELEM_STYLES 256u
 #define BP_MAX_RAW_CMDS    512u
 #define BP_MAX_ELEMS       256u
@@ -34,7 +32,7 @@ _Alignas(64) static uint8_t s_clay_mem[BP_UI_CLAY_ARENA_BYTES];
 #endif
 
 typedef struct BpRawSlot { BpUiCmd cmd; uint32_t off; uint32_t len; int16_t z; } BpRawSlot;
-typedef struct BpTextMeta { uint16_t flags; uint16_t pad; } BpTextMeta;
+typedef struct BpTextMeta { float letter_spacing; uint16_t flags; uint16_t pad; } BpTextMeta;
 
 static BpUiStyle         s_styles[BP_MAX_ELEM_STYLES];
 static BpTextMeta        s_tmeta[BP_MAX_ELEM_STYLES];
@@ -53,7 +51,6 @@ static void bp_warn_once(const char *msg) {
     if (!s_overflow_warned && s_warn_n < 4u) { s_overflow_warned = true; s_warn_n++; fprintf(stderr, "rastra/clay: %s\n", msg); }
 }
 static uint32_t bp_live_arena_used(void) { return (s_inited && s_ctx) ? (uint32_t)s_ctx->internalArena.nextAllocation : s_arena_min; }
-
 static void bp_err_cb(Clay_ErrorData e) {
     if (e.errorText.chars && e.errorText.length > 0)
         fprintf(stderr, "rastra/clay: %.*s\n", (int)e.errorText.length, e.errorText.chars);
@@ -63,14 +60,15 @@ static Clay_Dimensions bp_measure_cb(Clay_StringSlice s, Clay_TextElementConfig 
     (void)u;
     Clay_Dimensions d = { 0.0f, 0.0f };
     if (!s.chars || s.length <= 0 || !cfg) return d;
-    float fs = (float)cfg->fontSize * 0.5f, ls = (float)cfg->letterSpacing * 0.1f;
+    uint16_t fid = cfg->fontId & 0x0Fu;
+    float fs = (float)cfg->fontSize * 0.5f, ls = cfg->userData ? ((const BpTextMeta *)cfg->userData)->letter_spacing : 0.0f;
     if (s_measure_fn) {
-        s_measure_fn(s_measure_ctx, s.chars, (uint32_t)s.length, cfg->fontId, fs, ls, &d.width, &d.height);
+        s_measure_fn(s_measure_ctx, s.chars, (uint32_t)s.length, fid, fs, ls, &d.width, &d.height);
     } else {
         uint32_t pos = 0, cps = 0, slen = (uint32_t)s.length;
         while (pos < slen) { (void)bp_ui_utf8_decode(s.chars, slen, &pos); cps++; }
-        float adv = (cfg->fontId >= BP_FONT_MONO_REG) ? 0.60f : 0.54f;
-        d.width = (float)cps * (fs * adv + ls);
+        float adv = (fid >= BP_FONT_MONO_REG) ? 0.60f : 0.54f;
+        d.width = (float)cps * (fs * adv) + (cps > 1u ? (float)(cps - 1u) * ls : 0.0f);
         d.height = fs * 1.25f;
     }
     return d;
@@ -105,6 +103,8 @@ static Clay_SizingAxis bp_axis(uint32_t ty, float v, float mx) {
     return a;
 }
 
+static bool bp_style_kind_valid(uint32_t k) { return k == BP_UI_CMD_RECT || k == BP_UI_CMD_GLASS || k == BP_UI_CMD_IMAGE
+        || k == BP_UI_CMD_TICKS || k == BP_UI_CMD_SCRIM_BL || k == BP_UI_CMD_BLUR_CAPTURE; }
 BpUiErr bp_ui_clay_init(float w, float h, BpUiMeasureTextFn fn, void *ctx) {
     if (s_in_frame) return BP_UI_ERR_INVALID_ARG;
     s_measure_fn = fn; s_measure_ctx = ctx;
@@ -132,6 +132,7 @@ uint32_t bp_ui_clay_arena_used(void) { return bp_live_arena_used(); }
 
 void bp_ui_clay_abort_frame(void) {
     s_in_frame = false; s_open_elems = s_dropped_depth = s_style_n = s_tmeta_n = s_cmd_n = s_text_n = s_raw_n = 0;
+    if (s_inited && s_ctx) Clay__InitializeEphemeralMemory(s_ctx);
 }
 
 void bp_ui_clay_set_viewport(float w, float h) {
@@ -196,7 +197,7 @@ void bp_ui_clay_open(const BpUiElemDesc *d) {
         decl.floating.attachPoints.parent = (Clay_FloatingAttachPointType)att;
         decl.floating.pointerCaptureMode = d->passthrough ? CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH : CLAY_POINTER_CAPTURE_MODE_CAPTURE;
     }
-    if (d->style.kind > BP_UI_CMD_NONE && d->style.kind <= BP_UI_CMD_BLUR_CAPTURE) {
+    if (bp_style_kind_valid(d->style.kind)) {
         if (s_style_n < BP_MAX_ELEM_STYLES) {
             BpUiStyle *sl = &s_styles[s_style_n++];
             *sl = d->style;
@@ -215,25 +216,24 @@ void bp_ui_clay_close(void) {
 void bp_ui_clay_text(const BpUiTextDesc *t) {
     if (!s_inited || !s_in_frame || !t || !t->utf8 || t->len == 0) return;
     if (s_dropped_depth > 0 || s_open_elems >= BP_MAX_ELEMS - 1u
-        || (s_ctx && (s_ctx->layoutElements.length >= s_ctx->layoutElements.capacity - 1 || s_ctx->booleanWarnings.maxElementsExceeded))) {
-        bp_warn_once("element pool saturated (text)");
-        return;
-    }
-    uint32_t off = bp_push_text(t->utf8, t->len);
-    uint32_t slen = s_text_n - off;
+        || (s_ctx && (s_ctx->layoutElements.length >= s_ctx->layoutElements.capacity - 1 || s_ctx->booleanWarnings.maxElementsExceeded)))
+        { bp_warn_once("element pool saturated (text)"); return; }
+    uint32_t off = bp_push_text(t->utf8, t->len), slen = s_text_n - off;
     if (slen == 0) return;
     Clay_String cs = { .isStaticallyAllocated = false, .length = (int32_t)slen, .chars = s_text + off };
     Clay_TextElementConfig cfg; memset(&cfg, 0, sizeof(cfg));
     cfg.textColor = (Clay_Color){ t->color.r, t->color.g, t->color.b, t->color.a };
-    cfg.fontId = t->font_id < BP_FONT_COUNT ? t->font_id : BP_FONT_SANS_REG;
+    float ls = bp_ui_clampf(t->letter_spacing, 0.0f, 20.0f);
+    uint16_t fid = (uint16_t)(t->font_id < BP_FONT_COUNT ? t->font_id : BP_FONT_SANS_REG);
+    cfg.fontId = (uint16_t)((((uint16_t)(ls * 100.0f + 0.5f) & 0x0FFFu) << 4) | (fid & 0x0Fu));
     cfg.fontSize = (uint16_t)(bp_ui_clampf(t->font_size * 2.0f, 2.0f, 512.0f) + 0.5f);
-    cfg.letterSpacing = (uint16_t)(bp_ui_clampf(t->letter_spacing * 10.0f, 0.0f, 200.0f) + 0.5f);
+    cfg.letterSpacing = 0;
     cfg.lineHeight = (uint16_t)(bp_ui_clampf(t->line_height, 0.0f, 1024.0f) + 0.5f);
     cfg.wrapMode = t->wrap ? CLAY_TEXT_WRAP_WORDS : CLAY_TEXT_WRAP_NONE;
     if (t->flags & BP_UI_FLAG_TEXT_RIGHT) cfg.textAlignment = CLAY_TEXT_ALIGN_RIGHT;
     else if (t->flags & BP_UI_FLAG_TEXT_CENTER) cfg.textAlignment = CLAY_TEXT_ALIGN_CENTER;
     if (s_tmeta_n < BP_MAX_ELEM_STYLES) {
-        s_tmeta[s_tmeta_n] = (BpTextMeta){ t->flags, 0 };
+        s_tmeta[s_tmeta_n] = (BpTextMeta){ .letter_spacing = ls, .flags = t->flags };
         cfg.userData = &s_tmeta[s_tmeta_n++];
     } else bp_warn_once("text meta pool saturated (256)");
     Clay__OpenTextElement(cs, cfg);
@@ -248,9 +248,7 @@ void bp_ui_clay_push_raw_cmd_z(const BpUiCmd *cmd, const char *opt_text, uint32_
     else { sl->off = cmd->text_off; sl->len = cmd->text_len; }
 }
 
-void bp_ui_clay_push_raw_cmd(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_len) {
-    bp_ui_clay_push_raw_cmd_z(cmd, opt_text, opt_len, 30);
-}
+void bp_ui_clay_push_raw_cmd(const BpUiCmd *cmd, const char *opt_text, uint32_t opt_len) { bp_ui_clay_push_raw_cmd_z(cmd, opt_text, opt_len, 30); }
 
 static void bp_sort_raw_stable(void) {
     for (uint32_t i = 1; i < s_raw_n; i++) {
@@ -273,14 +271,20 @@ void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out) {
     memset(out, 0, sizeof(*out));
     if (!s_inited || !s_in_frame) return;
     s_in_frame = false;
-    s_open_elems = s_dropped_depth = 0;
+    if (s_open_elems > 0) {
+        bp_warn_once("unclosed elements at frame end; auto-closing");
+        while (s_open_elems > 0) { s_open_elems--; Clay__CloseElement(); }
+    }
+    s_dropped_depth = 0;
     bp_sort_raw_stable();
     uint32_t raw_cursor = 0;
+    dt_sec = bp_ui_clampf(dt_sec, 0.0f, 0.1f);
     Clay_RenderCommandArray arr = Clay_EndLayout(dt_sec);
     for (int32_t i = 0; i < arr.length; i++) {
         Clay_RenderCommand *rc = Clay_RenderCommandArray_Get(&arr, i);
         if (!rc) continue;
-        if (rc->zIndex > INT16_MIN) bp_flush_raw_upto((int16_t)(rc->zIndex - 1), &raw_cursor);
+        if (rc->commandType != CLAY_RENDER_COMMAND_TYPE_SCISSOR_END && rc->zIndex > INT16_MIN)
+            bp_flush_raw_upto((int16_t)(rc->zIndex - 1), &raw_cursor);
         BpUiCmd c; memset(&c, 0, sizeof(c));
         c.x = rc->boundingBox.x; c.y = rc->boundingBox.y;
         c.w = rc->boundingBox.width; c.h = rc->boundingBox.height;
@@ -316,7 +320,8 @@ void bp_ui_clay_end(float dt_sec, BpUiFrameOutput *out) {
             if (!td->stringContents.chars || td->stringContents.length <= 0) continue;
             c.kind = BP_UI_CMD_TEXT;
             c.color = (BpUiColor){ td->textColor.r, td->textColor.g, td->textColor.b, td->textColor.a };
-            c.font_id = td->fontId; c.p0 = (float)td->fontSize * 0.5f; c.p1 = (float)td->letterSpacing * 0.1f;
+            c.font_id = td->fontId & 0x0Fu; c.p0 = (float)td->fontSize * 0.5f;
+            c.p1 = rc->userData ? ((const BpTextMeta *)rc->userData)->letter_spacing : 0.0f;
             if (rc->userData) c.flags = ((const BpTextMeta *)rc->userData)->flags;
             uintptr_t base = (uintptr_t)s_text, ptr = (uintptr_t)td->stringContents.chars;
             if (ptr >= base && ptr < base + s_text_n) {

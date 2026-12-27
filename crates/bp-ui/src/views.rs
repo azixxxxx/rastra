@@ -6,9 +6,9 @@ use crate::state::{
     is_error_status, live_fx_desc, studio_fx_desc, studio_fx_in_category, AspectFilter,
     DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, GuiState, GuiView, ItemSource,
     KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenPurity,
-    WallhavenSorting, ALL_FX_CATEGORIES, ALL_FX_PALETTES, ALL_LIVE_FX, ALL_WALLHAVEN_PURITIES,
-    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
-    WALLHAVEN_COLOR_SWATCHES,
+    WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
+    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
+    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
 use crate::theme::{
@@ -44,10 +44,14 @@ impl Drop for FrameAbortGuard {
 }
 
 pub fn cmd_blade_origin(vw: f32) -> (f32, f32, f32) {
-    let max_w = (vw - 24.0).max(280.0);
+    let vw = if vw.is_finite() { vw.max(1.0) } else { MIN_VIEWPORT_W };
+    let max_w = (vw - 24.0).max(320.0);
     let w = CMD_BLADE_W.min((vw - 260.0).max(680.0)).min(max_w);
-    let min_x = 80.0f32.min((vw - w).max(0.0));
-    let x = ((vw - w) * 0.5).clamp(min_x, (vw - w).max(min_x));
+    // Symmetric horizontal margins; apply the traffic-light/caption left inset only when the
+    // spare width supports it so the right margin never collapses to `0 pt` on narrow windows.
+    let spare = (vw - w).max(0.0);
+    let inset = if spare >= 160.0 { 80.0 } else { 0.0 };
+    let x = ((vw - w) * 0.5).clamp(inset, (spare - inset).max(inset));
     (x, CMD_BLADE_TOP, w)
 }
 
@@ -301,6 +305,23 @@ fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, v
 fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
     let lw = snap_hairline_pt(1.0, b.scale);
 
+    // Responsive FX Slab width so Swiss Index NEVER overlaps FX Slab even at `vw = 640` (`A04-08`)
+    let fx_w = if vw < 720.0 {
+        FX_SLAB_W.min((vw - 260.0).max(320.0))
+    } else {
+        FX_SLAB_W
+    };
+    let idx_x = if vw < 720.0 { 24.0 } else { 32.0 };
+    let idx_right_gap = 16.0;
+    let fx_x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - fx_w;
+    let idx_w = SWISS_INDEX_W.min((fx_x - idx_right_gap - idx_x).max(160.0));
+
+    let total_items = state.items.len();
+    let max_rows = total_items.min(STUDIO_INDEX_VISIBLE_ROWS);
+    let row_h = STUDIO_INDEX_ROW_H;
+    let idx_h = max_rows as f32 * row_h;
+    let idx_y = vh - 28.0 - idx_h;
+
     // 1. Optional draggable on-canvas A/B Split Wipe hairline + badge (z=5..11, below slabs z=12)
     if state.split_enabled {
         b.cur_z = 5;
@@ -322,24 +343,30 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         b.cur_z = 11;
         b.raw_glass(bx, by, badge_w, badge_h, pal.glass_fill, pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
         b.raw_ticks(bx, by, badge_w, badge_h, pal.tick_ink, 4.0, lw, false);
-        b.hit(HitAction::DragSplitWipe, sx - 16.0, 0.0, 32.0, vh);
+        // Clip the vertical drag strip around the Swiss Index rect so it never hijacks row clicks.
+        let strip_x = sx - 16.0;
+        let strip_w = 32.0;
+        let overlaps_index =
+            max_rows > 0 && strip_x < idx_x + idx_w && idx_x < strip_x + strip_w;
+        if overlaps_index {
+            if idx_y > 0.0 {
+                b.hit(HitAction::DragSplitWipe, strip_x, 0.0, strip_w, idx_y);
+            }
+            let below_y = idx_y + idx_h;
+            if below_y < vh {
+                b.hit(HitAction::DragSplitWipe, strip_x, below_y, strip_w, vh - below_y);
+            }
+        } else {
+            b.hit(HitAction::DragSplitWipe, strip_x, 0.0, strip_w, vh);
+        }
+        // Clamped badge itself remains draggable even when the hairline runs under the Swiss Index.
+        b.hit(HitAction::DragSplitWipe, bx, by, badge_w, badge_h);
         let x_px = (state.motion.split_pos.value.clamp(0.0, 1.0) * vw).round() as u32;
         let label = format!("RAW | X:{x_px:04} | FX");
         b.raw_text(&label, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     }
 
-    // 2. Responsive FX Slab width so Swiss Index NEVER overlaps FX Slab even at `vw = 640` (`A04-08`)
-    let fx_w = if vw < 720.0 {
-        FX_SLAB_W.min((vw - 260.0).max(320.0))
-    } else {
-        FX_SLAB_W
-    };
-    let idx_x = if vw < 720.0 { 24.0 } else { 32.0 };
-    let idx_right_gap = 16.0;
-    let fx_x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - fx_w;
-    let idx_w = SWISS_INDEX_W.min((fx_x - idx_right_gap - idx_x).max(160.0));
-
-    // Bottom-left unboxed Swiss Index with adaptive quadrant ink & smooth shader scrim
+    // 2. Bottom-left unboxed Swiss Index with adaptive quadrant ink & smooth shader scrim
     let (idx_ink, idx_muted, scrim_tint) = adaptive_index_ink(state.bottom_left_luma);
     let scrim_w = 560.0f32.min(vw * 0.48);
     let scrim_h = 290.0f32.min(vh * 0.44);
@@ -351,28 +378,17 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
     b.open(&sc);
     b.close();
 
-    b.cur_z = 7;
-    let total_items = state.items.len();
-    let max_rows = total_items.min(5);
+    // Row hits sit at z=12 (above Split Wipe z=11, below FX Slab blocker z=13).
+    b.cur_z = 12;
     let max_start = total_items.saturating_sub(max_rows);
     let scroll_src = if state.view == GuiView::Studio { state.scroll_y } else { state.studio_scroll_y };
-    let scroll_off = if scroll_src.is_finite() {
-        ((scroll_src.max(0.0) / 30.0).floor() as usize).min(max_start)
+    // Mouse wheel scrolls the Swiss Index freely: never force `start_i` back to `selected_idx`.
+    let start_i = if scroll_src.is_finite() {
+        ((scroll_src.max(0.0) / row_h).floor() as usize).min(max_start)
     } else {
         0
     };
     let sel_idx = state.selected_idx.min(total_items.saturating_sub(1));
-    let raw_start = if sel_idx >= scroll_off.saturating_add(max_rows) {
-        sel_idx.saturating_sub(max_rows.saturating_sub(1))
-    } else if sel_idx < scroll_off {
-        sel_idx
-    } else {
-        scroll_off
-    };
-    let start_i = raw_start.min(max_start);
-    let row_h = 30.0;
-    let idx_h = max_rows as f32 * row_h;
-    let idx_y = vh - 28.0 - idx_h;
     let code_w = 40.0;
     let title_x = idx_x + 42.0;
     let title_w = (idx_w - 42.0 - code_w - 6.0).max(52.0);
@@ -435,7 +451,9 @@ struct FxSlabLayout {
 }
 
 fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
-    let max_h = (vh - (CMD_BLADE_TOP + CMD_BLADE_H + 40.0)).max(240.0);
+    // Reserve the status toast band (`y = 74..100`) when visible so the slab never sits under it.
+    let top_margin = if state.status_is_visible() { 76.0 } else { 40.0 };
+    let max_h = (vh - (CMD_BLADE_TOP + CMD_BLADE_H + top_margin)).max(240.0);
     let is_live = state.fx_state.active_category == FxCategory::Live;
     let cat_count = if is_live {
         ALL_LIVE_FX.len()
@@ -531,7 +549,10 @@ fn studio_fx_is_active(state: &GuiState, id: StudioFxId) -> bool {
 fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32, w: f32, vh: f32, lw: f32) {
     let lay = fx_slab_layout(state, vh);
     let h = lay.h;
-    let y = (vh - 28.0 - h).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
+    let min_y = CMD_BLADE_TOP
+        + CMD_BLADE_H
+        + if state.status_is_visible() { 48.0 } else { 12.0 };
+    let y = (vh - 28.0 - h).max(min_y);
 
     let mut slab = elem_floating(UiBuilder::hash("fx_slab", 0), x, y, w, h, true, 12, false);
     slab.pad_l = 16;
@@ -989,6 +1010,14 @@ fn draw_library_overlays(
     b.cur_z = 8;
     let active_sel_id = state.effective_selected_id();
     let hovered_id = state.hovered_asset_id;
+    // Visible viewport safe area accounting for Filter Blade + Topic Strip / Search / Import overlays.
+    let mut lib_safe_bottom = vh - 24.0 - FILTER_BLADE_H - 8.0;
+    if state.filter == FilterTab::Wallhaven {
+        lib_safe_bottom -= TOPIC_STRIP_H + 8.0;
+    }
+    if state.search_open || state.import_open {
+        lib_safe_bottom -= 38.0 + 10.0;
+    }
     for card in &window.cards {
         let is_selected = active_sel_id == Some(card.asset_id);
         let is_hovered = hovered_id == Some(card.asset_id);
@@ -1014,11 +1043,15 @@ fn draw_library_overlays(
             if !is_selected {
                 b.raw_ticks(card.x, card.y, card.w, card.h, tick_c, 6.5, lw, false);
             }
-            // Centered sharp double-framed frosted badge `[ ▶ APPLY | FX ]` with proportional split.
+            // Centered sharp double-framed frosted badge `[ ▶ APPLY | FX ]` with proportional split,
+            // clamped inside the visible viewport safe area (never under Command Blade / Filter Blade).
             let bw = 122.0f32.min(card.w - 12.0).max(96.0);
             let bh = 112.0f32.min(card.h - 12.0).max(60.0);
-            let bx = card.x + (card.w - bw) * 0.5;
-            let by = card.y + (card.h - bh) * 0.5;
+            let bx = (card.x + (card.w - bw) * 0.5).clamp(8.0, (vw - bw - 8.0).max(8.0));
+            let vis_top = card.y.max(CMD_BLADE_TOP + CMD_BLADE_H + 8.0);
+            let vis_bot = (card.y + card.h).min(lib_safe_bottom);
+            let centered_y = card.y + (card.h - bh) * 0.5;
+            let by = centered_y.clamp(vis_top, (vis_bot - bh).max(vis_top));
             let split_x = (bx + bw * 0.64).round();
             let apply_w = (split_x - bx).max(48.0);
             let fx_w = (bx + bw - split_x).max(28.0);
@@ -1554,7 +1587,8 @@ fn draw_filters_popover(
         };
         b.raw_rect(sx, cy, key_w, row_h, key_fill, key_border, 1.0);
         let masked = state.wallhaven_api_key_masked();
-        let display_txt = if !masked.is_empty() {
+        let has_display_key = !masked.is_empty();
+        let display_txt = if has_display_key {
             masked
         } else if state.wh_api_key_editing {
             "TYPE OR PASTE KEY... (ESC)".to_string()
@@ -1570,12 +1604,12 @@ fn draw_filters_popover(
             row_h,
             BP_FONT_MONO_REG,
             8.2,
-            if has_key { pal.ink } else { pal.muted },
+            if has_display_key { pal.ink } else { pal.muted },
             0.35,
             BP_UI_FLAG_TEXT_VCENTER,
         );
         if state.wh_api_key_editing {
-            let caret_x = sx + 7.0 + if has_key {
+            let caret_x = sx + 7.0 + if has_display_key {
                 crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.2, 0.35).min(key_w - 16.0) + 1.5
             } else {
                 0.0
@@ -1791,11 +1825,23 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     let gap = 24.0;
     let slab_w = 436.0f32.min(((vw - 48.0 - gap) * 0.5).max(260.0));
-    let slab_h = 416.0f32.min((vh - CMD_BLADE_TOP - CMD_BLADE_H - 36.0).max(300.0));
+    let mut slab_h = 416.0f32.min((vh - CMD_BLADE_TOP - CMD_BLADE_H - 36.0).max(300.0));
+    let mut sy = (CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(20.0)).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
+    if state.status_is_visible() && vh < 520.0 {
+        // On compact windows the toast sits at the bottom edge: keep both slabs clear of it so
+        // the toast never intercepts `SetAutoAdapt` clicks.
+        let toast_y = vh - 26.0 - 4.0;
+        let max_bottom = toast_y - 6.0;
+        let min_top = CMD_BLADE_TOP + CMD_BLADE_H + 8.0;
+        if sy + slab_h > max_bottom {
+            let avail = (max_bottom - min_top).max(200.0);
+            slab_h = slab_h.min(avail);
+            sy = (max_bottom - slab_h).max(min_top);
+        }
+    }
     let compact_disp = slab_h < 380.0;
     let total_w = slab_w * 2.0 + gap;
     let sx = ((vw - total_w) * 0.5).max(12.0);
-    let sy = (CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(20.0)).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
 
     // Left slab: DISPLAYS / TOPOLOGY
     let mut ls = elem_floating(UiBuilder::hash("disp_left", 0), sx, sy, slab_w, slab_h, false, 12, false);
@@ -2124,7 +2170,8 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         } else {
             "D1".to_string()
         };
-        let tele_txt = format!("{disp_tag} · {} FPS", state.fps_limit);
+        let shown_fps = state.daemon_fps.unwrap_or(state.fps_limit);
+        let tele_txt = format!("{disp_tag} · {shown_fps} FPS");
         b.raw_text(&tele_txt, pause_x - 98.0, by, 86.0, CMD_BLADE_H, BP_FONT_MONO_REG, 9.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
     }
 }

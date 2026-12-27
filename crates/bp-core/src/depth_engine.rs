@@ -36,6 +36,9 @@ pub const DEPTH_MODEL_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEPTH_MAP_W: u32 = 512;
 pub const DEPTH_MAP_H: u32 = 288;
 pub const DEPTH_MAP_BYTES: usize = (DEPTH_MAP_W as usize) * (DEPTH_MAP_H as usize);
+/// Algorithm version mixed into `.r8` disk cache keys so algorithm or backend upgrades
+/// automatically invalidate stale cached depth maps.
+pub const DEPTH_ALGO_VERSION: &str = "r8v2";
 
 const DOWNLOADING_MARKER: &str = ".downloading";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -126,11 +129,18 @@ pub fn register_neural_hook(hook: NeuralDepthHook) -> bool {
 }
 
 /// Platform-preferred execution provider name reported in status telemetry.
+///
+/// Honestly reports `"MultiScaleR8"` unless a real native CoreML/DirectML neural hook has
+/// been registered via [`register_neural_hook`].
 pub fn preferred_backend_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "CoreML+MultiScaleR8"
-    } else if cfg!(target_os = "windows") {
-        "DirectML+MultiScaleR8"
+    if NEURAL_HOOK.get().is_some() {
+        if cfg!(target_os = "macos") {
+            "CoreML+MultiScaleR8"
+        } else if cfg!(target_os = "windows") {
+            "DirectML+MultiScaleR8"
+        } else {
+            "MultiScaleR8"
+        }
     } else {
         "MultiScaleR8"
     }
@@ -163,6 +173,31 @@ pub fn sanitize_depth_key(key: &str) -> String {
     } else {
         format!("{prefix}_{hash:016x}")
     }
+}
+
+/// Build a content- and version-scoped `.r8` cache key combining the logical asset key,
+/// algorithm version, active backend name, and a fast 64-bit content fingerprint of the
+/// source RGBA buffer (preventing placeholder/master or overwritten-file cache poisoning).
+pub fn depth_content_cache_key(base_key: &str, rgba: &[u8], width: u32, height: u32) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(DEPTH_ALGO_VERSION.as_bytes());
+    mix(&[0]);
+    mix(preferred_backend_name().as_bytes());
+    mix(&[0]);
+    mix(&width.to_le_bytes());
+    mix(&height.to_le_bytes());
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+        .min(rgba.len());
+    mix(&rgba[..expected]);
+    format!("{base_key}_{DEPTH_ALGO_VERSION}_{h:016x}")
 }
 
 /// Cached `512x288` R8 depth-map path for `key`.
@@ -331,17 +366,10 @@ pub fn commit_verified_model(
     let dir = model_dir(cache_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create depth model dir failed: {e}"))?;
     let dest_weights = dir.join(DEPTH_MODEL_FILENAME);
-    if staged_path != dest_weights
-        && let Err(rename_err) = fs::rename(staged_path, &dest_weights)
-    {
-        fs::copy(staged_path, &dest_weights).map_err(|copy_err| {
-            format!("commit model weights failed ({rename_err}; copy: {copy_err})")
+    if staged_path != dest_weights {
+        fs::rename(staged_path, &dest_weights).map_err(|rename_err| {
+            format!("atomic commit of depth model weights failed: {rename_err}")
         })?;
-        if let Err(rm_err) = fs::remove_file(staged_path)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("rastra: failed to remove staged depth model: {rm_err}");
-        }
     }
 
     let installed_at = SystemTime::now()
@@ -428,6 +456,10 @@ pub fn status_to_json(status: &DepthModelStatus, cache_dir: &Path) -> String {
 /// Load a cached `512x288` R8 depth map or compute & persist it atomically under
 /// `<cache_dir>/depth_maps/<key>.r8`.
 ///
+/// The disk cache key incorporates [`DEPTH_ALGO_VERSION`], [`preferred_backend_name`], and a
+/// content hash of `(width, height, rgba)` so placeholder tiles, upgraded 4K masters, or
+/// overwritten local files never collide on disk.
+///
 /// Returns `(r8_bytes, disk_path, cache_hit)`.
 pub fn load_or_generate_depth_r8(
     cache_dir: &Path,
@@ -436,30 +468,44 @@ pub fn load_or_generate_depth_r8(
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, PathBuf, bool), String> {
-    let path = depth_map_path(cache_dir, cache_key);
+    if width == 0 || height == 0 {
+        return Err("source image dimensions must be non-zero".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "source RGBA dimensions overflow".to_string())?;
+    if rgba.len() < expected {
+        return Err("source RGBA buffer truncated".to_string());
+    }
+
+    let scoped_key = depth_content_cache_key(cache_key, &rgba[..expected], width, height);
+    let path = depth_map_path(cache_dir, &scoped_key);
     if path.is_file()
+        && fs::metadata(&path).is_ok_and(|m| m.len() == DEPTH_MAP_BYTES as u64)
         && let Ok(existing) = fs::read(&path)
         && existing.len() == DEPTH_MAP_BYTES
     {
         return Ok((existing, path, true));
     }
 
-    // Optional CoreML / DirectML neural hook when the model is verified and installed.
-    let r8 = if let DepthModelStatus::Ready { model_path, .. } = model_status(cache_dir)
-        && let Some(hook) = NEURAL_HOOK.get()
-        && let Some(neural) = hook(&model_path, rgba, width, height)
+    // Optional CoreML / DirectML neural hook when explicitly registered and model is verified.
+    // Check `NEURAL_HOOK.get()` first to avoid hashing 50 MiB weights when no hook is registered.
+    let r8 = if let Some(hook) = NEURAL_HOOK.get()
+        && let DepthModelStatus::Ready { model_path, .. } = model_status(cache_dir)
+        && let Some(neural) = hook(&model_path, &rgba[..expected], width, height)
         && neural.len() == DEPTH_MAP_BYTES
     {
         neural
     } else {
-        compute_depth_map_r8(rgba, width, height)?
+        compute_depth_map_r8(&rgba[..expected], width, height)?
     };
 
     let dir = depth_maps_dir(cache_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create depth_maps dir failed: {e}"))?;
     let tmp = dir.join(format!(
         "{}.{}.tmp",
-        sanitize_depth_key(cache_key),
+        sanitize_depth_key(&scoped_key),
         std::process::id()
     ));
     write_atomic(&tmp, &path, &r8)?;
@@ -1069,6 +1115,41 @@ mod tests {
         assert_eq!(r8, r8_cached);
         // Debug builds are slower than release, so keep a generous test ceiling while logging speed.
         eprintln!("depth_engine 512x288 generation: {elapsed_ms}ms");
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn preferred_backend_honestly_reports_multiscale_without_neural_hook() {
+        assert_eq!(preferred_backend_name(), "MultiScaleR8");
+    }
+
+    #[test]
+    fn depth_cache_key_includes_algo_version_and_content_hash() {
+        let cache = temp_cache("content_key");
+        let (w, h) = (32u32, 18u32);
+        let rgba_a = vec![40u8; (w * h * 4) as usize];
+        let mut rgba_b = vec![220u8; (w * h * 4) as usize];
+        for (i, b) in rgba_b.iter_mut().enumerate() {
+            if i % 4 == 3 {
+                *b = 255;
+            }
+        }
+        let k_a = depth_content_cache_key("same-asset", &rgba_a, w, h);
+        let k_b = depth_content_cache_key("same-asset", &rgba_b, w, h);
+        assert!(k_a.contains(DEPTH_ALGO_VERSION));
+        assert_ne!(k_a, k_b, "different RGBA content must produce distinct cache keys");
+
+        let (_, path_a, hit_a1) =
+            load_or_generate_depth_r8(&cache, "same-asset", &rgba_a, w, h).expect("gen a");
+        assert!(!hit_a1);
+        let (_, path_b, hit_b1) =
+            load_or_generate_depth_r8(&cache, "same-asset", &rgba_b, w, h).expect("gen b");
+        assert!(!hit_b1, "different content under same logical key must miss cache");
+        assert_ne!(path_a, path_b);
+
+        let (_, _, hit_a2) =
+            load_or_generate_depth_r8(&cache, "same-asset", &rgba_a, w, h).expect("hit a");
+        assert!(hit_a2);
         let _ = fs::remove_dir_all(&cache);
     }
 }
