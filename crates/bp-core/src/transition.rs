@@ -111,19 +111,16 @@ struct TransitionParams {
 @group(0) @binding(2) var to_tex: texture_2d<f32>;
 @group(0) @binding(3) var trans_samp: sampler;
 
+// Closed-form exact 8x8 Bayer threshold (bit-interleaved, zero local arrays for FXC SM 5.0).
 fn tr_bayer8(x: u32, y: u32) -> f32 {
-    let m = array<u32, 64>(
-        0u, 32u, 8u, 40u, 2u, 34u, 10u, 42u,
-        48u, 16u, 56u, 24u, 50u, 18u, 58u, 26u,
-        12u, 44u, 4u, 36u, 14u, 46u, 6u, 38u,
-        60u, 28u, 52u, 20u, 62u, 30u, 54u, 22u,
-        3u, 35u, 11u, 43u, 1u, 33u, 9u, 41u,
-        51u, 19u, 59u, 27u, 49u, 17u, 57u, 25u,
-        15u, 47u, 7u, 39u, 13u, 45u, 5u, 37u,
-        63u, 31u, 55u, 23u, 61u, 29u, 53u, 21u
-    );
-    let idx = (y & 7u) * 8u + (x & 7u);
-    return (f32(m[idx]) + 0.5) / 64.0;
+    let xc = x ^ y;
+    let v = ((xc & 1u) << 5u)
+        | ((y & 1u) << 4u)
+        | ((xc & 2u) << 2u)
+        | ((y & 2u) << 1u)
+        | ((xc & 4u) >> 1u)
+        | ((y & 4u) >> 2u);
+    return (f32(v) + 0.5) / 64.0;
 }
 
 @vertex
@@ -159,7 +156,8 @@ fn trans_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let aspect = res.x / res.y;
         let dv = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
         let r = length(dv) / max(length(vec2<f32>(aspect * 0.5, 0.5)), 0.001);
-        let ang = select(atan2(dv.y, dv.x), 0.0, dot(dv, dv) < 1e-12);
+        let zero_dv = dot(dv, dv) < 1e-12;
+        let ang = select(atan2(dv.y, select(dv.x, 1.0, zero_dv)), 0.0, zero_dv);
         let organic = 0.055 * sin(ang * 5.0 + trans.seed) + 0.03 * cos(ang * 9.0 - trans.seed * 0.7);
         let norm_r = clamp((r + organic + 0.085) / 1.17, 0.0, 1.0);
         let edge = p * (1.0 + soft * 2.2) - soft;
@@ -172,8 +170,11 @@ fn trans_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let edge = p * (1.0 + soft * 2.0) - soft;
         mask = 1.0 - smoothstep(edge - soft, edge + soft, proj);
     } else {
-        // 8x8 ordered Bayer pixel dissolve.
-        let px = vec2<u32>(u32(floor(max(pos.x, 0.0))), u32(floor(max(pos.y, 0.0))));
+        // 8x8 ordered Bayer pixel dissolve (clamped before float-to-u32 cast to prevent UB).
+        let px = vec2<u32>(
+            u32(clamp(floor(pos.x), 0.0, 65535.0)),
+            u32(clamp(floor(pos.y), 0.0, 65535.0))
+        );
         let thr = tr_bayer8(px.x / 2u, px.y / 2u);
         mask = step(thr, p);
     }
@@ -398,6 +399,37 @@ mod tests {
         assert!(hlsl.contains("register(t1)"));
         assert!(hlsl.contains("register(s0)"));
         assert!(!hlsl.contains("cbuffer Frame"));
+        assert!(
+            !hlsl.contains("Constructarray"),
+            "transition HLSL must avoid local array dynamic indexing for FXC SM 5.0"
+        );
+    }
+
+    #[test]
+    fn bayer8_bit_interleave_matches_canonical_64_table() {
+        #[rustfmt::skip]
+        const EXPECTED: [u32; 64] = [
+             0, 32,  8, 40,  2, 34, 10, 42,
+            48, 16, 56, 24, 50, 18, 58, 26,
+            12, 44,  4, 36, 14, 46,  6, 38,
+            60, 28, 52, 20, 62, 30, 54, 22,
+             3, 35, 11, 43,  1, 33,  9, 41,
+            51, 19, 59, 27, 49, 17, 57, 25,
+            15, 47,  7, 39, 13, 45,  5, 37,
+            63, 31, 55, 23, 61, 29, 53, 21,
+        ];
+        for y in 0u32..8 {
+            for x in 0u32..8 {
+                let xc = x ^ y;
+                let v = ((xc & 1) << 5)
+                    | ((y & 1) << 4)
+                    | ((xc & 2) << 2)
+                    | ((y & 2) << 1)
+                    | ((xc & 4) >> 1)
+                    | ((y & 4) >> 2);
+                assert_eq!(v, EXPECTED[(y * 8 + x) as usize], "mismatch at ({x}, {y})");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

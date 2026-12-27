@@ -51,6 +51,17 @@ pub const KERNEL_FILES: [&str; 39] = [
 const PACK_MAGIC: &[u8; 4] = b"RSHP";
 const PACK_VERSION: u8 = 1;
 const PACK_ENTRY_COUNT: usize = 1 + KERNEL_FILES.len();
+/// Hard upper bound on decompressed shader pack size to prevent LZ4 length-prefix OOM bombs.
+const PACK_MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+// Compile-time guarantee that every catalog entry points to an in-bounds kernel index.
+const _: () = {
+    let mut i = 0usize;
+    while i < SHADER_COUNT {
+        assert!((SHADER_SPECS[i].kernel_idx as usize) < KERNEL_FILES.len());
+        i += 1;
+    }
+};
 
 /// Embedded LZ4-compressed archive of `shaders/rastra_std.wgsl` + all 39 kernel modules.
 pub const EMBEDDED_PACK_LZ4: &[u8] = include_bytes!("../../../shaders/pack.lz4");
@@ -87,7 +98,8 @@ pub fn encode_shader_pack(prelude: &str, kernels: &[&str]) -> Vec<u8> {
         "expected exactly {} kernel sources",
         KERNEL_FILES.len()
     );
-    let total_entries = 1 + kernels.len();
+    let total_entries = u16::try_from(1 + kernels.len()).expect("entry count fits in u16");
+    let prelude_len = u32::try_from(prelude.len()).expect("prelude length fits in u32");
     let cap = 7
         + 4
         + prelude.len()
@@ -95,20 +107,36 @@ pub fn encode_shader_pack(prelude: &str, kernels: &[&str]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(cap);
     raw.extend_from_slice(PACK_MAGIC);
     raw.push(PACK_VERSION);
-    raw.extend_from_slice(&(total_entries as u16).to_le_bytes());
+    raw.extend_from_slice(&total_entries.to_le_bytes());
 
-    raw.extend_from_slice(&(prelude.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&prelude_len.to_le_bytes());
     raw.extend_from_slice(prelude.as_bytes());
     for k in kernels {
-        raw.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        let k_len = u32::try_from(k.len()).expect("kernel length fits in u32");
+        raw.extend_from_slice(&k_len.to_le_bytes());
         raw.extend_from_slice(k.as_bytes());
     }
     lz4_flex::compress_prepend_size(&raw)
 }
 
 fn decode_shader_pack(bytes: &[u8]) -> Result<UnpackedPack, String> {
-    let raw = lz4_flex::decompress_size_prepended(bytes)
+    if bytes.len() < 4 {
+        return Err("truncated lz4 size prefix".to_owned());
+    }
+    let expected_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if expected_len == 0 || expected_len > PACK_MAX_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "invalid shader pack uncompressed size: {expected_len} (max {PACK_MAX_DECOMPRESSED_BYTES})"
+        ));
+    }
+    let raw = lz4_flex::decompress(&bytes[4..], expected_len)
         .map_err(|e| format!("lz4 decompress failed: {e}"))?;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "decompressed size mismatch: got {}, expected {expected_len}",
+            raw.len()
+        ));
+    }
     if raw.len() < 7 || &raw[0..4] != PACK_MAGIC || raw[4] != PACK_VERSION {
         return Err("invalid RSHP shader pack header".to_owned());
     }
@@ -119,12 +147,15 @@ fn decode_shader_pack(bytes: &[u8]) -> Result<UnpackedPack, String> {
     let mut off = 7usize;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        if off + 4 > raw.len() {
+        if raw.len() - off < 4 {
             return Err("truncated shader pack entry length".to_owned());
         }
         let len = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
         off += 4;
-        if off + len > raw.len() {
+        if len == 0 {
+            return Err("empty shader pack entry".to_owned());
+        }
+        if len > raw.len() - off {
             return Err("truncated shader pack entry body".to_owned());
         }
         let text = std::str::from_utf8(&raw[off..off + len])
@@ -132,6 +163,12 @@ fn decode_shader_pack(bytes: &[u8]) -> Result<UnpackedPack, String> {
             .to_owned();
         off += len;
         entries.push(text);
+    }
+    if off != raw.len() {
+        return Err(format!(
+            "unexpected trailing bytes in shader pack: {}",
+            raw.len() - off
+        ));
     }
     let mut it = entries.into_iter();
     let prelude = it.next().ok_or_else(|| "missing prelude".to_owned())?;
@@ -194,22 +231,70 @@ fn format_spec_consts(spec: &ShaderSpec) -> String {
 
 /// Lazily assemble and cache the complete standalone WGSL source for shader index `0..95`.
 pub(crate) fn assembled_wgsl_by_index(index: usize) -> &'static str {
-    WGSL_CACHE[index]
-        .get_or_init(|| {
-            let spec = &SHADER_SPECS[index];
-            let pack = unpacked_pack();
-            let kernel = &pack.kernels[spec.kernel_idx as usize];
-            let consts = format_spec_consts(spec);
-            let mut full = String::with_capacity(
-                pack.prelude.len() + consts.len() + kernel.len() + WGSL_EPILOGUE.len() + 8,
-            );
-            full.push_str(&pack.prelude);
-            full.push('\n');
-            full.push_str(&consts);
-            full.push('\n');
-            full.push_str(kernel);
-            full.push_str(WGSL_EPILOGUE);
-            full
-        })
-        .as_str()
+    let Some(slot) = WGSL_CACHE.get(index) else {
+        return "";
+    };
+    slot.get_or_init(|| {
+        let spec = &SHADER_SPECS[index];
+        let pack = unpacked_pack();
+        let kernel = &pack.kernels[spec.kernel_idx as usize];
+        let consts = format_spec_consts(spec);
+        let mut full = String::with_capacity(
+            pack.prelude.len() + consts.len() + kernel.len() + WGSL_EPILOGUE.len() + 8,
+        );
+        full.push_str(&pack.prelude);
+        full.push('\n');
+        full.push_str(&consts);
+        full.push('\n');
+        full.push_str(kernel);
+        full.push_str(WGSL_EPILOGUE);
+        full
+    })
+    .as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_shader_pack_rejects_lz4_bomb_and_corrupt_payloads() {
+        // 4-byte uncompressed size claiming ~2 GiB must be rejected before allocation.
+        let bomb = [0xFFu8, 0xFF, 0xFF, 0x7F, 0x00];
+        assert!(decode_shader_pack(&bomb).is_err());
+
+        // Zero size prefix or truncated prefix.
+        assert!(decode_shader_pack(&[]).is_err());
+        assert!(decode_shader_pack(&[0, 0, 0, 0]).is_err());
+
+        // Trailing bytes appended to a valid raw archive must be rejected.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PACK_MAGIC);
+        raw.push(PACK_VERSION);
+        raw.extend_from_slice(&(PACK_ENTRY_COUNT as u16).to_le_bytes());
+        for _ in 0..PACK_ENTRY_COUNT {
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.push(b'x');
+        }
+        let valid_lz4 = lz4_flex::compress_prepend_size(&raw);
+        assert!(decode_shader_pack(&valid_lz4).is_ok());
+
+        let mut trailing = raw.clone();
+        trailing.push(0x42);
+        let trailing_lz4 = lz4_flex::compress_prepend_size(&trailing);
+        assert!(decode_shader_pack(&trailing_lz4).is_err());
+
+        // Empty entry must be rejected.
+        let mut empty_entry = Vec::new();
+        empty_entry.extend_from_slice(PACK_MAGIC);
+        empty_entry.push(PACK_VERSION);
+        empty_entry.extend_from_slice(&(PACK_ENTRY_COUNT as u16).to_le_bytes());
+        empty_entry.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 1..PACK_ENTRY_COUNT {
+            empty_entry.extend_from_slice(&1u32.to_le_bytes());
+            empty_entry.push(b'x');
+        }
+        let empty_lz4 = lz4_flex::compress_prepend_size(&empty_entry);
+        assert!(decode_shader_pack(&empty_lz4).is_err());
+    }
 }

@@ -10,10 +10,12 @@ use std::sync::Mutex;
 
 use bp_core::depth_engine::{DEPTH_MAP_H, DEPTH_MAP_W, compute_depth_map_r8};
 use bp_core::effects::{
-    FxConfig, FxConfigV2, FxMode, generate_fx_shader_for_os,
+    FxConfig, FxConfigV2, FxMode, generate_fx_shader_for_mode, generate_fx_shader_for_os,
     generate_fx_shader_for_os_with_depth, pack_fx_params, pack_fx_params_v2,
 };
-use bp_core::shader::{compile_library_shader_for_os, pack_shader_params, shader_source_for_os};
+use bp_core::shader::{
+    compile_library_shader, compile_library_shader_for_os, pack_shader_params, shader_source_for_os,
+};
 use bp_ui::theme::ThemeId;
 use bp_ui::{GuiState, GuiView, Presenter, PreviewRequest, UiContext};
 
@@ -519,7 +521,6 @@ fn g_fx_live_v231_shader_with_static_modular_fx_animates_while_image_stays_stati
 
     let is_windows = cfg!(target_os = "windows");
     let os_tag = if is_windows { "windows" } else { "macos" };
-    let fx_src = generate_fx_shader_for_os(is_windows);
     let shader =
         compile_library_shader_for_os("aurora", os_tag, 1.0).expect("compile aurora shader");
     let shader_src = shader_source_for_os(os_tag, &shader);
@@ -541,6 +542,7 @@ fn g_fx_live_v231_shader_with_static_modular_fx_animates_while_image_stays_stati
         .expect("upload rich test image");
 
     for (name, mode) in [("lego", FxMode::Lego), ("oil_paint", FxMode::OilPaint)] {
+        let fx_src = generate_fx_shader_for_mode(mode, is_windows, false);
         let mut static_fx_v2 = FxConfigV2::from(&FxConfig {
             mode,
             scale: 1.0,
@@ -596,8 +598,41 @@ fn g_fx_live_v231_shader_with_static_modular_fx_animates_while_image_stays_stati
             "shader+{name} with motion=0 must still animate via live shader time*speed: MAE={sh_diff:.3}, changed_px={sh_changed_px}"
         );
 
+        // Verify `speed` actually changes the phase progression at the same `time_sec`.
+        let slow_params = pack_shader_params(0.25, 1.0, 1.0, 0.0);
+        let fast_params = pack_shader_params(2.50, 1.0, 1.0, 0.0);
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &slow_params,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.6,
+        })
+        .unwrap_or_else(|rc| panic!("shader+{name} slow speed failed: {rc}"));
+        let sh_slow = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &fast_params,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.6,
+        })
+        .unwrap_or_else(|rc| panic!("shader+{name} fast speed failed: {rc}"));
+        let sh_fast = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let speed_diff = mean_abs_diff(&sh_slow, &sh_fast);
+        assert!(
+            speed_diff >= 0.40,
+            "shader+{name} must respond to speed slider (0.25 vs 2.50 at t=2.6): MAE={speed_diff:.3}"
+        );
+
         // 2. Re-upload static image to slot 1 and verify static image + static modular FX (`motion == 0.0`)
-        //    has zero time drift across t=0.2s vs t=2.6s.
+        //    is bit-exact static across t=0.2s vs t=2.6s.
         pres.upload_image(1, &rich_img, W, H)
             .expect("re-upload rich test image");
         pres.render_preview_ex(&PreviewRequest {
@@ -625,10 +660,353 @@ fn g_fx_live_v231_shader_with_static_modular_fx_animates_while_image_stays_stati
         })
         .unwrap_or_else(|rc| panic!("image+{name} (motion=0) t=2.6 failed: {rc}"));
         let img_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
-        let img_diff = mean_abs_diff(&img_a, &img_b);
+        assert_eq!(
+            img_a, img_b,
+            "static image+{name} with motion=0 must remain bit-exact static across time"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+const CORE_16_LIVE_SHADERS: [&str; 16] = [
+    "alpine_mist",
+    "aurora",
+    "blueprint_flow",
+    "celadon_dew",
+    "cobalt_ripple",
+    "glass_prism",
+    "kinetic_grid",
+    "limestone_silk_wave",
+    "monolith_shaft",
+    "nebula",
+    "nordic_fjord",
+    "obsidian_caustics",
+    "solar_corona",
+    "terracotta_dunes",
+    "travertine_drift",
+    "zen_ink",
+];
+
+#[test]
+fn g_fx_live_v231_all_16_builtin_shaders_compile_animate_at_6h_and_survive_aspects() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(
+        bp_ui::has_native_presenter(),
+        "native GPU presenter must be available on macOS/Windows"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if !bp_ui::has_native_presenter() {
+        return;
+    }
+
+    let is_windows = cfg!(target_os = "windows");
+    let os_tag = if is_windows { "windows" } else { "macos" };
+    let shader_params = pack_shader_params(1.0, 1.0, 1.0, 0.0);
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rastra-g-fx-live-16-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let png_path = tmp_dir.join("frame_16.png");
+
+    let _clay_guard = CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = UiContext::init(W as f32, H as f32).expect("clay init");
+    let mut pres = Presenter::new_headless(W, H, 1.0).expect("headless presenter");
+
+    for id in CORE_16_LIVE_SHADERS {
+        let payload = compile_library_shader(id, 1.0)
+            .unwrap_or_else(|e| panic!("failed MSL+HLSL compile for {id}: {e}"));
+        assert!(payload.msl.contains("shader_fs"), "{id} missing MSL shader_fs");
+        assert!(payload.hlsl.contains("shader_fs"), "{id} missing HLSL shader_fs");
+        let src = shader_source_for_os(os_tag, &payload);
+
+        let mut render_at = |w: u32, h: u32, t: f32| -> Vec<u8> {
+            let luma = pres
+                .render_preview_ex(&PreviewRequest {
+                    shader_src: Some(src),
+                    shader_params: &shader_params,
+                    source_image_id: 0,
+                    fx_src: None,
+                    fx_params: &[],
+                    width: w,
+                    height: h,
+                    time_sec: t,
+                })
+                .unwrap_or_else(|rc| panic!("{id} preview {w}x{h} t={t} failed: {rc}"));
+            assert!(
+                luma.is_finite() && luma > 0.005 && luma < 0.995,
+                "{id} invalid luma={luma} at {w}x{h} t={t}"
+            );
+            let px = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+            let (mean, std) = image_stats(&px);
+            assert!(
+                mean > 0.015 && std > 0.006,
+                "{id} black/flat at {w}x{h} t={t}: mean={mean:.4} std={std:.4}"
+            );
+            px
+        };
+
+        // 1. Standard 16:9 animation across t = 0.0 -> 2.5 -> 21600.0 -> 21602.5 (6 hours).
+        let f_t0 = render_at(320, 180, 0.0);
+        let f_t2 = render_at(320, 180, 2.5);
+        let mae_early = mean_abs_diff(&f_t0, &f_t2);
         assert!(
-            img_diff < 1e-4,
-            "static image+{name} with motion=0 must remain completely static: MAE={img_diff:.5}"
+            mae_early >= 0.05,
+            "{id} did not animate visibly from t=0.0 to t=2.5: MAE={mae_early:.4}"
+        );
+
+        let f_6h = render_at(320, 180, 21600.0);
+        let f_6h_next = render_at(320, 180, 21602.5);
+        let mae_6h = mean_abs_diff(&f_6h, &f_6h_next);
+        assert!(
+            mae_6h >= 0.05,
+            "{id} stalled at 6h (t=21600 -> 21602.5): MAE={mae_6h:.4}"
+        );
+
+        // 2. Smooth 60fps adjacent-frame step at 6 hours without float32 stutter/freeze.
+        let f_6h_frame = render_at(320, 180, 21600.0 + (1.0 / 60.0));
+        assert_ne!(
+            f_6h, f_6h_frame,
+            "{id} froze between adjacent 60fps frames at t=21600.0"
+        );
+
+        // 3. Portrait (9:16 = 1080x1920 aspect) and ultrawide (43:18 = 3440x1440 aspect).
+        let _portrait = render_at(180, 320, 2.5);
+        let _ultrawide = render_at(430, 180, 2.5);
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn g_fx_live_v231_modular_fx_suite_never_kills_live_shader_motion() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(
+        bp_ui::has_native_presenter(),
+        "native GPU presenter must be available on macOS/Windows"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if !bp_ui::has_native_presenter() {
+        return;
+    }
+
+    let is_windows = cfg!(target_os = "windows");
+    let os_tag = if is_windows { "windows" } else { "macos" };
+    let shader =
+        compile_library_shader_for_os("cobalt_ripple", os_tag, 1.0).expect("compile cobalt_ripple");
+    let shader_src = shader_source_for_os(os_tag, &shader);
+    let params_normal = pack_shader_params(1.2, 1.0, 1.0, 0.0);
+    let params_slow = pack_shader_params(0.35, 1.0, 1.0, 0.0);
+    let params_fast = pack_shader_params(2.40, 1.0, 1.0, 0.0);
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rastra-g-fx-live-mod7-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let png_path = tmp_dir.join("frame_mod7.png");
+
+    let _clay_guard = CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = UiContext::init(W as f32, H as f32).expect("clay init");
+    let mut pres = Presenter::new_headless(W, H, 1.0).expect("headless presenter");
+
+    // Static FX cases (`motion == 0.0`): pixel_art, engraving, halftone, crt, split.
+    let static_cases: Vec<(&str, FxConfigV2)> = vec![
+        ("pixel_art", {
+            let mut v = FxConfigV2::from(&FxConfig {
+                mode: FxMode::PixelArt,
+                scale: 1.0,
+                density: 48.0,
+                ..FxConfig::default()
+            });
+            v.motion = 0.0;
+            v
+        }),
+        ("engraving", {
+            let mut v = FxConfigV2::from(&FxConfig {
+                mode: FxMode::Engraving,
+                scale: 1.0,
+                density: 48.0,
+                ..FxConfig::default()
+            });
+            v.motion = 0.0;
+            v
+        }),
+        ("halftone", {
+            let mut v = FxConfigV2::from(&FxConfig {
+                mode: FxMode::Halftone,
+                scale: 1.0,
+                density: 48.0,
+                ..FxConfig::default()
+            });
+            v.motion = 0.0;
+            v
+        }),
+        ("crt", {
+            let mut v = FxConfigV2::from(&FxConfig {
+                crt: 0.65,
+                ..FxConfig::default()
+            });
+            v.motion = 0.0;
+            v
+        }),
+        ("split", {
+            let mut v = FxConfigV2::from(&FxConfig {
+                mode: FxMode::PixelArt,
+                scale: 1.0,
+                density: 48.0,
+                split_enabled: true,
+                split_pos: 0.5,
+                ..FxConfig::default()
+            });
+            v.motion = 0.0;
+            v
+        }),
+    ];
+
+    for (label, cfg) in &static_cases {
+        let fx_src = generate_fx_shader_for_mode(cfg.base.mode, is_windows, false);
+        let fxp = pack_fx_params_v2(cfg);
+
+        for (tag, t_a, t_b) in [("early", 0.2f32, 2.6f32), ("6h", 21600.0f32, 21602.4f32)] {
+            pres.render_preview_ex(&PreviewRequest {
+                shader_src: Some(shader_src),
+                shader_params: &params_normal,
+                source_image_id: 0,
+                fx_src: Some(&fx_src),
+                fx_params: &fxp,
+                width: W,
+                height: H,
+                time_sec: t_a,
+            })
+            .unwrap_or_else(|rc| panic!("live+{label} ({tag}) t={t_a} failed: {rc}"));
+            let frame_a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+            let (mean_a, std_a) = image_stats(&frame_a);
+            assert!(
+                mean_a > 0.015 && std_a > 0.008,
+                "live+{label} ({tag}) black/flat: mean={mean_a:.3} std={std_a:.3}"
+            );
+
+            pres.render_preview_ex(&PreviewRequest {
+                shader_src: Some(shader_src),
+                shader_params: &params_normal,
+                source_image_id: 0,
+                fx_src: Some(&fx_src),
+                fx_params: &fxp,
+                width: W,
+                height: H,
+                time_sec: t_b,
+            })
+            .unwrap_or_else(|rc| panic!("live+{label} ({tag}) t={t_b} failed: {rc}"));
+            let frame_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+            let diff = mean_abs_diff(&frame_a, &frame_b);
+            let changed = frame_a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(frame_b.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+                .count();
+            assert!(
+                diff >= 0.20 && changed >= 200,
+                "static FX `{label}` ({tag}) killed live shader motion: MAE={diff:.3}, changed_px={changed}"
+            );
+        }
+    }
+
+    // Animated modular FX (`motion == 0.65`): animated_ascii, flow_field.
+    // Prove both time animation AND that the live shader's own speed visibly drives output at fixed FX time!
+    for (label, mode) in [
+        ("animated_ascii", FxMode::AnimatedAscii),
+        ("flow_field", FxMode::FlowField),
+    ] {
+        let fx_src = generate_fx_shader_for_mode(mode, is_windows, false);
+        let mut cfg = FxConfigV2::from(&FxConfig {
+            mode,
+            scale: 1.0,
+            density: 48.0,
+            ..FxConfig::default()
+        });
+        cfg.motion = 0.65;
+        cfg.speed = 1.0;
+        let fxp = pack_fx_params_v2(&cfg);
+
+        // A. Animated across time (including 6h mark).
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &params_normal,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 21600.0,
+        })
+        .unwrap_or_else(|rc| panic!("live+{label} t=21600 failed: {rc}"));
+        let f6a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let (mean, std) = image_stats(&f6a);
+        assert!(
+            mean > 0.015 && std > 0.008,
+            "live+{label} t=21600 black/flat: mean={mean:.3} std={std:.3}"
+        );
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &params_normal,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 21602.4,
+        })
+        .unwrap_or_else(|rc| panic!("live+{label} t=21602.4 failed: {rc}"));
+        let f6b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let t_diff = mean_abs_diff(&f6a, &f6b);
+        assert!(
+            t_diff >= 0.20,
+            "animated FX `{label}` stalled at 6h: MAE={t_diff:.3}"
+        );
+
+        // B. Fixed FX time (`t = 2.5`) with different live shader speed (`0.35` vs `2.40`):
+        //    proves the underlying live shader motion is NOT frozen or masked by the animated FX!
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &params_slow,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.5,
+        })
+        .unwrap_or_else(|rc| panic!("live+{label} slow shader failed: {rc}"));
+        let slow_px = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &params_fast,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.5,
+        })
+        .unwrap_or_else(|rc| panic!("live+{label} fast shader failed: {rc}"));
+        let fast_px = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+
+        let phase_diff = mean_abs_diff(&slow_px, &fast_px);
+        let phase_changed = slow_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(fast_px.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+            .count();
+        assert!(
+            phase_diff >= 0.20 && phase_changed >= 200,
+            "animated FX `{label}` masked underlying live shader phase: MAE={phase_diff:.3}, changed_px={phase_changed}"
         );
     }
 

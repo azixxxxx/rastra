@@ -14,8 +14,9 @@ use std::fmt;
 use naga::back::hlsl::{self, ShaderModel};
 use naga::back::msl;
 use naga::front::wgsl;
+use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy, Layouter};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::{ResourceBinding, ShaderStage};
+use naga::{AddressSpace, ResourceBinding, ShaderStage, Statement};
 
 pub use shader_catalog::{SHADER_SCHOOLS, ShaderSchool};
 pub use shader_pack::{
@@ -32,13 +33,17 @@ pub const SHADER_PARAMS_BYTES: usize = 16;
 pub const SHADER_MAX_SOURCE_BYTES: usize = 512 * 1024;
 const SHADER_MAX_NESTING_DEPTH: usize = 64;
 const SHADER_MAX_UNARY_CHAIN: usize = 64;
+const SHADER_MAX_ELSE_IF_CHAIN: usize = 128;
 
 /// Reject recursive-parser bombs before invoking `naga` on untrusted WGSL.
 fn prefilter_wgsl_structure(source: &str) -> Result<(), ShaderError> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut angle_depth = 0usize;
     let mut unary = 0usize;
+    let mut pending_else = false;
+    let mut else_if_chain = 0usize;
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
@@ -77,6 +82,45 @@ fn prefilter_wgsl_structure(source: &str) -> Result<(), ShaderError> {
                 }
             }
             unary = 0;
+            pending_else = false;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &bytes[start..i];
+            if word == b"else" {
+                pending_else = true;
+            } else if word == b"if" && pending_else {
+                pending_else = false;
+                else_if_chain += 1;
+                if else_if_chain > SHADER_MAX_ELSE_IF_CHAIN {
+                    return Err(ShaderError::InvalidArg(format!(
+                        "WGSL else-if chain exceeds {SHADER_MAX_ELSE_IF_CHAIN}"
+                    )));
+                }
+            } else {
+                pending_else = false;
+                if word == b"fn" {
+                    else_if_chain = 0;
+                }
+            }
+            unary = 0;
+            continue;
+        }
+        // Skip two-character arrow/comparison/shift operators so they do not perturb `<`/`>` depth.
+        if i + 1 < bytes.len()
+            && matches!(
+                (bytes[i], bytes[i + 1]),
+                (b'-', b'>') | (b'<', b'=') | (b'>', b'=') | (b'<', b'<') | (b'>', b'>')
+            )
+        {
+            unary = 0;
+            pending_else = false;
+            i += 2;
             continue;
         }
         match bytes[i] {
@@ -87,11 +131,39 @@ fn prefilter_wgsl_structure(source: &str) -> Result<(), ShaderError> {
                         "WGSL nesting depth exceeds {SHADER_MAX_NESTING_DEPTH}"
                     )));
                 }
+                if bytes[i] == b'{' {
+                    angle_depth = 0;
+                }
                 unary = 0;
+                pending_else = false;
             }
             b')' | b'}' | b']' => {
                 depth = depth.saturating_sub(1);
+                if bytes[i] == b'}' {
+                    angle_depth = 0;
+                }
                 unary = 0;
+                pending_else = false;
+            }
+            b'<' => {
+                angle_depth += 1;
+                if angle_depth > SHADER_MAX_NESTING_DEPTH {
+                    return Err(ShaderError::InvalidArg(format!(
+                        "WGSL template nesting depth exceeds {SHADER_MAX_NESTING_DEPTH}"
+                    )));
+                }
+                unary = 0;
+                pending_else = false;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                unary = 0;
+                pending_else = false;
+            }
+            b';' => {
+                angle_depth = 0;
+                unary = 0;
+                pending_else = false;
             }
             b'!' | b'~' | b'-' | b'+' | b'*' | b'&' => {
                 unary += 1;
@@ -100,9 +172,13 @@ fn prefilter_wgsl_structure(source: &str) -> Result<(), ShaderError> {
                         "WGSL unary operator chain exceeds {SHADER_MAX_UNARY_CHAIN}"
                     )));
                 }
+                pending_else = false;
             }
             b if b.is_ascii_whitespace() => {}
-            _ => unary = 0,
+            _ => {
+                unary = 0;
+                pending_else = false;
+            }
         }
         i += 1;
     }
@@ -274,13 +350,24 @@ pub(crate) fn compile_wgsl_to_msl_with_map_impl(
         per_entry_point_map.insert((*ep).to_owned(), ep_res);
     }
 
+    let bounds_check_policies = if force_loop_bounding {
+        BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Restrict,
+            buffer: BoundsCheckPolicy::Restrict,
+            image_load: BoundsCheckPolicy::Restrict,
+            binding_array: BoundsCheckPolicy::Restrict,
+        }
+    } else {
+        BoundsCheckPolicies::default()
+    };
+
     let options = msl::Options {
         lang_version: (2, 4),
         per_entry_point_map,
         inline_samplers: Vec::new(),
         spirv_cross_compatibility: false,
         fake_missing_bindings: false,
-        bounds_check_policies: naga::proc::BoundsCheckPolicies::default(),
+        bounds_check_policies,
         zero_initialize_workgroup_memory: true,
         force_loop_bounding,
     };
@@ -297,6 +384,15 @@ pub(crate) fn compile_wgsl_to_hlsl_with_map(
     source: &str,
     bindings: &[(u32, u32, hlsl::BindTarget)],
     include_frame_guard: bool,
+) -> Result<String, ShaderError> {
+    compile_wgsl_to_hlsl_with_map_impl(source, bindings, include_frame_guard, false)
+}
+
+fn compile_wgsl_to_hlsl_with_map_impl(
+    source: &str,
+    bindings: &[(u32, u32, hlsl::BindTarget)],
+    include_frame_guard: bool,
+    restrict_indexing: bool,
 ) -> Result<String, ShaderError> {
     let (module, info) = parse_and_validate_wgsl(source)?;
 
@@ -318,7 +414,7 @@ pub(crate) fn compile_wgsl_to_hlsl_with_map(
         special_constants_binding: None,
         push_constants_target: None,
         zero_initialize_workgroup_memory: true,
-        restrict_indexing: false,
+        restrict_indexing,
     };
 
     let mut body = String::new();
@@ -340,6 +436,11 @@ pub(crate) fn compile_wgsl_to_hlsl_with_map(
 fn compile_custom_wgsl_to_msl(wgsl: &str) -> Result<String, ShaderError> {
     let bindings = default_shader_msl_bindings();
     compile_wgsl_to_msl_with_map_impl(wgsl, &["shader_vs", "shader_fs"], &bindings, true)
+}
+
+fn compile_custom_wgsl_to_hlsl(wgsl: &str) -> Result<String, ShaderError> {
+    let bindings = default_shader_hlsl_bindings();
+    compile_wgsl_to_hlsl_with_map_impl(wgsl, &bindings, true, true)
 }
 
 fn default_shader_msl_bindings() -> [(u32, u32, msl::BindTarget); 2] {
@@ -468,15 +569,136 @@ pub fn compile_library_shader_for_os(
     })
 }
 
+fn block_can_exit_enclosing_loop(block: &naga::Block, allow_break: bool) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Statement::Break => allow_break,
+        Statement::Return { .. } | Statement::Kill => true,
+        Statement::Block(inner) => block_can_exit_enclosing_loop(inner, allow_break),
+        Statement::If { accept, reject, .. } => {
+            block_can_exit_enclosing_loop(accept, allow_break)
+                || block_can_exit_enclosing_loop(reject, allow_break)
+        }
+        Statement::Switch { cases, .. } => {
+            // `break` inside a switch exits the switch, not the enclosing loop.
+            cases
+                .iter()
+                .any(|c| block_can_exit_enclosing_loop(&c.body, false))
+        }
+        Statement::Loop {
+            body, continuing, ..
+        } => {
+            // `break` inside a nested loop exits only the nested loop; `return`/`kill` exits all.
+            block_can_exit_enclosing_loop(body, false)
+                || block_can_exit_enclosing_loop(continuing, false)
+        }
+        _ => false,
+    })
+}
+
+fn block_has_exitless_loop(block: &naga::Block) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Statement::Block(inner) => block_has_exitless_loop(inner),
+        Statement::If { accept, reject, .. } => {
+            block_has_exitless_loop(accept) || block_has_exitless_loop(reject)
+        }
+        Statement::Switch { cases, .. } => cases.iter().any(|c| block_has_exitless_loop(&c.body)),
+        Statement::Loop {
+            body,
+            continuing,
+            break_if,
+        } => {
+            let has_exit = break_if.is_some()
+                || block_can_exit_enclosing_loop(body, true)
+                || block_can_exit_enclosing_loop(continuing, true);
+            !has_exit || block_has_exitless_loop(body) || block_has_exitless_loop(continuing)
+        }
+        _ => false,
+    })
+}
+
+/// Validate entry points, uniform resource ABI, and loop exits for untrusted custom shaders.
+fn validate_custom_shader_module(wgsl: &str) -> Result<(), ShaderError> {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?;
+    let has_vs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == ShaderStage::Vertex && ep.name == "shader_vs");
+    let has_fs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == ShaderStage::Fragment && ep.name == "shader_fs");
+    if !has_vs || !has_fs {
+        return Err(ShaderError::Validation(
+            "shader must define vertex `shader_vs` and fragment `shader_fs` entry points"
+                .to_owned(),
+        ));
+    }
+
+    let mut layouter = Layouter::default();
+    layouter
+        .update(module.to_ctx())
+        .map_err(|err| ShaderError::Validation(format!("layout error: {err}")))?;
+
+    for (_, gv) in module.global_variables.iter() {
+        match gv.space {
+            AddressSpace::Private => {}
+            AddressSpace::Uniform => {
+                let Some(ResourceBinding { group: 0, binding }) = gv.binding else {
+                    return Err(ShaderError::Validation(
+                        "custom shader uniforms must bind only to @group(0) @binding(0) or @binding(1)"
+                            .to_owned(),
+                    ));
+                };
+                let max_bytes = match binding {
+                    0 => SHADER_FRAME_BYTES as u32,
+                    1 => SHADER_PARAMS_BYTES as u32,
+                    _ => {
+                        return Err(ShaderError::Validation(format!(
+                            "custom shader uniform @group(0) @binding({binding}) is not supported"
+                        )));
+                    }
+                };
+                let size = layouter[gv.ty].size;
+                if size > max_bytes {
+                    return Err(ShaderError::Validation(format!(
+                        "custom shader uniform @binding({binding}) size {size} exceeds {max_bytes}-byte host ABI"
+                    )));
+                }
+            }
+            other => {
+                return Err(ShaderError::Validation(format!(
+                    "custom shader global address space {other:?} is not allowed"
+                )));
+            }
+        }
+    }
+
+    for (_, func) in module.functions.iter() {
+        if block_has_exitless_loop(&func.body) {
+            return Err(ShaderError::Validation(
+                "custom shader contains an unbounded loop with no break/return exit".to_owned(),
+            ));
+        }
+    }
+    for ep in &module.entry_points {
+        if block_has_exitless_loop(&ep.function.body) {
+            return Err(ShaderError::Validation(
+                "custom shader contains an unbounded loop with no break/return exit".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compile a user-supplied custom WGSL shader to both MSL and HLSL SM 5.0.
 pub fn compile_custom_shader(
     id: &str,
     wgsl: &str,
     speed: f32,
 ) -> Result<ShaderPayload, ShaderError> {
-    validate_shader_entry_points(wgsl)?;
+    validate_custom_shader_module(wgsl)?;
     let msl = compile_custom_wgsl_to_msl(wgsl)?;
-    let hlsl = compile_wgsl_to_hlsl(wgsl)?;
+    let hlsl = compile_custom_wgsl_to_hlsl(wgsl)?;
     let clean_id = if id.trim().is_empty() {
         "custom"
     } else {
@@ -500,9 +722,9 @@ pub fn compile_custom_shader_for_os(
     os_tag: &str,
     speed: f32,
 ) -> Result<ShaderPayload, ShaderError> {
-    validate_shader_entry_points(wgsl)?;
+    validate_custom_shader_module(wgsl)?;
     let (msl, hlsl) = if is_windows_tag(os_tag) {
-        (String::new(), compile_wgsl_to_hlsl(wgsl)?)
+        (String::new(), compile_custom_wgsl_to_hlsl(wgsl)?)
     } else {
         (compile_custom_wgsl_to_msl(wgsl)?, String::new())
     };
@@ -710,6 +932,148 @@ mod tests {
             parse_and_validate_wgsl(&oversized),
             Err(ShaderError::InvalidArg(_))
         ));
+        // Template `<`/`>` nesting bomb must be rejected before naga parsing.
+        let template_bomb = format!(
+            "alias T = {}f32{};",
+            "array<".repeat(80),
+            ", 1>".repeat(80)
+        );
+        assert!(matches!(
+            parse_and_validate_wgsl(&template_bomb),
+            Err(ShaderError::InvalidArg(_))
+        ));
+        // Deep `else if` chain bomb in one function must be rejected.
+        let mut else_if_bomb = String::from(
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> { if (false) { return vec4<f32>(0.0); }",
+        );
+        for _ in 0..150 {
+            else_if_bomb.push_str(" else if (false) { return vec4<f32>(0.0); }");
+        }
+        else_if_bomb.push_str(" return vec4<f32>(1.0); }");
+        assert!(matches!(
+            parse_and_validate_wgsl(&else_if_bomb),
+            Err(ShaderError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn custom_shader_rejects_bad_abi_storage_and_exitless_loops() {
+        let storage_shader = r#"
+@group(0) @binding(0) var<storage, read> evil: array<f32>;
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(evil[0], 0.0, 0.0, 1.0);
+}
+"#;
+        assert!(matches!(
+            compile_custom_shader("evil_storage", storage_shader, 1.0),
+            Err(ShaderError::Validation(_))
+        ));
+
+        let oversized_params = r#"
+struct BigParams { a: vec4<f32>, b: vec4<f32> };
+@group(0) @binding(1) var<uniform> params: BigParams;
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs() -> @location(0) vec4<f32> {
+    return params.a + params.b;
+}
+"#;
+        assert!(matches!(
+            compile_custom_shader("big_params", oversized_params, 1.0),
+            Err(ShaderError::Validation(_))
+        ));
+
+        let extra_binding = r#"
+struct Params { v: vec4<f32> };
+@group(1) @binding(0) var<uniform> p: Params;
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs() -> @location(0) vec4<f32> {
+    return p.v;
+}
+"#;
+        assert!(matches!(
+            compile_custom_shader("extra_group", extra_binding, 1.0),
+            Err(ShaderError::Validation(_))
+        ));
+
+        let infinite_loop = r#"
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs() -> @location(0) vec4<f32> {
+    var x: f32 = 0.0;
+    loop {
+        x = x + 1.0;
+    }
+    return vec4<f32>(x, 0.0, 0.0, 1.0);
+}
+"#;
+        assert!(matches!(
+            compile_custom_shader("inf_loop", infinite_loop, 1.0),
+            Err(ShaderError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn custom_shader_restricts_dynamic_array_indexing_in_msl_and_hlsl() {
+        let wgsl = r#"
+@vertex fn shader_vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn shader_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    var arr = array<f32, 4>(0.1, 0.3, 0.6, 0.9);
+    let idx = u32(max(pos.x, 0.0));
+    return vec4<f32>(arr[idx], 0.0, 0.0, 1.0);
+}
+"#;
+        let payload = compile_custom_shader("indexed", wgsl, 1.0).unwrap();
+        assert!(
+            payload.msl.contains("metal::min(") || payload.msl.contains("min("),
+            "custom MSL must clamp dynamic array indexing:\n{}",
+            payload.msl
+        );
+        assert!(
+            payload.hlsl.contains("min("),
+            "custom HLSL must enable restrict_indexing clamping:\n{}",
+            payload.hlsl
+        );
+    }
+
+    #[test]
+    fn cpu_renderer_handles_6h_time_extreme_t_and_portrait_ultrawide_aspects() {
+        for id in ["aurora", "limestone_silk", "blueprint_flow", "zen_ink", "monolith_shaft"] {
+            let t6h_a = render_shader_cpu(id, 32, 18, 21600.0).unwrap();
+            let t6h_b = render_shader_cpu(id, 32, 18, 21602.5).unwrap();
+            assert_ne!(t6h_a, t6h_b, "{id} CPU render stalled at 6h");
+
+            // Wrapped 6h time matches GPU `rs_t(21600.0) = 1120.0`.
+            let t_mod = render_shader_cpu(id, 32, 18, 1120.0).unwrap();
+            assert_eq!(t6h_a, t_mod, "{id} CPU time wrap must match 4096s period");
+
+            // Extreme finite time must not overflow to NaN/black.
+            let huge = render_shader_cpu(id, 16, 16, 1e35).unwrap();
+            assert!(huge.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+            // Portrait (9:16) and ultrawide (21:9) aspects render cleanly and non-flat.
+            for (w, h) in [(18, 32), (43, 18)] {
+                let buf = render_shader_cpu(id, w, h, 2.5).unwrap();
+                let first = &buf[0..4];
+                assert!(
+                    buf.as_chunks::<4>().0.iter().any(|px| {
+                        px[0].abs_diff(first[0]) > 4
+                            || px[1].abs_diff(first[1]) > 4
+                            || px[2].abs_diff(first[2]) > 4
+                    }),
+                    "{id} CPU render flat at {w}x{h}"
+                );
+            }
+        }
     }
 
     #[test]

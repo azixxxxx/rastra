@@ -26,16 +26,22 @@ fn sstep(lo: f32, hi: f32, x: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
+/// WGSL-compatible `fract(x) = x - floor(x)` in `[0, 1)` for negative and positive coordinates.
+#[inline]
+fn wgsl_fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
 #[inline]
 fn hash21(x: f32, y: f32) -> f32 {
-    let mut px = (x * 0.1031).fract().abs();
-    let mut py = (y * 0.1031).fract().abs();
-    let mut pz = (x * 0.1031).fract().abs();
+    let mut px = wgsl_fract(x * 0.1031);
+    let mut py = wgsl_fract(y * 0.1031);
+    let mut pz = wgsl_fract(x * 0.1031);
     let d = px * (py + 33.33) + py * (pz + 33.33) + pz * (px + 33.33);
     px += d;
     py += d;
     pz += d;
-    ((px + py) * pz).fract().abs()
+    wgsl_fract((px + py) * pz)
 }
 
 fn vnoise(x: f32, y: f32) -> f32 {
@@ -43,8 +49,9 @@ fn vnoise(x: f32, y: f32) -> f32 {
     let iy = y.floor();
     let fx = x - ix;
     let fy = y - iy;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
+    // Quintic smoothstep matching `rs_vnoise` in `shaders/rastra_std.wgsl`.
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
     let a = hash21(ix, iy);
     let b = hash21(ix + 1.0, iy);
     let c = hash21(ix, iy + 1.0);
@@ -56,7 +63,13 @@ fn vnoise(x: f32, y: f32) -> f32 {
 pub(crate) fn sample_cpu_spec(spec: &ShaderSpec, u: f32, v: f32, aspect: f32, t_raw: f32) -> [f32; 3] {
     let px = (u - 0.5) * aspect;
     let py = v - 0.5;
-    let t = t_raw * spec.p0[0].max(0.15);
+    // Mirror GPU `rs_t()` 4096s wrap to keep multi-day f32 precision crisp and overflow-free.
+    let t_wrapped = if t_raw.is_finite() {
+        t_raw.rem_euclid(4096.0)
+    } else {
+        0.0
+    };
+    let t = t_wrapped * spec.p0[0].max(0.15);
     let c0 = spec.c0;
     let c1 = spec.c1;
     let c2 = spec.c2;
@@ -73,9 +86,9 @@ pub(crate) fn sample_cpu_spec(spec: &ShaderSpec, u: f32, v: f32, aspect: f32, t_
         }
         ShaderSchool::BlueprintCadence => {
             let f = (px * 3.2 + t * 0.25).sin() * (py * 2.8 - t * 0.18).cos();
-            let iso = 1.0 - sstep(0.02, 0.07, ((f * 4.5).fract().abs() - 0.5).abs());
-            let gx = sstep(0.45, 0.495, ((px * 8.0 + t * 0.05).fract().abs() - 0.5).abs());
-            let gy = sstep(0.45, 0.495, ((py * 8.0).fract().abs() - 0.5).abs());
+            let iso = 1.0 - sstep(0.02, 0.07, (wgsl_fract(f * 4.5) - 0.5).abs());
+            let gx = sstep(0.45, 0.495, (wgsl_fract(px * 8.0 + t * 0.05) - 0.5).abs());
+            let gy = sstep(0.45, 0.495, (wgsl_fract(py * 8.0) - 0.5).abs());
             let col = lerp3(c0, c1, gx.max(gy) * 0.32);
             let col = lerp3(col, c2, iso * 0.65);
             let ch = (1.0 - sstep(0.0, 0.008, px.abs())) * (1.0 - sstep(0.08, 0.10, py.abs()));
@@ -91,8 +104,8 @@ pub(crate) fn sample_cpu_spec(spec: &ShaderSpec, u: f32, v: f32, aspect: f32, t_
             col
         }
         ShaderSchool::KineticBauhaus => {
-            let gx = (px * 7.0).fract().abs() - 0.5;
-            let gy = (py * 7.0).fract().abs() - 0.5;
+            let gx = wgsl_fract(px * 7.0) - 0.5;
+            let gy = wgsl_fract(py * 7.0) - 0.5;
             let ix = (px * 7.0).floor();
             let iy = (py * 7.0).floor();
             let ph = (t * 0.65 + ix * 0.5 + iy * 0.35).sin() * 0.5 + 0.5;
