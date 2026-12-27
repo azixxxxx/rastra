@@ -4,7 +4,7 @@
 mod dictionary;
 mod parse;
 
-pub use parse::{normalize, transliterate, wallhaven_translate};
+pub use parse::{normalize, transliterate, wallhaven_translate, PALETTE_29};
 use std::cmp::Reverse;
 
 /// Minimum size on both axes.
@@ -100,6 +100,22 @@ impl Term {
     }
 }
 
+/// Internal Wallhaven-specific typed query extensions stored on `Query` so `wallhaven::Search`
+/// keeps its public field layout backward-compatible while supporting rich typed filters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WallhavenOpts {
+    /// Encoded `TopRange` index (`None` => default `1M`).
+    pub(crate) top_range: Option<u8>,
+    /// Explicit 3-bit category mask (`bit2=general, bit1=anime, bit0=people`).
+    pub(crate) categories_bits: Option<u8>,
+    /// Explicit minimum resolution override `(width, height)`.
+    pub(crate) atleast: Option<(u32, u32)>,
+    /// Explicit Wallhaven `ratios` parameter (validated, e.g. `"16x9"`, `"16x9,16x10"`, `"landscape"`).
+    pub(crate) ratios: Option<String>,
+    /// Server seed for deterministic `sorting=random` pagination.
+    pub(crate) seed: Option<String>,
+}
+
 /// Parsed query. Conflicts are unsatisfiable, never last-write-wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -121,6 +137,8 @@ pub struct Query {
     wallhaven_q: String,
     /// Opt-in strict `/w/{id}` tag-proof toggle (default `false`: direct 1-request search).
     exact_tags: bool,
+    /// Optional Wallhaven-specific typed options (`topRange`, `categories`, `atleast`, `ratios`, `seed`).
+    pub(crate) wh_opts: WallhavenOpts,
 }
 
 /// A borrowed row. Do not populate tags or category from titles or descriptions.
@@ -212,6 +230,21 @@ impl Query {
                 row.luma
                     .is_some_and(|l| (0.0..=1.0).contains(&l) && (l < 0.5) == dark)
             })
+            && self.color.is_none_or(|c| row.colors.contains(&c))
+            && (!self.anime || row.category == Some("anime"))
+    }
+
+    /// Wallhaven card hard-filter check: identical to `filters` except `dark`/`light` does not
+    /// reject cards with `luma: None` because Wallhaven has no luma field and filters `"dark"` /
+    /// `"light"` server-side via `q=`.
+    pub(crate) fn wallhaven_filters(&self, row: &SearchItem<'_>) -> bool {
+        !self.conflict
+            && self.resolution.is_none_or(|r| {
+                let (w, h) = r.dimensions();
+                row.width >= w && row.height >= h
+            })
+            && self.aspect.is_none_or(|a| a.matches(row.width, row.height))
+            && self.kind.is_none_or(|k| k == row.kind)
             && self.color.is_none_or(|c| row.colors.contains(&c))
             && (!self.anime || row.category == Some("anime"))
     }

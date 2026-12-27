@@ -1,5 +1,5 @@
 //! Explicit read-only smoke. No credentials, redirects, retries or media downloads.
-use bp_catalog::connectors::wallhaven::{Client, Search, Transport};
+use bp_catalog::connectors::wallhaven::{Client, Edits, Search, Transport};
 use bp_catalog::{json, search::SearchOutcome, CatalogError, FetchRequest, FetchResponse};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ impl Transport for PublicApi {
     ) -> Result<(FetchResponse, Option<Duration>), CatalogError> {
         assert!(req.headers.is_empty());
         assert!(req.url.starts_with("https://wallhaven.cc/api/v1/search?"));
-        assert!(self.starts.len() < 2);
+        assert!(self.starts.len() < 4);
         let now = Instant::now();
         if let Some(last) = self.starts.last() {
             assert!(now.duration_since(*last) >= Duration::from_millis(1500));
@@ -107,6 +107,71 @@ fn live_multi_word_and_toplist_are_single_request() {
     println!("toplist: admitted {} in {:?}", items.len(), t1.elapsed());
     assert_eq!(items.len(), 24);
     assert_eq!(api.starts.len(), 2, "zero /w/{{id}} proof calls");
+}
+
+#[test]
+#[ignore = "live public Wallhaven pagination and dark query test, run explicitly"]
+fn live_pagination_page1_page2_and_dark_query() {
+    use bp_catalog::connectors::wallhaven::{Category, Purity, Sorting, TopRange};
+    use bp_catalog::search::Resolution;
+    use std::collections::HashSet;
+
+    let mut client = Client::new(true, None).unwrap();
+    let mut api = PublicApi::default();
+    let edits = Edits::default();
+
+    let mut p1_search = Search::new("", 1).with_top_range(TopRange::Month1);
+    p1_search.category = Category::All;
+    p1_search.purity = Purity::Safe;
+    p1_search.sorting = Sorting::Toplist;
+    p1_search.query.resolution = Some(Resolution::FullHd);
+
+    let p1 = client.page(&mut api, edits.schedule_immediate(p1_search.clone())).unwrap();
+    assert!(!p1.is_empty(), "page 1 must not be empty");
+    assert_eq!(p1.meta().current_page, 1);
+    assert!(p1.meta().last_page > 1, "expected last_page > 1, got {:?}", p1.meta());
+    assert!(p1.meta().total > 24, "expected total > 24, got {:?}", p1.meta());
+    assert!(p1.has_next());
+    let mut ids1 = HashSet::new();
+    for i in 0..p1.len() {
+        let card = client.verify_card(&mut api, &p1, i).unwrap().unwrap();
+        ids1.insert(card.item.id);
+    }
+
+    let mut p2_search = p1_search;
+    p2_search.page = 2;
+    let p2 = client.page(&mut api, edits.schedule_immediate(p2_search)).unwrap();
+    assert!(!p2.is_empty(), "page 2 must not be empty");
+    assert_eq!(p2.meta().current_page, 2);
+    assert!(p2.meta().last_page > 1);
+    let mut ids2 = HashSet::new();
+    for i in 0..p2.len() {
+        let card = client.verify_card(&mut api, &p2, i).unwrap().unwrap();
+        ids2.insert(card.item.id);
+    }
+    let overlap: usize = ids1.intersection(&ids2).count();
+    assert!(overlap < ids2.len(), "page 1 and page 2 must return distinct cards");
+    println!(
+        "live pagination: page1={} cards, page2={} cards, overlap={}, last_page={}, total={}",
+        ids1.len(),
+        ids2.len(),
+        overlap,
+        p2.meta().last_page,
+        p2.meta().total
+    );
+
+    // Verify `"dark"` query returns real Wallhaven results (v2.1 fix).
+    let dark = Search::new("dark", 1);
+    assert!(dark.url().contains("q=dark&"), "{}", dark.url());
+    let dark_page = client.page(&mut api, edits.schedule_immediate(dark)).unwrap();
+    assert!(!dark_page.is_empty(), "dark query must return real wallpapers");
+    assert!(dark_page.meta().last_page > 1, "dark last_page={:?}", dark_page.meta());
+    println!(
+        "live dark query: {} cards, last_page={}, total={}",
+        dark_page.len(),
+        dark_page.meta().last_page,
+        dark_page.meta().total
+    );
 }
 
 #[test]

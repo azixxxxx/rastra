@@ -90,7 +90,7 @@ pub(super) fn concept(form: &str) -> Option<&'static str> {
 }
 
 /// Official Wallhaven API v1 documented 29-color palette.
-pub(super) const PALETTE_29: [u32; 29] = [
+pub const PALETTE_29: [u32; 29] = [
     0x660000, 0x990000, 0xcc0000, 0xcc3333, 0xea4c88, 0x993399, 0x663399, 0x333399, 0x0066cc,
     0x0099cc, 0x66cccc, 0x77cc33, 0x669900, 0x336600, 0x666600, 0x999900, 0xcccc33, 0xffff00,
     0xffcc33, 0xff9900, 0xff6600, 0xcc6633, 0x996633, 0x663300, 0x000000, 0x999999, 0xcccccc,
@@ -133,6 +133,8 @@ fn color(word: &str) -> Option<u32> {
 }
 
 /// True when a normalized token is a local filter keyword rather than a Wallhaven tag term.
+/// Note: `"dark"` / `"light"` (and Russian equivalents) are intentionally NOT dropped here so
+/// Wallhaven topic searches like `"dark"` or `"темные"` return matching wallpapers via `q=`.
 pub(super) fn is_filter_token(word: &str) -> bool {
     matches!(
         word,
@@ -153,16 +155,6 @@ pub(super) fn is_filter_token(word: &str) -> bool {
             | "16x9"
             | "16x10"
             | "21x9"
-            | "dark"
-            | "темный"
-            | "темная"
-            | "темные"
-            | "темное"
-            | "light"
-            | "светлый"
-            | "светлая"
-            | "светлые"
-            | "светлое"
             | "video"
             | "videos"
             | "видео"
@@ -182,6 +174,15 @@ pub(super) fn is_filter_token(word: &str) -> bool {
             | "wallpaper"
             | "обои"
     ) || color(word).is_some()
+}
+
+/// Map Russian/English theme tone words to Wallhaven search terms (`"dark"` / `"light"`).
+fn tone_search_term(word: &str) -> Option<&'static str> {
+    match word {
+        "dark" | "темный" | "темная" | "темные" | "темное" => Some("dark"),
+        "light" | "светлый" | "светлая" | "светлые" | "светлое" => Some("light"),
+        _ => None,
+    }
 }
 
 fn conflicts<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
@@ -375,7 +376,9 @@ pub fn wallhaven_translate(text: &str) -> String {
             continue;
         }
         // Single-token translation.
-        let translated = if let Some(eng) = entity_search_form(body_norm) {
+        let translated = if let Some(tone) = tone_search_term(body_norm) {
+            tone.to_string()
+        } else if let Some(eng) = entity_search_form(body_norm) {
             eng.to_string()
         } else if let Some(eng) = concept(body_norm) {
             naturalize_concept(eng).to_string()
