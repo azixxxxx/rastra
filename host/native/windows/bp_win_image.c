@@ -1,4 +1,4 @@
-#include "bp_win_internal.h"
+#include "bp_win_private.h"
 
 #include <bcrypt.h>
 #include <d3dcompiler.h>
@@ -34,10 +34,14 @@ typedef struct BpShaderBlob {
     LONG refs;
 } BpShaderBlob;
 
+static const IID BP_IID_ID3DBlob = {
+    0x8ba5fb08, 0x5195, 0x40e2, { 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02 }
+};
+
 static HRESULT STDMETHODCALLTYPE bp_blob_query(ID3DBlob *This, REFIID iid, void **out) {
     if (!out) return E_POINTER;
     *out = NULL;
-    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ID3DBlob)) {
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &BP_IID_ID3DBlob)) {
         *out = This; IUnknown_AddRef((IUnknown *)This); return S_OK;
     }
     return E_NOINTERFACE;
@@ -55,6 +59,7 @@ static ID3D10BlobVtbl bp_blob_vtbl = { bp_blob_query, bp_blob_add, bp_blob_relea
 
 static ID3DBlob *bp_blob_copy(ID3DBlob *source) {
     SIZE_T size = ID3D10Blob_GetBufferSize(source);
+    if (!size) return NULL;
     BpShaderBlob *copy = (BpShaderBlob *)calloc(1, sizeof(*copy));
     if (!copy) return NULL;
     copy->bytes = (uint8_t *)malloc(size);
@@ -69,20 +74,61 @@ typedef HRESULT (WINAPI *BpD3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHAD
 static SRWLOCK g_compiler_lock;
 static HMODULE g_compiler_mod;
 static BpD3DCompileFn g_d3d_compile;
+static uint32_t g_compiler_active;
+static uint64_t g_compiler_last_ms;
 
-static BpD3DCompileFn bp_win_get_d3d_compile(void) {
-    AcquireSRWLockShared(&g_compiler_lock);
-    BpD3DCompileFn fn = g_d3d_compile;
-    ReleaseSRWLockShared(&g_compiler_lock);
-    if (fn) return fn;
+static BpD3DCompileFn bp_win_compiler_acquire(void) {
     AcquireSRWLockExclusive(&g_compiler_lock);
     if (!g_compiler_mod) {
         g_compiler_mod = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (g_compiler_mod) g_d3d_compile = (BpD3DCompileFn)GetProcAddress(g_compiler_mod, "D3DCompile");
+        if (g_compiler_mod) {
+            g_d3d_compile = (BpD3DCompileFn)GetProcAddress(g_compiler_mod, "D3DCompile");
+            if (!g_d3d_compile) { FreeLibrary(g_compiler_mod); g_compiler_mod = NULL; }
+        }
     }
-    fn = g_d3d_compile;
+    BpD3DCompileFn fn = g_d3d_compile;
+    if (fn) g_compiler_active++;
     ReleaseSRWLockExclusive(&g_compiler_lock);
     return fn;
+}
+
+static void bp_win_compiler_release(void) {
+    AcquireSRWLockExclusive(&g_compiler_lock);
+    if (g_compiler_active > 0u) {
+        g_compiler_active--;
+        g_compiler_last_ms = GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&g_compiler_lock);
+}
+
+uint64_t bp_win_compiler_unload_wait_ms(uint64_t idle_ms) {
+    AcquireSRWLockShared(&g_compiler_lock);
+    uint64_t wait = UINT64_MAX;
+    if (g_compiler_mod) {
+        if (g_compiler_active > 0u) wait = idle_ms;
+        else {
+            uint64_t now = GetTickCount64();
+            uint64_t elapsed = now >= g_compiler_last_ms ? (now - g_compiler_last_ms) : 0u;
+            wait = elapsed >= idle_ms ? 0u : (idle_ms - elapsed);
+        }
+    }
+    ReleaseSRWLockShared(&g_compiler_lock);
+    return wait;
+}
+
+bool bp_win_compiler_maybe_unload(uint64_t idle_ms) {
+    AcquireSRWLockExclusive(&g_compiler_lock);
+    bool unloaded = false;
+    if (g_compiler_mod && g_compiler_active == 0u) {
+        uint64_t now = GetTickCount64();
+        if (now >= g_compiler_last_ms && (now - g_compiler_last_ms) >= idle_ms) {
+            FreeLibrary(g_compiler_mod);
+            g_compiler_mod = NULL; g_d3d_compile = NULL; g_compiler_last_ms = 0u;
+            unloaded = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_compiler_lock);
+    return unloaded;
 }
 
 ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry, const char *profile) {
@@ -103,7 +149,7 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     }
     ReleaseSRWLockShared(&g_shader_cache_lock);
     if (cached) return cached;
-    BpD3DCompileFn compile = bp_win_get_d3d_compile();
+    BpD3DCompileFn compile = bp_win_compiler_acquire();
     if (!compile) return NULL;
     ID3DBlob *blob = NULL, *errors = NULL;
     HRESULT hr = compile(source, len, NULL, NULL, NULL, entry, profile,
@@ -114,11 +160,9 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     }
     ID3DBlob *owned = SUCCEEDED(hr) && blob ? bp_blob_copy(blob) : NULL;
     if (blob) ID3D10Blob_Release(blob);
+    bp_win_compiler_release();
     blob = owned;
-    if (FAILED(hr) || !blob) {
-        if (blob) ID3D10Blob_Release(blob);
-        return NULL;
-    }
+    if (FAILED(hr) || !blob) { if (blob) ID3D10Blob_Release(blob); return NULL; }
     AcquireSRWLockExclusive(&g_shader_cache_lock);
     UINT match = count, empty = count, victim = 0;
     LONG64 oldest = LLONG_MAX;
@@ -129,16 +173,70 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     }
     UINT slot = match < count ? match : (empty < count ? empty : victim);
     if (slots[slot].blob) ID3D10Blob_Release(slots[slot].blob);
-    slots[slot].hash = hash;
-    slots[slot].blob = blob;
+    slots[slot].hash = hash; slots[slot].blob = blob;
     slots[slot].used_seq = InterlockedIncrement64(&g_shader_cache_seq);
     ID3D10Blob_AddRef(blob);
     ReleaseSRWLockExclusive(&g_shader_cache_lock);
     return blob;
 }
 
-BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes,
-    uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
+static UINT bp_wic_read_orientation(IWICBitmapFrameDecode *frame) {
+    IWICMetadataQueryReader *reader = NULL;
+    if (FAILED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &reader)) || !reader) return 1u;
+    static const wchar_t *const keys[3] = {
+        L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}", L"/xmp/tiff:Orientation"
+    };
+    UINT orient = 1u;
+    PROPVARIANT val; PropVariantInit(&val);
+    for (UINT k = 0; k < 3u; k++) {
+        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, keys[k], &val))) {
+            if (val.vt == VT_UI2) orient = val.uiVal;
+            else if (val.vt == VT_UI4) orient = val.ulVal;
+            else if (val.vt == VT_LPSTR && val.pszVal) orient = (UINT)strtoul(val.pszVal, NULL, 10);
+            else if (val.vt == VT_LPWSTR && val.pwszVal) orient = (UINT)wcstoul(val.pwszVal, NULL, 10);
+            PropVariantClear(&val); break;
+        }
+        PropVariantClear(&val);
+    }
+    IWICMetadataQueryReader_Release(reader);
+    return (orient >= 1u && orient <= 8u) ? orient : 1u;
+}
+
+static WICBitmapTransformOptions bp_wic_orient_transform(UINT orient) {
+    switch (orient) {
+    case 2u: return WICBitmapTransformFlipHorizontal;
+    case 3u: return WICBitmapTransformRotate180;
+    case 4u: return WICBitmapTransformFlipVertical;
+    case 5u: return (WICBitmapTransformOptions)(WICBitmapTransformFlipHorizontal | WICBitmapTransformRotate270);
+    case 6u: return WICBitmapTransformRotate90;
+    case 7u: return (WICBitmapTransformOptions)(WICBitmapTransformFlipHorizontal | WICBitmapTransformRotate90);
+    case 8u: return WICBitmapTransformRotate270;
+    default: return WICBitmapTransformRotate0;
+    }
+}
+
+static void bp_wic_scaled_dims(UINT raw_w, UINT raw_h, UINT orient, uint32_t target_w, uint32_t target_h,
+    int32_t scale_mode, UINT *out_sw, UINT *out_sh) {
+    bool rotated = orient >= 5u && orient <= 8u;
+    UINT vis_w = rotated ? raw_h : raw_w, vis_h = rotated ? raw_w : raw_h;
+    UINT ow = vis_w, oh = vis_h;
+    if (target_w > 0u && target_h > 0u) {
+        if (scale_mode == BP_SCALE_STRETCH) {
+            ow = vis_w > target_w ? target_w : vis_w;
+            oh = vis_h > target_h ? target_h : vis_h;
+        } else {
+            double sx = (double)target_w / (double)vis_w, sy = (double)target_h / (double)vis_h;
+            double s = (scale_mode == BP_SCALE_FIT) ? (sx < sy ? sx : sy) : (sx > sy ? sx : sy);
+            if (s < 1.0) { ow = (UINT)ceil((double)vis_w * s); oh = (UINT)ceil((double)vis_h * s); }
+        }
+        if (ow == 0u) ow = 1u; else if (ow > vis_w) ow = vis_w;
+        if (oh == 0u) oh = 1u; else if (oh > vis_h) oh = vis_h;
+    }
+    *out_sw = rotated ? oh : ow; *out_sh = rotated ? ow : oh;
+}
+
+static BpErr bp_win_wic_decode(const char *path, uint64_t max_bytes, uint32_t target_w, uint32_t target_h,
+    int32_t scale_mode, bool apply_exif, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
     if (!path || !out_pixels || !out_width || !out_height) return BP_ERR_INVALID_ARG;
     *out_pixels = NULL;
     wchar_t *wide = bp_win_utf8_to_wide(path);
@@ -146,122 +244,71 @@ BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes,
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool uninit = SUCCEEDED(hr);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { free(wide); return BP_ERR_IO; }
-    IWICImagingFactory *factory = NULL;
-    IWICBitmapDecoder *decoder = NULL;
-    IWICBitmapFrameDecode *frame = NULL;
-    IWICFormatConverter *converter = NULL;
+    IWICImagingFactory *factory = NULL; IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL; IWICBitmapScaler *scaler = NULL;
+    IWICBitmapFlipRotator *rotator = NULL; IWICFormatConverter *converter = NULL;
     uint8_t *pixels = NULL;
-    UINT width = 0, height = 0;
+    UINT raw_w = 0, raw_h = 0, final_w = 0, final_h = 0;
     hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
         &IID_IWICImagingFactory, (void **)&factory);
     if (SUCCEEDED(hr) && factory) hr = IWICImagingFactory_CreateDecoderFromFilename(factory,
         wide, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr) && decoder) hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
-    if (SUCCEEDED(hr) && frame) hr = IWICBitmapFrameDecode_GetSize(frame, &width, &height);
-    if (SUCCEEDED(hr) && (!width || !height || width > BP_WIN_MAX_TEXTURE_DIM ||
-        height > BP_WIN_MAX_TEXTURE_DIM || (uint64_t)width * (uint64_t)height * 4u > max_bytes)) hr = E_INVALIDARG;
-    if (SUCCEEDED(hr) && frame) hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
+    if (SUCCEEDED(hr) && frame) hr = IWICBitmapFrameDecode_GetSize(frame, &raw_w, &raw_h);
+    if (SUCCEEDED(hr) && (!raw_w || !raw_h || raw_w > BP_WIN_MAX_TEXTURE_DIM || raw_h > BP_WIN_MAX_TEXTURE_DIM))
+        hr = E_INVALIDARG;
+    UINT orient = (SUCCEEDED(hr) && apply_exif) ? bp_wic_read_orientation(frame) : 1u;
+    UINT sw = raw_w, sh = raw_h;
+    if (SUCCEEDED(hr)) bp_wic_scaled_dims(raw_w, raw_h, orient, target_w, target_h, scale_mode, &sw, &sh);
+    IWICBitmapSource *src = (IWICBitmapSource *)frame;
+    if (SUCCEEDED(hr) && (sw < raw_w || sh < raw_h)) {
+        hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+        if (SUCCEEDED(hr) && scaler) hr = IWICBitmapScaler_Initialize(scaler, src, sw, sh, WICBitmapInterpolationModeFant);
+        if (SUCCEEDED(hr)) src = (IWICBitmapSource *)scaler;
+    }
+    if (SUCCEEDED(hr) && orient > 1u) {
+        hr = IWICImagingFactory_CreateBitmapFlipRotator(factory, &rotator);
+        if (SUCCEEDED(hr) && rotator) hr = IWICBitmapFlipRotator_Initialize(rotator, src, bp_wic_orient_transform(orient));
+        if (SUCCEEDED(hr)) src = (IWICBitmapSource *)rotator;
+    }
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
     WICPixelFormatGUID rgba = GUID_WICPixelFormat32bppRGBA;
     if (SUCCEEDED(hr) && converter) hr = IWICFormatConverter_Initialize(converter,
-        (IWICBitmapSource *)frame, &rgba, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+        src, &rgba, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr) && converter) hr = IWICFormatConverter_GetSize(converter, &final_w, &final_h);
+    if (SUCCEEDED(hr) && (!final_w || !final_h || final_w > BP_WIN_MAX_TEXTURE_DIM || final_h > BP_WIN_MAX_TEXTURE_DIM ||
+        (uint64_t)final_w * (uint64_t)final_h * 4u > max_bytes || (uint64_t)final_w * (uint64_t)final_h * 4u > UINT_MAX))
+        hr = E_INVALIDARG;
     if (SUCCEEDED(hr) && converter) {
-        size_t row = (size_t)width * 4u, total = row * (size_t)height;
+        size_t row = (size_t)final_w * 4u, total = row * (size_t)final_h;
         pixels = (uint8_t *)malloc(total);
         if (pixels) hr = IWICFormatConverter_CopyPixels(converter, NULL, (UINT)row, (UINT)total, pixels);
         else hr = E_OUTOFMEMORY;
     }
     if (converter) IWICFormatConverter_Release(converter);
+    if (rotator) IWICBitmapFlipRotator_Release(rotator);
+    if (scaler) IWICBitmapScaler_Release(scaler);
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (decoder) IWICBitmapDecoder_Release(decoder);
     if (factory) IWICImagingFactory_Release(factory);
     if (uninit) CoUninitialize();
     free(wide);
     if (FAILED(hr) || !pixels) { free(pixels); return hr == E_INVALIDARG ? BP_ERR_INVALID_ARG : BP_ERR_IO; }
-    *out_pixels = pixels; *out_width = (int32_t)width; *out_height = (int32_t)height;
+    *out_pixels = pixels; *out_width = (int32_t)final_w; *out_height = (int32_t)final_h;
     return BP_OK;
+}
+
+BpErr bp_win_load_image_rgba_bounded(const char *path, uint64_t max_bytes,
+    uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
+    return bp_win_wic_decode(path, max_bytes, 0u, 0u, BP_SCALE_FILL, false, out_pixels, out_width, out_height);
+}
+
+BpErr bp_win_load_image_rgba_scaled(const char *path, uint32_t target_w, uint32_t target_h,
+    int32_t scale_mode, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
+    return bp_win_wic_decode(path, 256u * 1024u * 1024u, target_w, target_h, scale_mode, true,
+        out_pixels, out_width, out_height);
 }
 
 BpErr bp_win_load_image_rgba(const char *path, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height) {
     return bp_win_load_image_rgba_bounded(path, 256u * 1024u * 1024u, out_pixels, out_width, out_height);
-}
-
-static HRESULT bp_win_create_offscreen_device(ID3D11Device **device, ID3D11DeviceContext **context) {
-    return bp_win_shared_device(device, context, false);
-}
-
-BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
-    int32_t width, int32_t height, float time_sec, const char *out_png_path) {
-    if (!msl_src || msl_len == 0 || msl_len > BP_HOST_MAX_SHADER_BYTES ||
-        !out_png_path || out_png_path[0] == '\0' || (!params && params_len > 0) ||
-        !isfinite(time_sec) || width <= 0 || height <= 0 ||
-        (UINT)width > BP_WIN_MAX_TEXTURE_DIM || (UINT)height > BP_WIN_MAX_TEXTURE_DIM ||
-        (uint64_t)width * (uint64_t)height > 67108864ULL) return BP_ERR_INVALID_ARG;
-    if (msl_len >= 14u && msl_len < BP_WIN_MAX_PATH &&
-        _strnicmp(msl_src + msl_len - 14u, ".bp-scene.json", 14u) == 0) {
-        if (params_len > 0 && (params_len < 64u || params_len > 64u + BP_HOST_MAX_SHADER_BYTES)) {
-            return BP_ERR_INVALID_ARG;
-        }
-        char scene_path[BP_WIN_MAX_PATH];
-        memcpy(scene_path, msl_src, msl_len); scene_path[msl_len] = '\0';
-        const uint8_t *fxp = (params && params_len >= 64u) ? params : NULL;
-        size_t fxpl = fxp ? 64u : 0u;
-        const char *fxs = (fxp && params_len > 64u) ? (const char *)(params + 64u) : NULL;
-        size_t fxsl = fxs ? (params_len - 64u) : 0u;
-        return bp_win_render_scene_png(scene_path, fxs, fxsl, fxp, fxpl, time_sec, width, height, out_png_path);
-    }
-    if (params_len > BP_HOST_MAX_PARAMS_BYTES) return BP_ERR_INVALID_ARG;
-    size_t row = (size_t)width * 4u;
-    if ((size_t)height > SIZE_MAX / row) return BP_ERR_INVALID_ARG;
-    ID3D11Device *device = NULL; ID3D11DeviceContext *context = NULL;
-    HRESULT hr = bp_win_create_offscreen_device(&device, &context);
-    if (FAILED(hr)) return BP_ERR_DEVICE_LOST;
-    BpWinDisplay display = {0};
-    ID3D11Texture2D *target = NULL, *staging = NULL;
-    ID3D11RenderTargetView *rtv = NULL;
-    uint8_t *rgba = NULL;
-    BpErr err = BP_OK;
-    display.device = device; display.context = context;
-    display.width = (UINT)width; display.height = (UINT)height;
-    display.render_scale = 1.0f; display.monitor.scale_milli = 1000;
-    D3D11_RASTERIZER_DESC raster = { .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE };
-    hr = ID3D11Device_CreateRasterizerState(device, &raster, &display.rasterizer);
-    if (SUCCEEDED(hr)) {
-        D3D11_TEXTURE2D_DESC td = { (UINT)width, (UINT)height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
-            D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
-        hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &target);
-        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)target, NULL, &rtv);
-        display.rtv = rtv;
-        if (FAILED(hr)) err = BP_ERR_IO;
-        if (err == BP_OK) err = bp_win_shader_attach(&display, msl_src, msl_len, params, params_len, NULL);
-        if (err == BP_OK) {
-            float clear[4] = { 0, 0, 0, 1 };
-            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, clear);
-            err = bp_win_shader_draw(display.shader, time_sec);
-        }
-        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (err == BP_OK && FAILED(hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &staging))) err = BP_ERR_IO;
-        if (err == BP_OK) {
-            ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)target);
-            D3D11_MAPPED_SUBRESOURCE mapped;
-            if (FAILED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) err = BP_ERR_IO;
-            else {
-                rgba = (uint8_t *)malloc(row * (size_t)height);
-                if (!rgba) err = BP_ERR_INTERNAL;
-                else for (int32_t y = 0; y < height; y++)
-                    memcpy(rgba + (size_t)y * row, (const uint8_t *)mapped.pData + (size_t)y * mapped.RowPitch, row);
-                ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
-            }
-        }
-    } else err = BP_ERR_IO;
-    if (err == BP_OK && !bp_win_write_png_rgba(rgba, width, height, out_png_path)) err = BP_ERR_IO;
-    free(rgba);
-    bp_win_image_clear(&display);
-    if (display.shader) bp_win_shader_destroy(display.shader);
-    if (staging) ID3D11Texture2D_Release(staging);
-    if (rtv) ID3D11RenderTargetView_Release(rtv);
-    if (display.rasterizer) ID3D11RasterizerState_Release(display.rasterizer);
-    if (target) ID3D11Texture2D_Release(target);
-    if (context) ID3D11DeviceContext_Release(context);
-    if (device) { ID3D11Device_Release(device); bp_win_shared_device_release(); }
-    return err;
 }

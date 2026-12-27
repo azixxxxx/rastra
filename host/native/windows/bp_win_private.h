@@ -48,4 +48,12 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
 void bp_win_transition_shutdown(void);
 bool bp_win_scene_is_animated(const BpWinSceneRenderer *scene);
 
+// O1 RAM optimization helpers across Windows translation units.
+void bp_win_trim_working_set(void);
+bool bp_win_compiler_maybe_unload(uint64_t idle_ms);
+uint64_t bp_win_compiler_unload_wait_ms(uint64_t idle_ms);
+void bp_win_fx_release_rt(BpWinDisplay *d);
+BpErr bp_win_load_image_rgba_scaled(const char *path, uint32_t target_w, uint32_t target_h,
+    int32_t scale_mode, uint8_t **out_pixels, int32_t *out_width, int32_t *out_height);
+
 #endif

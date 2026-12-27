@@ -8,6 +8,7 @@
 
 #define BP_WIN_MUTEX_NAME L"Local\\RastraDaemon"
 #define BP_WIN_IO_CHUNK 65536u
+#define BP_WIN_REQ_INIT_CAP 65536u
 #define BP_WIN_RESPONSE_CAP 65536u
 
 static PSECURITY_DESCRIPTOR bp_win_user_sd(void) {
@@ -113,8 +114,16 @@ static BpErr bp_win_dispatch_main(BpWinIpcServer *server, const uint8_t *line, s
 }
 
 static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp *op) {
-    uint8_t *request = server->request;
     uint8_t *response = server->response;
+    if (!server->request) {
+        server->request = (uint8_t *)malloc(BP_WIN_REQ_INIT_CAP);
+        if (!server->request) {
+            bp_win_send_error(pipe, op, server->stop_event, BP_ERR_INTERNAL, "out of memory");
+            bp_win_wait_client_close(pipe, op, server->stop_event);
+            return;
+        }
+        server->request_cap = BP_WIN_REQ_INIT_CAP;
+    }
     size_t used = 0;
     uint64_t deadline = GetTickCount64() + BP_WIN_IPC_TIMEOUT_MS;
     while (WaitForSingleObject(server->stop_event, 0) == WAIT_TIMEOUT) {
@@ -123,26 +132,39 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
             bp_win_wait_client_close(pipe, op, server->stop_event);
             break;
         }
+        if (used == server->request_cap) {
+            size_t next_cap = server->request_cap * 2u;
+            if (next_cap > BP_IPC_MAX_FRAME_BYTES + 1u) next_cap = BP_IPC_MAX_FRAME_BYTES + 1u;
+            uint8_t *grown = (uint8_t *)realloc(server->request, next_cap);
+            if (!grown) {
+                bp_win_send_error(pipe, op, server->stop_event, BP_ERR_INTERNAL, "out of memory");
+                bp_win_wait_client_close(pipe, op, server->stop_event);
+                break;
+            }
+            server->request = grown;
+            server->request_cap = next_cap;
+        }
         uint64_t now = GetTickCount64();
         if (now >= deadline) break;
         DWORD got = 0;
-        DWORD want = (DWORD)(BP_IPC_MAX_FRAME_BYTES + 1u - used);
+        DWORD want = (DWORD)(server->request_cap - used);
         bp_win_op_reset(op);
-        BOOL ok = ReadFile(pipe, request + used, want, NULL, &op->ov);
+        BOOL ok = ReadFile(pipe, server->request + used, want, NULL, &op->ov);
         if (!ok && GetLastError() != ERROR_IO_PENDING) break;
         BpErr err = bp_win_op_wait(pipe, op, server->stop_event, (DWORD)(deadline - now), &got);
         if (err != BP_OK || got == 0) break;
+        size_t prev_used = used;
         used += got;
-        uint8_t *nl = (uint8_t *)memchr(request, '\n', used);
+        uint8_t *nl = (uint8_t *)memchr(server->request + prev_used, '\n', got);
         if (!nl) continue;
-        size_t line_len = (size_t)(nl - request);
+        size_t line_len = (size_t)(nl - server->request);
         if (line_len > BP_IPC_MAX_FRAME_BYTES) {
             bp_win_send_error(pipe, op, server->stop_event, BP_ERR_INVALID_ARG, "frame exceeds 1 MiB limit");
             bp_win_wait_client_close(pipe, op, server->stop_event);
             break;
         }
         size_t response_len = 0;
-        BpErr handled = bp_win_dispatch_main(server, request, line_len,
+        BpErr handled = bp_win_dispatch_main(server, server->request, line_len,
             response, BP_WIN_RESPONSE_CAP, &response_len);
         if (handled != BP_OK || response_len == 0 || response_len > BP_WIN_RESPONSE_CAP) {
             bp_win_send_error(pipe, op, server->stop_event,
@@ -153,6 +175,11 @@ static void bp_win_serve_client(BpWinIpcServer *server, HANDLE pipe, BpWinIpcOp 
         }
         bp_win_wait_client_close(pipe, op, server->stop_event);
         break;
+    }
+    if (server->request_cap > BP_WIN_REQ_INIT_CAP) {
+        free(server->request);
+        server->request = NULL;
+        server->request_cap = 0;
     }
 }
 
@@ -207,11 +234,8 @@ static DWORD WINAPI bp_win_ipc_thread(void *arg) {
 BpErr bp_win_ipc_start(BpWinIpcServer *server, BpWinDaemon *daemon) {
     if (!server || !daemon) return BP_ERR_INVALID_ARG;
     ZeroMemory(server, sizeof(*server));
-    server->request = (uint8_t *)malloc(BP_IPC_MAX_FRAME_BYTES + 1u);
     server->response = (uint8_t *)malloc(BP_WIN_RESPONSE_CAP);
-    if (!server->request || !server->response) {
-        free(server->request); free(server->response);
-        server->request = NULL; server->response = NULL;
+    if (!server->response) {
         return BP_ERR_INTERNAL;
     }
     InitializeSRWLock(&server->pipe_lock);
@@ -291,5 +315,5 @@ void bp_win_ipc_stop(BpWinIpcServer *server) {
     server->pipe = NULL; server->thread = NULL; server->stop_event = NULL;
     server->ready_event = NULL; server->running = false;
     free(server->request); free(server->response);
-    server->request = NULL; server->response = NULL;
+    server->request = NULL; server->request_cap = 0; server->response = NULL;
 }

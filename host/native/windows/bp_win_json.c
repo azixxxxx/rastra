@@ -168,6 +168,9 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
         if (fx_err == BP_OK) {
             if (daemon->fx_source != old_src) free(old_src);
             if (daemon->fx_params != old_fx) free(old_fx);
+            for (int i = 0; i < daemon->display_count; i++) {
+                if (!bp_win_fx_is_active(daemon->displays[i].fx)) bp_win_fx_release_rt(&daemon->displays[i]);
+            }
         } else {
             if (daemon->fx_source != old_src) free(daemon->fx_source);
             if (daemon->fx_params != old_fx) free(daemon->fx_params);
@@ -180,6 +183,7 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
                 else if (bp_win_fx_attach(&daemon->displays[i], old_src, old_len, rb_fx, rb_fx_len) != BP_OK) {
                     fprintf(stderr, "rastra: FX rollback failed for display %d\n", i);
                 }
+                if (!bp_win_fx_is_active(daemon->displays[i].fx)) bp_win_fx_release_rt(&daemon->displays[i]);
                 daemon->displays[i].image_dirty = true;
             }
             result = fx_err;
@@ -199,6 +203,7 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
             }
         }
     }
+    int32_t prev_scale = daemon->scale_mode;
     int32_t scale = daemon->scale_mode;
     bp_json_scale(json, &scale);
     daemon->scale_mode = scale;
@@ -210,6 +215,21 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
     bp_json_bool(json, "muted", &daemon->muted);
     bp_json_bool(json, "pause_fs", &daemon->pause_fs);
     bp_json_bool(json, "pause_bat", &daemon->pause_bat);
+    uint8_t *redecoded = NULL;
+    int32_t img_w = 0, img_h = 0;
+    if (daemon->mode == BP_MODE_IMAGE && scale != prev_scale && daemon->active_target[0] && daemon->display_count > 0) {
+        uint32_t max_w = 0, max_h = 0;
+        for (int i = 0; i < daemon->display_count; i++) {
+            if (daemon->displays[i].monitor.width > 0 && (uint32_t)daemon->displays[i].monitor.width > max_w)
+                max_w = (uint32_t)daemon->displays[i].monitor.width;
+            if (daemon->displays[i].monitor.height > 0 && (uint32_t)daemon->displays[i].monitor.height > max_h)
+                max_h = (uint32_t)daemon->displays[i].monitor.height;
+        }
+        if (bp_win_load_image_rgba_scaled(daemon->active_target, max_w, max_h, scale,
+            &redecoded, &img_w, &img_h) != BP_OK) {
+            redecoded = NULL;
+        }
+    }
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
         if (d->render_scale != daemon->render_scale) {
@@ -220,6 +240,9 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
         if (daemon->mode == BP_MODE_SHADER && d->shader && p_found && params_len > 0) {
             BpErr ue = bp_win_shader_update_params(d->shader, daemon->params, daemon->params_len);
             if (ue != BP_OK) result = ue;
+        } else if (daemon->mode == BP_MODE_IMAGE && redecoded) {
+            BpErr ie = bp_win_image_attach(d, redecoded, (size_t)img_w * (size_t)img_h * 4u, img_w, img_h, daemon->scale_mode);
+            if (ie != BP_OK) result = ie;
         } else if (daemon->mode == BP_MODE_IMAGE && d->shader) {
             BpErr se = bp_win_shader_set_image_scale(d->shader, daemon->scale_mode);
             if (se != BP_OK) result = se;
@@ -229,6 +252,7 @@ static BpErr bp_json_handle_set_params(BpWinDaemon *daemon, const char *json) {
             if (bp_win_media_update_layout(d->media, daemon->scale_mode) != BP_OK) result = BP_ERR_IO;
         }
     }
+    free(redecoded);
     bp_win_daemon_refresh_pause(daemon);
     return result;
 }

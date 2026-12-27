@@ -112,11 +112,8 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display) {
 
 static void bp_win_release_graphics(BpWinDisplay *display) {
     bp_win_fx_clear(display);
+    bp_win_fx_release_rt(display);
     if (display->context) ID3D11DeviceContext_OMSetRenderTargets(display->context, 0, NULL, NULL);
-    if (display->fx_rt) ID3D11RenderTargetView_Release(display->fx_rt);
-    if (display->fx_rt_srv) ID3D11ShaderResourceView_Release(display->fx_rt_srv);
-    if (display->fx_rt_tex) ID3D11Texture2D_Release(display->fx_rt_tex);
-    display->fx_rt = NULL; display->fx_rt_srv = NULL; display->fx_rt_tex = NULL;
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     if (display->rasterizer) ID3D11RasterizerState_Release(display->rasterizer);
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);
@@ -154,10 +151,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
     SetWindowPos(display->hwnd, NULL, 0, 0, display->monitor.width, display->monitor.height,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ID3D11DeviceContext_OMSetRenderTargets(display->context, 0, NULL, NULL);
-    if (display->fx_rt) ID3D11RenderTargetView_Release(display->fx_rt);
-    if (display->fx_rt_srv) ID3D11ShaderResourceView_Release(display->fx_rt_srv);
-    if (display->fx_rt_tex) ID3D11Texture2D_Release(display->fx_rt_tex);
-    display->fx_rt = NULL; display->fx_rt_srv = NULL; display->fx_rt_tex = NULL;
+    bp_win_fx_release_rt(display);
     if (display->rtv) ID3D11RenderTargetView_Release(display->rtv);
     display->rtv = NULL;
     HRESULT hr = IDXGISwapChain_ResizeBuffers(display->swapchain, 0, display->width, display->height,

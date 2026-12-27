@@ -155,7 +155,6 @@ fn main() {
             "d3d11",
             "dxgi",
             "dxguid",
-            "d3dcompiler",
             "dcomp",
             "mfplat",
             "mfuuid",

@@ -226,6 +226,7 @@ struct BpWinIpcServer {
     HANDLE stop_event;
     HANDLE ready_event;
     uint8_t *request;
+    size_t request_cap;
     uint8_t *response;
     bool running;
 };

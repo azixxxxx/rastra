@@ -115,7 +115,12 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     uint8_t *pixels = NULL;
     int32_t width = 0, height = 0;
     if (mode == BP_MODE_IMAGE) {
-        err = bp_win_load_image_rgba(target, &pixels, &width, &height);
+        uint32_t max_w = 0, max_h = 0;
+        for (int i = 0; i < count; i++) {
+            if (monitors.items[i].width > 0 && (uint32_t)monitors.items[i].width > max_w) max_w = (uint32_t)monitors.items[i].width;
+            if (monitors.items[i].height > 0 && (uint32_t)monitors.items[i].height > max_h) max_h = (uint32_t)monitors.items[i].height;
+        }
+        err = bp_win_load_image_rgba_scaled(target, max_w, max_h, cfg->scale_mode, &pixels, &width, &height);
         if (err != BP_OK) return err;
     }
 
@@ -181,6 +186,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     for (int i = 0; i < count; i++) {
         BpWinDisplay *d = &live->displays[i];
         *d = next[i];
+        if (!bp_win_fx_is_active(d->fx)) bp_win_fx_release_rt(d);
         SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
         if (d->shader) bp_win_shader_rebind(d->shader, d);
         if (d->media) bp_win_media_rebind(d->media, d);
@@ -271,15 +277,12 @@ static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param);
 static void CALLBACK bp_win_foreground_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object,
     LONG child, DWORD thread, DWORD time) {
     (void)hook; (void)event; (void)hwnd; (void)object; (void)child; (void)thread; (void)time;
-    BpWinDaemon *daemon = NULL;
-    EnumWindows(bp_win_supervisor_find, (LPARAM)&daemon);
+    BpWinDaemon *daemon = NULL; EnumWindows(bp_win_supervisor_find, (LPARAM)&daemon);
     if (daemon) { daemon->need_policy = true; SetEvent(daemon->wake_event); }
 }
-
 static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param) {
     wchar_t name[64] = {0}; GetClassNameW(hwnd, name, 64);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
+    DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId() || wcscmp(name, L"RastraSupervisor")) return TRUE;
     *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     return FALSE;
@@ -339,9 +342,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (daemon->mutex) { ReleaseMutex(daemon->mutex); CloseHandle(daemon->mutex); }
     if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
-    free(daemon->shader_source); free(daemon->params);
-    free(daemon->fx_source); free(daemon->fx_params); free(daemon->ipc);
+    free(daemon->shader_source); free(daemon->params); free(daemon->fx_source); free(daemon->fx_params); free(daemon->ipc);
     if (lock_written) bp_win_delete_lock(daemon->lock_path);
-    free(daemon);
-    return result;
+    free(daemon); return result;
 }
