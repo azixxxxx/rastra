@@ -14,7 +14,7 @@ fn sketch_stroke_layer(p: vec2<f32>, dir: vec2<f32>, freq_along: f32, freq_acros
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let has_motion = ctx.motion > 0.0001;
     let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), has_motion);
-    let boil_step = select(0.0, floor(phase * 9.0), has_motion);
+    let boil_step = select(0.0, fx_step_wrap(floor(phase * 9.0)), has_motion);
     let boil_seed = select(vec2<f32>(0.0, 0.0), vec2<f32>(boil_step * 7.31, boil_step * 13.17), has_motion);
 
     let line_weight = 0.72 + 0.68 * ctx.param_a;
@@ -24,20 +24,22 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let stroke_scale = max(ctx.px_scale * max(ctx.scale, 0.35), 0.35);
     let p_px = ctx.uv * ctx.res / stroke_scale;
 
-    // Organic hand-drawn line boil UV displacement when motion > 0 (bit-exact 0.0 when static).
-    let boil_uv_off = select(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(
+    // Organic hand-drawn line boil UV displacement when motion > 0 (skipped cleanly when static).
+    var boil_uv_off = vec2<f32>(0.0, 0.0);
+    if (has_motion) {
+        boil_uv_off = vec2<f32>(
             fx_snoise(p_px * 0.022 + boil_seed),
             fx_snoise(p_px * 0.022 + boil_seed + vec2<f32>(37.4, 19.2))
-        ) * (2.6 * ctx.px_scale * ctx.motion) * inv_res,
-        has_motion
-    );
+        ) * (2.6 * ctx.px_scale * ctx.motion) * inv_res;
+    }
     let uv_s = clamp(ctx.uv + boil_uv_off, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
 
     // Single 3x3 stencil (8 new taps static, 9 animated) computing both luma and chromatic edges.
     let st = vec2<f32>(1.45 * max(1.0, ctx.px_scale)) * inv_res;
-    let c_mc = select(ctx.rgb, fx_sample(uv_s), has_motion);
+    var c_mc = ctx.rgb;
+    if (has_motion) {
+        c_mc = fx_sample(uv_s);
+    }
     let c_tl = fx_sample(uv_s + vec2<f32>(-st.x, -st.y));
     let c_tc = fx_sample(uv_s + vec2<f32>(0.0, -st.y));
     let c_tr = fx_sample(uv_s + vec2<f32>(st.x, -st.y));

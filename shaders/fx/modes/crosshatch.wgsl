@@ -49,22 +49,25 @@ fn fx_crosshatch_layer(
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
+    var nb_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        nb_center = fx_sample(ctx.uv);
+    }
+    let nb = fx_neighborhood_c(ctx.uv, ctx.res, nb_center);
     let px = ctx.uv * ctx.res;
     let inv_s = 1.0 / max(ctx.px_scale, 0.5);
 
     let has_motion = ctx.motion > 0.0001;
     let m = select(0.0, ctx.motion, has_motion);
     let phase = fx_motion_phase(m, ctx.speed);
-    let boil_step = floor(phase * 6.0);
+    let boil_step = fx_step_wrap(floor(phase * 6.0));
     let boil_seed = select(0.0, (boil_step * 1.37 + phase * 0.40) * m, has_motion);
     let flow_shift = select(0.0, phase * 0.55 * m, has_motion);
 
-    let drift_wave = select(
-        0.0,
-        sin(phase * 1.5 + fx_vnoise2(px * (0.008 * inv_s)) * FX_TAU) * 1.8 * ctx.px_scale * m,
-        has_motion
-    );
+    var drift_wave = 0.0;
+    if (has_motion) {
+        drift_wave = sin(phase * 1.5 + fx_vnoise2(px * (0.008 * inv_s)) * FX_TAU) * 1.8 * ctx.px_scale * m;
+    }
     let px_sketch = px + nb.tangent * drift_wave;
 
     // Adaptive exposure + local contrast for crisp graphic planes on dark & bright scenes.

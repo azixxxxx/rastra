@@ -16,9 +16,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     // Deep jet-black gallery stage by default (Ref #59); sliding param_c -> 1 unlocks linen canvas.
     let dark_stage = vec3<f32>(0.012, 0.014, 0.020);
-    let linen_stage = fx_paper_substrate(ctx.uv, vec3<f32>(0.94, 0.91, 0.84), 0.42);
     let canvas_t = fx_sstep(0.65, 1.0, ctx.param_c);
-    let ground = mix(dark_stage, linen_stage, canvas_t);
+    var ground = dark_stage;
+    if (canvas_t > 0.0) {
+        let linen_stage = fx_paper_substrate(ctx.uv, vec3<f32>(0.94, 0.91, 0.84), 0.42);
+        ground = mix(dark_stage, linen_stage, canvas_t);
+    }
 
     // Purely geometric 3x3 jittered bead search (ZERO texture samples inside loop!).
     let p = px / cell;

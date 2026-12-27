@@ -126,8 +126,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let drift_b = vec2<f32>(78.0, -44.0) * (phase * ctx.px_scale);
 
     let density_bias = 0.22 * (1.0 - ctx.param_b);
-    let lay_a = dd_particle_layer(px, cell_a, drift_a, phase, anim, vec2<f32>(11.3, 27.9), 0.30 + density_bias, 2.45 * ctx.px_scale);
-    let lay_b = dd_particle_layer(px, cell_b, drift_b, phase, anim, vec2<f32>(53.1, 89.7), 0.38 + density_bias, 1.50 * ctx.px_scale);
+    var lay_a = vec2<f32>(0.0, 0.0);
+    var lay_b = vec2<f32>(0.0, 0.0);
+    if (emit_mask > 0.0) {
+        lay_a = dd_particle_layer(px, cell_a, drift_a, phase, anim, vec2<f32>(11.3, 27.9), 0.30 + density_bias, 2.45 * ctx.px_scale);
+        lay_b = dd_particle_layer(px, cell_b, drift_b, phase, anim, vec2<f32>(53.1, 89.7), 0.38 + density_bias, 1.50 * ctx.px_scale);
+    }
 
     let breath = 1.0 + select(0.0, (0.34 * sin(phase * 1.85 + p_asp.x * 2.6 - p_asp.y * 1.8)) * anim, anim > 0.0);
     let dust_str = (0.78 + 0.78 * ctx.param_b) * breath;

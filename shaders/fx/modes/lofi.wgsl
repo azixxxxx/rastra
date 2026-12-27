@@ -25,7 +25,7 @@ fn lofi_yiq_to_rgb(yiq: vec3<f32>) -> vec3<f32> {
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let is_moving = ctx.motion > 0.0001;
     let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), is_moving);
-    let frame_24 = select(0.0, floor(phase * 24.0), is_moving);
+    let frame_24 = select(0.0, fx_step_wrap(floor(phase * 24.0)), is_moving);
 
     let fade_amt = 0.65 + 0.70 * ctx.param_a;
     let analog_amt = 0.55 + 0.90 * ctx.param_b;

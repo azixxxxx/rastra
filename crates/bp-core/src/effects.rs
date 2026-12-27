@@ -2369,7 +2369,6 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     let pxs = fx_px_scale();
-    let raw_col = fx_sample(uv);
     var col = fx_sample_rgb(suv, chroma + select(glitch * 0.55, 0.0, mode == 24));
     let cuv = clamp(suv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
 
@@ -3023,12 +3022,13 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     col = (col - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
-    col = col * tint;
+    let eff_tint = select(tint, vec3<f32>(1.0), dot(tint, tint) < 1e-6);
+    col = col * eff_tint;
     col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 
     if (split_on >= 0.5) {
         if (uv.x < split_pos) {
-            col = raw_col;
+            col = fx_sample(uv);
         }
         if (u32(floor(uv.x * res.x)) == u32(floor(clamp(split_pos, 0.0, 0.9999) * res.x))) {
             col = vec3<f32>(1.0, 1.0, 1.0);

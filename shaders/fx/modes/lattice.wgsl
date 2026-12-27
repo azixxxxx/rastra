@@ -77,9 +77,13 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let node_halo = exp(-(d_node * d_node) / node_sigma2);
     let total_mask = clamp(max(wire_mask, node_pip) * vis, 0.0, 1.0);
 
-    // Local highlight bloom (5 taps) gated by selective visibility.
+    // Local highlight bloom (4 outer taps + reused ctx.rgb center at chroma=0) gated by selective visibility.
     let bloom_thr = clamp(0.38 + 0.42 * mean_luma, 0.34, 0.84);
-    let local_bloom = fx_local_bloom(ctx.uv, 3.2, bloom_thr);
+    var bloom_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        bloom_center = fx_sample(ctx.uv);
+    }
+    let local_bloom = fx_local_bloom_c(ctx.uv, bloom_center, 3.2, bloom_thr);
 
     // Dual-polarity ink: luminous ice-cyan/source wireframe on dark, etched dark hairlines on bright clouds.
     let strand_pulse = wire_a * pulse_a + wire_b * pulse_b;

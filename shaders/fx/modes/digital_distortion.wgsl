@@ -20,9 +20,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let bar_amt = clamp(0.28 + 0.72 * ctx.param_c, 0.15, 1.05);
     let grid_scale = clamp(ctx.scale, 0.45, 2.2);
 
-    // Stepped broadcast interference ticks (strictly 0 when static).
-    let tick_c = select(0.0, floor(phase * 4.2), has_motion);
-    let tick_f = select(0.0, floor(phase * 11.0), has_motion);
+    // Stepped broadcast interference ticks (strictly 0 when static; wrapped for 6h+ precision).
+    let tick_c = select(0.0, fx_step_wrap(floor(phase * 4.2)), has_motion);
+    let tick_f = select(0.0, fx_step_wrap(floor(phase * 11.0)), has_motion);
     let burst = mix(1.0, 0.78 + 0.58 * (0.5 + 0.5 * sin(phase * 3.1 + fx_hash21(vec2<f32>(tick_c, 3.7)) * FX_TAU)), m_amt);
 
     // 1. Controlled horizontal broadcast sync tears (sleek, structured bands).

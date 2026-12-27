@@ -16,6 +16,17 @@ fn lp_vertex(gid: vec2<f32>, jitter: f32, motion: f32, phase: f32) -> vec2<f32> 
     return gid + off;
 }
 
+fn lp_quad_score(p: vec2<f32>, v00: vec2<f32>, v10: vec2<f32>, v01: vec2<f32>, v11: vec2<f32>) -> f32 {
+    let a0 = v10 - v00; let b0 = p - v00;
+    let a1 = v11 - v10; let b1 = p - v10;
+    let a2 = v01 - v11; let b2 = p - v11;
+    let a3 = v00 - v01; let b3 = p - v01;
+    return min(
+        min(a0.x * b0.y - a0.y * b0.x, a1.x * b1.y - a1.y * b1.x),
+        min(a2.x * b2.y - a2.y * b2.x, a3.x * b3.y - a3.y * b3.x)
+    );
+}
+
 fn lp_z(gid: vec2<f32>, luma: f32, relief: f32, motion: f32, phase: f32) -> f32 {
     let hz = fx_hash21(gid + vec2<f32>(61.7, 13.9)) - 0.5;
     let wave = select(0.0, sin(phase * 1.50 - (gid.x * 0.38 + gid.y * 0.27) + hz * 3.1) * 0.18 * motion, motion > 0.0001);
@@ -38,37 +49,53 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let relief = mix(0.60, 1.38, ctx.param_b);
     let ridge_amt = mix(0.35, 1.15, ctx.param_c);
 
-    // Find the unique jittered convex quad containing pixel `p` in the 3x3 neighborhood.
-    var best_q = base_cell;
-    var best_score = -1.0e9;
-    var q00 = vec2<f32>(0.0, 0.0);
-    var q10 = vec2<f32>(1.0, 0.0);
-    var q01 = vec2<f32>(0.0, 1.0);
-    var q11 = vec2<f32>(1.0, 1.0);
+    // Precompute the 4x4 = 16 unique jittered vertices shared across the 3x3 quad neighborhood
+    // (cuts lp_vertex / hash evaluations from 36 -> 16 per pixel with bit-exact geometry).
+    let g00 = lp_vertex(base_cell + vec2<f32>(-1.0, -1.0), jitter, m, phase);
+    let g10 = lp_vertex(base_cell + vec2<f32>(0.0, -1.0), jitter, m, phase);
+    let g20 = lp_vertex(base_cell + vec2<f32>(1.0, -1.0), jitter, m, phase);
+    let g30 = lp_vertex(base_cell + vec2<f32>(2.0, -1.0), jitter, m, phase);
 
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let q = base_cell + vec2<f32>(f32(dx), f32(dy));
-            let v00 = lp_vertex(q, jitter, m, phase);
-            let v10 = lp_vertex(q + vec2<f32>(1.0, 0.0), jitter, m, phase);
-            let v01 = lp_vertex(q + vec2<f32>(0.0, 1.0), jitter, m, phase);
-            let v11 = lp_vertex(q + vec2<f32>(1.0, 1.0), jitter, m, phase);
+    let g01 = lp_vertex(base_cell + vec2<f32>(-1.0, 0.0), jitter, m, phase);
+    let g11 = lp_vertex(base_cell + vec2<f32>(0.0, 0.0), jitter, m, phase);
+    let g21 = lp_vertex(base_cell + vec2<f32>(1.0, 0.0), jitter, m, phase);
+    let g31 = lp_vertex(base_cell + vec2<f32>(2.0, 0.0), jitter, m, phase);
 
-            let a0 = v10 - v00; let b0 = p - v00;
-            let a1 = v11 - v10; let b1 = p - v10;
-            let a2 = v01 - v11; let b2 = p - v11;
-            let a3 = v00 - v01; let b3 = p - v01;
-            let score = min(
-                min(a0.x * b0.y - a0.y * b0.x, a1.x * b1.y - a1.y * b1.x),
-                min(a2.x * b2.y - a2.y * b2.x, a3.x * b3.y - a3.y * b3.x)
-            );
-            if (score > best_score) {
-                best_score = score;
-                best_q = q;
-                q00 = v00; q10 = v10; q01 = v01; q11 = v11;
-            }
-        }
-    }
+    let g02 = lp_vertex(base_cell + vec2<f32>(-1.0, 1.0), jitter, m, phase);
+    let g12 = lp_vertex(base_cell + vec2<f32>(0.0, 1.0), jitter, m, phase);
+    let g22 = lp_vertex(base_cell + vec2<f32>(1.0, 1.0), jitter, m, phase);
+    let g32 = lp_vertex(base_cell + vec2<f32>(2.0, 1.0), jitter, m, phase);
+
+    let g03 = lp_vertex(base_cell + vec2<f32>(-1.0, 2.0), jitter, m, phase);
+    let g13 = lp_vertex(base_cell + vec2<f32>(0.0, 2.0), jitter, m, phase);
+    let g23 = lp_vertex(base_cell + vec2<f32>(1.0, 2.0), jitter, m, phase);
+    let g33 = lp_vertex(base_cell + vec2<f32>(2.0, 2.0), jitter, m, phase);
+
+    var best_q = base_cell + vec2<f32>(-1.0, -1.0);
+    var best_score = lp_quad_score(p, g00, g10, g01, g11);
+    var q00 = g00;
+    var q10 = g10;
+    var q01 = g01;
+    var q11 = g11;
+
+    var sc = lp_quad_score(p, g10, g20, g11, g21);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(0.0, -1.0); q00 = g10; q10 = g20; q01 = g11; q11 = g21; }
+    sc = lp_quad_score(p, g20, g30, g21, g31);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(1.0, -1.0); q00 = g20; q10 = g30; q01 = g21; q11 = g31; }
+
+    sc = lp_quad_score(p, g01, g11, g02, g12);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(-1.0, 0.0); q00 = g01; q10 = g11; q01 = g02; q11 = g12; }
+    sc = lp_quad_score(p, g11, g21, g12, g22);
+    if (sc > best_score) { best_score = sc; best_q = base_cell; q00 = g11; q10 = g21; q01 = g12; q11 = g22; }
+    sc = lp_quad_score(p, g21, g31, g22, g32);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(1.0, 0.0); q00 = g21; q10 = g31; q01 = g22; q11 = g32; }
+
+    sc = lp_quad_score(p, g02, g12, g03, g13);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(-1.0, 1.0); q00 = g02; q10 = g12; q01 = g03; q11 = g13; }
+    sc = lp_quad_score(p, g12, g22, g13, g23);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(0.0, 1.0); q00 = g12; q10 = g22; q01 = g13; q11 = g23; }
+    sc = lp_quad_score(p, g22, g32, g23, g33);
+    if (sc > best_score) { best_score = sc; best_q = base_cell + vec2<f32>(1.0, 1.0); q00 = g22; q10 = g32; q01 = g23; q11 = g33; }
 
     // 4 quad corner taps for edge-aligned diagonal split (+ 1 centroid tap = 5 taps total).
     let inv_res = vec2<f32>(1.0, 1.0) / ctx.res;
@@ -116,9 +143,10 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let h_tri = fx_hash21(tri_id + vec2<f32>(11.3, 53.7)) - 0.5;
     let base_col = fx_mix_oklab(ctx.tint * (0.14 + 0.90 * tri_luma), vivid, ctx.color_mix);
 
-    // 3D geometric facet normal.
+    // 3D geometric facet normal with safe fallback for degenerate facets.
     let cr = cross(vec3<f32>(tb - ta, zb - za), vec3<f32>(tc - ta, zc - za));
-    var normal = cr * inverseSqrt(max(dot(cr, cr), 1e-10));
+    let cr_l2 = dot(cr, cr);
+    var normal = select(vec3<f32>(0.0, 0.0, 1.0), cr * inverseSqrt(max(cr_l2, 1e-10)), cr_l2 > 1e-10);
     if (normal.z < 0.0) { normal = -normal; }
 
     let key_ang = -2.25 + select(0.0, phase * 0.95 * m, has_motion);

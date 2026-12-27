@@ -41,7 +41,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     // Aspect-corrected convex dome projection.
     let sin_curve = sin(rn_c * (FX_PI * 0.5));
-    let asin_curve = (2.0 / FX_PI) * asin(rn_c * 0.992);
+    let asin_curve = (2.0 / FX_PI) * fx_asin_safe(rn_c * 0.992);
     let r_convex = mix(rn_c * sin_curve, asin_curve, 0.64);
     let r_warped = mix(rn, r_convex, clamp(bulge * 0.88, 0.0, 0.96) * dome_blend);
 

@@ -57,8 +57,10 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     let vis = fx_sstep(0.035, 0.22, drive + 0.06 * e_gate);
     let size_mul = 0.78 + 0.44 * ctx.param_a;
-    let rad_px = clamp((0.15 + 0.28 * sqrt(drive)) * size_mul * cell, 1.8, 0.44 * cell);
-    let stroke_px = clamp((0.68 + 0.32 * ctx.param_a) * ctx.px_scale, 0.55, 1.65 * ctx.px_scale);
+    let rad_hi = 0.44 * cell;
+    let rad_px = clamp((0.15 + 0.28 * sqrt(drive)) * size_mul * cell, min(1.8, rad_hi), rad_hi);
+    let stroke_hi = 1.65 * ctx.px_scale;
+    let stroke_px = clamp((0.68 + 0.32 * ctx.param_a) * ctx.px_scale, min(0.55, stroke_hi), stroke_hi);
 
     // Discrete per-cell primitive selection (no mushy SDF morphing).
     let edge_thr = mix(0.58, 0.28, ctx.param_c);
@@ -73,7 +75,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     } else if (drive < 0.34) {
         if (chash < 0.52) {
             // Tiny crisp dot.
-            d_px = length(p_px) - clamp(rad_px * 0.42, 1.1, 0.20 * cell);
+            let dot_hi = 0.20 * cell;
+            d_px = length(p_px) - clamp(rad_px * 0.42, min(1.1, dot_hi), dot_hi);
             is_solid = 0.5;
         } else {
             // Thin horizontal or vertical bar.

@@ -72,7 +72,11 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let dark_wire = vec3<f32>(0.04, 0.24, 0.28);
     let wire_ink = mix(pos_ink, dark_wire, hi_bg * 0.88);
 
-    let local_bloom = fx_local_bloom(ctx.uv, 4.0, clamp(0.34 + 0.42 * mean_luma, 0.30, 0.82));
+    var bloom_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        bloom_center = fx_sample(ctx.uv);
+    }
+    let local_bloom = fx_local_bloom_c(ctx.uv, bloom_center, 4.0, clamp(0.34 + 0.42 * mean_luma, 0.30, 0.82));
     let d_wire = min(d_grid.x, d_grid.y);
     let line_halo = wire_tint * (0.42 / (1.0 + 1.3 * d_wire * d_wire) + node_halo * 0.48);
     let glow_rgb = (line_halo + local_bloom * neon_cyan * 0.65 + neon_cyan * wave_glow * 0.50) * vis * (1.0 - hi_bg * 0.86);

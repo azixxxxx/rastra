@@ -42,7 +42,11 @@ fn mezzotint_rocker_grain(
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
+    var nb_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        nb_center = fx_sample(ctx.uv);
+    }
+    let nb = fx_neighborhood_c(ctx.uv, ctx.res, nb_center);
     let motion = select(0.0, clamp(ctx.motion, 0.0, 1.0), ctx.motion > 0.0001);
     let phase = fx_motion_phase(motion, ctx.speed);
 
@@ -105,11 +109,17 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let ink_val = clamp(mix(burr_tone, carved, 0.30) + shadow_velvet, 0.0, 1.0);
 
     // Deep velvety charcoal-sepia ink -> luminous warm ochre/cream burnish.
+    // Reuse Oklab coordinates across ramp stages to avoid redundant sRGB<->Oklab cube roots.
     let ink_dark = vec3<f32>(0.028, 0.024, 0.022);
     let ink_mid = vec3<f32>(0.24, 0.185, 0.140);
+    let paper_lab = fx_srgb_to_oklab(paper_cream);
+    let ink_dark_lab = fx_srgb_to_oklab(ink_dark);
+    let ink_mid_lab = fx_srgb_to_oklab(ink_mid);
 
-    let mono_lo = fx_mix_oklab(ink_dark, ink_mid, fx_sstep(0.0, 0.48, ink_val));
-    let mono_col = fx_mix_oklab(mono_lo, paper_cream, fx_sstep(0.36, 1.0, ink_val));
+    let t_lo = fx_sstep(0.0, 0.48, ink_val);
+    let t_hi = fx_sstep(0.36, 1.0, ink_val);
+    let mono_lo_lab = mix(ink_dark_lab, ink_mid_lab, t_lo);
+    let mono_lab = mix(mono_lo_lab, paper_lab, t_hi);
 
     // Vibrant `a la poupee` intaglio color harmony preserving rich source saturation.
     let src_soft = mix(exposed, nb.mean_rgb, 0.22);
@@ -118,18 +128,18 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     let tint_dark = clamp(mix(ink_dark, vivid_src * 0.22, 0.42), vec3<f32>(0.015), vec3<f32>(0.22));
     let tint_mid = clamp(mix(ink_mid, vivid_src * 0.94, 0.80), vec3<f32>(0.04), vec3<f32>(0.96));
-    let tint_hi = fx_mix_oklab(
-        paper_cream,
-        clamp(vivid_src * 1.14 + vec3<f32>(0.12), vec3<f32>(0.0), vec3<f32>(1.0)),
+    let tint_hi_lab = mix(
+        paper_lab,
+        fx_srgb_to_oklab(clamp(vivid_src * 1.14 + vec3<f32>(0.12), vec3<f32>(0.0), vec3<f32>(1.0))),
         0.38
     );
-    let tinted_lo = fx_mix_oklab(tint_dark, tint_mid, fx_sstep(0.0, 0.48, ink_val));
-    let tinted_col = fx_mix_oklab(tinted_lo, tint_hi, fx_sstep(0.36, 1.0, ink_val));
+    let tinted_lo_lab = mix(fx_srgb_to_oklab(tint_dark), fx_srgb_to_oklab(tint_mid), t_lo);
+    let tinted_lab = mix(tinted_lo_lab, tint_hi_lab, t_hi);
 
-    var col = fx_mix_oklab(mono_col, tinted_col, ctx.color_mix * 0.90);
+    var col = fx_oklab_to_srgb(mix(mono_lab, tinted_lab, clamp(ctx.color_mix * 0.90, 0.0, 1.0)));
 
     let burnish_glow = fx_sstep(0.68, 0.98, ink_val) * (0.045 + 0.065 * nb.saliency);
-    let sheen_tint = fx_mix_oklab(paper_cream, vec3<f32>(1.0, 0.95, 0.85), 0.5);
+    let sheen_tint = fx_oklab_to_srgb(mix(paper_lab, fx_srgb_to_oklab(vec3<f32>(1.0, 0.95, 0.85)), 0.5));
     col = fx_soft_shoulder(col + sheen_tint * (burnish_glow + sheen_boost * 0.22));
 
     return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));

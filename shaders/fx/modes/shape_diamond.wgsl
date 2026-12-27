@@ -62,7 +62,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     let vis = fx_sstep(0.035, 0.22, drive + 0.06 * e_gate);
     let size_gain = 0.80 + 0.40 * ctx.param_a;
-    let radius_px = clamp((0.15 + 0.30 * sqrt(drive) * size_gain) * cell * radius_mod, 1.5, 0.45 * cell);
+    let rad_hi = 0.45 * cell;
+    let radius_px = clamp((0.15 + 0.30 * sqrt(drive) * size_gain) * cell * radius_mod, min(1.5, rad_hi), rad_hi);
 
     // Output-pixel L1 diamond SDF: hollow outlines in midtones -> solid faceted jewels on highlights.
     let d_px = (abs(p_px.x) + abs(p_px.y) - radius_px) * 0.70710678;
@@ -75,7 +76,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     // Jewel facet shading applied only inside filled bright diamonds.
     let r_norm = (abs(p_px.x) + abs(p_px.y)) / max(radius_px, 1.0);
     let bevel_mask = fx_sstep(0.36, 0.56, r_norm);
-    let ridge_aa = clamp(1.4, 0.8, radius_px * 0.3);
+    let ridge_hi = radius_px * 0.3;
+    let ridge_aa = clamp(1.4, min(0.8, ridge_hi), ridge_hi);
     let sx = fx_sstep(-ridge_aa, ridge_aa, p_px.x) * 2.0 - 1.0;
     let sy = fx_sstep(-ridge_aa, ridge_aa, p_px.y) * 2.0 - 1.0;
     let ndl = dot(vec2<f32>(sx, sy) * 0.70710678, light_dir);

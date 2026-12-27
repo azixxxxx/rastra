@@ -121,10 +121,14 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let grout_col = vec3<f32>(0.012, 0.014, 0.020) + tile_base * 0.08;
     var out_col = mix(grout_col, max(facet_lit, vec3<f32>(0.0)), facet_mask);
 
-    // Blazing optical highlight bloom spilling cleanly across mirror seams (5 taps, contrast-gated).
+    // Blazing optical highlight bloom spilling cleanly across mirror seams (4 outer taps + reused ctx.rgb).
     let bloom_thr = clamp(0.40 + 0.42 * local_mean, 0.34, 0.84);
     let contrast_gate = 0.08 + 0.92 * fx_sstep(0.015, 0.16, local_contrast);
-    let bloom_raw = fx_local_bloom(ctx.uv, 5.2, bloom_thr);
+    var bloom_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        bloom_center = fx_sample(ctx.uv);
+    }
+    let bloom_raw = fx_local_bloom_c(ctx.uv, bloom_center, 5.2, bloom_thr);
     let bloom_glare = bloom_raw * (0.48 + 0.62 * ctx.param_b) * (0.16 + 0.84 * contrast_gate);
     out_col = out_col + bloom_glare * (1.0 + select(0.0, 0.25 * sweep_sharp * m, has_motion));
 

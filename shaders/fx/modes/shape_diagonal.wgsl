@@ -74,8 +74,10 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let u_across_px = dot(p_px, nrm);
 
     let vis = fx_sstep(0.035, 0.22, drive + 0.06 * e_gate);
-    let half_len_px = clamp((0.23 + 0.24 * sqrt(drive)) * (0.78 + 0.44 * ctx.param_c) * cell * len_mul, 2.2, 0.47 * cell);
-    let half_w_px = clamp((0.62 + 0.62 * drive * (0.60 + 0.80 * ctx.param_a)) * ctx.px_scale * width_mul, 0.50, 2.5 * ctx.px_scale);
+    let half_len_hi = 0.47 * cell;
+    let half_len_px = clamp((0.23 + 0.24 * sqrt(drive)) * (0.78 + 0.44 * ctx.param_c) * cell * len_mul, min(2.2, half_len_hi), half_len_hi);
+    let half_w_hi = 2.5 * ctx.px_scale;
+    let half_w_px = clamp((0.62 + 0.62 * drive * (0.60 + 0.80 * ctx.param_a)) * ctx.px_scale * width_mul, min(0.50, half_w_hi), half_w_hi);
 
     // Crisp rounded-cap diagonal hairline SDF in output pixels.
     let dx = max(abs(u_along_px) - half_len_px, 0.0);

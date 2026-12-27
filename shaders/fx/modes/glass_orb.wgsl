@@ -52,9 +52,11 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let breathe = select(1.0, 1.0 + sin(t * 1.15) * 0.025 * m, has_motion);
     let center = vec2<f32>(0.5, 0.5) + drift;
 
-    // Monumental gallery proportion (~80% viewport height at default param_a = 0.5).
+    // Monumental gallery proportion (~80% viewport height on landscape; unclipped on portrait).
     let scale_mod = clamp(ctx.scale, 0.65, 1.45);
-    let radius = clamp((0.355 + 0.125 * ctx.param_a) * mix(1.0, scale_mod, 0.45) * breathe, 0.24, 0.485);
+    let max_r = min(0.485, 0.46 * aspect);
+    let min_r = min(0.24, max_r);
+    let radius = clamp((0.355 + 0.125 * ctx.param_a) * mix(1.0, scale_mod, 0.45) * breathe, min_r, max_r);
 
     let delta = ctx.uv - center;
     let p_aspect = vec2<f32>(delta.x * aspect, delta.y);

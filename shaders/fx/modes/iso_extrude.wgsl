@@ -41,7 +41,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     );
     var acc_col = valley_base;
 
-    // Tightened painter's pass: max column height <= 2.75 => s_off in [-1, 4] (6 rows, <= 10 taps).
+    // Tightened painter's pass: max column height <= 2.75 => s_off in [-1, 4] (6 rows, <= 9 typical / <= 12 worst-case taps).
     let s_base = i32(floor(ly));
     for (var s_off = -1; s_off <= 4; s_off = s_off + 1) {
         let s = s_base + s_off;
@@ -53,8 +53,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             let dx = lx - f32(k);
             let px_horiz = (abs(dx) - prism_r) * wh;
 
-            // Fast horizontal & vertical reject BEFORE texture sampling.
-            if (px_horiz > 3.4) {
+            // Fast horizontal & vertical reject BEFORE texture sampling (`d_sil_px >= px_horiz >= 3.2` skips both AO and coverage).
+            if (px_horiz >= 3.2) {
                 continue;
             }
             let dy = ly - f32(s);

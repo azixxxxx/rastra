@@ -54,7 +54,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (glitch > 0.0001) {
         let slice_y = floor(suv.y * 28.0);
-        let sh = fx_hash21(vec2<f32>(slice_y, floor(post_t * 16.0 * speed) * 0.37 + 3.7));
+        let glitch_tick = fx_step_wrap(floor(post_t * 16.0 * speed));
+        let sh = fx_hash21(vec2<f32>(slice_y, glitch_tick * 0.37 + 3.7));
         if (sh > 0.68) {
             let g_shift = (sh - 0.84) * 0.22 * glitch;
             suv.x = clamp(suv.x + g_shift, 0.0, 1.0);
@@ -62,12 +63,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     let cuv = clamp(suv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    var ctx = fx_make_ctx(cuv);
-    if (glitch > 0.0001) {
-        ctx.chroma = clamp(chroma + glitch * 0.55, 0.0, 1.0);
-        ctx.rgb = fx_sample_rgb(cuv, ctx.chroma);
-        ctx.luma = fx_luma(ctx.rgb);
-    }
+    let eff_chroma = clamp(chroma + select(0.0, glitch * 0.55, glitch > 0.0001), 0.0, 1.0);
+    let ctx = fx_make_ctx_ex(cuv, eff_chroma, FX_MODE_NEEDS_CTX_RGB);
 
     var col = fx_apply(ctx);
 
@@ -81,7 +78,7 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     if (crt > 0.0001) {
-        let scan = 0.5 + 0.5 * sin((suv.y * res.y * 0.66666669) * FX_PI);
+        let scan = 0.5 + 0.5 * sin(fract(suv.y * res.y * 0.33333334) * FX_TAU);
         col = col * (1.0 - crt * 0.28 * (1.0 - scan));
         let pxi = u32(floor(clamp(suv.x, 0.0, 1.0) * res.x));
         let pm = pxi - (pxi / 3u) * 3u;
@@ -97,7 +94,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (grain > 0.0001) {
         let gp = floor(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * res);
-        let gr = fx_hash21(gp + vec2<f32>(floor(post_t * 24.0) * 13.7, 7.3)) - 0.5;
+        let grain_tick = fx_step_wrap(floor(post_t * 24.0));
+        let gr = fx_hash21(gp + vec2<f32>(grain_tick * 13.7, 7.3)) - 0.5;
         col = col + vec3<f32>(gr) * (grain * 0.35);
     }
 
@@ -108,7 +106,8 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     }
 
     col = (col - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
-    col = col * tint;
+    let eff_tint = select(tint, vec3<f32>(1.0), dot(tint, tint) < 1e-6);
+    col = col * eff_tint;
     col = clamp(col + fx_dither_tri(uv, res), vec3<f32>(0.0), vec3<f32>(1.0));
 
     if (split_on >= 0.5) {

@@ -59,11 +59,13 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     let vis = fx_sstep(0.04, 0.22, drive + 0.08 * e_gate);
     let size_ctrl = 0.76 + 0.48 * ctx.param_a;
-    let arm_px = clamp((0.18 + 0.27 * sqrt(drive)) * size_ctrl * cell, 2.2, 0.45 * cell);
+    let arm_hi = 0.45 * cell;
+    let arm_px = clamp((0.18 + 0.27 * sqrt(drive)) * size_ctrl * cell, min(2.2, arm_hi), arm_hi);
+    let hw_hi = min(1.90 * ctx.px_scale, arm_px * 0.24);
     let half_w_px = clamp(
         (0.62 + 0.48 * drive * (0.6 + 0.8 * ctx.param_a)) * ctx.px_scale * thick_pulse,
-        0.55,
-        min(1.90 * ctx.px_scale, arm_px * 0.24)
+        min(0.55, hw_hi),
+        hw_hi
     );
 
     let d_h = fx_shape_cross_box_sdf(p_px, vec2<f32>(arm_px, half_w_px));

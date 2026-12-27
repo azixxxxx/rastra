@@ -4,6 +4,8 @@
 
 const FX_PI: f32 = 3.14159265359;
 const FX_TAU: f32 = 6.28318530718;
+// Rewritten to `false` by `fx_pack::assemble_modular_fx_from_parts` for modes that never read `ctx.rgb`/`ctx.luma`.
+const FX_MODE_NEEDS_CTX_RGB: bool = true;
 
 struct Frame {
     resolution: vec2<f32>,
@@ -117,7 +119,14 @@ fn fx_time_wrapped() -> f32 {
 
 fn fx_motion_phase(motion: f32, speed: f32) -> f32 {
     let m = select(0.0, clamp(motion, 0.0, 1.0), motion > 0.0001);
-    return fx_time_wrapped() * clamp(speed, 0.1, 4.0) * select(0.0, 1.0, m > 0.0);
+    let raw = fx_time_wrapped() * clamp(speed, 0.1, 4.0);
+    let wrapped = raw - floor(raw / 1024.0) * 1024.0;
+    return wrapped * select(0.0, 1.0, m > 0.0);
+}
+
+// Bound discrete tick counters into [0, 289) so hash/noise inputs stay float32-exact after 6h+ uptime.
+fn fx_step_wrap(step: f32) -> f32 {
+    return step - floor(step / 289.0) * 289.0;
 }
 
 fn fx_sstep(lo: f32, hi: f32, x: f32) -> f32 {
@@ -129,7 +138,15 @@ fn fx_sstep(lo: f32, hi: f32, x: f32) -> f32 {
 }
 
 fn fx_pow_safe(x: f32, e: f32) -> f32 {
-    return pow(max(x, 1e-6), e);
+    return pow(max(x, 1e-6), max(e, 0.0));
+}
+
+fn fx_asin_safe(x: f32) -> f32 {
+    return asin(clamp(x, -1.0, 1.0));
+}
+
+fn fx_acos_safe(x: f32) -> f32 {
+    return acos(clamp(x, -1.0, 1.0));
 }
 
 fn fx_atan2_safe(y: f32, x: f32) -> f32 {
@@ -343,13 +360,12 @@ fn fx_dither_tri(uv: vec2<f32>, res: vec2<f32>) -> vec3<f32> {
 
 // --- 1-Pass 9-Tap Image Analyzer (Isotropic 3x3 Scharr + Contrast + Saliency) ---
 
-fn fx_neighborhood(uv: vec2<f32>, res: vec2<f32>) -> FxNeighborhood {
+fn fx_neighborhood_c(uv: vec2<f32>, res: vec2<f32>, c_mc: vec3<f32>) -> FxNeighborhood {
     let st = vec2<f32>(max(1.0, fx_px_scale())) / max(res, vec2<f32>(1.0, 1.0));
     let c_tl = fx_sample(uv + vec2<f32>(-st.x, -st.y));
     let c_tc = fx_sample(uv + vec2<f32>(0.0, -st.y));
     let c_tr = fx_sample(uv + vec2<f32>(st.x, -st.y));
     let c_ml = fx_sample(uv + vec2<f32>(-st.x, 0.0));
-    let c_mc = fx_sample(uv);
     let c_mr = fx_sample(uv + vec2<f32>(st.x, 0.0));
     let c_bl = fx_sample(uv + vec2<f32>(-st.x, st.y));
     let c_bc = fx_sample(uv + vec2<f32>(0.0, st.y));
@@ -397,6 +413,10 @@ fn fx_neighborhood(uv: vec2<f32>, res: vec2<f32>) -> FxNeighborhood {
         coh,
         saliency
     );
+}
+
+fn fx_neighborhood(uv: vec2<f32>, res: vec2<f32>) -> FxNeighborhood {
+    return fx_neighborhood_c(uv, res, fx_sample(uv));
 }
 
 // Wide highlight saliency (+4 rotated taps) detecting genuine light peaks while ignoring flat walls.
@@ -611,16 +631,20 @@ fn fx_bright_pass(c: vec3<f32>, t: f32) -> vec3<f32> {
     return c * fx_sstep(t - 0.09, t + 0.09, k);
 }
 
-fn fx_local_bloom(uv: vec2<f32>, radius_px: f32, threshold: f32) -> vec3<f32> {
+fn fx_local_bloom_c(uv: vec2<f32>, center_rgb: vec3<f32>, radius_px: f32, threshold: f32) -> vec3<f32> {
     let d = vec2<f32>(clamp(radius_px, 0.5, 12.0) * fx_px_scale()) / fx_res();
     let a = vec2<f32>(d.x, -d.y);
     let t = clamp(threshold, 0.12, 0.91);
-    let mid = fx_bright_pass(fx_sample(uv), t);
+    let mid = fx_bright_pass(center_rgb, t);
     let q = fx_bright_pass(fx_sample(uv + d), t)
           + fx_bright_pass(fx_sample(uv - d), t)
           + fx_bright_pass(fx_sample(uv + a), t)
           + fx_bright_pass(fx_sample(uv - a), t);
     return mid * 0.36 + q * 0.16;
+}
+
+fn fx_local_bloom(uv: vec2<f32>, radius_px: f32, threshold: f32) -> vec3<f32> {
+    return fx_local_bloom_c(uv, fx_sample(uv), radius_px, threshold);
 }
 
 fn fx_overlay_composite(
@@ -712,7 +736,7 @@ fn fx_glass_refract(uv: vec2<f32>, normal_2d: vec2<f32>, ior: f32, disp: f32) ->
 }
 
 // Build canonical per-pixel FxContext consumed by every `shaders/fx/modes/<slug>.wgsl`.
-fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
+fn fx_make_ctx_ex(uv: vec2<f32>, eff_chroma: f32, sample_src: bool) -> FxContext {
     let res = fx_res();
     let px_scale = fx_px_scale();
     let has_v2 = fx.c8.w >= 0.5;
@@ -720,7 +744,7 @@ fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
     let density = max(fx.c0.y, 1.0);
     let scale = max(fx.c0.z, 0.01);
     let pal_id = i32(floor(fx.c1.x + 0.5));
-    let chroma = clamp(fx.c1.z, 0.0, 1.0);
+    let chroma = clamp(eff_chroma, 0.0, 1.0);
     let color_mix = clamp(fx.c2.z, 0.0, 1.0);
     let tint = clamp(fx.c3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
     let speed = select(1.0, clamp(fx.c8.z, 0.1, 4.0), has_v2);
@@ -731,13 +755,18 @@ fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
     let focus_plane = select(0.5, clamp(fx.c15.z, 0.0, 1.0), has_v2);
     let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
     let t = fx_motion_phase(motion, speed);
-    let rgb = fx_sample_rgb(uv, chroma);
+    var rgb = vec3<f32>(0.0);
+    var luma = 0.0;
+    if (sample_src) {
+        rgb = fx_sample_rgb(uv, chroma);
+        luma = fx_luma(rgb);
+    }
     return FxContext(
         uv,
         res,
         px_scale,
         rgb,
-        fx_luma(rgb),
+        luma,
         t,
         select(0.0, motion, motion > 0.0001),
         speed,
@@ -754,4 +783,8 @@ fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
         mode,
         tint
     );
+}
+
+fn fx_make_ctx(uv: vec2<f32>) -> FxContext {
+    return fx_make_ctx_ex(uv, clamp(fx.c1.z, 0.0, 1.0), FX_MODE_NEEDS_CTX_RGB);
 }

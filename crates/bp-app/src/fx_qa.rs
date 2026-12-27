@@ -46,17 +46,52 @@ pub struct FxQaReport {
     pub anim_t1: String,
 }
 
-fn strip_line_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let code = match line.find("//") {
-            Some(idx) => &line[..idx],
-            None => line,
-        };
-        out.push_str(code);
-        out.push('\n');
+/// Strip `//` line comments and nested `/* ... */` block comments, replacing
+/// block comments with ASCII spaces so `pow/*c*/(` becomes `pow (` and stays detectable.
+fn strip_wgsl_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line = false;
+    while i < bytes.len() {
+        if in_line {
+            if bytes[i] == b'\n' {
+                in_line = false;
+                out.push(b'\n');
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push(b' ');
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line = true;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.push(b' ');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -91,26 +126,29 @@ fn find_call_arg_starts(src: &str, ident: &str) -> Vec<usize> {
 fn lint_no_local_wgsl_arrays(clean: &str) -> Result<(), String> {
     let bytes = clean.as_bytes();
     let mut start = 0usize;
-    while let Some(rel) = clean[start..].find("var") {
+    while let Some(rel) = clean[start..].find("array") {
         let pos = start + rel;
-        let end = pos + 3;
+        let end = pos + 5;
         let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
         let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
         if prev_ok && next_ok {
-            let tail = &clean[pos..];
-            let stmt_end = tail.find(';').unwrap_or(tail.len());
-            let compact: String = tail[..stmt_end]
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if !compact.starts_with("var<uniform>")
-                && !compact.starts_with("var<storage>")
-                && compact.contains("array<")
-            {
-                return Err(
-                    "GPU spill hazard: local stack `var ... array<...>` forbidden; use bit-packing, switch, or unrolled scalars"
-                        .into(),
-                );
+            let mut j = end;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'<' {
+                // Allow only top-level `var<uniform>` / `var<storage>` buffer declarations.
+                let stmt_start = clean[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+                let stmt_prefix: String = clean[stmt_start..pos]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if !stmt_prefix.contains("var<uniform>") && !stmt_prefix.contains("var<storage>") {
+                    return Err(
+                        "GPU spill hazard: local/const/struct `array<...>` forbidden; use bit-packing, switch, or unrolled scalars"
+                            .into(),
+                    );
+                }
             }
         }
         start = end;
@@ -118,8 +156,38 @@ fn lint_no_local_wgsl_arrays(clean: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn lint_wgsl_hazard_calls(clean: &str) -> Result<(), String> {
+fn lint_no_uninitialized_vars(clean: &str) -> Result<(), String> {
+    let bytes = clean.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = clean[start..].find("var") {
+        let pos = start + rel;
+        let end = pos + 3;
+        let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            let stmt_start = clean[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+            let stmt_prefix = &clean[stmt_start..pos];
+            let tail = &clean[pos..];
+            let stmt_end = tail.find(';').unwrap_or(tail.len());
+            let stmt = &tail[..stmt_end];
+            let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_resource_binding =
+                stmt_prefix.contains("@binding(") || stmt_prefix.contains("@group(");
+            if !compact.starts_with("var<") && !is_resource_binding && !stmt.contains('=') {
+                return Err(format!(
+                    "FXC X4000 / Metal UB hazard: uninitialized `{}` forbidden; initialize explicitly",
+                    stmt.trim()
+                ));
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+fn lint_wgsl_hazard_calls(clean: &str, allow_std_wrappers: bool) -> Result<(), String> {
     lint_no_local_wgsl_arrays(clean)?;
+    lint_no_uninitialized_vars(clean)?;
     // Forbid raw `pow(` (allow `fx_pow_safe(` or `pow(max(`).
     for arg_start in find_call_arg_starts(clean, "pow") {
         let after = clean[arg_start..].trim_start();
@@ -144,17 +212,28 @@ fn lint_wgsl_hazard_calls(clean: &str) -> Result<(), String> {
                 .into(),
         );
     }
-    // Forbid constant-inverted `smoothstep(edge0, edge1, x)` with literal `edge0 >= edge1`.
-    for arg_start in find_call_arg_starts(clean, "smoothstep") {
-        let rest = &clean[arg_start..];
-        let mut parts = rest.split(',');
-        if let (Some(a_raw), Some(b_raw)) = (parts.next(), parts.next())
-            && let (Ok(a), Ok(b)) = (a_raw.trim().parse::<f32>(), b_raw.trim().parse::<f32>())
-            && a >= b
-        {
-            return Err(format!(
-                "HLSL/Metal UB: inverted `smoothstep({a}, {b}, ...)` forbidden; use `fx_sstep`"
-            ));
+    // Forbid ALL raw `smoothstep(` calls unconditionally (prevents Metal/HLSL UB on equal/inverted edges).
+    if !find_call_arg_starts(clean, "smoothstep").is_empty() {
+        return Err(
+            "HLSL/Metal UB: raw `smoothstep(...)` forbidden; use `fx_sstep(lo, hi, x)`".into(),
+        );
+    }
+    if !allow_std_wrappers {
+        if !find_call_arg_starts(clean, "atan2").is_empty() {
+            return Err(
+                "HLSL/Metal NaN hazard: raw `atan2(...)` forbidden; use `fx_atan2_safe(y, x)`"
+                    .into(),
+            );
+        }
+        if !find_call_arg_starts(clean, "asin").is_empty() {
+            return Err(
+                "HLSL/Metal NaN hazard: raw `asin(...)` forbidden; use `fx_asin_safe(x)`".into(),
+            );
+        }
+        if !find_call_arg_starts(clean, "acos").is_empty() {
+            return Err(
+                "HLSL/Metal NaN hazard: raw `acos(...)` forbidden; use `fx_acos_safe(x)`".into(),
+            );
         }
     }
     Ok(())
@@ -168,7 +247,7 @@ pub fn lint_fx_wgsl_hazards(mode_wgsl: &str) -> Result<(), String> {
             mode_wgsl.len()
         ));
     }
-    let clean = strip_line_comments(mode_wgsl);
+    let clean = strip_wgsl_comments(mode_wgsl);
     if !clean.contains("fn fx_apply(") {
         return Err("mode WGSL must define `fn fx_apply(ctx: FxContext) -> vec3<f32>`".into());
     }
@@ -179,7 +258,7 @@ pub fn lint_fx_wgsl_hazards(mode_wgsl: &str) -> Result<(), String> {
             ));
         }
     }
-    lint_wgsl_hazard_calls(&clean)
+    lint_wgsl_hazard_calls(&clean, false)
 }
 
 #[cfg(target_os = "macos")]
@@ -227,16 +306,19 @@ fn verify_apple_metal_strict(_msl: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Replace ONLY the final `fx_fs` return at the tail of `fx_post.wgsl` so comments in
+/// mode files can never hijack the NaN/Inf alpha guard (note: inspects final RGB output).
 fn inject_nan_alpha_guard(wgsl: &str) -> String {
     let needle = "return vec4<f32>(fx_fs_main(uv), 1.0);";
-    if !wgsl.contains(needle) {
+    let Some((head, tail)) = wgsl.rsplit_once(needle) else {
         return wgsl.to_owned();
-    }
-    wgsl.replacen(
-        needle,
-        "let fx_rgb_qa = fx_fs_main(uv);\n    let fx_bits_qa = bitcast<vec3<u32>>(fx_rgb_qa) & vec3<u32>(0x7f800000u);\n    let fx_bad_qa = any(fx_bits_qa == vec3<u32>(0x7f800000u));\n    return vec4<f32>(fx_rgb_qa, select(1.0, 0.0, fx_bad_qa));",
-        1,
-    )
+    };
+    let replacement = "let fx_rgb_qa = fx_fs_main(uv);\n    let fx_bits_qa = bitcast<vec3<u32>>(fx_rgb_qa) & vec3<u32>(0x7f800000u);\n    let fx_bad_qa = any(fx_bits_qa == vec3<u32>(0x7f800000u));\n    return vec4<f32>(fx_rgb_qa, select(1.0, 0.0, fx_bad_qa));";
+    let mut out = String::with_capacity(wgsl.len() + replacement.len());
+    out.push_str(head);
+    out.push_str(replacement);
+    out.push_str(tail);
+    out
 }
 
 fn decode_photo_rgba(path: &Path) -> Result<image::RgbaImage, String> {
@@ -626,7 +708,8 @@ mod tests {
     #[test]
     fn fx_qa_linter_catches_all_fxc_hazards_and_accepts_safe_wgsl() {
         let safe = r#"
-// pow(x, y) inside comments is fine
+// pow(x, y) inside line comments is fine
+/* smoothstep(0.8, 0.2, x) and /* nested pow(a, b) */ inside block comments is fine */
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let v = fx_pow_safe(ctx.luma, 1.4);
     let c = fx_sample(ctx.uv);
@@ -641,6 +724,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         let spaced_pow = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(pow (ctx.luma, 2.0)); }";
         assert!(lint_fx_wgsl_hazards(spaced_pow).is_err());
 
+        let comment_bypass_pow = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(pow/*bypass*/(ctx.luma, 2.0)); }";
+        assert!(lint_fx_wgsl_hazards(comment_bypass_pow).is_err());
+
         let sin_hash = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(fract(sin(dot(ctx.uv, vec2<f32>(12.9, 78.2))) * 43758.5)); }";
         assert!(lint_fx_wgsl_hazards(sin_hash).is_err());
 
@@ -653,8 +739,20 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         let inv_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep(0.8, 0.2, ctx.luma)); }";
         assert!(lint_fx_wgsl_hazards(inv_ss).is_err());
 
-        let spaced_inv_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep (0.8, 0.2, ctx.luma)); }";
-        assert!(lint_fx_wgsl_hazards(spaced_inv_ss).is_err());
+        let dyn_ss = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(smoothstep(ctx.param_a, ctx.param_b, ctx.luma)); }";
+        assert!(lint_fx_wgsl_hazards(dyn_ss).is_err());
+
+        let raw_atan2 = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(atan2(ctx.uv.y, ctx.uv.x)); }";
+        assert!(lint_fx_wgsl_hazards(raw_atan2).is_err());
+
+        let raw_asin = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(asin(ctx.luma)); }";
+        assert!(lint_fx_wgsl_hazards(raw_asin).is_err());
+
+        let raw_acos = "fn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(acos(ctx.luma)); }";
+        assert!(lint_fx_wgsl_hazards(raw_acos).is_err());
+
+        let uninit_var = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var x: f32; x = ctx.luma; return vec3<f32>(x); }";
+        assert!(lint_fx_wgsl_hazards(uninit_var).is_err());
 
         let missing_fn = "fn helper() -> f32 { return 1.0; }";
         assert!(lint_fx_wgsl_hazards(missing_fn).is_err());
@@ -662,15 +760,24 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         let local_arr_init = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var a = array<f32, 4>(0.0, 1.0, 2.0, 3.0); return vec3<f32>(a[0]); }";
         assert!(lint_fx_wgsl_hazards(local_arr_init).is_err());
 
-        let local_arr_decl = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var a: array<f32, 4>; a[0] = ctx.luma; return vec3<f32>(a[0]); }";
+        let local_arr_decl = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var a: array<f32, 4> = array<f32, 4>(); return vec3<f32>(a[0]); }";
         assert!(lint_fx_wgsl_hazards(local_arr_decl).is_err());
+
+        let let_arr = "fn fx_apply(ctx: FxContext) -> vec3<f32> { let a = array<f32, 4>(0.0, 1.0, 2.0, 3.0); return vec3<f32>(a[0]); }";
+        assert!(lint_fx_wgsl_hazards(let_arr).is_err());
+
+        let const_arr = "const K = array<f32, 2>(0.0, 1.0);\nfn fx_apply(ctx: FxContext) -> vec3<f32> { return vec3<f32>(K[0]); }";
+        assert!(lint_fx_wgsl_hazards(const_arr).is_err());
+
+        let struct_arr = "struct S { a: array<f32, 2> };\nfn fx_apply(ctx: FxContext) -> vec3<f32> { return ctx.rgb; }";
+        assert!(lint_fx_wgsl_hazards(struct_arr).is_err());
     }
 
     #[test]
     fn all_69_shipped_modular_fx_pass_fxc_hazard_linter() {
-        lint_wgsl_hazard_calls(&strip_line_comments(fx_std_wgsl()))
+        lint_wgsl_hazard_calls(&strip_wgsl_comments(fx_std_wgsl()), true)
             .expect("fx_std.wgsl must pass FXC hazard linter");
-        lint_wgsl_hazard_calls(&strip_line_comments(fx_post_wgsl()))
+        lint_wgsl_hazard_calls(&strip_wgsl_comments(fx_post_wgsl()), false)
             .expect("fx_post.wgsl must pass FXC hazard linter");
         assert_eq!(FxMode::MODULAR_MODES.len(), 69);
         for mode in FxMode::MODULAR_MODES {
@@ -685,9 +792,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     fn all_69_shipped_modular_fx_have_zero_local_arrays_and_fit_64kb_budget() {
         let std_src = fx_std_wgsl();
         let post_src = fx_post_wgsl();
-        lint_no_local_wgsl_arrays(&strip_line_comments(std_src))
+        lint_no_local_wgsl_arrays(&strip_wgsl_comments(std_src))
             .expect("fx_std.wgsl must contain zero local stack arrays");
-        lint_no_local_wgsl_arrays(&strip_line_comments(post_src))
+        lint_no_local_wgsl_arrays(&strip_wgsl_comments(post_src))
             .expect("fx_post.wgsl must contain zero local stack arrays");
         let mut over_budget = Vec::new();
         let mut max_msl = (0usize, "");
@@ -696,7 +803,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             let slug = mode.slug();
             let body = fx_mode_wgsl(slug)
                 .unwrap_or_else(|| panic!("missing packed WGSL for {slug}"));
-            lint_no_local_wgsl_arrays(&strip_line_comments(body))
+            lint_no_local_wgsl_arrays(&strip_wgsl_comments(body))
                 .unwrap_or_else(|e| panic!("{slug} has local stack array: {e}"));
             let assembled = assemble_modular_fx_from_parts(std_src, body, post_src);
             let msl = compile_modular_fx_msl(&assembled)
@@ -723,6 +830,107 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             "shaders exceeding {MAX_COMPILED_FX_SHADER_BYTES} B budget: {}",
             over_budget.join(", ")
         );
+        // Dead-code tree-shaking in `fx_pack` must keep generous headroom below 64 KB.
+        assert!(
+            max_msl.0 < 48_000 && max_hlsl.0 < 48_000,
+            "tree-shaking regression: max MSL={}B ({}), max HLSL={}B ({})",
+            max_msl.0,
+            max_msl.1,
+            max_hlsl.0,
+            max_hlsl.1
+        );
+    }
+
+    #[test]
+    fn fx_qa_gpu_handles_large_time_extreme_params_zero_tint_and_portrait() {
+        let host = bp_host::LiveHost;
+        let is_windows = AppEnv::from_system().is_windows();
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rastra_fx_qa_extreme_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Portrait 90x160 image testing both portrait aspect ratio and `px_scale == 0.5`.
+        let mut img = image::RgbaImage::new(90, 160);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let r = (30 + (x * 200) / 89) as u8;
+            let g = (40 + (y * 190) / 159) as u8;
+            let b = if ((x / 10) + (y / 10)) % 2 == 0 { 210 } else { 70 };
+            *p = image::Rgba([r, g, b, 255]);
+        }
+
+        let cases = [
+            FxMode::ShapeCross,
+            FxMode::ShapeDiagonal,
+            FxMode::ShapeDiamond,
+            FxMode::ShapeMixed,
+            FxMode::Beacon,
+            FxMode::GlassOrb,
+            FxMode::LowPoly,
+            FxMode::Sketch,
+            FxMode::Stippling,
+            FxMode::Dreamdust,
+            FxMode::Mezzotint,
+        ];
+        for mode in cases {
+            let slug = mode.slug();
+            let assembled = assemble_modular_fx_from_parts(
+                fx_std_wgsl(),
+                fx_mode_wgsl(slug).expect("mode wgsl"),
+                fx_post_wgsl(),
+            );
+            let guarded = inject_nan_alpha_guard(&assembled);
+            let gpu_src = if is_windows {
+                compile_modular_fx_hlsl(&guarded).expect("guarded hlsl")
+            } else {
+                compile_modular_fx_msl(&guarded).expect("guarded msl")
+            };
+
+            // Extreme params: min scale + max density + max speed + zero tint + high u_time = 21600s (6h).
+            let extreme_cfg = FxConfigV2 {
+                base: FxConfig {
+                    mode,
+                    density: 128.0,
+                    scale: 0.25,
+                    tint_r: 0.0,
+                    tint_g: 0.0,
+                    tint_b: 0.0,
+                    grain: 0.5,
+                    glitch: 0.5,
+                    ..FxConfig::default()
+                },
+                speed: 4.0,
+                motion: 1.0,
+                param_a: 0.0,
+                param_b: 1.0,
+                param_c: 0.0,
+                ..FxConfigV2::default()
+            };
+            let params = pack_fx_params_v2(&extreme_cfg);
+            let out_path = dir.join(format!("{slug}_extreme.png"));
+            let rc = host.render_image_fx_png(&RenderImageFxOpts {
+                rgba: img.as_raw(),
+                width: img.width() as i32,
+                height: img.height() as i32,
+                fx_src: &gpu_src,
+                fx_params: &params,
+                time_sec: 21_600.0,
+                out_png_path: out_path.to_str().expect("utf8 path"),
+            });
+            assert_eq!(rc, BP_OK, "{slug}: extreme GPU render failed ({rc})");
+            let rendered = decode_photo_rgba(&out_path).expect("decode rendered");
+            assert_eq!(
+                count_non_opaque_pixels(&rendered),
+                0,
+                "{slug}: NaN/Inf detected at extreme params / t=21600"
+            );
+            let (mean_l, std_l) = luma_stats(&rendered);
+            assert!(
+                mean_l > 0.02 && mean_l < 0.99 && std_l > 0.005,
+                "{slug}: wipeout detected at extreme params (mean_luma={mean_l:.4}, std_luma={std_l:.4})"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

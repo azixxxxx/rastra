@@ -44,7 +44,7 @@ fn stipple_layer_analytic(
 
             if (motion > 0.0001) {
                 let orbit_ang = phase * (1.8 + h_sz * 1.1) + h_thr * FX_TAU;
-                let boil_step = floor(phase * 5.0 + h_thr * 3.0);
+                let boil_step = fx_step_wrap(floor(phase * 5.0 + h_thr * 3.0));
                 let reseed_j = fx_hash22(nc + seed_off + vec2<f32>(boil_step * 7.13, boil_step * 11.41)) - vec2<f32>(0.5, 0.5);
                 let drift = vec2<f32>(cos(orbit_ang), sin(orbit_ang)) * (0.14 * motion) + reseed_j * (0.18 * motion);
                 jitter = clamp(jitter + drift, vec2<f32>(0.08, 0.08), vec2<f32>(0.92, 0.92));
@@ -125,21 +125,24 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         phase
     );
 
-    // Layer 2: Secondary rotated shadow-packing stipple lattice (37 deg).
-    let cov2 = stipple_layer_analytic(
-        px,
-        base_cell * 0.72,
-        0.7986355,
-        0.6018150,
-        vec2<f32>(53.1, 17.9),
-        darkness,
-        edge_strength * 0.65,
-        0.20,
-        0.66,
-        weight_mul * 0.94,
-        m,
-        phase
-    );
+    // Layer 2: Secondary rotated shadow-packing stipple lattice (37 deg), skipped on bright areas.
+    var cov2 = 0.0;
+    if (clamp(darkness + edge_strength * 0.65 * 0.45, 0.0, 1.0) > 0.15 - 0.18 * m) {
+        cov2 = stipple_layer_analytic(
+            px,
+            base_cell * 0.72,
+            0.7986355,
+            0.6018150,
+            vec2<f32>(53.1, 17.9),
+            darkness,
+            edge_strength * 0.65,
+            0.20,
+            0.66,
+            weight_mul * 0.94,
+            m,
+            phase
+        );
+    }
 
     // Concentrated fine edge-contour stipple pass along silhouettes (zero texture taps).
     var cov_edge = 0.0;

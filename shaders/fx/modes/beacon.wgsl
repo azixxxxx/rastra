@@ -19,8 +19,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let p_px = ((g - cid) - vec2<f32>(0.5, 0.5)) * cell;
     let cell_uv = clamp((cid + vec2<f32>(0.5, 0.5)) * cell / ctx.res, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    // 6 mode taps total: 5 taps in fx_local_bloom + 1 cell-center tap.
-    let bloom = fx_local_bloom(ctx.uv, 6.5, 0.34);
+    // 5 mode taps total: 4 outer bloom taps (reusing ctx.rgb center at chroma=0) + 1 cell-center tap.
+    var bloom_center = ctx.rgb;
+    if (ctx.chroma > 0.0001) {
+        bloom_center = fx_sample(ctx.uv);
+    }
+    let bloom = fx_local_bloom_c(ctx.uv, bloom_center, 6.5, 0.34);
     let cell_rgb = fx_sample_rgb(cell_uv, ctx.chroma);
 
     let cell_luma = fx_luma(cell_rgb);
@@ -61,20 +65,23 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     if (drive > led_thr) {
         is_led = 1.0;
-        let half_s = clamp((0.30 + 0.09 * fx_sstep(led_thr, 0.96, drive)) * size_mul * cell, 2.6, 0.43 * cell);
+        let half_s_hi = 0.43 * cell;
+        let half_s = clamp((0.30 + 0.09 * fx_sstep(led_thr, 0.96, drive)) * size_mul * cell, min(2.6, half_s_hi), half_s_hi);
         let r_corner = clamp(half_s * 0.24, 1.0, 4.5 * ctx.px_scale);
         let d_led = beacon_round_box(p_px, vec2<f32>(half_s, half_s), r_corner);
         cov = 1.0 - fx_sstep(-0.8, 0.8, d_led);
         d_out = max(d_led, 0.0);
     } else if (drive > mid_thr) {
-        let arm = clamp((0.26 + 0.10 * fx_sstep(mid_thr, led_thr, drive)) * size_mul * cell, 2.4, 0.39 * cell);
+        let arm_hi = 0.39 * cell;
+        let arm = clamp((0.26 + 0.10 * fx_sstep(mid_thr, led_thr, drive)) * size_mul * cell, min(2.4, arm_hi), arm_hi);
         let hw = clamp(0.85 * ctx.px_scale * size_mul, 0.60, 1.85 * ctx.px_scale);
         let d_plus = min(beacon_box(p_px, vec2<f32>(arm, hw)), beacon_box(p_px, vec2<f32>(hw, arm)));
         cov = (1.0 - fx_sstep(-0.6, 0.6, d_plus)) * fx_sstep(mid_thr, mid_thr + 0.08, drive);
         d_out = max(d_plus, 0.0);
     } else {
         let p45 = vec2<f32>(p_px.x + p_px.y, p_px.y - p_px.x) * 0.70710678;
-        let arm = clamp(0.26 * size_mul * cell, 2.0, 0.36 * cell);
+        let arm_hi = 0.36 * cell;
+        let arm = clamp(0.26 * size_mul * cell, min(2.0, arm_hi), arm_hi);
         let hw = clamp(0.75 * ctx.px_scale * size_mul, 0.55, 1.60 * ctx.px_scale);
         let d_x = min(beacon_box(p45, vec2<f32>(arm, hw)), beacon_box(p45, vec2<f32>(hw, arm)));
         let fade_in = fx_sstep(0.05, 0.18, drive);
