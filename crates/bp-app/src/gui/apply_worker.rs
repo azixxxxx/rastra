@@ -24,6 +24,7 @@ use bp_host::{BP_CAP_HTTP_STREAM, BP_OK, LiveHost, WallpaperHost, has_cap};
 
 use crate::catalog_runtime::{HostHttpFetcher, resolve_v2_detail};
 use crate::commands::{AppEnv, ipc_send_with_autospawn, prepare_apply_request_v2};
+use crate::gui::wake_signal::WakeSignal;
 
 use bp_ui::virtual_grid::AssetId;
 
@@ -121,7 +122,12 @@ pub struct ApplyWorker {
 }
 
 impl ApplyWorker {
+    #[allow(dead_code)]
     pub fn spawn() -> Self {
+        Self::spawn_with_wake(None)
+    }
+
+    pub(crate) fn spawn_with_wake(wake: Option<Arc<WakeSignal>>) -> Self {
         let latest_gen = Arc::new(AtomicU64::new(0));
         let shared = Arc::new((
             Mutex::new(SharedState {
@@ -141,7 +147,7 @@ impl ApplyWorker {
             .name("rastra-apply-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(gen_bg, shared_bg, tx_bg);
+                worker_loop(gen_bg, shared_bg, tx_bg, wake);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -250,6 +256,7 @@ fn worker_loop(
     latest_gen: Arc<AtomicU64>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     tx: Sender<ApplyOutcome>,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
@@ -280,10 +287,12 @@ fn worker_loop(
         }
 
         let outcome = execute_apply_job(&job, &latest_gen, &host, &mut shard_cache);
-        if latest_gen.load(Ordering::SeqCst) == job.generation
-            && let Err(e) = tx.send(outcome)
-        {
-            eprintln!("rastra: apply outcome channel closed: {e}");
+        if latest_gen.load(Ordering::SeqCst) == job.generation {
+            if let Err(e) = tx.send(outcome) {
+                eprintln!("rastra: apply outcome channel closed: {e}");
+            } else if let Some(w) = &wake {
+                w.notify();
+            }
         }
     }
 }

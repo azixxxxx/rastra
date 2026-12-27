@@ -28,9 +28,14 @@ use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 use crate::catalog_runtime::resolve_v2_detail_with_timeout;
 use crate::gui::HostHttpFetcher;
 use crate::gui::thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
+use crate::gui::wake_signal::WakeSignal;
 
 /// Bounded ready-frame RGBA channel capacity (`ADR-0010 D6`: 16 ready frames).
 pub const READY_CHANNEL_CAP: usize = 16;
+/// Maximum thumbnail GPU uploads performed per interactive UI frame (`O2.4`).
+pub const MAX_THUMB_UPLOADS_PER_FRAME: usize = 2;
+/// Maximum wall-clock time budget spent uploading thumbnails per interactive UI frame (`O2.4`).
+pub const MAX_THUMB_UPLOAD_BUDGET: Duration = Duration::from_millis(1);
 /// Parallel thumbnail worker thread count (`4..=6` pool, bounded per-host concurrency `<= 2`).
 pub const THUMB_WORKER_COUNT: usize = 4;
 /// Maximum concurrent network fetches per remote host across the pool.
@@ -210,13 +215,20 @@ pub struct ThumbWorker {
     limiter: HostLimiter,
     done: Arc<(Mutex<usize>, Condvar)>,
     ready_rx: Receiver<ReadyThumb>,
+    pending_ready: VecDeque<ReadyThumb>,
     current_generation: u64,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl ThumbWorker {
     /// Spawn a `4`-thread background worker pool backed by `LiveHost` + `<cache_root>`.
+    #[allow(dead_code)]
     pub fn spawn(cache_root: PathBuf) -> Self {
+        Self::spawn_with_wake(cache_root, None)
+    }
+
+    /// Spawn the thumbnail worker pool with an optional UI [`WakeSignal`] notified on each ready frame.
+    pub(crate) fn spawn_with_wake(cache_root: PathBuf, wake: Option<Arc<WakeSignal>>) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedState {
                 generation: 0,
@@ -242,6 +254,7 @@ impl ThumbWorker {
             let tx_bg = tx.clone();
             let cache_bg = cache_root.clone();
             let limiter_bg = limiter.clone();
+            let wake_bg = wake.clone();
             match thread::Builder::new()
                 .name(format!("rastra-thumb-worker-{idx}"))
                 .spawn(move || {
@@ -253,6 +266,7 @@ impl ThumbWorker {
                         tx_bg,
                         cache_bg,
                         limiter_bg,
+                        wake_bg,
                     );
                 }) {
                 Ok(h) => handles.push(h),
@@ -276,6 +290,7 @@ impl ThumbWorker {
             limiter,
             done,
             ready_rx: rx,
+            pending_ready: VecDeque::with_capacity(READY_CHANNEL_CAP),
             current_generation: 0,
             handles,
         }
@@ -333,10 +348,35 @@ impl ThumbWorker {
         }
     }
 
-    /// Non-blocking drain of ready RGBA frames matching `expected_generation`.
+    /// Move fresh decoded frames from `ready_rx` into the bounded `pending_ready` queue,
+    /// discarding any stale-generation frames immediately.
+    fn pump_ready_queue(&mut self, expected_generation: u64) {
+        self.pending_ready
+            .retain(|f| f.generation == expected_generation);
+        let mut drained_any = false;
+        while self.pending_ready.len() < READY_CHANNEL_CAP {
+            match self.ready_rx.try_recv() {
+                Ok(frame) => {
+                    drained_any = true;
+                    if frame.generation == expected_generation {
+                        self.pending_ready.push_back(frame);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if drained_any {
+            // Wake any worker waiting for channel room.
+            self.ready_space.notify_all();
+        }
+    }
+
+    /// Non-blocking drain of ALL ready RGBA frames matching `expected_generation` (headless/tests).
     /// Frames with stale `generation` are dropped silently.
+    #[allow(dead_code)]
     pub fn drain_ready(&mut self, expected_generation: u64) -> Vec<ReadyThumb> {
-        let mut ready = Vec::with_capacity(READY_CHANNEL_CAP);
+        self.pump_ready_queue(expected_generation);
+        let mut ready: Vec<ReadyThumb> = self.pending_ready.drain(..).collect();
         while let Ok(frame) = self.ready_rx.try_recv() {
             if frame.generation == expected_generation {
                 ready.push(frame);
@@ -347,9 +387,49 @@ impl ThumbWorker {
         ready
     }
 
+    /// Non-blocking bounded pop of one ready RGBA frame matching `expected_generation` (`O2.4`).
+    /// Leaves remaining decoded frames in the bounded `pending_ready` queue for subsequent frames.
+    pub fn pop_ready(&mut self, expected_generation: u64) -> Option<ReadyThumb> {
+        self.pump_ready_queue(expected_generation);
+        let next = self.pending_ready.pop_front();
+        if next.is_some() {
+            self.pump_ready_queue(expected_generation);
+        }
+        next
+    }
+
+    /// Non-blocking bounded drain of at most `max_items` ready frames matching `expected_generation`.
+    #[allow(dead_code)]
+    pub fn drain_ready_bounded(
+        &mut self,
+        expected_generation: u64,
+        max_items: usize,
+    ) -> Vec<ReadyThumb> {
+        self.pump_ready_queue(expected_generation);
+        let take = max_items.min(self.pending_ready.len());
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(frame) = self.pending_ready.pop_front() {
+                out.push(frame);
+            }
+        }
+        if !out.is_empty() {
+            self.pump_ready_queue(expected_generation);
+        }
+        out
+    }
+
+    /// Returns `true` when at least one decoded frame matching `expected_generation` is queued.
+    pub fn has_pending_ready(&mut self, expected_generation: u64) -> bool {
+        self.pump_ready_queue(expected_generation);
+        !self.pending_ready.is_empty()
+    }
+
     /// Clear tracking for a specific `AssetId` (e.g. after LRU eviction or shader bake completion)
     /// and invalidate any queued or in-flight stale job for that asset.
     pub fn forget_asset(&mut self, generation: u64, id: AssetId) {
+        self.pending_ready
+            .retain(|f| !(f.generation == generation && f.asset_id == id));
         {
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.queue
@@ -442,6 +522,7 @@ fn worker_loop(
     tx: SyncSender<ReadyThumb>,
     cache_root: PathBuf,
     limiter: HostLimiter,
+    wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
@@ -505,9 +586,11 @@ fn worker_loop(
                 if invalidated {
                     continue;
                 }
-                if !try_send_until_room_or_stale(&shared, &ready_space, &tx, frame)
-                    && is_shutdown(&shared)
-                {
+                if try_send_until_room_or_stale(&shared, &ready_space, &tx, frame) {
+                    if let Some(w) = &wake {
+                        w.notify();
+                    }
+                } else if is_shutdown(&shared) {
                     return;
                 }
             }
@@ -1308,5 +1391,61 @@ mod tests {
         let (t3, a3) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
         assert_eq!(a3, 3);
         assert!(t3 > t2 + Duration::from_secs(30), "third backoff should jump from 15s to 60s");
+    }
+
+    #[test]
+    fn o24_bounded_drain_ready_respects_per_frame_cap_and_drops_stale_generations() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rastra_thumb_bounded_o24_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let mut worker = ThumbWorker::spawn(cache_dir.clone());
+
+        let gen1: Vec<ThumbJob> = (1..=8)
+            .map(|i| ThumbJob {
+                asset_id: i,
+                generation: 1,
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                v2_detail: None,
+                fallback_variant: i as usize,
+                allow_network: false,
+            })
+            .collect();
+        worker.schedule(1, gen1);
+
+        // Wait until at least 4 frames have been decoded into the bounded queue.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            worker.pump_ready_queue(1);
+            if worker.pending_ready.len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            worker.pending_ready.len() >= 4,
+            "expected >= 4 queued frames, got {}",
+            worker.pending_ready.len()
+        );
+
+        // Bounded drain MUST cap each call to MAX_THUMB_UPLOADS_PER_FRAME (<= 2)
+        // while keeping remaining decoded frames queued for subsequent frames.
+        let batch1 = worker.drain_ready_bounded(1, MAX_THUMB_UPLOADS_PER_FRAME);
+        assert_eq!(batch1.len(), MAX_THUMB_UPLOADS_PER_FRAME);
+        assert!(
+            worker.has_pending_ready(1),
+            "remaining decoded thumbnails must stay queued for next frame"
+        );
+        let batch2 = worker.drain_ready_bounded(1, MAX_THUMB_UPLOADS_PER_FRAME);
+        assert_eq!(batch2.len(), MAX_THUMB_UPLOADS_PER_FRAME);
+
+        // Advancing to generation 2 must immediately discard stale buffered gen-1 frames.
+        assert!(!worker.has_pending_ready(2));
+        assert!(worker.drain_ready_bounded(2, MAX_THUMB_UPLOADS_PER_FRAME).is_empty());
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

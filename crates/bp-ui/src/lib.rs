@@ -24,12 +24,12 @@ pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
     is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_desc, studio_fx_filtered,
-    studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, DepthModelUiState, FilterTab,
-    FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView, LibraryItem, LiveFxDesc, LiveFxId,
-    MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic,
-    ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES,
-    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
-    WALLHAVEN_COLOR_SWATCHES,
+    studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, DepthModelUiState, FilterCacheKey,
+    FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView, LibraryItem, LiveFxDesc,
+    LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange,
+    WallhavenTopic, ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX,
+    ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
+    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -2428,5 +2428,107 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert!(s.apply_extended_action(ExtendedHitAction::ClearAlphaCodersKey));
         assert!(!s.has_alphacoders_api_key());
         assert!(s.ac_api_key_draft.is_empty());
+    }
+
+    #[test]
+    fn o23_search_cache_hit_invalidation_and_library_return_preserves_state() {
+        use crate::state::{AspectFilter, ItemKind, ItemSource, WallhavenCategory};
+        use crate::virtual_grid::asset_id_from_key;
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        s.items = (0..1200u32)
+            .map(|i| {
+                let (source, cat, w, h, tag) = match i % 4 {
+                    0 => (ItemSource::Curated, None, 3840, 2160, "landscape"),
+                    1 => (ItemSource::Wallhaven, Some("anime".to_string()), 2560, 1440, "anime"),
+                    2 => (ItemSource::Space, Some("general".to_string()), 3440, 1440, "nebula"),
+                    _ => (ItemSource::BuiltinShader, None, 0, 0, "shader"),
+                };
+                LibraryItem {
+                    id: asset_id_from_key(&format!("o23-item-{i}")),
+                    title: format!("CARD {i}"),
+                    kind: if source == ItemSource::BuiltinShader {
+                        ItemKind::Shader
+                    } else {
+                        ItemKind::Image
+                    },
+                    source,
+                    width: w,
+                    height: h,
+                    tags: vec![tag.to_string()],
+                    category: cat,
+                    luma: Some(0.5),
+                    colors: vec![0x336699],
+                    thumb_image_id: if i < 16 { i + 2 } else { 0 },
+                    lqip_image_id: 0,
+                    sharp_alpha: 1.0,
+                    height_ratio: 0.75,
+                }
+            })
+            .collect();
+        s.mark_library_dirty();
+        s.sync_layout();
+
+        let (hits0, misses0) = s.filter_cache_stats();
+        assert!(misses0 >= 1);
+
+        // Opening/closing FILTERS, SEARCH, or switching views must NOT recompute filtered results.
+        s.filters_open = true;
+        s.search_open = true;
+        s.scroll_y = 640.0;
+        s.library_scroll_y = 640.0;
+        let sel_before = s.items[7].id;
+        s.select_asset(sel_before);
+        s.sync_layout();
+        s.set_view(GuiView::Displays);
+        s.set_view(GuiView::Studio);
+        s.set_view(GuiView::Library);
+        s.sync_layout();
+        assert_eq!(s.filter_cache_stats(), (hits0, misses0));
+        assert!((s.scroll_y - 640.0).abs() < 0.01, "returning to Library must preserve scroll");
+        assert_eq!(s.selected_asset_id, Some(sel_before), "returning to Library must preserve selection");
+        assert_eq!(s.items[0].thumb_image_id, 2, "returning to Library must preserve visible thumb slots");
+
+        // Resizing viewport rebuilds masonry geometry using cached filtered indices (cache HIT!).
+        s.viewport_w = 1440.0;
+        s.sync_layout();
+        let (hits_resize, misses_resize) = s.filter_cache_stats();
+        assert_eq!(misses_resize, misses0, "resize must hit filter cache without rescanning catalog");
+        assert_eq!(hits_resize, hits0 + 1);
+
+        // Toggling FilterTab::All -> Curated -> All hits cache on return to All.
+        s.set_filter(FilterTab::Curated);
+        let (h_cur, m_cur) = s.filter_cache_stats();
+        assert_eq!(m_cur, misses_resize + 1);
+        s.set_filter(FilterTab::All);
+        let (h_back, m_back) = s.filter_cache_stats();
+        assert_eq!(m_back, m_cur, "returning to previous tab must hit filter cache");
+        assert_eq!(h_back, h_cur + 1);
+
+        // Changing query, aspect/orientation, category, sort, or topic triggers cache miss then hit.
+        s.set_query("nebula".into());
+        let (_, m_q) = s.filter_cache_stats();
+        assert_eq!(m_q, m_back + 1);
+        s.set_aspect_filter(AspectFilter::Ratio21x9);
+        let (_, m_asp) = s.filter_cache_stats();
+        assert_eq!(m_asp, m_q + 1);
+        s.set_wallhaven_category(WallhavenCategory::Anime);
+        let (_, m_cat) = s.filter_cache_stats();
+        assert_eq!(m_cat, m_asp + 1);
+        s.set_wallhaven_sorting(WallhavenSorting::Hot);
+        let (_, m_sort) = s.filter_cache_stats();
+        assert_eq!(m_sort, m_cat + 1);
+        s.set_wallhaven_topic(WallhavenTopic::Space);
+        let (h_top, m_top) = s.filter_cache_stats();
+        assert_eq!(m_top, m_sort + 1);
+        let _ = s.filtered_indices();
+        assert_eq!(s.filter_cache_stats(), (h_top + 1, m_top));
+
+        // Bumping catalog_rev via mark_library_dirty invalidates stale cache entries cleanly.
+        s.mark_library_dirty();
+        let _ = s.filtered_indices();
+        let (h_inv, m_inv) = s.filter_cache_stats();
+        assert_eq!(h_inv, h_top + 1);
+        assert_eq!(m_inv, m_top + 1, "catalog_rev bump must invalidate filter cache");
     }
 }

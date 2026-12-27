@@ -1,3 +1,7 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
 use crate::clay::ExtendedHitAction;
 use crate::motion::GuiMotion;
 use crate::theme::{resolve_theme_palette, ThemeId};
@@ -976,6 +980,72 @@ pub enum ActiveDrag {
     FxChipScroll,
 }
 
+/// Bounded LRU cache key for filtered/interleaved Library search results (`O2.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FilterCacheKey {
+    pub catalog_rev: u64,
+    pub items_len: usize,
+    pub query: String,
+    pub filter_tab: FilterTab,
+    pub sort: WallhavenSorting,
+    pub top_range: WallhavenTopRange,
+    pub topic: WallhavenTopic,
+    pub purity: WallhavenPurity,
+    pub res_filter: ResolutionFilter,
+    pub aspect_filter: AspectFilter,
+    pub kind_filter: KindFilter,
+    pub category: WallhavenCategory,
+    pub color_filter: Option<u32>,
+    pub wallhaven_enabled: bool,
+    pub konachan_enabled: bool,
+    pub has_alphacoders_key: bool,
+    pub wh_results_query: Option<String>,
+    pub extra_results_query: Option<String>,
+}
+
+const FILTER_CACHE_CAP: usize = 16;
+
+#[derive(Clone, Debug, Default)]
+struct LibraryFilterCache {
+    entries: VecDeque<(FilterCacheKey, Arc<Vec<usize>>)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl LibraryFilterCache {
+    fn get(&mut self, key: &FilterCacheKey) -> Option<Arc<Vec<usize>>> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.hits = self.hits.saturating_add(1);
+            if pos > 0 {
+                if let Some(entry) = self.entries.remove(pos) {
+                    let val = Arc::clone(&entry.1);
+                    self.entries.push_front(entry);
+                    return Some(val);
+                }
+            }
+            return self.entries.front().map(|(_, v)| Arc::clone(v));
+        }
+        None
+    }
+
+    fn insert(&mut self, key: FilterCacheKey, indices: Vec<usize>) -> Arc<Vec<usize>> {
+        self.misses = self.misses.saturating_add(1);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= FILTER_CACHE_CAP {
+            self.entries.pop_back();
+        }
+        let shared = Arc::new(indices);
+        self.entries.push_front((key, Arc::clone(&shared)));
+        shared
+    }
+
+    fn clear_stale_rev(&mut self, catalog_rev: u64) {
+        self.entries.retain(|(k, _)| k.catalog_rev == catalog_rev);
+    }
+}
+
 #[derive(Clone)]
 pub struct GuiState {
     pub view: GuiView,
@@ -1049,7 +1119,9 @@ pub struct GuiState {
     pub library_scroll_y: f32,
     pub studio_scroll_y: f32,
     pub library_rev: u64,
+    pub catalog_rev: u64,
     pub masonry: MasonryLayout,
+    filter_cache: RefCell<LibraryFilterCache>,
     pub drag_over_window: bool,
     pub dropped_files: Vec<String>,
 
@@ -1196,7 +1268,9 @@ impl GuiState {
             library_scroll_y: 0.0,
             studio_scroll_y: 0.0,
             library_rev: 1,
+            catalog_rev: 1,
             masonry: MasonryLayout::default(),
+            filter_cache: RefCell::new(LibraryFilterCache::default()),
             drag_over_window: false,
             dropped_files: Vec::new(),
             fx_mode: FxMode::Ascii,
@@ -1565,6 +1639,38 @@ impl GuiState {
 
     pub fn mark_library_dirty(&mut self) {
         self.library_rev = self.library_rev.wrapping_add(1).max(1);
+        self.catalog_rev = self.catalog_rev.wrapping_add(1).max(1);
+        self.filter_cache.borrow_mut().clear_stale_rev(self.catalog_rev);
+    }
+
+    /// Build the cache key covering all inputs that affect Library filtering & interleaving.
+    pub fn filter_cache_key(&self) -> FilterCacheKey {
+        FilterCacheKey {
+            catalog_rev: self.catalog_rev,
+            items_len: self.items.len(),
+            query: self.query.trim().to_string(),
+            filter_tab: self.filter,
+            sort: self.wallhaven_sorting,
+            top_range: self.wallhaven_top_range,
+            topic: self.wallhaven_topic,
+            purity: self.wallhaven_purity,
+            res_filter: self.res_filter,
+            aspect_filter: self.aspect_filter,
+            kind_filter: self.kind_filter,
+            category: self.wallhaven_category,
+            color_filter: self.color_filter,
+            wallhaven_enabled: self.wallhaven_enabled,
+            konachan_enabled: self.konachan_enabled,
+            has_alphacoders_key: self.has_alphacoders_api_key(),
+            wh_results_query: self.wallhaven_results_query.as_deref().map(|s| s.trim().to_string()),
+            extra_results_query: self.extra_results_query.as_deref().map(|s| s.trim().to_string()),
+        }
+    }
+
+    /// Return `(hits, misses)` counters for the Library filter/search cache.
+    pub fn filter_cache_stats(&self) -> (u64, u64) {
+        let c = self.filter_cache.borrow();
+        (c.hits, c.misses)
     }
 
     /// Reset scroll & stale hover whenever a query or filter changes (`ADR-0009 §5`).
@@ -1590,7 +1696,6 @@ impl GuiState {
                 self.konachan_enabled = true;
             }
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1599,7 +1704,6 @@ impl GuiState {
         if self.konachan_enabled != enabled {
             self.konachan_enabled = enabled;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1612,7 +1716,6 @@ impl GuiState {
         if self.res_filter != res {
             self.res_filter = res;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1621,7 +1724,6 @@ impl GuiState {
         if self.aspect_filter != aspect {
             self.aspect_filter = aspect;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1630,7 +1732,6 @@ impl GuiState {
         if self.kind_filter != kind {
             self.kind_filter = kind;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1642,7 +1743,6 @@ impl GuiState {
                 self.wallhaven_results_query = None;
             }
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1651,7 +1751,6 @@ impl GuiState {
         if self.wallhaven_category != category {
             self.wallhaven_category = category;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1660,7 +1759,6 @@ impl GuiState {
         if self.wallhaven_sorting != sorting {
             self.wallhaven_sorting = sorting;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1669,7 +1767,6 @@ impl GuiState {
         if self.wallhaven_top_range != range {
             self.wallhaven_top_range = range;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1678,7 +1775,6 @@ impl GuiState {
         if self.wallhaven_topic != topic {
             self.wallhaven_topic = topic;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1696,7 +1792,6 @@ impl GuiState {
         if self.wallhaven_purity != resolved {
             self.wallhaven_purity = resolved;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1706,7 +1801,6 @@ impl GuiState {
         if self.color_filter != next {
             self.color_filter = next;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1730,7 +1824,6 @@ impl GuiState {
             self.set_wallhaven_purity(WallhavenPurity::Sfw);
         }
         if changed {
-            self.mark_library_dirty();
             self.sync_layout();
         }
         changed
@@ -1758,7 +1851,6 @@ impl GuiState {
             self.set_wallhaven_purity(WallhavenPurity::Sfw);
         }
         self.reset_scroll_and_hover();
-        self.mark_library_dirty();
         self.sync_layout();
     }
 
@@ -1811,7 +1903,6 @@ impl GuiState {
         self.ac_api_key_input = next;
         if changed {
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
         changed
@@ -1836,7 +1927,6 @@ impl GuiState {
         self.ac_api_key_draft.clear();
         self.ac_api_key_editing = false;
         self.reset_scroll_and_hover();
-        self.mark_library_dirty();
         self.sync_layout();
     }
 
@@ -1960,7 +2050,6 @@ impl GuiState {
         if self.query != q {
             self.query = q;
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -1971,7 +2060,6 @@ impl GuiState {
         }
         self.query.push(ch);
         self.reset_scroll_and_hover();
-        self.mark_library_dirty();
         self.sync_layout();
     }
 
@@ -1985,7 +2073,6 @@ impl GuiState {
     pub fn pop_query_char(&mut self) {
         if self.query.pop().is_some() {
             self.reset_scroll_and_hover();
-            self.mark_library_dirty();
             self.sync_layout();
         }
     }
@@ -2005,7 +2092,6 @@ impl GuiState {
         self.wallhaven_results_query = None;
         self.query.clear();
         self.reset_scroll_and_hover();
-        self.mark_library_dirty();
         self.sync_layout();
     }
 
@@ -2138,7 +2224,7 @@ impl GuiState {
         self.reconcile_selection();
         let sig = self.layout_signature();
         if !self.masonry.matches(sig, self.viewport_w, self.viewport_h) {
-            let filtered = self.filtered_indices();
+            let filtered = self.filtered_indices_arc();
             self.masonry
                 .rebuild(&self.items, &filtered, self.viewport_w, self.viewport_h, sig);
         }
@@ -2171,6 +2257,21 @@ impl GuiState {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
+        (*self.filtered_indices_arc()).clone()
+    }
+
+    /// Cached filtered/interleaved indices keyed by [`FilterCacheKey`], avoiding full
+    /// catalog scans on tab toggles, popover open/close, view switches, and resizes (`O2.3`).
+    pub fn filtered_indices_arc(&self) -> Arc<Vec<usize>> {
+        let key = self.filter_cache_key();
+        if let Some(cached) = self.filter_cache.borrow_mut().get(&key) {
+            return cached;
+        }
+        let computed = self.compute_filtered_indices();
+        self.filter_cache.borrow_mut().insert(key, computed)
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
         let trimmed = self.query.trim();
         let parsed = (!trimmed.is_empty()).then(|| bp_catalog::search::Query::parse(trimmed));
         let effective_wh_query = self.effective_wallhaven_query();
