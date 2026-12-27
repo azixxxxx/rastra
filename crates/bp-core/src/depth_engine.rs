@@ -8,10 +8,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Canonical model identifier.
@@ -41,7 +43,22 @@ pub const DEPTH_MAP_BYTES: usize = (DEPTH_MAP_W as usize) * (DEPTH_MAP_H as usiz
 pub const DEPTH_ALGO_VERSION: &str = "r8v2";
 
 const DOWNLOADING_MARKER: &str = ".downloading";
+const DOWNLOADING_STALE_SECS: u64 = 10 * 60;
+const MAX_DOWNLOADING_MARKER_BYTES: u64 = 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+static ATOMIC_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_atomic_nonce() -> u64 {
+    ATOMIC_NONCE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Verified metadata describing the optional on-demand `Depth-Anything-V2-Small` model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,12 +233,190 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.bytes().any(|b| b < 0x20 || b == 0x7f || b == b' ')
 }
 
-/// Record download progress in `<model_dir>/.downloading` so concurrent status checks see it.
+fn read_capped_to_string(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte cap"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedDownloadingMarker {
+    progress_pct: u8,
+    pid: Option<u32>,
+    ts_unix: Option<u64>,
+}
+
+fn parse_downloading_marker(raw: &str) -> ParsedDownloadingMarker {
+    let mut progress_pct = 0u8;
+    let mut pid = None;
+    let mut ts_unix = None;
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if idx == 0
+            && let Ok(v) = tok.parse::<u8>()
+        {
+            progress_pct = v.min(100);
+        } else if let Some(rest) = tok.strip_prefix("pid=")
+            && let Ok(p) = rest.parse::<u32>()
+        {
+            pid = Some(p);
+        } else if let Some(rest) = tok.strip_prefix("ts=")
+            && let Ok(t) = rest.parse::<u64>()
+        {
+            ts_unix = Some(t);
+        }
+    }
+    ParsedDownloadingMarker {
+        progress_pct,
+        pid,
+        ts_unix,
+    }
+}
+
+fn is_pid_definitely_dead(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        match Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    false
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    stderr.contains("no such process")
+                }
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        match Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let needle = format!(",\"{pid}\",");
+                !text.contains(&needle)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn sweep_stale_part_files(dir: &Path, now_unix: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_part = name.ends_with(".part") || name.starts_with(".staging-");
+        if !is_part || !path.is_file() {
+            continue;
+        }
+        let pid_dead = name
+            .strip_suffix(".part")
+            .and_then(|stem| stem.rsplit('.').next())
+            .or_else(|| {
+                name.strip_prefix(".staging-")
+                    .and_then(|rest| rest.split('.').next())
+            })
+            .and_then(|p| p.parse::<u32>().ok())
+            .is_some_and(is_pid_definitely_dead);
+        let age_stale = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|d| now_unix.saturating_sub(d.as_secs()) > DOWNLOADING_STALE_SECS);
+        if pid_dead || age_stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Detect and remove a stale `<model_dir>/.downloading` marker left behind by an interrupted or
+/// crashed install (dead owning PID or age > 10 minutes), plus orphan `.part`/`.staging-*` files.
+///
+/// Returns `true` if a stale `.downloading` marker was removed.
+pub fn cleanup_stale_downloading_marker(cache_dir: &Path) -> bool {
+    let dir = model_dir(cache_dir);
+    if !dir.is_dir() {
+        return false;
+    }
+    let now_unix = unix_now_secs();
+    let dl_marker = dir.join(DOWNLOADING_MARKER);
+    if !dl_marker.is_file() {
+        sweep_stale_part_files(&dir, now_unix);
+        return false;
+    }
+    let parsed = read_capped_to_string(&dl_marker, MAX_DOWNLOADING_MARKER_BYTES)
+        .ok()
+        .map(|s| parse_downloading_marker(&s));
+    let mtime_secs = fs::metadata(&dl_marker)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let effective_ts = parsed.and_then(|p| p.ts_unix).or(mtime_secs);
+    let age_stale =
+        effective_ts.is_some_and(|ts| now_unix.saturating_sub(ts) > DOWNLOADING_STALE_SECS);
+    let pid_stale = parsed.and_then(|p| p.pid).is_some_and(is_pid_definitely_dead);
+
+    if age_stale || pid_stale {
+        if let Err(e) = fs::remove_file(&dl_marker)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to clean stale depth download marker: {e}");
+            return false;
+        }
+        sweep_stale_part_files(&dir, now_unix);
+        return true;
+    }
+    false
+}
+
+/// Record download progress, owning PID, and UNIX timestamp in `<model_dir>/.downloading`
+/// so concurrent status checks see active installs while crashes self-heal on startup (`D04-P2-1`).
 pub fn set_downloading_marker(cache_dir: &Path, progress_pct: u8) -> std::io::Result<()> {
     let dir = model_dir(cache_dir);
     fs::create_dir_all(&dir)?;
     let pct = progress_pct.min(100);
-    fs::write(dir.join(DOWNLOADING_MARKER), format!("{pct}\n"))
+    let now = unix_now_secs();
+    let body = format!("{pct} pid={} ts={now}\n", std::process::id());
+    let dest = dir.join(DOWNLOADING_MARKER);
+    let tmp = dir.join(format!(
+        "{DOWNLOADING_MARKER}.{}.{}.tmp",
+        std::process::id(),
+        next_atomic_nonce()
+    ));
+    write_atomic(&tmp, &dest, body.as_bytes()).map_err(std::io::Error::other)
 }
 
 /// Remove the `.downloading` progress marker if present.
@@ -234,14 +429,26 @@ pub fn clear_downloading_marker(cache_dir: &Path) {
     }
 }
 
-/// Inspect `<cache_dir>/models/depth-anything-v2-small/` and verify manifest + SHA-256 integrity.
+/// Fast startup / UI status check (`D04-P2-3`): cleans stale `.downloading` markers, validates
+/// `manifest.json`, and checks weights file existence and exact byte size via `stat` without
+/// hashing the ~50 MiB ONNX weights on the GUI thread.
+pub fn model_status_fast(cache_dir: &Path) -> DepthModelStatus {
+    model_status_impl(cache_dir, false)
+}
+
+/// Inspect `<cache_dir>/models/depth-anything-v2-small/` and verify manifest + full SHA-256 integrity.
 pub fn model_status(cache_dir: &Path) -> DepthModelStatus {
+    model_status_impl(cache_dir, true)
+}
+
+fn model_status_impl(cache_dir: &Path, verify_sha256: bool) -> DepthModelStatus {
     let dir = model_dir(cache_dir);
+    let _ = cleanup_stale_downloading_marker(cache_dir);
     let dl_marker = dir.join(DOWNLOADING_MARKER);
     if dl_marker.is_file() {
-        let pct = fs::read_to_string(&dl_marker)
+        let pct = read_capped_to_string(&dl_marker, MAX_DOWNLOADING_MARKER_BYTES)
             .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
+            .map(|s| parse_downloading_marker(&s).progress_pct)
             .unwrap_or(0)
             .min(100);
         return DepthModelStatus::Downloading { progress_pct: pct };
@@ -252,22 +459,7 @@ pub fn model_status(cache_dir: &Path) -> DepthModelStatus {
         return DepthModelStatus::NotInstalled;
     }
 
-    let meta = match fs::metadata(&manifest_path) {
-        Ok(m) if m.len() <= MAX_MANIFEST_BYTES => m,
-        Ok(_) => {
-            return DepthModelStatus::Error {
-                message: "depth model manifest exceeds 64 KiB cap".to_string(),
-            };
-        }
-        Err(e) => {
-            return DepthModelStatus::Error {
-                message: format!("failed to stat depth manifest: {e}"),
-            };
-        }
-    };
-    let _ = meta;
-
-    let raw = match fs::read_to_string(&manifest_path) {
+    let raw = match read_capped_to_string(&manifest_path, MAX_MANIFEST_BYTES) {
         Ok(s) => s,
         Err(e) => {
             return DepthModelStatus::Error {
@@ -284,6 +476,13 @@ pub fn model_status(cache_dir: &Path) -> DepthModelStatus {
     if schema != DEPTH_MODEL_MANIFEST_SCHEMA {
         return DepthModelStatus::Error {
             message: format!("unexpected depth manifest schema '{schema}'"),
+        };
+    }
+    if let Some(id) = extract_json_str(&raw, "id")
+        && id != DEPTH_MODEL_ID
+    {
+        return DepthModelStatus::Error {
+            message: format!("unexpected depth manifest id '{id}'"),
         };
     }
     let Some(filename) = extract_json_str(&raw, "filename") else {
@@ -310,13 +509,42 @@ pub fn model_status(cache_dir: &Path) -> DepthModelStatus {
             message: "depth manifest sha256 malformed".to_string(),
         };
     }
+    let manifest_bytes = extract_json_u64(&raw, "bytes");
 
     let weights_path = dir.join(&filename);
-    if !weights_path.is_file() {
+    let weights_meta = match fs::metadata(&weights_path) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return DepthModelStatus::Error {
+                message: format!("depth weights file missing: {}", weights_path.display()),
+            };
+        }
+    };
+    let stat_bytes = weights_meta.len();
+    if stat_bytes == 0 || stat_bytes > DEPTH_MODEL_MAX_BYTES {
         return DepthModelStatus::Error {
-            message: format!("depth weights file missing: {}", weights_path.display()),
+            message: format!("depth weights file size invalid ({stat_bytes} bytes)"),
         };
     }
+    if let Some(expected_bytes) = manifest_bytes
+        && stat_bytes != expected_bytes
+    {
+        return DepthModelStatus::Error {
+            message: format!(
+                "depth weights size mismatch (expected {expected_bytes}, got {stat_bytes})"
+            ),
+        };
+    }
+
+    if !verify_sha256 {
+        return DepthModelStatus::Ready {
+            model_path: weights_path,
+            bytes: stat_bytes,
+            sha256: expected_sha,
+            backend: preferred_backend_name().to_string(),
+        };
+    }
+
     let (actual_sha, bytes) = match sha256_file(&weights_path, DEPTH_MODEL_MAX_BYTES) {
         Ok(pair) => pair,
         Err(e) => {
@@ -341,8 +569,77 @@ pub fn model_status(cache_dir: &Path) -> DepthModelStatus {
     }
 }
 
-/// Verify a downloaded staged model file against `expected_sha256` and commit it atomically
-/// together with a signed-digest `manifest.json`.
+/// Stream-copy `src` into a brand-new `create_new(true)` staging file in `dest_dir`, computing
+/// SHA-256 on the fly and fsyncing before returning `(stage_path, sha256_hex, bytes)`.
+fn stage_verified_copy_in_dir(
+    src: &Path,
+    dest_dir: &Path,
+    expected_sha: &str,
+    max_bytes: u64,
+) -> Result<(PathBuf, String, u64), String> {
+    let stage_path = dest_dir.join(format!(
+        ".staging-{}.{}.onnx",
+        std::process::id(),
+        next_atomic_nonce()
+    ));
+    let mut reader = File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage_path)
+        .map_err(|e| format!("create staging {} failed: {e}", stage_path.display()))?;
+
+    let copy_res = (|| -> Result<(String, u64), String> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("read {} failed: {e}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                return Err(format!("file exceeds {max_bytes} byte cap"));
+            }
+            hasher.update(&buf[..n]);
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write staging {} failed: {e}", stage_path.display()))?;
+        }
+        writer
+            .sync_all()
+            .map_err(|e| format!("fsync staging {} failed: {e}", stage_path.display()))?;
+        Ok((hasher.finalize_hex(), total))
+    })();
+    drop(writer);
+
+    match copy_res {
+        Ok((actual_sha, bytes)) => {
+            if bytes == 0 {
+                let _ = fs::remove_file(&stage_path);
+                return Err("downloaded model file is empty".to_string());
+            }
+            if actual_sha != expected_sha {
+                let _ = fs::remove_file(&stage_path);
+                return Err(format!(
+                    "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                ));
+            }
+            Ok((stage_path, actual_sha, bytes))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&stage_path);
+            Err(e)
+        }
+    }
+}
+
+/// Verify a downloaded staged model file against `expected_sha256` and commit it strictly via
+/// atomic `fs::rename` from the destination directory (never falling back to in-place `fs::copy`
+/// over live `model_fp16.onnx`, `D06-P1-5`), together with a verified `manifest.json`.
 pub fn commit_verified_model(
     cache_dir: &Path,
     staged_path: &Path,
@@ -353,29 +650,56 @@ pub fn commit_verified_model(
     if !is_hex_sha256(&expected) {
         return Err("expected_sha256 must be 64 lowercase hex characters".to_string());
     }
-    let (actual_sha, bytes) = sha256_file(staged_path, DEPTH_MODEL_MAX_BYTES)?;
-    if bytes == 0 {
-        return Err("downloaded model file is empty".to_string());
-    }
-    if actual_sha != expected {
-        return Err(format!(
-            "SHA-256 mismatch: expected {expected}, got {actual_sha}"
-        ));
-    }
 
     let dir = model_dir(cache_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create depth model dir failed: {e}"))?;
     let dest_weights = dir.join(DEPTH_MODEL_FILENAME);
-    if staged_path != dest_weights {
+
+    let (actual_sha, bytes) = if staged_path == dest_weights {
+        let (sha, len) = sha256_file(staged_path, DEPTH_MODEL_MAX_BYTES)?;
+        if len == 0 {
+            return Err("downloaded model file is empty".to_string());
+        }
+        if sha != expected {
+            return Err(format!("SHA-256 mismatch: expected {expected}, got {sha}"));
+        }
+        (sha, len)
+    } else if staged_path.parent() == Some(dir.as_path()) {
+        // Already colocated in `model_dir`: verify and commit strictly via atomic rename.
+        let (sha, len) = sha256_file(staged_path, DEPTH_MODEL_MAX_BYTES)?;
+        if len == 0 {
+            return Err("downloaded model file is empty".to_string());
+        }
+        if sha != expected {
+            return Err(format!("SHA-256 mismatch: expected {expected}, got {sha}"));
+        }
         fs::rename(staged_path, &dest_weights).map_err(|rename_err| {
             format!("atomic commit of depth model weights failed: {rename_err}")
         })?;
-    }
+        (sha, len)
+    } else {
+        // External/cross-device staged path: copy + verify into `dest_dir/.staging-...` first,
+        // then commit strictly via same-directory atomic `fs::rename`.
+        let (local_stage, sha, len) =
+            stage_verified_copy_in_dir(staged_path, &dir, &expected, DEPTH_MODEL_MAX_BYTES)?;
+        if let Err(rename_err) = fs::rename(&local_stage, &dest_weights) {
+            let _ = fs::remove_file(&local_stage);
+            return Err(format!(
+                "atomic commit of depth model weights failed: {rename_err}"
+            ));
+        }
+        if let Err(e) = fs::remove_file(staged_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "rastra: failed to remove external staged depth model {}: {e}",
+                staged_path.display()
+            );
+        }
+        (sha, len)
+    };
 
-    let installed_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let installed_at = unix_now_secs();
     let manifest_json = format!(
         "{{\n  \"schema\": \"{}\",\n  \"id\": \"{}\",\n  \"filename\": \"{}\",\n  \"bytes\": {},\n  \"sha256\": \"{}\",\n  \"source_url\": \"{}\",\n  \"installed_unix_sec\": {}\n}}\n",
         DEPTH_MODEL_MANIFEST_SCHEMA,
@@ -388,9 +712,10 @@ pub fn commit_verified_model(
     );
     let manifest_path = dir.join(DEPTH_MODEL_MANIFEST_FILE);
     let tmp_manifest = dir.join(format!(
-        "{}.{}.tmp",
+        "{}.{}.{}.tmp",
         DEPTH_MODEL_MANIFEST_FILE,
-        std::process::id()
+        std::process::id(),
+        next_atomic_nonce()
     ));
     write_atomic(&tmp_manifest, &manifest_path, manifest_json.as_bytes())?;
     clear_downloading_marker(cache_dir);
@@ -504,9 +829,10 @@ pub fn load_or_generate_depth_r8(
     let dir = depth_maps_dir(cache_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create depth_maps dir failed: {e}"))?;
     let tmp = dir.join(format!(
-        "{}.{}.tmp",
+        "{}.{}.{}.tmp",
         sanitize_depth_key(&scoped_key),
-        std::process::id()
+        std::process::id(),
+        next_atomic_nonce()
     ));
     write_atomic(&tmp, &path, &r8)?;
     Ok((r8, path, false))
@@ -777,7 +1103,7 @@ fn joint_bilateral_v(
 
 fn write_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -807,6 +1133,19 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn extract_json_u64(raw: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let after_key = &raw[pos + needle.len()..];
+    let colon = after_key.find(':')?;
+    let rest = after_key[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
 }
 
 fn extract_json_str(raw: &str, key: &str) -> Option<String> {
@@ -1151,5 +1490,143 @@ mod tests {
             load_or_generate_depth_r8(&cache, "same-asset", &rgba_a, w, h).expect("hit a");
         assert!(hit_a2);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn stale_downloading_marker_is_cleaned_by_dead_pid_and_old_age() {
+        let cache = temp_cache("stale_marker");
+        let dir = model_dir(&cache);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fresh marker from current PID stays active Downloading.
+        set_downloading_marker(&cache, 35).unwrap();
+        assert!(!cleanup_stale_downloading_marker(&cache));
+        assert_eq!(
+            model_status_fast(&cache),
+            DepthModelStatus::Downloading { progress_pct: 35 }
+        );
+
+        // 2. Dead PID (pid=0) + orphan `.part` file is cleaned immediately.
+        let orphan_part = dir.join("model_fp16.onnx.0.part");
+        fs::write(&orphan_part, b"partial").unwrap();
+        fs::write(
+            dir.join(DOWNLOADING_MARKER),
+            format!("10 pid=0 ts={}\n", unix_now_secs()),
+        )
+        .unwrap();
+        assert!(cleanup_stale_downloading_marker(&cache));
+        assert!(!dir.join(DOWNLOADING_MARKER).exists());
+        assert!(!orphan_part.exists());
+        assert_eq!(model_status_fast(&cache), DepthModelStatus::NotInstalled);
+
+        // 3. Stale timestamp (> 10 min old) even with current PID is cleaned automatically.
+        fs::write(
+            dir.join(DOWNLOADING_MARKER),
+            format!("10 pid={} ts=1\n", std::process::id()),
+        )
+        .unwrap();
+        assert_eq!(model_status_fast(&cache), DepthModelStatus::NotInstalled);
+        assert!(!dir.join(DOWNLOADING_MARKER).exists());
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn model_status_fast_verifies_manifest_and_size_without_hashing() {
+        let cache = temp_cache("fast_status");
+        let staged = cache.join("fast_stage.onnx");
+        let payload = b"0123456789abcdef-depth-model-fast-status-fixture";
+        let sha = sha256_bytes(payload);
+        fs::write(&staged, payload).unwrap();
+
+        commit_verified_model(&cache, &staged, &sha, DEPTH_MODEL_DEFAULT_URL).unwrap();
+        assert!(model_status_fast(&cache).is_ready());
+
+        // Truncated/wrong-size weights are immediately caught by stat size check.
+        fs::write(model_dir(&cache).join(DEPTH_MODEL_FILENAME), b"short").unwrap();
+        assert!(matches!(
+            model_status_fast(&cache),
+            DepthModelStatus::Error { .. }
+        ));
+
+        // Missing weights file is also caught.
+        fs::remove_file(model_dir(&cache).join(DEPTH_MODEL_FILENAME)).unwrap();
+        assert!(matches!(
+            model_status_fast(&cache),
+            DepthModelStatus::Error { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn commit_verified_model_stages_in_dest_dir_and_never_truncates_live_weights_on_failure() {
+        let cache = temp_cache("atomic_commit");
+        let ext_dir = cache.join("external_staging");
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        // 1. Commit v1 from an external directory (stages into `model_dir/.staging-...` then renames).
+        let v1_payload = b"live-v1-depth-anything-weights-must-stay-intact";
+        let v1_sha = sha256_bytes(v1_payload);
+        let staged_v1 = ext_dir.join("v1.onnx");
+        fs::write(&staged_v1, v1_payload).unwrap();
+
+        let ready = commit_verified_model(&cache, &staged_v1, &v1_sha, DEPTH_MODEL_DEFAULT_URL)
+            .expect("v1 commit");
+        assert!(ready.is_ready());
+        let dest = model_dir(&cache).join(DEPTH_MODEL_FILENAME);
+        assert_eq!(fs::read(&dest).unwrap(), v1_payload);
+
+        // No stray `.staging-*` artifacts remain in `model_dir`.
+        let leftover_staging = fs::read_dir(model_dir(&cache))
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".staging-"))
+            });
+        assert!(!leftover_staging);
+
+        // 2. Failed checksum commit must NOT touch or truncate live `model_fp16.onnx`.
+        let bad_stage = ext_dir.join("bad.onnx");
+        fs::write(&bad_stage, b"corrupted").unwrap();
+        assert!(
+            commit_verified_model(&cache, &bad_stage, &v1_sha, DEPTH_MODEL_DEFAULT_URL).is_err()
+        );
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            v1_payload,
+            "failed commit must never truncate live weights"
+        );
+
+        // 3. When atomic rename cannot replace target (simulated by non-empty directory at dest),
+        // commit returns Err cleanly without leaving `.staging-*` files behind.
+        let blocked_cache = temp_cache("atomic_commit_blocked");
+        let blocked_dest = model_dir(&blocked_cache).join(DEPTH_MODEL_FILENAME);
+        fs::create_dir_all(blocked_dest.join("nested")).unwrap();
+        fs::write(blocked_dest.join("nested").join("keep"), b"keep").unwrap();
+        let staged_v2 = ext_dir.join("v2.onnx");
+        fs::write(&staged_v2, v1_payload).unwrap();
+        assert!(
+            commit_verified_model(&blocked_cache, &staged_v2, &v1_sha, DEPTH_MODEL_DEFAULT_URL)
+                .is_err()
+        );
+        assert!(blocked_dest.join("nested").join("keep").is_file());
+        let leftover_blocked = fs::read_dir(model_dir(&blocked_cache))
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".staging-"))
+            });
+        assert!(
+            !leftover_blocked,
+            "failed atomic rename must clean up colocated .staging-* file"
+        );
+
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&blocked_cache);
     }
 }

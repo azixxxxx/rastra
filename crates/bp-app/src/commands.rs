@@ -36,9 +36,9 @@ use bp_core::config::{
     load_config_checked, save_config_checked, scale_mode_from_str,
 };
 use bp_core::depth_engine::{
-    DEPTH_MODEL_MAX_BYTES, DepthModelManifest, DepthModelStatus, clear_downloading_marker,
-    commit_verified_model, model_dir, model_status, remove_model, set_downloading_marker,
-    status_to_json,
+    DEPTH_MODEL_MAX_BYTES, DepthModelManifest, DepthModelStatus, cleanup_stale_downloading_marker,
+    clear_downloading_marker, commit_verified_model, model_dir, model_status, remove_model,
+    set_downloading_marker, status_to_json,
 };
 use bp_core::effects::{
     FxConfig, FxConfigV2, fx_config_to_json, fx_is_active, fx_v2_is_active, generate_fx_hlsl,
@@ -3290,6 +3290,7 @@ pub(crate) fn install_depth_model_verified(
     cache_root: &Path,
     host: &dyn WallpaperHost,
 ) -> Result<DepthModelStatus, String> {
+    let _ = cleanup_stale_downloading_marker(cache_root);
     let current = model_status(cache_root);
     if current.is_ready() {
         return Ok(current);

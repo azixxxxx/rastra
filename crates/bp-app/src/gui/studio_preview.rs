@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bp_core::binary::{ascii_lower, read_file_capped};
 use bp_core::config::PersistedFxConfig;
@@ -315,12 +315,59 @@ enum ResolvedPreviewSource {
     UploadedSlot(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileMetaStamp {
+    len: u64,
+    modified_ns: u128,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct CustomShaderError {
+    stamp: Option<FileMetaStamp>,
+    content_hash: u64,
+    message: String,
+}
+
+fn file_meta_stamp(path: &str) -> Option<FileMetaStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileMetaStamp {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn compact_shader_err(msg: &str) -> String {
+    let first = msg.lines().next().unwrap_or("compile failed").trim();
+    first.chars().take(72).collect()
+}
+
 /// Stateful live Studio WYSIWYG preview engine managing GPU Pass 1 + Pass 2 caching,
 /// crisp full-resolution physical canvas rendering, and Tier-2 AI 2.5D depth binding.
 pub(crate) struct StudioPreviewEngine {
     shader_cache: HashMap<String, ShaderPayload>,
+    custom_shader_stamps: HashMap<String, (FileMetaStamp, u64)>,
+    custom_shader_errors: HashMap<String, (Option<FileMetaStamp>, u64, String)>,
+    reported_shader_error: Option<(String, Option<FileMetaStamp>, u64)>,
+    #[cfg(test)]
+    pub(crate) custom_compile_attempts: usize,
     fx_shader_src: String,
     fx_shader_depth_src: String,
+    sync_local_decode: bool,
     uploaded_hero: Option<(AssetId, u32, u32)>,
     hero_is_master: bool,
     hero_luma: Option<(AssetId, f32, f32)>,
@@ -335,8 +382,14 @@ impl StudioPreviewEngine {
     pub(crate) fn new(is_windows: bool) -> Self {
         Self {
             shader_cache: HashMap::new(),
+            custom_shader_stamps: HashMap::new(),
+            custom_shader_errors: HashMap::new(),
+            reported_shader_error: None,
+            #[cfg(test)]
+            custom_compile_attempts: 0,
             fx_shader_src: generate_fx_shader_for_os(is_windows),
             fx_shader_depth_src: generate_fx_shader_for_os_with_depth(is_windows),
+            sync_local_decode: false,
             uploaded_hero: None,
             hero_is_master: false,
             hero_luma: None,
@@ -346,6 +399,49 @@ impl StudioPreviewEngine {
             last_sig: None,
             fallback_buf: Vec::new(),
         }
+    }
+
+    /// Enable synchronous local image / video poster decode ONLY for one-shot headless renders
+    /// that have no interactive event loop. Interactive mode keeps this `false` (`D04-P1-8`) so
+    /// 4K local decode & `ffmpeg` poster extraction always run off-thread in `MasterResolver`.
+    pub(crate) fn set_sync_local_decode(&mut self, allow: bool) {
+        self.sync_local_decode = allow;
+    }
+
+    /// Returns `true` when `aid` is already uploaded at full master resolution in `HERO_IMAGE_SLOT`.
+    pub(crate) fn has_master_hero(&self, aid: AssetId) -> bool {
+        self.hero_is_master && self.uploaded_hero.is_some_and(|(id, _, _)| id == aid)
+    }
+
+    /// Resolve an already-on-disk local image or cached master file path without performing any
+    /// image decode or `ffmpeg` work on the UI thread (`D04-P1-8`).
+    pub(crate) fn resolve_local_master_path(
+        src: &LibrarySource,
+        is_video: bool,
+        env: &AppEnv,
+    ) -> Option<PathBuf> {
+        src.local_image
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| src.cached_object_path.clone().filter(|p| p.is_file()))
+            .or_else(|| {
+                src.wallhaven_item.as_ref().and_then(|(id, url)| {
+                    existing_cached_master(&wallhaven_master_cache_path(id, url, env))
+                })
+            })
+            .or_else(|| {
+                src.extra_source_item.as_ref().and_then(|(id, url)| {
+                    existing_cached_master(&extra_source_master_cache_path(id, url, env))
+                })
+            })
+            .or_else(|| {
+                if !is_video && !src.target.is_empty() && Path::new(&src.target).is_file() {
+                    Some(PathBuf::from(&src.target))
+                } else {
+                    None
+                }
+            })
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -416,43 +512,6 @@ impl StudioPreviewEngine {
             self.uploaded_depth_asset = None;
         }
         self.last_sig = None;
-        true
-    }
-
-    /// Returns `true` when `aid` is a remote image item that is not yet loaded at master quality
-    /// in `HERO_IMAGE_SLOT` and does not already exist on disk.
-    pub(crate) fn needs_remote_master(
-        &self,
-        aid: AssetId,
-        src: &LibrarySource,
-        env: &AppEnv,
-    ) -> bool {
-        if self.hero_is_master && self.uploaded_hero.is_some_and(|(id, _, _)| id == aid) {
-            return false;
-        }
-        let has_remote = src.catalog_v1.is_some()
-            || src.catalog_v2.is_some()
-            || src.wallhaven_item.is_some()
-            || src.extra_source_item.is_some();
-        if !has_remote {
-            return false;
-        }
-        if src.local_image.as_deref().is_some_and(|p| Path::new(p).is_file()) {
-            return false;
-        }
-        if src.cached_object_path.as_ref().is_some_and(|p| p.is_file()) {
-            return false;
-        }
-        if let Some((id, url)) = &src.wallhaven_item
-            && existing_cached_master(&wallhaven_master_cache_path(id, url, env)).is_some()
-        {
-            return false;
-        }
-        if let Some((id, url)) = &src.extra_source_item
-            && existing_cached_master(&extra_source_master_cache_path(id, url, env)).is_some()
-        {
-            return false;
-        }
         true
     }
 
@@ -632,7 +691,7 @@ impl StudioPreviewEngine {
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
                 self.hero_luma = None;
-                if let Some((luma, bl_luma)) = self.render_shader_with_fx(
+                if let Ok((luma, bl_luma)) = self.render_shader_with_fx(
                     pres,
                     &sid,
                     false,
@@ -655,7 +714,7 @@ impl StudioPreviewEngine {
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
                 self.hero_luma = None;
-                if let Some((luma, bl_luma)) = self.render_shader_with_fx(
+                match self.render_shader_with_fx(
                     pres,
                     &path,
                     true,
@@ -669,9 +728,33 @@ impl StudioPreviewEngine {
                     host,
                     env,
                 ) {
-                    state.hero_image_id = HERO_IMAGE_SLOT;
-                    state.set_wallpaper_luma(luma, bl_luma);
-                    self.last_sig = Some(sig);
+                    Ok((luma, bl_luma)) => {
+                        if self
+                            .reported_shader_error
+                            .as_ref()
+                            .is_some_and(|(p, _, _)| p == &path)
+                        {
+                            self.reported_shader_error = None;
+                        }
+                        state.hero_image_id = HERO_IMAGE_SLOT;
+                        state.set_wallpaper_luma(luma, bl_luma);
+                        self.last_sig = Some(sig);
+                    }
+                    Err(Some(err)) => {
+                        // D04-P2-8: cache compile failure & halt 30 FPS recompile loop until
+                        // the custom `.wgsl` file changes on disk.
+                        let err_key = (path.clone(), err.stamp, err.content_hash);
+                        if self.reported_shader_error.as_ref() != Some(&err_key) {
+                            self.reported_shader_error = Some(err_key);
+                            state.set_status(format!("SHADER ERR: {}", err.message));
+                        }
+                        self.last_sig = Some(sig);
+                        return false;
+                    }
+                    Err(None) => {
+                        self.last_sig = Some(sig);
+                        return false;
+                    }
                 }
             }
             ResolvedPreviewSource::UploadedSlot(slot) => {
@@ -759,55 +842,38 @@ impl StudioPreviewEngine {
         let item = state.items.iter().find(|it| it.id == aid);
         let is_video = item.is_some_and(|it| it.kind == ItemKind::Video);
 
-        let local_path: Option<PathBuf> = src
-            .local_image
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| src.cached_object_path.clone().filter(|p| p.is_file()))
-            .or_else(|| {
-                src.wallhaven_item
-                    .as_ref()
-                    .and_then(|(id, url)| existing_cached_master(&wallhaven_master_cache_path(id, url, env)))
-            })
-            .or_else(|| {
-                src.extra_source_item
-                    .as_ref()
-                    .and_then(|(id, url)| existing_cached_master(&extra_source_master_cache_path(id, url, env)))
-            })
-            .or_else(|| {
-                if !is_video && !src.target.is_empty() && Path::new(&src.target).is_file() {
-                    Some(PathBuf::from(&src.target))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                if is_video && Path::new(&src.target).is_file() {
-                    extract_video_poster_frame(
-                        Path::new(&src.target),
-                        Path::new(&env.catalog_cache_dir()),
-                    )
-                } else {
-                    None
-                }
-            });
+        // D04-P1-8: in interactive mode (`sync_local_decode == false`), NEVER run synchronous 4K
+        // image decode or `ffmpeg` video poster extraction on the UI thread; immediately preview
+        // the resident GPU thumbnail or fallback while `MasterResolver` decodes off-thread.
+        if self.sync_local_decode {
+            let local_path: Option<PathBuf> = Self::resolve_local_master_path(src, is_video, env)
+                .or_else(|| {
+                    if is_video && Path::new(&src.target).is_file() {
+                        extract_video_poster_frame(
+                            Path::new(&src.target),
+                            Path::new(&env.catalog_cache_dir()),
+                        )
+                    } else {
+                        None
+                    }
+                });
 
-        if let Some(path) = local_path
-            && let Some((rgba, iw, ih)) = decode_studio_image(&path, host)
-            && pres.upload_image(HERO_IMAGE_SLOT, &rgba, iw, ih).is_ok()
-        {
-            self.uploaded_hero = Some((aid, iw, ih));
-            self.hero_is_master = true;
-            self.preview_target_active = false;
-            self.hero_luma = Some((
-                aid,
-                sample_luma_8x8(&rgba, iw, ih),
-                sample_bottom_left_luma(&rgba, iw, ih),
-            ));
-            let (sample, sw, sh) = downsample_rgba_for_depth(&rgba, iw, ih);
-            self.hero_depth_sample = (!sample.is_empty()).then_some((aid, sample, sw, sh));
-            return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
+            if let Some(path) = local_path
+                && let Some((rgba, iw, ih)) = decode_studio_image(&path, host)
+                && pres.upload_image(HERO_IMAGE_SLOT, &rgba, iw, ih).is_ok()
+            {
+                self.uploaded_hero = Some((aid, iw, ih));
+                self.hero_is_master = true;
+                self.preview_target_active = false;
+                self.hero_luma = Some((
+                    aid,
+                    sample_luma_8x8(&rgba, iw, ih),
+                    sample_bottom_left_luma(&rgba, iw, ih),
+                ));
+                let (sample, sw, sh) = downsample_rgba_for_depth(&rgba, iw, ih);
+                self.hero_depth_sample = (!sample.is_empty()).then_some((aid, sample, sw, sh));
+                return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
+            }
         }
 
         // If the card already has a resident GPU thumbnail slot (2..=128), sample it directly
@@ -872,18 +938,104 @@ impl StudioPreviewEngine {
         time_sec: f32,
         host: &dyn WallpaperHost,
         env: &AppEnv,
-    ) -> Option<(f32, f32)> {
-        if !self.shader_cache.contains_key(key) {
-            let compiled = if is_custom_path {
-                let bytes = read_file_capped(key, MAX_CUSTOM_WGSL_BYTES).ok()?;
-                let wgsl = String::from_utf8(bytes).ok()?;
-                compile_custom_shader_for_os(key, &wgsl, env.os_shader_tag(), 1.0).ok()?
-            } else {
-                compile_library_shader_for_os(key, env.os_shader_tag(), 1.0).ok()?
-            };
+    ) -> Result<(f32, f32), Option<CustomShaderError>> {
+        if is_custom_path {
+            let cur_stamp = file_meta_stamp(key);
+            if let Some((cached_stamp, cached_hash, cached_err)) =
+                self.custom_shader_errors.get(key)
+                && *cached_stamp == cur_stamp
+            {
+                return Err(Some(CustomShaderError {
+                    stamp: *cached_stamp,
+                    content_hash: *cached_hash,
+                    message: cached_err.clone(),
+                }));
+            }
+            if let Some((prev_stamp, _)) = self.custom_shader_stamps.get(key)
+                && Some(*prev_stamp) != cur_stamp
+            {
+                self.shader_cache.remove(key);
+            }
+            if !self.shader_cache.contains_key(key) {
+                #[cfg(test)]
+                {
+                    self.custom_compile_attempts += 1;
+                }
+                let bytes = match read_file_capped(key, MAX_CUSTOM_WGSL_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let msg = compact_shader_err(&e.to_string());
+                        self.custom_shader_errors
+                            .insert(key.to_string(), (cur_stamp, 0, msg.clone()));
+                        return Err(Some(CustomShaderError {
+                            stamp: cur_stamp,
+                            content_hash: 0,
+                            message: msg,
+                        }));
+                    }
+                };
+                let content_hash = fnv1a_64(&bytes);
+                if let Some((cached_stamp, cached_hash, cached_err)) =
+                    self.custom_shader_errors.get(key)
+                    && *cached_hash == content_hash
+                {
+                    let err_copy = cached_err.clone();
+                    let updated_stamp = cur_stamp.or(*cached_stamp);
+                    self.custom_shader_errors.insert(
+                        key.to_string(),
+                        (updated_stamp, content_hash, err_copy.clone()),
+                    );
+                    return Err(Some(CustomShaderError {
+                        stamp: updated_stamp,
+                        content_hash,
+                        message: err_copy,
+                    }));
+                }
+                let wgsl = match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = compact_shader_err(&format!("invalid UTF-8: {e}"));
+                        self.custom_shader_errors.insert(
+                            key.to_string(),
+                            (cur_stamp, content_hash, msg.clone()),
+                        );
+                        return Err(Some(CustomShaderError {
+                            stamp: cur_stamp,
+                            content_hash,
+                            message: msg,
+                        }));
+                    }
+                };
+                match compile_custom_shader_for_os(key, &wgsl, env.os_shader_tag(), 1.0) {
+                    Ok(compiled) => {
+                        self.custom_shader_errors.remove(key);
+                        if let Some(st) = cur_stamp {
+                            self.custom_shader_stamps
+                                .insert(key.to_string(), (st, content_hash));
+                        }
+                        self.shader_cache.insert(key.to_string(), compiled);
+                    }
+                    Err(e) => {
+                        let msg = compact_shader_err(&e.to_string());
+                        self.custom_shader_errors.insert(
+                            key.to_string(),
+                            (cur_stamp, content_hash, msg.clone()),
+                        );
+                        return Err(Some(CustomShaderError {
+                            stamp: cur_stamp,
+                            content_hash,
+                            message: msg,
+                        }));
+                    }
+                }
+            }
+        } else if !self.shader_cache.contains_key(key) {
+            let compiled = compile_library_shader_for_os(key, env.os_shader_tag(), 1.0)
+                .map_err(|_| None)?;
             self.shader_cache.insert(key.to_string(), compiled);
         }
-        let payload = self.shader_cache.get(key)?;
+
+        let payload = self.shader_cache.get(key).ok_or(None)?;
         let src = shader_source_for_os(env.os_shader_tag(), payload);
         let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
         let fx_src = if fx_active {
@@ -907,12 +1059,12 @@ impl StudioPreviewEngine {
             time_sec,
         }) {
             self.preview_target_active = true;
-            return Some((luma, luma));
+            return Ok((luma, luma));
         }
 
         // Legacy fallback when presenter lacks zero-readback preview.
         if !has_cap(host.host_caps(), BP_CAP_PREVIEW_RGBA) {
-            return None;
+            return Err(None);
         }
         let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if self.fallback_buf.len() != needed {
@@ -922,10 +1074,9 @@ impl StudioPreviewEngine {
             .render_preview_rgba(src, &params, w as i32, h as i32, time_sec, 0, &mut self.fallback_buf)
             .is_err()
         {
-            return None;
+            return Err(None);
         }
         pres.upload_image(HERO_IMAGE_SLOT, &self.fallback_buf, w, h)
-            .ok()
             .map(|()| {
                 self.preview_target_active = false;
                 (
@@ -933,6 +1084,7 @@ impl StudioPreviewEngine {
                     sample_bottom_left_luma(&self.fallback_buf, w, h),
                 )
             })
+            .map_err(|_| None)
     }
 }
 
@@ -981,47 +1133,72 @@ pub(crate) fn decode_studio_image(path: &Path, host: &dyn WallpaperHost) -> Opti
 }
 
 /// Extract a cached preview frame from a local video using bounded `ffmpeg` (if installed).
-fn extract_video_poster_frame(video_path: &Path, cache_root: &Path) -> Option<PathBuf> {
-    let key = asset_id_from_key(&video_path.to_string_lossy());
+///
+/// Always invoked off the UI thread via [`crate::gui::master_resolver::MasterResolver`] in
+/// interactive mode (`D04-P1-8`). Falls back from `-ss 0.5` to `-ss 0` for clips shorter than 0.5s.
+pub(crate) fn extract_video_poster_frame(video_path: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let stamp = fs::metadata(video_path)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}:{}", video_path.to_string_lossy(), m.len(), mt)
+        })
+        .unwrap_or_else(|| video_path.to_string_lossy().into_owned());
+    let key = asset_id_from_key(&stamp);
     let dir = cache_root.join("video_thumbs_v2");
     let dest = dir.join(format!("{key:016x}.png"));
     if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 64) {
         return Some(dest);
     }
     let _ = fs::create_dir_all(&dir);
-    let tmp = dir.join(format!("{key:016x}.{}.tmp.png", std::process::id()));
-    let mut child = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-ss", "0.5", "-i"])
-        .arg(video_path)
-        .args(["-frames:v", "1", "-vf", "scale=960:-2"])
-        .arg(&tmp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    for seek in ["0.5", "0"] {
+        let tmp = dir.join(format!("{key:016x}.{}.tmp.png", std::process::id()));
+        let mut child = match Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-ss", seek, "-i"])
+            .arg(video_path)
+            .args(["-frames:v", "1", "-vf", "scale=960:-2"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
 
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() && tmp.is_file() && fs::rename(&tmp, &dest).is_ok() {
-                    return Some(dest);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success()
+                        && tmp.is_file()
+                        && fs::metadata(&tmp).is_ok_and(|m| m.len() > 64)
+                        && fs::rename(&tmp, &dest).is_ok()
+                    {
+                        return Some(dest);
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    break;
                 }
-                let _ = fs::remove_file(&tmp);
-                return None;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(&tmp);
-                return None;
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&tmp);
+                    return None;
+                }
             }
         }
     }
+    None
 }
 
 /// Render a single built-in shader thumbnail (`384x216`) onto disk via GPU `render_shader_png`
@@ -1498,5 +1675,198 @@ mod tests {
         );
         engine.forget_hero(aid);
         assert!(engine.uploaded_hero.is_none());
+    }
+
+    #[test]
+    fn broken_custom_wgsl_caches_compile_error_and_stops_30fps_loop() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_broken_wgsl_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shader_path = dir.join("broken_test.wgsl");
+        fs::write(&shader_path, "fn shade(uv: vec2<f32>, t: f32) -> @@@BROKEN").unwrap();
+
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H, 1.0)
+            .expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.viewport_w = 640.0;
+        state.viewport_h = 360.0;
+        state.ui_scale = 1.0;
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+        let aid: AssetId = 777;
+        state.items = vec![LibraryItem {
+            id: aid,
+            title: "BROKEN WGSL".into(),
+            kind: ItemKind::Shader,
+            source: ItemSource::Local,
+            width: 0,
+            height: 0,
+            tags: Vec::new(),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            aid,
+            LibrarySource {
+                target: shader_path.to_string_lossy().into_owned(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 0,
+            },
+        );
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+
+        // Repeated render calls must compile ONLY ONCE, stop animation (`false`), and surface error.
+        for i in 0..5 {
+            let anim = engine.render_studio(
+                &mut pres,
+                &mut state,
+                &sources,
+                &base_fx,
+                false,
+                1.0 + i as f32 * 0.033,
+                true,
+                &host,
+                &env,
+            );
+            assert!(
+                !anim,
+                "broken custom WGSL must NOT request 30 FPS animation ticks"
+            );
+        }
+        assert_eq!(
+            engine.custom_compile_attempts, 1,
+            "broken custom WGSL compile failure must be cached by stamp/hash"
+        );
+        assert!(
+            state.status.starts_with("SHADER ERR:"),
+            "expected SHADER ERR status, got '{}'",
+            state.status
+        );
+
+        // Fixing the file on disk invalidates the cached error and compiles cleanly.
+        let valid_wgsl = bp_core::shader::builtin_wgsl_source("aurora").expect("builtin aurora wgsl");
+        fs::write(&shader_path, valid_wgsl).unwrap();
+        let anim_fixed = engine.render_studio(
+            &mut pres,
+            &mut state,
+            &sources,
+            &base_fx,
+            false,
+            2.0,
+            true,
+            &host,
+            &env,
+        );
+        assert!(anim_fixed, "fixed custom WGSL should resume live animation");
+        assert_eq!(engine.custom_compile_attempts, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_studio_defers_local_image_decode_off_thread() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_studio_offthread_local_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("local_4k_stub.png");
+        let img = image::RgbaImage::from_pixel(64, 36, image::Rgba([80, 120, 200, 255]));
+        img.save(&img_path).unwrap();
+
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H, 1.0)
+            .expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.viewport_w = 640.0;
+        state.viewport_h = 360.0;
+        state.ui_scale = 1.0;
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+        let aid: AssetId = 888;
+        state.items = vec![LibraryItem {
+            id: aid,
+            title: "LOCAL 4K".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Local,
+            width: 3840,
+            height: 2160,
+            tags: Vec::new(),
+            category: None,
+            luma: Some(0.5),
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            aid,
+            LibrarySource {
+                target: img_path.to_string_lossy().into_owned(),
+                local_image: Some(img_path.to_string_lossy().into_owned()),
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 2,
+            },
+        );
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+
+        // Default interactive mode (`sync_local_decode == false`) must NOT decode synchronously.
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.0, true, &host, &env);
+        assert!(
+            !engine.has_master_hero(aid),
+            "interactive render_studio must defer local 4K decode to MasterResolver"
+        );
+        assert_eq!(
+            StudioPreviewEngine::resolve_local_master_path(sources.get(&aid).unwrap(), false, &env),
+            Some(img_path)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
