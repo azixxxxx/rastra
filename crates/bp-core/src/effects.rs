@@ -1,12 +1,13 @@
-//! Real-Time GPU Effects Studio post-pass (`ADR-0004`, `ADR-0006`, `ADR-0010`).
+//! Real-Time GPU Effects Studio post-pass (`ADR-0004`, `ADR-0006`, `ADR-0010`, `ADR-0011`).
 //!
 //! Single canonical `FxParams` v2 (`256 B`, `16 x [f32; 4]`, `#[repr(C)]`) Rust schema
 //! emitting `vec4<f32>`-only WGSL compiled via `naga` to Metal Shading Language 2.4
 //! and D3D11 HLSL SM 5.0 with zero `float3`/scalar padding drift.
 //!
-//! Supports all 28 Studio & Desktop effects aligned 1:1 with `StudioFxId` plus legacy
-//! `BrailleLed` and composable post-FX modifiers (`CRT`, `Chroma`, `Grain`, `Bloom`,
-//! `Glitch`, `Vignette`, `Split`).
+//! Supports all active Studio & Desktop effects (including Palette-Adaptive Matrix Rain
+//! and 6 Living-Photo FX `mode 25..=30` with Tier 1 pure WGSL + Tier 2 `depth_tex` hook)
+//! plus composable post-FX modifiers (`CRT`, `Chroma`, `Grain`, `Bloom`, `Glitch`,
+//! `Vignette`, `Split`).
 
 use std::sync::OnceLock;
 
@@ -86,11 +87,17 @@ pub enum FxMode {
     Kaleidoscope = 22,
     Vhs = 23,
     Glitch = 24,
+    LivingScene = 25,
+    WaterFlow = 26,
+    Sunbeams = 27,
+    Breeze = 28,
+    Particles = 29,
+    Twinkle = 30,
 }
 
 impl FxMode {
-    /// Active primary modes (`HalftoneCmyk` tombstoned to `Halftone` in v2.1).
-    pub const ALL: [Self; 24] = [
+    /// All 30 primary modes (Clean + 29 active FX including Living-Photo `25..=30`; CMYK tombstoned).
+    pub const ALL: [Self; 30] = [
         Self::None,
         Self::Ascii,
         Self::Halftone,
@@ -115,6 +122,12 @@ impl FxMode {
         Self::Kaleidoscope,
         Self::Vhs,
         Self::Glitch,
+        Self::LivingScene,
+        Self::WaterFlow,
+        Self::Sunbeams,
+        Self::Breeze,
+        Self::Particles,
+        Self::Twinkle,
     ];
 
     #[allow(deprecated)]
@@ -134,6 +147,12 @@ impl FxMode {
                 | Self::Kaleidoscope
                 | Self::Vhs
                 | Self::Glitch
+                | Self::LivingScene
+                | Self::WaterFlow
+                | Self::Sunbeams
+                | Self::Breeze
+                | Self::Particles
+                | Self::Twinkle
         )
     }
 
@@ -164,6 +183,12 @@ impl FxMode {
             Self::Kaleidoscope => "kaleidoscope",
             Self::Vhs => "vhs",
             Self::Glitch => "glitch",
+            Self::LivingScene => "living_scene",
+            Self::WaterFlow => "water_flow",
+            Self::Sunbeams => "sunbeams",
+            Self::Breeze => "breeze",
+            Self::Particles => "particles",
+            Self::Twinkle => "twinkle",
         }
     }
 
@@ -206,6 +231,14 @@ impl FxMode {
             "kaleido" | "kaleidoscope" => Self::Kaleidoscope,
             "vhs" | "vhs_tracking" => Self::Vhs,
             "glitch" | "digital_glitch" => Self::Glitch,
+            "living" | "living_scene" | "livingscene" | "live" | "living_photo" => {
+                Self::LivingScene
+            }
+            "water" | "water_flow" | "waterflow" | "ripples" => Self::WaterFlow,
+            "sunbeams" | "sun_beams" | "godrays" | "god_rays" | "rays" => Self::Sunbeams,
+            "breeze" | "wind" | "sway" | "foliage_breeze" => Self::Breeze,
+            "particles" | "bokeh" | "embers" | "snow" | "fireflies" | "weather" => Self::Particles,
+            "twinkle" | "stars" | "sparkle" | "scintillation" | "lights" => Self::Twinkle,
             _ => Self::None,
         }
     }
@@ -382,6 +415,20 @@ pub struct FxConfigV2 {
     pub duotone_light: [f32; 3],
     pub matrix_color: [f32; 3],
     pub halation_tint: [f32; 3],
+    // Living-Photo FX (`c13..c15`, ADR-0011)
+    pub living_parallax: f32,
+    pub living_water: f32,
+    pub living_sunbeams: f32,
+    pub living_breeze: f32,
+    pub living_particles: f32,
+    pub living_twinkle: f32,
+    pub living_horizon: f32,
+    pub living_particle_kind: f32,
+    pub living_light_sweep: f32,
+    pub living_depth_strength: f32,
+    pub living_focus_plane: f32,
+    /// `0.0` = Tier 1 pure WGSL pseudo-depth; `1.0` = Tier 2 AI R8 depth map at `binding(4)`.
+    pub depth_mode: f32,
 }
 
 impl Default for FxConfigV2 {
@@ -411,6 +458,18 @@ impl Default for FxConfigV2 {
             // `[0.0, 0.0, 0.0]` signals palette-adaptive mode (auto-tinted from wallpaper hue).
             matrix_color: [0.0, 0.0, 0.0],
             halation_tint: [1.0, 0.28, 0.08],
+            living_parallax: 0.0,
+            living_water: 0.0,
+            living_sunbeams: 0.0,
+            living_breeze: 0.0,
+            living_particles: 0.0,
+            living_twinkle: 0.0,
+            living_horizon: 0.0,
+            living_particle_kind: 0.0,
+            living_light_sweep: 0.0,
+            living_depth_strength: 0.0,
+            living_focus_plane: 0.5,
+            depth_mode: 0.0,
         }
     }
 }
@@ -457,11 +516,11 @@ pub struct FxParams {
     pub c11: [f32; 4],
     /// `halation_tint.rgb, bloom_threshold`
     pub c12: [f32; 4],
-    /// Reserved for future v2.x effects.
+    /// `living_parallax, living_water, living_sunbeams, living_breeze`
     pub c13: [f32; 4],
-    /// Reserved for future v2.x effects.
+    /// `living_particles, living_twinkle, living_horizon, living_particle_kind`
     pub c14: [f32; 4],
-    /// Reserved for future v2.x effects.
+    /// `living_light_sweep, living_depth_strength, living_focus_plane, depth_mode`
     pub c15: [f32; 4],
 }
 
@@ -546,6 +605,12 @@ pub fn is_animated_v2(cfg: &FxConfigV2) -> bool {
         || cfg.matrix_rain
         || clamp_nan_lo(cfg.liquid_amp, 0.0, 1.0) > 0.0001
         || clamp_nan_lo(cfg.vhs_amount, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_parallax, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_water, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_sunbeams, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_breeze, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_particles, 0.0, 1.0) > 0.0001
+        || clamp_nan_lo(cfg.living_twinkle, 0.0, 1.0) > 0.0001
 }
 
 /// True when any effect stage modifies the image.
@@ -579,6 +644,12 @@ pub fn fx_v2_is_active(cfg: &FxConfigV2) -> bool {
         || cfg.duotone_mix.abs() > 0.0001
         || cfg.ink_edge.abs() > 0.0001
         || cfg.thermal_mix.abs() > 0.0001
+        || cfg.living_parallax.abs() > 0.0001
+        || cfg.living_water.abs() > 0.0001
+        || cfg.living_sunbeams.abs() > 0.0001
+        || cfg.living_breeze.abs() > 0.0001
+        || cfg.living_particles.abs() > 0.0001
+        || cfg.living_twinkle.abs() > 0.0001
 }
 
 impl FxParams {
@@ -681,9 +752,24 @@ impl FxParams {
                 clamp_nan_def(v2.halation_tint[2], 0.08, 0.0, 1.0),
                 0.42,
             ],
-            c13: [0.0; 4],
-            c14: [0.0; 4],
-            c15: [0.0; 4],
+            c13: [
+                clamp_nan_lo(v2.living_parallax, 0.0, 1.0),
+                clamp_nan_lo(v2.living_water, 0.0, 1.0),
+                clamp_nan_lo(v2.living_sunbeams, 0.0, 1.0),
+                clamp_nan_lo(v2.living_breeze, 0.0, 1.0),
+            ],
+            c14: [
+                clamp_nan_lo(v2.living_particles, 0.0, 1.0),
+                clamp_nan_lo(v2.living_twinkle, 0.0, 1.0),
+                clamp_nan_lo(v2.living_horizon, 0.0, 1.0),
+                clamp_nan_lo(v2.living_particle_kind, 0.0, 4.0),
+            ],
+            c15: [
+                clamp_nan_lo(v2.living_light_sweep, 0.0, 1.0),
+                clamp_nan_lo(v2.living_depth_strength, 0.0, 1.0),
+                clamp_nan_def(v2.living_focus_plane, 0.5, 0.0, 1.0),
+                clamp_nan_lo(v2.depth_mode, 0.0, 1.0),
+            ],
         }
     }
 
@@ -793,12 +879,30 @@ fn emit_fx_params_wgsl_struct() -> String {
     s
 }
 
-const FX_WGSL_BODY: &str = r#"
+const FX_WGSL_BINDINGS_BASE: &str = r#"
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> fx: FxParams;
 @group(0) @binding(2) var source_tex: texture_2d<f32>;
 @group(0) @binding(3) var source_samp: sampler;
+"#;
 
+const FX_DEPTH_HEADER_TIER1: &str = r#"
+fn fx_sample_depth_map(uv: vec2<f32>, pseudo_z: f32, depth_mode: f32) -> f32 {
+    return clamp(pseudo_z + (uv.x - uv.x) + depth_mode * 0.0, 0.0, 1.0);
+}
+"#;
+
+const FX_DEPTH_HEADER_TIER2: &str = r#"
+@group(0) @binding(4) var depth_tex: texture_2d<f32>;
+
+fn fx_sample_depth_map(uv: vec2<f32>, pseudo_z: f32, depth_mode: f32) -> f32 {
+    let cuv = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    let d_ai = textureSampleLevel(depth_tex, source_samp, cuv, 0.0).r;
+    return clamp(mix(pseudo_z, d_ai, clamp(depth_mode, 0.0, 1.0)), 0.0, 1.0);
+}
+"#;
+
+const FX_WGSL_BODY: &str = r#"
 fn fx_luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -1134,6 +1238,301 @@ fn fx_thermal_ramp(v: f32) -> vec3<f32> {
     if (t < 0.50) { return mix(c1, c2, (t - 0.25) * 4.0); }
     if (t < 0.75) { return mix(c2, c3, (t - 0.50) * 4.0); }
     return mix(c3, c4, (t - 0.75) * 4.0);
+}
+
+// --- Living-Photo Engine Helpers (Tier 1 Pure WGSL + Tier 2 Depth Hook, ADR-0011) ---
+
+fn fx_vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = fx_hash21(i);
+    let b = fx_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = fx_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = fx_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fx_fbm3(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.54;
+    for (var i = 0; i < 3; i = i + 1) {
+        acc = acc + amp * fx_vnoise2(p);
+        p = vec2<f32>(p.x * 1.84 - p.y * 0.76, p.x * 0.76 + p.y * 1.84) + vec2<f32>(5.3, 2.7);
+        amp = amp * 0.48;
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
+fn fx_curl2(p: vec2<f32>) -> vec2<f32> {
+    let e = 0.04;
+    let dx = (fx_vnoise2(p + vec2<f32>(e, 0.0)) - fx_vnoise2(p - vec2<f32>(e, 0.0))) / (2.0 * e);
+    let dy = (fx_vnoise2(p + vec2<f32>(0.0, e)) - fx_vnoise2(p - vec2<f32>(0.0, e))) / (2.0 * e);
+    return vec2<f32>(dy, -dx);
+}
+
+// 1-pass 5-tap semantic mask analyzer returning vec4(R_rigid, M_sky, M_water, Z_pseudo_depth).
+fn fx_semantic_masks(uv: vec2<f32>, res: vec2<f32>, horizon_in: f32) -> vec4<f32> {
+    let step_uv = vec2<f32>(2.2, 2.2) / res;
+    let c = fx_sample(uv);
+    let l = fx_sample(uv - vec2<f32>(step_uv.x, 0.0));
+    let r = fx_sample(uv + vec2<f32>(step_uv.x, 0.0));
+    let u = fx_sample(uv - vec2<f32>(0.0, step_uv.y));
+    let d = fx_sample(uv + vec2<f32>(0.0, step_uv.y));
+
+    let lum = fx_luma(c);
+    let gx = fx_luma(r) - fx_luma(l);
+    let gy = fx_luma(d) - fx_luma(u);
+    let grad = sqrt(gx * gx + gy * gy);
+
+    // Rigid structure mask R: protects crisp architecture, peaks, faces & text from jelly warp.
+    let edge_rigid = smoothstep(0.052, 0.22, grad);
+    let vert_arch = smoothstep(0.045, 0.16, abs(gx)) * smoothstep(0.6, 1.5, abs(gx) / max(abs(gy), 0.015));
+    let warm_portrait = smoothstep(0.05, 0.20, c.r - c.b) * smoothstep(0.01, 0.12, c.r - c.g)
+        * smoothstep(0.18, 0.72, lum) * (1.0 - smoothstep(0.28, 0.56, length(uv - vec2<f32>(0.5, 0.44))));
+    let rigid = clamp(max(edge_rigid, max(vert_arch * 0.85, warm_portrait * 0.75)), 0.0, 1.0);
+
+    let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
+    let sky_y = 1.0 - smoothstep(horizon - 0.18, horizon + 0.10, uv.y);
+    let sky_cue = 0.35 + 0.65 * smoothstep(0.18, 0.72, lum + max(c.b - c.r, 0.0) * 0.42);
+    let m_sky = clamp(sky_y * (1.0 - rigid * 0.86) * sky_cue, 0.0, 1.0);
+
+    let water_y = smoothstep(horizon - 0.04, horizon + 0.16, uv.y);
+    let horiz_calm = 1.0 - smoothstep(0.06, 0.24, abs(gx));
+    let water_cue = 0.46 + 0.54 * smoothstep(0.06, 0.62, max(c.b, lum) - max(c.g - c.b, 0.0) * 0.22);
+    let m_water = clamp(water_y * (1.0 - rigid * 0.80) * (0.45 + 0.55 * horiz_calm) * water_cue, 0.0, 1.0);
+
+    // Smooth perspective pseudo-depth Z (0 = far sky/horizon, 1 = near foreground subject).
+    let ground_z = smoothstep(0.14, 0.95, uv.y) * 0.74;
+    let fg_struct = rigid * 0.28 * smoothstep(0.10, 0.78, uv.y);
+    let pseudo_z = clamp(ground_z + fg_struct - m_sky * 0.34, 0.0, 1.0);
+
+    return vec4<f32>(rigid, m_sky, m_water, pseudo_z);
+}
+
+// Perspective capillary water wave offset (xy) + specular crest shimmer (z).
+fn fx_living_water_eval(uv: vec2<f32>, wt: f32, speed: f32, amp: f32, horizon: f32, w_mask: f32) -> vec3<f32> {
+    let pd = clamp((uv.y - (horizon - 0.05)) / max(1.0 - horizon + 0.05, 0.12), 0.03, 1.0);
+    let persp_y = (1.0 / (pd + 0.16)) * 3.8;
+    let ph = wt * 1.45 * speed;
+    let w1 = sin(persp_y * 2.1 - ph + sin(uv.x * 11.0 + ph * 0.35) * 0.85);
+    let w2 = cos(persp_y * 4.6 - ph * 1.32 - uv.x * 18.0);
+    let w3 = sin(uv.x * 26.0 + persp_y * 3.2 + ph * 0.85);
+    let wave_x = (w1 * 0.55 + w2 * 0.30 + w3 * 0.15) * (0.0052 * amp * w_mask) * (0.45 + 0.55 * pd);
+    let wave_y = (w2 * 0.62 - w1 * 0.38) * (0.0022 * amp * w_mask) * (0.35 + 0.65 * pd);
+    let crest = smoothstep(0.58, 0.98, 0.5 + 0.32 * w1 + 0.24 * w2 + 0.14 * w3) * w_mask * amp;
+    return vec3<f32>(wave_x, wave_y, crest);
+}
+
+// Volumetric diagonal sunbeams + softly drifting lit dust motes tinted by scene sky light.
+fn fx_living_sunbeams_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, amp: f32) -> vec3<f32> {
+    let sky_l = fx_sample(vec2<f32>(0.22, 0.12));
+    let sky_c = fx_sample(vec2<f32>(0.50, 0.10));
+    let sky_r = fx_sample(vec2<f32>(0.78, 0.12));
+    let ll = fx_luma(sky_l);
+    let lc = fx_luma(sky_c);
+    let lr = fx_luma(sky_r);
+    let sun_bias = clamp((lr - ll) * 0.45, -0.32, 0.32);
+    let sun_pos = vec2<f32>(0.50 + sun_bias + 0.08 * sin(wt * 0.10 * speed), -0.10);
+    let sky_tint = mix(
+        mix(sky_l, sky_r, smoothstep(-0.25, 0.25, sun_bias)),
+        sky_c,
+        0.35 * smoothstep(0.2, 0.8, lc)
+    );
+    let max_ch = max(sky_tint.r, max(sky_tint.g, max(sky_tint.b, 0.15)));
+    let ray_col = mix(vec3<f32>(1.0, 0.94, 0.82), clamp(sky_tint / max_ch, vec3<f32>(0.0), vec3<f32>(1.0)), 0.58);
+
+    let to_sun = sun_pos - uv;
+    let ang = fx_safe_atan2(uv.y - sun_pos.y, uv.x - sun_pos.x);
+    let dist_s = length(to_sun);
+    let ray_shaft = fx_fbm3(vec2<f32>(ang * 7.5 + wt * 0.06 * speed, dist_s * 1.4 - wt * 0.04 * speed));
+    let shaft_mask = smoothstep(0.32, 0.86, ray_shaft) * exp(-dist_s * 1.15);
+
+    var scatter = 0.0;
+    for (var i = 1; i <= 6; i = i + 1) {
+        let frac = f32(i) / 7.0;
+        let tap = fx_sample(uv + to_sun * (frac * 0.52));
+        let tl = smoothstep(0.34, 0.90, fx_luma(tap));
+        scatter = scatter + tl * (1.0 - frac * 0.55);
+    }
+    let rays = (scatter / 4.2) * (0.45 + 0.85 * shaft_mask) * (1.0 - smoothstep(0.55, 1.0, uv.y) * 0.45);
+
+    // Subtle floating sunlit dust motes inside the beam cones
+    let aspect = res.x / res.y;
+    var dust = 0.0;
+    for (var l = 0; l < 2; l = l + 1) {
+        let fl = f32(l);
+        let grid_s = 12.0 + fl * 9.0;
+        let p = vec2<f32>(uv.x * aspect, uv.y) * grid_s + vec2<f32>(wt * (0.14 + fl * 0.08) * speed, -wt * (0.09 + fl * 0.05) * speed);
+        let cell = floor(p);
+        let f = p - cell - vec2<f32>(0.5, 0.5);
+        let h = fx_hash21(cell + vec2<f32>(17.3 + fl * 29.0, 41.7));
+        let h2 = fx_hash21(cell + vec2<f32>(71.1, 13.9 + fl * 19.0));
+        let vis = step(0.76, h);
+        let off = (vec2<f32>(h, h2) - vec2<f32>(0.5)) * 0.52;
+        let d = length(f - off);
+        let pulse = 0.45 + 0.55 * sin(wt * (1.6 + h2 * 1.8) * speed + h * 6.2831853);
+        dust = dust + exp(-d * (14.0 + fl * 5.0)) * vis * pulse * (0.35 + 0.65 * shaft_mask);
+    }
+
+    return ray_col * clamp((rays * 0.52 + dust * 0.24) * amp, 0.0, 0.72);
+}
+
+// 3 depth-layered O(1) procedural bokeh/weather particles (Auto / Snow / Fireflies / Rain / Embers).
+fn fx_living_particles_eval(
+    uv: vec2<f32>,
+    res: vec2<f32>,
+    wt: f32,
+    speed: f32,
+    amp: f32,
+    kind_in: f32,
+    pal_id: i32,
+) -> vec3<f32> {
+    let s0 = fx_sample(vec2<f32>(0.25, 0.35));
+    let s1 = fx_sample(vec2<f32>(0.50, 0.50));
+    let s2 = fx_sample(vec2<f32>(0.75, 0.65));
+    let mean_c = (s0 + s1 + s2) * 0.3333333;
+    let mean_lum = fx_luma(mean_c);
+    let warmth = mean_c.r - mean_c.b;
+    let greenness = mean_c.g - max(mean_c.r, mean_c.b);
+
+    // Resolve weather mode: 1=Snow, 2=Fireflies, 3=Rain, 4=Embers.
+    var pkind = i32(floor(kind_in + 0.5));
+    if (pkind <= 0 && pal_id >= 1 && pal_id <= 4) {
+        pkind = pal_id;
+    }
+    if (pkind <= 0) {
+        if (warmth > 0.055 && mean_lum < 0.50) {
+            pkind = 4; // Embers on warm/dark scenes
+        } else if (mean_lum >= 0.48) {
+            pkind = 1; // Snow on cool/bright scenes
+        } else if (greenness > 0.04) {
+            pkind = 2; // Fireflies on lush dark forest scenes
+        } else {
+            pkind = 3; // Rain on cool/dark scenes
+        }
+    }
+
+    let aspect = res.x / res.y;
+    var acc = vec3<f32>(0.0);
+
+    for (var layer = 0; layer < 3; layer = layer + 1) {
+        let fl = f32(layer);
+        let depth_w = 0.42 + fl * 0.30; // far -> mid -> near bokeh
+        let scale_g = select(select(19.0, 12.5, layer == 1), 7.5, layer == 2);
+        let drift_v = (0.55 + fl * 0.42) * speed;
+
+        var p = vec2<f32>(uv.x * aspect, uv.y) * scale_g;
+        if (pkind == 1) {
+            // Snow: drifting diagonally downward with sinusoidal wind sway
+            p = p + vec2<f32>(-wt * 0.35 * drift_v + sin(uv.y * 4.5 + wt * 0.7 * drift_v + fl) * 0.45, -wt * 0.78 * drift_v);
+        } else if (pkind == 2) {
+            // Fireflies: lazy organic floating drift
+            p = p + vec2<f32>(sin(wt * 0.35 * drift_v + fl * 2.1) * 0.85, cos(wt * 0.28 * drift_v + fl * 1.3) * 0.85);
+        } else if (pkind == 3) {
+            // Rain: crisp fast slanted fall
+            p = vec2<f32>(p.x * 1.75 + p.y * 0.28, p.y * 0.42 - wt * 4.2 * drift_v);
+        } else {
+            // Embers: rising warm sparks with buoyant horizontal curl
+            p = p + vec2<f32>(sin(uv.y * 5.2 + wt * 0.9 * drift_v + fl * 1.7) * 0.55, wt * 1.15 * drift_v);
+        }
+
+        let cell = floor(p);
+        let f = p - cell - vec2<f32>(0.5, 0.5);
+        let h1 = fx_hash21(cell + vec2<f32>(13.7 + fl * 31.3, 47.1));
+        let h2 = fx_hash21(cell + vec2<f32>(89.3, 21.7 + fl * 17.9));
+        let h3 = fx_hash21(cell + vec2<f32>(37.9 + fl * 11.1, 63.3));
+        let active_thr = select(0.76, 0.68, pkind == 3);
+        let vis = step(active_thr, h1);
+        let off = (vec2<f32>(h2, h3) - vec2<f32>(0.5)) * 0.54;
+        let q = f - off;
+
+        if (pkind == 3) {
+            // Rain streak SDF (elongated vertical sliver)
+            let d_streak = fx_seg_dist(q, vec2<f32>(0.0, -0.32), vec2<f32>(0.0, 0.32));
+            let streak = (1.0 - smoothstep(0.015, 0.055, d_streak)) * vis;
+            let rain_c = mix(vec3<f32>(0.76, 0.88, 1.0), clamp(mean_c * 1.45 + vec3<f32>(0.25), vec3<f32>(0.0), vec3<f32>(1.0)), 0.45);
+            acc = acc + rain_c * (streak * depth_w * 0.44);
+        } else {
+            let d = length(q);
+            let rad = (0.045 + 0.055 * h3) * (0.75 + 0.45 * fl);
+            let soft = rad * select(0.95, 1.55, layer == 2);
+            let bokeh = (1.0 - smoothstep(rad * 0.25, rad + soft, d)) * vis;
+            let core = exp(-d * (16.0 - fl * 3.5)) * vis;
+            let pulse = 0.50 + 0.50 * sin(wt * (1.8 + h2 * 2.6) * speed + h1 * 6.2831853);
+            var pcol = vec3<f32>(0.95, 0.97, 1.0);
+            if (pkind == 2) {
+                pcol = mix(vec3<f32>(0.78, 0.98, 0.42), vec3<f32>(1.0, 0.88, 0.48), h2);
+            } else if (pkind == 4) {
+                pcol = mix(vec3<f32>(1.0, 0.42, 0.10), vec3<f32>(1.0, 0.86, 0.36), h3);
+            } else {
+                pcol = mix(vec3<f32>(0.94, 0.97, 1.0), clamp(mean_c * 0.4 + vec3<f32>(0.72), vec3<f32>(0.0), vec3<f32>(1.0)), 0.35);
+            }
+            let glow = select(bokeh * 0.62 + core * 0.55, (bokeh * 0.72 + core * 0.85) * pulse, pkind == 2 || pkind == 4);
+            acc = acc + pcol * (glow * depth_w * 0.52);
+        }
+    }
+
+    return clamp(acc * amp, vec3<f32>(0.0), vec3<f32>(0.95));
+}
+
+// Thresholded high-contrast point-light scintillation + 4-point diffraction star cross in pixel's own color.
+fn fx_living_twinkle_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, amp: f32) -> vec3<f32> {
+    let px = vec2<f32>(1.0, 1.0) / res;
+    let c = fx_sample(uv);
+    let clum = fx_luma(c);
+    var star_acc = vec3<f32>(0.0);
+
+    // Gather crisp 4-point diffraction arms from nearby bright high-contrast light peaks
+    for (var s = 1; s <= 5; s = s + 1) {
+        let fs = f32(s);
+        let arm_w = exp(-fs * 0.52);
+        let off_x = vec2<f32>(fs * 2.2 * px.x, 0.0);
+        let off_y = vec2<f32>(0.0, fs * 2.2 * px.y);
+
+        let sxp = fx_sample(uv + off_x);
+        let sxn = fx_sample(uv - off_x);
+        let syp = fx_sample(uv + off_y);
+        let syn = fx_sample(uv - off_y);
+
+        let cell_p = floor((uv + off_x) * res * 0.16);
+        let cell_n = floor((uv - off_x) * res * 0.16);
+        let cell_u = floor((uv + off_y) * res * 0.16);
+        let cell_d = floor((uv - off_y) * res * 0.16);
+
+        let sp = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_p) * 3.4) * speed + fx_hash21(cell_p + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let sn = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_n) * 3.4) * speed + fx_hash21(cell_n + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let su = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_u) * 3.4) * speed + fx_hash21(cell_u + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let sd = 0.5 + 0.5 * sin(wt * (2.6 + fx_hash21(cell_d) * 3.4) * speed + fx_hash21(cell_d + vec2<f32>(9.1, 3.7)) * 6.2831853);
+        let tp = 0.35 + 0.65 * (sp * sp);
+        let tn = 0.35 + 0.65 * (sn * sn);
+        let tu = 0.35 + 0.65 * (su * su);
+        let td = 0.35 + 0.65 * (sd * sd);
+
+        let hp = smoothstep(0.68, 0.96, fx_luma(sxp)) * smoothstep(0.05, 0.24, fx_luma(sxp) - clum + 0.08);
+        let hn = smoothstep(0.68, 0.96, fx_luma(sxn)) * smoothstep(0.05, 0.24, fx_luma(sxn) - clum + 0.08);
+        let hu = smoothstep(0.68, 0.96, fx_luma(syp)) * smoothstep(0.05, 0.24, fx_luma(syp) - clum + 0.08);
+        let hd = smoothstep(0.68, 0.96, fx_luma(syn)) * smoothstep(0.05, 0.24, fx_luma(syn) - clum + 0.08);
+
+        star_acc = star_acc + (sxp * (hp * tp) + sxn * (hn * tn) + syp * (hu * tu) + syn * (hd * td)) * (arm_w * 0.26);
+    }
+
+    // Center point-light pulse on high-contrast specular/star/streetlight cores
+    let avg_nb = (
+        fx_luma(fx_sample(uv + vec2<f32>(px.x * 3.0, 0.0)))
+        + fx_luma(fx_sample(uv - vec2<f32>(px.x * 3.0, 0.0)))
+        + fx_luma(fx_sample(uv + vec2<f32>(0.0, px.y * 3.0)))
+        + fx_luma(fx_sample(uv - vec2<f32>(0.0, px.y * 3.0)))
+    ) * 0.25;
+    let peak_contrast = smoothstep(0.05, 0.22, clum - avg_nb);
+    let peak_bright = smoothstep(0.58, 0.92, clum);
+    let cid = floor(uv * res * 0.16);
+    let ph_c = fx_hash21(cid + vec2<f32>(3.3, 19.7));
+    let scin = 0.5 + 0.5 * sin(wt * (2.8 + ph_c * 3.6) * speed + ph_c * 6.2831853);
+    let core_boost = c * (peak_bright * (0.35 + 0.65 * peak_contrast) * (scin * scin) * 0.85);
+
+    return clamp((star_acc + core_boost) * amp, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
@@ -1500,9 +1899,105 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         let scan = 1.0 - 0.18 * vhs * (0.5 + 0.5 * sin(cuv.y * res.y * 1.5707963));
         let static_band = band * vhs * 0.22 * fx_hash(floor(cuv * res), wt * speed);
         col = clamp(vec3<f32>(r, g, b) * scan + vec3<f32>(static_band), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 25) {
+        // Living Scene (Tier 1 5-tap semantic mask + Tier 2 depth_tex hook):
+        // 2.5D breathing/parallax (1.012x overscan), laminar cloud/mist curl drift,
+        // perspective water ripple, subtle light sweep, and rigid structure protection.
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.x, 0.0, 1.0), has_v2 && fx.c13.x > 0.01);
+        let horizon_in = select(0.0, fx.c14.z, has_v2);
+        let sweep_amp = select(0.35, clamp(fx.c15.x, 0.0, 1.0), has_v2 && fx.c15.x > 0.01);
+        let depth_str = select(0.65, clamp(fx.c15.y, 0.0, 1.0), has_v2 && fx.c15.y > 0.01);
+        let focus_plane = select(0.50, clamp(fx.c15.z, 0.0, 1.0), has_v2 && fx.c15.z > 0.01);
+        let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
+
+        let sem = fx_semantic_masks(cuv, res, horizon_in);
+        let rigid = sem.x;
+        let m_sky = sem.y;
+        let m_water = sem.z;
+        let z_depth = fx_sample_depth_map(cuv, sem.w, depth_mode);
+        let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
+
+        // 1.012x overscan + subtle 2.5D breathing & cursor parallax
+        let overscan = 1.012 + 0.0045 * amp * sin(wt * 0.55 * speed);
+        let has_mouse = dot(frame.mouse, frame.mouse) > 0.0001;
+        let mouse_off = select(vec2<f32>(0.0, 0.0), (frame.mouse - vec2<f32>(0.5, 0.5)) * 1.25, has_mouse);
+        let auto_sway = vec2<f32>(sin(wt * 0.36 * speed), cos(wt * 0.27 * speed) * 0.65) * 0.28;
+        let parallax = (mouse_off + auto_sway) * ((z_depth - focus_plane) * 0.0105 * depth_str * amp);
+
+        // Laminar cloud/mist curl drift in upper atmospheric zones (rigid structures protected)
+        let curl_v = fx_curl2(cuv * vec2<f32>(3.2, 2.2) + vec2<f32>(wt * 0.045 * speed, 0.0));
+        let sky_warp = curl_v * (0.0045 * amp * m_sky * (1.0 - rigid * 0.88));
+
+        // Perspective capillary water ripple in lower reflective zones
+        let w_eval = fx_living_water_eval(cuv, wt, speed, amp * 0.72, horizon, m_water);
+        let fluid_warp = clamp(sky_warp + w_eval.xy, vec2<f32>(-0.008), vec2<f32>(0.008));
+
+        let luv = clamp((cuv - vec2<f32>(0.5)) / overscan + vec2<f32>(0.5) + parallax + fluid_warp, vec2<f32>(0.0), vec2<f32>(1.0));
+        var lcol = fx_sample_rgb(luv, chroma);
+
+        // Airy drifting mist veil in sky + subtle water crest glint + slow diagonal light sweep
+        let mist_wisp = fx_fbm3(cuv * vec2<f32>(3.6, 2.4) + vec2<f32>(wt * 0.06 * speed, -wt * 0.015 * speed));
+        lcol = lcol + vec3<f32>(0.045 * amp * m_sky * smoothstep(0.45, 0.88, mist_wisp));
+        lcol = lcol + lcol * (w_eval.z * 0.22);
+
+        let sweep_pos = fract(wt * 0.045 * speed) * 1.9 - 0.45;
+        let sweep = exp(-abs((cuv.x * 0.72 + cuv.y * 0.45) - sweep_pos) * 5.2);
+        let sweep_lift = sweep * sweep_amp * amp * (0.05 + 0.08 * fx_luma(lcol));
+        col = clamp(lcol + lcol * sweep_lift + vec3<f32>(sweep_lift * 0.25), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 26) {
+        // Water Flow: perspective capillary water ripple + specular crest shimmer
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.y, 0.0, 1.0), has_v2 && fx.c13.y > 0.01);
+        let horizon_in = select(0.0, fx.c14.z, has_v2);
+        let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
+        let sem = fx_semantic_masks(cuv, res, horizon_in);
+        let w_mask = clamp(sem.z * 1.20, 0.0, 1.0) * (1.0 - sem.x * 0.84);
+        let w_eval = fx_living_water_eval(cuv, wt, speed, amp, horizon, w_mask);
+        let wuv = clamp(cuv + w_eval.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+        let wcol = fx_sample_rgb(wuv, chroma);
+        let crest_col = mix(wcol * 1.25, vec3<f32>(0.96, 0.98, 1.0), 0.38);
+        col = clamp(wcol + crest_col * (w_eval.z * (0.14 + 0.26 * fx_luma(wcol))), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 27) {
+        // Sunbeams: volumetric diagonal god-rays from bright upper sky + drifting dust motes
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.z, 0.0, 1.0), has_v2 && fx.c13.z > 0.01);
+        let rays = fx_living_sunbeams_eval(cuv, res, wt, speed, amp);
+        col = vec3<f32>(1.0) - (vec3<f32>(1.0) - col) * (vec3<f32>(1.0) - rays);
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 28) {
+        // Breeze: coherent multi-octave organic wind sway protecting rigid architecture (<= 0.006 UV amp)
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.w, 0.0, 1.0), has_v2 && fx.c13.w > 0.01);
+        let horizon_in = select(0.0, fx.c14.z, has_v2);
+        let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
+        let sem = fx_semantic_masks(cuv, res, horizon_in);
+        let z_depth = fx_sample_depth_map(cuv, sem.w, depth_mode);
+        let c0 = fx_sample(cuv);
+        let foliage_cue = smoothstep(-0.04, 0.14, c0.g - max(c0.r * 0.85, c0.b * 0.95));
+        let canopy_mask = clamp((0.38 + 0.62 * max(foliage_cue, sem.y)) * (1.0 - sem.x * 0.90), 0.0, 1.0);
+        let depth_mod = select(1.0, 1.0 - smoothstep(0.68, 0.96, z_depth) * 0.55, depth_mode >= 0.5);
+
+        let gust_ph = cuv.x * 2.8 - wt * 0.72 * speed + fx_vnoise2(cuv * 2.6 + vec2<f32>(-wt * 0.25 * speed, 0.0)) * 2.2;
+        let gust_env = 0.55 + 0.45 * sin(gust_ph);
+        let sway_x = (sin(gust_ph * 1.45 + cuv.y * 3.8) * 0.68 + sin(cuv.y * 11.5 - wt * 2.1 * speed + cuv.x * 6.0) * 0.32) * gust_env;
+        let sway_y = cos(gust_ph * 1.15 - cuv.x * 4.2) * 0.35 * gust_env;
+        let off = clamp(vec2<f32>(sway_x, sway_y) * (0.0055 * amp * canopy_mask * depth_mod), vec2<f32>(-0.006), vec2<f32>(0.006));
+        let buv = clamp(cuv + off, vec2<f32>(0.0), vec2<f32>(1.0));
+        let bcol = fx_sample_rgb(buv, chroma);
+        let dapple = 1.0 + (gust_env - 0.5) * (0.045 * amp * canopy_mask);
+        col = clamp(bcol * dapple, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 29) {
+        // Particles: 3 depth-layered procedural bokeh/weather particles (auto-adapting to scene palette)
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c14.x, 0.0, 1.0), has_v2 && fx.c14.x > 0.01);
+        let kind_in = select(0.0, fx.c14.w, has_v2);
+        let parts = fx_living_particles_eval(cuv, res, wt, speed, amp, kind_in, pal_id);
+        col = vec3<f32>(1.0) - (vec3<f32>(1.0) - col) * (vec3<f32>(1.0) - parts);
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 30) {
+        // Twinkle: thresholded high-contrast point-light scintillation + 4-point star cross
+        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c14.y, 0.0, 1.0), has_v2 && fx.c14.y > 0.01);
+        let tw = fx_living_twinkle_eval(cuv, res, wt, speed, amp);
+        col = clamp(col + tw, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    if (mode != 3 && mode != 4 && mode != 7 && mode != 8 && mode != 9 && pal_id != 0) {
+    if (mode != 3 && mode != 4 && mode != 7 && mode != 8 && mode != 9 && mode != 29 && pal_id != 0) {
         col = fx_palette_map(col, pal_id, tint);
     }
 
@@ -1569,19 +2064,37 @@ fn fx_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Return the single canonical WGSL post-pass source covering all 28 Studio FX.
-pub fn generate_fx_wgsl() -> String {
-    let mut out = String::with_capacity(FX_WGSL_BODY.len() + 640);
-    out.push_str("// MIT — Rastra v2.0 Canonical GPU FX Post-Pass (ADR-0010 D4)\n");
+fn assemble_fx_wgsl(with_depth: bool) -> String {
+    let depth_hdr = if with_depth {
+        FX_DEPTH_HEADER_TIER2
+    } else {
+        FX_DEPTH_HEADER_TIER1
+    };
+    let mut out = String::with_capacity(
+        FX_WGSL_BINDINGS_BASE.len() + depth_hdr.len() + FX_WGSL_BODY.len() + 640,
+    );
+    out.push_str("// MIT — Rastra v2.1 Canonical GPU FX Post-Pass (ADR-0010 D4, ADR-0011)\n");
     out.push_str(
         "struct Frame {\n    resolution: vec2<f32>,\n    time: f32,\n    dt: f32,\n    mouse: vec2<f32>,\n    speed: f32,\n    pad: f32,\n};\n\n",
     );
     out.push_str(&emit_fx_params_wgsl_struct());
+    out.push_str(FX_WGSL_BINDINGS_BASE);
+    out.push_str(depth_hdr);
     out.push_str(FX_WGSL_BODY);
     out
 }
 
-/// Compile the canonical WGSL FX post-pass via `naga` to Metal Shading Language 2.4 (`fx_vs`/`fx_fs`).
+/// Return the single canonical Tier-1 WGSL post-pass source covering all active Studio FX (`mode 0..=30`, 1-texture ABI).
+pub fn generate_fx_wgsl() -> String {
+    assemble_fx_wgsl(false)
+}
+
+/// Return the Tier-2 Depth-Enabled WGSL post-pass source binding optional AI R8 depth map at `@binding(4)` (`texture(1)` MSL / `t1` HLSL).
+pub fn generate_fx_wgsl_with_depth() -> String {
+    assemble_fx_wgsl(true)
+}
+
+/// Compile the canonical Tier-1 WGSL FX post-pass via `naga` to Metal Shading Language 2.4 (`fx_vs`/`fx_fs`).
 pub fn compile_fx_msl() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl();
     let resources = [
@@ -1600,7 +2113,27 @@ pub fn compile_fx_msl() -> Result<String, ShaderError> {
     compile_wgsl_to_msl_with_map(&wgsl, &["fx_vs", "fx_fs"], &resources)
 }
 
-/// Compile the canonical WGSL FX post-pass via `naga` to D3D11 HLSL SM 5.0 (`fx_vs`/`fx_fs`).
+/// Compile the Tier-2 Depth-Enabled WGSL FX post-pass via `naga` to Metal Shading Language 2.4 (`texture(1)` = `depth_tex`).
+pub fn compile_fx_msl_with_depth() -> Result<String, ShaderError> {
+    let wgsl = generate_fx_wgsl_with_depth();
+    let resources = [
+        (0, 0, msl::BindTarget { buffer: Some(0), ..msl::BindTarget::default() }),
+        (0, 1, msl::BindTarget { buffer: Some(1), ..msl::BindTarget::default() }),
+        (0, 2, msl::BindTarget { texture: Some(0), ..msl::BindTarget::default() }),
+        (
+            0,
+            3,
+            msl::BindTarget {
+                sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                ..msl::BindTarget::default()
+            },
+        ),
+        (0, 4, msl::BindTarget { texture: Some(1), ..msl::BindTarget::default() }),
+    ];
+    compile_wgsl_to_msl_with_map(&wgsl, &["fx_vs", "fx_fs"], &resources)
+}
+
+/// Compile the canonical Tier-1 WGSL FX post-pass via `naga` to D3D11 HLSL SM 5.0 (`fx_vs`/`fx_fs`).
 pub fn compile_fx_hlsl() -> Result<String, ShaderError> {
     let wgsl = generate_fx_wgsl();
     let bindings = [
@@ -1612,8 +2145,23 @@ pub fn compile_fx_hlsl() -> Result<String, ShaderError> {
     compile_wgsl_to_hlsl_with_map(&wgsl, &bindings, false)
 }
 
+/// Compile the Tier-2 Depth-Enabled WGSL FX post-pass via `naga` to D3D11 HLSL SM 5.0 (`register(t1)` = `depth_tex`).
+pub fn compile_fx_hlsl_with_depth() -> Result<String, ShaderError> {
+    let wgsl = generate_fx_wgsl_with_depth();
+    let bindings = [
+        (0, 0, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
+        (0, 1, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
+        (0, 2, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
+        (0, 3, hlsl::BindTarget { space: 0, register: 0, binding_array_size: None }),
+        (0, 4, hlsl::BindTarget { space: 0, register: 1, binding_array_size: None }),
+    ];
+    compile_wgsl_to_hlsl_with_map(&wgsl, &bindings, false)
+}
+
 static CACHED_FX_MSL: OnceLock<String> = OnceLock::new();
 static CACHED_FX_HLSL: OnceLock<String> = OnceLock::new();
+static CACHED_FX_MSL_DEPTH: OnceLock<String> = OnceLock::new();
+static CACHED_FX_HLSL_DEPTH: OnceLock<String> = OnceLock::new();
 
 /// Generate (cached) Metal Shading Language 2.4 post-pass source (`fx_vs`, `fx_fs`) via `naga`.
 pub fn generate_fx_msl() -> String {
@@ -1629,12 +2177,39 @@ pub fn generate_fx_hlsl() -> String {
         .clone()
 }
 
+/// Generate (cached) Tier-2 Depth-Enabled Metal Shading Language 2.4 post-pass (`texture(1)` = `depth_tex`).
+pub fn generate_fx_msl_with_depth() -> String {
+    CACHED_FX_MSL_DEPTH
+        .get_or_init(|| {
+            compile_fx_msl_with_depth().expect("depth-enabled FX WGSL must compile to MSL")
+        })
+        .clone()
+}
+
+/// Generate (cached) Tier-2 Depth-Enabled D3D11 HLSL SM 5.0 post-pass (`register(t1)` = `depth_tex`).
+pub fn generate_fx_hlsl_with_depth() -> String {
+    CACHED_FX_HLSL_DEPTH
+        .get_or_init(|| {
+            compile_fx_hlsl_with_depth().expect("depth-enabled FX WGSL must compile to HLSL")
+        })
+        .clone()
+}
+
 /// Generate the FX post-pass shader for the target OS (`true` = Windows HLSL, `false` = macOS MSL).
 pub fn generate_fx_shader_for_os(is_windows: bool) -> String {
     if is_windows {
         generate_fx_hlsl()
     } else {
         generate_fx_msl()
+    }
+}
+
+/// Generate the Tier-2 Depth-Enabled FX post-pass shader for the target OS (`true` = HLSL, `false` = MSL).
+pub fn generate_fx_shader_for_os_with_depth(is_windows: bool) -> String {
+    if is_windows {
+        generate_fx_hlsl_with_depth()
+    } else {
+        generate_fx_msl_with_depth()
     }
 }
 
@@ -1717,7 +2292,8 @@ mod tests {
 
     #[test]
     fn fx_modes_and_palettes_roundtrip_all_variants() {
-        assert_eq!(FxMode::ALL.len(), 24);
+        assert_eq!(FxMode::ALL.len(), 30);
+        assert_eq!(FxMode::ALL.iter().filter(|m| **m != FxMode::None).count(), 29);
         assert_eq!(FxPalette::ALL.len(), 7);
         for m in FxMode::ALL {
             assert_eq!(FxMode::from_code(m.code()), m);
@@ -1743,11 +2319,24 @@ mod tests {
         assert!(!is_animated(&FxConfig { mode: FxMode::Ascii, ..FxConfig::default() }));
         assert!(!is_animated(&FxConfig { mode: FxMode::GaussianBlur, ..FxConfig::default() }));
         assert!(!is_animated(&FxConfig { mode: FxMode::Bloom, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { mode: FxMode::MatrixRain, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { mode: FxMode::LiquidRefraction, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { mode: FxMode::Kaleidoscope, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { mode: FxMode::Vhs, ..FxConfig::default() }));
-        assert!(is_animated(&FxConfig { mode: FxMode::Glitch, ..FxConfig::default() }));
+        for m in [
+            FxMode::MatrixRain,
+            FxMode::LiquidRefraction,
+            FxMode::Kaleidoscope,
+            FxMode::Vhs,
+            FxMode::Glitch,
+            FxMode::LivingScene,
+            FxMode::WaterFlow,
+            FxMode::Sunbeams,
+            FxMode::Breeze,
+            FxMode::Particles,
+            FxMode::Twinkle,
+        ] {
+            let cfg = FxConfig { mode: m, ..FxConfig::default() };
+            assert!(is_animated(&cfg), "expected is_animated true for {m:?}");
+            assert!(is_animated_v2(&FxConfigV2::from(&cfg)), "expected is_animated_v2 true for {m:?}");
+            assert!(fx_v2_is_active(&FxConfigV2::from(&cfg)), "expected fx_v2_is_active true for {m:?}");
+        }
         assert!(is_animated(&FxConfig { grain: 0.2, ..FxConfig::default() }));
         assert!(is_animated(&FxConfig { glitch: 0.2, ..FxConfig::default() }));
     }
