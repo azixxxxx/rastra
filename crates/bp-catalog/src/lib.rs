@@ -193,6 +193,8 @@ pub struct ExtraSourceDiscovery {
     config: ExtraSourceConfig,
     polyhaven: connectors::polyhaven::PolyHavenClient,
     space_feeds: connectors::space_feeds::SpaceFeedsClient,
+    alphacoders_limiter:
+        Option<std::sync::Arc<std::sync::Mutex<connectors::alphacoders::AlphaCodersRateLimiter>>>,
 }
 
 impl ExtraSourceDiscovery {
@@ -202,7 +204,17 @@ impl ExtraSourceDiscovery {
             config,
             polyhaven: connectors::polyhaven::PolyHavenClient::new(),
             space_feeds: connectors::space_feeds::SpaceFeedsClient::new(),
+            alphacoders_limiter: None,
         }
+    }
+
+    /// Bind an isolated Alpha Coders rate limiter (useful for per-pool quotas or deterministic tests).
+    pub fn with_alphacoders_limiter(
+        mut self,
+        limiter: std::sync::Arc<std::sync::Mutex<connectors::alphacoders::AlphaCodersRateLimiter>>,
+    ) -> Self {
+        self.alphacoders_limiter = Some(limiter);
+        self
     }
 
     /// Update or clear the user's personal Alpha Coders API key.
@@ -226,6 +238,41 @@ impl ExtraSourceDiscovery {
         self.space_feeds.clear_cache();
     }
 
+    fn alphacoders_client(
+        &self,
+    ) -> Result<connectors::alphacoders::AlphaCodersClient, CatalogError> {
+        let key = self.config.alphacoders_api_key.as_deref().ok_or_else(|| {
+            CatalogError::License("Alpha Coders requires a personal BYOK API key".into())
+        })?;
+        match &self.alphacoders_limiter {
+            Some(limiter) => {
+                connectors::alphacoders::AlphaCodersClient::with_limiter(key, limiter.clone())
+            }
+            None => connectors::alphacoders::AlphaCodersClient::new(key),
+        }
+    }
+
+    /// Fetch one normalized Alpha Coders [`SourcePage`] through an explicit header-aware
+    /// [`connectors::alphacoders::AlphaCodersTransport`].
+    pub fn fetch_alphacoders_with_transport(
+        &self,
+        transport: &mut dyn connectors::alphacoders::AlphaCodersTransport,
+        query: &ExtraSourceQuery,
+    ) -> Result<SourcePage, CatalogError> {
+        let page = query.page.max(1);
+        let trimmed = query.query.trim();
+        let client = self.alphacoders_client()?;
+        if trimmed.is_empty() {
+            client.contents_with_transport(
+                transport,
+                connectors::alphacoders::AlphaCodersSort::HighestRated,
+                page,
+            )
+        } else {
+            client.search_with_transport(transport, trimmed, page)
+        }
+    }
+
     /// Fetch one normalized [`SourcePage`] from any of the four v2.1 extra sources.
     pub fn fetch_page(
         &mut self,
@@ -237,12 +284,7 @@ impl ExtraSourceDiscovery {
         let trimmed = query.query.trim();
         match source {
             ExtraSourceKind::AlphaCoders => {
-                let key = self.config.alphacoders_api_key.as_deref().ok_or_else(|| {
-                    CatalogError::License(
-                        "Alpha Coders requires a personal BYOK API key".into(),
-                    )
-                })?;
-                let client = connectors::alphacoders::AlphaCodersClient::new(key)?;
+                let client = self.alphacoders_client()?;
                 if trimmed.is_empty() {
                     client.contents(
                         fetcher,

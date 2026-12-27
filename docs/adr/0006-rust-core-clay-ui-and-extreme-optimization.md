@@ -1,4 +1,6 @@
-# ADR-0006: Rust Core + `naga` + `clay.h` UI + Extreme Native Optimization (`v1.0.0` GA)
+# ADR-0006b: Rust Core + `naga` + `clay.h` UI + Extreme Native Optimization (`v1.0.0` GA)
+
+> **Numbering Note**: Active Rust architecture record designated **ADR-0006b** (referenced as `ADR-0006` in `AGENTS.md`, `ADR-0008`, `ADR-0010`, and `ADR-0011`) to disambiguate it from the historical Blood `v0.1.5` FX record **ADR-0006a** ([`0006-gpu-effects-post-pass-and-additive-fx-helper.md`](0006-gpu-effects-post-pass-and-additive-fx-helper.md)). Filename preserved for existing links (see [`docs/adr/README.md`](README.md)).
 
 > **License Note**: Superseded on license by MIT commit `8c01708` (active license is MIT in `LICENSE`).
 

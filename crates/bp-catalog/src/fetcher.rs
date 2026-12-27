@@ -111,12 +111,30 @@ impl std::fmt::Debug for FetchResponse {
 pub trait HttpFetcher {
     /// Perform a bounded GET request.
     fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError>;
+
+    /// Perform a bounded GET request and return response headers alongside the body
+    /// (for example `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`).
+    ///
+    /// Default implementation delegates to [`HttpFetcher::fetch`] with an empty header list.
+    fn fetch_with_headers(
+        &mut self,
+        req: &FetchRequest,
+    ) -> Result<(FetchResponse, Vec<(String, String)>), CatalogError> {
+        self.fetch(req).map(|resp| (resp, Vec::new()))
+    }
+}
+
+#[derive(Debug)]
+struct MockResponse {
+    status: u16,
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
 }
 
 /// Deterministic in-memory fetcher for tests and offline fixtures.
 #[derive(Debug, Default)]
 pub struct MemoryFetcher {
-    responses: BTreeMap<String, (u16, Vec<u8>)>,
+    responses: BTreeMap<String, MockResponse>,
     /// Recorded requests.
     pub requests: Vec<FetchRequest>,
 }
@@ -124,21 +142,54 @@ pub struct MemoryFetcher {
 impl MemoryFetcher {
     /// Insert a canned response for `url`.
     pub fn insert(&mut self, url: &str, status: u16, body: Vec<u8>) {
-        self.responses.insert(url.to_string(), (status, body));
+        self.responses.insert(
+            url.to_string(),
+            MockResponse { status, body, headers: Vec::new() },
+        );
+    }
+
+    /// Insert a canned response with HTTP response headers for `url`.
+    pub fn insert_with_headers(
+        &mut self,
+        url: &str,
+        status: u16,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) {
+        self.responses.insert(url.to_string(), MockResponse { status, body, headers });
     }
 }
 
 impl HttpFetcher for MemoryFetcher {
     fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError> {
+        self.fetch_with_headers(req).map(|(resp, _)| resp)
+    }
+
+    fn fetch_with_headers(
+        &mut self,
+        req: &FetchRequest,
+    ) -> Result<(FetchResponse, Vec<(String, String)>), CatalogError> {
         self.requests.push(req.clone());
-        let (status, body) = self
-            .responses
-            .get(&req.url)
-            .ok_or_else(|| CatalogError::Fetch(format!("no mock response for {}", crate::url::redact_url_for_log(&req.url))))?;
-        if body.len() as u64 > req.max_bytes {
-            return Err(CatalogError::SizeCap { cap: req.max_bytes, got: body.len() as u64 });
+        let resp = self.responses.get(&req.url).ok_or_else(|| {
+            CatalogError::Fetch(format!(
+                "no mock response for {}",
+                crate::url::redact_url_for_log(&req.url)
+            ))
+        })?;
+        if resp.body.len() as u64 > req.max_bytes {
+            return Err(CatalogError::SizeCap {
+                cap: req.max_bytes,
+                got: resp.body.len() as u64,
+            });
         }
-        Ok(FetchResponse { status: *status, body: body.clone(), final_url: req.url.clone() })
+        Ok((
+            FetchResponse {
+                status: resp.status,
+                body: resp.body.clone(),
+                final_url: req.url.clone(),
+            },
+            resp.headers.clone(),
+        ))
     }
 }
 

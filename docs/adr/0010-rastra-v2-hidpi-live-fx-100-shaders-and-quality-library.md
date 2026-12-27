@@ -3,7 +3,7 @@
 - **Status**: Accepted (Architecture Council: Claude Opus 5.5 + Gemini Carbon + Mistral 5 Flash + Gemini Neon; backed by 20-Domain Full-Codebase Mega-Audit `A01`–`A20`)
 - **Date**: 2026-12-26
 - **License**: MIT (`LICENSE`)
-- **Supersedes / Extends**: `ADR-0006`, `ADR-0008`, `ADR-0009`
+- **Supersedes / Extends**: [ADR-0006b](0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0008](0008-host-abi-v3-native-helpers.md), [ADR-0009](0009-catalog-v2-precision-search-and-virtualized-library.md) (shader count amended from 100 to 95 by [ADR-0011](0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md))
 
 ## 1. Context & Verified Production Defects
 

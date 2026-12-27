@@ -1,5 +1,5 @@
 {
-    "version": "1.0.0",
+    "version": "2.2.1",
     "description": "Live wallpaper engine and real-time GPU Effects Studio for Windows 11 x64, built in Rust with clay.h.",
     "homepage": "https://github.com/azixxxxx/rastra",
     "license": {
@@ -8,19 +8,20 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/azixxxxx/rastra/releases/download/v1.0.0/rastra-1.0.0-windows-x64.zip",
+            "url": "https://github.com/azixxxxx/rastra/releases/download/v2.2.1/rastra-2.2.1-windows-x64.zip",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000",
             "bin": "rastra.exe"
         }
     },
     "notes": [
         "Release binaries are unsigned; verify SHA256SUMS.txt before bypassing SmartScreen.",
+        "Placeholder hash is replaced at release time via scripts/update-manifests.py.",
         "Licensed under MIT."
     ],
     "checkver": {
         "url": "https://api.github.com/repos/azixxxxx/rastra/releases",
         "jsonpath": "$[0].tag_name",
-        "regex": "v([\\d.]+(?:-[\\w.]+)?)"
+        "regex": "v([0-9]+\\.[0-9]+\\.[0-9]+(?:[.-][0-9A-Za-z.+-]+)?)"
     },
     "autoupdate": {
         "architecture": {
