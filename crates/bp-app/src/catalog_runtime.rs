@@ -724,8 +724,9 @@ pub fn v2_entry_color_u32(rgb: [u8; 3]) -> u32 {
     (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
 }
 
-/// Curated verified concept tags for all 100 built-in WGSL shaders (never derived from raw
-/// unverified strings). Co-located with the exact `bp_core::shader::builtin_shader_metas()` set.
+/// Curated verified concept tags for all built-in WGSL shaders (never derived from raw
+/// unverified strings). Co-located with the active `bp_core::shader::builtin_shader_metas()` set
+/// (covers all 95 surviving v2.1 shaders and legacy aliases across all 10 visual schools).
 pub fn builtin_shader_tags(id: &str) -> Vec<String> {
     let explicit: Option<&[&str]> = match id {
         "aurora" => Some(&["aurora borealis", "sky", "night"]),
