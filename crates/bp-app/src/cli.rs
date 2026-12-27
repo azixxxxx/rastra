@@ -326,7 +326,7 @@ impl Default for GuiArgs {
         Self {
             headless_out: None,
             frames: 15,
-            view: "studio".to_string(),
+            view: "library".to_string(),
             theme: None,
             width: 1280,
             height: 760,

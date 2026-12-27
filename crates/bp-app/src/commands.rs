@@ -685,7 +685,7 @@ pub fn ipc_send_with_autospawn(
     };
     let frame = ipc_frame(&json);
     match host.ipc_request(socket_path, &frame) {
-        Err(bp_host::BP_ERR_IPC_DISCONNECT) => (),
+        Err(bp_host::BP_ERR_IPC_DISCONNECT) | Err(bp_host::BP_ERR_NOT_FOUND) => (),
         other => return decode_ipc_reply(req.id, other),
     }
     // A client supplying the new wallpaper must not race the startup restore.
@@ -3451,7 +3451,13 @@ pub fn dispatch_cli(
 
 #[cfg(test)]
 mod restore_tests {
-    use super::restore_owner_matches;
+    use super::{ipc_send_with_autospawn, restore_owner_matches};
+    use bp_core::ipc::IpcRequest;
+    use bp_host::{
+        BP_CAP_IPC_NATIVE, BP_ERR_NOT_FOUND, BP_ERR_UNSUPPORTED, BpErr, MonitorInfo,
+        RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts, WallpaperHost,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn restore_requires_successful_status_from_this_process() {
@@ -3468,5 +3474,60 @@ mod restore_tests {
         ] {
             assert!(!restore_owner_matches(reply, 2, 42));
         }
+    }
+
+    #[test]
+    fn ipc_autospawns_daemon_on_bp_err_not_found() {
+        struct NotFoundThenReadyHost {
+            spawned: AtomicBool,
+            spawn_calls: AtomicUsize,
+        }
+        impl WallpaperHost for NotFoundThenReadyHost {
+            fn host_caps(&self) -> u64 { BP_CAP_IPC_NATIVE }
+            fn platform_os(&self) -> i32 { 2 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { "/bin/rastra".into() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> {
+                if !self.spawned.load(Ordering::SeqCst) {
+                    Err(BP_ERR_NOT_FOUND)
+                } else {
+                    Ok(r#"{"v":1,"id":7,"ok":true,"data":{}}"#.into())
+                }
+            }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> {
+                self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+                self.spawned.store(true, Ordering::SeqCst);
+                Ok(4242)
+            }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        }
+
+        let host = NotFoundThenReadyHost {
+            spawned: AtomicBool::new(false),
+            spawn_calls: AtomicUsize::new(0),
+        };
+        let req = IpcRequest {
+            v: 1,
+            id: 7,
+            cmd: "apply".into(),
+            target: "shader:aurora".into(),
+            ..IpcRequest::default()
+        };
+        let resp = ipc_send_with_autospawn("", "/bin/rastra", &req, &host);
+        assert!(resp.ok, "expected apply to succeed after auto-spawn on BP_ERR_NOT_FOUND: {resp:?}");
+        assert_eq!(host.spawn_calls.load(Ordering::SeqCst), 1);
     }
 }

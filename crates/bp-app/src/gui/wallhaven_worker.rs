@@ -357,7 +357,8 @@ impl WallhavenWorker {
     }
 
     /// Backward-compatible page scheduler carrying both the filter-augmented query and the raw
-    /// user query (keeps existing `gui.rs` callers compiling cleanly).
+    /// user query.
+    #[allow(dead_code)]
     pub fn schedule_with_raw(
         &mut self,
         query: &str,
@@ -421,6 +422,7 @@ impl WallhavenWorker {
     }
 
     /// Non-blocking drain of latest update matching the current generation.
+    #[allow(dead_code)]
     pub fn drain_latest(&self) -> Option<WallhavenUpdate> {
         let mut latest = None;
         while let Ok(update) = self.rx.try_recv() {

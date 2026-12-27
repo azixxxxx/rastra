@@ -1,0 +1,353 @@
+//! Non-blocking background worker for the 4 v2.1 extra wallpaper sources (`V21-E` / `ADR-0011`):
+//! - `PolyHaven` (zero-key built-in `CC0-1.0` 6K–8K backplates, `"Powered by Poly Haven"`)
+//! - `SpaceFeeds` (zero-key built-in `CC-BY-4.0` ESA/Webb, ESA/Hubble & ESO imagery)
+//! - `Konachan` (zero-key opt-in anime & scenery wallpaper board)
+//! - `AlphaCoders` (personal BYOK API v4.0 key; all 6 wallpaper categories)
+//!
+//! Runs strictly off the GUI thread over inbox OS TLS 1.3 (`HostHttpFetcher`), preserves
+//! required source attributions, and degrades silently offline.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bp_catalog::connectors::byok::ByokItem;
+use bp_catalog::{ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceKind, ExtraSourceQuery};
+use bp_host::LiveHost;
+
+use crate::catalog_runtime::HostHttpFetcher;
+
+const EXTRA_TIMEOUT_MS: u32 = 12_000;
+const WORKER_DROP_GRACE: Duration = Duration::from_millis(500);
+
+/// One normalized batch delivered from any of the 4 v2.1 extra sources.
+#[derive(Clone, Debug)]
+pub(crate) struct ExtraSourceUpdate {
+    pub generation: u64,
+    pub source: ExtraSourceKind,
+    pub items: Vec<ByokItem>,
+    pub attribution: Option<&'static str>,
+    #[allow(dead_code)]
+    pub page: u16,
+    #[allow(dead_code)]
+    pub has_more: bool,
+    pub error: Option<String>,
+}
+
+struct PendingExtraJob {
+    generation: u64,
+    source: ExtraSourceKind,
+    query: ExtraSourceQuery,
+}
+
+struct SharedState {
+    queue: VecDeque<PendingExtraJob>,
+    config_update: Option<ExtraSourceConfig>,
+    shutdown: bool,
+}
+
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Non-blocking cancellable worker fetching pages from `ExtraSourceDiscovery`.
+pub(crate) struct ExtraSourcesWorker {
+    generation: Arc<AtomicU64>,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    rx: Receiver<ExtraSourceUpdate>,
+    config: ExtraSourceConfig,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ExtraSourcesWorker {
+    pub(crate) fn spawn(config: ExtraSourceConfig) -> Self {
+        let generation = Arc::new(AtomicU64::new(1));
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                queue: VecDeque::new(),
+                config_update: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel::<ExtraSourceUpdate>();
+
+        let gen_bg = Arc::clone(&generation);
+        let sh_bg = Arc::clone(&shared);
+        let done_bg = Arc::clone(&done);
+        let init_cfg = config.clone();
+        let handle = match thread::Builder::new()
+            .name("rastra-extra-sources".to_string())
+            .spawn(move || {
+                let _guard = DoneGuard(done_bg);
+                worker_loop(gen_bg, sh_bg, tx, init_cfg);
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn extra sources worker: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+
+        Self {
+            generation,
+            shared,
+            done,
+            rx,
+            config,
+            handle,
+        }
+    }
+
+    /// Enabled sources for the current BYOK / opt-in configuration.
+    pub(crate) fn active_sources(&self) -> Vec<ExtraSourceKind> {
+        let mut out = vec![ExtraSourceKind::PolyHaven, ExtraSourceKind::SpaceFeeds];
+        if self.config.konachan_opt_in {
+            out.push(ExtraSourceKind::Konachan);
+        }
+        if self
+            .config
+            .alphacoders_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            out.push(ExtraSourceKind::AlphaCoders);
+        }
+        out
+    }
+
+    /// Update opt-in / BYOK credentials on the live worker without exposing secrets in logs.
+    #[allow(dead_code)]
+    pub(crate) fn update_config(&mut self, config: ExtraSourceConfig) {
+        self.config = config.clone();
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.config_update = Some(config);
+            self.shared.1.notify_all();
+        }
+    }
+
+    /// Start a new query generation across all currently enabled extra sources (`page = 1`).
+    pub(crate) fn schedule_all_enabled(&mut self, query_text: &str, page: u16) -> u64 {
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+        let sources = self.active_sources();
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.queue.clear();
+            for source in sources {
+                let per_page = match source {
+                    ExtraSourceKind::PolyHaven => 6,
+                    _ => 18,
+                };
+                st.queue.push_back(PendingExtraJob {
+                    generation: next_gen,
+                    source,
+                    query: ExtraSourceQuery::new(query_text.trim(), page).with_per_page(per_page),
+                });
+            }
+            self.shared.1.notify_all();
+        }
+        next_gen
+    }
+
+    /// Non-blocking drain of all completed updates matching the active generation.
+    pub(crate) fn drain_updates(&self) -> Vec<ExtraSourceUpdate> {
+        let cur = self.generation.load(Ordering::SeqCst);
+        let mut out = Vec::new();
+        while let Ok(u) = self.rx.try_recv() {
+            if u.generation == cur {
+                out.push(u);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for ExtraSourcesWorker {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.shutdown = true;
+            st.queue.clear();
+            self.shared.1.notify_all();
+        }
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut finished) = self.done.0.lock() {
+            let mut left = WORKER_DROP_GRACE;
+            let mut ok = *finished;
+            while !ok && !left.is_zero() {
+                let t0 = Instant::now();
+                match self.done.1.wait_timeout(finished, left) {
+                    Ok((next, _)) => {
+                        finished = next;
+                        ok = *finished;
+                        left = left.saturating_sub(t0.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            if handle.join().is_err() {
+                eprintln!("rastra: extra sources worker panicked on shutdown");
+            }
+        } else {
+            eprintln!("rastra: extra sources worker still finishing on exit; detaching");
+            drop(handle);
+        }
+    }
+}
+
+fn worker_loop(
+    generation: Arc<AtomicU64>,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    tx: Sender<ExtraSourceUpdate>,
+    init_cfg: ExtraSourceConfig,
+) {
+    let host = LiveHost;
+    let mut discovery = ExtraSourceDiscovery::new(init_cfg);
+
+    loop {
+        let (job, cfg_update) = {
+            let (lock, cv) = &*shared;
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            while st.queue.is_empty() && st.config_update.is_none() && !st.shutdown {
+                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
+                    return;
+                };
+                st = next;
+            }
+            if st.shutdown {
+                return;
+            }
+            (st.queue.pop_front(), st.config_update.take())
+        };
+
+        if let Some(cfg) = cfg_update {
+            discovery.set_alphacoders_key(cfg.alphacoders_api_key);
+            discovery.set_konachan_opt_in(cfg.konachan_opt_in);
+            discovery.set_space_variant(cfg.space_variant);
+        }
+
+        let Some(job) = job else {
+            continue;
+        };
+        if generation.load(Ordering::SeqCst) != job.generation {
+            continue;
+        }
+
+        let mut fetcher = HostHttpFetcher::with_timeout(&host, EXTRA_TIMEOUT_MS);
+        let update = match discovery.fetch_page(&mut fetcher, job.source, &job.query) {
+            Ok(page) => ExtraSourceUpdate {
+                generation: job.generation,
+                source: job.source,
+                items: page.items,
+                attribution: job.source.required_attribution_banner(),
+                page: page.page,
+                has_more: page.has_more,
+                error: None,
+            },
+            Err(e) => ExtraSourceUpdate {
+                generation: job.generation,
+                source: job.source,
+                items: Vec::new(),
+                attribution: job.source.required_attribution_banner(),
+                page: job.query.page,
+                has_more: false,
+                error: Some(e.to_string()),
+            },
+        };
+
+        if generation.load(Ordering::SeqCst) == job.generation
+            && let Err(e) = tx.send(update)
+        {
+            eprintln!("rastra: extra sources channel closed: {e}");
+        }
+    }
+}
+
+/// Verified concept tags attached to an extra-source card so search/filters match cleanly.
+pub(crate) fn extra_source_tags(source: ExtraSourceKind, item: &ByokItem) -> Vec<String> {
+    let mut tags = match source {
+        ExtraSourceKind::PolyHaven => vec![
+            "polyhaven".to_string(),
+            "backplate".to_string(),
+            "cc0".to_string(),
+            "Powered by Poly Haven".to_string(),
+        ],
+        ExtraSourceKind::SpaceFeeds => vec![
+            "space".to_string(),
+            "nebula".to_string(),
+            "astronomy".to_string(),
+            "cc-by-4.0".to_string(),
+        ],
+        ExtraSourceKind::Konachan => vec!["anime".to_string(), "konachan".to_string()],
+        ExtraSourceKind::AlphaCoders => vec!["alphacoders".to_string()],
+    };
+    let lower_title = item.title.to_ascii_lowercase();
+    for kw in ["landscape", "nature", "dark", "night", "architecture", "minimal", "sky", "galaxy"] {
+        if lower_title.contains(kw) {
+            tags.push(kw.to_string());
+        }
+    }
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_sources_always_include_mit_safe_and_gate_byok_and_opt_in() {
+        let base = ExtraSourcesWorker::spawn(ExtraSourceConfig::default());
+        assert_eq!(
+            base.active_sources(),
+            vec![ExtraSourceKind::PolyHaven, ExtraSourceKind::SpaceFeeds]
+        );
+        assert_eq!(
+            ExtraSourceKind::PolyHaven.required_attribution_banner(),
+            Some("Powered by Poly Haven")
+        );
+        assert!(
+            ExtraSourceKind::SpaceFeeds
+                .required_attribution_banner()
+                .unwrap()
+                .contains("CC-BY-4.0")
+        );
+
+        let full = ExtraSourcesWorker::spawn(ExtraSourceConfig {
+            alphacoders_api_key: Some("ac_test_personal_key".into()),
+            konachan_opt_in: true,
+            ..ExtraSourceConfig::default()
+        });
+        assert_eq!(
+            full.active_sources(),
+            vec![
+                ExtraSourceKind::PolyHaven,
+                ExtraSourceKind::SpaceFeeds,
+                ExtraSourceKind::Konachan,
+                ExtraSourceKind::AlphaCoders,
+            ]
+        );
+    }
+}
