@@ -130,6 +130,23 @@
     [self push:(added ? BP_EV_DROP_FILES : BP_EV_DROP_LEAVE) key:0 x:0 y:0 dx:0 dy:0];
     return added > 0;
 }
+- (BpUiErr)cacheFrameCmds:(const BpUiCmd *)cmds count:(uint32_t)n text:(const char *)text len:(uint32_t)tl {
+    // Self-alias guard for cached-frame re-present; external callers pass Clay's buffer and always copy.
+    if (cmds == cacheCmds && text == cacheText && n == cacheCount && tl == cacheTextLen) return BP_UI_OK;
+    BpUiCmd *nc = n ? (BpUiCmd *)malloc((size_t)n * sizeof(*nc)) : NULL;
+    if (n && !nc) return BP_UI_ERR_OOM;
+    if (n) memcpy(nc, cmds, (size_t)n * sizeof(*nc));
+    char *nt = tl ? (char *)malloc(tl) : NULL;
+    if (tl && !nt) { free(nc); return BP_UI_ERR_OOM; }
+    if (tl) memcpy(nt, text, tl);
+    free(cacheCmds); free(cacheText); cacheCmds = nc; cacheCount = n; cacheText = nt; cacheTextLen = tl;
+    return BP_UI_OK;
+}
+- (void)presentCachedIfPending {
+    if (destroyed || !framePending || !window || !layer) return;
+    framePending = NO;
+    (void)bp_ui_presenter_present((__bridge BpUiPresenter *)self, cacheCmds, cacheCount, cacheText, cacheTextLen, scale);
+}
 @end
 
 BpUiPresenter *bp_ui_presenter_create_headless(uint32_t w, uint32_t h, float sc) {
@@ -139,20 +156,23 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t w, uint32_t h, const char 
     static BOOL launched = NO;
     @autoreleasepool {
         if (!NSThread.isMainThread) { fprintf(stderr, "rastra UI: window requires main thread\n"); return nil; }
-        BpUiMetalPresenter *p = bp_ui_metal_create(1, 1, 1, NO); if (!p) return nil;
         [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         if (!launched) { [NSApp finishLaunching]; launched = YES; }
-        p->window = [[BpUiWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+        BpUiWindow *win = [[BpUiWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                 | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
             backing:NSBackingStoreBuffered defer:NO];
-        ((BpUiWindow *)p->window).presenter = p; p->scale = p->window.backingScaleFactor;
+        if (!win) return nil;
+        float initScale = (float)(win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0);
+        BpUiMetalPresenter *p = bp_ui_metal_create(1, 1, initScale, NO);
+        if (!p) { [win close]; return nil; }
+        p->window = win; win.presenter = p; p->scale = initScale;
         p->window.titleVisibility = NSWindowTitleHidden; p->window.titlebarAppearsTransparent = YES;
         p->window.movableByWindowBackground = NO; p->window.delegate = p; p->window.acceptsMouseMovedEvents = YES;
         p->window.title = [NSString stringWithUTF8String:title ?: ""] ?: @"Rastra";
         NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; p->window.contentView = v;
         p->layer = [CAMetalLayer layer]; p->layer.device = p->device; p->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        p->layer.framebufferOnly = NO; p->layer.maximumDrawableCount = 2; p->layer.contentsScale = p->scale;
+        p->layer.framebufferOnly = NO; p->layer.maximumDrawableCount = 3; p->layer.contentsScale = p->scale;
         p->layer.drawableSize = CGSizeMake(w * p->scale, h * p->scale); v.layer = p->layer;
         [p->window registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; [p->window makeKeyAndOrderFront:nil];
         [NSApp activate]; [p recalcBytes]; return (__bridge_retained BpUiPresenter *)p;
@@ -161,14 +181,16 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t w, uint32_t h, const char 
 void bp_ui_presenter_destroy(BpUiPresenter *opaque) {
     @autoreleasepool {
         BpUiMetalPresenter *p = (__bridge_transfer BpUiMetalPresenter *)opaque; if (!p) return;
+        p->destroyed = YES; p->framePending = NO;
         if (p->window) {
             p->window.delegate = nil; [p->window unregisterDraggedTypes]; [p->window close]; p->window = nil;
         }
         if (p->inflight) {
-            dispatch_semaphore_wait(p->inflight, DISPATCH_TIME_FOREVER);
-            dispatch_semaphore_wait(p->inflight, DISPATCH_TIME_FOREVER);
-            dispatch_semaphore_signal(p->inflight); dispatch_semaphore_signal(p->inflight);
+            uint32_t cnt = p->inflightCount ? p->inflightCount : 2u;
+            for (uint32_t i = 0; i < cnt; ++i) dispatch_semaphore_wait(p->inflight, DISPATCH_TIME_FOREVER);
+            for (uint32_t i = 0; i < cnt; ++i) dispatch_semaphore_signal(p->inflight);
         }
+        free(p->cacheCmds); free(p->cacheText); p->cacheCmds = NULL; p->cacheText = NULL; p->cacheCount = p->cacheTextLen = 0;
         bp_ui_metal_preview_destroy(p->preview); p->preview = NULL;
         p->layer = nil; p->images = nil; p->fonts = nil; p->glyphs = nil; p->events = nil; p->drops = nil;
         p->target = nil; p->blurA = nil; p->blurB = nil; p->noise = nil; p->atlas = nil;
@@ -179,12 +201,14 @@ uint32_t bp_ui_presenter_poll_events(BpUiPresenter *opaque, BpUiEvent *out, uint
     @autoreleasepool {
         BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p || !out || !cap) return 0;
         if (p->window) {
+            uint32_t dequeued = 0;
             for (uint32_t i = 0; i < 128; ++i) {
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
                     inMode:NSDefaultRunLoopMode dequeue:YES];
-                if (!ev) break; [NSApp sendEvent:ev];
+                if (!ev) break; [NSApp sendEvent:ev]; ++dequeued;
             }
-            [NSApp updateWindows];
+            if (dequeued > 0) [NSApp updateWindows];
+            if (p->framePending) [p presentCachedIfPending];
         }
         uint32_t n = MIN(cap, p->events.count);
         for (uint32_t i = 0; i < n; ++i) { BpUiEvent e; [p->events[i] getValue:&e]; out[i] = e; }
@@ -266,8 +290,9 @@ BpUiErr bp_ui_presenter_render_preview(BpUiPresenter *opaque, const char *src, s
             || !w || !h || w > BP_HOST_MAX_PREVIEW_DIM || h > BP_HOST_MAX_PREVIEW_DIM
             || (uint64_t)w * h * 4u > BP_HOST_MAX_ALLOC_BYTES || !isfinite(time)) return BP_UI_ERR_INVALID_ARG;
         if (!p->device || !p->queue || !p->preview) return BP_UI_ERR_UNSUPPORTED;
-        BpUiErr err = bp_ui_metal_preview_render(p->preview, p->device, p->queue, src, sl, params, pl, w, h, time, luma);
-        if (err == BP_UI_OK) [p->images removeObjectForKey:@(1)]; else bp_ui_metal_preview_clear(p->preview);
+        BpUiErr err = bp_ui_metal_preview_render(p->preview, p->device, p->queue, src, sl, params, pl, w, h, time, p->headless != NO, luma);
+        if (err == BP_UI_OK) { if (bp_ui_metal_preview_texture(p->preview)) [p->images removeObjectForKey:@(1)]; }
+        else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;
     }
 }
@@ -281,8 +306,9 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *sha
         id<MTLTexture> srcTex = source_image_id ? p->images[@(source_image_id)] : nil;
         if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
         BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
-            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, luma);
-        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; } else bp_ui_metal_preview_clear(p->preview);
+            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, p->headless != NO, luma);
+        if (err == BP_UI_OK) { if (source_image_id != 1u && bp_ui_metal_preview_texture(p->preview)) [p->images removeObjectForKey:@(1)]; }
+        else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;
     }
 }

@@ -54,44 +54,33 @@ static BpErr bp_mac_parse_fx_request(NSDictionary *req, NSData *base, NSString *
 }
 static BpErr bp_mac_update_fx(BpDaemonState *state, NSString *source, NSData *params) {
     if (!source && !params) return BP_OK;
+    if (params && params.length != 64u && params.length != 256u) return BP_ERR_INVALID_ARG;
     BOOL hadFx = state.fxState != nil;
-    NSString *prevSource = state.activeFxMsl;
-    NSData *prevParams = state.activeFxParams;
-    BpMacFxState *fx = state.fxState;
-    if (!fx) {
-        BpErr err = BP_OK;
-        fx = bp_mac_fx_create(&err);
-        if (!fx) return err;
-    }
-    if (source || !state.fxState) {
-        BpErr err = bp_mac_fx_set_source(fx, source ?: state.activeFxMsl);
-        if (err != BP_OK) return err;
-    }
-    if (params) {
-        BpErr err = bp_mac_fx_set_params(fx, params);
-        if (err != BP_OK) return err;
+    NSString *prevSource = state.activeFxMsl; NSData *prevParams = state.activeFxParams;
+    BpMacFxState *fx = state.fxState; BpErr err = BP_OK;
+    if (!fx && !(fx = bp_mac_fx_create(&err))) return err;
+    if ((source || !state.fxState) && (err = bp_mac_fx_set_source(fx, source ?: state.activeFxMsl)) != BP_OK) return err;
+    if (params && (err = bp_mac_fx_set_params(fx, params)) != BP_OK) return err;
+    BOOL fxActive = bp_mac_fx_is_active(fx);
+    // Keep lean media renderer intact when FX was never attached and stays inactive.
+    if (!hadFx && !fxActive) {
+        if (source) state.activeFxMsl = source;
+        if (params) state.activeFxParams = params;
+        return BP_OK;
     }
     if (state.metalRenderer) bp_mac_metal_set_fx_state(state.metalRenderer, fx);
     if (state.mediaRenderer && state.mode == BP_MODE_SCENE) bp_mac_scene_set_fx(state.mediaRenderer, fx);
-    if (!hadFx && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
-        state.fxState = fx;
-        if (source) state.activeFxMsl = source;
-        if (params) state.activeFxParams = params;
+    if (!hadFx && fxActive && state.mediaRenderer && (state.mode == BP_MODE_VIDEO || state.mode == BP_MODE_IMAGE)) {
+        state.fxState = fx; if (source) state.activeFxMsl = source; if (params) state.activeFxParams = params;
         BpErr applyErr = bp_mac_daemon_apply_current(state);
-        if (applyErr != BP_OK) {
-            state.fxState = nil;
-            state.activeFxMsl = prevSource;
-            state.activeFxParams = prevParams;
-        }
+        if (applyErr != BP_OK) { state.fxState = nil; state.activeFxMsl = prevSource; state.activeFxParams = prevParams; }
         return applyErr;
     }
     if (state.mediaRenderer) {
         if (state.mode == BP_MODE_SCENE) bp_mac_scene_set_fx(state.mediaRenderer, fx);
         else bp_mac_media_set_fx(state.mediaRenderer, fx);
     }
-    state.fxState = fx;
-    if (source) state.activeFxMsl = source;
-    if (params) state.activeFxParams = params;
+    state.fxState = fx; if (source) state.activeFxMsl = source; if (params) state.activeFxParams = params;
     return BP_OK;
 }
 static int32_t bp_mac_parse_scale_mode(NSString *s) {

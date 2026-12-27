@@ -266,7 +266,13 @@ void bp_mac_media_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
         if (!t.videoMode) t.imageLayer.contents = active ? nil : (__bridge id)t.image;
         [t.displayLink invalidate];
         t.displayLink = nil;
-        if (!active) { t.imageTexture = nil; t.scaledTex = nil; }
-        else if (!t.displayPaused && !t.globalPaused) t.displayLink = bp_media_fx_start_timer(t);
+        if (!active) {
+            if (t.imageTexture) [t.imageTexture setPurgeableState:MTLPurgeableStateEmpty];
+            if (t.scaledTex) [t.scaledTex setPurgeableState:MTLPurgeableStateEmpty];
+            t.imageTexture = nil; t.scaledTex = nil;
+            if (t.textureCache) CVMetalTextureCacheFlush(t.textureCache, 0);
+            t.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
+        } else if (!t.displayPaused && !t.globalPaused) t.displayLink = bp_media_fx_start_timer(t);
     }
+    if (!active) bp_mac_purge_volatile_memory();
 }

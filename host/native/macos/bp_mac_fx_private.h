@@ -2,6 +2,7 @@
 #define RASTRA_MAC_FX_PRIVATE_H
 #include "bp_mac_internal.h"
 #include <os/lock.h>
+#include <stdatomic.h>
 
 typedef struct BpFxParams { float v[64]; } BpFxParams;
 _Static_assert(sizeof(BpFxParams) == 256, "FxParams v2 must be 256 bytes");
@@ -17,7 +18,7 @@ _Static_assert(sizeof(BpFxParams) == 256, "FxParams v2 must be 256 bytes");
     uint64_t _hash;
     BpFxParams _params;
     BOOL _hasParams;
-    BOOL _active;
+    _Atomic bool _active;
 }
 @end
 id<MTLTexture> bp_mac_fx_make_default_depth_tex(id<MTLDevice> dev);

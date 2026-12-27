@@ -23,6 +23,9 @@ static bool bp_mac_scene_encode_with_base(BpMacScene *scene, id<MTLCommandBuffer
         }
         if (!base) return false;
         target = base;
+    } else if (cached_base && *cached_base) {
+        [*cached_base setPurgeableState:MTLPurgeableStateEmpty];
+        *cached_base = nil;
     }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target;
@@ -162,10 +165,14 @@ void bp_mac_scene_set_fx(BpMediaRenderer *renderer, BpMacFxState *fx) {
         if (![base isKindOfClass:[BpMacSceneTarget class]]) continue;
         BpMacSceneTarget *target = (BpMacSceneTarget *)base;
         target.fxState = fx;
-        if (!active) target.baseTexture = nil;
+        if (!active && target.baseTexture) {
+            [target.baseTexture setPurgeableState:MTLPurgeableStateEmpty];
+            target.baseTexture = nil;
+        }
         target.oneShot = target.scene.staticFrame && !bp_mac_fx_is_animated(fx);
         [target requestRedraw];
     }
+    if (!active) bp_mac_purge_volatile_memory();
 }
 
 BpMediaRenderer *bp_mac_scene_attach(NSArray<BpWallpaperWindow *> *windows,

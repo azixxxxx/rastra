@@ -1,0 +1,243 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00u
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bp_ui_d3d11_compiler.h"
+#include "bp_ui_d3d11_dxbc_gen.h"
+#include "bp_ui_d3d11_shaders.h"
+
+#define BP_UI_D3DCOMPILE_OPT_L1 (1u << 14)
+#define BP_UI_D3D_MAX_DXBC_BYTES (16u * 1024u * 1024u)
+#define BP_UI_D3D_COMPILER_IDLE_MS 3000u
+#define BP_UI_DXBC_MAX_INFLIGHT 4u
+
+typedef HRESULT (WINAPI *BpUiD3DCompileFn)(
+    LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+    LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+
+static SRWLOCK g_ui_comp_lock = SRWLOCK_INIT;
+static HMODULE g_ui_comp_mod = NULL;
+static BpUiD3DCompileFn g_ui_comp_fn = NULL;
+static uint32_t g_ui_comp_active = 0u;
+static uint64_t g_ui_comp_last_ms = 0u;
+
+HRESULT bp_ui_d3d_compile_owned(const char *src, size_t len, const char *source_name,
+    const char *entry, const char *profile, uint8_t **out_bytes, size_t *out_len) {
+    if (!src || !len || !entry || !profile || !out_bytes || !out_len) return E_INVALIDARG;
+    *out_bytes = NULL; *out_len = 0u;
+
+    BpUiD3DCompileFn fn = NULL;
+    AcquireSRWLockExclusive(&g_ui_comp_lock);
+    if (!g_ui_comp_fn) {
+        if (!g_ui_comp_mod) {
+            g_ui_comp_mod = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        if (g_ui_comp_mod) {
+            g_ui_comp_fn = (BpUiD3DCompileFn)(void *)GetProcAddress(g_ui_comp_mod, "D3DCompile");
+        }
+        if (!g_ui_comp_fn) {
+            HMODULE bad = g_ui_comp_mod; g_ui_comp_mod = NULL;
+            ReleaseSRWLockExclusive(&g_ui_comp_lock);
+            if (bad) FreeLibrary(bad);
+            return E_FAIL;
+        }
+    }
+    g_ui_comp_active += 1u; fn = g_ui_comp_fn;
+    ReleaseSRWLockExclusive(&g_ui_comp_lock);
+
+    ID3DBlob *blob = NULL, *err = NULL;
+    HRESULT hr = fn(src, len, source_name, NULL, NULL, entry, profile,
+        BP_UI_D3DCOMPILE_OPT_L1, 0u, &blob, &err);
+    if (FAILED(hr) && err) {
+        fprintf(stderr, "rastra UI HLSL (%s): %s\n", entry,
+            (const char *)err->lpVtbl->GetBufferPointer(err));
+    }
+    if (err) { IUnknown_Release((IUnknown *)err); err = NULL; }
+    if (SUCCEEDED(hr) && blob) {
+        SIZE_T sz = blob->lpVtbl->GetBufferSize(blob);
+        if (sz == 0u || sz > BP_UI_D3D_MAX_DXBC_BYTES) {
+            hr = E_FAIL;
+        } else {
+            uint8_t *copy = (uint8_t *)malloc(sz);
+            if (!copy) hr = E_OUTOFMEMORY;
+            else { memcpy(copy, blob->lpVtbl->GetBufferPointer(blob), sz); *out_bytes = copy; *out_len = (size_t)sz; }
+        }
+    } else if (SUCCEEDED(hr)) {
+        hr = E_FAIL;
+    }
+    // Release compiler-owned ID3DBlob before decrementing active count.
+    if (blob) { IUnknown_Release((IUnknown *)blob); blob = NULL; }
+
+    AcquireSRWLockExclusive(&g_ui_comp_lock);
+    if (g_ui_comp_active > 0u) g_ui_comp_active -= 1u;
+    g_ui_comp_last_ms = (uint64_t)GetTickCount64();
+    ReleaseSRWLockExclusive(&g_ui_comp_lock);
+    return hr;
+}
+
+static HRESULT bp_ui_d3d_mk_ui_shader(ID3D11Device *dev, const char *entry, const char *profile,
+    const uint8_t *pre, size_t pre_len, IUnknown **out, BOOL vertex) {
+    uint8_t *owned = NULL; size_t len = pre_len; const uint8_t *bytes = pre; HRESULT hr = S_OK;
+    if (!bytes || !len) {
+        hr = bp_ui_d3d_compile_owned(bp_ui_d3d11_hlsl, strlen(bp_ui_d3d11_hlsl),
+            "bp_ui.hlsl", entry, profile, &owned, &len);
+        bytes = owned;
+    }
+    if (SUCCEEDED(hr) && vertex) hr = ID3D11Device_CreateVertexShader(dev, bytes, len, NULL, (ID3D11VertexShader **)out);
+    else if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(dev, bytes, len, NULL, (ID3D11PixelShader **)out);
+    free(owned); return hr;
+}
+
+HRESULT bp_ui_d3d_create_ui_shaders(ID3D11Device *dev, ID3D11VertexShader **out_ui_vs,
+    ID3D11VertexShader **out_blur_vs, ID3D11PixelShader **out_ui_ps, ID3D11PixelShader **out_blur_ps) {
+    if (!dev || !out_ui_vs || !out_blur_vs || !out_ui_ps || !out_blur_ps) return E_INVALIDARG;
+#if BP_UI_HAS_UI_DXBC
+    HRESULT hr = bp_ui_d3d_mk_ui_shader(dev, "ui_vs", "vs_5_0",
+        bp_ui_dxbc_ui_vs, sizeof(bp_ui_dxbc_ui_vs), (IUnknown **)out_ui_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_vs", "vs_5_0",
+        bp_ui_dxbc_blur_vs, sizeof(bp_ui_dxbc_blur_vs), (IUnknown **)out_blur_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "ui_fs", "ps_5_0",
+        bp_ui_dxbc_ui_ps, sizeof(bp_ui_dxbc_ui_ps), (IUnknown **)out_ui_ps, FALSE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_fs", "ps_5_0",
+        bp_ui_dxbc_blur_ps, sizeof(bp_ui_dxbc_blur_ps), (IUnknown **)out_blur_ps, FALSE);
+    return hr;
+#else
+    HRESULT hr = bp_ui_d3d_mk_ui_shader(dev, "ui_vs", "vs_5_0", NULL, 0, (IUnknown **)out_ui_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_vs", "vs_5_0", NULL, 0, (IUnknown **)out_blur_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "ui_fs", "ps_5_0", NULL, 0, (IUnknown **)out_ui_ps, FALSE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_fs", "ps_5_0", NULL, 0, (IUnknown **)out_blur_ps, FALSE);
+    return hr;
+#endif
+}
+
+void bp_ui_d3d_compiler_trim(bool force) {
+    AcquireSRWLockShared(&g_ui_comp_lock);
+    bool loaded = g_ui_comp_mod != NULL; uint32_t active = g_ui_comp_active; uint64_t last_ms = g_ui_comp_last_ms;
+    ReleaseSRWLockShared(&g_ui_comp_lock);
+    if (!loaded || active != 0u) return;
+    if (!force && ((uint64_t)GetTickCount64() - last_ms) < BP_UI_D3D_COMPILER_IDLE_MS) return;
+
+    HMODULE to_free = NULL;
+    AcquireSRWLockExclusive(&g_ui_comp_lock);
+    if (g_ui_comp_mod && g_ui_comp_active == 0u
+        && (force || ((uint64_t)GetTickCount64() - g_ui_comp_last_ms) >= BP_UI_D3D_COMPILER_IDLE_MS)) {
+        to_free = g_ui_comp_mod; g_ui_comp_mod = NULL; g_ui_comp_fn = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_ui_comp_lock);
+    if (to_free) FreeLibrary(to_free);
+}
+
+enum { BP_SLOT_EMPTY = 0, BP_SLOT_RUNNING = 1, BP_SLOT_READY = 2, BP_SLOT_FAILED = 3 };
+typedef struct BpUiDxbcSlot {
+    uint64_t hash, gen; size_t len, vs_len, ps_len; uint8_t state; uint8_t *vs, *ps;
+} BpUiDxbcSlot;
+struct BpUiDxbcPool {
+    SRWLOCK lock; volatile LONG refs; bool destroyed; uint32_t inflight; uint64_t gen; BpUiDxbcSlot slots[2];
+};
+typedef struct BpUiDxbcJob {
+    BpUiDxbcPool *pool; char *src; size_t len; uint64_t hash, gen; bool is_fx; char vs_entry[32], ps_entry[32];
+} BpUiDxbcJob;
+
+static void bp_ui_dxbc_slot_clear(BpUiDxbcSlot *s) { free(s->vs); free(s->ps); memset(s, 0, sizeof(*s)); }
+static void bp_ui_dxbc_pool_release(BpUiDxbcPool *pool) {
+    if (InterlockedDecrement(&pool->refs) == 0) {
+        bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]); free(pool);
+    }
+}
+BpUiDxbcPool *bp_ui_dxbc_pool_create(void) {
+    BpUiDxbcPool *pool = (BpUiDxbcPool *)calloc(1u, sizeof(*pool)); if (!pool) return NULL;
+    InitializeSRWLock(&pool->lock); pool->refs = 1; pool->gen = 1u; return pool;
+}
+void bp_ui_dxbc_pool_invalidate(BpUiDxbcPool *pool) {
+    if (!pool) return;
+    AcquireSRWLockExclusive(&pool->lock);
+    pool->gen += 1u; bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]);
+    ReleaseSRWLockExclusive(&pool->lock);
+}
+void bp_ui_dxbc_pool_destroy(BpUiDxbcPool *pool) {
+    if (!pool) return;
+    AcquireSRWLockExclusive(&pool->lock);
+    pool->destroyed = true; pool->gen += 1u;
+    bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]);
+    ReleaseSRWLockExclusive(&pool->lock);
+    bp_ui_dxbc_pool_release(pool);
+}
+static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
+    (void)inst;
+    BpUiDxbcJob *job = (BpUiDxbcJob *)ctx; BpUiDxbcPool *pool = job->pool;
+    uint8_t *vs = NULL, *ps = NULL; size_t vs_len = 0u, ps_len = 0u;
+    HRESULT hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->vs_entry, "vs_5_0", &vs, &vs_len);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->ps_entry, "ps_5_0", &ps, &ps_len);
+    if (FAILED(hr)) { free(vs); free(ps); vs = ps = NULL; vs_len = ps_len = 0u; }
+
+    AcquireSRWLockExclusive(&pool->lock);
+    if (pool->inflight > 0u) pool->inflight -= 1u;
+    BpUiDxbcSlot *s = &pool->slots[job->is_fx ? 1 : 0];
+    if (!pool->destroyed && pool->gen == job->gen && s->gen == job->gen
+        && s->hash == job->hash && s->len == job->len && s->state == BP_SLOT_RUNNING) {
+        if (SUCCEEDED(hr) && vs && ps) {
+            s->vs = vs; s->vs_len = vs_len; s->ps = ps; s->ps_len = ps_len; s->state = BP_SLOT_READY;
+            vs = ps = NULL;
+        } else s->state = BP_SLOT_FAILED;
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+    free(vs); free(ps); free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
+}
+BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uint64_t hash,
+    const char *src, size_t len, const char *vs_entry, const char *ps_entry,
+    uint8_t **out_vs, size_t *out_vs_len, uint8_t **out_ps, size_t *out_ps_len) {
+    if (!pool || !src || !len || !vs_entry || !ps_entry || !out_vs || !out_vs_len || !out_ps || !out_ps_len
+        || strlen(vs_entry) >= 32u || strlen(ps_entry) >= 32u) return BP_UI_DXBC_FAILED;
+    *out_vs = NULL; *out_vs_len = 0u; *out_ps = NULL; *out_ps_len = 0u;
+
+    AcquireSRWLockExclusive(&pool->lock);
+    if (pool->destroyed) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
+    BpUiDxbcSlot *s = &pool->slots[is_fx ? 1 : 0];
+    if (s->gen == pool->gen && s->hash == hash && s->len == len) {
+        if (s->state == BP_SLOT_READY) {
+            *out_vs = s->vs; *out_vs_len = s->vs_len; *out_ps = s->ps; *out_ps_len = s->ps_len;
+            s->vs = s->ps = NULL; memset(s, 0, sizeof(*s));
+            ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_READY;
+        }
+        uint8_t st = s->state;
+        ReleaseSRWLockExclusive(&pool->lock);
+        return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
+    }
+    if (pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING; }
+
+    BpUiDxbcJob *job = (BpUiDxbcJob *)calloc(1u, sizeof(*job));
+    char *copy = job ? (char *)malloc(len) : NULL;
+    if (!job || !copy) { free(copy); free(job); ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
+    memcpy(copy, src, len);
+    job->pool = pool; job->src = copy; job->len = len; job->hash = hash; job->gen = pool->gen; job->is_fx = is_fx;
+    snprintf(job->vs_entry, sizeof(job->vs_entry), "%s", vs_entry);
+    snprintf(job->ps_entry, sizeof(job->ps_entry), "%s", ps_entry);
+
+    bp_ui_dxbc_slot_clear(s);
+    s->hash = hash; s->len = len; s->gen = pool->gen; s->state = BP_SLOT_RUNNING;
+    pool->inflight += 1u; InterlockedIncrement(&pool->refs);
+    ReleaseSRWLockExclusive(&pool->lock);
+
+    if (!TrySubmitThreadpoolCallback(bp_ui_dxbc_worker, job, NULL)) {
+        AcquireSRWLockExclusive(&pool->lock);
+        if (pool->inflight > 0u) pool->inflight -= 1u;
+        if (s->gen == job->gen && s->hash == hash && s->len == len) bp_ui_dxbc_slot_clear(s);
+        ReleaseSRWLockExclusive(&pool->lock);
+        free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
+        return BP_UI_DXBC_FAILED;
+    }
+    return BP_UI_DXBC_PENDING;
+}
