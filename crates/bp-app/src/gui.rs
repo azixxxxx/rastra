@@ -2,6 +2,7 @@
 //! `bp-importers`, and `bp-host` ABI v3.1 (`ADR-0006`, `ADR-0008`, `ADR-0009`, `docs/DESIGN.md`).
 
 mod apply_worker;
+mod master_resolver;
 mod studio_preview;
 mod thumb_cache;
 mod thumb_worker;
@@ -28,7 +29,7 @@ use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
 use bp_core::shader::builtin_shader_metas;
 use bp_host::{BP_CAP_IPC_NATIVE, WallpaperHost, has_cap};
-use bp_ui::clay::{HitAction, HitRegion};
+use bp_ui::clay::{ExtendedHitAction, HitAction, HitRegion};
 use bp_ui::ffi::*;
 use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
@@ -41,6 +42,7 @@ use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
+use master_resolver::{MasterResolver, MasterSource, core_depth_status_to_ui};
 use studio_preview::{
     ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
     core_mode_to_live_fx_id, core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id,
@@ -214,6 +216,7 @@ pub(crate) struct LibrarySource {
     catalog_v1: Option<Entry>,
     catalog_v2: Option<V2SourceRef>,
     wallhaven_item: Option<(String, String)>,
+    pub(crate) extra_source_item: Option<(String, String)>,
     pub(crate) fallback_variant: usize,
 }
 
@@ -631,6 +634,7 @@ fn build_gui_state_and_sources(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: None,
+                extra_source_item: None,
                 fallback_variant: idx,
             },
         );
@@ -686,6 +690,7 @@ fn build_gui_state_and_sources(
                     catalog_v1: None,
                     catalog_v2: None,
                     wallhaven_item: None,
+                    extra_source_item: None,
                     fallback_variant: variant,
                 },
             );
@@ -744,6 +749,7 @@ fn build_gui_state_and_sources(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: None,
+                extra_source_item: None,
                 fallback_variant: variant,
             },
         );
@@ -796,6 +802,7 @@ fn build_gui_state_and_sources(
                     catalog_v1: None,
                     catalog_v2: None,
                     wallhaven_item: None,
+                    extra_source_item: None,
                     fallback_variant: variant,
                 },
             );
@@ -874,6 +881,7 @@ fn build_gui_state_and_sources(
                             detail_index: entry.detail_index,
                         }),
                         wallhaven_item: None,
+                        extra_source_item: None,
                         fallback_variant: variant,
                     },
                 );
@@ -935,6 +943,7 @@ fn build_gui_state_and_sources(
                         catalog_v1: Some(entry.clone()),
                         catalog_v2: None,
                         wallhaven_item: None,
+                        extra_source_item: None,
                         fallback_variant: variant,
                     },
                 );
@@ -1125,13 +1134,19 @@ fn submit_apply_async(
             detail_index: v2_ref.detail_index,
         }
     } else if let Some((id, master_url)) = &src.wallhaven_item {
-        state.status = format!("DOWNLOADING {title}...");
+        state.set_status(format!("DOWNLOADING {title}..."));
         ApplyTargetSource::Wallhaven {
             id: id.clone(),
             master_url: master_url.clone(),
         }
+    } else if let Some((id, master_url)) = &src.extra_source_item {
+        state.set_status(format!("DOWNLOADING {title}..."));
+        ApplyTargetSource::ExtraSource {
+            id: id.clone(),
+            master_url: master_url.clone(),
+        }
     } else {
-        state.status = format!("APPLYING {title}...");
+        state.set_status(format!("APPLYING {title}..."));
         ApplyTargetSource::Local(src.target.clone())
     };
 
@@ -1139,6 +1154,7 @@ fn submit_apply_async(
     let fx = build_studio_fx_v2(state, &base_cfg.fx, fx_touched);
     apply_worker.submit(ApplyJob {
         generation: 0,
+        asset_id,
         title,
         source,
         display_id: state.target_display.clone(),
@@ -1214,6 +1230,7 @@ fn replace_wallhaven_items(
                 catalog_v1: None,
                 catalog_v2: None,
                 wallhaven_item: Some((card.item.id, card.item.master_url)),
+                extra_source_item: None,
                 fallback_variant: variant,
             },
         );
@@ -1466,6 +1483,7 @@ fn import_dropped_or_picked_path(
             catalog_v1: None,
             catalog_v2: None,
             wallhaven_item: None,
+            extra_source_item: None,
             fallback_variant: idx,
         },
     );
@@ -1497,6 +1515,8 @@ pub fn run_gui(
     let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier) =
         build_gui_state_and_sources(ga, &cfg, host, env);
     let cache_root = PathBuf::from(env.catalog_cache_dir());
+    state.depth_model_state =
+        core_depth_status_to_ui(&bp_core::depth_engine::model_status(&cache_root));
     let mut item_idx_by_id = rebuild_item_index_map(&state.items);
     let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
     let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
@@ -1664,6 +1684,7 @@ pub fn run_gui(
     sync_daemon_telemetry(&ga.socket_path, host, &mut state);
 
     let apply_worker = ApplyWorker::spawn();
+    let mut master_resolver = MasterResolver::spawn();
     let mut wh_worker = WallhavenWorker::spawn(resolve_wallhaven_api_key(&cfg, env));
     let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
     let mut last_wh_sig = wallhaven_query_signature(&state);
@@ -1864,7 +1885,11 @@ pub fn run_gui(
                 }
                 BP_EV_MOUSE_UP => {
                     ui_ctx.set_pointer(px, py, false);
-                    state.active_drag = ActiveDrag::None;
+                    if state.active_drag != ActiveDrag::None {
+                        state.active_drag = ActiveDrag::None;
+                        // Snap Studio preview back from 0.75x drag scale to 1.0x full native res.
+                        preview_dirty = true;
+                    }
                 }
                 BP_EV_MOUSE_DOWN => {
                     ui_ctx.set_pointer(px, py, true);
@@ -1962,7 +1987,31 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectItem(i) => {
-                                if let Some(it) = state.items.get(i) {
+                                if let Some(ext) = h.action.extended() {
+                                    match ext {
+                                        ExtendedHitAction::ToggleDepthAi => {
+                                            state.toggle_depth_ai();
+                                            if !state.depth_ai_enabled {
+                                                if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+                                                    eprintln!("rastra: clear depth texture failed (code {rc})");
+                                                }
+                                                preview_engine.set_uploaded_depth(None);
+                                            }
+                                            preview_dirty = true;
+                                        }
+                                        ExtendedHitAction::InstallDepthModel => {
+                                            if master_resolver.schedule_model_install(cache_root.clone()) {
+                                                state.depth_model_state =
+                                                    bp_ui::state::DepthModelUiState::Downloading(10);
+                                                state.set_status("DOWNLOADING DEPTH AI MODEL...".to_string());
+                                            }
+                                        }
+                                        _ => {
+                                            state.apply_extended_action(ext);
+                                            preview_dirty = true;
+                                        }
+                                    }
+                                } else if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
                                     preview_dirty = true;
@@ -2256,10 +2305,23 @@ pub fn run_gui(
         // Poll non-blocking background apply/download worker (`P1-08`).
         if let Some(outcome) = apply_worker.poll_latest() {
             state.ipc_busy = false;
-            state.status = outcome.status;
+            state.set_status(outcome.status);
             active_pinned_catalog_id = outcome.pinned_catalog_id;
             if outcome.ok {
                 state.daemon_running = true;
+                if let Some(applied_path) = outcome.applied_target.as_deref()
+                    && Path::new(applied_path).is_file()
+                    && let Some(src) = sources_by_id.get_mut(&outcome.asset_id)
+                {
+                    // Link downloaded 4K master back into Studio so switching to Studio is instant.
+                    src.cached_object_path = Some(PathBuf::from(applied_path));
+                    if state.view == GuiView::Studio
+                        && state.selected_asset_id == Some(outcome.asset_id)
+                    {
+                        preview_engine.invalidate();
+                        preview_dirty = true;
+                    }
+                }
                 persist_gui_config(
                     &state,
                     &cfg.fx,
@@ -2267,6 +2329,62 @@ pub fn run_gui(
                     outcome.applied_target.as_deref(),
                     env,
                 );
+            }
+        }
+
+        // Poll non-blocking 4K Studio MasterResolver, Tier-2 Depth Worker, and Depth Model installer.
+        if let Some(master_out) = master_resolver.poll_master() {
+            match master_out.result {
+                Ok(decoded) => {
+                    if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
+                        src.cached_object_path = Some(decoded.local_path);
+                    }
+                    if state.selected_asset_id == Some(master_out.asset_id) {
+                        if preview_engine.install_resolved_master(
+                            &mut pres,
+                            master_out.asset_id,
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                        ) {
+                            preview_dirty = true;
+                        }
+                        if state.status == "LOADING HD..." {
+                            state.dismiss_status();
+                        }
+                    }
+                }
+                Err(msg) if msg != "cancelled" => {
+                    if state.status == "LOADING HD..." {
+                        state.set_status(format!("HD ERR: {msg}"));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(depth_out) = master_resolver.poll_depth() {
+            match depth_out.result {
+                Ok((r8, dw, dh)) => {
+                    if state.selected_asset_id == Some(depth_out.asset_id) {
+                        if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
+                            eprintln!("rastra: upload_depth_r8 failed (code {rc})");
+                        } else {
+                            preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
+                            preview_dirty = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rastra: depth map generation failed: {e}");
+                }
+            }
+        }
+        if let Some(install_out) = master_resolver.poll_model_install() {
+            state.depth_model_state = install_out.ui_state;
+            state.set_status(install_out.status_msg);
+            if state.depth_model_state == bp_ui::state::DepthModelUiState::Ready {
+                state.depth_ai_enabled = true;
+                preview_dirty = true;
             }
         }
 
@@ -2320,28 +2438,104 @@ pub fn run_gui(
             );
         }
 
-        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 28-FX zero-readback GPU pass.
-        if state.view == GuiView::Studio
-            && (preview_dirty
+        // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
+        if state.view == GuiView::Studio {
+            let sel_id = state
+                .selected_asset_id
+                .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
+            if let Some(aid) = sel_id
+                && let Some(src) = sources_by_id.get(&aid)
+                && preview_engine.needs_remote_master(aid, src, env)
+            {
+                let master_src = if let Some(entry) = &src.catalog_v1 {
+                    Some(MasterSource::CatalogV1(entry.clone()))
+                } else if let Some(v2_ref) = &src.catalog_v2 {
+                    v2_ctx.as_ref().map(|ctx| MasterSource::CatalogV2 {
+                        bucket_root: ctx.bucket_root.clone(),
+                        local_v2_dir: ctx.local_v2_dir.clone(),
+                        manifest: Arc::clone(&ctx.manifest),
+                        entry_id: v2_ref.entry_id.clone(),
+                        title: v2_ref.title.clone(),
+                        source: v2_ref.source.clone(),
+                        license: v2_ref.license.clone(),
+                        width: v2_ref.width,
+                        height: v2_ref.height,
+                        luma: v2_ref.luma,
+                        shard_id: v2_ref.shard_id,
+                        detail_index: v2_ref.detail_index,
+                    })
+                } else if let Some((id, url)) = &src.wallhaven_item {
+                    Some(MasterSource::Wallhaven {
+                        id: id.clone(),
+                        master_url: url.clone(),
+                    })
+                } else if let Some((id, url)) = &src.extra_source_item {
+                    Some(MasterSource::ExtraSource {
+                        id: id.clone(),
+                        master_url: url.clone(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(ms) = master_src
+                    && master_resolver.schedule_master(aid, ms, env.clone())
+                {
+                    state.set_status("LOADING HD...".to_string());
+                }
+            } else {
+                master_resolver.cancel_master();
+                if state.status == "LOADING HD..." {
+                    state.dismiss_status();
+                }
+            }
+
+            if preview_dirty
                 || (preview_animated
                     && !state.daemon_paused
-                    && now.duration_since(last_preview_tick) >= Duration::from_millis(33)))
-        {
-            let force_now = preview_dirty;
-            preview_dirty = false;
-            last_preview_tick = now;
-            let t = start_t.elapsed().as_secs_f32();
-            preview_animated = preview_engine.render_studio(
-                &mut pres,
-                &mut state,
-                &sources_by_id,
-                &cfg.fx,
-                fx_touched,
-                t,
-                force_now,
-                host,
-                env,
-            );
+                    && now.duration_since(last_preview_tick) >= Duration::from_millis(33))
+            {
+                let force_now = preview_dirty;
+                preview_dirty = false;
+                last_preview_tick = now;
+                let t = start_t.elapsed().as_secs_f32();
+                preview_animated = preview_engine.render_studio(
+                    &mut pres,
+                    &mut state,
+                    &sources_by_id,
+                    &cfg.fx,
+                    fx_touched,
+                    t,
+                    force_now,
+                    host,
+                    env,
+                );
+            }
+
+            // Tier-2 AI 2.5D Depth Map scheduling when Depth AI toggle is ON.
+            if state.depth_ai_enabled
+                && let Some(aid) = sel_id
+                && preview_engine.uploaded_depth_asset() != Some(aid)
+                && let Some((rgba, dw, dh)) = preview_engine.hero_depth_sample(aid)
+            {
+                let cache_key = sources_by_id
+                    .get(&aid)
+                    .map(|s| {
+                        if !s.target.is_empty() {
+                            s.target.clone()
+                        } else {
+                            format!("asset-{aid:016x}")
+                        }
+                    })
+                    .unwrap_or_else(|| format!("asset-{aid:016x}"));
+                master_resolver.schedule_depth(
+                    aid,
+                    cache_root.clone(),
+                    cache_key,
+                    rgba.to_vec(),
+                    dw,
+                    dh,
+                );
+            }
         }
 
         // Drain lazy background GPU shader thumbnails and promote real PNGs into Library cards.
@@ -2495,6 +2689,7 @@ mod tests {
                 detail_index: 0,
             }),
             wallhaven_item: None,
+            extra_source_item: None,
             fallback_variant: 0,
         };
 

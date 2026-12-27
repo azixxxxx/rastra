@@ -16,11 +16,8 @@
 #include "bp_ui_metal_shaders.h"
 #include "bp_ui_metal_preview.h"
 
-@interface BpGlyphBox : NSObject
-@property MTLRegion region; @property float ax, ay, advance, inkL, inkR;
-@end
-@implementation BpGlyphBox
-@end
+@interface BpGlyphBox : NSObject @property MTLRegion region; @property float ax, ay, advance, inkL, inkR; @end
+@implementation BpGlyphBox @end
  static CTFontRef bp_font(BpUiMetalPresenter *p, uint16_t fid, float fs, float sc) {
     NSString *key = [NSString stringWithFormat:@"%u-%g-%g", fid, (double)fs, (double)sc]; CTFontRef f = (__bridge CTFontRef)p->fonts[key];
     if (f) return f;
@@ -92,7 +89,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     [clearCmd commit]; [clearCmd waitUntilCompleted]; target = t; blurA = a; blurB = b; width = w; height = h; [self recalcBytes]; return BP_UI_OK;
 }
 - (void)recalcBytes {
-    bytes = (headless && target ? (uint64_t)width * height * 4u : 0u) + (uint64_t)blurA.width * blurA.height * 8u + (uint64_t)atlasDim * atlasDim + 4096u;
+    bytes = (headless && target ? (uint64_t)width * height * 4u : 0u) + (uint64_t)blurA.width * blurA.height * 8u
+        + (uint64_t)atlasDim * atlasDim + 4096u + bp_ui_metal_preview_bytes(preview);
     if (!headless && layer) { NSSize s = layer.drawableSize; bytes += (uint64_t)s.width * (uint64_t)s.height * 8u; }
     for (id key in images) { id<MTLTexture> t = images[key]; bytes += (uint64_t)t.width * t.height * 4u; }
 }
@@ -306,8 +304,10 @@ void bp_ui_presenter_free_image(BpUiPresenter *opaque, uint32_t image_id) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p) return;
         if (image_id == 1) bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
 }
-BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *p, const uint8_t *r8, uint32_t w, uint32_t h) {
-    return (!p || (r8 && (!w || !h || w > 4096u || h > 4096u))) ? BP_UI_ERR_INVALID_ARG : BP_UI_OK;
+BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *opaque, const uint8_t *r8, uint32_t w, uint32_t h) {
+    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
+        if (!p || !p->device || !p->preview) return BP_UI_ERR_INVALID_ARG;
+        BpUiErr e = bp_ui_metal_preview_upload_depth_r8(p->preview, p->device, r8, w, h); [p recalcBytes]; return e; }
 }
 void bp_ui_presenter_measure_text(BpUiPresenter *opaque, const char *s, uint32_t len, uint16_t fid, float fs, float ls, float *ow, float *oh) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;

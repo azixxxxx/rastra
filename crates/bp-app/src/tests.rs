@@ -1259,3 +1259,76 @@ fragment float4 shader_fs(float4 p [[position]]) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_depth_model_status_and_remove_json() {
+    let dir = make_temp_dir("depth_model_cli");
+    let env = AppEnv {
+        os_tag: 1,
+        home: dir.to_string_lossy().into_owned(),
+        appdata: String::new(),
+        local_appdata: String::new(),
+        system_root: String::new(),
+    };
+    let host = bp_host::MockHost::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    // 1. Fresh cache reports not_installed + bundled=false.
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "status", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let v: serde_json::Value = serde_json::from_slice(&out).expect("valid depth-model json");
+    assert_eq!(v["model_id"], "depth-anything-v2-small");
+    assert_eq!(v["status"], "not_installed");
+    assert_eq!(v["bundled"], false);
+
+    // 2. Commit a verified staged artifact -> status reports ready.
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let staged = dir.join("staged_model.onnx");
+    let payload = b"rastra-depth-model-test-payload";
+    fs::write(&staged, payload).unwrap();
+    let sha = bp_core::depth_engine::sha256_bytes(payload);
+    bp_core::depth_engine::commit_verified_model(
+        &cache_root,
+        &staged,
+        &sha,
+        "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx",
+    )
+    .expect("commit verified model");
+
+    out.clear();
+    err.clear();
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "status", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0);
+    let v2: serde_json::Value = serde_json::from_slice(&out).expect("valid ready json");
+    assert_eq!(v2["status"], "ready");
+    assert_eq!(v2["bytes"], payload.len() as u64);
+
+    // 3. `depth-model remove --json` removes cache and returns to not_installed.
+    out.clear();
+    err.clear();
+    let rc = dispatch_cli(
+        &vec_s(&["depth-model", "remove", "--json"]),
+        &host,
+        &env,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0);
+    let v3: serde_json::Value = serde_json::from_slice(&out).expect("valid remove json");
+    assert_eq!(v3["status"], "not_installed");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -9,6 +9,7 @@ pub mod autostart;
 pub mod binary;
 pub mod catalog_builtin;
 pub mod config;
+pub mod depth_engine;
 pub mod effects;
 pub mod ipc;
 pub mod pkg;

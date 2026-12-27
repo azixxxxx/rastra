@@ -274,11 +274,6 @@ void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id) {
     REL(p->images[image_id].tex); REL(p->images[image_id].srv);
     memset(&p->images[image_id], 0, sizeof(p->images[image_id])); bp_account(p);
 }
-BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *p, const uint8_t *r8, uint32_t width, uint32_t height) {
-    if (!p) return BP_UI_ERR_INVALID_ARG;
-    if (r8 && (!width || !height || width > 4096u || height > 4096u)) return BP_UI_ERR_INVALID_ARG;
-    return BP_UI_OK;
-}
 void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t len, uint16_t font_id, float font_size,
                                   float letter_spacing, float *out_w, float *out_h) {
     if (!out_w || !out_h) return; *out_w = *out_h = 0; if (!p || font_id >= BP_FONT_COUNT || (!utf8 && len) || !(font_size > 0)) return;
