@@ -1,33 +1,36 @@
-# HANDOFF - 2026-12-27 - Rastra v2.2.1 GA Released & Installed (macOS arm64 + Windows 11 x64)
+# HANDOFF - 2026-12-27 - Rastra v2.3.0 GA Released & Installed (macOS arm64 + Windows 11 x64)
 
-Target: `v2.2.1` GA (`main`, tag `v2.2.1`) | License: `MIT` | MSRV: `1.88` (verified on `rustc 1.95.0` macOS & `rustc 1.100.1` Win11).
+Target: `v2.3.0` GA (`main`, tag `v2.3.0`) | License: `MIT` | MSRV: `1.88` (verified on macOS arm64 & Predator Windows 11 x64).
 
-## Summary of Rastra v2.2.1 GA (Full Closure of 15 Audits `D01`-`D15` + 3h Soak `S01`)
+## Summary of Rastra v2.3.0 GA
 
-- **C1 (`feat/v221-native-audit-closure`) — Native Win11/macOS Security, Parity & Shader QA**:
-  - `D14-P1-1`/`P1-11`: WinHTTP `WinHttpSetStatusCallback` (`CONNECTED_TO_SERVER` private/loopback IP guard against DNS rebinding) + ISO C11 `%ls` + fail-closed `BP_ERR_PERMISSION` when private temp-file DACL (`D:P(A;;FA;;;SID)`) fails.
-  - `D14-P1-8`/`P1-9`/`P1-10`: Windows Scene `LINEAR` sampler, Studio Preview `Frame` `dpr`/`seed` parity, separated-axis D3D11 Dual-Kawase blur matching macOS Metal.
-  - `D14-P2-2/4/5`: `WAIT_TIMEOUT` skip-present, `BpPreviewRing` TDR device invalidation, `bp_win_scene.c` `bp_win_hr` TDR handling & `WideCharToMultiByte` guard.
-  - `D08-P2-02`/`P2-04`: `force_loop_bounding: true` for custom untrusted WGSL -> MSL; non-ignored test verifying byte-equality of all 28 standalone `.wgsl` files and zero orphans.
-- **C2 (`feat/v221-gui-depth-audit-closure`) — GUI Debounce, ExtraSources, Studio Off-Thread & Depth**:
-  - `D03-P1-18`/`P1-19`: 400 ms trailing debounce on `persist_gui_config` (flush on APPLY/key-commit/exit); 350 ms debounce & stale-item replacement for `ExtraSources`.
-  - `D04-P1-8` + `D04-P2-1/3/4/7/8/10` + `D06-P1-5`: off-thread 4K local image & `ffmpeg` poster decode via `MasterResolver`, stale `.downloading` PID/age cleanup, fast `model_status_fast` GUI startup, `catch_unwind` worker recovery, `ToggleDepthAi` OFF cancel/drop, custom `.wgsl` compile-error cache, separate `rastra-depth-installer` thread, strictly atomic `commit_verified_model` (no `fs::copy` fallback).
-- **C3 (`feat/v221-connectors-pkg-ci-closure`) — Connectors, Allowlist, Packaging & CI**:
-  - `D11-P1-4` + `D04-P2-11`: production `AlphaCodersTransport`/`RateLimitHeaders`/`429 Retry-After` wiring; `is_allowed_catalog_host` + strict shard-name validation before network I/O.
-  - `D15-P1-4`/`P1-6`/`P1-9`: Homebrew/Scoop/WinGet manifests synced to `2.2.1` + `scripts/update-manifests.py`, CI binary-size (`<= 5.5 MiB`) & `--version` parity gates, `docs/adr/README.md` + `ADR-0006a`/`ADR-0006b` disambiguation.
+- **98-FX Real-Time GPU Studio (29 Legacy + 69 ASCII Magic v2 Modular FX)**:
+  - Complete 98-mode library across 10 Studio categories (`GRID | PRINT | GEO | GLASS | LIGHT | PAINT | GLITCH | WARP | LIVE | ALL`) with 256 B `FxParams` ABI v2 (`motion`, `param_a/b/c`, `focus_plane`, `depth_mode`, bit-exact `motion == 0.0` freeze).
+  - Shared `fx_std.wgsl` + `fx_post.wgsl` primitives (`fx_adaptive_exposure`, `fx_bright_pass`, `fx_local_bloom`, `fx_overlay_composite`, `fx_paper_substrate`, `fx_voronoi_crisp`, `fx_glass_refract`, `fx_mirror_uv`).
+  - All 98/98 FX visually polished across Waves A-E against 92 reference screenshots (3 Gemini Neons + GPT-6.3 Astra council) and verified on DARK + BRIGHT + COLOR 3-photo kit (`<= 10` mode taps, zero black-crush, zero white blowout, zero NaN, `max_msl = 63,941 B <= 64,000 B`, `max_hlsl = 61,929 B <= 64,000 B`, `0` HLSL FXC `X4000` warnings).
+  - Legacy 29-FX upgraded (`effects.rs`): missing `mode == 24` Glitch implemented, continuous `fx_overlay_composite` ASCII, 45 deg Halftone, centered BayerDither, Oklab Duotone, true-black Thermal, FrostedGlass, per-tap Bloom, mirror Kaleidoscope.
+- **Library Sources UI (8 First-Class Tabs)**:
+  - `ALL | CURATED | WALLHAVEN | SPACE | POLY | ANIME | ALPHA | SHADERS` + `FILTERS` Konachan toggle & AlphaCoders BYOK key.
+- **Total Optimization (`O1 + O2 + O3`)**:
+  - `O1 + O3` (Windows 11 daemon RAM diet + unlink `d3dcompiler_47.dll`): idle `WorkingSet64 = 1.42 MiB`, `PrivateMemorySize64 = 57.57 MiB` (-76% / -185 MiB vs `v2.2.0` `242.96 MiB`), loaded DLLs `45` (vs `73`), `d3dcompiler_47.dll = NO`.
+  - `O2` (macOS/Win instant window open & event-driven input): median GUI open `~74 ms` (`< 120 ms`), `< 8 ms` input pacer, LRU search cache, async Studio shader compile, zero GPU UI stalls, macOS FX RAM trim.
+  - Canonical Win32 custom-pipe mutex (`CompareStringOrdinal` + `Local\RastraDaemon_<canonical_name>`) preserving `Local\RastraDaemon` for the default pipe.
+  - CLI `rastra fx-qa --all` + automated FXC hazard linter test covering `fx_std.wgsl`, `fx_post.wgsl`, and all 69 modular modes.
 
-## Observed Gate Verification (`v2.2.1`)
+## Observed Gate Verification (`v2.3.0`)
 
-| Gate | macOS arm64 (`rustc 1.95.0`) | Predator Windows 11 x64 (`rustc 1.100.1`) |
+| Gate | macOS arm64 | Predator Windows 11 x64 |
 |---|---|---|
-| **G-LOC** (`native-hygiene`) | **PASS**: 63/63 `.c`/`.m` `<= 350` LOC & `<= 160` cols, 0 violations | Same HEAD |
-| **G0 / G1 (`cargo test`)** | **PASS**: **619 passed, 0 failed, 7 ignored** | **PASS**: **602 passed, 0 failed, 7 ignored** |
-| **G2 (`clippy -D warnings`)** | **PASS**: **0 warnings** | **PASS**: **0 warnings** |
-| **G3 / G4 Release Binary** | **`rastra 2.2.1` (`3.0 MiB` <= 5.5 MiB)**, installed `/Applications/Rastra.app` + CLI | **`rastra.exe 2.2.1` (`3.392 MiB` <= 5.5 MiB, 0 warnings)** |
-| **G6 Independent Audits** | C1 + C2 + C3 all Mistral 5 Flash `max` **`APPROVED`** (`0 P0 / 0 P1`) | Verified on real Win11 hardware |
-| **Live WinHTTP + G7 D3D11** | `v2.2.0` 3h `S01` (`900/900`, `0` crash) + 30-sw 4K RSS plateau `85.6->87.75->59.25 MiB` | **`G4_WIN11_V221_APPROVED`**: WinHTTP `depth-model install` `49.6 MiB` (`D:P(A;;FA;;;SID)`, `ready`), D3D11 G7 crisp (`2560x1520`) |
+| **G-LOC** (`native-hygiene`) | **PASS**: 64/64 `.c`/`.m` `<= 350` LOC (`bp_win_ipc.c` 335 LOC), 0 violations | Same HEAD |
+| **G0 / G2 (`clippy -D warnings`)** | **PASS**: **0 warnings** | **PASS**: **0 warnings** |
+| **G1 (`cargo test --workspace`)** | **PASS**: 0 failed (incl. `bp-core` 191, `bp-app` 111, `bp-ui` 53, `v20_video_ci` 7, `studio_fx_live` 2) | **PASS**: **619 passed, 0 failed, 7 ignored** |
+| **G3 / G4 Release Binary** | **`rastra 2.3.0` (`3.3 MiB <= 5.5 MiB`)**, installed `/Applications/Rastra.app` + `/opt/homebrew/bin/rastra` | **`rastra.exe 2.3.0` (`3.758 MiB <= 5.5 MiB`)**, installed on Predator |
+| **G3 / G4 69-FX GPU QA (`fx-qa --all`)** | **69/69 PASS** (`max_msl=63,941 B`, `mae_static=0.0`, `nan=0`) | **69/69 PASS** (`max_hlsl=61,929 B`, `mae_static=0.0`, `nan=0`, **`0` FXC warnings**) |
+| **G5 Win11 Live RAM Diet** | 50-min macOS soak flat `67.1-68.3 MiB` RSS, `12` FDs, `0` failures | **`WorkingSet64 = 1.42 MiB`**, **`PrivateMemorySize64 = 57.57 MiB`**, **`d3dcompiler_47.dll = NO`**, live IPC + alias mutex PASS |
+| **G6 Independent Audits** | Mistral 5 Flash `max` full (`973dc86`) + delta (`4467d09`): **`APPROVED`** (`0 P0 / 0 P1 / 0 P2`) | Verified on real Win11 hardware |
+| **G7 Visual QA** | Headless PNGs `Studio / Library / Displays` + 98-FX 3-photo contact sheets inspected via `read_file` | Headless D3D11 PNGs `Studio` (`2.46 MB`) & `Library` (`3.93 MB`) inspected via `read_file` |
 
 ## Process & Repo Hygiene
 
-- `pgrep -fl rastra` (macOS) & `Get-Process rastra` (Win11): empty (`0` processes).
-- MIT license preserved; zero AI trailers; all `feat/v221-*` worktrees and branches cleaned up.
+- `pgrep -fl rastra` (macOS): empty (`0` processes). Predator test daemons cleaned up (`0` test processes).
+- MIT license preserved; zero AI trailers; `feat/v230-fx-foundation` merged into `main`, tagged `v2.3.0`, worktree and branch cleaned up.
