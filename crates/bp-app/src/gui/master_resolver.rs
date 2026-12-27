@@ -31,6 +31,52 @@ use crate::gui::apply_worker::{
 use crate::gui::studio_preview::decode_studio_image;
 
 const RESOLVER_DROP_GRACE: Duration = Duration::from_millis(500);
+const FAILED_BACKOFF_BASE_SECS: u64 = 8;
+const FAILED_BACKOFF_MAX_SECS: u64 = 60;
+const FAILED_BACKOFF_MAX_ENTRIES: usize = 64;
+
+fn backoff_duration(attempts: u8) -> Duration {
+    let shift = attempts.saturating_sub(1).min(4);
+    let secs = FAILED_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(FAILED_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
+}
+
+fn record_failure(map: &mut HashMap<AssetId, (Instant, u8)>, asset_id: AssetId) {
+    if map.len() >= FAILED_BACKOFF_MAX_ENTRIES
+        && !map.contains_key(&asset_id)
+        && let Some((&oldest_id, _)) = map.iter().min_by_key(|(_, (when, _))| *when)
+    {
+        map.remove(&oldest_id);
+    }
+    let entry = map.entry(asset_id).or_insert((Instant::now(), 0));
+    entry.0 = Instant::now();
+    entry.1 = entry.1.saturating_add(1);
+}
+
+fn in_failure_backoff(map: &HashMap<AssetId, (Instant, u8)>, asset_id: AssetId) -> bool {
+    map.get(&asset_id)
+        .is_some_and(|(when, attempts)| when.elapsed() < backoff_duration(*attempts))
+}
+
+fn rgba_sample_fingerprint(rgba: &[u8], width: u32, height: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &width.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in &height.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let step = (rgba.len() / 256).max(1);
+    for &b in rgba.iter().step_by(step) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 /// Remote or cached source description handed to [`MasterResolver`] for Studio 4K upgrade.
 #[derive(Clone)]
@@ -142,7 +188,7 @@ pub(crate) struct MasterResolver {
     master_rx: Receiver<MasterOutcome>,
     master_handle: Option<JoinHandle<()>>,
     active_master_asset: Option<AssetId>,
-    failed_master: Option<(AssetId, std::time::Instant)>,
+    failed_master: HashMap<AssetId, (Instant, u8)>,
 
     depth_gen: Arc<AtomicU64>,
     depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
@@ -150,7 +196,8 @@ pub(crate) struct MasterResolver {
     depth_rx: Receiver<DepthOutcome>,
     install_rx: Receiver<ModelInstallOutcome>,
     depth_handle: Option<JoinHandle<()>>,
-    active_depth_asset: Option<AssetId>,
+    active_depth_asset: Option<(AssetId, u64)>,
+    failed_depth: HashMap<AssetId, (Instant, u8)>,
     install_in_flight: bool,
 }
 
@@ -225,7 +272,7 @@ impl MasterResolver {
             master_rx,
             master_handle,
             active_master_asset: None,
-            failed_master: None,
+            failed_master: HashMap::new(),
             depth_gen,
             depth_shared,
             depth_done,
@@ -233,6 +280,7 @@ impl MasterResolver {
             install_rx,
             depth_handle,
             active_depth_asset: None,
+            failed_depth: HashMap::new(),
             install_in_flight: false,
         }
     }
@@ -245,23 +293,21 @@ impl MasterResolver {
         source: MasterSource,
         env: AppEnv,
     ) -> bool {
+        if self.master_handle.as_ref().is_none_or(|h| h.is_finished()) {
+            return false;
+        }
         if self.active_master_asset == Some(asset_id) {
             return false;
         }
-        if let Some((failed_id, when)) = self.failed_master {
-            if failed_id == asset_id && when.elapsed() < std::time::Duration::from_secs(8) {
-                return false;
-            }
-            if failed_id != asset_id {
-                self.failed_master = None;
-            }
+        if in_failure_backoff(&self.failed_master, asset_id) {
+            return false;
         }
-        let generation = self
-            .master_gen
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        self.active_master_asset = Some(asset_id);
         if let Ok(mut st) = self.master_shared.0.lock() {
+            let generation = self
+                .master_gen
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.active_master_asset = Some(asset_id);
             st.pending = Some(MasterJob {
                 generation,
                 asset_id,
@@ -276,8 +322,8 @@ impl MasterResolver {
     }
 
     /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card).
+    /// Preserves per-asset failure cooldowns so alternating offline cards does not bypass backoff.
     pub(crate) fn cancel_master(&mut self) {
-        self.failed_master = None;
         if self.active_master_asset.is_some() {
             self.master_gen.fetch_add(1, Ordering::SeqCst);
             self.active_master_asset = None;
@@ -285,6 +331,11 @@ impl MasterResolver {
                 st.pending = None;
             }
         }
+    }
+
+    /// Record a master upload/install failure so the caller does not spin-retry every frame.
+    pub(crate) fn note_master_failure(&mut self, asset_id: AssetId) {
+        record_failure(&mut self.failed_master, asset_id);
     }
 
     /// Non-blocking drain of the latest completed 4K master matching the active generation.
@@ -299,12 +350,31 @@ impl MasterResolver {
         if let Some(ref out) = latest {
             self.active_master_asset = None;
             if out.result.is_err() {
-                self.failed_master = Some((out.asset_id, std::time::Instant::now()));
+                record_failure(&mut self.failed_master, out.asset_id);
             } else {
-                self.failed_master = None;
+                self.failed_master.remove(&out.asset_id);
             }
         }
         latest
+    }
+
+    /// Cancel any in-flight depth job (e.g., on 4K master upgrade, selection change, or Depth AI OFF).
+    pub(crate) fn cancel_depth(&mut self) {
+        self.depth_gen.fetch_add(1, Ordering::SeqCst);
+        self.active_depth_asset = None;
+        if let Ok(mut st) = self.depth_shared.0.lock() {
+            st.pending_depth = None;
+        }
+    }
+
+    /// Record a depth failure (e.g. GPU upload failure) into per-asset exponential backoff.
+    pub(crate) fn note_depth_failure(&mut self, asset_id: AssetId) {
+        record_failure(&mut self.failed_depth, asset_id);
+    }
+
+    /// Clear any cached depth failure backoff for `asset_id` (e.g. after 4K master arrives).
+    pub(crate) fn clear_depth_failure(&mut self, asset_id: AssetId) {
+        self.failed_depth.remove(&asset_id);
     }
 
     /// Queue off-thread `512x288` R8 depth-map generation for `asset_id`.
@@ -317,12 +387,19 @@ impl MasterResolver {
         width: u32,
         height: u32,
     ) -> bool {
-        if self.active_depth_asset == Some(asset_id) {
+        if self.depth_handle.as_ref().is_none_or(|h| h.is_finished()) {
             return false;
         }
-        let generation = self.depth_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        self.active_depth_asset = Some(asset_id);
+        let sample_fp = rgba_sample_fingerprint(&rgba, width, height);
+        if self.active_depth_asset == Some((asset_id, sample_fp)) {
+            return false;
+        }
+        if in_failure_backoff(&self.failed_depth, asset_id) {
+            return false;
+        }
         if let Ok(mut st) = self.depth_shared.0.lock() {
+            let generation = self.depth_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            self.active_depth_asset = Some((asset_id, sample_fp));
             st.pending_depth = Some(DepthJob {
                 generation,
                 asset_id,
@@ -348,8 +425,13 @@ impl MasterResolver {
                 latest = Some(out);
             }
         }
-        if latest.is_some() {
+        if let Some(ref out) = latest {
             self.active_depth_asset = None;
+            if out.result.is_err() {
+                record_failure(&mut self.failed_depth, out.asset_id);
+            } else {
+                self.failed_depth.remove(&out.asset_id);
+            }
         }
         latest
     }
@@ -720,6 +802,57 @@ mod tests {
         let (r8, dw, dh) = depth_out.result.expect("depth generation ok");
         assert_eq!((dw, dh), (DEPTH_MAP_W, DEPTH_MAP_H));
         assert_eq!(r8.len(), (DEPTH_MAP_W * DEPTH_MAP_H) as usize);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_resolver_cancel_depth_and_failure_backoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_depth_backoff_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut resolver = MasterResolver::spawn();
+        // Trigger a guaranteed depth error (0x0 dimensions) and verify backoff suppresses immediate retry.
+        assert!(resolver.schedule_depth(
+            99,
+            dir.clone(),
+            "bad-asset".to_string(),
+            Vec::new(),
+            0,
+            0,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_err = false;
+        while Instant::now() < deadline {
+            if let Some(out) = resolver.poll_depth() {
+                assert_eq!(out.asset_id, 99);
+                assert!(out.result.is_err());
+                got_err = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_err, "expected depth worker to report error");
+        assert!(
+            !resolver.schedule_depth(99, dir.clone(), "bad-asset".to_string(), Vec::new(), 0, 0),
+            "depth failure backoff must prevent 60 FPS retry storm"
+        );
+
+        // Clearing backoff (e.g. after 4K master upgrade) + cancel_depth invalidates stale jobs.
+        resolver.clear_depth_failure(99);
+        let rgba = vec![128u8; 32 * 18 * 4];
+        assert!(resolver.schedule_depth(99, dir.clone(), "ok-asset".to_string(), rgba.clone(), 32, 18));
+        resolver.cancel_depth();
+        assert!(
+            resolver.active_depth_asset.is_none(),
+            "cancel_depth must clear active_depth_asset"
+        );
+        // Immediate re-schedule with updated RGBA sample must succeed after cancel_depth.
+        assert!(resolver.schedule_depth(99, dir.clone(), "ok-asset".to_string(), rgba, 32, 18));
 
         let _ = fs::remove_dir_all(&dir);
     }

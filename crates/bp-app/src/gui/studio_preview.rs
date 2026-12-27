@@ -54,8 +54,9 @@ const BAKER_DROP_GRACE: Duration = Duration::from_millis(400);
 
 /// Compute physical pixel render dimensions for the Studio preview canvas (`ADR-0011`).
 ///
-/// Renders at full native physical canvas resolution clamped to `[640..=2880] x [360..=1800]`,
-/// dropping transiently to `0.75x` during live slider drag and snapping back to `1.0x` on release.
+/// Computes a single uniform fit scale into `STUDIO_PREVIEW_MAX_W x STUDIO_PREVIEW_MAX_H`
+/// BEFORE applying the transient `0.75x` drag multiplier, preserving viewport aspect ratio
+/// and restoring `0.75x` drag downscaling on 5K/ultrawide displays (`D04-P1-2`).
 pub(crate) fn studio_preview_dims(
     viewport_w: f32,
     viewport_h: f32,
@@ -63,28 +64,67 @@ pub(crate) fn studio_preview_dims(
     dragging: bool,
 ) -> (u32, u32) {
     let scale = if ui_scale.is_finite() {
-        ui_scale.clamp(1.0, 3.0)
+        ui_scale.clamp(0.5, 8.0)
     } else {
         1.0
     };
-    let vw = if viewport_w.is_finite() {
-        viewport_w.max(STUDIO_PREVIEW_MIN_W as f32)
+    let vw = if viewport_w.is_finite() && viewport_w > 1.0 {
+        viewport_w
     } else {
         1280.0
     };
-    let vh = if viewport_h.is_finite() {
-        viewport_h.max(STUDIO_PREVIEW_MIN_H as f32)
+    let vh = if viewport_h.is_finite() && viewport_h > 1.0 {
+        viewport_h
     } else {
         760.0
     };
+    let phys_w = vw * scale;
+    let phys_h = vh * scale;
+    let fit = (STUDIO_PREVIEW_MAX_W as f32 / phys_w)
+        .min(STUDIO_PREVIEW_MAX_H as f32 / phys_h)
+        .min(1.0);
     let drag_mul = if dragging { 0.75 } else { 1.0 };
-    let w = ((vw * scale * drag_mul).round() as u32)
+    let total = fit * drag_mul;
+    let w = ((phys_w * total).round() as u32)
         .clamp(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MAX_W)
         & !1;
-    let h = ((vh * scale * drag_mul).round() as u32)
+    let h = ((phys_h * total).round() as u32)
         .clamp(STUDIO_PREVIEW_MIN_H, STUDIO_PREVIEW_MAX_H)
         & !1;
     (w.max(STUDIO_PREVIEW_MIN_W), h.max(STUDIO_PREVIEW_MIN_H))
+}
+
+/// Compute aspect-preserving Studio FX target dimensions for an image source `(src_w, src_h)`.
+///
+/// Matches the source photo's exact aspect ratio within `STUDIO_PREVIEW_MAX_W x STUDIO_PREVIEW_MAX_H`
+/// so Pass 2 FX (`fx_fs`) never stretches portrait, square, or 21:9 photos before UI `COVER`
+/// crops cleanly to the viewport (`D04-P1-1`).
+pub(crate) fn studio_image_fx_dims(
+    viewport_w: f32,
+    viewport_h: f32,
+    ui_scale: f32,
+    dragging: bool,
+    src_w: u32,
+    src_h: u32,
+) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return studio_preview_dims(viewport_w, viewport_h, ui_scale, dragging);
+    }
+    let (vp_w, vp_h) = studio_preview_dims(viewport_w, viewport_h, ui_scale, false);
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let cover_s = (vp_w as f32 / sw).max(vp_h as f32 / sh);
+    let cap_s = (STUDIO_PREVIEW_MAX_W as f32 / sw).min(STUDIO_PREVIEW_MAX_H as f32 / sh);
+    let drag_mul = if dragging { 0.75 } else { 1.0 };
+    let mut s = cover_s.min(cap_s) * drag_mul;
+    let min_dim = (sw * s).max(sh * s);
+    if min_dim < STUDIO_PREVIEW_MIN_H as f32 {
+        let boost = (STUDIO_PREVIEW_MIN_H as f32 / min_dim).min(cap_s / s.max(1e-6));
+        s *= boost;
+    }
+    let w = ((sw * s).round() as u32).clamp(64, STUDIO_PREVIEW_MAX_W) & !1;
+    let h = ((sh * s).round() as u32).clamp(64, STUDIO_PREVIEW_MAX_H) & !1;
+    (w.max(64), h.max(64))
 }
 
 /// Compact `<= 512x288` RGBA copy of a decoded Studio hero for Tier-2 depth-map generation
@@ -261,6 +301,7 @@ pub(crate) fn shader_thumb_path(cache_root: &Path, shader_id: &str) -> PathBuf {
 struct PreviewSignature {
     asset_id: AssetId,
     fx_bytes: [u8; FX_PARAMS_BYTES],
+    fx_active: bool,
     speed_bits: u32,
     source_slot: u32,
     width: u32,
@@ -282,6 +323,8 @@ pub(crate) struct StudioPreviewEngine {
     fx_shader_depth_src: String,
     uploaded_hero: Option<(AssetId, u32, u32)>,
     hero_is_master: bool,
+    hero_luma: Option<(AssetId, f32, f32)>,
+    preview_target_active: bool,
     hero_depth_sample: Option<(AssetId, Vec<u8>, u32, u32)>,
     uploaded_depth_asset: Option<AssetId>,
     last_sig: Option<PreviewSignature>,
@@ -296,6 +339,8 @@ impl StudioPreviewEngine {
             fx_shader_depth_src: generate_fx_shader_for_os_with_depth(is_windows),
             uploaded_hero: None,
             hero_is_master: false,
+            hero_luma: None,
+            preview_target_active: false,
             hero_depth_sample: None,
             uploaded_depth_asset: None,
             last_sig: None,
@@ -305,6 +350,18 @@ impl StudioPreviewEngine {
 
     pub(crate) fn invalidate(&mut self) {
         self.last_sig = None;
+    }
+
+    /// Forget a cached hero image for `aid` (e.g. after `APPLY` caches a 4K master on disk so
+    /// Studio upgrades out of a synthetic placeholder on the next frame).
+    pub(crate) fn forget_hero(&mut self, aid: AssetId) {
+        if self.uploaded_hero.is_some_and(|(id, _, _)| id == aid) {
+            self.uploaded_hero = None;
+            self.hero_is_master = false;
+            self.hero_luma = None;
+            self.hero_depth_sample = None;
+            self.last_sig = None;
+        }
     }
 
     pub(crate) fn set_uploaded_depth(&mut self, aid: Option<AssetId>) {
@@ -320,6 +377,9 @@ impl StudioPreviewEngine {
 
     /// Return the compact `<= 512x288` RGBA sample of the active uploaded hero for depth computation.
     pub(crate) fn hero_depth_sample(&self, aid: AssetId) -> Option<(&[u8], u32, u32)> {
+        if !self.hero_is_master {
+            return None;
+        }
         self.hero_depth_sample
             .as_ref()
             .filter(|(id, rgba, _, _)| *id == aid && !rgba.is_empty())
@@ -341,6 +401,10 @@ impl StudioPreviewEngine {
         }
         self.uploaded_hero = Some((aid, w, h));
         self.hero_is_master = true;
+        self.preview_target_active = false;
+        let luma = sample_luma_8x8(rgba, w, h);
+        let bl = sample_bottom_left_luma(rgba, w, h);
+        self.hero_luma = Some((aid, luma, bl));
         let (sample, sw, sh) = downsample_rgba_for_depth(rgba, w, h);
         self.hero_depth_sample = if !sample.is_empty() {
             Some((aid, sample, sw, sh))
@@ -419,7 +483,7 @@ impl StudioPreviewEngine {
                 host,
                 env,
             );
-            if state.hero_image_id == HERO_IMAGE_SLOT {
+            if state.hero_image_id != 0 {
                 return;
             }
         }
@@ -439,6 +503,12 @@ impl StudioPreviewEngine {
         match pres.upload_image(HERO_IMAGE_SLOT, &hero_rgba, w, h) {
             Ok(()) => {
                 self.uploaded_hero = None;
+                self.hero_is_master = false;
+                self.hero_luma = None;
+                self.preview_target_active = false;
+                self.hero_depth_sample = None;
+                self.uploaded_depth_asset = None;
+                self.last_sig = None;
                 state.hero_image_id = HERO_IMAGE_SLOT;
                 let luma = sample_luma_8x8(&hero_rgba, w, h);
                 let bl = sample_bottom_left_luma(&hero_rgba, w, h);
@@ -467,14 +537,13 @@ impl StudioPreviewEngine {
         host: &dyn WallpaperHost,
         env: &AppEnv,
     ) -> bool {
-        let sel_id = state
-            .selected_asset_id
-            .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
+        let sel_id = state.effective_selected_id();
+        let dragging = state.active_drag != ActiveDrag::None;
         let (render_w, render_h) = studio_preview_dims(
             state.viewport_w,
             state.viewport_h,
             state.ui_scale,
-            state.active_drag != ActiveDrag::None,
+            dragging,
         );
         let depth_active =
             state.depth_ai_enabled && sel_id.is_some() && self.uploaded_depth_asset == sel_id;
@@ -494,19 +563,62 @@ impl StudioPreviewEngine {
         let fx_active = fx_v2_is_active(&fx_v2) || fx_v2.base.split_enabled || depth_active;
         let fx_animated = fx_active && is_animated_v2(&fx_v2);
 
+        // If transitioning from FX-active (preview target populated) back to Clean image, clear the
+        // cached hero slot once so `resolve_source` re-uploads `HERO_IMAGE_SLOT` and clears the
+        // native preview target (allowing UI `BP_UI_FLAG_IMAGE_COVER` to sample slot 1 directly).
+        if !fx_active
+            && self.preview_target_active
+            && let Some(aid) = sel_id
+        {
+            self.forget_hero(aid);
+        }
+
         let resolved = self.resolve_source(sel_id, state, sources_by_id, pres, host, env);
         let (is_shader, src_slot) = match &resolved {
             ResolvedPreviewSource::BuiltinShader(_) | ResolvedPreviewSource::CustomShader(_) => (true, 0),
             ResolvedPreviewSource::UploadedSlot(slot) => (false, *slot),
         };
         let needs_animation = is_shader || fx_animated;
+        let (target_w, target_h) = match &resolved {
+            ResolvedPreviewSource::UploadedSlot(slot) if fx_active => {
+                let (sw, sh) = if *slot == HERO_IMAGE_SLOT {
+                    self.uploaded_hero.map(|(_, w, h)| (w, h)).unwrap_or((render_w, render_h))
+                } else {
+                    sel_id
+                        .and_then(|aid| state.items.iter().find(|it| it.id == aid))
+                        .map(|it| {
+                            if it.width > 0 && it.height > 0 {
+                                (it.width, it.height)
+                            } else {
+                                let hr = if it.height_ratio.is_finite() && it.height_ratio > 0.1 {
+                                    it.height_ratio
+                                } else {
+                                    0.5625
+                                };
+                                (THUMB_DECODE_W, ((THUMB_DECODE_W as f32) * hr).round().max(64.0) as u32)
+                            }
+                        })
+                        .unwrap_or((render_w, render_h))
+                };
+                studio_image_fx_dims(
+                    state.viewport_w,
+                    state.viewport_h,
+                    state.ui_scale,
+                    dragging,
+                    sw,
+                    sh,
+                )
+            }
+            _ => (render_w, render_h),
+        };
         let sig = PreviewSignature {
             asset_id: sel_id.unwrap_or(0),
             fx_bytes,
+            fx_active,
             speed_bits: state.fx_speed.to_bits(),
             source_slot: src_slot,
-            width: render_w,
-            height: render_h,
+            width: target_w,
+            height: target_h,
             depth_active,
         };
         if !force && !needs_animation && self.last_sig.as_ref() == Some(&sig) {
@@ -515,11 +627,12 @@ impl StudioPreviewEngine {
 
         let fx_slice: &[u8] = if fx_active { &fx_bytes } else { &[] };
 
-        let result_luma = match resolved {
+        match resolved {
             ResolvedPreviewSource::BuiltinShader(sid) => {
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
-                self.render_shader_with_fx(
+                self.hero_luma = None;
+                if let Some((luma, bl_luma)) = self.render_shader_with_fx(
                     pres,
                     &sid,
                     false,
@@ -527,17 +640,22 @@ impl StudioPreviewEngine {
                     fx_active,
                     depth_active,
                     fx_slice,
-                    render_w,
-                    render_h,
+                    target_w,
+                    target_h,
                     time_sec,
                     host,
                     env,
-                )
+                ) {
+                    state.hero_image_id = HERO_IMAGE_SLOT;
+                    state.set_wallpaper_luma(luma, bl_luma);
+                    self.last_sig = Some(sig);
+                }
             }
             ResolvedPreviewSource::CustomShader(path) => {
                 self.uploaded_hero = None;
                 self.hero_is_master = false;
-                self.render_shader_with_fx(
+                self.hero_luma = None;
+                if let Some((luma, bl_luma)) = self.render_shader_with_fx(
                     pres,
                     &path,
                     true,
@@ -545,46 +663,61 @@ impl StudioPreviewEngine {
                     fx_active,
                     depth_active,
                     fx_slice,
-                    render_w,
-                    render_h,
+                    target_w,
+                    target_h,
                     time_sec,
                     host,
                     env,
-                )
+                ) {
+                    state.hero_image_id = HERO_IMAGE_SLOT;
+                    state.set_wallpaper_luma(luma, bl_luma);
+                    self.last_sig = Some(sig);
+                }
             }
             ResolvedPreviewSource::UploadedSlot(slot) => {
                 if slot != HERO_IMAGE_SLOT {
                     self.uploaded_hero = None;
                     self.hero_is_master = false;
+                    self.hero_luma = None;
                 }
-                let fx_src_opt = if fx_active {
-                    Some(if depth_active {
+                if !fx_active {
+                    // Bypass `render_preview_ex` copy pass (`D04-P1-1`): UI `BP_UI_FLAG_IMAGE_COVER`
+                    // samples `slot` directly with true source aspect ratio and zero distortion.
+                    state.hero_image_id = slot;
+                    if let Some((_, luma, bl)) =
+                        self.hero_luma.filter(|(id, _, _)| Some(*id) == sel_id)
+                    {
+                        state.set_wallpaper_luma(luma, bl);
+                    } else if let Some(luma) = sel_id
+                        .and_then(|aid| state.items.iter().find(|it| it.id == aid))
+                        .and_then(|it| it.luma)
+                    {
+                        state.set_wallpaper_luma(luma, luma);
+                    }
+                    self.last_sig = Some(sig);
+                } else {
+                    let fx_src_opt = Some(if depth_active {
                         self.fx_shader_depth_src.as_str()
                     } else {
                         self.fx_shader_src.as_str()
-                    })
-                } else {
-                    None
-                };
-                pres.render_preview_ex(&PreviewRequest {
-                    shader_src: None,
-                    shader_params: &[],
-                    source_image_id: slot,
-                    fx_src: fx_src_opt,
-                    fx_params: fx_slice,
-                    width: render_w,
-                    height: render_h,
-                    time_sec,
-                })
-                .ok()
-                .map(|l| (l, l))
+                    });
+                    if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
+                        shader_src: None,
+                        shader_params: &[],
+                        source_image_id: slot,
+                        fx_src: fx_src_opt,
+                        fx_params: fx_slice,
+                        width: target_w,
+                        height: target_h,
+                        time_sec,
+                    }) {
+                        self.preview_target_active = true;
+                        state.hero_image_id = HERO_IMAGE_SLOT;
+                        state.set_wallpaper_luma(luma, luma);
+                        self.last_sig = Some(sig);
+                    }
+                }
             }
-        };
-
-        if let Some((luma, bl_luma)) = result_luma {
-            state.hero_image_id = HERO_IMAGE_SLOT;
-            state.set_wallpaper_luma(luma, bl_luma);
-            self.last_sig = Some(sig);
         }
         needs_animation
     }
@@ -612,8 +745,11 @@ impl StudioPreviewEngine {
             return ResolvedPreviewSource::CustomShader(src.target.clone());
         }
 
-        // Reuse already-uploaded hero image/video frame in slot 1 if asset did not change.
-        if let Some((loaded_id, _, _)) = self.uploaded_hero
+        // Reuse already-uploaded master hero image/video frame in slot 1 if asset did not change.
+        // Only fast-path when `self.hero_is_master` is true (`D04-P1-7`), so a newly cached
+        // master or resident thumbnail immediately upgrades out of a synthetic fallback tile.
+        if self.hero_is_master
+            && let Some((loaded_id, _, _)) = self.uploaded_hero
             && loaded_id == aid
         {
             return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
@@ -663,6 +799,12 @@ impl StudioPreviewEngine {
         {
             self.uploaded_hero = Some((aid, iw, ih));
             self.hero_is_master = true;
+            self.preview_target_active = false;
+            self.hero_luma = Some((
+                aid,
+                sample_luma_8x8(&rgba, iw, ih),
+                sample_bottom_left_luma(&rgba, iw, ih),
+            ));
             let (sample, sw, sh) = downsample_rgba_for_depth(&rgba, iw, ih);
             self.hero_depth_sample = (!sample.is_empty()).then_some((aid, sample, sw, sh));
             return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
@@ -675,11 +817,22 @@ impl StudioPreviewEngine {
         {
             self.uploaded_hero = None;
             self.hero_is_master = false;
+            self.hero_luma = None;
+            self.hero_depth_sample = None;
             return ResolvedPreviewSource::UploadedSlot(it.thumb_image_id);
+        }
+
+        // Reuse existing synthetic fallback in slot 1 if still awaiting master/thumb.
+        if !self.hero_is_master
+            && let Some((loaded_id, _, _)) = self.uploaded_hero
+            && loaded_id == aid
+        {
+            return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
         }
 
         // Clean fallback for uncached remote items or undecodable video files: upload deterministic
         // artwork to slot 1 so all 33 FX chips still preview live without showing a blank canvas.
+        // Never populate `hero_depth_sample` for synthetic fallback tiles (`D04-P1-4`).
         let synth = artwork::synth_library_tile(
             src.fallback_variant,
             STUDIO_PREVIEW_MIN_W,
@@ -691,9 +844,13 @@ impl StudioPreviewEngine {
         {
             self.uploaded_hero = Some((aid, STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H));
             self.hero_is_master = false;
-            let (sample, sw, sh) =
-                downsample_rgba_for_depth(&synth, STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H);
-            self.hero_depth_sample = (!sample.is_empty()).then_some((aid, sample, sw, sh));
+            self.preview_target_active = false;
+            self.hero_luma = Some((
+                aid,
+                sample_luma_8x8(&synth, STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H),
+                sample_bottom_left_luma(&synth, STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H),
+            ));
+            self.hero_depth_sample = None;
             return ResolvedPreviewSource::UploadedSlot(HERO_IMAGE_SLOT);
         }
 
@@ -749,6 +906,7 @@ impl StudioPreviewEngine {
             height: h,
             time_sec,
         }) {
+            self.preview_target_active = true;
             return Some((luma, luma));
         }
 
@@ -769,6 +927,7 @@ impl StudioPreviewEngine {
         pres.upload_image(HERO_IMAGE_SLOT, &self.fallback_buf, w, h)
             .ok()
             .map(|()| {
+                self.preview_target_active = false;
                 (
                     sample_luma_8x8(&self.fallback_buf, w, h),
                     sample_bottom_left_luma(&self.fallback_buf, w, h),
@@ -1250,9 +1409,94 @@ mod tests {
         // Retina MacBook 1280x760 @ 2.0x -> 2560x1520 idle, 1920x1140 dragging.
         assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, false), (2560, 1520));
         assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, true), (1920, 1140));
-        // Ultrawide 5K clamps cleanly to 2880x1800 max.
-        assert_eq!(studio_preview_dims(2560.0, 1440.0, 2.0, false), (2880, 1800));
+        // 5K 16:9 preserves exact 16:9 aspect (2880x1620) AND restores 0.75x drag (2160x1214).
+        let (w5, h5) = studio_preview_dims(2560.0, 1440.0, 2.0, false);
+        assert_eq!((w5, h5), (2880, 1620));
+        let (w5d, h5d) = studio_preview_dims(2560.0, 1440.0, 2.0, true);
+        assert_eq!((w5d, h5d), (2160, 1214));
+        assert!(w5d < w5 && h5d < h5);
+        // 400% Windows DPI preserves 1280:760 aspect.
+        assert_eq!(studio_preview_dims(1280.0, 760.0, 4.0, false), (2880, 1710));
         // Tiny window clamps cleanly to 640x360 min.
         assert_eq!(studio_preview_dims(400.0, 200.0, 1.0, true), (640, 360));
+    }
+
+    #[test]
+    fn studio_image_fx_dims_preserves_portrait_square_and_ultrawide_aspect() {
+        // Portrait 1080x1920 (9:16 = 0.5625)
+        let (pw, ph) = studio_image_fx_dims(1280.0, 760.0, 2.0, false, 1080, 1920);
+        assert!(((pw as f32 / ph as f32) - (1080.0 / 1920.0)).abs() < 0.01);
+        assert!(pw <= STUDIO_PREVIEW_MAX_W && ph <= STUDIO_PREVIEW_MAX_H);
+        // Square 2048x2048 (1:1)
+        let (sw, sh) = studio_image_fx_dims(1280.0, 760.0, 2.0, false, 2048, 2048);
+        assert_eq!(sw, sh);
+        // Ultrawide 3440x1440 (21:9)
+        let (uw, uh) = studio_image_fx_dims(1280.0, 760.0, 2.0, false, 3440, 1440);
+        assert!(((uw as f32 / uh as f32) - (3440.0 / 1440.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn synthetic_fallback_never_populates_depth_sample_and_forget_hero_resets() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H, 1.0)
+            .expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.viewport_w = 640.0;
+        state.viewport_h = 360.0;
+        state.ui_scale = 1.0;
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: std::env::temp_dir().to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+        let aid: AssetId = 555;
+        state.items = vec![LibraryItem {
+            id: aid,
+            title: "REMOTE".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Curated,
+            width: 3840,
+            height: 2160,
+            tags: Vec::new(),
+            category: None,
+            luma: Some(0.5),
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            aid,
+            LibrarySource {
+                target: String::new(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 7,
+            },
+        );
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+        engine.render_studio(&mut pres, &mut state, &sources, &base_fx, false, 1.0, true, &host, &env);
+        assert!(!engine.hero_is_master);
+        assert!(
+            engine.hero_depth_sample(aid).is_none(),
+            "synthetic fallback must NOT populate hero_depth_sample"
+        );
+        engine.forget_hero(aid);
+        assert!(engine.uploaded_hero.is_none());
     }
 }

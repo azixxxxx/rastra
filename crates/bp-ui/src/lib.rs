@@ -256,7 +256,7 @@ impl Presenter {
             )
         };
         if rc == 0 {
-            Ok(luma.clamp(0.0, 1.0))
+            Ok(if luma.is_finite() { luma.clamp(0.0, 1.0) } else { 0.0 })
         } else {
             Err(rc)
         }
@@ -321,7 +321,7 @@ impl Presenter {
             )
         };
         if rc == 0 {
-            Ok(luma.clamp(0.0, 1.0))
+            Ok(if luma.is_finite() { luma.clamp(0.0, 1.0) } else { 0.0 })
         } else {
             Err(rc)
         }
@@ -505,6 +505,7 @@ impl Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{ItemKind, ItemSource};
     use crate::motion::{
         apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT,
     };
@@ -1058,12 +1059,18 @@ mod tests {
         assert!(hits.iter().any(|h| h.action == HitAction::ToggleWallhavenKeyEdit));
         assert!(!hits.iter().any(|h| h.action == HitAction::set_wallhaven_purity(2)), "NSFW must stay locked without API key");
 
-        // Enter API key -> masked bullets displayed, Clear button emitted, NSFW unlocked!
+        // Enter API key -> masked bullets displayed, Clear button emitted, NSFW unlocked after commit!
         s.apply_extended_action(ExtendedHitAction::ToggleWallhavenKeyEdit);
         assert!(s.wh_api_key_editing);
         for ch in "secretKey123".chars() {
             s.push_wh_api_key_char(ch);
         }
+        assert!(!s.has_wallhaven_api_key(), "typing must stay in draft until committed");
+        assert_eq!(s.wallhaven_api_key_masked().chars().count(), 12);
+        // Clicking the box again commits the draft as the active key.
+        s.apply_extended_action(ExtendedHitAction::ToggleWallhavenKeyEdit);
+        assert!(!s.wh_api_key_editing);
+        assert!(s.has_wallhaven_api_key());
         let (frame2, hits2) = ui.build_frame(&s, 1.0 / 60.0);
         let txt2 = String::from_utf8_lossy(frame2.text_bytes());
         assert!(!txt2.contains("secretKey123"), "API key must never render in cleartext");
@@ -1307,5 +1314,802 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
             assert!(out.cmd_count() > 10, "view {:?} emitted too few cmds: {}", view, out.cmd_count());
             assert!(!hits.is_empty(), "view {:?} missing hit regions", view);
         }
+    }
+
+    #[test]
+    fn color_filter_matches_exact_and_near_palette_and_excludes_shaders_on_non_shaders_tabs() {
+        // Distinct curated Wallhaven swatches must never cross-match within the 52 RGB threshold.
+        for (i, &a) in WALLHAVEN_COLOR_SWATCHES.iter().enumerate() {
+            let (ar, ag, ab) = ((a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
+            for (j, &b) in WALLHAVEN_COLOR_SWATCHES.iter().enumerate().skip(i + 1) {
+                let (br, bg, bb) = ((b >> 16) & 0xFF, (b >> 8) & 0xFF, b & 0xFF);
+                let d = (ar as i32 - br as i32).pow(2)
+                    + (ag as i32 - bg as i32).pow(2)
+                    + (ab as i32 - bb as i32).pow(2);
+                assert!(d > 52 * 52, "distinct swatches {i}/{j} too close: d={d}");
+            }
+        }
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let base = s.items[1].clone();
+        let mut exact = base.clone();
+        exact.id = crate::virtual_grid::asset_id_from_key("color:exact");
+        exact.title = "EXACT RED".into();
+        exact.source = ItemSource::Curated;
+        exact.kind = ItemKind::Image;
+        exact.colors = vec![0xCC3333];
+
+        let mut near = base.clone();
+        near.id = crate::virtual_grid::asset_id_from_key("color:near");
+        near.title = "NEAR RED".into();
+        near.source = ItemSource::Local;
+        near.kind = ItemKind::Image;
+        near.colors = vec![0xCE3535]; // squared RGB distance 12 <= 52^2
+
+        let mut far = base.clone();
+        far.id = crate::virtual_grid::asset_id_from_key("color:far");
+        far.title = "BLUE".into();
+        far.source = ItemSource::Curated;
+        far.kind = ItemKind::Image;
+        far.colors = vec![0x0066CC];
+
+        let mut empty = base.clone();
+        empty.id = crate::virtual_grid::asset_id_from_key("color:empty");
+        empty.title = "NO PALETTE".into();
+        empty.source = ItemSource::Curated;
+        empty.kind = ItemKind::Image;
+        empty.colors = Vec::new();
+
+        let mut shader = base.clone();
+        shader.id = crate::virtual_grid::asset_id_from_key("color:shader");
+        shader.title = "SHADER".into();
+        shader.source = ItemSource::BuiltinShader;
+        shader.kind = ItemKind::Shader;
+        shader.width = 0;
+        shader.height = 0;
+        shader.colors = Vec::new();
+
+        s.items = vec![exact, near, far, empty, shader];
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+        s.filter = FilterTab::All;
+        s.set_color_filter(Some(0xCC3333));
+        assert_eq!(s.color_filter, Some(0xCC3333));
+        assert_eq!(s.filtered_indices(), vec![0, 1], "exact + near palette match; empty/far/shader excluded");
+
+        // On SHADERS tab procedural shaders bypass palette filters (consistent with res/aspect).
+        s.set_filter(FilterTab::Shaders);
+        assert_eq!(s.filtered_indices(), vec![4]);
+        // On CURATED tab shaders are absent and palette filtering still applies.
+        s.set_filter(FilterTab::Curated);
+        assert_eq!(s.filtered_indices(), vec![0, 1]);
+    }
+
+    #[test]
+    fn gui_state_debug_redacts_wallhaven_api_key_fields() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.wh_api_key_input = "superSecretKey123".into();
+        s.wh_api_key_draft = "draftSecret999".into();
+        let dbg = format!("{s:?}");
+        assert!(dbg.contains("<redacted>"), "Debug must mark key fields redacted: {dbg}");
+        assert!(!dbg.contains("superSecretKey123"), "committed key leaked in Debug: {dbg}");
+        assert!(!dbg.contains("draftSecret999"), "draft key leaked in Debug: {dbg}");
+        assert!(!dbg.contains("Secret"), "key substring leaked in Debug: {dbg}");
+    }
+
+    #[test]
+    fn wallhaven_api_key_draft_commit_cancel_and_purity_reset() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        s.apply_extended_action(ExtendedHitAction::ToggleWallhavenKeyEdit);
+        assert!(s.wh_api_key_editing);
+        for ch in "abc123".chars() {
+            s.push_wh_api_key_char(ch);
+        }
+        assert_eq!(s.wh_api_key_draft, "abc123");
+        assert!(s.wh_api_key_input.is_empty(), "typing must never touch the committed key");
+        assert!(!s.has_wallhaven_api_key());
+        assert_eq!(s.wallhaven_api_key_masked().chars().count(), 6);
+
+        // Escape cancels and discards the draft without touching the committed key.
+        s.handle_escape();
+        assert!(!s.wh_api_key_editing);
+        assert!(s.wh_api_key_draft.is_empty());
+        assert!(s.wh_api_key_input.is_empty());
+        assert!(s.wallhaven_api_key_masked().is_empty());
+
+        // Type + click the box again commits the draft as the active key.
+        s.toggle_wallhaven_key_edit();
+        assert!(s.wh_api_key_editing);
+        for ch in "myKey42".chars() {
+            s.push_wh_api_key_char(ch);
+        }
+        s.toggle_wallhaven_key_edit();
+        assert!(!s.wh_api_key_editing);
+        assert_eq!(s.wh_api_key_input, "myKey42");
+        assert!(s.has_wallhaven_api_key());
+        s.set_wallhaven_purity(WallhavenPurity::Nsfw);
+        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
+
+        // Editing again + view switch cancels the draft and keeps the committed key + purity.
+        s.toggle_wallhaven_key_edit();
+        s.push_wh_api_key_char('X');
+        assert_eq!(s.wh_api_key_draft, "myKey42X");
+        s.set_view(GuiView::Studio);
+        assert!(!s.wh_api_key_editing);
+        assert!(s.wh_api_key_draft.is_empty());
+        assert_eq!(s.wh_api_key_input, "myKey42");
+        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
+        s.set_view(GuiView::Library);
+
+        // Backspace edits the draft only; committing an empty key resets NSFW -> SFW.
+        s.start_wh_api_key_edit();
+        for _ in 0..7 {
+            s.pop_wh_api_key_char();
+        }
+        assert!(s.wh_api_key_draft.is_empty());
+        assert_eq!(s.wh_api_key_input, "myKey42");
+        assert!(s.commit_wh_api_key(), "committed key changed to empty");
+        assert!(s.wh_api_key_input.is_empty());
+        assert!(!s.has_wallhaven_api_key());
+        assert_eq!(s.wallhaven_purity, WallhavenPurity::Sfw);
+        assert!(!s.commit_wh_api_key(), "second commit with same value is a no-op");
+
+        // clear_wallhaven_key clears both buffers and editing state.
+        s.wh_api_key_input = "keepme".into();
+        s.wh_api_key_draft = "draft".into();
+        s.wh_api_key_editing = true;
+        s.clear_wallhaven_key();
+        assert!(s.wh_api_key_input.is_empty());
+        assert!(s.wh_api_key_draft.is_empty());
+        assert!(!s.wh_api_key_editing);
+    }
+
+    #[test]
+    fn wallhaven_query_plus_topic_uses_results_query_and_never_false_empty() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut wh = s.items[1].clone();
+        wh.id = crate::virtual_grid::asset_id_from_key("wh:neon-cyberpunk");
+        wh.title = "NEON CITY".into();
+        wh.source = ItemSource::Wallhaven;
+        wh.kind = ItemKind::Image;
+        wh.tags.clear();
+        wh.category = Some("general".into());
+        wh.colors = vec![0x663399];
+        wh.width = 3840;
+        wh.height = 2160;
+        s.items = vec![wh];
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+        s.set_filter(FilterTab::Wallhaven);
+        s.set_wallhaven_topic(WallhavenTopic::Cyberpunk);
+        s.set_query("neon".into());
+        s.wallhaven_results_query = Some("neon cyberpunk".into());
+        s.mark_library_dirty();
+        s.sync_layout();
+        assert_eq!(s.effective_wallhaven_query(), "neon cyberpunk");
+        assert_eq!(
+            s.filtered_indices(),
+            vec![0],
+            "query + topic must match wallhaven_results_query and never false-trigger NO EXACT MATCHES"
+        );
+
+        // A results query unrelated to the effective query falls back to strict tag admission.
+        s.wallhaven_results_query = Some("something else".into());
+        s.mark_library_dirty();
+        s.sync_layout();
+        assert!(s.filtered_indices().is_empty());
+    }
+
+    #[test]
+    fn studio_swiss_index_wheel_scrolls_freely_with_first_item_selected() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+        s.scroll_y = 0.0;
+        s.sync_layout();
+        {
+            let (_, hits0) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(hits0.iter().any(|h| h.action == HitAction::SelectItem(0)));
+            assert!(hits0.iter().any(|h| h.action == HitAction::SelectItem(4)));
+            assert!(!hits0.iter().any(|h| h.action == HitAction::SelectItem(5)));
+        }
+
+        // Mouse wheel scrolls 3 rows down even while item 0 stays selected.
+        s.scroll_y = 90.0;
+        {
+            let (_, hits1) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(
+                hits1.iter().any(|h| h.action == HitAction::SelectItem(3)),
+                "wheel scroll must move the Swiss Index window instead of snapping back to selected_idx"
+            );
+            assert!(hits1.iter().any(|h| h.action == HitAction::SelectItem(7)));
+            assert!(!hits1.iter().any(|h| h.action == HitAction::SelectItem(0)));
+            assert!(!hits1.iter().any(|h| h.action == HitAction::SelectItem(8)));
+            assert_eq!(s.selected_idx, 0, "wheel scrolling never changes selection");
+        }
+
+        // Selecting via helper scrolls the selected row into view.
+        let idx9 = 9;
+        let _ = s.select_asset(s.items[idx9].id);
+        assert_eq!(s.selected_idx, idx9);
+        {
+            let (_, hits2) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(hits2.iter().any(|h| h.action == HitAction::SelectItem(idx9)));
+        }
+        // Selecting item 0 scrolls back up to the top.
+        let _ = s.select_asset(s.items[0].id);
+        assert_eq!(s.scroll_y, 0.0);
+
+        // Non-finite scroll never panics and clamps to row 0.
+        s.scroll_y = f32::NAN;
+        let (frame_nan, hits_nan) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(frame_nan.cmd_count() > 10 && !hits_nan.is_empty());
+    }
+
+    #[test]
+    fn initial_tab_underline_is_snapped_to_starting_view() {
+        for (view, ex, ew) in [
+            (GuiView::Library, 0.0f32, 58.0f32),
+            (GuiView::Studio, 72.0, 54.0),
+            (GuiView::Displays, 140.0, 66.0),
+        ] {
+            let s = GuiState::new(view, ThemeId::TwilightSlate, false);
+            assert!(
+                (s.motion.tab_underline_x.value - ex).abs() < 1e-4,
+                "{view:?} x={} expected {ex}",
+                s.motion.tab_underline_x.value
+            );
+            assert!(
+                (s.motion.tab_underline_w.value - ew).abs() < 1e-4,
+                "{view:?} w={} expected {ew}",
+                s.motion.tab_underline_w.value
+            );
+            assert!((s.motion.tab_underline_x.target - ex).abs() < 1e-4);
+            assert!((s.motion.tab_underline_w.target - ew).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn command_blade_has_symmetric_margins_at_narrow_widths() {
+        for &vw in &[640.0f32, 700.0, 800.0, 840.0, 1000.0, 1120.0, 1280.0] {
+            let (x, y, w) = views::cmd_blade_origin(vw);
+            let left = x;
+            let right = vw - (x + w);
+            assert!(left >= 0.0 && right > 0.0, "vw={vw}: left={left}, right={right}");
+            assert!(
+                (left - right).abs() < 0.01,
+                "vw={vw}: margins must be symmetric left={left} right={right}"
+            );
+            assert!((y - views::CMD_BLADE_TOP).abs() < 0.01);
+        }
+        let (x, _, w) = views::cmd_blade_origin(640.0);
+        assert!(w > 0.0 && w <= 640.0);
+        assert!(x >= 8.0 && 640.0 - (x + w) >= 8.0, "640x420 right margin must never be 0 pt");
+    }
+
+    #[test]
+    fn status_toast_never_overlaps_studio_or_displays_slabs_at_640x420() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // Studio 640x420 with visible toast.
+        let mut st = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        st.viewport_w = 640.0;
+        st.viewport_h = 420.0;
+        st.set_status("APPLY ERR: PIPE CLOSED".into());
+        st.sync_layout();
+        let (frame_s, hits_s) = ui.build_frame(&st, 1.0 / 60.0);
+        let toast = hits_s
+            .iter()
+            .find(|h| h.action == HitAction::DismissStatus)
+            .expect("studio toast");
+        let toast_bottom = toast.y + toast.h;
+        let fx_slab = frame_s
+            .cmds()
+            .iter()
+            .find(|c| {
+                c.kind == ffi::BP_UI_CMD_GLASS
+                    && (c.x - (640.0 - 24.0 - 380.0)).abs() < 1.0
+                    && (c.w - 380.0).abs() < 1.0
+                    && c.h > 150.0
+            })
+            .expect("FX slab glass command");
+        assert!(
+            fx_slab.y >= toast_bottom,
+            "Studio FX slab overlaps toast: slab.y={} toast_bottom={toast_bottom}",
+            fx_slab.y
+        );
+        let cat_hit = hits_s
+            .iter()
+            .find(|h| h.action == HitAction::SetFxCategory(0))
+            .expect("STYLE category hit");
+        assert!(cat_hit.y >= toast_bottom);
+        let (px, py) = (cat_hit.x + cat_hit.w * 0.5, cat_hit.y + cat_hit.h * 0.5);
+        let top = hits_s
+            .iter()
+            .rev()
+            .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+            .expect("hit at category tab");
+        assert_eq!(top.action, HitAction::SetFxCategory(0));
+
+        // Displays 640x420 with visible toast.
+        let mut dp = GuiState::new(GuiView::Displays, ThemeId::TwilightSlate, true);
+        dp.viewport_w = 640.0;
+        dp.viewport_h = 420.0;
+        dp.set_status("DISPLAY ERR: LINK LOST".into());
+        dp.sync_layout();
+        let (frame_d, hits_d) = ui.build_frame(&dp, 1.0 / 60.0);
+        let toast_d = hits_d
+            .iter()
+            .find(|h| h.action == HitAction::DismissStatus)
+            .expect("displays toast");
+        let slabs: Vec<_> = frame_d
+            .cmds()
+            .iter()
+            .filter(|c| {
+                c.kind == ffi::BP_UI_CMD_GLASS
+                    && c.w >= 250.0
+                    && c.w <= 320.0
+                    && c.h >= 280.0
+                    && c.x < 400.0
+            })
+            .collect();
+        assert_eq!(slabs.len(), 2, "expected both Displays slabs");
+        for c in slabs {
+            assert!(
+                c.y + c.h <= toast_d.y - 6.0 + 0.5,
+                "Displays slab overlaps toast: bottom={} toast_y={}",
+                c.y + c.h,
+                toast_d.y
+            );
+            assert!(!(c.y < toast_d.y + toast_d.h && toast_d.y < c.y + c.h), "toast rect overlaps slab");
+        }
+        let aa_hits: Vec<_> = hits_d
+            .iter()
+            .filter(|h| matches!(h.action, HitAction::SetAutoAdapt(_)))
+            .copied()
+            .collect();
+        assert_eq!(aa_hits.len(), 2);
+        for h in &aa_hits {
+            assert!(h.y + h.h <= toast_d.y, "SetAutoAdapt sits under the toast");
+            let (px, py) = (h.x + h.w * 0.5, h.y + h.h * 0.5);
+            let top = hits_d
+                .iter()
+                .rev()
+                .find(|r| px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h)
+                .expect("hit at SetAutoAdapt");
+            assert_eq!(top.action, h.action, "toast must not intercept SetAutoAdapt clicks");
+        }
+    }
+
+    #[test]
+    fn drag_split_wipe_does_not_hijack_swiss_index_clicks() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.split_enabled = true;
+        s.set_split_pos(0.15, true);
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+        s.sync_layout();
+        let (_, hits) = ui.build_frame(&s, 1.0 / 60.0);
+
+        let idx_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| matches!(h.action, HitAction::SelectItem(i) if i < 100))
+            .copied()
+            .collect();
+        assert!(!idx_hits.is_empty());
+        for ih in &idx_hits {
+            let (px, py) = (ih.x + ih.w * 0.5, ih.y + ih.h * 0.5);
+            let top = hits
+                .iter()
+                .rev()
+                .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+                .expect("hit at swiss row");
+            assert_eq!(top.action, ih.action, "Swiss Index row must win over Split Wipe hit strip");
+        }
+        let row0 = idx_hits
+            .iter()
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("top swiss row");
+        let sx = (0.15 * 1280.0f32).round();
+        assert!(sx >= row0.x && sx <= row0.x + row0.w);
+        let py = row0.y + row0.h * 0.5;
+        let top = hits
+            .iter()
+            .rev()
+            .find(|h| sx >= h.x && sx <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+            .expect("hit on split line inside index");
+        assert!(
+            matches!(top.action, HitAction::SelectItem(i) if i < 100),
+            "split line inside Swiss Index hijacked click: {:?}",
+            top.action
+        );
+
+        // Split Wipe badge itself remains clickable/draggable.
+        let badge = hits
+            .iter()
+            .find(|h| {
+                h.action == HitAction::DragSplitWipe
+                    && (h.w - 136.0).abs() < 0.5
+                    && (h.h - 24.0).abs() < 0.5
+            })
+            .expect("Split Wipe badge hit");
+        let (bx, by) = (badge.x + badge.w * 0.5, badge.y + badge.h * 0.5);
+        let top_b = hits
+            .iter()
+            .rev()
+            .find(|h| bx >= h.x && bx <= h.x + h.w && by >= h.y && by <= h.y + h.h)
+            .expect("hit at split badge");
+        assert_eq!(top_b.action, HitAction::DragSplitWipe);
+
+        // Strip above the Swiss Index remains draggable.
+        let above = hits
+            .iter()
+            .rev()
+            .find(|h| sx >= h.x && sx <= h.x + h.w && 8.0 >= h.y && 8.0 <= h.y + h.h)
+            .expect("hit on split strip above index");
+        assert_eq!(above.action, HitAction::DragSplitWipe);
+
+        // No tall DragSplitWipe strip overlaps the Swiss Index rectangle.
+        let overlaps_index_strip = hits.iter().any(|h| {
+            h.action == HitAction::DragSplitWipe
+                && h.h > 100.0
+                && h.x < row0.x + row0.w
+                && row0.x < h.x + h.w
+                && h.y < row0.y + row0.h
+                && row0.y < h.y + h.h
+        });
+        assert!(!overlaps_index_strip, "Split Wipe vertical strip must be clipped around Swiss Index");
+    }
+
+    #[test]
+    fn library_hover_badge_clamped_inside_visible_safe_area() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 3440x1440 ultra-wide tall cards scrolled: badge stays clear of Command Blade & Filter Blade.
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.viewport_w = 3440.0;
+        s.viewport_h = 1440.0;
+        s.sync_layout();
+        let safe_bottom = 1440.0 - 24.0 - views::FILTER_BLADE_H - 8.0;
+        let top_safe = views::CMD_BLADE_TOP + views::CMD_BLADE_H + 8.0;
+        let max_scroll = s.masonry.max_scroll_y();
+        let mut checked_wide = 0usize;
+        for frac in [0.2f32, 0.35, 0.5, 0.65, 0.8] {
+            s.scroll_y = (max_scroll * frac).max(0.0);
+            let window = {
+                let (_, _, w) = ui.build_frame_with_window(&s, 1.0 / 60.0);
+                w
+            };
+            let candidates: Vec<_> = window
+                .cards
+                .iter()
+                .filter(|c| {
+                    (c.y < top_safe && c.y + c.h > top_safe)
+                        || (c.y < safe_bottom && c.y + c.h > safe_bottom)
+                })
+                .copied()
+                .collect();
+            for card in candidates {
+                s.hovered_idx = Some(card.item_idx);
+                s.hovered_asset_id = Some(card.asset_id);
+                let (_, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                let apply = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::ApplyAsset(card.asset_id))
+                    .expect("hover badge apply hit");
+                let fx = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::OpenAssetStudio(card.asset_id))
+                    .expect("hover badge fx hit");
+                let by = apply.y.min(fx.y);
+                let bh = (apply.y + apply.h).max(fx.y + fx.h) - by;
+                let vis_top = card.y.max(top_safe);
+                let vis_bot = (card.y + card.h).min(safe_bottom);
+                assert!(by >= top_safe - 0.01, "wide badge above safe top: by={by} top_safe={top_safe}");
+                if vis_bot - vis_top >= bh - 0.01 {
+                    assert!(
+                        by + bh <= safe_bottom + 0.01,
+                        "wide badge below safe bottom: bottom={} safe_bottom={safe_bottom}",
+                        by + bh
+                    );
+                } else {
+                    // Visible card slice shorter than the badge: pinned to its top edge.
+                    assert!((by - vis_top).abs() < 0.01, "short slice badge must pin to vis_top: by={by} vis_top={vis_top}");
+                }
+                checked_wide += 1;
+            }
+        }
+        assert!(checked_wide > 0, "expected at least one card crossing the wide safe-area edge");
+
+        // 640x420 narrow viewport: card scrolled under Command Blade and card crossing Filter Blade.
+        let mut n = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        n.viewport_w = 640.0;
+        n.viewport_h = 420.0;
+        n.scroll_y = 60.0;
+        n.sync_layout();
+        let safe_bottom_n = 420.0 - 24.0 - views::FILTER_BLADE_H - 8.0;
+        let window_n = {
+            let (_, _, w) = ui.build_frame_with_window(&n, 1.0 / 60.0);
+            w
+        };
+        let narrow_candidates: Vec<_> = window_n
+            .cards
+            .iter()
+            .filter(|c| {
+                (c.y < top_safe && c.y + c.h > top_safe)
+                    || (c.y < safe_bottom_n && c.y + c.h > safe_bottom_n)
+            })
+            .copied()
+            .collect();
+        assert!(!narrow_candidates.is_empty(), "expected narrow cards crossing safe-area edges");
+        for card in narrow_candidates {
+            n.hovered_idx = Some(card.item_idx);
+            n.hovered_asset_id = Some(card.asset_id);
+            let (_, hits) = ui.build_frame(&n, 1.0 / 60.0);
+            let apply = hits
+                .iter()
+                .find(|h| h.action == HitAction::ApplyAsset(card.asset_id))
+                .expect("narrow hover badge apply hit");
+            let fx = hits
+                .iter()
+                .find(|h| h.action == HitAction::OpenAssetStudio(card.asset_id))
+                .expect("narrow hover badge fx hit");
+            let by = apply.y.min(fx.y);
+            let bh = (apply.y + apply.h).max(fx.y + fx.h) - by;
+            let vis_top = card.y.max(top_safe);
+            let vis_bot = (card.y + card.h).min(safe_bottom_n);
+            assert!(by >= top_safe - 0.01, "narrow badge above safe top: by={by}");
+            if vis_bot - vis_top >= bh - 0.01 {
+                assert!(
+                    by + bh <= safe_bottom_n + 0.01,
+                    "narrow badge below safe bottom: bottom={} safe_bottom={safe_bottom_n}",
+                    by + bh
+                );
+            } else {
+                assert!((by - vis_top).abs() < 0.01, "narrow short slice badge must pin to vis_top: by={by} vis_top={vis_top}");
+            }
+            assert!(apply.x >= 0.0 && fx.x + fx.w <= 640.0 + 0.01);
+        }
+    }
+
+    #[test]
+    fn clay_context_reuses_cleanly_after_abort_frame_and_set_pointer() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        unsafe {
+            ffi::bp_ui_clay_begin();
+            let desc = clay::elem_fixed(0, ffi::BP_DIR_COL, 10.0, 10.0);
+            ffi::bp_ui_clay_open(&desc);
+            ffi::bp_ui_clay_abort_frame();
+        }
+        ui.set_pointer(640.0, 380.0, true);
+        let s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        {
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(frame.cmd_count() > 10);
+            assert!(!hits.is_empty());
+        }
+        ui.set_pointer(320.0, 200.0, false);
+        {
+            let (frame2, hits2) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(
+                frame2.cmd_count() > 10,
+                "UiContext must stay reusable after abort_frame + set_pointer"
+            );
+            assert!(!hits2.is_empty());
+        }
+    }
+
+    #[test]
+    fn clay_unclosed_elements_are_auto_closed_at_end() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let rect_cmds = unsafe {
+            ffi::bp_ui_clay_begin();
+            let mut root = clay::elem_fixed(0, ffi::BP_DIR_COL, 200.0, 120.0);
+            root.style.kind = ffi::BP_UI_CMD_RECT;
+            ffi::bp_ui_clay_open(&root);
+            let mut child = clay::elem_fixed(0, ffi::BP_DIR_COL, 80.0, 40.0);
+            child.style.kind = ffi::BP_UI_CMD_RECT;
+            ffi::bp_ui_clay_open(&child);
+            // Intentionally leave both elements unclosed before ending the frame.
+            let mut out = ffi::BpUiFrameOutput::empty();
+            ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+            if out.cmds.is_null() {
+                0
+            } else {
+                let cmds = std::slice::from_raw_parts(out.cmds, out.cmd_count as usize);
+                cmds.iter().filter(|c| c.kind == ffi::BP_UI_CMD_RECT).count()
+            }
+        };
+        assert!(
+            rect_cmds >= 2,
+            "auto-closed unclosed elements must still emit rect commands, got {rect_cmds}"
+        );
+        let s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(frame.cmd_count() > 10, "next frame must build cleanly after unclosed auto-close");
+    }
+
+    #[test]
+    fn clay_text_measure_honors_letter_spacing() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let measure_w = |text: &[u8], ls: f32| -> f32 {
+            unsafe {
+                ffi::bp_ui_clay_begin();
+                let mut root = clay::elem_fixed(0, ffi::BP_DIR_COL, 400.0, 120.0);
+                root.style.kind = ffi::BP_UI_CMD_RECT;
+                ffi::bp_ui_clay_open(&root);
+                let td = ffi::BpUiTextDesc {
+                    utf8: text.as_ptr(),
+                    len: text.len() as u32,
+                    font_id: ffi::BP_FONT_MONO_REG,
+                    flags: 0,
+                    font_size: 10.0,
+                    letter_spacing: ls,
+                    line_height: 12.5,
+                    wrap: 0,
+                    pad0: 0,
+                    pad1: 0,
+                    color: ffi::BpUiColor::rgba(1.0, 1.0, 1.0, 1.0),
+                };
+                ffi::bp_ui_clay_text(&td);
+                ffi::bp_ui_clay_close();
+                let mut out = ffi::BpUiFrameOutput::empty();
+                ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+                if out.cmds.is_null() {
+                    return 0.0;
+                }
+                let cmds = std::slice::from_raw_parts(out.cmds, out.cmd_count as usize);
+                cmds.iter()
+                    .find(|c| c.kind == ffi::BP_UI_CMD_TEXT)
+                    .map(|c| c.w)
+                    .unwrap_or(0.0)
+            }
+        };
+        // Identical string across frames AND within the same frame must NEVER alias in Clay's
+        // measure-text cache when `letter_spacing` differs.
+        let w0 = measure_w(b"RASTRA", 0.0);
+        let w2 = measure_w(b"RASTRA", 2.0);
+        assert!(w0 > 0.0, "measured text width must be positive");
+        assert!(w2 > w0, "letter_spacing must increase measured width: w0={w0} w2={w2}");
+        let delta = w2 - w0;
+        assert!(
+            (delta - 10.0).abs() < 0.6,
+            "expected (6-1)*2.0 = 10pt width delta for identical string, got {delta}"
+        );
+        // Same-frame pair with identical text and differing letter_spacing + clean font_id mask.
+        let (same0, same2, fid0, fid2) = unsafe {
+            ffi::bp_ui_clay_begin();
+            let root = clay::elem_fixed(0, ffi::BP_DIR_COL, 640.0, 200.0);
+            ffi::bp_ui_clay_open(&root);
+            for &ls in &[0.0f32, 2.0f32] {
+                let td = ffi::BpUiTextDesc {
+                    utf8: b"RASTRA".as_ptr().cast(),
+                    len: 6,
+                    font_id: ffi::BP_FONT_MONO_REG,
+                    pad0: 0,
+                    font_size: 10.0,
+                    letter_spacing: ls,
+                    line_height: 0.0,
+                    flags: 0,
+                    wrap: 0,
+                    pad1: 0,
+                    color: ffi::BpUiColor::rgba(1.0, 1.0, 1.0, 1.0),
+                };
+                ffi::bp_ui_clay_text(&td);
+            }
+            ffi::bp_ui_clay_close();
+            let mut out = ffi::BpUiFrameOutput::empty();
+            ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+            let cmds = std::slice::from_raw_parts(out.cmds, out.cmd_count as usize);
+            let texts: Vec<_> = cmds.iter().filter(|c| c.kind == ffi::BP_UI_CMD_TEXT).collect();
+            (texts[0].w, texts[1].w, texts[0].font_id, texts[1].font_id)
+        };
+        assert!(((same2 - same0) - 10.0).abs() < 0.6, "same-frame cache alias: {same0} vs {same2}");
+        assert_eq!(fid0, ffi::BP_FONT_MONO_REG);
+        assert_eq!(fid2, ffi::BP_FONT_MONO_REG);
+        assert!(measure_w(b"RASTB", -4.0).is_finite());
+    }
+
+    #[test]
+    fn clay_scissor_end_flushes_negative_z_raw_cmds_before_pop() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let (neg_idx, push_idx, pop_idx) = unsafe {
+            ffi::bp_ui_clay_begin();
+            let mut root = clay::elem_fixed(0, ffi::BP_DIR_COL, 300.0, 200.0);
+            root.clip_x = 1;
+            root.clip_y = 1;
+            root.style.kind = ffi::BP_UI_CMD_RECT;
+            ffi::bp_ui_clay_open(&root);
+            let neg = ffi::BpUiCmd {
+                kind: ffi::BP_UI_CMD_RECT,
+                x: 1.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+                ..Default::default()
+            };
+            let pos = ffi::BpUiCmd {
+                kind: ffi::BP_UI_CMD_RECT,
+                x: 5.0,
+                y: 6.0,
+                w: 7.0,
+                h: 8.0,
+                ..Default::default()
+            };
+            ffi::bp_ui_clay_push_raw_cmd_z(&neg, std::ptr::null(), 0, -5);
+            ffi::bp_ui_clay_push_raw_cmd_z(&pos, std::ptr::null(), 0, 5);
+            ffi::bp_ui_clay_close();
+            let mut out = ffi::BpUiFrameOutput::empty();
+            ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+            if out.cmds.is_null() {
+                (usize::MAX, usize::MAX, usize::MAX)
+            } else {
+                let cmds = std::slice::from_raw_parts(out.cmds, out.cmd_count as usize);
+                let neg_idx = cmds
+                    .iter()
+                    .position(|c| {
+                        c.kind == ffi::BP_UI_CMD_RECT
+                            && (c.x - 1.0).abs() < 0.01
+                            && (c.w - 3.0).abs() < 0.01
+                    })
+                    .unwrap_or(usize::MAX);
+                let push_idx = cmds
+                    .iter()
+                    .position(|c| c.kind == ffi::BP_UI_CMD_CLIP_PUSH)
+                    .unwrap_or(usize::MAX);
+                let pop_idx = cmds
+                    .iter()
+                    .position(|c| c.kind == ffi::BP_UI_CMD_CLIP_POP)
+                    .unwrap_or(usize::MAX);
+                (neg_idx, push_idx, pop_idx)
+            }
+        };
+        assert!(push_idx != usize::MAX && pop_idx != usize::MAX, "clipped element must emit CLIP_PUSH/CLIP_POP");
+        assert!(neg_idx != usize::MAX, "negative-z raw rect must be emitted");
+        assert!(push_idx < pop_idx);
+        assert!(
+            neg_idx < pop_idx,
+            "negative-z raw cmd (idx {neg_idx}) must flush before SCISSOR_END/CLIP_POP (idx {pop_idx})"
+        );
+    }
+
+    #[test]
+    fn clay_invalid_style_kind_is_rejected() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let (cmd_count, has_invalid) = unsafe {
+            ffi::bp_ui_clay_begin();
+            let mut bad = clay::elem_fixed(0, ffi::BP_DIR_COL, 100.0, 100.0);
+            bad.style.kind = 9999;
+            ffi::bp_ui_clay_open(&bad);
+            let mut bad2 = clay::elem_fixed(0, ffi::BP_DIR_COL, 50.0, 50.0);
+            bad2.style.kind = ffi::BP_UI_CMD_CLIP_PUSH;
+            ffi::bp_ui_clay_open(&bad2);
+            ffi::bp_ui_clay_close();
+            ffi::bp_ui_clay_close();
+            let mut out = ffi::BpUiFrameOutput::empty();
+            ffi::bp_ui_clay_end(1.0 / 60.0, &mut out);
+            if out.cmds.is_null() {
+                (0u32, false)
+            } else {
+                let cmds = std::slice::from_raw_parts(out.cmds, out.cmd_count as usize);
+                let has_invalid = cmds
+                    .iter()
+                    .any(|c| c.kind == 9999 || c.kind == ffi::BP_UI_CMD_CLIP_PUSH || c.kind == ffi::BP_UI_CMD_CLIP_POP);
+                (out.cmd_count, has_invalid)
+            }
+        };
+        assert!(!has_invalid, "invalid style.kind must never reach render commands");
+        assert_eq!(cmd_count, 0, "invalid style.kind elements must not emit draw commands");
     }
 }

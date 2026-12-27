@@ -15,7 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bp_catalog::connectors::wallhaven::{
@@ -32,7 +35,7 @@ use bp_core::effects::{FxConfig, FxMode as CoreFxMode, FxPalette as CoreFxPalett
 use bp_core::ipc::IpcRequest;
 use bp_core::project::{WallpaperType, scan_directory};
 use bp_core::shader::builtin_shader_metas;
-use bp_host::{BP_CAP_IPC_NATIVE, MonitorInfo, WallpaperHost, has_cap};
+use bp_host::{BP_CAP_IPC_NATIVE, LiveHost, MonitorInfo, WallpaperHost, has_cap};
 use bp_ui::clay::{ExtendedHitAction, HitAction, HitRegion};
 use bp_ui::ffi::*;
 use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
@@ -588,6 +591,11 @@ fn build_gui_state_and_sources(
     state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
     state.fx_state.live_fx = core_mode_to_live_fx_id(core_fx.mode);
     state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
+    state.fx_state.active_category = if state.fx_state.live_fx.is_some() {
+        bp_ui::FxCategory::Live
+    } else {
+        bp_ui::state::studio_fx_desc(state.fx_state.selected_fx).category
+    };
     state.fx_palette = match core_fx.palette {
         CoreFxPalette::OneBit => FxPalette::OneBit,
         CoreFxPalette::GameBoy => FxPalette::GameBoy,
@@ -614,7 +622,7 @@ fn build_gui_state_and_sources(
         16.0
     };
     state.split_enabled = core_fx.split_enabled;
-    state.split_pos = core_fx.split_pos.clamp(0.05, 0.95);
+    state.set_split_pos(core_fx.split_pos, true);
     state.fit_mode = scale_mode_to_ui_fit(cfg.scale_mode);
     state.render_scale = clamp_render_scale(cfg.render_scale);
     state.fps_limit = clamp_fps(cfg.fps_limit) as u32;
@@ -1039,10 +1047,81 @@ fn build_gui_state_and_sources(
     (state, sources, v2_ctx, tier_name, has_real_monitors)
 }
 
-fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mut GuiState) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallhavenKeyOrigin {
+    None,
+    Env,
+    KeyFile,
+    Config,
+    UserEdited,
+}
+
+fn resolve_wallhaven_api_key_with_origin(
+    cfg: &WallpaperConfig,
+    env: &AppEnv,
+) -> (Option<String>, WallhavenKeyOrigin) {
+    if let Ok(raw) = std::env::var("RASTRA_WALLHAVEN_API_KEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (Some(trimmed.to_string()), WallhavenKeyOrigin::Env);
+        }
+    }
+    if let Some(k) = cfg.wallhaven_api_key.as_opt_str() {
+        return (Some(k.to_string()), WallhavenKeyOrigin::Config);
+    }
+    if let Some(k) = resolve_wallhaven_api_key(cfg, env) {
+        return (Some(k), WallhavenKeyOrigin::KeyFile);
+    }
+    (None, WallhavenKeyOrigin::None)
+}
+
+fn sanitize_live_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn should_accept_text_input(mods: u32, utf8_char: u32) -> Option<char> {
+    let ctrl = (mods & BP_MOD_CTRL) != 0;
+    let alt = (mods & BP_MOD_ALT) != 0;
+    let super_mod = (mods & BP_MOD_SUPER) != 0;
+    // Allow Windows AltGr (`CTRL | ALT` without `SUPER`) for international keyboards.
+    let is_altgr = ctrl && alt && !super_mod;
+    if super_mod || (ctrl && !is_altgr) {
+        return None;
+    }
+    let ch = char::from_u32(utf8_char)?;
+    if ch.is_control() || (0xF700..=0xF8FF).contains(&utf8_char) {
+        return None;
+    }
+    Some(ch)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DaemonTelemetry {
+    daemon_running: bool,
+    daemon_paused: Option<bool>,
+    daemon_fps: Option<u32>,
+    daemon_rss_mb: Option<f32>,
+    daemon_gpu_ms: Option<f32>,
+}
+
+enum DaemonIpcCmd {
+    PollTelemetry,
+    SetPaused(bool),
+    Shutdown,
+}
+
+enum DaemonIpcUpdate {
+    Telemetry(DaemonTelemetry),
+    PauseResult { ok: bool, paused: bool },
+}
+
+fn poll_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost) -> DaemonTelemetry {
     if !has_cap(host.host_caps(), BP_CAP_IPC_NATIVE) {
-        state.daemon_running = false;
-        return;
+        return DaemonTelemetry::default();
     }
     let st = ipc_send_raw(
         socket_path,
@@ -1054,16 +1133,20 @@ fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mu
         },
         host,
     );
-    state.daemon_running = st.ok;
-    if st.ok
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&st.data_json)
-    {
-        if let Some(p) = v.get("paused").and_then(|b| b.as_bool()) {
-            state.daemon_paused = p;
-        }
-        if let Some(f) = v.get("fps").and_then(|n| n.as_u64()) {
-            state.fps_limit = clamp_fps(f as i32) as u32;
-        }
+    if !st.ok {
+        // Skip `metrics` whenever `status` fails or times out (`D03-P1-01`).
+        return DaemonTelemetry::default();
+    }
+    let mut snap = DaemonTelemetry {
+        daemon_running: true,
+        ..DaemonTelemetry::default()
+    };
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&st.data_json) {
+        snap.daemon_paused = v.get("paused").and_then(|b| b.as_bool());
+        snap.daemon_fps = v
+            .get("fps")
+            .and_then(|n| n.as_u64())
+            .map(|f| clamp_fps(f as i32) as u32);
     }
     let mt = ipc_send_raw(
         socket_path,
@@ -1079,14 +1162,188 @@ fn sync_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost, state: &mu
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&mt.data_json)
     {
         if let Some(rss) = v.get("rss_bytes").and_then(|n| n.as_u64()) {
-            state.daemon_rss_mb = (rss as f32) / (1024.0 * 1024.0);
+            snap.daemon_rss_mb = Some((rss as f32) / (1024.0 * 1024.0));
         }
         if let Some(us) = v
             .get("gpu_frame_us")
             .or_else(|| v.get("render_us"))
             .and_then(|n| n.as_u64())
         {
-            state.daemon_gpu_ms = (us as f32) / 1000.0;
+            snap.daemon_gpu_ms = Some((us as f32) / 1000.0);
+        }
+    }
+    snap
+}
+
+/// Apply daemon telemetry to UI state without ever overwriting the user's `state.fps_limit` (`D03-P1-15`).
+fn apply_daemon_telemetry(state: &mut GuiState, snap: DaemonTelemetry) {
+    state.daemon_running = snap.daemon_running;
+    if !snap.daemon_running {
+        state.daemon_paused = false;
+        state.daemon_fps = None;
+        state.daemon_rss_mb = 0.0;
+        state.daemon_gpu_ms = 0.0;
+        return;
+    }
+    if let Some(p) = snap.daemon_paused {
+        state.daemon_paused = p;
+    }
+    if let Some(fps) = snap.daemon_fps {
+        state.daemon_fps = Some(fps);
+    }
+    if let Some(rss) = snap.daemon_rss_mb {
+        state.daemon_rss_mb = rss;
+    }
+    if let Some(gpu_ms) = snap.daemon_gpu_ms {
+        state.daemon_gpu_ms = gpu_ms;
+    }
+}
+
+struct DaemonIpcDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DaemonIpcDoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Lightweight non-blocking background worker for 2s daemon telemetry and `TogglePause` IPC (`D03-P1-01`).
+struct DaemonIpcWorker {
+    tx: Sender<DaemonIpcCmd>,
+    rx: Receiver<DaemonIpcUpdate>,
+    poll_in_flight: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DaemonIpcWorker {
+    fn spawn(socket_path: String) -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<DaemonIpcCmd>();
+        let (upd_tx, rx) = mpsc::channel::<DaemonIpcUpdate>();
+        let poll_in_flight = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let in_flight_bg = Arc::clone(&poll_in_flight);
+        let done_bg = Arc::clone(&done);
+        let handle = match thread::Builder::new()
+            .name("rastra-daemon-ipc".to_string())
+            .spawn(move || {
+                let _guard = DaemonIpcDoneGuard(done_bg);
+                let host = LiveHost;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        DaemonIpcCmd::Shutdown => break,
+                        DaemonIpcCmd::PollTelemetry => {
+                            let snap = poll_daemon_telemetry(&socket_path, &host);
+                            in_flight_bg.store(false, Ordering::Release);
+                            if upd_tx.send(DaemonIpcUpdate::Telemetry(snap)).is_err() {
+                                break;
+                            }
+                        }
+                        DaemonIpcCmd::SetPaused(next_p) => {
+                            let ok = if has_cap(host.host_caps(), BP_CAP_IPC_NATIVE) {
+                                ipc_send_raw(
+                                    &socket_path,
+                                    &IpcRequest {
+                                        v: 1,
+                                        id: 1,
+                                        cmd: "pause".to_string(),
+                                        paused: next_p,
+                                        ..IpcRequest::default()
+                                    },
+                                    &host,
+                                )
+                                .ok
+                            } else {
+                                false
+                            };
+                            if upd_tx
+                                .send(DaemonIpcUpdate::PauseResult { ok, paused: next_p })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("rastra: failed to spawn daemon IPC worker: {e}");
+                if let Ok(mut d) = done.0.lock() {
+                    *d = true;
+                }
+                None
+            }
+        };
+        Self {
+            tx,
+            rx,
+            poll_in_flight,
+            done,
+            handle,
+        }
+    }
+
+    fn request_telemetry(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        if self
+            .poll_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && self.tx.send(DaemonIpcCmd::PollTelemetry).is_err()
+        {
+            self.poll_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_pause(&self, paused: bool) {
+        if self.handle.is_some() {
+            let _ = self.tx.send(DaemonIpcCmd::SetPaused(paused));
+        }
+    }
+
+    fn drain_updates(&self) -> Vec<DaemonIpcUpdate> {
+        let mut out = Vec::new();
+        while let Ok(u) = self.rx.try_recv() {
+            out.push(u);
+        }
+        out
+    }
+}
+
+impl Drop for DaemonIpcWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(DaemonIpcCmd::Shutdown);
+        let Some(h) = self.handle.take() else {
+            return;
+        };
+        let exited = if let Ok(mut finished) = self.done.0.lock() {
+            let mut left = Duration::from_millis(200);
+            let mut ok = *finished;
+            while !ok && !left.is_zero() {
+                let t0 = Instant::now();
+                match self.done.1.wait_timeout(finished, left) {
+                    Ok((next, _)) => {
+                        finished = next;
+                        ok = *finished;
+                        left = left.saturating_sub(t0.elapsed());
+                    }
+                    Err(_) => break,
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if exited {
+            let _ = h.join();
+        } else {
+            drop(h);
         }
     }
 }
@@ -1120,6 +1377,7 @@ fn persist_gui_config(
     base_fx: &PersistedFxConfig,
     fx_touched: bool,
     target: Option<&str>,
+    wh_key_origin: WallhavenKeyOrigin,
     env: &AppEnv,
 ) {
     let cfg_path = env.config_path();
@@ -1143,7 +1401,13 @@ fn persist_gui_config(
     cfg.pause_on_battery = state.pause_battery;
     cfg.theme_id = state.theme_id.as_id().to_string();
     cfg.theme_auto_adapt = state.auto_adapt;
-    cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
+    // Never copy env-var or `wallhaven.key` secrets into `config.json` on unrelated saves (`D03-P1-05`).
+    if matches!(
+        wh_key_origin,
+        WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
+    ) {
+        cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
+    }
     let fx_cfg = build_effective_fx_config(state, base_fx, fx_touched);
     cfg.fx = PersistedFxConfig::from(&fx_cfg);
     if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
@@ -1174,14 +1438,14 @@ fn submit_apply_async(
     };
     let title = state.items[idx].title.clone();
     let source = if let Some(entry) = &src.catalog_v1 {
-        state.status = format!("DOWNLOADING {title}...");
+        state.set_status(format!("DOWNLOADING {title}..."));
         ApplyTargetSource::CatalogV1(entry.clone())
     } else if let Some(v2_ref) = &src.catalog_v2 {
         let Some(ctx) = v2_ctx else {
-            state.status = "CATALOG V2 CONTEXT UNAVAILABLE".to_string();
+            state.set_status("CATALOG V2 CONTEXT UNAVAILABLE".to_string());
             return;
         };
-        state.status = format!("DOWNLOADING {title}...");
+        state.set_status(format!("DOWNLOADING {title}..."));
         ApplyTargetSource::CatalogV2 {
             bucket_root: ctx.bucket_root.clone(),
             local_v2_dir: ctx.local_v2_dir.clone(),
@@ -1429,10 +1693,9 @@ fn merge_extra_source_items(
     added
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct WallhavenQuerySig {
     enabled: bool,
-    filter: FilterTab,
     query: String,
     res: ResolutionFilter,
     aspect: AspectFilter,
@@ -1456,7 +1719,6 @@ fn hash_secret_fingerprint(s: &str) -> u64 {
 fn wallhaven_query_signature(state: &GuiState) -> WallhavenQuerySig {
     WallhavenQuerySig {
         enabled: state.wallhaven_enabled,
-        filter: state.filter,
         query: state.query.trim().to_string(),
         res: state.res_filter,
         aspect: state.aspect_filter,
@@ -1638,7 +1900,10 @@ fn import_dropped_or_picked_path(
         let mut sink_err = Vec::new();
         let rc = import_single_file(path_str, None, env, &mut sink_out, &mut sink_err);
         if rc != 0 {
-            state.status = format!("IMPORT ERR: {}", String::from_utf8_lossy(&sink_err).trim());
+            state.set_status(format!(
+                "IMPORT ERR: {}",
+                String::from_utf8_lossy(&sink_err).trim()
+            ));
             return;
         }
         let stem = p
@@ -1649,7 +1914,7 @@ fn import_dropped_or_picked_path(
         if wgsl_dest.exists() {
             wgsl_dest.to_string_lossy().into_owned()
         } else {
-            state.status = String::from_utf8_lossy(&sink_out).trim().to_string();
+            state.set_status(String::from_utf8_lossy(&sink_out).trim().to_string());
             return;
         }
     } else {
@@ -1954,7 +2219,7 @@ pub fn run_gui(
     let (ww, wh, ws) = pres.window_size();
     state.viewport_w = ww.max(640) as f32;
     state.viewport_h = wh.max(420) as f32;
-    state.ui_scale = ws.clamp(1.0, 3.0);
+    state.ui_scale = sanitize_live_ui_scale(ws);
     state.sync_layout();
 
     preview_engine.upload_initial_hero(
@@ -1966,11 +2231,13 @@ pub fn run_gui(
         host,
         env,
     );
-    sync_daemon_telemetry(&ga.socket_path, host, &mut state);
+    let daemon_ipc = DaemonIpcWorker::spawn(ga.socket_path.clone());
+    daemon_ipc.request_telemetry();
 
+    let (initial_wh_key, mut wh_key_origin) = resolve_wallhaven_api_key_with_origin(&cfg, env);
     let apply_worker = ApplyWorker::spawn();
     let mut master_resolver = MasterResolver::spawn();
-    let mut wh_worker = WallhavenWorker::spawn(resolve_wallhaven_api_key(&cfg, env));
+    let mut wh_worker = WallhavenWorker::spawn(initial_wh_key);
     let konachan_opt_in = std::env::var("RASTRA_KONACHAN_OPT_IN")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut extra_worker = ExtraSourcesWorker::spawn(ExtraSourceConfig {
@@ -1979,7 +2246,7 @@ pub fn run_gui(
         ..ExtraSourceConfig::default()
     });
     let mut shader_baker = ShaderThumbBaker::spawn(cache_root.clone(), env.os_shader_tag());
-    let mut last_wh_sig = wallhaven_query_signature(&state);
+    let mut wh_loaded_sig: Option<WallhavenQuerySig> = None;
     let mut wh_seed: Option<String> = None;
     let mut wh_silent_startup = false;
     let mut wh_rate_limit_until = Instant::now();
@@ -1992,6 +2259,7 @@ pub fn run_gui(
         wh_silent_startup = state.filter == FilterTab::All && state.query.trim().is_empty();
         let spec = build_wallhaven_search_spec(&state);
         wh_worker.schedule_page(spec, 1, false, None);
+        wh_loaded_sig = Some(wallhaven_query_signature(&state));
         state.wallhaven_searching = true;
     }
     extra_worker.schedule_all_enabled(&last_extra_query, 1);
@@ -2016,19 +2284,23 @@ pub fn run_gui(
         let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
         last_tick = now;
 
-        // Per-frame live window size & DPI sync (`A01`/`A05`): maximize/restore never lags a frame.
+        // Per-frame live window size & DPI sync (`A01`/`A05`, `D03-P1-08/09`):
+        // skip `0x0` minimized rects so layout does not collapse while minimized.
         let (live_w, live_h, live_s) = pres.window_size();
-        let next_w = live_w.max(640) as f32;
-        let next_h = live_h.max(420) as f32;
-        let next_s = live_s.clamp(1.0, 3.0);
-        if (next_w - state.viewport_w).abs() > 0.5
-            || (next_h - state.viewport_h).abs() > 0.5
-            || (next_s - state.ui_scale).abs() > 0.01
-        {
-            state.viewport_w = next_w;
-            state.viewport_h = next_h;
-            state.ui_scale = next_s;
-            state.sync_layout();
+        if live_w > 0 && live_h > 0 {
+            let next_w = live_w.max(640) as f32;
+            let next_h = live_h.max(420) as f32;
+            let next_s = sanitize_live_ui_scale(live_s);
+            if (next_w - state.viewport_w).abs() > 0.5
+                || (next_h - state.viewport_h).abs() > 0.5
+                || (next_s - state.ui_scale).abs() > 0.01
+            {
+                state.viewport_w = next_w;
+                state.viewport_h = next_h;
+                state.ui_scale = next_s;
+                state.sync_layout();
+                preview_dirty = true;
+            }
         }
 
         let n = pres.poll_events(&mut events);
@@ -2039,17 +2311,20 @@ pub fn run_gui(
                 BP_EV_CLOSE => state.quit_requested = true,
                 BP_EV_RESIZE => {
                     let (rw, rh, rs) = pres.window_size();
-                    state.viewport_w = rw.max(640) as f32;
-                    state.viewport_h = rh.max(420) as f32;
-                    state.ui_scale = rs.clamp(1.0, 3.0);
-                    state.sync_layout();
-                    maybe_trigger_wallhaven_infinite_scroll(
-                        &mut state,
-                        &mut wh_worker,
-                        &wh_seed,
-                        now,
-                        wh_rate_limit_until,
-                    );
+                    if rw > 0 && rh > 0 {
+                        state.viewport_w = rw.max(640) as f32;
+                        state.viewport_h = rh.max(420) as f32;
+                        state.ui_scale = sanitize_live_ui_scale(rs);
+                        state.sync_layout();
+                        preview_dirty = true;
+                        maybe_trigger_wallhaven_infinite_scroll(
+                            &mut state,
+                            &mut wh_worker,
+                            &wh_seed,
+                            now,
+                            wh_rate_limit_until,
+                        );
+                    }
                 }
                 BP_EV_DROP_ENTER => state.set_drag_over(true),
                 BP_EV_DROP_LEAVE => state.set_drag_over(false),
@@ -2088,15 +2363,25 @@ pub fn run_gui(
                     );
                 }
                 BP_EV_KEY_DOWN => match ev.key_code {
-                    BP_KEY_ESCAPE => state.handle_escape(),
+                    BP_KEY_ESCAPE => {
+                        let was_dragging = state.active_drag != ActiveDrag::None;
+                        state.handle_escape();
+                        if was_dragging {
+                            preview_dirty = true;
+                        }
+                    }
                     BP_KEY_UP => {
                         state.selected_idx = state.selected_idx.saturating_sub(1);
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
+                        state.ensure_studio_selection_visible();
+                        master_resolver.cancel_depth();
                         preview_dirty = true;
                     }
                     BP_KEY_DOWN if state.selected_idx + 1 < state.items.len() => {
                         state.selected_idx += 1;
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
+                        state.ensure_studio_selection_visible();
+                        master_resolver.cancel_depth();
                         preview_dirty = true;
                     }
                     BP_KEY_BACKSP if state.view == GuiView::Library => {
@@ -2110,28 +2395,39 @@ pub fn run_gui(
                     }
                     BP_KEY_ENTER => {
                         if state.view == GuiView::Library && state.wh_api_key_editing {
-                            state.wh_api_key_editing = false;
-                            let next_key = state
-                                .has_wallhaven_api_key()
-                                .then(|| state.wh_api_key_input.trim().to_string());
-                            wh_worker.set_api_key(next_key.clone());
-                            persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
-                            state.set_status(if next_key.is_some() {
-                                "WALLHAVEN API KEY SAVED".to_string()
-                            } else {
-                                "WALLHAVEN API KEY CLEARED".to_string()
-                            });
+                            let changed = state.commit_wh_api_key();
+                            if changed {
+                                wh_key_origin = WallhavenKeyOrigin::UserEdited;
+                                let next_key = state
+                                    .has_wallhaven_api_key()
+                                    .then(|| state.wh_api_key_input.trim().to_string());
+                                wh_worker.set_api_key(next_key.clone());
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
+                                state.set_status(if next_key.is_some() {
+                                    "WALLHAVEN API KEY SAVED".to_string()
+                                } else {
+                                    "WALLHAVEN API KEY CLEARED".to_string()
+                                });
+                            }
                         } else if state.view == GuiView::Library && state.search_open {
                             // A05-10: Search Enter submits the search query and NEVER applies a wallpaper.
                             state.reset_scroll_and_hover();
                             state.mark_library_dirty();
                             state.sync_layout();
                             let q_trim = state.query.trim().to_string();
+                            let eff_q = state.effective_wallhaven_query();
                             if state.wallhaven_enabled
                                 && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
                             {
                                 wh_silent_startup = false;
-                                if state.wallhaven_results_query.as_deref() != Some(q_trim.as_str())
+                                if state.wallhaven_results_query.as_deref() != Some(eff_q.as_str())
                                 {
                                     replace_wallhaven_items(
                                         &mut state,
@@ -2147,31 +2443,31 @@ pub fn run_gui(
                                 state.wallhaven_loading_more = false;
                                 let spec = build_wallhaven_search_spec(&state);
                                 wh_worker.schedule_page(spec, 1, false, None);
+                                wh_loaded_sig = Some(wallhaven_query_signature(&state));
                                 state.wallhaven_searching = true;
                             }
                             if q_trim != last_extra_query {
                                 last_extra_query = q_trim.clone();
                                 extra_worker.schedule_all_enabled(&q_trim, 1);
                             }
-                        } else if state.view == GuiView::Library
-                            && state.import_open
-                            && !state.import_path.trim().is_empty()
-                        {
+                        } else if state.view == GuiView::Library && state.import_open {
+                            // D03-P1-16: Enter on open Import bar never falls through to APPLY.
                             let path_in = state.import_path.trim().to_string();
-                            import_dropped_or_picked_path(
-                                &path_in,
-                                &mut state,
-                                &mut sources_by_id,
-                                &mut item_idx_by_id,
-                                env,
-                            );
-                            state.import_open = false;
-                            state.import_path.clear();
-                            preview_dirty = true;
-                        } else if let Some(aid) = state
-                            .selected_asset_id
-                            .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
-                        {
+                            if path_in.is_empty() {
+                                state.set_status("ENTER A FILE PATH TO IMPORT".to_string());
+                            } else {
+                                import_dropped_or_picked_path(
+                                    &path_in,
+                                    &mut state,
+                                    &mut sources_by_id,
+                                    &mut item_idx_by_id,
+                                    env,
+                                );
+                                state.import_open = false;
+                                state.import_path.clear();
+                                preview_dirty = true;
+                            }
+                        } else if let Some(aid) = state.effective_selected_id() {
                             submit_apply_async(
                                 &mut state,
                                 &apply_worker,
@@ -2191,11 +2487,10 @@ pub fn run_gui(
                     _ => {}
                 },
                 BP_EV_TEXT_INPUT => {
-                    // A05-10: hidden Library inputs never capture keystrokes in Studio/Displays.
+                    // A05-10 & D03-P1-06: hidden Library inputs never capture keystrokes in Studio/Displays,
+                    // and Cmd/Ctrl shortcuts never inject literal characters (except Windows AltGr).
                     if state.view == GuiView::Library
-                        && let Some(ch) = char::from_u32(ev.utf8_char)
-                        && !ch.is_control()
-                        && !(0xF700..=0xF8FF).contains(&ev.utf8_char)
+                        && let Some(ch) = should_accept_text_input(ev.mods, ev.utf8_char)
                     {
                         if state.wh_api_key_editing {
                             state.push_wh_api_key_char(ch);
@@ -2258,35 +2553,32 @@ pub fn run_gui(
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
                                     state.set_theme(tid);
-                                    persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                    persist_gui_config(
+                                        &state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        wh_key_origin,
+                                        env,
+                                    );
                                 }
                             }
                             HitAction::SetAutoAdapt(on) => {
                                 state.set_auto_adapt(on);
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::TogglePause => {
-                                let next_p = !state.daemon_paused;
-                                let resp = ipc_send_raw(
-                                    &ga.socket_path,
-                                    &IpcRequest {
-                                        v: 1,
-                                        id: 1,
-                                        cmd: "pause".to_string(),
-                                        paused: next_p,
-                                        ..IpcRequest::default()
-                                    },
-                                    host,
-                                );
-                                if resp.ok {
-                                    state.daemon_paused = next_p;
-                                }
+                                daemon_ipc.request_pause(!state.daemon_paused);
                             }
                             HitAction::Apply => {
-                                if let Some(aid) = state
-                                    .selected_asset_id
-                                    .or_else(|| state.items.get(state.selected_idx).map(|i| i.id))
-                                {
+                                if let Some(aid) = state.effective_selected_id() {
                                     submit_apply_async(
                                         &mut state,
                                         &apply_worker,
@@ -2305,10 +2597,12 @@ pub fn run_gui(
                             }
                             HitAction::SelectAsset(aid) => {
                                 state.select_asset(aid);
+                                master_resolver.cancel_depth();
                                 preview_dirty = true;
                             }
                             HitAction::ApplyAsset(aid) => {
                                 if state.select_asset(aid).is_some() {
+                                    master_resolver.cancel_depth();
                                     preview_dirty = true;
                                     submit_apply_async(
                                         &mut state,
@@ -2328,6 +2622,7 @@ pub fn run_gui(
                             }
                             HitAction::OpenAssetStudio(aid) => {
                                 if state.select_asset(aid).is_some() {
+                                    master_resolver.cancel_depth();
                                     state.set_view(GuiView::Studio);
                                     preview_engine.invalidate();
                                     preview_dirty = true;
@@ -2339,6 +2634,7 @@ pub fn run_gui(
                                         ExtendedHitAction::ToggleDepthAi => {
                                             state.toggle_depth_ai();
                                             if !state.depth_ai_enabled {
+                                                master_resolver.cancel_depth();
                                                 if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
                                                     eprintln!("rastra: clear depth texture failed (code {rc})");
                                                 }
@@ -2359,20 +2655,43 @@ pub fn run_gui(
                                             preview_dirty = true;
                                         }
                                         ExtendedHitAction::ToggleWallhavenKeyEdit => {
-                                            let was_editing = state.wh_api_key_editing;
-                                            state.toggle_wallhaven_key_edit();
-                                            if was_editing && !state.wh_api_key_editing {
-                                                let next_key = state
-                                                    .has_wallhaven_api_key()
-                                                    .then(|| state.wh_api_key_input.trim().to_string());
-                                                wh_worker.set_api_key(next_key);
-                                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                            if state.wh_api_key_editing {
+                                                if state.commit_wh_api_key() {
+                                                    wh_key_origin = WallhavenKeyOrigin::UserEdited;
+                                                    let next_key = state
+                                                        .has_wallhaven_api_key()
+                                                        .then(|| state.wh_api_key_input.trim().to_string());
+                                                    wh_worker.set_api_key(next_key.clone());
+                                                    persist_gui_config(
+                                                        &state,
+                                                        &cfg.fx,
+                                                        fx_touched,
+                                                        None,
+                                                        wh_key_origin,
+                                                        env,
+                                                    );
+                                                    state.set_status(if next_key.is_some() {
+                                                        "WALLHAVEN API KEY SAVED".to_string()
+                                                    } else {
+                                                        "WALLHAVEN API KEY CLEARED".to_string()
+                                                    });
+                                                }
+                                            } else {
+                                                state.start_wh_api_key_edit();
                                             }
                                         }
                                         ExtendedHitAction::ClearWallhavenKey => {
                                             state.clear_wallhaven_key();
+                                            wh_key_origin = WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
-                                            persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                            persist_gui_config(
+                                                &state,
+                                                &cfg.fx,
+                                                fx_touched,
+                                                None,
+                                                wh_key_origin,
+                                                env,
+                                            );
                                             state.set_status("WALLHAVEN API KEY CLEARED".to_string());
                                         }
                                         ExtendedHitAction::SetWallhavenSorting(_)
@@ -2386,6 +2705,8 @@ pub fn run_gui(
                                 } else if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
+                                    state.ensure_studio_selection_visible();
+                                    master_resolver.cancel_depth();
                                     preview_dirty = true;
                                 }
                             }
@@ -2393,6 +2714,8 @@ pub fn run_gui(
                                 if let Some(aid) = state.items.get(i).map(|it| it.id) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(aid);
+                                    state.ensure_studio_selection_visible();
+                                    master_resolver.cancel_depth();
                                     preview_dirty = true;
                                     submit_apply_async(
                                         &mut state,
@@ -2414,6 +2737,8 @@ pub fn run_gui(
                                 if let Some(it) = state.items.get(i) {
                                     state.selected_idx = i;
                                     state.selected_asset_id = Some(it.id);
+                                    state.ensure_studio_selection_visible();
+                                    master_resolver.cancel_depth();
                                     state.set_view(GuiView::Studio);
                                     preview_engine.invalidate();
                                     preview_dirty = true;
@@ -2430,6 +2755,7 @@ pub fn run_gui(
                                 };
                                 state.fx_state.selected_fx =
                                     legacy_ui_mode_to_studio_fx_id(state.fx_mode);
+                                state.fx_state.live_fx = None;
                                 state.fx_state.matrix_rain = false;
                                 preview_dirty = true;
                             }
@@ -2553,6 +2879,9 @@ pub fn run_gui(
                             }
                             HitAction::ToggleFilters => {
                                 state.filters_open = !state.filters_open;
+                                if !state.filters_open {
+                                    state.cancel_wh_api_key_edit();
+                                }
                             }
                             HitAction::SetResolutionFilter(ri) => {
                                 state.set_resolution_filter(match ri {
@@ -2599,18 +2928,22 @@ pub fn run_gui(
                                 state.search_open = !state.search_open;
                                 if state.search_open {
                                     state.import_open = false;
+                                    state.cancel_wh_api_key_edit();
                                 }
                             }
                             HitAction::FocusSearch => {
                                 // A05-10: clicking an open Search input keeps it focused (never closes).
                                 state.search_open = true;
                                 state.import_open = false;
+                                state.cancel_wh_api_key_edit();
                             }
                             HitAction::FocusImport => {
                                 state.import_open = true;
                                 state.search_open = false;
+                                state.cancel_wh_api_key_edit();
                             }
                             HitAction::ToggleImport => {
+                                state.cancel_wh_api_key_edit();
                                 if let Ok(picked) = host.open_file_dialog(
                                     Some("Import Wallpaper or Shader"),
                                     Some("png,jpg,jpeg,mp4,mov,webm,mkv,m4v,wgsl,fs,glsl,hex,gpl,pkg"),
@@ -2635,14 +2968,28 @@ pub fn run_gui(
                                     && let Some(m) = state.monitors.get(idx)
                                 {
                                     state.target_display = m.id.clone();
-                                    persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                    persist_gui_config(
+                                        &state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        wh_key_origin,
+                                        env,
+                                    );
                                 } else {
                                     state.target_display = "all".to_string();
                                 }
                             }
                             HitAction::TargetAll => {
                                 state.target_display = "all".to_string();
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::SetFit(fi) => {
                                 state.fit_mode = match fi {
@@ -2650,7 +2997,14 @@ pub fn run_gui(
                                     2 => FitMode::Stretch,
                                     _ => FitMode::Fill,
                                 };
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::SetRenderScale(ri) => {
                                 state.render_scale = match ri {
@@ -2658,24 +3012,64 @@ pub fn run_gui(
                                     2 => 1.00,
                                     _ => 0.75,
                                 };
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::SetFps(fps) => {
                                 state.fps_limit = clamp_fps(fps as i32) as u32;
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::TogglePauseFs => {
                                 state.pause_fullscreen = !state.pause_fullscreen;
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                             HitAction::TogglePauseBat => {
                                 state.pause_battery = !state.pause_battery;
-                                persist_gui_config(&state, &cfg.fx, fx_touched, None, env);
+                                persist_gui_config(
+                                    &state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    wh_key_origin,
+                                    env,
+                                );
                             }
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Drain non-blocking daemon telemetry and TogglePause responses (`D03-P1-01/15`).
+        for ipc_upd in daemon_ipc.drain_updates() {
+            match ipc_upd {
+                DaemonIpcUpdate::Telemetry(snap) => apply_daemon_telemetry(&mut state, snap),
+                DaemonIpcUpdate::PauseResult { ok, paused } => {
+                    if ok {
+                        state.daemon_paused = paused;
+                    }
+                }
             }
         }
 
@@ -2690,10 +3084,11 @@ pub fn run_gui(
                     && Path::new(applied_path).is_file()
                     && let Some(src) = sources_by_id.get_mut(&outcome.asset_id)
                 {
-                    // Link downloaded 4K master back into Studio so switching to Studio is instant.
+                    // Link downloaded 4K master back into Studio and forget any synthetic hero (`D04-P1-7`).
                     src.cached_object_path = Some(PathBuf::from(applied_path));
+                    preview_engine.forget_hero(outcome.asset_id);
                     if state.view == GuiView::Studio
-                        && state.selected_asset_id == Some(outcome.asset_id)
+                        && state.effective_selected_id() == Some(outcome.asset_id)
                     {
                         preview_engine.invalidate();
                         preview_dirty = true;
@@ -2704,6 +3099,7 @@ pub fn run_gui(
                     &cfg.fx,
                     fx_touched,
                     outcome.applied_target.as_deref(),
+                    wh_key_origin,
                     env,
                 );
             }
@@ -2713,10 +3109,7 @@ pub fn run_gui(
         if let Some(master_out) = master_resolver.poll_master() {
             match master_out.result {
                 Ok(decoded) => {
-                    if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
-                        src.cached_object_path = Some(decoded.local_path);
-                    }
-                    if state.selected_asset_id == Some(master_out.asset_id) {
+                    if state.effective_selected_id() == Some(master_out.asset_id) {
                         if preview_engine.install_resolved_master(
                             &mut pres,
                             master_out.asset_id,
@@ -2724,11 +3117,23 @@ pub fn run_gui(
                             decoded.width,
                             decoded.height,
                         ) {
+                            if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
+                                src.cached_object_path = Some(decoded.local_path);
+                            }
+                            master_resolver.cancel_depth();
+                            master_resolver.clear_depth_failure(master_out.asset_id);
                             preview_dirty = true;
+                            if state.status == "LOADING HD..." {
+                                state.dismiss_status();
+                            }
+                        } else {
+                            master_resolver.note_master_failure(master_out.asset_id);
+                            if state.status == "LOADING HD..." {
+                                state.set_status("HD ERR: GPU UPLOAD FAILED".to_string());
+                            }
                         }
-                        if state.status == "LOADING HD..." {
-                            state.dismiss_status();
-                        }
+                    } else if let Some(src) = sources_by_id.get_mut(&master_out.asset_id) {
+                        src.cached_object_path = Some(decoded.local_path);
                     }
                 }
                 Err(msg) if msg != "cancelled" => {
@@ -2742,9 +3147,12 @@ pub fn run_gui(
         if let Some(depth_out) = master_resolver.poll_depth() {
             match depth_out.result {
                 Ok((r8, dw, dh)) => {
-                    if state.selected_asset_id == Some(depth_out.asset_id) {
+                    if state.depth_ai_enabled
+                        && state.effective_selected_id() == Some(depth_out.asset_id)
+                    {
                         if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
                             eprintln!("rastra: upload_depth_r8 failed (code {rc})");
+                            master_resolver.note_depth_failure(depth_out.asset_id);
                         } else {
                             preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
                             preview_dirty = true;
@@ -2765,13 +3173,14 @@ pub fn run_gui(
             }
         }
 
-        // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, color, or tab change.
+        // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, or color change.
+        // Switching `FilterTab::All <-> Wallhaven` (or visiting `Shaders` and returning) preserves loaded pages (`D03-P1-14`).
+        let want_wallhaven = state.wallhaven_enabled
+            && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
         let cur_wh_sig = wallhaven_query_signature(&state);
-        if cur_wh_sig != last_wh_sig {
-            last_wh_sig = cur_wh_sig;
-            let want_wallhaven = state.wallhaven_enabled
-                && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
-            if want_wallhaven {
+        if want_wallhaven {
+            if wh_loaded_sig.as_ref() != Some(&cur_wh_sig) {
+                wh_loaded_sig = Some(cur_wh_sig);
                 wh_silent_startup = false;
                 let raw_q = state.query.trim().to_string();
                 replace_wallhaven_items(
@@ -2793,22 +3202,25 @@ pub fn run_gui(
                     last_extra_query = raw_q.clone();
                     extra_worker.schedule_all_enabled(&raw_q, 1);
                 }
-            } else {
+            }
+        } else {
+            if state.wallhaven_searching || state.wallhaven_loading_more {
                 wh_worker.cancel();
                 state.wallhaven_searching = false;
                 state.wallhaven_loading_more = false;
-                if !state.wallhaven_enabled {
-                    replace_wallhaven_items(
-                        &mut state,
-                        &mut sources_by_id,
-                        &mut item_idx_by_id,
-                        Vec::new(),
-                        None,
-                    );
-                    state.wallhaven_page = 0;
-                    state.wallhaven_last_page = 0;
-                    state.wallhaven_total = 0;
-                }
+            }
+            if !state.wallhaven_enabled && wh_loaded_sig.is_some() {
+                wh_loaded_sig = None;
+                replace_wallhaven_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    Vec::new(),
+                    None,
+                );
+                state.wallhaven_page = 0;
+                state.wallhaven_last_page = 0;
+                state.wallhaven_total = 0;
             }
         }
 
@@ -2896,9 +3308,7 @@ pub fn run_gui(
 
         // Live WYSIWYG Studio Preview: Shader/Image/Video -> 33-FX full-res GPU pass + MasterResolver + Depth AI.
         if state.view == GuiView::Studio {
-            let sel_id = state
-                .selected_asset_id
-                .or_else(|| state.items.get(state.selected_idx).map(|i| i.id));
+            let sel_id = state.effective_selected_id();
             if let Some(aid) = sel_id
                 && let Some(src) = sources_by_id.get(&aid)
                 && preview_engine.needs_remote_master(aid, src, env)
@@ -3050,7 +3460,7 @@ pub fn run_gui(
 
         if now.duration_since(last_ipc_poll) >= Duration::from_secs(2) {
             last_ipc_poll = now;
-            sync_daemon_telemetry(&ga.socket_path, host, &mut state);
+            daemon_ipc.request_telemetry();
         }
 
         if state.view == GuiView::Library {
@@ -3755,5 +4165,130 @@ mod tests {
         assert_eq!(added.source, ItemSource::Curated);
         assert!(added.tags.iter().any(|t| t == "Powered by Poly Haven"));
         assert!(sources.get(&added.id).and_then(|src| src.extra_source_item.as_ref()).is_some());
+    }
+
+    #[test]
+    fn v22_daemon_telemetry_never_overwrites_user_fps_limit() {
+        let mut s = GuiState::new(GuiView::Displays, ThemeId::TwilightSlate, true);
+        s.fps_limit = 30;
+        apply_daemon_telemetry(
+            &mut s,
+            DaemonTelemetry {
+                daemon_running: true,
+                daemon_paused: Some(true),
+                daemon_fps: Some(60),
+                daemon_rss_mb: Some(24.5),
+                daemon_gpu_ms: Some(1.2),
+            },
+        );
+        assert_eq!(s.fps_limit, 30, "telemetry must never clobber user fps_limit");
+        assert_eq!(s.daemon_fps, Some(60));
+        assert!(s.daemon_paused);
+        assert!((s.daemon_rss_mb - 24.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn v22_wallhaven_sig_preserves_pages_across_filter_tab_switches() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.set_filter(FilterTab::All);
+        let sig_all = wallhaven_query_signature(&s);
+        s.set_filter(FilterTab::Wallhaven);
+        let sig_wh = wallhaven_query_signature(&s);
+        s.set_filter(FilterTab::Shaders);
+        let sig_sh = wallhaven_query_signature(&s);
+        assert_eq!(sig_all, sig_wh, "ALL <-> WALLHAVEN must keep Wallhaven signature intact");
+        assert_eq!(sig_wh, sig_sh, "FilterTab must not invalidate Wallhaven query signature");
+    }
+
+    #[test]
+    fn v22_text_input_ignores_cmd_ctrl_shortcuts_but_allows_altgr() {
+        assert_eq!(should_accept_text_input(0, 'a' as u32), Some('a'));
+        assert_eq!(should_accept_text_input(BP_MOD_SHIFT, 'A' as u32), Some('A'));
+        assert_eq!(should_accept_text_input(BP_MOD_SUPER, 'v' as u32), None);
+        assert_eq!(should_accept_text_input(BP_MOD_CTRL, 'c' as u32), None);
+        assert_eq!(should_accept_text_input(BP_MOD_SUPER | BP_MOD_ALT, 'v' as u32), None);
+        // Windows AltGr (CTRL | ALT without SUPER) passes through for international characters.
+        assert_eq!(should_accept_text_input(BP_MOD_CTRL | BP_MOD_ALT, '@' as u32), Some('@'));
+    }
+
+    #[test]
+    fn v22_live_ui_scale_allows_windows_400_pct_dpi() {
+        assert_eq!(sanitize_live_ui_scale(3.5), 3.5);
+        assert_eq!(sanitize_live_ui_scale(4.0), 4.0);
+        assert_eq!(sanitize_live_ui_scale(0.5), 0.5);
+        assert_eq!(sanitize_live_ui_scale(10.0), 8.0);
+        assert_eq!(sanitize_live_ui_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_live_ui_scale(0.0), 1.0);
+    }
+
+    #[test]
+    fn v22_persist_gui_config_never_copies_env_or_keyfile_secret_into_config_json() {
+        let dir = std::env::temp_dir().join(format!("rastra_wh_origin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let initial = WallpaperConfig::default();
+        save_config_checked(&env.config_path(), &initial, None).unwrap();
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.wh_api_key_input = "env-secret-should-not-leak".to_string();
+
+        // Saving with Env or KeyFile provenance must NOT write the secret into config.json.
+        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::Env, &env);
+        let after_env = load_config_checked(&env.config_path()).unwrap();
+        assert!(after_env.wallhaven_api_key.as_opt_str().is_none());
+
+        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::KeyFile, &env);
+        let after_kf = load_config_checked(&env.config_path()).unwrap();
+        assert!(after_kf.wallhaven_api_key.as_opt_str().is_none());
+
+        // Saving after explicit user edit persists cleanly.
+        s.wh_api_key_input = "user-entered-key-999".to_string();
+        persist_gui_config(&s, &initial.fx, false, None, WallhavenKeyOrigin::UserEdited, &env);
+        let after_user = load_config_checked(&env.config_path()).unwrap();
+        assert_eq!(
+            after_user.wallhaven_api_key.as_opt_str(),
+            Some("user-entered-key-999")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v22_startup_syncs_fx_category_and_snaps_split_pos_motion() {
+        let dir = std::env::temp_dir().join(format!("rastra_startup_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let mut cfg = WallpaperConfig::default();
+        cfg.fx.mode = "living_scene".to_string();
+        cfg.fx.split_enabled = true;
+        cfg.fx.split_pos = 0.80;
+        let ga = GuiArgs {
+            view: "studio".to_string(),
+            ..GuiArgs::default()
+        };
+        let host = bp_host::MockHost::default();
+        let (state, _, _, _, _) = build_gui_state_and_sources(&ga, &cfg, &host, &env);
+        assert_eq!(state.fx_state.active_category, bp_ui::FxCategory::Live);
+        assert_eq!(state.fx_state.live_fx, Some(bp_ui::LiveFxId::Living));
+        assert!((state.split_pos - 0.80).abs() < 0.001);
+        assert!(
+            (state.motion.split_pos.value - 0.80).abs() < 0.001,
+            "startup split_pos motion must snap to persisted 0.80, got {}",
+            state.motion.split_pos.value
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
