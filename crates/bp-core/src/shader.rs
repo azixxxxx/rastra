@@ -1,4 +1,4 @@
-//! Curated 100-shader gallery library across 10 schools (`ADR-0010`), `naga` WGSL -> MSL/HLSL SM 5.0
+//! Curated 95-shader gallery library across 10 schools (`ADR-0010`, `ADR-0011`), `naga` WGSL -> MSL/HLSL SM 5.0
 //! compiler, LZ4-packed kernel bundle, and deterministic pure-Rust CPU renderer (`ADR-0006`).
 
 #[path = "shader_catalog.rs"]
@@ -89,12 +89,12 @@ pub struct ShaderPayload {
     pub params_bytes: Vec<u8>,
 }
 
-/// Return metadata for all 100 curated built-in gallery shaders across 10 schools.
+/// Return metadata for all 95 curated built-in gallery shaders across 10 schools.
 pub fn builtin_shader_metas() -> &'static [ShaderMeta] {
     &shader_catalog::BUILTIN_METAS
 }
 
-/// Return the ordered IDs of all 100 curated built-in gallery shaders.
+/// Return the ordered IDs of all 95 curated built-in gallery shaders.
 pub fn library_ids() -> &'static [&'static str] {
     &shader_catalog::BUILTIN_IDS
 }
@@ -104,7 +104,7 @@ pub fn builtin_shader_schools() -> &'static [ShaderSchool] {
     &SHADER_SCHOOLS
 }
 
-/// Return all curated built-in shaders belonging to a specific visual school (10 per school).
+/// Return all curated built-in shaders belonging to a specific visual school.
 pub fn shaders_in_school(school: ShaderSchool) -> Vec<&'static ShaderMeta> {
     shader_catalog::SHADER_SPECS
         .iter()
@@ -472,25 +472,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curated_library_has_100_unique_shaders_across_10_schools() {
+    fn curated_library_has_95_unique_shaders_across_10_schools() {
         let metas = builtin_shader_metas();
         let ids = library_ids();
-        assert_eq!(metas.len(), 100);
-        assert_eq!(ids.len(), 100);
+        assert_eq!(metas.len(), 95);
+        assert_eq!(ids.len(), 95);
         let uniq: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
-        assert_eq!(uniq.len(), 100);
+        assert_eq!(uniq.len(), 95);
         for (meta, id) in metas.iter().zip(ids.iter()) {
             assert_eq!(meta.id, *id);
             assert!(builtin_wgsl_source(id).is_some(), "missing WGSL for {id}");
         }
+        let mut total_by_school = 0usize;
         for school in builtin_shader_schools() {
+            let expected = match school {
+                ShaderSchool::SilkFabric => 7,
+                ShaderSchool::LightMonoliths | ShaderSchool::MinimalistOrganic => 9,
+                _ => 10,
+            };
+            let count = shaders_in_school(*school).len();
             assert_eq!(
-                shaders_in_school(*school).len(),
-                10,
-                "school {} must have exactly 10 shaders",
+                count,
+                expected,
+                "school {} must have exactly {expected} shaders",
                 school.name()
             );
+            total_by_school += count;
         }
+        assert_eq!(total_by_school, 95);
     }
 
     #[test]
@@ -582,6 +591,11 @@ mod tests {
         assert!(builtin_wgsl_source("Zen_Ink").is_some());
         assert_eq!(resolve_shader_id("celadon_dew_ripples"), Some("celadon_dew"));
         assert!(builtin_wgsl_source("celadon_dew_ripples").is_some());
+        assert_eq!(resolve_shader_id("warm_linen_folds"), Some("limestone_silk"));
+        assert_eq!(resolve_shader_id("travertine_silk"), Some("limestone_silk"));
+        assert_eq!(resolve_shader_id("parchment_pleats"), Some("alabaster_drape"));
+        assert_eq!(resolve_shader_id("bauhaus_oculus"), Some("turrell_skyspace"));
+        assert_eq!(resolve_shader_id("kyoto_stone_ripples"), Some("zen_sand_garden"));
         assert!(builtin_wgsl_source("unknown_shader").is_none());
     }
 
