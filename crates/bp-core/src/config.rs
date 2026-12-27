@@ -260,7 +260,7 @@ impl Default for WallpaperConfig {
             display_id: "all".to_string(),
             scale_mode: ScaleMode::Fill,
             fps_limit: 60,
-            render_scale: 0.75,
+            render_scale: 1.0,
             shader_speed: 1.0,
             volume: 50,
             muted: true,
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(c.display_id, "all");
         assert_eq!(c.scale_mode, ScaleMode::Fill);
         assert_eq!(c.fps_limit, 60);
-        assert_eq!(c.render_scale, 0.75);
+        assert_eq!(c.render_scale, 1.0);
         assert_eq!(c.shader_speed, 1.0);
         assert_eq!(c.volume, 50);
         assert!(c.muted);
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(old.display_id, "all");
         assert_eq!(old.theme_id, "twilight_slate");
         assert!(!old.theme_auto_adapt);
-        assert_eq!(old.render_scale, 0.75);
+        assert_eq!(old.render_scale, 1.0);
         assert_eq!(old.shader_speed, 1.0);
         assert_eq!(old.scale_mode, ScaleMode::Fill);
         assert!(old.muted);

@@ -19,12 +19,16 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use clay::{HitAction, HitRegion, UiBuilder};
+pub use clay::{ExtendedHitAction, HitAction, HitRegion, UiBuilder};
 pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
-    studio_fx_from_u8, ActiveDrag, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
-    GuiView, LibraryItem, MonitorSpec, StudioFxId, ALL_FX_CATEGORIES, ALL_STUDIO_FX,
+    is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_from_u8, ActiveDrag,
+    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
+    LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting,
+    WallhavenTopRange, WallhavenTopic, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX,
+    ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
+    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -327,6 +331,22 @@ impl Presenter {
         unsafe { ffi::bp_ui_presenter_free_image(self.raw, id) }
     }
 
+    /// Upload an optional R8 depth map for Tier 2 AI 2.5D Living-Photo preview (`None` clears).
+    pub fn upload_depth_r8(&mut self, r8: Option<&[u8]>, width: u32, height: u32) -> Result<(), i32> {
+        let (ptr, w, h) = match r8 {
+            Some(buf) => {
+                let expected = (width as usize).saturating_mul(height as usize);
+                if expected == 0 || buf.len() < expected {
+                    return Err(-1);
+                }
+                (buf.as_ptr(), width, height)
+            }
+            None => (std::ptr::null(), 0, 0),
+        };
+        let rc = unsafe { ffi::bp_ui_presenter_upload_depth_r8(self.raw, ptr, w, h) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
     pub fn gpu_bytes(&self) -> u64 {
         unsafe { ffi::bp_ui_presenter_gpu_bytes(self.raw) }
     }
@@ -446,6 +466,9 @@ impl Presenter {
         Err(-2)
     }
     pub fn free_image(&mut self, _: u32) {}
+    pub fn upload_depth_r8(&mut self, _: Option<&[u8]>, _: u32, _: u32) -> Result<(), i32> {
+        Err(-2)
+    }
     pub fn gpu_bytes(&self) -> u64 {
         0
     }
@@ -660,7 +683,14 @@ mod tests {
                 s.set_fx_category(cat);
                 let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
                 let text_all = String::from_utf8_lossy(frame.text_bytes());
-                assert!(text_all.contains("STYLE") && text_all.contains("BLUR") && text_all.contains("OPTICS") && text_all.contains("ANALOG"));
+                assert!(
+                    text_all.contains("STYLE")
+                        && text_all.contains("LIVE")
+                        && text_all.contains("BLUR")
+                        && text_all.contains("OPTICS")
+                        && text_all.contains("ANALOG")
+                );
+                assert!(!text_all.contains("CMYK"), "CMYK must not appear in Studio FX slab");
             }
         }
     }
@@ -670,10 +700,14 @@ mod tests {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
-        // Verify descriptor indices stay 1:1 with `StudioFxId as u8`.
-        for (idx, desc) in ALL_STUDIO_FX.iter().enumerate() {
-            assert_eq!(desc.id as u8, idx as u8);
-            assert_eq!(studio_fx_from_u8(idx as u8), Some(desc.id));
+        // Verify `ALL_STUDIO_FX` excludes CMYK and every entry round-trips via `studio_fx_from_u8`.
+        assert_eq!(ALL_STUDIO_FX.len(), 27);
+        assert!(
+            !ALL_STUDIO_FX.iter().any(|d| d.label.contains("CMYK")),
+            "CMYK must be completely removed from ALL_STUDIO_FX"
+        );
+        for desc in ALL_STUDIO_FX {
+            assert_eq!(studio_fx_from_u8(desc.id as u8), Some(desc.id));
         }
         assert_eq!(studio_fx_from_u8(255), None);
 
@@ -863,6 +897,201 @@ mod tests {
             out.cmd_count()
         };
         assert_eq!(after, baseline, "out-of-frame raw cmds must not leak into next frame");
+    }
+
+    #[test]
+    fn v21_toast_ttl_scope_escape_and_dismiss_affordance() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+
+        // Info toast: 3.5s TTL, scoped to Library, clears on view switch.
+        s.set_status("APPLIED AURORA".to_string());
+        assert!((s.status_ttl_sec - 3.5).abs() < 1e-4);
+        assert_eq!(s.status_scope, Some(GuiView::Library));
+        assert!(s.status_is_visible());
+        {
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            assert!(txt.contains("APPLIED AURORA"));
+            assert!(txt.contains('\u{00D7}'), "toast must show subtle × dismiss affordance");
+            assert!(hits.iter().any(|h| h.action == HitAction::DismissStatus));
+        }
+        assert!(s.tick_status(2.0));
+        assert!(s.status_is_visible());
+        assert!(s.tick_status(1.6)); // expires on this frame
+        assert!(!s.status_is_visible());
+        assert!(!s.tick_status(0.1), "expired toast must stop requesting redraws");
+
+        // View change clears out-of-scope informational toasts.
+        s.set_status("CATALOG SYNCED".to_string());
+        assert!(s.status_is_visible());
+        s.set_view(GuiView::Studio);
+        assert!(!s.status_is_visible(), "info toast must clear when leaving view");
+
+        // Error toast: 8.0s TTL, persists across view switch, dismissed by Escape (never quits).
+        s.set_status("APPLY ERR: PIPE CLOSED".to_string());
+        assert!((s.status_ttl_sec - 8.0).abs() < 1e-4);
+        s.set_view(GuiView::Displays);
+        assert!(s.status_is_visible());
+        s.handle_escape();
+        assert!(!s.status_is_visible(), "Escape must dismiss visible toast");
+        assert!(!s.quit_requested, "Escape must never quit");
+
+        // Active progress ending in `...` has infinite TTL until cleared/replaced.
+        s.set_status("DOWNLOADING 4K MASTER...".to_string());
+        assert!(s.status_ttl_sec.is_infinite());
+        assert!(s.tick_status(120.0));
+        assert!(s.status_is_visible());
+    }
+
+    #[test]
+    fn v21_studio_live_tab_depth_ai_and_zero_overlap() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // All 6 LIVE FX entries must be animated and round-trip via live_fx_from_u8.
+        assert_eq!(ALL_LIVE_FX.len(), 6);
+        for desc in ALL_LIVE_FX {
+            assert!(desc.animated, "{:?} must be animated", desc.id);
+            assert_eq!(live_fx_from_u8(desc.id as u8), Some(desc.id));
+        }
+
+        for &(vw, vh) in &[(640.0f32, 420.0), (1120.0, 680.0), (1280.0, 760.0)] {
+            let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.set_fx_category(FxCategory::Live);
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            for lbl in ["LIVING", "WATER", "SUNBEAMS", "BREEZE", "PARTICLES", "TWINKLE", "AI 2.5D DEPTH"] {
+                assert!(txt.contains(lbl), "LIVE tab missing {lbl} at {vw}x{vh}");
+            }
+            assert!(
+                hits.iter().any(|h| h.action == HitAction::InstallDepthModel),
+                "NotInstalled state must emit InstallDepthModel"
+            );
+            for desc in ALL_LIVE_FX {
+                assert!(
+                    hits.iter().any(|h| h.action == HitAction::select_live_fx(desc.id as u8)),
+                    "missing hit for {:?}",
+                    desc.id
+                );
+            }
+            // Verify zero overlap between Swiss Index hits and FX Slab hits, and below Command Blade.
+            let (_, cmd_y, _) = views::cmd_blade_origin(vw);
+            let cmd_bottom = cmd_y + views::CMD_BLADE_H;
+            let idx_hits: Vec<_> = hits
+                .iter()
+                .filter(|h| matches!(h.action, HitAction::SelectItem(i) if i < 100))
+                .collect();
+            let fx_hits: Vec<_> = hits
+                .iter()
+                .filter(|h| {
+                    matches!(h.action, HitAction::SetFxCategory(_))
+                        || h.action == HitAction::InstallDepthModel
+                        || matches!(h.action.extended(), Some(ExtendedHitAction::SelectLiveFx(_)))
+                })
+                .collect();
+            assert!(!idx_hits.is_empty() && !fx_hits.is_empty());
+            for fh in &fx_hits {
+                assert!(fh.y >= cmd_bottom, "FX hit collided with Command Blade at {vw}x{vh}");
+                for ih in &idx_hits {
+                    let ox = fh.x < ih.x + ih.w && ih.x < fh.x + fh.w;
+                    let oy = fh.y < ih.y + ih.h && ih.y < fh.y + fh.h;
+                    assert!(!(ox && oy), "FX hit overlapped Swiss Index at {vw}x{vh}");
+                }
+            }
+        }
+
+        // Ready state emits ToggleDepthAi and toggles depth_ai_enabled cleanly.
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.set_fx_category(FxCategory::Live);
+        s.depth_model_state = DepthModelUiState::Ready;
+        let (_frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(hits.iter().any(|h| h.action == HitAction::ToggleDepthAi));
+        assert!(s.apply_extended_action(HitAction::ToggleDepthAi.extended().unwrap()));
+        assert!(s.depth_ai_enabled);
+        assert!(s.apply_extended_action(HitAction::select_live_fx(LiveFxId::Water as u8).extended().unwrap()));
+        assert_eq!(s.fx_state.live_fx, Some(LiveFxId::Water));
+    }
+
+    #[test]
+    fn v21_wallhaven_controls_api_key_topics_pager_and_apply_vcenter() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        assert!(s.wallhaven_enabled, "Wallhaven must default to enabled in v2.1");
+
+        s.set_filter(FilterTab::Wallhaven);
+        s.filters_open = true;
+        s.wallhaven_page = 2;
+        s.wallhaven_last_page = 100;
+        s.wallhaven_total = 2400;
+        s.wallhaven_loading_more = true;
+
+        let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt = String::from_utf8_lossy(frame.text_bytes());
+        assert!(!txt.contains("WALLHAVEN:"), "WALLHAVEN: ON/OFF row must be removed from popover");
+        assert!(txt.contains("CYBERPUNK") && txt.contains("LANDSCAPE") && txt.contains("SPACE"));
+        assert!(txt.contains("WALLHAVEN ·") && txt.contains("2,400") && txt.contains("LOADING..."));
+        assert!(!s.status_is_visible(), "pagination pill must NOT fire a global status toast");
+
+        // Verify APPLY button uses both horizontal and optical vertical centering flags.
+        let apply_cmd = frame
+            .cmds()
+            .iter()
+            .find(|c| {
+                c.kind == ffi::BP_UI_CMD_TEXT
+                    && frame.text_bytes().get(c.text_off as usize..(c.text_off + c.text_len) as usize)
+                        == Some(b"APPLY")
+            })
+            .expect("APPLY text command");
+        assert_ne!(apply_cmd.flags & ffi::BP_UI_FLAG_TEXT_CENTER, 0);
+        assert_ne!(apply_cmd.flags & ffi::BP_UI_FLAG_TEXT_VCENTER, 0);
+
+        // Sorting, TopRange, Topic, Color, and API key edit hit actions present; NSFW locked without key.
+        assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_sorting(1)));
+        assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_top_range(0)));
+        assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_topic(3)));
+        assert!(hits.iter().any(|h| h.action == HitAction::set_color_filter(Some(0x0066CC))));
+        assert!(hits.iter().any(|h| h.action == HitAction::ToggleWallhavenKeyEdit));
+        assert!(!hits.iter().any(|h| h.action == HitAction::set_wallhaven_purity(2)), "NSFW must stay locked without API key");
+
+        // Enter API key -> masked bullets displayed, Clear button emitted, NSFW unlocked!
+        s.apply_extended_action(ExtendedHitAction::ToggleWallhavenKeyEdit);
+        assert!(s.wh_api_key_editing);
+        for ch in "secretKey123".chars() {
+            s.push_wh_api_key_char(ch);
+        }
+        let (frame2, hits2) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt2 = String::from_utf8_lossy(frame2.text_bytes());
+        assert!(!txt2.contains("secretKey123"), "API key must never render in cleartext");
+        assert!(txt2.contains("\u{2022}\u{2022}\u{2022}\u{2022}"), "API key must render masked bullets");
+        assert!(hits2.iter().any(|h| h.action == HitAction::ClearWallhavenKey));
+        assert!(hits2.iter().any(|h| h.action == HitAction::set_wallhaven_purity(2)), "NSFW must unlock with API key");
+        s.apply_extended_action(ExtendedHitAction::SetWallhavenPurity(2));
+        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
+
+        // Clearing API key resets NSFW back to SFW immediately.
+        s.apply_extended_action(ExtendedHitAction::ClearWallhavenKey);
+        assert!(!s.has_wallhaven_api_key());
+        assert_eq!(s.wallhaven_purity, WallhavenPurity::Sfw);
+
+        // Pagination pill MUST NOT render outside Library view.
+        s.set_view(GuiView::Studio);
+        let (frame_st, _) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(!String::from_utf8_lossy(frame_st.text_bytes()).contains("2,400"));
+    }
+
+    #[cfg(bp_ui_has_presenter)]
+    #[test]
+    fn presenter_upload_depth_r8_accepts_valid_and_clears() {
+        let mut pres = Presenter::new_headless(64, 48, 1.0).expect("headless presenter");
+        let depth = vec![128u8; 32 * 18];
+        assert!(pres.upload_depth_r8(Some(&depth), 32, 18).is_ok());
+        assert!(pres.upload_depth_r8(None, 0, 0).is_ok());
+        assert!(pres.upload_depth_r8(Some(&depth[..4]), 32, 18).is_err());
     }
 
     #[cfg(all(bp_ui_has_presenter, target_os = "macos"))]

@@ -8,7 +8,7 @@ fn shade(uv: vec2<f32>, t_in: f32) -> vec3<f32> {
     let p = p_unit * sc;
 
     // Smooth board-formed architectural concrete with crisp joint seams (zero blotchy clouds!)
-    let micro = (rs_hash12(floor(uv * rs_res() / max(frame.dpr, 1.0))) - 0.5) * 0.018;
+    let micro = (rs_hash12(floor(uv * rs_res())) - 0.5) * 0.018;
     let soft_var = (rs_snoise(p * 2.8) * 0.5 + 0.5) * 0.025;
     var col = rs_mix_oklab(K_C0, K_C1, clamp(0.52 - p_unit.y * 0.55 + soft_var, 0.0, 1.0)) + vec3<f32>(micro);
 

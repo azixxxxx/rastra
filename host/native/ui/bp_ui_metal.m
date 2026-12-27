@@ -17,8 +17,7 @@
 #include "bp_ui_metal_preview.h"
 
 @interface BpGlyphBox : NSObject
-@property MTLRegion region;
-@property float ax, ay, advance;
+@property MTLRegion region; @property float ax, ay, advance, inkL, inkR;
 @end
 @implementation BpGlyphBox
 @end
@@ -26,14 +25,14 @@
     NSString *key = [NSString stringWithFormat:@"%u-%g-%g", fid, (double)fs, (double)sc]; CTFontRef f = (__bridge CTFontRef)p->fonts[key];
     if (f) return f;
     NSArray *names = @[@".AppleSystemUIFont", @"HelveticaNeue-Medium", @"HelveticaNeue-Bold", @"HelveticaNeue-Bold", @"Menlo", @"Menlo-Bold"];
-    f = CTFontCreateWithName((__bridge CFStringRef)names[fid < BP_FONT_COUNT ? fid : 0], fs * sc, NULL); if (f) p->fonts[key] = (__bridge_transfer id)f;
-    return f;
+    f = CTFontCreateWithName((__bridge CFStringRef)names[fid < BP_FONT_COUNT ? fid : 0], fs * sc, NULL);
+    if (f) p->fonts[key] = (__bridge_transfer id)f; return f;
 }
 static CTLineRef bp_text_line(CTFontRef f, uint32_t cp) {
     if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu; uint32_t be = CFSwapInt32HostToBig(cp);
     NSString *s = [[NSString alloc] initWithBytes:&be length:4 encoding:NSUTF32BigEndianStringEncoding]; if (!s) return NULL;
-    NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName : (__bridge id)f};
-    return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:s attributes:attrs]);
+    return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc]
+        initWithString:s attributes:@{(__bridge id)kCTFontAttributeName : (__bridge id)f}]);
 }
 static double bp_advance(CTFontRef f, uint32_t cp) {
     UniChar ch = (UniChar)cp; CGGlyph glyph = 0;
@@ -93,9 +92,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     [clearCmd commit]; [clearCmd waitUntilCompleted]; target = t; blurA = a; blurB = b; width = w; height = h; [self recalcBytes]; return BP_UI_OK;
 }
 - (void)recalcBytes {
-    bytes = (headless && target ? (uint64_t)width * height * 4u : 0u) + (uint64_t)blurA.width * blurA.height * 4u * 2u
-        + (uint64_t)atlasDim * atlasDim + 4096u;
-    if (!headless && layer) { NSSize s = layer.drawableSize; bytes += (uint64_t)s.width * (uint64_t)s.height * 4u * 2u; }
+    bytes = (headless && target ? (uint64_t)width * height * 4u : 0u) + (uint64_t)blurA.width * blurA.height * 8u + (uint64_t)atlasDim * atlasDim + 4096u;
+    if (!headless && layer) { NSSize s = layer.drawableSize; bytes += (uint64_t)s.width * (uint64_t)s.height * 8u; }
     for (id key in images) { id<MTLTexture> t = images[key]; bytes += (uint64_t)t.width * t.height * 4u; }
 }
 - (void)prepareAtlas:(float)sc {
@@ -158,24 +156,28 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
             if (!enc) return BP_UI_ERR_DEVICE; bp_bind_ui(enc, self, sc, cur, db, 0); continue;
         }
         if (c->kind == BP_UI_CMD_TEXT) {
-            float spacing = c->p1 * sc, total = 0;
-            for (uint32_t j = c->text_off; j < c->text_off + c->text_len;) {
-                uint32_t pos = j, cp = bp_ui_utf8_decode(text, c->text_off + c->text_len, &pos); j = pos;
-                BpGlyphBox *g = [self glyph:cp font:c->font_id size:c->p0 sc:sc cmd:cmd]; total += g.advance + spacing;
-            }
-            total = fmaxf(0, total - spacing);
-            float pen = (c->flags & BP_UI_FLAG_TEXT_RIGHT) ? c->w * sc - total :
-                ((c->flags & BP_UI_FLAG_TEXT_CENTER) ? (c->w * sc - total) * 0.5f : 0);
+            float spacing = c->p1 * sc, total = 0, minInk = 1e9f, maxInk = -1e9f;
+            CTFontRef tf = (c->flags & BP_UI_FLAG_TEXT_VCENTER) ? bp_font(self, c->font_id, c->p0, sc) : NULL;
+            float cap = (tf && CTFontGetCapHeight(tf) > 0.0) ? (float)CTFontGetCapHeight(tf) : (c->p0 * sc * 0.70f);
+            float base = c->y * sc + (c->h * sc + cap) * 0.5f;
             for (uint32_t j = c->text_off; j < c->text_off + c->text_len;) {
                 uint32_t pos = j, cp = bp_ui_utf8_decode(text, c->text_off + c->text_len, &pos); j = pos;
                 BpGlyphBox *g = [self glyph:cp font:c->font_id size:c->p0 sc:sc cmd:cmd];
-                if (!g || dn >= drawCap) continue;
-                float gx = floorf(c->x * sc + pen + g.ax + 0.5f), gy = floorf(c->y * sc + 0.5f), inv = 1.0f / (float)atlasDim;
-                ds[dn] = (BpDraw){{gx, gy, (float)g.region.size.width, (float)g.region.size.height},
-                    {c->color.r, c->color.g, c->color.b, c->color.a}, {0}, {0}, BP_UI_CMD_TEXT, 0, 0, 0};
-                ds[dn].params[0] = (float)g.region.origin.x * inv; ds[dn].params[1] = (float)g.region.origin.y * inv;
-                ds[dn].params[2] = (float)g.region.size.width * inv; ds[dn].params[3] = (float)g.region.size.height * inv;
-                dn++; pen += g.advance + spacing;
+                if (g && g.inkR > g.inkL) { minInk = fminf(minInk, total + g.inkL); maxInk = fmaxf(maxInk, total + g.inkR); }
+                total += g.advance + spacing;
+            }
+            total = fmaxf(0, total - spacing);
+            float pen = (c->flags & BP_UI_FLAG_TEXT_RIGHT) ? c->w * sc - total : ((c->flags & BP_UI_FLAG_TEXT_CENTER)
+                ? (maxInk > minInk ? (c->w * sc - (minInk + maxInk)) * 0.5f : (c->w * sc - total) * 0.5f) : 0);
+            float inv = 1.0f / (float)atlasDim;
+            for (uint32_t j = c->text_off; j < c->text_off + c->text_len;) {
+                uint32_t pos = j, cp = bp_ui_utf8_decode(text, c->text_off + c->text_len, &pos); j = pos;
+                BpGlyphBox *g = [self glyph:cp font:c->font_id size:c->p0 sc:sc cmd:cmd]; if (!g || dn >= drawCap) continue;
+                float gx = floorf(c->x * sc + pen + g.ax + 0.5f), gw = (float)g.region.size.width, gh = (float)g.region.size.height;
+                float gy = floorf(((c->flags & BP_UI_FLAG_TEXT_VCENTER) ? (base - g.ay) : (c->y * sc)) + 0.5f);
+                ds[dn++] = (BpDraw){{gx, gy, gw, gh}, {c->color.r, c->color.g, c->color.b, c->color.a}, {0},
+                    {(float)g.region.origin.x * inv, (float)g.region.origin.y * inv, gw * inv, gh * inv}, BP_UI_CMD_TEXT, 0, 0, 0};
+                pen += g.advance + spacing;
             }
             continue;
         }
@@ -221,7 +223,11 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     CGContextSetGrayFillColor(ctx, 1, 1); CGContextFillRect(ctx, CGRectMake(0, 0, gw, gh)); CGContextSetGrayFillColor(ctx, 0, 1);
     CTLineRef line = bp_text_line(f, cp); if (!line) { CGContextRelease(ctx); CGColorSpaceRelease(cs); return nil; }
     CGContextSaveGState(ctx); CGContextTranslateCTM(ctx, 2, 2 + descent); CTLineDraw(line, ctx); CGContextRestoreGState(ctx); CFRelease(line);
-    uint8_t *row = CGBitmapContextGetData(ctx); CGColorSpaceRelease(cs); for (NSUInteger i = 0; i < gw * gh; i++) row[i] = (uint8_t)(255u - row[i]);
+    uint8_t *row = CGBitmapContextGetData(ctx); CGColorSpaceRelease(cs); NSUInteger minX = gw, maxX = 0;
+    for (NSUInteger i = 0; i < gw * gh; i++) {
+        uint8_t cov = (uint8_t)(255u - row[i]); row[i] = cov;
+        if (cov > 16u) { NSUInteger col = i % gw; if (col < minX) minX = col; if (col + 1u > maxX) maxX = col + 1u; }
+    }
     MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:gw height:gh mipmapped:NO];
     sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModeShared;
     id<MTLTexture> staging = [device newTextureWithDescriptor:sd]; if (!staging) { CGContextRelease(ctx); return nil; }
@@ -230,7 +236,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     [blit copyFromTexture:staging sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
         sourceSize:MTLSizeMake(gw, gh, 1) toTexture:atlas destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(atlasX, atlasY, 0)];
     [blit endEncoding]; CGContextRelease(ctx);
-    g = [BpGlyphBox new]; g.region = MTLRegionMake2D(atlasX, atlasY, gw, gh); g.ax = 0; g.ay = ascent + 2; g.advance = (float)advance;
+    g = [BpGlyphBox new]; g.region = MTLRegionMake2D(atlasX, atlasY, gw, gh); g.ax = 0; g.ay = (float)gh - 2.0f - (float)descent;
+    g.advance = (float)advance; g.inkL = maxX > minX ? (float)minX : 0.0f; g.inkR = maxX > minX ? (float)maxX : 0.0f;
     glyphs[key] = g; atlasX += gw + 1; atlasRowH = MAX(atlasRowH, gh); return g;
 }
 - (void)blur:(id<MTLCommandBuffer>)cmd from:(id<MTLTexture>)source {
@@ -276,8 +283,7 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     p->images = [NSMutableDictionary dictionary]; p->fonts = [NSMutableDictionary dictionary]; p->glyphs = [NSMutableDictionary dictionary];
     p->events = [NSMutableArray array]; p->drops = [NSMutableArray array]; p->width = w; p->height = h;
     p->scale = sc > 0 ? sc : 1; p->headless = headless; [p prepareAtlas:p->scale];
-    if (!p->queue || !p->lin || !p->near || !p->noise || !p->atlas || [p ensure:w h:h] != BP_UI_OK) BP_UI_METAL_FAIL();
-    return p;
+    if (!p->queue || !p->lin || !p->near || !p->noise || !p->atlas || [p ensure:w h:h] != BP_UI_OK) BP_UI_METAL_FAIL(); return p;
 }
 #undef BP_UI_METAL_FAIL
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -286,11 +292,9 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, c
         if (!p || !rgba || !image_id || image_id > BP_UI_MAX_IMAGES || !w || !h || w > 16384 || h > 16384 || (uint64_t)w * h > 16777216)
             return BP_UI_ERR_INVALID_ARG;
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
-        d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
-        id<MTLTexture> tex = [p->device newTextureWithDescriptor:d]; if (!tex) return BP_UI_ERR_OOM;
-        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
-        sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModeShared;
-        id<MTLTexture> staging = [p->device newTextureWithDescriptor:sd]; if (!staging) return BP_UI_ERR_OOM;
+        d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate; id<MTLTexture> tex = [p->device newTextureWithDescriptor:d];
+        d.storageMode = MTLStorageModeShared; id<MTLTexture> staging = tex ? [p->device newTextureWithDescriptor:d] : nil;
+        if (!tex || !staging) return BP_UI_ERR_OOM;
         [staging replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4u];
         id<MTLCommandBuffer> cmd = [p->queue commandBuffer]; id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         [blit copyFromTexture:staging sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
@@ -301,6 +305,9 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, c
 void bp_ui_presenter_free_image(BpUiPresenter *opaque, uint32_t image_id) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p) return;
         if (image_id == 1) bp_ui_metal_preview_clear(p->preview); [p->images removeObjectForKey:@(image_id)]; [p recalcBytes]; }
+}
+BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *p, const uint8_t *r8, uint32_t w, uint32_t h) {
+    return (!p || (r8 && (!w || !h || w > 4096u || h > 4096u))) ? BP_UI_ERR_INVALID_ARG : BP_UI_OK;
 }
 void bp_ui_presenter_measure_text(BpUiPresenter *opaque, const char *s, uint32_t len, uint16_t fid, float fs, float ls, float *ow, float *oh) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
@@ -337,8 +344,7 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *sha
         if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
         BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
             params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, luma);
-        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; }
-        else bp_ui_metal_preview_clear(p->preview);
+        if (err == BP_UI_OK) { if (source_image_id != 1u) [p->images removeObjectForKey:@(1)]; } else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;
     }
 }

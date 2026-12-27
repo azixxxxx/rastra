@@ -1,4 +1,4 @@
-//! Compact, deterministic, school-aware CPU fallback renderer for all 100 built-in shaders.
+//! Compact, deterministic, school-aware CPU fallback renderer for all 95 built-in shaders.
 
 use super::shader_catalog::{ShaderSchool, ShaderSpec};
 
@@ -52,7 +52,7 @@ fn vnoise(x: f32, y: f32) -> f32 {
     lerp(lerp(a, b, ux), lerp(c, d, ux), uy)
 }
 
-/// Evaluate one deterministic, time-animated RGB pixel for any of the 100 shaders on CPU.
+/// Evaluate one deterministic, time-animated RGB pixel for any of the 95 shaders on CPU.
 pub(crate) fn sample_cpu_spec(spec: &ShaderSpec, u: f32, v: f32, aspect: f32, t_raw: f32) -> [f32; 3] {
     let px = (u - 0.5) * aspect;
     let py = v - 0.5;

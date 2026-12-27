@@ -149,8 +149,8 @@ fn shader_qa_checks_both_backends() {
     let output = rastra().args(["shader-qa", "--json"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(data["passed"], 100);
-    assert_eq!(data["total"], 100);
+    assert_eq!(data["passed"], 95);
+    assert_eq!(data["total"], 95);
     assert_eq!(data["status"], "PASS");
     assert_eq!(data["msl"], true);
     assert_eq!(data["hlsl"], true);

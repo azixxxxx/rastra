@@ -26,15 +26,16 @@ static float bp_fx_clampf(float v, float lo, float hi, float def) {
 }
 
 static float bp_fx_parse_mode_val(id obj, float fallback) {
-    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 24.0f, fallback);
+    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 30.0f, fallback);
     if (![obj isKindOfClass:[NSString class]]) return fallback;
     NSString *s = ((NSString *)obj).lowercaseString;
-    static const char *kNames[25] = { "none", "ascii", "halftone", "bayer_dither", "retro_quantize",
+    static const char *kNames[31] = { "none", "ascii", "halftone", "bayer_dither", "retro_quantize",
         "braille_led", "halftone_cmyk", "blue_noise_dither", "pixel_art", "matrix_rain", "duotone",
         "posterize", "ink_sobel", "thermal", "gaussian_blur", "frosted_glass", "tilt_shift", "radial_blur",
-        "bloom", "halation", "orton_glow", "liquid_refraction", "kaleidoscope", "vhs", "glitch" };
+        "bloom", "halation", "orton_glow", "liquid_refraction", "kaleidoscope", "vhs", "glitch",
+        "living", "water", "sunbeams", "breeze", "particles", "twinkle" };
     const char *u = s.UTF8String;
-    for (int i = 0; i < 25; i++) if (!strcmp(u, kNames[i])) return (float)i;
+    for (int i = 0; i < 31; i++) if (!strcmp(u, kNames[i])) return (float)i;
     if (!strcmp(u, "half_tone")) return 2.0f;
     if (!strcmp(u, "dither") || !strcmp(u, "bayer") || !strcmp(u, "bayerdither")) return 3.0f;
     if (!strcmp(u, "quantize") || !strcmp(u, "retro")) return 4.0f;
@@ -48,6 +49,12 @@ static float bp_fx_parse_mode_val(id obj, float fallback) {
     if (!strcmp(u, "frost")) return 15.0f;
     if (!strcmp(u, "orton")) return 20.0f;
     if (!strcmp(u, "liquid")) return 21.0f;
+    if (!strcmp(u, "living_photo")) return 25.0f;
+    if (!strcmp(u, "water_flow")) return 26.0f;
+    if (!strcmp(u, "god_rays") || !strcmp(u, "rays")) return 27.0f;
+    if (!strcmp(u, "wind")) return 28.0f;
+    if (!strcmp(u, "dust") || !strcmp(u, "embers")) return 29.0f;
+    if (!strcmp(u, "stars") || !strcmp(u, "shimmer")) return 30.0f;
     return fallback;
 }
 

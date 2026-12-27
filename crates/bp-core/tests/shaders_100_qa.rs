@@ -1,4 +1,4 @@
-//! Comprehensive QA gate for Rastra v2.0 100 gallery-grade procedural WGSL shaders (`ADR-0010`).
+//! Comprehensive QA gate for Rastra v2.1 95 gallery-grade procedural WGSL shaders (`ADR-0010`, `ADR-0011`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use bp_core::effects::compile_fused_shader_fx;
 use bp_core::shader::{
-    EMBEDDED_PACK_LZ4, HLSL_FRAME_GUARD_COMMENT, KERNEL_FILES, SHADER_PARAMS_BYTES,
+    EMBEDDED_PACK_LZ4, HLSL_FRAME_GUARD_COMMENT, KERNEL_FILES, SHADER_PARAMS_BYTES, ShaderSchool,
     builtin_shader_metas, builtin_shader_schools, builtin_wgsl_source, compile_library_shader,
     embedded_kernel, embedded_prelude, encode_shader_pack, library_ids, render_shader_cpu,
     resolve_shader_id, shaders_in_school,
@@ -99,14 +99,15 @@ fn sync_standalone_legacy_wgsl_files() {
 }
 
 #[test]
-fn gallery_has_exact_100_unique_shaders_across_10_schools() {
+fn gallery_has_exact_95_unique_shaders_across_10_schools() {
     let metas = builtin_shader_metas();
     let ids = library_ids();
     let schools = builtin_shader_schools();
 
-    assert_eq!(metas.len(), 100, "must expose exactly 100 built-in shaders");
-    assert_eq!(ids.len(), 100, "library_ids must expose exactly 100 IDs");
+    assert_eq!(metas.len(), 95, "must expose exactly 95 built-in shaders");
+    assert_eq!(ids.len(), 95, "library_ids must expose exactly 95 IDs");
     assert_eq!(schools.len(), 10, "must have exactly 10 visual schools");
+    assert_eq!(KERNEL_FILES.len(), 39, "must have 39 active WGSL kernels (k04 pruned)");
 
     // Preserve flagship ordering expected by existing CLI next/default tests.
     assert_eq!(ids[0], "aurora");
@@ -128,15 +129,20 @@ fn gallery_has_exact_100_unique_shaders_across_10_schools() {
 
     assert_eq!(per_school.len(), 10);
     for school in schools {
+        let expected = match school {
+            ShaderSchool::SilkFabric => 7,
+            ShaderSchool::LightMonoliths | ShaderSchool::MinimalistOrganic => 9,
+            _ => 10,
+        };
         let list = shaders_in_school(*school);
         assert_eq!(
             list.len(),
-            10,
-            "school '{}' must contain exactly 10 shaders, found {}",
+            expected,
+            "school '{}' must contain exactly {expected} shaders, found {}",
             school.name(),
             list.len()
         );
-        assert_eq!(per_school.get(school.name()).copied(), Some(10));
+        assert_eq!(per_school.get(school.name()).copied(), Some(expected));
     }
 }
 
@@ -181,6 +187,11 @@ fn backward_compatibility_for_all_28_legacy_presets_and_8_user_favorites() {
         ("mineral_strata", "basalt_strata"),
         ("paper_grain_field", "washi_fiber_wash"),
         ("smoked_slate_aurora", "aurora"),
+        ("warm_linen_folds", "limestone_silk"),
+        ("travertine_silk", "limestone_silk"),
+        ("parchment_pleats", "alabaster_drape"),
+        ("bauhaus_oculus", "turrell_skyspace"),
+        ("kyoto_stone_ripples", "zen_sand_garden"),
     ];
     for (old, expected) in retired_aliases {
         assert_eq!(
@@ -195,7 +206,7 @@ fn backward_compatibility_for_all_28_legacy_presets_and_8_user_favorites() {
         let payload = compile_library_shader(old, 1.0)
             .unwrap_or_else(|e| panic!("alias {old} compile failed: {e}"));
         assert_eq!(payload.id, expected);
-        assert!(!library_ids().contains(&old), "cut weak filler {old} must not pollute the 100 gallery");
+        assert!(!library_ids().contains(&old), "cut weak shader {old} must not pollute the 95 gallery");
     }
 }
 
@@ -292,6 +303,13 @@ fn static_wgsl_quality_invariants_hold_across_all_sources() {
     let dir = repo_shaders_dir();
     let prelude = fs::read_to_string(dir.join("rastra_std.wgsl")).expect("read prelude");
     assert!(prelude.contains("rs_dither_tri"), "prelude missing triangular dither");
+    assert!(prelude.contains("rs_fbm5"), "prelude missing 5-octave high-res FBM");
+    assert!(prelude.contains("rs_micro_detail"), "prelude missing band-limited micro-detail");
+    assert!(prelude.contains("rs_dpr_optical"), "prelude missing optical DPR AA helper");
+    assert!(
+        !prelude.contains("rs_res() / max(frame.dpr"),
+        "rs_dither_tri must dither in native physical pixels"
+    );
     assert!(prelude.contains("rs_mix_oklab"), "prelude missing Oklab color mixing");
     assert!(prelude.contains("rs_tonemap_aces"), "prelude missing ACES tonemapping");
     assert!(prelude.contains("rs_sstep"), "prelude missing safe smoothstep");
@@ -326,7 +344,7 @@ fn static_wgsl_quality_invariants_hold_across_all_sources() {
 }
 
 #[test]
-fn all_100_shaders_compile_to_msl_hlsl_and_fused_fx() {
+fn all_95_shaders_compile_to_msl_hlsl_and_fused_fx() {
     for id in library_ids() {
         let src = builtin_wgsl_source(id).unwrap_or_else(|| panic!("missing WGSL for {id}"));
         check_no_inverted_smoothstep(id, src);
@@ -358,7 +376,7 @@ fn all_100_shaders_compile_to_msl_hlsl_and_fused_fx() {
 }
 
 #[test]
-fn all_100_shaders_render_distinct_non_black_animated_cpu_frames() {
+fn all_95_shaders_render_distinct_non_black_animated_cpu_frames() {
     let mut fingerprints: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for id in library_ids() {
@@ -392,5 +410,5 @@ fn all_100_shaders_render_distinct_non_black_animated_cpu_frames() {
             "duplicate CPU frame fingerprint detected for {id}"
         );
     }
-    assert_eq!(fingerprints.len(), 100);
+    assert_eq!(fingerprints.len(), 95);
 }

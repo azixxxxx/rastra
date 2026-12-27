@@ -159,11 +159,19 @@ static void bp_win_monitor_path(BpWinMonitorList *list, const wchar_t *device) {
         MultiByteToWideChar(CP_UTF8, 0, list->items[i].name, -1, expected, 32);
         if (_wcsicmp(expected, device) != 0) continue;
         UINT path_count = 0, mode_count = 0;
-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) return;
-        DISPLAYCONFIG_PATH_INFO *paths = (DISPLAYCONFIG_PATH_INFO *)calloc(path_count, sizeof(*paths));
-        DISPLAYCONFIG_MODE_INFO *modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_count, sizeof(*modes));
-        if (!paths || !modes) { free(paths); free(modes); return; }
-        LONG qr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
+        DISPLAYCONFIG_PATH_INFO *paths = NULL;
+        DISPLAYCONFIG_MODE_INFO *modes = NULL;
+        LONG qr = ERROR_GEN_FAILURE;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            free(paths); free(modes); paths = NULL; modes = NULL;
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) break;
+            paths = (DISPLAYCONFIG_PATH_INFO *)calloc(path_count ? path_count : 1u, sizeof(*paths));
+            modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_count ? mode_count : 1u, sizeof(*modes));
+            if (!paths || !modes) { qr = ERROR_OUTOFMEMORY; break; }
+            qr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
+            if (qr != ERROR_INSUFFICIENT_BUFFER) break;
+        }
+        if (qr != ERROR_SUCCESS) { free(paths); free(modes); return; }
         for (UINT p = 0; qr == ERROR_SUCCESS && p < path_count; p++) {
             UINT idx = paths[p].sourceInfo.modeInfoIdx;
             if (idx >= mode_count || modes[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;

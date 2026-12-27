@@ -1,6 +1,9 @@
 use bp_catalog::connectors::{
     byok,
-    wallhaven::{Category, Client, Edits, Purity, Search, Sorting, Transport, DEBOUNCE},
+    wallhaven::{
+        Categories, Category, Client, Edits, PageMeta, Purity, Search, Sorting, TopRange,
+        Transport, DEBOUNCE,
+    },
 };
 use bp_catalog::{search::SearchOutcome, CatalogError, FetchRequest, FetchResponse};
 use std::collections::VecDeque;
@@ -138,13 +141,13 @@ fn visible_proofs_are_lazy_bound_to_card_cached_and_cancellable() {
 }
 
 #[test]
-fn unauthorized_drops_key_and_non_safe_access_without_retries() {
+fn unauthorized_drops_key_and_nsfw_access_without_retries() {
     let mut api = Fake::default();
     api.push(401, "private_mock_key");
     api.push(200, r#"{"data":{"id":1,"name":"anime"}}"#);
     let mut client = Client::new(true, Some("private_mock_key")).unwrap();
     let mut search = Search::new("anime", 1);
-    search.purity = Purity::IncludeSketchy;
+    search.purity = Purity::IncludeNsfw;
     let err = client
         .search(&mut api, search.clone())
         .unwrap_err()
@@ -158,6 +161,176 @@ fn unauthorized_drops_key_and_non_safe_access_without_retries() {
 }
 
 #[test]
+fn purity_policy_allows_sfw_and_sketchy_without_key_and_gates_nsfw_on_api_key() {
+    let mut api = Fake::default();
+    let sfw_card = CARD;
+    let sketchy_card = CARD.replace("abc123", "ske123").replace("sfw", "sketchy");
+    let nsfw_card = CARD.replace("abc123", "nsf123").replace("sfw", "nsfw");
+    let body = format!(
+        r#"{{"meta":{{"current_page":1,"last_page":2,"total":3,"seed":null}},"data":[{sfw_card},{sketchy_card},{nsfw_card}]}}"#
+    );
+
+    // Without API key: SFW works, Sketchy works, NSFW is rejected before any network call.
+    let mut anon = Client::with_api_key(true, Some("   ".to_string())).unwrap();
+    assert!(!anon.authenticated());
+    let mut s_nsfw = Search::new("anime", 1);
+    s_nsfw.purity = Purity::IncludeNsfw;
+    assert!(anon.search(&mut api, s_nsfw.clone()).is_err());
+    assert!(api.requests.is_empty(), "NSFW without API key must not hit network");
+
+    api.push(200, &body);
+    let mut s_sketchy = Search::new("anime", 1);
+    s_sketchy.purity = Purity::IncludeSketchy;
+    let SearchOutcome::Matches(items) = anon.search(&mut api, s_sketchy).unwrap() else {
+        panic!("expected SFW+Sketchy matches");
+    };
+    assert_eq!(items.len(), 2, "NSFW card must be filtered out under IncludeSketchy");
+    assert_eq!(api.requests[0].headers, Vec::new());
+
+    // With personal API key: NSFW succeeds and sends X-API-Key header (never in URL or Debug).
+    let secret = "wh_personal_key_XYZ987";
+    let mut authed = Client::with_api_key(true, Some(secret.to_string())).unwrap();
+    assert!(authed.authenticated());
+    assert!(!format!("{authed:?}").contains(secret), "Client Debug leaked API key");
+    api.push(200, &body);
+    let SearchOutcome::Matches(all_items) = authed.search(&mut api, s_nsfw).unwrap() else {
+        panic!("expected NSFW matches with API key");
+    };
+    assert_eq!(all_items.len(), 3);
+    assert!(!api.requests[1].url.contains(secret));
+    assert_eq!(api.requests[1].headers, vec![("X-API-Key".into(), secret.into())]);
+
+    // Clearing the API key revokes NSFW access immediately.
+    authed.set_api_key(None).unwrap();
+    assert!(!authed.authenticated());
+    let mut s_nsfw2 = Search::new("anime", 1);
+    s_nsfw2.purity = Purity::IncludeNsfw;
+    assert!(authed.search(&mut api, s_nsfw2).is_err());
+}
+
+#[test]
+fn page_meta_top_range_all_sortings_categories_bitmask_and_random_seed() {
+    // TopRange params & all 7 official sortings.
+    for (range, expected) in [
+        (TopRange::Day1, "1d"),
+        (TopRange::Day3, "3d"),
+        (TopRange::Week1, "1w"),
+        (TopRange::Month1, "1M"),
+        (TopRange::Month3, "3M"),
+        (TopRange::Month6, "6M"),
+        (TopRange::Year1, "1y"),
+    ] {
+        let mut s = Search::new("", 1).with_top_range(range);
+        s.sorting = Sorting::Toplist;
+        assert!(s.url().contains(&format!("&topRange={expected}")), "{}", s.url());
+        assert_eq!(TopRange::parse(expected), Some(range));
+    }
+    assert_eq!(Sorting::DateAdded, Sorting::Latest);
+    assert_eq!(Sorting::DateAdded, Sorting::Newest);
+    for (sort, expected) in [
+        (Sorting::Toplist, "toplist"),
+        (Sorting::Hot, "hot"),
+        (Sorting::DateAdded, "date_added"),
+        (Sorting::Views, "views"),
+        (Sorting::Favorites, "favorites"),
+        (Sorting::Random, "random"),
+        (Sorting::Relevance, "relevance"),
+    ] {
+        let mut s = Search::new("nebula", 2);
+        s.sorting = sort;
+        assert!(s.url().contains(&format!("&sorting={expected}&page=2")), "{}", s.url());
+    }
+
+    // Categories bitmask + atleast + ratios + color + seed (emitted ONLY for Random).
+    let mask = Categories::GENERAL | Categories::ANIME;
+    assert_eq!(mask.mask(), "110");
+    let mut rand_s = Search::new("", 2)
+        .with_categories(mask)
+        .with_atleast(2560, 1440)
+        .with_ratios("16x9,16x10")
+        .with_color(0x0066cc)
+        .with_seed("XyZ987");
+    rand_s.sorting = Sorting::Random;
+    let url = rand_s.url();
+    assert!(url.contains("categories=110"), "{url}");
+    assert!(url.contains("sorting=random&page=2"), "{url}");
+    assert!(url.contains("atleast=2560x1440"), "{url}");
+    assert!(url.contains("ratios=16x9,16x10"), "{url}");
+    assert!(url.contains("colors=0066cc"), "{url}");
+    assert!(url.contains("&seed=XyZ987"), "{url}");
+    assert!(!url.contains("topRange="), "{url}");
+
+    // Seed must not be emitted on non-Random sorting.
+    let mut hot_s = rand_s.clone();
+    hot_s.sorting = Sorting::Hot;
+    assert!(!hot_s.url().contains("seed="));
+
+    // schedule_immediate skips the 350 ms input debounce (verified on an offline impossible query
+    // so the check never contends with the process-wide 1.5 s rate limiter in parallel tests).
+    let mut api = Fake::default();
+    let gen_card = CARD.replace("anime", "general").replace("abc123", "gen111");
+    let ppl_card = CARD.replace("anime", "people").replace("abc123", "ppl222");
+    api.push(
+        200,
+        &format!(
+            r#"{{"meta":{{"current_page":2,"last_page":42,"total":1008,"seed":"XyZ987"}},"data":[{CARD},{gen_card},{ppl_card}]}}"#
+        ),
+    );
+    let mut client = Client::new(true, None).unwrap();
+    let edits = Edits::default();
+    let start = Instant::now();
+    let empty = client
+        .page(&mut api, edits.schedule_immediate(Search::new("scene", 1)))
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        start.elapsed() < DEBOUNCE,
+        "schedule_immediate must not wait 350ms debounce"
+    );
+
+    // PageMeta parses current_page, last_page, total, seed.
+    let page = client.page(&mut api, edits.schedule_immediate(rand_s)).unwrap();
+    // People card dropped by 110 mask; General + Anime admitted.
+    assert_eq!(page.len(), 2);
+    assert!(page.has_next());
+    assert_eq!(
+        page.meta(),
+        &PageMeta {
+            current_page: 2,
+            last_page: 42,
+            total: 1008,
+            seed: Some("XyZ987".into()),
+        }
+    );
+}
+
+#[test]
+fn dark_and_light_queries_reach_wallhaven_and_admit_cards() {
+    let mut api = Fake::default();
+    let dark_card = CARD.replace("anime", "general").replace("abc123", "drk001");
+    let body = format!(
+        r#"{{"meta":{{"current_page":1,"last_page":10,"total":240,"seed":null}},"data":[{dark_card}]}}"#
+    );
+    let mut client = Client::new(true, None).unwrap();
+    for (text, expected_q) in [
+        ("dark", "q=dark&"),
+        ("темные", "q=dark&"),
+        ("light", "q=light&"),
+        ("светлые", "q=light&"),
+        ("dark cyberpunk", "q=cyberpunk%20dark&"),
+    ] {
+        let s = Search::new(text, 1);
+        assert!(s.url().contains(expected_q), "{text} -> {}", s.url());
+        api.push(200, &body);
+        let SearchOutcome::Matches(items) = client.search(&mut api, s).unwrap() else {
+            panic!("expected Wallhaven matches for {text:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "wallhaven-drk001");
+    }
+}
+
+#[test]
 fn impossible_constraints_issue_no_requests() {
     let mut api = Fake::default();
     let mut client = Client::new(true, None).unwrap();
@@ -165,8 +338,7 @@ fn impossible_constraints_issue_no_requests() {
         "scene",
         "video",
         "shader",
-        "dark",
-        "light",
+        "dark light",
         "16:10 16:9",
         "аниме",
     ] {
@@ -179,6 +351,14 @@ fn impossible_constraints_issue_no_requests() {
             }
         );
     }
+    // Empty category bitmask is also unsatisfiable.
+    let empty_cats = Search::new("mountains", 1).with_categories(Categories::NONE);
+    assert_eq!(
+        client.search(&mut api, empty_cats).unwrap(),
+        SearchOutcome::NoExactMatches {
+            suggest_wallhaven: false
+        }
+    );
     assert!(api.requests.is_empty());
 }
 

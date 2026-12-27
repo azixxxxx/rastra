@@ -76,9 +76,9 @@ pub fn shader_qa(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let shaders = builtin_shader_metas();
-    if shaders.len() != 100 {
+    if shaders.len() != 95 {
         return Err(io::Error::other(format!(
-            "expected 100 shaders, found {}",
+            "expected 95 shaders, found {}",
             shaders.len()
         )));
     }

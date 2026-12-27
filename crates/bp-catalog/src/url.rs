@@ -1,11 +1,18 @@
 //! URL hardening and per-source host allowlists.
 
 /// Built-in catalog asset hosts (master images/videos and 480px thumbs).
-pub const CATALOG_HOSTS: [&str; 18] = [
+pub const CATALOG_HOSTS: [&str; 25] = [
     "images-assets.nasa.gov",
     "svs.gsfc.nasa.gov",
     "cdn.esahubble.org",
     "esahubble.org",
+    "cdn.esawebb.org",
+    "esawebb.org",
+    "cdn.eso.org",
+    "www.eso.org",
+    "dl.polyhaven.org",
+    "cdn.polyhaven.org",
+    "cdn.polyhaven.com",
     "stsci-opo.org",
     "webbtelescope.org",
     "science.nasa.gov",
@@ -23,7 +30,7 @@ pub const CATALOG_HOSTS: [&str; 18] = [
 ];
 
 /// Connector API hosts.
-pub const API_HOSTS: [&str; 7] = [
+pub const API_HOSTS: [&str; 13] = [
     "api.artic.edu",
     "collectionapi.metmuseum.org",
     "images-api.nasa.gov",
@@ -31,10 +38,59 @@ pub const API_HOSTS: [&str; 7] = [
     "images-assets.nasa.gov",
     "svs.gsfc.nasa.gov",
     "www.artic.edu",
+    "api.alphacoders.com",
+    "konachan.net",
+    "api.polyhaven.com",
+    "esawebb.org",
+    "esahubble.org",
+    "www.eso.org",
 ];
 
-/// BYOK connector asset hosts.
-pub const BYOK_HOSTS: [&str; 4] = ["cdn.pixabay.com", "w.wallhaven.cc", "th.wallhaven.cc", "wallhaven.cc"];
+/// BYOK and opt-in community connector asset hosts.
+pub const BYOK_HOSTS: [&str; 17] = [
+    "cdn.pixabay.com",
+    "w.wallhaven.cc",
+    "th.wallhaven.cc",
+    "wallhaven.cc",
+    "images.alphacoders.com",
+    "images2.alphacoders.com",
+    "images3.alphacoders.com",
+    "images4.alphacoders.com",
+    "images5.alphacoders.com",
+    "images6.alphacoders.com",
+    "images7.alphacoders.com",
+    "images8.alphacoders.com",
+    "images9.alphacoders.com",
+    "mfiles.alphacoders.com",
+    "wall.alphacoders.com",
+    "konachan.net",
+    "konachan.com",
+];
+
+/// Verified Alpha Coders API v4.0 host.
+pub const ALPHACODERS_API_HOSTS: [&str; 1] = ["api.alphacoders.com"];
+
+/// Verified Alpha Coders web page hosts.
+pub const ALPHACODERS_PAGE_HOSTS: [&str; 2] = ["wall.alphacoders.com", "alphacoders.com"];
+
+/// Verified Konachan HTTPS asset and API hosts.
+pub const KONACHAN_HOSTS: [&str; 2] = ["konachan.net", "konachan.com"];
+
+/// Verified Poly Haven API host.
+pub const POLYHAVEN_API_HOSTS: [&str; 1] = ["api.polyhaven.com"];
+
+/// Verified Poly Haven HTTPS asset and thumbnail CDN hosts.
+pub const POLYHAVEN_ASSET_HOSTS: [&str; 3] = [
+    "dl.polyhaven.org",
+    "cdn.polyhaven.org",
+    "cdn.polyhaven.com",
+];
+
+/// Verified ESA/Webb, ESA/Hubble, and ESO RSS feed hosts.
+pub const SPACE_FEED_HOSTS: [&str; 3] = ["esawebb.org", "esahubble.org", "www.eso.org"];
+
+/// Verified ESA/Webb, ESA/Hubble, and ESO image CDN hosts.
+pub const SPACE_CDN_HOSTS: [&str; 3] = ["cdn.esawebb.org", "cdn.esahubble.org", "cdn.eso.org"];
 
 /// Parse an `https://` URL into `(host_lowercase, path_and_query)`.
 /// Rejects control bytes, whitespace, userinfo `@`, backslashes, non-https, empty hosts,
@@ -136,9 +192,48 @@ pub fn is_api_url(url: &str) -> bool {
     is_allowed_host(url, &API_HOSTS)
 }
 
-/// True for a BYOK asset URL.
+/// True for a BYOK or opt-in community asset URL.
 pub fn is_byok_asset_url(url: &str) -> bool {
-    is_allowed_host(url, &BYOK_HOSTS)
+    is_allowed_host(url, &BYOK_HOSTS) || is_alphacoders_asset_url(url)
+}
+
+/// True for an `https://` URL on a verified Alpha Coders image/media CDN host
+/// (`images.alphacoders.com`, `images<2..=99>.alphacoders.com`, `mfiles.alphacoders.com`,
+/// or `wall.alphacoders.com`).
+pub fn is_alphacoders_asset_url(url: &str) -> bool {
+    let Some((host, _)) = parse_https(url) else {
+        return false;
+    };
+    if matches!(
+        host.as_str(),
+        "images.alphacoders.com" | "mfiles.alphacoders.com" | "wall.alphacoders.com"
+    ) {
+        return true;
+    }
+    if let Some(shard) = host
+        .strip_prefix("images")
+        .and_then(|rest| rest.strip_suffix(".alphacoders.com"))
+    {
+        return (1..=2).contains(&shard.len())
+            && shard.bytes().all(|b| b.is_ascii_digit())
+            && !shard.starts_with('0');
+    }
+    false
+}
+
+/// True for an `https://` URL on a verified Konachan host (`konachan.net` or `konachan.com`).
+pub fn is_konachan_asset_url(url: &str) -> bool {
+    is_allowed_host(url, &KONACHAN_HOSTS)
+}
+
+/// True for an `https://` URL on a verified Poly Haven asset or thumbnail CDN host.
+pub fn is_polyhaven_asset_url(url: &str) -> bool {
+    is_allowed_host(url, &POLYHAVEN_ASSET_HOSTS)
+}
+
+/// True for an `https://` URL on a verified ESA/Webb, ESA/Hubble, or ESO image CDN host.
+pub fn is_space_cdn_url(url: &str) -> bool {
+    is_allowed_host(url, &SPACE_CDN_HOSTS)
 }
 
 /// Validate a user-supplied community pack tap URL: HTTPS, public host, no credentials.
@@ -297,6 +392,23 @@ mod tests {
         assert!(is_byok_asset_url("https://cdn.pixabay.com/photo/2020/01/01/x.jpg"));
         assert!(is_api_url("https://api.artic.edu/api/v1/artworks/search"));
         assert!(is_api_url("https://collectionapi.metmuseum.org/public/collection/v1/objects/1"));
+        assert!(is_alphacoders_asset_url("https://images8.alphacoders.com/123/123456.jpg"));
+        assert!(is_alphacoders_asset_url("https://images12.alphacoders.com/123/thumb-800-123456.webp"));
+        assert!(is_alphacoders_asset_url("https://mfiles.alphacoders.com/100/100.jpg"));
+        assert!(!is_alphacoders_asset_url("https://images0.alphacoders.com/1.jpg"));
+        assert!(!is_alphacoders_asset_url("https://images8.alphacoders.com.evil.com/1.jpg"));
+        assert!(!is_alphacoders_asset_url("http://images8.alphacoders.com/1.jpg"));
+        assert!(is_konachan_asset_url("https://konachan.net/image/abc/1.png"));
+        assert!(is_konachan_asset_url("https://konachan.com/sample/abc/1.jpg"));
+        assert!(!is_konachan_asset_url("https://evil.konachan.net/image/1.png"));
+        assert!(is_polyhaven_asset_url("https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Backplates/x/jpg_pretty/10.jpg"));
+        assert!(is_polyhaven_asset_url("https://cdn.polyhaven.com/asset_img/thumbs/x.png"));
+        assert!(is_polyhaven_asset_url("https://cdn.polyhaven.org/asset_img/thumbs/x.png"));
+        assert!(!is_polyhaven_asset_url("https://evil.polyhaven.org/x.jpg"));
+        assert!(is_space_cdn_url("https://cdn.esawebb.org/archives/images/large/weic2623a.jpg"));
+        assert!(is_space_cdn_url("https://cdn.esahubble.org/archives/images/wallpaper5/heic2615a.jpg"));
+        assert!(is_space_cdn_url("https://cdn.eso.org/images/large/potw2649a.jpg"));
+        assert!(!is_space_cdn_url("https://cdn.eso.org.evil.com/images/large/potw2649a.jpg"));
     }
 
     #[test]

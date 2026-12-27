@@ -1,0 +1,902 @@
+//! ESA/Webb + ESA/Hubble + ESO observatory RSS 2.0 feeds (`CC-BY-4.0`, zero-key built-in).
+//!
+//! Includes a pure-Rust, zero-dependency, allocation-bounded RSS 2.0 XML parser (`<= 2 MiB`)
+//! with safe single-pass entity unescaping, CDATA support, zero panics on malformed XML, strict
+//! CDN host SSRF checks, and verbatim preservation of mandatory `CC-BY-4.0` credit lines.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crate::connectors::byok::ByokItem;
+use crate::connectors::{strip_html, truncate_utf8};
+use crate::error::CatalogError;
+use crate::fetcher::{FetchRequest, HttpFetcher};
+use crate::license::Origin;
+use crate::url::{is_allowed_host, is_space_cdn_url, parse_https, SPACE_FEED_HOSTS};
+use crate::{ExtraSourceKind, SourcePage};
+
+/// ESA/Webb official RSS 2.0 images feed.
+pub const ESA_WEBB_FEED_URL: &str = "https://esawebb.org/images/feed/";
+/// ESA/Hubble official RSS 2.0 images feed.
+pub const ESA_HUBBLE_FEED_URL: &str = "https://esahubble.org/images/feed/";
+/// ESO official RSS 2.0 public images feed.
+pub const ESO_FEED_URL: &str = "https://www.eso.org/public/images/feed/";
+/// Whitelisted CC-BY-4.0 license tag shared across all three agencies.
+pub const SPACE_LICENSE: &str = "CC-BY-4.0";
+/// Descriptive User-Agent sent on RSS feed requests.
+pub const USER_AGENT: &str = "Rastra/2.1 (+https://github.com/azixxxxx/rastra)";
+/// Hard input size cap for RSS XML payloads (`2 MiB`).
+pub const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+/// Default RSS feed cache TTL (`6h`).
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+
+const MAX_RSS_ITEMS: usize = 256;
+
+/// Supported observatory RSS 2.0 feeds (100% `CC-BY-4.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpaceObservatory {
+    /// European Space Agency / James Webb Space Telescope (`esawebb.org`).
+    EsaWebb,
+    /// European Space Agency / Hubble Space Telescope (`esahubble.org`).
+    EsaHubble,
+    /// European Southern Observatory (`www.eso.org`).
+    Eso,
+}
+
+impl SpaceObservatory {
+    /// All three supported observatories.
+    pub const ALL: [Self; 3] = [Self::EsaWebb, Self::EsaHubble, Self::Eso];
+
+    /// Stable lowercase identifier.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::EsaWebb => "esawebb",
+            Self::EsaHubble => "esahubble",
+            Self::Eso => "eso",
+        }
+    }
+
+    /// Display source label.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::EsaWebb => "ESA/Webb",
+            Self::EsaHubble => "ESA/Hubble",
+            Self::Eso => "ESO",
+        }
+    }
+
+    /// Verified HTTPS RSS 2.0 feed URL.
+    pub fn feed_url(self) -> &'static str {
+        match self {
+            Self::EsaWebb => ESA_WEBB_FEED_URL,
+            Self::EsaHubble => ESA_HUBBLE_FEED_URL,
+            Self::Eso => ESO_FEED_URL,
+        }
+    }
+
+    /// Verified HTTPS web page host.
+    pub fn page_host(self) -> &'static str {
+        match self {
+            Self::EsaWebb => "esawebb.org",
+            Self::EsaHubble => "esahubble.org",
+            Self::Eso => "www.eso.org",
+        }
+    }
+
+    /// Verified HTTPS image CDN host.
+    pub fn cdn_host(self) -> &'static str {
+        match self {
+            Self::EsaWebb => "cdn.esawebb.org",
+            Self::EsaHubble => "cdn.esahubble.org",
+            Self::Eso => "cdn.eso.org",
+        }
+    }
+
+    /// Verified CDN path prefix preceding `{variant}/{image_id}.jpg`.
+    pub fn cdn_prefix(self) -> &'static str {
+        match self {
+            Self::EsaWebb | Self::EsaHubble => "archives/images",
+            Self::Eso => "images",
+        }
+    }
+
+    /// Canonical image page path prefix on `page_host()`.
+    pub fn page_prefix(self) -> &'static str {
+        match self {
+            Self::EsaWebb | Self::EsaHubble => "images",
+            Self::Eso => "public/images",
+        }
+    }
+
+    /// Mandatory verbatim CC-BY-4.0 agency credit line when no finer per-item credit is embedded.
+    pub fn default_credit(self) -> &'static str {
+        match self {
+            Self::EsaWebb => "ESA/Webb, NASA & CSA",
+            Self::EsaHubble => "ESA/Hubble & NASA",
+            Self::Eso => "ESO",
+        }
+    }
+}
+
+/// Which Djangoplicity CDN variant to emit as [`ByokItem::master_url`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpaceImageVariant {
+    /// Full-resolution `large` master JPEG (4K–16K+, typically 1–24 MiB).
+    #[default]
+    Large,
+    /// Crisp desktop `wallpaper5` JPEG (`2048x1536`, typically 500–700 KiB).
+    Wallpaper5,
+}
+
+/// Raw RSS 2.0 `<item>` extracted by the pure-Rust XML parser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RssRawItem {
+    /// Unescaped `<title>`.
+    pub title: String,
+    /// Unescaped `<link>`.
+    pub link: String,
+    /// Unescaped `<guid>`.
+    pub guid: String,
+    /// Unescaped `<description>` (may contain HTML markup).
+    pub description: String,
+    /// Unescaped `<pubDate>`.
+    pub pub_date: String,
+    /// `<enclosure url="...">` value when present.
+    pub enclosure_url: Option<String>,
+    /// `<enclosure type="...">` value when present.
+    pub enclosure_type: Option<String>,
+    /// Explicit credit tag (`<media:credit>`, `<dc:creator>`, or `<author>`) when present.
+    pub explicit_credit: Option<String>,
+}
+
+/// Parsed, SSRF-verified observatory image item with mandatory CC-BY-4.0 credit preserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceFeedItem {
+    /// Source observatory.
+    pub observatory: SpaceObservatory,
+    /// Verified Djangoplicity image identifier (for example `weic2623a`).
+    pub image_id: String,
+    /// Clean human title.
+    pub title: String,
+    /// Plain-text summary extracted from `<description>`.
+    pub summary: String,
+    /// Publication date string from `<pubDate>`.
+    pub pub_date: String,
+    /// Verified observatory detail page URL.
+    pub page_url: String,
+    /// Derived high-resolution `large` master URL on verified CDN host.
+    pub large_url: String,
+    /// Derived `wallpaper5` URL on verified CDN host.
+    pub wallpaper5_url: String,
+    /// Verified `screen` preview URL on verified CDN host.
+    pub screen_url: String,
+    /// Verbatim mandatory `CC-BY-4.0` credit line.
+    pub credit: String,
+}
+
+impl SpaceFeedItem {
+    /// Convert into a built-in `CC-BY-4.0` [`ByokItem`] using the requested master variant.
+    pub fn to_byok_item(&self, variant: SpaceImageVariant) -> ByokItem {
+        let master_url = match variant {
+            SpaceImageVariant::Large => self.large_url.clone(),
+            SpaceImageVariant::Wallpaper5 => self.wallpaper5_url.clone(),
+        };
+        ByokItem {
+            id: format!("{}-{}", self.observatory.id(), self.image_id.to_ascii_lowercase()),
+            title: self.title.clone(),
+            master_url,
+            thumb_url: self.screen_url.clone(),
+            // RSS feeds do not report pixel dimensions; decoded on download.
+            width: 0,
+            height: 0,
+            source: self.observatory.display_name().to_string(),
+            page_url: self.page_url.clone(),
+            license: SPACE_LICENSE.to_string(),
+            attribution: self.credit.clone(),
+            origin: Origin::Builtin,
+        }
+    }
+}
+
+/// Single-pass XML entity unescaper supporting `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// common typographic HTML entities, and decimal/hex numeric character references (`&#...;`).
+/// Never double-unescapes and never panics on malformed or truncated entities.
+pub fn unescape_xml(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = bytes[i + 1..].iter().take(16).position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + rel_semi];
+                if let Some(decoded) = decode_entity(entity) {
+                    out.push(decoded);
+                    i += rel_semi + 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "ndash" => Some('\u{2013}'),
+        "mdash" => Some('\u{2014}'),
+        "lsquo" => Some('\u{2018}'),
+        "rsquo" => Some('\u{2019}'),
+        "ldquo" => Some('\u{201c}'),
+        "rdquo" => Some('\u{201d}'),
+        "copy" => Some('\u{00a9}'),
+        _ => {
+            let num = entity.strip_prefix('#')?;
+            if num.is_empty() || num.len() > 8 {
+                return None;
+            }
+            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                if hex.is_empty() {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                num.parse::<u32>().ok()?
+            };
+            if code == 0 {
+                return None;
+            }
+            char::from_u32(code)
+        }
+    }
+}
+
+/// Pure-Rust minimal RSS 2.0 XML parser bounded to [`MAX_FEED_BYTES`] (`2 MiB`).
+/// Supports CDATA sections, XML comments, `<enclosure>` attributes in any order, and never
+/// panics on malformed or truncated input.
+pub fn parse_rss_items(xml_bytes: &[u8]) -> Result<Vec<RssRawItem>, CatalogError> {
+    if xml_bytes.len() > MAX_FEED_BYTES {
+        return Err(CatalogError::SizeCap {
+            cap: MAX_FEED_BYTES as u64,
+            got: xml_bytes.len() as u64,
+        });
+    }
+    let text = std::str::from_utf8(xml_bytes)
+        .map_err(|e| CatalogError::Invalid(format!("RSS XML invalid UTF-8: {e}")))?;
+
+    let mut items = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+
+    while pos < bytes.len() && items.len() < MAX_RSS_ITEMS {
+        let Some(lt_rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        pos += lt_rel;
+        if text[pos..].starts_with("<!--") {
+            match text[pos + 4..].find("-->") {
+                Some(end) => pos += 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if text[pos..].starts_with("<![CDATA[") {
+            match text[pos + 9..].find("]]>") {
+                Some(end) => pos += 9 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if let Some(open_end) = match_open_tag(text, pos, "item") {
+            let content_start = open_end;
+            let (body, next_pos) = find_closing_tag(text, content_start, "item");
+            items.push(parse_single_item(body));
+            pos = next_pos;
+        } else {
+            pos += 1;
+        }
+    }
+
+    Ok(items)
+}
+
+fn match_open_tag(text: &str, pos: usize, tag_name: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(pos) != Some(&b'<') {
+        return None;
+    }
+    let name_start = pos + 1;
+    let name_end = name_start.checked_add(tag_name.len())?;
+    if name_end > bytes.len() {
+        return None;
+    }
+    if !text
+        .get(name_start..name_end)
+        .is_some_and(|s| s.eq_ignore_ascii_case(tag_name))
+    {
+        return None;
+    }
+    let delim = *bytes.get(name_end)?;
+    if delim != b'>' && !delim.is_ascii_whitespace() && delim != b'/' {
+        return None;
+    }
+    // Scan to closing `>`, respecting quoted attribute values.
+    let mut i = name_end;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str, usize) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            return (&text[start..], bytes.len());
+        };
+        i += rel;
+        if text[i..].starts_with("<!--") {
+            match text[i + 4..].find("-->") {
+                Some(end) => {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                None => return (&text[start..], bytes.len()),
+            }
+        }
+        if text[i..].starts_with("<![CDATA[") {
+            match text[i + 9..].find("]]>") {
+                Some(end) => {
+                    i += 9 + end + 3;
+                    continue;
+                }
+                None => return (&text[start..], bytes.len()),
+            }
+        }
+        if bytes.get(i + 1) == Some(&b'/') {
+            let name_start = i + 2;
+            let Some(name_end) = name_start.checked_add(tag_name.len()) else {
+                i += 1;
+                continue;
+            };
+            if name_end <= bytes.len()
+                && text
+                    .get(name_start..name_end)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tag_name))
+            {
+                let mut j = name_end;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'>') {
+                    return (&text[start..i], j + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    (&text[start..], bytes.len())
+}
+
+fn extract_tag_text(item_xml: &str, tag_name: &str) -> Option<String> {
+    let bytes = item_xml.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'<')?;
+        pos += rel;
+        if item_xml[pos..].starts_with("<!--") {
+            match item_xml[pos + 4..].find("-->") {
+                Some(end) => pos += 4 + end + 3,
+                None => return None,
+            }
+            continue;
+        }
+        if item_xml[pos..].starts_with("<![CDATA[") {
+            match item_xml[pos + 9..].find("]]>") {
+                Some(end) => pos += 9 + end + 3,
+                None => return None,
+            }
+            continue;
+        }
+        if let Some(open_end) = match_open_tag(item_xml, pos, tag_name) {
+            // Self-closing tag `<tag />` has empty text content.
+            let open_slice = &item_xml[pos..open_end];
+            if open_slice.trim_end().ends_with("/>") {
+                return Some(String::new());
+            }
+            let (raw_body, _) = find_closing_tag(item_xml, open_end, tag_name);
+            return Some(decode_xml_node_text(raw_body));
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn decode_xml_node_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(cdata_pos) = rest.find("<![CDATA[") {
+            out.push_str(&unescape_xml(&rest[..cdata_pos]));
+            let after_open = &rest[cdata_pos + 9..];
+            if let Some(close_pos) = after_open.find("]]>") {
+                out.push_str(&after_open[..close_pos]);
+                rest = &after_open[close_pos + 3..];
+            } else {
+                // Unclosed CDATA: keep literal remainder without panicking.
+                out.push_str(after_open);
+                break;
+            }
+        } else {
+            out.push_str(&unescape_xml(rest));
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn extract_enclosure_attrs(item_xml: &str) -> (Option<String>, Option<String>) {
+    let bytes = item_xml.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        pos += rel;
+        if item_xml[pos..].starts_with("<!--") {
+            match item_xml[pos + 4..].find("-->") {
+                Some(end) => pos += 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if item_xml[pos..].starts_with("<![CDATA[") {
+            match item_xml[pos + 9..].find("]]>") {
+                Some(end) => pos += 9 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if let Some(open_end) = match_open_tag(item_xml, pos, "enclosure") {
+            let tag_str = &item_xml[pos..open_end];
+            let url = parse_xml_attr(tag_str, "url");
+            let mime = parse_xml_attr(tag_str, "type");
+            return (url, mime);
+        }
+        pos += 1;
+    }
+    (None, None)
+}
+
+fn parse_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 1; // skip '<'
+    // Skip tag name.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&q) = bytes.get(i) else {
+            break;
+        };
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        let val = &tag[val_start..i];
+        if i < bytes.len() {
+            i += 1;
+        }
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some(unescape_xml(val).trim().to_string());
+        }
+    }
+    None
+}
+
+fn parse_single_item(item_xml: &str) -> RssRawItem {
+    let (enclosure_url, enclosure_type) = extract_enclosure_attrs(item_xml);
+    let explicit_credit = extract_tag_text(item_xml, "media:credit")
+        .or_else(|| extract_tag_text(item_xml, "dc:creator"))
+        .or_else(|| extract_tag_text(item_xml, "author"))
+        .map(|s| strip_html(&s))
+        .filter(|s| !s.is_empty());
+
+    RssRawItem {
+        title: extract_tag_text(item_xml, "title").unwrap_or_default(),
+        link: extract_tag_text(item_xml, "link").unwrap_or_default(),
+        guid: extract_tag_text(item_xml, "guid").unwrap_or_default(),
+        description: extract_tag_text(item_xml, "description").unwrap_or_default(),
+        pub_date: extract_tag_text(item_xml, "pubDate").unwrap_or_default(),
+        enclosure_url,
+        enclosure_type,
+        explicit_credit,
+    }
+}
+
+/// Parse an observatory's RSS 2.0 XML feed into SSRF-verified [`SpaceFeedItem`] entries with
+/// derived 4K `large` and `wallpaper5` URLs and verbatim `CC-BY-4.0` credit lines.
+pub fn parse_observatory_feed(
+    observatory: SpaceObservatory,
+    xml_bytes: &[u8],
+) -> Result<Vec<SpaceFeedItem>, CatalogError> {
+    let raw_items = parse_rss_items(xml_bytes)?;
+    let mut out = Vec::new();
+    let cdn_host = observatory.cdn_host();
+    let page_host = observatory.page_host();
+
+    for raw in raw_items {
+        // If an enclosure is present, strictly verify its host matches this observatory's CDN.
+        let verified_enclosure = match &raw.enclosure_url {
+            Some(url) => {
+                if !is_allowed_host(url, &[cdn_host]) || !is_space_cdn_url(url) {
+                    continue;
+                }
+                if let Some(mime) = &raw.enclosure_type {
+                    if !mime.is_empty() && !mime.to_ascii_lowercase().starts_with("image/") {
+                        continue;
+                    }
+                }
+                Some(url.as_str())
+            }
+            None => None,
+        };
+
+        let verified_link = if is_allowed_host(&raw.link, &[page_host]) {
+            Some(raw.link.as_str())
+        } else if is_allowed_host(&raw.guid, &[page_host]) {
+            Some(raw.guid.as_str())
+        } else {
+            None
+        };
+
+        let image_id = verified_enclosure
+            .and_then(extract_id_from_cdn_url)
+            .or_else(|| verified_link.and_then(extract_id_from_page_url));
+        let Some(image_id) = image_id else {
+            continue;
+        };
+
+        if out
+            .iter()
+            .any(|existing: &SpaceFeedItem| existing.image_id.eq_ignore_ascii_case(&image_id))
+        {
+            continue;
+        }
+
+        let prefix = observatory.cdn_prefix();
+        let large_url = format!("https://{cdn_host}/{prefix}/large/{image_id}.jpg");
+        let wallpaper5_url = format!("https://{cdn_host}/{prefix}/wallpaper5/{image_id}.jpg");
+        let screen_url = verified_enclosure
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://{cdn_host}/{prefix}/screen/{image_id}.jpg"));
+        if !is_space_cdn_url(&large_url)
+            || !is_space_cdn_url(&wallpaper5_url)
+            || !is_space_cdn_url(&screen_url)
+        {
+            continue;
+        }
+
+        let page_url = verified_link
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "https://{page_host}/{}/{image_id}/",
+                    observatory.page_prefix()
+                )
+            });
+
+        let clean_title = strip_html(&raw.title);
+        let title = if clean_title.is_empty() {
+            format!("{} {image_id}", observatory.display_name())
+        } else {
+            truncate_utf8(&clean_title, 180)
+        };
+        let summary = truncate_utf8(&strip_html(&raw.description), 400);
+        let credit = extract_verbatim_credit(observatory, &raw);
+
+        out.push(SpaceFeedItem {
+            observatory,
+            image_id,
+            title,
+            summary,
+            pub_date: truncate_utf8(raw.pub_date.trim(), 64),
+            page_url,
+            large_url,
+            wallpaper5_url,
+            screen_url,
+            credit,
+        });
+    }
+
+    Ok(out)
+}
+
+fn is_valid_image_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn extract_id_from_cdn_url(url: &str) -> Option<String> {
+    let (_, tail) = parse_https(url)?;
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    let file = path.rsplit('/').find(|s| !s.is_empty())?;
+    let stem = file
+        .strip_suffix(".jpg")
+        .or_else(|| file.strip_suffix(".jpeg"))
+        .or_else(|| file.strip_suffix(".png"))
+        .or_else(|| file.strip_suffix(".JPG"))
+        .or_else(|| file.strip_suffix(".PNG"))?;
+    if is_valid_image_id(stem) {
+        Some(stem.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_id_from_page_url(url: &str) -> Option<String> {
+    let (_, tail) = parse_https(url)?;
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    let last = path.rsplit('/').find(|s| !s.is_empty())?;
+    if is_valid_image_id(last) {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_verbatim_credit(observatory: SpaceObservatory, raw: &RssRawItem) -> String {
+    if let Some(explicit) = &raw.explicit_credit {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return truncate_utf8(trimmed, 240);
+        }
+    }
+    let normalized = raw
+        .description
+        .replace("</p>", "\n")
+        .replace("</P>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</div>", "\n");
+    for line in normalized.lines() {
+        let plain = strip_html(line);
+        for marker in ["Credit:", "Credits:"] {
+            if let Some(idx) = plain.find(marker) {
+                let candidate = plain[idx + marker.len()..]
+                    .trim()
+                    .trim_end_matches('.');
+                if !candidate.is_empty() {
+                    return truncate_utf8(candidate, 240);
+                }
+            }
+        }
+    }
+    observatory.default_credit().to_string()
+}
+
+struct CachedFeed {
+    fetched_at: Instant,
+    items: Vec<SpaceFeedItem>,
+}
+
+/// Caching-friendly client for ESA/Webb, ESA/Hubble, and ESO RSS 2.0 feeds (`CC-BY-4.0`).
+#[derive(Default)]
+pub struct SpaceFeedsClient {
+    cache_ttl: Option<Duration>,
+    feeds: BTreeMap<SpaceObservatory, CachedFeed>,
+}
+
+impl std::fmt::Debug for SpaceFeedsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceFeedsClient")
+            .field("cache_ttl", &self.ttl())
+            .field("cached_observatories", &self.feeds.len())
+            .finish()
+    }
+}
+
+impl SpaceFeedsClient {
+    /// Create a client with the default 6-hour RSS feed cache TTL.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configure a custom cache TTL.
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = Some(ttl);
+        self
+    }
+
+    fn ttl(&self) -> Duration {
+        self.cache_ttl.unwrap_or(DEFAULT_CACHE_TTL)
+    }
+
+    /// Clear all cached feeds.
+    pub fn clear_cache(&mut self) {
+        self.feeds.clear();
+    }
+
+    /// Fetch (or return cached) items for a single observatory feed.
+    pub fn fetch_observatory(
+        &mut self,
+        fetcher: &mut dyn HttpFetcher,
+        observatory: SpaceObservatory,
+    ) -> Result<Vec<SpaceFeedItem>, CatalogError> {
+        let now = Instant::now();
+        if let Some(entry) = self.feeds.get(&observatory) {
+            if now.duration_since(entry.fetched_at) < self.ttl() {
+                return Ok(entry.items.clone());
+            }
+        }
+        let url = observatory.feed_url();
+        if !is_allowed_host(url, &SPACE_FEED_HOSTS) {
+            return Err(CatalogError::Url(
+                "Space feeds: URL rejected by host allowlist".into(),
+            ));
+        }
+        let req = FetchRequest::get(url, MAX_FEED_BYTES as u64)
+            .with_header("User-Agent", USER_AGENT)
+            .with_header("Accept", "application/rss+xml, application/xml, text/xml");
+        let resp = fetcher.fetch(&req)?;
+        if resp.status != 200 {
+            return Err(CatalogError::Fetch(format!(
+                "{} feed: HTTP {}",
+                observatory.display_name(),
+                resp.status
+            )));
+        }
+        let items = parse_observatory_feed(observatory, &resp.body)?;
+        self.feeds.insert(
+            observatory,
+            CachedFeed { fetched_at: now, items: items.clone() },
+        );
+        Ok(items)
+    }
+
+    /// Fetch and interleave the selected observatories, filter by optional keyword query,
+    /// and paginate into a unified [`SourcePage`].
+    pub fn fetch_page(
+        &mut self,
+        fetcher: &mut dyn HttpFetcher,
+        observatories: &[SpaceObservatory],
+        query: &str,
+        page: u16,
+        per_page: u16,
+        variant: SpaceImageVariant,
+    ) -> Result<SourcePage, CatalogError> {
+        let selected = if observatories.is_empty() {
+            &SpaceObservatory::ALL[..]
+        } else {
+            observatories
+        };
+
+        let mut per_obs = Vec::with_capacity(selected.len());
+        for &obs in selected {
+            per_obs.push(self.fetch_observatory(fetcher, obs)?);
+        }
+
+        // Round-robin interleave so page 1 represents Webb, Hubble, and ESO together.
+        let max_len = per_obs.iter().map(Vec::len).max().unwrap_or(0);
+        let mut merged = Vec::new();
+        for idx in 0..max_len {
+            for list in &per_obs {
+                if let Some(item) = list.get(idx) {
+                    merged.push(item.clone());
+                }
+            }
+        }
+
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let filtered: Vec<SpaceFeedItem> = if terms.is_empty() {
+            merged
+        } else {
+            merged
+                .into_iter()
+                .filter(|item| {
+                    let haystack = format!(
+                        "{} {} {} {} {}",
+                        item.title,
+                        item.summary,
+                        item.image_id,
+                        item.observatory.display_name(),
+                        item.credit
+                    )
+                    .to_ascii_lowercase();
+                    terms.iter().all(|t| haystack.contains(t))
+                })
+                .collect()
+        };
+
+        let total = filtered.len() as u64;
+        let page_num = page.max(1);
+        let limit = per_page.clamp(1, 100) as usize;
+        let start = (page_num as usize).saturating_sub(1).saturating_mul(limit);
+        if start >= filtered.len() {
+            return Ok(SourcePage {
+                source: ExtraSourceKind::SpaceFeeds,
+                items: Vec::new(),
+                page: page_num,
+                has_more: false,
+                total: Some(total),
+            });
+        }
+        let end = start.saturating_add(limit).min(filtered.len());
+        let has_more = end < filtered.len();
+        let items = filtered[start..end]
+            .iter()
+            .map(|item| item.to_byok_item(variant))
+            .collect();
+
+        Ok(SourcePage {
+            source: ExtraSourceKind::SpaceFeeds,
+            items,
+            page: page_num,
+            has_more,
+            total: Some(total),
+        })
+    }
+}

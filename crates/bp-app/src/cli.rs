@@ -14,7 +14,7 @@ fn sanitize_f32(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
 }
 
 pub fn clamp_render_scale(v: f32) -> f32 {
-    sanitize_f32(v, 0.75, 0.5, 1.0)
+    sanitize_f32(v, 1.0, 0.5, 1.0)
 }
 
 pub fn clamp_shader_speed(v: f32) -> f32 {
@@ -241,7 +241,7 @@ impl PlayArgs {
             display_id: "all".to_string(),
             scale_mode: ScaleMode::Fill,
             fps_limit: 60,
-            render_scale: 0.75,
+            render_scale: 1.0,
             shader_speed: 1.0,
             volume: 50,
             muted: true,

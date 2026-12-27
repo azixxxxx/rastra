@@ -68,6 +68,7 @@ enum {
 #define BP_UI_FLAG_GLASS_DOUBLE (1u << 8) // GLASS: crisp double-framed badge border (Library card)
 #define BP_UI_FLAG_CLIP_X       (1u << 9) // CLIP_PUSH: clip horizontal axis
 #define BP_UI_FLAG_CLIP_Y       (1u << 10) // CLIP_PUSH: clip vertical axis
+#define BP_UI_FLAG_TEXT_VCENTER (1u << 11) // TEXT: optically center vertically via capHeight within (x,y,w,h)
 
 // Key codes emitted in BpUiEvent.key_code.
 enum {
@@ -392,6 +393,14 @@ BpUiErr bp_ui_presenter_upload_image(
     uint32_t       height
 );
 void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id);
+
+// Additive v2.1 Tier 2 AI depth hook: upload an R8 depth map (or NULL to clear to flat 0.5).
+BpUiErr bp_ui_presenter_upload_depth_r8(
+    BpUiPresenter *p,
+    const uint8_t *r8,
+    uint32_t       width,
+    uint32_t       height
+);
 
 void bp_ui_presenter_measure_text(
     BpUiPresenter *p,

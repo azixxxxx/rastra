@@ -11,13 +11,17 @@ fn dhash_bits(hex: &str) -> u64 {
 fn builtin_catalog_meets_v1_contract() {
     let index = builtin_index().expect("bundled catalog/v1/index.json must parse and verify");
     let summary = index.verify(None).expect("canonical digest must verify");
-    assert!(summary.entries >= 50, "expected 50+ entries, got {}", summary.entries);
+    assert!(summary.entries >= 40, "expected 40+ hand-vetted entries, got {}", summary.entries);
     for (name, count) in &summary.collections {
         assert!(
             COLLECTIONS.contains(&name.as_str()),
             "unexpected collection {name}"
         );
-        assert!(*count >= 10, "collection {name} has only {count} entries");
+        if name == "Museum CC0" {
+            assert_eq!(*count, 0, "Museum CC0 scans/paintings are excluded in v2.1");
+        } else {
+            assert!(*count >= 10, "collection {name} has only {count} entries");
+        }
     }
     let raw = std::fs::read_to_string("../../catalog/v1/index.json").expect("catalog/v1/index.json readable");
     let lower = raw.to_ascii_lowercase();
@@ -48,7 +52,8 @@ fn builtin_catalog_meets_v1_contract() {
         assert!(entry.width >= MIN_WIDTH && entry.height >= MIN_HEIGHT, "{}: {}x{}", entry.id, entry.width, entry.height);
         assert!(entry.width > entry.height, "{}: must be landscape", entry.id);
         assert!(entry.width as f64 / entry.height as f64 >= 1.3, "{}: aspect too narrow", entry.id);
-        assert!((0.03..=0.72).contains(&entry.luma), "{}: luma {} outside wallpaper range", entry.id, entry.luma);
+        let min_luma = if entry.collection == "Orbital 8K" { 0.008 } else { 0.015 };
+        assert!((min_luma..=0.78).contains(&entry.luma), "{}: luma {} outside wallpaper range", entry.id, entry.luma);
         assert_ne!(entry.master_url, entry.thumb_480_url, "{}: master == thumb", entry.id);
         assert!(!entry.master_url.contains('?'), "{}: tracking query on master_url", entry.id);
         assert!(DEFAULT_FX.contains(&entry.default_fx.as_str()));

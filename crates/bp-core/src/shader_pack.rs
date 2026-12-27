@@ -1,16 +1,15 @@
-//! LZ4-compressed WGSL shader prelude + 40 kernel archive and lazy `&'static str` assembly cache.
+//! LZ4-compressed WGSL shader prelude + 39 kernel archive and lazy `&'static str` assembly cache.
 
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use super::shader_catalog::{SHADER_SPECS, ShaderSpec};
+use super::shader_catalog::{SHADER_COUNT, SHADER_SPECS, ShaderSpec};
 
-/// Ordered filenames for the 40 hand-crafted WGSL kernels under `shaders/kernels/`.
-pub const KERNEL_FILES: [&str; 40] = [
+/// Ordered filenames for the 39 hand-crafted WGSL kernels under `shaders/kernels/`.
+pub const KERNEL_FILES: [&str; 39] = [
     "k01_silk_ribbon.wgsl",
     "k02_plaster_folds.wgsl",
     "k03_curl_drape.wgsl",
-    "k04_pleated_veil.wgsl",
     "k05_blueprint_isolines.wgsl",
     "k06_iso_cad_grid.wgsl",
     "k07_cyanotype_waves.wgsl",
@@ -53,7 +52,7 @@ const PACK_MAGIC: &[u8; 4] = b"RSHP";
 const PACK_VERSION: u8 = 1;
 const PACK_ENTRY_COUNT: usize = 1 + KERNEL_FILES.len();
 
-/// Embedded LZ4-compressed archive of `shaders/rastra_std.wgsl` + all 40 kernel modules.
+/// Embedded LZ4-compressed archive of `shaders/rastra_std.wgsl` + all 39 kernel modules.
 pub const EMBEDDED_PACK_LZ4: &[u8] = include_bytes!("../../../shaders/pack.lz4");
 
 const WGSL_EPILOGUE: &str = r#"
@@ -78,9 +77,9 @@ struct UnpackedPack {
 }
 
 static PACK_CACHE: OnceLock<UnpackedPack> = OnceLock::new();
-static WGSL_CACHE: [OnceLock<String>; 100] = [const { OnceLock::new() }; 100];
+static WGSL_CACHE: [OnceLock<String>; SHADER_COUNT] = [const { OnceLock::new() }; SHADER_COUNT];
 
-/// Pack `rastra_std.wgsl` and all 40 kernel WGSL texts into a deterministic LZ4 archive.
+/// Pack `rastra_std.wgsl` and all 39 kernel WGSL texts into a deterministic LZ4 archive.
 pub fn encode_shader_pack(prelude: &str, kernels: &[&str]) -> Vec<u8> {
     assert_eq!(
         kernels.len(),
@@ -151,7 +150,7 @@ pub fn embedded_prelude() -> &'static str {
     &unpacked_pack().prelude
 }
 
-/// Return the unpacked kernel source for `kernel_idx` (`0..40`, used by sync QA tests).
+/// Return the unpacked kernel source for `kernel_idx` (`0..39`, used by sync QA tests).
 pub fn embedded_kernel(kernel_idx: usize) -> Option<&'static str> {
     unpacked_pack().kernels.get(kernel_idx).map(String::as_str)
 }
@@ -193,7 +192,7 @@ fn format_spec_consts(spec: &ShaderSpec) -> String {
     out
 }
 
-/// Lazily assemble and cache the complete standalone WGSL source for shader index `0..100`.
+/// Lazily assemble and cache the complete standalone WGSL source for shader index `0..95`.
 pub(crate) fn assembled_wgsl_by_index(index: usize) -> &'static str {
     WGSL_CACHE[index]
         .get_or_init(|| {

@@ -43,8 +43,8 @@ use bp_ui::{DetentTracker, Presenter, UiContext};
 use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
 use studio_preview::{
     ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
-    core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id, shader_thumb_path,
-    studio_fx_id_to_core_mode,
+    core_mode_to_live_fx_id, core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id,
+    live_fx_id_to_core_mode, shader_thumb_path, studio_fx_id_to_core_mode,
 };
 use thumb_cache::GpuThumbLru;
 use thumb_worker::{ThumbJob, ThumbV2DetailRef, ThumbWorker};
@@ -80,7 +80,7 @@ fn core_fx_to_ui_mode(m: CoreFxMode) -> FxMode {
     match m {
         CoreFxMode::None => FxMode::Clean,
         CoreFxMode::Ascii | CoreFxMode::BrailleLed => FxMode::Ascii,
-        CoreFxMode::Halftone | CoreFxMode::HalftoneCmyk => FxMode::Halftone,
+        CoreFxMode::Halftone => FxMode::Halftone,
         CoreFxMode::BayerDither | CoreFxMode::BlueNoiseDither => FxMode::Dither,
         CoreFxMode::RetroQuantize | CoreFxMode::PixelArt => FxMode::Quantize,
         _ => FxMode::Clean,
@@ -120,7 +120,9 @@ pub(crate) fn build_effective_fx_config(
             | StudioFxId::BayerDither
             | StudioFxId::Quantize
     );
-    if !is_legacy_fx
+    if let Some(live_fx) = s.fx_state.live_fx {
+        cfg.mode = live_fx_id_to_core_mode(live_fx);
+    } else if !is_legacy_fx
         && let Some(core_mode) = studio_fx_id_to_core_mode(sel_fx)
     {
         cfg.mode = core_mode;
@@ -516,6 +518,7 @@ fn build_gui_state_and_sources(
     let core_fx = FxConfig::from(&cfg.fx);
     state.fx_mode = core_fx_to_ui_mode(core_fx.mode);
     state.fx_state.selected_fx = core_mode_to_studio_fx_id(core_fx.mode);
+    state.fx_state.live_fx = core_mode_to_live_fx_id(core_fx.mode);
     state.fx_state.matrix_rain = core_fx.mode == CoreFxMode::MatrixRain;
     state.fx_palette = match core_fx.palette {
         CoreFxPalette::OneBit => FxPalette::OneBit,
@@ -2792,6 +2795,8 @@ mod tests {
         let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
         let mut sources = HashMap::new();
         let mut idx_map = rebuild_item_index_map(&s.items);
+        assert!(s.wallhaven_enabled);
+        s.set_wallhaven_enabled(false);
         assert!(!s.wallhaven_enabled);
 
         // Clicking WALLHAVEN tab auto-enables Wallhaven without any hidden toggle.

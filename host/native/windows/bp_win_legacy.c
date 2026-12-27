@@ -94,7 +94,7 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
     BpWinDisplay display = {0};
     bool com_init = false;
     DPI_AWARENESS_CONTEXT prev_dpi = NULL;
-    BpErr err = bp_win_direct_display(monitor_idx, 0.75f, BP_SCALE_FILL, &display, &com_init, &prev_dpi);
+    BpErr err = bp_win_direct_display(monitor_idx, 1.0f, BP_SCALE_FILL, &display, &com_init, &prev_dpi);
     if (err != BP_OK) { free(text); return err; }
     err = bp_win_shader_attach(&display, text, source_len, params, params_len, &display.shader);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_SHADER, 0.0f, fps_limit,

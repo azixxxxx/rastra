@@ -1,0 +1,1260 @@
+{
+  "schema": "rastra.catalog.approved.v1",
+  "version": 1,
+  "policy": {
+    "description": "Hand-vetted zero-junk curated wallpaper allowlist for Rastra v2.1+. Both catalog/v1/index.json and catalog/v2/ are built exclusively from this file.",
+    "licenses": [
+      "CC0-1.0",
+      "CC-BY-4.0",
+      "Public Domain",
+      "US-PD"
+    ],
+    "min_width": 1920,
+    "min_height": 1080,
+    "deep_space_min_luma": 0.008
+  },
+  "entries": [
+    {
+      "id": "esa-ag-carinae-nebula",
+      "title": "Luminous Star AG Carinae Shell",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic2105a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic2105a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA and STScI (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "esa-carina-nebula-panorama",
+      "title": "Carina Nebula Starbirth Panorama",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/publicationjpg/heic0707a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0707a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, N. Smith (University of California, Berkeley), and The Hubble Heritage Team (STScI/AURA) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "dither",
+      "deep_space": true
+    },
+    {
+      "id": "esa-carina-nebula-wfc3",
+      "title": "Carina Nebula Dust Pillars (WFC3)",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic0910e.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0910e.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA and the Hubble SM4 ERO Team (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "esa-cone-nebula-pillar",
+      "title": "Cone Nebula Star-Forming Pillar",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic0206c.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0206c.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, Holland Ford (JHU), the ACS Science Team and ESA (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "grain",
+      "deep_space": true
+    },
+    {
+      "id": "esa-cosmic-reef-starbirth",
+      "title": "Cosmic Reef — Tapestry of Blazing Starbirth",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/publicationjpg/heic2007a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic2007a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, and STScI (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "esa-messier-83-spiral",
+      "title": "Southern Pinwheel Galaxy (Messier 83)",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/publicationjpg/heic1403a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic1403a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, and the Hubble Heritage Team (STScI/AURA)Acknowledgement: William Blair (Johns Hopkins University) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "esa-ngc-1300-barred-spiral",
+      "title": "Barred Spiral Galaxy NGC 1300",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/opo0501a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/opo0501a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, and The Hubble Heritage Team (STScI/AURA) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "dither",
+      "deep_space": true
+    },
+    {
+      "id": "esa-ngc-1672-stellar-nursery",
+      "title": "Spiral Galaxy NGC 1672",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic0706a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0706a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA (CC BY 4.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "esa-red-spider-nebula",
+      "title": "Red Spider Planetary Nebula",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic0109a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0109a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "ESA & Garrelt Mellema (Leiden University, the Netherlands) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "esa-saturn-northern-auroras",
+      "title": "Saturn and Its Northern Auroras",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic1815a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic1815a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "ESA/Hubble, NASA, A. Simon (GSFC) and the OPAL Team, J. DePasquale (STScI), L. Lamy (Observatoire de Paris) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "planet",
+        "saturn",
+        "esa"
+      ],
+      "default_fx": "chromatic",
+      "deep_space": true
+    },
+    {
+      "id": "esa-saturn-portrait",
+      "title": "Saturn Ringed Portrait",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic1917a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic1917a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, A. Simon (Goddard Space Flight Center), and M.H. Wong (University of California, Berkeley) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "planet",
+        "saturn",
+        "esa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "esa-veil-nebula-filaments",
+      "title": "Veil Nebula Supernova Filaments",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/publicationjpg/heic1520a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic1520a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, Hubble Heritage Team (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "esa-westerlund-2-cluster",
+      "title": "Westerlund 2 Star Cluster",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/large/heic1509a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic1509a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, the Hubble Heritage Team (STScI/AURA), A. Nota (ESA/STScI), and the Westerlund 2 Science Team (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "esa-whirlpool-galaxy-m51",
+      "title": "Whirlpool Galaxy (Messier 51)",
+      "source": "ESA/Hubble",
+      "collection": "Orbital 8K",
+      "master_url": "https://cdn.esahubble.org/archives/images/publicationjpg/heic0506a.jpg",
+      "thumb_url": "https://cdn.esahubble.org/archives/images/thumb300y/heic0506a.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA, ESA, S. Beckwith (STScI), and The Hubble Heritage Team (STScI/AURA) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "esa"
+      ],
+      "default_fx": "ascii",
+      "deep_space": true
+    },
+    {
+      "id": "jwst-stephans-quintet-galaxies",
+      "title": "Stephan's Quintet Colliding Galaxies (JWST)",
+      "source": "Wikimedia Commons",
+      "collection": "Orbital 8K",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/65/Stephan%27s_Quintet_by_Subaru_and_JWST.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/65/Stephan%27s_Quintet_by_Subaru_and_JWST.jpg/960px-Stephan%27s_Quintet_by_Subaru_and_JWST.jpg",
+      "license": "CC0-1.0",
+      "attribution": "NASA, ESA, CSA, STScI, NAOJ / Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "wikimedia"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-andromeda-infrared-wide",
+      "title": "Infrared Face of the Andromeda Galaxy",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/PIA26276/PIA26276~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/PIA26276/PIA26276~medium.jpg",
+      "license": "US-PD",
+      "attribution": "NASA/JPL-Caltech (US Public Domain)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "nasa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-andromeda-multiband-7k",
+      "title": "Andromeda Galaxy Multiband Panorama",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/PIA25163/PIA25163~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/PIA25163/PIA25163~medium.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "ESA/NASA/JPL-Caltech/GBT/WSRT/IRAM/C. Clark (STScI) (CC BY 4.0)",
+      "tags": [
+        "space",
+        "galaxy",
+        "stars",
+        "nasa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-aurora-australis-horizon",
+      "title": "Aurora Australis Over Earth Horizon",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/s39-377-013/s39-377-013~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/s39-377-013/s39-377-013~medium.jpg",
+      "license": "US-PD",
+      "attribution": "NASA / JSC (US Public Domain)",
+      "tags": [
+        "space",
+        "aurora",
+        "earth",
+        "nasa"
+      ],
+      "default_fx": "ascii",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-carina-mystic-mountain",
+      "title": "Mystic Mountain in the Carina Nebula",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/GSFC_20171208_Archive_e002076/GSFC_20171208_Archive_e002076~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/GSFC_20171208_Archive_e002076/GSFC_20171208_Archive_e002076~medium.jpg",
+      "license": "US-PD",
+      "attribution": "NASA / GSFC (US Public Domain)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "nasa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-cassini-saturn-planet-six",
+      "title": "Saturn Backlit Rings — Planet Six",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/PIA12567/PIA12567~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/PIA12567/PIA12567~small.jpg",
+      "license": "US-PD",
+      "attribution": "NASA/JPL-Caltech/Space Science Institute (US Public Domain)",
+      "tags": [
+        "space",
+        "planet",
+        "saturn",
+        "nasa"
+      ],
+      "default_fx": "dither",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-iss-aurora-borealis-earth",
+      "title": "Aurora Borealis Blankets Earth from ISS",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/iss072e159172/iss072e159172~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/iss072e159172/iss072e159172~medium.jpg",
+      "license": "US-PD",
+      "attribution": "NASA / JSC (US Public Domain)",
+      "tags": [
+        "space",
+        "aurora",
+        "earth",
+        "nasa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-iss-emerald-aurora-ribbon",
+      "title": "Emerald Aurora Ribbon Over Earth from ISS",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/iss023e058455/iss023e058455~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/iss023e058455/iss023e058455~medium.jpg",
+      "license": "US-PD",
+      "attribution": "NASA / JSC (US Public Domain)",
+      "tags": [
+        "space",
+        "aurora",
+        "earth",
+        "nasa"
+      ],
+      "default_fx": "bloom",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-juno-crescent-jupiter",
+      "title": "Crescent Jupiter from Juno",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/PIA25013/PIA25013~orig.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/PIA25013/PIA25013~medium.jpg",
+      "license": "US-PD",
+      "attribution": "mage data: NASA/JPL-Caltech/SwRI/MSSS Image processing by Kevin M. Gill © CC BY (US Public Domain)",
+      "tags": [
+        "space",
+        "planet",
+        "jupiter",
+        "nasa"
+      ],
+      "default_fx": "dither",
+      "deep_space": true
+    },
+    {
+      "id": "nasa-jwst-cosmic-cliffs-carina",
+      "title": "JWST Cosmic Cliffs in the Carina Nebula",
+      "source": "NASA Image and Video Library",
+      "collection": "Orbital 8K",
+      "master_url": "https://images-assets.nasa.gov/image/carina_nebula/carina_nebula~large.jpg",
+      "thumb_url": "https://images-assets.nasa.gov/image/carina_nebula/carina_nebula~medium.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "NASA ESA CSA STScI (CC BY 4.0)",
+      "tags": [
+        "space",
+        "nebula",
+        "stars",
+        "nasa"
+      ],
+      "default_fx": "none",
+      "deep_space": true
+    },
+    {
+      "id": "wm-aurora-arctic-chapel-night",
+      "title": "Northern Lights Above Solitary Arctic Chapel",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/f/fa/Church_of_light.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/fa/Church_of_light.jpg/960px-Church_of_light.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "AstroAnthony, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "aurora",
+        "night",
+        "snow",
+        "sky"
+      ],
+      "default_fx": "bloom",
+      "deep_space": false
+    },
+    {
+      "id": "wm-bois-raquet-misty-forest",
+      "title": "Sunbeams Piercing Misty Spruce Forest, High Fens",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/8/86/Bois_Raquet%2C_in_the_High_Fens_%E2%80%93_Eifel_Nature_Park_%28DSCF6655%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/86/Bois_Raquet%2C_in_the_High_Fens_%E2%80%93_Eifel_Nature_Park_%28DSCF6655%29.jpg/960px-Bois_Raquet%2C_in_the_High_Fens_%E2%80%93_Eifel_Nature_Park_%28DSCF6655%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Trougnouf (Benoit Brummer), Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "forest",
+        "fog",
+        "nature"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-breidamerkurjokull-ice-glacier",
+      "title": "Breidamerkurjokull Glacial Ice, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/7/70/Brei%C3%B0amerkurj%C3%B6kull_glacier%2C_Iceland%2C_20240719_1427_2618.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/70/Brei%C3%B0amerkurj%C3%B6kull_glacier%2C_Iceland%2C_20240719_1427_2618.jpg/960px-Brei%C3%B0amerkurj%C3%B6kull_glacier%2C_Iceland%2C_20240719_1427_2618.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "glacier",
+        "ice",
+        "nature"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-crimson-emerald-aurora-sky",
+      "title": "Crimson and Emerald Aurora Borealis Night Sky",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/7/76/Zorza_polarna%2C_Lucim-01.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/76/Zorza_polarna%2C_Lucim-01.jpg/960px-Zorza_polarna%2C_Lucim-01.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Aneta p, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "aurora",
+        "night",
+        "sky",
+        "stars"
+      ],
+      "default_fx": "bloom",
+      "deep_space": false
+    },
+    {
+      "id": "wm-curved-concrete-atrium-gallery",
+      "title": "Sculptural Curved Concrete Atrium Interior",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/3/31/Atrium_of_the_Fulton_Country_Central_Library_%2835302%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/31/Atrium_of_the_Fulton_Country_Central_Library_%2835302%29.jpg/960px-Atrium_of_the_Fulton_Country_Central_Library_%2835302%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Zeroping, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "interior",
+        "minimalism",
+        "geometry"
+      ],
+      "default_fx": "braille",
+      "deep_space": false
+    },
+    {
+      "id": "wm-death-valley-mesquite-dunes",
+      "title": "Mesquite Flat Sand Dunes, Death Valley",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/60/Death_Valley_National_Park_%2829911042692%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/60/Death_Valley_National_Park_%2829911042692%29.jpg/960px-Death_Valley_National_Park_%2829911042692%29.jpg",
+      "license": "Public Domain",
+      "attribution": "NPS Natural Resources, Wikimedia Commons (Public Domain)",
+      "tags": [
+        "landscape",
+        "desert",
+        "dunes",
+        "sand"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-derwentwater-autumn-panorama",
+      "title": "Derwentwater Autumn Mirror Lake, Lake District",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/7/72/Friars%27_Crag_Derwentwater_Lake_District_2022_01.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/72/Friars%27_Crag_Derwentwater_Lake_District_2022_01.jpg/960px-Friars%27_Crag_Derwentwater_Lake_District_2022_01.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Julian Herzog, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "mountain",
+        "nature"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-derwentwater-pastel-twilight",
+      "title": "Derwentwater Pastel Twilight Reflections",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/0/0b/Derwentwater_Friars%27_Crag_Lake_District_2022_01.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0b/Derwentwater_Friars%27_Crag_Lake_District_2022_01.jpg/960px-Derwentwater_Friars%27_Crag_Lake_District_2022_01.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Julian Herzog, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "dusk",
+        "reflection"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-desna-river-golden-morning-mist",
+      "title": "Golden Morning Mist Over River Desna",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/6b/Desna_Sosonka_2026_G9.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6b/Desna_Sosonka_2026_G9.jpg/960px-Desna_Sosonka_2026_G9.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "George Chernilevsky, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "river",
+        "fog",
+        "dawn"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-disney-concert-hall-titanium",
+      "title": "Walt Disney Concert Hall Titanium Curves at Dusk",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/2/2d/4V4A2878_copy_2.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/2d/4V4A2878_copy_2.jpg/960px-4V4A2878_copy_2.jpg",
+      "license": "Public Domain",
+      "attribution": "Chuck Kuhn, Wikimedia Commons (Public Domain)",
+      "tags": [
+        "architecture",
+        "minimalism",
+        "geometry",
+        "building"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-emerald-aurora-arctic-horizon",
+      "title": "Emerald Aurora Borealis Over Arctic Horizon",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/d/d2/%D0%92%D1%81%D0%BF%D0%BE%D0%BB%D0%BE%D1%85.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d2/%D0%92%D1%81%D0%BF%D0%BE%D0%BB%D0%BE%D1%85.jpg/960px-%D0%92%D1%81%D0%BF%D0%BE%D0%BB%D0%BE%D1%85.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Ted.ns, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "aurora",
+        "night",
+        "sky",
+        "nature"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-esplanade-bridge-concrete-vault",
+      "title": "Esplanade Bridge Concrete Arch Geometry",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/5/5d/Esplanade_Bridge_%28I%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/5d/Esplanade_Bridge_%28I%29.jpg/960px-Esplanade_Bridge_%28I%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "This Photo was taken by Supanut Arunoprayote. Feel free to use any of my images, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "concrete",
+        "brutalism",
+        "bridge"
+      ],
+      "default_fx": "braille",
+      "deep_space": false
+    },
+    {
+      "id": "wm-esplanade-riel-bridge-blue-hour",
+      "title": "Esplanade Riel Cable-Stayed Spire at Blue Hour",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/e/ea/Esplanade_Riel_Bridge_at_dusk%2C_Winnipeg%2C_Canada.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ea/Esplanade_Riel_Bridge_at_dusk%2C_Winnipeg%2C_Canada.jpg/960px-Esplanade_Riel_Bridge_at_dusk%2C_Winnipeg%2C_Canada.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Ethan Sahagun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "night",
+        "reflection"
+      ],
+      "default_fx": "ascii",
+      "deep_space": false
+    },
+    {
+      "id": "wm-fjallsarlon-glacier-lagoon",
+      "title": "Fjallsarlon Glacier Lagoon Icebergs, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/66/Fjalls%C3%A1rl%C3%B3n_glacier_lake%2C_Iceland%2C_20240719_1720_2774.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/66/Fjalls%C3%A1rl%C3%B3n_glacier_lake%2C_Iceland%2C_20240719_1720_2774.jpg/960px-Fjalls%C3%A1rl%C3%B3n_glacier_lake%2C_Iceland%2C_20240719_1720_2774.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "glacier",
+        "lake",
+        "ice"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-godafoss-rainbow-waterfall",
+      "title": "Godafoss Waterfall Rainbow Arc, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/c/c5/Go%C3%B0afoss_Waterfall%2C_Iceland%2C_20240716_0912_1174.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c5/Go%C3%B0afoss_Waterfall%2C_Iceland%2C_20240716_0912_1174.jpg/960px-Go%C3%B0afoss_Waterfall%2C_Iceland%2C_20240716_0912_1174.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "waterfall",
+        "rainbow",
+        "water"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-golden-gate-steel-brick-arch",
+      "title": "Golden Gate Bridge Steel Lattice and Brick Vault",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/f/f7/BigRedBridge%26brickArches%28byCharlieFoster%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f7/BigRedBridge%26brickArches%28byCharlieFoster%29.jpg/960px-BigRedBridge%26brickArches%28byCharlieFoster%29.jpg",
+      "license": "CC0-1.0",
+      "attribution": "Charlie Foster, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "geometry",
+        "abstract"
+      ],
+      "default_fx": "ascii",
+      "deep_space": false
+    },
+    {
+      "id": "wm-gullfoss-winter-ice-cascade",
+      "title": "Gullfoss Frozen Winter Cascade, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/6e/Iceland_-_2017-02-22_-_Gullfoss_-_3684.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6e/Iceland_-_2017-02-22_-_Gullfoss_-_3684.jpg/960px-Iceland_-_2017-02-22_-_Gullfoss_-_3684.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Pierre-Selim Huard, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "waterfall",
+        "ice",
+        "winter"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-hintersteinersee-emerald-lake",
+      "title": "Hintersteinersee Emerald Mirror Lake, Tyrol",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/5/5d/Hintersteinersee%2C_Scheffau%2C_Tirol%2C_160615%2C_ako_%284%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/5d/Hintersteinersee%2C_Scheffau%2C_Tirol%2C_160615%2C_ako_%284%29.jpg/960px-Hintersteinersee%2C_Scheffau%2C_Tirol%2C_160615%2C_ako_%284%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Ansgar Koreng, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "mountain",
+        "alps"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-indianpoint-lake-golden-hour",
+      "title": "Indianpoint Lake Golden Hour Reflection",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/9/91/Indianpoint_Lake_during_golden_hour_%28Bowron_Lake_Provincial_Park%2C_BC%2C_DSCF2183%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/91/Indianpoint_Lake_during_golden_hour_%28Bowron_Lake_Provincial_Park%2C_BC%2C_DSCF2183%29.jpg/960px-Indianpoint_Lake_during_golden_hour_%28Bowron_Lake_Provincial_Park%2C_BC%2C_DSCF2183%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Trougnouf, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "reflection",
+        "nature"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-isaac-lake-golden-storm-light",
+      "title": "Isaac Lake Golden Storm Clouds and Peaks",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/2/23/Isaac_Lake_during_golden_hour%2C_moments_before_a_storm_%28DSCF2631%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/23/Isaac_Lake_during_golden_hour%2C_moments_before_a_storm_%28DSCF2631%29.jpg/960px-Isaac_Lake_during_golden_hour%2C_moments_before_a_storm_%28DSCF2631%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Trougnouf, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "mountain",
+        "sunset"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-kirkjufell-mountain-waterfall",
+      "title": "Mount Kirkjufell and Kirkjufellsfoss, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/e/ea/Kirkjufell%2C_Iceland%2C_20240714_1631_0713.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ea/Kirkjufell%2C_Iceland%2C_20240714_1631_0713.jpg/960px-Kirkjufell%2C_Iceland%2C_20240714_1631_0713.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "waterfall",
+        "nature"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-komodo-golden-sea-sunset",
+      "title": "Golden Sea Sunset, Komodo National Park",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/b/b0/Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250825_1751_3320.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b0/Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250825_1751_3320.jpg/960px-Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250825_1751_3320.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "ocean",
+        "sunset",
+        "sea"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-komodo-indigo-ocean-twilight",
+      "title": "Indigo Cloudburst Twilight Over Ocean Horizon",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/4/40/Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250826_1753_3754.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/40/Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250826_1753_3754.jpg/960px-Sunset_on_the_sea_in_Komodo_National_Park%2C_Indonesia%2C_20250826_1753_3754.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "ocean",
+        "sunset",
+        "sky"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-lac-du-miey-pyrenees-tarn",
+      "title": "Lac du Miey Alpine Tarn, Pyrenees",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/4/46/Lac_du_Miey_%285%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/46/Lac_du_Miey_%285%29.jpg/960px-Lac_du_Miey_%285%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Tournasol7, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "lake",
+        "nature"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-lake-bled-alpine-island",
+      "title": "Lake Bled Emerald Island and Snow Peaks",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/b/b7/Bled_Island_in_Lake_Bled%2C_Slovenia%2C_20240504_0901_8297.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b7/Bled_Island_in_Lake_Bled%2C_Slovenia%2C_20240504_0901_8297.jpg/960px-Bled_Island_in_Lake_Bled%2C_Slovenia%2C_20240504_0901_8297.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "mountain",
+        "alps"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-lazaret-blue-hour-sea-dike",
+      "title": "Blue-Hour Long-Exposure Sea Dike, Lazaret",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/65/Dike_-_Lazaret_01.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/65/Dike_-_Lazaret_01.jpg/960px-Dike_-_Lazaret_01.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Christian Ferrer, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "ocean",
+        "wave",
+        "dusk"
+      ],
+      "default_fx": "chromatic",
+      "deep_space": false
+    },
+    {
+      "id": "wm-miyajima-torii-gate-dusk",
+      "title": "Itsukushima Crimson Torii Gate at Sea Dusk",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/7/72/Itsukushima-jinja_torii_at_sunset%2C_Miyajima%2C_Japan%2C_20240816_1829_4161.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/72/Itsukushima-jinja_torii_at_sunset%2C_Miyajima%2C_Japan%2C_20240816_1829_4161.jpg/960px-Itsukushima-jinja_torii_at_sunset%2C_Miyajima%2C_Japan%2C_20240816_1829_4161.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "ocean",
+        "japan",
+        "sunset"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-mont-turia-alpine-summit",
+      "title": "Mont Turia Snow Summit Under Cobalt Sky",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/0/0a/Mont_Turia_and_Mont_Pourri_seen_from_the_Aiguille_Rouge%2C_Les_Arcs%2C_2017.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0a/Mont_Turia_and_Mont_Pourri_seen_from_the_Aiguille_Rouge%2C_Les_Arcs%2C_2017.jpg/960px-Mont_Turia_and_Mont_Pourri_seen_from_the_Aiguille_Rouge%2C_Les_Arcs%2C_2017.jpg",
+      "license": "CC0-1.0",
+      "attribution": "DimiTalen, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "snow",
+        "alps"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-mount-andromeda-jasper-dusk",
+      "title": "Mount Andromeda Snow Wall at Dusk, Jasper",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/4/4f/Mount_Andromeda_at_dusk%2C_Jasper_National_Park%2C_Alberta%2C_Canada.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4f/Mount_Andromeda_at_dusk%2C_Jasper_National_Park%2C_Alberta%2C_Canada.jpg/960px-Mount_Andromeda_at_dusk%2C_Jasper_National_Park%2C_Alberta%2C_Canada.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Ethan Sahagun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "snow",
+        "dusk"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-peyriac-golden-twilight-pier",
+      "title": "Golden Twilight Pier at Peyriac-de-Mer",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/e/ec/Landscape_in_Peyriac-de-Mer%2C_february_2018_%2805%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ec/Landscape_in_Peyriac-de-Mer%2C_february_2018_%2805%29.jpg/960px-Landscape_in_Peyriac-de-Mer%2C_february_2018_%2805%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Christian Ferrer, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "sunset",
+        "reflection"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-ponte-vittorio-emanuele-night",
+      "title": "Ponte Vittorio Emanuele Illuminated Stone Arches",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/2/27/Rom_%28IT%29%2C_Br%C3%BCcke_%E2%80%9EPonte_Vittorio_Emanuele_II%E2%80%9C_--_2024_--_0732.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/27/Rom_%28IT%29%2C_Br%C3%BCcke_%E2%80%9EPonte_Vittorio_Emanuele_II%E2%80%9C_--_2024_--_0732.jpg/960px-Rom_%28IT%29%2C_Br%C3%BCcke_%E2%80%9EPonte_Vittorio_Emanuele_II%E2%80%9C_--_2024_--_0732.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Anil Öztas, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "night",
+        "reflection"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-ponteilles-winter-alpine-peak",
+      "title": "Sunlit Winter Snow Peak in the Alps",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/6/6f/Photogenic_mountain_along_the_Ponteilles_slope%2C_La_Thuile%2C_2024.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6f/Photogenic_mountain_along_the_Ponteilles_slope%2C_La_Thuile%2C_2024.jpg/960px-Photogenic_mountain_along_the_Ponteilles_slope%2C_La_Thuile%2C_2024.jpg",
+      "license": "CC0-1.0",
+      "attribution": "DimiTalen, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "snow",
+        "alps"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-salfeiner-see-kalkkoegel-alps",
+      "title": "Salfeiner See Mirror Reflection of Kalkkoegel",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/2/26/Blick_vom_Salfeiner_See_auf_die_Kalkk%C3%B6gel.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/26/Blick_vom_Salfeiner_See_auf_die_Kalkk%C3%B6gel.jpg/960px-Blick_vom_Salfeiner_See_auf_die_Kalkk%C3%B6gel.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Stephan Sprinz, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "lake",
+        "alps"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-sandy-lake-nautical-twilight",
+      "title": "Nautical Twilight Horizon Over Sandy Lake",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/8/89/Nautical_twilight_sunset_over_Sandy_Lake_%28DSCF3005%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/89/Nautical_twilight_sunset_over_Sandy_Lake_%28DSCF3005%29.jpg/960px-Nautical_twilight_sunset_over_Sandy_Lake_%28DSCF3005%29.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Trougnouf, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "lake",
+        "night",
+        "sunset"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-seljalandsfoss-cliff-waterfall",
+      "title": "Seljalandsfoss Cliff Waterfall, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/1/10/Seljalandsfoss_Waterfall%2C_Iceland%2C_20240720_1522_3138.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/10/Seljalandsfoss_Waterfall%2C_Iceland%2C_20240720_1522_3138.jpg/960px-Seljalandsfoss_Waterfall%2C_Iceland%2C_20240720_1522_3138.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "waterfall",
+        "nature",
+        "water"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-sete-golden-coastal-rocks",
+      "title": "Golden Sunset Over Dark Coastal Rocks, Sete",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/4/4d/S%C3%A8te%27s_sunset.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4d/S%C3%A8te%27s_sunset.jpg/960px-S%C3%A8te%27s_sunset.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Christian Ferrer, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "ocean",
+        "sunset",
+        "cliff"
+      ],
+      "default_fx": "bloom",
+      "deep_space": false
+    },
+    {
+      "id": "wm-sete-twilight-canal-reflections",
+      "title": "Twilight Canal Architecture and Blue Reflections",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/0/0c/Canal_in_S%C3%A8te_at_dusk_-_February_2021.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0c/Canal_in_S%C3%A8te_at_dusk_-_February_2021.jpg/960px-Canal_in_S%C3%A8te_at_dusk_-_February_2021.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Christian Ferrer, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "cityscape",
+        "night",
+        "reflection"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-skogafoss-moss-cliff-waterfall",
+      "title": "Skogafoss Waterfall and Moss Cliffs, Iceland",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/7/70/Sk%C3%B3gafoss_Waterfall%2C_Iceland%2C_20240720_1318_2975.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/70/Sk%C3%B3gafoss_Waterfall%2C_Iceland%2C_20240720_1318_2975.jpg/960px-Sk%C3%B3gafoss_Waterfall%2C_Iceland%2C_20240720_1318_2975.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Jakub Hałun, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "landscape",
+        "waterfall",
+        "cliff",
+        "nature"
+      ],
+      "default_fx": "grain",
+      "deep_space": false
+    },
+    {
+      "id": "wm-sydney-opera-house-night-sails",
+      "title": "Sydney Opera House Illuminated Sails at Night",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/e/e3/A_View_of_the_Sydney_Opera_House_as_Secretaries_Tillerson_and_Mattis%2C_and_Australian_Ministers_Bishop_and_Payne_Conclude_AUSMIN_2017_With_a_Sydney_Cruise_%2834957289412%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e3/A_View_of_the_Sydney_Opera_House_as_Secretaries_Tillerson_and_Mattis%2C_and_Australian_Ministers_Bishop_and_Payne_Conclude_AUSMIN_2017_With_a_Sydney_Cruise_%2834957289412%29.jpg/960px-thumbnail.jpg",
+      "license": "Public Domain",
+      "attribution": "U.S. Department of State from United States, Wikimedia Commons (Public Domain)",
+      "tags": [
+        "architecture",
+        "night",
+        "reflection",
+        "cityscape"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-urdaneta-concrete-bridge-towers",
+      "title": "Rafael Urdaneta Concrete Bridge Towers Over Bay",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/c/ce/General_Rafael_Urdaneta_Bridge_view_from_the_lake_to_Cabimas_side.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/ce/General_Rafael_Urdaneta_Bridge_view_from_the_lake_to_Cabimas_side.jpg/960px-General_Rafael_Urdaneta_Bridge_view_from_the_lake_to_Cabimas_side.jpg",
+      "license": "CC0-1.0",
+      "attribution": "Wilfredo Rodríguez (Wilfredor), Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "concrete",
+        "ocean"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-vasabron-stockholm-dusk",
+      "title": "Vasabron Bridge and Stockholm Skyline at Dusk",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/4/4d/Vasabron_Vasa_bridge_Stockholm_2016_01.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4d/Vasabron_Vasa_bridge_Stockholm_2016_01.jpg/960px-Vasabron_Vasa_bridge_Stockholm_2016_01.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Julian Herzog, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "dusk",
+        "landscape"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    },
+    {
+      "id": "wm-violet-aurora-perseids-coast",
+      "title": "Violet Aurora Borealis and Perseid Meteors",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/3/31/Aurora_and_perseids.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/31/Aurora_and_perseids.jpg/960px-Aurora_and_perseids.jpg",
+      "license": "CC-BY-4.0",
+      "attribution": "Stephan Sprinz, Wikimedia Commons (CC-BY-4.0)",
+      "tags": [
+        "aurora",
+        "night",
+        "sky",
+        "stars"
+      ],
+      "default_fx": "chromatic",
+      "deep_space": false
+    },
+    {
+      "id": "wm-wetterspitzen-stubai-alps",
+      "title": "Wetterspitzen Ridges, Stubai Alps",
+      "source": "Wikimedia Commons",
+      "collection": "Alpine Mist",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/3/39/Wetterspitzen_%28Stubaier_Alpen%29.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/39/Wetterspitzen_%28Stubaier_Alpen%29.jpg/960px-Wetterspitzen_%28Stubaier_Alpen%29.jpg",
+      "license": "CC0-1.0",
+      "attribution": "Jörg Braukmann, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "landscape",
+        "mountain",
+        "alps",
+        "nature"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-white-sands-gypsum-dunes",
+      "title": "White Sands Gypsum Dunes Under Storm Clouds",
+      "source": "Wikimedia Commons",
+      "collection": "Kinetic Silk",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/e/ef/Gypsum_dunes_below_the_mountains%2C_White_Sands_National_Park%2C_New_Mexico.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ef/Gypsum_dunes_below_the_mountains%2C_White_Sands_National_Park%2C_New_Mexico.jpg/960px-Gypsum_dunes_below_the_mountains%2C_White_Sands_National_Park%2C_New_Mexico.jpg",
+      "license": "CC0-1.0",
+      "attribution": "Z3lvs, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "landscape",
+        "desert",
+        "dunes",
+        "minimalism"
+      ],
+      "default_fx": "dither",
+      "deep_space": false
+    },
+    {
+      "id": "wm-yeosu-cable-stayed-sea-bridge",
+      "title": "Yeosu Cable-Stayed Bridge Over Deep Blue Islands",
+      "source": "Wikimedia Commons",
+      "collection": "Swiss Concrete",
+      "master_url": "https://upload.wikimedia.org/wikipedia/commons/f/f3/Yeosu_-_Yeosu2865.jpg",
+      "thumb_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f3/Yeosu_-_Yeosu2865.jpg/960px-Yeosu_-_Yeosu2865.jpg",
+      "license": "CC0-1.0",
+      "attribution": "lumoplank, Wikimedia Commons (CC0-1.0)",
+      "tags": [
+        "architecture",
+        "bridge",
+        "ocean",
+        "landscape"
+      ],
+      "default_fx": "none",
+      "deep_space": false
+    }
+  ]
+}

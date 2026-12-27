@@ -1,0 +1,870 @@
+//! Alpha Coders API v4.0 BYOK connector (free personal API key).
+//!
+//! Supports all six target wallpaper categories (Anime, Abstract/3D/Minimal, Cars/Supercars,
+//! Cyberpunk/Sci-Fi, Nature, Space) via `https://api.alphacoders.com/4.0/{contents,search,random}`.
+//! Results carry community copyrights and are strictly excluded from the built-in MIT catalog.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::connectors::byok::ByokItem;
+use crate::connectors::{strip_html, truncate_utf8};
+use crate::error::CatalogError;
+use crate::fetcher::{FetchRequest, FetchResponse, HttpFetcher, IMAGE_MAX_BYTES};
+use crate::index::MAX_DIM;
+use crate::json::{self, Value};
+use crate::license::Origin;
+use crate::url::{
+    encode_query, is_allowed_host, is_alphacoders_asset_url, redact_url_for_log,
+    ALPHACODERS_API_HOSTS, ALPHACODERS_PAGE_HOSTS,
+};
+use crate::{ExtraSourceKind, SourcePage};
+
+/// Alpha Coders API v4.0 base URL.
+pub const API_BASE: &str = "https://api.alphacoders.com/4.0";
+/// Source label for Alpha Coders BYOK items.
+pub const ALPHACODERS_SOURCE: &str = "Alpha Coders (BYOK)";
+/// License label for Alpha Coders BYOK items (never accepted into the built-in MIT index).
+pub const ALPHACODERS_LICENSE: &str = "Alpha Coders Personal BYOK";
+/// Descriptive User-Agent sent on Alpha Coders requests.
+pub const USER_AGENT: &str = "Rastra/2.1 (+https://github.com/azixxxxx/rastra)";
+/// Free personal tier rolling limit (`<= 30 req/min`).
+pub const MAX_REQUESTS_PER_MINUTE: usize = 30;
+/// Free personal tier pagination ceiling (`200` pages).
+pub const MAX_FREE_PAGES: u16 = 200;
+/// Alpha Coders v4.0 page size (`30` items per list page).
+pub const PAGE_SIZE: usize = 30;
+/// Maximum accepted JSON response size (`2 MiB`).
+pub const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+/// Default minimum wallpaper width (`1920` px).
+pub const DEFAULT_MIN_WIDTH: u32 = 1920;
+/// Default minimum wallpaper height (`1080` px).
+pub const DEFAULT_MIN_HEIGHT: u32 = 1080;
+
+const WINDOW: Duration = Duration::from_secs(60);
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+const MAX_ROWS_PER_PAGE: usize = 100;
+const MAX_TERM_CHARS: usize = 128;
+
+/// Sort mode for `GET /4.0/contents`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlphaCodersSort {
+    /// Highest rated desktop wallpapers.
+    #[default]
+    HighestRated,
+    /// Most recently submitted desktop wallpapers.
+    Newest,
+    /// Most viewed desktop wallpapers.
+    MostViewed,
+    /// Most favorited desktop wallpapers.
+    MostFavorited,
+}
+
+impl AlphaCodersSort {
+    /// API query parameter value.
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::HighestRated => "highest_rated",
+            Self::Newest => "newest",
+            Self::MostViewed => "most_viewed",
+            Self::MostFavorited => "most_favorited",
+        }
+    }
+}
+
+/// Curated v2.1 preset categories for Alpha Coders search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaCodersCategory {
+    /// Anime wallpapers.
+    Anime,
+    /// Abstract, 3D renders, and minimalist wallpapers.
+    Abstract3dMinimal,
+    /// Cars and supercars wallpapers.
+    CarsSupercars,
+    /// Cyberpunk and sci-fi wallpapers.
+    CyberpunkSciFi,
+    /// Nature and landscape wallpapers.
+    Nature,
+    /// Space and cosmic wallpapers.
+    Space,
+}
+
+impl AlphaCodersCategory {
+    /// All six target v2.1 categories.
+    pub const ALL: [Self; 6] = [
+        Self::Anime,
+        Self::Abstract3dMinimal,
+        Self::CarsSupercars,
+        Self::CyberpunkSciFi,
+        Self::Nature,
+        Self::Space,
+    ];
+
+    /// Curated search term sent to `/4.0/search`.
+    pub fn search_term(self) -> &'static str {
+        match self {
+            Self::Anime => "anime landscape",
+            Self::Abstract3dMinimal => "abstract 3d minimal",
+            Self::CarsSupercars => "supercar",
+            Self::CyberpunkSciFi => "cyberpunk sci fi",
+            Self::Nature => "nature landscape",
+            Self::Space => "space nebula",
+        }
+    }
+}
+
+/// Supported Alpha Coders API v4.0 endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlphaCodersEndpoint {
+    /// Paginated wallpaper feed (`GET /4.0/contents`).
+    Contents {
+        /// Sort order.
+        sort: AlphaCodersSort,
+        /// 1-based page index (`1..=200`).
+        page: u16,
+    },
+    /// Paginated keyword/tag search (`GET /4.0/search`).
+    Search {
+        /// Search term (trimmed, `1..=128` characters).
+        term: String,
+        /// 1-based page index (`1..=200`).
+        page: u16,
+    },
+    /// Non-paginated random wallpaper sample (`GET /4.0/random`).
+    Random,
+}
+
+impl AlphaCodersEndpoint {
+    /// 1-based page index represented by this endpoint (`1` for `Random`).
+    pub fn page_number(&self) -> u16 {
+        match self {
+            Self::Contents { page, .. } | Self::Search { page, .. } => (*page).clamp(1, MAX_FREE_PAGES),
+            Self::Random => 1,
+        }
+    }
+}
+
+/// Client-side resolution and orientation filter applied to returned Alpha Coders wallpapers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlphaCodersFilter {
+    /// Minimum accepted image width in pixels (default `1920`).
+    pub min_width: u32,
+    /// Minimum accepted image height in pixels (default `1080`).
+    pub min_height: u32,
+    /// When `true` (default), strictly require `width > height`.
+    pub landscape_only: bool,
+}
+
+impl Default for AlphaCodersFilter {
+    fn default() -> Self {
+        Self {
+            min_width: DEFAULT_MIN_WIDTH,
+            min_height: DEFAULT_MIN_HEIGHT,
+            landscape_only: true,
+        }
+    }
+}
+
+impl AlphaCodersFilter {
+    /// 2K QHD landscape filter (`>= 2560x1440`, `width > height`).
+    pub fn two_k() -> Self {
+        Self { min_width: 2560, min_height: 1440, landscape_only: true }
+    }
+
+    /// 4K UHD landscape filter (`>= 3840x2160`, `width > height`).
+    pub fn four_k() -> Self {
+        Self { min_width: 3840, min_height: 2160, landscape_only: true }
+    }
+
+    fn allows(&self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+            return false;
+        }
+        if width < self.min_width || height < self.min_height {
+            return false;
+        }
+        !self.landscape_only || width > height
+    }
+}
+
+/// Rate-limit metadata extracted from HTTP response headers (`X-RateLimit-Limit`, `Retry-After`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RateLimitHeaders {
+    /// Value of `X-RateLimit-Limit` when present.
+    pub limit: Option<u32>,
+    /// Value of `X-RateLimit-Remaining` when present.
+    pub remaining: Option<u32>,
+    /// Delay parsed from `Retry-After` (seconds) when present.
+    pub retry_after: Option<Duration>,
+}
+
+/// Parse `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After` headers case-insensitively.
+pub fn parse_rate_limit_headers(headers: &[(String, String)]) -> RateLimitHeaders {
+    let mut out = RateLimitHeaders::default();
+    for (name, value) in headers {
+        let trimmed = value.trim();
+        if name.eq_ignore_ascii_case("x-ratelimit-limit") {
+            if let Ok(n) = trimmed.parse::<u32>() {
+                if n > 0 {
+                    out.limit = Some(n);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+            if let Ok(n) = trimmed.parse::<u32>() {
+                out.remaining = Some(n);
+            }
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            if let Ok(secs) = trimmed.parse::<u64>() {
+                let clamped = secs.clamp(1, MAX_RETRY_AFTER.as_secs());
+                out.retry_after = Some(Duration::from_secs(clamped));
+            }
+        }
+    }
+    out
+}
+
+/// Header-aware transport for Alpha Coders requests.
+pub trait AlphaCodersTransport {
+    /// Execute one bounded GET request and return the response with parsed rate-limit headers.
+    fn get(
+        &mut self,
+        req: &FetchRequest,
+    ) -> Result<(FetchResponse, RateLimitHeaders), CatalogError>;
+}
+
+struct FetcherAdapter<'a>(&'a mut dyn HttpFetcher);
+
+impl AlphaCodersTransport for FetcherAdapter<'_> {
+    fn get(
+        &mut self,
+        req: &FetchRequest,
+    ) -> Result<(FetchResponse, RateLimitHeaders), CatalogError> {
+        self.0.fetch(req).map(|resp| (resp, RateLimitHeaders::default()))
+    }
+}
+
+/// Non-blocking sliding-window rate limiter enforcing `<= 30 req/min` and `Retry-After` cooldowns.
+///
+/// The mutex guarding this state is only held for in-memory timestamp checks and is NEVER held
+/// across network I/O or thread sleeps.
+#[derive(Debug)]
+pub struct AlphaCodersRateLimiter {
+    starts: VecDeque<Instant>,
+    limit_per_min: usize,
+    cooldown_until: Option<Instant>,
+}
+
+impl Default for AlphaCodersRateLimiter {
+    fn default() -> Self {
+        Self::new(MAX_REQUESTS_PER_MINUTE)
+    }
+}
+
+impl AlphaCodersRateLimiter {
+    /// Create a rate limiter capped at `limit_per_min` (clamped to `1..=30`).
+    pub fn new(limit_per_min: usize) -> Self {
+        Self {
+            starts: VecDeque::new(),
+            limit_per_min: limit_per_min.clamp(1, MAX_REQUESTS_PER_MINUTE),
+            cooldown_until: None,
+        }
+    }
+
+    /// Current effective per-minute ceiling (`1..=30`).
+    pub fn limit_per_min(&self) -> usize {
+        self.limit_per_min
+    }
+
+    /// Reserve one request slot at `now` without blocking. Returns `Err(wait)` when throttled.
+    pub fn try_reserve_at(&mut self, now: Instant) -> Result<(), Duration> {
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                return Err(until.saturating_duration_since(now));
+            }
+            self.cooldown_until = None;
+        }
+        while self
+            .starts
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= WINDOW)
+        {
+            self.starts.pop_front();
+        }
+        if self.starts.len() >= self.limit_per_min {
+            let oldest = self.starts[0];
+            let wait = WINDOW.saturating_sub(now.duration_since(oldest));
+            return Err(wait.max(Duration::from_millis(1)));
+        }
+        self.starts.push_back(now);
+        Ok(())
+    }
+
+    /// Update limits and cooldown state from a completed response's status and headers.
+    pub fn record_response(&mut self, now: Instant, status: u16, headers: RateLimitHeaders) {
+        if let Some(server_limit) = headers.limit {
+            self.limit_per_min = (server_limit as usize).clamp(1, MAX_REQUESTS_PER_MINUTE);
+        }
+        if status == 429 || headers.remaining == Some(0) {
+            let delay = headers
+                .retry_after
+                .unwrap_or(DEFAULT_RETRY_AFTER)
+                .clamp(Duration::from_secs(1), MAX_RETRY_AFTER);
+            self.cooldown_until = Some(now + delay);
+        }
+    }
+
+    /// Clear recorded request timestamps and cooldown state.
+    pub fn reset(&mut self) {
+        self.starts.clear();
+        self.cooldown_until = None;
+        self.limit_per_min = MAX_REQUESTS_PER_MINUTE;
+    }
+}
+
+static GLOBAL_LIMITER: Mutex<AlphaCodersRateLimiter> = Mutex::new(AlphaCodersRateLimiter {
+    starts: VecDeque::new(),
+    limit_per_min: MAX_REQUESTS_PER_MINUTE,
+    cooldown_until: None,
+});
+
+fn lock_global_limiter() -> MutexGuard<'static, AlphaCodersRateLimiter> {
+    GLOBAL_LIMITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_limiter(limiter: &Mutex<AlphaCodersRateLimiter>) -> MutexGuard<'_, AlphaCodersRateLimiter> {
+    limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Acquire the process-wide rate limiter (recovering cleanly from poison) and execute `f`.
+pub fn with_global_rate_limiter<R>(f: impl FnOnce(&mut AlphaCodersRateLimiter) -> R) -> R {
+    let mut guard = lock_global_limiter();
+    f(&mut guard)
+}
+
+/// Validate an Alpha Coders personal API key format without echoing the key in any error.
+pub fn validate_api_key(key: &str) -> Result<(), CatalogError> {
+    let trimmed = key.trim();
+    if trimmed.len() != key.len() {
+        return Err(CatalogError::Invalid(
+            "Alpha Coders: API key must not contain leading or trailing whitespace".into(),
+        ));
+    }
+    if !(8..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(CatalogError::Invalid(
+            "Alpha Coders: invalid API key format".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build an authenticated Alpha Coders API v4.0 URL. Never log the returned string without
+/// calling [`crate::url::redact_url_for_log`].
+pub fn build_url(api_key: &str, endpoint: &AlphaCodersEndpoint) -> Result<String, CatalogError> {
+    validate_api_key(api_key)?;
+    let auth = encode_query(api_key);
+    let url = match endpoint {
+        AlphaCodersEndpoint::Contents { sort, page } => {
+            let p = (*page).clamp(1, MAX_FREE_PAGES);
+            format!(
+                "{API_BASE}/contents?auth={auth}&content_type=wallpaper&sort={}&page={p}",
+                sort.as_param()
+            )
+        }
+        AlphaCodersEndpoint::Search { term, page } => {
+            let cleaned = term.trim();
+            if cleaned.is_empty() {
+                return Err(CatalogError::Invalid(
+                    "Alpha Coders: search term must not be empty".into(),
+                ));
+            }
+            if cleaned.chars().count() > MAX_TERM_CHARS {
+                return Err(CatalogError::Invalid(
+                    "Alpha Coders: search term exceeds 128 characters".into(),
+                ));
+            }
+            if cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(CatalogError::Invalid(
+                    "Alpha Coders: search term contains control characters".into(),
+                ));
+            }
+            let p = (*page).clamp(1, MAX_FREE_PAGES);
+            format!(
+                "{API_BASE}/search?auth={auth}&content_type=wallpaper&term={}&page={p}",
+                encode_query(cleaned)
+            )
+        }
+        AlphaCodersEndpoint::Random => {
+            format!("{API_BASE}/random?auth={auth}&content_type=wallpaper")
+        }
+    };
+    if !is_allowed_host(&url, &ALPHACODERS_API_HOSTS) {
+        return Err(CatalogError::Url(
+            "Alpha Coders: constructed URL rejected by host allowlist".into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Redact any secret token, encoded key, query credentials, or sensitive headers from error strings.
+pub fn sanitize_error_text(raw: &str, api_key: &str) -> String {
+    let mut detail = redact_urls_inline(raw);
+    if !api_key.is_empty() {
+        detail = replace_ascii_case_insensitive(&detail, api_key, "[REDACTED]");
+        let encoded = encode_query(api_key);
+        if encoded != api_key {
+            detail = replace_ascii_case_insensitive(&detail, &encoded, "[REDACTED]");
+        }
+    }
+    let mut clean = String::with_capacity(detail.len());
+    for line in detail.lines() {
+        let lower = line.to_ascii_lowercase();
+        let piece = if lower.contains("authorization:")
+            || lower.contains("x-api-key:")
+            || lower.contains("cookie:")
+            || lower.contains("set-cookie:")
+        {
+            "[redacted header]"
+        } else {
+            line.trim()
+        };
+        if !piece.is_empty() {
+            if !clean.is_empty() {
+                clean.push_str("; ");
+            }
+            clean.push_str(piece);
+        }
+    }
+    if clean.len() > 240 {
+        let mut end = 240;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+        clean.push_str("...");
+    }
+    clean
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !needle.is_ascii() {
+        return haystack.replace(needle, replacement);
+    }
+    let needle_bytes = needle.as_bytes();
+    let h_bytes = haystack.as_bytes();
+    if needle_bytes.len() > h_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < h_bytes.len() {
+        if i + needle_bytes.len() <= h_bytes.len()
+            && h_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            out.push_str(replacement);
+            i += needle_bytes.len();
+        } else if let Some(ch) = haystack[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_urls_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(after.len());
+        out.push_str(&redact_url_for_log(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Stateful Alpha Coders API v4.0 client. `Debug` always redacts `api_key`.
+pub struct AlphaCodersClient {
+    api_key: String,
+    filter: AlphaCodersFilter,
+    limiter: Option<Arc<Mutex<AlphaCodersRateLimiter>>>,
+}
+
+impl fmt::Debug for AlphaCodersClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlphaCodersClient")
+            .field("api_key", &"<redacted>")
+            .field("filter", &self.filter)
+            .field("custom_limiter", &self.limiter.is_some())
+            .finish()
+    }
+}
+
+impl AlphaCodersClient {
+    /// Create a client validated against the personal API key format using the process-wide limiter.
+    pub fn new(api_key: impl Into<String>) -> Result<Self, CatalogError> {
+        let key = api_key.into();
+        validate_api_key(&key)?;
+        Ok(Self { api_key: key, filter: AlphaCodersFilter::default(), limiter: None })
+    }
+
+    /// Create a client bound to an isolated rate limiter (for deterministic testing or per-pool quotas).
+    pub fn with_limiter(
+        api_key: impl Into<String>,
+        limiter: Arc<Mutex<AlphaCodersRateLimiter>>,
+    ) -> Result<Self, CatalogError> {
+        let key = api_key.into();
+        validate_api_key(&key)?;
+        Ok(Self { api_key: key, filter: AlphaCodersFilter::default(), limiter: Some(limiter) })
+    }
+
+    /// Override minimum resolution / landscape filter.
+    pub fn with_filter(mut self, filter: AlphaCodersFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Fetch a page via a plain [`HttpFetcher`].
+    pub fn fetch(
+        &self,
+        fetcher: &mut dyn HttpFetcher,
+        endpoint: &AlphaCodersEndpoint,
+    ) -> Result<SourcePage, CatalogError> {
+        self.fetch_with_transport(&mut FetcherAdapter(fetcher), endpoint)
+    }
+
+    /// Fetch `/4.0/contents` sorted desktop wallpapers.
+    pub fn contents(
+        &self,
+        fetcher: &mut dyn HttpFetcher,
+        sort: AlphaCodersSort,
+        page: u16,
+    ) -> Result<SourcePage, CatalogError> {
+        self.fetch(fetcher, &AlphaCodersEndpoint::Contents { sort, page })
+    }
+
+    /// Fetch `/4.0/search` wallpapers for a query term.
+    pub fn search(
+        &self,
+        fetcher: &mut dyn HttpFetcher,
+        term: &str,
+        page: u16,
+    ) -> Result<SourcePage, CatalogError> {
+        self.fetch(fetcher, &AlphaCodersEndpoint::Search { term: term.to_string(), page })
+    }
+
+    /// Fetch `/4.0/search` wallpapers for a curated v2.1 category preset.
+    pub fn search_category(
+        &self,
+        fetcher: &mut dyn HttpFetcher,
+        category: AlphaCodersCategory,
+        page: u16,
+    ) -> Result<SourcePage, CatalogError> {
+        self.search(fetcher, category.search_term(), page)
+    }
+
+    /// Fetch `/4.0/random` desktop wallpapers.
+    pub fn random(&self, fetcher: &mut dyn HttpFetcher) -> Result<SourcePage, CatalogError> {
+        self.fetch(fetcher, &AlphaCodersEndpoint::Random)
+    }
+
+    /// Fetch using a header-aware [`AlphaCodersTransport`] that surfaces `X-RateLimit-Limit` and `Retry-After`.
+    pub fn fetch_with_transport(
+        &self,
+        transport: &mut dyn AlphaCodersTransport,
+        endpoint: &AlphaCodersEndpoint,
+    ) -> Result<SourcePage, CatalogError> {
+        let url = build_url(&self.api_key, endpoint)?;
+
+        // Reserve a rate-limit slot and release the mutex BEFORE any network I/O.
+        let reserve_res = match &self.limiter {
+            Some(custom) => lock_limiter(custom).try_reserve_at(Instant::now()),
+            None => lock_global_limiter().try_reserve_at(Instant::now()),
+        };
+        if let Err(wait) = reserve_res {
+            let secs = wait.as_secs().max(1);
+            return Err(CatalogError::Fetch(format!(
+                "Alpha Coders: rate limit active, retry after {secs}s"
+            )));
+        }
+
+        let req = FetchRequest::get(&url, MAX_RESPONSE_BYTES)
+            .with_header("User-Agent", USER_AGENT)
+            .with_header("Accept", "application/json");
+        let (resp, headers) = transport.get(&req).map_err(|err| {
+            let safe = sanitize_error_text(&err.to_string(), &self.api_key);
+            CatalogError::Fetch(if safe.is_empty() {
+                "Alpha Coders: transport failed".into()
+            } else {
+                format!("Alpha Coders: {safe}")
+            })
+        })?;
+
+        // Update limiter state briefly AFTER I/O completes.
+        match &self.limiter {
+            Some(custom) => lock_limiter(custom).record_response(Instant::now(), resp.status, headers),
+            None => lock_global_limiter().record_response(Instant::now(), resp.status, headers),
+        }
+
+        if resp.status == 429 {
+            let retry_secs = headers
+                .retry_after
+                .unwrap_or(DEFAULT_RETRY_AFTER)
+                .as_secs()
+                .max(1);
+            return Err(CatalogError::Fetch(format!(
+                "Alpha Coders: HTTP 429 rate limited, retry after {retry_secs}s"
+            )));
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(CatalogError::Fetch(format!(
+                "Alpha Coders: HTTP {} authentication rejected",
+                resp.status
+            )));
+        }
+        if resp.status != 200 {
+            return Err(CatalogError::Fetch(format!(
+                "Alpha Coders: HTTP {}",
+                resp.status
+            )));
+        }
+        if resp.body.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CatalogError::SizeCap {
+                cap: MAX_RESPONSE_BYTES,
+                got: resp.body.len() as u64,
+            });
+        }
+        parse_page(&resp.body, endpoint, self.filter, Some(&self.api_key))
+    }
+}
+
+/// Parse an Alpha Coders API v4.0 JSON response into a [`SourcePage`].
+pub fn parse_page(
+    body: &[u8],
+    endpoint: &AlphaCodersEndpoint,
+    filter: AlphaCodersFilter,
+    redact_secret: Option<&str>,
+) -> Result<SourcePage, CatalogError> {
+    if body.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(CatalogError::SizeCap {
+            cap: MAX_RESPONSE_BYTES,
+            got: body.len() as u64,
+        });
+    }
+    let root = json::parse(body)?;
+    if root.get("success").and_then(Value::as_bool) == Some(false) {
+        let raw_err = root.str_field("error").unwrap_or("request rejected");
+        let sanitized = sanitize_error_text(raw_err, redact_secret.unwrap_or(""));
+        if sanitized.eq_ignore_ascii_case("invalid_auth") {
+            return Err(CatalogError::Fetch(
+                "Alpha Coders: invalid API key".into(),
+            ));
+        }
+        return Err(CatalogError::Fetch(format!("Alpha Coders: {sanitized}")));
+    }
+
+    let rows = root
+        .get("contents")
+        .or_else(|| root.get("wallpapers"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| CatalogError::Invalid("Alpha Coders response missing contents array".into()))?;
+    if rows.len() > MAX_ROWS_PER_PAGE {
+        return Err(CatalogError::Invalid(
+            "Alpha Coders response exceeds max rows per page".into(),
+        ));
+    }
+
+    let mut items = Vec::new();
+    for row in rows {
+        if let Some(item) = parse_item(row, filter) {
+            if !items.iter().any(|existing: &ByokItem| existing.id == item.id) {
+                items.push(item);
+            }
+        }
+    }
+
+    let page = endpoint.page_number();
+    let total = root
+        .get("total_match")
+        .or_else(|| root.get("total"))
+        .and_then(parse_u64_flexible);
+    let has_more = match endpoint {
+        AlphaCodersEndpoint::Random => false,
+        AlphaCodersEndpoint::Contents { .. } | AlphaCodersEndpoint::Search { .. } => {
+            if page >= MAX_FREE_PAGES {
+                false
+            } else if let Some(total_count) = total {
+                (page as u64).saturating_mul(PAGE_SIZE as u64) < total_count
+            } else {
+                rows.len() >= PAGE_SIZE
+            }
+        }
+    };
+
+    Ok(SourcePage {
+        source: ExtraSourceKind::AlphaCoders,
+        items,
+        page,
+        has_more,
+        total,
+    })
+}
+
+fn parse_item(row: &Value, filter: AlphaCodersFilter) -> Option<ByokItem> {
+    // Enforce family-friendly SFW guard and desktop wallpaper content type.
+    if row.get("nsfw").and_then(Value::as_bool) == Some(true)
+        || row.get("is_nsfw").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    if let Some(rating) = row.str_field("rating") {
+        let lower = rating.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "sfw" | "safe" | "g" | "general" | "family") {
+            return None;
+        }
+    }
+    if let Some(content_type) = row.str_field("content_type") {
+        let lower = content_type.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "wallpaper" | "desktop") {
+            return None;
+        }
+    }
+
+    let id = parse_id(row)?;
+    let width = parse_u32_flexible(row.get("width")?)?;
+    let height = parse_u32_flexible(row.get("height")?)?;
+    if !filter.allows(width, height) {
+        return None;
+    }
+    if let Some(file_size) = row.get("file_size").and_then(parse_u64_flexible) {
+        if file_size > IMAGE_MAX_BYTES {
+            return None;
+        }
+    }
+
+    let master_url = row
+        .str_field("src")
+        .or_else(|| row.str_field("url_image"))
+        .filter(|u| is_alphacoders_asset_url(u))?;
+
+    let thumb_url = row
+        .str_field("thumb_800")
+        .filter(|u| is_alphacoders_asset_url(u))
+        .or_else(|| row.str_field("thumb_350").filter(|u| is_alphacoders_asset_url(u)))
+        .or_else(|| row.str_field("thumb").filter(|u| is_alphacoders_asset_url(u)))
+        .or_else(|| row.str_field("url_thumb").filter(|u| is_alphacoders_asset_url(u)))
+        .unwrap_or(master_url);
+
+    let page_url = row
+        .str_field("url_page")
+        .filter(|u| is_allowed_host(u, &ALPHACODERS_PAGE_HOSTS))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                format!("https://wall.alphacoders.com/big.php?i={id}")
+            } else {
+                String::new()
+            }
+        });
+
+    let title = extract_title(row, &id);
+    let submitter = row
+        .get("submitted_by")
+        .and_then(|v| v.str_field("name"))
+        .map(strip_html)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(&s, 80));
+    let attribution = match submitter {
+        Some(name) => format!("Submitted by {name} via Alpha Coders"),
+        None => format!("Alpha Coders community wallpaper ({id})"),
+    };
+
+    Some(ByokItem {
+        id: format!("alphacoders-{id}"),
+        title,
+        master_url: master_url.to_string(),
+        thumb_url: thumb_url.to_string(),
+        width,
+        height,
+        source: ALPHACODERS_SOURCE.to_string(),
+        page_url,
+        license: ALPHACODERS_LICENSE.to_string(),
+        attribution,
+        origin: Origin::ByokAlphaCoders,
+    })
+}
+
+fn parse_id(row: &Value) -> Option<String> {
+    let v = row.get("content_id").or_else(|| row.get("id"))?;
+    let id = if let Some(n) = v.as_u64() {
+        n.to_string()
+    } else if let Some(s) = v.as_str() {
+        s.trim().to_string()
+    } else {
+        return None;
+    };
+    if !(1..=32).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(id)
+}
+
+fn parse_u32_flexible(value: &Value) -> Option<u32> {
+    if let Some(n) = value.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    value.as_str()?.trim().parse::<u32>().ok()
+}
+
+fn parse_u64_flexible(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    value.as_str()?.trim().parse::<u64>().ok()
+}
+
+fn extract_title(row: &Value, id: &str) -> String {
+    for field in ["name", "alt_text"] {
+        if let Some(raw) = row.str_field(field) {
+            let clean = strip_html(raw);
+            if !clean.is_empty() {
+                return truncate_utf8(&clean, 160);
+            }
+        }
+    }
+    if let Some(tags) = row.get("tags").and_then(Value::as_array) {
+        let names: Vec<String> = tags
+            .iter()
+            .take(4)
+            .filter_map(|t| t.str_field("name").or_else(|| t.as_str()))
+            .map(strip_html)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() {
+            return truncate_utf8(&names.join(", "), 160);
+        }
+    }
+    format!("Alpha Coders Wallpaper {id}")
+}

@@ -249,6 +249,10 @@ static inline float bp_dw_ascent(BpDwSystem *s, uint16_t id, float size) {
     if (!s->face[id] || !s->metrics[id].designUnitsPerEm) return size * 0.80f;
     return size * (float)s->metrics[id].ascent / (float)s->metrics[id].designUnitsPerEm;
 }
+static inline float bp_dw_cap_height(BpDwSystem *s, uint16_t id, float size) {
+    if (!s->face[id] || !s->metrics[id].designUnitsPerEm || !s->metrics[id].capHeight) return size * 0.70f;
+    return size * (float)s->metrics[id].capHeight / (float)s->metrics[id].designUnitsPerEm;
+}
 static inline float bp_dw_line_height(BpDwSystem *s, uint16_t id, float size) {
     if (!s->face[id] || !s->metrics[id].designUnitsPerEm) return size * 1.25f;
     BpDwFontMetrics *m = &s->metrics[id];

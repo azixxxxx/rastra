@@ -2,7 +2,7 @@
 //!
 //! Slot `1` is permanently reserved for the Studio hero canvas.
 //! Slots `2..=128` (`127` slots max) form the LRU thumbnail pool governed by an explicit
-//! GPU byte budget (`<= 24 MiB` default), pinning currently visible cards and evicting
+//! GPU byte budget (`<= 32 MiB` default), pinning currently visible cards and evicting
 //! offscreen LRU slots before admitting new uploads.
 
 use std::collections::{HashMap, HashSet};
@@ -15,11 +15,11 @@ pub const HERO_IMAGE_SLOT: u32 = 1;
 pub const THUMB_SLOT_MIN: u32 = 2;
 /// Last slot owned by the Library thumbnail LRU pool (`BP_UI_MAX_IMAGES = 128`).
 pub const THUMB_SLOT_MAX: u32 = 128;
-/// Default GPU byte budget for Library thumbnails (`24 MiB`, `ADR-0009 §5`).
-pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
-/// Standard thumbnail decode dimensions (`384x216` RGBA8 = `331,776 B`, ~75 resident in `24 MiB`).
-pub const THUMB_DECODE_W: u32 = 384;
-pub const THUMB_DECODE_H: u32 = 216;
+/// Default GPU byte budget for Library thumbnails (`32 MiB`, `ADR-0011` crisp 640x360 cards).
+pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Standard thumbnail decode dimensions (`640x360` RGBA8 = `921,600 B`, ~36 resident in `32 MiB`).
+pub const THUMB_DECODE_W: u32 = 640;
+pub const THUMB_DECODE_H: u32 = 360;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbInsertReject {
@@ -272,10 +272,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lru_reserves_slot_1_pins_visible_and_enforces_24mib_budget() {
-        let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 331,776 B
+    fn lru_reserves_slot_1_pins_visible_and_enforces_32mib_budget() {
+        let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 921,600 B
         let mut lru = GpuThumbLru::with_default_budget();
-        assert_eq!(lru.budget_bytes(), 24 * 1024 * 1024);
+        assert_eq!(lru.budget_bytes(), 32 * 1024 * 1024);
 
         let mut pinned = HashSet::new();
         // Pin first 16 cards as visible.

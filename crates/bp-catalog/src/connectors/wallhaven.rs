@@ -6,10 +6,13 @@
 
 use super::byok::{ByokItem, WALLHAVEN_LICENSE, WALLHAVEN_SOURCE};
 use crate::json::{self, Value};
+pub use crate::search::PALETTE_29;
 use crate::search::{Aspect, Kind, Query, Resolution, SearchItem, SearchOutcome};
 use crate::url::{encode_query, is_allowed_host};
 use crate::{CatalogError, FetchRequest, FetchResponse, HttpFetcher, Origin};
 use std::collections::VecDeque;
+use std::fmt;
+use std::ops::BitOr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,51 +30,282 @@ const MAX_PAGE_ROWS: usize = 100;
 /// Delay between the last edit and dispatching a search.
 pub const DEBOUNCE: Duration = Duration::from_millis(350);
 
-/// Allowed source categories.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Category {
-    /// All recognized categories.
-    #[default]
-    All,
-    /// General only.
-    General,
-    /// Anime only.
-    Anime,
-    /// People only.
-    People,
+/// Independent 3-bit Wallhaven categories bitmask (`General`, `Anime`, `People`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Categories {
+    /// Include General wallpapers (`100`).
+    pub general: bool,
+    /// Include Anime wallpapers (`010`).
+    pub anime: bool,
+    /// Include People wallpapers (`001`).
+    pub people: bool,
 }
 
-impl Category {
-    fn mask(self) -> &'static str {
-        match self {
-            Self::All => "111",
-            Self::General => "100",
-            Self::Anime => "010",
-            Self::People => "001",
+impl Categories {
+    /// All categories (`111`).
+    pub const ALL: Self = Self {
+        general: true,
+        anime: true,
+        people: true,
+    };
+    /// General only (`100`).
+    pub const GENERAL: Self = Self {
+        general: true,
+        anime: false,
+        people: false,
+    };
+    /// Anime only (`010`).
+    pub const ANIME: Self = Self {
+        general: false,
+        anime: true,
+        people: false,
+    };
+    /// People only (`001`).
+    pub const PEOPLE: Self = Self {
+        general: false,
+        anime: false,
+        people: true,
+    };
+    /// Empty mask (`000`, unsatisfiable).
+    pub const NONE: Self = Self {
+        general: false,
+        anime: false,
+        people: false,
+    };
+
+    /// Construct from explicit booleans.
+    pub const fn new(general: bool, anime: bool, people: bool) -> Self {
+        Self {
+            general,
+            anime,
+            people,
+        }
+    }
+
+    /// Construct from a 3-bit mask (`0b100 = general`, `0b010 = anime`, `0b001 = people`).
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            general: (bits & 0b100) != 0,
+            anime: (bits & 0b010) != 0,
+            people: (bits & 0b001) != 0,
+        }
+    }
+
+    /// Encode as a 3-bit mask (`0b100 = general`, `0b010 = anime`, `0b001 = people`).
+    pub const fn bits(self) -> u8 {
+        ((self.general as u8) << 2) | ((self.anime as u8) << 1) | (self.people as u8)
+    }
+
+    /// True when no categories are enabled.
+    pub const fn is_empty(self) -> bool {
+        !self.general && !self.anime && !self.people
+    }
+
+    /// Wallhaven `categories=` 3-character binary mask (`"111"`, `"110"`, etc.).
+    pub const fn mask(self) -> &'static str {
+        match (self.general, self.anime, self.people) {
+            (false, false, false) => "000",
+            (false, false, true) => "001",
+            (false, true, false) => "010",
+            (false, true, true) => "011",
+            (true, false, false) => "100",
+            (true, false, true) => "101",
+            (true, true, false) => "110",
+            (true, true, true) => "111",
+        }
+    }
+
+    /// True when a server-reported category name (`"general"` / `"anime"` / `"people"`) is admitted.
+    pub fn allows_name(self, name: &str) -> bool {
+        match name {
+            "general" => self.general,
+            "anime" => self.anime,
+            "people" => self.people,
+            _ => false,
         }
     }
 }
 
-/// Additional purity levels require authenticated opt-in.
+impl Default for Categories {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl BitOr for Categories {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            general: self.general || rhs.general,
+            anime: self.anime || rhs.anime,
+            people: self.people || rhs.people,
+        }
+    }
+}
+
+/// Allowed source categories (presets or an arbitrary 3-bit [`Categories`] bitmask).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Category {
+    /// All recognized categories (`111`).
+    #[default]
+    All,
+    /// General only (`100`).
+    General,
+    /// Anime only (`010`).
+    Anime,
+    /// People only (`001`).
+    People,
+    /// Arbitrary independent 3-bit combination (`General` | `Anime` | `People`).
+    Mask(Categories),
+}
+
+impl Category {
+    /// Convert to an explicit 3-bit [`Categories`] bitmask.
+    pub const fn to_categories(self) -> Categories {
+        match self {
+            Self::All => Categories::ALL,
+            Self::General => Categories::GENERAL,
+            Self::Anime => Categories::ANIME,
+            Self::People => Categories::PEOPLE,
+            Self::Mask(m) => m,
+        }
+    }
+
+    /// Wallhaven `categories=` query string value.
+    pub const fn mask(self) -> &'static str {
+        self.to_categories().mask()
+    }
+}
+
+impl From<Category> for Categories {
+    fn from(value: Category) -> Self {
+        value.to_categories()
+    }
+}
+
+impl From<Categories> for Category {
+    fn from(mask: Categories) -> Self {
+        match mask {
+            Categories::ALL => Self::All,
+            Categories::GENERAL => Self::General,
+            Categories::ANIME => Self::Anime,
+            Categories::PEOPLE => Self::People,
+            other => Self::Mask(other),
+        }
+    }
+}
+
+/// Time window for `Sorting::Toplist` (`topRange` query parameter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TopRange {
+    /// Last 1 day (`1d`).
+    Day1,
+    /// Last 3 days (`3d`).
+    Day3,
+    /// Last 1 week (`1w`).
+    Week1,
+    /// Last 1 month (`1M`, default).
+    #[default]
+    Month1,
+    /// Last 3 months (`3M`).
+    Month3,
+    /// Last 6 months (`6M`).
+    Month6,
+    /// Last 1 year (`1y`).
+    Year1,
+}
+
+impl TopRange {
+    /// Official Wallhaven `topRange` parameter value.
+    pub const fn param(self) -> &'static str {
+        match self {
+            Self::Day1 => "1d",
+            Self::Day3 => "3d",
+            Self::Week1 => "1w",
+            Self::Month1 => "1M",
+            Self::Month3 => "3M",
+            Self::Month6 => "6M",
+            Self::Year1 => "1y",
+        }
+    }
+
+    /// Parse a Wallhaven `topRange` value (`1d`, `3d`, `1w`, `1M`, `3M`, `6M`, `1y`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "1d" => Some(Self::Day1),
+            "3d" => Some(Self::Day3),
+            "1w" => Some(Self::Week1),
+            "1M" | "1m" => Some(Self::Month1),
+            "3M" | "3m" => Some(Self::Month3),
+            "6M" | "6m" => Some(Self::Month6),
+            "1y" | "1Y" => Some(Self::Year1),
+            _ => None,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Day1 => 0,
+            Self::Day3 => 1,
+            Self::Week1 => 2,
+            Self::Month1 => 3,
+            Self::Month3 => 4,
+            Self::Month6 => 5,
+            Self::Year1 => 6,
+        }
+    }
+
+    const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::Day1,
+            1 => Self::Day3,
+            2 => Self::Week1,
+            3 => Self::Month1,
+            4 => Self::Month3,
+            5 => Self::Month6,
+            6 => Self::Year1,
+            _ => Self::Month1,
+        }
+    }
+}
+
+/// Content purity filter (`SFW` default; `Sketchy` optional; `NSFW` requires personal API key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Purity {
-    /// SFW only.
+    /// SFW only (`100`).
     #[default]
     Safe,
-    /// SFW and sketchy.
+    /// SFW and sketchy (`110`, allowed without API key on Wallhaven v1).
     IncludeSketchy,
-    /// SFW, sketchy and NSFW.
+    /// SFW, sketchy and NSFW (`111`, strictly requires a non-empty personal API key).
     IncludeNsfw,
 }
 
 impl Purity {
-    fn mask(self) -> &'static str {
+    /// Wallhaven `purity=` 3-character binary mask.
+    pub const fn mask(self) -> &'static str {
         match self {
             Self::Safe => "100",
             Self::IncludeSketchy => "110",
             Self::IncludeNsfw => "111",
         }
     }
+
+    /// True when this purity level requires a non-empty personal Wallhaven API key.
+    pub const fn requires_api_key(self) -> bool {
+        matches!(self, Self::IncludeNsfw)
+    }
+
+    /// Downgrade NSFW purity to `Safe` when unauthenticated; keep `Safe`/`IncludeSketchy`.
+    pub const fn clamp_for_auth(self, authenticated: bool) -> Self {
+        if self.requires_api_key() && !authenticated {
+            Self::Safe
+        } else {
+            self
+        }
+    }
+
     fn allows(self, value: &str) -> bool {
         match value {
             "sfw" => true,
@@ -82,35 +316,74 @@ impl Purity {
     }
 }
 
-/// Server-side ordering of candidates.
+/// Server-side ordering of candidates (all 7 official Wallhaven v1 sorting modes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sorting {
-    /// Recently added.
+    /// Recently added (`date_added`, also accessible as `Sorting::Latest` / `Sorting::Newest`).
     #[default]
-    Newest,
-    /// Wallhaven relevance.
+    DateAdded,
+    /// Wallhaven relevance (`relevance`).
     Relevance,
-    /// Favorites count.
+    /// Most views (`views`).
+    Views,
+    /// Most favorites (`favorites`).
     Favorites,
-    /// Top list (default `1M` range).
+    /// Top list (`toplist`, windowed by [`TopRange`]).
     Toplist,
-    /// Hot / trending.
+    /// Hot / trending (`hot`).
     Hot,
-    /// Random order.
+    /// Random order (`random`, paginated via server `seed`).
     Random,
 }
 
 impl Sorting {
-    fn param(self) -> &'static str {
+    /// Backward-compatible alias for [`Sorting::DateAdded`].
+    #[allow(non_upper_case_globals)]
+    pub const Newest: Self = Self::DateAdded;
+    /// Ergonomic alias for [`Sorting::DateAdded`] ("Latest").
+    #[allow(non_upper_case_globals)]
+    pub const Latest: Self = Self::DateAdded;
+
+    /// Official Wallhaven `sorting=` parameter value.
+    pub const fn param(self) -> &'static str {
         match self {
-            Self::Newest => "date_added",
+            Self::DateAdded => "date_added",
             Self::Relevance => "relevance",
+            Self::Views => "views",
             Self::Favorites => "favorites",
             Self::Toplist => "toplist",
             Self::Hot => "hot",
             Self::Random => "random",
         }
     }
+
+    /// Parse a sorting string (`toplist`, `hot`, `latest`, `date_added`, `views`, `favorites`,
+    /// `random`, `relevance`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "date_added" | "latest" | "newest" => Some(Self::DateAdded),
+            "relevance" => Some(Self::Relevance),
+            "views" => Some(Self::Views),
+            "favorites" | "favs" => Some(Self::Favorites),
+            "toplist" | "top" => Some(Self::Toplist),
+            "hot" => Some(Self::Hot),
+            "random" => Some(Self::Random),
+            _ => None,
+        }
+    }
+}
+
+/// Pagination and random-seed metadata parsed from Wallhaven `meta`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageMeta {
+    /// 1-based current page number.
+    pub current_page: u32,
+    /// 1-based last available page (`0` when empty/unknown).
+    pub last_page: u32,
+    /// Total matching wallpapers reported by Wallhaven.
+    pub total: u64,
+    /// Server-issued seed for deterministic `sorting=random` pagination.
+    pub seed: Option<String>,
 }
 
 /// One page of a typed Wallhaven query. No credentials in this value.
@@ -149,11 +422,128 @@ impl Search {
         self.query.set_exact_tags(on);
     }
 
-    fn category(&self) -> Category {
-        if self.query.anime && matches!(self.category, Category::All | Category::Anime) {
-            Category::Anime
+    /// Builder: set `topRange` window for `Sorting::Toplist`.
+    pub fn with_top_range(mut self, range: TopRange) -> Self {
+        self.set_top_range(range);
+        self
+    }
+
+    /// Set `topRange` window for `Sorting::Toplist`.
+    pub fn set_top_range(&mut self, range: TopRange) {
+        self.query.wh_opts.top_range = Some(range.to_u8());
+    }
+
+    /// Effective `topRange` window (defaults to `TopRange::Month1` = `"1M"`).
+    pub fn top_range(&self) -> TopRange {
+        self.query
+            .wh_opts
+            .top_range
+            .map(TopRange::from_u8)
+            .unwrap_or_default()
+    }
+
+    /// Builder: set an independent 3-bit [`Categories`] mask (`General` | `Anime` | `People`).
+    pub fn with_categories(mut self, categories: Categories) -> Self {
+        self.set_categories(categories);
+        self
+    }
+
+    /// Set an independent 3-bit [`Categories`] mask (`General` | `Anime` | `People`).
+    pub fn set_categories(&mut self, categories: Categories) {
+        self.category = Category::from(categories);
+        self.query.wh_opts.categories_bits = Some(categories.bits());
+    }
+
+    /// Base categories bitmask before any `"anime"` query narrowing.
+    pub fn categories(&self) -> Categories {
+        self.query
+            .wh_opts
+            .categories_bits
+            .map(Categories::from_bits)
+            .unwrap_or_else(|| self.category.to_categories())
+    }
+
+    /// Builder: set an explicit minimum resolution (`atleast=WxH`).
+    pub fn with_atleast(mut self, width: u32, height: u32) -> Self {
+        self.set_atleast(Some((width, height)));
+        self
+    }
+
+    /// Set or clear an explicit minimum resolution (`atleast=WxH`).
+    pub fn set_atleast(&mut self, dims: Option<(u32, u32)>) {
+        self.query.wh_opts.atleast = dims.filter(|&(w, h)| {
+            (1..=crate::index::MAX_DIM).contains(&w) && (1..=crate::index::MAX_DIM).contains(&h)
+        });
+    }
+
+    /// Effective minimum `(width, height)` combining explicit `atleast` and parsed `query.resolution`.
+    pub fn atleast(&self) -> Option<(u32, u32)> {
+        match (
+            self.query.wh_opts.atleast,
+            self.query.resolution.map(Resolution::dimensions),
+        ) {
+            (Some((w1, h1)), Some((w2, h2))) => Some((w1.max(w2), h1.max(h2))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Builder: set Wallhaven `ratios=` filter (`"16x9"`, `"16x10"`, `"21x9"`, `"landscape"`,
+    /// `"portrait"`, or comma-separated valid ratios). Invalid strings are ignored safely.
+    pub fn with_ratios(mut self, ratios: &str) -> Self {
+        self.set_ratios(Some(ratios));
+        self
+    }
+
+    /// Set or clear Wallhaven `ratios=` filter.
+    pub fn set_ratios(&mut self, ratios: Option<&str>) {
+        self.query.wh_opts.ratios = ratios.and_then(sanitize_ratios);
+    }
+
+    /// Explicit `ratios=` override, if set.
+    pub fn ratios(&self) -> Option<&str> {
+        self.query.wh_opts.ratios.as_deref()
+    }
+
+    /// Builder: set a Wallhaven 29-color palette filter (`colors=RRGGBB`). Non-palette RGB is ignored.
+    pub fn with_color(mut self, rgb: u32) -> Self {
+        self.set_color(Some(rgb));
+        self
+    }
+
+    /// Set or clear the Wallhaven 29-color palette filter (`colors=RRGGBB`).
+    pub fn set_color(&mut self, rgb: Option<u32>) {
+        self.query.color = rgb.filter(|c| PALETTE_29.contains(c));
+    }
+
+    /// Effective Wallhaven 29-color palette filter.
+    pub fn color(&self) -> Option<u32> {
+        self.query.color
+    }
+
+    /// Builder: attach a Wallhaven `seed` for deterministic `Sorting::Random` pagination.
+    pub fn with_seed(mut self, seed: &str) -> Self {
+        self.set_seed(Some(seed));
+        self
+    }
+
+    /// Set or clear the `seed` parameter for `Sorting::Random`.
+    pub fn set_seed(&mut self, seed: Option<&str>) {
+        self.query.wh_opts.seed = seed.and_then(sanitize_seed);
+    }
+
+    /// Attached `seed` for `Sorting::Random`, if any.
+    pub fn seed(&self) -> Option<&str> {
+        self.query.wh_opts.seed.as_deref()
+    }
+
+    fn effective_categories(&self) -> Categories {
+        let base = self.categories();
+        if self.query.anime && base.anime {
+            Categories::ANIME
         } else {
-            self.category
+            base
         }
     }
 
@@ -186,55 +576,70 @@ impl Search {
         parts.join(" ")
     }
 
+    fn ratios_param(&self) -> Option<&str> {
+        if let Some(explicit) = self.query.wh_opts.ratios.as_deref() {
+            return Some(explicit);
+        }
+        self.query.aspect.map(|aspect| match aspect {
+            Aspect::Wide => "16x9",
+            Aspect::Tall => "16x10",
+            Aspect::Ultrawide => "21x9",
+        })
+    }
+
     /// Build a public URL. Natural multi-word queries are passed directly to `q=`.
+    /// Never contains an API key (credentials are sent via `X-API-Key` header only).
     pub fn url(&self) -> String {
         let q = encode_query(&self.q_text());
         let mut url = format!(
             "{API}/search?q={q}&categories={}&purity={}&sorting={}&page={}",
-            self.category().mask(),
+            self.effective_categories().mask(),
             self.purity.mask(),
             self.sorting.param(),
             self.page.max(1)
         );
         if self.sorting == Sorting::Toplist {
-            url.push_str(&format!("&topRange={DEFAULT_TOP_RANGE}"));
+            url.push_str(&format!("&topRange={}", self.top_range().param()));
         }
-        if let Some(size) = self.query.resolution {
-            let (w, h) = size.dimensions();
+        if let Some((w, h)) = self.atleast() {
             url.push_str(&format!("&atleast={w}x{h}"));
         }
-        if let Some(aspect) = self.query.aspect {
-            url.push_str(match aspect {
-                Aspect::Wide => "&ratios=16x9",
-                Aspect::Tall => "&ratios=16x10",
-                Aspect::Ultrawide => "&ratios=21x9",
-            });
+        if let Some(ratios) = self.ratios_param() {
+            url.push_str(&format!("&ratios={ratios}"));
         }
         if let Some(rgb) = self.query.color {
             url.push_str(&format!("&colors={rgb:06x}"));
+        }
+        if self.sorting == Sorting::Random {
+            if let Some(seed) = self.seed() {
+                url.push_str(&format!("&seed={}", encode_query(seed)));
+            }
         }
         url
     }
 
     /// Single source of truth: can this query be served by Wallhaven at all?
+    /// Note: `"dark"` / `"light"` are allowed and passed to Wallhaven via `q=`.
     fn possible(&self) -> bool {
+        let cats = self.effective_categories();
         !self.query.conflict
+            && !cats.is_empty()
             && self.query.kind.is_none_or(|k| k == Kind::Image)
-            && self.query.dark.is_none()
-            && (!self.query.anime || matches!(self.category, Category::All | Category::Anime))
+            && (!self.query.anime || cats.anime)
     }
 
-    fn parse(&self, body: &[u8]) -> Result<Vec<Candidate>, CatalogError> {
+    fn parse(&self, body: &[u8]) -> Result<(Vec<Candidate>, PageMeta), CatalogError> {
         let root = json::parse(body)?;
         let data = root
             .get("data")
             .and_then(Value::as_array)
             .filter(|d| d.len() <= MAX_PAGE_ROWS)
             .ok_or_else(|| invalid("invalid search page"))?;
+        let meta_obj = root.get("meta");
         // Pinned tag anchors (opt-in exact_tags mode) must verify `meta.query` even on empty pages.
         if self.needs_proof() {
             if let Some(term) = self.query.terms().iter().find(|t| t.tag_id.is_some()) {
-                let query = root.get("meta").and_then(|v| v.get("query"));
+                let query = meta_obj.and_then(|v| v.get("query"));
                 if query.and_then(|v| id_number(v, "id")) != term.tag_id
                     || !query
                         .and_then(|v| v.str_field("tag"))
@@ -243,9 +648,6 @@ impl Search {
                     return Err(invalid("unverified tag anchor"));
                 }
             }
-        }
-        if data.is_empty() {
-            return Ok(Vec::new());
         }
         let mut items: Vec<Candidate> = Vec::new();
         for row in data {
@@ -258,7 +660,27 @@ impl Search {
                 }
             }
         }
-        Ok(items)
+        let fallback_page = u32::from(self.page.max(1));
+        let current_page = meta_obj
+            .and_then(|m| meta_u32(m, "current_page"))
+            .unwrap_or(fallback_page);
+        let last_page = meta_obj
+            .and_then(|m| meta_u32(m, "last_page"))
+            .unwrap_or(if items.is_empty() { 0 } else { current_page });
+        let total = meta_obj
+            .and_then(|m| meta_u64(m, "total"))
+            .unwrap_or(items.len() as u64);
+        let seed = meta_obj
+            .and_then(|m| m.str_field("seed"))
+            .and_then(sanitize_seed)
+            .or_else(|| self.seed().map(str::to_owned));
+        let meta = PageMeta {
+            current_page,
+            last_page,
+            total,
+            seed,
+        };
+        Ok((items, meta))
     }
 
     fn card(&self, row: &Value) -> Option<Candidate> {
@@ -270,13 +692,13 @@ impl Search {
         {
             return None;
         }
-        let category = match row.str_field("category")? {
-            "general" => Category::General,
-            "anime" => Category::Anime,
-            "people" => Category::People,
+        let category_name = match row.str_field("category")? {
+            "general" => "general",
+            "anime" => "anime",
+            "people" => "people",
             _ => return None,
         };
-        if (self.category() != Category::All && self.category() != category)
+        if !self.effective_categories().allows_name(category_name)
             || !self.purity.allows(row.str_field("purity")?)
         {
             return None;
@@ -287,6 +709,11 @@ impl Search {
             || !(1..=crate::index::MAX_DIM).contains(&height)
         {
             return None;
+        }
+        if let Some((min_w, min_h)) = self.atleast() {
+            if width < min_w || height < min_h {
+                return None;
+            }
         }
         let mut colors = Vec::new();
         if let Some(palette) = row.get("colors").and_then(Value::as_array) {
@@ -302,12 +729,6 @@ impl Search {
                 }
             }
         }
-        let category_name = match category {
-            Category::General => "general",
-            Category::Anime => "anime",
-            Category::People => "people",
-            Category::All => "general",
-        };
         let metadata = SearchItem {
             width,
             height,
@@ -317,7 +738,7 @@ impl Search {
             luma: None,
             tags: &[],
         };
-        if !self.query.filters(&metadata) {
+        if !self.query.wallhaven_filters(&metadata) {
             return None;
         }
         let master = row
@@ -415,6 +836,82 @@ fn id_number(value: &Value, key: &str) -> Option<u32> {
     u32::try_from(value.get(key)?.as_u64()?).ok()
 }
 
+fn meta_u64(value: &Value, key: &str) -> Option<u64> {
+    let field = value.get(key)?;
+    field
+        .as_u64()
+        .or_else(|| field.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn meta_u32(value: &Value, key: &str) -> Option<u32> {
+    u32::try_from(meta_u64(value, key)?).ok()
+}
+
+fn sanitize_seed(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_ratios(raw: &str) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let tok = part.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "landscape" || tok == "portrait" {
+            tokens.push(tok);
+            continue;
+        }
+        let normalized = tok.replace(':', "x");
+        let (lhs, rhs) = normalized.split_once('x')?;
+        if lhs.is_empty()
+            || rhs.is_empty()
+            || lhs.len() > 3
+            || rhs.len() > 3
+            || !lhs.bytes().all(|b| b.is_ascii_digit())
+            || !rhs.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let a: u32 = lhs.parse().ok()?;
+        let b: u32 = rhs.parse().ok()?;
+        if a == 0 || b == 0 {
+            return None;
+        }
+        tokens.push(format!("{a}x{b}"));
+        if tokens.len() > 16 {
+            return None;
+        }
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(","))
+    }
+}
+
+fn validate_api_key(key: Option<&str>) -> Result<Option<String>, CatalogError> {
+    match key {
+        None => Ok(None),
+        Some(s) => {
+            if s.is_empty()
+                || s.len() > 128
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(invalid("invalid API key format"));
+            }
+            Ok(Some(s.to_owned()))
+        }
+    }
+}
+
 fn invalid(message: &str) -> CatalogError {
     CatalogError::Invalid(format!("Wallhaven: {message}"))
 }
@@ -422,19 +919,40 @@ fn failure(message: &str) -> CatalogError {
     CatalogError::Fetch(format!("Wallhaven: {message}"))
 }
 
+fn redact_secret_ci(haystack: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return haystack.to_string();
+    }
+    if !secret.is_ascii() {
+        return haystack.replace(secret, "[REDACTED]");
+    }
+    let h_bytes = haystack.as_bytes();
+    let s_bytes = secret.as_bytes();
+    if s_bytes.len() > h_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < h_bytes.len() {
+        if i + s_bytes.len() <= h_bytes.len()
+            && h_bytes[i..i + s_bytes.len()].eq_ignore_ascii_case(s_bytes)
+        {
+            out.push_str("[REDACTED]");
+            i += s_bytes.len();
+        } else if let Some(ch) = haystack[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn sanitize_transport_error(err: CatalogError, key: Option<&str>) -> CatalogError {
     let mut detail = err.to_string();
     if let Some(secret) = key.filter(|s| !s.is_empty()) {
-        detail = detail.replace(secret, "[REDACTED]");
-        // Case-insensitive fallback for transformed copies of the secret.
-        let lower_detail = detail.to_ascii_lowercase();
-        let lower_secret = secret.to_ascii_lowercase();
-        if let Some(pos) = lower_detail.find(&lower_secret) {
-            let end = pos + secret.len();
-            if detail.is_char_boundary(pos) && detail.is_char_boundary(end) {
-                detail.replace_range(pos..end, "[REDACTED]");
-            }
-        }
+        detail = redact_secret_ci(&detail, secret);
     }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("x-api-key")
@@ -580,6 +1098,17 @@ impl Edits {
             ready: Instant::now() + DEBOUNCE,
         }
     }
+
+    /// Issue an immediate job without the 350 ms input debounce (used for scroll pagination).
+    pub fn schedule_immediate(&self, search: Search) -> Job {
+        let version = self.0.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        Job {
+            search,
+            edits: self.clone(),
+            version,
+            ready: Instant::now(),
+        }
+    }
 }
 
 /// A cancellable search generation.
@@ -604,6 +1133,7 @@ impl Job {
 pub struct Page {
     job: Job,
     items: Vec<Candidate>,
+    meta: PageMeta,
     owner: Arc<()>,
 }
 
@@ -615,6 +1145,14 @@ impl Page {
     /// True if no candidates survived the metadata checks.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+    /// Pagination metadata (`current_page`, `last_page`, `total`, `seed`) parsed from `meta`.
+    pub fn meta(&self) -> &PageMeta {
+        &self.meta
+    }
+    /// True when more pages exist on Wallhaven (`current_page < last_page`).
+    pub fn has_next(&self) -> bool {
+        self.meta.current_page > 0 && self.meta.current_page < self.meta.last_page
     }
 }
 
@@ -632,29 +1170,54 @@ pub struct Client {
     cache: VecDeque<Cached>,
 }
 
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("authenticated", &self.key.is_some())
+            .field("key", &self.key.as_ref().map(|_| "[REDACTED]"))
+            .field("cached_pages", &self.cache.len())
+            .finish()
+    }
+}
+
 impl Client {
     /// Refuse a disabled source before constructing any request.
     pub fn new(enabled: bool, key: Option<&str>) -> Result<Self, CatalogError> {
         if !enabled {
             return Err(CatalogError::License("Wallhaven is off by default: explicit opt-in to Unverified Community Source required".into()));
         }
-        if key.is_some_and(|s| {
-            s.is_empty()
-                || s.len() > 128
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        }) {
-            return Err(invalid("invalid API key format"));
-        }
+        let key = validate_api_key(key)?;
         Ok(Self {
-            key: key.map(str::to_owned),
+            key,
             cache: VecDeque::new(),
             owner: Arc::new(()),
         })
     }
 
-    /// False after a 401. Re-enable only by explicit credential replacement.
+    /// Construct from an owned optional personal API key, treating empty/whitespace strings as
+    /// unauthenticated (`None`).
+    pub fn with_api_key(enabled: bool, api_key: Option<String>) -> Result<Self, CatalogError> {
+        let trimmed = api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Self::new(enabled, trimmed)
+    }
+
+    /// Update or clear the personal API key in place. Clears cached responses and invalidates
+    /// prior [`Page`] sessions when credentials change.
+    pub fn set_api_key(&mut self, api_key: Option<&str>) -> Result<(), CatalogError> {
+        let normalized = api_key.map(str::trim).filter(|s| !s.is_empty());
+        let next = validate_api_key(normalized)?;
+        if self.key != next {
+            self.key = next;
+            self.cache.clear();
+            self.owner = Arc::new(());
+        }
+        Ok(())
+    }
+
+    /// False after a 401 or when no personal API key is configured.
     pub fn authenticated(&self) -> bool {
         self.key.is_some()
     }
@@ -673,8 +1236,8 @@ impl Client {
         {
             return Err(CatalogError::Url("invalid Wallhaven API endpoint".into()));
         }
-        if job.is_some_and(|j| j.search.purity != Purity::Safe) && !self.authenticated() {
-            return Err(invalid("additional purity levels require authentication"));
+        if job.is_some_and(|j| j.search.purity.requires_api_key()) && !self.authenticated() {
+            return Err(invalid("NSFW purity requires a personal Wallhaven API key"));
         }
         self.cache.retain(|entry| entry.expires > Instant::now());
         if let Some(entry) = self.cache.iter().find(|e| e.url == url) {
@@ -774,16 +1337,17 @@ impl Client {
         job.check()?;
         cancellable_sleep(job.ready.saturating_duration_since(Instant::now()), Some(&job))?;
         job.check()?;
-        let items = if job.search.possible() {
+        let (items, meta) = if job.search.possible() {
             let body = self.request(transport, &job.search.url(), Some(&job))?;
             job.search.parse(&body)?
         } else {
-            Vec::new()
+            (Vec::new(), PageMeta::default())
         };
         job.check()?;
         Ok(Page {
             job,
             items,
+            meta,
             owner: self.owner.clone(),
         })
     }
@@ -882,7 +1446,7 @@ pub(super) fn legacy_query(text: &str, page: u16) -> Search {
 pub(super) fn parse_legacy(body: &[u8]) -> Result<Vec<ByokItem>, CatalogError> {
     legacy_query("", 1)
         .parse(body)
-        .map(|cards| cards.into_iter().map(|c| c.item).collect())
+        .map(|(cards, _meta)| cards.into_iter().map(|c| c.item).collect())
 }
 
 pub(super) fn legacy_search(
@@ -967,7 +1531,7 @@ mod tests {
         let other = CARD.replace("anime", "general").replace("abc123", "abc456");
         let body =
             format!(r#"{{"meta":{{"query":{{"id":1,"tag":"anime"}}}},"data":[{other},{CARD}]}}"#);
-        let cards = s.parse(body.as_bytes()).unwrap();
+        let (cards, _meta) = s.parse(body.as_bytes()).unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].item.id, "wallhaven-abc123");
     }
@@ -1080,13 +1644,27 @@ mod tests {
         assert!(!leaked.to_ascii_lowercase().contains("x-api-key"), "header leaked: {leaked}");
         assert!(!leaked.to_ascii_lowercase().contains("authorization"), "auth header leaked: {leaked}");
 
-        // Case-transformed secret copies are also redacted.
+        // Case-transformed AND repeated secret copies are ALL redacted.
         let upper = sanitize_transport_error(
             CatalogError::Fetch("failed for WH_SECRET_987654".into()),
             Some("wh_secret_987654"),
         )
         .to_string();
         assert!(!upper.to_ascii_lowercase().contains("wh_secret_987654"), "got: {upper}");
+
+        let repeated = sanitize_transport_error(
+            CatalogError::Fetch(
+                "retry 1 WH_SECRET_987654, retry 2 Wh_Secret_987654, retry 3 wh_secret_987654"
+                    .into(),
+            ),
+            Some("wh_secret_987654"),
+        )
+        .to_string();
+        assert!(
+            !repeated.to_ascii_lowercase().contains("wh_secret_987654"),
+            "repeated secret leaked: {repeated}"
+        );
+        assert_eq!(repeated.matches("[REDACTED]").count(), 3, "got: {repeated}");
 
         let mut client = Client::new(true, Some("wh_secret_987654")).unwrap();
         let mut t = FailingTransport("host HTTP error (-3): tls handshake failed with wh_secret_987654");

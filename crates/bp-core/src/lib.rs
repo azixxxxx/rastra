@@ -85,7 +85,7 @@ impl From<&effects::FxConfig> for config::PersistedFxConfig {
     }
 }
 
-/// Return catalog items for all 16 built-in curated WGSL architectural shaders.
+/// Return catalog items for all 95 built-in curated WGSL architectural shaders.
 pub fn builtin_shader_items() -> Vec<project::WallpaperItem> {
     shader::builtin_shader_metas()
         .iter()
@@ -135,9 +135,9 @@ mod integration_tests {
     }
 
     #[test]
-    fn builtin_shader_items_returns_100_entries() {
+    fn builtin_shader_items_returns_95_entries() {
         let items = builtin_shader_items();
-        assert_eq!(items.len(), 100);
+        assert_eq!(items.len(), 95);
         assert_eq!(items[0].id, "shader:aurora");
         assert!(items.iter().any(|it| it.id == "shader:blueprint_iso_grid"));
         assert!(shader::resolve_shader_id("smoked_slate_aurora").is_some());

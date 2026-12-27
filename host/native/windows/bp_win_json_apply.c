@@ -50,7 +50,7 @@ static BpErr bp_parse_apply(const char *json, BpWinDaemon *cfg, char mode[16]) {
     if (fps < 15 || fps > 120 || vol < 0 || vol > 100) return BP_ERR_INVALID_ARG;
     cfg->fps_limit = (int32_t)fps;
     cfg->volume = (int32_t)vol;
-    cfg->render_scale = 0.75f;
+    cfg->render_scale = 1.0f;
     const char *rs = bp_json_value(json, "render_scale");
     if (rs) {
         char *end = NULL;

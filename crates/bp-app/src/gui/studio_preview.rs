@@ -28,7 +28,7 @@ use bp_host::{
     BP_CAP_OFFSCREEN_GPU, BP_CAP_PREVIEW_RGBA, BP_CAP_SCALED_DECODE, BP_OK, LiveHost,
     WallpaperHost, has_cap,
 };
-use bp_ui::state::{FxMode, GuiState, GuiView, ItemKind, StudioFxId};
+use bp_ui::state::{FxMode, GuiState, GuiView, ItemKind, LiveFxId, StudioFxId};
 use bp_ui::theme::{ThemeId, sample_bottom_left_luma, sample_luma_8x8};
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 use bp_ui::{Presenter, PreviewRequest, artwork};
@@ -44,14 +44,13 @@ const STUDIO_IMAGE_MAX_H: u32 = 720;
 const MAX_CUSTOM_WGSL_BYTES: u64 = 512 * 1024;
 const BAKER_DROP_GRACE: Duration = Duration::from_millis(400);
 
-/// Map a 28-FX [`StudioFxId`] directly to its core [`CoreFxMode`], if it is a primary mode.
+/// Map a 27-FX [`StudioFxId`] directly to its core [`CoreFxMode`], if it is a primary mode.
 pub(crate) fn studio_fx_id_to_core_mode(id: StudioFxId) -> Option<CoreFxMode> {
     match id {
         StudioFxId::Clean => Some(CoreFxMode::None),
         StudioFxId::Ascii => Some(CoreFxMode::Ascii),
         StudioFxId::MatrixRain => Some(CoreFxMode::MatrixRain),
         StudioFxId::Halftone => Some(CoreFxMode::Halftone),
-        StudioFxId::CmykHalftone => Some(CoreFxMode::HalftoneCmyk),
         StudioFxId::BayerDither => Some(CoreFxMode::BayerDither),
         StudioFxId::BlueNoiseDither => Some(CoreFxMode::BlueNoiseDither),
         StudioFxId::Quantize => Some(CoreFxMode::RetroQuantize),
@@ -75,14 +74,44 @@ pub(crate) fn studio_fx_id_to_core_mode(id: StudioFxId) -> Option<CoreFxMode> {
     }
 }
 
+/// Map a Living-Photo [`LiveFxId`] to its core [`CoreFxMode`].
+pub(crate) fn live_fx_id_to_core_mode(id: LiveFxId) -> CoreFxMode {
+    match id {
+        LiveFxId::Living => CoreFxMode::LivingScene,
+        LiveFxId::Water => CoreFxMode::WaterFlow,
+        LiveFxId::Sunbeams => CoreFxMode::Sunbeams,
+        LiveFxId::Breeze => CoreFxMode::Breeze,
+        LiveFxId::Particles => CoreFxMode::Particles,
+        LiveFxId::Twinkle => CoreFxMode::Twinkle,
+    }
+}
+
+/// Map a core [`CoreFxMode`] to its [`LiveFxId`], if it is one of the 6 Living-Photo modes.
+pub(crate) fn core_mode_to_live_fx_id(m: CoreFxMode) -> Option<LiveFxId> {
+    match m {
+        CoreFxMode::LivingScene => Some(LiveFxId::Living),
+        CoreFxMode::WaterFlow => Some(LiveFxId::Water),
+        CoreFxMode::Sunbeams => Some(LiveFxId::Sunbeams),
+        CoreFxMode::Breeze => Some(LiveFxId::Breeze),
+        CoreFxMode::Particles => Some(LiveFxId::Particles),
+        CoreFxMode::Twinkle => Some(LiveFxId::Twinkle),
+        _ => None,
+    }
+}
+
 /// Map a core [`CoreFxMode`] back onto the corresponding [`StudioFxId`] for Studio UI sync.
 pub(crate) fn core_mode_to_studio_fx_id(m: CoreFxMode) -> StudioFxId {
     match m {
-        CoreFxMode::None => StudioFxId::Clean,
+        CoreFxMode::None
+        | CoreFxMode::LivingScene
+        | CoreFxMode::WaterFlow
+        | CoreFxMode::Sunbeams
+        | CoreFxMode::Breeze
+        | CoreFxMode::Particles
+        | CoreFxMode::Twinkle => StudioFxId::Clean,
         CoreFxMode::Ascii | CoreFxMode::BrailleLed => StudioFxId::Ascii,
         CoreFxMode::MatrixRain => StudioFxId::MatrixRain,
         CoreFxMode::Halftone => StudioFxId::Halftone,
-        CoreFxMode::HalftoneCmyk => StudioFxId::CmykHalftone,
         CoreFxMode::BayerDither => StudioFxId::BayerDither,
         CoreFxMode::BlueNoiseDither => StudioFxId::BlueNoiseDither,
         CoreFxMode::RetroQuantize => StudioFxId::Quantize,

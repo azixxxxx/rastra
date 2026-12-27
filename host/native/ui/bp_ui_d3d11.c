@@ -141,19 +141,33 @@ static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uin
     if (!text || c->text_off > tl || c->text_len > tl - c->text_off || c->font_id >= BP_FONT_COUNT || !(c->p0 > 0)) return BP_UI_ERR_INVALID_ARG;
     int px = (int)(c->p0 * scale + 0.5f); if (px < 1) px = 1; if (px > 254) px = 254;
     float spacing = c->p1 * scale, line = bp_dw_line_height(p->dw, c->font_id, c->p0) * scale;
-    float baseline = c->y * scale + bp_dw_ascent(p->dw, c->font_id, c->p0) * scale;
-    uint32_t end = c->text_off + c->text_len, line_start = c->text_off;
+    uint32_t end = c->text_off + c->text_len, line_start = c->text_off, n_lines = 1u;
+    if (c->flags & BP_UI_FLAG_TEXT_VCENTER) {
+        for (uint32_t q = c->text_off; q < end; ++q) if (text[q] == '\n') ++n_lines;
+    }
+    float cap_h = bp_dw_cap_height(p->dw, c->font_id, c->p0) * scale;
+    float baseline = (c->flags & BP_UI_FLAG_TEXT_VCENTER)
+        ? (c->y * scale + (c->h * scale - (float)(n_lines - 1u) * line + cap_h) * 0.5f)
+        : (c->y * scale + bp_dw_ascent(p->dw, c->font_id, c->p0) * scale);
     while (line_start < end) {
-        float width = 0; uint32_t scan = line_start;
+        float width = 0, min_ink = 1e9f, max_ink = -1e9f; uint32_t scan = line_start;
         while (scan < end) {
             uint32_t pos = scan, cp = bp_ui_utf8_decode(text, end, &pos); scan = pos;
             if (cp == '\n') break;
             if (cp == '\r' || cp == 0) continue;
-            BpGlyph *g = bp_glyph(p, cp, c->font_id, px); if (g) width += g->adv + spacing;
+            BpGlyph *g = bp_glyph(p, cp, c->font_id, px);
+            if (g) {
+                if (g->w > 2 && g->h > 2) {
+                    min_ink = fminf(min_ink, width + g->ax + 1.0f);
+                    max_ink = fmaxf(max_ink, width + g->ax + (float)g->w - 1.0f);
+                }
+                width += g->adv + spacing;
+            }
         }
         width = fmaxf(0, width - spacing);
         float pen = (c->flags & BP_UI_FLAG_TEXT_RIGHT) ? c->w * scale - width :
-            ((c->flags & BP_UI_FLAG_TEXT_CENTER) ? (c->w * scale - width) * 0.5f : 0);
+            ((c->flags & BP_UI_FLAG_TEXT_CENTER)
+                ? (max_ink > min_ink ? (c->w * scale - (min_ink + max_ink)) * 0.5f : (c->w * scale - width) * 0.5f) : 0);
         uint32_t cursor = line_start;
         while (cursor < end) {
             uint32_t pos = cursor, cp = bp_ui_utf8_decode(text, end, &pos); cursor = pos;
@@ -259,6 +273,11 @@ void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id) {
     if (image_id == 1u) bp_ui_d3d11_preview_clear(p->preview);
     REL(p->images[image_id].tex); REL(p->images[image_id].srv);
     memset(&p->images[image_id], 0, sizeof(p->images[image_id])); bp_account(p);
+}
+BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *p, const uint8_t *r8, uint32_t width, uint32_t height) {
+    if (!p) return BP_UI_ERR_INVALID_ARG;
+    if (r8 && (!width || !height || width > 4096u || height > 4096u)) return BP_UI_ERR_INVALID_ARG;
+    return BP_UI_OK;
 }
 void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t len, uint16_t font_id, float font_size,
                                   float letter_spacing, float *out_w, float *out_h) {

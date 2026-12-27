@@ -547,8 +547,8 @@ mod tests {
         s.mark_library_dirty();
         s.sync_layout();
 
-        // Clicking WALLHAVEN tab auto-enables Wallhaven (`ADR-0010 D6`) and surfaces Wallhaven items.
-        assert!(!s.wallhaven_enabled);
+        // Wallhaven is enabled by default in v2.1 (`ADR-0011`) and surfaces Wallhaven items.
+        assert!(s.wallhaven_enabled);
         s.set_filter(FilterTab::Wallhaven);
         assert!(s.wallhaven_enabled);
         assert_eq!(s.scroll_y, 0.0);
@@ -604,10 +604,11 @@ mod tests {
     #[test]
     fn wallhaven_enabled_tracked_by_filter_indicators_and_reset() {
         let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        assert!(s.wallhaven_enabled);
         assert!(!s.has_active_popover_filters());
         assert!(!s.has_any_filter());
 
-        s.set_wallhaven_enabled(true);
+        s.set_wallhaven_sorting(crate::state::WallhavenSorting::Hot);
         assert!(s.has_active_popover_filters());
         assert!(s.has_any_filter());
 
@@ -615,8 +616,9 @@ mod tests {
         s.hovered_idx = Some(1);
         s.hovered_asset_id = Some(s.items[1].id);
         s.reset_filters();
-        assert!(!s.wallhaven_enabled);
+        assert!(s.wallhaven_enabled);
         assert_eq!(s.wallhaven_category, WallhavenCategory::All);
+        assert_eq!(s.wallhaven_sorting, crate::state::WallhavenSorting::Toplist);
         assert!(!s.has_active_popover_filters());
         assert!(!s.has_any_filter());
         assert_eq!(s.scroll_y, 0.0);

@@ -65,12 +65,121 @@ pub enum HitAction {
     SetAutoAdapt(bool),
 }
 
+/// Extended v2.1 hit actions encoded safely in high [`HitAction::SelectItem`] sentinel space
+/// so existing exhaustive `match HitAction` blocks outside `bp-ui` remain compile-compatible
+/// until Wave 2 (`V21-D`) wires `gui.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtendedHitAction {
+    ToggleWallhavenKeyEdit,
+    ClearWallhavenKey,
+    ToggleDepthAi,
+    InstallDepthModel,
+    SelectLiveFx(u8),
+    SetWallhavenSorting(u8),
+    SetWallhavenTopRange(u8),
+    SetWallhavenTopic(u8),
+    SetWallhavenPurity(u8),
+    SetColorFilter(Option<u32>),
+}
+
 impl HitAction {
     /// Safe zero-side-effect hit blocker for floating glass slabs, popovers, blades, and modals.
     ///
     /// Uses `SelectItem(usize::MAX)` so existing exhaustive `match` arms outside `bp-ui` remain
     /// compile-compatible while `items.get(usize::MAX)` is always `None` on click and hover.
     pub const BLOCK: HitAction = HitAction::SelectItem(usize::MAX);
+
+    const EXT_KEY_EDIT: usize = usize::MAX - 1;
+    const EXT_KEY_CLEAR: usize = usize::MAX - 2;
+    const EXT_DEPTH_TOGGLE: usize = usize::MAX - 3;
+    const EXT_DEPTH_INSTALL: usize = usize::MAX - 4;
+    const EXT_LIVE_FX_HI: usize = usize::MAX - 0x0100;
+    const EXT_LIVE_FX_LO: usize = usize::MAX - 0x01FF;
+    const EXT_WH_SORT_HI: usize = usize::MAX - 0x0200;
+    const EXT_WH_SORT_LO: usize = usize::MAX - 0x02FF;
+    const EXT_WH_RANGE_HI: usize = usize::MAX - 0x0300;
+    const EXT_WH_RANGE_LO: usize = usize::MAX - 0x03FF;
+    const EXT_WH_TOPIC_HI: usize = usize::MAX - 0x0400;
+    const EXT_WH_TOPIC_LO: usize = usize::MAX - 0x04FF;
+    const EXT_WH_PURITY_HI: usize = usize::MAX - 0x0500;
+    const EXT_WH_PURITY_LO: usize = usize::MAX - 0x05FF;
+    const EXT_COLOR_NONE: usize = usize::MAX - 0x0000_FFFF;
+    const EXT_COLOR_HI: usize = usize::MAX - 0x0001_0000;
+    const EXT_COLOR_LO: usize = usize::MAX - 0x0100_FFFF;
+
+    #[allow(non_upper_case_globals)]
+    pub const ToggleWallhavenKeyEdit: HitAction = HitAction::SelectItem(Self::EXT_KEY_EDIT);
+    #[allow(non_upper_case_globals)]
+    pub const ClearWallhavenKey: HitAction = HitAction::SelectItem(Self::EXT_KEY_CLEAR);
+    #[allow(non_upper_case_globals)]
+    pub const ToggleDepthAi: HitAction = HitAction::SelectItem(Self::EXT_DEPTH_TOGGLE);
+    #[allow(non_upper_case_globals)]
+    pub const InstallDepthModel: HitAction = HitAction::SelectItem(Self::EXT_DEPTH_INSTALL);
+
+    #[inline]
+    pub const fn select_live_fx(code: u8) -> HitAction {
+        HitAction::SelectItem(Self::EXT_LIVE_FX_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_wallhaven_sorting(code: u8) -> HitAction {
+        HitAction::SelectItem(Self::EXT_WH_SORT_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_wallhaven_top_range(code: u8) -> HitAction {
+        HitAction::SelectItem(Self::EXT_WH_RANGE_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_wallhaven_topic(code: u8) -> HitAction {
+        HitAction::SelectItem(Self::EXT_WH_TOPIC_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_wallhaven_purity(code: u8) -> HitAction {
+        HitAction::SelectItem(Self::EXT_WH_PURITY_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_color_filter(rgb: Option<u32>) -> HitAction {
+        match rgb {
+            None => HitAction::SelectItem(Self::EXT_COLOR_NONE),
+            Some(c) => HitAction::SelectItem(Self::EXT_COLOR_LO + (c & 0x00FF_FFFF) as usize),
+        }
+    }
+
+    #[inline]
+    pub const fn extended(self) -> Option<ExtendedHitAction> {
+        let HitAction::SelectItem(v) = self else {
+            return None;
+        };
+        if v == Self::EXT_KEY_EDIT {
+            Some(ExtendedHitAction::ToggleWallhavenKeyEdit)
+        } else if v == Self::EXT_KEY_CLEAR {
+            Some(ExtendedHitAction::ClearWallhavenKey)
+        } else if v == Self::EXT_DEPTH_TOGGLE {
+            Some(ExtendedHitAction::ToggleDepthAi)
+        } else if v == Self::EXT_DEPTH_INSTALL {
+            Some(ExtendedHitAction::InstallDepthModel)
+        } else if v >= Self::EXT_LIVE_FX_LO && v <= Self::EXT_LIVE_FX_HI {
+            Some(ExtendedHitAction::SelectLiveFx((Self::EXT_LIVE_FX_HI - v) as u8))
+        } else if v >= Self::EXT_WH_SORT_LO && v <= Self::EXT_WH_SORT_HI {
+            Some(ExtendedHitAction::SetWallhavenSorting((Self::EXT_WH_SORT_HI - v) as u8))
+        } else if v >= Self::EXT_WH_RANGE_LO && v <= Self::EXT_WH_RANGE_HI {
+            Some(ExtendedHitAction::SetWallhavenTopRange((Self::EXT_WH_RANGE_HI - v) as u8))
+        } else if v >= Self::EXT_WH_TOPIC_LO && v <= Self::EXT_WH_TOPIC_HI {
+            Some(ExtendedHitAction::SetWallhavenTopic((Self::EXT_WH_TOPIC_HI - v) as u8))
+        } else if v >= Self::EXT_WH_PURITY_LO && v <= Self::EXT_WH_PURITY_HI {
+            Some(ExtendedHitAction::SetWallhavenPurity((Self::EXT_WH_PURITY_HI - v) as u8))
+        } else if v == Self::EXT_COLOR_NONE {
+            Some(ExtendedHitAction::SetColorFilter(None))
+        } else if v >= Self::EXT_COLOR_LO && v <= Self::EXT_COLOR_HI {
+            Some(ExtendedHitAction::SetColorFilter(Some((v - Self::EXT_COLOR_LO) as u32)))
+        } else {
+            None
+        }
+    }
 
     #[inline]
     pub const fn is_blocker(self) -> bool {
