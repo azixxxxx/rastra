@@ -26,7 +26,7 @@ use crate::cli::FxQaArgs;
 use crate::commands::AppEnv;
 
 const MAX_FX_WGSL_BYTES: usize = 48 * 1024;
-const MAX_COMPILED_SHADER_BYTES: usize = 256 * 1024;
+const MAX_COMPILED_FX_SHADER_BYTES: usize = 64_000;
 
 #[derive(Debug, Clone)]
 pub struct FxQaReport {
@@ -88,7 +88,38 @@ fn find_call_arg_starts(src: &str, ident: &str) -> Vec<usize> {
     out
 }
 
+fn lint_no_local_wgsl_arrays(clean: &str) -> Result<(), String> {
+    let bytes = clean.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = clean[start..].find("var") {
+        let pos = start + rel;
+        let end = pos + 3;
+        let prev_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            let tail = &clean[pos..];
+            let stmt_end = tail.find(';').unwrap_or(tail.len());
+            let compact: String = tail[..stmt_end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !compact.starts_with("var<uniform>")
+                && !compact.starts_with("var<storage>")
+                && compact.contains("array<")
+            {
+                return Err(
+                    "GPU spill hazard: local stack `var ... array<...>` forbidden; use bit-packing, switch, or unrolled scalars"
+                        .into(),
+                );
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 fn lint_wgsl_hazard_calls(clean: &str) -> Result<(), String> {
+    lint_no_local_wgsl_arrays(clean)?;
     // Forbid raw `pow(` (allow `fx_pow_safe(` or `pow(max(`).
     for arg_start in find_call_arg_starts(clean, "pow") {
         let after = clean[arg_start..].trim_start();
@@ -280,11 +311,17 @@ fn run_single_fx_qa(
     let hlsl = compile_modular_fx_hlsl(&assembled)
         .map_err(|e| format!("{slug}: naga HLSL compile failed: {e}"))?;
 
-    if msl.len() > MAX_COMPILED_SHADER_BYTES {
-        return Err(format!("{slug}: MSL exceeds 256 KiB ({})", msl.len()));
+    if msl.len() > MAX_COMPILED_FX_SHADER_BYTES {
+        return Err(format!(
+            "{slug}: MSL exceeds {MAX_COMPILED_FX_SHADER_BYTES} B ({})",
+            msl.len()
+        ));
     }
-    if hlsl.len() > MAX_COMPILED_SHADER_BYTES {
-        return Err(format!("{slug}: HLSL exceeds 256 KiB ({})", hlsl.len()));
+    if hlsl.len() > MAX_COMPILED_FX_SHADER_BYTES {
+        return Err(format!(
+            "{slug}: HLSL exceeds {MAX_COMPILED_FX_SHADER_BYTES} B ({})",
+            hlsl.len()
+        ));
     }
     for needle in ["fx_vs", "fx_fs", "fx_fs_main", "buffer(0)", "buffer(1)", "texture(0)", "sampler(0)"] {
         if !msl.contains(needle) {
@@ -621,6 +658,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
         let missing_fn = "fn helper() -> f32 { return 1.0; }";
         assert!(lint_fx_wgsl_hazards(missing_fn).is_err());
+
+        let local_arr_init = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var a = array<f32, 4>(0.0, 1.0, 2.0, 3.0); return vec3<f32>(a[0]); }";
+        assert!(lint_fx_wgsl_hazards(local_arr_init).is_err());
+
+        let local_arr_decl = "fn fx_apply(ctx: FxContext) -> vec3<f32> { var a: array<f32, 4>; a[0] = ctx.luma; return vec3<f32>(a[0]); }";
+        assert!(lint_fx_wgsl_hazards(local_arr_decl).is_err());
     }
 
     #[test]
@@ -636,6 +679,50 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             lint_fx_wgsl_hazards(body)
                 .unwrap_or_else(|e| panic!("{} failed FXC hazard linter: {e}", mode.slug()));
         }
+    }
+
+    #[test]
+    fn all_69_shipped_modular_fx_have_zero_local_arrays_and_fit_64kb_budget() {
+        let std_src = fx_std_wgsl();
+        let post_src = fx_post_wgsl();
+        lint_no_local_wgsl_arrays(&strip_line_comments(std_src))
+            .expect("fx_std.wgsl must contain zero local stack arrays");
+        lint_no_local_wgsl_arrays(&strip_line_comments(post_src))
+            .expect("fx_post.wgsl must contain zero local stack arrays");
+        let mut over_budget = Vec::new();
+        let mut max_msl = (0usize, "");
+        let mut max_hlsl = (0usize, "");
+        for mode in FxMode::MODULAR_MODES {
+            let slug = mode.slug();
+            let body = fx_mode_wgsl(slug)
+                .unwrap_or_else(|| panic!("missing packed WGSL for {slug}"));
+            lint_no_local_wgsl_arrays(&strip_line_comments(body))
+                .unwrap_or_else(|e| panic!("{slug} has local stack array: {e}"));
+            let assembled = assemble_modular_fx_from_parts(std_src, body, post_src);
+            let msl = compile_modular_fx_msl(&assembled)
+                .unwrap_or_else(|e| panic!("{slug}: naga MSL compile failed: {e}"));
+            let hlsl = compile_modular_fx_hlsl(&assembled)
+                .unwrap_or_else(|e| panic!("{slug}: naga HLSL compile failed: {e}"));
+            if msl.len() > max_msl.0 {
+                max_msl = (msl.len(), slug);
+            }
+            if hlsl.len() > max_hlsl.0 {
+                max_hlsl = (hlsl.len(), slug);
+            }
+            if msl.len() > MAX_COMPILED_FX_SHADER_BYTES || hlsl.len() > MAX_COMPILED_FX_SHADER_BYTES
+            {
+                over_budget.push(format!("{slug}: MSL={}B HLSL={}B", msl.len(), hlsl.len()));
+            }
+        }
+        eprintln!(
+            "69 modular FX max sizes: MSL={}B ({}), HLSL={}B ({})",
+            max_msl.0, max_msl.1, max_hlsl.0, max_hlsl.1
+        );
+        assert!(
+            over_budget.is_empty(),
+            "shaders exceeding {MAX_COMPILED_FX_SHADER_BYTES} B budget: {}",
+            over_budget.join(", ")
+        );
     }
 
     #[test]

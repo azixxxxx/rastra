@@ -19,7 +19,8 @@
 #include "bp_ui_d3d11_dxbc_gen.h"
 #include "bp_ui_d3d11_shaders.h"
 
-#define BP_UI_D3DCOMPILE_OPT_L1 (1u << 14)
+// D3DCOMPILE_OPTIMIZATION_LEVEL1 == 0 in Windows SDK d3dcompiler.h ((1u << 14) is LEVEL0 / /O0).
+#define BP_UI_D3DCOMPILE_OPT_L1 0u
 #define BP_UI_D3D_MAX_DXBC_BYTES (16u * 1024u * 1024u)
 #define BP_UI_D3D_COMPILER_IDLE_MS 3000u
 #define BP_UI_DXBC_MAX_INFLIGHT 4u

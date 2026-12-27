@@ -2,6 +2,24 @@
 // Zero wireframe grid lines: pure smooth optical wedge refraction + 7-wavelength radial
 // spectral dispersion fan & highlight rainbow bloom (<= 8 taps total).
 
+struct PrismAcc {
+    dispersed: vec3<f32>,
+    bloom: vec3<f32>,
+};
+
+fn prism_tap(
+    acc: PrismAcc,
+    base_uv: vec2<f32>,
+    disp_vec: vec2<f32>,
+    t: f32,
+    w: vec3<f32>,
+    bloom_thr: f32
+) -> PrismAcc {
+    let tap_c = fx_sample(fx_mirror_uv(base_uv + disp_vec * t));
+    let hi_c = fx_bright_pass(tap_c, bloom_thr);
+    return PrismAcc(acc.dispersed + tap_c * w, acc.bloom + hi_c * w);
+}
+
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let aspect = ctx.res.x / max(ctx.res.y, 1.0);
     let inv_aspect = 1.0 / max(aspect, 0.001);
@@ -43,34 +61,20 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         * (0.42 + 0.88 * radial)
         * motion_breathe;
 
-    // 1 crisp refracted center anchor + 7 spectral wavelength taps = 8 mode taps total.
+    // 7-wavelength CIE-inspired spectral fan (center reuses anchor_c -> 7 taps total, zero local arrays).
     let anchor_c = fx_sample(base_uv);
-
-    // Normalized 7-wavelength CIE-inspired spectral weights summing to exact (1.0, 1.0, 1.0).
-    var w_spec = array<vec3<f32>, 7>(
-        vec3<f32>(0.36, 0.01, 0.00),
-        vec3<f32>(0.32, 0.11, 0.00),
-        vec3<f32>(0.22, 0.26, 0.00),
-        vec3<f32>(0.04, 0.34, 0.06),
-        vec3<f32>(0.00, 0.22, 0.26),
-        vec3<f32>(0.00, 0.06, 0.38),
-        vec3<f32>(0.06, 0.00, 0.30)
-    );
-    var t_spec = array<f32, 7>(-1.0, -0.6667, -0.3333, 0.0, 0.3333, 0.6667, 1.0);
-
-    var dispersed = vec3<f32>(0.0);
-    var rainbow_bloom = vec3<f32>(0.0);
     let bloom_thr = clamp(0.36 + 0.34 * fx_luma(anchor_c), 0.28, 0.80);
-
-    for (var i = 0; i < 7; i = i + 1) {
-        let tap_uv = fx_mirror_uv(base_uv + disp_dir_uv * (disp_span * t_spec[i]));
-        let tap_c = fx_sample(tap_uv);
-        dispersed = dispersed + tap_c * w_spec[i];
-
-        // Spectral highlight bloom extracted from the exact same 7 taps (0 extra taps!).
-        let hi_c = fx_bright_pass(tap_c, bloom_thr);
-        rainbow_bloom = rainbow_bloom + hi_c * w_spec[i];
-    }
+    let disp_vec = disp_dir_uv * disp_span;
+    let w_mid = vec3<f32>(0.04, 0.34, 0.06);
+    var p_acc = PrismAcc(anchor_c * w_mid, fx_bright_pass(anchor_c, bloom_thr) * w_mid);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, -1.0, vec3<f32>(0.36, 0.01, 0.00), bloom_thr);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, -0.6667, vec3<f32>(0.32, 0.11, 0.00), bloom_thr);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, -0.3333, vec3<f32>(0.22, 0.26, 0.00), bloom_thr);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, 0.3333, vec3<f32>(0.00, 0.22, 0.26), bloom_thr);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, 0.6667, vec3<f32>(0.00, 0.06, 0.38), bloom_thr);
+    p_acc = prism_tap(p_acc, base_uv, disp_vec, 1.0, vec3<f32>(0.06, 0.00, 0.30), bloom_thr);
+    let dispersed = p_acc.dispersed;
+    let rainbow_bloom = p_acc.bloom;
 
     // Adaptive exposure keeps dark spectral fans radiant and bright crystal caustics clean.
     let exp_disp = fx_adaptive_exposure(dispersed, fx_luma(anchor_c));

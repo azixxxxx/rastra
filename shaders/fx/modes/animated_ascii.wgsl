@@ -2,58 +2,58 @@
 // Crisp counter-preserving 5x7 typographic ASCII overlay with dual-polarity legibility,
 // adaptive exposure photo preservation, distance-weighted highlight halo, and edge-wave motion.
 
-fn fx_ascii_bit(glyph_idx: u32, col: u32, row: u32) -> f32 {
-    let bits = fx_glyph_row(min(glyph_idx, 9u) * 7u + min(row, 6u));
-    let mask = (bits >> (4u - min(col, 4u))) & 1u;
-    return f32(mask);
+fn fx_ascii_row_bit(row_bits: u32, col: u32) -> f32 {
+    return f32((row_bits >> (4u - min(col, 4u))) & 1u);
 }
 
 fn fx_ascii_sample_glyph(glyph_idx: u32, local: vec2<f32>, cell_size: vec2<f32>) -> vec2<f32> {
     let gx = (local.x - 0.13) / 0.74 * 5.0;
     let gy = (local.y - 0.10) / 0.80 * 7.0;
-    if (gx < -0.35 || gx >= 5.35 || gy < -0.35 || gy >= 7.35) {
-        return vec2<f32>(0.0, 0.0);
+    var out = vec2<f32>(0.0, 0.0);
+    if (gx >= -0.35 && gx < 5.35 && gy >= -0.35 && gy < 7.35) {
+        let in_bounds = gx >= 0.0 && gx < 5.0 && gy >= 0.0 && gy < 7.0;
+        let col_i = clamp(i32(floor(gx)), 0, 4);
+        let row_i = clamp(i32(floor(gy)), 0, 6);
+        let col = u32(col_i);
+        let row = u32(row_i);
+
+        let bit_px = vec2<f32>(cell_size.x * 0.74 / 5.0, cell_size.y * 0.80 / 7.0);
+        let sub = fract(vec2<f32>(gx, gy)) - vec2<f32>(0.5, 0.5);
+        let sub_px = abs(sub) * bit_px;
+        let half_bit = bit_px * 0.46;
+        let edge_d = max(sub_px.x - half_bit.x, sub_px.y - half_bit.y);
+        let aa_bit = clamp(0.55, 0.35, min(bit_px.x, bit_px.y) * 0.45);
+
+        let g = fx_glyph_pack(glyph_idx);
+        let row_bits = fx_unpack_row(g, row);
+        let core_bit = select(0.0, fx_ascii_row_bit(row_bits, col), in_bounds);
+        let crisp = core_bit * (1.0 - fx_sstep(-aa_bit, aa_bit, edge_d));
+
+        // Distance-weighted analytic halo from nearest active axial neighbor bit (preserves open counters).
+        var min_d2 = select(9.0, 0.0, core_bit > 0.5);
+        let fsub = fract(vec2<f32>(gx, gy));
+        if (core_bit < 0.5) {
+            if (col_i > 0 && fx_ascii_row_bit(row_bits, u32(col_i - 1)) > 0.5) {
+                let dx = fsub.x + 0.08;
+                min_d2 = min(min_d2, dx * dx);
+            }
+            if (col_i < 4 && fx_ascii_row_bit(row_bits, u32(col_i + 1)) > 0.5) {
+                let dx = (1.0 - fsub.x) + 0.08;
+                min_d2 = min(min_d2, dx * dx);
+            }
+            if (row_i > 0 && fx_ascii_row_bit(fx_unpack_row(g, u32(row_i - 1)), col) > 0.5) {
+                let dy = fsub.y + 0.08;
+                min_d2 = min(min_d2, dy * dy);
+            }
+            if (row_i < 6 && fx_ascii_row_bit(fx_unpack_row(g, u32(row_i + 1)), col) > 0.5) {
+                let dy = (1.0 - fsub.y) + 0.08;
+                min_d2 = min(min_d2, dy * dy);
+            }
+        }
+        let halo = exp(-min_d2 * 2.8) * (1.0 - crisp);
+        out = vec2<f32>(crisp, halo);
     }
-
-    let in_bounds = gx >= 0.0 && gx < 5.0 && gy >= 0.0 && gy < 7.0;
-    let col_i = clamp(i32(floor(gx)), 0, 4);
-    let row_i = clamp(i32(floor(gy)), 0, 6);
-    let col = u32(col_i);
-    let row = u32(row_i);
-
-    let bit_px = vec2<f32>(cell_size.x * 0.74 / 5.0, cell_size.y * 0.80 / 7.0);
-    let sub = fract(vec2<f32>(gx, gy)) - vec2<f32>(0.5, 0.5);
-    let sub_px = abs(sub) * bit_px;
-    let half_bit = bit_px * 0.46;
-    let edge_d = max(sub_px.x - half_bit.x, sub_px.y - half_bit.y);
-    let aa_bit = clamp(0.55, 0.35, min(bit_px.x, bit_px.y) * 0.45);
-
-    let core_bit = select(0.0, fx_ascii_bit(glyph_idx, col, row), in_bounds);
-    let crisp = core_bit * (1.0 - fx_sstep(-aa_bit, aa_bit, edge_d));
-
-    // Distance-weighted analytic halo from nearest active axial neighbor bit (preserves open counters).
-    var min_d2 = select(9.0, 0.0, core_bit > 0.5);
-    let fsub = fract(vec2<f32>(gx, gy));
-    if (core_bit < 0.5) {
-        if (col_i > 0 && fx_ascii_bit(glyph_idx, u32(col_i - 1), row) > 0.5) {
-            let dx = fsub.x + 0.08;
-            min_d2 = min(min_d2, dx * dx);
-        }
-        if (col_i < 4 && fx_ascii_bit(glyph_idx, u32(col_i + 1), row) > 0.5) {
-            let dx = (1.0 - fsub.x) + 0.08;
-            min_d2 = min(min_d2, dx * dx);
-        }
-        if (row_i > 0 && fx_ascii_bit(glyph_idx, col, u32(row_i - 1)) > 0.5) {
-            let dy = fsub.y + 0.08;
-            min_d2 = min(min_d2, dy * dy);
-        }
-        if (row_i < 6 && fx_ascii_bit(glyph_idx, col, u32(row_i + 1)) > 0.5) {
-            let dy = (1.0 - fsub.y) + 0.08;
-            min_d2 = min(min_d2, dy * dy);
-        }
-    }
-    let halo = exp(-min_d2 * 2.8) * (1.0 - crisp);
-    return vec2<f32>(crisp, halo);
+    return out;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {

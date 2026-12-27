@@ -1,8 +1,8 @@
 // MIT - Rastra v2.3.0 FX Mode 55: `flow_field` (FLOW FIELD)
 // Long silky directional curved brush-stroke streamlines along image contours with
 // crisp dark valleys (`10` mode taps — cut from 73!): 4-tap cross tangent + 6-tap
-// bidirectional color advection + purely analytic 12-step LIC brush-stroke integration
-// (zero pinwheel projection artifacts, zero texture fetches in LIC grain loop).
+// bidirectional color advection + purely analytic 8-step LIC brush-stroke integration
+// (analytical value-noise curl, zero pinwheel projection artifacts, zero texture fetches in LIC loop).
 
 fn ff_dir_at(p_asp: vec2<f32>, field_freq: f32, curl_drift: vec2<f32>, tan0: vec2<f32>, tan_w: f32) -> vec2<f32> {
     // Broad sweeping curl potential biased gently toward horizontal painterly flow + local image tangent.
@@ -83,9 +83,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     let brushed_rgb = col_acc / max(col_w, 1e-5);
 
-    // 4. Purely analytic 12-step LIC brush-stroke integration (ZERO texture taps, ZERO pinwheels!).
-    let grain_freq = clamp(ctx.density * 0.62, 30.0, 68.0) / scale_c;
-    let lic_step = (0.0085 + 0.0055 * ctx.param_b) / scale_c;
+    // 4. Purely analytic 8-step LIC brush-stroke integration (ZERO texture taps, analytical curl!).
+    let grain_freq = clamp(ctx.density * 0.52, 26.0, 56.0) / scale_c;
+    let lic_step = (0.0088 + 0.0056 * ctx.param_b) / scale_c;
     let seed_slide = select(vec2<f32>(0.0, 0.0), dir0 * (phase * 1.65 * m), motion_on);
 
     var lf = p0_asp;
@@ -98,9 +98,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     var lic_w = 1.0;
     var pulse_acc = 0.0;
 
-    for (var k = 1; k <= 6; k = k + 1) {
+    for (var k = 1; k <= 4; k = k + 1) {
         let fk = f32(k);
-        let wk = 0.5 + 0.5 * cos((fk / 7.0) * FX_PI);
+        let wk = 0.5 + 0.5 * cos((fk / 5.0) * FX_PI);
 
         lf = lf + ldf * lic_step;
         let vlf = ff_dir_at(lf, field_freq, curl_drift, img_tan, tan_w0 * 0.55);
@@ -114,8 +114,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
         lic_acc = lic_acc + (nf + nb_n) * wk;
         if (motion_on) {
-            let wf = 0.5 + 0.5 * sin(fk * 0.85 - phase * 3.4 + nf * FX_TAU);
-            let wb = 0.5 + 0.5 * sin(-fk * 0.85 - phase * 3.4 + nb_n * FX_TAU);
+            let wf = 0.5 + 0.5 * sin(fk * 1.25 - phase * 3.4 + nf * FX_TAU);
+            let wb = 0.5 + 0.5 * sin(-fk * 1.25 - phase * 3.4 + nb_n * FX_TAU);
             pulse_acc = pulse_acc + (wf * wf * nf + wb * wb * nb_n) * wk;
         }
         lic_w = lic_w + 2.0 * wk;

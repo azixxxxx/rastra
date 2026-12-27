@@ -1545,20 +1545,32 @@ fn fx_probe4_stats(uv: vec2<f32>, step_uv: vec2<f32>, c0: vec3<f32>) -> vec3<f32
     return vec3<f32>(mean_l, edge, l_max - l_min);
 }
 
+fn fx_glyph_pack(id: u32) -> vec2<u32> {
+    let k = min(id, 9u);
+    var lo = 0x237ade2eu;
+    switch k {
+        case 0u, 1u: { lo = 0u; }
+        case 2u: { lo = 0x08001000u; }
+        case 3u: { lo = 0x00070000u; }
+        case 4u: { lo = 0x00e03800u; }
+        case 5u: { lo = 0x084f9080u; }
+        case 6u: { lo = 0x09575480u; }
+        case 7u: { lo = 0x15f57d40u; }
+        case 8u: { lo = 0x22821051u; }
+        default: { lo = 0x237ade2eu; }
+    }
+    let hi = select(select(0u, 4u, k == 1u), 14u, k >= 9u);
+    return vec2<u32>(lo, hi);
+}
+
+fn fx_unpack_row(g: vec2<u32>, row: u32) -> u32 {
+    let r = min(row, 6u);
+    return select((g.x >> (5u * r)) & 31u, g.y, r == 6u);
+}
+
 fn fx_glyph_row(idx: u32) -> u32 {
-    var g = array<u32, 70>(
-        0u, 0u, 0u, 0u, 0u, 0u, 0u,
-        0u, 0u, 0u, 0u, 0u, 0u, 4u,
-        0u, 0u, 4u, 0u, 0u, 4u, 0u,
-        0u, 0u, 0u, 14u, 0u, 0u, 0u,
-        0u, 0u, 14u, 0u, 14u, 0u, 0u,
-        0u, 4u, 4u, 31u, 4u, 4u, 0u,
-        0u, 4u, 21u, 14u, 21u, 4u, 0u,
-        0u, 10u, 31u, 10u, 31u, 10u, 0u,
-        17u, 2u, 4u, 4u, 8u, 17u, 0u,
-        14u, 17u, 23u, 21u, 23u, 17u, 14u
-    );
-    return g[min(idx, 69u)];
+    let i = min(idx, 69u);
+    return fx_unpack_row(fx_glyph_pack(i / 7u), i % 7u);
 }
 
 // Pixel-aligned 5x7 glyph coverage (x) and tight analytic halo (y) preserving open counters.
@@ -1706,18 +1718,17 @@ fn fx_matrix_adaptive_color(
     return auto_hue;
 }
 
+fn fx_bayer_pair(x: u32, y: u32) -> u32 {
+    return (((x ^ y) & 1u) << 1u) | (y & 1u);
+}
+
 fn fx_bayer8(idx: u32) -> u32 {
-    var b = array<u32, 64>(
-        0u, 32u, 8u, 40u, 2u, 34u, 10u, 42u,
-        48u, 16u, 56u, 24u, 50u, 18u, 58u, 26u,
-        12u, 44u, 4u, 36u, 14u, 46u, 6u, 38u,
-        60u, 28u, 52u, 20u, 62u, 30u, 54u, 22u,
-        3u, 35u, 11u, 43u, 1u, 33u, 9u, 41u,
-        51u, 19u, 59u, 27u, 49u, 17u, 57u, 25u,
-        15u, 47u, 7u, 39u, 13u, 45u, 5u, 37u,
-        63u, 31u, 55u, 23u, 61u, 29u, 53u, 21u
-    );
-    return b[min(idx, 63u)];
+    let i = min(idx, 63u);
+    let x = i & 7u;
+    let y = i >> 3u;
+    return (fx_bayer_pair(x, y) << 4u)
+        | (fx_bayer_pair(x >> 1u, y >> 1u) << 2u)
+        | fx_bayer_pair(x >> 2u, y >> 2u);
 }
 
 fn fx_blue_noise64(px: vec2<f32>) -> f32 {
@@ -1732,106 +1743,53 @@ fn fx_blue_noise64(px: vec2<f32>) -> f32 {
     return clamp((ig + (1.0 - ig2)) * 0.5, 0.0, 1.0);
 }
 
+fn fx_pal_step(c: vec3<f32>, rgb24: u32, best: vec4<f32>) -> vec4<f32> {
+    let cand = vec3<f32>(
+        f32((rgb24 >> 16u) & 255u),
+        f32((rgb24 >> 8u) & 255u),
+        f32(rgb24 & 255u)
+    ) * (1.0 / 255.0);
+    let d = c - cand;
+    let dd = dot(d, d);
+    return select(best, vec4<f32>(cand, dd), dd < best.w);
+}
+
+fn fx_pal4(c: vec3<f32>, k0: u32, k1: u32, k2: u32, k3: u32, best: vec4<f32>) -> vec4<f32> {
+    var b = fx_pal_step(c, k0, best);
+    b = fx_pal_step(c, k1, b);
+    b = fx_pal_step(c, k2, b);
+    return fx_pal_step(c, k3, b);
+}
+
 fn fx_palette_map(c: vec3<f32>, pal_id: i32, tint: vec3<f32>) -> vec3<f32> {
+    var out = c;
+    let init = vec4<f32>(0.0, 0.0, 0.0, 1.0e9);
     if (pal_id == 1) {
-        return select(vec3<f32>(0.0), vec3<f32>(1.0), fx_luma(c) > 0.5);
-    }
-    if (pal_id == 2) {
-        var gb = array<vec3<f32>, 4>(
-            vec3<f32>(0.058823529, 0.219607843, 0.058823529),
-            vec3<f32>(0.188235294, 0.384313725, 0.188235294),
-            vec3<f32>(0.545098039, 0.674509804, 0.058823529),
-            vec3<f32>(0.607843137, 0.737254902, 0.058823529)
-        );
-        var best = gb[0];
-        var bd = 1.0e9;
-        for (var i = 0; i < 4; i = i + 1) {
-            let d = c - gb[i];
-            let dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = gb[i]; }
-        }
-        return best;
-    }
-    if (pal_id == 3) {
-        var cga = array<vec3<f32>, 4>(
-            vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.333333333, 1.0, 1.0),
-            vec3<f32>(1.0, 0.333333333, 1.0),
-            vec3<f32>(1.0, 1.0, 1.0)
-        );
-        var best = cga[0];
-        var bd = 1.0e9;
-        for (var i = 0; i < 4; i = i + 1) {
-            let d = c - cga[i];
-            let dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = cga[i]; }
-        }
-        return best;
-    }
-    if (pal_id == 4) {
-        var p8 = array<vec3<f32>, 16>(
-            vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.11372549, 0.168627451, 0.325490196),
-            vec3<f32>(0.494117647, 0.145098039, 0.325490196),
-            vec3<f32>(0.0, 0.529411765, 0.317647059),
-            vec3<f32>(0.670588235, 0.321568627, 0.211764706),
-            vec3<f32>(0.37254902, 0.341176471, 0.309803922),
-            vec3<f32>(0.760784314, 0.764705882, 0.780392157),
-            vec3<f32>(1.0, 0.945098039, 0.909803922),
-            vec3<f32>(1.0, 0.0, 0.301960784),
-            vec3<f32>(1.0, 0.639215686, 0.0),
-            vec3<f32>(1.0, 0.925490196, 0.152941176),
-            vec3<f32>(0.0, 0.894117647, 0.211764706),
-            vec3<f32>(0.160784314, 0.678431373, 1.0),
-            vec3<f32>(0.51372549, 0.462745098, 0.611764706),
-            vec3<f32>(1.0, 0.466666667, 0.658823529),
-            vec3<f32>(1.0, 0.8, 0.666666667)
-        );
-        var best = p8[0];
-        var bd = 1.0e9;
-        for (var i = 0; i < 16; i = i + 1) {
-            let d = c - p8[i];
-            let dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = p8[i]; }
-        }
-        return best;
-    }
-    if (pal_id == 5) {
-        var c64 = array<vec3<f32>, 16>(
-            vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(1.0, 1.0, 1.0),
-            vec3<f32>(0.533333333, 0.0, 0.0),
-            vec3<f32>(0.666666667, 1.0, 0.933333333),
-            vec3<f32>(0.8, 0.266666667, 0.8),
-            vec3<f32>(0.0, 0.8, 0.333333333),
-            vec3<f32>(0.0, 0.0, 0.666666667),
-            vec3<f32>(0.933333333, 0.933333333, 0.466666667),
-            vec3<f32>(0.866666667, 0.533333333, 0.333333333),
-            vec3<f32>(0.4, 0.266666667, 0.0),
-            vec3<f32>(1.0, 0.466666667, 0.466666667),
-            vec3<f32>(0.2, 0.2, 0.2),
-            vec3<f32>(0.466666667, 0.466666667, 0.466666667),
-            vec3<f32>(0.666666667, 1.0, 0.4),
-            vec3<f32>(0.0, 0.533333333, 1.0),
-            vec3<f32>(0.733333333, 0.733333333, 0.733333333)
-        );
-        var best = c64[0];
-        var bd = 1.0e9;
-        for (var i = 0; i < 16; i = i + 1) {
-            let d = c - c64[i];
-            let dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = c64[i]; }
-        }
-        return best;
-    }
-    if (pal_id == 6) {
+        out = select(vec3<f32>(0.0), vec3<f32>(1.0), fx_luma(c) > 0.5);
+    } else if (pal_id == 2) {
+        out = fx_pal4(c, 0x0f380fu, 0x306230u, 0x8bac0fu, 0x9bbc0fu, init).xyz;
+    } else if (pal_id == 3) {
+        out = fx_pal4(c, 0x000000u, 0x55ffffu, 0xff55ffu, 0xffffffu, init).xyz;
+    } else if (pal_id == 4) {
+        var b = fx_pal4(c, 0x000000u, 0x1d2b53u, 0x7e2553u, 0x008751u, init);
+        b = fx_pal4(c, 0xab5236u, 0x5f574fu, 0xc2c3c7u, 0xfff1e8u, b);
+        b = fx_pal4(c, 0xff004du, 0xffa300u, 0xffec27u, 0x00e436u, b);
+        b = fx_pal4(c, 0x29adffu, 0x83769cu, 0xff77a8u, 0xffccaau, b);
+        out = b.xyz;
+    } else if (pal_id == 5) {
+        var b = fx_pal4(c, 0x000000u, 0xffffffu, 0x880000u, 0xaaffeeu, init);
+        b = fx_pal4(c, 0xcc44ccu, 0x00cc55u, 0x0000aau, 0xeeee77u, b);
+        b = fx_pal4(c, 0xdd8855u, 0x664400u, 0xff7777u, 0x333333u, b);
+        b = fx_pal4(c, 0x777777u, 0xaaff66u, 0x0088ffu, 0xbbbbbbu, b);
+        out = b.xyz;
+    } else if (pal_id == 6) {
         let lum = clamp(fx_luma(c), 0.0, 1.0);
         let s0 = tint * 0.14;
         let s1 = tint * 0.78;
         let s2 = clamp(mix(tint, vec3<f32>(1.0), 0.72), vec3<f32>(0.0), vec3<f32>(1.0));
-        return select(mix(s1, s2, (lum - 0.5) * 2.0), mix(s0, s1, lum * 2.0), lum < 0.5);
+        out = select(mix(s1, s2, (lum - 0.5) * 2.0), mix(s0, s1, lum * 2.0), lum < 0.5);
     }
-    return c;
+    return out;
 }
 
 fn fx_gaussian_13(uv: vec2<f32>, res: vec2<f32>, radius_px: f32) -> vec3<f32> {
@@ -3850,5 +3808,83 @@ mod tests {
         let p = pack_fx_params_compat_v2(&bloom_only);
         let contrast = f32::from_le_bytes(p[44..48].try_into().unwrap());
         assert!((contrast - 1.0002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn glyph_pack_and_bayer8_match_legacy_tables_100_percent() {
+        const LEGACY_GLYPHS: [u32; 70] = [
+            0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 4,
+            0, 0, 4, 0, 0, 4, 0,
+            0, 0, 0, 14, 0, 0, 0,
+            0, 0, 14, 0, 14, 0, 0,
+            0, 4, 4, 31, 4, 4, 0,
+            0, 4, 21, 14, 21, 4, 0,
+            0, 10, 31, 10, 31, 10, 0,
+            17, 2, 4, 4, 8, 17, 0,
+            14, 17, 23, 21, 23, 17, 14,
+        ];
+        const LEGACY_BAYER8: [u32; 64] = [
+            0, 32, 8, 40, 2, 34, 10, 42,
+            48, 16, 56, 24, 50, 18, 58, 26,
+            12, 44, 4, 36, 14, 46, 6, 38,
+            60, 28, 52, 20, 62, 30, 54, 22,
+            3, 35, 11, 43, 1, 33, 9, 41,
+            51, 19, 59, 27, 49, 17, 57, 25,
+            15, 47, 7, 39, 13, 45, 5, 37,
+            63, 31, 55, 23, 61, 29, 53, 21,
+        ];
+        fn glyph_pack(id: u32) -> (u32, u32) {
+            match id.min(9) {
+                0 => (0, 0),
+                1 => (0, 4),
+                2 => (0x08001000, 0),
+                3 => (0x00070000, 0),
+                4 => (0x00e03800, 0),
+                5 => (0x084f9080, 0),
+                6 => (0x09575480, 0),
+                7 => (0x15f57d40, 0),
+                8 => (0x22821051, 0),
+                _ => (0x237ade2e, 14),
+            }
+        }
+        fn unpack_row(g: (u32, u32), row: u32) -> u32 {
+            let r = row.min(6);
+            if r == 6 { g.1 } else { (g.0 >> (5 * r)) & 31 }
+        }
+        fn bayer_pair(x: u32, y: u32) -> u32 {
+            (((x ^ y) & 1) << 1) | (y & 1)
+        }
+        fn bayer8(idx: u32) -> u32 {
+            let i = idx.min(63);
+            let x = i & 7;
+            let y = i >> 3;
+            (bayer_pair(x, y) << 4)
+                | (bayer_pair(x >> 1, y >> 1) << 2)
+                | bayer_pair(x >> 2, y >> 2)
+        }
+
+        for (idx, &expected) in LEGACY_GLYPHS.iter().enumerate() {
+            let i = idx as u32;
+            assert_eq!(
+                unpack_row(glyph_pack(i / 7), i % 7),
+                expected,
+                "glyph mismatch at idx={idx}"
+            );
+        }
+        for (idx, &expected) in LEGACY_BAYER8.iter().enumerate() {
+            assert_eq!(
+                bayer8(idx as u32),
+                expected,
+                "bayer8 mismatch at idx={idx}"
+            );
+        }
+        for wgsl in [generate_fx_wgsl(), generate_fx_wgsl_with_depth()] {
+            assert!(wgsl.contains("fn fx_glyph_pack("));
+            assert!(wgsl.contains("fn fx_unpack_row("));
+            assert!(wgsl.contains("fn fx_bayer_pair("));
+            assert!(wgsl.contains("fn fx_pal_step("));
+            assert!(!wgsl.contains("array<"), "legacy WGSL must have zero local arrays");
+        }
     }
 }

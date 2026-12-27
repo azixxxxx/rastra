@@ -3,6 +3,32 @@
 // 8-tap rotated-ring bilateral wash (`<= 8` mode taps, cut from 18!), bright bare-paper
 // highlight reserves, organic cel-wash pools, bold capillary dried wet-edge rings, bit-exact static.
 
+struct WcWashAcc {
+    wash_acc: vec3<f32>,
+    wash_w: f32,
+    outer_acc: vec3<f32>,
+    luma_acc: f32,
+};
+
+fn wc_wash_tap(
+    acc: WcWashAcc,
+    wuv: vec2<f32>,
+    off: vec2<f32>,
+    c0: vec3<f32>,
+    spatial_w: f32,
+    outer_w: f32
+) -> WcWashAcc {
+    let sc = fx_sample(fx_mirror_uv(wuv + off));
+    let diff = sc - c0;
+    let w = spatial_w * exp(-dot(diff, diff) * 8.0);
+    return WcWashAcc(
+        acc.wash_acc + sc * w,
+        acc.wash_w + w,
+        acc.outer_acc + sc * outer_w,
+        acc.luma_acc + fx_luma(sc)
+    );
+}
+
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let aspect = ctx.res.x / max(ctx.res.y, 1.0);
     let p_aspect = vec2<f32>(ctx.uv.x * aspect, ctx.uv.y);
@@ -36,43 +62,22 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let px_step = vec2<f32>(max(1.0, ctx.px_scale)) / max(ctx.res, vec2<f32>(1.0, 1.0));
     let wuv = fx_mirror_uv(ctx.uv + wob * (6.8 * wet_amt) * px_step + eddy_uv);
 
-    // 8 mode taps total: c0 + 7 rotated-ring bilateral wash taps (3 inner + 4 outer).
+    // 8 mode taps total: c0 + 7 unrolled rotated-ring bilateral wash taps (zero local arrays).
     let c0 = fx_sample(wuv);
     let r1 = px_step * (4.2 * wet_amt);
     let r2 = px_step * (9.2 * wet_amt);
-    var offs = array<vec2<f32>, 7>(
-        vec2<f32>(r1.x, 0.0),
-        vec2<f32>(-r1.x * 0.5, r1.y * 0.8660254),
-        vec2<f32>(-r1.x * 0.5, -r1.y * 0.8660254),
-        vec2<f32>(r2.x * 0.7071068, r2.y * 0.7071068),
-        vec2<f32>(-r2.x * 0.7071068, r2.y * 0.7071068),
-        vec2<f32>(-r2.x * 0.7071068, -r2.y * 0.7071068),
-        vec2<f32>(r2.x * 0.7071068, -r2.y * 0.7071068)
-    );
+    var wa = WcWashAcc(c0 * 1.15, 1.15, vec3<f32>(0.0, 0.0, 0.0), fx_luma(c0));
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(r1.x, 0.0), c0, 1.0, 0.0);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r1.x * 0.5, r1.y * 0.8660254), c0, 1.0, 0.0);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r1.x * 0.5, -r1.y * 0.8660254), c0, 1.0, 0.0);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(r2.x * 0.7071068, r2.y * 0.7071068), c0, 0.70, 0.25);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r2.x * 0.7071068, r2.y * 0.7071068), c0, 0.70, 0.25);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r2.x * 0.7071068, -r2.y * 0.7071068), c0, 0.70, 0.25);
+    wa = wc_wash_tap(wa, wuv, vec2<f32>(r2.x * 0.7071068, -r2.y * 0.7071068), c0, 0.70, 0.25);
 
-    var wash_acc = c0 * 1.15;
-    var wash_w = 1.15;
-    var outer_acc = vec3<f32>(0.0, 0.0, 0.0);
-    var luma_acc = fx_luma(c0);
-    let sigma_inv = 8.0;
-
-    for (var i = 0; i < 7; i = i + 1) {
-        let sc = fx_sample(fx_mirror_uv(wuv + offs[i]));
-        let diff = sc - c0;
-        let d2 = dot(diff, diff);
-        let spatial_w = select(0.70, 1.0, i < 3);
-        let w = spatial_w * exp(-d2 * sigma_inv);
-        wash_acc = wash_acc + sc * w;
-        wash_w = wash_w + w;
-        luma_acc = luma_acc + fx_luma(sc);
-        if (i >= 3) {
-            outer_acc = outer_acc + sc * 0.25;
-        }
-    }
-
-    let wash_rgb = clamp(wash_acc / max(wash_w, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
-    let mean_luma = luma_acc * 0.125;
-    let bleed_diff = length(wash_rgb - outer_acc);
+    let wash_rgb = clamp(wa.wash_acc / max(wa.wash_w, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    let mean_luma = wa.luma_acc * 0.125;
+    let bleed_diff = length(wash_rgb - wa.outer_acc);
     let local_edge = length(wash_rgb - c0) + bleed_diff;
 
     // Adaptive exposure + bold cel-watercolor wash island simplification in Oklab.
