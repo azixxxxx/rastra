@@ -1,63 +1,50 @@
-// MIT - Rastra v2.3.0 FX Mode 59: `low_poly` (Smart Edge-Aware 3D Faceted Low-Poly)
-// Partitions the frame into a jittered convex quad mesh split along the image-edge-aligned
-// diagonal into exact barycentric triangles, with flat centroid shading, deterministic 3D
-// facet normals, sculpted dark obsidian sheen, crisp specular ridge highlights, and smooth
-// vertex drift + sweeping studio light when `ctx.motion > 0.0`.
-
-fn lp_cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
-    return a.x * b.y - a.y * b.x;
-}
-
-fn lp_norm3_safe(v: vec3<f32>) -> vec3<f32> {
-    let l2 = dot(v, v);
-    return select(vec3<f32>(0.0, 0.0, 1.0), v * inverseSqrt(max(l2, 1e-12)), l2 > 1e-10);
-}
+// MIT - Rastra v2.3.0 FX Mode 59: `low_poly` (Sharp Jittered Origami Triangle Mesh)
+// Edge-aligned quad-split triangulation (5 taps total: 4 corners + 1 sharp centroid),
+// dramatic planar origami facet lighting, crisp subtle wireframe creases, and smooth drift.
 
 fn lp_vertex(gid: vec2<f32>, jitter: f32, motion: f32, phase: f32) -> vec2<f32> {
     let h = fx_hash22(gid + vec2<f32>(19.37, 47.13)) - vec2<f32>(0.5, 0.5);
-    var offset = h * (2.0 * jitter);
+    var off = h * (2.0 * jitter);
     if (motion > 0.0001) {
         let ph = fx_hash22(gid + vec2<f32>(83.11, 29.73)) * FX_TAU;
         let drift = vec2<f32>(
-            sin(phase * 1.15 + ph.x + gid.y * 0.42),
-            cos(phase * 0.95 + ph.y + gid.x * 0.37)
-        ) * (0.11 * motion);
-        offset = clamp(offset + drift, vec2<f32>(-0.41, -0.41), vec2<f32>(0.41, 0.41));
+            sin(phase * 1.25 + ph.x + gid.y * 0.42),
+            cos(phase * 1.05 + ph.y + gid.x * 0.37)
+        ) * (0.12 * motion);
+        off = clamp(off + drift, vec2<f32>(-0.41, -0.41), vec2<f32>(0.41, 0.41));
     }
-    return gid + offset;
+    return gid + off;
 }
 
-fn lp_vertex_z(gid: vec2<f32>, luma: f32, relief: f32, motion: f32, phase: f32) -> f32 {
+fn lp_z(gid: vec2<f32>, luma: f32, relief: f32, motion: f32, phase: f32) -> f32 {
     let hz = fx_hash21(gid + vec2<f32>(61.7, 13.9)) - 0.5;
-    var wave = 0.0;
-    if (motion > 0.0001) {
-        wave = sin(phase * 1.45 - (gid.x * 0.38 + gid.y * 0.27) + hz * 3.1) * 0.16 * motion;
-    }
-    return (luma * 0.62 + hz * 0.54 + wave) * relief;
+    let wave = select(0.0, sin(phase * 1.50 - (gid.x * 0.38 + gid.y * 0.27) + hz * 3.1) * 0.18 * motion, motion > 0.0001);
+    return (luma * 0.65 + hz * 0.56 + wave) * relief;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let cell_px = clamp(
-        ctx.res.x * ctx.scale / max(ctx.density * 0.60, 8.0),
-        12.0 * ctx.px_scale,
-        92.0 * ctx.px_scale
+        ctx.res.x * ctx.scale / max(ctx.density * 0.58, 8.0),
+        13.0 * ctx.px_scale,
+        94.0 * ctx.px_scale
     );
     let p = (ctx.uv * ctx.res) / cell_px;
     let base_cell = floor(p);
 
-    let m = select(0.0, ctx.motion, ctx.motion > 0.0001);
+    let has_motion = ctx.motion > 0.0001;
+    let m = select(0.0, ctx.motion, has_motion);
     let phase = fx_motion_phase(ctx.motion, ctx.speed);
-    let jitter = mix(0.18, 0.36, ctx.param_a);
-    let relief = mix(0.55, 1.35, ctx.param_b);
-    let ridge_amt = mix(0.40, 1.20, ctx.param_c);
+    let jitter = mix(0.20, 0.36, ctx.param_a);
+    let relief = mix(0.60, 1.38, ctx.param_b);
+    let ridge_amt = mix(0.35, 1.15, ctx.param_c);
 
-    // Find the unique jittered convex quad containing pixel `p` in the 3x3 cell neighborhood.
+    // Find the unique jittered convex quad containing pixel `p` in the 3x3 neighborhood.
     var best_q = base_cell;
     var best_score = -1.0e9;
-    var q_v00 = vec2<f32>(0.0, 0.0);
-    var q_v10 = vec2<f32>(1.0, 0.0);
-    var q_v01 = vec2<f32>(0.0, 1.0);
-    var q_v11 = vec2<f32>(1.0, 1.0);
+    var q00 = vec2<f32>(0.0, 0.0);
+    var q10 = vec2<f32>(1.0, 0.0);
+    var q01 = vec2<f32>(0.0, 1.0);
+    var q11 = vec2<f32>(1.0, 1.0);
 
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -67,166 +54,110 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             let v01 = lp_vertex(q + vec2<f32>(0.0, 1.0), jitter, m, phase);
             let v11 = lp_vertex(q + vec2<f32>(1.0, 1.0), jitter, m, phase);
 
-            let e0 = lp_cross2(v10 - v00, p - v00);
-            let e1 = lp_cross2(v11 - v10, p - v10);
-            let e2 = lp_cross2(v01 - v11, p - v11);
-            let e3 = lp_cross2(v00 - v01, p - v01);
-            let score = min(min(e0, e1), min(e2, e3));
+            let a0 = v10 - v00; let b0 = p - v00;
+            let a1 = v11 - v10; let b1 = p - v10;
+            let a2 = v01 - v11; let b2 = p - v11;
+            let a3 = v00 - v01; let b3 = p - v01;
+            let score = min(
+                min(a0.x * b0.y - a0.y * b0.x, a1.x * b1.y - a1.y * b1.x),
+                min(a2.x * b2.y - a2.y * b2.x, a3.x * b3.y - a3.y * b3.x)
+            );
             if (score > best_score) {
                 best_score = score;
                 best_q = q;
-                q_v00 = v00;
-                q_v10 = v10;
-                q_v01 = v01;
-                q_v11 = v11;
+                q00 = v00; q10 = v10; q01 = v01; q11 = v11;
             }
         }
     }
 
-    // Sample the 4 quad corners to align the split diagonal with local image edge contrast.
+    // 4 quad corner taps for edge-aligned diagonal split (+ 1 centroid tap = 5 taps total).
     let inv_res = vec2<f32>(1.0, 1.0) / ctx.res;
-    let c00 = fx_sample(q_v00 * cell_px * inv_res);
-    let c10 = fx_sample(q_v10 * cell_px * inv_res);
-    let c01 = fx_sample(q_v01 * cell_px * inv_res);
-    let c11 = fx_sample(q_v11 * cell_px * inv_res);
+    let c00 = fx_sample(q00 * cell_px * inv_res);
+    let c10 = fx_sample(q10 * cell_px * inv_res);
+    let c01 = fx_sample(q01 * cell_px * inv_res);
+    let c11 = fx_sample(q11 * cell_px * inv_res);
 
     let d_main = c00 - c11;
     let d_anti = c10 - c01;
     let tie = (fx_hash21(best_q + vec2<f32>(31.4, 71.9)) - 0.5) * 0.015;
-    let use_main_diag = (dot(d_main, d_main) + tie) <= dot(d_anti, d_anti);
+    let use_main = (dot(d_main, d_main) + tie) <= dot(d_anti, d_anti);
 
-    let g00 = best_q;
-    let g10 = best_q + vec2<f32>(1.0, 0.0);
-    let g01 = best_q + vec2<f32>(0.0, 1.0);
-    let g11 = best_q + vec2<f32>(1.0, 1.0);
+    let l00 = fx_luma(c00); let l10 = fx_luma(c10);
+    let l01 = fx_luma(c01); let l11 = fx_luma(c11);
+    let mean_luma = (l00 + l10 + l01 + l11) * 0.25;
 
-    let z00 = lp_vertex_z(g00, fx_luma(c00), relief, m, phase);
-    let z10 = lp_vertex_z(g10, fx_luma(c10), relief, m, phase);
-    let z01 = lp_vertex_z(g01, fx_luma(c01), relief, m, phase);
-    let z11 = lp_vertex_z(g11, fx_luma(c11), relief, m, phase);
+    let z00 = lp_z(best_q, l00, relief, m, phase);
+    let z10 = lp_z(best_q + vec2<f32>(1.0, 0.0), l10, relief, m, phase);
+    let z01 = lp_z(best_q + vec2<f32>(0.0, 1.0), l01, relief, m, phase);
+    let z11 = lp_z(best_q + vec2<f32>(1.0, 1.0), l11, relief, m, phase);
 
-    // Select the exact triangle containing `p` (clockwise winding in screen space).
-    var ta = q_v00;
-    var tb = q_v10;
-    var tc = q_v11;
-    var za = z00;
-    var zb = z10;
-    var zc = z11;
-    var tri_id = best_q * 2.0;
+    let da = select(q01 - q10, q11 - q00, use_main);
+    let dp = select(p - q10, p - q00, use_main);
+    let side_pos = (da.x * dp.y - da.y * dp.x) >= 0.0;
 
-    if (use_main_diag) {
-        let side = lp_cross2(q_v11 - q_v00, p - q_v00);
-        if (side >= 0.0) {
-            ta = q_v00; tb = q_v11; tc = q_v01;
-            za = z00;   zb = z11;   zc = z01;
-            tri_id = best_q * 2.0 + vec2<f32>(1.0, 0.0);
-        } else {
-            ta = q_v00; tb = q_v10; tc = q_v11;
-            za = z00;   zb = z10;   zc = z11;
-            tri_id = best_q * 2.0;
-        }
-    } else {
-        let side = lp_cross2(q_v01 - q_v10, p - q_v10);
-        if (side >= 0.0) {
-            ta = q_v10; tb = q_v11; tc = q_v01;
-            za = z10;   zb = z11;   zc = z01;
-            tri_id = best_q * 2.0 + vec2<f32>(0.0, 1.0);
-        } else {
-            ta = q_v00; tb = q_v10; tc = q_v01;
-            za = z00;   zb = z10;   zc = z01;
-            tri_id = best_q * 2.0 + vec2<f32>(1.0, 1.0);
-        }
-    }
+    let ta = select(select(q00, q10, side_pos), q00, use_main);
+    let tb = select(select(q10, q11, side_pos), select(q10, q11, side_pos), use_main);
+    let tc = select(q01, select(q11, q01, side_pos), use_main);
+    let za = select(select(z00, z10, side_pos), z00, use_main);
+    let zb = select(select(z10, z11, side_pos), select(z10, z11, side_pos), use_main);
+    let zc = select(z01, select(z11, z01, side_pos), use_main);
+    let tri_id = best_q * 2.0 + vec2<f32>(select(0.0, 1.0, use_main == side_pos), select(1.0, 0.0, use_main));
 
-    // Flat-shaded triangle color from centroid + soft inner-centroid average for clean silhouettes.
+    // 5th tap: razor-crisp flat triangle centroid sample + adaptive exposure & Oklab punch.
     let centroid = (ta + tb + tc) * 0.33333334;
-    let cent_uv = centroid * cell_px * inv_res;
-    let ia_uv = mix(centroid, ta, 0.45) * cell_px * inv_res;
-    let ib_uv = mix(centroid, tb, 0.45) * cell_px * inv_res;
-    let ic_uv = mix(centroid, tc, 0.45) * cell_px * inv_res;
-
+    let cent_uv = clamp(centroid * cell_px * inv_res, vec2<f32>(0.0), vec2<f32>(1.0));
     let c_cent = fx_sample_rgb(cent_uv, ctx.chroma);
-    let c_inner = (fx_sample(ia_uv) + fx_sample(ib_uv) + fx_sample(ic_uv)) * 0.33333334;
-    let raw_col = mix(c_cent, c_inner, 0.35);
-    let tri_luma = fx_luma(raw_col);
+    let exp_col = fx_adaptive_exposure(c_cent, mix(fx_luma(c_cent), mean_luma, 0.45));
 
-    // Subtle per-facet craft tonal shift so adjacent uniform triangles read as distinct planes.
+    let lab = fx_srgb_to_oklab(exp_col);
+    let sat = 1.16 + 0.24 * ctx.param_c;
+    let vivid = fx_oklab_to_srgb(vec3<f32>(lab.x, lab.y * sat, lab.z * sat));
+    let tri_luma = fx_luma(exp_col);
     let h_tri = fx_hash21(tri_id + vec2<f32>(11.3, 53.7)) - 0.5;
-    let mono_col = ctx.tint * (0.14 + 0.90 * tri_luma);
-    let base_col = mix(mono_col, raw_col, ctx.color_mix);
+    let base_col = fx_mix_oklab(ctx.tint * (0.14 + 0.90 * tri_luma), vivid, ctx.color_mix);
 
-    // Exact 3D geometric facet normal from the 3 lifted triangle vertices.
-    let p_a = vec3<f32>(ta, za);
-    let p_b = vec3<f32>(tb, zb);
-    let p_c = vec3<f32>(tc, zc);
-    var normal = lp_norm3_safe(cross(p_b - p_a, p_c - p_a));
-    if (normal.z < 0.0) {
-        normal = -normal;
-    }
+    // 3D geometric facet normal.
+    let cr = cross(vec3<f32>(tb - ta, zb - za), vec3<f32>(tc - ta, zc - za));
+    var normal = cr * inverseSqrt(max(dot(cr, cr), 1e-10));
+    if (normal.z < 0.0) { normal = -normal; }
 
-    // Studio key light + cool fill light; key sweeps smoothly across facets when ctx.motion > 0.
-    let key_ang = -2.25 + select(0.0, phase * 0.85 * m, m > 0.0);
+    let key_ang = -2.25 + select(0.0, phase * 0.95 * m, has_motion);
     let key_xy = vec2<f32>(cos(key_ang), sin(key_ang));
-    let key_dir = lp_norm3_safe(vec3<f32>(key_xy * 0.78, 0.62));
-    let fill_dir = lp_norm3_safe(vec3<f32>(-key_xy * 0.62, 0.78));
-    let view_dir = vec3<f32>(0.0, 0.0, 1.0);
-
+    let key_dir = normalize(vec3<f32>(key_xy * 0.80, 0.60));
+    let fill_dir = normalize(vec3<f32>(-key_xy * 0.62, 0.78));
     let ndl_key = clamp(dot(normal, key_dir), 0.0, 1.0);
     let ndl_fill = clamp(dot(normal, fill_dir), 0.0, 1.0);
-    let half_vec = lp_norm3_safe(key_dir + view_dir);
-    let spec_dot = clamp(dot(normal, half_vec), 0.0, 1.0);
+    let spec_dot = clamp(dot(normal, normalize(key_dir + vec3<f32>(0.0, 0.0, 1.0))), 0.0, 1.0);
 
-    // Sweeping studio highlight band across the mesh during motion.
-    var sweep_spec = 0.0;
-    if (m > 0.0001) {
-        let proj = dot(cent_uv - vec2<f32>(0.5, 0.5), key_xy);
-        let sweep_pos = sin(phase * 0.75) * 0.65;
-        let band = 1.0 - fx_sstep(0.0, 0.42, abs(proj - sweep_pos));
-        sweep_spec = band * fx_pow_safe(spec_dot, 8.0) * 0.34 * m;
-    }
+    let sweep_band = 1.0 - fx_sstep(0.0, 0.42, abs(dot(cent_uv - vec2<f32>(0.5), key_xy) - sin(phase * 0.85) * 0.65));
+    let sweep_spec = select(0.0, sweep_band * fx_pow_safe(spec_dot, 8.0) * 0.36 * m, has_motion);
 
-    let facet_spec = fx_pow_safe(spec_dot, 22.0) * (0.24 * relief) + sweep_spec;
-    let diffuse = 0.56 + 0.48 * ndl_key + 0.12 * ndl_fill + h_tri * 0.08;
+    let facet_spec = fx_pow_safe(spec_dot, 28.0) * (0.28 * relief) + sweep_spec;
+    let diffuse = 0.42 + 0.68 * ndl_key + 0.14 * ndl_fill + h_tri * 0.11;
+    let dark_mask = 1.0 - fx_sstep(0.02, 0.22, tri_luma);
+    let dark_rim = vec3<f32>(0.78, 0.85, 0.98) * (0.022 * fx_pow_safe(ndl_key, 2.2) + facet_spec * 0.20) * dark_mask;
+    let spec_col = mix(vec3<f32>(0.96, 0.98, 1.0), base_col + vec3<f32>(0.24), 0.22);
+    var col = base_col * diffuse + spec_col * (facet_spec * (0.45 + 0.55 * tri_luma)) + dark_rim;
 
-    // Dark obsidian / origami facet sheen so dark areas remain sculpted rather than flat black.
-    let dark_mask = 1.0 - fx_sstep(0.02, 0.26, tri_luma);
-    let obsidian_sheen = vec3<f32>(0.68, 0.78, 1.0)
-        * (0.006 + 0.038 * fx_pow_safe(ndl_key, 1.6) + 0.014 * ndl_fill + facet_spec * 0.26)
-        * dark_mask;
-
-    let spec_col = mix(vec3<f32>(0.92, 0.96, 1.0), base_col + vec3<f32>(0.25), 0.25);
-    var col = base_col * diffuse + spec_col * (facet_spec * (0.42 + 0.58 * tri_luma)) + obsidian_sheen;
-
-    // Ultra-thin anti-aliased specular ridge highlights & micro-crease along triangle edges.
+    // Subtle crisp wireframe creases & lit origami ridges along triangle edges.
     let d_ab = fx_seg_dist(p, ta, tb);
     let d_bc = fx_seg_dist(p, tb, tc);
     let d_ca = fx_seg_dist(p, tc, ta);
+    let use_bc = d_bc < d_ab;
+    let d_min0 = select(d_ab, d_bc, use_bc);
+    let v_min0 = select(tb - ta, tc - tb, use_bc);
+    let use_ca = d_ca < d_min0;
+    let edge_px = select(d_min0, d_ca, use_ca) * cell_px;
+    let edge_dir = fx_norm_safe(select(v_min0, ta - tc, use_ca), vec2<f32>(1.0, 0.0));
 
-    var edge_d = d_ab;
-    var edge_vec = tb - ta;
-    if (d_bc < edge_d) {
-        edge_d = d_bc;
-        edge_vec = tc - tb;
-    }
-    if (d_ca < edge_d) {
-        edge_d = d_ca;
-        edge_vec = ta - tc;
-    }
+    let ridge_line = 1.0 - fx_sstep(0.18 * ctx.px_scale, 1.05 * ctx.px_scale, edge_px);
+    let crease_line = 1.0 - fx_sstep(0.0, 0.80 * ctx.px_scale, edge_px);
+    let ridge_lit = (0.24 + 0.76 * abs(edge_dir.x * key_xy.y - edge_dir.y * key_xy.x)) * (0.35 + 0.65 * ndl_key);
 
-    let edge_px = edge_d * cell_px;
-    let ridge_line = 1.0 - fx_sstep(0.20 * ctx.px_scale, 1.15 * ctx.px_scale, edge_px);
-    let crease_line = 1.0 - fx_sstep(0.0, 0.90 * ctx.px_scale, edge_px);
+    let crease_atten = mix(0.14 * (1.0 - ridge_lit * 0.7), 0.16, fx_sstep(0.62, 0.86, tri_luma));
+    col = col * (1.0 - crease_line * crease_atten);
+    let ridge_col = mix(vec3<f32>(0.84, 0.90, 1.0), base_col + vec3<f32>(0.40), 0.42);
+    col = col + ridge_col * (ridge_line * ridge_lit * ridge_amt * (0.11 + 0.10 * dark_mask + 0.22 * facet_spec));
 
-    let edge_dir = fx_norm_safe(edge_vec, vec2<f32>(1.0, 0.0));
-    let edge_perp = vec2<f32>(-edge_dir.y, edge_dir.x);
-    let edge_catch = abs(dot(edge_perp, key_xy));
-    let ridge_lit = (0.22 + 0.78 * edge_catch) * (0.35 + 0.65 * ndl_key);
-
-    // Subtle dark crease on unlit edges, crisp specular glint on lit origami ridges.
-    col = col * (1.0 - crease_line * 0.18 * (1.0 - ridge_lit));
-    let ridge_col = mix(vec3<f32>(0.78, 0.86, 1.0), base_col + vec3<f32>(0.42), 0.45);
-    let ridge_gain = ridge_line * ridge_lit * ridge_amt * (0.12 + 0.14 * dark_mask + 0.24 * facet_spec);
-    col = col + ridge_col * ridge_gain;
-
-    return fx_soft_shoulder(col);
+    return fx_soft_shoulder(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
