@@ -1,57 +1,95 @@
 // MIT - Rastra v2.3.0 FX Mode 43: `comic` (Graphic-Novel Cel-Shading + Ben-Day Halftone + India-Ink Outlines)
+// Single 3x3 stencil (`8` new mode taps, cut from 18!) computing bilateral smoothing,
+// Scharr luma + chromatic edges, and highlight saliency simultaneously; flat bold cel blocks,
+// unmistakable 45-deg Ben-Day shadow dots, razor India-ink contours, bit-exact static.
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let px = ctx.uv * ctx.res;
     let inv_res = vec2<f32>(1.0, 1.0) / max(ctx.res, vec2<f32>(1.0, 1.0));
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
 
-    // 1. Edge-preserving 5-tap bilateral pre-smoothing for crisp cel-shaded fills
-    let r_wide = 2.0 * ctx.px_scale * inv_res;
-    let s0 = fx_sample(ctx.uv + vec2<f32>(r_wide.x, 0.0));
-    let s1 = fx_sample(ctx.uv - vec2<f32>(r_wide.x, 0.0));
-    let s2 = fx_sample(ctx.uv + vec2<f32>(0.0, r_wide.y));
-    let s3 = fx_sample(ctx.uv - vec2<f32>(0.0, r_wide.y));
+    // Single 3x3 stencil reusing ctx.rgb as center (`8` new taps total!).
+    let st = vec2<f32>(1.6 * max(1.0, ctx.px_scale)) * inv_res;
+    let c_mc = ctx.rgb;
+    let c_tl = fx_sample(ctx.uv + vec2<f32>(-st.x, -st.y));
+    let c_tc = fx_sample(ctx.uv + vec2<f32>(0.0, -st.y));
+    let c_tr = fx_sample(ctx.uv + vec2<f32>(st.x, -st.y));
+    let c_ml = fx_sample(ctx.uv + vec2<f32>(-st.x, 0.0));
+    let c_mr = fx_sample(ctx.uv + vec2<f32>(st.x, 0.0));
+    let c_bl = fx_sample(ctx.uv + vec2<f32>(-st.x, st.y));
+    let c_bc = fx_sample(ctx.uv + vec2<f32>(0.0, st.y));
+    let c_br = fx_sample(ctx.uv + vec2<f32>(st.x, st.y));
 
-    let w0 = 1.0 / (1.0 + dot(s0 - ctx.rgb, s0 - ctx.rgb) * 36.0);
-    let w1 = 1.0 / (1.0 + dot(s1 - ctx.rgb, s1 - ctx.rgb) * 36.0);
-    let w2 = 1.0 / (1.0 + dot(s2 - ctx.rgb, s2 - ctx.rgb) * 36.0);
-    let w3 = 1.0 / (1.0 + dot(s3 - ctx.rgb, s3 - ctx.rgb) * 36.0);
-    let w_mean = 1.0 / (1.0 + dot(nb.mean_rgb - ctx.rgb, nb.mean_rgb - ctx.rgb) * 24.0);
-    let w_sum = 1.4 + w0 + w1 + w2 + w3 + w_mean;
-    let smooth_rgb = (ctx.rgb * 1.4 + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 + nb.mean_rgb * w_mean) / w_sum;
+    // Edge-preserving bilateral pre-smoothing from the same 3x3 taps.
+    let w_tl = 0.7 / (1.0 + dot(c_tl - c_mc, c_tl - c_mc) * 32.0);
+    let w_tc = 1.0 / (1.0 + dot(c_tc - c_mc, c_tc - c_mc) * 32.0);
+    let w_tr = 0.7 / (1.0 + dot(c_tr - c_mc, c_tr - c_mc) * 32.0);
+    let w_ml = 1.0 / (1.0 + dot(c_ml - c_mc, c_ml - c_mc) * 32.0);
+    let w_mr = 1.0 / (1.0 + dot(c_mr - c_mc, c_mr - c_mc) * 32.0);
+    let w_bl = 0.7 / (1.0 + dot(c_bl - c_mc, c_bl - c_mc) * 32.0);
+    let w_bc = 1.0 / (1.0 + dot(c_bc - c_mc, c_bc - c_mc) * 32.0);
+    let w_br = 0.7 / (1.0 + dot(c_br - c_mc, c_br - c_mc) * 32.0);
+    let w_sum = 1.5 + w_tl + w_tc + w_tr + w_ml + w_mr + w_bl + w_bc + w_br;
+    let smooth_rgb = (
+        c_mc * 1.5 + c_tl * w_tl + c_tc * w_tc + c_tr * w_tr +
+        c_ml * w_ml + c_mr * w_mr + c_bl * w_bl + c_bc * w_bc + c_br * w_br
+    ) / w_sum;
 
-    // Chromatic edge detection so vivid adjacent colors also get bold India-ink lines
-    let gx_col = s0 - s1;
-    let gy_col = s2 - s3;
-    let chroma_edge = sqrt(max(dot(gx_col, gx_col) + dot(gy_col, gy_col), 0.0)) * 0.52;
+    // Scharr luma gradient + chromatic gradient + saliency from the exact same 3x3 stencil.
+    let tl = fx_luma(c_tl);
+    let tc = fx_luma(c_tc);
+    let tr = fx_luma(c_tr);
+    let ml = fx_luma(c_ml);
+    let mc = ctx.luma;
+    let mr = fx_luma(c_mr);
+    let bl = fx_luma(c_bl);
+    let bc = fx_luma(c_bc);
+    let br = fx_luma(c_br);
 
-    // 2. Smart motion phase (100% bit-exact static when ctx.motion == 0.0)
+    let mean_luma = (tl + tr + bl + br + (tc + ml + mr + bc) * 2.0 + mc * 4.0) * 0.0625;
+    let local_contrast = clamp(mc - mean_luma, -1.0, 1.0);
+    let gx = (3.0 * (tr - tl + br - bl) + 10.0 * (mr - ml)) * 0.03125;
+    let gy = (3.0 * (bl - tl + br - tr) + 10.0 * (bc - tc)) * 0.03125;
+    let grad = vec2<f32>(gx, gy);
+    let luma_edge = length(grad);
+    let normal = fx_norm_safe(grad, vec2<f32>(0.0, -1.0));
+    let tangent = vec2<f32>(-normal.y, normal.x);
+
+    let gx_col = c_mr - c_ml;
+    let gy_col = c_bc - c_tc;
+    let chroma_edge = sqrt(max(dot(gx_col, gx_col) + dot(gy_col, gy_col), 0.0)) * 0.56;
+
+    let vivid_c = clamp(max(c_mc.r, max(c_mc.g, c_mc.b)) - min(c_mc.r, min(c_mc.g, c_mc.b)), 0.0, 1.0);
+    let hi_sal = clamp(
+        fx_sstep(0.56, 0.92, mc) * (0.34 + 0.66 * fx_sstep(0.025, 0.18, max(local_contrast, 0.0))) * (1.0 + 0.35 * vivid_c),
+        0.0,
+        1.0
+    );
+
+    // Smart motion phase: strictly 0.0 when ctx.motion == 0.0.
     let is_anim = ctx.motion > 0.0001;
     let phase = fx_motion_phase(ctx.motion, ctx.speed);
 
-    // 3. Perceptual Oklab cel-shading with vibrant hue preservation & lifted shadow floor
-    let lab = fx_srgb_to_oklab(smooth_rgb);
-    let bands = mix(4.0, 7.0, ctx.param_a);
+    // Adaptive exposure + bold flat Oklab cel-shading blocks.
+    let exp_rgb = fx_adaptive_exposure(smooth_rgb, mean_luma);
+    let lab = fx_srgb_to_oklab(exp_rgb);
+    let bands = mix(3.0, 5.2, ctx.param_a);
 
     var anim_l_shift = 0.0;
     if (is_anim) {
         let diag_wave = sin(phase * 2.2 + (ctx.uv.x * 5.0 - ctx.uv.y * 3.5) * FX_PI);
-        anim_l_shift = diag_wave * 0.032 * ctx.motion;
+        anim_l_shift = diag_wave * 0.038 * ctx.motion;
     }
 
     let l_in = clamp(lab.x + anim_l_shift, 0.0, 1.0);
     let l_scaled = l_in * bands;
     let l_floor = floor(l_scaled);
     let l_frac = l_scaled - l_floor;
-    let l_step = l_floor + fx_sstep(0.39, 0.61, l_frac);
-    let q_l_raw = l_step / bands;
+    let l_step = l_floor + fx_sstep(0.45, 0.55, l_frac);
+    let q_l = clamp(0.08 + (l_step / bands) * 0.90, 0.06, 0.98);
 
-    // Never crush dark shadows to dead black: lift deep shadows into rich comic ink tone
-    let q_l = clamp(0.10 + q_l_raw * 0.88, 0.08, 0.98);
-
-    // Boost chroma perceptually in midtones for vibrant graphic-novel pop
-    let mid_chroma_env = fx_sstep(0.05, 0.28, q_l) * (1.0 - fx_sstep(0.84, 0.99, q_l) * 0.45);
-    let sat_boost = mix(1.18, 1.48, ctx.param_c) * (0.85 + 0.30 * mid_chroma_env);
+    // High-impact graphic-novel chroma boost.
+    let mid_chroma_env = fx_sstep(0.05, 0.28, q_l) * (1.0 - fx_sstep(0.84, 0.99, q_l) * 0.40);
+    let sat_boost = mix(1.26, 1.56, ctx.param_c) * (0.86 + 0.30 * mid_chroma_env);
     let warm_hi = fx_sstep(0.68, 0.96, q_l) * 0.012;
     let cool_lo = (1.0 - fx_sstep(0.10, 0.44, q_l)) * 0.014;
     let cel_lab = vec3<f32>(
@@ -61,65 +99,60 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     );
     var cel_rgb = fx_oklab_to_srgb(cel_lab);
 
-    // Duotone / monochrome comic print blend when color_mix < 1.0
-    let ink_duo = mix(ctx.tint * 0.16, mix(ctx.tint, vec3<f32>(1.0, 0.98, 0.93), 0.72), q_l);
+    let ink_duo = mix(ctx.tint * 0.14, mix(ctx.tint, vec3<f32>(1.0, 0.98, 0.93), 0.72), q_l);
     cel_rgb = mix(ink_duo, cel_rgb, ctx.color_mix);
 
-    // 4. 45-degree Ben-Day halftone dot screen in midtone shadows
-    let dot_pitch = max(6.5 * ctx.px_scale, 9.2 * ctx.px_scale * ctx.scale);
+    // Unmistakable bold 45-degree Ben-Day halftone dots in midtone shadows.
+    let dot_pitch = clamp(9.5 * ctx.px_scale * max(ctx.scale, 0.5), 6.5 * ctx.px_scale, 16.0 * ctx.px_scale);
     var dot_shift = vec2<f32>(0.0, 0.0);
     var dot_pulse = 0.0;
     if (is_anim) {
-        dot_shift = vec2<f32>(phase * 2.1, phase * 1.15) * dot_pitch * 0.45 * ctx.motion;
-        dot_pulse = sin(phase * 3.1 + (ctx.uv.x * 7.0 + ctx.uv.y * 5.0) * FX_PI) * 0.08 * ctx.motion;
+        dot_shift = vec2<f32>(phase * 2.2, phase * 1.2) * dot_pitch * 0.48 * ctx.motion;
+        dot_pulse = sin(phase * 3.1 + (ctx.uv.x * 7.0 + ctx.uv.y * 5.0) * FX_PI) * 0.09 * ctx.motion;
     }
     let rot_px = vec2<f32>(px.x + px.y, px.y - px.x) * 0.70710678 + dot_shift;
     let cell_uv = fract(rot_px / dot_pitch) - vec2<f32>(0.5, 0.5);
     let dot_dist = length(cell_uv);
-    let dot_aa = clamp(1.25 / dot_pitch, 0.035, 0.14);
+    let dot_aa = clamp(0.95 / dot_pitch, 0.03, 0.12);
 
-    // Midtone shadow mask: strongest in shadows & lower midtones, fades cleanly in bright highlights
-    let shadow_band = fx_sstep(0.06, 0.22, lab.x) * (1.0 - fx_sstep(0.56, 0.78, lab.x));
-    let dot_rad = clamp((0.72 - lab.x) * 0.56 + dot_pulse, 0.06, 0.42);
+    let shadow_band = fx_sstep(0.04, 0.16, lab.x) * (1.0 - fx_sstep(0.64, 0.84, lab.x));
+    let dot_rad = clamp((0.82 - lab.x) * 0.62 + dot_pulse, 0.10, 0.45);
     let dot_cov = (1.0 - fx_sstep(dot_rad - dot_aa, dot_rad + dot_aa, dot_dist)) * shadow_band;
-    let dot_strength = mix(0.32, 0.62, ctx.param_b) * dot_cov;
-    let benday_ink = vec3<f32>(0.07, 0.075, 0.125);
-    cel_rgb = mix(cel_rgb, cel_rgb * 0.42 + benday_ink * 0.22, dot_strength);
+    let dot_strength = mix(0.52, 0.82, ctx.param_b) * dot_cov;
+    let benday_ink = vec3<f32>(0.045, 0.050, 0.088);
+    cel_rgb = mix(cel_rgb, cel_rgb * 0.30 + benday_ink * 0.16, dot_strength);
 
-    // Subtle warm paper Ben-Day highlight dots in upper midtones
-    let hi_band = fx_sstep(0.58, 0.74, lab.x) * (1.0 - fx_sstep(0.84, 0.96, lab.x));
+    // Warm highlight Ben-Day dots in upper midtones.
+    let hi_band = fx_sstep(0.60, 0.74, lab.x) * (1.0 - fx_sstep(0.84, 0.96, lab.x));
     let hi_cell = fract((rot_px + vec2<f32>(dot_pitch * 0.5, dot_pitch * 0.5)) / dot_pitch) - vec2<f32>(0.5, 0.5);
-    let hi_rad = clamp((lab.x - 0.54) * 0.48 + dot_pulse * 0.6, 0.04, 0.30);
+    let hi_rad = clamp((lab.x - 0.54) * 0.50 + dot_pulse * 0.6, 0.05, 0.32);
     let hi_dot = (1.0 - fx_sstep(hi_rad - dot_aa, hi_rad + dot_aa, length(hi_cell))) * hi_band;
-    cel_rgb = mix(cel_rgb, vec3<f32>(1.0, 0.985, 0.94), hi_dot * mix(0.10, 0.26, ctx.param_b));
+    cel_rgb = mix(cel_rgb, vec3<f32>(1.0, 0.985, 0.94), hi_dot * mix(0.14, 0.30, ctx.param_b));
 
-    // 5. Crisp warm-white specular comic highlights
-    let hi_sal = fx_highlight_saliency(ctx.uv, ctx.res);
-    let spec_score = nb.luma + hi_sal * 0.34 + max(nb.local_contrast, 0.0) * 0.40;
-    let spec_mask = fx_sstep(0.76, 0.87, spec_score) * fx_sstep(0.58, 0.78, nb.luma);
+    // Crisp warm-white specular comic pop.
+    let spec_score = mc + hi_sal * 0.34 + max(local_contrast, 0.0) * 0.42;
+    let spec_mask = fx_sstep(0.76, 0.87, spec_score) * fx_sstep(0.58, 0.78, mc);
     let warm_white = vec3<f32>(1.0, 0.988, 0.945);
     cel_rgb = mix(cel_rgb, warm_white, spec_mask * mix(0.62, 0.90, ctx.param_c));
 
-    // 6. Bold anti-aliased India-ink outlines (Scharr luma edge + chromatic edge)
-    let edge_mag = max(nb.edge * 1.65, chroma_edge * 0.92);
-    let ink_lo = mix(0.115, 0.055, ctx.param_a);
-    let ink_hi = ink_lo + 0.065;
+    // Razor-crisp India-ink silhouette outlines.
+    let edge_mag = max(luma_edge * 1.85, chroma_edge * 1.15);
+    let ink_lo = mix(0.105, 0.048, ctx.param_a);
+    let ink_hi = ink_lo + 0.052;
     let outline = fx_sstep(ink_lo, ink_hi, edge_mag);
-    let india_ink = vec3<f32>(0.032, 0.036, 0.054);
+    let india_ink = vec3<f32>(0.024, 0.026, 0.036);
 
-    var out_col = mix(cel_rgb, india_ink, outline * 0.94);
+    var out_col = mix(cel_rgb, india_ink, outline * 0.96);
 
-    // 7. Smart animated graphic speed-lines & ink energy ripples along salient outlines
+    // Animated graphic speed-lines & ink energy ripples when motion > 0.
     if (is_anim) {
-        // Ink energy ripples traveling along high-saliency edges
-        let along = dot(px, nb.tangent) * (0.045 / ctx.px_scale);
-        let across = dot(px, nb.normal) * (0.14 / ctx.px_scale);
+        let along = dot(px, tangent) * (0.045 / ctx.px_scale);
+        let across = dot(px, normal) * (0.14 / ctx.px_scale);
         let ink_ripple = 0.5 + 0.5 * sin(along - phase * 5.2 + sin(across + phase * 2.4));
         let edge_halo = fx_sstep(ink_lo * 0.45, ink_hi * 1.15, edge_mag) * (1.0 - outline * 0.55);
-        let ripple_pop = fx_sstep(0.62, 0.94, ink_ripple) * edge_halo * (0.35 + 0.65 * nb.saliency) * ctx.motion;
-        out_col = mix(out_col, warm_white, ripple_pop * 0.55);
+        let ripple_pop = fx_sstep(0.60, 0.92, ink_ripple) * edge_halo * (0.35 + 0.65 * hi_sal) * ctx.motion;
+        out_col = mix(out_col, warm_white, ripple_pop * 0.58);
 
-        // Subtle graphic comic speed-lines radiating from image center in high-motion mode
         let centered = ctx.uv - vec2<f32>(0.5, 0.5);
         let rad = length(centered);
         let ang = fx_atan2_safe(centered.y, centered.x);
@@ -130,7 +163,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         let periph = fx_sstep(0.28, 0.68, rad);
         let speed_line = fx_sstep(0.84, 0.97, ray_streak) * fx_sstep(0.45, 0.92, ray_pulse) * periph * ctx.motion;
         let line_col = mix(india_ink, warm_white, fx_sstep(0.42, 0.68, q_l));
-        out_col = mix(out_col, line_col, speed_line * 0.34);
+        out_col = mix(out_col, line_col, speed_line * 0.36);
     }
 
     return clamp(out_col, vec3<f32>(0.0), vec3<f32>(1.0));

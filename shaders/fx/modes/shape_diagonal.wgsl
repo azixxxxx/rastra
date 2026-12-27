@@ -1,72 +1,104 @@
-// MIT - Rastra v2.3.0 FX Mode 36: `shape_diagonal` (DIAGONAL)
-// Smart gradient-aligned diagonal slash grid with subpixel AA, vivid photo color
-// preservation against a deep contrast ground, and tangent-field kinetic motion.
+// MIT - Rastra v2.3.0 FX Mode 36: `shape_diagonal` (Editorial Hairline Diagonal Overlay)
+// Preserves continuous photography via fx_adaptive_exposure + fx_overlay_composite,
+// etching crisp coherent +45 deg diagonal hairlines with dual-polarity dark/luminous strokes.
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let cell = max(4.0 * ctx.px_scale, ctx.res.x * ctx.scale / max(ctx.density, 12.0));
+    let cell = max(5.0 * ctx.px_scale, ctx.res.x * ctx.scale / max(ctx.density, 12.0));
     let g = ctx.uv * ctx.res / cell;
     let cid = floor(g);
-    let p = (g - cid) - vec2<f32>(0.5, 0.5);
-    let center_uv = (cid + vec2<f32>(0.5, 0.5)) * cell / ctx.res;
+    let p_px = ((g - cid) - vec2<f32>(0.5, 0.5)) * cell;
+    let step_uv = vec2<f32>(cell, cell) / ctx.res;
+    let center_uv = clamp((cid + vec2<f32>(0.5, 0.5)) * step_uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let nb = fx_neighborhood(center_uv, ctx.res);
+    // 5-tap cell stencil (1 chroma center + 4 diagonal taps at +-0.35*cell).
+    let q = step_uv * 0.35;
     let src = fx_sample_rgb(center_uv, ctx.chroma);
-    let lum = clamp(fx_luma(src), 0.0, 1.0);
-    let tone = clamp(lum + nb.local_contrast * 0.24 + nb.saliency * 0.10, 0.0, 1.0);
-    let root_l = sqrt(tone);
+    let l0 = fx_luma(src);
+    let l_tl = fx_luma(fx_sample(clamp(center_uv + vec2<f32>(-q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_tr = fx_luma(fx_sample(clamp(center_uv + vec2<f32>(q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_bl = fx_luma(fx_sample(clamp(center_uv + vec2<f32>(-q.x, q.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_br = fx_luma(fx_sample(clamp(center_uv + vec2<f32>(q.x, q.y), vec2<f32>(0.0), vec2<f32>(1.0))));
 
-    // Adapt slash orientation (╱ vs ╲) cleanly to local Sobel/Scharr gradient direction (nb.gx * nb.gy).
-    // Along curved/angled contours, strokes align with the local edge tangent; flat regions stay uniform ╱.
-    let grad_cross = nb.gx * nb.gy;
-    let has_dir = nb.edge > 0.008 && abs(grad_cross) > 0.00003;
-    let orient = select(1.0, select(-1.0, 1.0, grad_cross >= 0.0), has_dir);
-    let dir = vec2<f32>(0.70710678, -0.70710678 * orient);
-    let nrm = vec2<f32>(dir.y, -dir.x);
+    let mean_luma = clamp(l0 * 0.36 + (l_tl + l_tr + l_bl + l_br) * 0.16, 0.0, 1.0);
+    let gx = (l_tr + l_br) - (l_tl + l_bl);
+    let gy = (l_bl + l_br) - (l_tl + l_tr);
+    let edge = clamp(length(vec2<f32>(gx, gy)) * 0.70710678, 0.0, 1.0);
 
-    var u_along = dot(p, dir);
-    let u_across = dot(p, nrm);
+    let cell_exp = fx_adaptive_exposure(src, mean_luma);
+    let src_exp = fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45));
 
-    let aa = clamp(1.15 / max(cell, 4.0), 0.012, 0.085);
-    var half_len = clamp(0.11 + 0.35 * root_l * (0.78 + 0.44 * ctx.param_c), 0.06, 0.46);
-    var half_w = clamp(0.038 + 0.185 * root_l * (0.70 + 0.60 * ctx.param_a), 0.028, 0.26);
+    let l_exp = fx_luma(cell_exp);
+    let p_exp = max(cell_exp.r, max(cell_exp.g, cell_exp.b));
+    let e_gate = fx_sstep(0.025, 0.16, edge);
+    let base_drive = clamp(max(l_exp, 0.62 * p_exp) + 0.14 * e_gate, 0.0, 1.0);
+
+    // Coherent +45 deg hairline default; flip to -45 deg only on crisp high-coherence edges.
+    let grad_cross = gx * gy;
+    let strong_flip = edge > 0.14 && abs(grad_cross) > 0.006 && grad_cross < 0.0;
+    let orient = select(1.0, -1.0, strong_flip);
+    var dir = vec2<f32>(0.70710678, -0.70710678 * orient);
+
+    var drive = base_drive;
+    var slide_px = 0.0;
+    var width_mul = 1.0;
+    var len_mul = 1.0;
     var lum_breath = 1.0;
+    var crest_glow = 0.0;
 
-    // Smart image-aware motion: strictly bypassed when ctx.motion == 0.0 (bit-exact static).
     if (ctx.motion > 0.0001) {
         let phase = fx_motion_phase(ctx.motion, ctx.speed);
-        let flow_dir = fx_norm_safe(mix(dir, nb.tangent, 0.45 + 0.55 * nb.coherence), dir);
-        let flow_proj = dot(cid, flow_dir);
-        let cross_proj = dot(cid, nrm);
+        let flow_proj = dot(cid, dir);
+        let cross_proj = dot(cid, vec2<f32>(dir.y, -dir.x));
         let seed = fx_hash21(cid + vec2<f32>(19.3, 41.7)) * FX_TAU;
 
-        let wave = sin(phase * 2.6 - flow_proj * 0.44 + seed * 0.30);
-        let ripple = cos(phase * 1.8 + cross_proj * 0.30 - flow_proj * 0.16);
+        let wave = sin(phase * 2.8 - flow_proj * 0.36 + seed * 0.25);
+        let ripple = cos(phase * 2.0 + cross_proj * 0.26 - flow_proj * 0.14);
+        let act = 0.38 + 0.62 * base_drive;
 
-        // Smooth bounded slide along stroke axis in phase with the tangent field (no corner-chopping).
-        let slide = (0.14 * wave + 0.05 * ripple) * ctx.motion;
-        u_along = u_along - slide;
+        // Smooth angular shimmer + stroke glide + luminance crest wave.
+        let rot = (0.58 * wave + 0.24 * ripple) * ctx.motion * act;
+        let ca = cos(rot);
+        let sa = sin(rot);
+        dir = vec2<f32>(dir.x * ca - dir.y * sa, dir.x * sa + dir.y * ca);
 
-        // Subtle thickness, length, and luminance breathing coupled to local tangent wave.
-        let breath = (0.62 * wave + 0.38 * ripple) * ctx.motion;
-        half_w = clamp(half_w * (1.0 + 0.30 * breath), 0.022, 0.28);
-        half_len = clamp(half_len * (1.0 + 0.20 * wave * ctx.motion), 0.05, 0.46);
-        lum_breath = 1.0 + 0.15 * wave * ctx.motion;
+        slide_px = (0.26 * wave + 0.10 * ripple) * cell * ctx.motion;
+        drive = clamp(base_drive + (0.28 * wave + 0.14 * ripple) * ctx.motion * act, 0.0, 1.0);
+        width_mul = clamp(1.0 + (0.65 * wave + 0.35 * ripple) * ctx.motion, 0.42, 2.0);
+        len_mul = clamp(1.0 + 0.34 * wave * ctx.motion, 0.62, 1.38);
+        lum_breath = 1.0 + (0.52 * wave + 0.24 * ripple) * ctx.motion;
+        crest_glow = fx_sstep(0.18, 0.96, 0.5 + 0.5 * wave) * ctx.motion * (0.45 + 0.55 * act);
     }
 
-    // Crisp rounded-cap diagonal slash SDF in local stroke basis.
-    let dx = max(abs(u_along) - half_len, 0.0);
-    let d = length(vec2<f32>(dx, u_across)) - half_w;
-    let cov = 1.0 - fx_sstep(-aa, aa, d);
+    let nrm = vec2<f32>(dir.y, -dir.x);
+    let u_along_px = dot(p_px, dir) - slide_px;
+    let u_across_px = dot(p_px, nrm);
 
-    // Subtle crisp core highlight along stroke spine for graphic clarity.
-    let spine = (1.0 - fx_sstep(0.0, max(half_w * 0.65, aa * 1.25), abs(u_across))) * cov;
+    let vis = fx_sstep(0.035, 0.22, drive + 0.06 * e_gate);
+    let half_len_px = clamp((0.23 + 0.24 * sqrt(drive)) * (0.78 + 0.44 * ctx.param_c) * cell * len_mul, 2.2, 0.47 * cell);
+    let half_w_px = clamp((0.62 + 0.62 * drive * (0.60 + 0.80 * ctx.param_a)) * ctx.px_scale * width_mul, 0.50, 2.5 * ctx.px_scale);
 
-    // Deep contrast ground with subtle ambient echo + vivid photo color preservation.
-    let bg = mix(vec3<f32>(0.020, 0.024, 0.036), src * 0.12, ctx.color_mix * 0.55);
-    let sat_src = vec3<f32>(lum) + (src - vec3<f32>(lum)) * (1.18 + 0.22 * ctx.param_b);
-    let vivid_src = max(sat_src, vec3<f32>(0.0)) * (1.06 + 0.20 * ctx.param_b);
-    let mono_fg = ctx.tint * (0.40 + 0.80 * root_l);
-    let fg = mix(mono_fg, vivid_src, ctx.color_mix) * lum_breath * (1.0 + 0.08 * spine);
+    // Crisp rounded-cap diagonal hairline SDF in output pixels.
+    let dx = max(abs(u_along_px) - half_len_px, 0.0);
+    let d_px = length(vec2<f32>(dx, u_across_px)) - half_w_px;
+    let cov = (1.0 - fx_sstep(-0.6, 0.6, d_px)) * vis;
 
-    return fx_soft_shoulder(mix(bg, fg, cov));
+    // Dual-polarity editorial hatching: luminous on dark/mid, delicate dark strokes on bright clouds.
+    let sat_src = max(vec3<f32>(l_exp) + (cell_exp - vec3<f32>(l_exp)) * (1.18 + 0.22 * ctx.param_b), vec3<f32>(0.0));
+    let pos_photo = clamp(sat_src * (1.14 + 0.22 * ctx.param_b) * lum_breath, vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_mono = clamp(ctx.tint * (0.44 + 0.78 * sqrt(drive)) * lum_breath, vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_ink = mix(pos_mono, pos_photo, ctx.color_mix);
+
+    let hi_bg = fx_sstep(0.55, 0.82, fx_luma(src_exp)) * (1.0 - e_gate * 0.35);
+    let ink = mix(pos_ink, src_exp * 0.16, hi_bg * 0.90);
+
+    let d_out = max(d_px, 0.0);
+    let bound_fade = 1.0 - fx_sstep(0.34 * cell, 0.48 * cell, length(p_px));
+    let halo = pos_ink
+        * ((0.26 * fx_sstep(0.48, 0.88, drive) + 0.52 * crest_glow) / (1.0 + 1.1 * d_out * d_out))
+        * (0.65 + 0.65 * ctx.param_b)
+        * bound_fade
+        * (1.0 - hi_bg * 0.85);
+
+    let composed = fx_overlay_composite(src_exp, cov, ink, halo, 0.91);
+    return fx_soft_shoulder(composed);
 }

@@ -1,158 +1,147 @@
-// MIT - Rastra v2.3.0 FX Mode 61: `schematic` (CAD Engineering Blueprint Schematic)
-// Precision cyanotype blueprint with adaptive shadow lift, crisp multi-tier technical
-// contours, tonal diagonal cross-hatching, two-tier millimeter drafting grid with corner
-// ticks, and smart CAD scanner sweep + luminous contour trace pulse when `ctx.motion > 0`.
+// MIT - Rastra v2.3.0 FX Mode 61: `schematic` (Luminous Constellation Node-and-Chord Overlay)
+// Glowing vertex pips and razor-thin hairline chords floating directly over the sharp original
+// photograph via fx_adaptive_exposure + fx_overlay_composite (zero opaque blue cyanotype wash).
+
+fn schematic_site(cell_id: vec2<f32>, cell_px: f32, motion: f32, phase: f32) -> vec2<f32> {
+    let h = fx_hash22(cell_id + vec2<f32>(17.3, 41.9));
+    var off = (h - vec2<f32>(0.5, 0.5)) * 0.66;
+    if (motion > 0.0001) {
+        let ang = h.x * FX_TAU + phase * (1.5 + 1.1 * h.y);
+        off = off + vec2<f32>(cos(ang), sin(ang)) * (0.16 * motion);
+    }
+    return (cell_id + vec2<f32>(0.5, 0.5) + off) * cell_px;
+}
+
+fn schematic_chord(
+    px: vec2<f32>,
+    a: vec2<f32>,
+    b: vec2<f32>,
+    sa: f32,
+    sb: f32,
+    max_dist: f32,
+    half_w: f32,
+    phase: f32,
+    motion: f32
+) -> vec2<f32> {
+    let pair_act = min(sa, sb);
+    if (pair_act < 0.08) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let ab = b - a;
+    let len = length(ab);
+    if (len < 1.0 || len > max_dist) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let d = fx_seg_dist(px, a, b);
+    let fade = (1.0 - fx_sstep(max_dist * 0.72, max_dist, len)) * pair_act;
+    let line = (1.0 - fx_sstep(half_w - 0.55, half_w + 0.55, d)) * fade;
+    var pulse = 0.0;
+    if (motion > 0.0001) {
+        let u = clamp(dot(px - a, ab) / max(len * len, 1.0), 0.0, 1.0);
+        let w = 0.5 + 0.5 * sin(u * FX_TAU * 1.5 - phase * 4.2 + (a.x + b.y) * 0.03);
+        let w2 = w * w;
+        pulse = w2 * w2 * motion * fade;
+    }
+    let glow = (1.0 / (1.0 + 1.6 * d * d)) * fade * (0.30 + 0.85 * pulse);
+    return vec2<f32>(line * (1.0 + 0.60 * pulse), glow);
+}
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
-    let px = ctx.uv * ctx.res / max(ctx.px_scale, 0.5);
+    let cell_px = clamp(
+        ctx.res.x * ctx.scale / max(ctx.density * 0.42, 10.0),
+        34.0 * ctx.px_scale,
+        104.0 * ctx.px_scale
+    );
+    let px = ctx.uv * ctx.res;
+    let base_id = floor(px / cell_px);
+    let inv_res = vec2<f32>(1.0 / max(ctx.res.x, 1.0), 1.0 / max(ctx.res.y, 1.0));
+    let phase = fx_motion_phase(ctx.motion, ctx.speed);
 
-    // Tunable studio parameters with balanced defaults at 0.5.
-    let line_gain = mix(0.75, 1.45, ctx.param_a);
-    let hatch_gain = mix(0.45, 1.35, ctx.param_b);
-    let grid_gain = mix(0.35, 1.35, ctx.param_c);
+    // Evaluate 3x3 constellation cell sites (exact 9 texture taps total).
+    var sites: array<vec2<f32>, 9>;
+    var sals: array<f32, 9>;
+    var sum_luma = 0.0;
+    var min_node_d = 1e6;
+    var win_sal = 0.0;
+    var win_col = vec3<f32>(0.96, 0.98, 1.0);
+    var idx: u32 = 0u;
 
-    // Adaptive shadow lift so dark subjects remain legible on cyanotype paper.
-    let lum_raw = clamp(nb.luma, 0.0, 1.0);
-    let lum_lift = clamp(fx_pow_safe(lum_raw, 0.76) * 0.84 + 0.12, 0.0, 1.0);
-    let mean_lift = clamp(fx_pow_safe(clamp(nb.mean_luma, 0.0, 1.0), 0.76) * 0.84 + 0.12, 0.0, 1.0);
+    let sal_lo = mix(0.24, 0.08, ctx.param_b);
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let cid = base_id + vec2<f32>(f32(dx), f32(dy));
+            let s_px = schematic_site(cid, cell_px, ctx.motion, phase);
+            let s_uv = clamp(s_px * inv_res, vec2<f32>(0.0), vec2<f32>(1.0));
+            let c_site = fx_sample(s_uv);
+            let l_site = fx_luma(c_site);
+            sum_luma = sum_luma + l_site;
 
-    // Blueprint cyanotype paper base (#0B2A5B -> #123C7A) with subtle paper fiber & radial falloff.
-    let bp_deep = vec3<f32>(0.0431, 0.1647, 0.3569);
-    let bp_mid = vec3<f32>(0.0706, 0.2353, 0.4784);
-    let bp_light = vec3<f32>(0.118, 0.345, 0.625);
+            let pk = max(c_site.r, max(c_site.g, c_site.b));
+            let sal = fx_sstep(sal_lo, sal_lo + 0.34, max(l_site, 0.72 * pk));
+            sites[idx] = s_px;
+            sals[idx] = sal;
 
-    let centered = ctx.uv - vec2<f32>(0.5, 0.5);
-    let radial = clamp(1.0 - dot(centered, centered) * 0.62, 0.55, 1.0);
-    let paper_grain = (fx_vnoise2(px * 0.18) - 0.5) * 0.032 + (fx_vnoise2(px * 0.045) - 0.5) * 0.024;
-    let tone_band = clamp(lum_lift * 0.78 + mean_lift * 0.22, 0.0, 1.0);
-
-    var paper = mix(bp_deep, bp_mid, clamp(tone_band * 0.82 + 0.18, 0.0, 1.0));
-    paper = mix(paper, bp_light, fx_sstep(0.58, 0.96, tone_band) * 0.52);
-    paper = paper * radial + vec3<f32>(paper_grain * 0.6, paper_grain * 0.85, paper_grain);
-
-    // Softly tint the cyanotype background with source color via `ctx.color_mix`.
-    let src_lifted = clamp(ctx.rgb * (0.45 + 0.55 * lum_lift) + vec3<f32>(0.04, 0.08, 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    let src_bp_tint = mix(paper, src_lifted * vec3<f32>(0.42, 0.68, 0.96), 0.42);
-    paper = mix(paper, src_bp_tint, ctx.color_mix * 0.68);
-
-    // Two-tier orthogonal millimeter drafting grid + corner/intersection tick marks.
-    let grid_scale = clamp(ctx.scale * (90.0 / max(ctx.density, 20.0)), 0.55, 2.2);
-    let minor_step = 16.0 * grid_scale;
-    let major_step = minor_step * 5.0;
-
-    let minor_f = fract(px / minor_step);
-    let minor_d = min(minor_f, vec2<f32>(1.0, 1.0) - minor_f) * minor_step;
-    let minor_line = max(1.0 - fx_sstep(0.45, 1.25, minor_d.x), 1.0 - fx_sstep(0.45, 1.25, minor_d.y));
-
-    let major_f = fract(px / major_step);
-    let major_d = min(major_f, vec2<f32>(1.0, 1.0) - major_f) * major_step;
-    let major_line = max(1.0 - fx_sstep(0.55, 1.55, major_d.x), 1.0 - fx_sstep(0.55, 1.55, major_d.y));
-
-    // Precision '+' registration crosshairs at major grid intersections.
-    let cross_arm = 4.5 * grid_scale;
-    let cross_h = (1.0 - fx_sstep(0.5, 1.35, major_d.y)) * (1.0 - fx_sstep(cross_arm * 0.7, cross_arm, major_d.x));
-    let cross_v = (1.0 - fx_sstep(0.5, 1.35, major_d.x)) * (1.0 - fx_sstep(cross_arm * 0.7, cross_arm, major_d.y));
-    let major_cross = max(cross_h, cross_v);
-    let node_dist = length(major_d);
-    let node_dot = 1.0 - fx_sstep(1.2, 2.6, node_dist);
-
-    // Subtle CAD border frame and millimeter ruler ticks near viewport edges.
-    let edge_px = min(px, ctx.res / max(ctx.px_scale, 0.5) - px);
-    let border_frame = max(
-        1.0 - fx_sstep(0.6, 1.6, abs(edge_px.x - 14.0)),
-        1.0 - fx_sstep(0.6, 1.6, abs(edge_px.y - 14.0))
-    ) * step(13.0, min(edge_px.x, edge_px.y));
-    let tick_zone_x = 1.0 - fx_sstep(14.0, 22.0, edge_px.y);
-    let tick_zone_y = 1.0 - fx_sstep(14.0, 22.0, edge_px.x);
-    let ruler_ticks = max(
-        (1.0 - fx_sstep(0.45, 1.25, minor_d.x)) * tick_zone_x,
-        (1.0 - fx_sstep(0.45, 1.25, minor_d.y)) * tick_zone_y
-    ) * step(14.0, min(edge_px.x, edge_px.y));
-
-    // Shadow-adaptive Scharr edge extraction so dark details stay crisp.
-    let norm_denom = max(nb.mean_luma * 0.62 + 0.20, 0.20);
-    let edge_adapt = mix(nb.edge, nb.edge / norm_denom * 0.52, 0.48) * line_gain;
-    let primary_edge = fx_sstep(0.052, 0.165, edge_adapt);
-    let crisp_core = fx_sstep(0.115, 0.26, edge_adapt);
-    let detail_edge = fx_sstep(0.022, 0.085, edge_adapt + abs(nb.local_contrast) * 0.42);
-
-    // Thin secondary iso-luminance contour lines (topographic CAD elevation bands).
-    let iso_levels = 7.0;
-    let iso_val = tone_band * iso_levels;
-    let iso_dist = abs(fract(iso_val) - 0.5);
-    let iso_slope = max(nb.edge * iso_levels * 1.4, 0.035);
-    let iso_line = (1.0 - fx_sstep(0.012, 0.045 + iso_slope * 0.14, iso_dist))
-        * fx_sstep(0.015, 0.075, nb.edge + nb.rms_contrast * 0.35)
-        * (1.0 - primary_edge * 0.75);
-
-    // Fine diagonal architectural hatching in deep tonal bands.
-    let hatch_period = 5.5 * clamp(grid_scale, 0.75, 1.4);
-    let d_pos = abs(fract((px.x + px.y) / hatch_period) - 0.5) * hatch_period;
-    let d_neg = abs(fract((px.x - px.y) / hatch_period) - 0.5) * hatch_period;
-    let hatch_45 = 1.0 - fx_sstep(0.45, 1.15, d_pos);
-    let hatch_135 = 1.0 - fx_sstep(0.45, 1.15, d_neg);
-
-    let shadow_band1 = 1.0 - fx_sstep(0.24, 0.54, tone_band);
-    let shadow_band2 = 1.0 - fx_sstep(0.10, 0.30, tone_band);
-    let hatch_mask = clamp(hatch_45 * shadow_band1 * 0.65 + hatch_135 * shadow_band2 * 0.52, 0.0, 1.0)
-        * hatch_gain * (1.0 - primary_edge * 0.88);
-
-    // Compose static engineering schematic layers.
-    let grid_col = vec3<f32>(0.24, 0.56, 0.86);
-    let major_col = vec3<f32>(0.42, 0.78, 0.98);
-    let hatch_col = vec3<f32>(0.26, 0.62, 0.90);
-    let contour_cyan = vec3<f32>(0.46, 0.88, 1.0);
-    let ink_white = mix(vec3<f32>(0.90, 0.97, 1.0), clamp(ctx.rgb * 0.42 + vec3<f32>(0.68, 0.86, 0.98), vec3<f32>(0.0), vec3<f32>(1.0)), ctx.color_mix * 0.45);
-
-    var col = paper;
-    col = mix(col, grid_col, minor_line * 0.16 * grid_gain);
-    col = mix(col, major_col, major_line * 0.30 * grid_gain);
-    col = mix(col, ink_white, major_cross * 0.44 * grid_gain);
-    col = mix(col, major_col, clamp(border_frame * 0.42 + ruler_ticks * 0.36, 0.0, 0.55) * grid_gain);
-    col = mix(col, hatch_col, hatch_mask * 0.28);
-
-    // Layer secondary contours, detail lines, and razor-sharp primary CAD outlines.
-    col = mix(col, contour_cyan, iso_line * 0.34);
-    col = mix(col, contour_cyan, detail_edge * 0.36 * (1.0 - primary_edge * 0.5));
-    col = mix(col, mix(contour_cyan, ink_white, 0.55), primary_edge * 0.88);
-    col = mix(col, vec3<f32>(0.96, 0.99, 1.0), crisp_core * 0.94);
-
-    // Subtle specular blueprint highlight lift on bright subject regions.
-    col = col + vec3<f32>(0.06, 0.14, 0.22) * fx_sstep(0.68, 0.96, tone_band) * (0.35 + 0.65 * nb.saliency);
-
-    // Smart image-aware CAD scanner sweep & luminous blueprint trace pulse (bit-exact static when motion == 0).
-    if (ctx.motion > 0.0001) {
-        let phase = fx_motion_phase(ctx.motion, ctx.speed);
-        let m = ctx.motion;
-
-        // Clean angled CAD scanner sweep travelling across the schematic.
-        let scan_coord = ctx.uv.x * 0.84 + ctx.uv.y * 0.16;
-        let sweep_head = fract(phase * 0.24 + 0.12);
-        let delta_scan = fract(sweep_head - scan_coord + 1.0);
-        let beam_core = (1.0 - fx_sstep(0.0, 0.011, delta_scan)) + (1.0 - fx_sstep(0.0, 0.008, 1.0 - delta_scan));
-        let beam_trail = (1.0 - fx_sstep(0.0, 0.24, delta_scan)) * fx_sstep(0.0, 0.005, delta_scan);
-
-        // Luminous trace pulse flowing along technical contours.
-        let contour_arg = px.x * 0.042 + px.y * 0.028 - phase * 4.2 + nb.luma * FX_PI;
-        let contour_wave = 0.5 + 0.5 * sin(contour_arg);
-        let trace_pulse = fx_sstep(0.45, 0.98, contour_wave) * clamp(primary_edge + detail_edge * 0.55 + iso_line * 0.4, 0.0, 1.0);
-
-        // Pulsing registration nodes at major grid intersections synchronized with the scanner & contours.
-        let node_id = floor(px / major_step + vec2<f32>(0.5, 0.5));
-        let node_phase = fx_hash21(node_id + vec2<f32>(11.3, 27.9)) * FX_TAU;
-        let node_pulse = (0.35 + 0.65 * (0.5 + 0.5 * sin(phase * 3.1 + node_phase))) * (0.45 + 0.55 * beam_trail);
-        let active_nodes = max(major_cross * 0.75, node_dot) * node_pulse;
-
-        let scan_cyan = vec3<f32>(0.34, 0.86, 1.0);
-        let pulse_white = vec3<f32>(0.84, 0.97, 1.0);
-
-        // Apply scanner sweep glow, energized contours, and active drafting nodes.
-        col = col + scan_cyan * (beam_trail * 0.19 * (0.55 + 0.45 * major_line + 0.65 * primary_edge) * m);
-        col = col + pulse_white * (beam_core * (0.34 + 0.45 * primary_edge + 0.35 * major_line) * m);
-        col = col + mix(scan_cyan, pulse_white, 0.45) * (trace_pulse * (0.36 + 0.48 * beam_trail) * m);
-        col = col + pulse_white * (active_nodes * 0.52 * grid_gain * m);
+            let d_nd = length(px - s_px);
+            if (d_nd < min_node_d) {
+                min_node_d = d_nd;
+                win_sal = sal;
+                win_col = c_site;
+            }
+            idx = idx + 1u;
+        }
     }
 
-    return fx_soft_shoulder(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let mean_luma = clamp(sum_luma * 0.11111111, 0.0, 1.0);
+    let src_exp = fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45));
+
+    // Seamless chord evaluation via compact loops: 8 radial chords + 4 corner diagonals.
+    let max_dist = cell_px * (1.30 + 0.24 * ctx.param_a);
+    let half_w = clamp((0.68 + 0.40 * ctx.param_a) * ctx.px_scale, 0.55, 1.85 * ctx.px_scale);
+    var chord_cov = 0.0;
+    var chord_glow = 0.0;
+
+    for (var i: u32 = 0u; i < 9u; i = i + 1u) {
+        if (i != 4u) {
+            let r = schematic_chord(px, sites[4], sites[i], sals[4], sals[i], max_dist, half_w, phase, ctx.motion);
+            chord_cov = max(chord_cov, r.x);
+            chord_glow = chord_glow + r.y;
+        }
+    }
+    var pair_a = array<u32, 4>(1u, 1u, 3u, 5u);
+    var pair_b = array<u32, 4>(3u, 5u, 7u, 7u);
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let ia = pair_a[k];
+        let ib = pair_b[k];
+        let r = schematic_chord(px, sites[ia], sites[ib], sals[ia], sals[ib], max_dist, half_w, phase, ctx.motion);
+        chord_cov = max(chord_cov, r.x);
+        chord_glow = chord_glow + r.y;
+    }
+
+    // Crisp luminous vertex node pips + travelling constellation energy wave when animated.
+    var node_pulse = 1.0;
+    var sweep_glow = 0.0;
+    if (ctx.motion > 0.0001) {
+        let nh = fx_hash21(base_id + vec2<f32>(7.1, 23.9)) * FX_TAU;
+        node_pulse = 1.0 + 0.55 * (0.5 + 0.5 * sin(phase * 3.4 + nh)) * ctx.motion;
+        let scan_pos = fract(phase * 0.28 + 0.12);
+        let d_scan = abs(fract(ctx.uv.x * 0.85 + ctx.uv.y * 0.15 - scan_pos + 0.5) - 0.5);
+        sweep_glow = (1.0 - fx_sstep(0.0, 0.16, d_scan)) * ctx.motion * (0.35 + 0.65 * win_sal);
+    }
+    let node_r = (2.3 + 1.4 * ctx.param_b) * ctx.px_scale;
+    let node_core = (1.0 - fx_sstep(node_r - 0.6, node_r + 0.6, min_node_d)) * win_sal;
+    let node_ring = (1.0 - fx_sstep(-0.6, 0.6, abs(min_node_d - node_r * 2.1) - 0.55 * ctx.px_scale)) * fx_sstep(0.50, 0.90, win_sal) * 0.58;
+    let node_halo = exp(-(min_node_d * min_node_d) / max(36.0 * ctx.px_scale * ctx.px_scale, 1.0)) * win_sal * node_pulse;
+
+    let mask = clamp(max(max(chord_cov * 0.88, node_core), node_ring), 0.0, 1.0);
+
+    // Pearl-white luminous constellation tinted gently by local source hue; dark keyline ink on bright clouds.
+    let pearl = vec3<f32>(0.96, 0.98, 1.0);
+    let pos_ink = clamp(mix(pearl, mix(pearl, win_col * 1.15 + vec3<f32>(0.25), 0.45), ctx.color_mix * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
+    let hi_bg = fx_sstep(0.56, 0.84, fx_luma(src_exp));
+    let ink_col = mix(pos_ink, src_exp * 0.14, hi_bg * 0.90);
+
+    let glow_rgb = pos_ink * clamp(node_halo * 0.62 + chord_glow * 0.28 + sweep_glow * 0.22, 0.0, 0.65) * (1.0 - hi_bg * 0.85);
+    let bg_keep = mix(0.86, 0.97, ctx.param_c);
+    let composed = fx_overlay_composite(src_exp, mask, ink_col, glow_rgb, bg_keep);
+    return fx_soft_shoulder(composed);
 }

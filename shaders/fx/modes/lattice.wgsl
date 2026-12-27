@@ -1,163 +1,104 @@
-// MIT - Rastra v2.3.0 FX Mode 58: `lattice`
-// Architectural interwoven diagonal metal-and-glass trellis with authentic over/under
-// weave depth shading, cast crossing shadows, luminance/coherence strand modulation,
-// and diagonal traveling light pulses when `ctx.motion > 0.0`.
-
-fn fx_lattice_strand_color(
-    base_rgb: vec3<f32>,
-    tint: vec3<f32>,
-    color_mix: f32,
-    luma: f32,
-    coherence: f32,
-    s_norm: f32,
-    height: f32,
-    pulse: f32,
-    param_b: f32
-) -> vec3<f32> {
-    let s_clamped = clamp(s_norm, -1.0, 1.0);
-    let dome = sqrt(max(1.0 - s_clamped * s_clamped, 0.0));
-    let ridge = fx_pow_safe(dome, 2.8);
-    let bevel = clamp(0.62 + 0.38 * (-s_clamped * 0.55 + dome * 0.85), 0.22, 1.28);
-    let weave_ao = 0.64 + 0.36 * (0.5 + 0.5 * height);
-
-    // Metallic-glass body tinted by source photo and user tint
-    let metal_tint = mix(tint * (0.36 + 0.78 * luma), base_rgb * (1.02 + 0.28 * param_b), color_mix);
-    let glass_mix = clamp((0.06 + 0.22 * luma) + ridge * (0.08 + 0.22 * luma), 0.0, 0.55);
-    let glass_core = mix(metal_tint, vec3<f32>(0.90, 0.95, 1.0), glass_mix);
-
-    // Crisp rim reflection along strand edges + bright specular core sheen
-    let rim = fx_sstep(0.68, 0.93, abs(s_clamped)) * (0.08 + 0.14 * luma + 0.16 * coherence);
-    let sheen_strength = (0.10 + 0.36 * luma + 0.26 * coherence) * (0.65 + 0.70 * param_b);
-    let sheen_col = mix(tint, vec3<f32>(1.0, 0.98, 0.95), 0.52);
-
-    var col = glass_core * bevel * weave_ao;
-    col = col + sheen_col * (ridge * sheen_strength + rim) * weave_ao;
-
-    // Luminous traveling light pulse along the strand core
-    let pulse_col = mix(tint, vec3<f32>(0.92, 0.97, 1.0), 0.42);
-    col = col + pulse_col * pulse * (0.45 + 0.55 * dome);
-    return col;
-}
+// MIT - Rastra v2.3.0 FX Mode 58: `lattice` (Selective Luminous Diagonal Wireframe Lattice)
+// Razor-thin +-45 deg architectural wireframe lattice selectively gated onto bright/salient
+// subject regions via fx_adaptive_exposure + fx_local_bloom + fx_overlay_composite.
+// Dark quiet backgrounds stay clean and intact; bright skies get crisp etched dark hairlines.
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
-    let cell_px = max(12.0 * ctx.px_scale, ctx.res.x * ctx.scale / max(ctx.density * 0.72, 12.0));
-    let pitch = max(cell_px, 10.0);
+    let inv_res = vec2<f32>(1.0 / max(ctx.res.x, 1.0), 1.0 / max(ctx.res.y, 1.0));
+    let d_uv = vec2<f32>(1.5 * ctx.px_scale) * inv_res;
 
-    // Orthogonal +45 deg and -45 deg diagonal lattice coordinates
+    // 4 diagonal taps around reused ctx.rgb for local mean & edge (+ 5 taps in fx_local_bloom = 9 taps).
+    let l0 = ctx.luma;
+    let l_tl = fx_luma(fx_sample(clamp(ctx.uv + vec2<f32>(-d_uv.x, -d_uv.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_tr = fx_luma(fx_sample(clamp(ctx.uv + vec2<f32>(d_uv.x, -d_uv.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_bl = fx_luma(fx_sample(clamp(ctx.uv + vec2<f32>(-d_uv.x, d_uv.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+    let l_br = fx_luma(fx_sample(clamp(ctx.uv + vec2<f32>(d_uv.x, d_uv.y), vec2<f32>(0.0), vec2<f32>(1.0))));
+
+    let mean_luma = clamp(l0 * 0.36 + (l_tl + l_tr + l_bl + l_br) * 0.16, 0.0, 1.0);
+    let edge = clamp(length(vec2<f32>((l_tr + l_br) - (l_tl + l_bl), (l_bl + l_br) - (l_tl + l_tr))) * 0.70710678, 0.0, 1.0);
+
+    let exposed = fx_adaptive_exposure(ctx.rgb, mean_luma);
+    let exp_l = fx_luma(exposed);
+    let max_c = max(exposed.r, max(exposed.g, exposed.b));
+    let e_gate = fx_sstep(0.025, 0.16, edge);
+
+    // Selective activation mask: dark quiet sky stays clean (vis -> 0).
+    let drive = clamp(max(exp_l, 0.68 * max_c) + 0.22 * e_gate, 0.0, 1.0);
+    let vis = fx_sstep(0.16, 0.52, drive);
+
+    // Orthogonal +-45 deg wireframe lattice coordinates in output pixels.
+    let pitch = clamp(ctx.res.x * ctx.scale / max(ctx.density * 0.72, 14.0), 14.0 * ctx.px_scale, 54.0 * ctx.px_scale);
     let px = ctx.uv * ctx.res;
     let inv_sqrt2 = 0.70710678;
-    let u = (px.x + px.y) * inv_sqrt2 / pitch;
-    let v = (px.x - px.y) * inv_sqrt2 / pitch;
+
+    var u_shift = 0.0;
+    var v_shift = 0.0;
+    var sweep_energy = 0.0;
+    var breath_px = 0.0;
+    var phase = 0.0;
+    if (ctx.motion > 0.0001) {
+        phase = fx_motion_phase(ctx.motion, ctx.speed);
+        u_shift = phase * 0.42 * ctx.motion;
+        v_shift = -phase * 0.28 * ctx.motion;
+        let sw = 0.5 + 0.5 * sin((ctx.uv.x * 5.2 + ctx.uv.y * 3.8) - phase * 2.8);
+        let sw2 = sw * sw;
+        sweep_energy = sw2 * ctx.motion;
+        breath_px = sin(phase * 2.1 + ctx.uv.x * 6.0) * 0.35 * ctx.px_scale * ctx.motion;
+    }
+
+    let u = (px.x + px.y) * inv_sqrt2 / pitch + u_shift;
+    let v = (px.x - px.y) * inv_sqrt2 / pitch + v_shift;
 
     let iu = floor(u + 0.5);
     let iv = floor(v + 0.5);
-    let du = u - iu;
-    let dv = v - iv;
+    let du_px = abs(u - iu) * pitch;
+    let dv_px = abs(v - iv) * pitch;
 
-    // Sample image at the nearest lattice crossing to anchor architectural color tone
-    let cross_px = vec2<f32>(iu + iv, iu - iv) * (pitch * inv_sqrt2);
-    let cross_uv = clamp(cross_px / ctx.res, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let cross_rgb = fx_sample_rgb(cross_uv, ctx.chroma);
-    let strand_rgb = mix(nb.rgb, cross_rgb, 0.25);
-    let local_luma = clamp(mix(nb.luma, fx_luma(cross_rgb), 0.25), 0.0, 1.0);
-
-    // Edge-tangent alignment so strands along strong contours swell and gleam
-    let dir_a = vec2<f32>(inv_sqrt2, -inv_sqrt2);
-    let dir_b = vec2<f32>(inv_sqrt2, inv_sqrt2);
-    let align_a = abs(dot(nb.tangent, dir_a)) * nb.coherence;
-    let align_b = abs(dot(nb.tangent, dir_b)) * nb.coherence;
-
-    // Smart motion: 100% bit-exact static when ctx.motion == 0.0
-    var breath_a = 0.0;
-    var breath_b = 0.0;
     var pulse_a = 0.0;
     var pulse_b = 0.0;
     if (ctx.motion > 0.0001) {
-        let phase = fx_motion_phase(ctx.motion, ctx.speed);
         let seed_a = fx_hash21(vec2<f32>(iu + 11.3, 3.7));
         let seed_b = fx_hash21(vec2<f32>(iv + 23.1, 7.9));
-
-        // Subtle undulating strand-width breathing wave
-        breath_a = sin(phase * 1.9 + v * 0.42 + seed_a * FX_TAU) * 0.048 * ctx.motion;
-        breath_b = sin(phase * 1.9 - u * 0.42 + seed_b * FX_TAU) * 0.048 * ctx.motion;
-
-        // Traveling luminous light pulses along the +45 and -45 woven strands
-        let wave_a = 0.5 + 0.5 * sin(v * 0.72 - phase * 2.6 + seed_a * FX_TAU);
-        let wave_b = 0.5 + 0.5 * sin(u * 0.72 + phase * 2.3 + seed_b * FX_TAU);
-        let sharp_a = fx_pow_safe(wave_a, 4.0);
-        let sharp_b = fx_pow_safe(wave_b, 4.0);
-        let energy = 0.45 + 0.55 * local_luma + 0.35 * nb.coherence;
-        pulse_a = sharp_a * energy * 0.85 * ctx.motion;
-        pulse_b = sharp_b * energy * 0.85 * ctx.motion;
+        let wa = 0.5 + 0.5 * sin(v * 0.75 - phase * 2.8 + seed_a * FX_TAU);
+        let wb = 0.5 + 0.5 * sin(u * 0.75 + phase * 2.4 + seed_b * FX_TAU);
+        pulse_a = wa * wa * ctx.motion;
+        pulse_b = wb * wb * ctx.motion;
     }
 
-    // Strand half-widths modulated by luminance, edge alignment, param_a, and breathing wave
-    let width_bias = 0.76 + 0.48 * ctx.param_a;
-    let base_w = (0.145 + 0.145 * sqrt(local_luma)) * width_bias;
-    let w_a = clamp(base_w + 0.045 * align_a + breath_a, 0.10, 0.37);
-    let w_b = clamp(base_w + 0.045 * align_b + breath_b, 0.10, 0.37);
+    // Razor-thin architectural wireframe lines + glowing diamond intersection nodes.
+    let half_w_px = clamp((0.84 + 0.72 * ctx.param_a) * ctx.px_scale + breath_px, 0.55, 2.8 * ctx.px_scale);
+    let wire_a = 1.0 - fx_sstep(half_w_px - 0.6, half_w_px + 0.6, du_px);
+    let wire_b = 1.0 - fx_sstep(half_w_px - 0.6, half_w_px + 0.6, dv_px);
+    let wire_mask = max(wire_a, wire_b);
 
-    // Anti-aliased strand coverage
-    let aa = clamp(1.35 / pitch, 0.015, 0.085);
-    let cov_a = 1.0 - fx_sstep(w_a - aa, w_a + aa, abs(du));
-    let cov_b = 1.0 - fx_sstep(w_b - aa, w_b + aa, abs(dv));
+    let d_node = length(vec2<f32>(du_px, dv_px));
+    let node_sigma2 = max(6.0 * ctx.px_scale * ctx.px_scale, 1.0);
+    let node_pip = 1.0 - fx_sstep(1.3 * ctx.px_scale, 2.5 * ctx.px_scale, d_node);
+    let node_halo = exp(-(d_node * d_node) / node_sigma2);
+    let total_mask = clamp(max(wire_mask, node_pip) * vis, 0.0, 1.0);
 
-    // Authentic over/under weave parity and 3D undulation height
-    let parity = (iu + iv) - 2.0 * floor((iu + iv) * 0.5);
-    let a_over = parity < 0.5;
-    let h_a = cos((v - iu) * FX_PI);
-    let h_b = -cos((u - iv) * FX_PI);
+    // Local highlight bloom (5 taps) gated by selective visibility.
+    let bloom_thr = clamp(0.38 + 0.42 * mean_luma, 0.34, 0.84);
+    let local_bloom = fx_local_bloom(ctx.uv, 3.2, bloom_thr);
 
-    // Softly recessed tinted glass backdrop inside the diamond apertures
-    let bg_base = mix(nb.mean_rgb, nb.rgb, 0.60);
-    let bg_recess = bg_base * (0.28 + 0.24 * local_luma) + ctx.tint * (0.025 + 0.025 * (1.0 - local_luma));
-    // Subtle diamond aperture vignette and cast shadow from both strands onto the recessed glass
-    let sh_bg_a = 1.0 - fx_sstep(w_a * 0.75, w_a + 0.20, abs(du - 0.06));
-    let sh_bg_b = 1.0 - fx_sstep(w_b * 0.75, w_b + 0.20, abs(dv - 0.06));
-    let bg_shadow = 1.0 - clamp(max(sh_bg_a, sh_bg_b) * (0.52 + 0.20 * ctx.param_c), 0.0, 0.72);
-    let backdrop = bg_recess * bg_shadow;
-
-    // Shade both strands with cylindrical bevel, metallic sheen, and weave undulation
-    let col_a = fx_lattice_strand_color(
-        strand_rgb,
-        ctx.tint,
-        ctx.color_mix,
-        local_luma,
-        clamp(nb.coherence + align_a * 0.5, 0.0, 1.0),
-        du / max(w_a, 0.02),
-        h_a,
-        pulse_a,
-        ctx.param_b
+    // Dual-polarity ink: luminous ice-cyan/source wireframe on dark, etched dark hairlines on bright clouds.
+    let strand_pulse = wire_a * pulse_a + wire_b * pulse_b;
+    let ice_cyan = vec3<f32>(0.62, 0.94, 1.0);
+    let wire_base = mix(
+        mix(ctx.tint, ice_cyan, 0.55),
+        mix(exposed * 1.15, ice_cyan, 0.35),
+        ctx.color_mix
     );
-    let col_b = fx_lattice_strand_color(
-        strand_rgb,
-        ctx.tint,
-        ctx.color_mix,
-        local_luma,
-        clamp(nb.coherence + align_b * 0.5, 0.0, 1.0),
-        dv / max(w_b, 0.02),
-        h_b,
-        pulse_b,
-        ctx.param_b
-    );
+    let pos_ink = clamp(wire_base * (1.05 + 0.35 * ctx.param_b) + vec3<f32>(0.92, 0.97, 1.0) * (strand_pulse * 0.72 + node_pip * 0.38), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Cast soft drop-shadow from the top strand onto the bottom strand at every crossing
-    let shadow_strength = 0.58 + 0.24 * ctx.param_c;
-    let cast_a_on_b = 1.0 - (1.0 - fx_sstep(w_a * 0.55, w_a + 0.20, abs(du - 0.05))) * shadow_strength;
-    let cast_b_on_a = 1.0 - (1.0 - fx_sstep(w_b * 0.55, w_b + 0.20, abs(dv - 0.05))) * shadow_strength;
+    let hi_bg = fx_sstep(0.56, 0.84, exp_l) * (1.0 - e_gate * 0.35);
+    let wire_ink = mix(pos_ink, exposed * 0.14, hi_bg * 0.90);
 
-    // Composite bottom strand, then top strand over it with drop shadow
-    var out_col = backdrop;
-    if (a_over) {
-        let b_shaded = col_b * cast_a_on_b;
-        out_col = mix(out_col, b_shaded, cov_b);
-        out_col = mix(out_col, col_a, cov_a);
-    } else {
-        let a_shaded = col_a * cast_b_on_a;
-        out_col = mix(out_col, a_shaded, cov_a);
-        out_col = mix(out_col, col_b, cov_b);
-    }
+    let d_wire = min(du_px, dv_px);
+    let wire_halo = pos_ink * (0.30 / (1.0 + 1.5 * d_wire * d_wire) + node_halo * 0.42) * (0.60 + 0.70 * ctx.param_b);
+    let glow_rgb = (wire_halo + local_bloom * (0.35 + 0.45 * ctx.param_b) + ice_cyan * (strand_pulse * 0.48 + sweep_energy * 0.24)) * vis * (1.0 - hi_bg * 0.85);
 
-    return clamp(fx_soft_shoulder(out_col), vec3<f32>(0.0), vec3<f32>(1.0));
+    let bg_keep = mix(0.86, 0.96, ctx.param_c);
+    let composed = fx_overlay_composite(exposed, total_mask, wire_ink, glow_rgb, bg_keep);
+    return fx_soft_shoulder(composed);
 }
