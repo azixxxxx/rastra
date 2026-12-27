@@ -35,7 +35,9 @@ static struct BpTransitionGpu {
 
 static BpErr bp_transition_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
-    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? BP_ERR_DEVICE_LOST : BP_ERR_IO;
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) return BP_ERR_DEVICE_LOST;
+    return hr == E_OUTOFMEMORY ? BP_ERR_INTERNAL : BP_ERR_IO;
 }
 
 void bp_win_transition_shutdown(void) {
@@ -70,12 +72,19 @@ void bp_win_transition_defaults(BpWinDaemon *daemon) {
 // Capture into the candidate only. A failed stage must not mutate a
 // transition that is still running on the live display.
 BpErr bp_win_transition_capture(BpWinDisplay *d, const BpWinDisplay *old, uint32_t kind) {
+    if (!d || !old || !d->device || !d->context) return BP_ERR_INVALID_ARG;
+    bp_transition_release(d);
+    if (old->dib && (!old->dib_bits || !old->width || !old->height)) return BP_OK;
     D3D11_TEXTURE2D_DESC desc = { old->width, old->height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     D3D11_SUBRESOURCE_DATA init = { old->dib_bits, old->width * 4u, 0 };
     ID3D11Resource *back = NULL;
     if (!old->dib) {
-        if (!old->rtv || old->device != d->device) return BP_OK;
+        if (!old->rtv || (!old->scene && !old->shader)) return BP_OK;
+        if (old->device != d->device) {
+            fprintf(stderr, "rastra: skipping transition capture across device generations\n");
+            return BP_OK;
+        }
         // After a flip the writable buffer may still be empty (single-frame
         // scenes). Rebuild the last presented frame without flipping it.
         BpErr draw = old->scene ? bp_win_scene_draw(old->scene, old->presented_time)
@@ -88,6 +97,13 @@ BpErr bp_win_transition_capture(BpWinDisplay *d, const BpWinDisplay *old, uint32
         }
         ID3D11RenderTargetView_GetResource(old->rtv, &back);
         if (!back) return BP_ERR_DEVICE_LOST;
+        ID3D11Texture2D *back_tex = NULL;
+        if (SUCCEEDED(ID3D11Resource_QueryInterface(back, &IID_ID3D11Texture2D, (void **)&back_tex)) && back_tex) {
+            D3D11_TEXTURE2D_DESC bdesc;
+            ID3D11Texture2D_GetDesc(back_tex, &bdesc);
+            desc.Width = bdesc.Width; desc.Height = bdesc.Height; desc.Format = bdesc.Format;
+            ID3D11Texture2D_Release(back_tex);
+        }
     }
     HRESULT hr = ID3D11Device_CreateTexture2D(d->device, &desc, old->dib ? &init : NULL, &d->transition_snapshot);
     if (SUCCEEDED(hr) && back)
@@ -101,7 +117,12 @@ BpErr bp_win_transition_capture(BpWinDisplay *d, const BpWinDisplay *old, uint32
 }
 
 BpErr bp_win_transition_draw(BpWinDisplay *d) {
-    if (!d || !d->transition_snapshot || !d->rtv || !d->device || !d->context) return BP_OK;
+    if (!d || !d->transition_snapshot || !d->rtv || !d->device || !d->context || !d->width || !d->height) return BP_OK;
+    BpErr dev_err = bp_win_check_device(d);
+    if (dev_err != BP_OK) {
+        if (dev_err == BP_ERR_DEVICE_LOST) bp_win_transition_shutdown();
+        return dev_err;
+    }
     if (g_transition_gpu.device != d->device) {
         bp_win_transition_shutdown();
         g_transition_gpu.device = d->device;
@@ -162,7 +183,7 @@ BpErr bp_win_transition_draw(BpWinDisplay *d) {
     }
     if (vb) ID3D10Blob_Release(vb);
     if (fb) ID3D10Blob_Release(fb);
-    if (err == BP_ERR_DEVICE_LOST) bp_win_transition_shutdown();
+    if (err == BP_ERR_DEVICE_LOST) { d->device_lost = true; bp_win_transition_shutdown(); }
     return err;
 }
 
@@ -178,12 +199,14 @@ BpErr bp_host_daemon_set_transition(uint32_t kind, uint32_t duration_ms, uint32_
 
 bool bp_win_transition_ready(BpWinDaemon *daemon) {
     if (!daemon || !daemon->transition.started_us) return true;
-    uint32_t elapsed = (uint32_t)((bp_win_now_us() - daemon->transition.started_us) / 1000u);
+    uint64_t now = bp_win_now_us();
+    uint32_t elapsed = now >= daemon->transition.started_us ? (uint32_t)((now - daemon->transition.started_us) / 1000u) : 0u;
     uint32_t flywheel = daemon->transition.flywheel_ms;
     uint32_t dur = daemon->transition.duration_ms ? daemon->transition.duration_ms : 1u;
     float p = elapsed <= flywheel ? 0.0f : (float)(elapsed - flywheel) / (float)dur;
     if (p > 1.0f) p = 1.0f;
-    for (int i = 0; i < daemon->display_count; i++) {
+    int n = daemon->display_count < BP_WIN_MAX_MONITORS ? daemon->display_count : BP_WIN_MAX_MONITORS;
+    for (int i = 0; i < n; i++) {
         BpWinDisplay *d = &daemon->displays[i];
         if (!d->transition_snapshot) continue;
         d->transition_progress = p;

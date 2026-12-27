@@ -44,8 +44,9 @@ static bool bp_scene_num(const char *json, const char *key, float *v) {
     const char *p = bp_json_value(json, key);
     if (!p) return false;
     char *end = NULL; double d = strtod(p, &end);
-    if (end == p || !isfinite(d)) return false;
-    *v = (float)d; return true;
+    float f = (float)d;
+    if (end == p || !isfinite(f)) return false;
+    *v = f; return true;
 }
 
 static bool bp_scene_vec(const char *json, const char *key, float *v, int n) {
@@ -56,8 +57,9 @@ static bool bp_scene_vec(const char *json, const char *key, float *v, int n) {
     for (int i = 0; i < n; i++) {
         while (isspace((unsigned char)*p)) p++;
         char *end = NULL; double d = strtod(p, &end);
-        if (end == p || !isfinite(d)) return false;
-        v[i] = (float)d; p = end;
+        float f = (float)d;
+        if (end == p || !isfinite(f)) return false;
+        v[i] = f; p = end;
         while (isspace((unsigned char)*p)) p++;
         if (*p == ',') p++; else if (*p != ']') return false;
     }
@@ -117,13 +119,23 @@ static BpErr bp_scene_layer(BpWinDisplay *d, const char *dir, const wchar_t *dir
         (ID3D11Resource *)l->tex, NULL, &l->srv);
     if (FAILED(hr) && l->tex) { ID3D11Texture2D_Release(l->tex); l->tex = NULL; }
     free(rgba);
-    return SUCCEEDED(hr) ? BP_OK : BP_ERR_IO;
+    return bp_win_hr(hr);
 }
 
 void bp_win_scene_rebind(BpWinSceneRenderer *r, BpWinDisplay *d) { if (r) r->display = d; }
 
 void bp_win_scene_destroy(BpWinSceneRenderer *r) {
     if (!r) return;
+    if (r->display && r->display->context) {
+        ID3D11Buffer *nb = NULL; ID3D11ShaderResourceView *ns = NULL; ID3D11SamplerState *nsamp = NULL;
+        ID3D11DeviceContext_VSSetShader(r->display->context, NULL, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(r->display->context, NULL, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(r->display->context, 0, 1, &nb);
+        ID3D11DeviceContext_PSSetConstantBuffers(r->display->context, 0, 1, &nb);
+        ID3D11DeviceContext_PSSetShaderResources(r->display->context, 0, 1, &ns);
+        ID3D11DeviceContext_PSSetSamplers(r->display->context, 0, 1, &nsamp);
+        ID3D11DeviceContext_OMSetBlendState(r->display->context, NULL, NULL, 0xffffffffu);
+    }
     for (int i = 0; i < r->count; i++) {
         if (r->layers[i].srv) ID3D11ShaderResourceView_Release(r->layers[i].srv);
         if (r->layers[i].tex) ID3D11Texture2D_Release(r->layers[i].tex);
@@ -151,13 +163,17 @@ static BpErr bp_scene_gpu(BpWinSceneRenderer *r) {
     ID3DBlob *vb = bp_win_compile_blob(src, strlen(src), "vs", "vs_5_0");
     ID3DBlob *fb = bp_win_compile_blob(src, strlen(src), "fs", "ps_5_0");
     BpWinDisplay *d = r->display;
-    HRESULT hr = vb && fb ? S_OK : E_FAIL;
-    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateVertexShader(d->device,
+    if (!vb || !fb) {
+        if (vb) ID3D10Blob_Release(vb);
+        if (fb) ID3D10Blob_Release(fb);
+        return BP_ERR_COMPILE_FAILED;
+    }
+    HRESULT hr = ID3D11Device_CreateVertexShader(d->device,
         vb->lpVtbl->GetBufferPointer(vb), vb->lpVtbl->GetBufferSize(vb), NULL, &r->vs);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(d->device,
         fb->lpVtbl->GetBufferPointer(fb), fb->lpVtbl->GetBufferSize(fb), NULL, &r->fs);
-    if (vb) ID3D10Blob_Release(vb);
-    if (fb) ID3D10Blob_Release(fb);
+    ID3D10Blob_Release(vb);
+    ID3D10Blob_Release(fb);
     D3D11_BUFFER_DESC bd = { sizeof(BpSceneCb), D3D11_USAGE_DYNAMIC,
         D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(d->device, &bd, NULL, &r->quad);
@@ -175,12 +191,14 @@ static BpErr bp_scene_gpu(BpWinSceneRenderer *r) {
         .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
         .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .MaxAnisotropy = 1 };
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(d->device, &sd, &r->sampler);
-    return SUCCEEDED(hr) ? BP_OK : BP_ERR_IO;
+    return bp_win_hr(hr);
 }
 
 BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer **out) {
     if (out) *out = NULL;
     if (!d || !d->device || !d->context || !d->rasterizer || !path) return BP_ERR_INVALID_ARG;
+    BpErr dev_err = bp_win_check_device(d);
+    if (dev_err != BP_OK) return dev_err;
     wchar_t *wide = bp_win_utf8_to_wide(path);
     if (!wide) return BP_ERR_INVALID_ARG;
     wchar_t *bs = wcsrchr(wide, L'\\'), *fwd_slash = wcsrchr(wide, L'/');
@@ -218,9 +236,8 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
     bp_json_bool(json, "parallax_enabled", &r->parallax); bp_scene_num(json, "parallax_amount", &r->amount);
     const char *layers = bp_json_value(json, "layers");
     const char *p = layers; while (p && isspace((unsigned char)*p)) p++;
-    if (p && *p != '[') p = NULL;
-    uint64_t total = 0; BpErr err = BP_OK;
-    if (p) {
+    uint64_t total = 0; BpErr err = (p && *p == '[') ? BP_OK : BP_ERR_INVALID_ARG;
+    if (err == BP_OK) {
         p++;
         while (*p && *p != ']') {
             while (isspace((unsigned char)*p)) p++;
@@ -245,8 +262,9 @@ BpErr bp_win_scene_attach(BpWinDisplay *d, const char *path, BpWinSceneRenderer 
             r->count++;
             p = end;
             while (isspace((unsigned char)*p)) p++;
-            if (*p == ',') p++; else break;
+            if (*p == ',') p++; else if (*p != ']') { err = BP_ERR_INVALID_ARG; break; }
         }
+        if (err == BP_OK && *p != ']') err = BP_ERR_INVALID_ARG;
     }
     free(json); free(dir);
     if (err == BP_OK) err = bp_scene_gpu(r);
@@ -267,6 +285,7 @@ BpErr bp_win_scene_draw(BpWinSceneRenderer *r, float t) {
     BpWinDisplay *d = r->display;
     BpErr dev_err = bp_win_check_device(d);
     if (dev_err != BP_OK) return dev_err;
+    if (!d->width || !d->height) return BP_ERR_INVALID_ARG;
     bool active = d->fx && bp_win_fx_is_active(d->fx);
     if (active) { BpErr fe = bp_win_fx_ensure_rt(d); if (fe != BP_OK) return fe; }
     else if (d->fx_rt_tex || d->fx_rt || d->fx_rt_srv) bp_win_fx_release_rt(d);

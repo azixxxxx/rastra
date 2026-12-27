@@ -1,4 +1,5 @@
 #include "bp_win_internal.h"
+#include "bp_win_util.h"
 #include <d3dcompiler.h>
 #include <math.h>
 #include <stdio.h>
@@ -30,7 +31,24 @@ static void bp_preview_release_staging(void) {
 
 static BpErr bp_preview_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
-    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? BP_ERR_DEVICE_LOST : BP_ERR_IO;
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) return BP_ERR_DEVICE_LOST;
+    return hr == E_OUTOFMEMORY ? BP_ERR_INTERNAL : BP_ERR_IO;
+}
+
+static void bp_preview_unbind(ID3D11DeviceContext *ctx) {
+    if (!ctx) return;
+    ID3D11Buffer *nb[2] = { NULL, NULL };
+    ID3D11ShaderResourceView *ns[2] = { NULL, NULL };
+    ID3D11SamplerState *nsamp = NULL;
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+    ID3D11DeviceContext_RSSetState(ctx, NULL);
+    ID3D11DeviceContext_VSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, nb);
+    ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 2, nb);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 2, ns);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &nsamp);
 }
 
 BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, const uint8_t *params,
@@ -45,7 +63,8 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
     if (bytes > BP_HOST_MAX_ALLOC_BYTES || !out_rgba) return BP_ERR_INVALID_ARG;
     if (bytes > out_cap) return BP_ERR_TOO_LARGE;
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
-    if (bp_preview_hr(bp_win_shared_device(&dev, &ctx, false)) != BP_OK) return BP_ERR_DEVICE_LOST;
+    HRESULT dev_hr = bp_win_shared_device(&dev, &ctx, false);
+    if (FAILED(dev_hr)) return bp_preview_hr(dev_hr);
     bool retained = false;
     AcquireSRWLockExclusive(&g_preview.lock);
     BpWinDisplay d = {0}; ID3D11Texture2D *target = NULL;
@@ -86,17 +105,25 @@ BpErr bp_host_render_preview_rgba(const char *shader_src, size_t shader_len, con
         hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)g_preview.staging[slot], 0, D3D11_MAP_READ, 0, &m);
         err = bp_preview_hr(hr);
         if (err == BP_OK) {
-            for (int32_t y = 0; y < height; y++)
-                memcpy(out_rgba + (size_t)y * row, (uint8_t *)m.pData + (size_t)y * m.RowPitch, row);
-            *out_len = bytes;
+            if (!m.pData || (size_t)m.RowPitch < row) err = BP_ERR_IO;
+            else {
+                for (int32_t y = 0; y < height; y++)
+                    memcpy(out_rgba + (size_t)y * row, (uint8_t *)m.pData + (size_t)y * m.RowPitch, row);
+                *out_len = bytes;
+            }
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)g_preview.staging[slot], 0);
         }
     }
+    bp_preview_unbind(ctx);
     if (d.shader) bp_win_shader_destroy(d.shader);
     if (d.rasterizer) ID3D11RasterizerState_Release(d.rasterizer);
     if (d.rtv) ID3D11RenderTargetView_Release(d.rtv);
     if (target) ID3D11Texture2D_Release(target);
     if (ctx) ID3D11DeviceContext_Release(ctx);
+    if (err == BP_ERR_DEVICE_LOST) {
+        bp_win_shared_device_invalidate(dev);
+        bp_preview_release_staging();
+    }
     if (!retained) bp_win_shared_device_release(dev);
     ReleaseSRWLockExclusive(&g_preview.lock);
     return err;

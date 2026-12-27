@@ -25,6 +25,10 @@ BpErr bp_win_upload_bc_immutable(BpWinDisplay *d, uint32_t format, const uint8_t
         if (texture) ID3D11Texture2D_Release(texture);
         return bp_win_hr(hr);
     }
+    if (d->context && d->image_srv) {
+        ID3D11ShaderResourceView *ns = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(d->context, 0, 1, &ns);
+    }
     if (d->image_srv) ID3D11ShaderResourceView_Release(d->image_srv);
     if (d->image) ID3D11Texture2D_Release(d->image);
     d->image = texture; d->image_srv = srv; d->image_dirty = true;
@@ -33,6 +37,10 @@ BpErr bp_win_upload_bc_immutable(BpWinDisplay *d, uint32_t format, const uint8_t
 
 void bp_win_image_clear(BpWinDisplay *display) {
     if (!display) return;
+    if (display->context && display->image_srv) {
+        ID3D11ShaderResourceView *ns = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(display->context, 0, 1, &ns);
+    }
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);
     if (display->image) ID3D11Texture2D_Release(display->image);
     display->image_srv = NULL; display->image = NULL;
@@ -94,6 +102,10 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
         if (tex) ID3D11Texture2D_Release(tex);
         return err != BP_OK ? err : bp_win_hr(hr);
     }
+    if (display->context && display->image_srv) {
+        ID3D11ShaderResourceView *ns = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(display->context, 0, 1, &ns);
+    }
     if (display->image_srv) ID3D11ShaderResourceView_Release(display->image_srv);
     if (display->image) ID3D11Texture2D_Release(display->image);
     if (display->shader) bp_win_shader_destroy(display->shader);
@@ -104,7 +116,7 @@ BpErr bp_win_image_attach(BpWinDisplay *display, const uint8_t *rgba, size_t rgb
 }
 
 static HRESULT bp_win_create_offscreen_device(ID3D11Device **device, ID3D11DeviceContext **context) {
-    return bp_win_shared_device(device, context, false);
+    return bp_fx_device(device, context);
 }
 
 BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8_t *params, size_t params_len,
@@ -149,7 +161,7 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
         hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &target);
         if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)target, NULL, &rtv);
         display.rtv = rtv;
-        if (FAILED(hr)) err = BP_ERR_IO;
+        if (FAILED(hr)) err = bp_win_hr(hr);
         if (err == BP_OK) err = bp_win_shader_attach(&display, msl_src, msl_len, params, params_len, NULL);
         if (err == BP_OK) {
             float clear[4] = { 0, 0, 0, 1 };
@@ -157,29 +169,31 @@ BpErr bp_host_render_shader_png(const char *msl_src, size_t msl_len, const uint8
             err = bp_win_shader_draw(display.shader, time_sec);
         }
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (err == BP_OK && FAILED(hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &staging))) err = BP_ERR_IO;
+        if (err == BP_OK && FAILED(hr = ID3D11Device_CreateTexture2D(device, &td, NULL, &staging))) err = bp_win_hr(hr);
         if (err == BP_OK) {
             ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)target);
             D3D11_MAPPED_SUBRESOURCE mapped;
-            if (FAILED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) err = BP_ERR_IO;
+            hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(hr)) err = bp_win_hr(hr);
             else {
-                rgba = (uint8_t *)malloc(row * (size_t)height);
-                if (!rgba) err = BP_ERR_INTERNAL;
+                if (!mapped.pData || (size_t)mapped.RowPitch < row) err = BP_ERR_IO;
+                else if ((rgba = (uint8_t *)malloc(row * (size_t)height)) == NULL) err = BP_ERR_INTERNAL;
                 else for (int32_t y = 0; y < height; y++)
                     memcpy(rgba + (size_t)y * row, (const uint8_t *)mapped.pData + (size_t)y * mapped.RowPitch, row);
                 ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
             }
         }
-    } else err = BP_ERR_IO;
+    } else err = bp_win_hr(hr);
     if (err == BP_OK && !bp_win_write_png_rgba(rgba, width, height, out_png_path)) err = BP_ERR_IO;
     free(rgba);
     bp_win_image_clear(&display);
     if (display.shader) bp_win_shader_destroy(display.shader);
+    if (context) ID3D11DeviceContext_ClearState(context);
     if (staging) ID3D11Texture2D_Release(staging);
     if (rtv) ID3D11RenderTargetView_Release(rtv);
     if (display.rasterizer) ID3D11RasterizerState_Release(display.rasterizer);
     if (target) ID3D11Texture2D_Release(target);
     if (context) ID3D11DeviceContext_Release(context);
-    bp_win_shared_device_release(device);
+    if (device) ID3D11Device_Release(device);
     return err;
 }

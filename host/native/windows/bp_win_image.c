@@ -145,7 +145,8 @@ ID3DBlob *bp_win_compile_blob(const char *source, size_t len, const char *entry,
     }
 #endif
     char target[64];
-    if (snprintf(target, sizeof(target), "%s:%s", profile, entry) < 0) return NULL;
+    int tn = snprintf(target, sizeof(target), "%s:%s", profile, entry);
+    if (tn < 0 || (size_t)tn >= sizeof(target)) return NULL;
     uint64_t hash = bp_shader_cache_hash(source, len, target);
     bool is_fx = strncmp(entry, "fx_", 3u) == 0;
     BpShaderCache *slots = is_fx ? g_fx_cache : g_shader_cache;
