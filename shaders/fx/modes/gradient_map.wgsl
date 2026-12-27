@@ -1,6 +1,6 @@
-// MIT - Rastra v2.3.0 FX Mode 71: `gradient_map` (Perceptual 5-Stop Oklab Gradient Map)
-// Studio-grade 5-stop Oklab LUT with adaptive shadow lift, local clarity, zero-banding dither,
-// palette-responsive ramps, source hue nuance, and harmonic Oklab motion.
+// MIT - Rastra v2.3.0 FX Mode 71: `gradient_map` (Electric Studio 5-Stop Oklab Gradient Map)
+// 5-tap local clarity + adaptive exposure + high-impact obsidian-to-electric-orchid studio ramp
+// with true velvety obsidian shadows, sharp S-curve punch, and harmonic Oklab motion.
 
 fn gm_rotate_oklab_hue(c: vec3<f32>, angle: f32) -> vec3<f32> {
     let lab = fx_srgb_to_oklab(c);
@@ -33,84 +33,87 @@ fn gm_eval_5stop(
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
-    let lum = clamp(ctx.luma, 0.0, 1.0);
+    let st = vec2<f32>(1.5 * ctx.px_scale) / ctx.res;
 
-    // Adaptive perceptual luminance: sqrt shadow lift + subtle local clarity & highlight saliency.
-    let lift_amt = clamp(0.46 + 0.34 * ctx.param_a, 0.25, 0.85);
+    // 4-tap axial cross + reused ctx.rgb (4 mode taps) for local mean & micro-clarity.
+    let l_l = fx_luma(fx_sample(ctx.uv - vec2<f32>(st.x, 0.0)));
+    let l_r = fx_luma(fx_sample(ctx.uv + vec2<f32>(st.x, 0.0)));
+    let l_u = fx_luma(fx_sample(ctx.uv - vec2<f32>(0.0, st.y)));
+    let l_d = fx_luma(fx_sample(ctx.uv + vec2<f32>(0.0, st.y)));
+
+    let mean_luma = (ctx.luma * 2.0 + l_l + l_r + l_u + l_d) * 0.16666667;
+    let local_contrast = clamp(ctx.luma - mean_luma, -0.5, 0.5);
+
+    // Balanced adaptive tonal ramp preserving true deep obsidian blacks and graphic editorial contrast.
+    let adapted = fx_adaptive_exposure(ctx.rgb, mean_luma);
+    let lum = clamp(fx_luma(adapted), 0.0, 1.0);
+    let lift_amt = clamp(0.18 + 0.28 * ctx.param_a, 0.12, 0.55);
     let lifted = mix(lum, sqrt(lum), lift_amt);
-    let clarity_gain = 0.26 + 0.34 * ctx.param_b;
-    let base_t = clamp(lifted + nb.local_contrast * clarity_gain + nb.saliency * 0.055, 0.0, 1.0);
-    var tonal_t = mix(base_t, fx_sstep(0.03, 0.97, base_t), 0.25);
+    let clarity_gain = 0.28 + 0.34 * ctx.param_b;
+    let base_t = clamp(lifted + local_contrast * clarity_gain, 0.0, 1.0);
+    var tonal_t = mix(base_t, fx_sstep(0.04, 0.96, base_t), 0.45);
 
-    // Purely spatial micro-dither for zero-banding smoothness across tonal gradients.
-    let px = floor(ctx.uv * ctx.res);
-    let dither = (fx_hash21(px + vec2<f32>(11.3, 27.9)) - 0.5) * (1.6 / 255.0);
+    // Spatial micro-dither for zero-banding smoothness across Oklab stops.
+    let dither = (fx_ign(ctx.uv * ctx.res) - 0.5) * (1.5 / 255.0);
     tonal_t = clamp(tonal_t + dither, 0.0, 1.0);
 
-    // Smart motion: 100% bit-exact static when ctx.motion == 0.0; harmonic Oklab hue glide +
-    // tonal-curve wave shift when ctx.motion > 0.0.
+    // Smart motion: 100% bit-exact static when ctx.motion == 0.0.
     var hue_shift = 0.0;
     var mid_shift = 0.0;
     if (ctx.motion > 0.0001) {
         let m = clamp(ctx.motion, 0.0, 1.0);
         let phase = fx_motion_phase(ctx.motion, ctx.speed);
         let wave_arg = phase * 1.35 + tonal_t * FX_TAU * 0.65 + (ctx.uv.x * 0.6 + ctx.uv.y * 0.4) * FX_PI;
-        let tonal_wave = sin(wave_arg) * (0.068 * m) + nb.local_contrast * sin(phase * 0.95) * (0.08 * m);
+        let tonal_wave = sin(wave_arg) * (0.072 * m) + local_contrast * sin(phase * 0.95) * (0.08 * m);
         tonal_t = clamp(tonal_t + tonal_wave, 0.0, 1.0);
-        hue_shift = (phase * 0.55 + sin(phase * 0.85) * 0.48) * m;
-        mid_shift = sin(phase * 0.62 + tonal_t * FX_PI) * (0.42 * m);
+        hue_shift = (phase * 0.60 + sin(phase * 0.85) * 0.52) * m;
+        mid_shift = sin(phase * 0.65 + tonal_t * FX_PI) * (0.45 * m);
     }
 
-    // Default curated 5-stop editorial ramp: twilight-indigo -> cobalt -> velvet magenta -> copper-amber -> ivory.
-    var s0 = vec3<f32>(0.055, 0.065, 0.145);
-    var s1 = vec3<f32>(0.140, 0.250, 0.540);
-    var s2 = vec3<f32>(0.620, 0.190, 0.440);
-    var s3 = vec3<f32>(0.910, 0.550, 0.230);
-    var s4 = vec3<f32>(0.990, 0.940, 0.840);
+    // Default Ref #40 electric studio 5-stop ramp:
+    // true obsidian -> electric crimson -> vivid magenta-orchid -> luminous pastel pink -> ice-lavender.
+    var s0 = vec3<f32>(0.020, 0.016, 0.048);
+    var s1 = vec3<f32>(0.680, 0.065, 0.165);
+    var s2 = vec3<f32>(0.920, 0.240, 0.620);
+    var s3 = vec3<f32>(0.975, 0.640, 0.920);
+    var s4 = vec3<f32>(0.840, 0.910, 1.000);
 
     if (ctx.pal_id == 1) {
-        // Silver-halide editorial monochrome with warm ivory highlights.
-        s0 = vec3<f32>(0.045, 0.050, 0.065);
-        s1 = vec3<f32>(0.180, 0.200, 0.235);
-        s2 = vec3<f32>(0.480, 0.495, 0.520);
-        s3 = vec3<f32>(0.800, 0.785, 0.750);
-        s4 = vec3<f32>(0.985, 0.970, 0.940);
+        s0 = vec3<f32>(0.022, 0.025, 0.036);
+        s1 = vec3<f32>(0.160, 0.180, 0.220);
+        s2 = vec3<f32>(0.480, 0.495, 0.525);
+        s3 = vec3<f32>(0.810, 0.795, 0.760);
+        s4 = vec3<f32>(0.985, 0.975, 0.945);
     } else if (ctx.pal_id == 2) {
-        // Botanical viridian -> moss gold -> pale celadon.
-        s0 = vec3<f32>(0.040, 0.095, 0.075);
-        s1 = vec3<f32>(0.095, 0.290, 0.220);
-        s2 = vec3<f32>(0.265, 0.530, 0.300);
-        s3 = vec3<f32>(0.700, 0.740, 0.360);
-        s4 = vec3<f32>(0.945, 0.965, 0.855);
+        s0 = vec3<f32>(0.020, 0.055, 0.045);
+        s1 = vec3<f32>(0.085, 0.285, 0.215);
+        s2 = vec3<f32>(0.265, 0.550, 0.300);
+        s3 = vec3<f32>(0.720, 0.760, 0.360);
+        s4 = vec3<f32>(0.950, 0.970, 0.860);
     } else if (ctx.pal_id == 3) {
-        // Nocturne cyan -> orchid magenta -> warm starlight.
-        s0 = vec3<f32>(0.060, 0.045, 0.165);
-        s1 = vec3<f32>(0.080, 0.440, 0.620);
-        s2 = vec3<f32>(0.660, 0.200, 0.680);
-        s3 = vec3<f32>(0.950, 0.450, 0.560);
-        s4 = vec3<f32>(0.990, 0.945, 0.960);
+        s0 = vec3<f32>(0.024, 0.030, 0.095);
+        s1 = vec3<f32>(0.110, 0.240, 0.580);
+        s2 = vec3<f32>(0.640, 0.180, 0.480);
+        s3 = vec3<f32>(0.940, 0.540, 0.220);
+        s4 = vec3<f32>(0.990, 0.945, 0.850);
     } else if (ctx.pal_id == 4) {
-        // Infrared crimson -> vermilion -> saffron -> cream.
-        s0 = vec3<f32>(0.090, 0.035, 0.115);
-        s1 = vec3<f32>(0.420, 0.095, 0.220);
-        s2 = vec3<f32>(0.820, 0.230, 0.200);
-        s3 = vec3<f32>(0.950, 0.640, 0.220);
-        s4 = vec3<f32>(0.995, 0.950, 0.850);
+        s0 = vec3<f32>(0.028, 0.014, 0.055);
+        s1 = vec3<f32>(0.460, 0.075, 0.200);
+        s2 = vec3<f32>(0.860, 0.220, 0.180);
+        s3 = vec3<f32>(0.960, 0.650, 0.210);
+        s4 = vec3<f32>(0.995, 0.955, 0.860);
     } else if (ctx.pal_id == 5) {
-        // Nordic fjord: abyssal navy -> petrol teal -> glacier blue -> snow.
-        s0 = vec3<f32>(0.035, 0.065, 0.130);
-        s1 = vec3<f32>(0.075, 0.260, 0.380);
-        s2 = vec3<f32>(0.200, 0.530, 0.640);
-        s3 = vec3<f32>(0.620, 0.810, 0.870);
-        s4 = vec3<f32>(0.955, 0.975, 0.985);
+        s0 = vec3<f32>(0.018, 0.038, 0.088);
+        s1 = vec3<f32>(0.065, 0.255, 0.400);
+        s2 = vec3<f32>(0.180, 0.550, 0.680);
+        s3 = vec3<f32>(0.620, 0.820, 0.890);
+        s4 = vec3<f32>(0.955, 0.980, 0.990);
     } else if (ctx.pal_id >= 6) {
-        // Tint-anchored custom editorial gradient.
-        s0 = clamp(ctx.tint * 0.12 + vec3<f32>(0.025, 0.025, 0.045), vec3<f32>(0.0), vec3<f32>(1.0));
-        s1 = clamp(ctx.tint * 0.42 + vec3<f32>(0.040, 0.050, 0.080), vec3<f32>(0.0), vec3<f32>(1.0));
-        s2 = clamp(ctx.tint * 0.82, vec3<f32>(0.0), vec3<f32>(1.0));
-        s3 = clamp(mix(ctx.tint, vec3<f32>(0.96, 0.88, 0.72), 0.48), vec3<f32>(0.0), vec3<f32>(1.0));
-        s4 = clamp(mix(ctx.tint, vec3<f32>(0.99, 0.97, 0.92), 0.82), vec3<f32>(0.0), vec3<f32>(1.0));
+        s0 = clamp(ctx.tint * 0.08 + vec3<f32>(0.015, 0.015, 0.028), vec3<f32>(0.0), vec3<f32>(1.0));
+        s1 = clamp(ctx.tint * 0.40 + vec3<f32>(0.030, 0.040, 0.065), vec3<f32>(0.0), vec3<f32>(1.0));
+        s2 = clamp(ctx.tint * 0.84, vec3<f32>(0.0), vec3<f32>(1.0));
+        s3 = clamp(mix(ctx.tint, vec3<f32>(0.96, 0.88, 0.74), 0.48), vec3<f32>(0.0), vec3<f32>(1.0));
+        s4 = clamp(mix(ctx.tint, vec3<f32>(0.99, 0.97, 0.93), 0.82), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     var mapped = gm_eval_5stop(tonal_t, s0, s1, s2, s3, s4);
@@ -118,12 +121,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         mapped = gm_rotate_oklab_hue(mapped, hue_shift + mid_shift);
     }
 
-    // Subtle source-hue nuance in Oklab chroma plane + param_c vibrance control.
+    // Crisp poster-clean Oklab chroma with restrained source nuance (0.10 max).
     let map_lab = fx_srgb_to_oklab(mapped);
     let src_lab = fx_srgb_to_oklab(ctx.rgb);
-    let mid_weight = 1.0 - abs(tonal_t * 2.0 - 1.0) * 0.45;
-    let nuance = clamp(ctx.color_mix, 0.0, 1.0) * 0.22 * mid_weight;
-    let chroma_boost = 0.82 + 0.36 * ctx.param_c;
+    let mid_weight = 1.0 - abs(tonal_t * 2.0 - 1.0) * 0.50;
+    let nuance = clamp(ctx.color_mix, 0.0, 1.0) * 0.10 * mid_weight;
+    let chroma_boost = 0.88 + 0.32 * ctx.param_c;
     let final_ab = mix(map_lab.yz, src_lab.yz, nuance) * chroma_boost;
     let out_col = fx_soft_shoulder(fx_oklab_to_srgb(vec3<f32>(map_lab.x, final_ab.x, final_ab.y)));
     return clamp(out_col, vec3<f32>(0.0), vec3<f32>(1.0));

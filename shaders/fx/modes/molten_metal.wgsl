@@ -1,141 +1,133 @@
-// MIT - Rastra v2.3.0 FX Mode 79: `molten_metal` (Sculptural Liquid Mercury & Molten Gold/Titanium)
+// MIT - Rastra v2.3.0 FX Mode 79: `molten_metal` (Dark Liquid Obsidian Relief & Studio Glints)
+// 8-tap image-contour-first liquid obsidian sculpture with razor-tight studio specular catchlights
+// and serene dark obsidian negative space. Zero turbulent noise puddles, zero raw pow().
 
-fn molten_fbm2(p: vec2<f32>) -> f32 {
-    let n0 = fx_vnoise2(p);
-    let p1 = vec2<f32>(p.x * 1.82 - p.y * 0.78, p.x * 0.78 + p.y * 1.82) + vec2<f32>(4.1, 2.9);
-    let n1 = fx_vnoise2(p1);
-    return n0 * 0.66 + n1 * 0.34;
+fn mm_norm3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(max(l2, 1e-12)), l2 > 1e-10);
 }
 
-fn molten_height(p: vec2<f32>, flow: f32) -> f32 {
-    let drift_a = vec2<f32>(flow * 0.34, -flow * 0.24);
-    let drift_b = vec2<f32>(-flow * 0.27, flow * 0.39);
-    let warp_x = fx_fbm(p * 0.78 + drift_a + vec2<f32>(1.7, 3.2)) - 0.5;
-    let warp_y = fx_fbm(p * 0.78 + drift_b + vec2<f32>(6.4, 1.9)) - 0.5;
-    let q = p + vec2<f32>(warp_x, warp_y) * 1.15;
-    let ripple = molten_fbm2(q * 1.35 + vec2<f32>(flow * 0.22, flow * 0.16));
-    let swell = sin(q.x * 2.35 + flow * 1.10) * cos(q.y * 2.05 - flow * 0.85) * 0.14;
-    return ripple + swell;
+fn mm_height(c: vec3<f32>) -> f32 {
+    let lum = fx_luma(c);
+    let pk = max(c.r, max(c.g, c.b));
+    return lum * 0.80 + pk * 0.20;
 }
 
-fn molten_studio_env(r: vec3<f32>, warmth: f32, phase: f32) -> vec3<f32> {
-    let ry = clamp(r.y, -1.0, 1.0);
-    let rx = clamp(r.x, -1.0, 1.0);
-
-    // Chrome-grade dark horizon crease flanked by bright studio softboxes.
-    let horizon_band = 1.0 - fx_sstep(0.02, 0.26, abs(ry + 0.05));
-    let upper_box = fx_sstep(0.14, 0.68, ry);
-    let lower_bounce = fx_sstep(-0.10, -0.72, ry);
-    let diag_bar = fx_sstep(0.58, 0.94, 0.5 + 0.5 * sin(rx * 4.2 + ry * 2.8 + phase * 0.95));
-
-    let obsidian = vec3<f32>(0.07, 0.08, 0.11);
-    let platinum = vec3<f32>(0.84, 0.89, 0.97);
-    let titanium = vec3<f32>(0.42, 0.47, 0.56);
-    let molten_gold = vec3<f32>(0.98, 0.71, 0.34);
-    let deep_copper = vec3<f32>(0.44, 0.20, 0.09);
-
-    let sky_metal = mix(platinum, molten_gold, warmth * 0.52);
-    let ground_metal = mix(titanium, deep_copper, 0.35 + warmth * 0.55);
-    let mid_metal = mix(titanium * 0.72, molten_gold * 0.58, warmth * 0.65);
-
-    var env = mix(mid_metal, sky_metal, upper_box);
-    env = mix(env, ground_metal, lower_bounce * 0.78);
-    env = mix(env, obsidian, horizon_band * 0.72);
-    env = env + mix(platinum, molten_gold, warmth * 0.45) * (diag_bar * 0.42);
-    return env;
+fn mm_spec64(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    let x16 = x8 * x8;
+    let x32 = x16 * x16;
+    return x32 * x32;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
+    let fine_step = vec2<f32>(1.25 * ctx.px_scale) / ctx.res;
+    let wide_r = (4.5 + 1.8 * ctx.param_a) * ctx.px_scale * clamp(ctx.scale, 0.5, 2.0);
+    let wide_step = vec2<f32>(wide_r * 0.70710678) / ctx.res;
+
+    // 4 fine axial + 4 wide diagonal taps (8 mode taps total, reusing ctx.rgb).
+    let c_l = fx_sample(ctx.uv - vec2<f32>(fine_step.x, 0.0));
+    let c_r = fx_sample(ctx.uv + vec2<f32>(fine_step.x, 0.0));
+    let c_u = fx_sample(ctx.uv - vec2<f32>(0.0, fine_step.y));
+    let c_d = fx_sample(ctx.uv + vec2<f32>(0.0, fine_step.y));
+
+    let w_tl = fx_sample(ctx.uv + vec2<f32>(-wide_step.x, -wide_step.y));
+    let w_tr = fx_sample(ctx.uv + vec2<f32>(wide_step.x, -wide_step.y));
+    let w_bl = fx_sample(ctx.uv + vec2<f32>(-wide_step.x, wide_step.y));
+    let w_br = fx_sample(ctx.uv + vec2<f32>(wide_step.x, wide_step.y));
+
+    let mean_luma = (
+        ctx.luma * 4.0
+        + (fx_luma(c_l) + fx_luma(c_r) + fx_luma(c_u) + fx_luma(c_d)) * 2.0
+        + fx_luma(w_tl) + fx_luma(w_tr) + fx_luma(w_bl) + fx_luma(w_br)
+    ) * 0.0625;
+
+    // Normalize relief via adaptive exposure so dark and bright subjects both sculpt sharp contours.
+    let h_l = mm_height(fx_adaptive_exposure(c_l, mean_luma));
+    let h_r = mm_height(fx_adaptive_exposure(c_r, mean_luma));
+    let h_u = mm_height(fx_adaptive_exposure(c_u, mean_luma));
+    let h_d = mm_height(fx_adaptive_exposure(c_d, mean_luma));
+    let h_tl = mm_height(fx_adaptive_exposure(w_tl, mean_luma));
+    let h_tr = mm_height(fx_adaptive_exposure(w_tr, mean_luma));
+    let h_bl = mm_height(fx_adaptive_exposure(w_bl, mean_luma));
+    let h_br = mm_height(fx_adaptive_exposure(w_br, mean_luma));
+
+    let grad_fine = vec2<f32>(h_r - h_l, h_d - h_u) * 0.5;
+    let d_main = h_br - h_tl;
+    let d_cross = h_bl - h_tr;
+    let grad_wide = vec2<f32>(d_main - d_cross, d_main + d_cross) * 0.35355339;
+
+    let edge_mag = length(grad_wide) * 2.1 + length(grad_fine) * 1.3;
+    let contour = fx_sstep(0.012, 0.14, edge_mag);
+
+    // Subtle viscous liquid surface ripple strictly subordinated to image contours (90% source-driven).
+    let has_motion = ctx.motion > 0.0001;
+    let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), has_motion);
     let aspect = ctx.res.x / max(ctx.res.y, 1.0);
     let p_view = vec2<f32>((ctx.uv.x - 0.5) * aspect, ctx.uv.y - 0.5);
+    let ripple_p = p_view * (2.6 / clamp(ctx.scale, 0.45, 2.2)) + vec2<f32>(phase * 0.28, -phase * 0.22);
+    let ripple_grad = fx_curl2(ripple_p) * (0.06 + 0.22 * contour);
 
-    // Smart motion: 100% bit-exact static when ctx.motion == 0.0.
-    let phase = fx_motion_phase(ctx.motion, ctx.speed);
-    let flow = phase * (0.60 + 0.40 * ctx.motion);
+    let n_xy = -(grad_fine * 1.55 + grad_wide * (3.1 + 2.4 * ctx.param_a)) - ripple_grad;
+    let n = mm_norm3(vec3<f32>(n_xy.x, n_xy.y, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+    let v = mm_norm3(vec3<f32>(-p_view.x * 0.22, -p_view.y * 0.22, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+    let ndv = clamp(dot(n, v), 0.0, 1.0);
+    let refl = n * (2.0 * ndv) - v;
 
-    let density_fac = clamp(ctx.density / 80.0, 0.65, 1.85);
-    let freq = clamp(2.55 / max(ctx.scale, 0.25), 1.0, 8.5) * density_fac;
-    let p_fluid = p_view * freq + nb.grad * 0.28;
-
-    // Central-difference gradient of viscous domain-warped fluid heightfield.
-    let eps = 0.022;
-    let h_l = molten_height(p_fluid - vec2<f32>(eps, 0.0), flow);
-    let h_r = molten_height(p_fluid + vec2<f32>(eps, 0.0), flow);
-    let h_u = molten_height(p_fluid - vec2<f32>(0.0, eps), flow);
-    let h_d = molten_height(p_fluid + vec2<f32>(0.0, eps), flow);
-    let fluid_grad = vec2<f32>((h_r - h_l) / (2.0 * eps), (h_d - h_u) / (2.0 * eps));
-
-    // Combine image luminance relief with viscous liquid ripples into crisp surface normals.
-    let wave_amp = (0.76 + 0.84 * ctx.param_a) * (0.80 + 0.32 * nb.luma);
-    let relief_amp = 1.75 + 1.55 * ctx.param_a;
-    let n_xy = -(fluid_grad * wave_amp + nb.grad * relief_amp);
-    let n_raw = vec3<f32>(n_xy.x, n_xy.y, 1.0);
-    let n = n_raw * inverseSqrt(max(dot(n_raw, n_raw), 1e-6));
-
-    // Curved-mirror view vector & reflection vector.
-    let v_raw = vec3<f32>(-p_view.x * 0.22, -p_view.y * 0.22, 1.0);
-    let v = v_raw * inverseSqrt(max(dot(v_raw, v_raw), 1e-6));
-    let ndotv = clamp(dot(n, v), 0.0, 1.0);
-    let r = 2.0 * ndotv * n - v;
-
-    // Liquid-reflected underlying scene sample.
-    let warp_uv = clamp(ctx.uv + n.xy * (0.022 + 0.018 * ctx.param_a), vec2<f32>(0.0), vec2<f32>(1.0));
-    let refl_src = fx_sample_rgb(warp_uv, clamp(ctx.chroma + 0.05, 0.0, 1.0));
-    let src_mix = mix(ctx.rgb, refl_src, 0.72);
-    let src_luma = fx_luma(src_mix);
-
-    // High-gloss metallic Fresnel (Schlick approximation without raw pow).
-    let om = 1.0 - ndotv;
+    // Schlick Fresnel (squaring only).
+    let om = 1.0 - ndv;
     let om2 = om * om;
-    let fresnel = clamp(0.18 + 0.82 * (om2 * om2 * om), 0.0, 1.0);
+    let fresnel = clamp(0.08 + 0.92 * (om2 * om2 * om), 0.0, 1.0);
 
-    // Studio environment reflection tinted by image palette & alloy warmth.
+    // Velvety dark obsidian body keeping quiet backgrounds pure and sleek.
+    let adapted = fx_adaptive_exposure(ctx.rgb, mean_luma);
+    let body_lum = fx_sstep(0.06, 0.92, mean_luma);
+    let obsidian_body = mix(
+        vec3<f32>(0.016, 0.018, 0.024),
+        adapted * (0.14 + 0.16 * body_lum),
+        ctx.color_mix * 0.72
+    );
+
+    // Dark studio reflection band sculpted strictly to contour curvature.
     let warmth = clamp(ctx.param_b, 0.0, 1.0);
-    let env_col = molten_studio_env(r, warmth, phase);
+    let ry = clamp(refl.y + select(0.0, sin(phase * 0.85) * 0.18 * ctx.motion, has_motion), -1.0, 1.0);
+    let softbox = fx_sstep(0.18, 0.68, ry) * (0.35 + 0.65 * fresnel);
+    let alloy_tint = mix(vec3<f32>(0.84, 0.89, 0.97), vec3<f32>(0.98, 0.78, 0.54), warmth * 0.55);
+    let env_sheen = alloy_tint * (softbox * (0.14 + 0.42 * contour));
 
-    // Preserve dark-wallpaper gleam (dark gallium / obsidian mercury rather than flat black).
-    let lifted_src = clamp(src_mix * 1.08 + vec3<f32>(0.08, 0.09, 0.12), vec3<f32>(0.0), vec3<f32>(1.0));
-    let palette_tint = mix(vec3<f32>(0.78, 0.82, 0.89), lifted_src, ctx.color_mix);
-    let body_weight = 0.34 + 0.56 * fx_sstep(0.02, 0.92, src_luma);
-    let metal_base = env_col * palette_tint * (0.72 + 0.42 * body_weight);
+    // Dual studio specular catchlights: razor-tight pinpoint streak (ndh^256) + metallic rim (ndh^64).
+    let gloss = 0.75 + 0.75 * ctx.param_c;
+    let l1_ang = 0.75 + select(0.0, phase * 0.95, has_motion);
+    let l2_ang = -2.35 - select(0.0, phase * 0.72, has_motion);
+    let l1 = mm_norm3(vec3<f32>(cos(l1_ang) * 0.76, sin(l1_ang) * 0.36 + 0.50, 0.76), vec3<f32>(0.4, 0.6, 0.7));
+    let l2 = mm_norm3(vec3<f32>(cos(l2_ang) * 0.78, sin(l2_ang) * 0.34 - 0.34, 0.74), vec3<f32>(-0.5, -0.3, 0.8));
+    let h1 = mm_norm3(l1 + v, vec3<f32>(0.0, 0.0, 1.0));
+    let h2 = mm_norm3(l2 + v, vec3<f32>(0.0, 0.0, 1.0));
 
-    // Blend subtle refracted image core with high-gloss liquid reflection via Fresnel.
-    let gallium_floor = mix(vec3<f32>(0.06, 0.07, 0.10), src_mix * 0.64, ctx.color_mix * 0.85);
-    let bright_gleam = src_mix * fx_sstep(0.62, 0.98, src_luma) * 0.28;
-    var col = mix(gallium_floor * 0.55 + metal_base * 0.72, metal_base * 1.18 + env_col * 0.16, fresnel) + bright_gleam;
+    let s1_64 = mm_spec64(clamp(dot(n, h1), 0.0, 1.0));
+    let s1_256 = s1_64 * s1_64 * s1_64 * s1_64;
+    let s2_64 = mm_spec64(clamp(dot(n, h2), 0.0, 1.0));
+    let s2_256 = s2_64 * s2_64 * s2_64 * s2_64;
 
-    // Dual studio specular highlights: warm copper/gold key + cool platinum/mercury rim.
-    let gloss = 0.65 + 0.75 * ctx.param_c;
+    let key_col = mix(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(1.0, 0.84, 0.62), warmth * 0.48);
+    let rim_col = vec3<f32>(0.78, 0.88, 1.0);
+    let glint_gate = 0.22 + 0.78 * contour;
 
-    let l1_ang = 0.72 + phase * 0.52;
-    let l1_raw = vec3<f32>(cos(l1_ang) * 0.74, sin(l1_ang) * 0.42 + 0.46, 0.80);
-    let l1 = l1_raw * inverseSqrt(max(dot(l1_raw, l1_raw), 1e-6));
-    let h1_raw = l1 + v;
-    let h1 = h1_raw * inverseSqrt(max(dot(h1_raw, h1_raw), 1e-6));
-    let ndoth1 = clamp(dot(n, h1), 0.0, 1.0);
-    let spec1_broad = fx_pow_safe(ndoth1, 16.0);
-    let spec1_sharp = fx_pow_safe(ndoth1, 88.0);
+    let spec = (
+        key_col * (s1_64 * 0.55 + s1_256 * 1.75)
+        + rim_col * (s2_64 * 0.44 + s2_256 * 1.45)
+    ) * (gloss * glint_gate);
 
-    let l2_ang = -2.35 - phase * 0.40;
-    let l2_raw = vec3<f32>(cos(l2_ang) * 0.78, sin(l2_ang) * 0.44 - 0.30, 0.74);
-    let l2 = l2_raw * inverseSqrt(max(dot(l2_raw, l2_raw), 1e-6));
-    let h2_raw = l2 + v;
-    let h2 = h2_raw * inverseSqrt(max(dot(h2_raw, h2_raw), 1e-6));
-    let ndoth2 = clamp(dot(n, h2), 0.0, 1.0);
-    let spec2_broad = fx_pow_safe(ndoth2, 20.0);
-    let spec2_sharp = fx_pow_safe(ndoth2, 104.0);
+    // Crisp grazing liquid-mercury rim tracing form ridges cleanly.
+    let edge_rim = alloy_tint * (contour * (0.24 + 0.65 * fresnel) * gloss);
+    let sweep_sheen = select(
+        vec3<f32>(0.0),
+        alloy_tint * (0.045 * (0.5 + 0.5 * sin(p_view.x * 5.0 - p_view.y * 3.2 + phase * 1.7)) * (0.35 + 0.65 * contour) * ctx.motion),
+        has_motion
+    );
 
-    let warm_spec_col = mix(vec3<f32>(1.0, 0.73, 0.40), vec3<f32>(1.0, 0.84, 0.56), warmth);
-    let cool_spec_col = vec3<f32>(0.76, 0.88, 1.0);
-
-    let warm_spec = warm_spec_col * (spec1_broad * 0.34 + spec1_sharp * 0.92) * (0.72 + 0.48 * warmth);
-    let cool_spec = cool_spec_col * (spec2_broad * 0.30 + spec2_sharp * 0.86) * (1.12 - 0.34 * warmth);
-
-    // Crisp molten crest rim along image edges & grazing Fresnel angles.
-    let edge_glint = fx_sstep(0.03, 0.24, nb.edge) * (0.20 + 0.45 * fresnel);
-    let rim_col = mix(cool_spec_col, warm_spec_col, 0.45 + 0.35 * warmth) * mix(vec3<f32>(1.0), lifted_src, ctx.color_mix * 0.45);
-
-    col = col + (warm_spec + cool_spec) * gloss + rim_col * edge_glint * 0.35;
+    let col = obsidian_body + env_sheen + spec + edge_rim + sweep_sheen;
     return fx_soft_shoulder(col);
 }

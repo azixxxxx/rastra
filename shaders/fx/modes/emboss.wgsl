@@ -1,119 +1,113 @@
-// MIT - Rastra v2.3.0 FX Mode 77: `emboss` (Sculpted Metal Bas-Relief Emboss)
-// Multi-scale directional relief normal (Scharr + 1px/3px bevel taps) onto satin-brushed
-// anodized silver/pewter metal with adaptive shadow lift, source hue infusion, and
-// orbiting studio raking light when `ctx.motion > 0.0`.
+// MIT - Rastra v2.3.0 FX Mode 77: `emboss` (Crisp Platinum-Silver 3D Bas-Relief)
+// 8-tap razor-crisp bas-relief on `fx_paper_substrate` platinum plate with `fx_adaptive_exposure`
+// height normalization, deep carved obsidian undercuts, blazing silver crests, and orbiting raking light.
+
+fn emboss_norm3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(max(l2, 1e-12)), l2 > 1e-10);
+}
 
 fn emboss_height(c: vec3<f32>) -> f32 {
     let lum = fx_luma(c);
-    let max_c = max(c.r, max(c.g, c.b));
-    let min_c = min(c.r, min(c.g, c.b));
-    let chroma_e = max_c - min_c;
-    let raw_h = max(lum * 0.84 + chroma_e * 0.18 + (c.r - c.b) * 0.025, 0.0);
-    return clamp(raw_h / (0.90 + 0.14 * raw_h), 0.0, 1.0);
+    let pk = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    return clamp(lum * 0.84 + (pk - mn) * 0.16, 0.0, 1.0);
+}
+
+fn emboss_spec16(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    return x8 * x8;
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let nb = fx_neighborhood(ctx.uv, ctx.res);
-    let step_scale = max(1.0, ctx.px_scale) * clamp(ctx.scale, 0.5, 2.2);
-    let d1 = vec2<f32>(step_scale) / ctx.res;
-    let d3 = d1 * 3.0;
+    let step_px = max(1.0, ctx.px_scale) * clamp(ctx.scale, 0.5, 2.0);
+    let d1 = vec2<f32>(step_px) / ctx.res;
+    let d2 = vec2<f32>(step_px * 2.1 * 0.70710678) / ctx.res;
 
-    // 1px fine chroma-aware bevel taps
-    let h_r1 = emboss_height(fx_sample(ctx.uv + vec2<f32>(d1.x, 0.0)));
-    let h_l1 = emboss_height(fx_sample(ctx.uv - vec2<f32>(d1.x, 0.0)));
-    let h_d1 = emboss_height(fx_sample(ctx.uv + vec2<f32>(0.0, d1.y)));
-    let h_u1 = emboss_height(fx_sample(ctx.uv - vec2<f32>(0.0, d1.y)));
-    let g1 = vec2<f32>(h_r1 - h_l1, h_d1 - h_u1) * 0.5;
+    // 4 fine axial + 4 medium diagonal taps (8 mode taps total, reusing ctx.rgb).
+    let c_r1 = fx_sample(ctx.uv + vec2<f32>(d1.x, 0.0));
+    let c_l1 = fx_sample(ctx.uv - vec2<f32>(d1.x, 0.0));
+    let c_d1 = fx_sample(ctx.uv + vec2<f32>(0.0, d1.y));
+    let c_u1 = fx_sample(ctx.uv - vec2<f32>(0.0, d1.y));
 
-    // 3px wider sculpted bevel taps (axial + 45-deg diagonals for smooth curved reliefs)
-    let h_r3 = emboss_height(fx_sample(ctx.uv + vec2<f32>(d3.x, 0.0)));
-    let h_l3 = emboss_height(fx_sample(ctx.uv - vec2<f32>(d3.x, 0.0)));
-    let h_d3 = emboss_height(fx_sample(ctx.uv + vec2<f32>(0.0, d3.y)));
-    let h_u3 = emboss_height(fx_sample(ctx.uv - vec2<f32>(0.0, d3.y)));
-    let h_br3 = emboss_height(fx_sample(ctx.uv + vec2<f32>(d3.x, d3.y)));
-    let h_tl3 = emboss_height(fx_sample(ctx.uv - vec2<f32>(d3.x, d3.y)));
-    let h_bl3 = emboss_height(fx_sample(ctx.uv + vec2<f32>(-d3.x, d3.y)));
-    let h_tr3 = emboss_height(fx_sample(ctx.uv + vec2<f32>(d3.x, -d3.y)));
+    let c_br = fx_sample(ctx.uv + vec2<f32>(d2.x, d2.y));
+    let c_tl = fx_sample(ctx.uv - vec2<f32>(d2.x, d2.y));
+    let c_bl = fx_sample(ctx.uv + vec2<f32>(-d2.x, d2.y));
+    let c_tr = fx_sample(ctx.uv + vec2<f32>(d2.x, -d2.y));
 
-    let g3_ax = vec2<f32>(h_r3 - h_l3, h_d3 - h_u3) * 0.5;
-    let d_main = h_br3 - h_tl3;
-    let d_cross = h_bl3 - h_tr3;
-    let g3_diag = vec2<f32>(d_main - d_cross, d_main + d_cross) * 0.35355339;
-    let g3 = g3_ax * 0.58 + g3_diag * 0.42;
+    let mean_luma = (
+        ctx.luma * 2.0
+        + fx_luma(c_r1) + fx_luma(c_l1) + fx_luma(c_d1) + fx_luma(c_u1)
+    ) * 0.16666667;
 
-    // Multi-scale relief gradient combining isotropic Scharr + 1px + 3px bevels
-    let g_comb = nb.grad * 1.2 + g1 * 0.8 + g3 * 1.75;
-    let edge_mag = length(g_comb);
+    // Normalize samples via fx_adaptive_exposure BEFORE differentiating so dark & bright scenes carve sharply.
+    let h_c  = emboss_height(fx_adaptive_exposure(ctx.rgb, mean_luma));
+    let h_r1 = emboss_height(fx_adaptive_exposure(c_r1, mean_luma));
+    let h_l1 = emboss_height(fx_adaptive_exposure(c_l1, mean_luma));
+    let h_d1 = emboss_height(fx_adaptive_exposure(c_d1, mean_luma));
+    let h_u1 = emboss_height(fx_adaptive_exposure(c_u1, mean_luma));
+    let h_br = emboss_height(fx_adaptive_exposure(c_br, mean_luma));
+    let h_tl = emboss_height(fx_adaptive_exposure(c_tl, mean_luma));
+    let h_bl = emboss_height(fx_adaptive_exposure(c_bl, mean_luma));
+    let h_tr = emboss_height(fx_adaptive_exposure(c_tr, mean_luma));
 
-    // Ultra-fine satin-brushed anodized metal micro-grain
-    let px_pos = ctx.uv * ctx.res;
-    let brush_streak = fx_vnoise2(vec2<f32>(px_pos.x * 0.075, px_pos.y * 0.92)) - 0.5;
-    let micro_grain = fx_hash21(floor(px_pos) + vec2<f32>(19.3, 47.1)) - 0.5;
-    let brush = brush_streak * 0.72 + micro_grain * 0.28;
+    let h_mean = (h_c * 2.0 + h_r1 + h_l1 + h_d1 + h_u1) * 0.16666667;
+    let g_fine = vec2<f32>(h_r1 - h_l1, h_d1 - h_u1) * 0.5;
+    let d_main = h_br - h_tl;
+    let d_cross = h_bl - h_tr;
+    let g_diag = vec2<f32>(d_main - d_cross, d_main + d_cross) * 0.35355339;
 
-    // Sculpted 3D relief normal
-    let relief_depth = 2.6 + 3.4 * ctx.param_a;
-    let n_xy = -g_comb * relief_depth + vec2<f32>(brush * 0.015, brush * (0.062 + 0.045 * ctx.param_b));
-    let normal = normalize(vec3<f32>(n_xy.x, n_xy.y, 1.0));
+    // Razor-crisp directional relief gradient (no mushy 3px pillow blur).
+    let g = g_fine * 1.65 + g_diag * 0.80;
+    let edge_mag = length(g);
 
-    // Studio raking light: upper-left 45 deg when static; smooth orbit when ctx.motion > 0.0
-    let phase = fx_motion_phase(ctx.motion, ctx.speed);
+    // Studio raking light: upper-left -135 deg when static; smooth orbit when ctx.motion > 0.0.
     let is_anim = ctx.motion > 0.0001;
-    let orbit = select(0.0, phase * (0.85 + 0.75 * ctx.motion), is_anim);
+    let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), is_anim);
+    let orbit = select(0.0, phase * (1.10 + 0.65 * ctx.motion), is_anim);
     let light_angle = -2.35619449 + orbit;
-    let lx = cos(light_angle);
-    let ly = sin(light_angle);
-    let elev = 0.56 + select(0.0, sin(phase * 0.9) * 0.12 * ctx.motion, is_anim);
+    let light_2d = vec2<f32>(cos(light_angle), sin(light_angle));
 
-    let key_dir = normalize(vec3<f32>(lx, ly, elev));
-    let fill_dir = normalize(vec3<f32>(-lx, -ly, 0.78));
-    let half_vec = normalize(key_dir + vec3<f32>(0.0, 0.0, 1.0));
+    let slope = dot(g, light_2d) * (3.8 + 4.4 * ctx.param_a);
+    let relief_depth = 2.4 + 3.0 * ctx.param_a;
+    let normal = emboss_norm3(vec3<f32>(-g.x * relief_depth, -g.y * relief_depth, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+    let key_dir = emboss_norm3(vec3<f32>(light_2d.x, light_2d.y, 0.54), vec3<f32>(-0.6, -0.6, 0.5));
+    let half_vec = emboss_norm3(key_dir + vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
 
-    // Adaptive shadow lift + anodized satin pewter/silver base with tasteful source hue infusion
-    let lifted_luma = clamp(
-        0.34 + 0.44 * fx_pow_safe(clamp(nb.mean_luma, 0.0, 1.0), 0.72) + (ctx.param_c - 0.5) * 0.14,
-        0.18,
-        0.92
-    );
+    // Bright stamped platinum plate via fx_paper_substrate (clean brushed silver tooth).
+    let plate_rgb = vec3<f32>(0.76, 0.78, 0.81);
+    let plate = fx_paper_substrate(ctx.uv, plate_rgb, 0.22 + 0.36 * ctx.param_b);
+
+    // Subtle tasteful source hue infusion (keeps iconic sterling-platinum bas-relief look).
     let src_max = max(ctx.rgb.r, max(ctx.rgb.g, ctx.rgb.b));
     let norm_hue = ctx.rgb / max(src_max, 0.16);
-    let hue_valid = fx_sstep(0.04, 0.28, src_max);
-    let pewter_neutral = vec3<f32>(0.53, 0.55, 0.59);
-    let tinted_metal = mix(pewter_neutral, clamp(norm_hue * 0.72 + vec3<f32>(0.22, 0.23, 0.26), vec3<f32>(0.0), vec3<f32>(1.0)), hue_valid);
-    let anodized = mix(pewter_neutral, tinted_metal, 0.58 * ctx.color_mix);
-    let base_metal = anodized * (0.72 + 0.54 * lifted_luma) * (1.0 + brush * (0.062 + 0.042 * ctx.param_b));
+    let hue_valid = fx_sstep(0.05, 0.28, src_max);
+    let tinted_plate = mix(
+        plate,
+        plate * mix(vec3<f32>(1.0), clamp(norm_hue, vec3<f32>(0.0), vec3<f32>(1.0)), 0.22 * hue_valid),
+        ctx.color_mix * 0.34
+    );
 
-    // Lighting: raking diffuse + cool bounce fill + directional bevel + satin/bevel specular
-    let key_diff = clamp(dot(normal, key_dir), 0.0, 1.0);
-    let fill_diff = clamp(dot(normal, fill_dir), 0.0, 1.0);
-    let bevel = clamp(dot(n_xy, vec2<f32>(lx, ly)) * 0.75, -1.0, 1.0);
+    // Subtle directional raking sheen across the stamped plate (shifts smoothly with orbiting light).
+    let plate_sheen = dot((ctx.uv - vec2<f32>(0.5, 0.5)) * 1.45, light_2d) * (0.075 + 0.055 * ctx.param_c);
+    var col = tinted_plate * (0.94 + 0.14 * h_c + plate_sheen);
 
+    // Asymmetric stamped carving: deep sharp obsidian undercuts & blazing silver crests.
+    let dark_cut = fx_sstep(0.012, 0.44, max(-slope, 0.0));
+    let bright_rim = fx_sstep(0.012, 0.38, max(slope, 0.0));
+    let cavity_micro = clamp((h_c - h_mean) * (0.50 + 0.35 * ctx.param_c), -0.18, 0.18);
+
+    col = mix(col, vec3<f32>(0.075, 0.090, 0.120), dark_cut * 0.86);
+    col = mix(col, vec3<f32>(0.985, 0.992, 1.000), bright_rim * 0.84);
+    col = col + vec3<f32>(cavity_micro);
+
+    // Tight Blinn-Phong bevel specular glint on carved edges (squaring only).
     let ndh = clamp(dot(normal, half_vec), 0.0, 1.0);
-    let satin_sheen = fx_pow_safe(ndh, 10.0 + 14.0 * ctx.param_b);
-    let bevel_spec = fx_pow_safe(ndh, 38.0 + 36.0 * ctx.param_b);
-    let bevel_mask = 0.30 + 0.70 * fx_sstep(0.012, 0.15, edge_mag);
+    let spec16 = emboss_spec16(ndh);
+    let spec_bevel = spec16 * spec16 * (0.28 + 0.36 * ctx.param_b) * fx_sstep(0.015, 0.16, edge_mag);
+    col = col + vec3<f32>(0.97, 0.985, 1.0) * spec_bevel;
 
-    // Subtle cavity ambient occlusion in carved creases
-    let cavity = clamp(
-        1.0 - max(-nb.local_contrast, 0.0) * (0.85 + 0.45 * ctx.param_c) - nb.edge * 0.22,
-        0.64,
-        1.06
-    );
-
-    // Subtle directional softbox reflection across the brushed metal plate
-    let plate_sheen = clamp(dot((ctx.uv - vec2<f32>(0.5, 0.5)) * 1.35, vec2<f32>(lx, ly)), -1.0, 1.0);
-
-    let key_tint = vec3<f32>(1.04, 1.02, 0.99);
-    let fill_tint = vec3<f32>(0.76, 0.82, 0.90);
-    let lit = base_metal * (0.34 + 0.68 * key_diff * key_tint + 0.24 * fill_diff * fill_tint) * cavity
-        + base_metal * (bevel * 0.34);
-
-    let spec_col = mix(vec3<f32>(0.94, 0.96, 1.0), base_metal * 1.25 + vec3<f32>(0.20), 0.36 * ctx.color_mix);
-    let spec_term = spec_col * (
-        satin_sheen * (0.18 + 0.14 * ctx.param_b)
-        + bevel_spec * (0.34 + 0.26 * ctx.param_b) * bevel_mask
-        + plate_sheen * 0.085
-    );
-
-    return fx_soft_shoulder(lit + spec_term);
+    return fx_soft_shoulder(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
