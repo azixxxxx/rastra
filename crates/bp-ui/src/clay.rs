@@ -84,11 +84,12 @@ pub enum ExtendedHitAction {
     ToggleAlphaCodersKeyEdit,
     ClearAlphaCodersKey,
     FocusAlphaCodersKey,
+    FocusWallhavenKey,
     SelectLiveFx(u8),
     SetWallhavenSorting(u8),
     SetWallhavenTopRange(u8),
     SetWallhavenTopic(u8),
-    SetWallhavenPurity(u8),
+    SetContentPurity(u8),
     SetColorFilter(Option<u32>),
 }
 
@@ -107,6 +108,7 @@ impl HitAction {
     const EXT_AC_KEY_EDIT: usize = usize::MAX - 6;
     const EXT_AC_KEY_CLEAR: usize = usize::MAX - 7;
     const EXT_AC_KEY_FOCUS: usize = usize::MAX - 8;
+    const EXT_WH_KEY_FOCUS: usize = usize::MAX - 9;
     const EXT_LIVE_FX_HI: usize = usize::MAX - 0x0100;
     const EXT_LIVE_FX_LO: usize = usize::MAX - 0x01FF;
     const EXT_WH_SORT_HI: usize = usize::MAX - 0x0200;
@@ -137,6 +139,8 @@ impl HitAction {
     pub const ClearAlphaCodersKey: HitAction = HitAction::SelectItem(Self::EXT_AC_KEY_CLEAR);
     #[allow(non_upper_case_globals)]
     pub const FocusAlphaCodersKey: HitAction = HitAction::SelectItem(Self::EXT_AC_KEY_FOCUS);
+    #[allow(non_upper_case_globals)]
+    pub const FocusWallhavenKey: HitAction = HitAction::SelectItem(Self::EXT_WH_KEY_FOCUS);
 
     #[inline]
     pub const fn select_live_fx(code: u8) -> HitAction {
@@ -159,8 +163,13 @@ impl HitAction {
     }
 
     #[inline]
-    pub const fn set_wallhaven_purity(code: u8) -> HitAction {
+    pub const fn set_content_purity(code: u8) -> HitAction {
         HitAction::SelectItem(Self::EXT_WH_PURITY_HI - code as usize)
+    }
+
+    #[inline]
+    pub const fn set_wallhaven_purity(code: u8) -> HitAction {
+        Self::set_content_purity(code)
     }
 
     #[inline]
@@ -192,6 +201,8 @@ impl HitAction {
             Some(ExtendedHitAction::ClearAlphaCodersKey)
         } else if v == Self::EXT_AC_KEY_FOCUS {
             Some(ExtendedHitAction::FocusAlphaCodersKey)
+        } else if v == Self::EXT_WH_KEY_FOCUS {
+            Some(ExtendedHitAction::FocusWallhavenKey)
         } else if v >= Self::EXT_LIVE_FX_LO && v <= Self::EXT_LIVE_FX_HI {
             Some(ExtendedHitAction::SelectLiveFx((Self::EXT_LIVE_FX_HI - v) as u8))
         } else if v >= Self::EXT_WH_SORT_LO && v <= Self::EXT_WH_SORT_HI {
@@ -201,7 +212,7 @@ impl HitAction {
         } else if v >= Self::EXT_WH_TOPIC_LO && v <= Self::EXT_WH_TOPIC_HI {
             Some(ExtendedHitAction::SetWallhavenTopic((Self::EXT_WH_TOPIC_HI - v) as u8))
         } else if v >= Self::EXT_WH_PURITY_LO && v <= Self::EXT_WH_PURITY_HI {
-            Some(ExtendedHitAction::SetWallhavenPurity((Self::EXT_WH_PURITY_HI - v) as u8))
+            Some(ExtendedHitAction::SetContentPurity((Self::EXT_WH_PURITY_HI - v) as u8))
         } else if v == Self::EXT_COLOR_NONE {
             Some(ExtendedHitAction::SetColorFilter(None))
         } else if v >= Self::EXT_COLOR_LO && v <= Self::EXT_COLOR_HI {

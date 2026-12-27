@@ -93,7 +93,7 @@ impl FxCategory {
     }
 }
 
-/// Complete catalog of 97 Studio & Desktop effects (+ 6 `LiveFxId` = 103 total, v2.3.0).
+/// Complete catalog of 93 primary Studio & Desktop effects (+ 6 `LiveFxId` = 99 total, v2.3.1).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioFxId {
@@ -178,30 +178,26 @@ pub enum StudioFxId {
     ThinFilm = 72,
     Watercolor = 73,
     Waves = 74,
-    // GLITCH (13)
-    Crt = 75,
-    Vhs = 76,
-    Glitch = 77,
-    Chroma = 78,
-    Grain = 79,
-    Split = 80,
-    Beacon = 81,
-    Datamosh = 82,
-    DigitalDistortion = 83,
-    Forensics = 84,
-    Lofi = 85,
-    PixelSort = 86,
-    Scanline = 87,
+    // GLITCH (9)
+    Vhs = 75,
+    Glitch = 76,
+    Beacon = 77,
+    Datamosh = 78,
+    DigitalDistortion = 79,
+    Forensics = 80,
+    Lofi = 81,
+    PixelSort = 82,
+    Scanline = 83,
     // WARP (9)
-    Liquid = 88,
-    Pinch = 89,
-    Polar = 90,
-    Ripple = 91,
-    Shear = 92,
-    Smudge = 93,
-    Spherize = 94,
-    Twirl = 95,
-    ZigZag = 96,
+    Liquid = 84,
+    Pinch = 85,
+    Polar = 86,
+    Ripple = 87,
+    Shear = 88,
+    Smudge = 89,
+    Spherize = 90,
+    Twirl = 91,
+    ZigZag = 92,
 }
 
 /// Descriptor for one effect entry inside [`ALL_STUDIO_FX`].
@@ -243,7 +239,7 @@ const fn fx_desc(
     }
 }
 
-pub const ALL_STUDIO_FX: [StudioFxDesc; 97] = [
+pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     // GRID (16)
     fx_desc(StudioFxId::Clean, "CLEAN", "CLEAN", FxCategory::Grid, false, Some(FxMode::Clean), Some(0), ["SCALE", "DENSITY", "MIX"]),
     fx_desc(StudioFxId::Ascii, "ASCII MATRIX", "ASCII", FxCategory::Grid, false, Some(FxMode::Ascii), Some(1), ["SCALE", "DENSITY", "MIX"]),
@@ -325,13 +321,9 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 97] = [
     fx_desc(StudioFxId::ThinFilm, "THIN-FILM", "THINFILM", FxCategory::Paint, true, None, Some(81), ["SHIFT", "SPEC", "MIX"]),
     fx_desc(StudioFxId::Watercolor, "WATERCOLOR", "WATERCLR", FxCategory::Paint, false, None, Some(82), ["WASH", "EDGE", "PAPER"]),
     fx_desc(StudioFxId::Waves, "SURFACE WAVES", "WAVES", FxCategory::Paint, true, None, Some(83), ["AMP", "FREQ", "CREST"]),
-    // GLITCH (13)
-    fx_desc(StudioFxId::Crt, "CRT SCAN", "CRT", FxCategory::Glitch, false, None, None, ["CURVE", "SCAN", "MASK"]),
+    // GLITCH (9)
     fx_desc(StudioFxId::Vhs, "VHS TRACKING", "VHS", FxCategory::Glitch, true, None, Some(23), ["TRACK", "BLEED", "NOISE"]),
     fx_desc(StudioFxId::Glitch, "DIGITAL GLITCH", "GLITCH", FxCategory::Glitch, true, None, Some(24), ["TEAR", "SHIFT", "RATE"]),
-    fx_desc(StudioFxId::Chroma, "CHROMA SPLIT", "CHROMA", FxCategory::Glitch, false, None, None, ["OFFSET", "ANGLE", "MIX"]),
-    fx_desc(StudioFxId::Grain, "FILM GRAIN", "GRAIN", FxCategory::Glitch, true, None, None, ["AMOUNT", "SIZE", "SOFT"]),
-    fx_desc(StudioFxId::Split, "A/B SPLIT WIPE", "SPLIT", FxCategory::Glitch, false, None, None, ["POS", "LINE", "MIX"]),
     fx_desc(StudioFxId::Beacon, "RADAR BEACON", "BEACON", FxCategory::Glitch, true, None, Some(84), ["SWEEP", "EDGE", "DECAY"]),
     fx_desc(StudioFxId::Datamosh, "DATAMOSH", "MOSH", FxCategory::Glitch, true, None, Some(85), ["BLOCK", "DRIFT", "SMEAR"]),
     fx_desc(StudioFxId::DigitalDistortion, "DIGITAL DISTORT", "DIGI DST", FxCategory::Glitch, true, None, Some(86), ["CORRUPT", "RGB", "BANDS"]),
@@ -596,8 +588,8 @@ pub enum ItemSource {
     Local,
 }
 
-/// Top-level Library blade tabs
-/// (`ALL | CURATED | WALLHAVEN | SPACE | POLY | ANIME | ALPHA | SHADERS`).
+/// Top-level Library blade tabs (`ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`).
+/// Discriminants preserve stable `HitAction::SetFilter` codes (`4` tombstoned from retired `POLY`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FilterTab {
@@ -605,26 +597,37 @@ pub enum FilterTab {
     Curated = 1,
     Wallhaven = 2,
     Space = 3,
-    PolyHaven = 4,
     Konachan = 5,
     AlphaCoders = 6,
     Shaders = 7,
 }
 
-pub const ALL_FILTER_TABS: [FilterTab; 8] = [
+pub const ALL_FILTER_TABS: [FilterTab; 7] = [
     FilterTab::All,
     FilterTab::Curated,
     FilterTab::Wallhaven,
     FilterTab::Space,
-    FilterTab::PolyHaven,
     FilterTab::Konachan,
     FilterTab::AlphaCoders,
     FilterTab::Shaders,
 ];
 
 impl FilterTab {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
     pub fn from_u8(v: u8) -> Option<Self> {
-        ALL_FILTER_TABS.get(v as usize).copied()
+        match v {
+            0 => Some(Self::All),
+            1 => Some(Self::Curated),
+            2 => Some(Self::Wallhaven),
+            3 => Some(Self::Space),
+            5 => Some(Self::Konachan),
+            6 => Some(Self::AlphaCoders),
+            7 => Some(Self::Shaders),
+            _ => None,
+        }
     }
 }
 
@@ -876,26 +879,46 @@ impl WallhavenTopic {
     }
 }
 
-/// Wallhaven purity filter (`NSFW` unlocks only when a personal Wallhaven API key is present).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WallhavenPurity {
-    Sfw,
-    Sketchy,
-    Nsfw,
+/// Global content purity filter (`SFW | SKETCHY | NSFW`, default `SFW`).
+///
+/// Clicking `NSFW` immediately enables `NSFW` for `ANIME` (Konachan `.com`, zero key) and `ALPHA`,
+/// while Wallhaven gracefully caps to `Sketchy (110)` when no personal Wallhaven API key is set.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContentPurity {
+    #[default]
+    Sfw = 0,
+    Sketchy = 1,
+    Nsfw = 2,
 }
 
-pub const ALL_WALLHAVEN_PURITIES: [WallhavenPurity; 3] = [
-    WallhavenPurity::Sfw,
-    WallhavenPurity::Sketchy,
-    WallhavenPurity::Nsfw,
+/// Per-item content rating tracked on [`LibraryItem`] for strict instant step-down purge.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContentRating {
+    #[default]
+    Sfw = 0,
+    Sketchy = 1,
+    Nsfw = 2,
+}
+
+/// Backwards-compatible alias for [`ContentPurity`].
+pub type WallhavenPurity = ContentPurity;
+
+pub const ALL_CONTENT_PURITIES: [ContentPurity; 3] = [
+    ContentPurity::Sfw,
+    ContentPurity::Sketchy,
+    ContentPurity::Nsfw,
 ];
 
-impl WallhavenPurity {
+pub const ALL_WALLHAVEN_PURITIES: [ContentPurity; 3] = ALL_CONTENT_PURITIES;
+
+impl ContentPurity {
     pub fn from_u8(v: u8) -> Option<Self> {
-        ALL_WALLHAVEN_PURITIES.get(v as usize).copied()
+        ALL_CONTENT_PURITIES.get(v as usize).copied()
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Sfw => "SFW",
             Self::Sketchy => "SKETCHY",
@@ -903,11 +926,71 @@ impl WallhavenPurity {
         }
     }
 
-    pub fn api_mask(self) -> &'static str {
+    pub const fn pill_label(self) -> &'static str {
+        match self {
+            Self::Sfw => "SFW",
+            Self::Sketchy => "SKT",
+            Self::Nsfw => "18+",
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Sfw => Self::Sketchy,
+            Self::Sketchy => Self::Nsfw,
+            Self::Nsfw => Self::Sfw,
+        }
+    }
+
+    pub const fn api_mask(self) -> &'static str {
         match self {
             Self::Sfw => "100",
             Self::Sketchy => "110",
             Self::Nsfw => "111",
+        }
+    }
+
+    pub const fn allows(self, rating: ContentRating) -> bool {
+        (rating as u8) <= (self as u8)
+    }
+}
+
+impl From<bp_catalog::ContentPurity> for ContentPurity {
+    fn from(value: bp_catalog::ContentPurity) -> Self {
+        match value {
+            bp_catalog::ContentPurity::Sfw => Self::Sfw,
+            bp_catalog::ContentPurity::Sketchy => Self::Sketchy,
+            bp_catalog::ContentPurity::Nsfw => Self::Nsfw,
+        }
+    }
+}
+
+impl From<ContentPurity> for bp_catalog::ContentPurity {
+    fn from(value: ContentPurity) -> Self {
+        match value {
+            ContentPurity::Sfw => Self::Sfw,
+            ContentPurity::Sketchy => Self::Sketchy,
+            ContentPurity::Nsfw => Self::Nsfw,
+        }
+    }
+}
+
+impl From<bp_catalog::ContentRating> for ContentRating {
+    fn from(value: bp_catalog::ContentRating) -> Self {
+        match value {
+            bp_catalog::ContentRating::Sfw => Self::Sfw,
+            bp_catalog::ContentRating::Sketchy => Self::Sketchy,
+            bp_catalog::ContentRating::Nsfw => Self::Nsfw,
+        }
+    }
+}
+
+impl From<ContentRating> for bp_catalog::ContentRating {
+    fn from(value: ContentRating) -> Self {
+        match value {
+            ContentRating::Sfw => Self::Sfw,
+            ContentRating::Sketchy => Self::Sketchy,
+            ContentRating::Nsfw => Self::Nsfw,
         }
     }
 }
@@ -932,6 +1015,8 @@ pub struct LibraryItem {
     pub title: String,
     pub kind: ItemKind,
     pub source: ItemSource,
+    /// Per-item content rating (`Sfw` / `Sketchy` / `Nsfw`).
+    pub rating: ContentRating,
     /// Master width in pixels (`0` if procedural shader / unknown).
     pub width: u32,
     /// Master height in pixels (`0` if procedural shader / unknown).
@@ -990,7 +1075,7 @@ pub struct FilterCacheKey {
     pub sort: WallhavenSorting,
     pub top_range: WallhavenTopRange,
     pub topic: WallhavenTopic,
-    pub purity: WallhavenPurity,
+    pub purity: ContentPurity,
     pub res_filter: ResolutionFilter,
     pub aspect_filter: AspectFilter,
     pub kind_filter: KindFilter,
@@ -1044,6 +1129,10 @@ impl LibraryFilterCache {
     fn clear_stale_rev(&mut self, catalog_rev: u64) {
         self.entries.retain(|(k, _)| k.catalog_rev == catalog_rev);
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -1077,7 +1166,7 @@ pub struct GuiState {
     pub wallhaven_sorting: WallhavenSorting,
     pub wallhaven_top_range: WallhavenTopRange,
     pub wallhaven_topic: WallhavenTopic,
-    pub wallhaven_purity: WallhavenPurity,
+    pub content_purity: ContentPurity,
     pub color_filter: Option<u32>,
     /// Committed active Wallhaven API key (only updated on explicit commit, never per keystroke).
     pub wh_api_key_input: String,
@@ -1158,6 +1247,7 @@ pub struct GuiState {
     pub pause_battery: bool,
     pub daemon_running: bool,
     pub daemon_paused: bool,
+    pub daemon_auto_paused: bool,
     pub daemon_rss_mb: f32,
     pub daemon_gpu_ms: f32,
     pub ipc_busy: bool,
@@ -1232,7 +1322,7 @@ impl GuiState {
             wallhaven_sorting: WallhavenSorting::Toplist,
             wallhaven_top_range: WallhavenTopRange::Month1,
             wallhaven_topic: WallhavenTopic::All,
-            wallhaven_purity: WallhavenPurity::Sfw,
+            content_purity: ContentPurity::Sfw,
             color_filter: None,
             wh_api_key_input: String::new(),
             wh_api_key_draft: String::new(),
@@ -1284,7 +1374,7 @@ impl GuiState {
             fx_crt: 0.35,
             post_chroma: false,
             fx_chroma: 0.25,
-            post_grain: true,
+            post_grain: false,
             fx_grain: 16.0,
             split_enabled: false,
             split_pos: 0.50,
@@ -1300,6 +1390,7 @@ impl GuiState {
             pause_battery: true,
             daemon_running: true,
             daemon_paused: false,
+            daemon_auto_paused: false,
             daemon_rss_mb: 26.4,
             daemon_gpu_ms: 1.4,
             ipc_busy: false,
@@ -1470,10 +1561,6 @@ impl GuiState {
             self.fx_state.active_category = desc.category;
         }
         match id {
-            StudioFxId::Crt => self.post_crt = !self.post_crt,
-            StudioFxId::Chroma => self.post_chroma = !self.post_chroma,
-            StudioFxId::Grain => self.post_grain = !self.post_grain,
-            StudioFxId::Split => self.split_enabled = !self.split_enabled,
             StudioFxId::MatrixRain => {
                 self.fx_state.selected_fx = id;
                 self.fx_state.live_fx = None;
@@ -1491,8 +1578,52 @@ impl GuiState {
                 } else {
                     self.fx_mode = FxMode::Clean;
                 }
+                if id == StudioFxId::Clean && !self.fx_is_active() {
+                    self.split_enabled = false;
+                }
             }
         }
+    }
+
+    /// Returns `true` when any visual FX pass, palette, post-FX, or AI depth is active.
+    pub fn fx_is_active(&self) -> bool {
+        self.fx_state.live_fx.is_some()
+            || self.fx_state.selected_fx != StudioFxId::Clean
+            || self.fx_mode != FxMode::Clean
+            || self.fx_palette != FxPalette::Orig
+            || (self.post_crt && self.fx_crt > 0.001)
+            || (self.post_chroma && self.fx_chroma > 0.001)
+            || (self.post_grain && self.fx_grain > 0.001)
+            || (self.depth_ai_enabled && self.depth_model_state == DepthModelUiState::Ready)
+    }
+
+    /// Toggle `[ A/B ]` split compare via `\` keyboard shortcut (disabled on `Clean` when `!fx_active`).
+    pub fn toggle_split_shortcut(&mut self) -> bool {
+        if self.fx_is_active() || self.split_enabled {
+            self.split_enabled = !self.split_enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when the currently selected item in Studio/Library is a procedural/custom shader.
+    pub fn selected_item_is_shader(&self) -> bool {
+        if let Some(aid) = self.effective_selected_id() {
+            if let Some(it) = self.items.iter().find(|it| it.id == aid) {
+                return it.kind == ItemKind::Shader;
+            }
+        }
+        self.items
+            .get(self.selected_idx)
+            .is_some_and(|it| it.kind == ItemKind::Shader)
+    }
+
+    /// Returns `true` when `items` contains at least one `Video` or `Scene` entry (controls `KIND:` row).
+    pub fn has_video_or_scene_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|it| matches!(it.kind, ItemKind::Video | ItemKind::Scene))
     }
 
     pub fn select_live_fx(&mut self, id: LiveFxId) {
@@ -1625,7 +1756,7 @@ impl GuiState {
             || self.wallhaven_category != WallhavenCategory::All
             || self.wallhaven_sorting != WallhavenSorting::Toplist
             || self.wallhaven_top_range != WallhavenTopRange::Month1
-            || self.wallhaven_purity != WallhavenPurity::Sfw
+            || self.content_purity != ContentPurity::Sfw
             || self.color_filter.is_some()
     }
 
@@ -1653,7 +1784,7 @@ impl GuiState {
             sort: self.wallhaven_sorting,
             top_range: self.wallhaven_top_range,
             topic: self.wallhaven_topic,
-            purity: self.wallhaven_purity,
+            purity: self.content_purity,
             res_filter: self.res_filter,
             aspect_filter: self.aspect_filter,
             kind_filter: self.kind_filter,
@@ -1671,6 +1802,74 @@ impl GuiState {
     pub fn filter_cache_stats(&self) -> (u64, u64) {
         let c = self.filter_cache.borrow();
         (c.hits, c.misses)
+    }
+
+    /// Clear all cached filtered index slices immediately (e.g. on purity step-down purge).
+    pub fn clear_filter_cache(&self) {
+        self.filter_cache.borrow_mut().clear();
+    }
+
+    /// Strictly purge any resident items whose [`ContentRating`] exceeds `self.content_purity`,
+    /// clear `filter_cache`, and reset selection to the theme default shader if the active item
+    /// was purged. Returns the purged [`AssetId`]s so the host pipeline can free GPU slots and
+    /// delete cached disk thumbnails.
+    pub fn purge_disallowed_items(&mut self) -> Vec<AssetId> {
+        let allowed = self.content_purity;
+        let purged: Vec<AssetId> = self
+            .items
+            .iter()
+            .filter(|it| !allowed.allows(it.rating))
+            .map(|it| it.id)
+            .collect();
+        self.clear_filter_cache();
+        if purged.is_empty() {
+            return purged;
+        }
+        let sel_was_purged = self
+            .effective_selected_id()
+            .is_some_and(|aid| purged.contains(&aid));
+        if self
+            .hovered_asset_id
+            .is_some_and(|hid| purged.contains(&hid))
+        {
+            self.hovered_asset_id = None;
+            self.hovered_idx = None;
+        }
+        self.items.retain(|it| allowed.allows(it.rating));
+        if sel_was_purged {
+            self.select_default_shader_fallback();
+        } else {
+            self.reconcile_selection();
+        }
+        self.mark_library_dirty();
+        self.sync_layout();
+        purged
+    }
+
+    /// Select the theme's matching built-in shader (or first shader / first item) after a Studio hero purge.
+    pub fn select_default_shader_fallback(&mut self) {
+        let preferred_title = match self.theme_id {
+            ThemeId::LimestoneBraun => "LIMESTONE SILK WAVE",
+            ThemeId::BlueprintFog => "BLUEPRINT FLOW",
+            ThemeId::CeladonSage => "CELADON DEW",
+            ThemeId::MorningMist => "ALPINE MIST",
+            ThemeId::TwilightSlate => "MONOLITH SHAFT",
+        };
+        if let Some(idx) = self
+            .items
+            .iter()
+            .position(|it| it.kind == ItemKind::Shader && it.title == preferred_title)
+            .or_else(|| self.items.iter().position(|it| it.kind == ItemKind::Shader))
+        {
+            self.selected_idx = idx;
+            self.selected_asset_id = Some(self.items[idx].id);
+        } else if !self.items.is_empty() {
+            self.selected_idx = 0;
+            self.selected_asset_id = Some(self.items[0].id);
+        } else {
+            self.selected_idx = 0;
+            self.selected_asset_id = None;
+        }
     }
 
     /// Reset scroll & stale hover whenever a query or filter changes (`ADR-0009 §5`).
@@ -1729,8 +1928,13 @@ impl GuiState {
     }
 
     pub fn set_kind_filter(&mut self, kind: KindFilter) {
-        if self.kind_filter != kind {
-            self.kind_filter = kind;
+        let resolved = if self.has_video_or_scene_items() {
+            kind
+        } else {
+            KindFilter::All
+        };
+        if self.kind_filter != resolved {
+            self.kind_filter = resolved;
             self.reset_scroll_and_hover();
             self.sync_layout();
         }
@@ -1783,17 +1987,32 @@ impl GuiState {
         !self.wh_api_key_input.trim().is_empty()
     }
 
-    pub fn set_wallhaven_purity(&mut self, purity: WallhavenPurity) {
-        let resolved = if purity == WallhavenPurity::Nsfw && !self.has_wallhaven_api_key() {
-            WallhavenPurity::Sfw
+    /// Set global content purity (`SFW | SKETCHY | NSFW`), never blocking `NSFW` when Wallhaven
+    /// API key is absent, and immediately purging disallowed items when stepping down.
+    pub fn set_content_purity(&mut self, purity: ContentPurity) -> Vec<AssetId> {
+        let prev = self.content_purity;
+        self.content_purity = purity;
+        let purged = if (purity as u8) < (prev as u8) {
+            self.purge_disallowed_items()
         } else {
-            purity
+            Vec::new()
         };
-        if self.wallhaven_purity != resolved {
-            self.wallhaven_purity = resolved;
+        if prev != purity {
+            self.clear_filter_cache();
             self.reset_scroll_and_hover();
+            self.mark_library_dirty();
             self.sync_layout();
         }
+        purged
+    }
+
+    pub fn set_wallhaven_purity(&mut self, purity: ContentPurity) {
+        let _ = self.set_content_purity(purity);
+    }
+
+    pub fn focus_wallhaven_key_input(&mut self) {
+        self.filters_open = true;
+        self.start_wh_api_key_edit();
     }
 
     pub fn set_color_filter(&mut self, color: Option<u32>) {
@@ -1820,9 +2039,6 @@ impl GuiState {
         let changed = next != self.wh_api_key_input;
         self.wh_api_key_editing = false;
         self.wh_api_key_input = next;
-        if !self.has_wallhaven_api_key() && self.wallhaven_purity == WallhavenPurity::Nsfw {
-            self.set_wallhaven_purity(WallhavenPurity::Sfw);
-        }
         if changed {
             self.sync_layout();
         }
@@ -1847,9 +2063,6 @@ impl GuiState {
         self.wh_api_key_input.clear();
         self.wh_api_key_draft.clear();
         self.wh_api_key_editing = false;
-        if self.wallhaven_purity == WallhavenPurity::Nsfw {
-            self.set_wallhaven_purity(WallhavenPurity::Sfw);
-        }
         self.reset_scroll_and_hover();
         self.sync_layout();
     }
@@ -1990,6 +2203,10 @@ impl GuiState {
                 self.focus_alphacoders_key_input();
                 true
             }
+            ExtendedHitAction::FocusWallhavenKey => {
+                self.focus_wallhaven_key_input();
+                true
+            }
             ExtendedHitAction::ToggleDepthAi => {
                 self.toggle_depth_ai();
                 true
@@ -2027,9 +2244,9 @@ impl GuiState {
                     false
                 }
             }
-            ExtendedHitAction::SetWallhavenPurity(code) => {
-                if let Some(p) = WallhavenPurity::from_u8(code) {
-                    self.set_wallhaven_purity(p);
+            ExtendedHitAction::SetContentPurity(code) => {
+                if let Some(p) = ContentPurity::from_u8(code) {
+                    let _ = self.set_content_purity(p);
                     true
                 } else {
                     false
@@ -2078,6 +2295,7 @@ impl GuiState {
     }
 
     pub fn reset_filters(&mut self) {
+        let stepping_down = self.content_purity != ContentPurity::Sfw;
         self.filter = FilterTab::All;
         self.res_filter = ResolutionFilter::Any;
         self.aspect_filter = AspectFilter::Any;
@@ -2087,10 +2305,13 @@ impl GuiState {
         self.wallhaven_sorting = WallhavenSorting::Toplist;
         self.wallhaven_top_range = WallhavenTopRange::Month1;
         self.wallhaven_topic = WallhavenTopic::All;
-        self.wallhaven_purity = WallhavenPurity::Sfw;
+        self.content_purity = ContentPurity::Sfw;
         self.color_filter = None;
         self.wallhaven_results_query = None;
         self.query.clear();
+        if stepping_down {
+            let _ = self.purge_disallowed_items();
+        }
         self.reset_scroll_and_hover();
         self.sync_layout();
     }
@@ -2190,7 +2411,7 @@ impl GuiState {
             self.wallhaven_sorting as u8,
             self.wallhaven_top_range as u8,
             self.wallhaven_topic as u8,
-            self.wallhaven_purity as u8,
+            self.content_purity as u8,
         ]);
         if let Some(c) = self.color_filter {
             mix(&[1]);
@@ -2221,6 +2442,9 @@ impl GuiState {
 
     /// Rebuild [`MasonryLayout`] once when query, filter, items, or viewport dimensions changed.
     pub fn sync_layout(&mut self) {
+        if self.kind_filter != KindFilter::All && !self.has_video_or_scene_items() {
+            self.kind_filter = KindFilter::All;
+        }
         self.reconcile_selection();
         let sig = self.layout_signature();
         if !self.masonry.matches(sig, self.viewport_w, self.viewport_h) {
@@ -2291,17 +2515,20 @@ impl GuiState {
             .iter()
             .enumerate()
             .filter(|(_, it)| {
+                if !self.content_purity.allows(it.rating) {
+                    return false;
+                }
                 let source_ok = match self.filter {
                     FilterTab::All => match it.source {
                         ItemSource::Wallhaven => self.wallhaven_enabled,
                         ItemSource::Konachan => self.konachan_enabled,
                         ItemSource::AlphaCoders => self.has_alphacoders_api_key(),
+                        ItemSource::PolyHaven => false,
                         _ => true,
                     },
                     FilterTab::Curated => matches!(it.source, ItemSource::Curated | ItemSource::Local),
                     FilterTab::Wallhaven => self.wallhaven_enabled && it.source == ItemSource::Wallhaven,
                     FilterTab::Space => it.source == ItemSource::Space,
-                    FilterTab::PolyHaven => it.source == ItemSource::PolyHaven,
                     FilterTab::Konachan => self.konachan_enabled && it.source == ItemSource::Konachan,
                     FilterTab::AlphaCoders => self.has_alphacoders_api_key() && it.source == ItemSource::AlphaCoders,
                     FilterTab::Shaders => it.kind == ItemKind::Shader || it.source == ItemSource::BuiltinShader,
@@ -2483,6 +2710,7 @@ pub fn default_items() -> Vec<LibraryItem> {
             title: title.into(),
             kind,
             source,
+            rating: ContentRating::Sfw,
             width,
             height,
             tags: tags.iter().map(|t| (*t).to_string()).collect(),

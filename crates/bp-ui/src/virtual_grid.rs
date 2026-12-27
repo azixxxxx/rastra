@@ -403,8 +403,8 @@ mod tests {
     use crate::clay::HitAction;
     use crate::ffi::BP_UI_CMD_GLASS;
     use crate::state::{
-        AspectFilter, FilterTab, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
-        ResolutionFilter, WallhavenCategory,
+        AspectFilter, ContentRating, FilterTab, GuiState, GuiView, ItemKind, ItemSource,
+        KindFilter, LibraryItem, ResolutionFilter, WallhavenCategory,
     };
     use crate::theme::ThemeId;
     use crate::UiContext;
@@ -457,6 +457,7 @@ mod tests {
                 title,
                 kind,
                 source,
+                rating: ContentRating::Sfw,
                 width: if kind == ItemKind::Shader { 0 } else { w },
                 height: if kind == ItemKind::Shader { 0 } else { h },
                 tags,

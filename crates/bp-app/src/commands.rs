@@ -469,7 +469,7 @@ fn decode_image_rgba8_bounded(bytes: &[u8]) -> Result<image::RgbaImage, String> 
 }
 
 /// Build an `apply` `IpcRequest`, pre-compiling WGSL -> MSL / HLSL + packed params + optional FX.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn prepare_apply_request(
     id: u64,
     raw_target: &str,
@@ -629,7 +629,7 @@ pub fn prepare_apply_request_v2(
     Ok(req)
 }
 
-/// Build an `apply` `IpcRequest` to restore the persisted `WallpaperConfig` + `FxConfig` on daemon boot.
+/// Build an `apply` `IpcRequest` to restore the persisted `WallpaperConfig` + `FxConfigV2` on daemon boot.
 pub fn build_restore_request_from_config(
     cfg: &WallpaperConfig,
     env: &AppEnv,
@@ -640,8 +640,9 @@ pub fn build_restore_request_from_config(
             msg: "no active_id configured for daemon restore".to_string(),
         });
     }
-    let fx_cfg = FxConfig::from(&cfg.fx);
-    prepare_apply_request(
+    let mut fx_v2 = FxConfigV2::from(&cfg.fx);
+    fx_v2.speed = clamp_shader_speed(cfg.shader_speed);
+    prepare_apply_request_v2(
         1,
         &cfg.active_id,
         &cfg.display_id,
@@ -653,7 +654,7 @@ pub fn build_restore_request_from_config(
         cfg.muted,
         cfg.pause_on_fullscreen,
         cfg.pause_on_battery,
-        Some(&fx_cfg),
+        Some(&fx_v2),
         env,
     )
 }
@@ -2210,10 +2211,15 @@ fn cmd_fx_ipc(
     let cfg_path = env.config_path();
     let original = cli_try!(err, load_config_checked(&cfg_path));
     let mut saved_cfg = original.clone();
-    let fx_cfg = fa.fx.patch(FxConfig::from(&saved_cfg.fx));
-    let speed = fa.speed.unwrap_or(saved_cfg.shader_speed);
+    let speed = clamp_shader_speed(fa.speed.unwrap_or(saved_cfg.shader_speed));
+    let mut fx_v2 = FxConfigV2::from(&saved_cfg.fx);
+    fx_v2.speed = speed;
+    if fa.fx.any_set {
+        fx_v2 = fa.fx.patch_v2(fx_v2);
+        fx_v2.speed = speed;
+    }
     let req = if fa.cmd == "apply" || !fa.target.is_empty() {
-        match prepare_apply_request(
+        match prepare_apply_request_v2(
             1,
             &fa.target,
             &saved_cfg.display_id,
@@ -2225,7 +2231,7 @@ fn cmd_fx_ipc(
             saved_cfg.muted,
             saved_cfg.pause_on_fullscreen,
             saved_cfg.pause_on_battery,
-            Some(&fx_cfg),
+            Some(&fx_v2),
             env,
         ) {
             Ok(r) => r,
@@ -2255,14 +2261,12 @@ fn cmd_fx_ipc(
             ..IpcRequest::default()
         };
         if env.is_windows() {
-            r.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(fx_cfg.mode, true, false);
+            r.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, true, false);
         } else {
-            r.fx_msl = bp_core::effects::generate_fx_shader_for_mode(fx_cfg.mode, false, false);
+            r.fx_msl = bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, false, false);
         }
-        let mut fx_v2 = FxConfigV2::from(&fx_cfg);
-        fx_v2.speed = clamp_shader_speed(speed);
         r.packed_fx = pack_fx_params_v2(&fx_v2);
-        match fx_config_to_json(&fx_cfg) {
+        match fx_config_to_json(&fx_v2.base) {
             Ok(j) => r.fx_json = j,
             Err(e) => {
                 emit!(err, "FX JSON encode failed: {e}");
@@ -2300,9 +2304,9 @@ fn cmd_fx_ipc(
         };
         saved_cfg.active_id = absolutize_fs_path(&raw_persisted);
     }
-    saved_cfg.shader_speed = clamp_shader_speed(speed);
+    saved_cfg.shader_speed = speed;
     if fa.fx.any_set {
-        saved_cfg.fx = PersistedFxConfig::from(&fx_cfg);
+        saved_cfg.fx = PersistedFxConfig::from(&fx_v2);
     }
     if let Err(e) = save_config_checked(&cfg_path, &saved_cfg, Some(&original)) {
         emit!(err, "config save failed: {e}");
@@ -2517,8 +2521,9 @@ fn cmd_next(
     } else {
         cfg.display_id.clone()
     };
-    let fx_cfg = FxConfig::from(&cfg.fx);
-    let req = match prepare_apply_request(
+    let mut fx_v2 = FxConfigV2::from(&cfg.fx);
+    fx_v2.speed = clamp_shader_speed(cfg.shader_speed);
+    let req = match prepare_apply_request_v2(
         1,
         &next_target,
         &disp,
@@ -2530,7 +2535,7 @@ fn cmd_next(
         cfg.muted,
         cfg.pause_on_fullscreen,
         cfg.pause_on_battery,
-        Some(&fx_cfg),
+        Some(&fx_v2),
         env,
     ) {
         Ok(r) => r,
@@ -2583,17 +2588,17 @@ fn cmd_play_daemon(
     let cfg_path = env.config_path();
     let original = cli_try!(err, load_config_checked(&cfg_path));
     let prev_cfg = original.clone();
-    let effective_fx = if pa.fx.any_set {
-        pa.fx.patch(FxConfig::from(&prev_cfg.fx))
-    } else {
-        FxConfig::from(&prev_cfg.fx)
-    };
-    let fx_opt = if fx_is_active(&effective_fx) || effective_fx.split_enabled {
-        Some(&effective_fx)
+    let mut effective_fx_v2 = FxConfigV2::from(&prev_cfg.fx);
+    if pa.fx.any_set {
+        effective_fx_v2 = pa.fx.patch_v2(effective_fx_v2);
+    }
+    effective_fx_v2.speed = clamp_shader_speed(pa.shader_speed);
+    let fx_opt = if fx_v2_is_active(&effective_fx_v2) || effective_fx_v2.base.split_enabled {
+        Some(&effective_fx_v2)
     } else {
         None
     };
-    let req = match prepare_apply_request(
+    let req = match prepare_apply_request_v2(
         1,
         &pa.target,
         &disp,
@@ -2637,7 +2642,7 @@ fn cmd_play_daemon(
         req.display,
         req.render_scale
     );
-    let persisted_fx = PersistedFxConfig::from(&effective_fx);
+    let persisted_fx = PersistedFxConfig::from(&effective_fx_v2);
     let cfg = WallpaperConfig {
         active_id: persisted_target,
         monitor_index: -1,

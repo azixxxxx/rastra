@@ -4,11 +4,11 @@ use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBui
 use crate::ffi::*;
 use crate::state::{
     is_error_status, live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter,
-    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, GuiState, GuiView, ItemSource,
-    KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenPurity,
+    ContentPurity, DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
+    GuiView, ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory,
     WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
-    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
-    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
+    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
 use crate::theme::{
@@ -29,9 +29,15 @@ pub const FILTER_BLADE_W: f32 = 780.0;
 pub const FILTER_BLADE_H: f32 = 40.0;
 pub const TOPIC_STRIP_H: f32 = 26.0;
 pub const FILTER_POPOVER_W: f32 = 480.0;
-pub const FILTER_POPOVER_H: f32 = 336.0;
+pub const FILTER_POPOVER_H: f32 = 348.0;
 pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
+
+#[inline]
+fn snap_pt(v: f32, scale: f32) -> f32 {
+    let s = scale.max(1.0);
+    (v * s).round() / s
+}
 
 struct FrameAbortGuard(bool);
 impl Drop for FrameAbortGuard {
@@ -465,7 +471,7 @@ struct FxSlabLayout {
     show_depth_row: bool,
     show_palette: bool,
     show_bayer: bool,
-    show_post_bar: bool,
+    show_speed: bool,
     is_modular_fx: bool,
 }
 
@@ -485,14 +491,17 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
     let is_modular_fx =
         state.fx_state.live_fx.is_none() && sel_desc.core_mode_code.is_some_and(|c| c >= 31);
+    let show_speed = state.selected_item_is_shader() || state.fx_state.motion > 0.001;
     let base_sliders = if is_modular_fx {
-        4 + usize::from(state.fx_state.motion > 0.001)
-            + usize::from(state.post_crt)
-            + usize::from(state.post_chroma)
+        4 + usize::from(show_speed)
     } else {
-        4 + usize::from(state.post_crt) + usize::from(state.post_chroma)
+        4
     };
     let want_bayer = state.fx_mode == FxMode::Dither && !is_live && !is_modular_fx;
+    let want_palette = matches!(
+        state.fx_state.active_category,
+        FxCategory::Grid | FxCategory::Print
+    ) || state.fx_palette != FxPalette::Orig;
 
     let compute_h = |compact_v: bool,
                      vis_rows: usize,
@@ -500,8 +509,7 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
                      show_search: bool,
                      show_depth: bool,
                      show_pal: bool,
-                     show_bay: bool,
-                     show_post: bool|
+                     show_bay: bool|
      -> f32 {
         let ch = if compact_v { 18.0 } else { 20.0 };
         let cg = if compact_v { 3.0 } else { 4.0 };
@@ -524,39 +532,31 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
         let sliders_h = srows as f32 * s_step + 4.0;
         let pal_h = if show_pal { if compact_v { 22.0 } else { 26.0 } } else { 0.0 };
         let bay_h = if show_bay { 22.0 } else { 0.0 };
-        let post_h = if show_post { if compact_v { 22.0 } else { 25.0 } } else { 0.0 };
-        pad_tb + hdr + cat_tabs + div_chips + sliders_h + pal_h + bay_h + post_h
+        pad_tb + hdr + cat_tabs + div_chips + sliders_h + pal_h + bay_h
     };
 
     let mut compact_v = max_h < 380.0;
     let mut visible_rows = total_rows.min(if max_h < 380.0 { 2 } else { 3 });
     let show_search_row = is_all;
     let show_depth_row = is_live;
-    let mut show_palette = !is_live;
+    let mut show_palette = want_palette;
     let mut show_bayer = want_bayer;
-    let mut show_post_bar = true;
     let mut slider_rows = base_sliders;
 
-    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer) > max_h {
         compact_v = true;
         visible_rows = total_rows.min(2);
     }
-    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer) > max_h {
         show_bayer = false;
     }
-    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer) > max_h {
         show_palette = false;
     }
-    while slider_rows > 3 && compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
+    while slider_rows > 2 && compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer) > max_h {
         slider_rows -= 1;
     }
-    if compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
-        show_post_bar = false;
-    }
-    while slider_rows > 2 && compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar) > max_h {
-        slider_rows -= 1;
-    }
-    let h = compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer, show_post_bar).min(max_h);
+    let h = compute_h(compact_v, visible_rows, slider_rows, show_search_row, show_depth_row, show_palette, show_bayer).min(max_h);
     FxSlabLayout {
         h,
         compact_v,
@@ -570,7 +570,7 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
         show_depth_row,
         show_palette,
         show_bayer,
-        show_post_bar,
+        show_speed,
         is_modular_fx,
     }
 }
@@ -586,10 +586,6 @@ fn studio_fx_is_active(state: &GuiState, id: StudioFxId) -> bool {
         StudioFxId::Halftone => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Halftone,
         StudioFxId::BayerDither => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Dither,
         StudioFxId::Quantize => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Quantize,
-        StudioFxId::Crt => state.post_crt,
-        StudioFxId::Chroma => state.post_chroma,
-        StudioFxId::Grain => state.post_grain,
-        StudioFxId::Split => state.split_enabled,
         other => state.fx_state.live_fx.is_none() && state.fx_state.selected_fx == other,
     }
 }
@@ -654,7 +650,9 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         0
     };
 
-    // Header
+    let border_idle = pal.hairline.with_alpha((pal.hairline.a * 1.45).clamp(0.46, 0.85));
+
+    // Header: `<ACTIVE FX> / FX` + category counter + optional 38x16 `[ A/B ]` compare toggle.
     let hdr_raw = if let Some(live) = state.fx_state.live_fx {
         format!("{} / LIVE FX", live_fx_desc(live).label)
     } else {
@@ -666,8 +664,13 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         format!("{hdr_base} / FX")
     };
     let hdr_h = if lay.compact_v { 18.0 } else { 20.0 };
-    let hdr = truncate_with_ellipsis(&hdr_raw, iw * 0.56, BP_FONT_SANS_SEMI, 10.4, 0.35);
-    b.raw_text(&hdr, ix, cy, iw * 0.58, hdr_h, BP_FONT_SANS_SEMI, 10.4, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
+    let show_ab = state.fx_is_active() || state.split_enabled;
+    let ab_w = 38.0;
+    let ab_h = 16.0;
+    let right_end = if show_ab { iw - ab_w - 6.0 } else { iw };
+    let hdr_max_w = (right_end * 0.56).max(88.0);
+    let hdr = truncate_with_ellipsis(&hdr_raw, hdr_max_w, BP_FONT_SANS_SEMI, 10.4, 0.35);
+    b.raw_text(&hdr, ix, cy, hdr_max_w + 4.0, hdr_h, BP_FONT_SANS_SEMI, 10.4, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
     let right_badge = if state.fx_state.active_category == FxCategory::Live {
         format!("LIVE · {} FX", ALL_LIVE_FX.len())
     } else if lay.total_rows > lay.visible_rows && !cat_fx.is_empty() {
@@ -677,12 +680,46 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     } else {
         format!("{} · {} FX", state.fx_state.active_category.label(), cat_fx.len())
     };
-    b.raw_text(&right_badge, ix + iw * 0.58, cy, iw * 0.42, hdr_h, BP_FONT_MONO_REG, 8.2, pal.muted, 0.20, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    let badge_x = ix + hdr_max_w + 6.0;
+    let badge_w = (right_end - hdr_max_w - 6.0).max(40.0);
+    let fitted_badge = truncate_with_ellipsis(&right_badge, badge_w, BP_FONT_MONO_REG, 8.2, 0.20);
+    b.raw_text(&fitted_badge, badge_x, cy, badge_w, hdr_h, BP_FONT_MONO_REG, 8.2, pal.muted, 0.20, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    if show_ab {
+        let ab_x = snap_pt(ix + iw - ab_w, b.scale);
+        let ab_y = snap_pt(cy + (hdr_h - ab_h) * 0.5, b.scale);
+        let ab_on = state.split_enabled;
+        b.raw_rect(
+            ab_x,
+            ab_y,
+            ab_w,
+            ab_h,
+            if ab_on { pal.ink.with_alpha(0.11) } else { BpUiColor::clear() },
+            if ab_on { pal.accent } else { border_idle },
+            lw,
+        );
+        if ab_on {
+            let dot_y = snap_pt(ab_y + (ab_h - 4.0) * 0.5, b.scale);
+            b.raw_rect(snap_pt(ab_x + 4.0, b.scale), dot_y, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+        }
+        let txt_x = ab_x + if ab_on { 7.0 } else { 0.0 };
+        let txt_w = ab_w - if ab_on { 7.0 } else { 0.0 };
+        b.raw_text(
+            "A/B",
+            txt_x,
+            ab_y,
+            txt_w,
+            ab_h,
+            if ab_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_SEMI },
+            7.8,
+            if ab_on { pal.ink } else { pal.muted },
+            0.20,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.hit(HitAction::ToggleSplit, ab_x, cy, ab_w, hdr_h);
+    }
     cy += hdr_h + 2.0;
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += if lay.compact_v { 4.0 } else { 6.0 };
-
-    let border_idle = pal.hairline.with_alpha((pal.hairline.a * 1.45).clamp(0.46, 0.85));
 
     // 5x2 Bauhaus Category Matrix: GRID|PRINT|GEO|GLASS|LIGHT / PAINT|GLITCH|WARP|LIVE|ALL
     let tab_row_h = if lay.compact_v { 17.0 } else { 19.0 };
@@ -740,7 +777,11 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         let count_w = 42.0;
         let q_w = (iw - count_w - clear_w - 10.0).max(60.0);
         let display_q = if state.fx_state.fx_search.is_empty() {
-            if focused { "TYPE FX NAME_|".to_string() } else { "FILTER 103 FX...".to_string() }
+            if focused {
+                "TYPE FX NAME_|".to_string()
+            } else {
+                format!("FILTER {} FX...", ALL_STUDIO_FX.len())
+            }
         } else if focused {
             format!("{}|", state.fx_state.fx_search.to_ascii_uppercase())
         } else {
@@ -982,118 +1023,94 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         draw_slider(sel_desc.param_labels[0], &format!("{:.0}%", state.fx_state.param_a * 100.0), state.fx_state.param_a, 0.5, HitAction::DragFxParam(0), None);
         draw_slider(sel_desc.param_labels[1], &format!("{:.0}%", state.fx_state.param_b * 100.0), state.fx_state.param_b, 0.5, HitAction::DragFxParam(1), None);
         draw_slider(sel_desc.param_labels[2], &format!("{:.0}%", state.fx_state.param_c * 100.0), state.fx_state.param_c, 0.5, HitAction::DragFxParam(2), None);
-        if state.fx_state.motion > 0.001 {
+        if lay.show_speed {
             draw_slider("SPEED", &format!("{:.1}x", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
-        }
-        if state.post_crt {
-            draw_slider("CRT", &format!("{:.0}", state.fx_crt * 100.0), state.fx_crt, 0.35, HitAction::DragCrt, None);
-        }
-        if state.post_chroma {
-            draw_slider("CHROMA", &format!("{:.0}", state.fx_chroma * 100.0), state.fx_chroma, 0.25, HitAction::DragChroma, None);
         }
     } else {
         draw_slider("SCALE", &format!("{:.2}", state.fx_scale), (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
         draw_slider("DENSITY", &format!("{:.0}", state.fx_density), (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
         draw_slider("SPEED", &format!("{:.1}", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
         draw_slider("GRAIN", &format!("{:.0}", state.fx_grain), state.fx_grain / 40.0, 16.0 / 40.0, HitAction::DragGrain, None);
-        if state.post_crt {
-            draw_slider("CRT", &format!("{:.0}", state.fx_crt * 100.0), state.fx_crt, 0.35, HitAction::DragCrt, None);
-        }
-        if state.post_chroma {
-            draw_slider("CHROMA", &format!("{:.0}", state.fx_chroma * 100.0), state.fx_chroma, 0.25, HitAction::DragChroma, None);
-        }
     }
     cy += 4.0;
 
     if lay.show_palette {
-        let ph = if lay.compact_v { 20.0 } else { 22.0 };
-        let pw = iw / ALL_FX_PALETTES.len() as f32;
-        b.raw_rect(ix, cy, iw, ph, BpUiColor::clear(), border_idle, 1.0);
+        let ph = snap_pt(if lay.compact_v { 20.0 } else { 22.0 }, b.scale);
+        let sx = snap_pt(ix, b.scale);
+        let sy = snap_pt(cy, b.scale);
+        let sw = snap_pt(ix + iw, b.scale) - sx;
+        let n = ALL_FX_PALETTES.len();
         for (pi, &p) in ALL_FX_PALETTES.iter().enumerate() {
-            let px = ix + pi as f32 * pw;
+            let ox = snap_pt(sx + (pi as f32 * sw) / n as f32, b.scale);
+            let nx = if pi + 1 == n {
+                sx + sw
+            } else {
+                snap_pt(sx + ((pi + 1) as f32 * sw) / n as f32, b.scale)
+            };
+            let ow = (nx - ox).max(1.0);
             let active = p == state.fx_palette;
             if active {
-                b.raw_rect(px + 1.0, cy + 1.0, pw - 2.0, ph - 2.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
-                b.raw_rect(px + 6.0, cy + (ph - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+                let fill = if p == FxPalette::Orig {
+                    pal.ink.with_alpha(0.14)
+                } else {
+                    pal.accent
+                };
+                b.raw_rect(ox, sy, ow, ph, fill, BpUiColor::clear(), 0.0);
             }
-            if pi > 0 {
-                b.raw_line(px, cy + 4.0, px, cy + ph - 4.0, border_idle, lw, false, 0.0);
+            if pi > 0 && !active && ALL_FX_PALETTES[pi - 1] != state.fx_palette {
+                b.raw_line(ox, sy + 4.0, ox, sy + ph - 4.0, border_idle, lw, false, 0.0);
             }
+            let text_col = if active && p != FxPalette::Orig {
+                pal.accent_ink
+            } else if active {
+                pal.ink
+            } else {
+                pal.muted
+            };
             b.raw_text(
                 p.label(),
-                px + if active { 6.0 } else { 0.0 },
-                cy,
-                pw - if active { 6.0 } else { 0.0 },
+                ox,
+                sy,
+                ow,
                 ph,
                 if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
                 8.0,
-                if active { pal.ink } else { pal.muted },
+                text_col,
                 0.2,
                 BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
             );
-            b.hit(HitAction::SetFxPalette(pi as u8), px, cy, pw, ph);
+            b.hit(HitAction::SetFxPalette(pi as u8), ox, sy, ow, ph);
         }
+        b.raw_rect(sx, sy, sw, ph, BpUiColor::clear(), border_idle, lw);
         cy += ph + if lay.compact_v { 2.0 } else { 4.0 };
     }
 
     if lay.show_bayer {
         let bayers = [2u8, 4u8, 8u8];
-        let bw = iw / 3.0;
-        b.raw_rect(ix, cy, iw, 19.0, BpUiColor::clear(), border_idle, 1.0);
+        let sx = snap_pt(ix, b.scale);
+        let sy = snap_pt(cy, b.scale);
+        let sw = snap_pt(ix + iw, b.scale) - sx;
+        let sh = snap_pt(19.0, b.scale);
         for (bi, &sz) in bayers.iter().enumerate() {
-            let bx = ix + bi as f32 * bw;
+            let ox = snap_pt(sx + (bi as f32 * sw) / 3.0, b.scale);
+            let nx = if bi == 2 {
+                sx + sw
+            } else {
+                snap_pt(sx + ((bi + 1) as f32 * sw) / 3.0, b.scale)
+            };
+            let ow = (nx - ox).max(1.0);
             let active = state.fx_bayer == sz;
             if active {
-                b.raw_rect(bx + 1.0, cy + 1.0, bw - 2.0, 17.0, pal.ink.with_alpha(0.09), BpUiColor::clear(), 0.0);
+                b.raw_rect(ox, sy, ow, sh, pal.ink.with_alpha(0.14), BpUiColor::clear(), 0.0);
             }
-            if bi > 0 {
-                b.raw_line(bx, cy + 4.0, bx, cy + 15.0, pal.hairline, lw, false, 0.0);
+            if bi > 0 && !active && bayers[bi - 1] != state.fx_bayer {
+                b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, border_idle, lw, false, 0.0);
             }
             let txt = format!("BAYER {sz}x{sz}");
-            b.raw_text(&txt, bx, cy, bw, 19.0, BP_FONT_MONO_REG, 8.0, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(HitAction::SetFxBayer(sz), bx, cy, bw, 19.0);
+            b.raw_text(&txt, ox, sy, ow, sh, if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(HitAction::SetFxBayer(sz), ox, sy, ow, sh);
         }
-        cy += 22.0;
-    }
-
-    if lay.show_post_bar {
-        let ph = if lay.compact_v { 20.0 } else { 22.0 };
-        let posts = [
-            ("CRT", state.post_crt, HitAction::TogglePostCrt),
-            ("CHROMA", state.post_chroma, HitAction::TogglePostChroma),
-            ("GRAIN", state.post_grain, HitAction::TogglePostGrain),
-            ("SPLIT", state.split_enabled, HitAction::ToggleSplit),
-        ];
-        let pgap = 6.0;
-        let tw = (iw - pgap * 3.0) / 4.0;
-        for (ti, &(lbl, on, act)) in posts.iter().enumerate() {
-            let tx = ix + ti as f32 * (tw + pgap);
-            b.raw_rect(
-                tx,
-                cy,
-                tw,
-                ph,
-                if on { pal.ink.with_alpha(0.09) } else { BpUiColor::clear() },
-                if on { pal.ink.with_alpha(0.55) } else { border_idle },
-                1.0,
-            );
-            if on {
-                b.raw_rect(tx + 7.0, cy + (ph - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
-            }
-            b.raw_text(
-                lbl,
-                tx + if on { 7.0 } else { 0.0 },
-                cy,
-                tw - if on { 7.0 } else { 0.0 },
-                ph,
-                if on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-                8.0,
-                if on { pal.ink } else { pal.muted },
-                0.2,
-                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
-            );
-            b.hit(act, tx, cy, tw, ph);
-        }
+        b.raw_rect(sx, sy, sw, sh, BpUiColor::clear(), border_idle, lw);
     }
 }
 
@@ -1270,8 +1287,7 @@ fn draw_library_overlays(
         let source_badge = match item.source {
             ItemSource::Wallhaven => Some("UNVERIFIED · WH"),
             ItemSource::Space => Some("ESA / ESO · CC-BY"),
-            ItemSource::PolyHaven => Some("POLY HAVEN · CC0"),
-            ItemSource::Konachan => Some("KONACHAN · SFW"),
+            ItemSource::Konachan => Some("KONACHAN · ANIME"),
             ItemSource::AlphaCoders => Some("ALPHA · BYOK"),
             _ => None,
         };
@@ -1289,7 +1305,7 @@ fn draw_library_overlays(
         draw_library_empty_state(state, b, pal, vw, vh, lw);
     }
 
-    // 3. Bottom-center compact 40px floating Filter Blade with all 8 source tabs
+    // 3. Bottom-center compact 40px floating Filter Blade with 7 source tabs + 1-click ContentPurity pill
     //    (compute `flt_x` / `flt_w` first for exact popover anchoring, `A04-23`).
     let compact = vw <= 960.0;
     let target_fw = if compact { 566.0 } else { FILTER_BLADE_W };
@@ -1297,40 +1313,40 @@ fn draw_library_overlays(
     let fx = (vw - fw) * 0.5;
     let fy = vh - 24.0 - FILTER_BLADE_H;
 
-    let base_tabs: [(&str, FilterTab, u8, f32); 8] = if compact {
+    let base_tabs: [(&str, FilterTab, u8, f32); 7] = if compact {
         [
-            ("ALL", FilterTab::All, 0u8, 38.0),
-            ("CURATED", FilterTab::Curated, 1u8, 58.0),
-            ("WH", FilterTab::Wallhaven, 2u8, 36.0),
-            ("SPACE", FilterTab::Space, 3u8, 50.0),
-            ("POLY", FilterTab::PolyHaven, 4u8, 44.0),
-            ("ANIME", FilterTab::Konachan, 5u8, 50.0),
-            ("ALPHA", FilterTab::AlphaCoders, 6u8, 50.0),
-            ("SHDR", FilterTab::Shaders, 7u8, 46.0),
+            ("ALL", FilterTab::All, FilterTab::All.code(), 38.0),
+            ("CURATED", FilterTab::Curated, FilterTab::Curated.code(), 56.0),
+            ("WH", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 36.0),
+            ("SPACE", FilterTab::Space, FilterTab::Space.code(), 48.0),
+            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 48.0),
+            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 48.0),
+            ("SHDR", FilterTab::Shaders, FilterTab::Shaders.code(), 44.0),
         ]
     } else {
         [
-            ("ALL", FilterTab::All, 0u8, 40.0),
-            ("CURATED", FilterTab::Curated, 1u8, 68.0),
-            ("WALLHAVEN", FilterTab::Wallhaven, 2u8, 84.0),
-            ("SPACE", FilterTab::Space, 3u8, 54.0),
-            ("POLY", FilterTab::PolyHaven, 4u8, 46.0),
-            ("ANIME", FilterTab::Konachan, 5u8, 54.0),
-            ("ALPHA", FilterTab::AlphaCoders, 6u8, 54.0),
-            ("SHADERS", FilterTab::Shaders, 7u8, 68.0),
+            ("ALL", FilterTab::All, FilterTab::All.code(), 40.0),
+            ("CURATED", FilterTab::Curated, FilterTab::Curated.code(), 68.0),
+            ("WALLHAVEN", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 84.0),
+            ("SPACE", FilterTab::Space, FilterTab::Space.code(), 54.0),
+            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 54.0),
+            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 54.0),
+            ("SHADERS", FilterTab::Shaders, FilterTab::Shaders.code(), 68.0),
         ]
     };
     let tab_gap = if compact { 2.0 } else { 3.0 };
     let left_pad = if compact { 8.0 } else { 10.0 };
     let right_pad = if compact { 8.0 } else { 10.0 };
-    let flt_w = if compact { 58.0 } else { 72.0 };
-    let sr_w = if compact { 28.0 } else { 74.0 };
-    let imp_min_w = if compact { 32.0 } else { 74.0 };
+    let flt_w = if compact { 56.0 } else { 68.0 };
+    let pur_w = if compact { 34.0 } else { 42.0 };
+    let pur_gap = if compact { 4.0 } else { 5.0 };
+    let sr_w = if compact { 28.0 } else { 72.0 };
+    let imp_min_w = if compact { 32.0 } else { 72.0 };
     let div_total = if compact { 31.0 } else { 35.0 };
-    let tabs_avail = (fw - left_pad - right_pad - flt_w - sr_w - imp_min_w - div_total - tab_gap * 7.0).max(120.0);
+    let tabs_avail = (fw - left_pad - right_pad - flt_w - pur_gap - pur_w - sr_w - imp_min_w - div_total - tab_gap * 6.0).max(120.0);
     let base_sum: f32 = base_tabs.iter().map(|t| t.3).sum();
     let tab_scale = if base_sum > tabs_avail { tabs_avail / base_sum } else { 1.0 };
-    let tabs: [(&str, FilterTab, u8, f32); 8] = base_tabs.map(|(lbl, ft, code, tw)| {
+    let tabs: [(&str, FilterTab, u8, f32); 7] = base_tabs.map(|(lbl, ft, code, tw)| {
         (lbl, ft, code, (tw * tab_scale).floor().max(18.0))
     });
     let mut tab_cursor = fx + left_pad;
@@ -1410,7 +1426,36 @@ fn draw_library_overlays(
     );
     b.hit(HitAction::ToggleFilters, flt_x, fy, flt_w, FILTER_BLADE_H);
 
-    let sr_div = flt_x + flt_w + if compact { 5.0 } else { 6.0 };
+    // Compact 1-click `[ SFW ] / [ SKT ] / [ 18+ ]` purity pill right next to `FILTERS`.
+    let pur_x = snap_pt(flt_x + flt_w + pur_gap, b.scale);
+    let pur_y = snap_pt(fy + 7.0, b.scale);
+    let (pur_fill, pur_border, pur_ink) = match state.content_purity {
+        ContentPurity::Sfw => (BpUiColor::clear(), pal.hairline, inactive_ink),
+        ContentPurity::Sketchy => (active_fill, pal.accent, pal.ink),
+        ContentPurity::Nsfw => (pal.accent, pal.accent, pal.accent_ink),
+    };
+    b.raw_rect(pur_x, pur_y, pur_w, 26.0, pur_fill, pur_border, lw);
+    b.raw_text(
+        state.content_purity.pill_label(),
+        pur_x,
+        pur_y,
+        pur_w,
+        26.0,
+        if state.content_purity == ContentPurity::Sfw { BP_FONT_MONO_SEMI } else { BP_FONT_SANS_BOLD },
+        if compact { 7.6 } else { 8.4 },
+        pur_ink,
+        0.20,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+    b.hit(
+        HitAction::set_content_purity(state.content_purity.cycle_next() as u8),
+        pur_x,
+        fy,
+        pur_w,
+        FILTER_BLADE_H,
+    );
+
+    let sr_div = pur_x + pur_w + if compact { 5.0 } else { 6.0 };
     b.raw_line(sr_div, fy + 10.0, sr_div, fy + 30.0, pal.hairline, lw, false, 0.0);
     let sr_x = sr_div + if compact { 5.0 } else { 6.0 };
     if state.search_open || !state.query.trim().is_empty() {
@@ -1492,21 +1537,13 @@ fn draw_library_overlays(
             };
             Some((txt, state.extra_loading_space))
         }
-        FilterTab::PolyHaven => {
-            let n = state.items.iter().filter(|it| it.source == ItemSource::PolyHaven).count() as u32;
-            let txt = if state.extra_loading_poly {
-                format!("POLY HAVEN CC0 · {} · LOADING...", format_thousands(n))
-            } else {
-                format!("POWERED BY POLY HAVEN · {}", format_thousands(n))
-            };
-            Some((txt, state.extra_loading_poly))
-        }
         FilterTab::Konachan => {
             let n = state.items.iter().filter(|it| it.source == ItemSource::Konachan).count() as u32;
+            let pur_tag = state.content_purity.pill_label();
             let txt = if state.extra_loading_konachan {
-                format!("KONACHAN SFW · {} · LOADING...", format_thousands(n))
+                format!("KONACHAN {pur_tag} · {} · LOADING...", format_thousands(n))
             } else {
-                format!("KONACHAN SFW · {}", format_thousands(n))
+                format!("KONACHAN {pur_tag} · {}", format_thousands(n))
             };
             Some((txt, state.extra_loading_konachan))
         }
@@ -1549,12 +1586,40 @@ fn draw_library_overlays(
         next_overlay_bottom = strip_y - 10.0;
     }
 
+    // 3d. Non-blocking floating hint when 18+ is active without a Wallhaven API key & popover is closed.
+    if !state.filters_open
+        && state.content_purity == ContentPurity::Nsfw
+        && !state.has_wallhaven_api_key()
+        && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
+    {
+        let hw = 296.0f32.min(vw - 32.0).max(240.0);
+        let hh = 24.0;
+        let hx = snap_pt((vw - hw) * 0.5, b.scale);
+        let hy = snap_pt(next_overlay_bottom - hh, b.scale);
+        if hy >= CMD_BLADE_TOP + CMD_BLADE_H + 12.0 {
+            b.cur_z = 15;
+            b.raw_glass(hx, hy, hw, hh, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.76)), pal.accent, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+            b.blocker(hx, hy, hw, hh);
+            b.raw_rect(hx + 8.0, hy + (hh - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+            let btn_w = 64.0;
+            let msg_w = (hw - btn_w - 24.0).max(90.0);
+            let msg = truncate_with_ellipsis("WALLHAVEN 18+ NEEDS API KEY", msg_w, BP_FONT_MONO_REG, 7.8, 0.2);
+            b.raw_text(&msg, hx + 16.0, hy, msg_w, hh, BP_FONT_MONO_REG, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_VCENTER);
+            let bx_key = snap_pt(hx + hw - btn_w - 4.0, b.scale);
+            let by_key = snap_pt(hy + 3.0, b.scale);
+            b.raw_rect(bx_key, by_key, btn_w, hh - 6.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_text("ADD KEY", bx_key, by_key, btn_w, hh - 6.0, BP_FONT_SANS_BOLD, 7.6, pal.accent_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(HitAction::FocusWallhavenKey, hx, hy, hw, hh);
+            next_overlay_bottom = hy - 8.0;
+        }
+    }
+
     // 4. Floating `FILTERS` popover + `SEARCH` / `IMPORT` bars above the blade/strip (z=16..17).
     let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 12.0 };
     let bar_h = 38.0;
     let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
     let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
-    let pop_h = avail_pop_h.min(FILTER_POPOVER_H);
+    let pop_h = avail_pop_h.min(filters_popover_ideal_h(state));
     let show_popover = state.filters_open && pop_h >= 210.0;
 
     if show_popover {
@@ -1676,6 +1741,14 @@ fn draw_wallhaven_topic_strip(
     }
 }
 
+fn filters_popover_ideal_h(state: &GuiState) -> f32 {
+    let show_wh_nsfw_hint =
+        state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key();
+    let show_kind_row = state.has_video_or_scene_items();
+    let extra_rows = (usize::from(show_wh_nsfw_hint) + usize::from(show_kind_row)) as f32;
+    (296.0 + extra_rows * 22.5).min(FILTER_POPOVER_H)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_filters_popover(
     state: &GuiState,
@@ -1703,10 +1776,14 @@ fn draw_filters_popover(
     b.cur_z = 17;
     b.blocker(x, y, w, h);
 
-    let compact_pop = h < 332.0;
-    let tight_pop = h < 276.0;
-    let row_h = if tight_pop { 16.5 } else if compact_pop { 18.0 } else { 20.0 };
-    let row_step = if tight_pop { 18.5 } else if compact_pop { 20.5 } else { 23.5 };
+    let has_key = state.has_wallhaven_api_key();
+    let show_wh_nsfw_hint = state.content_purity == ContentPurity::Nsfw && !has_key;
+    let show_kind_row = state.has_video_or_scene_items();
+    let ideal_full_h = filters_popover_ideal_h(state);
+    let compact_pop = h + 0.5 < ideal_full_h;
+    let tight_pop = h < 260.0;
+    let row_h = if tight_pop { 16.5 } else if compact_pop { 18.0 } else { 19.5 };
+    let row_step = if tight_pop { 18.5 } else if compact_pop { 20.5 } else { 22.5 };
     let div_pad = if tight_pop { 4.0 } else if compact_pop { 5.0 } else { 6.0 };
     let ix = x + 16.0;
     let iw = w - 32.0;
@@ -1716,12 +1793,43 @@ fn draw_filters_popover(
     let can_reset = state.has_any_filter();
     let rst_w = 56.0;
     let rst_x = ix + iw - rst_w;
-    b.raw_rect(rst_x, cy, rst_w, 16.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, 1.0);
+    b.raw_rect(rst_x, cy, rst_w, 16.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, lw);
     b.raw_text("RESET", rst_x, cy, rst_w, 16.0, BP_FONT_MONO_SEMI, 8.2, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     b.hit(HitAction::ResetFilters, rst_x, cy, rst_w, 16.0);
     cy += if tight_pop { 19.0 } else { 21.0 };
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
+
+    // Top global section: `CONTENT: SFW | SKETCHY | NSFW` (never locked when Wallhaven key is absent!)
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "CONTENT:", true, &[
+        ("SFW", state.content_purity == ContentPurity::Sfw, false, HitAction::set_content_purity(0)),
+        ("SKETCHY", state.content_purity == ContentPurity::Sketchy, true, HitAction::set_content_purity(1)),
+        ("NSFW", state.content_purity == ContentPurity::Nsfw, true, HitAction::set_content_purity(2)),
+    ]);
+    cy += row_step;
+
+    let lbl_w = 72.0f32.min(iw * 0.24);
+    let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
+    let sx = ix + lbl_w + 6.0;
+    let sw = (iw - lbl_w - 6.0).max(80.0);
+
+    if show_wh_nsfw_hint {
+        let btn_w = 66.0;
+        let box_x = snap_pt(sx, b.scale);
+        let box_y = snap_pt(cy, b.scale);
+        let box_w = snap_pt(sx + sw, b.scale) - box_x;
+        let box_h = snap_pt(row_h, b.scale);
+        b.raw_rect(box_x, box_y, box_w, box_h, pal.ink.with_alpha(0.06), pal.accent, lw);
+        b.raw_rect(box_x + 6.0, box_y + (box_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+        let hint_w = (box_w - btn_w - 18.0).max(80.0);
+        let hint_txt = truncate_with_ellipsis("WALLHAVEN 18+ NEEDS API KEY", hint_w, BP_FONT_MONO_REG, 7.6, 0.18);
+        b.raw_text(&hint_txt, box_x + 14.0, box_y, hint_w, box_h, BP_FONT_MONO_REG, 7.6, pal.ink, 0.18, BP_UI_FLAG_TEXT_VCENTER);
+        let ak_x = snap_pt(box_x + box_w - btn_w, b.scale);
+        b.raw_rect(ak_x, box_y, btn_w, box_h, pal.accent, BpUiColor::clear(), 0.0);
+        b.raw_text("ADD KEY", ak_x, box_y, btn_w, box_h, BP_FONT_SANS_BOLD, 7.6, pal.accent_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::FocusWallhavenKey, box_x, box_y, box_w, box_h);
+        cy += row_step;
+    }
 
     draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", true, &[
         ("ANY", state.res_filter == ResolutionFilter::Any, false, HitAction::SetResolutionFilter(0)),
@@ -1739,13 +1847,15 @@ fn draw_filters_popover(
     ]);
     cy += row_step;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "KIND:", true, &[
-        ("ALL", state.kind_filter == KindFilter::All, false, HitAction::SetKindFilter(0)),
-        ("IMAGES", state.kind_filter == KindFilter::Images, true, HitAction::SetKindFilter(1)),
-        ("VIDEO", state.kind_filter == KindFilter::Video, true, HitAction::SetKindFilter(2)),
-        ("SCENES", state.kind_filter == KindFilter::Scenes, true, HitAction::SetKindFilter(3)),
-    ]);
-    cy += row_step;
+    if show_kind_row {
+        draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "KIND:", true, &[
+            ("ALL", state.kind_filter == KindFilter::All, false, HitAction::SetKindFilter(0)),
+            ("IMAGES", state.kind_filter == KindFilter::Images, true, HitAction::SetKindFilter(1)),
+            ("VIDEO", state.kind_filter == KindFilter::Video, true, HitAction::SetKindFilter(2)),
+            ("SCENES", state.kind_filter == KindFilter::Scenes, true, HitAction::SetKindFilter(3)),
+        ]);
+        cy += row_step;
+    }
 
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
@@ -1773,52 +1883,6 @@ fn draw_filters_popover(
         .map(|(i, &r)| (r.label(), state.wallhaven_top_range == r, range_enabled, HitAction::set_wallhaven_top_range(i as u8)))
         .collect();
     draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RANGE:", range_enabled, &range_opts);
-    cy += row_step;
-
-    // Purity selector (`NSFW` unlocks only when personal API key is set)
-    let has_key = state.has_wallhaven_api_key();
-    let lbl_w = 72.0f32.min(iw * 0.24);
-    let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
-    b.raw_text("PURITY:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
-    let sx = ix + lbl_w + 6.0;
-    let sw = (iw - lbl_w - 6.0).max(80.0);
-    let pow = sw / ALL_WALLHAVEN_PURITIES.len() as f32;
-    b.raw_rect(sx, cy, sw, row_h, BpUiColor::clear(), pal.hairline, 1.0);
-    for (pi, &pur) in ALL_WALLHAVEN_PURITIES.iter().enumerate() {
-        let ox = sx + pi as f32 * pow;
-        let locked = pur == WallhavenPurity::Nsfw && !has_key;
-        let active = state.wallhaven_purity == pur && !locked;
-        if active {
-            let fill = if pur == WallhavenPurity::Sfw { pal.ink.with_alpha(0.14) } else { pal.accent };
-            b.raw_rect(ox, cy, pow, row_h, fill, BpUiColor::clear(), 0.0);
-        }
-        if pi > 0 && !active {
-            b.raw_line(ox, cy + 4.0, ox, cy + row_h - 4.0, pal.hairline, lw, false, 0.0);
-        }
-        let txt = if locked { "NSFW [KEY]" } else { pur.label() };
-        let col = if locked {
-            pal.muted.with_alpha(0.45)
-        } else if active && pur != WallhavenPurity::Sfw {
-            pal.accent_ink
-        } else {
-            pal.ink
-        };
-        b.raw_text(
-            txt,
-            ox,
-            cy,
-            pow,
-            row_h,
-            if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-            if locked { 7.6 } else { 8.4 },
-            col,
-            0.2,
-            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
-        );
-        if !locked {
-            b.hit(HitAction::set_wallhaven_purity(pi as u8), ox, cy, pow, row_h);
-        }
-    }
     cy += row_step;
 
     // Color swatches row (when room allows — reserve space for Extra Sources & API keys on tight heights)
@@ -1860,20 +1924,20 @@ fn draw_filters_popover(
         cy += div_pad;
     }
 
-    // One-click Konachan SFW (>= 1920px) opt-in toggle chip
+    // One-click Konachan (>= 1920px) opt-in toggle chip
     if cy + row_h <= y + h - 4.0 {
         b.raw_text("ANIME:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let k_on = state.konachan_enabled;
         let chip_fill = if k_on { pal.accent } else { pal.ink.with_alpha(0.06) };
         let chip_border = if k_on { pal.accent } else { pal.hairline };
         let chip_ink = if k_on { pal.accent_ink } else { pal.ink };
-        b.raw_rect(sx, cy, sw, row_h, chip_fill, chip_border, 1.0);
+        b.raw_rect(sx, cy, sw, row_h, chip_fill, chip_border, lw);
         let k_raw = if k_on {
-            "KONACHAN SFW (>=1920P) · ON"
+            format!("KONACHAN {} (>=1920P) · ON", state.content_purity.pill_label())
         } else {
-            "KONACHAN SFW (>=1920P) · OFF"
+            format!("KONACHAN {} (>=1920P) · OFF", state.content_purity.pill_label())
         };
-        let k_txt = truncate_with_ellipsis(k_raw, sw - 12.0, BP_FONT_MONO_SEMI, 8.0, 0.2);
+        let k_txt = truncate_with_ellipsis(&k_raw, sw - 12.0, BP_FONT_MONO_SEMI, 8.0, 0.2);
         b.raw_text(&k_txt, sx + 6.0, cy, sw - 12.0, row_h, if k_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, chip_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(HitAction::ToggleKonachanEnabled, sx, cy, sw, row_h);
         cy += row_step;
@@ -1973,11 +2037,11 @@ fn draw_filters_popover(
         let note_raw = if has_key && has_ac_key {
             "WALLHAVEN + ALPHA CODERS KEYS ACTIVE · ALL EXTRA SOURCES READY"
         } else if has_ac_key {
-            "ALPHA CODERS KEY ACTIVE · ADD WH KEY TO UNLOCK WALLHAVEN NSFW"
+            "ALPHA CODERS KEY ACTIVE · ADD WH KEY TO UNLOCK WALLHAVEN 18+"
         } else if has_key {
             "WALLHAVEN KEY ACTIVE · ADD AC KEY TO BROWSE ALPHA CODERS TAB"
         } else {
-            "SPACE & POLY BUILT-IN · ADD WH/AC KEYS FOR NSFW & ALPHA TAB"
+            "SPACE & ANIME BUILT-IN · ADD WH/AC KEYS FOR WH 18+ & ALPHA TAB"
         };
         let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.6, 0.2);
         b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.6, note_col, 0.2, BP_UI_FLAG_TEXT_VCENTER);
@@ -2006,13 +2070,20 @@ fn draw_compact_seg_row(
         pal.muted
     };
     b.raw_text(label, x, y, lbl_w, h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
-    let sx = x + lbl_w + 6.0;
-    let sw = (w - lbl_w - 6.0).max(80.0);
-    let ow = sw / opts.len().max(1) as f32;
+    let sx = snap_pt(x + lbl_w + 6.0, b.scale);
+    let sy = snap_pt(y, b.scale);
+    let sw = snap_pt(x + w, b.scale) - sx;
+    let sh = snap_pt(h, b.scale);
+    let n = opts.len().max(1);
     let frame_col = if enabled { pal.hairline } else { pal.hairline.with_alpha(0.45) };
-    b.raw_rect(sx, y, sw, h, BpUiColor::clear(), frame_col, 1.0);
     for (i, &(lbl, active, use_accent, act)) in opts.iter().enumerate() {
-        let ox = sx + i as f32 * ow;
+        let ox = snap_pt(sx + (i as f32 * sw) / n as f32, b.scale);
+        let nx = if i + 1 == n {
+            sx + sw
+        } else {
+            snap_pt(sx + ((i + 1) as f32 * sw) / n as f32, b.scale)
+        };
+        let ow = (nx - ox).max(1.0);
         if active {
             let fill = if !enabled {
                 pal.ink.with_alpha(0.06)
@@ -2021,10 +2092,10 @@ fn draw_compact_seg_row(
             } else {
                 pal.ink.with_alpha(0.14)
             };
-            b.raw_rect(ox, y, ow, h, fill, BpUiColor::clear(), 0.0);
+            b.raw_rect(ox, sy, ow, sh, fill, BpUiColor::clear(), 0.0);
         }
         if i > 0 && !active && !opts[i - 1].1 {
-            b.raw_line(ox, y + 4.0, ox, y + h - 4.0, frame_col, lw, false, 0.0);
+            b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, frame_col, lw, false, 0.0);
         }
         let text_col = if !enabled {
             pal.muted.with_alpha(0.55)
@@ -2036,9 +2107,9 @@ fn draw_compact_seg_row(
         b.raw_text(
             lbl,
             ox,
-            y,
+            sy,
             ow,
-            h,
+            sh,
             if active && enabled { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             8.4,
             text_col,
@@ -2046,9 +2117,10 @@ fn draw_compact_seg_row(
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
         if enabled {
-            b.hit(act, ox, y, ow, h);
+            b.hit(act, ox, sy, ow, sh);
         }
     }
+    b.raw_rect(sx, sy, sw, sh, BpUiColor::clear(), frame_col, lw);
 }
 
 fn draw_library_empty_state(
@@ -2082,7 +2154,6 @@ fn draw_library_empty_state(
 
     let loading_extra = match state.filter {
         FilterTab::Space => state.extra_loading_space,
-        FilterTab::PolyHaven => state.extra_loading_poly,
         FilterTab::Konachan => state.extra_loading_konachan,
         FilterTab::AlphaCoders => state.extra_loading_alphacoders,
         _ => false,
@@ -2096,8 +2167,7 @@ fn draw_library_empty_state(
     } else if loading_extra {
         match state.filter {
             FilterTab::Space => "LOADING ESA / ESO SPACE...",
-            FilterTab::PolyHaven => "LOADING POLY HAVEN...",
-            FilterTab::Konachan => "LOADING KONACHAN SFW...",
+            FilterTab::Konachan => "LOADING KONACHAN...",
             FilterTab::AlphaCoders => "LOADING ALPHA CODERS...",
             _ => "LOADING...",
         }
@@ -2119,15 +2189,14 @@ fn draw_library_empty_state(
     } else if loading_extra {
         match state.filter {
             FilterTab::Space => "FETCHING ESA WEBB, HUBBLE & ESO IMAGERY...".to_string(),
-            FilterTab::PolyHaven => "FETCHING POLY HAVEN CC0 6K-8K BACKPLATES...".to_string(),
-            FilterTab::Konachan => "FETCHING KONACHAN SFW (>=1920P) WALLPAPERS...".to_string(),
+            FilterTab::Konachan => "FETCHING KONACHAN (>=1920P) WALLPAPERS...".to_string(),
             FilterTab::AlphaCoders => "FETCHING ALPHA CODERS WALLPAPERS...".to_string(),
             _ => "LOADING...".to_string(),
         }
     } else if need_ac_key {
         "ADD YOUR ALPHA CODERS API KEY IN FILTERS (AC KEY)".to_string()
     } else if need_konachan {
-        "KONACHAN SFW ANIME FEED IS DISABLED (OPT-IN)".to_string()
+        "KONACHAN ANIME FEED IS DISABLED (OPT-IN)".to_string()
     } else if !state.query.trim().is_empty() {
         format!("NO VERIFIED ITEMS MATCH \"{}\"", state.query.trim().to_uppercase())
     } else if state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled {
@@ -2309,7 +2378,22 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.hit(act, ox, ry, half_w, row_h);
     }
 
-    let tele_raw = format!("IPC V1 · {:.1} MiB · GPU {:.1} ms", state.daemon_rss_mb, state.daemon_gpu_ms);
+    let tele_raw = if state.daemon_auto_paused {
+        format!(
+            "IPC V1 · {:.1} MiB · GPU {:.1} ms · AUTO-PAUSED",
+            state.daemon_rss_mb, state.daemon_gpu_ms
+        )
+    } else if state.daemon_paused {
+        format!(
+            "IPC V1 · {:.1} MiB · GPU {:.1} ms · PAUSED",
+            state.daemon_rss_mb, state.daemon_gpu_ms
+        )
+    } else {
+        format!(
+            "IPC V1 · {:.1} MiB · GPU {:.1} ms",
+            state.daemon_rss_mb, state.daemon_gpu_ms
+        )
+    };
     let tele = truncate_with_ellipsis(&tele_raw, lw, BP_FONT_MONO_REG, 9.0, 0.3);
     b.raw_line(lx, footer_y, lx + lw, footer_y, pal.hairline, lw_px, false, 0.0);
     b.raw_text(&tele, lx, footer_y + if compact_disp { 10.0 } else { 17.0 }, lw, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.3, 0);
@@ -2467,32 +2551,40 @@ fn draw_monitor_wireframe(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, lw: f32, x: f32, y: f32, w: f32, h: f32, label: &str, opts: &[(&str, bool, HitAction)]) {
     let frame_border = pal.hairline.with_alpha((pal.hairline.a * 1.55).clamp(0.46, 0.88));
     b.raw_text(label, x, y, 114.0, h, BP_FONT_MONO_REG, 9.2, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
-    let sx = x + 118.0;
-    let sw = (w - 118.0).max(80.0);
-    let ow = sw / opts.len().max(1) as f32;
-    b.raw_rect(sx, y, sw, h, BpUiColor::clear(), frame_border, 1.0);
+    let sx = snap_pt(x + 118.0, b.scale);
+    let sy = snap_pt(y, b.scale);
+    let sw = (snap_pt(x + w, b.scale) - sx).max(80.0);
+    let sh = snap_pt(h, b.scale);
+    let n = opts.len().max(1);
     for (i, &(lbl, active, act)) in opts.iter().enumerate() {
-        let ox = sx + i as f32 * ow;
+        let ox = snap_pt(sx + (i as f32 * sw) / n as f32, b.scale);
+        let nx = if i + 1 == n {
+            sx + sw
+        } else {
+            snap_pt(sx + ((i + 1) as f32 * sw) / n as f32, b.scale)
+        };
+        let ow = (nx - ox).max(1.0);
         if active {
-            b.raw_rect(ox, y, ow, h, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_rect(ox, sy, ow, sh, pal.accent, BpUiColor::clear(), 0.0);
         }
         if i > 0 && !active && !opts[i - 1].1 {
-            b.raw_line(ox, y + 4.0, ox, y + h - 4.0, frame_border, lw, false, 0.0);
+            b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, frame_border, lw, false, 0.0);
         }
         b.raw_text(
             lbl,
             ox,
-            y,
+            sy,
             ow,
-            h,
+            sh,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             9.0,
             if active { pal.accent_ink } else { pal.ink },
             0.2,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
-        b.hit(act, ox, y, ow, h);
+        b.hit(act, ox, sy, ow, sh);
     }
+    b.raw_rect(sx, sy, sw, sh, BpUiColor::clear(), frame_border, lw);
 }
 
 fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32) {

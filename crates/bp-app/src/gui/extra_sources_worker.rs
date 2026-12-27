@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bp_catalog::connectors::byok::ByokItem;
-use bp_catalog::{ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceKind, ExtraSourceQuery};
+use bp_catalog::{
+    ContentPurity, ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceKind, ExtraSourceQuery,
+};
 use bp_host::LiveHost;
 
 use crate::catalog_runtime::HostHttpFetcher;
@@ -90,6 +92,7 @@ pub(crate) struct ExtraSourcesWorker {
     done: Arc<(Mutex<bool>, Condvar)>,
     rx: Receiver<ExtraSourceUpdate>,
     config: ExtraSourceConfig,
+    purity: ContentPurity,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -146,13 +149,15 @@ impl ExtraSourcesWorker {
             done,
             rx,
             config,
+            purity: ContentPurity::Sfw,
             handle,
         }
     }
 
     /// Enabled sources for the current BYOK / opt-in configuration.
+    /// `PolyHaven` is intentionally excluded so the GUI never hits `api.polyhaven.com`.
     pub(crate) fn active_sources(&self) -> Vec<ExtraSourceKind> {
-        let mut out = vec![ExtraSourceKind::PolyHaven, ExtraSourceKind::SpaceFeeds];
+        let mut out = vec![ExtraSourceKind::SpaceFeeds];
         if self.config.konachan_opt_in {
             out.push(ExtraSourceKind::Konachan);
         }
@@ -165,6 +170,30 @@ impl ExtraSourcesWorker {
             out.push(ExtraSourceKind::AlphaCoders);
         }
         out
+    }
+
+    /// Update the global content purity used by `Konachan` and `AlphaCoders` queries.
+    pub(crate) fn set_purity(&mut self, purity: ContentPurity) {
+        self.purity = purity;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn purity(&self) -> ContentPurity {
+        self.purity
+    }
+
+    /// Update purity, bump all source generations, clear queued jobs, and drain stale updates
+    /// so in-flight higher-rating results can never arrive after a purity step-down purge.
+    pub(crate) fn purge_and_set_purity(&mut self, purity: ContentPurity) {
+        self.purity = purity;
+        for slot in self.generations.iter() {
+            bump_generation(slot);
+        }
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.queue.clear();
+            self.shared.1.notify_all();
+        }
+        while self.rx.try_recv().is_ok() {}
     }
 
     /// Update opt-in / BYOK credentials on the live worker without exposing secrets in logs.
@@ -232,7 +261,9 @@ impl ExtraSourcesWorker {
         st.queue.push_back(PendingExtraJob {
             generation: next_gen,
             source,
-            query: ExtraSourceQuery::new(trimmed, page.max(1)).with_per_page(per_page),
+            query: ExtraSourceQuery::new(trimmed, page.max(1))
+                .with_per_page(per_page)
+                .with_purity(self.purity),
             ready_at: Instant::now(),
         });
         self.shared.1.notify_all();
@@ -263,7 +294,9 @@ impl ExtraSourcesWorker {
                 st.queue.push_back(PendingExtraJob {
                     generation: gens[source_slot(source)],
                     source,
-                    query: ExtraSourceQuery::new(trimmed_query, page).with_per_page(per_page),
+                    query: ExtraSourceQuery::new(trimmed_query, page)
+                        .with_per_page(per_page)
+                        .with_purity(self.purity),
                     ready_at,
                 });
             }
@@ -467,16 +500,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_sources_always_include_mit_safe_and_gate_byok_and_opt_in() {
+    fn active_sources_exclude_polyhaven_include_space_and_gate_byok_and_opt_in() {
         let base = ExtraSourcesWorker::spawn(ExtraSourceConfig::default());
-        assert_eq!(
-            base.active_sources(),
-            vec![ExtraSourceKind::PolyHaven, ExtraSourceKind::SpaceFeeds]
-        );
-        assert_eq!(
-            ExtraSourceKind::PolyHaven.required_attribution_banner(),
-            Some("Powered by Poly Haven")
-        );
+        assert_eq!(base.active_sources(), vec![ExtraSourceKind::SpaceFeeds]);
+        assert!(!base.active_sources().contains(&ExtraSourceKind::PolyHaven));
         assert!(
             ExtraSourceKind::SpaceFeeds
                 .required_attribution_banner()
@@ -484,7 +511,7 @@ mod tests {
                 .contains("CC-BY-4.0")
         );
 
-        let full = ExtraSourcesWorker::spawn(ExtraSourceConfig {
+        let mut full = ExtraSourcesWorker::spawn(ExtraSourceConfig {
             alphacoders_api_key: Some("ac_test_personal_key".into()),
             konachan_opt_in: true,
             ..ExtraSourceConfig::default()
@@ -492,12 +519,15 @@ mod tests {
         assert_eq!(
             full.active_sources(),
             vec![
-                ExtraSourceKind::PolyHaven,
                 ExtraSourceKind::SpaceFeeds,
                 ExtraSourceKind::Konachan,
                 ExtraSourceKind::AlphaCoders,
             ]
         );
+        assert_eq!(full.purity(), ContentPurity::Sfw);
+        full.purge_and_set_purity(ContentPurity::Nsfw);
+        assert_eq!(full.purity(), ContentPurity::Nsfw);
+        assert_eq!(full.pending_debounce_state().0, 0);
     }
 
     #[test]
@@ -523,7 +553,11 @@ mod tests {
     #[test]
     fn extra_sources_worker_per_source_schedule_respects_gating_and_isolates_generations() {
         let mut worker = ExtraSourcesWorker::spawn(ExtraSourceConfig::default());
-        // Disabled opt-in / BYOK sources must refuse scheduling until enabled/configured.
+        // Disabled opt-in / BYOK / retired PolyHaven sources must refuse scheduling.
+        assert_eq!(
+            worker.schedule_source_immediate(ExtraSourceKind::PolyHaven, "alps", 1),
+            None
+        );
         assert_eq!(
             worker.schedule_source_immediate(ExtraSourceKind::Konachan, "anime", 1),
             None
@@ -533,11 +567,9 @@ mod tests {
             None
         );
 
-        // Queue debounced PolyHaven + Space, then supersede ONLY Space: PolyHaven stays intact.
+        // Queue debounced Space, then schedule ONLY Konachan: Space generation stays intact.
         let g_all = worker.schedule_all_enabled("galaxy", 1);
         assert!(g_all > 0);
-        let ph_gen_before = worker.generations[source_slot(ExtraSourceKind::PolyHaven)]
-            .load(Ordering::SeqCst);
         let sp_gen_before = worker.generations[source_slot(ExtraSourceKind::SpaceFeeds)]
             .load(Ordering::SeqCst);
 
@@ -550,11 +582,7 @@ mod tests {
             .schedule_source_immediate(ExtraSourceKind::Konachan, "anime", 1)
             .expect("Konachan enabled after update_config");
         assert!(g_kon > 0);
-        // Scheduling Konachan must NEVER bump PolyHaven or SpaceFeeds generations.
-        assert_eq!(
-            worker.generations[source_slot(ExtraSourceKind::PolyHaven)].load(Ordering::SeqCst),
-            ph_gen_before
-        );
+        // Scheduling Konachan must NEVER bump SpaceFeeds generation.
         assert_eq!(
             worker.generations[source_slot(ExtraSourceKind::SpaceFeeds)].load(Ordering::SeqCst),
             sp_gen_before

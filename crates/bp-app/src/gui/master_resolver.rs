@@ -834,6 +834,7 @@ fn resolve_master_job(
     gen_atom: &AtomicU64,
     host: &dyn WallpaperHost,
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
+    shard_order: &mut std::collections::VecDeque<String>,
 ) -> Result<DecodedMaster, String> {
     let path_str = match &job.source {
         MasterSource::LocalFile(p) => p.to_string_lossy().into_owned(),
@@ -859,7 +860,7 @@ fn resolve_master_job(
             shard_id,
             detail_index,
         } => {
-            let detail = resolve_v2_detail(
+            let res = resolve_v2_detail(
                 bucket_root,
                 local_v2_dir.as_deref(),
                 manifest,
@@ -867,7 +868,9 @@ fn resolve_master_job(
                 *detail_index,
                 shard_cache,
                 Some(host),
-            )?;
+            );
+            crate::gui::cap_shard_cache_lru(shard_cache, shard_order, *shard_id);
+            let detail = res?;
             if is_stale(gen_atom, job.generation) {
                 return Err("cancelled".to_string());
             }
@@ -921,6 +924,7 @@ fn master_worker_loop(
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
+    let mut shard_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         let job = {
             let (lock, cv) = &*shared;
@@ -945,7 +949,7 @@ fn master_worker_loop(
             continue;
         }
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resolve_master_job(&job, &gen_atom, &host, &mut shard_cache)
+            resolve_master_job(&job, &gen_atom, &host, &mut shard_cache, &mut shard_order)
         })) {
             Ok(r) => r,
             Err(_) => Err("master resolver job panicked".to_string()),

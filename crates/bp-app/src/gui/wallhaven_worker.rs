@@ -289,6 +289,14 @@ impl WallhavenWorker {
         self.generation
     }
 
+    /// Cancel any in-flight/debounced search and drain all buffered updates so stale results
+    /// from a prior purity tier can never leak onto the UI thread.
+    pub fn cancel_and_drain(&mut self) -> u64 {
+        let next = self.cancel();
+        while self.rx.try_recv().is_ok() {}
+        next
+    }
+
     /// Schedule a rich typed search or next-page append (`ADR-0011`).
     ///
     /// - `append == false`: starts a **new query generation** (cancels prior work, resets feed,

@@ -44,8 +44,10 @@ use crate::gui::{LibrarySource, build_effective_fx_config};
 
 pub(crate) const STUDIO_PREVIEW_MIN_W: u32 = 640;
 pub(crate) const STUDIO_PREVIEW_MIN_H: u32 = 360;
-pub(crate) const STUDIO_PREVIEW_MAX_W: u32 = 2880;
-pub(crate) const STUDIO_PREVIEW_MAX_H: u32 = 1800;
+pub(crate) const STUDIO_PREVIEW_MAX_W: u32 = 1920;
+pub(crate) const STUDIO_PREVIEW_MAX_H: u32 = 1200;
+/// Bounded LRU capacity for compiled WGSL/MSL/HLSL shaders inside `StudioPreviewEngine`.
+pub(crate) const SHADER_CACHE_CAP: usize = 10;
 /// 4K Studio master decode ceiling (`ADR-0011`: eliminates "144p" upscaling forever).
 pub(crate) const STUDIO_IMAGE_MAX_W: u32 = 3840;
 pub(crate) const STUDIO_IMAGE_MAX_H: u32 = 2160;
@@ -318,6 +320,7 @@ pub(crate) fn compact_shader_err(msg: &str) -> String {
 /// crisp full-resolution physical canvas rendering, and Tier-2 AI 2.5D depth binding.
 pub(crate) struct StudioPreviewEngine {
     shader_cache: HashMap<String, ShaderPayload>,
+    shader_lru_order: VecDeque<String>,
     custom_shader_stamps: HashMap<String, (FileMetaStamp, u64)>,
     custom_shader_errors: HashMap<String, (Option<FileMetaStamp>, u64, String)>,
     reported_shader_error: Option<(String, Option<FileMetaStamp>, u64)>,
@@ -340,6 +343,7 @@ impl StudioPreviewEngine {
     pub(crate) fn new(is_windows: bool) -> Self {
         Self {
             shader_cache: HashMap::new(),
+            shader_lru_order: VecDeque::new(),
             custom_shader_stamps: HashMap::new(),
             custom_shader_errors: HashMap::new(),
             reported_shader_error: None,
@@ -396,11 +400,50 @@ impl StudioPreviewEngine {
         None
     }
 
+    fn touch_shader_lru(&mut self, key: &str) {
+        if let Some(pos) = self.shader_lru_order.iter().position(|k| k == key) {
+            if pos + 1 < self.shader_lru_order.len()
+                && let Some(existing) = self.shader_lru_order.remove(pos)
+            {
+                self.shader_lru_order.push_back(existing);
+            }
+        } else if self.shader_cache.contains_key(key) {
+            self.shader_lru_order.push_back(key.to_string());
+        }
+    }
+
+    fn insert_shader_lru(&mut self, key: String, payload: ShaderPayload) {
+        if let Some(pos) = self.shader_lru_order.iter().position(|k| k == &key) {
+            self.shader_lru_order.remove(pos);
+        }
+        self.shader_lru_order.push_back(key.clone());
+        self.shader_cache.insert(key, payload);
+        while self.shader_cache.len() > SHADER_CACHE_CAP {
+            if let Some(oldest) = self.shader_lru_order.pop_front() {
+                self.shader_cache.remove(&oldest);
+                self.custom_shader_stamps.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_shader_lru(&mut self, key: &str) {
+        self.shader_cache.remove(key);
+        if let Some(pos) = self.shader_lru_order.iter().position(|k| k == key) {
+            self.shader_lru_order.remove(pos);
+        }
+    }
+
     /// Returns `true` when `key` is already compiled (or has a current cached custom error) so
     /// the UI thread does not need to schedule another background compile job.
     pub(crate) fn has_compiled_shader(&mut self, key: &str, is_custom_path: bool) -> bool {
         if !is_custom_path {
-            return self.shader_cache.contains_key(key);
+            let hit = self.shader_cache.contains_key(key);
+            if hit {
+                self.touch_shader_lru(key);
+            }
+            return hit;
         }
         let cur_stamp = file_meta_stamp(key);
         if let Some((cached_stamp, _, _)) = self.custom_shader_errors.get(key)
@@ -411,10 +454,14 @@ impl StudioPreviewEngine {
         if let Some((prev_stamp, _)) = self.custom_shader_stamps.get(key)
             && Some(*prev_stamp) != cur_stamp
         {
-            self.shader_cache.remove(key);
+            self.remove_shader_lru(key);
             return false;
         }
-        self.shader_cache.contains_key(key)
+        let hit = self.shader_cache.contains_key(key);
+        if hit {
+            self.touch_shader_lru(key);
+        }
+        hit
     }
 
     /// Install an off-thread compiled shader payload or cached compile error (`O2.4`).
@@ -442,7 +489,7 @@ impl StudioPreviewEngine {
                         self.reported_shader_error = None;
                     }
                 }
-                self.shader_cache.insert(key, payload);
+                self.insert_shader_lru(key, payload);
                 self.last_sig = None;
                 None
             }
@@ -499,6 +546,37 @@ impl StudioPreviewEngine {
 
     pub(crate) fn invalidate(&mut self) {
         self.last_sig = None;
+    }
+
+    /// Returns the `AssetId` currently occupying `HERO_IMAGE_SLOT`, if any.
+    pub(crate) fn uploaded_hero_id(&self) -> Option<AssetId> {
+        self.uploaded_hero.map(|(id, _, _)| id)
+    }
+
+    /// Release `HERO_IMAGE_SLOT`, Tier-2 depth texture, and CPU fallback buffer when navigating
+    /// away from `GuiView::Studio` (or purging a Studio hero) so native presenters reclaim
+    /// full-res preview render targets (`base_tex` / `out_tex`).
+    pub(crate) fn release_hero(&mut self, pres: &mut Presenter, state: &mut GuiState) {
+        pres.free_image(HERO_IMAGE_SLOT);
+        if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+            eprintln!("rastra: clear depth texture failed (code {rc})");
+        }
+        self.uploaded_hero = None;
+        self.hero_is_master = false;
+        self.hero_luma = None;
+        self.preview_target_active = false;
+        self.hero_depth_sample = None;
+        self.uploaded_depth_asset = None;
+        self.last_sig = None;
+        self.fallback_buf = Vec::new();
+        if state.hero_image_id == HERO_IMAGE_SLOT {
+            state.hero_image_id = state
+                .effective_selected_id()
+                .and_then(|aid| state.items.iter().find(|it| it.id == aid))
+                .map(|it| it.thumb_image_id)
+                .filter(|&slot| slot >= 2)
+                .unwrap_or(0);
+        }
     }
 
     /// Forget a cached hero image for `aid` (e.g. after `APPLY` caches a 4K master on disk so
@@ -1041,7 +1119,7 @@ impl StudioPreviewEngine {
             if let Some((prev_stamp, _)) = self.custom_shader_stamps.get(key)
                 && Some(*prev_stamp) != cur_stamp
             {
-                self.shader_cache.remove(key);
+                self.remove_shader_lru(key);
             }
             if !self.shader_cache.contains_key(key) {
                 #[cfg(test)]
@@ -1100,7 +1178,7 @@ impl StudioPreviewEngine {
                             self.custom_shader_stamps
                                 .insert(key.to_string(), (st, content_hash));
                         }
-                        self.shader_cache.insert(key.to_string(), compiled);
+                        self.insert_shader_lru(key.to_string(), compiled);
                     }
                     Err(e) => {
                         let msg = compact_shader_err(&e.to_string());
@@ -1119,9 +1197,10 @@ impl StudioPreviewEngine {
         } else if !self.shader_cache.contains_key(key) {
             let compiled = compile_library_shader_for_os(key, env.os_shader_tag(), 1.0)
                 .map_err(|_| None)?;
-            self.shader_cache.insert(key.to_string(), compiled);
+            self.insert_shader_lru(key.to_string(), compiled);
         }
 
+        self.touch_shader_lru(key);
         let payload = self.shader_cache.get(key).ok_or(None)?;
         let src = shader_source_for_os(env.os_shader_tag(), payload);
         let params = pack_shader_params(speed, 1.0, 1.0, 0.0);
@@ -1178,7 +1257,7 @@ impl StudioPreviewEngine {
     }
 }
 
-fn default_theme_shader(theme: ThemeId) -> &'static str {
+pub(crate) fn default_theme_shader(theme: ThemeId) -> &'static str {
     match theme {
         ThemeId::LimestoneBraun => "limestone_silk_wave",
         ThemeId::BlueprintFog => "blueprint_flow",
@@ -1492,7 +1571,44 @@ fn baker_loop(
     wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
+    baker_loop_with_host(&host, shared, tx, cache_root, os_shader_tag, wake);
+}
+
+fn baker_loop_with_host(
+    host: &dyn WallpaperHost,
+    shared: Arc<(Mutex<BakerShared>, Condvar)>,
+    tx: Sender<(AssetId, PathBuf)>,
+    cache_root: PathBuf,
+    os_shader_tag: &'static str,
+    wake: Option<Arc<WakeSignal>>,
+) {
+    struct PreviewReleaseGuard<'a> {
+        host: &'a dyn WallpaperHost,
+        dirty: bool,
+    }
+    impl Drop for PreviewReleaseGuard<'_> {
+        fn drop(&mut self) {
+            if self.dirty {
+                self.host.preview_release();
+            }
+        }
+    }
+
+    let mut release_guard = PreviewReleaseGuard { host, dirty: false };
     loop {
+        let should_release_now = {
+            let Ok(st) = shared.0.lock() else {
+                return;
+            };
+            st.queue.is_empty() && release_guard.dirty
+        };
+        if should_release_now {
+            // Release offscreen D3D11/Metal preview device immediately once the bake queue drains
+            // instead of holding the second GPU device until process exit.
+            host.preview_release();
+            release_guard.dirty = false;
+        }
+
         let next_job = {
             let (lock, cv) = &*shared;
             let Ok(mut st) = lock.lock() else {
@@ -1512,7 +1628,13 @@ fn baker_loop(
         let Some((aid, shader_id)) = next_job else {
             continue;
         };
-        if let Some(png_path) = bake_shader_thumb_file(&cache_root, &shader_id, &host, os_shader_tag) {
+        let already_on_disk = shader_thumb_path(&cache_root, &shader_id)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 128);
+        if !already_on_disk {
+            release_guard.dirty = true;
+        }
+        if let Some(png_path) = bake_shader_thumb_file(&cache_root, &shader_id, host, os_shader_tag) {
             if tx.send((aid, png_path)).is_err() {
                 return;
             }
@@ -1527,7 +1649,7 @@ fn baker_loop(
 mod tests {
     use super::*;
     use bp_host::MockHost;
-    use bp_ui::state::{ItemSource, LibraryItem};
+    use bp_ui::state::{ContentRating, ItemSource, LibraryItem};
 
     #[test]
     fn studio_preview_clears_uploaded_hero_on_non_slot1_sources_and_recovers() {
@@ -1565,6 +1687,7 @@ mod tests {
                 title: "IMG A".into(),
                 kind: ItemKind::Image,
                 source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
                 width: 640,
                 height: 360,
                 tags: Vec::new(),
@@ -1581,6 +1704,7 @@ mod tests {
                 title: "THUMB B".into(),
                 kind: ItemKind::Image,
                 source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
                 width: 640,
                 height: 360,
                 tags: Vec::new(),
@@ -1597,6 +1721,7 @@ mod tests {
                 title: "SHADER C".into(),
                 kind: ItemKind::Shader,
                 source: ItemSource::BuiltinShader,
+                rating: ContentRating::Sfw,
                 width: 0,
                 height: 0,
                 tags: Vec::new(),
@@ -1685,18 +1810,18 @@ mod tests {
     }
 
     #[test]
-    fn studio_preview_dims_uses_native_physical_resolution_and_drag_downscale() {
-        // Retina MacBook 1280x760 @ 2.0x -> 2560x1520 idle, 1920x1140 dragging.
-        assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, false), (2560, 1520));
-        assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, true), (1920, 1140));
-        // 5K 16:9 preserves exact 16:9 aspect (2880x1620) AND restores 0.75x drag (2160x1214).
+    fn studio_preview_dims_enforces_1920x1200_cap_and_drag_downscale() {
+        // Retina MacBook 1280x760 @ 2.0x -> capped to 1920x1140 idle, 1440x854 dragging.
+        assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, false), (1920, 1140));
+        assert_eq!(studio_preview_dims(1280.0, 760.0, 2.0, true), (1440, 854));
+        // 5K 16:9 preserves exact 16:9 aspect within 1920x1200 (1920x1080) AND 0.75x drag (1440x810).
         let (w5, h5) = studio_preview_dims(2560.0, 1440.0, 2.0, false);
-        assert_eq!((w5, h5), (2880, 1620));
+        assert_eq!((w5, h5), (1920, 1080));
         let (w5d, h5d) = studio_preview_dims(2560.0, 1440.0, 2.0, true);
-        assert_eq!((w5d, h5d), (2160, 1214));
+        assert_eq!((w5d, h5d), (1440, 810));
         assert!(w5d < w5 && h5d < h5);
-        // 400% Windows DPI preserves 1280:760 aspect.
-        assert_eq!(studio_preview_dims(1280.0, 760.0, 4.0, false), (2880, 1710));
+        // 400% Windows DPI preserves 1280:760 aspect inside 1920x1200.
+        assert_eq!(studio_preview_dims(1280.0, 760.0, 4.0, false), (1920, 1140));
         // Tiny window clamps cleanly to 640x360 min.
         assert_eq!(studio_preview_dims(400.0, 200.0, 1.0, true), (640, 360));
     }
@@ -1742,6 +1867,7 @@ mod tests {
             title: "REMOTE".into(),
             kind: ItemKind::Image,
             source: ItemSource::Curated,
+            rating: ContentRating::Sfw,
             width: 3840,
             height: 2160,
             tags: Vec::new(),
@@ -1816,6 +1942,7 @@ mod tests {
             title: "BROKEN WGSL".into(),
             kind: ItemKind::Shader,
             source: ItemSource::Local,
+            rating: ContentRating::Sfw,
             width: 0,
             height: 0,
             tags: Vec::new(),
@@ -1930,6 +2057,7 @@ mod tests {
             title: "LOCAL 4K".into(),
             kind: ItemKind::Image,
             source: ItemSource::Local,
+            rating: ContentRating::Sfw,
             width: 3840,
             height: 2160,
             tags: Vec::new(),
@@ -1970,6 +2098,105 @@ mod tests {
             Some(img_path)
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_cache_caps_at_lru_10_and_baker_releases_preview_device_when_queue_drains() {
+        let mut engine = StudioPreviewEngine::new(false);
+        let dummy = compile_library_shader_for_os("aurora", "macos", 1.0).expect("compile aurora");
+        for i in 0..14usize {
+            let _ = engine.install_compiled_shader(
+                format!("shader_{i}"),
+                false,
+                None,
+                0,
+                Ok(dummy.clone()),
+            );
+            assert!(
+                engine.shader_cache.len() <= SHADER_CACHE_CAP,
+                "shader_cache exceeded LRU 10 cap: {}",
+                engine.shader_cache.len()
+            );
+        }
+        assert_eq!(engine.shader_cache.len(), SHADER_CACHE_CAP);
+        assert!(!engine.has_compiled_shader("shader_0", false));
+        assert!(!engine.has_compiled_shader("shader_3", false));
+        // Touching shader_4 promotes it to MRU so adding shader_14 evicts shader_5 instead!
+        assert!(engine.has_compiled_shader("shader_4", false));
+        let _ = engine.install_compiled_shader("shader_14".into(), false, None, 0, Ok(dummy));
+        assert!(engine.has_compiled_shader("shader_4", false));
+        assert!(!engine.has_compiled_shader("shader_5", false));
+
+        // Verify baker_loop_with_host calls preview_release() immediately when queue empties.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SpyBakerHost {
+            releases: AtomicUsize,
+        }
+        impl WallpaperHost for SpyBakerHost {
+            fn host_caps(&self) -> u64 { BP_CAP_OFFSCREEN_GPU }
+            fn platform_os(&self) -> i32 { 1 }
+            fn list_monitors(&self) -> Vec<bp_host::MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, out_path: &str) -> bp_host::BpErr {
+                let _ = fs::write(out_path, vec![0x89u8; 256]);
+                BP_OK
+            }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &bp_host::RenderImageFxOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, bp_host::BpErr> { Err(bp_host::BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, bp_host::BpErr> { Err(bp_host::BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &bp_host::RunVideoOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &bp_host::RunShaderOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &bp_host::RunWebOpts<'_>) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> bp_host::BpErr { bp_host::BP_ERR_UNSUPPORTED }
+            fn preview_release(&self) {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rastra_baker_release_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shared = Arc::new((
+            Mutex::new(BakerShared {
+                queue: VecDeque::from([(1u64, "aurora".to_string())]),
+                queued: HashSet::from([1u64]),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let spy = Arc::new(SpyBakerHost { releases: AtomicUsize::new(0) });
+        let spy_bg = Arc::clone(&spy);
+        let shared_bg = Arc::clone(&shared);
+        let dir_bg = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            baker_loop_with_host(&*spy_bg, shared_bg, tx, dir_bg, "macos", None);
+        });
+        let (aid, path) = rx.recv_timeout(Duration::from_secs(3)).expect("baked thumb");
+        assert_eq!(aid, 1);
+        assert!(path.is_file());
+        // Wait briefly for baker_loop to observe the empty queue BEFORE shutdown!
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while spy.releases.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            spy.releases.load(Ordering::SeqCst) >= 1,
+            "ShaderThumbBaker must call preview_release() immediately when its queue drains"
+        );
+        if let Ok(mut st) = shared.0.lock() {
+            st.shutdown = true;
+            shared.1.notify_all();
+        }
+        handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

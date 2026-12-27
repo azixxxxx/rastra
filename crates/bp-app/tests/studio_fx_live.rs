@@ -504,3 +504,133 @@ fn g_fx_live_v21_adaptive_matrix_living_photo_and_tier2_depth() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn g_fx_live_v231_shader_with_static_modular_fx_animates_while_image_stays_static() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(
+        bp_ui::has_native_presenter(),
+        "native GPU presenter must be available on macOS/Windows"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if !bp_ui::has_native_presenter() {
+        return;
+    }
+
+    let is_windows = cfg!(target_os = "windows");
+    let os_tag = if is_windows { "windows" } else { "macos" };
+    let fx_src = generate_fx_shader_for_os(is_windows);
+    let shader =
+        compile_library_shader_for_os("aurora", os_tag, 1.0).expect("compile aurora shader");
+    let shader_src = shader_source_for_os(os_tag, &shader);
+    let speed = 1.45f32;
+    let shader_params = pack_shader_params(speed, 1.0, 1.0, 0.0);
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rastra-g-fx-live-v231-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let png_path = tmp_dir.join("frame_v231.png");
+
+    let _clay_guard = CLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = UiContext::init(W as f32, H as f32).expect("clay init");
+    let mut pres = Presenter::new_headless(W, H, 1.0).expect("headless presenter");
+
+    let rich_img = build_rich_test_image(W, H);
+    pres.upload_image(1, &rich_img, W, H)
+        .expect("upload rich test image");
+
+    for (name, mode) in [("lego", FxMode::Lego), ("oil_paint", FxMode::OilPaint)] {
+        let mut static_fx_v2 = FxConfigV2::from(&FxConfig {
+            mode,
+            scale: 1.0,
+            density: 56.0,
+            ..FxConfig::default()
+        });
+        static_fx_v2.motion = 0.0;
+        static_fx_v2.speed = speed;
+        let fxp = pack_fx_params_v2(&static_fx_v2);
+
+        // 1. Live WGSL shader + static modular FX (`motion == 0.0`) MUST animate smoothly over time
+        //    controlled by `speed` (`SPEED` slider stays visible on shaders!).
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &shader_params,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 0.2,
+        })
+        .unwrap_or_else(|rc| panic!("shader+{name} (motion=0) t=0.2 failed: {rc}"));
+        let sh_a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let (mean_a, std_a) = image_stats(&sh_a);
+        assert!(
+            mean_a > 0.02 && std_a > 0.008,
+            "shader+{name} t=0.2 black/flat: mean={mean_a:.3} std={std_a:.3}"
+        );
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: Some(shader_src),
+            shader_params: &shader_params,
+            source_image_id: 0,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.6,
+        })
+        .unwrap_or_else(|rc| panic!("shader+{name} (motion=0) t=2.6 failed: {rc}"));
+        let sh_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let sh_diff = mean_abs_diff(&sh_a, &sh_b);
+        let sh_changed_px = sh_a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(sh_b.as_chunks::<4>().0.iter())
+            .filter(|(pa, pb)| pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2])
+            .count();
+        assert!(
+            sh_diff >= 0.40 && sh_changed_px >= 500,
+            "shader+{name} with motion=0 must still animate via live shader time*speed: MAE={sh_diff:.3}, changed_px={sh_changed_px}"
+        );
+
+        // 2. Re-upload static image to slot 1 and verify static image + static modular FX (`motion == 0.0`)
+        //    has zero time drift across t=0.2s vs t=2.6s.
+        pres.upload_image(1, &rich_img, W, H)
+            .expect("re-upload rich test image");
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 0.2,
+        })
+        .unwrap_or_else(|rc| panic!("image+{name} (motion=0) t=0.2 failed: {rc}"));
+        let img_a = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+
+        pres.render_preview_ex(&PreviewRequest {
+            shader_src: None,
+            shader_params: &[],
+            source_image_id: 1,
+            fx_src: Some(&fx_src),
+            fx_params: &fxp,
+            width: W,
+            height: H,
+            time_sec: 2.6,
+        })
+        .unwrap_or_else(|rc| panic!("image+{name} (motion=0) t=2.6 failed: {rc}"));
+        let img_b = render_studio_canvas_rgba(&mut ui, &mut pres, &png_path);
+        let img_diff = mean_abs_diff(&img_a, &img_b);
+        assert!(
+            img_diff < 1e-4,
+            "static image+{name} with motion=0 must remain completely static: MAE={img_diff:.5}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

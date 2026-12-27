@@ -260,6 +260,7 @@ fn worker_loop(
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
+    let mut shard_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     loop {
         let job = {
@@ -286,7 +287,8 @@ fn worker_loop(
             continue;
         }
 
-        let outcome = execute_apply_job(&job, &latest_gen, &host, &mut shard_cache);
+        let outcome =
+            execute_apply_job(&job, &latest_gen, &host, &mut shard_cache, &mut shard_order);
         if latest_gen.load(Ordering::SeqCst) == job.generation {
             if let Err(e) = tx.send(outcome) {
                 eprintln!("rastra: apply outcome channel closed: {e}");
@@ -618,6 +620,7 @@ fn execute_apply_job(
     latest_gen: &AtomicU64,
     host: &dyn WallpaperHost,
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
+    shard_order: &mut std::collections::VecDeque<String>,
 ) -> ApplyOutcome {
     let mut new_pinned_id: Option<String> = None;
 
@@ -642,7 +645,7 @@ fn execute_apply_job(
             detail_index,
         } => {
             new_pinned_id = Some(entry_id.clone());
-            resolve_v2_detail(
+            let res = resolve_v2_detail(
                 bucket_root,
                 local_v2_dir.as_deref(),
                 manifest,
@@ -650,8 +653,9 @@ fn execute_apply_job(
                 *detail_index,
                 shard_cache,
                 Some(host),
-            )
-            .and_then(|detail| {
+            );
+            crate::gui::cap_shard_cache_lru(shard_cache, shard_order, *shard_id);
+            res.and_then(|detail| {
                 if is_stale(latest_gen, job.generation) {
                     return Err("cancelled".to_string());
                 }
@@ -1029,6 +1033,7 @@ mod tests {
 
         let latest_gen = AtomicU64::new(1);
         let mut shard_cache = HashMap::new();
+        let mut shard_order = std::collections::VecDeque::new();
         let host = ApplyIpcHost { succeed_ipc: AtomicBool::new(false) };
 
         // 1. Wallhaven download error preserves `item-a` pin on disk and in ApplyOutcome.
@@ -1043,6 +1048,7 @@ mod tests {
             &latest_gen,
             &host,
             &mut shard_cache,
+            &mut shard_order,
         );
         assert!(!wh_out.ok);
         assert_eq!(wh_out.pinned_catalog_id.as_deref(), Some("item-a"));
@@ -1054,6 +1060,7 @@ mod tests {
             &latest_gen,
             &host,
             &mut shard_cache,
+            &mut shard_order,
         );
         assert!(!local_err.ok);
         assert_eq!(local_err.pinned_catalog_id.as_deref(), Some("item-a"));
@@ -1065,6 +1072,7 @@ mod tests {
             &latest_gen,
             &host,
             &mut shard_cache,
+            &mut shard_order,
         );
         assert!(!cat_err.ok);
         assert_eq!(cat_err.pinned_catalog_id.as_deref(), Some("item-a"));
@@ -1078,6 +1086,7 @@ mod tests {
             &latest_gen,
             &host,
             &mut shard_cache,
+            &mut shard_order,
         );
         assert!(cat_ok.ok, "got status: {}", cat_ok.status);
         assert_eq!(cat_ok.pinned_catalog_id.as_deref(), Some("item-b"));
@@ -1090,6 +1099,7 @@ mod tests {
             &latest_gen,
             &host,
             &mut shard_cache,
+            &mut shard_order,
         );
         assert!(local_ok.ok, "got status: {}", local_ok.status);
         assert_eq!(local_ok.pinned_catalog_id, None);

@@ -1,10 +1,11 @@
 //! Non-blocking background thumbnail worker pool (`ADR-0009 §5`, `ADR-0010 D6`).
 //!
 //! Pipeline:
-//! `VisibleWindow` priority queue -> `4` parallel worker threads (bounded per-host network
-//! concurrency `<= 2`) -> pre-resolved cached path / bounded `<cache>/thumbs` / `HostHttpFetcher`
-//! (`5s` timeout for both thumbs & v2 shards) -> `bp_host_decode_scaled_rgba` (`640x360`)
-//! -> bounded RGBA channel (`READY_CHANNEL_CAP = 16`) -> UI thread `Presenter::upload_image`.
+//! `VisibleWindow` priority queue -> `4` parallel worker threads (`2` on Windows, `512 KiB` stack,
+//! bounded per-host network concurrency `<= 2`) -> pre-resolved cached path / bounded
+//! `<cache>/thumbs` / `HostHttpFetcher` (`5s` timeout for both thumbs & v2 shards) ->
+//! `bp_host_decode_scaled_rgba` (`640x360`) -> bounded RGBA channel (`READY_CHANNEL_CAP = 6`)
+//! -> UI thread `Presenter::upload_image`.
 //!
 //! Never calls `DiskCache::open(...)` on a worker thread because `DiskCache::open`
 //! unconditionally rewrites `index.json`. Stale responses are dropped by `(generation, AssetId)`.
@@ -23,21 +24,28 @@ use bp_catalog::url::{is_byok_asset_url, is_catalog_asset_url, parse_https, reda
 use bp_catalog::{FetchRequest, HttpFetcher};
 use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost, has_cap};
 use bp_ui::artwork;
+use bp_ui::state::ItemSource;
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 
 use crate::catalog_runtime::resolve_v2_detail_with_timeout;
-use crate::gui::HostHttpFetcher;
+use crate::gui::{HostHttpFetcher, cap_shard_cache_lru};
 use crate::gui::thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
 use crate::gui::wake_signal::WakeSignal;
 
-/// Bounded ready-frame RGBA channel capacity (`ADR-0010 D6`: 16 ready frames).
-pub const READY_CHANNEL_CAP: usize = 16;
+/// Bounded ready-frame RGBA channel capacity (`6` ready frames = `~5.3 MiB` ceiling).
+pub const READY_CHANNEL_CAP: usize = 6;
 /// Maximum thumbnail GPU uploads performed per interactive UI frame (`O2.4`).
 pub const MAX_THUMB_UPLOADS_PER_FRAME: usize = 2;
 /// Maximum wall-clock time budget spent uploading thumbnails per interactive UI frame (`O2.4`).
 pub const MAX_THUMB_UPLOAD_BUDGET: Duration = Duration::from_millis(1);
-/// Parallel thumbnail worker thread count (`4..=6` pool, bounded per-host concurrency `<= 2`).
+/// Parallel thumbnail worker thread count (`2` on Windows, `4` on macOS/Linux).
+#[cfg(target_os = "windows")]
+pub const THUMB_WORKER_COUNT: usize = 2;
+/// Parallel thumbnail worker thread count (`2` on Windows, `4` on macOS/Linux).
+#[cfg(not(target_os = "windows"))]
 pub const THUMB_WORKER_COUNT: usize = 4;
+/// Bounded worker thread stack size (`512 KiB`) trimming Windows commit charge.
+pub const WORKER_THREAD_STACK_BYTES: usize = 512 * 1024;
 /// Maximum concurrent network fetches per remote host across the pool.
 const MAX_CONCURRENT_PER_HOST: usize = 2;
 /// Per-thumbnail remote download ceiling (`4 MiB`).
@@ -67,6 +75,7 @@ pub struct ThumbV2DetailRef {
 pub struct ThumbJob {
     pub asset_id: AssetId,
     pub generation: u64,
+    pub source: ItemSource,
     pub local_image: Option<String>,
     /// Pre-resolved read-only `DiskCache` object path (never calls `DiskCache::open` in worker).
     pub cached_object_path: Option<PathBuf>,
@@ -207,11 +216,43 @@ impl ReadySpace {
     }
 }
 
-/// Background thumbnail loader pool with bounded `16`-frame ready RGBA channel.
+/// Post-decode quality & scientific-plot screen for `ItemSource::Space` thumbnails.
+///
+/// Rejects obvious white-paper scientific plots (`>= 22%` pixels with `R,G,B > 235` or
+/// `mean_luma > 0.75`) and extreme portrait/square/banner chart aspect ratios
+/// (`aspect < 1.20 || aspect > 3.20`) so they are dropped cleanly from the Space grid.
+pub fn is_rejected_space_thumb(rgba: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return true;
+    }
+    let aspect = width as f32 / height as f32;
+    if !aspect.is_finite() || !(1.20..=3.20).contains(&aspect) {
+        return true;
+    }
+    let total_px = (width as usize).saturating_mul(height as usize);
+    if total_px == 0 || rgba.len() < total_px.saturating_mul(4) {
+        return true;
+    }
+    let mut white_px = 0usize;
+    let mut luma_sum = 0.0f64;
+    for px in &rgba.as_chunks::<4>().0[..total_px] {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if r > 235 && g > 235 && b > 235 {
+            white_px += 1;
+        }
+        luma_sum += (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0;
+    }
+    let white_ratio = white_px as f64 / total_px as f64;
+    let mean_luma = luma_sum / total_px as f64;
+    white_ratio >= 0.22 || mean_luma > 0.75
+}
+
+/// Background thumbnail loader pool with bounded `6`-frame ready RGBA channel.
 pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
+    rejected_assets: Arc<Mutex<Vec<AssetId>>>,
     limiter: HostLimiter,
     done: Arc<(Mutex<usize>, Condvar)>,
     ready_rx: Receiver<ReadyThumb>,
@@ -241,6 +282,7 @@ impl ThumbWorker {
         ));
         let ready_space = Arc::new(ReadySpace::default());
         let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
+        let rejected_assets: Arc<Mutex<Vec<AssetId>>> = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new((Mutex::new(THUMB_WORKER_COUNT), Condvar::new()));
         let (tx, rx) = mpsc::sync_channel::<ReadyThumb>(READY_CHANNEL_CAP);
         let limiter = HostLimiter::default();
@@ -250,6 +292,7 @@ impl ThumbWorker {
             let shared_bg = Arc::clone(&shared);
             let ready_bg = Arc::clone(&ready_space);
             let failures_bg = Arc::clone(&failures);
+            let rejected_bg = Arc::clone(&rejected_assets);
             let done_bg = Arc::clone(&done);
             let tx_bg = tx.clone();
             let cache_bg = cache_root.clone();
@@ -257,12 +300,14 @@ impl ThumbWorker {
             let wake_bg = wake.clone();
             match thread::Builder::new()
                 .name(format!("rastra-thumb-worker-{idx}"))
+                .stack_size(WORKER_THREAD_STACK_BYTES)
                 .spawn(move || {
                     let _guard = DoneGuard(done_bg);
                     worker_loop(
                         shared_bg,
                         ready_bg,
                         failures_bg,
+                        rejected_bg,
                         tx_bg,
                         cache_bg,
                         limiter_bg,
@@ -287,6 +332,7 @@ impl ThumbWorker {
             shared,
             ready_space,
             failures,
+            rejected_assets,
             limiter,
             done,
             ready_rx: rx,
@@ -441,6 +487,34 @@ impl ThumbWorker {
         fail.remove(&(generation, id));
     }
 
+    /// Non-blocking drain of `ItemSource::Space` assets rejected by the post-decode plot/aspect screen.
+    pub fn drain_rejected_assets(&mut self) -> Vec<AssetId> {
+        let mut guard = self
+            .rejected_assets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Bump worker generation, clear queued jobs, and drain all ready/pending frames immediately
+    /// (used during Strict Instant Purge when stepping down `ContentPurity`).
+    pub fn bump_generation_and_drain(&mut self) -> u64 {
+        let next_gen = self.current_generation.wrapping_add(1).max(1);
+        self.current_generation = next_gen;
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = next_gen;
+            st.queue.clear();
+            st.asset_epochs.clear();
+        }
+        self.pending_ready.clear();
+        while self.ready_rx.try_recv().is_ok() {}
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.ready_space.notify_all();
+        self.limiter.notify_all();
+        next_gen
+    }
+
     #[allow(dead_code)]
     pub fn current_generation(&self) -> u64 {
         self.current_generation
@@ -498,6 +572,8 @@ enum JobOutcome {
     Ready(ReadyThumb),
     /// Network fetch failed transiently: retry with backoff instead of caching a fake tile.
     TransientFailure,
+    /// Decoded `ItemSource::Space` thumbnail failed post-decode scientific-plot / aspect check.
+    RejectedSpace(AssetId),
 }
 
 fn record_failure(failures: &FailureMap, generation: u64, asset_id: AssetId) {
@@ -515,10 +591,12 @@ fn record_failure(failures: &FailureMap, generation: u64, asset_id: AssetId) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
+    rejected_assets: Arc<Mutex<Vec<AssetId>>>,
     tx: SyncSender<ReadyThumb>,
     cache_root: PathBuf,
     limiter: HostLimiter,
@@ -526,6 +604,7 @@ fn worker_loop(
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
+    let mut shard_order: VecDeque<String> = VecDeque::new();
     loop {
         let (job, start_epoch) = {
             let (lock, cv) = &*shared;
@@ -557,7 +636,15 @@ fn worker_loop(
             (job, epoch)
         };
 
-        let outcome = execute_job(&job, &host, &cache_root, &mut shard_cache, &limiter, Some(&shared));
+        let outcome = execute_job(
+            &job,
+            &host,
+            &cache_root,
+            &mut shard_cache,
+            &mut shard_order,
+            &limiter,
+            Some(&shared),
+        );
         // Update backoff/failure state BEFORE releasing `in_flight` so `schedule()` never sees a
         // window where an expired retry_at is dispatched before `attempts` is incremented.
         match &outcome {
@@ -566,7 +653,7 @@ fn worker_loop(
                     record_failure(&failures, job.generation, job.asset_id);
                 }
             }
-            JobOutcome::Ready(_) => {
+            JobOutcome::Ready(_) | JobOutcome::RejectedSpace(_) => {
                 let mut fail = failures.lock().unwrap_or_else(|e| e.into_inner());
                 fail.remove(&(job.generation, job.asset_id));
             }
@@ -582,6 +669,19 @@ fn worker_loop(
 
         match outcome {
             JobOutcome::TransientFailure => continue,
+            JobOutcome::RejectedSpace(aid) => {
+                if !is_shutdown(&shared) {
+                    {
+                        let mut rej = rejected_assets.lock().unwrap_or_else(|e| e.into_inner());
+                        if !rej.contains(&aid) {
+                            rej.push(aid);
+                        }
+                    }
+                    if let Some(w) = &wake {
+                        w.notify();
+                    }
+                }
+            }
             JobOutcome::Ready(frame) => {
                 if invalidated {
                     continue;
@@ -634,11 +734,19 @@ fn try_send_until_room_or_stale(
     }
 }
 
+enum DecodedThumb {
+    Ready(ReadyThumb),
+    RejectedSpace,
+    Failed,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_job(
     job: &ThumbJob,
     host: &dyn WallpaperHost,
     cache_root: &Path,
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
+    shard_order: &mut VecDeque<String>,
     limiter: &HostLimiter,
     shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
 ) -> JobOutcome {
@@ -647,9 +755,12 @@ fn execute_job(
     // 1. Local image file on disk.
     if can_decode
         && let Some(path) = job.local_image.as_deref()
-        && let Some(frame) = decode_path_to_ready(job, path, host)
     {
-        return JobOutcome::Ready(frame);
+        match decode_path_to_ready(job, path, host) {
+            DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
+            DecodedThumb::RejectedSpace => return JobOutcome::RejectedSpace(job.asset_id),
+            DecodedThumb::Failed => {}
+        }
     }
 
     // 2. Pre-resolved read-only DiskCache object path (zero writes to index.json).
@@ -657,9 +768,12 @@ fn execute_job(
         && let Some(obj_path) = job.cached_object_path.as_deref()
         && obj_path.is_file()
         && let Some(p_str) = obj_path.to_str()
-        && let Some(frame) = decode_path_to_ready(job, p_str, host)
     {
-        return JobOutcome::Ready(frame);
+        match decode_path_to_ready(job, p_str, host) {
+            DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
+            DecodedThumb::RejectedSpace => return JobOutcome::RejectedSpace(job.asset_id),
+            DecodedThumb::Failed => {}
+        }
     }
 
     // 2b. Resolve missing external catalog/v2 `details-XX.lz4` shard off the GUI thread.
@@ -668,7 +782,7 @@ fn execute_job(
         && let Some(v2) = &job.v2_detail
     {
         let net_host = job.allow_network.then_some(host);
-        match resolve_v2_detail_with_timeout(
+        let res = resolve_v2_detail_with_timeout(
             &v2.bucket_root,
             v2.local_v2_dir.as_deref(),
             &v2.manifest,
@@ -677,7 +791,9 @@ fn execute_job(
             shard_cache,
             net_host,
             THUMB_FETCH_TIMEOUT_MS,
-        ) {
+        );
+        cap_shard_cache_lru(shard_cache, shard_order, v2.shard_id);
+        match res {
             Ok(detail) if !detail.thumb_url.is_empty() => {
                 resolved_thumb_url = Some(detail.thumb_url);
             }
@@ -702,10 +818,22 @@ fn execute_job(
         let thumb_dir = cache_root.join("thumbs");
         let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
         if thumb_file.is_file() {
-            if let Some(p_str) = thumb_file.to_str()
-                && let Some(frame) = decode_path_to_ready(job, p_str, host)
-            {
-                return JobOutcome::Ready(frame);
+            if let Some(p_str) = thumb_file.to_str() {
+                match decode_path_to_ready(job, p_str, host) {
+                    DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
+                    DecodedThumb::RejectedSpace => {
+                        if let Err(e) = fs::remove_file(&thumb_file)
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!(
+                                "rastra: failed to remove rejected space thumbnail {}: {e}",
+                                thumb_file.display()
+                            );
+                        }
+                        return JobOutcome::RejectedSpace(job.asset_id);
+                    }
+                    DecodedThumb::Failed => {}
+                }
             }
             // Corrupt/partial cached thumbnail: remove it and fall through to refetch.
             if let Err(e) = fs::remove_file(&thumb_file)
@@ -722,10 +850,22 @@ fn execute_job(
                 return JobOutcome::TransientFailure;
             };
             if download_thumb_via_host(host, url, &thumb_dir, &thumb_file) {
-                if let Some(p_str) = thumb_file.to_str()
-                    && let Some(frame) = decode_path_to_ready(job, p_str, host)
-                {
-                    return JobOutcome::Ready(frame);
+                if let Some(p_str) = thumb_file.to_str() {
+                    match decode_path_to_ready(job, p_str, host) {
+                        DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
+                        DecodedThumb::RejectedSpace => {
+                            if let Err(e) = fs::remove_file(&thumb_file)
+                                && e.kind() != std::io::ErrorKind::NotFound
+                            {
+                                eprintln!(
+                                    "rastra: failed to remove rejected space thumbnail {}: {e}",
+                                    thumb_file.display()
+                                );
+                            }
+                            return JobOutcome::RejectedSpace(job.asset_id);
+                        }
+                        DecodedThumb::Failed => {}
+                    }
                 }
                 // Un-decodable HTTP 200 payload (e.g. HTML error/CAPTCHA/truncated file):
                 // delete the corrupt .bin and return TransientFailure so backoff kicks in
@@ -757,22 +897,28 @@ fn execute_job(
     })
 }
 
-fn decode_path_to_ready(job: &ThumbJob, path: &str, host: &dyn WallpaperHost) -> Option<ReadyThumb> {
-    let (rgba, w, h) = host
-        .decode_scaled_rgba(path, THUMB_DECODE_W, THUMB_DECODE_H)
-        .ok()?;
+fn decode_path_to_ready(job: &ThumbJob, path: &str, host: &dyn WallpaperHost) -> DecodedThumb {
+    let Ok((rgba, w, h)) = host.decode_scaled_rgba(path, THUMB_DECODE_W, THUMB_DECODE_H) else {
+        return DecodedThumb::Failed;
+    };
     if w <= 0 || h <= 0 {
-        return None;
+        return DecodedThumb::Failed;
     }
-    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let Some(expected) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+        return DecodedThumb::Failed;
+    };
     if rgba.len() < expected {
-        return None;
+        return DecodedThumb::Failed;
     }
-    Some(ReadyThumb {
+    let (uw, uh) = (w as u32, h as u32);
+    if job.source == ItemSource::Space && is_rejected_space_thumb(&rgba, uw, uh) {
+        return DecodedThumb::RejectedSpace;
+    }
+    DecodedThumb::Ready(ReadyThumb {
         asset_id: job.asset_id,
         generation: job.generation,
-        width: w as u32,
-        height: h as u32,
+        width: uw,
+        height: uh,
         rgba,
     })
 }
@@ -1042,15 +1188,17 @@ mod tests {
         root: &Path,
         shard_cache: &mut HashMap<String, Arc<V2Details>>,
     ) -> Option<ReadyThumb> {
-        match execute_job(job, host, root, shard_cache, &HostLimiter::default(), None) {
+        let mut order = VecDeque::new();
+        match execute_job(job, host, root, shard_cache, &mut order, &HostLimiter::default(), None) {
             JobOutcome::Ready(frame) => Some(frame),
-            JobOutcome::TransientFailure => None,
+            JobOutcome::TransientFailure | JobOutcome::RejectedSpace(_) => None,
         }
     }
 
     #[test]
     fn worker_pool_drops_stale_generation_and_respects_bounded_channel() {
-        assert_eq!(READY_CHANNEL_CAP, 16);
+        assert_eq!(READY_CHANNEL_CAP, 6);
+        assert_eq!(WORKER_THREAD_STACK_BYTES, 512 * 1024);
         let cache_dir = std::env::temp_dir().join(format!("rastra_thumb_test_{}", std::process::id()));
         let mut worker = ThumbWorker::spawn(cache_dir.clone());
         assert!(worker.is_running());
@@ -1059,6 +1207,7 @@ mod tests {
             .map(|i| ThumbJob {
                 asset_id: i,
                 generation: 1,
+                source: ItemSource::Curated,
                 local_image: None,
                 cached_object_path: None,
                 thumb_url: None,
@@ -1073,6 +1222,7 @@ mod tests {
             .map(|i| ThumbJob {
                 asset_id: i,
                 generation: 2,
+                source: ItemSource::Curated,
                 local_image: None,
                 cached_object_path: None,
                 thumb_url: None,
@@ -1124,6 +1274,7 @@ mod tests {
         let job = ThumbJob {
             asset_id: 7,
             generation: 1,
+            source: ItemSource::Curated,
             local_image: None,
             cached_object_path: Some(obj_path),
             thumb_url: None,
@@ -1159,6 +1310,7 @@ mod tests {
         let job = ThumbJob {
             asset_id: 9,
             generation: 1,
+            source: ItemSource::Curated,
             local_image: None,
             cached_object_path: None,
             thumb_url: Some(url.to_string()),
@@ -1289,6 +1441,7 @@ mod tests {
         let job = ThumbJob {
             asset_id: 42,
             generation: 1,
+            source: ItemSource::Curated,
             local_image: None,
             cached_object_path: None,
             thumb_url: None,
@@ -1330,6 +1483,7 @@ mod tests {
         let job = ThumbJob {
             asset_id: 55,
             generation: 1,
+            source: ItemSource::Curated,
             local_image: None,
             cached_object_path: None,
             thumb_url: Some(url.to_string()),
@@ -1338,7 +1492,8 @@ mod tests {
             allow_network: true,
         };
         let mut shard_cache = HashMap::new();
-        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &HostLimiter::default(), None);
+        let mut order = VecDeque::new();
+        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &mut order, &HostLimiter::default(), None);
         assert!(
             matches!(outcome, JobOutcome::TransientFailure),
             "undecodable HTTP 200 must return TransientFailure, not a fake synth tile"
@@ -1363,6 +1518,7 @@ mod tests {
         let job = ThumbJob {
             asset_id: 56,
             generation: 1,
+            source: ItemSource::Curated,
             local_image: None,
             cached_object_path: None,
             thumb_url: Some("https://internal.corp.example/secret?token=abc".to_string()),
@@ -1371,7 +1527,8 @@ mod tests {
             allow_network: true,
         };
         let mut shard_cache = HashMap::new();
-        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &HostLimiter::default(), None);
+        let mut order = VecDeque::new();
+        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &mut order, &HostLimiter::default(), None);
         assert!(matches!(outcome, JobOutcome::TransientFailure));
         assert_eq!(host.download_calls.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&root);
@@ -1402,10 +1559,11 @@ mod tests {
         let _ = fs::remove_dir_all(&cache_dir);
         let mut worker = ThumbWorker::spawn(cache_dir.clone());
 
-        let gen1: Vec<ThumbJob> = (1..=8)
+        let gen1: Vec<ThumbJob> = (1..=6)
             .map(|i| ThumbJob {
                 asset_id: i,
                 generation: 1,
+                source: ItemSource::Curated,
                 local_image: None,
                 cached_object_path: None,
                 thumb_url: None,
@@ -1447,5 +1605,96 @@ mod tests {
         assert!(worker.drain_ready_bounded(2, MAX_THUMB_UPLOADS_PER_FRAME).is_empty());
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn space_post_decode_rejects_white_plots_and_extreme_aspects_while_admitting_astrophotos() {
+        // 1. Rich dark 16:9 astrophoto (640x360, aspect 1.78, low white%) -> ADMITTED!
+        let mut nebula = vec![0u8; 640 * 360 * 4];
+        for (i, px) in nebula.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let glow = if i % 50 == 0 { 245u8 } else { 28u8 }; // only 2% bright stars
+            *px = [glow, glow / 2, (glow as u16 * 3 / 4).min(255) as u8, 255];
+        }
+        assert!(!is_rejected_space_thumb(&nebula, 640, 360));
+
+        // 2. White-paper scientific plot (24% pure white background RGB > 235 on 16:9) -> REJECTED!
+        let mut white_plot = vec![24u8; 100 * 60 * 4];
+        for (i, px) in white_plot.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i < (100 * 60 * 24) / 100 {
+                *px = [242, 244, 240, 255];
+            } else {
+                *px = [30, 35, 45, 255];
+            }
+        }
+        assert!(is_rejected_space_thumb(&white_plot, 100, 60));
+
+        // 3. Light-gray scientific figure (`mean_luma > 0.75` even with RGB <= 235) -> REJECTED!
+        let gray_fig = [215u8, 215, 215, 255].repeat(160 * 100);
+        assert!(is_rejected_space_thumb(&gray_fig, 160, 100));
+
+        // 4. Square / portrait / extreme wide banner charts (`aspect < 1.20 || aspect > 3.20`) -> REJECTED!
+        let dark_sq = [25u8, 30, 45, 255].repeat(360 * 360);
+        assert!(is_rejected_space_thumb(&dark_sq, 360, 360), "1:1 square chart must be rejected");
+        let dark_portrait = [25u8, 30, 45, 255].repeat(240 * 360);
+        assert!(is_rejected_space_thumb(&dark_portrait, 240, 360), "portrait chart must be rejected");
+        let dark_strip = [25u8, 30, 45, 255].repeat(640 * 160);
+        assert!(is_rejected_space_thumb(&dark_strip, 640, 160), "4:1 banner chart must be rejected");
+
+        // 5. Non-Space sources (e.g. Curated / Wallhaven) are NOT rejected by the Space screen.
+        let root = std::env::temp_dir().join(format!(
+            "rastra_space_reject_job_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let thumb_dir = root.join("thumbs");
+        fs::create_dir_all(&thumb_dir).unwrap();
+        let url = "https://cdn.esawebb.org/archives/images/screen/plot1.jpg";
+        let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
+        fs::write(&thumb_file, b"VALID_THUMB_BYTES").unwrap();
+        // MockThumbHost decodes `vec![180u8; 640*360*4]` -> mean_luma = 180/255 = 0.705 < 0.75,
+        // so build a host returning a bright white-paper plot (`240u8`).
+        struct WhitePlotHost;
+        impl WallpaperHost for WhitePlotHost {
+            fn host_caps(&self) -> u64 { BP_CAP_SCALED_DECODE }
+            fn platform_os(&self) -> i32 { 0 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn decode_scaled_rgba(&self, _: &str, max_w: u32, max_h: u32) -> Result<(Vec<u8>, i32, i32), BpErr> {
+                Ok((vec![245u8; (max_w * max_h * 4) as usize], max_w as i32, max_h as i32))
+            }
+        }
+        let space_job = ThumbJob {
+            asset_id: 909,
+            generation: 1,
+            source: ItemSource::Space,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: Some(url.to_string()),
+            v2_detail: None,
+            fallback_variant: 0,
+            allow_network: false,
+        };
+        let mut sc = HashMap::new();
+        let mut so = VecDeque::new();
+        let out = execute_job(&space_job, &WhitePlotHost, &root, &mut sc, &mut so, &HostLimiter::default(), None);
+        assert!(matches!(out, JobOutcome::RejectedSpace(909)));
+        assert!(!thumb_file.exists(), "rejected Space plot thumb file must be cleaned from disk");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -24,12 +24,12 @@ pub use ffi::{BpUiCmd, BpUiColor, BpUiEvent, BpUiPresenter};
 pub use motion::{DetentTracker, GuiMotion, Spring, ThemeCrossfade};
 pub use state::{
     is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_desc, studio_fx_filtered,
-    studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, DepthModelUiState, FilterCacheKey,
-    FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView, LibraryItem, LiveFxDesc,
-    LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange,
-    WallhavenTopic, ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX,
-    ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
-    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, ContentPurity, ContentRating,
+    DepthModelUiState, FilterCacheKey, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
+    GuiView, LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity,
+    WallhavenSorting, WallhavenTopRange, WallhavenTopic, ALL_CONTENT_PURITIES, ALL_FILTER_TABS,
+    ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
+    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -506,7 +506,7 @@ impl Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ItemKind, ItemSource};
+    use crate::state::{ItemKind, ItemSource, KindFilter};
     use crate::motion::{
         apply_magnetic_detent, DETENT_DENSITY, DETENT_SCALE, DETENT_SPEED, DETENT_SPLIT,
     };
@@ -706,8 +706,8 @@ mod tests {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
-        // Verify `ALL_STUDIO_FX` has all 97 Studio FX (+ 6 Live = 103) and keeps legacy code 6 tombstoned.
-        assert_eq!(ALL_STUDIO_FX.len(), 97);
+        // Verify `ALL_STUDIO_FX` has all 93 primary Studio FX (+ 6 Live = 99) and keeps legacy code 6 tombstoned.
+        assert_eq!(ALL_STUDIO_FX.len(), 93);
         assert!(
             !ALL_STUDIO_FX.iter().any(|d| d.core_mode_code == Some(6)),
             "legacy code 6 must remain tombstoned"
@@ -1057,16 +1057,27 @@ mod tests {
         assert_ne!(apply_cmd.flags & ffi::BP_UI_FLAG_TEXT_CENTER, 0);
         assert_ne!(apply_cmd.flags & ffi::BP_UI_FLAG_TEXT_VCENTER, 0);
 
-        // Sorting, TopRange, Topic, Color, and API key edit hit actions present; NSFW locked without key.
+        // Sorting, TopRange, Topic, Color, API key edit, and non-blocking global ContentPurity hit actions present.
         assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_sorting(1)));
         assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_top_range(0)));
         assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_topic(3)));
         assert!(hits.iter().any(|h| h.action == HitAction::set_color_filter(Some(0x0066CC))));
         assert!(hits.iter().any(|h| h.action == HitAction::ToggleWallhavenKeyEdit));
-        assert!(!hits.iter().any(|h| h.action == HitAction::set_wallhaven_purity(2)), "NSFW must stay locked without API key");
+        assert!(
+            hits.iter().any(|h| h.action == HitAction::set_content_purity(2)),
+            "NSFW must NEVER be locked when Wallhaven API key is missing"
+        );
 
-        // Enter API key -> masked bullets displayed, Clear button emitted, NSFW unlocked after commit!
-        s.apply_extended_action(ExtendedHitAction::ToggleWallhavenKeyEdit);
+        // Selecting NSFW without Wallhaven key enables NSFW globally and renders non-blocking ADD KEY hint!
+        s.apply_extended_action(ExtendedHitAction::SetContentPurity(2));
+        assert_eq!(s.content_purity, ContentPurity::Nsfw);
+        let (frame_hint, hits_hint) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_hint = String::from_utf8_lossy(frame_hint.text_bytes());
+        assert!(txt_hint.contains("WALLHAVEN 18+ NEEDS API KEY") && txt_hint.contains("ADD KEY"));
+        assert!(hits_hint.iter().any(|h| h.action == HitAction::FocusWallhavenKey));
+
+        // Enter API key -> masked bullets displayed, Clear button emitted, hint disappears!
+        s.apply_extended_action(ExtendedHitAction::FocusWallhavenKey);
         assert!(s.wh_api_key_editing);
         for ch in "secretKey123".chars() {
             s.push_wh_api_key_char(ch);
@@ -1081,15 +1092,15 @@ mod tests {
         let txt2 = String::from_utf8_lossy(frame2.text_bytes());
         assert!(!txt2.contains("secretKey123"), "API key must never render in cleartext");
         assert!(txt2.contains("\u{2022}\u{2022}\u{2022}\u{2022}"), "API key must render masked bullets");
+        assert!(!txt2.contains("WALLHAVEN 18+ NEEDS API KEY"));
         assert!(hits2.iter().any(|h| h.action == HitAction::ClearWallhavenKey));
-        assert!(hits2.iter().any(|h| h.action == HitAction::set_wallhaven_purity(2)), "NSFW must unlock with API key");
-        s.apply_extended_action(ExtendedHitAction::SetWallhavenPurity(2));
-        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
 
-        // Clearing API key resets NSFW back to SFW immediately.
+        // Clearing Wallhaven key preserves global NSFW for Anime/Alpha while re-showing the Wallhaven hint.
         s.apply_extended_action(ExtendedHitAction::ClearWallhavenKey);
         assert!(!s.has_wallhaven_api_key());
-        assert_eq!(s.wallhaven_purity, WallhavenPurity::Sfw);
+        assert_eq!(s.content_purity, ContentPurity::Nsfw);
+        s.set_content_purity(ContentPurity::Sfw);
+        assert_eq!(s.content_purity, ContentPurity::Sfw);
 
         // Pagination pill MUST NOT render outside Library view.
         s.set_view(GuiView::Studio);
@@ -1433,8 +1444,8 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert!(!s.wh_api_key_editing);
         assert_eq!(s.wh_api_key_input, "myKey42");
         assert!(s.has_wallhaven_api_key());
-        s.set_wallhaven_purity(WallhavenPurity::Nsfw);
-        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
+        s.set_content_purity(ContentPurity::Nsfw);
+        assert_eq!(s.content_purity, ContentPurity::Nsfw);
 
         // Editing again + view switch cancels the draft and keeps the committed key + purity.
         s.toggle_wallhaven_key_edit();
@@ -1444,10 +1455,10 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert!(!s.wh_api_key_editing);
         assert!(s.wh_api_key_draft.is_empty());
         assert_eq!(s.wh_api_key_input, "myKey42");
-        assert_eq!(s.wallhaven_purity, WallhavenPurity::Nsfw);
+        assert_eq!(s.content_purity, ContentPurity::Nsfw);
         s.set_view(GuiView::Library);
 
-        // Backspace edits the draft only; committing an empty key resets NSFW -> SFW.
+        // Backspace edits the draft only; committing an empty key preserves global NSFW for Anime/Alpha.
         s.start_wh_api_key_edit();
         for _ in 0..7 {
             s.pop_wh_api_key_char();
@@ -1457,7 +1468,7 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert!(s.commit_wh_api_key(), "committed key changed to empty");
         assert!(s.wh_api_key_input.is_empty());
         assert!(!s.has_wallhaven_api_key());
-        assert_eq!(s.wallhaven_purity, WallhavenPurity::Sfw);
+        assert_eq!(s.content_purity, ContentPurity::Nsfw);
         assert!(!s.commit_wh_api_key(), "second commit with same value is a no-op");
 
         // clear_wallhaven_key clears both buffers and editing state.
@@ -2124,9 +2135,9 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
-        // Inventory invariants: 97 StudioFxId + 6 LiveFxId = 103 total, Braille exposed (code 5), unique IDs.
+        // Inventory invariants: 93 primary StudioFxId + 6 LiveFxId = 99 total, Braille exposed (code 5), unique IDs.
         assert_eq!(ALL_FX_CATEGORIES.len(), 10);
-        assert_eq!(ALL_STUDIO_FX.len(), 97);
+        assert_eq!(ALL_STUDIO_FX.len(), 93);
         assert_eq!(ALL_LIVE_FX.len(), 6);
         assert_eq!(studio_fx_desc(StudioFxId::Braille).core_mode_code, Some(5));
         let mut seen_ids = std::collections::HashSet::new();
@@ -2134,10 +2145,9 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         for (i, d) in ALL_STUDIO_FX.iter().enumerate() {
             assert_eq!(d.id as usize, i, "StudioFxId discriminant must match index");
             assert!(seen_ids.insert(d.id), "duplicate StudioFxId {:?}", d.id);
-            if let Some(c) = d.core_mode_code {
-                assert_ne!(c, 6, "code 6 must remain tombstoned");
-                assert!(seen_codes.insert(c), "duplicate core_mode_code {c}");
-            }
+            let c = d.core_mode_code.expect("all StudioFxDesc entries must have a primary core_mode_code");
+            assert_ne!(c, 6, "code 6 must remain tombstoned");
+            assert!(seen_codes.insert(c), "duplicate core_mode_code {c}");
             assert!(
                 text_fit::estimate_text_width(d.short_label, ffi::BP_FONT_MONO_REG, 7.4, 0.15) <= 74.0,
                 "short_label {} exceeds narrow chip width",
@@ -2212,19 +2222,21 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
     }
 
     #[test]
-    fn v23_library_eight_source_tabs_layout_filters_and_clay_budget() {
+    fn v23_library_seven_source_tabs_layout_filters_and_clay_budget() {
         let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
 
-        // 1. Verify all 8 FilterTab variants round-trip through from_u8(0..=7) and reject >= 8.
-        assert_eq!(ALL_FILTER_TABS.len(), 8);
-        for (idx, &tab) in ALL_FILTER_TABS.iter().enumerate() {
-            assert_eq!(tab as u8, idx as u8);
-            assert_eq!(FilterTab::from_u8(idx as u8), Some(tab));
+        // 1. Verify all 7 clean FilterTab variants preserve stable codes [0, 1, 2, 3, 5, 6, 7] and reject retired 4 & >= 8.
+        assert_eq!(ALL_FILTER_TABS.len(), 7);
+        let expected_codes = [0u8, 1, 2, 3, 5, 6, 7];
+        for (&tab, &code) in ALL_FILTER_TABS.iter().zip(expected_codes.iter()) {
+            assert_eq!(tab.code(), code);
+            assert_eq!(FilterTab::from_u8(code), Some(tab));
         }
+        assert_eq!(FilterTab::from_u8(4), None, "retired POLY code 4 must return None");
         assert_eq!(FilterTab::from_u8(8), None);
 
-        // 2. Seed one item per ItemSource and verify exact per-tab filtering.
+        // 2. Seed one item per active ItemSource and verify exact per-tab filtering.
         let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
         let template = s.items[1].clone();
         let make_item = |key: &str, title: &str, source: ItemSource, kind: ItemKind| {
@@ -2243,7 +2255,6 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
             make_item("s:loc", "LOCAL", ItemSource::Local, ItemKind::Image),
             make_item("s:wh", "WALLHAVEN", ItemSource::Wallhaven, ItemKind::Image),
             make_item("s:spc", "SPACE", ItemSource::Space, ItemKind::Image),
-            make_item("s:ph", "POLY", ItemSource::PolyHaven, ItemKind::Image),
             make_item("s:kon", "ANIME", ItemSource::Konachan, ItemKind::Image),
             make_item("s:ac", "ALPHA", ItemSource::AlphaCoders, ItemKind::Image),
             make_item("s:sh", "SHADER", ItemSource::BuiltinShader, ItemKind::Shader),
@@ -2261,10 +2272,9 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
             (FilterTab::Curated, &[0, 1]),
             (FilterTab::Wallhaven, &[2]),
             (FilterTab::Space, &[3]),
-            (FilterTab::PolyHaven, &[4]),
-            (FilterTab::Konachan, &[5]),
-            (FilterTab::AlphaCoders, &[6]),
-            (FilterTab::Shaders, &[7]),
+            (FilterTab::Konachan, &[4]),
+            (FilterTab::AlphaCoders, &[5]),
+            (FilterTab::Shaders, &[6]),
         ];
         for &(tab, want) in expected {
             s.set_filter(tab);
@@ -2272,14 +2282,15 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         }
         s.set_filter(FilterTab::All);
         let all = s.filtered_indices();
-        assert_eq!(all.len(), 8, "ALL tab must include every source");
-        for i in 0..8 {
+        assert_eq!(all.len(), 7, "ALL tab must include every active source");
+        for i in 0..7 {
             assert!(all.contains(&i), "ALL tab missing item {i}");
         }
 
-        // 3. Render all 8 tabs at 1280x760 and 640x420 (both filters closed & open):
-        //    - All 8 SetFilter(0..=7) hitboxes present, strictly within viewport, zero overlap
+        // 3. Render all 7 tabs at 1280x760 and 640x420 (both filters closed & open):
+        //    - All 7 SetFilter([0,1,2,3,5,6,7]) hitboxes present, strictly within viewport, zero overlap
         //    - Desktop labels ("WALLHAVEN", "SHADERS") at 1280x760; compact ("WH", "SHDR") at 640x420
+        //    - Zero "POLY" text anywhere in the blade or popover
         //    - Clay raw command count strictly < 320 (below 512 raw cap)
         for &(vw, vh, compact) in &[(1280.0f32, 760.0f32, false), (640.0, 420.0, true)] {
             s.viewport_w = vw;
@@ -2295,8 +2306,10 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                         "cmd_count={} exceeded 320 at {vw}x{vh} tab={tab:?} filters_open={filters_open}",
                         frame.cmd_count()
                     );
-                    let mut tab_hits: Vec<HitRegion> = (0u8..8)
-                        .map(|fi| {
+                    assert!(!hits.iter().any(|h| h.action == HitAction::SetFilter(4)));
+                    let mut tab_hits: Vec<HitRegion> = expected_codes
+                        .iter()
+                        .map(|&fi| {
                             *hits
                                 .iter()
                                 .find(|h| h.action == HitAction::SetFilter(fi))
@@ -2332,7 +2345,8 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                         }
                     }
                     let txt = String::from_utf8_lossy(frame.text_bytes());
-                    for req in ["ALL", "CURATED", "SPACE", "POLY", "ANIME", "ALPHA"] {
+                    assert!(!txt.contains("POLY"), "POLY tab/note must be completely removed");
+                    for req in ["ALL", "CURATED", "SPACE", "ANIME", "ALPHA"] {
                         assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
                     }
                     if compact {
@@ -2453,6 +2467,7 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                         ItemKind::Image
                     },
                     source,
+                    rating: ContentRating::Sfw,
                     width: w,
                     height: h,
                     tags: vec![tag.to_string()],
@@ -2530,5 +2545,287 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         let (h_inv, m_inv) = s.filter_cache_stats();
         assert_eq!(h_inv, h_top + 1);
         assert_eq!(m_inv, m_top + 1, "catalog_rev bump must invalidate filter cache");
+    }
+
+    #[test]
+    fn v231_bauhaus_cleanup_contextual_palette_header_ab_shader_speed_dynamic_kind_and_purity_purge() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 1. 7 clean Library tabs (no POLY) with stable HitAction codes [0, 1, 2, 3, 5, 6, 7].
+        assert_eq!(state::ALL_FILTER_TABS.len(), 7);
+        let tab_codes: Vec<u8> = state::ALL_FILTER_TABS.iter().map(|t| t.code()).collect();
+        assert_eq!(tab_codes, vec![0, 1, 2, 3, 5, 6, 7]);
+        assert_eq!(FilterTab::from_u8(4), None, "legacy POLY code 4 must stay retired");
+
+        // 2. Studio FX Slab cleanup: no bottom post-FX bar, [A/B] in header, contextual palette,
+        //    and SPEED slider visible on live shaders even when modular FX motion == 0.
+        let mut studio = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        studio.items = vec![
+            LibraryItem {
+                id: 1,
+                title: "MONOLITH SHAFT".into(),
+                kind: ItemKind::Shader,
+                source: ItemSource::BuiltinShader,
+                rating: ContentRating::Sfw,
+                width: 0,
+                height: 0,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.75,
+            },
+            LibraryItem {
+                id: 2,
+                title: "STATIC PHOTO".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
+                width: 3840,
+                height: 2160,
+                tags: Vec::new(),
+                category: None,
+                luma: Some(0.4),
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+        ];
+        studio.select_asset(1);
+
+        // On Clean with !fx_is_active(), [A/B] is hidden and `\` shortcut is disabled.
+        studio.select_studio_fx(StudioFxId::Clean);
+        assert!(!studio.fx_is_active());
+        assert!(!studio.toggle_split_shortcut());
+        let (_f_clean, hits_clean) = ui.build_frame(&studio, 1.0 / 60.0);
+        assert!(
+            !hits_clean.iter().any(|h| h.action == HitAction::ToggleSplit),
+            "[A/B] must be hidden on Clean when !fx_is_active()"
+        );
+
+        // Even if legacy post_crt/post_chroma/post_grain flags are enabled via config/CLI,
+        // the removed bottom post-FX bar and jumping sliders never render.
+        studio.post_crt = true;
+        studio.post_chroma = true;
+        studio.post_grain = true;
+        let (_f_post, hits_post) = ui.build_frame(&studio, 1.0 / 60.0);
+        assert!(!hits_post.iter().any(|h| matches!(
+            h.action,
+            HitAction::TogglePostCrt
+                | HitAction::TogglePostChroma
+                | HitAction::TogglePostGrain
+                | HitAction::DragCrt
+                | HitAction::DragChroma
+        )));
+        studio.post_crt = false;
+        studio.post_chroma = false;
+        studio.post_grain = false;
+
+        // Contextual palette: visible on Grid & Print, hidden on Geo/Glass/Light/Paint/Glitch/Warp/Live/All
+        // when fx_palette == Orig, and shown on optical categories when fx_palette != Orig.
+        for &cat in &[FxCategory::Grid, FxCategory::Print] {
+            studio.set_fx_category(cat);
+            let (_, hits_cat) = ui.build_frame(&studio, 1.0 / 60.0);
+            assert!(
+                hits_cat.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+                "retro palette row must show on {cat:?}"
+            );
+        }
+        for &cat in &[
+            FxCategory::Geo,
+            FxCategory::Glass,
+            FxCategory::Light,
+            FxCategory::Paint,
+            FxCategory::Glitch,
+            FxCategory::Warp,
+            FxCategory::Live,
+            FxCategory::All,
+        ] {
+            studio.fx_palette = FxPalette::Orig;
+            studio.set_fx_category(cat);
+            let (_, hits_opt) = ui.build_frame(&studio, 1.0 / 60.0);
+            assert!(
+                !hits_opt.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+                "retro palette row must stay hidden on {cat:?} when fx_palette == Orig"
+            );
+        }
+        studio.fx_palette = FxPalette::GameBoy;
+        studio.set_fx_category(FxCategory::Glass);
+        let (_, hits_gb_override) = ui.build_frame(&studio, 1.0 / 60.0);
+        assert!(
+            hits_gb_override
+                .iter()
+                .any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+            "retro palette row must remain accessible when fx_palette != Orig"
+        );
+        studio.fx_palette = FxPalette::Orig;
+
+        // Select static modular FX (Lego, motion = 0.0) on a live Shader:
+        // [A/B] appears in header (~38x16 pt) AND SPEED slider remains visible!
+        studio.select_studio_fx(StudioFxId::Lego);
+        studio.set_fx_motion(0.0);
+        assert!(studio.selected_item_is_shader());
+        let (f_sh_static, hits_sh_static) = ui.build_frame(&studio, 1.0 / 60.0);
+        let ab_hit = hits_sh_static
+            .iter()
+            .find(|h| h.action == HitAction::ToggleSplit)
+            .expect("[A/B] button must appear in FX Slab header when FX is active");
+        assert!((ab_hit.w - 38.0).abs() < 1.5 && (16.0..=20.5).contains(&ab_hit.h));
+        assert!(studio.toggle_split_shortcut());
+        assert!(studio.split_enabled);
+        assert!(
+            hits_sh_static.iter().any(|h| h.action == HitAction::DragSpeed),
+            "SPEED slider must stay visible when selected item is a Shader even if fx_state.motion == 0"
+        );
+        assert!(String::from_utf8_lossy(f_sh_static.text_bytes()).contains("SPEED"));
+
+        // Switch selection to a static Image with fx_state.motion == 0.0 -> SPEED hides;
+        // raising fx_state.motion > 0 -> SPEED reappears.
+        studio.select_asset(2);
+        assert!(!studio.selected_item_is_shader());
+        let (_, hits_img_static) = ui.build_frame(&studio, 1.0 / 60.0);
+        assert!(
+            !hits_img_static.iter().any(|h| h.action == HitAction::DragSpeed),
+            "SPEED slider must hide on static Image when fx_state.motion == 0"
+        );
+        studio.set_fx_motion(0.45);
+        let (_, hits_img_anim) = ui.build_frame(&studio, 1.0 / 60.0);
+        assert!(
+            hits_img_anim.iter().any(|h| h.action == HitAction::DragSpeed),
+            "SPEED slider must appear on Image when fx_state.motion > 0"
+        );
+
+        // 3. Dynamic KIND hide/show, global ContentPurity, non-blocking WH 18+ hint, and purge.
+        let mut lib = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        lib.items = vec![
+            LibraryItem {
+                id: 10,
+                title: "CELADON DEW".into(),
+                kind: ItemKind::Shader,
+                source: ItemSource::BuiltinShader,
+                rating: ContentRating::Sfw,
+                width: 0,
+                height: 0,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.75,
+            },
+            LibraryItem {
+                id: 20,
+                title: "KONACHAN SKETCHY".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Konachan,
+                rating: ContentRating::Sketchy,
+                width: 2560,
+                height: 1440,
+                tags: Vec::new(),
+                category: Some("anime".into()),
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+            LibraryItem {
+                id: 30,
+                title: "KONACHAN 18+".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Konachan,
+                rating: ContentRating::Nsfw,
+                width: 3840,
+                height: 2160,
+                tags: Vec::new(),
+                category: Some("anime".into()),
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+        ];
+        lib.konachan_enabled = true;
+        lib.filters_open = true;
+        lib.mark_library_dirty();
+        lib.sync_layout();
+
+        // No Video/Scene items -> KIND row is dynamically hidden and kind_filter stays All.
+        assert!(!lib.has_video_or_scene_items());
+        lib.set_kind_filter(KindFilter::Video);
+        assert_eq!(lib.kind_filter, KindFilter::All);
+        let (f_lib_no_vid, hits_lib_no_vid) = ui.build_frame(&lib, 1.0 / 60.0);
+        let lib_txt = String::from_utf8_lossy(f_lib_no_vid.text_bytes());
+        assert!(!lib_txt.contains("POLY"));
+        assert!(!lib_txt.contains("KIND:"));
+        assert!(!hits_lib_no_vid.iter().any(|h| matches!(h.action, HitAction::SetKindFilter(_))));
+
+        // Adding a Video item dynamically reveals KIND: ALL | IMAGES | VIDEO | SCENES.
+        lib.items.push(LibraryItem {
+            id: 40,
+            title: "LOCAL LOOP".into(),
+            kind: ItemKind::Video,
+            source: ItemSource::Local,
+            rating: ContentRating::Sfw,
+            width: 3840,
+            height: 2160,
+            tags: Vec::new(),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        });
+        lib.mark_library_dirty();
+        lib.sync_layout();
+        assert!(lib.has_video_or_scene_items());
+        let (f_lib_vid, hits_lib_vid) = ui.build_frame(&lib, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_lib_vid.text_bytes()).contains("KIND:"));
+        assert!(hits_lib_vid.iter().any(|h| h.action == HitAction::SetKindFilter(2)));
+
+        // Selecting NSFW without Wallhaven API key immediately enables NSFW (not blocked!)
+        // and renders non-blocking `WALLHAVEN 18+ NEEDS API KEY` + `ADD KEY`.
+        lib.wh_api_key_input.clear();
+        lib.set_content_purity(ContentPurity::Nsfw);
+        assert_eq!(lib.content_purity, ContentPurity::Nsfw);
+        lib.select_asset(30);
+        let (f_nsfw, hits_nsfw) = ui.build_frame(&lib, 1.0 / 60.0);
+        let nsfw_txt = String::from_utf8_lossy(f_nsfw.text_bytes());
+        assert!(nsfw_txt.contains("WALLHAVEN 18+ NEEDS API KEY"));
+        assert!(nsfw_txt.contains("ADD KEY"));
+        assert!(
+            hits_nsfw
+                .iter()
+                .any(|h| h.action.extended() == Some(clay::ExtendedHitAction::FocusWallhavenKey))
+        );
+        lib.filters_open = false;
+        lib.focus_wallhaven_key_input();
+        assert!(lib.filters_open && lib.wh_api_key_editing);
+
+        // Stepping down NSFW -> SKETCHY purges item 30 (Nsfw) and resets active selection to theme shader (10).
+        let purged_nsfw = lib.set_content_purity(ContentPurity::Sketchy);
+        assert_eq!(purged_nsfw, vec![30]);
+        assert!(!lib.items.iter().any(|it| it.id == 30));
+        assert!(lib.items.iter().any(|it| it.id == 20));
+        assert_eq!(lib.effective_selected_id(), Some(10));
+
+        // Stepping down SKETCHY -> SFW purges item 20 (Sketchy) as well.
+        let purged_sketchy = lib.set_content_purity(ContentPurity::Sfw);
+        assert_eq!(purged_sketchy, vec![20]);
+        assert!(!lib.items.iter().any(|it| it.id == 20));
+        assert_eq!(lib.items.len(), 2); // shader 10 + local video 40
     }
 }

@@ -12,7 +12,7 @@ mod wallhaven_worker;
 
 pub use crate::catalog_runtime::HostHttpFetcher;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,26 +41,30 @@ use bp_ui::clay::{ExtendedHitAction, HitAction, HitRegion};
 use bp_ui::ffi::*;
 use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
-    ALL_FX_PALETTES, ActiveDrag, AspectFilter, FilterTab, FitMode, FxMode, FxPalette, GuiState,
-    GuiView, ItemKind, ItemSource, KindFilter, LibraryItem, MonitorSpec, ResolutionFilter,
-    StudioFxId, WallhavenCategory, WallhavenPurity, WallhavenSorting, WallhavenTopRange,
-    WallhavenTopic,
+    ALL_FX_PALETTES, ActiveDrag, AspectFilter, ContentPurity, ContentRating, FilterTab, FitMode,
+    FxMode, FxPalette, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
+    MonitorSpec, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenSorting,
+    WallhavenTopRange, WallhavenTopic,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
-use apply_worker::{ApplyJob, ApplyTargetSource, ApplyWorker};
+use apply_worker::{
+    ApplyJob, ApplyTargetSource, ApplyWorker, extra_source_master_cache_path,
+    wallhaven_master_cache_path,
+};
 use extra_sources_worker::{
     ExtraSourceUpdate, ExtraSourcesWorker, extra_source_tags, source_slot as extra_source_backoff_slot,
 };
 use master_resolver::{MasterResolver, MasterSource, core_depth_status_to_ui};
 use studio_preview::{
     ShaderThumbBaker, StudioPreviewEngine, bake_shader_thumb_file, build_studio_fx_v2,
-    core_mode_to_live_fx_id, core_mode_to_studio_fx_id, legacy_ui_mode_to_studio_fx_id,
-    live_fx_id_to_core_mode, shader_thumb_path, studio_fx_id_to_core_mode,
+    core_mode_to_live_fx_id, core_mode_to_studio_fx_id, default_theme_shader,
+    legacy_ui_mode_to_studio_fx_id, live_fx_id_to_core_mode, shader_thumb_path,
+    studio_fx_id_to_core_mode,
 };
-use thumb_cache::GpuThumbLru;
+use thumb_cache::{GpuThumbLru, INACTIVE_GPU_THUMB_BUDGET_BYTES};
 use thumb_worker::{
     MAX_THUMB_UPLOAD_BUDGET, MAX_THUMB_UPLOADS_PER_FRAME, ThumbJob, ThumbV2DetailRef, ThumbWorker,
 };
@@ -203,6 +207,49 @@ fn scale_mode_to_ui_fit(sm: ScaleMode) -> FitMode {
     }
 }
 
+/// Maximum decompressed `V2Details` shards retained in memory per cache (`LRU 4`).
+pub(crate) const SHARD_CACHE_CAP: usize = 4;
+
+/// Enforce strict `LRU 4` cap on decompressed `CatalogV2` detail shard maps across UI & workers.
+pub(crate) fn cap_shard_cache_lru(
+    cache: &mut HashMap<String, Arc<V2Details>>,
+    order: &mut VecDeque<String>,
+    shard_id: u16,
+) {
+    for candidate in [
+        format!("details-{shard_id:02}.lz4"),
+        format!("details-{shard_id:03}.lz4"),
+    ] {
+        if cache.contains_key(&candidate) {
+            if let Some(pos) = order.iter().position(|k| k == &candidate) {
+                order.remove(pos);
+            }
+            order.push_back(candidate);
+        }
+    }
+    if cache.len() > order.len() {
+        let mut missing: Vec<String> = cache
+            .keys()
+            .filter(|k| !order.iter().any(|o| o == *k))
+            .cloned()
+            .collect();
+        missing.sort();
+        for k in missing {
+            order.push_back(k);
+        }
+    }
+    order.retain(|k| cache.contains_key(k));
+    while cache.len() > SHARD_CACHE_CAP {
+        if let Some(oldest) = order.pop_front() {
+            cache.remove(&oldest);
+        } else if let Some(any_key) = cache.keys().next().cloned() {
+            cache.remove(&any_key);
+        } else {
+            break;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct V2SourceRef {
     entry_id: String,
@@ -221,6 +268,7 @@ struct CatalogV2Context {
     local_v2_dir: Option<PathBuf>,
     bucket_root: PathBuf,
     shard_cache: HashMap<String, Arc<V2Details>>,
+    shard_order: VecDeque<String>,
 }
 
 pub(crate) struct LibrarySource {
@@ -312,6 +360,7 @@ fn rebuild_item_index_map(items: &[LibraryItem]) -> HashMap<AssetId, usize> {
 fn prepare_visible_thumb_job(
     aid: AssetId,
     generation: u64,
+    item_source: ItemSource,
     src: &mut LibrarySource,
     v2_ctx: &mut Option<CatalogV2Context>,
     allow_network: bool,
@@ -321,7 +370,7 @@ fn prepare_visible_thumb_job(
         && let Some(v2_ref) = &src.catalog_v2
         && let Some(ctx) = v2_ctx.as_mut()
     {
-        match resolve_v2_detail(
+        let res = resolve_v2_detail(
             &ctx.bucket_root,
             ctx.local_v2_dir.as_deref(),
             &ctx.manifest,
@@ -329,7 +378,9 @@ fn prepare_visible_thumb_job(
             v2_ref.detail_index,
             &mut ctx.shard_cache,
             None,
-        ) {
+        );
+        cap_shard_cache_lru(&mut ctx.shard_cache, &mut ctx.shard_order, v2_ref.shard_id);
+        match res {
             Ok(detail) => {
                 if !detail.thumb_url.is_empty() {
                     src.thumb_url = Some(detail.thumb_url);
@@ -353,6 +404,7 @@ fn prepare_visible_thumb_job(
     ThumbJob {
         asset_id: aid,
         generation,
+        source: item_source,
         local_image: src.local_image.clone(),
         cached_object_path: src.cached_object_path.clone(),
         thumb_url: src.thumb_url.clone(),
@@ -362,19 +414,28 @@ fn prepare_visible_thumb_job(
     }
 }
 
-/// Maximum strictly on-screen thumbnails pinned simultaneously (`V21-B P2-1`):
-/// `32 * 921,600 B = 28.125 MiB <= 32 MiB` budget so offscreen prefetch cards occupy
-/// unpinned LRU slots and never trigger `BudgetPinned` requeue loops.
-const MAX_PINNED_ONSCREEN_THUMBS: usize = 32;
+/// Maximum strictly on-screen thumbnails pinned simultaneously under the `20 MiB` (Mac) /
+/// `16 MiB` (Win) GPU thumbnail budget (`20 * 921,600 B = 17.58 MiB <= 20 MiB`;
+/// `16 * 921,600 B = 14.06 MiB <= 16 MiB`), leaving headroom for unpinned overscan cards.
+#[cfg(target_os = "windows")]
+const MAX_PINNED_ONSCREEN_THUMBS: usize = 16;
+#[cfg(not(target_os = "windows"))]
+const MAX_PINNED_ONSCREEN_THUMBS: usize = 20;
 
-/// Compute the strictly on-screen pinned set (`<= 32`) for a [`VisibleWindow`].
+/// Compute the strictly on-screen pinned set (`<= MAX_PINNED_ONSCREEN_THUMBS`), prioritizing
+/// cards closest to viewport center.
 fn pinned_onscreen_ids(window: &VisibleWindow) -> HashSet<AssetId> {
-    window
+    let mut onscreen: Vec<(f32, AssetId)> = window
         .cards
         .iter()
         .filter(|c| c.on_screen)
+        .map(|c| (c.dist_from_center, c.asset_id))
+        .collect();
+    onscreen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    onscreen
+        .into_iter()
         .take(MAX_PINNED_ONSCREEN_THUMBS)
-        .map(|c| c.asset_id)
+        .map(|(_, id)| id)
         .collect()
 }
 
@@ -574,9 +635,15 @@ impl ThumbPipeline {
                 continue;
             }
             if let Some(src) = sources_by_id.get_mut(&aid) {
+                let item_source = item_idx_by_id
+                    .get(&aid)
+                    .and_then(|&idx| state.items.get(idx))
+                    .map(|it| it.source)
+                    .unwrap_or(ItemSource::Local);
                 jobs.push(prepare_visible_thumb_job(
                     aid,
                     window.generation,
+                    item_source,
                     src,
                     v2_ctx,
                     allow_network,
@@ -591,6 +658,66 @@ impl ThumbPipeline {
             uploaded,
             has_pending,
         }
+    }
+
+    /// Trim resident GPU thumbnails down to `target_bytes` (e.g. `4 MiB` when leaving Library
+    /// or minimizing), preserving `keep` if present.
+    fn trim_to_bytes(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        item_idx_by_id: &HashMap<AssetId, usize>,
+        target_bytes: u64,
+        keep: Option<AssetId>,
+        generation: u64,
+    ) -> usize {
+        let evicted = self.lru.trim_to_bytes(target_bytes, keep);
+        let count = evicted.len();
+        for (aid, slot) in evicted {
+            pres.free_image(slot);
+            self.worker.forget_asset(generation, aid);
+            if let Some(&idx) = item_idx_by_id.get(&aid)
+                && let Some(it) = state.items.get_mut(idx)
+            {
+                it.thumb_image_id = 0;
+                it.sharp_alpha = 0.0;
+            }
+        }
+        count
+    }
+
+    /// Drop any `ItemSource::Space` items flagged by `ThumbWorker`'s post-decode scientific-plot
+    /// and extreme-aspect screen cleanly from the Library grid.
+    fn drain_rejected_space_items(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+        item_idx_by_id: &mut HashMap<AssetId, usize>,
+        generation: u64,
+    ) -> usize {
+        let rejected = self.worker.drain_rejected_assets();
+        if rejected.is_empty() {
+            return 0;
+        }
+        let rej_set: HashSet<AssetId> = rejected.into_iter().collect();
+        for &aid in &rej_set {
+            if let Some(slot) = self.lru.remove(aid) {
+                pres.free_image(slot);
+            }
+            self.worker.forget_asset(generation, aid);
+            sources_by_id.remove(&aid);
+        }
+        let before = state.items.len();
+        state.items.retain(|it| !rej_set.contains(&it.id));
+        let removed = before.saturating_sub(state.items.len());
+        if removed > 0 {
+            *item_idx_by_id = rebuild_item_index_map(&state.items);
+            state.reconcile_selection();
+            state.mark_library_dirty();
+            state.sync_layout();
+        }
+        removed
     }
 
     fn invalidate_asset(
@@ -769,6 +896,7 @@ fn build_gui_state_and_sources(
             title: meta.name.to_ascii_uppercase(),
             kind: ItemKind::Shader,
             source: ItemSource::BuiltinShader,
+            rating: ContentRating::Sfw,
             width: 0,
             height: 0,
             tags: builtin_shader_tags(meta.id),
@@ -825,6 +953,7 @@ fn build_gui_state_and_sources(
                 title,
                 kind: ItemKind::Shader,
                 source: ItemSource::Local,
+                rating: ContentRating::Sfw,
                 width: 0,
                 height: 0,
                 tags: Vec::new(),
@@ -884,6 +1013,7 @@ fn build_gui_state_and_sources(
             title: video.title.to_ascii_uppercase(),
             kind: ItemKind::Video,
             source: ItemSource::Local,
+            rating: ContentRating::Sfw,
             width: video.width.unwrap_or(0),
             height: video.height.unwrap_or(0),
             tags: vec!["video".to_string(), "local".to_string()],
@@ -937,6 +1067,7 @@ fn build_gui_state_and_sources(
                 title: local.title.to_ascii_uppercase(),
                 kind,
                 source: ItemSource::Local,
+                rating: ContentRating::Sfw,
                 width: 0,
                 height: 0,
                 tags: Vec::new(),
@@ -998,6 +1129,7 @@ fn build_gui_state_and_sources(
                     title,
                     kind: ItemKind::Image,
                     source: ItemSource::Curated,
+                    rating: ContentRating::Sfw,
                     width: entry.width,
                     height: entry.height,
                     tags,
@@ -1047,6 +1179,7 @@ fn build_gui_state_and_sources(
                 local_v2_dir: loaded.local_v2_dir,
                 bucket_root: loaded.bucket_root,
                 shard_cache: HashMap::new(),
+                shard_order: VecDeque::new(),
             })
         }
         CatalogTier::V1(index) => {
@@ -1074,6 +1207,7 @@ fn build_gui_state_and_sources(
                     title,
                     kind,
                     source: ItemSource::Curated,
+                    rating: ContentRating::Sfw,
                     width: entry.width,
                     height: entry.height,
                     tags: Vec::new(),
@@ -1231,6 +1365,7 @@ fn should_accept_text_input(mods: u32, utf8_char: u32) -> Option<char> {
 struct DaemonTelemetry {
     daemon_running: bool,
     daemon_paused: Option<bool>,
+    daemon_auto_paused: Option<bool>,
     daemon_fps: Option<u32>,
     daemon_rss_mb: Option<f32>,
     daemon_gpu_ms: Option<f32>,
@@ -1245,6 +1380,20 @@ enum DaemonIpcCmd {
 enum DaemonIpcUpdate {
     Telemetry(DaemonTelemetry),
     PauseResult { ok: bool, paused: bool },
+}
+
+/// Decouple manual user pause (`"manual_paused"`) from desktop battery/fullscreen auto-pause
+/// (`"paused" && !"manual_paused"`) so Studio Preview never freezes on desktop auto-pause while
+/// `DISPLAYS` reports `AUTO-PAUSED` accurately.
+fn parse_daemon_pause_flags(v: &serde_json::Value) -> (Option<bool>, Option<bool>) {
+    let paused = v.get("paused").and_then(|b| b.as_bool());
+    let manual_paused = v.get("manual_paused").and_then(|b| b.as_bool());
+    let daemon_paused = manual_paused.or(paused);
+    let daemon_auto_paused = match (paused, manual_paused) {
+        (Some(p), Some(mp)) => Some(p && !mp),
+        _ => Some(false),
+    };
+    (daemon_paused, daemon_auto_paused)
 }
 
 fn poll_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost) -> DaemonTelemetry {
@@ -1270,7 +1419,9 @@ fn poll_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost) -> DaemonT
         ..DaemonTelemetry::default()
     };
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&st.data_json) {
-        snap.daemon_paused = v.get("paused").and_then(|b| b.as_bool());
+        let (manual_p, auto_p) = parse_daemon_pause_flags(&v);
+        snap.daemon_paused = manual_p;
+        snap.daemon_auto_paused = auto_p;
         snap.daemon_fps = v
             .get("fps")
             .and_then(|n| n.as_u64())
@@ -1308,6 +1459,7 @@ fn apply_daemon_telemetry(state: &mut GuiState, snap: DaemonTelemetry) {
     state.daemon_running = snap.daemon_running;
     if !snap.daemon_running {
         state.daemon_paused = false;
+        state.daemon_auto_paused = false;
         state.daemon_fps = None;
         state.daemon_rss_mb = 0.0;
         state.daemon_gpu_ms = 0.0;
@@ -1315,6 +1467,9 @@ fn apply_daemon_telemetry(state: &mut GuiState, snap: DaemonTelemetry) {
     }
     if let Some(p) = snap.daemon_paused {
         state.daemon_paused = p;
+    }
+    if let Some(ap) = snap.daemon_auto_paused {
+        state.daemon_auto_paused = ap;
     }
     if let Some(fps) = snap.daemon_fps {
         state.daemon_fps = Some(fps);
@@ -1607,6 +1762,7 @@ fn build_minimal_startup_state(
             title: meta.name.to_ascii_uppercase(),
             kind: ItemKind::Shader,
             source: ItemSource::BuiltinShader,
+            rating: ContentRating::Sfw,
             width: 0,
             height: 0,
             tags: builtin_shader_tags(meta.id),
@@ -2437,6 +2593,10 @@ fn append_wallhaven_items(
     let mut added = 0usize;
 
     for card in cards {
+        let rating = ContentRating::from(card.item.rating);
+        if !state.content_purity.allows(rating) {
+            continue;
+        }
         if !existing_wh_ids.insert(card.item.id.clone()) {
             continue;
         }
@@ -2452,6 +2612,7 @@ fn append_wallhaven_items(
             title: card.item.title.to_ascii_uppercase(),
             kind: ItemKind::Image,
             source: ItemSource::Wallhaven,
+            rating,
             width: card.item.width,
             height: card.item.height,
             tags: card.tags,
@@ -2611,6 +2772,10 @@ fn merge_extra_source_items(
     let mut added = 0usize;
 
     for item in update.items {
+        let rating = ContentRating::from(item.rating);
+        if !state.content_purity.allows(rating) {
+            continue;
+        }
         let stable_key = format!("{source_prefix}{}", item.id);
         if !existing_extra_ids.insert(stable_key.clone()) {
             continue;
@@ -2639,6 +2804,7 @@ fn merge_extra_source_items(
             title,
             kind: ItemKind::Image,
             source: item_source,
+            rating,
             width: item.width,
             height: item.height,
             tags,
@@ -2688,7 +2854,7 @@ struct WallhavenQuerySig {
     sorting: WallhavenSorting,
     top_range: WallhavenTopRange,
     topic: WallhavenTopic,
-    purity: WallhavenPurity,
+    purity: ContentPurity,
     color: Option<u32>,
     api_key_hash: u64,
 }
@@ -2711,7 +2877,7 @@ fn wallhaven_query_signature(state: &GuiState) -> WallhavenQuerySig {
         sorting: state.wallhaven_sorting,
         top_range: state.wallhaven_top_range,
         topic: state.wallhaven_topic,
-        purity: state.wallhaven_purity,
+        purity: state.content_purity,
         color: state.color_filter,
         api_key_hash: hash_secret_fingerprint(&state.wh_api_key_input),
     }
@@ -2752,14 +2918,15 @@ fn build_wallhaven_search_spec(state: &GuiState) -> WallhavenSearchSpec {
         WallhavenCategory::People => WhCategories::PEOPLE,
     };
     let api_key = state.has_wallhaven_api_key().then(|| state.wh_api_key_input.trim().to_string());
-    let purity = match state.wallhaven_purity {
-        WallhavenPurity::Sfw => WhPurity::Safe,
-        WallhavenPurity::Sketchy => WhPurity::IncludeSketchy,
-        WallhavenPurity::Nsfw => {
+    let purity = match state.content_purity {
+        ContentPurity::Sfw => WhPurity::Safe,
+        ContentPurity::Sketchy => WhPurity::IncludeSketchy,
+        ContentPurity::Nsfw => {
             if api_key.is_some() {
                 WhPurity::IncludeNsfw
             } else {
-                WhPurity::Safe
+                // Gracefully cap keyless Wallhaven to Sketchy (110) while Konachan/AlphaCoders run full NSFW.
+                WhPurity::IncludeSketchy
             }
         }
     };
@@ -2832,16 +2999,6 @@ fn maybe_trigger_extra_infinite_scroll(
         return;
     }
     let (source, next_page) = match state.filter {
-        FilterTab::PolyHaven
-            if state.polyhaven_page > 0
-                && state.polyhaven_has_more
-                && !state.extra_loading_poly =>
-        {
-            (
-                ExtraSourceKind::PolyHaven,
-                state.polyhaven_page.saturating_add(1),
-            )
-        }
         FilterTab::Space
             if state.space_page > 0 && state.space_has_more && !state.extra_loading_space =>
         {
@@ -2917,6 +3074,7 @@ fn handle_slider_drag(
         }
         ActiveDrag::Grain => {
             state.fx_grain = (ratio * 40.0).clamp(0.0, 40.0);
+            state.post_grain = state.fx_grain > 0.001;
         }
         ActiveDrag::Crt => {
             state.fx_crt = ratio;
@@ -3079,6 +3237,7 @@ fn import_dropped_or_picked_path(
         title: title.clone(),
         kind,
         source: ItemSource::Local,
+        rating: ContentRating::Sfw,
         width: item_w,
         height: item_h,
         tags: item_tags,
@@ -3112,6 +3271,151 @@ fn import_dropped_or_picked_path(
     state.set_status(format!("IMPORTED {title}"));
 }
 
+fn remove_cached_file_logged(path: &Path) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("rastra: failed to remove purged cache file {}: {e}", path.display());
+    }
+}
+
+/// Delete on-disk cached thumbnail and Wallhaven/ExtraSource master files for a purged item.
+fn delete_purged_source_disk_files(src: &LibrarySource, cache_root: &Path, env: &AppEnv) {
+    if let Some(url) = src.thumb_url.as_deref()
+        && !url.is_empty()
+    {
+        let thumb_file = cache_root
+            .join("thumbs")
+            .join(format!("{:016x}.bin", asset_id_from_key(url)));
+        remove_cached_file_logged(&thumb_file);
+    }
+    if let Some((wh_id, wh_url)) = &src.wallhaven_item {
+        let wh_master = wallhaven_master_cache_path(wh_id, wh_url, env);
+        remove_cached_file_logged(&wh_master);
+    }
+    if let Some((ex_id, ex_url)) = &src.extra_source_item {
+        let ex_master = extra_source_master_cache_path(ex_id, ex_url, env);
+        remove_cached_file_logged(&ex_master);
+    }
+    if let Some(cached_obj) = &src.cached_object_path
+        && (src.wallhaven_item.is_some() || src.extra_source_item.is_some())
+    {
+        remove_cached_file_logged(cached_obj);
+    }
+}
+
+/// Select the theme's default built-in shader item via `sources_by_id` (falling back to
+/// `GuiState::select_default_shader_fallback`) when a Studio hero is purged.
+fn select_theme_default_shader(
+    state: &mut GuiState,
+    sources_by_id: &HashMap<AssetId, LibrarySource>,
+) {
+    let target_shader = format!("shader:{}", default_theme_shader(state.theme_id));
+    if let Some(aid) = state.items.iter().find_map(|it| {
+        sources_by_id
+            .get(&it.id)
+            .filter(|s| s.target == target_shader)
+            .map(|_| it.id)
+    }) {
+        state.select_asset(aid);
+    } else {
+        state.select_default_shader_fallback();
+    }
+}
+
+/// Strict Instant Purge when stepping down `ContentPurity` (`NSFW -> SKETCHY -> SFW`):
+/// removes disallowed items from `state.items` & `sources_by_id`, clears `filter_cache`,
+/// frees GPU slots in `GpuThumbLru`, deletes cached thumb & master files on disk, bumps worker
+/// generations & drains pending queues, and resets Studio hero to the theme default shader
+/// if the purged item was open in Studio.
+#[allow(clippy::too_many_arguments)]
+fn apply_purity_step_down_purge(
+    purged_ids: &[AssetId],
+    hero_or_sel_purged: bool,
+    next_purity: ContentPurity,
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    pres: &mut Presenter,
+    thumb_pipe: &mut ThumbPipeline,
+    wh_worker: &mut WallhavenWorker,
+    wh_loaded_sig: &mut Option<WallhavenQuerySig>,
+    extra_worker: &mut ExtraSourcesWorker,
+    master_resolver: &mut MasterResolver,
+    preview_engine: &mut StudioPreviewEngine,
+    cache_root: &Path,
+    env: &AppEnv,
+    preview_dirty: &mut bool,
+) {
+    for &aid in purged_ids {
+        if let Some(slot) = thumb_pipe.lru.remove(aid) {
+            pres.free_image(slot);
+        }
+        if let Some(src) = sources_by_id.remove(&aid) {
+            delete_purged_source_disk_files(&src, cache_root, env);
+        }
+    }
+    *item_idx_by_id = rebuild_item_index_map(&state.items);
+
+    wh_worker.cancel_and_drain();
+    *wh_loaded_sig = None;
+    state.wallhaven_searching = false;
+    state.wallhaven_loading_more = false;
+    extra_worker.purge_and_set_purity(next_purity.into());
+    state.extra_loading_space = false;
+    state.extra_loading_konachan = false;
+    state.extra_loading_alphacoders = false;
+    let _ = thumb_pipe.worker.bump_generation_and_drain();
+
+    if hero_or_sel_purged {
+        master_resolver.cancel_master();
+        master_resolver.cancel_shader();
+        master_resolver.cancel_depth();
+        select_theme_default_shader(state, sources_by_id);
+        preview_engine.release_hero(pres, state);
+        *preview_dirty = true;
+    }
+}
+
+/// Switch GUI views while enforcing GUI RAM budgets:
+/// - Leaving `GuiView::Studio` frees `HERO_IMAGE_SLOT` and clears `preview_engine` hero state.
+/// - Leaving `GuiView::Library` trims `GpuThumbLru` down to `4 MiB` (keeping selected item).
+#[allow(clippy::too_many_arguments)]
+fn switch_gui_view(
+    next_view: GuiView,
+    state: &mut GuiState,
+    pres: &mut Presenter,
+    preview_engine: &mut StudioPreviewEngine,
+    master_resolver: &mut MasterResolver,
+    thumb_pipe: &mut ThumbPipeline,
+    item_idx_by_id: &HashMap<AssetId, usize>,
+    generation: u64,
+) {
+    let prev_view = state.view;
+    if prev_view == next_view {
+        state.set_view(next_view);
+        return;
+    }
+    if prev_view == GuiView::Studio {
+        master_resolver.cancel_master();
+        master_resolver.cancel_shader();
+        master_resolver.cancel_depth();
+        preview_engine.release_hero(pres, state);
+    }
+    if prev_view == GuiView::Library {
+        let keep = state.effective_selected_id();
+        thumb_pipe.trim_to_bytes(
+            pres,
+            state,
+            item_idx_by_id,
+            INACTIVE_GPU_THUMB_BUDGET_BYTES,
+            keep,
+            generation,
+        );
+    }
+    state.set_view(next_view);
+}
+
 /// Entry point for `rastra [gui] [--headless-render <out.png> --frames N --view ... --theme ...]`.
 pub fn run_gui(
     ga: &GuiArgs,
@@ -3137,7 +3441,7 @@ pub fn run_gui(
         let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
         state.depth_model_state =
             core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
-        let item_idx_by_id = rebuild_item_index_map(&state.items);
+        let mut item_idx_by_id = rebuild_item_index_map(&state.items);
         let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
         let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
         preview_engine.set_sync_local_decode(true);
@@ -3202,9 +3506,20 @@ pub fn run_gui(
                     src.local_image = Some(p.to_string_lossy().into_owned());
                 }
             }
-            let target_count = win.cards.len();
+            host.preview_release();
+            let mut target_count = win.cards.len();
             let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
+                let rejected = thumb_pipe.drain_rejected_space_items(
+                    &mut pres,
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    win.generation,
+                );
+                if rejected > 0 {
+                    target_count = target_count.saturating_sub(rejected);
+                }
                 let resident = thumb_pipe.sync_visible(
                     &mut pres,
                     &mut state,
@@ -3347,6 +3662,7 @@ pub fn run_gui(
     let mut wh_worker = WallhavenWorker::spawn_with_wake(None, Some(Arc::clone(&wake)));
     let mut extra_worker =
         ExtraSourcesWorker::spawn_with_wake(build_extra_source_config(&state), Some(Arc::clone(&wake)));
+    extra_worker.set_purity(state.content_purity.into());
     let mut shader_baker =
         ShaderThumbBaker::spawn_with_wake(cache_root.clone(), env.os_shader_tag(), Some(Arc::clone(&wake)));
     let mut wh_loaded_sig: Option<WallhavenQuerySig> = None;
@@ -3354,9 +3670,10 @@ pub fn run_gui(
     let mut wh_silent_startup = false;
     let mut wh_rate_limit_until = Instant::now();
     let mut extra_backoff_until = [Instant::now(); 4];
-    let mut last_extra_query = state.query.trim().to_string();
+    let mut last_extra_sig = (state.query.trim().to_string(), state.content_purity);
     let mut active_pinned_catalog_id: Option<String> = None;
     let mut network_sources_booted = false;
+    let mut was_minimized = false;
 
     let mut detents = DetentTracker::default();
     let mut config_saver = DebouncedConfigSaver::default();
@@ -3385,10 +3702,13 @@ pub fn run_gui(
         // skip `0x0` minimized rects so layout does not collapse while minimized.
         let (live_w, live_h, live_s) = pres.window_size();
         if live_w > 0 && live_h > 0 {
+            let restored = was_minimized;
+            was_minimized = false;
             let next_w = live_w.max(640) as f32;
             let next_h = live_h.max(420) as f32;
             let next_s = sanitize_live_ui_scale(live_s);
-            if (next_w - state.viewport_w).abs() > 0.5
+            if restored
+                || (next_w - state.viewport_w).abs() > 0.5
                 || (next_h - state.viewport_h).abs() > 0.5
                 || (next_s - state.ui_scale).abs() > 0.01
             {
@@ -3399,6 +3719,17 @@ pub fn run_gui(
                 preview_dirty = true;
                 frame_dirty = true;
             }
+        } else if !was_minimized {
+            was_minimized = true;
+            let keep = state.effective_selected_id();
+            thumb_pipe.trim_to_bytes(
+                &mut pres,
+                &mut state,
+                &item_idx_by_id,
+                INACTIVE_GPU_THUMB_BUDGET_BYTES,
+                keep,
+                last_window.generation,
+            );
         }
 
         let n = pres.poll_events(&mut events);
@@ -3617,8 +3948,7 @@ pub fn run_gui(
                                 wh_loaded_sig = Some(wallhaven_query_signature(&state));
                                 state.wallhaven_searching = true;
                             }
-                            if q_trim != last_extra_query {
-                                last_extra_query = q_trim.clone();
+                            if q_trim != last_extra_sig.0 {
                                 clear_extra_source_items(
                                     &mut state,
                                     &mut sources_by_id,
@@ -3634,7 +3964,8 @@ pub fn run_gui(
                                 state.alphacoders_page = 0;
                                 state.alphacoders_has_more = false;
                             }
-                            state.extra_loading_poly = true;
+                            last_extra_sig = (q_trim.clone(), state.content_purity);
+                            extra_worker.set_purity(state.content_purity.into());
                             state.extra_loading_space = true;
                             state.extra_loading_konachan = state.konachan_enabled;
                             state.extra_loading_alphacoders = state.has_alphacoders_api_key();
@@ -3695,6 +4026,9 @@ pub fn run_gui(
                             } else if ch == '/' {
                                 state.set_fx_category(bp_ui::FxCategory::All);
                                 state.fx_state.fx_search_focused = true;
+                            } else if ch == '\\' && state.toggle_split_shortcut() {
+                                fx_touched = true;
+                                preview_dirty = true;
                             }
                         }
                     }
@@ -3744,17 +4078,44 @@ pub fn run_gui(
                     if let Some(h) = hit {
                         match h.action {
                             HitAction::TabLibrary => {
-                                state.set_view(GuiView::Library);
+                                switch_gui_view(
+                                    GuiView::Library,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
                                 state.sync_layout();
                             }
                             HitAction::TabStudio => {
-                                state.set_view(GuiView::Studio);
+                                switch_gui_view(
+                                    GuiView::Studio,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
                                 preview_engine.invalidate();
                                 preview_dirty = true;
                             }
                             HitAction::TabDisplays => {
                                 // O2.3: Render immediately from cached monitor snapshot; probe async.
-                                state.set_view(GuiView::Displays);
+                                switch_gui_view(
+                                    GuiView::Displays,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
                                 monitor_probe.request_refresh();
                             }
                             HitAction::ThemeSwatch(i) => {
@@ -3819,7 +4180,16 @@ pub fn run_gui(
                                 if state.select_asset(aid).is_some() {
                                     user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
-                                    state.set_view(GuiView::Studio);
+                                    switch_gui_view(
+                                        GuiView::Studio,
+                                        &mut state,
+                                        &mut pres,
+                                        &mut preview_engine,
+                                        &mut master_resolver,
+                                        &mut thumb_pipe,
+                                        &item_idx_by_id,
+                                        last_window.generation,
+                                    );
                                     preview_engine.invalidate();
                                     preview_dirty = true;
                                 }
@@ -4005,10 +4375,54 @@ pub fn run_gui(
                                         ExtendedHitAction::FocusAlphaCodersKey => {
                                             state.focus_alphacoders_key_input();
                                         }
+                                        ExtendedHitAction::FocusWallhavenKey => {
+                                            state.focus_wallhaven_key_input();
+                                        }
+                                        ExtendedHitAction::SetContentPurity(code) => {
+                                            if let Some(next_p) = ContentPurity::from_u8(code) {
+                                                let prev_p = state.content_purity;
+                                                let hero_or_sel_purged = (next_p as u8)
+                                                    < (prev_p as u8)
+                                                    && (state
+                                                        .effective_selected_id()
+                                                        .and_then(|id| item_idx_by_id.get(&id))
+                                                        .and_then(|&idx| state.items.get(idx))
+                                                        .is_some_and(|it| !next_p.allows(it.rating))
+                                                        || preview_engine
+                                                            .uploaded_hero_id()
+                                                            .and_then(|id| item_idx_by_id.get(&id))
+                                                            .and_then(|&idx| state.items.get(idx))
+                                                            .is_some_and(|it| {
+                                                                !next_p.allows(it.rating)
+                                                            }));
+                                                let purged = state.set_content_purity(next_p);
+                                                if (next_p as u8) < (prev_p as u8) {
+                                                    apply_purity_step_down_purge(
+                                                        &purged,
+                                                        hero_or_sel_purged,
+                                                        next_p,
+                                                        &mut state,
+                                                        &mut sources_by_id,
+                                                        &mut item_idx_by_id,
+                                                        &mut pres,
+                                                        &mut thumb_pipe,
+                                                        &mut wh_worker,
+                                                        &mut wh_loaded_sig,
+                                                        &mut extra_worker,
+                                                        &mut master_resolver,
+                                                        &mut preview_engine,
+                                                        &cache_root,
+                                                        env,
+                                                        &mut preview_dirty,
+                                                    );
+                                                } else if next_p != prev_p {
+                                                    extra_worker.set_purity(next_p.into());
+                                                }
+                                            }
+                                        }
                                         ExtendedHitAction::SetWallhavenSorting(_)
                                         | ExtendedHitAction::SetWallhavenTopRange(_)
                                         | ExtendedHitAction::SetWallhavenTopic(_)
-                                        | ExtendedHitAction::SetWallhavenPurity(_)
                                         | ExtendedHitAction::SetColorFilter(_) => {
                                             state.apply_extended_action(ext);
                                         }
@@ -4053,7 +4467,16 @@ pub fn run_gui(
                                     state.ensure_studio_selection_visible();
                                     user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
-                                    state.set_view(GuiView::Studio);
+                                    switch_gui_view(
+                                        GuiView::Studio,
+                                        &mut state,
+                                        &mut pres,
+                                        &mut preview_engine,
+                                        &mut master_resolver,
+                                        &mut thumb_pipe,
+                                        &item_idx_by_id,
+                                        last_window.generation,
+                                    );
                                     preview_engine.invalidate();
                                     preview_dirty = true;
                                 }
@@ -4235,15 +4658,6 @@ pub fn run_gui(
                                             )
                                             .is_some();
                                     }
-                                    FilterTab::PolyHaven if !state.extra_loading_poly => {
-                                        state.extra_loading_poly = extra_worker
-                                            .schedule_source_immediate(
-                                                ExtraSourceKind::PolyHaven,
-                                                &q_now,
-                                                1,
-                                            )
-                                            .is_some();
-                                    }
                                     FilterTab::Konachan => {
                                         if !was_konachan {
                                             user_edits.touched_konachan = true;
@@ -4341,7 +4755,45 @@ pub fn run_gui(
                                 state.set_wallhaven_enabled(true);
                             }
                             HitAction::ResetFilters => {
+                                let prev_p = state.content_purity;
+                                let purged_before: Vec<AssetId> = if prev_p != ContentPurity::Sfw {
+                                    state
+                                        .items
+                                        .iter()
+                                        .filter(|it| !ContentPurity::Sfw.allows(it.rating))
+                                        .map(|it| it.id)
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let hero_or_sel_purged = !purged_before.is_empty()
+                                    && (state
+                                        .effective_selected_id()
+                                        .is_some_and(|id| purged_before.contains(&id))
+                                        || preview_engine
+                                            .uploaded_hero_id()
+                                            .is_some_and(|id| purged_before.contains(&id)));
                                 state.reset_filters();
+                                if prev_p != ContentPurity::Sfw {
+                                    apply_purity_step_down_purge(
+                                        &purged_before,
+                                        hero_or_sel_purged,
+                                        ContentPurity::Sfw,
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &mut item_idx_by_id,
+                                        &mut pres,
+                                        &mut thumb_pipe,
+                                        &mut wh_worker,
+                                        &mut wh_loaded_sig,
+                                        &mut extra_worker,
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &cache_root,
+                                        env,
+                                        &mut preview_dirty,
+                                    );
+                                }
                             }
                             HitAction::ToggleSearch => {
                                 state.search_open = !state.search_open;
@@ -4475,12 +4927,13 @@ pub fn run_gui(
                         wh_loaded_sig = Some(wallhaven_query_signature(&state));
                         state.wallhaven_searching = true;
                     }
-                    last_extra_query = state.query.trim().to_string();
-                    state.extra_loading_poly = true;
+                    let boot_q = state.query.trim().to_string();
+                    last_extra_sig = (boot_q.clone(), state.content_purity);
+                    extra_worker.set_purity(state.content_purity.into());
                     state.extra_loading_space = true;
                     state.extra_loading_konachan = state.konachan_enabled;
                     state.extra_loading_alphacoders = state.has_alphacoders_api_key();
-                    extra_worker.schedule_all_enabled(&last_extra_query, 1);
+                    extra_worker.schedule_all_enabled(&boot_q, 1);
                 }
                 if state.view == GuiView::Studio {
                     preview_dirty = true;
@@ -4508,6 +4961,9 @@ pub fn run_gui(
                 DaemonIpcUpdate::PauseResult { ok, paused } => {
                     if ok {
                         state.daemon_paused = paused;
+                        if paused {
+                            state.daemon_auto_paused = false;
+                        }
                     }
                 }
             }
@@ -4704,12 +5160,22 @@ pub fn run_gui(
             }
         }
 
-        // D03-P1-19: ExtraSources query scheduling is decoupled from Wallhaven and debounced at
-        // 350 ms; clear stale previous-query extra-source items cleanly whenever the query changes.
+        // D03-P1-19: ExtraSources query & purity scheduling is decoupled from Wallhaven and
+        // debounced at 350 ms; clear stale previous-query extra-source items when query changes,
+        // and bump generation + refetch whenever either query or ContentPurity changes.
         let cur_extra_query = state.query.trim().to_string();
-        if network_sources_booted && cur_extra_query != last_extra_query {
-            last_extra_query = cur_extra_query.clone();
-            clear_extra_source_items(&mut state, &mut sources_by_id, &mut item_idx_by_id, None);
+        let cur_extra_sig = (cur_extra_query.clone(), state.content_purity);
+        if network_sources_booted && cur_extra_sig != last_extra_sig {
+            let query_changed = cur_extra_sig.0 != last_extra_sig.0;
+            last_extra_sig = cur_extra_sig;
+            if query_changed {
+                clear_extra_source_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut item_idx_by_id,
+                    None,
+                );
+            }
             state.space_page = 0;
             state.space_has_more = false;
             state.polyhaven_page = 0;
@@ -4718,7 +5184,7 @@ pub fn run_gui(
             state.konachan_has_more = false;
             state.alphacoders_page = 0;
             state.alphacoders_has_more = false;
-            state.extra_loading_poly = true;
+            extra_worker.set_purity(state.content_purity.into());
             state.extra_loading_space = true;
             state.extra_loading_konachan = state.konachan_enabled;
             state.extra_loading_alphacoders = state.has_alphacoders_api_key();
@@ -4803,7 +5269,6 @@ pub fn run_gui(
                 let active_tab_matches = matches!(
                     (state.filter, extra_update.source),
                     (FilterTab::Space, ExtraSourceKind::SpaceFeeds)
-                        | (FilterTab::PolyHaven, ExtraSourceKind::PolyHaven)
                         | (FilterTab::Konachan, ExtraSourceKind::Konachan)
                         | (FilterTab::AlphaCoders, ExtraSourceKind::AlphaCoders)
                 );
@@ -5091,6 +5556,16 @@ pub fn run_gui(
         // 4. Bounded background thumbnail uploads AFTER Present (`O2.2`/`O2.4`: <= 2 uploads or <= 1 ms/frame).
         let mut has_pending_thumb_uploads = false;
         if state.view == GuiView::Library {
+            if thumb_pipe.drain_rejected_space_items(
+                &mut pres,
+                &mut state,
+                &mut sources_by_id,
+                &mut item_idx_by_id,
+                last_window.generation,
+            ) > 0
+            {
+                frame_dirty = true;
+            }
             let mut missing_shaders: Vec<(AssetId, String)> = Vec::new();
             for aid in last_window.thumbnail_priority_ids() {
                 if let Some(src) = sources_by_id.get(&aid)
@@ -5196,6 +5671,7 @@ mod tests {
             local_v2_dir: None,
             bucket_root: bucket_root.clone(),
             shard_cache: HashMap::new(),
+            shard_order: VecDeque::new(),
         });
         let aid: AssetId = 9001;
         let mut src = LibrarySource {
@@ -5222,7 +5698,7 @@ mod tests {
 
         // 1. UI-thread job prep with allow_network=true must NOT perform any HTTP fetch;
         //    instead it leaves `thumb_url` unresolved locally and delegates via `v2_detail`.
-        let job = prepare_visible_thumb_job(aid, 7, &mut src, &mut v2_ctx, true);
+        let job = prepare_visible_thumb_job(aid, 7, ItemSource::Curated, &mut src, &mut v2_ctx, true);
         assert!(src.thumb_url.is_none(), "UI thread must not block to fetch remote details");
         assert!(v2_ctx.as_ref().unwrap().shard_cache.is_empty());
         let delegated = job.v2_detail.expect("missing shard must be handed off to ThumbWorker");
@@ -5231,7 +5707,8 @@ mod tests {
         assert!(job.allow_network);
 
         // 2. When allow_network=false, no network handoff is attached either.
-        let offline_job = prepare_visible_thumb_job(aid, 8, &mut src, &mut v2_ctx, false);
+        let offline_job =
+            prepare_visible_thumb_job(aid, 8, ItemSource::Curated, &mut src, &mut v2_ctx, false);
         assert!(offline_job.v2_detail.is_none());
         assert!(!offline_job.allow_network);
 
@@ -5247,6 +5724,7 @@ mod tests {
                 title: "Missing Shard".into(),
                 kind: ItemKind::Image,
                 source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
                 width: 3840,
                 height: 2160,
                 tags: vec!["space".into()],
@@ -5350,31 +5828,11 @@ mod tests {
     #[test]
     fn studio_fx_desc_animated_flags_match_bp_core_1_to_1() {
         for desc in bp_ui::ALL_STUDIO_FX {
-            let core_animated = match desc.id {
-                StudioFxId::Crt => bp_core::effects::is_animated(&FxConfig {
-                    crt: 0.5,
-                    ..FxConfig::default()
-                }),
-                StudioFxId::Chroma => bp_core::effects::is_animated(&FxConfig {
-                    chromatic: 0.5,
-                    ..FxConfig::default()
-                }),
-                StudioFxId::Grain => bp_core::effects::is_animated(&FxConfig {
-                    grain: 0.5,
-                    ..FxConfig::default()
-                }),
-                StudioFxId::Split => bp_core::effects::is_animated(&FxConfig {
-                    split_enabled: true,
-                    ..FxConfig::default()
-                }),
-                other => {
-                    let mode = studio_fx_id_to_core_mode(other).expect("primary studio mode");
-                    bp_core::effects::is_animated(&FxConfig {
-                        mode,
-                        ..FxConfig::default()
-                    })
-                }
-            };
+            let mode = studio_fx_id_to_core_mode(desc.id).expect("primary studio mode");
+            let core_animated = bp_core::effects::is_animated(&FxConfig {
+                mode,
+                ..FxConfig::default()
+            });
             assert_eq!(
                 desc.animated, core_animated,
                 "StudioFxDesc.animated mismatch for {:?}",
@@ -5404,6 +5862,11 @@ mod tests {
             s.post_grain = false;
             s.select_studio_fx(StudioFxId::Clean);
             s.select_studio_fx(desc.id);
+            s.fx_state.motion = 0.65;
+            s.fx_state.param_a = 0.35;
+            s.fx_state.param_b = 0.72;
+            s.fx_state.param_c = 0.24;
+            s.fx_speed = 1.45;
             let fx_v2 = build_studio_fx_v2(&s, &base, true);
             let expected_bytes = bp_core::effects::pack_fx_params_v2(&fx_v2);
             assert_eq!(expected_bytes.len(), 256);
@@ -5431,8 +5894,9 @@ mod tests {
             );
             assert!(!req.fx_msl.is_empty(), "missing FX shader for {:?}", desc.id);
 
-            // Also verify full Studio -> PersistedFxConfig -> daemon restore round-trip parity.
-            let mut persisted_cfg = WallpaperConfig {
+            // Also verify full Studio -> PersistedFxConfig -> daemon restore round-trip parity
+            // including modular `motion`, `param_a/b/c`, and `speed`!
+            let persisted_cfg = WallpaperConfig {
                 active_id: "shader:blueprint_iso_grid".to_string(),
                 display_id: "all".to_string(),
                 scale_mode: ScaleMode::Fill,
@@ -5443,10 +5907,9 @@ mod tests {
                 muted: true,
                 pause_on_fullscreen: true,
                 pause_on_battery: true,
-                fx: PersistedFxConfig::from(&build_effective_fx_config(&s, &base, true)),
+                fx: PersistedFxConfig::from(&fx_v2),
                 ..WallpaperConfig::default()
             };
-            persisted_cfg.shader_speed = s.fx_speed;
             let restore_req =
                 crate::commands::build_restore_request_from_config(&persisted_cfg, &env)
                     .expect("build restore request");
@@ -5840,6 +6303,7 @@ mod tests {
             DaemonTelemetry {
                 daemon_running: true,
                 daemon_paused: Some(true),
+                daemon_auto_paused: Some(false),
                 daemon_fps: Some(60),
                 daemon_rss_mb: Some(24.5),
                 daemon_gpu_ms: Some(1.2),
@@ -6090,6 +6554,7 @@ mod tests {
             title: "AURORA".into(),
             kind: ItemKind::Shader,
             source: ItemSource::BuiltinShader,
+            rating: ContentRating::Sfw,
             width: 0,
             height: 0,
             tags: Vec::new(),
@@ -6353,6 +6818,7 @@ mod tests {
             title: "USER IMPORT".into(),
             kind: ItemKind::Image,
             source: ItemSource::Local,
+            rating: ContentRating::Sfw,
             width: 1920,
             height: 1080,
             tags: Vec::new(),
@@ -6401,6 +6867,7 @@ mod tests {
                 title: "CURATED V2".into(),
                 kind: ItemKind::Image,
                 source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
                 width: 3840,
                 height: 2160,
                 tags: vec!["nebula".into()],
@@ -6651,6 +7118,7 @@ mod tests {
                     title: format!("TILE {id}"),
                     kind: ItemKind::Shader,
                     source: ItemSource::BuiltinShader,
+                    rating: ContentRating::Sfw,
                     width: 0,
                     height: 0,
                     tags: Vec::new(),
@@ -6764,5 +7232,378 @@ mod tests {
             &env,
         );
         assert_eq!(state.hero_image_id, 5, "must immediately bind resident thumb placeholder");
+    }
+
+    #[test]
+    fn v231_auto_pause_decouples_desktop_battery_fullscreen_from_studio_preview() {
+        // Desktop auto-paused (battery / F11 fullscreen): `paused: true, manual_paused: false`.
+        let auto_json: serde_json::Value =
+            serde_json::from_str(r#"{"paused":true,"manual_paused":false,"fps":60}"#).unwrap();
+        let (manual_p, auto_p) = parse_daemon_pause_flags(&auto_json);
+        assert_eq!(manual_p, Some(false), "Studio Preview must NOT freeze on desktop auto-pause");
+        assert_eq!(auto_p, Some(true), "DISPLAYS telemetry must surface AUTO-PAUSED");
+
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        apply_daemon_telemetry(
+            &mut state,
+            DaemonTelemetry {
+                daemon_running: true,
+                daemon_paused: manual_p,
+                daemon_auto_paused: auto_p,
+                daemon_fps: Some(60),
+                daemon_rss_mb: Some(22.0),
+                daemon_gpu_ms: Some(0.9),
+            },
+        );
+        assert!(!state.daemon_paused, "state.daemon_paused must stay false on auto-pause");
+        assert!(state.daemon_auto_paused, "state.daemon_auto_paused must be true");
+
+        // User manual pause: `paused: true, manual_paused: true`.
+        let manual_json: serde_json::Value =
+            serde_json::from_str(r#"{"paused":true,"manual_paused":true,"fps":60}"#).unwrap();
+        let (mp2, ap2) = parse_daemon_pause_flags(&manual_json);
+        assert_eq!(mp2, Some(true));
+        assert_eq!(ap2, Some(false));
+    }
+
+    #[test]
+    fn v231_wallhaven_nsfw_without_api_key_caps_to_sketchy_110_not_sfw() {
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        state.wh_api_key_input.clear();
+        state.set_content_purity(ContentPurity::Nsfw);
+        assert_eq!(
+            state.content_purity,
+            ContentPurity::Nsfw,
+            "missing Wallhaven API key must never block global NSFW selection"
+        );
+        let keyless_spec = build_wallhaven_search_spec(&state);
+        assert_eq!(
+            keyless_spec.purity,
+            WhPurity::IncludeSketchy,
+            "keyless Wallhaven must cap gracefully to Sketchy (110)"
+        );
+
+        state.wh_api_key_input = "wh_test_key_123".to_string();
+        let keyed_spec = build_wallhaven_search_spec(&state);
+        assert_eq!(keyed_spec.purity, WhPurity::IncludeNsfw);
+    }
+
+    #[test]
+    fn v231_shard_cache_lru_caps_strictly_at_4_entries() {
+        let mut cache: HashMap<String, Arc<V2Details>> = HashMap::new();
+        let mut order: VecDeque<String> = VecDeque::new();
+        for sid in 0u16..7 {
+            let key = format!("details-{sid:02}.lz4");
+            cache.insert(
+                key,
+                Arc::new(V2Details {
+                    shard_id: sid,
+                    entries: Vec::new(),
+                }),
+            );
+            cap_shard_cache_lru(&mut cache, &mut order, sid);
+            assert!(
+                cache.len() <= SHARD_CACHE_CAP,
+                "shard_cache exceeded LRU cap {}: {}",
+                SHARD_CACHE_CAP,
+                cache.len()
+            );
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(!cache.contains_key("details-00.lz4"));
+        assert!(!cache.contains_key("details-01.lz4"));
+        assert!(!cache.contains_key("details-02.lz4"));
+        assert!(cache.contains_key("details-03.lz4"));
+        assert!(cache.contains_key("details-06.lz4"));
+
+        // Touching shard 3 promotes it ahead of shard 4, so inserting shard 7 evicts shard 4.
+        cap_shard_cache_lru(&mut cache, &mut order, 3);
+        cache.insert(
+            "details-07.lz4".to_string(),
+            Arc::new(V2Details {
+                shard_id: 7,
+                entries: Vec::new(),
+            }),
+        );
+        cap_shard_cache_lru(&mut cache, &mut order, 7);
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains_key("details-03.lz4"), "touched shard 3 must survive");
+        assert!(!cache.contains_key("details-04.lz4"), "LRU shard 4 must be evicted");
+    }
+
+    #[test]
+    fn v231_purity_step_down_purges_items_disk_files_gpu_slots_and_resets_studio_hero() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let Ok(mut pres) = Presenter::new_headless(256, 256, 1.0) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rastra_v231_purge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_root = dir.join("cache");
+        fs::create_dir_all(cache_root.join("thumbs")).unwrap();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.set_content_purity(ContentPurity::Nsfw);
+        state.items.clear();
+        let mut sources = HashMap::new();
+
+        // Built-in theme default shader ("shader:monolith_light_shaft").
+        let shader_id: AssetId = 101;
+        state.items.push(LibraryItem {
+            id: shader_id,
+            title: "MONOLITH SHAFT".into(),
+            kind: ItemKind::Shader,
+            source: ItemSource::BuiltinShader,
+            rating: ContentRating::Sfw,
+            width: 0,
+            height: 0,
+            tags: Vec::new(),
+            category: None,
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.75,
+        });
+        sources.insert(
+            shader_id,
+            LibrarySource {
+                target: "shader:monolith_light_shaft".into(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 0,
+            },
+        );
+
+        // NSFW Konachan item currently open in Studio with cached thumb & master files on disk.
+        let nsfw_id: AssetId = 202;
+        let thumb_url = "https://konachan.com/data/preview/aa/bb/nsfw_test.jpg";
+        let master_url = "https://konachan.com/image/aabbcc/Konachan.com_nsfw_test.jpg";
+        let thumb_disk = PathBuf::from(env.catalog_cache_dir())
+            .join("thumbs")
+            .join(format!("{:016x}.bin", asset_id_from_key(thumb_url)));
+        fs::create_dir_all(thumb_disk.parent().unwrap()).unwrap();
+        fs::write(&thumb_disk, b"fake-nsfw-thumb").unwrap();
+        let master_disk = extra_source_master_cache_path("konachan:999", master_url, &env);
+        fs::create_dir_all(master_disk.parent().unwrap()).unwrap();
+        fs::write(&master_disk, b"fake-nsfw-master").unwrap();
+
+        state.items.push(LibraryItem {
+            id: nsfw_id,
+            title: "KONACHAN NSFW".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Konachan,
+            rating: ContentRating::Nsfw,
+            width: 3840,
+            height: 2160,
+            tags: Vec::new(),
+            category: Some("anime".into()),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 2,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        });
+        sources.insert(
+            nsfw_id,
+            LibrarySource {
+                target: master_url.into(),
+                local_image: None,
+                cached_object_path: Some(master_disk.clone()),
+                thumb_url: Some(thumb_url.into()),
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: Some(("konachan:999".into(), master_url.into())),
+                fallback_variant: 1,
+            },
+        );
+
+        let mut item_idx = rebuild_item_index_map(&state.items);
+        state.select_asset(nsfw_id);
+        let mut thumb_pipe = ThumbPipeline::new(PathBuf::from(env.catalog_cache_dir()));
+        let plan = thumb_pipe
+            .lru
+            .prepare_insert(nsfw_id, 64 * 64 * 4, &HashSet::new())
+            .unwrap();
+        let rgba_thumb = vec![180u8; 64 * 64 * 4];
+        pres.upload_image(plan.slot, &rgba_thumb, 64, 64).unwrap();
+        thumb_pipe.lru.commit_insert(nsfw_id, plan.slot, 64, 64, 1);
+
+        let mut preview_engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        assert!(preview_engine.install_resolved_master(&mut pres, nsfw_id, &rgba_thumb, 64, 64));
+        state.hero_image_id = thumb_cache::HERO_IMAGE_SLOT;
+        assert_eq!(preview_engine.uploaded_hero_id(), Some(nsfw_id));
+
+        let mut wh_worker = WallhavenWorker::spawn_with_wake(None, None);
+        let mut wh_loaded_sig = Some(wallhaven_query_signature(&state));
+        let mut extra_worker = ExtraSourcesWorker::spawn_with_wake(ExtraSourceConfig::default(), None);
+        let mut master_resolver = MasterResolver::spawn();
+        let mut preview_dirty = false;
+
+        // Step down NSFW -> SFW: must purge item, source, GPU LRU slot, disk files, and reset Studio hero!
+        let purged = state.set_content_purity(ContentPurity::Sfw);
+        assert_eq!(purged, vec![nsfw_id]);
+        apply_purity_step_down_purge(
+            &purged,
+            true,
+            ContentPurity::Sfw,
+            &mut state,
+            &mut sources,
+            &mut item_idx,
+            &mut pres,
+            &mut thumb_pipe,
+            &mut wh_worker,
+            &mut wh_loaded_sig,
+            &mut extra_worker,
+            &mut master_resolver,
+            &mut preview_engine,
+            Path::new(&env.catalog_cache_dir()),
+            &env,
+            &mut preview_dirty,
+        );
+
+        assert!(!state.items.iter().any(|it| it.id == nsfw_id));
+        assert!(!sources.contains_key(&nsfw_id));
+        assert!(!thumb_pipe.lru.contains(nsfw_id), "GPU thumb LRU slot must be freed");
+        assert!(!thumb_disk.exists(), "cached NSFW thumb file on disk must be deleted");
+        assert!(!master_disk.exists(), "cached NSFW master file on disk must be deleted");
+        assert_eq!(
+            state.effective_selected_id(),
+            Some(shader_id),
+            "Studio hero must reset to theme default shader"
+        );
+        assert_eq!(preview_engine.uploaded_hero_id(), None, "HERO_IMAGE_SLOT must be released");
+        assert!(preview_dirty);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v231_view_switch_releases_studio_hero_and_trims_library_lru_to_4mib() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let Ok(mut pres) = Presenter::new_headless(256, 256, 1.0) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rastra_v231_ram_trim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut state = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        state.items = (1u64..=10)
+            .map(|id| LibraryItem {
+                id,
+                title: format!("CARD {id}"),
+                kind: ItemKind::Image,
+                source: ItemSource::Curated,
+                rating: ContentRating::Sfw,
+                width: 1920,
+                height: 1080,
+                tags: Vec::new(),
+                category: None,
+                luma: None,
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            })
+            .collect();
+        let item_idx = rebuild_item_index_map(&state.items);
+        let mut thumb_pipe = ThumbPipeline::new(dir.join("cache"));
+        let mut preview_engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut master_resolver = MasterResolver::spawn();
+
+        // Upload 10 x 640x360 RGBA8 thumbs (~8.79 MiB > 4 MiB).
+        let frame_bytes = (thumb_cache::THUMB_DECODE_W as usize)
+            * (thumb_cache::THUMB_DECODE_H as usize)
+            * 4;
+        let rgba = vec![96u8; frame_bytes];
+        for id in 1u64..=10 {
+            let plan = thumb_pipe
+                .lru
+                .prepare_insert(id, frame_bytes as u64, &HashSet::new())
+                .unwrap();
+            pres.upload_image(
+                plan.slot,
+                &rgba,
+                thumb_cache::THUMB_DECODE_W,
+                thumb_cache::THUMB_DECODE_H,
+            )
+            .unwrap();
+            thumb_pipe.lru.commit_insert(
+                id,
+                plan.slot,
+                thumb_cache::THUMB_DECODE_W,
+                thumb_cache::THUMB_DECODE_H,
+                1,
+            );
+            state.items[(id - 1) as usize].thumb_image_id = plan.slot;
+        }
+        assert!(thumb_pipe.gpu_used_bytes() > INACTIVE_GPU_THUMB_BUDGET_BYTES);
+        state.select_asset(1); // oldest in LRU, must still be preserved by `keep`!
+
+        // Switch Library -> Studio: trims GpuThumbLru <= 4 MiB while keeping selected item 1.
+        switch_gui_view(
+            GuiView::Studio,
+            &mut state,
+            &mut pres,
+            &mut preview_engine,
+            &mut master_resolver,
+            &mut thumb_pipe,
+            &item_idx,
+            1,
+        );
+        assert_eq!(state.view, GuiView::Studio);
+        assert!(
+            thumb_pipe.gpu_used_bytes() <= INACTIVE_GPU_THUMB_BUDGET_BYTES,
+            "Library LRU must trim <= 4 MiB when leaving Library, got {} B",
+            thumb_pipe.gpu_used_bytes()
+        );
+        assert!(
+            thumb_pipe.lru.contains(1),
+            "selected asset 1 must be retained across Library -> Studio switch"
+        );
+
+        // Install a hero master in Studio, then switch Studio -> Displays: must release HERO_IMAGE_SLOT.
+        assert!(preview_engine.install_resolved_master(&mut pres, 1, &rgba[..64 * 64 * 4], 64, 64));
+        state.hero_image_id = thumb_cache::HERO_IMAGE_SLOT;
+        assert_eq!(preview_engine.uploaded_hero_id(), Some(1));
+
+        switch_gui_view(
+            GuiView::Displays,
+            &mut state,
+            &mut pres,
+            &mut preview_engine,
+            &mut master_resolver,
+            &mut thumb_pipe,
+            &item_idx,
+            1,
+        );
+        assert_eq!(state.view, GuiView::Displays);
+        assert_eq!(
+            preview_engine.uploaded_hero_id(),
+            None,
+            "HERO_IMAGE_SLOT and preview_engine hero state must be freed when leaving Studio"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

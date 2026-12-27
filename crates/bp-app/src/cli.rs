@@ -2,7 +2,7 @@
 
 use bp_core::binary::ascii_lower;
 use bp_core::config::{ScaleMode, scale_mode_from_str};
-use bp_core::effects::{FxConfig, FxMode, FxPalette};
+use bp_core::effects::{FxConfig, FxConfigV2, FxMode, FxPalette};
 use bp_core::project::classify_file_ext;
 
 fn sanitize_f32(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
@@ -70,6 +70,31 @@ impl Default for FxFlagSet {
 }
 
 impl FxFlagSet {
+    /// Patch an [`FxConfigV2`] while preserving modular `motion`, `param_a`, `param_b`, `param_c`,
+    /// and `speed` unless `--fx` explicitly switches to a different mode.
+    pub fn patch_v2(&self, mut base: FxConfigV2) -> FxConfigV2 {
+        if self.supplied.iter().any(|flag| flag == "--fx") {
+            if self.mode.eq_ignore_ascii_case("none") {
+                let speed = base.speed;
+                return FxConfigV2 {
+                    speed,
+                    ..FxConfigV2::default()
+                };
+            }
+            let patched_base = self.patch(base.base);
+            if patched_base.mode != base.base.mode {
+                let speed = base.speed;
+                base = FxConfigV2::from(&patched_base);
+                base.speed = speed;
+                return base;
+            }
+            base.base = patched_base;
+            return base;
+        }
+        base.base = self.patch(base.base);
+        base
+    }
+
     pub fn patch(&self, mut base: FxConfig) -> FxConfig {
         let values = self.to_fx_config();
         if self.supplied.iter().any(|flag| flag == "--fx") {

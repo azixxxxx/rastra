@@ -2,7 +2,8 @@
 //!
 //! Slot `1` is permanently reserved for the Studio hero canvas.
 //! Slots `2..=128` (`127` slots max) form the LRU thumbnail pool governed by an explicit
-//! GPU byte budget (`<= 32 MiB` default), pinning currently visible cards and evicting
+//! GPU byte budget (`20 MiB` macOS / `16 MiB` Windows default, trimming to `4 MiB` when
+//! Library is inactive or minimized), pinning currently visible cards and evicting
 //! offscreen LRU slots before admitting new uploads.
 
 use std::collections::{HashMap, HashSet};
@@ -15,9 +16,21 @@ pub const HERO_IMAGE_SLOT: u32 = 1;
 pub const THUMB_SLOT_MIN: u32 = 2;
 /// Last slot owned by the Library thumbnail LRU pool (`BP_UI_MAX_IMAGES = 128`).
 pub const THUMB_SLOT_MAX: u32 = 128;
-/// Default GPU byte budget for Library thumbnails (`32 MiB`, `ADR-0011` crisp 640x360 cards).
-pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-/// Standard thumbnail decode dimensions (`640x360` RGBA8 = `921,600 B`, ~36 resident in `32 MiB`).
+/// Default GPU byte budget for Library thumbnails on macOS / non-Windows (`20 MiB`).
+#[allow(dead_code)]
+pub const MACOS_GPU_THUMB_BUDGET_BYTES: u64 = 20 * 1024 * 1024;
+/// Default GPU byte budget for Library thumbnails on Windows (`16 MiB`).
+#[allow(dead_code)]
+pub const WINDOWS_GPU_THUMB_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+/// Trimmed GPU byte budget when leaving `GuiView::Library` or minimizing (`4 MiB`).
+pub const INACTIVE_GPU_THUMB_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+/// Platform-default GPU byte budget for Library thumbnails (`20 MiB` Mac, `16 MiB` Win).
+#[cfg(target_os = "windows")]
+pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = WINDOWS_GPU_THUMB_BUDGET_BYTES;
+/// Platform-default GPU byte budget for Library thumbnails (`20 MiB` Mac, `16 MiB` Win).
+#[cfg(not(target_os = "windows"))]
+pub const DEFAULT_GPU_THUMB_BUDGET_BYTES: u64 = MACOS_GPU_THUMB_BUDGET_BYTES;
+/// Standard thumbnail decode dimensions (`640x360` RGBA8 = `921,600 B`).
 pub const THUMB_DECODE_W: u32 = 640;
 pub const THUMB_DECODE_H: u32 = 360;
 
@@ -241,6 +254,34 @@ impl GpuThumbLru {
         Some(e.slot)
     }
 
+    /// Trim resident thumbnails in strict LRU order down to `target_bytes`, optionally keeping
+    /// one pinned `AssetId` (such as the active selected item when navigating away or minimizing).
+    pub fn trim_to_bytes(
+        &mut self,
+        target_bytes: u64,
+        keep: Option<AssetId>,
+    ) -> Vec<(AssetId, u32)> {
+        let mut evicted = Vec::new();
+        while self.used_bytes > target_bytes {
+            let victim = self
+                .by_asset
+                .iter()
+                .filter(|(aid, _)| Some(**aid) != keep)
+                .min_by_key(|(_, e)| (e.last_used, e.slot))
+                .map(|(aid, e)| (*aid, e.slot, e.bytes));
+            let Some((vid, vslot, vbytes)) = victim else {
+                break;
+            };
+            self.by_asset.remove(&vid);
+            self.used_bytes = self.used_bytes.saturating_sub(vbytes);
+            if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&vslot) {
+                self.free_slots.push(vslot);
+            }
+            evicted.push((vid, vslot));
+        }
+        evicted
+    }
+
     /// Clear all cached thumbnail slots (reserving slot `1` untouched).
     #[allow(dead_code)]
     pub fn clear(&mut self) -> Vec<(AssetId, u32)> {
@@ -276,14 +317,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lru_reserves_slot_1_pins_visible_and_enforces_32mib_budget() {
+    fn lru_reserves_slot_1_pins_visible_and_enforces_default_budget_and_4mib_trim() {
+        assert_eq!(MACOS_GPU_THUMB_BUDGET_BYTES, 20 * 1024 * 1024);
+        assert_eq!(WINDOWS_GPU_THUMB_BUDGET_BYTES, 16 * 1024 * 1024);
+        assert_eq!(INACTIVE_GPU_THUMB_BUDGET_BYTES, 4 * 1024 * 1024);
         let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 921,600 B
         let mut lru = GpuThumbLru::with_default_budget();
-        assert_eq!(lru.budget_bytes(), 32 * 1024 * 1024);
+        assert_eq!(lru.budget_bytes(), DEFAULT_GPU_THUMB_BUDGET_BYTES);
 
         let mut pinned = HashSet::new();
-        // Pin first 16 cards as visible.
-        for id in 1u64..=16 {
+        // Pin first 14 cards as visible (fits inside both 16 MiB Win & 20 MiB Mac budgets).
+        for id in 1u64..=14 {
             pinned.insert(id);
             let plan = lru.prepare_insert(id, thumb_bytes, &pinned).expect("fit");
             assert!(plan.slot >= THUMB_SLOT_MIN && plan.slot <= THUMB_SLOT_MAX);
@@ -292,9 +336,9 @@ mod tests {
             lru.commit_insert(id, plan.slot, THUMB_DECODE_W, THUMB_DECODE_H, 1);
         }
 
-        // Scroll through 200 offscreen cards: budget must NEVER be exceeded and pinned 1..=16 stay resident.
+        // Scroll through 200 offscreen cards: budget must NEVER be exceeded and pinned 1..=14 stay resident.
         let mut total_evicted = 0usize;
-        for id in 17u64..=216 {
+        for id in 15u64..=214 {
             let plan = lru.prepare_insert(id, thumb_bytes, &pinned).expect("evict offscreen");
             assert_ne!(plan.slot, HERO_IMAGE_SLOT);
             total_evicted += plan.evicted.len();
@@ -312,9 +356,15 @@ mod tests {
             assert!(lru.resident_count() <= 127);
         }
         assert!(total_evicted > 120);
-        for id in 1u64..=16 {
+        for id in 1u64..=14 {
             assert!(lru.contains(id), "pinned visible card {id} lost");
         }
+
+        // Trim down to 4 MiB on leaving Library / minimize while keeping selected item 1.
+        let trimmed = lru.trim_to_bytes(INACTIVE_GPU_THUMB_BUDGET_BYTES, Some(1));
+        assert!(!trimmed.is_empty());
+        assert!(lru.used_bytes() <= INACTIVE_GPU_THUMB_BUDGET_BYTES);
+        assert!(lru.contains(1), "selected item must remain resident across 4 MiB trim");
     }
 
     #[test]
