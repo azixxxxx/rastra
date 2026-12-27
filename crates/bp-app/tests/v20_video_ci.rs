@@ -203,3 +203,132 @@ fn native_source_limits() {
 fn native_source_line_width_limit() {
     check_native_source_limits(true);
 }
+
+fn parse_semver_triple(version: &str) -> (u64, u64, u64) {
+    let core = version
+        .split(['-', '+'])
+        .next()
+        .expect("semver core component");
+    let parts: Vec<&str> = core.split('.').collect();
+    assert_eq!(parts.len(), 3, "invalid semver version '{version}'");
+    let major = parts[0]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid major in '{version}': {e}"));
+    let minor = parts[1]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid minor in '{version}': {e}"));
+    let patch = parts[2]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid patch in '{version}': {e}"));
+    (major, minor, patch)
+}
+
+fn assert_hex64(value: &str, label: &str) {
+    assert_eq!(
+        value.len(),
+        64,
+        "{label} must be 64 hex chars, got len {}: '{value}'",
+        value.len()
+    );
+    assert!(
+        value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{label} contains non-hex characters: '{value}'"
+    );
+}
+
+#[test]
+fn packaging_manifests_are_self_consistent_and_current() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // Release manifest helper script must be present.
+    assert!(
+        repo_root.join("scripts/update-manifests.py").is_file(),
+        "missing scripts/update-manifests.py"
+    );
+
+    // 1. Homebrew Cask
+    let hb = fs::read_to_string(repo_root.join("packaging/homebrew/rastra.rb")).unwrap();
+    let hb_ver = hb
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version \"")?.strip_suffix('"'))
+        .expect("homebrew cask missing version");
+    let hb_sha = hb
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+        .expect("homebrew cask missing sha256");
+    assert_hex64(hb_sha, "homebrew sha256");
+    assert!(
+        hb.contains(
+            "url \"https://github.com/azixxxxx/rastra/releases/download/v#{version}/Rastra-#{version}-macos-arm64.dmg\""
+        ),
+        "homebrew cask URL does not match release DMG naming"
+    );
+
+    // 2. Scoop manifest (must parse as strict JSON)
+    let scoop_raw = fs::read_to_string(repo_root.join("packaging/scoop/rastra.json")).unwrap();
+    let scoop: serde_json::Value =
+        serde_json::from_str(&scoop_raw).expect("packaging/scoop/rastra.json must be valid JSON");
+    let scoop_ver = scoop["version"]
+        .as_str()
+        .expect("scoop manifest missing version string");
+    let scoop_url = scoop["architecture"]["64bit"]["url"]
+        .as_str()
+        .expect("scoop manifest missing 64bit url");
+    let scoop_hash = scoop["architecture"]["64bit"]["hash"]
+        .as_str()
+        .expect("scoop manifest missing 64bit hash");
+    assert_hex64(scoop_hash, "scoop hash");
+
+    // 3. WinGet manifests (version, installer, locale)
+    let wg_ver_raw =
+        fs::read_to_string(repo_root.join("packaging/winget/azixxxxx.Rastra.yaml")).unwrap();
+    let wg_inst_raw =
+        fs::read_to_string(repo_root.join("packaging/winget/azixxxxx.Rastra.installer.yaml"))
+            .unwrap();
+    let wg_loc_raw =
+        fs::read_to_string(repo_root.join("packaging/winget/azixxxxx.Rastra.locale.en-US.yaml"))
+            .unwrap();
+    let yaml_field = |raw: &str, key: &str| -> String {
+        raw.lines()
+            .find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()))
+            .unwrap_or_else(|| panic!("missing YAML field '{key}'"))
+    };
+    let wg_v1 = yaml_field(&wg_ver_raw, "PackageVersion:");
+    let wg_v2 = yaml_field(&wg_inst_raw, "PackageVersion:");
+    let wg_v3 = yaml_field(&wg_loc_raw, "PackageVersion:");
+    let wg_url = yaml_field(&wg_inst_raw, "InstallerUrl:");
+    let wg_sha = yaml_field(&wg_inst_raw, "InstallerSha256:");
+    let wg_notes = yaml_field(&wg_loc_raw, "ReleaseNotesUrl:");
+    assert_hex64(&wg_sha, "winget InstallerSha256");
+
+    // Self-consistency across all 5 manifest files.
+    assert_eq!(hb_ver, scoop_ver, "Homebrew and Scoop versions must match");
+    assert_eq!(hb_ver, wg_v1, "Homebrew and WinGet version manifest must match");
+    assert_eq!(hb_ver, wg_v2, "Homebrew and WinGet installer manifest must match");
+    assert_eq!(hb_ver, wg_v3, "Homebrew and WinGet locale manifest must match");
+
+    // Semver validity, >= 2.2.0 floor, and never behind workspace Cargo.toml version.
+    let manifest_triple = parse_semver_triple(hb_ver);
+    let workspace_triple = parse_semver_triple(env!("CARGO_PKG_VERSION"));
+    assert!(
+        manifest_triple >= (2, 2, 0),
+        "packaging manifest version {hb_ver} must be >= 2.2.0"
+    );
+    assert!(
+        manifest_triple >= workspace_triple,
+        "packaging manifest version {hb_ver} fell behind workspace {}",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // Asset URLs and release notes URL must match the exact manifest version.
+    let expected_win_url = format!(
+        "https://github.com/azixxxxx/rastra/releases/download/v{hb_ver}/rastra-{hb_ver}-windows-x64.zip"
+    );
+    assert_eq!(scoop_url, expected_win_url, "Scoop URL mismatch");
+    assert_eq!(wg_url, expected_win_url, "WinGet InstallerUrl mismatch");
+    assert_eq!(
+        wg_notes,
+        format!("https://github.com/azixxxxx/rastra/releases/tag/v{hb_ver}"),
+        "WinGet ReleaseNotesUrl mismatch"
+    );
+}

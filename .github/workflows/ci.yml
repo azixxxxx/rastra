@@ -40,6 +40,8 @@ jobs:
           if errors or not files:
               raise SystemExit("\n".join(errors) or "No native files found")
           PY
+      - name: Verify packaging manifest consistency
+        run: python3 scripts/update-manifests.py --check
 
   macos-arm64:
     needs: native-hygiene
@@ -64,6 +66,28 @@ jobs:
         env:
           BP_VERSION: ${{ inputs.release_version }}
         run: scripts/package-macos.sh
+      - name: G5 release binary size and version parity
+        env:
+          EXPECTED_RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          bin="./target/release/rastra"
+          test -x "$bin"
+          bytes=$(stat -f%z "$bin")
+          echo "macOS arm64 release binary: ${bytes} bytes (budget <= 5767168)"
+          if [ "$bytes" -gt 5767168 ]; then
+            echo "::error::macOS release binary ${bytes} B exceeds 5.5 MiB (5767168 B) G5 target"
+            exit 1
+          fi
+          cargo_ver=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
+          expected_ver="${EXPECTED_RELEASE_VERSION:-$cargo_ver}"
+          ver_out=$("$bin" --version)
+          echo "Binary --version: $ver_out"
+          actual_ver=$(printf '%s\n' "$ver_out" | awk '{print $2}')
+          if [ "$actual_ver" != "$cargo_ver" ] || [ "$actual_ver" != "$expected_ver" ]; then
+            echo "::error::Version mismatch: binary='${actual_ver}' Cargo.toml='${cargo_ver}' expected='${expected_ver}'"
+            exit 1
+          fi
       - name: G-Shader and G-Resize
         run: |
           ./dist/rastra shader-qa --render-dir "$RUNNER_TEMP/gallery" --json
@@ -114,6 +138,41 @@ jobs:
       - name: Build and enforce Windows binary budget
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: G5 release binary size and version parity
+        shell: pwsh
+        env:
+          EXPECTED_RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = '.\target\release\rastra.exe'
+          if (-not (Test-Path -LiteralPath $bin)) {
+            throw "Release binary missing: $bin"
+          }
+          $bytes = (Get-Item -LiteralPath $bin).Length
+          Write-Host "Windows x64 release binary: $bytes bytes (budget <= 5767168)"
+          if ($bytes -gt 5767168) {
+            Write-Error "Windows release binary $bytes B exceeds 5.5 MiB (5767168 B) G5 target"
+            exit 1
+          }
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Unable to parse workspace version from Cargo.toml'
+          }
+          $cargoVer = $Matches[1]
+          $expectedVer = if ([string]::IsNullOrWhiteSpace($env:EXPECTED_RELEASE_VERSION)) { $cargoVer } else { $env:EXPECTED_RELEASE_VERSION }
+          $verOut = (& $bin --version | Out-String).Trim()
+          Write-Host "Binary --version: $verOut"
+          if ($LASTEXITCODE -ne 0) {
+            throw "rastra.exe --version failed with exit code $LASTEXITCODE"
+          }
+          if ($verOut -notmatch '^rastra\s+(\S+)') {
+            throw "Unexpected --version output: $verOut"
+          }
+          $actualVer = $Matches[1]
+          if ($actualVer -cne $cargoVer -or $actualVer -cne $expectedVer) {
+            Write-Error "Version mismatch: binary='$actualVer' Cargo.toml='$cargoVer' expected='$expectedVer'"
+            exit 1
+          }
       - name: G-DPI (embedded RT_MANIFEST PerMonitorV2), G-Shader and G-Resize
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -Exe .\dist\rastra.exe

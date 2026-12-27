@@ -2,7 +2,7 @@
 
 - **Status**: Accepted (2026-12-24)
 - **Deciders**: Azim Sukhanov (Project Owner), Bloodpaper Architecture Chat
-- **Extends**: [ADR-0004](0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0005](0005-daemon-ipc-and-abi-v2.md), [ADR-0006](0006-gpu-effects-post-pass-and-additive-fx-helper.md)
+- **Extends**: [ADR-0004](0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0005](0005-daemon-ipc-and-abi-v2.md), [ADR-0006a](0006-gpu-effects-post-pass-and-additive-fx-helper.md)
 
 ## Context
 

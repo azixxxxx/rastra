@@ -1,6 +1,8 @@
-# ADR-0006: GPU Effects Post-Pass (`FxParams`), Dual MSL/HLSL Emitter, and Additive FX Helper (`v0.1.5`)
+# ADR-0006a: GPU Effects Post-Pass (`FxParams`), Dual MSL/HLSL Emitter, and Additive FX Helper (`v0.1.5`)
 
-- **Status**: Accepted (2026-12-24)
+> **Numbering Note**: Historical Blood `v0.1.5` record designated **ADR-0006a** to disambiguate it from the active Rust + `clay.h` architecture record **ADR-0006b** ([`0006-rust-core-clay-ui-and-extreme-optimization.md`](0006-rust-core-clay-ui-and-extreme-optimization.md)). Filename preserved for existing links (see [`docs/adr/README.md`](README.md)).
+
+- **Status**: Historical / Superseded on Rust FX layout (`FxParamsV2`) by [ADR-0006b](0006-rust-core-clay-ui-and-extreme-optimization.md) and [ADR-0010](0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md) (originally Accepted 2026-12-24)
 - **Deciders**: Azim Sukhanov (Project Owner), Bloodpaper Architecture Chat
 - **Extends**: [ADR-0003](0003-blood-hlsl-emitter-for-windows-shaders.md), [ADR-0004](0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0005](0005-daemon-ipc-and-abi-v2.md)
 

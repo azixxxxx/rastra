@@ -273,7 +273,8 @@ impl AlphaCodersTransport for FetcherAdapter<'_> {
         &mut self,
         req: &FetchRequest,
     ) -> Result<(FetchResponse, RateLimitHeaders), CatalogError> {
-        self.0.fetch(req).map(|resp| (resp, RateLimitHeaders::default()))
+        let (resp, raw_headers) = self.0.fetch_with_headers(req)?;
+        Ok((resp, parse_rate_limit_headers(&raw_headers)))
     }
 }
 
@@ -608,6 +609,29 @@ impl AlphaCodersClient {
         page: u16,
     ) -> Result<SourcePage, CatalogError> {
         self.search(fetcher, category.search_term(), page)
+    }
+
+    /// Fetch `/4.0/contents` sorted desktop wallpapers using a header-aware [`AlphaCodersTransport`].
+    pub fn contents_with_transport(
+        &self,
+        transport: &mut dyn AlphaCodersTransport,
+        sort: AlphaCodersSort,
+        page: u16,
+    ) -> Result<SourcePage, CatalogError> {
+        self.fetch_with_transport(transport, &AlphaCodersEndpoint::Contents { sort, page })
+    }
+
+    /// Fetch `/4.0/search` wallpapers using a header-aware [`AlphaCodersTransport`].
+    pub fn search_with_transport(
+        &self,
+        transport: &mut dyn AlphaCodersTransport,
+        term: &str,
+        page: u16,
+    ) -> Result<SourcePage, CatalogError> {
+        self.fetch_with_transport(
+            transport,
+            &AlphaCodersEndpoint::Search { term: term.to_string(), page },
+        )
     }
 
     /// Fetch `/4.0/random` desktop wallpapers.

@@ -3,7 +3,7 @@
 - **Status**: Accepted (8-Seat Architecture Council: GPT-6.3 Astra + Claude Opus 5.5 + Gemini Carbon + 5× Gemini Neon; user-approved direction)
 - **Date**: 2026-12-27
 - **License**: MIT (`LICENSE`)
-- **Extends**: `ADR-0006`, `ADR-0010`
+- **Extends**: [ADR-0006b](0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0010](0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md)
 
 ## 1. Verified User-Reported Defects on `v2.0.0` (`807e5aa`)
 

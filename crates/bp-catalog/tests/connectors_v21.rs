@@ -803,6 +803,112 @@ fn unified_discovery_facade_dispatches_and_enforces_policies() {
     assert_eq!(ph.items[0].license, "CC0-1.0");
 }
 
+#[test]
+fn extra_source_discovery_propagates_alphacoders_429_retry_after_and_rate_limit_headers() {
+    let secret = "AC_DiscoveryHeaderTest_221";
+    let limiter = Arc::new(Mutex::new(AlphaCodersRateLimiter::default()));
+    let mut discovery = ExtraSourceDiscovery::new(ExtraSourceConfig {
+        alphacoders_api_key: Some(secret.to_string()),
+        konachan_opt_in: false,
+        space_variant: SpaceImageVariant::Large,
+    })
+    .with_alphacoders_limiter(limiter.clone());
+
+    let url = alphacoders::build_url(
+        secret,
+        &AlphaCodersEndpoint::Contents { sort: AlphaCodersSort::HighestRated, page: 1 },
+    )
+    .unwrap();
+    let mut fetcher = MemoryFetcher::default();
+    fetcher.insert_with_headers(
+        &url,
+        429,
+        Vec::new(),
+        vec![
+            ("X-RateLimit-Limit".into(), "4".into()),
+            ("X-RateLimit-Remaining".into(), "0".into()),
+            ("Retry-After".into(), "120".into()),
+        ],
+    );
+
+    let err1 = discovery
+        .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &ExtraSourceQuery::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err1.contains("HTTP 429") && err1.contains("retry after 120s"),
+        "expected server Retry-After: 120s to propagate through ExtraSourceDiscovery, got: {err1}"
+    );
+    assert_eq!(fetcher.requests.len(), 1);
+    assert_eq!(limiter.lock().unwrap().limit_per_min(), 4);
+
+    // Immediate follow-up request must be blocked locally by the cooldown without hitting the network.
+    let err2 = discovery
+        .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &ExtraSourceQuery::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err2.contains("rate limit active"),
+        "expected active cooldown on follow-up call, got: {err2}"
+    );
+    assert_eq!(
+        fetcher.requests.len(),
+        1,
+        "cooldown must suppress network I/O before retry window expires"
+    );
+
+    // Also verify direct AlphaCodersTransport path with HTTP 200 + X-RateLimit-Remaining: 0.
+    let limiter2 = Arc::new(Mutex::new(AlphaCodersRateLimiter::default()));
+    let discovery2 = ExtraSourceDiscovery::new(ExtraSourceConfig {
+        alphacoders_api_key: Some(secret.to_string()),
+        konachan_opt_in: false,
+        space_variant: SpaceImageVariant::Large,
+    })
+    .with_alphacoders_limiter(limiter2.clone());
+
+    struct CountingHeaderTransport {
+        calls: usize,
+        headers: RateLimitHeaders,
+    }
+    impl AlphaCodersTransport for CountingHeaderTransport {
+        fn get(
+            &mut self,
+            req: &FetchRequest,
+        ) -> Result<(FetchResponse, RateLimitHeaders), CatalogError> {
+            self.calls += 1;
+            Ok((
+                FetchResponse {
+                    status: 200,
+                    body: br#"{"success":true,"contents":[]}"#.to_vec(),
+                    final_url: req.url.clone(),
+                },
+                self.headers,
+            ))
+        }
+    }
+    let mut transport = CountingHeaderTransport {
+        calls: 0,
+        headers: RateLimitHeaders {
+            limit: Some(3),
+            remaining: Some(0),
+            retry_after: Some(Duration::from_secs(45)),
+        },
+    };
+    let page = discovery2
+        .fetch_alphacoders_with_transport(&mut transport, &ExtraSourceQuery::new("nebula", 1))
+        .unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(transport.calls, 1);
+    assert_eq!(limiter2.lock().unwrap().limit_per_min(), 3);
+
+    let throttled = discovery2
+        .fetch_alphacoders_with_transport(&mut transport, &ExtraSourceQuery::new("nebula", 1))
+        .unwrap_err()
+        .to_string();
+    assert!(throttled.contains("rate limit active"), "{throttled}");
+    assert_eq!(transport.calls, 1);
+}
+
 // ============================================================================
 // 6. Live Network Smoke Verification (Run Explicitly via `-- --ignored`)
 // ============================================================================

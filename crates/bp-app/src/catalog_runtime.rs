@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bp_catalog::cache::{ManifestBucket, unix_now};
-use bp_catalog::connectors::wallhaven;
+use bp_catalog::connectors::{alphacoders, wallhaven};
 use bp_catalog::index::index_v2::{
     CatalogTier, DetailsEntry, MAX_DETAILS_LZ4_BYTES, MAX_INDEX_LZ4_BYTES_CAP,
     MAX_V2_MANIFEST_BYTES, ShardRef, V2Details, V2Endpoints, V2Index, V2Loaded, V2Manifest,
     base_url_of, builtin_v2_index_bytes, builtin_v2_manifest_bytes, builtin_v2_shard_bytes,
     decode_details, decode_index, install_v2, load_installed_v2, load_v2_or_v1, shard_bucket_key,
 };
+use bp_catalog::url::{is_catalog_asset_url, parse_https};
 use bp_catalog::{
     CatalogError, FetchRequest, FetchResponse, HttpFetcher, Index, builtin_index,
 };
@@ -151,6 +152,18 @@ impl HttpFetcher for HostHttpFetcher<'_> {
     fn fetch(&mut self, req: &FetchRequest) -> Result<FetchResponse, CatalogError> {
         self.fetch_ex(req).map(|(resp, _)| resp)
     }
+
+    fn fetch_with_headers(
+        &mut self,
+        req: &FetchRequest,
+    ) -> Result<(FetchResponse, Vec<(String, String)>), CatalogError> {
+        let (resp, retry_after) = self.fetch_ex(req)?;
+        let mut headers = Vec::new();
+        if let Some(delay) = retry_after {
+            headers.push(("Retry-After".to_string(), delay.as_secs().max(1).to_string()));
+        }
+        Ok((resp, headers))
+    }
 }
 
 impl wallhaven::Transport for HostHttpFetcher<'_> {
@@ -160,6 +173,31 @@ impl wallhaven::Transport for HostHttpFetcher<'_> {
     ) -> Result<(FetchResponse, Option<Duration>), CatalogError> {
         self.fetch_ex(request)
     }
+}
+
+impl alphacoders::AlphaCodersTransport for HostHttpFetcher<'_> {
+    fn get(
+        &mut self,
+        request: &FetchRequest,
+    ) -> Result<(FetchResponse, alphacoders::RateLimitHeaders), CatalogError> {
+        let (resp, raw_headers) = self.fetch_with_headers(request)?;
+        Ok((resp, alphacoders::parse_rate_limit_headers(&raw_headers)))
+    }
+}
+
+/// True when `url` is a valid HTTPS URL on the built-in catalog asset allowlist (`CATALOG_HOSTS`).
+pub fn is_allowed_catalog_host(url: &str) -> bool {
+    is_catalog_asset_url(url)
+}
+
+fn is_safe_shard_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("details-") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".lz4") else {
+        return false;
+    };
+    !digits.is_empty() && digits.len() <= 6 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Read optional user Wallhaven API key from `RASTRA_WALLHAVEN_API_KEY`, config, or
@@ -650,18 +688,29 @@ pub fn resolve_v2_detail_with_timeout(
     timeout_ms: u32,
 ) -> Result<DetailsEntry, String> {
     let pick = |details: &Arc<V2Details>| -> Result<DetailsEntry, String> {
-        details
+        let entry = details
             .entries
             .get(detail_index as usize)
             .cloned()
             .ok_or_else(|| {
                 format!("details index {detail_index} out of range for shard {shard_id}")
-            })
+            })?;
+        // D04-P2-11 defense-in-depth: never hand back a catalog master/thumb URL outside CATALOG_HOSTS.
+        if !is_allowed_catalog_host(&entry.master_url) {
+            return Err("catalog master URL host rejected".to_string());
+        }
+        if !is_allowed_catalog_host(&entry.thumb_url) {
+            return Err("catalog thumbnail URL host rejected".to_string());
+        }
+        Ok(entry)
     };
 
     let shard = manifest
         .shard(shard_id)
         .ok_or_else(|| format!("unknown catalog v2 shard {shard_id}"))?;
+    if !is_safe_shard_filename(&shard.file) {
+        return Err(format!("invalid catalog v2 shard filename: {}", shard.file));
+    }
     let lru_key = shard_lru_key(shard);
     if let Some(details) = shard_cache.get(&lru_key) {
         return pick(details);
@@ -784,6 +833,9 @@ pub fn resolve_v2_detail_with_timeout(
     }
     let base_url = v2_details_base_url()?;
     let url = format!("{}/{}", base_url.trim_end_matches('/'), shard.file);
+    if parse_https(&url).is_none() {
+        return Err(format!("invalid catalog v2 shard URL for {}", shard.file));
+    }
     let req = FetchRequest::get(&url, MAX_DETAILS_LZ4_BYTES);
     let mut fetcher = HostHttpFetcher::with_timeout(h, timeout_ms);
     let resp = fetcher
@@ -1214,6 +1266,210 @@ mod tests {
             Arc::ptr_eq(&b1, &b2),
             "clean cache must never split into two competing ManifestBucket instances"
         );
+        cleanup_temp_dir(&root);
+    }
+
+    struct RateLimitedHost {
+        calls: AtomicUsize,
+        retry_after_sec: u32,
+    }
+
+    impl WallpaperHost for RateLimitedHost {
+        fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+        fn platform_os(&self) -> i32 { 0 }
+        fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+        fn is_fullscreen_active(&self) -> bool { false }
+        fn is_on_battery(&self) -> bool { false }
+        fn is_low_power_mode(&self) -> bool { false }
+        fn current_exe_path(&self) -> String { String::new() }
+        fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+        fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+        fn http_download_ex(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u32,
+            _: Option<&[u8; 32]>,
+            _: &[HttpHeader],
+        ) -> Result<HttpDownloadResult, BpErr> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpDownloadResult {
+                err_code: BP_OK,
+                http_status: 429,
+                retry_after_sec: self.retry_after_sec,
+                bytes_written: 0,
+                sha256_hex: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn host_http_fetcher_propagates_429_retry_after_through_extra_source_discovery() {
+        use bp_catalog::connectors::alphacoders::{AlphaCodersRateLimiter, AlphaCodersTransport};
+        use bp_catalog::{ExtraSourceConfig, ExtraSourceDiscovery, ExtraSourceKind, ExtraSourceQuery};
+
+        let host = RateLimitedHost {
+            calls: AtomicUsize::new(0),
+            retry_after_sec: 120,
+        };
+        let mut fetcher = HostHttpFetcher::new(&host);
+
+        // Direct AlphaCodersTransport impl exposes Retry-After from native ABI v3.1.
+        let (resp, hdrs) = AlphaCodersTransport::get(
+            &mut fetcher,
+            &FetchRequest::get("https://api.alphacoders.com/4.0/contents", 65_536),
+        )
+        .unwrap();
+        assert_eq!(resp.status, 429);
+        assert_eq!(hdrs.retry_after, Some(Duration::from_secs(120)));
+
+        // Production ExtraSourceDiscovery::fetch_page(&mut HostHttpFetcher) path propagates 429 Retry-After.
+        let limiter = Arc::new(Mutex::new(AlphaCodersRateLimiter::default()));
+        let mut discovery = ExtraSourceDiscovery::new(ExtraSourceConfig {
+            alphacoders_api_key: Some("AC_HostBridgeKey_221".into()),
+            ..ExtraSourceConfig::default()
+        })
+        .with_alphacoders_limiter(limiter);
+
+        let err1 = discovery
+            .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &ExtraSourceQuery::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err1.contains("HTTP 429") && err1.contains("retry after 120s"),
+            "expected Retry-After 120s via HostHttpFetcher, got: {err1}"
+        );
+        let calls_after_429 = host.calls.load(Ordering::SeqCst);
+        let err2 = discovery
+            .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &ExtraSourceQuery::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("rate limit active"), "expected cooldown active: {err2}");
+        assert_eq!(
+            host.calls.load(Ordering::SeqCst),
+            calls_after_429,
+            "active cooldown must prevent a second host HTTP call"
+        );
+    }
+
+    #[test]
+    fn catalog_host_allowlist_and_shard_filename_reject_disallowed_inputs_before_network() {
+        assert!(is_allowed_catalog_host(
+            "https://images-assets.nasa.gov/image/test/test~orig.jpg"
+        ));
+        assert!(is_allowed_catalog_host(
+            "https://cdn.esawebb.org/archives/images/large/weic2623a.jpg"
+        ));
+        for bad in [
+            "https://evil.example/payload.jpg",
+            "http://images-assets.nasa.gov/image/test/test~orig.jpg",
+            "https://images.pexels.com/photos/1.jpeg",
+            "https://127.0.0.1/secret.jpg",
+        ] {
+            assert!(!is_allowed_catalog_host(bad), "must reject {bad}");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_catalog_allowlist_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        let bucket_root = root.join("v2_meta");
+        let host = ShardFetchHost {
+            shard_bytes: Vec::new(),
+            calls: AtomicUsize::new(0),
+            timeout_seen: AtomicUsize::new(0),
+        };
+
+        // 1. Disallowed shard filename with traversal must fail BEFORE any network I/O.
+        let bad_shard_manifest = V2Manifest {
+            schema: V2_SCHEMA.into(),
+            revision: 1,
+            generated_at: "2026-12-27T00:00:00Z".into(),
+            entry_count: 1,
+            index_lz4_sha256: "0".repeat(64),
+            index_lz4_bytes: 64,
+            index_raw_bytes: 128,
+            details_shards: vec![ShardRef {
+                shard: 0,
+                file: "../evil.lz4".into(),
+                sha256: "a".repeat(64),
+                lz4_bytes: 32,
+                raw_bytes: 64,
+                entry_count: 1,
+            }],
+            signature: None,
+        };
+        let mut cache = HashMap::new();
+        let err = resolve_v2_detail_with_timeout(
+            &bucket_root,
+            None,
+            &bad_shard_manifest,
+            0,
+            0,
+            &mut cache,
+            Some(&host),
+            1_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid catalog v2 shard filename"), "{err}");
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+
+        // 2. Disallowed master_url inside a cached details entry is rejected by defense-in-depth check.
+        let shard_ref = ShardRef {
+            shard: 0,
+            file: "details-00.lz4".into(),
+            sha256: "b".repeat(64),
+            lz4_bytes: 32,
+            raw_bytes: 64,
+            entry_count: 1,
+        };
+        let mut poisoned_cache = HashMap::new();
+        poisoned_cache.insert(
+            shard_lru_key(&shard_ref),
+            Arc::new(V2Details {
+                shard_id: 0,
+                entries: vec![DetailsEntry {
+                    master_url: "https://evil.example/payload.jpg".into(),
+                    thumb_url: "https://images-assets.nasa.gov/image/test/thumb.jpg".into(),
+                    sha256: "a".repeat(64),
+                    dhash64: 1,
+                    attribution: "Test".into(),
+                    license_url: "https://www.nasa.gov/".into(),
+                    default_fx: "none".into(),
+                }],
+            }),
+        );
+        let valid_manifest = V2Manifest {
+            details_shards: vec![shard_ref],
+            ..bad_shard_manifest
+        };
+        let err2 = resolve_v2_detail_with_timeout(
+            &bucket_root,
+            None,
+            &valid_manifest,
+            0,
+            0,
+            &mut poisoned_cache,
+            Some(&host),
+            1_000,
+        )
+        .unwrap_err();
+        assert!(err2.contains("host rejected"), "{err2}");
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
         cleanup_temp_dir(&root);
     }
 }
