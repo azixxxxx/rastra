@@ -444,7 +444,7 @@ fn resolve_master_job(
     job: &MasterJob,
     gen_atom: &AtomicU64,
     host: &dyn WallpaperHost,
-    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
 ) -> Result<DecodedMaster, String> {
     let path_str = match &job.source {
         #[cfg(test)]
@@ -524,7 +524,7 @@ fn master_worker_loop(
     tx: Sender<MasterOutcome>,
 ) {
     let host = LiveHost;
-    let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
+    let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
     loop {
         let job = {
             let (lock, cv) = &*shared;

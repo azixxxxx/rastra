@@ -601,7 +601,7 @@ pub fn resolve_v2_detail(
     manifest: &V2Manifest,
     shard_id: u16,
     detail_index: u16,
-    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
     host: Option<&dyn WallpaperHost>,
 ) -> Result<DetailsEntry, String> {
     resolve_v2_detail_with_timeout(
@@ -624,7 +624,7 @@ pub fn resolve_v2_detail_with_timeout(
     manifest: &V2Manifest,
     shard_id: u16,
     detail_index: u16,
-    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
     host: Option<&dyn WallpaperHost>,
     timeout_ms: u32,
 ) -> Result<DetailsEntry, String> {
@@ -637,16 +637,16 @@ pub fn resolve_v2_detail_with_timeout(
                 format!("details index {detail_index} out of range for shard {shard_id}")
             })
     };
-    if let Some(details) = shard_cache.get(&shard_id) {
-        return pick(details);
-    }
 
     let shard = manifest
         .shard(shard_id)
         .ok_or_else(|| format!("unknown catalog v2 shard {shard_id}"))?;
     let lru_key = shard_lru_key(shard);
+    if let Some(details) = shard_cache.get(&lru_key) {
+        return pick(details);
+    }
     if let Some(details) = shard_lru_get(&lru_key) {
-        shard_cache.insert(shard_id, Arc::clone(&details));
+        shard_cache.insert(lru_key, Arc::clone(&details));
         return pick(&details);
     }
 
@@ -674,8 +674,8 @@ pub fn resolve_v2_detail_with_timeout(
                 Ok(decoded) => {
                     let arc = Arc::new(decoded);
                     let out = pick(&arc);
-                    shard_lru_insert(lru_key, Arc::clone(&arc));
-                    shard_cache.insert(shard_id, arc);
+                    shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
+                    shard_cache.insert(lru_key, arc);
                     return out;
                 }
                 Err(_) => {
@@ -711,8 +711,8 @@ pub fn resolve_v2_detail_with_timeout(
                         }
                         let arc = Arc::new(decoded);
                         let out = pick(&arc);
-                        shard_lru_insert(lru_key, Arc::clone(&arc));
-                        shard_cache.insert(shard_id, arc);
+                        shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
+                        shard_cache.insert(lru_key, arc);
                         return out;
                     }
                     Err(e) => {
@@ -749,8 +749,8 @@ pub fn resolve_v2_detail_with_timeout(
         }
         let arc = Arc::new(decoded);
         let out = pick(&arc);
-        shard_lru_insert(lru_key, Arc::clone(&arc));
-        shard_cache.insert(shard_id, arc);
+        shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
+        shard_cache.insert(lru_key, arc);
         return out;
     }
 
@@ -781,8 +781,8 @@ pub fn resolve_v2_detail_with_timeout(
     }
     let arc = Arc::new(decoded);
     let out = pick(&arc);
-    shard_lru_insert(lru_key, Arc::clone(&arc));
-    shard_cache.insert(shard_id, arc);
+    shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
+    shard_cache.insert(lru_key, arc);
     out
 }
 
@@ -1008,6 +1008,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn cleanup_temp_dir(path: &Path) {
+        if let Err(e) = fs::remove_dir_all(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("failed to remove temp test dir {}: {e}", path.display());
+        }
+    }
+
     #[test]
     fn load_catalog_auto_upgrades_stale_rev1_bucket_to_builtin_v2_rev2() {
         let root = std::env::temp_dir().join(format!(
@@ -1015,7 +1023,7 @@ mod tests {
             std::process::id(),
             unix_now()
         ));
-        let _ = fs::remove_dir_all(&root);
+        cleanup_temp_dir(&root);
         let env = AppEnv {
             os_tag: 1,
             home: root.to_string_lossy().into_owned(),
@@ -1067,6 +1075,87 @@ mod tests {
             }
             CatalogTier::V1(_) => panic!("expected upgraded V2 catalog"),
         }
-        let _ = fs::remove_dir_all(&root);
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn shard_cache_keyed_by_sha256_never_serves_stale_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_v2_shard_rev_isolation_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        let bucket_root = root.join("v2_meta");
+        let dir_r1 = root.join("r1");
+        let dir_r2 = root.join("r2");
+        fs::create_dir_all(&dir_r1).unwrap();
+        fs::create_dir_all(&dir_r2).unwrap();
+
+        let mk_rev = |rev: u64, url: &str, dir: &Path| -> V2Manifest {
+            let details = V2Details {
+                shard_id: 0,
+                entries: vec![DetailsEntry {
+                    master_url: url.into(),
+                    thumb_url: url.into(),
+                    sha256: format!("{rev:064x}"),
+                    dhash64: rev,
+                    attribution: "NASA".into(),
+                    license_url: "https://www.nasa.gov/".into(),
+                    default_fx: "none".into(),
+                }],
+            };
+            let raw = encode_details_raw(&details).unwrap();
+            let lz4 = compress_lz4(&raw);
+            fs::write(dir.join("details-00.lz4"), &lz4).unwrap();
+            V2Manifest {
+                schema: V2_SCHEMA.into(),
+                revision: rev,
+                generated_at: "2026-12-27T00:00:00Z".into(),
+                entry_count: 1,
+                index_lz4_sha256: "0".repeat(64),
+                index_lz4_bytes: 64,
+                index_raw_bytes: 128,
+                details_shards: vec![ShardRef {
+                    shard: 0,
+                    file: "details-00.lz4".into(),
+                    sha256: sha256_hex(&lz4),
+                    lz4_bytes: lz4.len() as u64,
+                    raw_bytes: raw.len() as u64,
+                    entry_count: 1,
+                }],
+                signature: None,
+            }
+        };
+
+        let m1 = mk_rev(1, "https://images-assets.nasa.gov/image/rev1/a.jpg", &dir_r1);
+        let m2 = mk_rev(2, "https://images-assets.nasa.gov/image/rev2/b.jpg", &dir_r2);
+        let mut shared_cache = HashMap::new();
+
+        let e1 = resolve_v2_detail_with_timeout(
+            &bucket_root,
+            Some(&dir_r1),
+            &m1,
+            0,
+            0,
+            &mut shared_cache,
+            None,
+            1_000,
+        )
+        .unwrap();
+        let e2 = resolve_v2_detail_with_timeout(
+            &bucket_root,
+            Some(&dir_r2),
+            &m2,
+            0,
+            0,
+            &mut shared_cache,
+            None,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(e1.master_url, "https://images-assets.nasa.gov/image/rev1/a.jpg");
+        assert_eq!(e2.master_url, "https://images-assets.nasa.gov/image/rev2/b.jpg");
+        cleanup_temp_dir(&root);
     }
 }

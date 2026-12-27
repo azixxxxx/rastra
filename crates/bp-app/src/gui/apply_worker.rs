@@ -233,7 +233,7 @@ fn worker_loop(
     tx: Sender<ApplyOutcome>,
 ) {
     let host = LiveHost;
-    let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
+    let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
 
     loop {
         let job = {
@@ -521,7 +521,7 @@ fn execute_apply_job(
     job: &ApplyJob,
     latest_gen: &AtomicU64,
     host: &dyn WallpaperHost,
-    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
 ) -> ApplyOutcome {
     let mut new_pinned_id: Option<String> = None;
 

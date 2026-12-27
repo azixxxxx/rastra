@@ -411,7 +411,7 @@ fn worker_loop(
     limiter: HostLimiter,
 ) {
     let host = LiveHost;
-    let mut shard_cache: HashMap<u16, Arc<V2Details>> = HashMap::new();
+    let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
     loop {
         let job = {
             let (lock, cv) = &*shared;
@@ -506,7 +506,7 @@ fn execute_job(
     job: &ThumbJob,
     host: &dyn WallpaperHost,
     cache_root: &Path,
-    shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
     limiter: &HostLimiter,
 ) -> JobOutcome {
     let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
@@ -869,7 +869,7 @@ mod tests {
         job: &ThumbJob,
         host: &dyn WallpaperHost,
         root: &Path,
-        shard_cache: &mut HashMap<u16, Arc<V2Details>>,
+        shard_cache: &mut HashMap<String, Arc<V2Details>>,
     ) -> Option<ReadyThumb> {
         match execute_job(job, host, root, shard_cache, &HostLimiter::default()) {
             JobOutcome::Ready(frame) => Some(frame),

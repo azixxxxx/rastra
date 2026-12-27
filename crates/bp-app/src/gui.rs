@@ -211,7 +211,7 @@ struct CatalogV2Context {
     manifest: Arc<V2Manifest>,
     local_v2_dir: Option<PathBuf>,
     bucket_root: PathBuf,
-    shard_cache: HashMap<u16, Arc<V2Details>>,
+    shard_cache: HashMap<String, Arc<V2Details>>,
 }
 
 pub(crate) struct LibrarySource {
