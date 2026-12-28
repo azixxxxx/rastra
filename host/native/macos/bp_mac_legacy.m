@@ -3,9 +3,14 @@
 
 @interface BpLegacyPolicyContext : NSObject
 @property (nonatomic, copy) void (^refresh)(BOOL sleeping);
+@property (nonatomic, copy) void (^onScreenChange)(void);
+@property (nonatomic, assign) BOOL sleeping;
+@property (nonatomic, assign) BOOL screenSleeping;
+@property (nonatomic, assign) BOOL screenLocked;
 @property (nonatomic, assign) CFRunLoopSourceRef powerSource;
 @end
 @implementation BpLegacyPolicyContext
+- (BOOL)isSuspended { return _sleeping || _screenSleeping || _screenLocked; }
 - (void)dealloc {
     if (_powerSource) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), _powerSource, kCFRunLoopDefaultMode);
@@ -16,7 +21,28 @@
 static void bp_mac_legacy_power_changed(void *context) {
     @autoreleasepool {
         BpLegacyPolicyContext *value = (__bridge BpLegacyPolicyContext *)context;
-        if (value.refresh) value.refresh(NO);
+        if (value.refresh) value.refresh([value isSuspended]);
+    }
+}
+
+static void bp_mac_close_legacy_windows(NSMutableArray<BpWallpaperWindow *> *windows) {
+    for (BpWallpaperWindow *w in windows) {
+        [w orderOut:nil];
+        [w close];
+    }
+    [windows removeAllObjects];
+}
+
+static void bp_mac_sync_legacy_window_frames(NSArray<BpWallpaperWindow *> *windows) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    for (BpWallpaperWindow *w in windows) {
+        for (NSScreen *scr in screens) {
+            if ([bp_mac_screen_display_id(scr) isEqualToString:w.bpDisplayId]) {
+                if (!NSEqualRects(w.frame, scr.frame)) [w setFrame:scr.frame display:YES];
+                w.contentView.layer.contentsScale = scr.backingScaleFactor;
+                break;
+            }
+        }
     }
 }
 
@@ -31,20 +57,45 @@ static NSMutableArray<BpWallpaperWindow *> *bp_mac_create_legacy_windows(int32_t
 }
 
 static void bp_mac_observe_policy(NSArray<BpWallpaperWindow *> *windows, bool pause_fs, bool pause_bat,
-    void (^refresh)(BOOL sleeping), NSMutableArray *observers) {
+    void (^refresh)(BOOL sleeping), void (^onScreenChange)(void), NSMutableArray *observers) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
+    NSDistributedNotificationCenter *dist = [NSDistributedNotificationCenter defaultCenter];
+    BpLegacyPolicyContext *context = [[BpLegacyPolicyContext alloc] init];
+    context.refresh = refresh;
+    context.onScreenChange = onScreenChange;
     NSArray *names = @[NSProcessInfoPowerStateDidChangeNotification, NSWindowDidChangeOcclusionStateNotification,
-        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSApplicationDidChangeScreenParametersNotification,
-        NSWorkspaceActiveSpaceDidChangeNotification];
+        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification,
+        NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+        NSApplicationDidChangeScreenParametersNotification, NSWorkspaceActiveSpaceDidChangeNotification];
     for (NSNotificationName name in names) {
         NSNotificationCenter *center = [name hasPrefix:@"NSWorkspace"] ? workspace : nc;
         [observers addObject:[center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-            if (refresh) refresh([note.name isEqualToString:NSWorkspaceWillSleepNotification]);
+            if ([note.name isEqualToString:NSWorkspaceWillSleepNotification]) context.sleeping = YES;
+            else if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
+                context.sleeping = NO; context.screenSleeping = NO;
+                for (BpWallpaperWindow *w in windows) w.bpEverVisible = NO;
+            } else if ([note.name isEqualToString:NSWorkspaceScreensDidSleepNotification]) context.screenSleeping = YES;
+            else if ([note.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
+                context.screenSleeping = NO;
+                for (BpWallpaperWindow *w in windows) w.bpEverVisible = NO;
+            } else if ([note.name isEqualToString:NSApplicationDidChangeScreenParametersNotification]) {
+                bp_mac_sync_legacy_window_frames(windows);
+                if (context.onScreenChange) context.onScreenChange();
+            }
+            if (context.refresh) context.refresh([context isSuspended]);
         }]];
     }
-    BpLegacyPolicyContext *context = [[BpLegacyPolicyContext alloc] init];
-    context.refresh = refresh;
+    [observers addObject:[dist addObserverForName:@"com.apple.screenIsLocked" object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            context.screenLocked = YES; if (context.refresh) context.refresh([context isSuspended]);
+        }]];
+    [observers addObject:[dist addObserverForName:@"com.apple.screenIsUnlocked" object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            context.screenLocked = NO;
+            for (BpWallpaperWindow *w in windows) w.bpEverVisible = NO;
+            if (context.refresh) context.refresh([context isSuspended]);
+        }]];
     CFRunLoopSourceRef power = IOPSNotificationCreateRunLoopSource(bp_mac_legacy_power_changed, (__bridge void *)context);
     if (power) { context.powerSource = power; CFRunLoopAddSource(CFRunLoopGetMain(), power, kCFRunLoopDefaultMode); }
     [observers addObject:context];
@@ -55,12 +106,17 @@ static void bp_mac_observe_policy(NSArray<BpWallpaperWindow *> *windows, bool pa
 static void bp_mac_remove_legacy_policy_observers(NSMutableArray *observers) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
-    for (id observer in observers) { [nc removeObserver:observer]; [workspace removeObserver:observer]; }
+    NSDistributedNotificationCenter *dist = [NSDistributedNotificationCenter defaultCenter];
+    for (id observer in observers) {
+        [nc removeObserver:observer];
+        [workspace removeObserver:observer];
+        [dist removeObserver:observer];
+    }
     [observers removeAllObjects];
 }
 
 static BpErr bp_mac_run_legacy_media_loop(
-    NSArray<BpWallpaperWindow *> *windows, BpMediaRenderer *renderer,
+    NSMutableArray<BpWallpaperWindow *> *windows, BpMediaRenderer *renderer,
     int32_t pause_fs, int32_t pause_bat, int32_t duration_sec
 ) {
     NSMutableArray *bag = [NSMutableArray array];
@@ -75,13 +131,13 @@ static BpErr bp_mac_run_legacy_media_loop(
                 bp_mac_media_set_display_paused(renderer, w.bpDisplayId, (w.bpEverVisible && !vis) || bp_mac_screen_has_fullscreen_window(w.screen));
             }
         }
-    }, observers);
+    }, ^{ bp_mac_media_set_render_scale(renderer, 1.0f); }, observers);
     bp_mac_install_exit_handlers(duration_sec, bag);
     [NSApp run];
     bp_mac_remove_legacy_policy_observers(observers);
     bp_mac_cleanup_exit_handlers(bag);
     bp_mac_media_teardown(renderer);
-    for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }
+    bp_mac_close_legacy_windows(windows);
     return BP_OK;
 }
 
@@ -99,7 +155,7 @@ BpErr bp_host_run_shader_msl(
         NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
         BpErr err = BP_OK;
         BpMetalRenderer *renderer = bp_mac_metal_attach(windows, source, paramData, fps_limit, 1.0f, &err);
-        if (!renderer) return err;
+        if (!renderer) { bp_mac_close_legacy_windows(windows); return err; }
 
         NSMutableArray *bag = [NSMutableArray array];
         NSMutableArray *observers = [NSMutableArray array];
@@ -113,13 +169,13 @@ BpErr bp_host_run_shader_msl(
                     bp_mac_metal_set_display_paused(renderer, w.bpDisplayId, (w.bpEverVisible && !vis) || bp_mac_screen_has_fullscreen_window(w.screen));
                 }
             }
-        }, observers);
+        }, ^{ bp_mac_metal_resize(renderer, 1.0f); }, observers);
         bp_mac_install_exit_handlers(duration_sec, bag);
         [NSApp run];
         bp_mac_remove_legacy_policy_observers(observers);
         bp_mac_cleanup_exit_handlers(bag);
         bp_mac_metal_teardown(renderer);
-        for (BpWallpaperWindow *w in windows) { [w orderOut:nil]; [w close]; }
+        bp_mac_close_legacy_windows(windows);
         return BP_OK;
     }
 }
@@ -134,7 +190,7 @@ BpErr bp_host_run_video(
         NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
         BpErr err = BP_OK;
         BpMediaRenderer *r = bp_mac_media_attach_video(windows, [NSString stringWithUTF8String:path], scale_mode, volume, muted != 0, &err);
-        if (!r) return err;
+        if (!r) { bp_mac_close_legacy_windows(windows); return err; }
         return bp_mac_run_legacy_media_loop(windows, r, pause_fs, pause_bat, duration_sec);
     }
 }
@@ -150,7 +206,7 @@ BpErr bp_host_run_web(
         NSString *props = (props_json && props_json[0] != '\0') ? [NSString stringWithUTF8String:props_json] : @"{}";
         BpErr err = BP_OK;
         BpMediaRenderer *r = bp_mac_media_attach_web(windows, [NSString stringWithUTF8String:url_or_path], props, &err);
-        if (!r) return err;
+        if (!r) { bp_mac_close_legacy_windows(windows); return err; }
         return bp_mac_run_legacy_media_loop(windows, r, pause_fs, pause_bat, duration_sec);
     }
 }
@@ -165,7 +221,7 @@ BpErr bp_host_run_rgba_image(
         NSMutableArray<BpWallpaperWindow *> *windows = bp_mac_create_legacy_windows(monitor_idx);
         BpErr err = BP_OK;
         BpMediaRenderer *r = bp_mac_media_attach_rgba(windows, rgba, rgba_len, width, height, scale_mode, &err);
-        if (!r) return err;
+        if (!r) { bp_mac_close_legacy_windows(windows); return err; }
         return bp_mac_run_legacy_media_loop(windows, r, 0, 0, duration_sec);
     }
 }

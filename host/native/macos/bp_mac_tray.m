@@ -9,13 +9,14 @@ static BpTrayTarget *g_bp_tray_target;
 static NSMutableDictionary<NSString *, UTType *> *g_bp_file_types;
 static BOOL g_bp_app_ready;
 static int32_t g_bp_staged_tray = -1;
-@class BpTrayTarget;
 static NSArray<UTType *> *bp_tray_types(NSString *extensions);
 
-@interface BpTrayTarget : NSObject
+@interface BpTrayTarget : NSObject <NSMenuDelegate>
 @property (nonatomic, weak) BpDaemonState *state;
 @property (nonatomic, copy) NSString *socketPath;
 @property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, weak) NSMenuItem *pauseItem;
+@property (nonatomic, weak) NSMenuItem *resumeItem;
 - (void)openStudio:(id)sender;
 - (void)openWallpaper:(id)sender;
 - (void)pause:(id)sender;
@@ -79,8 +80,16 @@ static NSArray<UTType *> *bp_tray_types(NSString *extensions);
         [strongSelf request:@{ @"cmd": @"apply", @"target": picked }];
     }];
 }
-- (void)pause:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @YES }]; }
-- (void)resume:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @NO }]; }
+- (void)syncMenuState {
+    BOOL paused = self.state ? self.state.manualPaused : NO;
+    self.pauseItem.state = paused ? NSControlStateValueOn : NSControlStateValueOff;
+    self.pauseItem.enabled = !paused;
+    self.resumeItem.state = paused ? NSControlStateValueOff : NSControlStateValueOn;
+    self.resumeItem.enabled = paused;
+}
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; [self syncMenuState]; }
+- (void)pause:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @YES }]; [self syncMenuState]; }
+- (void)resume:(id)sender { (void)sender; [self request:@{ @"cmd": @"pause", @"paused": @NO }]; [self syncMenuState]; }
 - (void)quit:(id)sender { (void)sender; if (![self request:@{ @"cmd": @"stop" }]) bp_mac_post_stop_event(); }
 @end
 
@@ -118,15 +127,18 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
         g_bp_status_item.button.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:@"Rastra"];
         if (g_bp_status_item.button.image) g_bp_status_item.button.image.template = YES;
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Rastra"];
+        menu.autoenablesItems = NO;
+        menu.delegate = g_bp_tray_target;
         [menu addItemWithTitle:@"Open Studio" action:@selector(openStudio:) keyEquivalent:@"s"];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItemWithTitle:@"Open Wallpaper..." action:@selector(openWallpaper:) keyEquivalent:@"o"];
         [menu addItem:[NSMenuItem separatorItem]];
-        [menu addItemWithTitle:@"Pause" action:@selector(pause:) keyEquivalent:@"p"];
-        [menu addItemWithTitle:@"Resume" action:@selector(resume:) keyEquivalent:@"r"];
+        g_bp_tray_target.pauseItem = [menu addItemWithTitle:@"Pause" action:@selector(pause:) keyEquivalent:@"p"];
+        g_bp_tray_target.resumeItem = [menu addItemWithTitle:@"Resume" action:@selector(resume:) keyEquivalent:@"r"];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItemWithTitle:@"Quit Rastra" action:@selector(quit:) keyEquivalent:@"q"];
         for (NSMenuItem *item in menu.itemArray) item.target = g_bp_tray_target;
+        [g_bp_tray_target syncMenuState];
         g_bp_status_item.menu = menu;
     } else if (!enabled && g_bp_status_item) {
         [[NSStatusBar systemStatusBar] removeStatusItem:g_bp_status_item];

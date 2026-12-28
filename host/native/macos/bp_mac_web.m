@@ -2,9 +2,12 @@
 #import "bp_mac_webkit_private.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Atomic uint32_t g_bp_web_active = 0;
 
 
 static NSString *bp_web_escape(NSString *s) {
@@ -125,7 +128,8 @@ static bool bp_web_local(NSString *target, NSString **outPath, NSString **outRoo
     if (!realpath(absolute.fileSystemRepresentation, resolved)) return false;
     NSString *rootStr = [NSString stringWithUTF8String:root];
     NSString *pathStr = [NSString stringWithUTF8String:resolved];
-    if (![pathStr hasPrefix:[rootStr stringByAppendingString:@"/"]]) return false;
+    if (!rootStr.length || [rootStr isEqualToString:@"/"] ||
+        ![pathStr hasPrefix:[rootStr stringByAppendingString:@"/"]]) return false;
     *outPath = pathStr; *outRoot = rootStr; return true;
 }
 
@@ -169,6 +173,7 @@ BpMediaRenderer *bp_mac_web_attach(NSArray<BpWallpaperWindow *> *windows, NSStri
         if (local) [web loadFileURL:url allowingReadAccessToURL:[NSURL fileURLWithPath:root isDirectory:YES]];
         else [web loadRequest:[NSURLRequest requestWithURL:url]];
         [win.contentView addSubview:web];
+        atomic_fetch_add_explicit(&g_bp_web_active, 1u, memory_order_acq_rel);
         BpMediaTarget *t = [[BpMediaTarget alloc] init];
         t.displayId = win.bpDisplayId ?: @"cg-0"; t.window = win; t.webView = web; t.webDelegate = delegate;
         [renderer.targets addObject:t];
@@ -198,11 +203,20 @@ void bp_mac_web_set_props(BpMediaRenderer *renderer, NSString *props) {
 
 void bp_mac_web_teardown_target(BpMediaTarget *target) {
     if (!target || !target.webView) return;
+    [target.webView.configuration.userContentController removeAllUserScripts];
     [target.webView setNavigationDelegate:nil];
     [target.webView setUIDelegate:nil];
     [target.webView stopLoading];
     [target.webView removeFromSuperview];
     target.webView = nil;
+    target.webDelegate = nil;
+    uint32_t prev = atomic_fetch_sub_explicit(&g_bp_web_active, 1u, memory_order_acq_rel);
+    if (prev == 1u && [NSThread isMainThread]) {
+        uint64_t deadline = bp_mac_monotonic_ns() + 150ULL * 1000000ULL;
+        while (bp_mac_monotonic_ns() < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+        }
+    }
 }
 
 void bp_mac_web_set_paused(WKWebView *web, bool paused) {

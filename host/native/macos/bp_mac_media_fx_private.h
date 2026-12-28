@@ -19,6 +19,7 @@
 @property (nonatomic, assign) CFTimeInterval startTime;
 @property (nonatomic, assign) int32_t scaleMode;
 @property (nonatomic, assign) BOOL videoMode;
+@property (nonatomic, assign) BOOL scaleFailed;
 @end
 
 id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> cmd,

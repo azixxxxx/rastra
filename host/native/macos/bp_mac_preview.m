@@ -130,11 +130,18 @@ static BpErr bp_preview_render_locked(
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+            id<MTLRenderCommandEncoder> enc = cmd ? [cmd renderCommandEncoderWithDescriptor:rpd] : nil;
+            if (!cmd || !enc) return BP_ERR_DEVICE_LOST;
             BpShaderFrame frame = { (float)width, (float)height, time_sec, 1.0f, 0.5f, 0.5f, 0.0f, 0.0f };
             uint8_t defaults[16] = {0};
-            const void *paramBytes = params && params_len ? params : defaults;
-            size_t paramLength = params && params_len ? params_len : sizeof(defaults);
+            const void *paramBytes = defaults;
+            size_t paramLength = sizeof(defaults);
+            if (params && params_len >= 16u) {
+                paramBytes = params;
+                paramLength = params_len;
+            } else if (params && params_len > 0) {
+                memcpy(defaults, params, params_len);
+            }
             [enc setRenderPipelineState:pso];
             [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
             [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0];

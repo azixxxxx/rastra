@@ -11,14 +11,9 @@
 @implementation BpMetalTarget
 - (instancetype)init {
     if ((self = [super init])) {
-        _lock = OS_UNFAIR_LOCK_INIT;
-        _paramsLen = 16;
-        memset(_params, 0, sizeof(_params));
-        _dpr = 1.0f;
-        _startTimeNs = bp_mac_monotonic_ns();
-        atomic_init(&_frameCount, 0);
-        atomic_init(&_lastGpuUs, 0);
-        _sourceUsers = 0;
+        _lock = OS_UNFAIR_LOCK_INIT; _paramsLen = 16; memset(_params, 0, sizeof(_params));
+        _dpr = 1.0f; _startTimeNs = bp_mac_monotonic_ns();
+        atomic_init(&_frameCount, 0); atomic_init(&_lastGpuUs, 0); _sourceUsers = 0;
     }
     return self;
 }
@@ -61,7 +56,7 @@
             sourceTexture = [self acquireSourceForDestination:drawable.texture];
             if (sourceTexture) destination = sourceTexture;
             else fxActive = NO;
-        } else if (self.sourceTexture) {
+        } else {
             [self trimSourceTextureIfIdle];
         }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -210,10 +205,17 @@ BpMetalRenderer *bp_mac_metal_attach(
         t.layer = ml;
         t.pipeline = pso;
         t.queue = [device newCommandQueue];
+        if (!t.queue) {
+            for (BpMetalTarget *prev in renderer.targets) [prev.layer removeFromSuperlayer];
+            [CATransaction commit]; [CATransaction flush];
+            if (out_err) *out_err = BP_ERR_DEVICE_LOST;
+            return nil;
+        }
         if (params && params.length > 0) {
             size_t n = params.length > BP_MAX_SHADER_PARAMS ? BP_MAX_SHADER_PARAMS : params.length;
             memcpy(t->_params, params.bytes, n);
-            t->_paramsLen = n;
+            if (n < 16u) memset(t->_params + n, 0, 16u - n);
+            t->_paramsLen = n < 16u ? 16u : n;
         }
         bp_configure_metal_layer_size(t, rscale);
         [win.contentView.layer addSublayer:ml];
@@ -239,7 +241,8 @@ void bp_mac_metal_update_params(BpMetalRenderer *renderer, NSData *params) {
     for (BpMetalTarget *t in renderer.targets) {
         os_unfair_lock_lock(&t->_lock);
         memcpy(t->_params, params.bytes, n);
-        t->_paramsLen = n;
+        if (n < 16u) memset(t->_params + n, 0, 16u - n);
+        t->_paramsLen = n < 16u ? 16u : n;
         os_unfair_lock_unlock(&t->_lock);
     }
 }

@@ -19,13 +19,14 @@
     NSUInteger m = e.modifierFlags;
     if ((m & NSEventModifierFlagCommand) != 0) {
         NSString *ch = e.charactersIgnoringModifiers.lowercaseString;
-        if ([ch isEqualToString:@"q"] || [ch isEqualToString:@"w"]) {
+        unsigned short kc = e.keyCode;
+        if ([ch isEqualToString:@"q"] || [ch isEqualToString:@"w"] || kc == 12 || kc == 13) {
             [self.presenter push:BP_EV_CLOSE key:0 x:0 y:0 dx:0 dy:0]; return YES;
         }
-        if ([ch isEqualToString:@"f"] && (m & NSEventModifierFlagControl) != 0) {
+        if (([ch isEqualToString:@"f"] || kc == 3) && (m & NSEventModifierFlagControl) != 0) {
             [self toggleFullScreen:nil]; return YES;
         }
-        if ([ch isEqualToString:@"v"] && (m & (NSEventModifierFlagControl | NSEventModifierFlagOption)) == 0) {
+        if (([ch isEqualToString:@"v"] || kc == 9) && (m & (NSEventModifierFlagControl | NSEventModifierFlagOption)) == 0) {
             NSString *clip = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
             BpUiMetalPresenter *p = self.presenter;
             if (p && clip.length) {
@@ -66,6 +67,11 @@
     [self push:BP_EV_RESIZE key:0 x:0 y:0 dx:0 dy:0];
 }
 - (void)windowDidChangeBackingProperties:(NSNotification *)n {
+    (void)n; self->scale = self->window.backingScaleFactor; self->layer.contentsScale = self->scale;
+    [self push:BP_EV_RESIZE key:0 x:0 y:0 dx:0 dy:0];
+}
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; [self push:BP_EV_RESIZE key:0 x:0 y:0 dx:0 dy:0]; }
+- (void)windowDidDeminiaturize:(NSNotification *)n {
     (void)n; self->scale = self->window.backingScaleFactor; self->layer.contentsScale = self->scale;
     [self push:BP_EV_RESIZE key:0 x:0 y:0 dx:0 dy:0];
 }
@@ -230,7 +236,9 @@ uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *opaque, char *out, uin
 void bp_ui_presenter_window_size(BpUiPresenter *opaque, uint32_t *w, uint32_t *h, float *s) {
     @autoreleasepool {
         BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; if (!p) return;
-        if (p->window) { NSSize z = p->window.contentView.bounds.size;
+        if (p->window) {
+            if (p->window.isMiniaturized) { if (w) *w = 0; if (h) *h = 0; if (s) *s = p->window.backingScaleFactor; return; }
+            NSSize z = p->window.contentView.bounds.size;
             if (w) *w = (uint32_t)z.width; if (h) *h = (uint32_t)z.height; if (s) *s = p->window.backingScaleFactor;
         } else { if (w) *w = p->width; if (h) *h = p->height; if (s) *s = p->scale; }
     }
@@ -305,8 +313,9 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *sha
         if (source_image_id > BP_UI_MAX_IMAGES) return BP_UI_ERR_INVALID_ARG;
         id<MTLTexture> srcTex = source_image_id ? p->images[@(source_image_id)] : nil;
         if (source_image_id && !srcTex) return BP_UI_ERR_INVALID_ARG;
+        float dpr = p->scale > 0.0f ? p->scale : 1.0f;
         BpUiErr err = bp_ui_metal_preview_render_ex(p->preview, p->device, p->queue, shader_src, shader_len,
-            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, p->headless != NO, luma);
+            params, params_len, srcTex, fx_src, fx_len, fx_params, fx_params_len, w, h, time, dpr, p->headless != NO, luma);
         if (err == BP_UI_OK) { if (source_image_id != 1u && bp_ui_metal_preview_texture(p->preview)) [p->images removeObjectForKey:@(1)]; }
         else bp_ui_metal_preview_clear(p->preview);
         [p recalcBytes]; return err;

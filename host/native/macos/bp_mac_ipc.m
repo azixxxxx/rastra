@@ -20,12 +20,7 @@
 @end
 
 @implementation BpIpcClient
-- (void)closeFD {
-    @synchronized (self) {
-        if (_fd >= 0) close(_fd);
-        _fd = -1;
-    }
-}
+- (void)closeFD { @synchronized (self) { if (_fd >= 0) close(_fd); _fd = -1; } }
 @end
 
 @interface BpIpcServer : NSObject
@@ -37,12 +32,7 @@
 @end
 
 @implementation BpIpcServer
-- (void)closeListenFD {
-    @synchronized (self) {
-        if (_listenFd >= 0) close(_listenFd);
-        _listenFd = -1;
-    }
-}
+- (void)closeListenFD { @synchronized (self) { if (_listenFd >= 0) close(_listenFd); _listenFd = -1; } }
 @end
 
 static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
@@ -50,9 +40,10 @@ static BpErr bp_mac_ensure_private_dir(const char *dir_path) {
     NSString *nsDir = [NSString stringWithUTF8String:dir_path];
     if (!nsDir) return BP_ERR_INVALID_ARG;
 
-    struct stat st;
-    // Allow shared root-owned sticky temp directories. Peers still require LOCAL_PEERCRED.
-    if (stat(dir_path, &st) == 0 && S_ISDIR(st.st_mode) &&
+    struct stat st, lst;
+    // Allow shared root-owned sticky temp dirs (and root-owned system symlinks like /tmp -> private/tmp).
+    if (lstat(dir_path, &lst) == 0 && (!S_ISLNK(lst.st_mode) || lst.st_uid == 0) &&
+        stat(dir_path, &st) == 0 && S_ISDIR(st.st_mode) &&
         st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0) return BP_OK;
 
     NSError *err = nil;
@@ -177,8 +168,13 @@ static void bp_mac_attach_client_source(BpIpcServer *server, int cfd, BpDaemonSt
                                   DISPATCH_TIME_FOREVER, 0);
     };
     dispatch_source_set_event_handler(timer, ^{
-        dispatch_source_t source = weakClient.source;
-        if (source) dispatch_source_cancel(source);
+        BpIpcClient *c = weakClient;
+        dispatch_source_t source = c ? c.source : nil;
+        if (source) {
+            const char *err = "{\"v\":1,\"id\":0,\"ok\":false,\"error\":{\"code\":\"BP_ERR_IPC_BUSY\",\"msg\":\"request timeout\"}}\n";
+            (void)bp_mac_write_all_bounded(c.fd, (const uint8_t *)err, strlen(err), bp_mac_monotonic_ns() + 500ULL * 1000000ULL);
+            dispatch_source_cancel(source);
+        }
     });
     armDeadline();
     dispatch_resume(timer);

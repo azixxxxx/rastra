@@ -103,6 +103,28 @@ BpErr bp_host_spawn_detached(const char *exe_path, const char *args_nul_sep, siz
     return BP_OK;
 }
 
+static int64_t bp_mac_lock_start_time_for_pid(pid_t pid) {
+    @autoreleasepool {
+        NSString *lockPath = bp_mac_default_lock_path();
+        NSData *data = lockPath.length ? [NSData dataWithContentsOfFile:lockPath] : nil;
+        if (!data.length) return 0;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![obj isKindOfClass:[NSDictionary class]]) return 0;
+        NSDictionary *dict = (NSDictionary *)obj;
+        if (![dict[@"pid"] isKindOfClass:[NSNumber class]] || [dict[@"pid"] intValue] != (int)pid) return 0;
+        if (![dict[@"start_us"] isKindOfClass:[NSNumber class]]) return 0;
+        int64_t startUs = [dict[@"start_us"] longLongValue];
+        return startUs > 0 ? startUs : 0;
+    }
+}
+
+static void bp_mac_wait_pid_exit(pid_t pid, int max_polls) {
+    for (int i = 0; i < max_polls; i++) {
+        usleep(25000);
+        if (kill(pid, 0) != 0 && errno == ESRCH) return;
+    }
+}
+
 BpErr bp_host_terminate_pid(int64_t pid) {
     if (pid <= 1 || pid > INT32_MAX || (pid_t)pid == getpid()) return BP_ERR_INVALID_ARG;
     char current_path[PATH_MAX];
@@ -125,8 +147,21 @@ BpErr bp_host_terminate_pid(int64_t pid) {
     }
     if (strcmp(current_path, target_path) != 0) return BP_ERR_PERMISSION;
 
-    if (kill((pid_t)pid, SIGTERM) == 0 || errno == ESRCH) return BP_OK;
-    return bp_mac_errno_to_err(errno);
+    int64_t lock_start = bp_mac_lock_start_time_for_pid((pid_t)pid);
+    if (lock_start > 0) {
+        int64_t actual = bp_mac_proc_start_time_us((pid_t)pid);
+        if (actual <= 0) {
+            if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return BP_OK;
+            return BP_ERR_PERMISSION;
+        }
+        if (actual != lock_start) return BP_ERR_PERMISSION;
+    }
+
+    if (kill((pid_t)pid, SIGTERM) != 0) {
+        return (errno == ESRCH) ? BP_OK : bp_mac_errno_to_err(errno);
+    }
+    bp_mac_wait_pid_exit((pid_t)pid, 12);
+    return BP_OK;
 }
 
 BpErr bp_host_force_stop(int64_t pid, const char *expected_exe, int64_t expected_start_us) {
@@ -170,5 +205,6 @@ BpErr bp_host_force_stop(int64_t pid, const char *expected_exe, int64_t expected
     // Re-verify kernel start time before escalating to SIGKILL (prevents PID-reuse races).
     if (bp_mac_proc_start_time_us((pid_t)pid) != expected_start_us) return BP_OK;
     if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH) return bp_mac_errno_to_err(errno);
+    bp_mac_wait_pid_exit((pid_t)pid, 12);
     return BP_OK;
 }

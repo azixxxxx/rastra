@@ -2,16 +2,21 @@
 #define RASTRA_MAC_UTIL_H
 
 #include "bp_mac_fx_private.h"
+#include <errno.h>
 #include <mach/mach.h>
 #include <mach/vm_purgable.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
 static inline void bp_mac_purge_volatile_memory(void) {
     int pstate = 0;
-    (void)vm_purgable_control(mach_task_self(), 0, VM_PURGABLE_PURGE_ALL, &pstate);
+    kern_return_t kr = vm_purgable_control(mach_task_self(), 0, VM_PURGABLE_PURGE_ALL, &pstate);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "rastra: vm_purgable_control(PURGE_ALL) failed: %d\n", (int)kr);
+    }
 }
 
 static inline uint8_t *bp_mac_vm_alloc(size_t bytes) {
@@ -21,7 +26,9 @@ static inline uint8_t *bp_mac_vm_alloc(size_t bytes) {
 }
 
 static inline void bp_mac_vm_free(void *ptr, size_t bytes) {
-    if (ptr && bytes > 0) (void)munmap(ptr, bytes);
+    if (ptr && bytes > 0 && munmap(ptr, bytes) != 0) {
+        fprintf(stderr, "rastra: munmap(%zu bytes) failed: %s\n", bytes, strerror(errno));
+    }
 }
 
 static inline bool bp_mac_fx_is_spatial_animated(BpMacFxState *fx) {
@@ -55,7 +62,8 @@ static inline bool bp_mac_fx_is_spatial_animated(BpMacFxState *fx) {
         for (int i = 0; i < 6; i++) if (isfinite(living[i]) && living[i] > 0.0001f) return true;
     }
     if (src.length > 0 && [src rangeOfString:@"fx_fs_main"].location == NSNotFound &&
-        [src rangeOfString:@"time"].location != NSNotFound) {
+        ([src rangeOfString:@"frame.time"].location != NSNotFound
+            || [src rangeOfString:@"f.time"].location != NSNotFound)) {
         return true;
     }
     return false;

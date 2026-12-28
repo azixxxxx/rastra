@@ -40,18 +40,27 @@ static BpFxParams bp_fx_defaults(void) {
     return out;
 }
 
+static void bp_fx_sanitize(BpFxParams *p) {
+    BpFxParams def = bp_fx_defaults();
+    for (int i = 0; i < 64; i++) { if (!isfinite(p->v[i])) p->v[i] = def.v[i]; }
+}
+
+static BOOL bp_fx_gt(float x, float t) { return isfinite(x) && x > t; }
+static BOOL bp_fx_neq1(float x) { return isfinite(x) && fabsf(x - 1.0f) > 0.0001f; }
+
 static BOOL bp_fx_params_effect(const BpFxParams *p) {
     const float *v = p->v;
-    if (v[0] > 0.5f || v[4] > 0.5f || v[5] > 0.0001f || v[6] > 0.0001f || v[7] > 0.0001f || v[8] >= 0.5f
-        || v[15] > 0.5f || fabsf(v[11] - 1.0f) > 0.0001f || fabsf(v[12] - 1.0f) > 0.0001f
-        || fabsf(v[13] - 1.0f) > 0.0001f || fabsf(v[14] - 1.0f) > 0.0001f) {
+    if (bp_fx_gt(v[0], 0.5f) || bp_fx_gt(v[4], 0.5f) || bp_fx_gt(v[5], 0.0001f) || bp_fx_gt(v[6], 0.0001f)
+        || bp_fx_gt(v[7], 0.0001f) || (isfinite(v[8]) && v[8] >= 0.5f) || bp_fx_gt(v[15], 0.5f)
+        || bp_fx_neq1(v[11]) || bp_fx_neq1(v[12]) || bp_fx_neq1(v[13]) || bp_fx_neq1(v[14])) {
         return YES;
     }
     if (isfinite(v[35]) && v[35] >= 0.5f) {
-        if (v[16] > 0.0001f || v[17] > 0.0001f || v[18] > 0.0001f || v[19] > 0.5f || v[20] > 0.0001f
-            || v[21] > 0.0001f || v[23] > 0.0001f || v[24] > 0.0001f || v[25] > 0.0001f || v[26] > 0.0001f
-            || v[28] > 0.0001f || v[29] > 0.0001f || v[31] > 0.0001f || v[32] > 0.0001f) return YES;
-        for (int i = 52; i <= 57; i++) if (isfinite(v[i]) && v[i] > 0.0001f) return YES;
+        if (bp_fx_gt(v[16], 0.0001f) || bp_fx_gt(v[17], 0.0001f) || bp_fx_gt(v[18], 0.0001f) || bp_fx_gt(v[19], 0.5f)
+            || bp_fx_gt(v[20], 0.0001f) || bp_fx_gt(v[21], 0.0001f) || bp_fx_gt(v[23], 0.0001f) || bp_fx_gt(v[24], 0.0001f)
+            || bp_fx_gt(v[25], 0.0001f) || bp_fx_gt(v[26], 0.0001f) || bp_fx_gt(v[28], 0.0001f) || bp_fx_gt(v[29], 0.0001f)
+            || bp_fx_gt(v[31], 0.0001f) || bp_fx_gt(v[32], 0.0001f)) return YES;
+        for (int i = 52; i <= 57; i++) if (bp_fx_gt(v[i], 0.0001f)) return YES;
     }
     return NO;
 }
@@ -134,6 +143,7 @@ BpErr bp_mac_fx_set_params(BpMacFxState *fx, NSData *params) {
     BpFxParams v2;
     memset(&v2, 0, sizeof(v2));
     memcpy(&v2, params.bytes, params.length);
+    bp_fx_sanitize(&v2);
     os_unfair_lock_lock(&fx->_lock);
     fx->_params = v2;
     fx->_hasParams = YES;
@@ -243,7 +253,9 @@ static bool bp_mac_write_png_atomic_fd(const uint8_t *rgba, int32_t width, int32
 BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t width, int32_t height,
     const char *fx_src, size_t fx_len, const uint8_t *fx_params, size_t fx_params_len,
     float time_sec, const char *out_png_path) {
-    if (!rgba || width <= 0 || height <= 0 || !out_png_path || out_png_path[0] == '\0') return BP_ERR_INVALID_ARG;
+    if (!rgba || width <= 0 || height <= 0 || !isfinite(time_sec) || !out_png_path || out_png_path[0] == '\0') {
+        return BP_ERR_INVALID_ARG;
+    }
     bool valid_p = fx_params
         ? (fx_params_len == BP_FX_PARAMS_V1_BYTES || fx_params_len == BP_FX_PARAMS_V2_BYTES) : (fx_params_len == 0u);
     if ((!fx_src && fx_len > 0) || !valid_p) return BP_ERR_INVALID_ARG;
@@ -302,7 +314,7 @@ BpErr bp_host_render_image_fx_png(const uint8_t *rgba, size_t rgba_len, int32_t 
         }
 
         BpFxParams v2 = bp_fx_defaults();
-        if (fx_params) { memset(&v2, 0, sizeof(v2)); memcpy(&v2, fx_params, fx_params_len); }
+        if (fx_params) { memset(&v2, 0, sizeof(v2)); memcpy(&v2, fx_params, fx_params_len); bp_fx_sanitize(&v2); }
         BOOL active = fx_params != NULL && bp_fx_params_effect(&v2);
         id<MTLCommandQueue> queue = bp_mac_offscreen_queue(dev);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm

@@ -35,13 +35,14 @@ bool bp_mac_write_all_bounded(int fd, const uint8_t *buf, size_t len, uint64_t d
     return true;
 }
 
-BpErr bp_host_ipc_request(
+static BpErr bp_mac_ipc_request_ms(
     const char    *socket_path,
     const uint8_t *req_bytes,
     size_t         req_len,
     uint8_t       *resp_buf,
     size_t         resp_cap,
-    size_t        *out_resp_len
+    size_t        *out_resp_len,
+    uint32_t       timeout_ms
 ) {
     if (out_resp_len) *out_resp_len = 0;
     if (!req_bytes || req_len == 0 || req_len > BP_IPC_MAX_FRAME_BYTES || !resp_buf || resp_cap == 0 || !out_resp_len) {
@@ -62,7 +63,8 @@ BpErr bp_host_ipc_request(
         (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         (void)fcntl(fd, F_SETFL, O_NONBLOCK);
 
-        uint64_t deadline = bp_mac_monotonic_ns() + (uint64_t)BP_IPC_TIMEOUT_MS * 1000000ULL;
+        uint64_t tmo = timeout_ms > 0 ? (uint64_t)timeout_ms : (uint64_t)BP_IPC_TIMEOUT_MS;
+        uint64_t deadline = bp_mac_monotonic_ns() + tmo * 1000000ULL;
         int crc = connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
         if (crc != 0) {
             if (errno != EINPROGRESS && errno != EAGAIN) {
@@ -158,13 +160,24 @@ BpErr bp_host_ipc_request(
     }
 }
 
-static bool bp_mac_probe_ok(const char *sockC) {
+BpErr bp_host_ipc_request(
+    const char    *socket_path,
+    const uint8_t *req_bytes,
+    size_t         req_len,
+    uint8_t       *resp_buf,
+    size_t         resp_cap,
+    size_t        *out_resp_len
+) {
+    return bp_mac_ipc_request_ms(socket_path, req_bytes, req_len, resp_buf, resp_cap, out_resp_len, BP_IPC_TIMEOUT_MS);
+}
+
+static bool bp_mac_probe_ok(const char *sockC, uint32_t timeout_ms) {
     const char *probe = "{\"v\":1,\"id\":0,\"cmd\":\"status\"}\n";
     const size_t cap = 65536u;
     uint8_t *reply = (uint8_t *)malloc(cap);
     if (!reply) return false;
     size_t replyLen = 0;
-    BpErr rc = bp_host_ipc_request(sockC, (const uint8_t *)probe, strlen(probe), reply, cap, &replyLen);
+    BpErr rc = bp_mac_ipc_request_ms(sockC, (const uint8_t *)probe, strlen(probe), reply, cap, &replyLen, timeout_ms);
     bool ok = false;
     if (rc == BP_OK && replyLen > 0) {
         NSData *data = [NSData dataWithBytesNoCopy:reply length:replyLen freeWhenDone:NO];
@@ -190,7 +203,7 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
         if (!sockStr || sockStr.length == 0) return BP_ERR_INVALID_ARG;
 
         const char *sockC = sockStr.UTF8String;
-        if (bp_mac_probe_ok(sockC)) return BP_OK;
+        if (bp_mac_probe_ok(sockC, 500u)) return BP_OK;
 
         const char *a0 = "daemon";
         const char *a1 = "--foreground";
@@ -210,9 +223,19 @@ BpErr bp_host_ipc_spawn_daemon(const char *exe_path, const char *socket_path) {
         if (spawnErr != BP_OK) return spawnErr;
 
         uint64_t deadline = bp_mac_monotonic_ns() + (uint64_t)BP_IPC_TIMEOUT_MS * 1000000ULL;
-        while (bp_mac_monotonic_ns() < deadline) {
-            if (bp_mac_probe_ok(sockC)) return BP_OK;
+        for (;;) {
+            uint64_t now = bp_mac_monotonic_ns();
+            if (now >= deadline) break;
+            uint32_t rem_ms = (uint32_t)((deadline - now) / 1000000ULL);
+            if (rem_ms < 50u) rem_ms = 50u;
+            if (rem_ms > 500u) rem_ms = 500u;
+            if (bp_mac_probe_ok(sockC, rem_ms)) return BP_OK;
+            if (bp_mac_monotonic_ns() >= deadline) break;
             usleep(25000);
+        }
+        if (pid > 1) {
+            BpErr termErr = bp_host_terminate_pid(pid);
+            if (termErr != BP_OK) fprintf(stderr, "rastra: failed to reap unready daemon pid %lld: %d\n", (long long)pid, termErr);
         }
         return BP_ERR_IPC_DISCONNECT;
     }

@@ -12,7 +12,8 @@ static void bp_mac_power_changed(void *context) {
 NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSNotificationCenter *workspace = [[NSWorkspace sharedWorkspace] notificationCenter];
-    NSMutableArray *observers = [NSMutableArray arrayWithCapacity:7];
+    NSDistributedNotificationCenter *dist = [NSDistributedNotificationCenter defaultCenter];
+    NSMutableArray *observers = [NSMutableArray arrayWithCapacity:11];
     if (!g_power_source) {
         g_power_source = IOPSNotificationCreateRunLoopSource(bp_mac_power_changed, (__bridge void *)state);
         if (g_power_source) CFRunLoopAddSource(CFRunLoopGetMain(), g_power_source, kCFRunLoopDefaultMode);
@@ -66,6 +67,27 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
     [observers addObject:[workspace addObserverForName:NSWorkspaceDidWakeNotification object:nil
         queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
             state.systemSleeping = NO;
+            state.screenSleeping = NO;
+            for (BpWallpaperWindow *win in state.windowsByDisplay.allValues) win.bpEverVisible = NO;
+            bp_mac_daemon_refresh_pause(state);
+        }]];
+    [observers addObject:[workspace addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            state.screenSleeping = YES; bp_mac_daemon_refresh_pause(state);
+        }]];
+    [observers addObject:[workspace addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            state.screenSleeping = NO;
+            for (BpWallpaperWindow *win in state.windowsByDisplay.allValues) win.bpEverVisible = NO;
+            bp_mac_daemon_refresh_pause(state);
+        }]];
+    [observers addObject:[dist addObserverForName:@"com.apple.screenIsLocked" object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            state.screenLocked = YES; bp_mac_daemon_refresh_pause(state);
+        }]];
+    [observers addObject:[dist addObserverForName:@"com.apple.screenIsUnlocked" object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
+            state.screenLocked = NO;
             for (BpWallpaperWindow *win in state.windowsByDisplay.allValues) win.bpEverVisible = NO;
             bp_mac_daemon_refresh_pause(state);
         }]];
@@ -77,7 +99,12 @@ NSMutableArray *bp_mac_install_policy_observers(BpDaemonState *state) {
 void bp_mac_remove_policy_observers(NSMutableArray *observers) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSNotificationCenter *workspace = [[NSWorkspace sharedWorkspace] notificationCenter];
-    for (id observer in observers) { [nc removeObserver:observer]; [workspace removeObserver:observer]; }
+    NSDistributedNotificationCenter *dist = [NSDistributedNotificationCenter defaultCenter];
+    for (id observer in observers) {
+        [nc removeObserver:observer];
+        [workspace removeObserver:observer];
+        [dist removeObserver:observer];
+    }
     [observers removeAllObjects];
     if (g_power_source) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), g_power_source, kCFRunLoopDefaultMode);

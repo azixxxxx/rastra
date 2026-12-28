@@ -61,7 +61,8 @@
         if (!_finished && isRedir && _redirectHops < BP_HTTP_MAX_HF_REDIRECTS
             && nextUrl.absoluteString.length > 0 && bp_mac_http_url_valid(nextUrl.absoluteString, &nextComp)) {
             const char *fromHost = response.URL.host.UTF8String ?: _currentHost.UTF8String;
-            if (bp_http_hf_redirect_allowed(fromHost, nextComp.scheme.UTF8String, nextComp.host.UTF8String)) {
+            if (bp_http_hf_redirect_allowed(fromHost, nextComp.scheme.UTF8String, nextComp.host.UTF8String)
+                && bp_mac_http_dns_safe(nextComp.host) == BP_OK) {
                 _redirectHops += 1u;
                 _currentHost = nextComp.host;
                 nextReq = [NSMutableURLRequest requestWithURL:nextComp.URL];
@@ -123,8 +124,29 @@
         if (fwrite(data.bytes, 1u, data.length, _file) != data.length) { _error = BP_ERR_IO; [task cancel]; return; }
         _received += data.length;
         CC_SHA256_CTX context = _shaStorage;
-        CC_SHA256_Update(&context, data.bytes, (CC_LONG)data.length);
+        const uint8_t *bytes = (const uint8_t *)data.bytes;
+        size_t rem = data.length;
+        while (rem > 0) {
+            CC_LONG chunk = rem > UINT32_MAX ? UINT32_MAX : (CC_LONG)rem;
+            CC_SHA256_Update(&context, bytes, chunk);
+            bytes += chunk;
+            rem -= chunk;
+        }
         _shaStorage = context;
+    }
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+    (void)session;
+    for (NSURLSessionTaskTransactionMetrics *tx in metrics.transactionMetrics) {
+        NSString *addr = tx.remoteAddress;
+        if (addr.length > 0 && bp_mac_http_ip_forbidden(addr)) {
+            @synchronized (self) {
+                if (!_finished) _error = BP_ERR_INVALID_ARG;
+            }
+            [task cancel];
+            return;
+        }
     }
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
@@ -161,6 +183,11 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         if (!bp_mac_http_url_valid(urlString, &components)) return BP_ERR_INVALID_ARG;
         if (bp_http_has_api_key(headers, header_count) &&
             !bp_http_api_key_pinned(components.scheme.UTF8String, components.host.UTF8String)) return BP_ERR_INVALID_ARG;
+        BpErr dnsErr = bp_mac_http_dns_safe(components.host);
+        if (dnsErr != BP_OK) {
+            out_result->err_code = dnsErr;
+            return dnsErr;
+        }
         NSURL *remote = components.URL;
         NSURL *destination = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dest_path]];
         NSError *error = nil;
@@ -183,6 +210,7 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         config.HTTPCookieStorage = nil;
         config.URLCache = nil;
         config.URLCredentialStorage = nil;
+        config.connectionProxyDictionary = @{};
         NSOperationQueue *queue = [[NSOperationQueue alloc] init];
         queue.maxConcurrentOperationCount = 1;
         queue.qualityOfService = NSQualityOfServiceUtility;

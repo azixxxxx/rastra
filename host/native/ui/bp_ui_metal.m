@@ -37,25 +37,21 @@ static double bp_advance(CTFontRef f, uint32_t cp) {
     double w = 1000000.0 - CTLineGetPenOffsetForFlush(line, 1.0, 1000000.0); CFRelease(line); return w;
 }
 static void bp_clear_tex(id<MTLCommandBuffer> cmd, id<MTLTexture> tex, double a) {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, a);
-    [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, a); [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
 }
 static void bp_flush(id<MTLRenderCommandEncoder> enc, id<MTLBuffer> db, uint32_t *batchStart, uint32_t end) {
-    if (end > *batchStart) {
-        [enc setVertexBuffer:db offset:(NSUInteger)*batchStart * sizeof(BpDraw) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end - *batchStart];
-        *batchStart = end;
-    }
+    if (end <= *batchStart) return;
+    [enc setVertexBuffer:db offset:(NSUInteger)*batchStart * sizeof(BpDraw) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end - *batchStart]; *batchStart = end;
 }
-static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, float sc, MTLScissorRect clip,
-                       id<MTLBuffer> db, uint32_t start) {
+static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, float sc, MTLScissorRect clip, id<MTLBuffer> db, uint32_t start) {
     [enc setRenderPipelineState:p->pso]; [enc setFragmentBytes:(float[]){(float)p->width, (float)p->height, sc, 0} length:16 atIndex:0];
     [enc setVertexBytes:(float[]){(float)p->width, (float)p->height, sc, 0} length:16 atIndex:1];
-    [enc setFragmentTexture:p->blurB atIndex:0]; [enc setFragmentTexture:p->noise atIndex:1];
-    [enc setFragmentTexture:p->atlas atIndex:3]; [enc setFragmentSamplerState:p->lin atIndex:0];
-    [enc setFragmentSamplerState:p->near atIndex:1]; [enc setScissorRect:clip]; if (start) [enc setVertexBuffer:db offset:0 atIndex:0];
+    [enc setFragmentTexture:p->blurB atIndex:0]; [enc setFragmentTexture:p->noise atIndex:1]; [enc setFragmentTexture:p->atlas atIndex:3];
+    [enc setFragmentSamplerState:p->lin atIndex:0]; [enc setFragmentSamplerState:p->near atIndex:1];
+    [enc setScissorRect:clip]; if (start) [enc setVertexBuffer:db offset:0 atIndex:0];
 }
 @implementation BpUiMetalPresenter
 - (void)push:(uint32_t)type key:(uint32_t)key x:(float)x y:(float)y dx:(float)dx dy:(float)dy {
@@ -205,13 +201,16 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     }
     bp_flush(enc, db, &batchStart, dn); [enc endEncoding]; if (drawable) {
         __block dispatch_semaphore_t sem = inflight; __weak BpUiMetalPresenter *weakSelf = self;
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { @autoreleasepool {
             if (cb.status != MTLCommandBufferStatusCompleted) fprintf(stderr, "rastra UI: GPU frame: %s\n", cb.error.localizedDescription.UTF8String);
-            dispatch_semaphore_signal(sem); BpUiMetalPresenter *s = weakSelf;
-            if (s && s->framePending && !s->destroyed) dispatch_async(dispatch_get_main_queue(), ^{ [s presentCachedIfPending]; });
-        }]; [cmd presentDrawable:(id<MTLDrawable>)drawable]; [cmd commit]; return BP_UI_OK;
+            dispatch_semaphore_signal(sem);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BpUiMetalPresenter *s = weakSelf; if (s && s->framePending && !s->destroyed) [s presentCachedIfPending];
+            });
+        } }]; [cmd presentDrawable:(id<MTLDrawable>)drawable]; [cmd commit]; return BP_UI_OK;
     }
-    [cmd commit]; [cmd waitUntilCompleted]; if (cmd.status != MTLCommandBufferStatusCompleted) {
+    [cmd commit]; [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) {
         fprintf(stderr, "rastra UI: render failed: %s\n", cmd.error.localizedDescription.UTF8String); return BP_UI_ERR_DEVICE;
     }
     return BP_UI_OK;
@@ -249,7 +248,8 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     glyphs[key] = g; atlasX += gw + 1; atlasRowH = MAX(atlasRowH, gh); return g;
 }
 - (void)blur:(id<MTLCommandBuffer>)cmd from:(id<MTLTexture>)source {
-    id<MTLTexture> src = source, dst = blurA; float dx = 1.0f / blurA.width, dy = 1.0f / blurA.height; for (uint32_t pass = 0; pass < 6; pass++) {
+    id<MTLTexture> src = source, dst = blurA; float dx = 1.0f / blurA.width, dy = 1.0f / blurA.height;
+    for (uint32_t pass = 0; pass < 6; pass++) {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = dst;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp]; if (!e) return;
@@ -257,8 +257,7 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
         float ox = (pass % 3 == 0) ? (pass == 0 ? 1.0f / src.width : dx) : ((pass % 3 == 1) ? dx : 0);
         float oy = (pass % 3 == 0) ? (pass == 0 ? 1.0f / src.height : dy) : ((pass % 3 == 2) ? dy : 0);
         float pb[6] = {ox, oy, pass < 3 ? 0.0f : 1.0f, 0.0f, (float)dst.width, (float)dst.height};
-        [e setFragmentBytes:pb length:sizeof(pb) atIndex:0];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+        [e setFragmentBytes:pb length:sizeof(pb) atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
         id<MTLTexture> next = dst == blurA ? blurB : blurA; src = dst; dst = next;
     }
 }
@@ -296,7 +295,7 @@ static void bp_bind_ui(id<MTLRenderCommandEncoder> enc, BpUiMetalPresenter *p, f
     uint8_t n[4096]; bp_ui_generate_blue_noise_64(n); [p->noise replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:n bytesPerRow:64];
     p->images = [NSMutableDictionary dictionary]; p->fonts = [NSMutableDictionary dictionary]; p->glyphs = [NSMutableDictionary dictionary];
     p->events = [NSMutableArray array]; p->drops = [NSMutableArray array]; p->width = w; p->height = h; p->scale = sc > 0 ? sc : 1; p->headless = headless;
-    if (!p->queue || !p->lin || !p->near || !p->noise) BP_UI_METAL_FAIL();
+    if (!p->inflight || !p->queue || !p->lin || !p->near || !p->noise) BP_UI_METAL_FAIL();
     if (headless) { [p prepareAtlas:p->scale]; if (!p->atlas || [p ensure:w h:h] != BP_UI_OK) BP_UI_METAL_FAIL(); } return p;
 }
 #undef BP_UI_METAL_FAIL
@@ -312,7 +311,8 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *opaque, uint32_t image_id, c
         d.storageMode = MTLStorageModeShared; id<MTLTexture> staging = tex ? [p->device newTextureWithDescriptor:d] : nil;
         if (!tex || !staging) return BP_UI_ERR_OOM;
         [staging replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4u];
-        id<MTLCommandBuffer> cmd = [p->queue commandBuffer]; id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        id<MTLCommandBuffer> cmd = [p->queue commandBuffer]; id<MTLBlitCommandEncoder> blit = cmd ? [cmd blitCommandEncoder] : nil;
+        if (!cmd || !blit) return BP_UI_ERR_DEVICE;
         [blit copyFromTexture:staging sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
             toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [blit endEncoding]; [cmd commit];
         if (image_id == 1) bp_ui_metal_preview_clear(p->preview); p->images[@(image_id)] = tex; [p recalcBytes]; return BP_UI_OK;
@@ -324,7 +324,7 @@ void bp_ui_presenter_measure_text(BpUiPresenter *opaque, const char *s, uint32_t
         float maxw = 0, w = 0; uint32_t lines = 1;
         for (uint32_t off = 0; off < len;) { uint32_t pos = off, cp = bp_ui_utf8_decode(s, len, &pos); off = pos;
             CTFontRef f = bp_font(p, fid, fs, p->scale);
-            if (cp == '\n') { maxw = fmaxf(maxw, w); w = 0; lines++; } else if (f) w += (float)bp_advance(f, cp) / p->scale + ls; }
+            if (cp == '\n') { maxw = fmaxf(maxw, w); w = 0; lines++; } else if (cp && cp != '\r' && f) w += (float)bp_advance(f, cp) / p->scale + ls; }
         *ow = fmaxf(0, fmaxf(maxw, w) - ls); *oh = fs * 1.25f * lines; }
 }
 BpUiErr bp_ui_presenter_present(BpUiPresenter *opaque, const BpUiCmd *c, uint32_t n, const char *t, uint32_t tl, float sc) {

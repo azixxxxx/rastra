@@ -143,6 +143,7 @@ BpErr bp_mac_scene_load_file(NSString *path, BpMacScene **out) {
     scene.device = MTLCreateSystemDefaultDevice();
     if (!scene.device) return BP_ERR_UNSUPPORTED;
     scene.queue = [scene.device newCommandQueue];
+    if (!scene.queue) return BP_ERR_DEVICE_LOST;
     scene.layers = [NSMutableArray arrayWithCapacity:rawLayers.count];
     scene.clear = MTLClearColorMake(0.06, 0.07, 0.11, 1.0);
     scene.orthoW = 1920.0f;
@@ -191,6 +192,7 @@ BpErr bp_mac_scene_load_file(NSString *path, BpMacScene **out) {
     sampler.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler.tAddressMode = MTLSamplerAddressModeClampToEdge;
     scene.sampler = [scene.device newSamplerStateWithDescriptor:sampler];
+    if (!scene.sampler) return BP_ERR_DEVICE_LOST;
     uint64_t total = 0u;
     for (id item in rawLayers) {
         if (![item isKindOfClass:[NSDictionary class]]) return BP_ERR_INVALID_ARG;

@@ -65,10 +65,14 @@ static uint64_t bp_fnv1a64(uint64_t seed, const void *data, size_t len) {
 static NSURL *bp_mac_pso_cache_url(id<MTLDevice> device, NSString *msl_src, MTLPixelFormat fmt) {
     NSString *home = NSHomeDirectory() ?: @"/tmp";
     NSString *dir = [home stringByAppendingPathComponent:@"Library/Caches/Rastra/pso"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                              withIntermediateDirectories:YES
-                                               attributes:@{ NSFilePosixPermissions : @(0700) }
-                                                    error:NULL];
+    NSError *dirErr = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                   withIntermediateDirectories:YES
+                                                    attributes:@{ NSFilePosixPermissions : @(0700) }
+                                                         error:&dirErr]) {
+        fprintf(stderr, "rastra: PSO cache dir error: %s\n", dirErr.localizedDescription.UTF8String ?: "unknown");
+        return nil;
+    }
     const char *devName = device.name.UTF8String ?: "metal";
     const char *srcUtf8 = msl_src.UTF8String ?: "";
     const char *osVersion = NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String ?: "unknown";
@@ -147,7 +151,10 @@ id<MTLRenderPipelineState> bp_mac_compile_pso(
                 NSString *tmpPath = [cacheURL.path stringByAppendingFormat:@".tmp.%d.%u", (int)getpid(), (unsigned)arc4random()];
                 NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
                 if ([archive serializeToURL:tmpURL error:NULL]) {
-                    (void)rename(tmpPath.UTF8String, cacheURL.path.UTF8String);
+                    if (rename(tmpPath.UTF8String, cacheURL.path.UTF8String) != 0) {
+                        fprintf(stderr, "rastra: PSO cache rename failed: %s\n", strerror(errno));
+                        (void)unlink(tmpPath.UTF8String);
+                    }
                 } else {
                     (void)unlink(tmpPath.UTF8String);
                 }
@@ -256,8 +263,14 @@ BpErr bp_host_render_shader_png(
             [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
             [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
             uint8_t zero_params[16] = {0};
-            const void *pbytes = (params && params_len > 0) ? (const void *)params : (const void *)zero_params;
-            NSUInteger plen = (params && params_len > 0) ? (NSUInteger)params_len : sizeof(zero_params);
+            const void *pbytes = zero_params;
+            NSUInteger plen = sizeof(zero_params);
+            if (params && params_len >= 16u) {
+                pbytes = params;
+                plen = (NSUInteger)params_len;
+            } else if (params && params_len > 0) {
+                memcpy(zero_params, params, params_len);
+            }
             [enc setFragmentBytes:pbytes length:plen atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];

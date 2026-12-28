@@ -19,10 +19,12 @@ static void bp_mac_media_apply_pause_state(BpMediaRenderer *renderer, BpMediaTar
         }
     }
     t.effectivePaused = wantPaused;
-    if (t.displayLink) {
-        if (wantPaused) t.displayLink.fireDate = [NSDate distantFuture];
-        else if (wasPaused) [t requestRedraw];
-        else t.displayLink.fireDate = [NSDate date];
+    if (wantPaused) {
+        if (t.displayLink) t.displayLink.fireDate = [NSDate distantFuture];
+    } else if (wasPaused) {
+        [t requestRedraw];
+    } else if (t.displayLink) {
+        t.displayLink.fireDate = [NSDate date];
     }
 }
 

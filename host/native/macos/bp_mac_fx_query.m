@@ -18,6 +18,11 @@ static BpFxParams bp_fx_query_defaults(void) {
     memset(&out, 0, sizeof(out));
     const float v[16] = { 0, 64, 0.75f, 4, 0, 0, 0, 0, 0, 0.5f, 0.85f, 1, 1, 1, 1, 0 };
     memcpy(out.v, v, BP_FX_PARAMS_V1_BYTES);
+    out.v[22] = 0.5f; out.v[27] = 6.0f; out.v[30] = 5.0f; out.v[33] = 8.0f; out.v[34] = 1.0f;
+    out.v[36] = 0.055f; out.v[37] = 0.09f; out.v[38] = 0.18f; out.v[39] = 0.18f;
+    out.v[40] = 0.95f; out.v[41] = 0.64f; out.v[42] = 0.34f; out.v[47] = 1.0f;
+    out.v[48] = 1.0f; out.v[49] = 0.28f; out.v[50] = 0.08f; out.v[51] = 0.42f;
+    out.v[59] = 0.5f; out.v[60] = 0.5f; out.v[61] = 0.5f; out.v[62] = 0.5f;
     return out;
 }
 
@@ -25,8 +30,18 @@ static float bp_fx_clampf(float v, float lo, float hi, float def) {
     return !isfinite(v) ? def : (v < lo ? lo : (v > hi ? hi : v));
 }
 
+static bool bp_fx_num(id obj, float *out) {
+    if (!obj || ![obj isKindOfClass:[NSNumber class]]
+        || CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) return false;
+    float f = [(NSNumber *)obj floatValue];
+    if (!isfinite(f)) return false;
+    *out = f;
+    return true;
+}
+
 static float bp_fx_parse_mode_val(id obj, float fallback) {
-    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 30.0f, fallback);
+    float num = 0.0f;
+    if (bp_fx_num(obj, &num)) return bp_fx_clampf(num, 0.0f, 99.0f, fallback);
     if (![obj isKindOfClass:[NSString class]]) return fallback;
     NSString *s = ((NSString *)obj).lowercaseString;
     static const char *kNames[31] = { "none", "ascii", "halftone", "bayer_dither", "retro_quantize",
@@ -38,7 +53,7 @@ static float bp_fx_parse_mode_val(id obj, float fallback) {
     for (int i = 0; i < 31; i++) if (!strcmp(u, kNames[i])) return (float)i;
     if (!strcmp(u, "half_tone")) return 2.0f;
     if (!strcmp(u, "dither") || !strcmp(u, "bayer") || !strcmp(u, "bayerdither")) return 3.0f;
-    if (!strcmp(u, "quantize") || !strcmp(u, "retro")) return 4.0f;
+    if (!strcmp(u, "quantize") || !strcmp(u, "retro") || !strcmp(u, "retroquantize")) return 4.0f;
     if (!strcmp(u, "led")) return 5.0f;
     if (!strcmp(u, "cmyk")) return 6.0f;
     if (!strcmp(u, "blue_noise")) return 7.0f;
@@ -59,14 +74,15 @@ static float bp_fx_parse_mode_val(id obj, float fallback) {
 }
 
 static float bp_fx_parse_palette_val(id obj, float fallback) {
-    if ([obj isKindOfClass:[NSNumber class]]) return bp_fx_clampf([obj floatValue], 0.0f, 6.0f, fallback);
+    float num = 0.0f;
+    if (bp_fx_num(obj, &num)) return bp_fx_clampf(num, 0.0f, 6.0f, fallback);
     if (![obj isKindOfClass:[NSString class]]) return fallback;
     NSString *s = ((NSString *)obj).lowercaseString;
-    if ([s isEqualToString:@"1bit"] || [s isEqualToString:@"1-bit"]
+    if ([s isEqualToString:@"1bit"] || [s isEqualToString:@"1-bit"] || [s isEqualToString:@"onebit"]
         || [s isEqualToString:@"one_bit"] || [s isEqualToString:@"mono"]) return 1.0f;
-    if ([s isEqualToString:@"gameboy"] || [s isEqualToString:@"gb"]) return 2.0f;
+    if ([s isEqualToString:@"gameboy"] || [s isEqualToString:@"game_boy"] || [s isEqualToString:@"gb"]) return 2.0f;
     if ([s isEqualToString:@"cga"]) return 3.0f;
-    if ([s isEqualToString:@"pico8"] || [s isEqualToString:@"pico-8"]) return 4.0f;
+    if ([s isEqualToString:@"pico8"] || [s isEqualToString:@"pico-8"] || [s isEqualToString:@"pico_8"]) return 4.0f;
     if ([s isEqualToString:@"c64"] || [s isEqualToString:@"commodore64"]) return 5.0f;
     if ([s isEqualToString:@"custom"]) return 6.0f;
     return [s isEqualToString:@"original"] ? 0.0f : fallback;
@@ -78,30 +94,41 @@ BpErr bp_mac_parse_fx_json_dict(NSDictionary *obj, NSData *base, NSData **out_pa
     if (base.length == BP_FX_PARAMS_V1_BYTES || base.length == BP_FX_PARAMS_V2_BYTES) {
         memcpy(out.v, base.bytes, base.length);
     }
-    float *v = out.v;
+    float *v = out.v, f = 0.0f;
     if (obj[@"mode"]) v[0] = bp_fx_parse_mode_val(obj[@"mode"], v[0]);
     if (obj[@"primary_mode"]) v[0] = bp_fx_parse_mode_val(obj[@"primary_mode"], v[0]);
-    if ([obj[@"density"] isKindOfClass:[NSNumber class]]) v[1] = bp_fx_clampf([obj[@"density"] floatValue], 16, 128, v[1]);
-    if ([obj[@"scale"] isKindOfClass:[NSNumber class]]) v[2] = bp_fx_clampf([obj[@"scale"] floatValue], 0.25f, 2, v[2]);
-    if ([obj[@"bayer_size"] isKindOfClass:[NSNumber class]]) {
-        float b = [obj[@"bayer_size"] floatValue];
-        v[3] = (!isfinite(b) || b <= 2.5f) ? 2.0f : (b <= 6.0f ? 4.0f : 8.0f);
-    }
+    bool v2 = (base.length == BP_FX_PARAMS_V2_BYTES && isfinite(v[35]) && v[35] >= 0.5f) || v[0] >= 30.5f;
+    if (bp_fx_num(obj[@"density"], &f)) v[1] = bp_fx_clampf(f, 16.0f, 128.0f, v[1]);
+    if (bp_fx_num(obj[@"scale"], &f)) v[2] = bp_fx_clampf(f, 0.25f, 2.0f, v[2]);
+    if (bp_fx_num(obj[@"bayer_size"], &f)) v[3] = (f <= 2.5f) ? 2.0f : (f <= 6.0f ? 4.0f : 8.0f);
     if (obj[@"palette"]) v[4] = bp_fx_parse_palette_val(obj[@"palette"], v[4]);
     if (obj[@"palette_id"]) v[4] = bp_fx_parse_palette_val(obj[@"palette_id"], v[4]);
-    if ([obj[@"crt"] isKindOfClass:[NSNumber class]]) v[5] = bp_fx_clampf([obj[@"crt"] floatValue], 0, 1, v[5]);
-    if ([obj[@"chromatic"] isKindOfClass:[NSNumber class]]) v[6] = bp_fx_clampf([obj[@"chromatic"] floatValue], 0, 1, v[6]);
-    if ([obj[@"grain"] isKindOfClass:[NSNumber class]]) v[7] = bp_fx_clampf([obj[@"grain"] floatValue], 0, 1, v[7]);
-    if (obj[@"split_enabled"] && obj[@"split_enabled"] != [NSNull null]) {
-        if (CFGetTypeID((__bridge CFTypeRef)obj[@"split_enabled"]) != CFBooleanGetTypeID()) return BP_ERR_INVALID_ARG;
-        v[8] = [obj[@"split_enabled"] boolValue] ? 1.0f : 0.0f;
+    if (bp_fx_num(obj[@"crt_amount"] ?: obj[@"crt"], &f)) v[5] = bp_fx_clampf(f, 0.0f, 1.0f, v[5]);
+    if (bp_fx_num(obj[@"chroma_amount"] ?: obj[@"chromatic"], &f)) v[6] = bp_fx_clampf(f, 0.0f, 1.0f, v[6]);
+    if (bp_fx_num(obj[@"grain_amount"] ?: obj[@"grain"], &f)) v[7] = bp_fx_clampf(f, 0.0f, 1.0f, v[7]);
+    id sp = obj[@"split_enabled"] ?: obj[@"split"];
+    if (sp && sp != [NSNull null]) {
+        if (CFGetTypeID((__bridge CFTypeRef)sp) != CFBooleanGetTypeID()) return BP_ERR_INVALID_ARG;
+        v[8] = [sp boolValue] ? 1.0f : 0.0f;
     }
-    if ([obj[@"split_pos"] isKindOfClass:[NSNumber class]]) v[9] = bp_fx_clampf([obj[@"split_pos"] floatValue], 0, 1, v[9]);
-    if ([obj[@"color_mix"] isKindOfClass:[NSNumber class]]) v[10] = bp_fx_clampf([obj[@"color_mix"] floatValue], 0, 1, v[10]);
-    if ([obj[@"contrast"] isKindOfClass:[NSNumber class]]) v[11] = bp_fx_clampf([obj[@"contrast"] floatValue], 0.5f, 2, v[11]);
-    if ([obj[@"tint_r"] isKindOfClass:[NSNumber class]]) v[12] = bp_fx_clampf([obj[@"tint_r"] floatValue], 0, 1, v[12]);
-    if ([obj[@"tint_g"] isKindOfClass:[NSNumber class]]) v[13] = bp_fx_clampf([obj[@"tint_g"] floatValue], 0, 1, v[13]);
-    if ([obj[@"tint_b"] isKindOfClass:[NSNumber class]]) v[14] = bp_fx_clampf([obj[@"tint_b"] floatValue], 0, 1, v[14]);
+    if (bp_fx_num(obj[@"split_pos"], &f)) v[9] = bp_fx_clampf(f, 0.0f, 1.0f, v[9]);
+    if (bp_fx_num(obj[@"color_mix"], &f)) v[10] = bp_fx_clampf(f, 0.0f, 1.0f, v[10]);
+    if (bp_fx_num(obj[@"contrast"], &f)) v[11] = bp_fx_clampf(f, 0.5f, 2.0f, v[11]);
+    if (bp_fx_num(obj[@"tint_r"], &f)) v[12] = bp_fx_clampf(f, 0.0f, 1.0f, v[12]);
+    if (bp_fx_num(obj[@"tint_g"], &f)) v[13] = bp_fx_clampf(f, 0.0f, 1.0f, v[13]);
+    if (bp_fx_num(obj[@"tint_b"], &f)) v[14] = bp_fx_clampf(f, 0.0f, 1.0f, v[14]);
+    bool bg = false;
+    if (bp_fx_num(obj[@"bloom"], &f)) { v[16] = bp_fx_clampf(f, 0.0f, 1.0f, v[16]); bg = v2 = true; }
+    if (bp_fx_num(obj[@"glitch"], &f)) { v[17] = bp_fx_clampf(f, 0.0f, 1.0f, v[17]); bg = v2 = true; }
+    if (bg) v[15] = floorf(v[16] * 255.0f) + floorf(v[17] * 255.0f) * 256.0f;
+    if (bp_fx_num(obj[@"vignette"], &f)) { v[18] = bp_fx_clampf(f, 0.0f, 1.0f, v[18]); v2 = true; }
+    if (bp_fx_num(obj[@"speed"], &f)) { v[34] = v[47] = bp_fx_clampf(f, 0.1f, 4.0f, v[34]); v2 = true; }
+    bool mod = v[0] >= 30.5f;
+    if (bp_fx_num(obj[@"motion"], &f)) { v[43] = bp_fx_clampf(f, 0.0f, 1.0f, v[43]); if (mod) v[58] = v[43]; v2 = true; }
+    if (bp_fx_num(obj[@"param_a"], &f) && mod) { v[59] = bp_fx_clampf(f, 0.0f, 1.0f, v[59]); v2 = true; }
+    if (bp_fx_num(obj[@"param_b"], &f) && mod) { v[60] = bp_fx_clampf(f, 0.0f, 1.0f, v[60]); v2 = true; }
+    if (bp_fx_num(obj[@"param_c"], &f) && mod) { v[61] = bp_fx_clampf(f, 0.0f, 1.0f, v[61]); v2 = true; }
+    if (v2) v[35] = 1.0f;
     *out_params = [NSData dataWithBytes:&out length:BP_FX_PARAMS_V2_BYTES];
     return BP_OK;
 }

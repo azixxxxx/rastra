@@ -82,6 +82,8 @@ _Static_assert(sizeof(BpShaderFrame) == 32, "BpShaderFrame must match WGSL/MSL 3
 @property (nonatomic, assign) BOOL pauseBat;
 @property (nonatomic, assign) BOOL manualPaused;
 @property (nonatomic, assign) BOOL systemSleeping;
+@property (nonatomic, assign) BOOL screenSleeping;
+@property (nonatomic, assign) BOOL screenLocked;
 @property (nonatomic, assign) uint64_t startTimeNs;
 @property (nonatomic, assign) uint32_t lastSwitchMs;
 @property (nonatomic, assign) uint32_t transitionKind;

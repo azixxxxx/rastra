@@ -1,9 +1,10 @@
 #include "bp_mac_media_fx_private.h"
+#include <stdio.h>
 
 id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> cmd,
     id<MTLTexture> src, id<MTLTexture> dst) {
     NSUInteger w = dst.width, h = dst.height;
-    if (w == 0 || h == 0 || src.width == 0 || src.height == 0) return src;
+    if (w == 0 || h == 0 || src.width == 0 || src.height == 0 || t.scaleFailed) return src;
     if (t.scaleMode == BP_SCALE_STRETCH && src.width == w && src.height == h) return src;
     if (!t.scaledTex || t.scaledTex.width != w || t.scaledTex.height != h) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor
@@ -12,7 +13,7 @@ id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> c
         td.storageMode = MTLStorageModePrivate;
         t.scaledTex = [t.queue.device newTextureWithDescriptor:td];
     }
-    if (!t.scalePso) {
+    if (!t.scalePso || !t.scaleSamp) {
         static const char *kScaleMsl =
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "vertex float4 v_vs(uint i[[vertex_id]]){\n"
@@ -22,22 +23,27 @@ id<MTLTexture> bp_mac_scale_video_tex(BpMediaFxTarget *t, id<MTLCommandBuffer> c
             "  float2 uv=pos.xy/r; float2 s=(uv-u.xy)/u.zw;\n"
             "  if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0)return float4(0,0,0,1);\n"
             "  return tx.sample(sm,s);}\n";
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        if (!t.scaleSamp) t.scaleSamp = [t.queue.device newSamplerStateWithDescriptor:sd];
         NSError *err = nil;
-        id<MTLLibrary> lib = [t.queue.device newLibraryWithSource:[NSString stringWithUTF8String:kScaleMsl]
-            options:bp_mac_mtl_compile_options() error:&err];
+        id<MTLLibrary> lib = t.scaleSamp ? [t.queue.device newLibraryWithSource:[NSString stringWithUTF8String:kScaleMsl]
+            options:bp_mac_mtl_compile_options() error:&err] : nil;
         MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-        d.vertexFunction = [lib newFunctionWithName:@"v_vs"];
-        d.fragmentFunction = [lib newFunctionWithName:@"v_fs"];
+        d.vertexFunction = lib ? [lib newFunctionWithName:@"v_vs"] : nil;
+        d.fragmentFunction = lib ? [lib newFunctionWithName:@"v_fs"] : nil;
         d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         if (d.vertexFunction && d.fragmentFunction) {
             t.scalePso = [t.queue.device newRenderPipelineStateWithDescriptor:d error:&err];
         }
-        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinMagFilterLinear;
-        sd.magFilter = MTLSamplerMinMagFilterLinear;
-        t.scaleSamp = [t.queue.device newSamplerStateWithDescriptor:sd];
+        if (!t.scalePso || !t.scaleSamp) {
+            fprintf(stderr, "rastra: media scaler setup failed: %s\n", err.localizedDescription.UTF8String ?: "device");
+            t.scaleFailed = YES;
+            return src;
+        }
     }
-    if (!t.scaledTex || !t.scalePso || !t.scaleSamp) return src;
+    if (!t.scaledTex) return src;
     float vr = (float)src.width / (float)src.height, tr = (float)w / (float)h;
     float rect[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
     if (t.scaleMode == BP_SCALE_FILL) {

@@ -86,7 +86,7 @@ NSString *bp_mac_mode_name(int32_t mode) {
 }
 
 BOOL bp_mac_daemon_is_paused(BpDaemonState *state) {
-    return state.manualPaused || state.systemSleeping
+    return state.manualPaused || state.systemSleeping || state.screenSleeping || state.screenLocked
         || (state.pauseBat && (bp_mac_is_on_battery_only() || bp_mac_is_low_power_mode()));
 }
 

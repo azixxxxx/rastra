@@ -127,6 +127,7 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     t.renderScale = 1.0f;
     t.startTime = CACurrentMediaTime();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) return nil;
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -141,6 +142,7 @@ static BpMediaFxTarget *bp_media_fx_target(BpWallpaperWindow *window, BpMacFxSta
     t.metalLayer = layer;
     t.metalLayer.hidden = !bp_mac_fx_is_active(fx);
     t.queue = [device newCommandQueue];
+    if (!t.queue) return nil;
     CVMetalTextureCacheRef cache = NULL;
     CVReturn cv = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &cache);
     t.textureCache = cache;
