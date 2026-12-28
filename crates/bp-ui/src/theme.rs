@@ -91,7 +91,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             muted: BpUiColor::srgb(164, 173, 186, 1.0),
             accent: BpUiColor::srgb(217, 95, 67, 1.0),
             accent_ink: BpUiColor::srgb(20, 22, 26, 1.0),
-            accent_text: BpUiColor::srgb(242, 138, 112, 1.0),
+            accent_text: BpUiColor::srgb(252, 166, 142, 1.0),
             swatch_0: BpUiColor::srgb(38, 42, 48, 1.0),
             swatch_1: BpUiColor::srgb(68, 76, 88, 1.0),
             swatch_2: BpUiColor::srgb(217, 95, 67, 1.0),
@@ -526,6 +526,12 @@ pub fn resolve_theme_palette(
     let tint_alpha = if pal.is_dark { 0.24 } else { 0.14 };
     let tinted_wp = composite_over(pal.accent.with_alpha(tint_alpha), host_wp);
     let tinted_gnd = composite_over(pal.accent.with_alpha(tint_alpha), host_gnd);
+    let row_inactive_wp = composite_over(pal.ground.with_alpha(0.18), host_wp);
+    let row_inactive_gnd = composite_over(pal.ground.with_alpha(0.18), host_gnd);
+    pal.ink = ensure_contrast_color(pal.ink, tinted_wp, 4.5, pal.is_dark);
+    pal.ink = ensure_contrast_color(pal.ink, tinted_gnd, 4.5, pal.is_dark);
+    pal.muted = ensure_contrast_color(pal.muted, row_inactive_wp, 4.5, pal.is_dark);
+    pal.muted = ensure_contrast_color(pal.muted, row_inactive_gnd, 4.5, pal.is_dark);
     pal.accent_text = ensure_contrast_color(pal.accent_text, host_wp, 4.5, pal.is_dark);
     pal.accent_text = ensure_contrast_color(pal.accent_text, host_gnd, 4.5, pal.is_dark);
     pal.accent_text = ensure_contrast_color(pal.accent_text, tinted_wp, 4.5, pal.is_dark);
@@ -626,5 +632,161 @@ mod tests {
             "inverted polarity failed: {:.2}",
             wcag_contrast_ratio(fixed, dark_bg)
         );
+    }
+
+    #[test]
+    fn v240_mt12_all_5_themes_comprehensive_wcag_aa_audit() {
+        for &tid in &ALL_THEMES {
+            let base = theme_palette(tid);
+            let base_glass = composite_over(base.glass_fill, base.ground);
+            let base_tint_a = if base.is_dark { 0.24 } else { 0.14 };
+            let base_tinted = composite_over(base.accent.with_alpha(base_tint_a), base_glass);
+            let base_row_inactive = composite_over(base.ground.with_alpha(0.18), base_glass);
+
+            assert!(
+                wcag_contrast_ratio(base.ink, base.ground) >= 7.0,
+                "{} base ink/ground < 7.0: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.ink, base.ground)
+            );
+            assert!(
+                wcag_contrast_ratio(base.ink, base_glass) >= 7.0,
+                "{} base ink/glass < 7.0: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.ink, base_glass)
+            );
+            assert!(
+                wcag_contrast_ratio(base.ink, base_tinted) >= 4.5,
+                "{} base ink/tinted < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.ink, base_tinted)
+            );
+            assert!(
+                wcag_contrast_ratio(base.muted, base_glass) >= 4.5,
+                "{} base muted/glass < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.muted, base_glass)
+            );
+            assert!(
+                wcag_contrast_ratio(base.muted, base_row_inactive) >= 4.5,
+                "{} base muted/row_inactive < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.muted, base_row_inactive)
+            );
+            assert!(
+                wcag_contrast_ratio(base.accent, base_glass) >= 3.0,
+                "{} base accent/glass < 3.0: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent, base_glass)
+            );
+            assert!(
+                wcag_contrast_ratio(base.accent_ink, base.accent) >= 4.5,
+                "{} base accent_ink/accent < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent_ink, base.accent)
+            );
+            assert!(
+                wcag_contrast_ratio(base.accent_text, base_glass) >= 4.5,
+                "{} base accent_text/glass < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent_text, base_glass)
+            );
+            assert!(
+                wcag_contrast_ratio(base.accent_text, base_tinted) >= 4.5,
+                "{} base accent_text/tinted < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent_text, base_tinted)
+            );
+            assert!(
+                wcag_contrast_ratio(base.control_border, base_glass) >= 3.0,
+                "{} base control_border/glass < 3.0: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.control_border, base_glass)
+            );
+
+            for auto_adapt in [false, true] {
+                for prev_dark in [false, true] {
+                    for &luma in &[0.0f32, 0.05, 0.25, 0.48, 0.50, 0.52, 0.56, 0.75, 0.95, 1.0, f32::NAN] {
+                        let (rp, _) = resolve_theme_palette(tid, auto_adapt, luma, prev_dark);
+                        let safe_luma = if luma.is_finite() { luma.clamp(0.0, 1.0) } else { 0.25 };
+                        let bg_s = linear_to_srgb_channel(safe_luma);
+                        let wp_bg = BpUiColor::rgba(bg_s, bg_s, bg_s, 1.0);
+                        let host_wp = composite_over(rp.glass_fill, wp_bg);
+                        let host_gnd = composite_over(rp.glass_fill, rp.ground);
+                        let tint_a = if rp.is_dark { 0.24 } else { 0.14 };
+                        let tinted_wp = composite_over(rp.accent.with_alpha(tint_a), host_wp);
+                        let tinted_gnd = composite_over(rp.accent.with_alpha(tint_a), host_gnd);
+                        let applied_hov_a = if rp.is_dark { 0.22 } else { 0.14 };
+                        let applied_hov_wp = composite_over(rp.accent.with_alpha(applied_hov_a), host_wp);
+                        let applied_hov_gnd = composite_over(rp.accent.with_alpha(applied_hov_a), host_gnd);
+                        let hover_ink_wp = composite_over(rp.ink.with_alpha(0.08), host_wp);
+                        let hover_ink_gnd = composite_over(rp.ink.with_alpha(0.08), host_gnd);
+                        let row_wp = composite_over(rp.ground.with_alpha(0.18), host_wp);
+                        let row_gnd = composite_over(rp.ground.with_alpha(0.18), host_gnd);
+
+                        assert!(
+                            wcag_contrast_ratio(rp.ground, rp.ink) >= 7.0,
+                            "{} OFF pill ground/ink < 7.0 (auto={auto_adapt}, prev={prev_dark}, luma={luma}): {:.2}",
+                            tid.as_id(),
+                            wcag_contrast_ratio(rp.ground, rp.ink)
+                        );
+                        assert!(
+                            wcag_contrast_ratio(rp.ink, tinted_wp) >= 4.48
+                                && wcag_contrast_ratio(rp.ink, tinted_gnd) >= 4.48,
+                            "{} ink/tinted < 4.5 (auto={auto_adapt}, prev={prev_dark}, luma={luma}): wp={:.2} gnd={:.2}",
+                            tid.as_id(),
+                            wcag_contrast_ratio(rp.ink, tinted_wp),
+                            wcag_contrast_ratio(rp.ink, tinted_gnd)
+                        );
+                        assert!(
+                            wcag_contrast_ratio(rp.ink, hover_ink_wp) >= 4.5
+                                && wcag_contrast_ratio(rp.ink, hover_ink_gnd) >= 4.5,
+                            "{} ink/hover_ink_008 < 4.5 (auto={auto_adapt}, prev={prev_dark}, luma={luma}): wp={:.2} gnd={:.2}",
+                            tid.as_id(),
+                            wcag_contrast_ratio(rp.ink, hover_ink_wp),
+                            wcag_contrast_ratio(rp.ink, hover_ink_gnd)
+                        );
+                        assert!(
+                            wcag_contrast_ratio(rp.muted, row_wp) >= 4.48
+                                && wcag_contrast_ratio(rp.muted, row_gnd) >= 4.48,
+                            "{} muted/row < 4.5 (auto={auto_adapt}, prev={prev_dark}, luma={luma}): wp={:.2} gnd={:.2}",
+                            tid.as_id(),
+                            wcag_contrast_ratio(rp.muted, row_wp),
+                            wcag_contrast_ratio(rp.muted, row_gnd)
+                        );
+                        assert!(
+                            wcag_contrast_ratio(rp.accent_text, host_wp) >= 4.48
+                                && wcag_contrast_ratio(rp.accent_text, host_gnd) >= 4.48
+                                && wcag_contrast_ratio(rp.accent_text, tinted_wp) >= 4.48
+                                && wcag_contrast_ratio(rp.accent_text, tinted_gnd) >= 4.48
+                                && wcag_contrast_ratio(rp.accent_text, applied_hov_wp) >= 4.48
+                                && wcag_contrast_ratio(rp.accent_text, applied_hov_gnd) >= 4.48,
+                            "{} accent_text < 4.5 (auto={auto_adapt}, prev={prev_dark}, luma={luma}): hwp={:.2} hgnd={:.2} twp={:.2} tgnd={:.2} ahwp={:.2} ahgnd={:.2}",
+                            tid.as_id(),
+                            wcag_contrast_ratio(rp.accent_text, host_wp),
+                            wcag_contrast_ratio(rp.accent_text, host_gnd),
+                            wcag_contrast_ratio(rp.accent_text, tinted_wp),
+                            wcag_contrast_ratio(rp.accent_text, tinted_gnd),
+                            wcag_contrast_ratio(rp.accent_text, applied_hov_wp),
+                            wcag_contrast_ratio(rp.accent_text, applied_hov_gnd)
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify unboxed Studio Swiss Index scrim contrast for both dark and light quadrants.
+        for &(quad_luma, wp_rgb) in &[(0.10f32, BpUiColor::srgb(24, 28, 34, 1.0)), (0.85f32, BpUiColor::srgb(236, 238, 240, 1.0))] {
+            let (pri, sec, scrim) = adaptive_index_ink(quad_luma);
+            let bg = composite_over(scrim, wp_rgb);
+            assert!(
+                wcag_contrast_ratio(composite_over(pri, bg), bg) >= 7.0,
+                "adaptive index primary ink < 7.0 at luma={quad_luma}"
+            );
+            assert!(
+                wcag_contrast_ratio(composite_over(sec, bg), bg) >= 4.5,
+                "adaptive index secondary ink < 4.5 at luma={quad_luma}"
+            );
+        }
     }
 }

@@ -2112,8 +2112,12 @@ fn poll_daemon_telemetry(socket_path: &str, host: &dyn WallpaperHost) -> DaemonT
 
 /// Apply daemon telemetry to UI state without ever overwriting the user's `state.fps_limit` (`D03-P1-15`).
 fn apply_daemon_telemetry(state: &mut GuiState, snap: DaemonTelemetry) {
+    let was_running = state.daemon_running;
     state.daemon_running = snap.daemon_running;
     if !snap.daemon_running {
+        if was_running {
+            state.applied_dirty = true;
+        }
         state.daemon_paused = false;
         state.daemon_auto_paused = false;
         state.daemon_fps = None;
@@ -3376,6 +3380,17 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.hovered_asset_id.hash(&mut h);
     state.hovered_hit.map(hit_action_inspect_name).hash(&mut h);
     state.auto_adapt.hash(&mut h);
+    state.target_display.hash(&mut h);
+    state.monitors.len().hash(&mut h);
+    ui_fit_to_scale_mode(state.fit_mode).as_str().hash(&mut h);
+    (round2_finite(state.render_scale).to_bits()).hash(&mut h);
+    state.fps_limit.hash(&mut h);
+    state.pause_fullscreen.hash(&mut h);
+    state.pause_battery.hash(&mut h);
+    state.autostart_supported.hash(&mut h);
+    state.autostart_enabled.hash(&mut h);
+    state.motion.theme_fade.current().is_dark.hash(&mut h);
+    state.daemon_fps.hash(&mut h);
     state.drag_over_window.hash(&mut h);
     state.daemon_running.hash(&mut h);
     state.daemon_paused.hash(&mut h);
@@ -3494,6 +3509,17 @@ fn build_ui_inspect_json(
         hovered_asset_id: Option<String>,
         hovered_hit: Option<String>,
         auto_adapt: bool,
+        target_display: &'a str,
+        monitors_count: usize,
+        fit_mode: &'static str,
+        render_scale: f64,
+        fps_limit: u32,
+        pause_fullscreen: bool,
+        pause_battery: bool,
+        autostart_supported: bool,
+        autostart_enabled: bool,
+        effective_theme_dark: bool,
+        daemon_fps: Option<u32>,
         drag_over_window: bool,
         daemon_running: bool,
         daemon_paused: bool,
@@ -3610,6 +3636,17 @@ fn build_ui_inspect_json(
         hovered_asset_id: state.hovered_asset_id.map(|id| format!("{id:016x}")),
         hovered_hit: state.hovered_hit.map(hit_action_inspect_name),
         auto_adapt: state.auto_adapt,
+        target_display: &state.target_display,
+        monitors_count: state.monitors.len(),
+        fit_mode: ui_fit_to_scale_mode(state.fit_mode).as_str(),
+        render_scale: round2_finite(state.render_scale),
+        fps_limit: state.fps_limit,
+        pause_fullscreen: state.pause_fullscreen,
+        pause_battery: state.pause_battery,
+        autostart_supported: state.autostart_supported,
+        autostart_enabled: state.autostart_enabled,
+        effective_theme_dark: state.motion.theme_fade.current().is_dark,
+        daemon_fps: state.daemon_fps,
         drag_over_window: state.drag_over_window,
         daemon_running: state.daemon_running,
         daemon_paused: state.daemon_paused,
@@ -6756,6 +6793,7 @@ pub fn run_gui(
     let mut last_depth_dl_poll = start_t;
     let mut ipc_busy_since: Option<Instant> = None;
     let mut in_flight_apply_asset: Option<AssetId> = None;
+    let mut in_flight_apply_sig: Option<(String, FitMode)> = None;
     let mut pause_ipc_pending = false;
     let mut autostart_ipc_pending = false;
     let mut exit_code: u8 = 0;
@@ -7285,6 +7323,7 @@ pub fn run_gui(
                         {
                             ipc_busy_since = Some(now);
                             in_flight_apply_asset = Some(aid);
+                            in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                         }
                     }
                     _ => {}
@@ -7532,21 +7571,23 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SetAutoAdapt(on) => {
-                                state.set_auto_adapt(on);
-                                if flush_config_or_toast(
-                                    &mut config_saver,
-                                    &mut state,
-                                    &cfg.fx,
-                                    fx_touched,
-                                    None,
-                                    secret_origins,
-                                    env,
-                                ) {
-                                    state.set_status_info(if on {
-                                        "AUTO ADAPT: ON".to_string()
-                                    } else {
-                                        "AUTO ADAPT: OFF".to_string()
-                                    });
+                                if on != state.auto_adapt {
+                                    state.set_auto_adapt(on);
+                                    if flush_config_or_toast(
+                                        &mut config_saver,
+                                        &mut state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        secret_origins,
+                                        env,
+                                    ) {
+                                        state.set_status_info(if on {
+                                            "AUTO ADAPT: ON".to_string()
+                                        } else {
+                                            "AUTO ADAPT: OFF".to_string()
+                                        });
+                                    }
                                 }
                             }
                             HitAction::TogglePause => {
@@ -7582,6 +7623,7 @@ pub fn run_gui(
                                 {
                                     ipc_busy_since = Some(now);
                                     in_flight_apply_asset = Some(aid);
+                                    in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                 }
                             }
                             HitAction::ToggleStudioDrawer => {
@@ -7655,6 +7697,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
+                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                     }
                                 }
                             }
@@ -7699,6 +7742,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
+                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                     }
                                 }
                             }
@@ -8099,6 +8143,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
+                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                     }
                                 }
                             }
@@ -8625,11 +8670,17 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectMonitor(idx) => {
-                                user_edits.touched_display = true;
-                                config_saver.persist_display_id = true;
                                 if has_real_monitors
                                     && let Some(m) = state.monitors.get(idx)
                                 {
+                                    if state.target_display == m.id
+                                        && user_edits.touched_display
+                                        && !state.applied_dirty
+                                    {
+                                        continue;
+                                    }
+                                    user_edits.touched_display = true;
+                                    config_saver.persist_display_id = true;
                                     state.target_display = m.id.clone();
                                     let saved = flush_config_or_toast(
                                         &mut config_saver,
@@ -8660,6 +8711,7 @@ pub fn run_gui(
                                         {
                                             ipc_busy_since = Some(now);
                                             in_flight_apply_asset = Some(aid);
+                                            in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                         } else {
                                             state.applied_dirty = true;
                                             if saved {
@@ -8670,6 +8722,8 @@ pub fn run_gui(
                                         state.applied_dirty = true;
                                     }
                                 } else {
+                                    user_edits.touched_display = true;
+                                    config_saver.persist_display_id = true;
                                     state.target_display = "all".to_string();
                                     state.applied_dirty = true;
                                     if flush_config_or_toast(
@@ -8686,6 +8740,12 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::TargetAll => {
+                                if state.target_display == "all"
+                                    && user_edits.touched_display
+                                    && !state.applied_dirty
+                                {
+                                    continue;
+                                }
                                 user_edits.touched_display = true;
                                 config_saver.persist_display_id = true;
                                 state.target_display = "all".to_string();
@@ -8718,6 +8778,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
+                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                     } else {
                                         state.applied_dirty = true;
                                         if saved {
@@ -8729,11 +8790,15 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SetFit(fi) => {
-                                state.fit_mode = match fi {
+                                let next_fit = match fi {
                                     1 => FitMode::Fit,
                                     2 => FitMode::Stretch,
                                     _ => FitMode::Fill,
                                 };
+                                if next_fit == state.fit_mode && !state.applied_dirty {
+                                    continue;
+                                }
+                                state.fit_mode = next_fit;
                                 let _ = flush_config_or_toast(
                                     &mut config_saver,
                                     &mut state,
@@ -8763,6 +8828,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
+                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
                                     } else {
                                         push_live_daemon_params(&daemon_ipc, &state);
                                         state.applied_dirty = true;
@@ -8787,11 +8853,15 @@ pub fn run_gui(
                                         }
                                     }
                                 } else {
-                                    state.render_scale = match ri {
+                                    let next_rs = match ri {
                                         0 => 0.50,
                                         2 => 1.00,
                                         _ => 0.75,
                                     };
+                                    if (next_rs - state.render_scale).abs() < 1e-3 && !state.applied_dirty {
+                                        continue;
+                                    }
+                                    state.render_scale = next_rs;
                                     let _ = flush_config_or_toast(
                                         &mut config_saver,
                                         &mut state,
@@ -8809,7 +8879,11 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SetFps(fps) => {
-                                state.fps_limit = clamp_fps(fps as i32) as u32;
+                                let next_fps = clamp_fps(fps as i32) as u32;
+                                if next_fps == state.fps_limit && !state.applied_dirty {
+                                    continue;
+                                }
+                                state.fps_limit = next_fps;
                                 let _ = flush_config_or_toast(
                                     &mut config_saver,
                                     &mut state,
@@ -8996,11 +9070,15 @@ pub fn run_gui(
             state.ipc_busy = false;
             ipc_busy_since = None;
             in_flight_apply_asset = None;
+            let applied_sig = in_flight_apply_sig.take();
             active_pinned_catalog_id = outcome.pinned_catalog_id;
             if outcome.ok {
                 state.daemon_running = true;
                 state.applied_asset_id = Some(outcome.asset_id);
-                state.applied_dirty = false;
+                let sig_still_current = applied_sig.as_ref().is_none_or(|(disp, fit)| {
+                    *disp == state.target_display && *fit == state.fit_mode
+                });
+                state.applied_dirty = !sig_still_current;
                 state.set_status_info(outcome.status);
                 if let Some(applied_path) = outcome.applied_target.as_deref()
                     && Path::new(applied_path).is_file()
@@ -9038,8 +9116,10 @@ pub fn run_gui(
                     Some(&non_sfw_ledger),
                 );
             } else if outcome.status.eq_ignore_ascii_case("CANCELLED") {
+                state.applied_dirty = true;
                 state.set_status_info("CANCELLED".to_string());
             } else {
+                state.applied_dirty = true;
                 set_human_error(&mut state, &outcome.status);
             }
         } else if state.ipc_busy
@@ -9048,6 +9128,8 @@ pub fn run_gui(
             state.ipc_busy = false;
             ipc_busy_since = None;
             in_flight_apply_asset = None;
+            in_flight_apply_sig = None;
+            state.applied_dirty = true;
             state.set_status_error("APPLY TIMED OUT — PLEASE RETRY".to_string());
             frame_dirty = true;
         }
@@ -12251,6 +12333,86 @@ mod tests {
             ..bp_host::MockHost::default()
         };
         assert!(apply_os_autostart(true, &bad_win_env, &bad_win_exe_host).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v240_mt12_displays_toggles_config_persistence_and_inspect_payload() {
+        let dir = std::env::temp_dir().join(format!("rastra_mt12_disp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 2,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: dir.join("appdata").to_string_lossy().into_owned(),
+            local_appdata: dir.join("localappdata").to_string_lossy().into_owned(),
+            system_root: String::new(),
+        };
+        let initial = WallpaperConfig::default();
+        save_config_checked(&env.config_path(), &initial, None).unwrap();
+
+        let mut s = GuiState::new(GuiView::Displays, ThemeId::TwilightSlate, true);
+        let mut saver = DebouncedConfigSaver::for_live_session(true);
+        saver.persist_display_id = true;
+        let no_origins = GuiSecretOrigins {
+            wallhaven: WallhavenKeyOrigin::None,
+            alphacoders: WallhavenKeyOrigin::None,
+            konachan_persist: false,
+        };
+
+        // Roundtrip every Displays setting (fit_mode, render_scale, fps_limit, pause_fs/bat, theme, auto_adapt, target_display).
+        for &(fit, expected_sm, rs, fps, pfs, pbat, tid, auto_ad, disp) in &[
+            (FitMode::Fit, ScaleMode::Fit, 0.50f32, 30u32, false, true, ThemeId::MorningMist, true, r"\\.\DISPLAY1"),
+            (FitMode::Stretch, ScaleMode::Stretch, 0.75, 60, true, false, ThemeId::LimestoneBraun, false, "all"),
+            (FitMode::Fill, ScaleMode::Fill, 1.00, 60, false, false, ThemeId::BlueprintFog, true, r"\\.\DISPLAY2"),
+            (FitMode::Fill, ScaleMode::Fill, 1.00, 30, true, true, ThemeId::CeladonSage, false, "all"),
+        ] {
+            s.fit_mode = fit;
+            s.render_scale = rs;
+            s.fps_limit = fps;
+            s.pause_fullscreen = pfs;
+            s.pause_battery = pbat;
+            s.set_theme(tid);
+            s.set_auto_adapt(auto_ad);
+            s.target_display = disp.to_string();
+            assert!(flush_config_or_toast(
+                &mut saver,
+                &mut s,
+                &initial.fx,
+                false,
+                None,
+                no_origins,
+                &env,
+            ));
+            let loaded = load_config_checked(&env.config_path()).unwrap();
+            assert_eq!(loaded.scale_mode, expected_sm);
+            assert!((loaded.render_scale - rs).abs() < 1e-3);
+            assert_eq!(loaded.fps_limit, fps as i32);
+            assert_eq!(loaded.pause_on_fullscreen, pfs);
+            assert_eq!(loaded.pause_on_battery, pbat);
+            assert_eq!(loaded.theme_id, tid.as_id());
+            assert_eq!(loaded.theme_auto_adapt, auto_ad);
+            assert_eq!(loaded.display_id, disp);
+        }
+
+        // Verify UiTestInspector JSON serializes every Displays field cleanly.
+        s.autostart_supported = true;
+        s.autostart_enabled = true;
+        s.daemon_fps = Some(30);
+        let json = build_ui_inspect_json(1, 1, &s, false, &[]);
+        let val: serde_json::Value = serde_json::from_str(&json).expect("valid inspect json");
+        assert_eq!(val["view"], "displays");
+        assert_eq!(val["target_display"], "all");
+        assert_eq!(val["fit_mode"], "fill");
+        assert_eq!(val["render_scale"], 1.0);
+        assert_eq!(val["fps_limit"], 30);
+        assert_eq!(val["pause_fullscreen"], true);
+        assert_eq!(val["pause_battery"], true);
+        assert_eq!(val["autostart_supported"], true);
+        assert_eq!(val["autostart_enabled"], true);
+        assert_eq!(val["auto_adapt"], false);
+        assert_eq!(val["daemon_fps"], 30);
 
         let _ = fs::remove_dir_all(&dir);
     }

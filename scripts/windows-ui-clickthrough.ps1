@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('blade', 'library', 'filters', 'studio-saved', 'studio-fx')]
+    [ValidateSet('blade', 'library', 'filters', 'studio-saved', 'studio-fx', 'displays')]
     [string]$Suite = 'blade',
     [string]$BinaryPath = 'target\release\rastra.exe',
     [string]$ScreenshotDir = '',
@@ -783,6 +783,74 @@ public static class RastraWin32Driver
 [RastraWin32Driver]::InitDpi()
 
 $preExistingRastraPids = @(Get-Process rastra -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$runRegSubKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
+$runRegValueName = 'Rastra'
+$preRunSnapshotTaken = $false
+$preRunValExisted = $false
+$preRunValData = $null
+$preRunValKind = [Microsoft.Win32.RegistryValueKind]::String
+if ($Suite -eq 'displays') {
+    $rkPre = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runRegSubKey, $false)
+    if ($null -ne $rkPre) {
+        try {
+            $rawPre = $rkPre.GetValue($runRegValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -ne $rawPre) {
+                $preRunValExisted = $true
+                $preRunValData = $rawPre
+                $preRunValKind = $rkPre.GetValueKind($runRegValueName)
+            }
+        } finally {
+            $rkPre.Dispose()
+        }
+    }
+    $preRunSnapshotTaken = $true
+}
+
+function Read-HkcuRunRastra {
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runRegSubKey, $false)
+    if ($null -eq $rk) { return $null }
+    try {
+        return $rk.GetValue($runRegValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $rk.Dispose()
+    }
+}
+
+function Restore-HkcuRunRastra {
+    if (-not $preRunSnapshotTaken) { return }
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runRegSubKey, $true)
+    if ($null -eq $rk) {
+        if ($preRunValExisted) {
+            $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runRegSubKey, $true)
+        } else {
+            return
+        }
+    }
+    try {
+        if ($preRunValExisted) {
+            $rk.SetValue($runRegValueName, $preRunValData, $preRunValKind)
+        } else {
+            $rk.DeleteValue($runRegValueName, $false)
+        }
+    } finally {
+        $rk.Dispose()
+    }
+}
+
+function Assert-HkcuRunRestored {
+    if (-not $preRunSnapshotTaken) { return }
+    $curVal = Read-HkcuRunRastra
+    if ($preRunValExisted) {
+        if ($null -eq $curVal -or ([string]$curVal -ne [string]$preRunValData)) {
+            throw "HKCU Run\\Rastra mismatch after restore! expected='$preRunValData' actual='$curVal'"
+        }
+    } else {
+        if ($null -ne $curVal) {
+            throw "HKCU Run\\Rastra was absent pre-run but exists after restore: '$curVal'"
+        }
+    }
+}
+
 $runId = [Guid]::NewGuid().ToString('N').Substring(0, 10)
 $tempRoot = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "rastra-ui-click-$runId"))
 $testAppData = Join-Path $tempRoot 'appdata'
@@ -3117,6 +3185,484 @@ try {
     $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' }
     Record-Pass "Compact 1120x720 layout (LEGO + BAYER max height) and all 5 themes FX Slab visual craft verified"
 
+    } elseif ($Suite -eq 'displays') {
+
+    function Read-DaemonStatusJson {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exePath
+        $psi.Arguments = "status --socket `"$pipePath`""
+        $psi.WorkingDirectory = $repoRoot
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $stripKeys = New-Object System.Collections.Generic.List[string]
+        foreach ($ek in $psi.EnvironmentVariables.Keys) {
+            if ($null -ne $ek -and ([string]$ek).StartsWith('RASTRA_', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $stripKeys.Add([string]$ek)
+            }
+        }
+        foreach ($sk in $stripKeys) {
+            [void]$psi.EnvironmentVariables.Remove($sk)
+        }
+        $psi.EnvironmentVariables['APPDATA'] = $testAppData
+        $psi.EnvironmentVariables['LOCALAPPDATA'] = $testLocalAppData
+        $psi.EnvironmentVariables['USERPROFILE'] = $testProfile
+        $psi.EnvironmentVariables['HOME'] = $testProfile
+        $psi.EnvironmentVariables['TEMP'] = $testTemp
+        $psi.EnvironmentVariables['TMP'] = $testTemp
+        $psi.EnvironmentVariables['RASTRA_TEST_OFFSCREEN_HOST'] = '1'
+        $p = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $stdout = $p.StandardOutput.ReadToEnd()
+            $stderr = $p.StandardError.ReadToEnd()
+            if (-not $p.WaitForExit(5000)) {
+                try { $p.Kill() } catch {}
+                throw "rastra status timed out after 5s"
+            }
+            if ($p.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($stdout)) {
+                throw "rastra status --socket $pipePath failed (exit=$($p.ExitCode)): $stderr"
+            }
+            return ($stdout | ConvertFrom-Json)
+        } finally {
+            $p.Dispose()
+        }
+    }
+
+    function Read-IsolatedConfigJson {
+        $cfgPath = Join-Path $testAppData 'Rastra\config.json'
+        if (-not (Test-Path -LiteralPath $cfgPath)) {
+            throw "Isolated config.json missing at $cfgPath"
+        }
+        return ([System.IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json)
+    }
+
+    function Assert-DisplaysLayout($s, [string]$label) {
+        Assert-CommandBladeAndLayout $s $label
+        $vw = [double]$s.viewport_w
+        $vh = [double]$s.viewport_h
+        $slabs = @(
+            $s.hits | Where-Object {
+                $_.action -eq 'Block' -and [double]$_.w -ge 250.0 -and [double]$_.h -ge 240.0 -and [double]$_.y -ge 68.0
+            } | Sort-Object { [double]$_.x }
+        )
+        if ($slabs.Count -lt 2) {
+            throw "[$label] Expected 2 Displays slabs (left + right), found $($slabs.Count)"
+        }
+        $left = $slabs[0]
+        $right = $slabs[$slabs.Count - 1]
+        if (Rects-Overlap $left $right) {
+            throw "[$label] Left and Right Displays slabs overlap!"
+        }
+        if ([Math]::Abs([double]$left.h - [double]$right.h) -gt 1.5 -or [Math]::Abs([double]$left.y - [double]$right.y) -gt 1.5) {
+            throw "[$label] Displays slabs asymmetric: left=($($left.y),$($left.h)) right=($($right.y),$($right.h))"
+        }
+        if ([double]$left.y -lt 70.0) {
+            throw "[$label] Displays slab collided with Command Blade: y=$($left.y)"
+        }
+        if (([double]$right.x + [double]$right.w) -gt ($vw + 0.5) -or ([double]$left.y + [double]$left.h) -gt ($vh + 0.5)) {
+            throw "[$label] Displays slabs overflow viewport ${vw}x${vh}"
+        }
+        if ($s.status_visible) {
+            $toast = Get-HitRect $s 'DismissStatus'
+            if ((Rects-Overlap $left $toast) -or (Rects-Overlap $right $toast)) {
+                throw "[$label] Bottom status toast overlaps Displays slabs!"
+            }
+        }
+        $leftRequired = @(
+            'SelectMonitor:0',
+            'SetFit:0', 'SetFit:1', 'SetFit:2',
+            'SetRenderScale:0', 'SetRenderScale:1', 'SetRenderScale:2',
+            'SetFps:30', 'SetFps:60',
+            'TogglePauseFs', 'TogglePauseBat',
+            'SetRenderScale:254', 'SetRenderScale:255'
+        )
+        if ([int]$s.monitors_count -ge 2) {
+            $leftRequired += 'TargetAll'
+        }
+        $leftCtrlHits = @()
+        foreach ($act in $leftRequired) {
+            $matches = @($s.hits | Where-Object { $_.action -eq $act })
+            if ($matches.Count -eq 0) {
+                throw "[$label] Missing Displays left-slab hit '$act'"
+            }
+            $h = $matches[$matches.Count - 1]
+            if ([double]$h.x -lt ([double]$left.x - 1.0) -or [double]$h.y -lt ([double]$left.y - 1.0) -or
+                ([double]$h.x + [double]$h.w) -gt ([double]$left.x + [double]$left.w + 1.0) -or
+                ([double]$h.y + [double]$h.h) -gt ([double]$left.y + [double]$left.h + 1.0)) {
+                throw "[$label] Left control '$act' spilled outside left slab: ($($h.x),$($h.y),$($h.w)x$($h.h))"
+            }
+            if ($act -ne 'SelectMonitor:0') {
+                $leftCtrlHits += $h
+            }
+        }
+        for ($i = 0; $i -lt $leftCtrlHits.Count; $i++) {
+            for ($j = $i + 1; $j -lt $leftCtrlHits.Count; $j++) {
+                if (Rects-Overlap $leftCtrlHits[$i] $leftCtrlHits[$j]) {
+                    throw "[$label] Left Displays controls overlap: $($leftCtrlHits[$i].action) vs $($leftCtrlHits[$j].action)"
+                }
+            }
+        }
+
+        $rightCtrlHits = @()
+        for ($ti = 0; $ti -lt 5; $ti++) {
+            $thMatches = @($s.hits | Where-Object { $_.action -eq "ThemeSwatch:$ti" -and [double]$_.y -gt 100.0 })
+            if ($thMatches.Count -eq 0) {
+                throw "[$label] Missing right-slab ThemeSwatch:$ti row"
+            }
+            $rightCtrlHits += $thMatches[$thMatches.Count - 1]
+        }
+        $rightCtrlHits += (Get-HitRect $s 'SetAutoAdapt:true')
+        $rightCtrlHits += (Get-HitRect $s 'SetAutoAdapt:false')
+        foreach ($rh in $rightCtrlHits) {
+            if ([double]$rh.x -lt ([double]$right.x - 1.0) -or [double]$rh.y -lt ([double]$right.y - 1.0) -or
+                ([double]$rh.x + [double]$rh.w) -gt ([double]$right.x + [double]$right.w + 1.0) -or
+                ([double]$rh.y + [double]$rh.h) -gt ([double]$right.y + [double]$right.h + 1.0)) {
+                throw "[$label] Right control '$($rh.action)' spilled outside right slab"
+            }
+        }
+        for ($i = 0; $i -lt $rightCtrlHits.Count; $i++) {
+            for ($j = $i + 1; $j -lt $rightCtrlHits.Count; $j++) {
+                if (Rects-Overlap $rightCtrlHits[$i] $rightCtrlHits[$j]) {
+                    throw "[$label] Right Displays controls overlap: $($rightCtrlHits[$i].action) vs $($rightCtrlHits[$j].action)"
+                }
+            }
+        }
+        return @{ left = $left; right = $right }
+    }
+
+    # D1. Resize to 1280x800, apply initial wallpaper so daemon is actively rendering, then enter DISPLAYS.
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Resize to 1280x800 for displays" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+
+    [void](Click-Action $snap 'Apply')
+    $snap = Wait-InspectCondition "Initial wallpaper applied before Displays tests" {
+        param($s) (-not $s.ipc_busy) -and (-not $s.applied_dirty) -and ($null -ne $s.applied_id) -and (-not $s.status_is_error)
+    } 12000
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss initial apply toast" { param($s) -not $s.status_visible }
+    }
+
+    [void](Click-Action $snap 'TabDisplays')
+    $snap = Wait-InspectCondition "Enter DISPLAYS view with detected monitors" {
+        param($s) ($s.view -eq 'displays') -and ([int]$s.monitors_count -ge 1)
+    } 6000
+    [void](Assert-DisplaysLayout $snap "disp-init-1280")
+
+    # Hover monitor wireframe box (lowest-y SelectMonitor:0 hit inside left slab) and click to target D1.
+    $monHits = @($snap.hits | Where-Object { $_.action -eq 'SelectMonitor:0' } | Sort-Object { [double]$_.y })
+    if ($monHits.Count -lt 2) {
+        throw "Expected both wireframe and TARGET row SelectMonitor:0 hits, found $($monHits.Count)"
+    }
+    $wireBox = $monHits[0]
+    $wx = [double]$wireBox.x + [double]$wireBox.w * 0.5
+    $wy = [double]$wireBox.y + [double]$wireBox.h * 0.5
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, $wx, $wy, [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover wireframe D1 box sets hovered_hit=SelectMonitor:0" {
+        param($s) $s.hovered_hit -eq 'SelectMonitor:0'
+    } 4000
+    Click-Rect $snap $wireBox
+    $snap = Wait-InspectCondition "Clicking wireframe D1 targets monitor and finishes apply" {
+        param($s) ($s.target_display -ne 'all') -and (-not [string]::IsNullOrWhiteSpace($s.target_display)) -and (-not $s.ipc_busy)
+    } 10000
+    $cfgDisp = Read-IsolatedConfigJson
+    if ($cfgDisp.display_id -ne $snap.target_display) {
+        throw "Persisted config.json display_id '$($cfgDisp.display_id)' != UI target_display '$($snap.target_display)'"
+    }
+    $stDisp = Read-DaemonStatusJson
+    if ($stDisp.display -ne $snap.target_display) {
+        throw "Live daemon status display '$($stDisp.display)' != UI target_display '$($snap.target_display)'"
+    }
+    if ([int]$snap.monitors_count -ge 2) {
+        [void](Click-Action $snap 'SelectMonitor:1')
+        $snap = Wait-InspectCondition "SelectMonitor:1 targets D2" {
+            param($s) ($s.target_display -ne 'all') -and ($s.target_display -ne $cfgDisp.display_id) -and (-not $s.ipc_busy)
+        } 10000
+        [void](Click-Action $snap 'TargetAll')
+        $snap = Wait-InspectCondition "TargetAll switches back to all" {
+            param($s) ($s.target_display -eq 'all') -and (-not $s.ipc_busy)
+        } 10000
+    }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss target toast" { param($s) -not $s.status_visible }
+    }
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "disp_01_topology_1280.png")
+    Record-Pass "DISPLAYS Topology Wireframe & Target Selection verified (monitors=$($snap.monitors_count), target=$($snap.target_display), config+daemon parity)"
+
+    # D2. Fit Mode: FILL | FIT | STRETCH + config persistence + idempotent re-click check.
+    foreach ($fm in @(
+        @{ code = 1; want = 'fit' },
+        @{ code = 2; want = 'stretch' },
+        @{ code = 0; want = 'fill' }
+    )) {
+        [void](Click-Action $snap "SetFit:$($fm.code)")
+        $wf = $fm.want
+        $snap = Wait-InspectCondition "Fit mode -> $wf" {
+            param($s) ($s.fit_mode -eq $wf) -and (-not $s.ipc_busy) -and (-not $s.status_is_error)
+        } 10000
+        $cfgFit = Read-IsolatedConfigJson
+        if ($cfgFit.scale_mode -ne $wf) {
+            throw "Persisted config.json scale_mode '$($cfgFit.scale_mode)' != '$wf'"
+        }
+    }
+    # Idempotent re-click on already-active FILL must not enter ipc_busy or emit error.
+    [void](Click-Action $snap 'SetFit:0')
+    Start-Sleep -Milliseconds 140
+    $snap = Read-InspectJson
+    if ($snap.fit_mode -ne 'fill' -or $snap.ipc_busy -or $snap.status_is_error) {
+        throw "Idempotent SetFit:0 re-click misbehaved (fit=$($snap.fit_mode), busy=$($snap.ipc_busy), err=$($snap.status_is_error))"
+    }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss fit toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "FIT Mode (FILL | FIT | STRETCH) clicked, persisted to config.json, and idempotent re-click verified"
+
+    # D3. Render Scale (0.50 | 0.75 | 1.00) & FPS Cap (30 | 60) -> config.json + live daemon status!
+    foreach ($rs in @(
+        @{ code = 0; want = 0.50 },
+        @{ code = 1; want = 0.75 },
+        @{ code = 2; want = 1.00 }
+    )) {
+        [void](Click-Action $snap "SetRenderScale:$($rs.code)")
+        $wrs = $rs.want
+        $snap = Wait-InspectCondition "Render Scale -> $wrs" {
+            param($s) ([Math]::Abs([double]$s.render_scale - $wrs) -le 0.01) -and (-not $s.status_is_error)
+        } 5000
+        $cfgRs = Read-IsolatedConfigJson
+        if ([Math]::Abs([double]$cfgRs.render_scale - $wrs) -gt 0.02) {
+            throw "Persisted config.json render_scale $($cfgRs.render_scale) != $wrs"
+        }
+        $swDaemonRs = [System.Diagnostics.Stopwatch]::StartNew()
+        $daemonRsOk = $false
+        while ($swDaemonRs.ElapsedMilliseconds -lt 4000) {
+            $stRs = Read-DaemonStatusJson
+            if ([Math]::Abs([double]$stRs.render_scale - $wrs) -le 0.02) {
+                $daemonRsOk = $true
+                break
+            }
+            Start-Sleep -Milliseconds 60
+        }
+        if (-not $daemonRsOk) {
+            throw "Live daemon status render_scale did not update to $wrs"
+        }
+    }
+
+    foreach ($fpsVal in @(30, 60)) {
+        [void](Click-Action $snap "SetFps:$fpsVal")
+        $wfps = $fpsVal
+        $snap = Wait-InspectCondition "FPS Cap -> $wfps" {
+            param($s) ([int]$s.fps_limit -eq $wfps) -and (-not $s.status_is_error)
+        } 5000
+        $cfgFps = Read-IsolatedConfigJson
+        if ([int]$cfgFps.fps_limit -ne $wfps) {
+            throw "Persisted config.json fps_limit $($cfgFps.fps_limit) != $wfps"
+        }
+        $swDaemonFps = [System.Diagnostics.Stopwatch]::StartNew()
+        $daemonFpsOk = $false
+        while ($swDaemonFps.ElapsedMilliseconds -lt 4000) {
+            $stFps = Read-DaemonStatusJson
+            if ([int]$stFps.fps -eq $wfps) {
+                $daemonFpsOk = $true
+                break
+            }
+            Start-Sleep -Milliseconds 60
+        }
+        if (-not $daemonFpsOk) {
+            throw "Live daemon status fps did not update to $wfps"
+        }
+    }
+    Record-Pass "RENDER SCALE (0.50 | 0.75 | 1.00) & FPS CAP (30 | 60) verified across UI, config.json, and live daemon IPC status"
+
+    # D4. Power / Pause Toggles: PAUSE FULLSCREEN & PAUSE BATTERY (hover + toggle off/on + config persistence).
+    $initPfs = [bool]$snap.pause_fullscreen
+    $pfsHit = Get-HitRect $snap 'TogglePauseFs'
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$pfsHit.x + [double]$pfsHit.w * 0.5), ([double]$pfsHit.y + [double]$pfsHit.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover PAUSE FULLSCREEN" { param($s) $s.hovered_hit -eq 'TogglePauseFs' } 3000
+    [void](Click-Action $snap 'TogglePauseFs')
+    $snap = Wait-InspectCondition "PAUSE FULLSCREEN toggled 1" { param($s) ([bool]$s.pause_fullscreen) -ne $initPfs } 4000
+    $cfgPfs1 = Read-IsolatedConfigJson
+    if ([bool]$cfgPfs1.pause_on_fullscreen -ne [bool]$snap.pause_fullscreen) {
+        throw "config.json pause_on_fullscreen mismatch after toggle 1"
+    }
+
+    $initPbat = [bool]$snap.pause_battery
+    $pbatHit = Get-HitRect $snap 'TogglePauseBat'
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$pbatHit.x + [double]$pbatHit.w * 0.5), ([double]$pbatHit.y + [double]$pbatHit.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover PAUSE BATTERY" { param($s) $s.hovered_hit -eq 'TogglePauseBat' } 3000
+    [void](Click-Action $snap 'TogglePauseBat')
+    $snap = Wait-InspectCondition "PAUSE BATTERY toggled 1" { param($s) ([bool]$s.pause_battery) -ne $initPbat } 4000
+    $cfgPbat1 = Read-IsolatedConfigJson
+    if ([bool]$cfgPbat1.pause_on_battery -ne [bool]$snap.pause_battery) {
+        throw "config.json pause_on_battery mismatch after toggle 1"
+    }
+    Start-Sleep -Milliseconds 160
+    [void](Save-Shot "disp_02_toggles_off_1280.png")
+
+    [void](Click-Action $snap 'TogglePauseFs')
+    $snap = Wait-InspectCondition "PAUSE FULLSCREEN restored" { param($s) ([bool]$s.pause_fullscreen) -eq $initPfs } 4000
+    [void](Click-Action $snap 'TogglePauseBat')
+    $snap = Wait-InspectCondition "PAUSE BATTERY restored" { param($s) ([bool]$s.pause_battery) -eq $initPbat } 4000
+    $cfgP2 = Read-IsolatedConfigJson
+    if (([bool]$cfgP2.pause_on_fullscreen -ne $initPfs) -or ([bool]$cfgP2.pause_on_battery -ne $initPbat)) {
+        throw "config.json pause toggles did not persist restore"
+    }
+    Record-Pass "PAUSE FULLSCREEN & PAUSE BATTERY hover, off/on state, and config.json persistence verified"
+
+    # D5. LAUNCH AT LOGIN (HKCU Run Registry Safety: verify initial match, hover, live toggle, and guaranteed exact restore!).
+    if (-not [bool]$snap.autostart_supported) {
+        throw "Expected autostart_supported=true on Windows 11"
+    }
+    if ([bool]$snap.autostart_enabled -ne $preRunValExisted) {
+        throw "Initial UI autostart_enabled ($($snap.autostart_enabled)) != actual HKCU Run\\Rastra presence ($preRunValExisted)"
+    }
+    $autoOnHit = Get-HitRect $snap 'SetRenderScale:254'
+    $autoOffHit = Get-HitRect $snap 'SetRenderScale:255'
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$autoOnHit.x + [double]$autoOnHit.w * 0.5), ([double]$autoOnHit.y + [double]$autoOnHit.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover LAUNCH AT LOGIN ON" { param($s) $s.hovered_hit -eq 'SetRenderScale:254' } 3000
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$autoOffHit.x + [double]$autoOffHit.w * 0.5), ([double]$autoOffHit.y + [double]$autoOffHit.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover LAUNCH AT LOGIN OFF" { param($s) $s.hovered_hit -eq 'SetRenderScale:255' } 3000
+
+    try {
+        if ($preRunValExisted) {
+            # Toggle OFF -> verify registry removed -> toggle ON -> verify written -> restore exact original value in finally!
+            [void](Click-Action $snap 'SetRenderScale:255')
+            $snap = Wait-InspectCondition "LAUNCH AT LOGIN -> OFF" {
+                param($s) (-not [bool]$s.autostart_enabled) -and $s.status_visible -and (-not $s.status_is_error) -and ($s.status -like '*DISABLED*')
+            } 6000
+            if ($null -ne (Read-HkcuRunRastra)) {
+                throw "HKCU Run\\Rastra still present after LAUNCH AT LOGIN OFF"
+            }
+            [void](Click-Action $snap 'SetRenderScale:254')
+            $snap = Wait-InspectCondition "LAUNCH AT LOGIN -> ON" {
+                param($s) ([bool]$s.autostart_enabled) -and $s.status_visible -and (-not $s.status_is_error) -and ($s.status -like '*ENABLED*')
+            } 6000
+            if ($null -eq (Read-HkcuRunRastra)) {
+                throw "HKCU Run\\Rastra missing after LAUNCH AT LOGIN ON"
+            }
+        } else {
+            [void](Click-Action $snap 'SetRenderScale:254')
+            $snap = Wait-InspectCondition "LAUNCH AT LOGIN -> ON" {
+                param($s) ([bool]$s.autostart_enabled) -and $s.status_visible -and (-not $s.status_is_error) -and ($s.status -like '*ENABLED*')
+            } 6000
+            if ($null -eq (Read-HkcuRunRastra)) {
+                throw "HKCU Run\\Rastra missing after LAUNCH AT LOGIN ON"
+            }
+            [void](Click-Action $snap 'SetRenderScale:255')
+            $snap = Wait-InspectCondition "LAUNCH AT LOGIN -> OFF" {
+                param($s) (-not [bool]$s.autostart_enabled) -and $s.status_visible -and (-not $s.status_is_error) -and ($s.status -like '*DISABLED*')
+            } 6000
+            if ($null -ne (Read-HkcuRunRastra)) {
+                throw "HKCU Run\\Rastra still present after LAUNCH AT LOGIN OFF"
+            }
+        }
+    } finally {
+        try { Restore-HkcuRunRastra } catch { Write-Warning "Inner HKCU Run restore error: $($_.Exception.Message)" }
+    }
+    Assert-HkcuRunRestored
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss autostart toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "LAUNCH AT LOGIN hover, live OFF/ON toggle, status toast, and exact HKCU Run\\Rastra restore verified"
+
+    # D6. APPEARANCE / THEMES slab + AUTO ADAPT TO WALLPAPER toggle + explicit theme disables Auto Adapt.
+    [void](Click-Action $snap 'SetAutoAdapt:true')
+    $snap = Wait-InspectCondition "AUTO ADAPT -> ON" {
+        param($s) ([bool]$s.auto_adapt) -and $s.status_visible -and ($s.status -like '*AUTO ADAPT: ON*')
+    } 4000
+    $cfgAa1 = Read-IsolatedConfigJson
+    if (-not [bool]$cfgAa1.theme_auto_adapt) {
+        throw "config.json theme_auto_adapt did not persist true"
+    }
+    # Click right-slab ThemeSwatch:3 (BLUEPRINT FOG) while Auto Adapt is ON -> turns Auto Adapt OFF and applies Blueprint Fog!
+    $slabBlueprint = @($snap.hits | Where-Object { $_.action -eq 'ThemeSwatch:3' -and [double]$_.y -gt 100.0 }) | Select-Object -Last 1
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$slabBlueprint.x + [double]$slabBlueprint.w * 0.5), ([double]$slabBlueprint.y + [double]$slabBlueprint.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Hover right-slab BLUEPRINT FOG row" { param($s) $s.hovered_hit -eq 'ThemeSwatch:3' } 3000
+    Click-Rect $snap $slabBlueprint
+    $snap = Wait-InspectCondition "Clicking right-slab theme disables Auto Adapt and activates blueprint_fog" {
+        param($s) ($s.theme_id -eq 'blueprint_fog') -and (-not [bool]$s.auto_adapt) -and ($s.status -like '*AUTO ADAPT OFF*')
+    } 4000
+    $cfgAa2 = Read-IsolatedConfigJson
+    if ($cfgAa2.theme_id -ne 'blueprint_fog' -or [bool]$cfgAa2.theme_auto_adapt) {
+        throw "config.json mismatch after right-slab theme click: theme=$($cfgAa2.theme_id) auto=$($cfgAa2.theme_auto_adapt)"
+    }
+    [void](Click-Action $snap 'SetAutoAdapt:true')
+    $snap = Wait-InspectCondition "AUTO ADAPT -> ON again" { param($s) [bool]$s.auto_adapt } 4000
+    [void](Click-Action $snap 'SetAutoAdapt:false')
+    $snap = Wait-InspectCondition "AUTO ADAPT -> OFF" { param($s) -not [bool]$s.auto_adapt } 4000
+    $cfgAa3 = Read-IsolatedConfigJson
+    if ([bool]$cfgAa3.theme_auto_adapt) {
+        throw "config.json theme_auto_adapt did not persist false"
+    }
+    Record-Pass "APPEARANCE / THEMES slab selection + AUTO ADAPT TO WALLPAPER ON/OFF + auto-disable on explicit theme verified"
+
+    # D7. Capture DISPLAYS in ALL 5 themes at 1280x800 + compact 1120x720 (dark & light) for visual inspection!
+    # Move cursor to a neutral corner so hover outlines don't distort clean theme snapshots.
+    $dispThemes = @(
+        @{ idx = 0; id = 'twilight_slate';  shot = 'disp_03_theme_twilight_1280.png' },
+        @{ idx = 1; id = 'morning_mist';    shot = 'disp_04_theme_morning_mist_1280.png' },
+        @{ idx = 2; id = 'limestone_braun'; shot = 'disp_05_theme_limestone_1280.png' },
+        @{ idx = 3; id = 'blueprint_fog';   shot = 'disp_06_theme_blueprint_1280.png' },
+        @{ idx = 4; id = 'celadon_sage';    shot = 'disp_07_theme_celadon_1280.png' }
+    )
+    foreach ($dt in $dispThemes) {
+        $rowHit = @($snap.hits | Where-Object { $_.action -eq "ThemeSwatch:$($dt.idx)" -and [double]$_.y -gt 100.0 }) | Select-Object -Last 1
+        Click-Rect $snap $rowHit
+        $wantTid = $dt.id
+        $snap = Wait-InspectCondition "Displays theme -> $wantTid" { param($s) $s.theme_id -eq $wantTid } 4000
+        if ($snap.status_visible) {
+            [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+            $snap = Wait-InspectCondition "Dismiss theme toast for clean capture" { param($s) -not $s.status_visible } 3000
+        }
+        [RastraWin32Driver]::MoveClientLogical($guiHwnd, 24.0, 24.0, [double]$snap.ui_scale)
+        [void](Assert-DisplaysLayout $snap "disp-theme-$wantTid-1280")
+        Start-Sleep -Milliseconds 260
+        [void](Save-Shot $dt.shot)
+    }
+
+    # Compact 1120x720 in Dark (Twilight Slate) + Light (Blueprint Fog)
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1120, 720, $false)
+    $snap = Wait-InspectCondition "Resize to 1120x720 for compact Displays check" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1120.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 720.0) -le 6.0)
+    } 4000
+    foreach ($ct in @(
+        @{ idx = 0; id = 'twilight_slate'; shot = 'disp_08_twilight_1120.png' },
+        @{ idx = 3; id = 'blueprint_fog';  shot = 'disp_09_blueprint_1120.png' }
+    )) {
+        $rowHit = @($snap.hits | Where-Object { $_.action -eq "ThemeSwatch:$($ct.idx)" -and [double]$_.y -gt 100.0 }) | Select-Object -Last 1
+        Click-Rect $snap $rowHit
+        $wantTid = $ct.id
+        $snap = Wait-InspectCondition "1120x720 Displays theme -> $wantTid" { param($s) $s.theme_id -eq $wantTid } 4000
+        if ($snap.status_visible) {
+            [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+            $snap = Wait-InspectCondition "Dismiss 1120 theme toast" { param($s) -not $s.status_visible } 3000
+        }
+        [RastraWin32Driver]::MoveClientLogical($guiHwnd, 24.0, 24.0, [double]$snap.ui_scale)
+        [void](Assert-DisplaysLayout $snap "disp-theme-$wantTid-1120")
+        Start-Sleep -Milliseconds 260
+        [void](Save-Shot $ct.shot)
+    }
+
+    # Restore 1280x800 + Twilight Slate before WM_CLOSE
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Restore 1280x800" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'ThemeSwatch:0')
+    $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' } 4000
+    Record-Pass "All 5 Themes at 1280x800 + compact 1120x720 (dark & light) DISPLAYS visual craft & layout verified"
+
     }
 
     # Clean graceful exit via WM_CLOSE.
@@ -3134,6 +3680,7 @@ try {
     Write-Host "Screenshots saved in: $shotDir"
 }
 finally {
+    try { Restore-HkcuRunRastra } catch { Write-Warning "HKCU Run restore error: $($_.Exception.Message)" }
     try { [RastraWin32Driver]::ReleaseAllModifiersAndMouse() } catch { Write-Warning "Modifier release error: $($_.Exception.Message)" }
 
     if ($null -ne $guiProc -and -not $guiProc.HasExited) {
