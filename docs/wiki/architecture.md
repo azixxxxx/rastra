@@ -1,8 +1,8 @@
-# Architecture (`v2.4.0`)
+# Architecture (`v2.4.1`)
 
 ## Cargo Workspace (ADR-0006b .. ADR-0013)
 
-Rastra is a **single Cargo workspace** (`MSRV 1.88`) compiling to **one release binary** (`rastra` / `rastra.exe`: **`3.61 MiB`** on macOS arm64, **`4.19 MiB`** on Windows 11 x64 [MT #27 sweep]; `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
+Rastra is a **single Cargo workspace** (`MSRV 1.88`) compiling to **one release binary** (`rastra` / `rastra.exe`: **`3.62 MiB`** on macOS arm64 `v2.4.1`, **`4.19 MiB`** on Windows 11 x64 [`v2.4.0` MT #27]; `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
 
 ```text
 rastra (bp-app, entry binary + gui/* workers + fx-qa / shader-qa)
@@ -37,7 +37,7 @@ flowchart LR
   A["Autostart (LaunchAgent / HKCU Run)"] --> D
 ```
 
-## File Map (`v2.4.0`)
+## File Map (`v2.4.1`)
 
 ### `crates/bp-core/` — Core parsers, FX, shaders & naga pipeline
 
@@ -45,7 +45,7 @@ flowchart LR
 - `.tex` parser with direct `BC1/BC2/BC3` compressed GPU pass-through (`256 MiB` preflight cap)
 - `project.json`/`scene.json` tolerant parsers (`256 MiB` cap), `WallpaperConfig` (default `render_scale = 1.0`, unified `win_retry` backoff), `depth_engine` (optional on-demand `Depth-Anything-V2-Small` 2.5D depth maps), `video_submission`, and `bp-ipc` v1 NDJSON schema
 - **naga WGSL -> MSL & HLSL SM 5.0** pipeline for all **95** curated shaders (`shader_catalog.rs`, 5 removed weak shaders kept as `LEGACY_ALIASES`)
-- **98 Active SOTA GPU FX (`effects.rs`, `fx_pack.rs`, `shaders/fx/`)**: `29` single-mode legacy + `69` modular modes with 256-byte `FxParams` v2 (`CMYK` tombstoned -> `Halftone`, `FxParams::from_v2` LIVE motion fix), transitive WGSL helper pruner (`prune_wgsl_helpers`, Win11 cold FXC `~10.6 s -> ~451–634 ms`), 5-tap Catmull-Rom bicubic sampling (`fx_sample_bicubic`, `fx_dark_guard`, `fx_sample_peak_cell` in `effects.rs` + per-mode Catmull-Rom/dark-guard helpers in `shaders/fx/modes/*.wgsl`), zero local `array<` GPU spills, `max_msl = 41,414 B` and `max_hlsl = 37,610 B`
+- **98 Active SOTA GPU FX (`effects.rs`, `fx_pack.rs`, `shaders/fx/`)**: `29` single-mode legacy + `69` modular modes with 256-byte `FxParams` v2 (`CMYK` tombstoned -> `Halftone`, `FxParams::from_v2` LIVE motion fix), transitive WGSL helper pruner (`prune_wgsl_helpers`, Win11 cold FXC `~10.6 s -> ~451–634 ms`), 5-tap Catmull-Rom bicubic sampling (`fx_sample_bicubic`, `fx_dark_guard`, `fx_sample_peak_cell` in `effects.rs` + per-mode Catmull-Rom/dark-guard helpers in `shaders/fx/modes/*.wgsl`), `v2.4.1` distinct 3D depth-parallax `living_scene` (`mode == 25`) vs `water_flow` (`mode == 26`), zero local `array<` GPU spills, `max_msl = 41,414 B` and `max_hlsl = 37,610 B`
 - `transition.rs` shader generator (`350 ms` dew/wipe/bayer, bitwise `tr_bayer8` with zero array spills)
 
 ### `crates/bp-catalog/` — Open 4K/8K content platform & discovery
@@ -53,7 +53,7 @@ flowchart LR
 - Legally-clean `MIT` built-in catalog (`catalog/v1/index.json` 59 entries + LZ4 `catalog/v2/` with lazy shards; whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
 - Built-in verified sources: hardened `SPACE` feeds (`space_feeds.rs`: ESA Webb/Hubble/ESO + NASA), AIC IIIF, The Met Open Access, Wikimedia Featured, Cleveland Museum of Art, NGA, SMK, Wellcome Collection, local read-only Apple Aerials & Steam Workshop `431960` scanners
 - Live community discovery: `WALLHAVEN` (enabled by default in UI, infinite pagination + optional personal API key), `ANIME` (`konachan.net`/`konachan.com`), and `ALPHA` (Alpha Coders BYOK). `POLY` (Poly Haven) removed from active Library tabs and discovery in `v2.3.1`
-- Global **`ContentPurity`** (`SFW | SKETCHY | NSFW`) with unconditional illegal-tag bans and 32-pass fail-closed percent-decoding (`percent_decode_fixpoint_checked` at 5 sites + 32-pass per-layer loop in `byok::marker_rating`)
+- Global **`ContentPurity`** (`SFW | SKETCHY | NSFW`) + fail-closed `FEED: ALL | ONLY NSFW` mode (active only under `NSFW`: Wallhaven `purity=001`, Konachan `rating:explicit`, AlphaCoders) with unconditional illegal-tag bans and 32-pass fail-closed percent-decoding (`percent_decode_fixpoint_checked` at 5 sites + 32-pass per-layer loop in `byok::marker_rating`)
 - Bilingual 187-concept precision search (`search.rs`, `search/parse.rs`, `search/dictionary.rs`)
 - `2 GiB` LRU disk cache with streaming `SHA-256` and dedicated v2 buckets (`manifest`, `search_response`, `tag_proof`, `thumbnail`)
 
@@ -72,8 +72,8 @@ flowchart LR
 
 - **`clay.h`** (C99 single-header, **`384 KiB` static arena**, zero `malloc`) layout engine (`64.60%` peak utilization under headless churn)
 - `gui_motion` (`120Hz` critically-damped Bauhaus springs, `180ms` theme crossfade, header `[ A/B ]`, magnetic detents, Drag-and-Drop drafting overlay)
-- 5 WCAG AA contrast-guarded themes (`ensure_contrast_color`: `7.0` ink / `4.5` muted / `3.0` accents/borders), 7 Library tabs, 1-click `ContentPurity` pill + `FILTERS` sync, dynamic `KIND` row, `5×2` Studio FX matrix, contextual retro palettes, `LAUNCH AT LOGIN`, `APPLY / SAVING / APPLIED`, and isolated `Ctrl/Cmd+1/2/3/F` shortcuts
-- Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_d3d11.c, bp_ui_d3d11_compiler.c}` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u` `/O1`, `2x BGRA8` swapchain, `1/4`-res Kawase blur, `64×64` blue-noise grain, `1024×1024` `R8` glyph atlas)
+- 5 WCAG AA contrast-guarded themes (`ensure_contrast_color`: `7.0` ink / `4.5` muted / `3.0` accents/borders), 7 Library tabs, 1-click `ContentPurity` pill + decluttered `FILTERS` popover (`FEED: ALL | ONLY NSFW` shown only under `NSFW`), dynamic `KIND` row, `5×2` Studio FX matrix with `CLEAR` always pinned at slot 0 of every category page (incl. `2×4` `LIVE` grid), contextual retro palettes, `LAUNCH AT LOGIN`, `APPLY / SAVING / APPLIED`, and isolated `Ctrl/Cmd+1/2/3/F` shortcuts
+- Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_metal_preview.m, bp_ui_d3d11.c, bp_ui_d3d11_preview.c, bp_ui_d3d11_compiler.c}` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u` `/O1`, `compile_pending` preserved across target reallocation for 1-click cold FX apply on both Metal and D3D11, `2x BGRA8` swapchain, `1/4`-res Kawase blur, `64×64` blue-noise grain, `1024×1024` `R8` glyph atlas)
 
 ### `crates/bp-app/` — Single release binary & QA runners
 
@@ -116,4 +116,4 @@ All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI chang
 
 - `scripts/`: `build-macos.sh`, `build-windows.ps1`, `package-macos.sh`, `package-windows.ps1`, `windows-smoke.ps1`, `windows-memory.ps1`, `windows-fx-perf.ps1`, `windows-fx-quality.ps1`, `windows-ui-clickthrough.ps1`, `windows-stress-phase1..4.ps1`, `curate-catalog.py`, `update-manifests.py`.
 - `.github/workflows/`: `ci.yml` (`native-hygiene`, `macos-arm64`, `windows-2025`), `release.yml` (`version`, `verified-artifacts`, `release`).
-- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop manifests (`2.4.0`).
+- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop manifests (`2.4.1`).

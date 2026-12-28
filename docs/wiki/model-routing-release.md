@@ -1,6 +1,6 @@
-# Roadmap, Model Routing & Release Architecture (`v2.4.0`)
+# Roadmap, Model Routing & Release Architecture (`v2.4.1`)
 
-## Release Milestones (`v0.1.1 -> v2.4.0`, strict macOS + Win11 parity)
+## Release Milestones (`v0.1.1 -> v2.4.1`, strict macOS + Win11 parity)
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -11,7 +11,8 @@
 | **v2.3.0** | 69 modular WGSL FX (`shaders/fx/`, `fx_pack`, `fx-qa`), 256-byte `FxParams` v2, 5×2 Studio category matrix | Shipped |
 | **v2.3.1 (`ADR-0012`)** | Win11 hybrid `STATIC_DIB` & 10 `/DELAYLOAD` DLLs, 69-FX GPU optimization (`D3DCompile /O1`, 0 `array<` spills, `58.2+ FPS` `@ 2880×1800`), 7 Library tabs (`POLY` removed), global `ContentPurity` + instant purge, Studio/Displays polish (`LAUNCH AT LOGIN`, `384 KiB` Clay arena) | Shipped |
 | **v2.3.2** | Win11 `24H2/26H2` raised `Progman` static WARP DirectComposition presenter (`bp_win_static_dcomp.c`: 100% DWM-visible static images & static FX, `0.20 MiB` WSPriv, `igc64=False`), 1-click rapid FX switching (`preview_pending` + coalescing DXBC/Metal compile queues + locked wake), calm Command Blade `SAVING` indicator, transparent `GALLERY`/`WEBB/ESO` tabs + bulletproof astrophotography filter (`space_feeds` v2), collapsible Studio left `SAVED` drawer, legacy `X4000` fix | Shipped |
-| **v2.4.0 (`ADR-0013`)** | 30-MT Win11 + macOS parity hardening: single-mode legacy FX + transitive WGSL pruner (`~10.6 s -> ~451–634 ms` cold FXC), `BP_GRAPHICS_MAX_REUSE=48u` D3D11 generation rotation (`1,049.7 -> 223.4 MiB`, flat OLS), all **98/98** active FX upgraded to SOTA anti-blur (5-tap Catmull-Rom, analytical AA, `FxParams::from_v2` LIVE motion fix, `98/98 fx-qa PASS` on Metal & D3D11), fail-closed `NonSfwLedger` + `commit_gate` + `is_confirmed_not_found` + 32-pass URL fixpoint, 5-theme WCAG AA/hover polish, **`59/59`** Win32 UI click-through suites, and **`120.43 min`** 4-phase Win11 stress soak (`0` crashes, `0` leaks, `57.17 FPS` `@ 2880×1800`) | **Active (`2.4.0`)** |
+| **v2.4.0 (`ADR-0013`)** | 30-MT Win11 + macOS parity hardening: single-mode legacy FX + transitive WGSL pruner (`~10.6 s -> ~451–634 ms` cold FXC), `BP_GRAPHICS_MAX_REUSE=48u` D3D11 generation rotation (`1,049.7 -> 223.4 MiB`, flat OLS), all **98/98** active FX upgraded to SOTA anti-blur (5-tap Catmull-Rom, analytical AA, `FxParams::from_v2` LIVE motion fix, `98/98 fx-qa PASS` on Metal & D3D11), fail-closed `NonSfwLedger` + `commit_gate` + `is_confirmed_not_found` + 32-pass URL fixpoint, 5-theme WCAG AA/hover polish, **`59/59`** Win32 UI click-through suites, and **`120.43 min`** 4-phase Win11 stress soak (`0` crashes, `0` leaks, `57.17 FPS` `@ 2880×1800`) | Shipped |
+| **v2.4.1** | UX & FX polish (`fix/v241-ux-fx-polish`): 1-click cold FX apply on D3D11 (`bp_d3d_pv_release_targets` preserves `compile_pending` matching Metal parity), distinct 3D depth-parallax `Living Scene` (`mode == 25`) vs `Water Flow` (`mode == 26`), always-pinned `CLEAR` at slot 0 of every FX category tab (incl. `2×4` `LIVE` grid), and decluttered `FILTERS` popover with fail-closed `FEED: ALL | ONLY NSFW` under `NSFW` (Library/`SAVED`, Wallhaven `001`, Konachan `rating:explicit`, AlphaCoders) | **Active (`2.4.1`)** |
 
 ## Model Routing Matrix (Mirrors `AGENTS.md`)
 

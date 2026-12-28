@@ -1,14 +1,14 @@
-# Performance Budgets & QA Gates (`v2.4.0`)
+# Performance Budgets & QA Gates (`v2.4.1`)
 
-## `v2.4.0` Measured G5 Results & Budgets (ADR-0006b, ADR-0012, ADR-0013)
+## `v2.4.1` Measured G5 Results & Budgets (ADR-0006b, ADR-0012, ADR-0013)
 
 Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `26H2` (`26300.10253`, `x86_64`)** (`2880×1800` Retina display, default `render_scale = 1.0`). Detailed reports live in [docs/qa/](../qa/).
 
 | Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`, Predator) |
 |---|---:|---:|---:|
-| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | **`3.61 MiB`** (`3,780,864 B`) | **`4.19 MiB`** (`4,388,352 B`, MT #27 sweep) |
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | **`3.62 MiB`** (`3,797,408 B`, `v2.4.1`) | **`4.19 MiB`** (`4,388,352 B`, `v2.4.0` MT #27) |
 | GUI closed | `0.0 MiB` | **`0.0 MiB`** | **`0.0 MiB`** (`107/107` cold open/close cycles) |
-| Headless GUI (`1280×760@2x`) | `<= 45 MiB`, Clay `< 384 KiB` | **`PASS`** (`4/4` PNGs, Clay `245,824 / 393,216 B` = `62.5%`) | **`PASS`**, `33.8 MiB` GPU, Clay `254,016 / 393,216 B` (`64.6%`) |
+| Headless GUI (`1280×760@2x`) | `<= 45 MiB`, Clay `< 384 KiB` | **`PASS`** (`36.52 MiB` GPU, Clay `245,824 / 393,216 B` = `62.5%`) | **`PASS`**, `33.8 MiB` GPU, Clay `254,016 / 393,216 B` (`64.6%`) |
 | Win11 `BASELINE_IDLE` daemon | minimal | N/A | **`3.79 MiB` Commit** (`1.83 MiB` `WSPriv`, `38` DLLs, `0` GPU/Media/Net/DWrite) |
 | Win11 `STATIC_WARP_DCOMP` (`26H2` raised `Progman`, `2880×1800`) | 100% DWM visible / `< 2 MiB` `WSPriv` | N/A | **100% visible on `Progman`**, **`0.20 MiB`** initial / **`0.695–0.836 MiB`** post-30m settled `WSPriv`, **`igc64=False`** |
 | Win11 `STATIC_DIB` (classic non-raised `WorkerW`) | `<= 32 MiB` Commit / `< 2 MiB` `WSPriv` | N/A | **`23.77 MiB` Commit**, **`0.176 MiB` `WSPriv`**, `39` DLLs |
@@ -23,11 +23,11 @@ Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `26H
 | Live Win32 UI click-through (`windows-ui-clickthrough.ps1`) | `59/59 PASS` | N/A | **`59/59 PASS`** (`blade` 11, `library` 10, `filters` 8, `studio-saved` 11, `studio-fx` 9, `displays` 10; `172.2 s`) |
 | Local `array<` GPU spills (`shaders/fx/`, `transition.rs`) | `0` hits | **`0` hits** | **`0` hits** |
 | Preview SSD writes | `0 B/s` (ABI v3 in-memory ring) | **`0 B/s`** | **`0 B/s`** |
-| Test suite & compiler warnings | `0` warnings | **`772 passed`**, `0` clippy | **`755 passed`** (MT #27 sweep), `0` clippy, **`0` MSVC `/W3`** |
+| Test suite & compiler warnings | `0` warnings | **`778 passed`** (`v2.4.1`), `0` clippy | **`755 passed`** (`v2.4.0` MT #27), `0` clippy, **`0` MSVC `/W3`** |
 
 ### Key Optimization Levers (`ADR-0006b` + `ADR-0012` + `ADR-0013`)
 
-1. **Binary diet**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows (`3.61 MiB` macOS, `4.19 MiB` Win11).
+1. **Binary diet**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows (`3.62 MiB` macOS `v2.4.1`, `4.19 MiB` Win11).
 2. **Windows 11 Hybrid `STATIC_WARP_DCOMP` / `STATIC_DIB` + 10 `/DELAYLOAD` DLLs**: `bp_win_static_dcomp.c` (raised `Progman`) and `bp_win_static.c` (classic `WorkerW`) keep settled static `WorkingSetPrivate` at `0.18–0.84 MiB` with zero Intel GPU compiler DLLs (`igc64=False`); `crates/bp-app/build.rs` delay-loads 10 DLLs behind SEH-safe System32-pinned probes (`bp_win_delay.c`).
 3. **2s `ID3D11Device` grace reuse, `BP_GRAPHICS_MAX_REUSE=48u` rotation & idle-trimmed RGBA cache**: `bp_win_graphics.c` (`RASTRA_GRAPHICS_GRACE_MS=2000`, `BP_GRAPHICS_MAX_REUSE=48u`) preserves `22.0 ms` warm switches while permanently eliminating Intel Arc UMD commit growth (`1,049.7 -> 223.4 MiB`); `bp_win_image_cache.c` trims decoded RGBA buffers after `2s` idle.
 4. **98-FX single-mode codegen, transitive WGSL pruning & SOTA anti-blur**: single-mode legacy FX emission + `fx_pack::prune_wgsl_helpers` cut cold Win11 FXC compile from `~10.6 s` to `~451–634 ms` with `D3DCompile /O1`, `0` local `array<` spills, `max_msl = 41,414 B`, `max_hlsl = 37,610 B`, 5-tap Catmull-Rom bicubic sampling, analytical AA, and `0` CRUSHED/CLIPPED/NEAR_NOOP.
@@ -39,7 +39,7 @@ Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `26H
 | Gate | Exact Check | Required |
 |---|---|---|
 | **G0** | `cargo check --workspace --all-targets` | All PRs |
-| **G1** | `cargo test --workspace` (`772 passed` macOS, `755+` Win11; `bp-importers`: `116` tests, `community_shaders.rs`: `16`) | All PRs |
+| **G1** | `cargo test --workspace` (`778 passed` macOS `v2.4.1`, `755+` Win11; `bp-importers`: `116` tests, `community_shaders.rs`: `16`) | All PRs |
 | **G2** | `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings) + `0` MSVC `/W3` C warnings | All PRs |
 | **G3** | macOS arm64 release build + Metal/CPU `smoke-render` + `fx-qa --all` (`98/98`) + headless GUI PNG > 0 bytes + live IPC | All PRs |
 | **G4** | Predator Windows 11 x64 native build + `cargo test` + `windows-smoke.ps1` + `fx-qa --all` (`98/98`) + D3D11/DComp/HLSL/GUI headless PNG + CI | All PRs |
