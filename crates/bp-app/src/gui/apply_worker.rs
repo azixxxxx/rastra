@@ -5,7 +5,8 @@
 //! freezes the UI or hangs on exit.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,7 +23,10 @@ use bp_core::config::ScaleMode;
 use bp_core::effects::FxConfigV2;
 use bp_host::{BP_CAP_HTTP_STREAM, BP_OK, LiveHost, WallpaperHost, has_cap};
 
-use crate::catalog_runtime::{HostHttpFetcher, resolve_v2_detail};
+use crate::catalog_runtime::{
+    HostHttpFetcher, ensure_safe_dir, is_regular_file, is_regular_meta, remove_file_retry,
+    rename_replace_retry, resolve_v2_detail,
+};
 use crate::commands::{AppEnv, ipc_send_with_autospawn, prepare_apply_request_v2};
 use crate::gui::wake_signal::WakeSignal;
 
@@ -100,14 +104,19 @@ struct SharedState {
     shutdown: bool,
 }
 
+struct ActiveJobInfo {
+    generation: u64,
+    asset_id: AssetId,
+    prev_pinned_catalog_id: Option<String>,
+}
+
 struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        if let Ok(mut done) = self.0.0.lock() {
-            *done = true;
-            self.0.1.notify_all();
-        }
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.1.notify_all();
     }
 }
 
@@ -116,6 +125,9 @@ pub struct ApplyWorker {
     latest_gen: Arc<AtomicU64>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    commit_gate: Arc<Mutex<()>>,
+    active_job: Mutex<Option<ActiveJobInfo>>,
+    wake: Option<Arc<WakeSignal>>,
     tx: Sender<ApplyOutcome>,
     rx: Receiver<ApplyOutcome>,
     handle: Option<JoinHandle<()>>,
@@ -137,24 +149,26 @@ impl ApplyWorker {
             Condvar::new(),
         ));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let commit_gate = Arc::new(Mutex::new(()));
         let (tx, rx) = mpsc::channel::<ApplyOutcome>();
 
         let gen_bg = Arc::clone(&latest_gen);
         let shared_bg = Arc::clone(&shared);
         let done_bg = Arc::clone(&done);
+        let gate_bg = Arc::clone(&commit_gate);
         let tx_bg = tx.clone();
+        let wake_bg = wake.clone();
         let handle = match thread::Builder::new()
             .name("rastra-apply-worker".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(gen_bg, shared_bg, tx_bg, wake);
+                worker_loop(gen_bg, shared_bg, gate_bg, tx_bg, wake_bg);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("rastra: failed to spawn apply worker thread: {e}");
-                if let Ok(mut d) = done.0.lock() {
-                    *d = true;
-                }
+                let mut d = done.0.lock().unwrap_or_else(|p| p.into_inner());
+                *d = true;
                 None
             }
         };
@@ -163,18 +177,39 @@ impl ApplyWorker {
             latest_gen,
             shared,
             done,
+            commit_gate,
+            active_job: Mutex::new(None),
+            wake,
             tx,
             rx,
             handle,
         }
     }
 
+    fn is_worker_dead(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+            || *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bump_gen(&self) -> u64 {
+        let mut cur = self.latest_gen.load(Ordering::SeqCst);
+        loop {
+            let next = cur.wrapping_add(1).max(1);
+            match self
+                .latest_gen
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
     /// Submit a new apply job, cancelling/superseding any earlier pending or in-flight request.
     pub fn submit(&self, mut job: ApplyJob) -> u64 {
-        let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let generation = self.bump_gen();
         job.generation = generation;
-        let worker_dead = self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d);
-        if worker_dead {
+        if self.is_worker_dead() {
             let outcome = ApplyOutcome {
                 generation,
                 asset_id: job.asset_id,
@@ -185,10 +220,18 @@ impl ApplyWorker {
             };
             if let Err(e) = self.tx.send(outcome) {
                 eprintln!("rastra: apply outcome channel closed: {e}");
+            } else if let Some(w) = &self.wake {
+                w.notify();
             }
             return generation;
         }
-        if let Ok(mut st) = self.shared.0.lock() {
+        *self.active_job.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveJobInfo {
+            generation,
+            asset_id: job.asset_id,
+            prev_pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
+        });
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.pending = Some(job);
             self.shared.1.notify_all();
         }
@@ -202,14 +245,16 @@ impl ApplyWorker {
     /// Cancel any pending or in-flight apply job and drain queued outcomes immediately
     /// (used during Strict Instant Purge on `ContentPurity` step-down).
     pub fn cancel(&self) -> u64 {
-        let generation = self
-            .latest_gen
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        if let Ok(mut st) = self.shared.0.lock() {
+        let generation = self.bump_gen();
+        *self.active_job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.pending = None;
             self.shared.1.notify_all();
         }
+        // Synchronize with any in-progress pin commit section so a cancelled job cannot commit
+        // pins after `cancel()` returns.
+        let _gate = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
         while self.rx.try_recv().is_ok() {}
         generation
     }
@@ -223,14 +268,45 @@ impl ApplyWorker {
                 out = Some(res);
             }
         }
-        out
+        if out.is_some() {
+            *self.active_job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return out;
+        }
+        if self.is_worker_dead() {
+            // Re-drain `rx` after observing worker exit so an outcome sent right before thread
+            // termination is never replaced by a false `WORKER EXITED` error.
+            while let Ok(res) = self.rx.try_recv() {
+                if res.generation == cur {
+                    out = Some(res);
+                }
+            }
+            if out.is_some() {
+                *self.active_job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return out;
+            }
+            let mut active = self.active_job.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(info) = active.take()
+                && info.generation == cur
+            {
+                return Some(ApplyOutcome {
+                    generation: cur,
+                    asset_id: info.asset_id,
+                    ok: false,
+                    status: "APPLY ERR: WORKER EXITED".to_string(),
+                    applied_target: None,
+                    pinned_catalog_id: info.prev_pinned_catalog_id,
+                });
+            }
+        }
+        None
     }
 }
 
 impl Drop for ApplyWorker {
     fn drop(&mut self) {
-        self.latest_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut st) = self.shared.0.lock() {
+        self.bump_gen();
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.pending = None;
             self.shared.1.notify_all();
@@ -238,25 +314,24 @@ impl Drop for ApplyWorker {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        let exited = if let Ok(mut finished) = self.done.0.lock() {
+        let exited = {
+            let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
             let mut wait_left = WORKER_DROP_GRACE;
             let mut ok = *finished;
             while !ok && !wait_left.is_zero() {
                 let start = Instant::now();
-                match self.done.1.wait_timeout(finished, wait_left) {
-                    Ok((next, _)) => {
-                        finished = next;
-                        ok = *finished;
-                        wait_left = wait_left.saturating_sub(start.elapsed());
-                    }
-                    Err(_) => break,
-                }
+                let (next, _) = self
+                    .done
+                    .1
+                    .wait_timeout(finished, wait_left)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+                ok = *finished;
+                wait_left = wait_left.saturating_sub(start.elapsed());
             }
             ok
-        } else {
-            false
         };
-        if exited {
+        if exited || handle.is_finished() {
             if handle.join().is_err() {
                 eprintln!("rastra: apply worker panicked on shutdown");
             }
@@ -270,6 +345,7 @@ impl Drop for ApplyWorker {
 fn worker_loop(
     latest_gen: Arc<AtomicU64>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    commit_gate: Arc<Mutex<()>>,
     tx: Sender<ApplyOutcome>,
     wake: Option<Arc<WakeSignal>>,
 ) {
@@ -280,13 +356,11 @@ fn worker_loop(
     loop {
         let job = {
             let (lock, cv) = &*shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending.is_none() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
-                    return;
-                };
+                let (next, _) = cv
+                    .wait_timeout(st, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
                 st = next;
             }
             if st.shutdown {
@@ -302,8 +376,26 @@ fn worker_loop(
             continue;
         }
 
-        let outcome =
-            execute_apply_job(&job, &latest_gen, &host, &mut shard_cache, &mut shard_order);
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_apply_job_gated(
+                &job,
+                &latest_gen,
+                Some(&commit_gate),
+                &host,
+                &mut shard_cache,
+                &mut shard_order,
+            )
+        })) {
+            Ok(out) => out,
+            Err(_) => ApplyOutcome {
+                generation: job.generation,
+                asset_id: job.asset_id,
+                ok: false,
+                status: "APPLY ERR: WORKER PANICKED".to_string(),
+                applied_target: None,
+                pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
+            },
+        };
         if latest_gen.load(Ordering::SeqCst) == job.generation {
             if let Err(e) = tx.send(outcome) {
                 eprintln!("rastra: apply outcome channel closed: {e}");
@@ -355,49 +447,114 @@ fn sanitize_id(id: &str) -> String {
         .collect()
 }
 
-/// Atomically publish `obj_path` at `resolved_path` via unique temp hardlink/copy + rename so
-/// concurrent callers can never open an existing hardlinked inode with `O_TRUNC`.
-fn publish_resolved_atomically(obj_path: &Path, resolved_path: &Path) -> Result<(), String> {
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(atom, expected)| atom.load(Ordering::SeqCst) != expected)
+}
+
+fn unique_temp_path(parent: &Path, name: &str, suffix: &str) -> PathBuf {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        ".{name}.{}.{seq}.{nanos:x}.{suffix}",
+        std::process::id()
+    ))
+}
+
+fn copy_create_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+/// Atomically publish `obj_path` at `resolved_path` via unique temp hardlink/create_new-copy
+/// and Windows-safe retry rename so concurrent callers never truncate an active inode and Windows
+/// `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` / `ERROR_ALREADY_EXISTS` recover cleanly.
+fn publish_resolved_atomically_verified(
+    obj_path: &Path,
+    resolved_path: &Path,
+    expected_sha256: Option<(&str, u64)>,
+) -> Result<(), String> {
     let parent = resolved_path
         .parent()
         .ok_or_else(|| "invalid resolved path".to_string())?;
+    ensure_safe_dir(parent)?;
     let name = resolved_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("asset");
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let link_res = fs::hard_link(obj_path, &tmp);
-    if link_res.is_err()
-        && let Err(e) = fs::copy(obj_path, &tmp)
+    let tmp = unique_temp_path(parent, name, "tmp");
+    if fs::hard_link(obj_path, &tmp).is_err()
+        && let Err(e) = copy_create_new(obj_path, &tmp)
     {
-        if let Err(rm_err) = fs::remove_file(&tmp)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(rm_err) = remove_file_retry(&tmp) {
             eprintln!("rastra: failed to clean temp resolved copy: {rm_err}");
         }
         return Err(format!("cache link/copy failed: {e}"));
     }
-    if let Err(e) = fs::rename(&tmp, resolved_path) {
-        if let Err(rm_err) = fs::remove_file(&tmp)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
+    if let Err(e) = rename_replace_retry(&tmp, resolved_path) {
+        if let Err(rm_err) = remove_file_retry(&tmp) {
             eprintln!("rastra: failed to remove temp resolved file: {rm_err}");
+        }
+        // On Windows, if `resolved_path` is held open by the live daemon or WIC decoder and
+        // ALREADY holds the exact verified content-addressed bytes, reuse it cleanly.
+        if is_regular_file(resolved_path) {
+            let already_valid = match expected_sha256 {
+                Some((sha, cap)) => verify_file(resolved_path, sha, cap).is_ok(),
+                None => fs::metadata(obj_path)
+                    .ok()
+                    .zip(fs::metadata(resolved_path).ok())
+                    .is_some_and(|(a, b)| a.len() > 0 && a.len() == b.len()),
+            };
+            if already_valid {
+                return Ok(());
+            }
         }
         return Err(format!("cache resolved rename failed: {e}"));
     }
     Ok(())
 }
 
+#[cfg(test)]
+fn publish_resolved_atomically(obj_path: &Path, resolved_path: &Path) -> Result<(), String> {
+    publish_resolved_atomically_verified(obj_path, resolved_path, None)
+}
+
 /// Resolve a catalog `Entry` into a verified local file path with `P2-11` cached-file SHA-256
 /// re-verification. Pin transitions are committed transactionally by
 /// [`commit_catalog_pin_transition`] only AFTER apply succeeds.
+#[allow(dead_code)]
 pub(crate) fn resolve_verified_catalog_entry(
     entry: &Entry,
     host: &dyn WallpaperHost,
     env: &AppEnv,
 ) -> Result<String, String> {
+    resolve_verified_catalog_entry_cancellable(entry, host, env, None)
+}
+
+pub(crate) fn resolve_verified_catalog_entry_cancellable(
+    entry: &Entry,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<String, String> {
+    resolve_verified_catalog_entry_gated(entry, host, env, cancel, None)
+}
+
+fn resolve_verified_catalog_entry_gated(
+    entry: &Entry,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+    commit_gate: Option<&Mutex<()>>,
+) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     // D05-P1-05: enforce host allowlist, license whitelist, and digest format BEFORE any network I/O.
     if !is_catalog_asset_url(&entry.master_url) {
         return Err("catalog master URL host rejected".to_string());
@@ -438,14 +595,10 @@ pub(crate) fn resolve_verified_catalog_entry(
                 "rastra: cached catalog file {} failed SHA-256 verification; re-downloading",
                 entry.id
             );
-            if let Err(e) = fs::remove_file(&existing)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(e) = remove_file_retry(&existing) {
                 eprintln!("rastra: failed to remove corrupt cached file: {e}");
             }
-            if let Err(e) = fs::remove_file(&resolved_path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(e) = remove_file_retry(&resolved_path) {
                 eprintln!("rastra: failed to remove stale resolved file: {e}");
             }
             None
@@ -455,26 +608,72 @@ pub(crate) fn resolve_verified_catalog_entry(
     let obj_path = if let Some(existing) = cached_verified {
         existing
     } else {
+        if is_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
         if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
             return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
         }
         let objects_dir = cache_root.join("objects");
-        fs::create_dir_all(&objects_dir)
-            .map_err(|e| format!("cache objects dir failed: {e}"))?;
-        let dest = objects_dir.join(&entry.sha256);
-        let dest_str = dest.to_string_lossy().into_owned();
+        ensure_safe_dir(&objects_dir)?;
+        let staged = unique_temp_path(&objects_dir, &entry.sha256, "part");
+        let staged_str = staged.to_string_lossy().into_owned();
         let dl = host
-            .http_download_ex(&entry.master_url, &dest_str, cap, 120_000, Some(&expected), &[])
-            .map_err(|code| format!("download failed ({code})"))?;
+            .http_download_ex(
+                &entry.master_url,
+                &staged_str,
+                cap,
+                120_000,
+                Some(&expected),
+                &[],
+            )
+            .map_err(|code| {
+                if let Err(rm_err) = remove_file_retry(&staged) {
+                    eprintln!("rastra: failed to remove failed catalog stage: {rm_err}");
+                }
+                format!("download failed ({code})")
+            })?;
         if dl.err_code != BP_OK || (dl.http_status != 0 && dl.http_status != 200) {
+            if let Err(rm_err) = remove_file_retry(&staged) {
+                eprintln!("rastra: failed to remove failed catalog stage: {rm_err}");
+            }
             return Err(format!("download HTTP {}", dl.http_status));
+        }
+        let dest = objects_dir.join(&entry.sha256);
+        {
+            let _gate = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+            if is_cancelled(cancel) {
+                if let Err(rm_err) = remove_file_retry(&staged) {
+                    eprintln!("rastra: failed to remove cancelled catalog stage: {rm_err}");
+                }
+                return Err("cancelled".to_string());
+            }
+            let need_move =
+                !is_regular_file(&dest) || verify_file(&dest, &entry.sha256, cap).is_err();
+            if need_move {
+                if let Err(e) = rename_replace_retry(&staged, &dest) {
+                    if let Err(rm_err) = remove_file_retry(&staged) {
+                        eprintln!("rastra: failed to remove uncommitted catalog stage: {rm_err}");
+                    }
+                    if !is_regular_file(&dest) || verify_file(&dest, &entry.sha256, cap).is_err() {
+                        return Err(format!("cache object commit failed: {e}"));
+                    }
+                }
+            } else if let Err(rm_err) = remove_file_retry(&staged) {
+                eprintln!("rastra: failed to remove duplicate catalog stage: {rm_err}");
+            }
         }
         let mut fetcher = HostHttpFetcher::new(host);
         let outcome = match cache.put(&mut fetcher, &CachePut::from_entry(entry), now) {
             Ok(o) => o,
             Err(e) => {
-                if let Err(rm_err) = fs::remove_file(&dest)
-                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                // Re-read fresh `index.json` before deciding to delete `dest` so a concurrent
+                // publisher (e.g. `MasterResolver`) never loses an already-indexed object.
+                let safely_unreferenced = DiskCache::open(CacheConfig::default_at(&cache_root))
+                    .map(|fresh| !fresh.entries().iter().any(|m| m.sha256 == entry.sha256))
+                    .unwrap_or(false);
+                if safely_unreferenced
+                    && let Err(rm_err) = remove_file_retry(&dest)
                 {
                     eprintln!("rastra: failed to remove unindexed download: {rm_err}");
                 }
@@ -484,11 +683,21 @@ pub(crate) fn resolve_verified_catalog_entry(
         outcome.path
     };
 
-    fs::create_dir_all(&resolved_dir).map_err(|e| format!("cache resolved dir failed: {e}"))?;
-    let need_publish = !resolved_path.is_file()
-        || verify_file(&resolved_path, &entry.sha256, cap).is_err();
-    if need_publish {
-        publish_resolved_atomically(&obj_path, &resolved_path)?;
+    ensure_safe_dir(&resolved_dir)?;
+    {
+        let _gate = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        if is_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
+        let need_publish = !is_regular_file(&resolved_path)
+            || verify_file(&resolved_path, &entry.sha256, cap).is_err();
+        if need_publish {
+            publish_resolved_atomically_verified(
+                &obj_path,
+                &resolved_path,
+                Some((&entry.sha256, cap)),
+            )?;
+        }
     }
     Ok(resolved_path.to_string_lossy().into_owned())
 }
@@ -500,21 +709,16 @@ fn commit_catalog_pin_transition(
     _prev_pinned_id: Option<&str>,
     new_pinned_id: Option<&str>,
     env: &AppEnv,
-) {
+) -> Result<(), String> {
     let cache_root = PathBuf::from(env.catalog_cache_dir());
     if new_pinned_id.is_none() && !cache_root.join("index.json").is_file() {
-        return;
+        return Ok(());
     }
-    let mut cache = match DiskCache::open(CacheConfig::default_at(&cache_root)) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("rastra: failed to open catalog cache for pin commit: {e}");
-            return;
-        }
-    };
-    if let Err(e) = cache.replace_pins(new_pinned_id) {
-        eprintln!("rastra: failed to commit catalog pin transition ({new_pinned_id:?}): {e}");
-    }
+    let mut cache = DiskCache::open(CacheConfig::default_at(&cache_root))
+        .map_err(|e| format!("failed to open catalog cache for pin commit: {e}"))?;
+    cache
+        .replace_pins(new_pinned_id)
+        .map_err(|e| format!("failed to commit catalog pin transition ({new_pinned_id:?}): {e}"))
 }
 
 /// Deterministic on-disk cache path for a Wallhaven full-resolution master.
@@ -531,9 +735,11 @@ pub(crate) fn extra_source_master_cache_path(id: &str, master_url: &str, env: &A
     dir.join(format!("{}.{ext}", sanitize_id(id)))
 }
 
-/// Return an already-cached local master file if present & within size limits (zero network).
+/// Return an already-cached local master file if present as a regular file & within size limits
+/// (single `symlink_metadata` call; never follows symlinks or Windows reparse points; zero network).
 pub(crate) fn existing_cached_master(path: &Path) -> Option<PathBuf> {
-    if path.is_file() && fs::metadata(path).is_ok_and(|m| m.len() > 0 && m.len() <= IMAGE_MAX_BYTES)
+    if fs::symlink_metadata(path)
+        .is_ok_and(|m| is_regular_meta(&m) && m.len() > 0 && m.len() <= IMAGE_MAX_BYTES)
     {
         Some(path.to_path_buf())
     } else {
@@ -541,103 +747,172 @@ pub(crate) fn existing_cached_master(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn download_staged_master(
+    label: &str,
+    master_url: &str,
+    dest: &Path,
+    host: &dyn WallpaperHost,
+    cancel: Option<(&AtomicU64, u64)>,
+    commit_gate: Option<&Mutex<()>>,
+) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
+    if let Some(existing) = existing_cached_master(dest) {
+        return Ok(existing.to_string_lossy().into_owned());
+    }
+    if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
+        return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("{label} cache dir invalid"))?;
+    ensure_safe_dir(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("master");
+    let staged = unique_temp_path(parent, name, "part");
+    let staged_str = staged.to_string_lossy().into_owned();
+    // Never pass API credentials to asset CDN hosts.
+    let res = host
+        .http_download_ex(master_url, &staged_str, IMAGE_MAX_BYTES, 90_000, None, &[])
+        .map_err(|code| {
+            if let Err(rm_err) = remove_file_retry(&staged) {
+                eprintln!("rastra: failed to remove failed {label} stage: {rm_err}");
+            }
+            format!("{label} download failed ({code})")
+        })?;
+    if res.err_code != BP_OK || (res.http_status != 0 && res.http_status != 200) {
+        if let Err(rm_err) = remove_file_retry(&staged) {
+            eprintln!("rastra: failed to remove failed {label} stage: {rm_err}");
+        }
+        return Err(format!("{label} download HTTP {}", res.http_status));
+    }
+    if is_cancelled(cancel) {
+        if let Err(rm_err) = remove_file_retry(&staged) {
+            eprintln!("rastra: failed to remove cancelled {label} stage: {rm_err}");
+        }
+        return Err("cancelled".to_string());
+    }
+    if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
+        if let Err(rm_err) = remove_file_retry(&staged) {
+            eprintln!("rastra: failed to remove incomplete {label} stage: {rm_err}");
+        }
+        return Err(format!("{label} download integrity incomplete"));
+    }
+    // Verify staged file BEFORE publishing so concurrent threads never see unverified bytes
+    // and verification errors never delete a valid file written by another thread.
+    if let Err(e) = verify_file(&staged, &res.sha256_hex, IMAGE_MAX_BYTES) {
+        if let Err(rm_err) = remove_file_retry(&staged) {
+            eprintln!("rastra: failed to remove unverified {label} stage: {rm_err}");
+        }
+        return Err(format!("{label} downloaded file verification failed: {e}"));
+    }
+    {
+        let _gate = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        if is_cancelled(cancel) {
+            if let Err(rm_err) = remove_file_retry(&staged) {
+                eprintln!("rastra: failed to remove cancelled {label} stage: {rm_err}");
+            }
+            return Err("cancelled".to_string());
+        }
+        if let Err(e) = rename_replace_retry(&staged, dest) {
+            if let Err(rm_err) = remove_file_retry(&staged) {
+                eprintln!("rastra: failed to clean uncommitted {label} stage: {rm_err}");
+            }
+            // Only reuse an existing locked `dest` on Windows if it is a regular non-reparse file
+            // whose SHA-256 matches the verified transport digest (never accept a tampered/corrupt file).
+            if existing_cached_master(dest).is_some()
+                && verify_file(dest, &res.sha256_hex, IMAGE_MAX_BYTES).is_ok()
+            {
+                return Ok(dest.to_string_lossy().into_owned());
+            }
+            return Err(format!("{label} publish rename failed: {e}"));
+        }
+        if is_cancelled(cancel) {
+            if let Err(rm_err) = remove_file_retry(dest) {
+                eprintln!("rastra: failed to remove post-cancel {label} file: {rm_err}");
+            }
+            return Err("cancelled".to_string());
+        }
+    }
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[allow(dead_code)]
 pub(crate) fn download_wallhaven_master(
     id: &str,
     master_url: &str,
     host: &dyn WallpaperHost,
     env: &AppEnv,
 ) -> Result<String, String> {
+    download_wallhaven_master_cancellable(id, master_url, host, env, None)
+}
+
+pub(crate) fn download_wallhaven_master_cancellable(
+    id: &str,
+    master_url: &str,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<String, String> {
+    download_wallhaven_master_gated(id, master_url, host, env, cancel, None)
+}
+
+fn download_wallhaven_master_gated(
+    id: &str,
+    master_url: &str,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+    commit_gate: Option<&Mutex<()>>,
+) -> Result<String, String> {
     if !is_allowed_host(master_url, &["w.wallhaven.cc"]) {
         return Err("Wallhaven master URL host rejected".to_string());
     }
     let dest = wallhaven_master_cache_path(id, master_url, env);
-    if let Some(existing) = existing_cached_master(&dest) {
-        return Ok(existing.to_string_lossy().into_owned());
-    }
-    if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
-        return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("wallhaven cache dir failed: {e}"))?;
-    }
-    let dest_str = dest.to_string_lossy().into_owned();
-    // Never pass X-API-Key to CDN host `w.wallhaven.cc`.
-    let res = host
-        .http_download_ex(master_url, &dest_str, IMAGE_MAX_BYTES, 90_000, None, &[])
-        .map_err(|code| format!("Wallhaven download failed ({code})"))?;
-    if res.err_code != BP_OK || (res.http_status != 0 && res.http_status != 200) {
-        return Err(format!("Wallhaven download HTTP {}", res.http_status));
-    }
-    if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
-        if let Err(rm_err) = fs::remove_file(&dest)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("rastra: failed to remove incomplete Wallhaven master: {rm_err}");
-        }
-        return Err("Wallhaven download integrity incomplete".to_string());
-    }
-    // Verify file on disk matches the streaming SHA-256 computed by the native transport.
-    if let Err(e) = verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES) {
-        if let Err(rm_err) = fs::remove_file(&dest)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("rastra: failed to remove unverified Wallhaven master: {rm_err}");
-        }
-        return Err(format!("Wallhaven downloaded file verification failed: {e}"));
-    }
-    Ok(dest_str)
+    download_staged_master("Wallhaven", master_url, &dest, host, cancel, commit_gate)
 }
 
 /// Download & verify a full-resolution master from any of the 4 v2.1 extra sources
 /// (`PolyHaven`, `SpaceFeeds`, `Konachan`, `AlphaCoders`). Shared between Studio & Apply.
+#[allow(dead_code)]
 pub(crate) fn download_extra_source_master(
     id: &str,
     master_url: &str,
     host: &dyn WallpaperHost,
     env: &AppEnv,
 ) -> Result<String, String> {
+    download_extra_source_master_cancellable(id, master_url, host, env, None)
+}
+
+pub(crate) fn download_extra_source_master_cancellable(
+    id: &str,
+    master_url: &str,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<String, String> {
+    download_extra_source_master_gated(id, master_url, host, env, cancel, None)
+}
+
+fn download_extra_source_master_gated(
+    id: &str,
+    master_url: &str,
+    host: &dyn WallpaperHost,
+    env: &AppEnv,
+    cancel: Option<(&AtomicU64, u64)>,
+    commit_gate: Option<&Mutex<()>>,
+) -> Result<String, String> {
     if !is_catalog_asset_url(master_url) && !is_byok_asset_url(master_url) {
         return Err("Extra source master URL host rejected".to_string());
     }
     let dest = extra_source_master_cache_path(id, master_url, env);
-    if let Some(existing) = existing_cached_master(&dest) {
-        return Ok(existing.to_string_lossy().into_owned());
-    }
-    if !has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
-        return Err("BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable".to_string());
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("extra source cache dir failed: {e}"))?;
-    }
-    let dest_str = dest.to_string_lossy().into_owned();
-    // Never send API credentials to asset CDN hosts.
-    let res = host
-        .http_download_ex(master_url, &dest_str, IMAGE_MAX_BYTES, 90_000, None, &[])
-        .map_err(|code| format!("Extra source download failed ({code})"))?;
-    if res.err_code != BP_OK || (res.http_status != 0 && res.http_status != 200) {
-        return Err(format!("Extra source download HTTP {}", res.http_status));
-    }
-    if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
-        if let Err(rm_err) = fs::remove_file(&dest)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("rastra: failed to remove incomplete extra-source master: {rm_err}");
-        }
-        return Err("Extra source download integrity incomplete".to_string());
-    }
-    if let Err(e) = verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES) {
-        if let Err(rm_err) = fs::remove_file(&dest)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("rastra: failed to remove unverified extra-source master: {rm_err}");
-        }
-        return Err(format!(
-            "Extra source downloaded file verification failed: {e}"
-        ));
-    }
-    Ok(dest_str)
+    download_staged_master("Extra source", master_url, &dest, host, cancel, commit_gate)
 }
 
+#[cfg(test)]
 fn execute_apply_job(
     job: &ApplyJob,
     latest_gen: &AtomicU64,
@@ -645,13 +920,25 @@ fn execute_apply_job(
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
     shard_order: &mut std::collections::VecDeque<String>,
 ) -> ApplyOutcome {
+    execute_apply_job_gated(job, latest_gen, None, host, shard_cache, shard_order)
+}
+
+fn execute_apply_job_gated(
+    job: &ApplyJob,
+    latest_gen: &AtomicU64,
+    commit_gate: Option<&Mutex<()>>,
+    host: &dyn WallpaperHost,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
+    shard_order: &mut std::collections::VecDeque<String>,
+) -> ApplyOutcome {
     let mut new_pinned_id: Option<String> = None;
+    let cancel = Some((latest_gen, job.generation));
 
     let resolved_target = match &job.source {
         ApplyTargetSource::Local(target) => Ok(target.clone()),
         ApplyTargetSource::CatalogV1(entry) => {
             new_pinned_id = Some(entry.id.clone());
-            resolve_verified_catalog_entry(entry, host, &job.env)
+            resolve_verified_catalog_entry_gated(entry, host, &job.env, cancel, commit_gate)
         }
         ApplyTargetSource::CatalogV2 {
             bucket_root,
@@ -700,14 +987,14 @@ fn execute_apply_job(
                     attribution: detail.attribution,
                     default_fx: detail.default_fx,
                 };
-                resolve_verified_catalog_entry(&entry, host, &job.env)
+                resolve_verified_catalog_entry_gated(&entry, host, &job.env, cancel, commit_gate)
             })
         }
         ApplyTargetSource::Wallhaven { id, master_url } => {
-            download_wallhaven_master(id, master_url, host, &job.env)
+            download_wallhaven_master_gated(id, master_url, host, &job.env, cancel, commit_gate)
         }
         ApplyTargetSource::ExtraSource { id, master_url } => {
-            download_extra_source_master(id, master_url, host, &job.env)
+            download_extra_source_master_gated(id, master_url, host, &job.env, cancel, commit_gate)
         }
     };
 
@@ -786,18 +1073,35 @@ fn execute_apply_job(
                 };
             }
             if resp.ok {
-                commit_catalog_pin_transition(
+                let _gate = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                if is_stale(latest_gen, job.generation) {
+                    return ApplyOutcome {
+                        generation: job.generation,
+                        asset_id: job.asset_id,
+                        ok: false,
+                        status: "CANCELLED".to_string(),
+                        applied_target: None,
+                        pinned_catalog_id: job.prev_pinned_catalog_id.clone(),
+                    };
+                }
+                let effective_pin = match commit_catalog_pin_transition(
                     job.prev_pinned_catalog_id.as_deref(),
                     new_pinned_id.as_deref(),
                     &job.env,
-                );
+                ) {
+                    Ok(()) => new_pinned_id,
+                    Err(e) => {
+                        eprintln!("rastra: {e}");
+                        job.prev_pinned_catalog_id.clone()
+                    }
+                };
                 ApplyOutcome {
                     generation: job.generation,
                     asset_id: job.asset_id,
                     ok: true,
                     status: format!("APPLIED {}", job.title),
                     applied_target: Some(effective_target),
-                    pinned_catalog_id: new_pinned_id,
+                    pinned_catalog_id: effective_pin,
                 }
             } else {
                 ApplyOutcome {
@@ -911,7 +1215,8 @@ mod tests {
         drop(before_commit);
 
         // Committing the pin transition after apply succeeds swaps item-a -> item-b.
-        commit_catalog_pin_transition(Some("item-a"), Some("item-b"), &env);
+        commit_catalog_pin_transition(Some("item-a"), Some("item-b"), &env)
+            .expect("pin commit succeeds");
 
         let reopened = DiskCache::open(CacheConfig::default_at(&env_cache)).unwrap();
         let meta_a = reopened
@@ -1171,6 +1476,248 @@ mod tests {
             err.contains("host rejected"),
             "expected host rejection before network, got: {err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_resolved_atomically_overwrites_existing_and_cleans_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-publish-atomic-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("obj.bin");
+        let resolved = dir.join("resolved.jpg");
+        fs::write(&obj, b"fresh-verified-payload").unwrap();
+        fs::write(&resolved, b"stale-payload").unwrap();
+
+        publish_resolved_atomically(&obj, &resolved).expect("atomic overwrite succeeds");
+        assert_eq!(fs::read(&resolved).unwrap(), b"fresh-verified-payload");
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp files must be cleaned up");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_resolved_atomically_reuses_verified_target_when_locked_by_daemon_on_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-publish-locked-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let payload = b"daemon-open-verified-image-bytes";
+        let sha = sha256_hex(payload);
+        let obj = dir.join("obj.bin");
+        let resolved = dir.join("item-1234.jpg");
+        fs::write(&obj, payload).unwrap();
+        fs::write(&resolved, payload).unwrap();
+
+        // Hold `resolved` open without FILE_SHARE_DELETE (simulates daemon/WIC holding file open).
+        let _daemon_handle = OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only (no delete/rename)
+            .open(&resolved)
+            .expect("open resolved with FILE_SHARE_READ only");
+
+        publish_resolved_atomically_verified(&obj, &resolved, Some((&sha, IMAGE_MAX_BYTES)))
+            .expect("verified content-addressed file open by daemon must succeed without error");
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp files must be cleaned up");
+        drop(_daemon_handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallhaven_download_cancelled_mid_flight_never_publishes_to_cache() {
+        use bp_host::{
+            BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, HttpDownloadResult, HttpHeader, MonitorInfo,
+            RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts,
+        };
+
+        struct CancellingHost {
+            gen_atom: Arc<AtomicU64>,
+        }
+        impl WallpaperHost for CancellingHost {
+            fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 0 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn http_download_ex(
+                &self,
+                _: &str,
+                dest_path: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[HttpHeader],
+            ) -> Result<HttpDownloadResult, BpErr> {
+                let bytes = b"purged-nsfw-payload";
+                fs::write(dest_path, bytes).map_err(|_| BP_ERR_IO)?;
+                // Simulate purity step-down purge cancelling the generation mid-download.
+                self.gen_atom.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpDownloadResult {
+                    err_code: BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: bytes.len() as u64,
+                    sha256_hex: sha256_hex(bytes),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-wh-cancel-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let gen_atom = Arc::new(AtomicU64::new(7));
+        let host = CancellingHost {
+            gen_atom: Arc::clone(&gen_atom),
+        };
+        let url = "https://w.wallhaven.cc/full/ab/wallhaven-ab9999.jpg";
+        let err = download_wallhaven_master_cancellable(
+            "ab9999",
+            url,
+            &host,
+            &env,
+            Some((&gen_atom, 7)),
+        )
+        .expect_err("cancelled download must not succeed");
+        assert_eq!(err, "cancelled");
+        let final_dest = wallhaven_master_cache_path("ab9999", url, &env);
+        assert!(
+            !final_dest.exists(),
+            "cancelled/purged download must never publish to final cache path"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn download_staged_master_rejects_mismatched_locked_dest_on_windows() {
+        use bp_host::{
+            BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, HttpDownloadResult, HttpHeader, MonitorInfo,
+            RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts,
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct TamperTestHost {
+            dest: PathBuf,
+            lock_slot: Mutex<Option<fs::File>>,
+        }
+        impl WallpaperHost for TamperTestHost {
+            fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 2 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn http_download_ex(
+                &self,
+                _: &str,
+                staged_path: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[HttpHeader],
+            ) -> Result<HttpDownloadResult, BpErr> {
+                let fresh = b"fresh-verified-download-payload";
+                fs::write(staged_path, fresh).map_err(|_| BP_ERR_IO)?;
+                // Plant a DIFFERENT non-empty file at `dest` and lock it without FILE_SHARE_DELETE
+                // so `rename_replace_retry` fails. The fallback MUST reject mismatched bytes.
+                fs::write(&self.dest, b"DIFFERENT-CORRUPT-BYTES").map_err(|_| BP_ERR_IO)?;
+                let locked = OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&self.dest)
+                    .map_err(|_| BP_ERR_IO)?;
+                *self.lock_slot.lock().unwrap() = Some(locked);
+                Ok(HttpDownloadResult {
+                    err_code: BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: fresh.len() as u64,
+                    sha256_hex: sha256_hex(fresh),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-wh-tamper-fallback-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let url = "https://w.wallhaven.cc/full/zz/wallhaven-zz1111.jpg";
+        let dest = wallhaven_master_cache_path("zz1111", url, &env);
+        let host = TamperTestHost {
+            dest: dest.clone(),
+            lock_slot: Mutex::new(None),
+        };
+        let err = download_wallhaven_master_cancellable("zz1111", url, &host, &env, None)
+            .expect_err("mismatched locked dest must NEVER be accepted by rename fallback");
+        assert!(err.contains("publish rename failed"), "unexpected error: {err}");
+        *host.lock_slot.lock().unwrap() = None;
         let _ = fs::remove_dir_all(&dir);
     }
 }

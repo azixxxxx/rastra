@@ -202,6 +202,7 @@ impl GpuThumbLru {
     }
 
     /// Commit a completed `Presenter::upload_image` for `plan.slot`.
+    /// Rejects out-of-range slots (never touches `HERO_IMAGE_SLOT = 1`) and zero-sized images.
     pub fn commit_insert(
         &mut self,
         id: AssetId,
@@ -210,9 +211,16 @@ impl GpuThumbLru {
         height: u32,
         generation: u64,
     ) {
+        if !(THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&slot) || width == 0 || height == 0 {
+            eprintln!(
+                "rastra: rejecting invalid thumbnail commit (slot={slot}, {width}x{height})"
+            );
+            return;
+        }
         let bytes = (width as u64)
             .saturating_mul(height as u64)
             .saturating_mul(4);
+        self.free_slots.retain(|&s| s != slot);
         let tick = self.next_clock();
         if let Some(prev) = self.by_asset.insert(
             id,
@@ -226,7 +234,10 @@ impl GpuThumbLru {
             },
         ) {
             self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
-            if prev.slot != slot && (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&prev.slot) {
+            if prev.slot != slot
+                && (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&prev.slot)
+                && !self.free_slots.contains(&prev.slot)
+            {
                 self.free_slots.push(prev.slot);
             }
         }
@@ -238,6 +249,7 @@ impl GpuThumbLru {
         if !plan.reused_existing
             && (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&plan.slot)
             && !self.free_slots.contains(&plan.slot)
+            && !self.by_asset.values().any(|e| e.slot == plan.slot)
         {
             self.free_slots.push(plan.slot);
         }
@@ -248,7 +260,9 @@ impl GpuThumbLru {
     pub fn remove(&mut self, id: AssetId) -> Option<u32> {
         let e = self.by_asset.remove(&id)?;
         self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
-        if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&e.slot) {
+        if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&e.slot)
+            && !self.free_slots.contains(&e.slot)
+        {
             self.free_slots.push(e.slot);
         }
         Some(e.slot)
@@ -274,7 +288,9 @@ impl GpuThumbLru {
             };
             self.by_asset.remove(&vid);
             self.used_bytes = self.used_bytes.saturating_sub(vbytes);
-            if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&vslot) {
+            if (THUMB_SLOT_MIN..=THUMB_SLOT_MAX).contains(&vslot)
+                && !self.free_slots.contains(&vslot)
+            {
                 self.free_slots.push(vslot);
             }
             evicted.push((vid, vslot));
@@ -448,5 +464,49 @@ mod tests {
         assert_eq!(p.evicted.len(), 1);
         assert_eq!(p.evicted[0].0, 20, "overscan card 20 must be evicted before center card 10");
         assert!(lru.contains(10));
+    }
+
+    #[test]
+    fn windows_16mib_budget_fits_18_frames_evicts_19th_and_guards_hero_slot() {
+        let thumb_bytes = (THUMB_DECODE_W as u64) * (THUMB_DECODE_H as u64) * 4; // 921,600 B
+        let mut lru = GpuThumbLru::new(WINDOWS_GPU_THUMB_BUDGET_BYTES);
+        let empty_pin = HashSet::new();
+
+        // 18 * 921,600 = 16,588,800 <= 16,777,216 (16 MiB); 19 * 921,600 = 17,510,400 > 16 MiB.
+        for id in 1u64..=18 {
+            let plan = lru.prepare_insert(id, thumb_bytes, &empty_pin).expect("fit");
+            assert!(plan.evicted.is_empty(), "frame {id} should fit inside 16 MiB");
+            lru.commit_insert(id, plan.slot, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+        }
+        assert_eq!(lru.resident_count(), 18);
+        assert!(lru.used_bytes() <= WINDOWS_GPU_THUMB_BUDGET_BYTES);
+
+        // 19th frame MUST evict the oldest LRU entry (id=1) while staying <= 16 MiB.
+        let p19 = lru.prepare_insert(19, thumb_bytes, &empty_pin).expect("evict 1st");
+        assert_eq!(p19.evicted.len(), 1);
+        assert_eq!(p19.evicted[0].0, 1);
+        lru.commit_insert(19, p19.slot, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+        assert_eq!(lru.resident_count(), 18);
+        assert!(lru.used_bytes() <= WINDOWS_GPU_THUMB_BUDGET_BYTES);
+
+        // `commit_insert` must refuse HERO_IMAGE_SLOT = 1, slot 0, and zero dimensions.
+        let used_before = lru.used_bytes();
+        lru.commit_insert(999, HERO_IMAGE_SLOT, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+        lru.commit_insert(998, 0, THUMB_DECODE_W, THUMB_DECODE_H, 1);
+        lru.commit_insert(997, THUMB_SLOT_MIN, 0, THUMB_DECODE_H, 1);
+        assert!(!lru.contains(999));
+        assert!(!lru.contains(998));
+        assert!(!lru.contains(997));
+        assert_eq!(lru.used_bytes(), used_before);
+
+        // `abort_plan` must not return an already-committed active slot into `free_slots`.
+        let fake_active_plan = InsertPlan {
+            slot: p19.slot,
+            evicted: Vec::new(),
+            reused_existing: false,
+        };
+        let free_before = lru.free_slots.len();
+        lru.abort_plan(&fake_active_plan);
+        assert_eq!(lru.free_slots.len(), free_before);
     }
 }

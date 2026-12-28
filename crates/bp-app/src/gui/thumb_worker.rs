@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,7 +27,10 @@ use bp_ui::artwork;
 use bp_ui::state::ItemSource;
 use bp_ui::virtual_grid::{AssetId, asset_id_from_key};
 
-use crate::catalog_runtime::resolve_v2_detail_with_timeout;
+use crate::catalog_runtime::{
+    ensure_safe_dir, is_regular_file, is_regular_meta, is_symlink_or_reparse, remove_file_retry,
+    rename_replace_retry, resolve_v2_detail_with_timeout,
+};
 use crate::gui::{HostHttpFetcher, cap_shard_cache_lru};
 use crate::gui::thumb_cache::{THUMB_DECODE_H, THUMB_DECODE_W};
 use crate::gui::wake_signal::WakeSignal;
@@ -107,7 +110,10 @@ impl HostLimiter {
         &self,
         url: &str,
         shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+        safety_epoch: u64,
         generation: u64,
+        asset_id: AssetId,
+        asset_epoch: u64,
     ) -> Option<HostPermit> {
         let host = parse_https(url)
             .map(|(host, _)| host.to_ascii_lowercase())
@@ -132,7 +138,9 @@ impl HostLimiter {
         let (lock, cv) = &*self.state;
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
+            if shared.is_some_and(|sh| {
+                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+            }) {
                 return None;
             }
             let count = map.get(&host).copied().unwrap_or(0);
@@ -152,7 +160,29 @@ impl HostLimiter {
     }
 
     fn notify_all(&self) {
+        let _guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         self.state.1.notify_all();
+    }
+}
+
+/// Per-destination mutex registry preventing two worker threads from racing to download/rename
+/// the exact same `<cache>/thumbs/<hash>.bin` path simultaneously on Windows.
+#[derive(Clone, Default)]
+struct DestLocks {
+    map: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+}
+
+impl DestLocks {
+    fn lock_for(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 }
 
@@ -175,10 +205,17 @@ impl Drop for HostPermit {
     }
 }
 
+struct ReadyFrame {
+    safety_epoch: u64,
+    asset_epoch: u64,
+    thumb: ReadyThumb,
+}
+
 struct SharedState {
+    safety_epoch: u64,
     generation: u64,
     queue: VecDeque<ThumbJob>,
-    in_flight: HashSet<(u64, AssetId)>,
+    in_flight: HashSet<(u64, u64, AssetId, u64)>,
     asset_epochs: HashMap<AssetId, u64>,
     shutdown: bool,
 }
@@ -198,21 +235,33 @@ impl Drop for DoneGuard {
 
 type FailureMap = Arc<Mutex<HashMap<AssetId, (Instant, u32)>>>;
 
-/// Condvar-backed signal for ready-channel room (replaces 4 ms busy-poll).
+/// Condvar-backed race-free signal for ready-channel room (replaces 4 ms busy-poll).
 #[derive(Default)]
 struct ReadySpace {
-    mutex: Mutex<()>,
+    seq: Mutex<u64>,
     cv: Condvar,
 }
 
 impl ReadySpace {
+    fn ticket(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn notify_all(&self) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
         self.cv.notify_all();
     }
 
-    fn wait_timeout(&self, dur: Duration) {
-        let guard = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.cv.wait_timeout(guard, dur);
+    fn wait_timeout(&self, seen: u64, dur: Duration) {
+        let guard = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != seen {
+            return;
+        }
+        let (_next, _) = self
+            .cv
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -252,12 +301,14 @@ pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
-    rejected_assets: Arc<Mutex<Vec<AssetId>>>,
+    rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>>,
     limiter: HostLimiter,
     done: Arc<(Mutex<usize>, Condvar)>,
-    ready_rx: Receiver<ReadyThumb>,
-    pending_ready: VecDeque<ReadyThumb>,
+    ready_rx: Receiver<ReadyFrame>,
+    pending_ready: VecDeque<ReadyFrame>,
+    current_safety_epoch: u64,
     current_generation: u64,
+    local_asset_epochs: HashMap<AssetId, u64>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -272,6 +323,7 @@ impl ThumbWorker {
     pub(crate) fn spawn_with_wake(cache_root: PathBuf, wake: Option<Arc<WakeSignal>>) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedState {
+                safety_epoch: 1,
                 generation: 0,
                 queue: VecDeque::new(),
                 in_flight: HashSet::new(),
@@ -282,11 +334,11 @@ impl ThumbWorker {
         ));
         let ready_space = Arc::new(ReadySpace::default());
         let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
-        let rejected_assets: Arc<Mutex<Vec<AssetId>>> = Arc::new(Mutex::new(Vec::new()));
+        let rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>> = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new((Mutex::new(THUMB_WORKER_COUNT), Condvar::new()));
-        let (tx, rx) = mpsc::sync_channel::<ReadyThumb>(READY_CHANNEL_CAP);
+        let (tx, rx) = mpsc::sync_channel::<ReadyFrame>(READY_CHANNEL_CAP);
         let limiter = HostLimiter::default();
-        sweep_stale_thumb_parts(&cache_root);
+        let dest_locks = DestLocks::default();
         let mut handles = Vec::with_capacity(THUMB_WORKER_COUNT);
         for idx in 0..THUMB_WORKER_COUNT {
             let shared_bg = Arc::clone(&shared);
@@ -297,12 +349,17 @@ impl ThumbWorker {
             let tx_bg = tx.clone();
             let cache_bg = cache_root.clone();
             let limiter_bg = limiter.clone();
+            let dest_locks_bg = dest_locks.clone();
             let wake_bg = wake.clone();
             match thread::Builder::new()
                 .name(format!("rastra-thumb-worker-{idx}"))
                 .stack_size(WORKER_THREAD_STACK_BYTES)
                 .spawn(move || {
                     let _guard = DoneGuard(done_bg);
+                    // Sweep orphaned `.part` files on worker 0 off the UI startup path.
+                    if idx == 0 {
+                        sweep_stale_thumb_parts(&cache_bg);
+                    }
                     worker_loop(
                         shared_bg,
                         ready_bg,
@@ -311,6 +368,7 @@ impl ThumbWorker {
                         tx_bg,
                         cache_bg,
                         limiter_bg,
+                        dest_locks_bg,
                         wake_bg,
                     );
                 }) {
@@ -337,7 +395,9 @@ impl ThumbWorker {
             done,
             ready_rx: rx,
             pending_ready: VecDeque::with_capacity(READY_CHANNEL_CAP),
+            current_safety_epoch: 1,
             current_generation: 0,
+            local_asset_epochs: HashMap::new(),
             handles,
         }
     }
@@ -345,11 +405,13 @@ impl ThumbWorker {
     /// Replace the pending priority queue for the active `VisibleWindow` generation.
     /// Older-generation work is discarded immediately; same-generation offscreen jobs are pruned
     /// so fast scrolling never wastes bandwidth on scrolled-past thumbnails.
+    /// Never rolls back `safety_epoch` bumped by [`Self::bump_generation_and_drain`].
     pub fn schedule(&mut self, generation: u64, jobs: Vec<ThumbJob>) {
         let now = Instant::now();
         let gen_changed = generation != self.current_generation;
         if gen_changed {
             self.current_generation = generation;
+            self.local_asset_epochs.clear();
         }
         let fresh: Vec<ThumbJob> = jobs
             .into_iter()
@@ -366,10 +428,12 @@ impl ThumbWorker {
                 // Rebuild queue in exact `fresh` center-first priority order.
                 st.queue.clear();
             }
+            let safety_epoch = st.safety_epoch;
             let fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen_ids: HashSet<AssetId> = HashSet::with_capacity(fresh.len());
             for job in fresh {
-                let key = (generation, job.asset_id);
+                let asset_epoch = st.asset_epochs.get(&job.asset_id).copied().unwrap_or(0);
+                let key = (safety_epoch, generation, job.asset_id, asset_epoch);
                 if st.in_flight.contains(&key) || !seen_ids.insert(job.asset_id) {
                     continue;
                 }
@@ -389,20 +453,40 @@ impl ThumbWorker {
         }
         if gen_changed {
             self.limiter.notify_all();
+            self.ready_space.notify_all();
         }
     }
 
+    fn frame_matches(&self, frame: &ReadyFrame, expected_generation: u64) -> bool {
+        if frame.safety_epoch != self.current_safety_epoch
+            || frame.thumb.generation != expected_generation
+        {
+            return false;
+        }
+        let expected_asset_epoch = self
+            .local_asset_epochs
+            .get(&frame.thumb.asset_id)
+            .copied()
+            .unwrap_or(0);
+        frame.asset_epoch == expected_asset_epoch
+    }
+
     /// Move fresh decoded frames from `ready_rx` into the bounded `pending_ready` queue,
-    /// discarding any stale-generation frames immediately.
+    /// discarding any stale-generation, pre-purge, or forgotten-asset frames immediately.
     fn pump_ready_queue(&mut self, expected_generation: u64) {
-        self.pending_ready
-            .retain(|f| f.generation == expected_generation);
+        let cur_safety = self.current_safety_epoch;
+        let local_epochs = &self.local_asset_epochs;
+        self.pending_ready.retain(|f| {
+            f.safety_epoch == cur_safety
+                && f.thumb.generation == expected_generation
+                && f.asset_epoch == local_epochs.get(&f.thumb.asset_id).copied().unwrap_or(0)
+        });
         let mut drained_any = false;
         while self.pending_ready.len() < READY_CHANNEL_CAP {
             match self.ready_rx.try_recv() {
                 Ok(frame) => {
                     drained_any = true;
-                    if frame.generation == expected_generation {
+                    if self.frame_matches(&frame, expected_generation) {
                         self.pending_ready.push_back(frame);
                     }
                 }
@@ -416,14 +500,14 @@ impl ThumbWorker {
     }
 
     /// Non-blocking drain of ALL ready RGBA frames matching `expected_generation` (headless/tests).
-    /// Frames with stale `generation` are dropped silently.
+    /// Frames with stale `generation`, pre-purge `safety_epoch`, or forgotten `asset_epoch` are dropped.
     #[allow(dead_code)]
     pub fn drain_ready(&mut self, expected_generation: u64) -> Vec<ReadyThumb> {
         self.pump_ready_queue(expected_generation);
-        let mut ready: Vec<ReadyThumb> = self.pending_ready.drain(..).collect();
+        let mut ready: Vec<ReadyThumb> = self.pending_ready.drain(..).map(|f| f.thumb).collect();
         while let Ok(frame) = self.ready_rx.try_recv() {
-            if frame.generation == expected_generation {
-                ready.push(frame);
+            if self.frame_matches(&frame, expected_generation) {
+                ready.push(frame.thumb);
             }
         }
         // Wake any worker waiting for channel room.
@@ -435,7 +519,7 @@ impl ThumbWorker {
     /// Leaves remaining decoded frames in the bounded `pending_ready` queue for subsequent frames.
     pub fn pop_ready(&mut self, expected_generation: u64) -> Option<ReadyThumb> {
         self.pump_ready_queue(expected_generation);
-        let next = self.pending_ready.pop_front();
+        let next = self.pending_ready.pop_front().map(|f| f.thumb);
         if next.is_some() {
             self.pump_ready_queue(expected_generation);
         }
@@ -454,7 +538,7 @@ impl ThumbWorker {
         let mut out = Vec::with_capacity(take);
         for _ in 0..take {
             if let Some(frame) = self.pending_ready.pop_front() {
-                out.push(frame);
+                out.push(frame.thumb);
             }
         }
         if !out.is_empty() {
@@ -470,37 +554,64 @@ impl ThumbWorker {
     }
 
     /// Clear tracking for a specific `AssetId` (e.g. after LRU eviction or shader bake completion)
-    /// and invalidate any queued or in-flight stale job for that asset.
+    /// and invalidate any queued, buffered, or in-flight stale job for that asset.
     pub fn forget_asset(&mut self, generation: u64, id: AssetId) {
         self.pending_ready
-            .retain(|f| !(f.generation == generation && f.asset_id == id));
-        {
+            .retain(|f| !(f.thumb.generation == generation && f.thumb.asset_id == id));
+        let bumped_epoch = {
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.queue
                 .retain(|j| !(j.generation == generation && j.asset_id == id));
-            let epoch = st.asset_epochs.entry(id).or_insert(0);
-            *epoch = epoch.wrapping_add(1);
+            // Only bump `asset_epochs` for the active generation so an eviction carrying an older
+            // generation never desynchronizes `shared.asset_epochs` from `local_asset_epochs`.
+            if generation == st.generation {
+                let epoch = st.asset_epochs.entry(id).or_insert(0);
+                *epoch = epoch.wrapping_add(1);
+                Some(*epoch)
+            } else {
+                None
+            }
+        };
+        if let Some(new_epoch) = bumped_epoch
+            && generation == self.current_generation
+        {
+            self.local_asset_epochs.insert(id, new_epoch);
         }
         let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         fail.remove(&id);
+        self.ready_space.notify_all();
     }
 
-    /// Non-blocking drain of `ItemSource::Space` assets rejected by the post-decode plot/aspect screen.
+    /// Non-blocking drain of `ItemSource::Space` assets rejected by the post-decode plot/aspect screen
+    /// belonging to the active post-purge safety epoch.
     pub fn drain_rejected_assets(&mut self) -> Vec<AssetId> {
         let mut guard = self
             .rejected_assets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
+        let cur_safety = self.current_safety_epoch;
+        let drained = std::mem::take(&mut *guard);
+        let mut out = Vec::with_capacity(drained.len());
+        for (epoch, aid) in drained {
+            if epoch == cur_safety && !out.contains(&aid) {
+                out.push(aid);
+            }
+        }
+        out
     }
 
-    /// Bump worker generation, clear queued jobs, and drain all ready/pending frames immediately
-    /// (used during Strict Instant Purge when stepping down `ContentPurity`).
+    /// Monotonically bump safety epoch & worker generation, clear queued jobs, and drain all
+    /// ready/pending frames immediately (used during Strict Instant Purge when stepping down
+    /// `ContentPurity`). Subsequent `schedule(old_gen, ...)` calls cannot roll back `safety_epoch`.
     pub fn bump_generation_and_drain(&mut self) -> u64 {
+        let next_safety = self.current_safety_epoch.wrapping_add(1).max(1);
         let next_gen = self.current_generation.wrapping_add(1).max(1);
+        self.current_safety_epoch = next_safety;
         self.current_generation = next_gen;
+        self.local_asset_epochs.clear();
         {
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.safety_epoch = next_safety;
             st.generation = next_gen;
             st.queue.clear();
             st.asset_epochs.clear();
@@ -530,35 +641,36 @@ impl ThumbWorker {
 
 impl Drop for ThumbWorker {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.shared.0.lock() {
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.safety_epoch = st.safety_epoch.wrapping_add(1).max(1);
             st.shutdown = true;
             st.queue.clear();
             self.shared.1.notify_all();
         }
         self.ready_space.notify_all();
         self.limiter.notify_all();
-        let mut exited = false;
-        if let Ok(mut remaining) = self.done.0.lock() {
-            let mut wait_left = WORKER_DROP_GRACE;
+        let exited = {
+            let mut remaining = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + WORKER_DROP_GRACE;
             loop {
                 if *remaining == 0 {
-                    exited = true;
-                    break;
+                    break true;
                 }
+                let wait_left = deadline.saturating_duration_since(Instant::now());
                 if wait_left.is_zero() {
-                    break;
+                    break false;
                 }
-                let start = Instant::now();
-                let next = match self.done.1.wait_timeout(remaining, wait_left) {
-                    Ok((next, _)) => next,
-                    Err(_) => break,
-                };
+                let (next, _) = self
+                    .done
+                    .1
+                    .wait_timeout(remaining, wait_left)
+                    .unwrap_or_else(|e| e.into_inner());
                 remaining = next;
-                wait_left = wait_left.saturating_sub(start.elapsed());
             }
-        }
+        };
         for handle in self.handles.drain(..) {
-            if exited {
+            if exited || handle.is_finished() {
                 if handle.join().is_err() {
                     eprintln!("rastra: thumbnail worker panicked on shutdown");
                 }
@@ -597,31 +709,31 @@ fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
-    rejected_assets: Arc<Mutex<Vec<AssetId>>>,
-    tx: SyncSender<ReadyThumb>,
+    rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>>,
+    tx: SyncSender<ReadyFrame>,
     cache_root: PathBuf,
     limiter: HostLimiter,
+    dest_locks: DestLocks,
     wake: Option<Arc<WakeSignal>>,
 ) {
     let host = LiveHost;
     let mut shard_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
     let mut shard_order: VecDeque<String> = VecDeque::new();
     loop {
-        let (job, start_epoch) = {
+        let (job, safety_epoch, start_epoch) = {
             let (lock, cv) = &*shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.queue.is_empty() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
-                    return;
-                };
+                let (next, _) = cv
+                    .wait_timeout(st, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
                 st = next;
             }
             if st.shutdown {
                 return;
             }
             let cur_gen = st.generation;
+            let cur_safety = st.safety_epoch;
             let mut picked = None;
             while let Some(candidate) = st.queue.pop_front() {
                 if candidate.generation == cur_gen {
@@ -633,24 +745,45 @@ fn worker_loop(
                 continue;
             };
             let epoch = st.asset_epochs.get(&job.asset_id).copied().unwrap_or(0);
-            st.in_flight.insert((job.generation, job.asset_id));
-            (job, epoch)
+            st.in_flight
+                .insert((cur_safety, job.generation, job.asset_id, epoch));
+            (job, cur_safety, epoch)
         };
 
-        let outcome = execute_job(
-            &job,
-            &host,
-            &cache_root,
-            &mut shard_cache,
-            &mut shard_order,
-            &limiter,
-            Some(&shared),
-        );
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_job(
+                &job,
+                &host,
+                &cache_root,
+                &mut shard_cache,
+                &mut shard_order,
+                &limiter,
+                &dest_locks,
+                Some(&shared),
+                safety_epoch,
+                start_epoch,
+            )
+        })) {
+            Ok(out) => out,
+            Err(_) => {
+                eprintln!(
+                    "rastra: thumbnail worker job panicked for asset {}; recovering thread",
+                    job.asset_id
+                );
+                JobOutcome::TransientFailure
+            }
+        };
         // Update backoff/failure state BEFORE releasing `in_flight` so `schedule()` never sees a
         // window where an expired retry_at is dispatched before `attempts` is incremented.
         match &outcome {
             JobOutcome::TransientFailure => {
-                if !is_stale_or_shutdown(&shared, job.generation) {
+                if !is_job_stale_or_shutdown(
+                    &shared,
+                    safety_epoch,
+                    job.generation,
+                    job.asset_id,
+                    start_epoch,
+                ) {
                     record_failure(&failures, job.asset_id);
                 }
             }
@@ -659,13 +792,14 @@ fn worker_loop(
                 fail.remove(&job.asset_id);
             }
         }
-        let invalidated = if let Ok(mut st) = shared.0.lock() {
-            st.in_flight.remove(&(job.generation, job.asset_id));
+        let invalidated = {
+            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight
+                .remove(&(safety_epoch, job.generation, job.asset_id, start_epoch));
             st.shutdown
+                || st.safety_epoch != safety_epoch
                 || st.generation != job.generation
                 || st.asset_epochs.get(&job.asset_id).copied().unwrap_or(0) != start_epoch
-        } else {
-            true
         };
 
         match outcome {
@@ -674,8 +808,8 @@ fn worker_loop(
                 if !invalidated && !is_shutdown(&shared) {
                     {
                         let mut rej = rejected_assets.lock().unwrap_or_else(|e| e.into_inner());
-                        if !rej.contains(&aid) {
-                            rej.push(aid);
+                        if rej.len() < 4096 && !rej.iter().any(|&(e, id)| e == safety_epoch && id == aid) {
+                            rej.push((safety_epoch, aid));
                         }
                     }
                     if let Some(w) = &wake {
@@ -683,10 +817,15 @@ fn worker_loop(
                     }
                 }
             }
-            JobOutcome::Ready(frame) => {
+            JobOutcome::Ready(thumb) => {
                 if invalidated {
                     continue;
                 }
+                let frame = ReadyFrame {
+                    safety_epoch,
+                    asset_epoch: start_epoch,
+                    thumb,
+                };
                 if try_send_until_room_or_stale(&shared, &ready_space, &tx, frame) {
                     if let Some(w) = &wake {
                         w.notify();
@@ -703,33 +842,46 @@ fn is_shutdown(shared: &Arc<(Mutex<SharedState>, Condvar)>) -> bool {
     shared.0.lock().map_or(true, |st| st.shutdown)
 }
 
-fn is_stale_or_shutdown(shared: &Arc<(Mutex<SharedState>, Condvar)>, generation: u64) -> bool {
-    shared
-        .0
-        .lock()
-        .map_or(true, |st| st.shutdown || st.generation != generation)
+fn is_job_stale_or_shutdown(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    safety_epoch: u64,
+    generation: u64,
+    asset_id: AssetId,
+    asset_epoch: u64,
+) -> bool {
+    shared.0.lock().map_or(true, |st| {
+        st.shutdown
+            || st.safety_epoch != safety_epoch
+            || st.generation != generation
+            || st.asset_epochs.get(&asset_id).copied().unwrap_or(0) != asset_epoch
+    })
 }
 
 fn try_send_until_room_or_stale(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     ready_space: &Arc<ReadySpace>,
-    tx: &SyncSender<ReadyThumb>,
-    mut frame: ReadyThumb,
+    tx: &SyncSender<ReadyFrame>,
+    mut frame: ReadyFrame,
 ) -> bool {
-    let generation = frame.generation;
+    let safety_epoch = frame.safety_epoch;
+    let generation = frame.thumb.generation;
+    let asset_id = frame.thumb.asset_id;
+    let asset_epoch = frame.asset_epoch;
     loop {
+        if is_job_stale_or_shutdown(shared, safety_epoch, generation, asset_id, asset_epoch) {
+            return false;
+        }
+        let seen = ready_space.ticket();
         match tx.try_send(frame) {
             Ok(()) => return true,
             Err(TrySendError::Disconnected(_)) => return false,
             Err(TrySendError::Full(returned)) => {
-                if is_stale_or_shutdown(shared, generation) {
+                if is_job_stale_or_shutdown(shared, safety_epoch, generation, asset_id, asset_epoch)
+                {
                     return false;
                 }
                 frame = returned;
-                ready_space.wait_timeout(Duration::from_millis(50));
-                if is_stale_or_shutdown(shared, generation) {
-                    return false;
-                }
+                ready_space.wait_timeout(seen, Duration::from_millis(50));
             }
         }
     }
@@ -749,7 +901,10 @@ fn execute_job(
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
     shard_order: &mut VecDeque<String>,
     limiter: &HostLimiter,
+    dest_locks: &DestLocks,
     shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    safety_epoch: u64,
+    asset_epoch: u64,
 ) -> JobOutcome {
     let can_decode = has_cap(host.host_caps(), BP_CAP_SCALED_DECODE);
 
@@ -767,7 +922,7 @@ fn execute_job(
     // 2. Pre-resolved read-only DiskCache object path (zero writes to index.json).
     if can_decode
         && let Some(obj_path) = job.cached_object_path.as_deref()
-        && obj_path.is_file()
+        && is_regular_file(obj_path)
         && let Some(p_str) = obj_path.to_str()
     {
         match decode_path_to_ready(job, p_str, host) {
@@ -818,14 +973,12 @@ fn execute_job(
     {
         let thumb_dir = cache_root.join("thumbs");
         let thumb_file = thumb_dir.join(format!("{:016x}.bin", asset_id_from_key(url)));
-        if thumb_file.is_file() {
+        if is_regular_file(&thumb_file) {
             if let Some(p_str) = thumb_file.to_str() {
                 match decode_path_to_ready(job, p_str, host) {
                     DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
                     DecodedThumb::RejectedSpace => {
-                        if let Err(e) = fs::remove_file(&thumb_file)
-                            && e.kind() != std::io::ErrorKind::NotFound
-                        {
+                        if let Err(e) = remove_file_retry(&thumb_file) {
                             eprintln!(
                                 "rastra: failed to remove rejected space thumbnail {}: {e}",
                                 thumb_file.display()
@@ -837,9 +990,7 @@ fn execute_job(
                 }
             }
             // Corrupt/partial cached thumbnail: remove it and fall through to refetch.
-            if let Err(e) = fs::remove_file(&thumb_file)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(e) = remove_file_retry(&thumb_file) {
                 eprintln!(
                     "rastra: failed to remove corrupt thumbnail {}: {e}",
                     thumb_file.display()
@@ -847,17 +998,71 @@ fn execute_job(
             }
         }
         if job.allow_network && has_cap(host.host_caps(), BP_CAP_HTTP_STREAM) {
-            let Some(_permit) = limiter.acquire(url, shared, job.generation) else {
+            // Serialize duplicate downloads targeting the exact same `<hash>.bin` path so two
+            // worker threads never race on Windows `fs::rename` / `remove_file`.
+            let file_mutex = dest_locks.lock_for(&thumb_file);
+            let _file_guard = file_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.is_some_and(|sh| {
+                is_job_stale_or_shutdown(sh, safety_epoch, job.generation, job.asset_id, asset_epoch)
+            }) {
                 return JobOutcome::TransientFailure;
+            }
+            // Re-check disk after acquiring per-destination lock: a peer worker may have just saved it.
+            if is_regular_file(&thumb_file)
+                && let Some(p_str) = thumb_file.to_str()
+            {
+                match decode_path_to_ready(job, p_str, host) {
+                    DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
+                    DecodedThumb::RejectedSpace => {
+                        if let Err(e) = remove_file_retry(&thumb_file) {
+                            eprintln!(
+                                "rastra: failed to remove rejected space thumbnail {}: {e}",
+                                thumb_file.display()
+                            );
+                        }
+                        return JobOutcome::RejectedSpace(job.asset_id);
+                    }
+                    DecodedThumb::Failed => {
+                        if let Err(e) = remove_file_retry(&thumb_file) {
+                            eprintln!(
+                                "rastra: failed to remove corrupt cached thumbnail {}: {e}",
+                                thumb_file.display()
+                            );
+                        }
+                    }
+                }
+            }
+            let downloaded = {
+                let Some(_permit) = limiter.acquire(
+                    url,
+                    shared,
+                    safety_epoch,
+                    job.generation,
+                    job.asset_id,
+                    asset_epoch,
+                ) else {
+                    return JobOutcome::TransientFailure;
+                };
+                download_thumb_via_host(
+                    host,
+                    url,
+                    &thumb_dir,
+                    &thumb_file,
+                    shared,
+                    safety_epoch,
+                    job.generation,
+                    job.asset_id,
+                    asset_epoch,
+                )
             };
-            if download_thumb_via_host(host, url, &thumb_dir, &thumb_file, shared, job.generation) {
+            // Prune AFTER releasing `HostPermit` so disk scanning never blocks network permits.
+            if downloaded {
+                prune_thumb_dir_throttled(&thumb_dir, MAX_THUMB_CACHE_BYTES);
                 if let Some(p_str) = thumb_file.to_str() {
                     match decode_path_to_ready(job, p_str, host) {
                         DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
                         DecodedThumb::RejectedSpace => {
-                            if let Err(e) = fs::remove_file(&thumb_file)
-                                && e.kind() != std::io::ErrorKind::NotFound
-                            {
+                            if let Err(e) = remove_file_retry(&thumb_file) {
                                 eprintln!(
                                     "rastra: failed to remove rejected space thumbnail {}: {e}",
                                     thumb_file.display()
@@ -871,9 +1076,7 @@ fn execute_job(
                 // Un-decodable HTTP 200 payload (e.g. HTML error/CAPTCHA/truncated file):
                 // delete the corrupt .bin and return TransientFailure so backoff kicks in
                 // instead of permanently caching a fake procedural tile.
-                if let Err(e) = fs::remove_file(&thumb_file)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
+                if let Err(e) = remove_file_retry(&thumb_file) {
                     eprintln!(
                         "rastra: failed to remove undecodable thumbnail {}: {e}",
                         thumb_file.display()
@@ -930,13 +1133,17 @@ fn decode_path_to_ready(job: &ThumbJob, path: &str, host: &dyn WallpaperHost) ->
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_thumb_via_host(
     host: &dyn WallpaperHost,
     url: &str,
     thumb_dir: &Path,
     dest: &Path,
     shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    safety_epoch: u64,
     generation: u64,
+    asset_id: AssetId,
+    asset_epoch: u64,
 ) -> bool {
     if !is_catalog_asset_url(url) && !is_byok_asset_url(url) {
         eprintln!(
@@ -945,16 +1152,17 @@ fn download_thumb_via_host(
         );
         return false;
     }
-    if let Err(e) = fs::create_dir_all(thumb_dir) {
-        eprintln!(
-            "rastra: failed to create thumbnail cache dir {}: {e}",
-            thumb_dir.display()
-        );
+    if let Err(e) = ensure_safe_dir(thumb_dir) {
+        eprintln!("rastra: {e}");
         return false;
     }
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("{}.{}.part", std::process::id(), seq));
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dest.with_extension(format!("{}.{}.{nanos:x}.part", std::process::id(), seq));
     let mut fetcher = HostHttpFetcher::with_timeout(host, THUMB_FETCH_TIMEOUT_MS);
     let req = FetchRequest {
         url: url.to_string(),
@@ -963,9 +1171,11 @@ fn download_thumb_via_host(
     };
     let ok = match fetcher.fetch(&req) {
         Ok(resp) if resp.status == 200 && !resp.body.is_empty() => {
-            if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
-                // Generation bumped (e.g. purity step-down purge) while HTTP download was in-flight:
-                // refuse to commit a purged thumbnail back onto disk.
+            if shared.is_some_and(|sh| {
+                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+            }) {
+                // Safety epoch / generation bumped (e.g. purity step-down purge) while HTTP
+                // download was in-flight: refuse to commit a purged thumbnail back onto disk.
                 false
             } else if let Err(e) = fs::write(&tmp, &resp.body) {
                 eprintln!(
@@ -973,14 +1183,43 @@ fn download_thumb_via_host(
                     tmp.display()
                 );
                 false
-            } else if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
+            } else if shared.is_some_and(|sh| {
+                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+            }) {
                 false
-            } else if let Err(e) = fs::rename(&tmp, dest) {
-                eprintln!(
-                    "rastra: failed to commit thumbnail {} -> {}: {e}",
-                    tmp.display(),
-                    dest.display()
-                );
+            } else if let Err(e) = rename_replace_retry(&tmp, dest) {
+                // Only reuse a locked existing `dest` on Windows if it is a regular non-reparse
+                // file whose bytes match the freshly downloaded `resp.body` exactly.
+                let dest_matches = fs::symlink_metadata(dest).is_ok_and(|m| {
+                    is_regular_meta(&m) && m.len() == resp.body.len() as u64
+                }) && bp_core::binary::read_file_capped(dest, MAX_THUMB_DOWNLOAD_BYTES)
+                    .is_ok_and(|existing| existing == resp.body);
+                if dest_matches {
+                    if let Err(rm_err) = remove_file_retry(&tmp) {
+                        eprintln!(
+                            "rastra: failed to clean duplicate thumbnail temp {}: {rm_err}",
+                            tmp.display()
+                        );
+                    }
+                    true
+                } else {
+                    eprintln!(
+                        "rastra: failed to commit thumbnail {} -> {}: {e}",
+                        tmp.display(),
+                        dest.display()
+                    );
+                    false
+                }
+            } else if shared.is_some_and(|sh| {
+                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+            }) {
+                // Post-rename staleness re-check closes the Strict Instant Purge check-then-rename window.
+                if let Err(rm_err) = remove_file_retry(dest) {
+                    eprintln!(
+                        "rastra: failed to remove post-purge thumbnail {}: {rm_err}",
+                        dest.display()
+                    );
+                }
                 false
             } else {
                 true
@@ -995,17 +1234,13 @@ fn download_thumb_via_host(
             false
         }
     };
-    if !ok {
-        if let Err(e) = fs::remove_file(&tmp)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "rastra: failed to remove partial thumbnail {}: {e}",
-                tmp.display()
-            );
-        }
-    } else {
-        prune_thumb_dir_throttled(thumb_dir, MAX_THUMB_CACHE_BYTES);
+    if !ok
+        && let Err(e) = remove_file_retry(&tmp)
+    {
+        eprintln!(
+            "rastra: failed to remove partial thumbnail {}: {e}",
+            tmp.display()
+        );
     }
     ok
 }
@@ -1013,6 +1248,12 @@ fn download_thumb_via_host(
 /// Remove orphaned `.part` thumbnail temp files left by a previous crashed session (>10 min old).
 fn sweep_stale_thumb_parts(cache_root: &Path) {
     let dir = cache_root.join("thumbs");
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
@@ -1024,14 +1265,15 @@ fn sweep_stale_thumb_parts(cache_root: &Path) {
         if path.extension().is_none_or(|e| e != "part") {
             continue;
         }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|m| m < cutoff)
-            .unwrap_or(false);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let old = meta.modified().map(|m| m < cutoff).unwrap_or(false);
         if old
-            && let Err(e) = fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
+            && let Err(e) = remove_file_retry(&path)
         {
             eprintln!(
                 "rastra: failed to sweep stale thumbnail part {}: {e}",
@@ -1042,30 +1284,35 @@ fn sweep_stale_thumb_parts(cache_root: &Path) {
 }
 
 fn prune_thumb_dir_throttled(dir: &Path, max_bytes: u64) {
-    static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_PRUNE_SECS.load(Ordering::Acquire);
-    if now.saturating_sub(last) < 30 {
-        return;
-    }
-    if LAST_PRUNE_SECS
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+    static LAST_PRUNE_BY_DIR: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    let map_lock = LAST_PRUNE_BY_DIR.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let now = Instant::now();
     {
-        return;
+        let mut guard = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&last) = guard.get(&key)
+            && now.saturating_duration_since(last) < Duration::from_secs(30)
+        {
+            return;
+        }
+        if guard.len() >= 64 {
+            guard.retain(|p, _| p.is_dir());
+        }
+        // Claim throttle slot up front so two peer workers at the 30 s boundary never scan simultaneously.
+        guard.insert(key.clone(), now);
     }
-    prune_thumb_dir(dir, max_bytes);
+    if !prune_thumb_dir(dir, max_bytes) {
+        let mut guard = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&key);
+    }
 }
 
-fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
+fn prune_thumb_dir(dir: &Path, max_bytes: u64) -> bool {
     let entries = match fs::read_dir(dir) {
         Ok(it) => it,
         Err(e) => {
             eprintln!("rastra: failed to read thumbnail dir {}: {e}", dir.display());
-            return;
+            return false;
         }
     };
     let fresh_cutoff = SystemTime::now()
@@ -1081,19 +1328,16 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
                 continue;
             }
         };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
         let path = entry.path();
         // Never prune active `.part` temp files (handled solely by `sweep_stale_thumb_parts`).
         if path.extension().is_some_and(|e| e == "part") {
             continue;
         }
-        match entry.metadata() {
+        match fs::symlink_metadata(&path) {
             Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    continue;
+                }
                 let len = meta.len();
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 total = total.saturating_add(len);
@@ -1107,21 +1351,21 @@ fn prune_thumb_dir(dir: &Path, max_bytes: u64) {
         }
     }
     if total <= max_bytes {
-        return;
+        return true;
     }
     files.sort_by_key(|(m, _, _)| *m);
     for (_, len, path) in files {
         if total <= max_bytes {
             break;
         }
-        match fs::remove_file(&path) {
+        match remove_file_retry(&path) {
             Ok(()) => total = total.saturating_sub(len),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e) => {
                 eprintln!("rastra: failed to prune thumbnail {}: {e}", path.display());
             }
-            Err(_) => {}
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -1204,7 +1448,18 @@ mod tests {
         shard_cache: &mut HashMap<String, Arc<V2Details>>,
     ) -> Option<ReadyThumb> {
         let mut order = VecDeque::new();
-        match execute_job(job, host, root, shard_cache, &mut order, &HostLimiter::default(), None) {
+        match execute_job(
+            job,
+            host,
+            root,
+            shard_cache,
+            &mut order,
+            &HostLimiter::default(),
+            &DestLocks::default(),
+            None,
+            1,
+            0,
+        ) {
             JobOutcome::Ready(frame) => Some(frame),
             JobOutcome::TransientFailure | JobOutcome::RejectedSpace(_) => None,
         }
@@ -1508,7 +1763,18 @@ mod tests {
         };
         let mut shard_cache = HashMap::new();
         let mut order = VecDeque::new();
-        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &mut order, &HostLimiter::default(), None);
+        let outcome = execute_job(
+            &job,
+            &host,
+            &root,
+            &mut shard_cache,
+            &mut order,
+            &HostLimiter::default(),
+            &DestLocks::default(),
+            None,
+            1,
+            0,
+        );
         assert!(
             matches!(outcome, JobOutcome::TransientFailure),
             "undecodable HTTP 200 must return TransientFailure, not a fake synth tile"
@@ -1543,7 +1809,18 @@ mod tests {
         };
         let mut shard_cache = HashMap::new();
         let mut order = VecDeque::new();
-        let outcome = execute_job(&job, &host, &root, &mut shard_cache, &mut order, &HostLimiter::default(), None);
+        let outcome = execute_job(
+            &job,
+            &host,
+            &root,
+            &mut shard_cache,
+            &mut order,
+            &HostLimiter::default(),
+            &DestLocks::default(),
+            None,
+            1,
+            0,
+        );
         assert!(matches!(outcome, JobOutcome::TransientFailure));
         assert_eq!(host.download_calls.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&root);
@@ -1707,9 +1984,138 @@ mod tests {
         };
         let mut sc = HashMap::new();
         let mut so = VecDeque::new();
-        let out = execute_job(&space_job, &WhitePlotHost, &root, &mut sc, &mut so, &HostLimiter::default(), None);
+        let out = execute_job(
+            &space_job,
+            &WhitePlotHost,
+            &root,
+            &mut sc,
+            &mut so,
+            &HostLimiter::default(),
+            &DestLocks::default(),
+            None,
+            1,
+            0,
+        );
         assert!(matches!(out, JobOutcome::RejectedSpace(909)));
         assert!(!thumb_file.exists(), "rejected Space plot thumb file must be cleaned from disk");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purity_purge_safety_epoch_cannot_be_rolled_back_by_old_generation_schedule() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_thumb_purge_epoch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut worker = ThumbWorker::spawn(root.clone());
+
+        // Queue generation 5 work, let frames arrive, then trigger Strict Instant Purge.
+        let job_old = ThumbJob {
+            asset_id: 500,
+            generation: 5,
+            source: ItemSource::Curated,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: None,
+            v2_detail: None,
+            fallback_variant: 0,
+            allow_network: false,
+        };
+        worker.schedule(5, vec![job_old]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !worker.has_pending_ready(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.has_pending_ready(5));
+
+        let pre_purge_safety = worker.current_safety_epoch;
+        let _ = worker.bump_generation_and_drain();
+        let post_purge_safety = worker.current_safety_epoch;
+        assert!(post_purge_safety > pre_purge_safety);
+
+        // Simulate a stale rejected Space asset from before purge: must NOT leak out.
+        worker
+            .rejected_assets
+            .lock()
+            .unwrap()
+            .push((pre_purge_safety, 999));
+        assert!(
+            worker.drain_rejected_assets().is_empty(),
+            "pre-purge rejected asset must not leak after purge"
+        );
+
+        // Scheduling again with old layout generation 5 must NOT roll back `safety_epoch`.
+        worker.schedule(5, Vec::new());
+        assert_eq!(worker.current_safety_epoch, post_purge_safety);
+        assert_eq!(worker.shared.0.lock().unwrap().safety_epoch, post_purge_safety);
+        assert!(worker.pop_ready(5).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forget_asset_invalidates_buffered_frame_and_allows_immediate_reschedule() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_thumb_forget_epoch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut worker = ThumbWorker::spawn(root.clone());
+
+        let mk_job = |variant: usize| ThumbJob {
+            asset_id: 707,
+            generation: 3,
+            source: ItemSource::Curated,
+            local_image: None,
+            cached_object_path: None,
+            thumb_url: None,
+            v2_detail: None,
+            fallback_variant: variant,
+            allow_network: false,
+        };
+        worker.schedule(3, vec![mk_job(1)]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !worker.has_pending_ready(3) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.has_pending_ready(3));
+
+        // Forgetting asset 707 must drop buffered frame and bump asset_epoch so a fresh job
+        // can be immediately scheduled even if an older epoch were still in flight.
+        worker.forget_asset(3, 707);
+        assert!(worker.pop_ready(3).is_none());
+
+        worker.schedule(3, vec![mk_job(2)]);
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while Instant::now() < deadline2 {
+            if let Some(frame) = worker.pop_ready(3) {
+                got = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got.expect("rescheduled frame delivered").asset_id, 707);
+
+        // Stale-generation `forget_asset` must NEVER desync `asset_epochs` for active generation 3.
+        worker.forget_asset(2, 707);
+        worker.schedule(3, vec![mk_job(3)]);
+        let deadline3 = Instant::now() + Duration::from_secs(2);
+        let mut got_after_stale_forget = None;
+        while Instant::now() < deadline3 {
+            if let Some(frame) = worker.pop_ready(3) {
+                got_after_stale_forget = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            got_after_stale_forget
+                .expect("stale-generation forget must not drop active generation frames")
+                .asset_id,
+            707
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
