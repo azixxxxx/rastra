@@ -25,6 +25,9 @@ pub enum HitAction {
     SelectAsset(AssetId),
     ApplyAsset(AssetId),
     OpenAssetStudio(AssetId),
+    ToggleStudioDrawer,
+    SelectSavedAsset(AssetId),
+    ApplySavedAsset(AssetId),
     SetFxMode(u8),
     SetFxCategory(u8),
     SelectStudioFx(u8),
@@ -419,6 +422,27 @@ impl UiBuilder {
             ..BpUiCmd::default()
         };
         unsafe { bp_ui_clay_push_raw_cmd_z(&c, s.as_ptr(), s.len() as u32, self.cur_z) }
+    }
+
+    pub(crate) fn raw_clip_push(&self, x: f32, y: f32, w: f32, h: f32) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_CLIP_PUSH,
+            flags: BP_UI_FLAG_CLIP_X | BP_UI_FLAG_CLIP_Y,
+            x,
+            y,
+            w,
+            h,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
+    }
+
+    pub(crate) fn raw_clip_pop(&self) {
+        let c = BpUiCmd {
+            kind: BP_UI_CMD_CLIP_POP,
+            ..BpUiCmd::default()
+        };
+        unsafe { bp_ui_clay_push_raw_cmd_z(&c, std::ptr::null(), 0, self.cur_z) }
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<HitRegion> {

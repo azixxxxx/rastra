@@ -33,6 +33,8 @@ pub const FILTER_POPOVER_W: f32 = 480.0;
 pub const FILTER_POPOVER_H: f32 = 348.0;
 pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
+pub const STUDIO_DRAWER_HEADER_H: f32 = 34.0;
+pub const STUDIO_DRAWER_ROW_H: f32 = 54.0;
 /// Sentinel code carried via `HitAction::SetFxMode(FX_RESET_SENTINEL)` for the Studio `[ RESET ]` button.
 pub const FX_RESET_SENTINEL: u8 = 255;
 /// Sentinel code carried via `HitAction::SetFilter(LIB_RETRY_SENTINEL)` for the Library `[ RETRY ]` button.
@@ -210,20 +212,6 @@ pub fn build_frame_with_window<'a>(
 
     b.close(); // root
 
-    // Non-blocking async IPC progress hairline inset cleanly along the Command Blade bottom edge
-    // (stays clear of the outer `+` drafting corner ticks).
-    if state.ipc_busy {
-        b.cur_z = 25;
-        let (bx, by, bw) = cmd_blade_origin(vw);
-        let inset_x = bx + 2.0;
-        let track_w = (bw - 4.0).max(20.0);
-        let seg_w = track_w * 0.24;
-        let prog_x = inset_x + (track_w - seg_w) * state.motion.ipc_phase.clamp(0.0, 1.0);
-        let py = snap_pt(by + CMD_BLADE_H - 1.5, scale);
-        b.raw_line(inset_x, py, inset_x + track_w, py, pal.hairline, lw, false, 0.0);
-        b.raw_line(prog_x, py, prog_x + seg_w, py, pal.accent, snap_hairline_pt(2.0, scale), false, 0.0);
-    }
-
     // Drag-and-Drop drafting overlay (`+ DROP MEDIA TO IMPORT +`)
     let drop_a = state.motion.drop_overlay_alpha.value.clamp(0.0, 1.0);
     if drop_a > 0.02 {
@@ -329,6 +317,447 @@ fn draw_studio_canvas(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, v
     }
 }
 
+/// Shared geometry for Studio's collapsible left `SAVED` wallpaper drawer (collapsed pill vs expanded slab).
+pub fn studio_drawer_rect(state: &GuiState) -> (f32, f32, f32, f32) {
+    let vw = state.viewport_w.max(MIN_VIEWPORT_W);
+    let vh = state.viewport_h.max(MIN_VIEWPORT_H);
+    let x = 24.0;
+    let y = 84.0;
+    if !state.studio_drawer_open {
+        return (x, y, 114.0, 28.0);
+    }
+    let fx_w = fx_slab_width(vw);
+    let fx_x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - fx_w;
+    let w = 272.0f32.min((fx_x - 16.0 - x).max(168.0));
+    let h = (vh - 112.0).max(200.0);
+    (x, y, w, h)
+}
+
+/// Maximum vertical scroll offset in logical points for the Studio `SAVED` drawer list.
+pub fn studio_drawer_max_scroll_y(state: &GuiState) -> f32 {
+    if !state.studio_drawer_open || state.saved_items.is_empty() {
+        return 0.0;
+    }
+    let (_, _, _, h) = studio_drawer_rect(state);
+    let list_h = (h - STUDIO_DRAWER_HEADER_H).max(1.0);
+    let content_h = state.saved_items.len() as f32 * STUDIO_DRAWER_ROW_H;
+    (content_h - list_h).max(0.0)
+}
+
+fn draw_studio_saved_drawer(
+    state: &GuiState,
+    b: &mut UiBuilder,
+    pal: &ThemePalette,
+    lw: f32,
+) {
+    let (dx, dy, dw, dh) = studio_drawer_rect(state);
+    b.cur_z = 13;
+
+    if !state.studio_drawer_open {
+        let hovered = state.hovered_hit == Some(HitAction::ToggleStudioDrawer);
+        let fill = pal
+            .glass_fill
+            .with_alpha(pal.glass_fill.a.max(if hovered { 0.84 } else { 0.76 }));
+        let border = if hovered { pal.accent } else { pal.hairline };
+        b.raw_glass(
+            dx,
+            dy,
+            dw,
+            dh,
+            fill,
+            border,
+            lw,
+            pal.grain_alpha,
+            pal.rim_alpha,
+            pal.shadow_alpha,
+            false,
+        );
+        b.raw_ticks(dx, dy, dw, dh, pal.tick_ink, 4.5, lw, false);
+        b.blocker(dx, dy, dw, dh);
+        let label = format!("\u{25B8} SAVED \u{00B7} {}", state.saved_items.len());
+        let fitted = truncate_with_ellipsis(&label, dw - 12.0, BP_FONT_MONO_SEMI, 8.6, 0.22);
+        b.raw_text(
+            &fitted,
+            dx + 6.0,
+            dy,
+            dw - 12.0,
+            dh,
+            BP_FONT_MONO_SEMI,
+            8.6,
+            if hovered { pal.ink } else { pal.ink.with_alpha(0.92) },
+            0.22,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.hit(HitAction::ToggleStudioDrawer, dx, dy, dw, dh);
+        return;
+    }
+
+    // Expanded sharp 0px frosted left drawer
+    b.raw_glass(
+        dx,
+        dy,
+        dw,
+        dh,
+        pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.80)),
+        pal.hairline,
+        lw,
+        pal.grain_alpha,
+        pal.rim_alpha,
+        pal.shadow_alpha,
+        false,
+    );
+    b.raw_ticks(dx, dy, dw, dh, pal.tick_ink, 5.5, lw, false);
+    b.blocker(dx, dy, dw, dh);
+
+    // Header (`h = 34`): accent square + `SAVED · N` + clickable `[ × ]` collapse button
+    let hdr_h = STUDIO_DRAWER_HEADER_H;
+    b.raw_rect(
+        snap_pt(dx + 12.0, b.scale),
+        snap_pt(dy + (hdr_h - 5.0) * 0.5, b.scale),
+        5.0,
+        5.0,
+        pal.accent,
+        BpUiColor::clear(),
+        0.0,
+    );
+    let hdr_txt = format!("SAVED \u{00B7} {}", state.saved_items.len());
+    let hdr_w = (dw - 60.0).max(64.0);
+    let hdr_fitted = truncate_with_ellipsis(&hdr_txt, hdr_w, BP_FONT_SANS_BOLD, 9.6, 0.32);
+    b.raw_text(
+        &hdr_fitted,
+        dx + 23.0,
+        dy,
+        hdr_w,
+        hdr_h,
+        BP_FONT_SANS_BOLD,
+        9.6,
+        pal.ink,
+        0.32,
+        BP_UI_FLAG_TEXT_VCENTER,
+    );
+
+    let close_hovered = state.hovered_hit == Some(HitAction::ToggleStudioDrawer);
+    let close_x = snap_pt(dx + dw - 32.0, b.scale);
+    let close_y = snap_pt(dy + (hdr_h - 22.0) * 0.5, b.scale);
+    b.raw_rect(
+        close_x,
+        close_y,
+        22.0,
+        22.0,
+        if close_hovered {
+            pal.ink.with_alpha(0.10)
+        } else {
+            BpUiColor::clear()
+        },
+        if close_hovered {
+            pal.accent
+        } else {
+            pal.control_border
+        },
+        lw,
+    );
+    b.raw_text(
+        "\u{00D7}",
+        close_x,
+        close_y,
+        22.0,
+        22.0,
+        BP_FONT_SANS_MED,
+        11.0,
+        if close_hovered { pal.ink } else { pal.muted },
+        0.0,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+    b.hit(HitAction::ToggleStudioDrawer, close_x - 4.0, dy, 30.0, hdr_h);
+    b.raw_line(dx + 1.0, dy + hdr_h, dx + dw - 1.0, dy + hdr_h, pal.hairline, lw, false, 0.0);
+
+    let list_y = dy + hdr_h;
+    let list_h = (dh - hdr_h).max(1.0);
+
+    if state.saved_items.is_empty() {
+        let mid_y = list_y + list_h * 0.5;
+        let pad_x = 12.0;
+        let msg_w = (dw - pad_x * 2.0).max(80.0);
+        let title = truncate_with_ellipsis(
+            "NO SAVED WALLPAPERS YET",
+            msg_w,
+            BP_FONT_SANS_SEMI,
+            9.2,
+            0.28,
+        );
+        b.raw_text(
+            &title,
+            dx + pad_x,
+            mid_y - 18.0,
+            msg_w,
+            16.0,
+            BP_FONT_SANS_SEMI,
+            9.2,
+            pal.ink,
+            0.28,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        let sub_full = "APPLY OR IMPORT ANY WALLPAPER TO KEEP IT HERE";
+        if crate::text_fit::estimate_text_width(sub_full, BP_FONT_MONO_REG, 7.4, 0.14) <= msg_w {
+            b.raw_text(
+                sub_full,
+                dx + pad_x,
+                mid_y + 2.0,
+                msg_w,
+                14.0,
+                BP_FONT_MONO_REG,
+                7.4,
+                pal.muted,
+                0.14,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+            );
+        } else {
+            let sub_a = truncate_with_ellipsis(
+                "APPLY OR IMPORT ANY WALLPAPER",
+                msg_w,
+                BP_FONT_MONO_REG,
+                7.6,
+                0.16,
+            );
+            b.raw_text(
+                &sub_a,
+                dx + pad_x,
+                mid_y + 1.0,
+                msg_w,
+                13.0,
+                BP_FONT_MONO_REG,
+                7.6,
+                pal.muted,
+                0.16,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+            );
+            b.raw_text(
+                "TO KEEP IT HERE",
+                dx + pad_x,
+                mid_y + 15.0,
+                msg_w,
+                13.0,
+                BP_FONT_MONO_REG,
+                7.6,
+                pal.muted,
+                0.16,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+            );
+        }
+        return;
+    }
+
+    let max_scroll = studio_drawer_max_scroll_y(state);
+    let scroll = if state.studio_drawer_scroll_y.is_finite() {
+        state.studio_drawer_scroll_y.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let active_sel = state.effective_selected_id();
+    let row_h = STUDIO_DRAWER_ROW_H;
+
+    b.raw_clip_push(dx + 1.0, list_y, (dw - 2.0).max(1.0), list_h);
+    for (idx, item) in state.saved_items.iter().enumerate() {
+        let ry = list_y + idx as f32 * row_h - scroll;
+        if ry + row_h <= list_y || ry >= list_y + list_h {
+            continue;
+        }
+        let is_active = active_sel == Some(item.id);
+        let row_hovered = state.hovered_hit == Some(HitAction::SelectSavedAsset(item.id));
+        let apply_hovered = state.hovered_hit == Some(HitAction::ApplySavedAsset(item.id));
+
+        if is_active {
+            b.raw_rect(
+                dx + 1.0,
+                ry,
+                dw - 2.0,
+                row_h,
+                pal.accent.with_alpha(if pal.is_dark { 0.14 } else { 0.09 }),
+                BpUiColor::clear(),
+                0.0,
+            );
+            b.raw_rect(
+                dx + 1.0,
+                ry + 1.0,
+                3.0,
+                row_h - 2.0,
+                pal.accent,
+                BpUiColor::clear(),
+                0.0,
+            );
+        } else if row_hovered || apply_hovered {
+            b.raw_rect(
+                dx + 1.0,
+                ry,
+                dw - 2.0,
+                row_h,
+                pal.ink.with_alpha(0.07),
+                BpUiColor::clear(),
+                0.0,
+            );
+        }
+
+        // 64x40 cover thumbnail on left
+        let tx = snap_pt(dx + 10.0, b.scale);
+        let ty = snap_pt(ry + (row_h - 40.0) * 0.5, b.scale);
+        if item.thumb_image_id >= 2 {
+            b.raw_image(tx, ty, 64.0, 40.0, item.thumb_image_id, 1.0, true, false);
+            b.raw_rect(
+                tx,
+                ty,
+                64.0,
+                40.0,
+                BpUiColor::clear(),
+                if is_active { pal.accent } else { pal.hairline },
+                lw,
+            );
+        } else {
+            let ph_fill = if pal.is_dark {
+                BpUiColor::srgb(38, 43, 50, 0.92)
+            } else {
+                BpUiColor::srgb(224, 227, 230, 0.92)
+            };
+            b.raw_rect(tx, ty, 64.0, 40.0, ph_fill, pal.hairline, lw);
+            b.raw_text(
+                item.kind.code(),
+                tx,
+                ty,
+                64.0,
+                40.0,
+                BP_FONT_MONO_SEMI,
+                8.2,
+                pal.muted,
+                0.25,
+                BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+            );
+        }
+
+        // Quick-apply [ ▶ ] button (24x24) on right edge
+        let ax = snap_pt(dx + dw - 34.0, b.scale);
+        let ay = snap_pt(ry + (row_h - 24.0) * 0.5, b.scale);
+        b.raw_rect(
+            ax,
+            ay,
+            24.0,
+            24.0,
+            if apply_hovered {
+                pal.accent
+            } else {
+                pal.ink.with_alpha(0.06)
+            },
+            if apply_hovered {
+                pal.accent
+            } else {
+                pal.control_border
+            },
+            lw,
+        );
+        b.raw_text(
+            "\u{25B6}",
+            ax,
+            ay,
+            24.0,
+            24.0,
+            BP_FONT_SANS_SEMI,
+            8.2,
+            if apply_hovered { pal.accent_ink } else { pal.ink },
+            0.0,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+
+        // Title (1 line truncated) + mono subtitle (`WALLHAVEN · 4K`, `GALLERY · 4K`, `LOCAL · VID`)
+        let text_x = tx + 64.0 + 10.0;
+        let text_w = (ax - 8.0 - text_x).max(40.0);
+        let title_font = if is_active {
+            BP_FONT_SANS_SEMI
+        } else {
+            BP_FONT_SANS_MED
+        };
+        let fitted_title = truncate_with_ellipsis(&item.title, text_w, title_font, 9.5, 0.22);
+        b.raw_text(
+            &fitted_title,
+            text_x,
+            ry + 10.0,
+            text_w,
+            16.0,
+            title_font,
+            9.5,
+            pal.ink,
+            0.22,
+            BP_UI_FLAG_TEXT_VCENTER,
+        );
+        let sub_raw = format!("{} \u{00B7} {}", item.source_label, item.kind.code());
+        let fitted_sub = truncate_with_ellipsis(&sub_raw, text_w, BP_FONT_MONO_REG, 7.8, 0.18);
+        b.raw_text(
+            &fitted_sub,
+            text_x,
+            ry + 28.0,
+            text_w,
+            14.0,
+            BP_FONT_MONO_REG,
+            7.8,
+            if is_active { pal.accent_text } else { pal.muted },
+            0.18,
+            BP_UI_FLAG_TEXT_VCENTER,
+        );
+
+        if idx + 1 < state.saved_items.len() {
+            b.raw_line(
+                dx + 10.0,
+                ry + row_h,
+                dx + dw - 10.0,
+                ry + row_h,
+                pal.hairline.with_alpha(0.55),
+                lw,
+                false,
+                0.0,
+            );
+        }
+
+        // Intersect row & quick-apply hitboxes cleanly with the clipped list viewport.
+        let hit_top = ry.max(list_y);
+        let hit_bot = (ry + row_h).min(list_y + list_h);
+        if hit_bot - hit_top >= 8.0 {
+            let sel_w = (ax - 2.0 - dx).max(40.0);
+            b.hit(
+                HitAction::SelectSavedAsset(item.id),
+                dx,
+                hit_top,
+                sel_w,
+                hit_bot - hit_top,
+            );
+        }
+        let app_top = (ay - 2.0).max(list_y);
+        let app_bot = (ay + 26.0).min(list_y + list_h);
+        if app_bot - app_top >= 8.0 {
+            b.hit(
+                HitAction::ApplySavedAsset(item.id),
+                ax - 2.0,
+                app_top,
+                28.0,
+                app_bot - app_top,
+            );
+        }
+    }
+    b.raw_clip_pop();
+
+    // Subtle 2px scroll thumb along right edge of list when content overflows
+    if max_scroll > 0.5 {
+        let content_h = state.saved_items.len() as f32 * row_h;
+        let thumb_h = (list_h * (list_h / content_h)).clamp(18.0, list_h);
+        let thumb_y = list_y + (scroll / max_scroll) * (list_h - thumb_h);
+        b.raw_rect(
+            snap_pt(dx + dw - 3.5, b.scale),
+            snap_pt(thumb_y, b.scale),
+            2.0,
+            thumb_h,
+            pal.muted.with_alpha(0.68),
+            BpUiColor::clear(),
+            0.0,
+        );
+    }
+}
+
 fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32) {
     let lw = snap_hairline_pt(1.0, b.scale);
 
@@ -369,8 +798,10 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         // Clip the vertical drag strip around the Swiss Index rect so it never hijacks row clicks.
         let strip_x = sx - 16.0;
         let strip_w = 32.0;
-        let overlaps_index =
-            max_rows > 0 && strip_x < idx_x + idx_w && idx_x < strip_x + strip_w;
+        let overlaps_index = !state.studio_drawer_open
+            && max_rows > 0
+            && strip_x < idx_x + idx_w
+            && idx_x < strip_x + strip_w;
         if overlaps_index {
             if idx_y > 0.0 {
                 b.hit(HitAction::DragSplitWipe, strip_x, 0.0, strip_w, idx_y);
@@ -382,22 +813,29 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         } else {
             b.hit(HitAction::DragSplitWipe, strip_x, 0.0, strip_w, vh);
         }
-        // Centered sharp 10x26pt drag grip on the hairline when clear of Swiss Index & FX Slab.
+        // Centered sharp 10x26pt drag grip on the hairline when clear of Swiss Index, Saved Drawer & FX Slab.
         let grip_w = 10.0;
         let grip_h = 26.0;
         let gx = snap_pt(sx - grip_w * 0.5, b.scale);
         let gy = snap_pt(vh * 0.5 - grip_h * 0.5, b.scale);
         let (_, slab_y, _, slab_h) = fx_slab_rect(state);
-        let grip_hits_idx = max_rows > 0
+        let (drw_x, drw_y, drw_w, drw_h) = studio_drawer_rect(state);
+        let grip_hits_idx = !state.studio_drawer_open
+            && max_rows > 0
             && gx < idx_x + idx_w
             && idx_x < gx + grip_w
             && gy < idx_y + idx_h
             && idx_y < gy + grip_h;
+        let grip_hits_drawer = state.studio_drawer_open
+            && gx < drw_x + drw_w
+            && drw_x < gx + grip_w
+            && gy < drw_y + drw_h
+            && drw_y < gy + grip_h;
         let grip_hits_slab = gx < fx_x + fx_w
             && fx_x < gx + grip_w
             && gy < slab_y + slab_h
             && slab_y < gy + grip_h;
-        if !grip_hits_idx && !grip_hits_slab && gy > by + badge_h + 10.0 {
+        if !grip_hits_idx && !grip_hits_drawer && !grip_hits_slab && gy > by + badge_h + 10.0 {
             b.raw_glass(gx, gy, grip_w, grip_h, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.80)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
             b.raw_line(snap_pt(gx + 3.5, b.scale), gy + 7.0, snap_pt(gx + 3.5, b.scale), gy + grip_h - 7.0, pal.ink, lw, false, 0.0);
             b.raw_line(snap_pt(gx + 6.5, b.scale), gy + 7.0, snap_pt(gx + 6.5, b.scale), gy + grip_h - 7.0, pal.ink, lw, false, 0.0);
@@ -410,80 +848,85 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         b.raw_text(&label, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     }
 
-    // 2. Bottom-left unboxed Swiss Index with adaptive quadrant ink & smooth shader scrim
-    let (idx_ink, idx_muted, scrim_tint) = adaptive_index_ink(state.bottom_left_luma);
-    let scrim_w = 560.0f32.min(vw * 0.48);
-    let scrim_h = 290.0f32.min(vh * 0.44);
-    let mut sc = elem_floating(UiBuilder::hash("bl_scrim", 0), 0.0, vh - scrim_h, scrim_w, scrim_h, false, 6, true);
-    sc.style.kind = BP_UI_CMD_SCRIM_BL;
-    sc.style.bg = scrim_tint;
-    sc.style.opacity = 2.2;
-    sc.style.blur_strength = 1.08;
-    b.open(&sc);
-    b.close();
+    // 2. Bottom-left unboxed Swiss Index (hidden while left SAVED drawer is expanded for zero overlap)
+    if !state.studio_drawer_open {
+        let (idx_ink, idx_muted, scrim_tint) = adaptive_index_ink(state.bottom_left_luma);
+        let scrim_w = 560.0f32.min(vw * 0.48);
+        let scrim_h = 290.0f32.min(vh * 0.44);
+        let mut sc = elem_floating(UiBuilder::hash("bl_scrim", 0), 0.0, vh - scrim_h, scrim_w, scrim_h, false, 6, true);
+        sc.style.kind = BP_UI_CMD_SCRIM_BL;
+        sc.style.bg = scrim_tint;
+        sc.style.opacity = 2.2;
+        sc.style.blur_strength = 1.08;
+        b.open(&sc);
+        b.close();
 
-    // Row hits sit at z=12 (above Split Wipe z=11, below FX Slab blocker z=13).
-    b.cur_z = 12;
-    let max_start = total_items.saturating_sub(max_rows);
-    let scroll_src = if state.view == GuiView::Studio { state.scroll_y } else { state.studio_scroll_y };
-    // Mouse wheel scrolls the Swiss Index freely: never force `start_i` back to `selected_idx`.
-    let start_i = if scroll_src.is_finite() {
-        ((scroll_src.max(0.0) / row_h).floor() as usize).min(max_start)
-    } else {
-        0
-    };
-    let sel_idx = state.selected_idx.min(total_items.saturating_sub(1));
-    let code_w = 40.0;
-    let title_x = idx_x + 42.0;
-    let title_w = (idx_w - 42.0 - code_w - 6.0).max(52.0);
-
-    for row in 0..max_rows {
-        let i = start_i + row;
-        let Some(item) = state.items.get(i) else {
-            continue;
+        // Row hits sit at z=12 (above Split Wipe z=11, below FX Slab blocker z=13).
+        b.cur_z = 12;
+        let max_start = total_items.saturating_sub(max_rows);
+        let scroll_src = if state.view == GuiView::Studio { state.scroll_y } else { state.studio_scroll_y };
+        // Mouse wheel scrolls the Swiss Index freely: never force `start_i` back to `selected_idx`.
+        let start_i = if scroll_src.is_finite() {
+            ((scroll_src.max(0.0) / row_h).floor() as usize).min(max_start)
+        } else {
+            0
         };
-        let active = i == sel_idx;
-        let hovered = state.hovered_hit == Some(HitAction::SelectItem(i));
-        let ry = idx_y + row as f32 * row_h;
-        if hovered && !active {
-            let hover_fill = if state.bottom_left_luma > 0.54 {
-                BpUiColor::srgb(24, 24, 26, 0.07)
-            } else {
-                BpUiColor::srgb(234, 236, 239, 0.09)
+        let sel_idx = state.selected_idx.min(total_items.saturating_sub(1));
+        let code_w = 40.0;
+        let title_x = idx_x + 42.0;
+        let title_w = (idx_w - 42.0 - code_w - 6.0).max(52.0);
+
+        for row in 0..max_rows {
+            let i = start_i + row;
+            let Some(item) = state.items.get(i) else {
+                continue;
             };
-            b.raw_rect(idx_x - 4.0, ry + 2.0, idx_w + 8.0, row_h - 4.0, hover_fill, BpUiColor::clear(), 0.0);
+            let active = i == sel_idx && state.effective_selected_id() == Some(item.id);
+            let hovered = state.hovered_hit == Some(HitAction::SelectItem(i));
+            let ry = idx_y + row as f32 * row_h;
+            if hovered && !active {
+                let hover_fill = if state.bottom_left_luma > 0.54 {
+                    BpUiColor::srgb(24, 24, 26, 0.07)
+                } else {
+                    BpUiColor::srgb(234, 236, 239, 0.09)
+                };
+                b.raw_rect(idx_x - 4.0, ry + 2.0, idx_w + 8.0, row_h - 4.0, hover_fill, BpUiColor::clear(), 0.0);
+            }
+            if active {
+                b.raw_rect(idx_x, ry + 12.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            }
+            let num = format!("{:02}", i + 1);
+            let title_col = if active || hovered { idx_ink } else { idx_muted };
+            let title_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_REG };
+            let fitted_title = truncate_with_ellipsis(&item.title, title_w, title_font, 11.0, 0.35);
+            b.raw_text(&num, idx_x + 13.0, ry + 9.0, 24.0, 14.0, BP_FONT_MONO_REG, 10.5, title_col, 0.3, 0);
+            b.raw_text(&fitted_title, title_x, ry + 9.0, title_w, 14.0, title_font, 11.0, title_col, 0.35, 0);
+            b.raw_text(
+                item.kind.code(),
+                idx_x + idx_w - code_w,
+                ry + 9.5,
+                code_w,
+                14.0,
+                BP_FONT_MONO_REG,
+                9.5,
+                if active || hovered { idx_ink } else { idx_muted },
+                0.3,
+                BP_UI_FLAG_TEXT_RIGHT,
+            );
+            if row + 1 < max_rows {
+                let rule_col = if state.bottom_left_luma > 0.54 {
+                    BpUiColor::srgb(24, 24, 26, 0.16)
+                } else {
+                    BpUiColor::srgb(234, 236, 239, 0.18)
+                };
+                b.raw_line(idx_x, ry + row_h, idx_x + idx_w, ry + row_h, rule_col, lw, false, 0.0);
+            }
+            b.hit(HitAction::SelectItem(i), idx_x, ry, idx_w, row_h);
         }
-        if active {
-            b.raw_rect(idx_x, ry + 12.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
-        }
-        let num = format!("{:02}", i + 1);
-        let title_col = if active || hovered { idx_ink } else { idx_muted };
-        let title_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_REG };
-        let fitted_title = truncate_with_ellipsis(&item.title, title_w, title_font, 11.0, 0.35);
-        b.raw_text(&num, idx_x + 13.0, ry + 9.0, 24.0, 14.0, BP_FONT_MONO_REG, 10.5, title_col, 0.3, 0);
-        b.raw_text(&fitted_title, title_x, ry + 9.0, title_w, 14.0, title_font, 11.0, title_col, 0.35, 0);
-        b.raw_text(
-            item.kind.code(),
-            idx_x + idx_w - code_w,
-            ry + 9.5,
-            code_w,
-            14.0,
-            BP_FONT_MONO_REG,
-            9.5,
-            if active || hovered { idx_ink } else { idx_muted },
-            0.3,
-            BP_UI_FLAG_TEXT_RIGHT,
-        );
-        if row + 1 < max_rows {
-            let rule_col = if state.bottom_left_luma > 0.54 {
-                BpUiColor::srgb(24, 24, 26, 0.16)
-            } else {
-                BpUiColor::srgb(234, 236, 239, 0.18)
-            };
-            b.raw_line(idx_x, ry + row_h, idx_x + idx_w, ry + row_h, rule_col, lw, false, 0.0);
-        }
-        b.hit(HitAction::SelectItem(i), idx_x, ry, idx_w, row_h);
     }
+
+    // 2b. Collapsible left SAVED Wallpaper Drawer (pill when collapsed, frosted scrollable slab when expanded)
+    draw_studio_saved_drawer(state, b, pal, lw);
 
     // 3. Bottom-right sharp 0px frosted tabbed 24+ FX Slab
     draw_fx_slab(state, b, pal, fx_x, fx_w, vh, lw);
@@ -1473,10 +1916,11 @@ pub fn clean_card_title(raw: &str, source: ItemSource) -> String {
     if joined.is_empty() {
         match source {
             ItemSource::Wallhaven => "WALLHAVEN WALLPAPER".to_string(),
-            ItemSource::Space => "SPACE IMAGERY".to_string(),
+            ItemSource::Space => "WEBB / ESO".to_string(),
             ItemSource::Konachan => "ANIME ARTWORK".to_string(),
             ItemSource::AlphaCoders => "ALPHA CODERS".to_string(),
             ItemSource::BuiltinShader => "LIVE SHADER".to_string(),
+            ItemSource::Curated => "GALLERY WALLPAPER".to_string(),
             _ => "WALLPAPER".to_string(),
         }
     } else {
@@ -1559,7 +2003,7 @@ fn draw_library_overlays(
 
         let source_badge = match item.source {
             ItemSource::Wallhaven => Some("WALLHAVEN"),
-            ItemSource::Space => Some("ESA / ESO · CC-BY"),
+            ItemSource::Space => Some("WEBB / ESO · CC-BY"),
             ItemSource::Konachan => Some("KONACHAN"),
             ItemSource::AlphaCoders => Some("ALPHA CODERS"),
             _ => None,
@@ -1655,19 +2099,19 @@ fn draw_library_overlays(
     let base_tabs: [(&str, FilterTab, u8, f32); 7] = if compact {
         [
             ("ALL", FilterTab::All, FilterTab::All.code(), 38.0),
-            ("CURATED", FilterTab::Curated, FilterTab::Curated.code(), 56.0),
+            ("GAL", FilterTab::Curated, FilterTab::Curated.code(), 40.0),
             ("WH", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 36.0),
-            ("SPACE", FilterTab::Space, FilterTab::Space.code(), 48.0),
-            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 48.0),
-            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 48.0),
-            ("SHDR", FilterTab::Shaders, FilterTab::Shaders.code(), 44.0),
+            ("ESA", FilterTab::Space, FilterTab::Space.code(), 40.0),
+            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 50.0),
+            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 50.0),
+            ("SHDR", FilterTab::Shaders, FilterTab::Shaders.code(), 46.0),
         ]
     } else {
         [
             ("ALL", FilterTab::All, FilterTab::All.code(), 40.0),
-            ("CURATED", FilterTab::Curated, FilterTab::Curated.code(), 68.0),
+            ("GALLERY", FilterTab::Curated, FilterTab::Curated.code(), 68.0),
             ("WALLHAVEN", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 84.0),
-            ("SPACE", FilterTab::Space, FilterTab::Space.code(), 54.0),
+            ("WEBB/ESO", FilterTab::Space, FilterTab::Space.code(), 74.0),
             ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 54.0),
             ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 54.0),
             ("SHADERS", FilterTab::Shaders, FilterTab::Shaders.code(), 68.0),
@@ -1905,12 +2349,20 @@ fn draw_library_overlays(
             };
             Some((txt, state.wallhaven_loading_more))
         }
+        FilterTab::Curated => {
+            let n = state
+                .items
+                .iter()
+                .filter(|it| matches!(it.source, ItemSource::Curated | ItemSource::Local))
+                .count() as u32;
+            (n > 0).then(|| (format!("GALLERY · {}", format_thousands(n)), false))
+        }
         FilterTab::Space => {
             let n = state.items.iter().filter(|it| it.source == ItemSource::Space).count() as u32;
             let txt = if state.extra_loading_space {
-                format!("ESA/ESO CC-BY · {} · LOADING...", format_thousands(n))
+                format!("WEBB / ESO · {} · LOADING...", format_thousands(n))
             } else {
-                format!("ESA/ESO CC-BY · {}", format_thousands(n))
+                format!("WEBB / ESO · {}", format_thousands(n))
             };
             Some((txt, state.extra_loading_space))
         }
@@ -2444,7 +2896,7 @@ fn draw_filters_popover(
         } else if has_key {
             "WALLHAVEN KEY ACTIVE · ADD AC KEY FOR ALPHA CODERS TAB"
         } else {
-            "SPACE & ANIME READY · ADD WH/AC KEYS FOR WH 18+ & ALPHA"
+            "GALLERY & WEBB / ESO READY · ADD KEYS FOR WH 18+ & ALPHA"
         };
         let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.6, 0.2);
         b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.6, note_col, 0.2, BP_UI_FLAG_TEXT_VCENTER);
@@ -2588,8 +3040,8 @@ fn draw_library_empty_state(
         } else if loading_extra {
             match state.filter {
                 FilterTab::Space => (
-                    "LOADING SPACE IMAGERY...",
-                    "FETCHING ESA WEBB, HUBBLE & ESO CATALOG...".to_string(),
+                    "LOADING WEBB / ESO...",
+                    "FETCHING JAMES WEBB, HUBBLE & ESO FEED...".to_string(),
                 ),
                 FilterTab::Konachan => (
                     "LOADING ANIME FEED...",
@@ -2680,6 +3132,10 @@ fn draw_library_empty_state(
                     format!("NO WALLPAPERS MATCH \"{}\"", state.query.trim().to_uppercase())
                 } else if state.active_popover_filter_count() > 0 {
                     "NO WALLPAPERS MATCH THE ACTIVE FILTERS".to_string()
+                } else if state.filter == FilterTab::Space {
+                    "NO WEBB / ESO IMAGERY LOADED YET".to_string()
+                } else if state.filter == FilterTab::Curated {
+                    "NO GALLERY WALLPAPERS IN THIS VIEW YET".to_string()
                 } else if is_network_tab {
                     "NO WALLPAPERS LOADED FOR THIS SOURCE YET".to_string()
                 } else {
@@ -3492,8 +3948,67 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, pal.ink.with_alpha(0.06), pal.hairline, lw);
         b.raw_text("APPLY", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.5, pal.muted.with_alpha(0.55), 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     } else if state.ipc_busy {
-        b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, pal.accent.with_alpha(0.76), BpUiColor::clear(), 0.0);
-        b.raw_text("SAVING", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let phase = if state.motion.ipc_phase.is_finite() {
+            state.motion.ipc_phase.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let ping_pong = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+        let fill_alpha = if state.motion.reduced_motion {
+            0.84
+        } else {
+            0.78 + 0.16 * ping_pong
+        };
+        let btn_y = by + 8.0;
+        let btn_h = 24.0;
+        b.raw_rect(
+            apply_x,
+            btn_y,
+            apply_w,
+            btn_h,
+            pal.accent.with_alpha(fill_alpha),
+            BpUiColor::clear(),
+            0.0,
+        );
+        // Calm 2px ping-pong highlight bar strictly along the bottom edge of the 60px SAVING button.
+        let bar_y = snap_pt(btn_y + btn_h - 2.0, b.scale);
+        let bar_w = 20.0;
+        let bar_pos = if state.motion.reduced_motion {
+            0.5
+        } else {
+            ping_pong
+        };
+        let bar_x = snap_pt(apply_x + (apply_w - bar_w) * bar_pos, b.scale);
+        b.raw_rect(
+            apply_x,
+            bar_y,
+            apply_w,
+            2.0,
+            pal.accent_ink.with_alpha(0.18),
+            BpUiColor::clear(),
+            0.0,
+        );
+        b.raw_rect(
+            bar_x,
+            bar_y,
+            bar_w,
+            2.0,
+            pal.accent_ink.with_alpha(0.76),
+            BpUiColor::clear(),
+            0.0,
+        );
+        b.raw_text(
+            "SAVING",
+            apply_x,
+            btn_y,
+            apply_w,
+            btn_h,
+            BP_FONT_SANS_BOLD,
+            9.2,
+            pal.accent_ink,
+            0.3,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
         b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
     } else if is_applied {
         let fill = pal.accent.with_alpha(if apply_hovered { 0.22 } else { 0.12 });
@@ -3603,4 +4118,283 @@ fn draw_drop_overlay(b: &mut UiBuilder, pal: &ThemePalette, vw: f32, vh: f32, al
     b.raw_glass(cx, cy, cw, ch, pal.glass_fill.with_alpha(0.76 * alpha), pal.accent.with_alpha(alpha), 1.5, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
     b.raw_ticks(cx, cy, cw, ch, pal.tick_ink.with_alpha(alpha), 6.0, lw, false);
     b.raw_text("+ DROP MEDIA TO IMPORT +", cx, cy + 25.0, cw, 16.0, BP_FONT_MONO_SEMI, 11.5, pal.ink.with_alpha(alpha), 0.7, BP_UI_FLAG_TEXT_CENTER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ResolutionFilter, SavedWallpaperItem};
+    use crate::theme::ThemeId;
+    use crate::virtual_grid::asset_id_from_key;
+
+    #[test]
+    fn v232_calm_command_blade_saving_button_no_full_blade_sweep_and_rock_solid_geometry() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, false);
+        let (_, by, _) = cmd_blade_origin(1280.0);
+
+        // 1. APPLY state baseline
+        let (_, hits_apply) = ui.build_frame(&s, 1.0 / 60.0);
+        let apply_rect = hits_apply
+            .iter()
+            .find(|h| h.action == HitAction::Apply)
+            .copied()
+            .expect("Apply hit");
+        let pause_rect = hits_apply
+            .iter()
+            .find(|h| h.action == HitAction::TogglePause)
+            .copied()
+            .expect("Pause hit");
+
+        // 2. SAVING state across phase wrap (`0.001` vs `0.500` vs `0.999`)
+        s.ipc_busy = true;
+        for &phase in &[0.001f32, 0.500, 0.999] {
+            s.motion.ipc_phase = phase;
+            let (frame, hits_saving) = ui.build_frame(&s, 1.0 / 60.0);
+            let sav_rect = hits_saving
+                .iter()
+                .find(|h| h.action == HitAction::Apply)
+                .copied()
+                .expect("Saving hit");
+            let sav_pause = hits_saving
+                .iter()
+                .find(|h| h.action == HitAction::TogglePause)
+                .copied()
+                .expect("Saving pause hit");
+            assert_eq!(
+                (sav_rect.x, sav_rect.y, sav_rect.w, sav_rect.h),
+                (apply_rect.x, apply_rect.y, apply_rect.w, apply_rect.h),
+                "APPLY -> SAVING must have zero shift"
+            );
+            assert_eq!(
+                (sav_pause.x, sav_pause.y, sav_pause.w, sav_pause.h),
+                (pause_rect.x, pause_rect.y, pause_rect.w, pause_rect.h),
+                "Pause button must not shift during SAVING"
+            );
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            assert!(txt.contains("SAVING"));
+            // Verify zero full-blade sweeping progress line along `by + CMD_BLADE_H - 1.5`.
+            let full_blade_sweep = frame.cmds().iter().any(|c| {
+                c.kind == BP_UI_CMD_LINE
+                    && (c.y - (by + CMD_BLADE_H - 1.5)).abs() < 1.5
+                    && c.w > 100.0
+            });
+            assert!(
+                !full_blade_sweep,
+                "full-blade sweeping IPC line must be removed"
+            );
+            // Verify 2px highlight bar stays strictly inside `[apply_rect.x, apply_rect.x + 60.0]`.
+            let bar_rects: Vec<_> = frame
+                .cmds()
+                .iter()
+                .filter(|c| {
+                    c.kind == BP_UI_CMD_RECT
+                        && (c.h - 2.0).abs() < 0.1
+                        && (c.y - (by + 30.0)).abs() < 1.0
+                        && c.x >= apply_rect.x - 0.5
+                })
+                .collect();
+            assert!(
+                bar_rects.len() >= 2,
+                "SAVING button must emit bottom 2px track + ping-pong highlight"
+            );
+            for br in bar_rects {
+                assert!(
+                    br.x >= apply_rect.x - 0.5 && br.x + br.w <= apply_rect.x + apply_rect.w + 0.5,
+                    "2px bar escaped 60px SAVING button: x={} w={} apply_x={}",
+                    br.x,
+                    br.w,
+                    apply_rect.x
+                );
+            }
+        }
+
+        // 3. APPLIED state geometry parity
+        s.ipc_busy = false;
+        s.applied_asset_id = s.effective_selected_id();
+        s.applied_dirty = false;
+        let (_, hits_applied) = ui.build_frame(&s, 1.0 / 60.0);
+        let applied_rect = hits_applied
+            .iter()
+            .find(|h| h.action == HitAction::Apply)
+            .copied()
+            .expect("Applied hit");
+        assert_eq!(
+            (applied_rect.x, applied_rect.y, applied_rect.w, applied_rect.h),
+            (apply_rect.x, apply_rect.y, apply_rect.w, apply_rect.h),
+            "SAVING -> APPLIED must have zero shift"
+        );
+    }
+
+    #[test]
+    fn v232_transparent_library_source_tabs_gallery_webb_eso_zero_truncation_and_copy() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        for &(vw, vh, compact) in &[(1280.0f32, 760.0f32, false), (960.0, 640.0, true)] {
+            let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.set_resolution_filter(ResolutionFilter::Uhd4k); // worst-case `FILTERS 1` width
+            s.sync_layout();
+
+            for &tab in &crate::state::ALL_FILTER_TABS {
+                s.set_filter(tab);
+                let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+                let txt = String::from_utf8_lossy(frame.text_bytes());
+                let want_tabs: &[&str] = if compact {
+                    &["ALL", "GAL", "WH", "ESA", "ANIME", "ALPHA", "SHDR"]
+                } else {
+                    &["ALL", "GALLERY", "WALLHAVEN", "WEBB/ESO", "ANIME", "ALPHA", "SHADERS"]
+                };
+                for &lbl in want_tabs {
+                    assert!(
+                        txt.contains(lbl),
+                        "missing unclipped tab {lbl} at {vw}x{vh} (active={tab:?}): {txt}"
+                    );
+                }
+                // Inspect individual text commands inside the Filter Blade band (`y >= vh - 64`)
+                // to guarantee zero ellipsis on any tab label!
+                for c in frame.cmds() {
+                    if c.kind == BP_UI_CMD_TEXT && c.y >= vh - 64.0 {
+                        let slice = &frame.text_bytes()
+                            [c.text_off as usize..(c.text_off + c.text_len) as usize];
+                        let s_cmd = String::from_utf8_lossy(slice);
+                        assert!(
+                            !s_cmd.contains('\u{2026}'),
+                            "Filter Blade text clipped with ellipsis at {vw}x{vh} (active={tab:?}): {s_cmd:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify WEBB / ESO loading & source pill strings.
+        let mut sp = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        sp.items.clear();
+        sp.set_filter(FilterTab::Space);
+        sp.extra_loading_space = true;
+        sp.mark_library_dirty();
+        sp.sync_layout();
+        let (f_sp, _) = ui.build_frame(&sp, 1.0 / 60.0);
+        let t_sp = String::from_utf8_lossy(f_sp.text_bytes());
+        assert!(t_sp.contains("LOADING WEBB / ESO..."));
+        assert!(t_sp.contains("WEBB / ESO · 0 · LOADING..."));
+    }
+
+    #[test]
+    fn v232_studio_collapsible_saved_drawer_geometry_clip_empty_and_zero_swiss_overlap() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+
+        // 1. Collapsed pill at (24, 84, 114, 28) + Swiss Index visible
+        assert!(!s.studio_drawer_open);
+        assert_eq!(studio_drawer_rect(&s), (24.0, 84.0, 114.0, 28.0));
+        let (f_col, h_col) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_col = String::from_utf8_lossy(f_col.text_bytes());
+        assert!(t_col.contains("SAVED · 0"));
+        assert!(h_col.iter().any(|h| h.action == HitAction::ToggleStudioDrawer));
+        assert!(
+            h_col.iter().any(|h| matches!(h.action, HitAction::SelectItem(i) if i < 5)),
+            "Swiss Index must remain visible while SAVED drawer is collapsed"
+        );
+
+        // 2. Expanded empty state hides Swiss Index completely
+        s.studio_drawer_open = true;
+        let (f_emp, h_emp) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_emp = String::from_utf8_lossy(f_emp.text_bytes());
+        assert!(t_emp.contains("NO SAVED WALLPAPERS YET"));
+        assert!(t_emp.contains("APPLY OR IMPORT ANY WALLPAPER"));
+        assert!(
+            !h_emp.iter().any(|h| matches!(h.action, HitAction::SelectItem(i) if i < 100)),
+            "Swiss Index must hide while SAVED drawer is expanded"
+        );
+
+        // 3. Expanded populated scrollable list emits balanced CLIP_PUSH/CLIP_POP, scroll thumb,
+        //    SelectSavedAsset & ApplySavedAsset hits, and clears FX Slab across viewports.
+        s.saved_items = (0..20u64)
+            .map(|i| SavedWallpaperItem {
+                id: asset_id_from_key(&format!("saved:test:{i}")),
+                title: format!("CARINA CLIFFS {i:02}"),
+                source_label: if i % 2 == 0 {
+                    "WALLHAVEN".into()
+                } else {
+                    "OBSERVATORY".into()
+                },
+                kind: ItemKind::Image,
+                path: format!("/tmp/saved_{i}.jpg"),
+                thumb_image_id: if i < 3 { (i as u32) + 2 } else { 0 },
+                mtime_sec: 1_700_000_000 + i,
+            })
+            .collect();
+        s.selected_asset_id = Some(s.saved_items[1].id);
+        s.studio_drawer_scroll_y = 60.0;
+
+        for &(vw, vh) in &[(1280.0f32, 760.0f32), (1120.0, 680.0), (640.0, 420.0)] {
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            let (dx, dy, dw, dh) = studio_drawer_rect(&s);
+            let (fx_x, _, _, _) = fx_slab_rect(&s);
+            assert!(
+                dx + dw + 16.0 <= fx_x + 0.5,
+                "expanded drawer ({}..{}) must keep >= 16pt gap before FX slab ({fx_x}) at {vw}x{vh}",
+                dx,
+                dx + dw
+            );
+            let (f_exp, h_exp) = ui.build_frame(&s, 1.0 / 60.0);
+            let pushes = f_exp
+                .cmds()
+                .iter()
+                .filter(|c| {
+                    c.kind == BP_UI_CMD_CLIP_PUSH
+                        && (c.flags & (BP_UI_FLAG_CLIP_X | BP_UI_FLAG_CLIP_Y))
+                            == (BP_UI_FLAG_CLIP_X | BP_UI_FLAG_CLIP_Y)
+                })
+                .count();
+            let pops = f_exp
+                .cmds()
+                .iter()
+                .filter(|c| c.kind == BP_UI_CMD_CLIP_POP)
+                .count();
+            assert_eq!(pushes, 1, "expected 1 CLIP_PUSH in expanded drawer");
+            assert_eq!(pops, 1, "expected 1 matching CLIP_POP in expanded drawer");
+            assert!(
+                !h_exp.iter().any(|h| matches!(h.action, HitAction::SelectItem(i) if i < 100)),
+                "Swiss Index hits must stay hidden at {vw}x{vh}"
+            );
+            let list_y = dy + STUDIO_DRAWER_HEADER_H;
+            let list_bot = dy + dh;
+            let sel_hits: Vec<_> = h_exp
+                .iter()
+                .filter(|h| matches!(h.action, HitAction::SelectSavedAsset(_)))
+                .collect();
+            let app_hits: Vec<_> = h_exp
+                .iter()
+                .filter(|h| matches!(h.action, HitAction::ApplySavedAsset(_)))
+                .collect();
+            assert!(!sel_hits.is_empty() && !app_hits.is_empty());
+            for sh in &sel_hits {
+                assert!(
+                    sh.y >= list_y - 0.5 && sh.y + sh.h <= list_bot + 0.5,
+                    "SelectSavedAsset hit leaked outside clipped list at {vw}x{vh}"
+                );
+            }
+            for ah in &app_hits {
+                assert!(
+                    ah.y >= list_y - 0.5 && ah.y + ah.h <= list_bot + 0.5,
+                    "ApplySavedAsset hit leaked outside clipped list at {vw}x{vh}"
+                );
+            }
+        }
+    }
 }
