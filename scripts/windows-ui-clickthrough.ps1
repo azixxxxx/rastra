@@ -1205,6 +1205,21 @@ function Assert-FiltersPopoverLayout($snap, [string]$label) {
             throw "[$label] Popover control '$act' spilled outside popover ($px,$py,${pw}x${ph}): ($($h.x),$($h.y),$($h.w),$($h.h))"
         }
     }
+    # Verify NO duplicated 3-way CONTENT: purity row inside popover (SFW / SKETCHY / NSFW)!
+    $dupPurityInPop = @($snap.hits | Where-Object { $_.action -match '^SetContentPurity:' -and [double]$_.y -lt $bladeTop })
+    if ($dupPurityInPop.Count -gt 0) {
+        throw "[$label] Duplicated SetContentPurity hit leaked inside FILTERS popover: $($dupPurityInPop[0].action)"
+    }
+    $nsfwOnlyHits = @($snap.hits | Where-Object { $_.action -match '^SetNsfwOnly:' })
+    if ($snap.purity -eq 'nsfw') {
+        if ($nsfwOnlyHits.Count -ne 2) {
+            throw "[$label] Expected FEED: ALL | ONLY NSFW (2 SetNsfwOnly hits) inside popover when purity=nsfw, got $($nsfwOnlyHits.Count)"
+        }
+    } else {
+        if ($nsfwOnlyHits.Count -ne 0) {
+            throw "[$label] Expected ZERO SetNsfwOnly hits inside popover when purity=$($snap.purity), got $($nsfwOnlyHits.Count)"
+        }
+    }
     return $popBlock
 }
 
@@ -1941,22 +1956,37 @@ try {
     $snap = Wait-InspectCondition "Return to ALL tab with popover open" { param($s) $s.filter -eq 'all' -and $s.filters_open }
     Record-Pass "FILTERS popover placement (1280x800 & 1120x720), click-through blocking, and all 4 close paths ([x]/toggle/Esc/outside) verified"
 
-    # F3. Click EVERY filter chip inside FILTERS popover + live effect + RESET.
+    # F3. Click EVERY filter chip inside FILTERS popover + FEED: ALL | ONLY NSFW (ONLY in NSFW) + live effect + RESET.
     $baselineCount = [int]$snap.filtered_count
 
-    # CONTENT row inside popover: SKETCHY -> NSFW (with inline hint) -> SFW.
-    Click-Rect $snap (Get-PurityHitInBand $snap 1 $true)
-    $snap = Wait-InspectCondition "Popover CONTENT -> SKETCHY" { param($s) $s.purity -eq 'sketchy' }
-    Click-Rect $snap (Get-PurityHitInBand $snap 2 $true)
-    $snap = Wait-InspectCondition "Popover CONTENT -> NSFW" { param($s) $s.purity -eq 'nsfw' }
+    # Verify ZERO SetContentPurity or SetNsfwOnly inside popover for SFW & SKETCHY; then switch to NSFW via bottom-right pill!
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-sfw-decluttered")
+    Click-Rect $snap (Get-PurityHitInBand $snap 1 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill -> SKETCHY with popover open" { param($s) ($s.purity -eq 'sketchy') -and (-not [bool]$s.nsfw_only) }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-sketchy-decluttered")
+    Click-Rect $snap (Get-PurityHitInBand $snap 2 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill -> NSFW reveals FEED: ALL | ONLY NSFW inside popover" {
+        param($s) ($s.purity -eq 'nsfw') -and (-not [bool]$s.nsfw_only) -and (@($s.hits | Where-Object { $_.action -eq 'SetNsfwOnly:true' }).Count -eq 1)
+    }
     [void](Get-HitRect $snap 'FocusWallhavenKey')
     [void](Assert-FiltersPopoverLayout $snap "flt-pop-nsfw-hint-1280")
+    [void](Click-Action $snap 'SetNsfwOnly:true')
+    $snap = Wait-InspectCondition "FEED -> ONLY NSFW enables nsfw_only=true" {
+        param($s) [bool]$s.nsfw_only -and ([int]$s.active_popover_filter_count -ge 1)
+    }
     Start-Sleep -Milliseconds 200
     [void](Save-Shot "flt_06_popover_nsfw_hint.png")
-    Click-Rect $snap (Get-PurityHitInBand $snap 0 $true)
-    $snap = Wait-InspectCondition "Popover CONTENT downgrade NSFW -> SFW" {
-        param($s) ($s.purity -eq 'sfw') -and ([int]$s.non_sfw_items_count -eq 0)
+    [void](Click-Action $snap 'SetNsfwOnly:false')
+    $snap = Wait-InspectCondition "FEED -> ALL resets nsfw_only=false" {
+        param($s) (-not [bool]$s.nsfw_only) -and ($s.purity -eq 'nsfw')
     }
+    [void](Click-Action $snap 'SetNsfwOnly:true')
+    $snap = Wait-InspectCondition "Re-enable ONLY NSFW before step-down auto-reset check" { param($s) [bool]$s.nsfw_only }
+    Click-Rect $snap (Get-PurityHitInBand $snap 0 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill downgrade NSFW -> SFW auto-resets nsfw_only=false and purges non-SFW" {
+        param($s) ($s.purity -eq 'sfw') -and (-not [bool]$s.nsfw_only) -and ([int]$s.non_sfw_items_count -eq 0)
+    }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-sfw-after-stepdown")
 
     # RES row: 1080P+ -> 2K+ -> 4K+ -> ANY.
     foreach ($rc in @(
@@ -2051,7 +2081,7 @@ try {
     [void](Click-Action $snap 'SetResolutionFilter:3')
     [void](Click-Action $snap 'SetAspectFilter:1')
     [void](Click-Action $snap 'SetWallhavenSorting:1')
-    Click-Rect $snap (Get-PurityHitInBand $snap 1 $true)
+    Click-Rect $snap (Get-PurityHitInBand $snap 1 $false)
     $snap = Wait-InspectCondition "Multi-filter state active before RESET" {
         param($s) ($s.res_filter -eq '4k') -and ($s.aspect_filter -eq '16x9') -and ($s.wallhaven_sorting -eq 'hot') -and ($s.purity -eq 'sketchy') -and ([int]$s.active_popover_filter_count -ge 3)
     }
@@ -2060,7 +2090,7 @@ try {
     $snap = Wait-InspectCondition "RESET clears all filters and restores SFW" {
         param($s) ($s.res_filter -eq 'any') -and ($s.aspect_filter -eq 'any') -and ($s.wallhaven_sorting -eq 'top') -and ($s.purity -eq 'sfw') -and ([int]$s.active_popover_filter_count -eq 0) -and ([int]$s.non_sfw_items_count -eq 0) -and ([int]$s.filtered_count -gt $narrowedCount) -and ([int]$s.filtered_count -ge 50)
     }
-    Record-Pass "Every FILTERS popover control (CONTENT/RES/ASPECT/WH CAT/SORT/RANGE/COLOR/ANIME/RESET) verified live"
+    Record-Pass "Every FILTERS popover control (FEED ONLY NSFW/RES/ASPECT/WH CAT/SORT/RANGE/COLOR/ANIME/RESET) verified live"
 
     # F4. API Key Inputs (Wallhaven & AlphaCoders): Type, Backspace, Draft vs Esc-Cancel, Ctrl+V Paste, SAVE/Enter Commit, Persistence, CLR, & Zero Secret Leak.
     # --- Wallhaven API key ---
@@ -2659,9 +2689,9 @@ try {
     $snap = Wait-InspectCondition "Split dragged to ~0.78 before RESET" { param($s) [double]$s.split_pos -gt 0.70 }
 
     [void](Click-Action $snap 'SetFxMode:255') # [ RESET ]
-    $snap = Wait-InspectCondition "[ RESET ] restores every Studio FX param to CLEAN defaults" {
+    $snap = Wait-InspectCondition "[ RESET ] restores every Studio FX param to CLEAR defaults" {
         param($s)
-        ($s.selected_fx -eq 'CLEAN') -and
+        ($s.selected_fx -eq 'CLEAR') -and
         ($s.fx_mode -eq 'CLEAN') -and
         ($null -eq $s.live_fx) -and
         ($s.fx_palette -eq 'ORIG') -and
@@ -2866,16 +2896,49 @@ try {
     Assert-FxSlabLayout $snap "fx-init-1280"
     Record-Pass "Studio FX Slab baseline geometry at 1280x800 with seeded photo (zero clutter, 10 category tabs)"
 
-    # FX2. Walk ALL 10 categories (GRID, PRINT, GEO, GLASS, LIGHT, PAINT, GLITCH, WARP, LIVE, ALL), verify chip scroll & sample chips + param_labels 1:1.
-    # --- GRID (0): CLEAN (zero no-op sliders), ASCII (legacy), LEGO (modular), scroll -> LED GRID (row 4) ---
+    # FX2. Walk ALL 10 categories (GRID, PRINT, GEO, GLASS, LIGHT, PAINT, GLITCH, WARP, LIVE, ALL), verify 1-click cold ASCII, CLEAR on every page, chip scroll & sample chips + param_labels 1:1.
+    # --- GRID (0): CLEAR (zero no-op sliders), 1-click COLD ASCII (NO 2nd click!), LEGO (modular), scroll -> LED GRID (row 4) ---
     [void](Click-Action $snap 'SetFxCategory:0')
     $snap = Wait-InspectCondition "Category GRID" { param($s) $s.fx_category -eq 'GRID' }
-    [void](Click-Action $snap 'SelectStudioFx:0') # CLEAN
-    $snap = Wait-InspectCondition "CLEAN selected with zero no-op sliders" {
+    [void](Click-Action $snap 'SelectStudioFx:0') # CLEAR
+    $snap = Wait-InspectCondition "CLEAR selected with zero no-op sliders" {
         param($s)
-        ([int]$s.selected_fx_id -eq 0) -and (-not $s.fx_is_active) -and
+        ([int]$s.selected_fx_id -eq 0) -and ($s.selected_fx -eq 'CLEAR') -and (-not $s.fx_is_active) -and
         (@($s.hits | Where-Object { $_.action -in @('DragScale','DragDensity','DragSpeed','ToggleSplit') }).Count -eq 0) -and
         (@($s.hits | Where-Object { $_.action -eq 'DragGrain' }).Count -eq 1)
+    }
+    Start-Sleep -Milliseconds 160
+    $cleanPngPath = Save-Shot "fx_00a_clean_before_ascii.png"
+    # Fix 1 regression check: click COLD ASCII ONCE from Clean image wallpaper and verify preview settles AND renders ASCII pixels WITHOUT a 2nd click!
+    [void](Click-Action $snap 'SelectStudioFx:1') # ASCII (cold 1st click!)
+    $snap = Wait-InspectCondition "1-click cold ASCII transitions preview_pending -> false automatically" {
+        param($s) ([int]$s.selected_fx_id -eq 1) -and $s.fx_is_active -and (-not $s.preview_pending)
+    } 8000
+    Start-Sleep -Milliseconds 220
+    $asciiPngPath = Save-Shot "fx_00b_ascii_1click.png"
+    # Compare left canvas area pixels (x=80..520, y=140..560) between clean & 1-click ASCII: MUST differ significantly!
+    $bmpA = New-Object System.Drawing.Bitmap($cleanPngPath)
+    $bmpB = New-Object System.Drawing.Bitmap($asciiPngPath)
+    try {
+        $diffSum = 0.0
+        $diffSamples = 0
+        $xMax = [Math]::Min([Math]::Min($bmpA.Width, $bmpB.Width) - 1, 700)
+        $yMax = [Math]::Min([Math]::Min($bmpA.Height, $bmpB.Height) - 1, 700)
+        for ($py = 180; $py -lt $yMax; $py += 12) {
+            for ($px = 120; $px -lt $xMax; $px += 12) {
+                $ca = $bmpA.GetPixel($px, $py)
+                $cb = $bmpB.GetPixel($px, $py)
+                $diffSum += ([Math]::Abs([int]$ca.R - [int]$cb.R) + [Math]::Abs([int]$ca.G - [int]$cb.G) + [Math]::Abs([int]$ca.B - [int]$cb.B)) / 765.0
+                $diffSamples++
+            }
+        }
+        $asciiMae = if ($diffSamples -gt 0) { $diffSum / $diffSamples } else { 0.0 }
+        if ($asciiMae -lt 0.025) {
+            throw "REGRESSION (Fix 1): 1-click cold ASCII did not render onto canvas without a 2nd click (canvas MAE=$([Math]::Round($asciiMae, 4)))!"
+        }
+    } finally {
+        $bmpA.Dispose()
+        $bmpB.Dispose()
     }
     [void](Click-Action $snap 'SelectStudioFx:5') # LEGO (modular)
     $snap = Wait-InspectCondition "LEGO modular FX shows STUD/BEVEL/SHINE + MOTION + palette" {
@@ -2913,9 +2976,15 @@ try {
         param($s) ([int]$s.selected_fx_id -eq 15) -and ($s.fx_param_labels[0] -eq 'PITCH') -and ($s.fx_param_labels[1] -eq 'BLOOM') -and ($s.fx_param_labels[2] -eq 'MASK') -and (-not $s.preview_pending)
     } 8000
 
-    # --- PRINT (1): BAYER DITHER (2x2/4x4/8x8 + palette) & BLUE NOISE (NO Bayer row!) & COMIC ---
+    # --- PRINT (1): CLEAR at slot 0 (stays on PRINT!), BAYER DITHER (2x2/4x4/8x8 + palette) & BLUE NOISE (NO Bayer row!) & COMIC ---
     [void](Click-Action $snap 'SetFxCategory:1')
-    $snap = Wait-InspectCondition "Category PRINT" { param($s) $s.fx_category -eq 'PRINT' }
+    $snap = Wait-InspectCondition "Category PRINT exposes CLEAR at slot 0" {
+        param($s) ($s.fx_category -eq 'PRINT') -and (@($s.hits | Where-Object { $_.action -eq 'SelectStudioFx:0' }).Count -eq 1)
+    }
+    [void](Click-Action $snap 'SelectStudioFx:0') # CLEAR on PRINT must stay on PRINT!
+    $snap = Wait-InspectCondition "CLEAR on PRINT clears FX without jumping back to GRID" {
+        param($s) ($s.fx_category -eq 'PRINT') -and ([int]$s.selected_fx_id -eq 0) -and (-not $s.fx_is_active)
+    }
     [void](Click-Action $snap 'SelectStudioFx:17') # BAYER DITHER
     $snap = Wait-InspectCondition "BAYER DITHER shows BAYER 2x2/4x4/8x8 + palette" {
         param($s)
@@ -2946,7 +3015,7 @@ try {
     $opticalSamples = @(
         @{ cat = 2; name = 'GEO';    fx = 36; p0 = 'HEIGHT'; p1 = 'GRID';   p2 = 'LIGHT' },
         @{ cat = 3; name = 'GLASS';  fx = 49; p0 = 'RADIUS'; p1 = 'IOR';    p2 = 'FRESNEL' },
-        @{ cat = 4; name = 'LIGHT';  fx = 63; p0 = 'SPREAD'; p1 = 'FACET';  p2 = 'GLOW' },
+        @{ cat = 4; name = 'LIGHT';  fx = 62; p0 = 'STREAK'; p1 = 'ANGLE';  p2 = 'GLOW' },
         @{ cat = 5; name = 'PAINT';  fx = 71; p0 = 'BRUSH';  p1 = 'RELIEF'; p2 = 'SAT' },
         @{ cat = 6; name = 'GLITCH'; fx = 78; p0 = 'BLOCK';  p1 = 'DRIFT';  p2 = 'SMEAR' },
         @{ cat = 7; name = 'WARP';   fx = 87; p0 = 'FREQ';   p1 = 'AMP';    p2 = 'PRISM' }
@@ -2954,7 +3023,9 @@ try {
     foreach ($os in $opticalSamples) {
         [void](Click-Action $snap "SetFxCategory:$($os.cat)")
         $wantName = $os.name
-        $snap = Wait-InspectCondition "Category $wantName" { param($s) $s.fx_category -eq $wantName }
+        $snap = Wait-InspectCondition "Category $wantName exposes CLEAR" {
+            param($s) ($s.fx_category -eq $wantName) -and (@($s.hits | Where-Object { $_.action -eq 'SelectStudioFx:0' }).Count -eq 1)
+        }
         [void](Click-Action $snap "SelectStudioFx:$($os.fx)")
         $wantFx = $os.fx
         $wp0 = $os.p0; $wp1 = $os.p1; $wp2 = $os.p2
@@ -2965,11 +3036,22 @@ try {
             (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:' }).Count -eq 0)
         } 8000
         Assert-FxSlabLayout $snap "fx-cat-$wantName"
+        if ($wantName -eq 'WARP') {
+            [void](Click-Action $snap 'SelectStudioFx:0') # CLEAR on WARP stays on WARP!
+            $snap = Wait-InspectCondition "CLEAR on WARP clears FX without leaving WARP" {
+                param($s) ($s.fx_category -eq 'WARP') -and ([int]$s.selected_fx_id -eq 0) -and (-not $s.fx_is_active)
+            }
+        }
     }
 
-    # --- LIVE (8): walk ALL 6 LIVE chips + verify PARTICLES weather selector & zero palette leak on switch! ---
+    # --- LIVE (8): CLEAR at slot 0 + ALL 6 LIVE chips in 2x4 grid + PARTICLES weather selector & zero palette leak on switch! ---
     [void](Click-Action $snap 'SetFxCategory:8')
-    $snap = Wait-InspectCondition "Category LIVE" { param($s) $s.fx_category -eq 'LIVE' }
+    $snap = Wait-InspectCondition "Category LIVE exposes CLEAR at slot 0 + 6 LIVE chips" {
+        param($s)
+        ($s.fx_category -eq 'LIVE') -and
+        (@($s.hits | Where-Object { $_.action -eq 'SelectStudioFx:0' }).Count -eq 1) -and
+        (@($s.hits | Where-Object { $_.action -match '^SelectLiveFx:' }).Count -eq 6)
+    }
     foreach ($lv in @(
         @{ code = 25; lbl = 'LIVING' },
         @{ code = 26; lbl = 'WATER' },
@@ -2994,7 +3076,12 @@ try {
     $snap = Wait-InspectCondition "Leaving PARTICLES to WATER resets weather palette to ORIG" {
         param($s) ($s.live_fx -eq 'WATER') -and ($s.fx_palette -eq 'ORIG') -and (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:' }).Count -eq 0)
     } 6000
-    Record-Pass "All 10 FX categories (GRID..LIVE), chip scrollbar, modular param labels 1:1, BAYER gating, and PARTICLES palette isolation verified"
+    # Clicking CLEAR on LIVE clears live_fx while staying on LIVE!
+    [void](Click-Action $snap 'SelectStudioFx:0')
+    $snap = Wait-InspectCondition "CLEAR on LIVE clears live_fx without leaving LIVE" {
+        param($s) ($s.fx_category -eq 'LIVE') -and ($null -eq $s.live_fx) -and ([int]$s.selected_fx_id -eq 0) -and (-not $s.fx_is_active)
+    }
+    Record-Pass "1-click cold ASCII, CLEAR on every category (GRID/PRINT/WARP/LIVE) without tab jump, all 10 FX categories, chip scrollbar, modular params, BAYER gating, and PARTICLES palette isolation verified"
 
     # FX3. ALL (9) category quick-search: '/' shortcut, typing filter, contextual palette INSIDE ALL for Grid/Print FX, empty state, and [x] clear.
     [RastraWin32Driver]::SendUnicodeChar($guiHwnd, '/')

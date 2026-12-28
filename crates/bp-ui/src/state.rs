@@ -275,7 +275,7 @@ const fn fx_desc(
 
 pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     // GRID (16)
-    fx_desc(StudioFxId::Clean, "CLEAN", "CLEAN", FxCategory::Grid, false, Some(FxMode::Clean), Some(0), ["SCALE", "DENSITY", "MIX"]),
+    fx_desc(StudioFxId::Clean, "ORIGINAL", "CLEAR", FxCategory::Grid, false, Some(FxMode::Clean), Some(0), ["SCALE", "DENSITY", "MIX"]),
     fx_desc(StudioFxId::Ascii, "ASCII MATRIX", "ASCII", FxCategory::Grid, false, Some(FxMode::Ascii), Some(1), ["SCALE", "DENSITY", "MIX"]),
     fx_desc(StudioFxId::MatrixRain, "MATRIX RAIN", "MATRIX", FxCategory::Grid, true, None, Some(9), ["SCALE", "DENSITY", "GLOW"]),
     fx_desc(StudioFxId::Braille, "BRAILLE LED", "BRAILLE", FxCategory::Grid, false, None, Some(5), ["SCALE", "DENSITY", "MIX"]),
@@ -392,7 +392,17 @@ pub fn studio_fx_in_category(cat: FxCategory) -> Vec<&'static StudioFxDesc> {
     if cat == FxCategory::All {
         return ALL_STUDIO_FX.iter().collect();
     }
-    ALL_STUDIO_FX.iter().filter(|d| d.category == cat).collect()
+    if cat == FxCategory::Live {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(18);
+    out.push(&ALL_STUDIO_FX[0]);
+    for d in ALL_STUDIO_FX.iter() {
+        if d.id != StudioFxId::Clean && d.category == cat {
+            out.push(d);
+        }
+    }
+    out
 }
 
 pub fn studio_fx_filtered(cat: FxCategory, search: &str) -> Vec<&'static StudioFxDesc> {
@@ -1136,6 +1146,7 @@ pub struct FilterCacheKey {
     pub top_range: WallhavenTopRange,
     pub topic: WallhavenTopic,
     pub purity: ContentPurity,
+    pub nsfw_only: bool,
     pub res_filter: ResolutionFilter,
     pub aspect_filter: AspectFilter,
     pub kind_filter: KindFilter,
@@ -1227,6 +1238,7 @@ pub struct GuiState {
     pub wallhaven_top_range: WallhavenTopRange,
     pub wallhaven_topic: WallhavenTopic,
     pub content_purity: ContentPurity,
+    pub nsfw_only: bool,
     pub color_filter: Option<u32>,
     /// Committed active Wallhaven API key (only updated on explicit commit, never per keystroke).
     pub wh_api_key_input: String,
@@ -1399,6 +1411,7 @@ impl GuiState {
             wallhaven_top_range: WallhavenTopRange::Month1,
             wallhaven_topic: WallhavenTopic::All,
             content_purity: ContentPurity::Sfw,
+            nsfw_only: false,
             color_filter: None,
             wh_api_key_input: String::new(),
             wh_api_key_draft: String::new(),
@@ -1740,7 +1753,7 @@ impl GuiState {
         let desc = studio_fx_desc(id);
         let was_particles = self.fx_state.live_fx == Some(LiveFxId::Particles);
         let changed = self.fx_state.selected_fx != id || self.fx_state.live_fx.is_some();
-        if self.fx_state.active_category != FxCategory::All {
+        if id != StudioFxId::Clean && self.fx_state.active_category != FxCategory::All {
             self.fx_state.active_category = desc.category;
         }
         if was_particles {
@@ -1947,6 +1960,9 @@ impl GuiState {
         if self.res_filter != ResolutionFilter::Any {
             count += 1;
         }
+        if self.content_purity == ContentPurity::Nsfw && self.nsfw_only {
+            count += 1;
+        }
         if self.aspect_filter != AspectFilter::Any {
             count += 1;
         }
@@ -2116,6 +2132,7 @@ impl GuiState {
             || self.wallhaven_sorting != WallhavenSorting::Toplist
             || self.wallhaven_top_range != WallhavenTopRange::Month1
             || self.content_purity != ContentPurity::Sfw
+            || (self.content_purity == ContentPurity::Nsfw && self.nsfw_only)
             || self.color_filter.is_some()
     }
 
@@ -2144,6 +2161,7 @@ impl GuiState {
             top_range: self.wallhaven_top_range,
             topic: self.wallhaven_topic,
             purity: self.content_purity,
+            nsfw_only: self.content_purity == ContentPurity::Nsfw && self.nsfw_only,
             res_filter: self.res_filter,
             aspect_filter: self.aspect_filter,
             kind_filter: self.kind_filter,
@@ -2450,19 +2468,47 @@ impl GuiState {
     /// API key is absent, and immediately purging disallowed items when stepping down.
     pub fn set_content_purity(&mut self, purity: ContentPurity) -> Vec<AssetId> {
         let prev = self.content_purity;
+        let prev_nsfw_only = self.nsfw_only;
         self.content_purity = purity;
+        if purity != ContentPurity::Nsfw {
+            self.nsfw_only = false;
+        }
         let purged = if (purity as u8) < (prev as u8) {
             self.purge_disallowed_items()
         } else {
             Vec::new()
         };
-        if prev != purity {
+        if prev != purity || prev_nsfw_only != self.nsfw_only {
             self.clear_filter_cache();
             self.reset_scroll_and_hover();
             self.mark_library_dirty();
             self.sync_layout();
         }
         purged
+    }
+
+    /// Toggle dedicated `ONLY NSFW` feed mode (fail-closed: always `false` unless `content_purity == Nsfw`).
+    pub fn set_nsfw_only(&mut self, on: bool) {
+        let next = on && self.content_purity == ContentPurity::Nsfw;
+        if self.nsfw_only != next {
+            self.nsfw_only = next;
+            self.clear_filter_cache();
+            self.reset_scroll_and_hover();
+            self.mark_library_dirty();
+            self.sync_layout();
+        }
+    }
+
+    /// Saved items currently visible under the active purity / `ONLY NSFW` filter.
+    pub fn visible_saved_items(&self) -> Vec<&SavedWallpaperItem> {
+        let only_nsfw = self.content_purity == ContentPurity::Nsfw && self.nsfw_only;
+        self.saved_items
+            .iter()
+            .filter(|sv| {
+                self.content_purity.allows(sv.rating)
+                    && (!only_nsfw || sv.rating == ContentRating::Nsfw)
+            })
+            .collect()
     }
 
     pub fn set_wallhaven_purity(&mut self, purity: ContentPurity) {
@@ -2723,6 +2769,10 @@ impl GuiState {
                     false
                 }
             }
+            ExtendedHitAction::SetNsfwOnly(on) => {
+                self.set_nsfw_only(on);
+                true
+            }
             ExtendedHitAction::SetColorFilter(rgb) => {
                 self.set_color_filter(rgb);
                 true
@@ -2787,6 +2837,7 @@ impl GuiState {
         self.wallhaven_top_range = WallhavenTopRange::Month1;
         self.wallhaven_topic = WallhavenTopic::All;
         self.content_purity = ContentPurity::Sfw;
+        self.nsfw_only = false;
         self.color_filter = None;
         self.wallhaven_results_query = None;
         self.query.clear();
@@ -2959,6 +3010,7 @@ impl GuiState {
             self.wallhaven_top_range as u8,
             self.wallhaven_topic as u8,
             self.content_purity as u8,
+            u8::from(self.content_purity == ContentPurity::Nsfw && self.nsfw_only),
         ]);
         if let Some(c) = self.color_filter {
             mix(&[1]);
@@ -3063,6 +3115,12 @@ impl GuiState {
             .enumerate()
             .filter(|(_, it)| {
                 if !self.content_purity.allows(it.rating) {
+                    return false;
+                }
+                if self.content_purity == ContentPurity::Nsfw
+                    && self.nsfw_only
+                    && it.rating != ContentRating::Nsfw
+                {
                     return false;
                 }
                 let source_ok = match self.filter {

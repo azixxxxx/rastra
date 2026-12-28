@@ -2520,4 +2520,97 @@ mod tests {
             assert_eq!(state.hero_image_id, HERO_IMAGE_SLOT);
         }
     }
+
+    #[test]
+    fn clean_image_to_ascii_first_selection_renders_without_second_click() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H, 1.0)
+            .expect("headless presenter");
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.viewport_w = 640.0;
+        state.viewport_h = 360.0;
+        state.ui_scale = 1.0;
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: std::env::temp_dir().to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+        let aid: AssetId = 919;
+        state.items = vec![LibraryItem {
+            id: aid,
+            title: "CLEAN IMAGE".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Curated,
+            rating: ContentRating::Sfw,
+            width: 640,
+            height: 360,
+            tags: Vec::new(),
+            category: None,
+            luma: Some(0.5),
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            aid,
+            LibrarySource {
+                target: String::new(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 3,
+            },
+        );
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+
+        // Start on Clean image wallpaper (preview target untouched).
+        state.select_studio_fx(StudioFxId::Clean);
+        let anim_clean = engine.render_studio(
+            &mut pres,
+            &mut state,
+            &sources,
+            &base_fx,
+            true,
+            0.5,
+            true,
+            &host,
+            &env,
+        );
+        assert!(!anim_clean);
+        assert!(!engine.preview_target_active);
+
+        // First cold selection of ASCII must render preview target immediately on the 1st click.
+        state.select_studio_fx(StudioFxId::Ascii);
+        let anim_ascii = engine.render_studio(
+            &mut pres,
+            &mut state,
+            &sources,
+            &base_fx,
+            true,
+            1.0,
+            true,
+            &host,
+            &env,
+        );
+        assert!(engine.preview_target_active);
+        assert_eq!(state.hero_image_id, HERO_IMAGE_SLOT);
+        assert!(!pres.preview_pending());
+        assert!(!anim_ascii);
+        assert!(engine.last_sig.is_some());
+    }
 }

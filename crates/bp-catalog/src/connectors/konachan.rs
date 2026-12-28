@@ -79,6 +79,8 @@ impl KonachanSort {
 pub struct KonachanQuery {
     /// Maximum rating for both server selection and client-side filtering.
     pub purity: ContentPurity,
+    /// When `true` and `purity == ContentPurity::Nsfw`, request and admit only `rating:explicit` posts.
+    pub nsfw_only: bool,
     /// Optional user search tags (sanitized before URL construction).
     pub user_tags: Vec<String>,
     /// True when non-empty raw user tags produced zero valid ASCII tags; `fetch` must then
@@ -100,6 +102,7 @@ impl Default for KonachanQuery {
     fn default() -> Self {
         Self {
             purity: ContentPurity::Sfw,
+            nsfw_only: false,
             user_tags: Vec::new(),
             unmatched_tags: false,
             min_width: DEFAULT_MIN_WIDTH,
@@ -149,6 +152,12 @@ impl KonachanQuery {
         self
     }
 
+    /// Restrict results strictly to explicit (`rating:explicit`) posts when `purity == ContentPurity::Nsfw`.
+    pub fn with_nsfw_only(mut self, nsfw_only: bool) -> Self {
+        self.nsfw_only = nsfw_only && self.purity == ContentPurity::Nsfw;
+        self
+    }
+
     /// Build the verified HTTPS `post.json` URL with safe per-tag percent encoding.
     pub fn url(&self) -> String {
         let min_w = self.min_width.clamp(DEFAULT_MIN_WIDTH, MAX_DIM);
@@ -157,7 +166,11 @@ impl KonachanQuery {
         match self.purity {
             ContentPurity::Sfw => tags.push("rating:safe".to_string()),
             ContentPurity::Sketchy => tags.push("-rating:explicit".to_string()),
-            ContentPurity::Nsfw => {}
+            ContentPurity::Nsfw => {
+                if self.nsfw_only {
+                    tags.push("rating:explicit".to_string());
+                }
+            }
         }
         tags.push(format!("width:>={min_w}"));
         tags.push(self.sort.tag().to_string());
@@ -491,9 +504,10 @@ pub fn parse_posts(body: &[u8], query: &KonachanQuery) -> Result<KonachanPage, C
 
     let min_w = query.min_width.clamp(DEFAULT_MIN_WIDTH, MAX_DIM);
     let min_h = query.min_height.clamp(DEFAULT_MIN_HEIGHT, MAX_DIM);
+    let nsfw_only = query.purity == ContentPurity::Nsfw && query.nsfw_only;
     let mut items = Vec::new();
     for post in posts {
-        if let Some(item) = parse_post(post, min_w, min_h, query.purity) {
+        if let Some(item) = parse_post(post, min_w, min_h, query.purity, nsfw_only) {
             if !items.iter().any(|existing: &ByokItem| existing.id == item.id) {
                 items.push(item);
             }
@@ -509,14 +523,20 @@ pub fn parse_posts(body: &[u8], query: &KonachanQuery) -> Result<KonachanPage, C
     })
 }
 
-fn parse_post(post: &Value, min_w: u32, min_h: u32, purity: ContentPurity) -> Option<ByokItem> {
+fn parse_post(
+    post: &Value,
+    min_w: u32,
+    min_h: u32,
+    purity: ContentPurity,
+    nsfw_only: bool,
+) -> Option<ByokItem> {
     let rating = match post.str_field("rating")? {
         "s" => ContentRating::Sfw,
         "q" => ContentRating::Sketchy,
         "e" => ContentRating::Nsfw,
         _ => return None,
     };
-    if !purity.allows(rating) {
+    if !purity.allows(rating) || (nsfw_only && rating != ContentRating::Nsfw) {
         return None;
     }
     if let Some(status) = post.str_field("status") {
@@ -732,5 +752,35 @@ mod tests {
         .unwrap()
         .items
         .is_empty());
+    }
+
+    #[test]
+    fn nsfw_only_requests_explicit_posts_and_fails_closed_below_nsfw() {
+        let sfw_q = KonachanQuery::new_with_purity("city", 1, ContentPurity::Sfw).with_nsfw_only(true);
+        assert!(!sfw_q.nsfw_only, "nsfw_only must stay false on SFW");
+        let sk_q = KonachanQuery::new_with_purity("city", 1, ContentPurity::Sketchy).with_nsfw_only(true);
+        assert!(!sk_q.nsfw_only, "nsfw_only must stay false on Sketchy");
+
+        let nsfw_q = KonachanQuery::new_with_purity("city", 1, ContentPurity::Nsfw).with_nsfw_only(true);
+        assert!(nsfw_q.nsfw_only);
+        let url = nsfw_q.url();
+        assert!(
+            url.starts_with("https://konachan.com/post.json?tags=rating%3Aexplicit+"),
+            "expected rating:explicit on konachan.com, got {url}"
+        );
+
+        let body = format!(
+            "[{}]",
+            [
+                post(10, "s", "city"),
+                post(11, "q", "ecchi"),
+                post(12, "e", "explicit"),
+            ]
+            .join(",")
+        );
+        let page = parse_posts(body.as_bytes(), &nsfw_q).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "konachan-12");
+        assert_eq!(page.items[0].rating, ContentRating::Nsfw);
     }
 }

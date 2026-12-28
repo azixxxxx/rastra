@@ -1086,16 +1086,22 @@ mod tests {
         assert!(hits.iter().any(|h| h.action == HitAction::set_wallhaven_topic(3)));
         assert!(hits.iter().any(|h| h.action == HitAction::set_color_filter(Some(0x0066CC))));
         assert!(hits.iter().any(|h| h.action == HitAction::ToggleWallhavenKeyEdit));
+        // Bottom-right Filter Blade purity pill cycles SFW -> SKETCHY -> NSFW without locking NSFW when key is missing.
+        assert!(hits.iter().any(|h| h.action == HitAction::set_content_purity(1)));
+        s.apply_extended_action(ExtendedHitAction::SetContentPurity(1));
+        let (_, hits_sk) = ui.build_frame(&s, 1.0 / 60.0);
         assert!(
-            hits.iter().any(|h| h.action == HitAction::set_content_purity(2)),
+            hits_sk.iter().any(|h| h.action == HitAction::set_content_purity(2)),
             "NSFW must NEVER be locked when Wallhaven API key is missing"
         );
 
-        // Selecting NSFW without Wallhaven key enables NSFW globally and renders non-blocking ADD KEY hint!
+        // Selecting NSFW without Wallhaven key enables NSFW globally and renders FEED: ALL | ONLY NSFW + ADD KEY hint!
         s.apply_extended_action(ExtendedHitAction::SetContentPurity(2));
         assert_eq!(s.content_purity, ContentPurity::Nsfw);
         let (frame_hint, hits_hint) = ui.build_frame(&s, 1.0 / 60.0);
         let txt_hint = String::from_utf8_lossy(frame_hint.text_bytes());
+        assert!(txt_hint.contains("ONLY NSFW"));
+        assert!(hits_hint.iter().any(|h| h.action == HitAction::set_nsfw_only(true)));
         assert!(txt_hint.contains("WALLHAVEN 18+ NEEDS API KEY") && txt_hint.contains("ADD KEY"));
         assert!(hits_hint.iter().any(|h| h.action == HitAction::FocusWallhavenKey));
 
@@ -3444,5 +3450,207 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                 );
             }
         }
+    }
+
+    #[test]
+    fn v241_clear_chip_on_every_category_and_decluttered_only_nsfw_filters() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        // Fix 3: CLEAR chip at index 0 on EVERY category page + LIVE (2x4 grid, 7 chips) + no tab jump.
+        assert_eq!(state::studio_fx_desc(StudioFxId::Clean).short_label, "CLEAR");
+        for &cat in &ALL_FX_CATEGORIES {
+            if cat == FxCategory::Live {
+                continue;
+            }
+            let list = state::studio_fx_in_category(cat);
+            assert!(!list.is_empty());
+            assert_eq!(
+                list[0].id,
+                StudioFxId::Clean,
+                "category {cat:?} must expose CLEAR at index 0"
+            );
+        }
+
+        let mut st = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        st.viewport_w = 1280.0;
+        st.viewport_h = 800.0;
+        for &(cat, fx) in &[
+            (FxCategory::Print, StudioFxId::Halftone),
+            (FxCategory::Warp, StudioFxId::Ripple),
+        ] {
+            st.set_fx_category(cat);
+            st.select_studio_fx(fx);
+            assert!(st.fx_is_active());
+            let (frame, hits) = ui.build_frame(&st, 1.0 / 60.0);
+            assert!(String::from_utf8_lossy(frame.text_bytes()).contains("CLEAR"));
+            assert!(hits.iter().any(|h| h.action == HitAction::SelectStudioFx(StudioFxId::Clean as u8)));
+            st.select_studio_fx(StudioFxId::Clean);
+            assert_eq!(st.fx_state.active_category, cat, "CLEAR must keep user on {cat:?}");
+            assert!(!st.fx_is_active());
+        }
+
+        // LIVE tab: CLEAR at slot 0 + all 6 LIVE chips in 4 cols x 2 rows with zero overlap.
+        st.set_fx_category(FxCategory::Live);
+        st.select_live_fx(LiveFxId::Living);
+        let (f_live, h_live) = ui.build_frame(&st, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_live.text_bytes()).contains("CLEAR"));
+        let mut live_chips: Vec<HitRegion> = h_live
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.action == HitAction::SelectStudioFx(StudioFxId::Clean as u8)
+                    || matches!(h.action.extended(), Some(ExtendedHitAction::SelectLiveFx(_)))
+            })
+            .collect();
+        assert_eq!(live_chips.len(), 7, "LIVE tab must render CLEAR + 6 LIVE FX chips");
+        for i in 0..live_chips.len() {
+            for j in (i + 1)..live_chips.len() {
+                let a = live_chips[i];
+                let b = live_chips[j];
+                let overlap = a.x < b.x + b.w - 0.5
+                    && b.x < a.x + a.w - 0.5
+                    && a.y < b.y + b.h - 0.5
+                    && b.y < a.y + a.h - 0.5;
+                assert!(!overlap, "LIVE chips {i} and {j} overlap");
+            }
+        }
+        live_chips.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        assert_eq!(live_chips[0].action, HitAction::SelectStudioFx(StudioFxId::Clean as u8));
+        st.select_studio_fx(StudioFxId::Clean);
+        assert_eq!(st.fx_state.active_category, FxCategory::Live, "CLEAR on LIVE must stay on LIVE");
+        assert!(st.fx_state.live_fx.is_none());
+        assert!(!st.fx_is_active());
+
+        // Fix 4: Decluttered FILTERS popover + ONLY NSFW feed mode + fail-closed step-down.
+        let mut lib = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        lib.viewport_w = 1280.0;
+        lib.viewport_h = 800.0;
+        lib.filters_open = true;
+        lib.items = vec![
+            LibraryItem {
+                id: 1,
+                title: "SFW WALL".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Sfw,
+                width: 1920,
+                height: 1080,
+                tags: vec![],
+                category: Some("general".into()),
+                luma: Some(0.5),
+                colors: vec![],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+            LibraryItem {
+                id: 2,
+                title: "SKETCHY WALL".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Sketchy,
+                width: 1920,
+                height: 1080,
+                tags: vec![],
+                category: Some("general".into()),
+                luma: Some(0.5),
+                colors: vec![],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+            LibraryItem {
+                id: 3,
+                title: "NSFW WALL".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Nsfw,
+                width: 1920,
+                height: 1080,
+                tags: vec![],
+                category: Some("general".into()),
+                luma: Some(0.5),
+                colors: vec![],
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.5625,
+            },
+        ];
+        lib.saved_items = vec![
+            state::SavedWallpaperItem {
+                id: 1,
+                title: "SFW SAVED".into(),
+                source_label: "WALLHAVEN".into(),
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Sfw,
+                kind: ItemKind::Image,
+                path: "/tmp/sfw.jpg".into(),
+                thumb_image_id: 0,
+                mtime_sec: 1,
+            },
+            state::SavedWallpaperItem {
+                id: 3,
+                title: "NSFW SAVED".into(),
+                source_label: "WALLHAVEN".into(),
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Nsfw,
+                kind: ItemKind::Image,
+                path: "/tmp/nsfw.jpg".into(),
+                thumb_image_id: 0,
+                mtime_sec: 2,
+            },
+        ];
+        lib.mark_library_dirty();
+        lib.sync_layout();
+
+        let blade_top = lib.viewport_h - 24.0 - views::FILTER_BLADE_H;
+        // In SFW and SKETCHY: ZERO SetContentPurity or SetNsfwOnly hits inside popover.
+        for purity in [ContentPurity::Sfw, ContentPurity::Sketchy] {
+            let _ = lib.set_content_purity(purity);
+            lib.set_nsfw_only(true);
+            assert!(!lib.nsfw_only, "nsfw_only must fail closed under {purity:?}");
+            let (f, h) = ui.build_frame(&lib, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(f.text_bytes());
+            assert!(!txt.contains("ONLY NSFW"));
+            assert!(!txt.contains("CONTENT:"));
+            assert!(!h.iter().any(|r| {
+                r.y < blade_top
+                    && matches!(
+                        r.action.extended(),
+                        Some(ExtendedHitAction::SetContentPurity(_) | ExtendedHitAction::SetNsfwOnly(_))
+                    )
+            }));
+        }
+
+        // In NSFW: FEED: ALL | ONLY NSFW appears inside popover; ZERO SetContentPurity inside popover.
+        let _ = lib.set_content_purity(ContentPurity::Nsfw);
+        let (f_nsfw, h_nsfw) = ui.build_frame(&lib, 1.0 / 60.0);
+        let txt_nsfw = String::from_utf8_lossy(f_nsfw.text_bytes());
+        assert!(txt_nsfw.contains("FEED:") && txt_nsfw.contains("ONLY NSFW"));
+        assert!(!txt_nsfw.contains("CONTENT:"));
+        assert!(!h_nsfw.iter().any(|r| {
+            r.y < blade_top && matches!(r.action.extended(), Some(ExtendedHitAction::SetContentPurity(_)))
+        }));
+        assert!(h_nsfw.iter().any(|r| r.action == HitAction::set_nsfw_only(false)));
+        assert!(h_nsfw.iter().any(|r| r.action == HitAction::set_nsfw_only(true)));
+        assert_eq!(lib.filtered_indices().len(), 3);
+        assert_eq!(lib.visible_saved_items().len(), 2);
+
+        // Toggle ONLY NSFW ON -> keeps ONLY ContentRating::Nsfw items in Library & Saved.
+        lib.apply_extended_action(ExtendedHitAction::SetNsfwOnly(true));
+        assert!(lib.nsfw_only);
+        assert_eq!(lib.filtered_indices(), vec![2]);
+        assert_eq!(lib.visible_saved_items().len(), 1);
+        assert_eq!(lib.visible_saved_items()[0].id, 3);
+        assert_eq!(lib.active_popover_filter_count(), 1);
+
+        // Step down to SFW -> auto-resets nsfw_only = false and purges non-SFW items.
+        let _ = lib.set_content_purity(ContentPurity::Sfw);
+        assert!(!lib.nsfw_only);
+        assert_eq!(lib.active_popover_filter_count(), 0);
     }
 }

@@ -753,7 +753,12 @@ impl ThumbPipeline {
         generation: u64,
         upload_budget: Option<(usize, Duration)>,
     ) -> SyncVisibleOutcome {
-        if !state.studio_drawer_open || state.saved_items.is_empty() {
+        let visible_ids: Vec<AssetId> = state
+            .visible_saved_items()
+            .into_iter()
+            .map(|sv| sv.id)
+            .collect();
+        if !state.studio_drawer_open || visible_ids.is_empty() {
             return SyncVisibleOutcome::default();
         }
         let drawer_gen = generation.max(1);
@@ -769,21 +774,21 @@ impl ThumbPipeline {
         let first_vis = (scroll / row_h).floor().max(0.0) as usize;
         let vis_rows = (list_h / row_h).ceil().max(1.0) as usize + 1;
         let start = first_vis.saturating_sub(2);
-        let end = (first_vis + vis_rows + 2).min(state.saved_items.len());
+        let end = (first_vis + vis_rows + 2).min(visible_ids.len());
         if start >= end {
             return SyncVisibleOutcome::default();
         }
 
         let mut prio_ids: Vec<AssetId> = Vec::with_capacity(end - start);
         let mut pinned: HashSet<AssetId> = HashSet::new();
-        for (offset, sv) in state.saved_items[start..end].iter().enumerate() {
+        for (offset, &sv_id) in visible_ids[start..end].iter().enumerate() {
             let row_idx = start + offset;
-            prio_ids.push(sv.id);
+            prio_ids.push(sv_id);
             if row_idx >= first_vis
                 && row_idx < first_vis + vis_rows
                 && pinned.len() < MAX_PINNED_ONSCREEN_THUMBS
             {
-                pinned.insert(sv.id);
+                pinned.insert(sv_id);
             }
         }
         let allowed_set: HashSet<AssetId> = prio_ids.iter().copied().collect();
@@ -1616,6 +1621,7 @@ fn hover_chrome_region(hits: &[HitRegion], px: f32, py: f32) -> Option<HitRegion
                 Some(
                     ExtendedHitAction::SetWallhavenTopic(_)
                         | ExtendedHitAction::SetContentPurity(_)
+                        | ExtendedHitAction::SetNsfwOnly(_)
                         | ExtendedHitAction::SetWallhavenSorting(_)
                         | ExtendedHitAction::SetWallhavenTopRange(_)
                         | ExtendedHitAction::SetColorFilter(_)
@@ -3200,6 +3206,7 @@ fn hit_action_inspect_name(action: HitAction) -> String {
             ExtendedHitAction::SetWallhavenTopRange(c) => format!("SetWallhavenTopRange:{c}"),
             ExtendedHitAction::SetWallhavenTopic(c) => format!("SetWallhavenTopic:{c}"),
             ExtendedHitAction::SetContentPurity(c) => format!("SetContentPurity:{c}"),
+            ExtendedHitAction::SetNsfwOnly(on) => format!("SetNsfwOnly:{on}"),
             ExtendedHitAction::SetColorFilter(None) => "SetColorFilter:none".to_string(),
             ExtendedHitAction::SetColorFilter(Some(rgb)) => format!("SetColorFilter:{rgb:06x}"),
         };
@@ -3306,6 +3313,7 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.theme_id.as_id().hash(&mut h);
     filter_tab_inspect_name(state.filter).hash(&mut h);
     content_purity_inspect_name(state.content_purity).hash(&mut h);
+    (state.content_purity == ContentPurity::Nsfw && state.nsfw_only).hash(&mut h);
     state.effective_selected_id().hash(&mut h);
     state.applied_asset_id.hash(&mut h);
     state.applied_dirty.hash(&mut h);
@@ -3395,7 +3403,7 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.daemon_running.hash(&mut h);
     state.daemon_paused.hash(&mut h);
     state.daemon_auto_paused.hash(&mut h);
-    state.saved_items.len().hash(&mut h);
+    state.visible_saved_items().len().hash(&mut h);
     state.items.len().hash(&mut h);
     state.status.hash(&mut h);
     state.status_is_visible().hash(&mut h);
@@ -3437,6 +3445,7 @@ fn build_ui_inspect_json(
         theme_id: &'static str,
         filter: &'static str,
         purity: &'static str,
+        nsfw_only: bool,
         selected_id: Option<String>,
         applied_id: Option<String>,
         applied_dirty: bool,
@@ -3557,6 +3566,7 @@ fn build_ui_inspect_json(
         theme_id: state.theme_id.as_id(),
         filter: filter_tab_inspect_name(state.filter),
         purity: content_purity_inspect_name(state.content_purity),
+        nsfw_only: state.content_purity == ContentPurity::Nsfw && state.nsfw_only,
         selected_id: state.effective_selected_id().map(|id| format!("{id:016x}")),
         applied_id: state.applied_asset_id.map(|id| format!("{id:016x}")),
         applied_dirty: state.applied_dirty,
@@ -3651,7 +3661,7 @@ fn build_ui_inspect_json(
         daemon_running: state.daemon_running,
         daemon_paused: state.daemon_paused,
         daemon_auto_paused: state.daemon_auto_paused,
-        saved_count: state.saved_items.len(),
+        saved_count: state.visible_saved_items().len(),
         items_count: state.items.len(),
         status: &state.status,
         status_visible: state.status_is_visible(),
@@ -4343,6 +4353,7 @@ fn append_wallhaven_items(
     let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
     let mut added = 0usize;
 
+    let only_nsfw = state.content_purity == ContentPurity::Nsfw && state.nsfw_only;
     let wh_allowed = if state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key()
     {
         ContentPurity::Sketchy
@@ -4351,7 +4362,7 @@ fn append_wallhaven_items(
     };
     for card in cards {
         let rating = ContentRating::from(card.item.rating);
-        if !wh_allowed.allows(rating) {
+        if !wh_allowed.allows(rating) || (only_nsfw && rating != ContentRating::Nsfw) {
             continue;
         }
         if !existing_wh_ids.insert(card.item.id.clone()) {
@@ -5738,9 +5749,10 @@ fn merge_extra_source_items(
     };
     let mut added = 0usize;
 
+    let only_nsfw = state.content_purity == ContentPurity::Nsfw && state.nsfw_only;
     for item in update.items {
         let rating = ContentRating::from(item.rating);
-        if !state.content_purity.allows(rating) {
+        if !state.content_purity.allows(rating) || (only_nsfw && rating != ContentRating::Nsfw) {
             continue;
         }
         let stable_key = format!("{source_prefix}{}", item.id);
@@ -5817,6 +5829,7 @@ struct WallhavenQuerySig {
     top_range: WallhavenTopRange,
     topic: WallhavenTopic,
     purity: ContentPurity,
+    nsfw_only: bool,
     color: Option<u32>,
     api_key_hash: u64,
 }
@@ -5840,6 +5853,7 @@ fn wallhaven_query_signature(state: &GuiState) -> WallhavenQuerySig {
         top_range: state.wallhaven_top_range,
         topic: state.wallhaven_topic,
         purity: state.content_purity,
+        nsfw_only: state.content_purity == ContentPurity::Nsfw && state.nsfw_only,
         color: state.color_filter,
         api_key_hash: hash_secret_fingerprint(&state.wh_api_key_input),
     }
@@ -5885,7 +5899,11 @@ fn build_wallhaven_search_spec(state: &GuiState) -> WallhavenSearchSpec {
         ContentPurity::Sketchy => WhPurity::IncludeSketchy,
         ContentPurity::Nsfw => {
             if api_key.is_some() {
-                WhPurity::IncludeNsfw
+                if state.nsfw_only {
+                    WhPurity::OnlyNsfw
+                } else {
+                    WhPurity::IncludeNsfw
+                }
             } else {
                 // Gracefully cap keyless Wallhaven to Sketchy (110) while Konachan/AlphaCoders run full NSFW.
                 WhPurity::IncludeSketchy
@@ -5918,6 +5936,14 @@ fn build_wallhaven_search_spec(state: &GuiState) -> WallhavenSearchSpec {
     }
 }
 
+/// True when `ONLY NSFW` is active without a personal Wallhaven API key, making any
+/// Wallhaven network fetch guaranteed to yield 0 displayable cards.
+fn wallhaven_blocked_by_nsfw_only(state: &GuiState) -> bool {
+    state.content_purity == ContentPurity::Nsfw
+        && state.nsfw_only
+        && !state.has_wallhaven_api_key()
+}
+
 /// Schedule next Wallhaven page automatically when within `1.5 * viewport_h` of bottom.
 fn maybe_trigger_wallhaven_infinite_scroll(
     state: &mut GuiState,
@@ -5928,6 +5954,7 @@ fn maybe_trigger_wallhaven_infinite_scroll(
 ) {
     if state.view != GuiView::Library
         || !state.wallhaven_enabled
+        || wallhaven_blocked_by_nsfw_only(state)
         || !matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
         || state.wallhaven_page == 0
         || state.wallhaven_page >= state.wallhaven_last_page
@@ -5960,9 +5987,13 @@ fn maybe_trigger_extra_infinite_scroll(
     if remaining_px > 1.5 * state.viewport_h.max(420.0) {
         return;
     }
+    let only_nsfw = state.content_purity == ContentPurity::Nsfw && state.nsfw_only;
     let (source, next_page) = match state.filter {
         FilterTab::Space
-            if state.space_page > 0 && state.space_has_more && !state.extra_loading_space =>
+            if !only_nsfw
+                && state.space_page > 0
+                && state.space_has_more
+                && !state.extra_loading_space =>
         {
             (
                 ExtraSourceKind::SpaceFeeds,
@@ -6988,7 +7019,7 @@ pub fn run_gui(
                 std::thread::sleep(Duration::from_millis(5));
             }
         } else if state.view == GuiView::Studio && state.studio_drawer_open {
-            let target_count = state.saved_items.len().min(16);
+            let target_count = state.visible_saved_items().len().min(16);
             let deadline = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < deadline {
                 let out = thumb_pipe.sync_saved_drawer_budgeted(
@@ -7156,7 +7187,11 @@ pub fn run_gui(
     let mut wh_silent_startup = false;
     let mut wh_rate_limit_until = Instant::now();
     let mut extra_backoff_until = [Instant::now(); 4];
-    let mut last_extra_sig = (state.query.trim().to_string(), state.content_purity);
+    let mut last_extra_sig = (
+        state.query.trim().to_string(),
+        state.content_purity,
+        state.content_purity == ContentPurity::Nsfw && state.nsfw_only,
+    );
     let mut non_sfw_ledger = NonSfwLedger::load_from_cache_root(&cache_root);
     let mut active_pinned_catalog_id: Option<String> = None;
     let mut network_sources_booted = false;
@@ -7611,7 +7646,10 @@ pub fn run_gui(
                             state.sync_layout();
                             let q_trim = state.query.trim().to_string();
                             let eff_q = state.effective_wallhaven_query();
+                            let cur_nsfw_only =
+                                state.content_purity == ContentPurity::Nsfw && state.nsfw_only;
                             if state.wallhaven_enabled
+                                && !wallhaven_blocked_by_nsfw_only(&state)
                                 && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All)
                             {
                                 wh_silent_startup = false;
@@ -7635,7 +7673,7 @@ pub fn run_gui(
                                 wh_loaded_sig = Some(wallhaven_query_signature(&state));
                                 state.wallhaven_searching = true;
                             }
-                            if q_trim != last_extra_sig.0 {
+                            if q_trim != last_extra_sig.0 || cur_nsfw_only != last_extra_sig.2 {
                                 clear_extra_source_items(
                                     &mut state,
                                     &mut sources_by_id,
@@ -7651,11 +7689,16 @@ pub fn run_gui(
                                 state.alphacoders_page = 0;
                                 state.alphacoders_has_more = false;
                             }
-                            last_extra_sig = (q_trim.clone(), state.content_purity);
+                            last_extra_sig = (
+                                q_trim.clone(),
+                                state.content_purity,
+                                cur_nsfw_only,
+                            );
                             state.clear_source_fetch_status(FilterTab::Space);
                             state.clear_source_fetch_status(FilterTab::Konachan);
                             state.clear_source_fetch_status(FilterTab::AlphaCoders);
                             extra_worker.set_purity(state.content_purity.into());
+                            extra_worker.set_nsfw_only(state.nsfw_only);
                             state.extra_loading_space = true;
                             state.extra_loading_konachan = state.konachan_enabled;
                             state.extra_loading_alphacoders = state.has_alphacoders_api_key();
@@ -8479,6 +8522,10 @@ pub fn run_gui(
                                                 }
                                             }
                                         }
+                                        ExtendedHitAction::SetNsfwOnly(on) => {
+                                            state.set_nsfw_only(on);
+                                            extra_worker.set_nsfw_only(state.nsfw_only);
+                                        }
                                         ExtendedHitAction::SetWallhavenSorting(_)
                                         | ExtendedHitAction::SetWallhavenTopRange(_)
                                         | ExtendedHitAction::SetWallhavenTopic(_)
@@ -8774,15 +8821,19 @@ pub fn run_gui(
                                     let q_now = state.query.trim().to_string();
                                     match state.filter {
                                         FilterTab::Wallhaven => {
-                                            state.wallhaven_enabled = true;
-                                            wh_seed = None;
-                                            state.wallhaven_page = 0;
-                                            state.wallhaven_last_page = 0;
-                                            state.wallhaven_loading_more = false;
-                                            let spec = build_wallhaven_search_spec(&state);
-                                            wh_worker.schedule_page_immediate(spec, 1, false, None);
-                                            wh_loaded_sig = Some(wallhaven_query_signature(&state));
-                                            state.wallhaven_searching = true;
+                                            if wallhaven_blocked_by_nsfw_only(&state) {
+                                                state.focus_wallhaven_key_input();
+                                            } else {
+                                                state.wallhaven_enabled = true;
+                                                wh_seed = None;
+                                                state.wallhaven_page = 0;
+                                                state.wallhaven_last_page = 0;
+                                                state.wallhaven_loading_more = false;
+                                                let spec = build_wallhaven_search_spec(&state);
+                                                wh_worker.schedule_page_immediate(spec, 1, false, None);
+                                                wh_loaded_sig = Some(wallhaven_query_signature(&state));
+                                                state.wallhaven_searching = true;
+                                            }
                                         }
                                         FilterTab::Space => {
                                             state.extra_loading_space = extra_worker
@@ -8819,7 +8870,9 @@ pub fn run_gui(
                                             }
                                         }
                                         FilterTab::All => {
-                                            if state.wallhaven_enabled {
+                                            if state.wallhaven_enabled
+                                                && !wallhaven_blocked_by_nsfw_only(&state)
+                                            {
                                                 wh_seed = None;
                                                 state.wallhaven_page = 0;
                                                 state.wallhaven_last_page = 0;
@@ -8833,6 +8886,7 @@ pub fn run_gui(
                                                 state.wallhaven_searching = true;
                                             }
                                             extra_worker.set_purity(state.content_purity.into());
+                                            extra_worker.set_nsfw_only(state.nsfw_only);
                                             state.extra_loading_space = true;
                                             state.extra_loading_konachan = state.konachan_enabled;
                                             state.extra_loading_alphacoders =
@@ -9372,8 +9426,13 @@ pub fn run_gui(
                         state.wallhaven_searching = true;
                     }
                     let boot_q = state.query.trim().to_string();
-                    last_extra_sig = (boot_q.clone(), state.content_purity);
+                    last_extra_sig = (
+                        boot_q.clone(),
+                        state.content_purity,
+                        state.content_purity == ContentPurity::Nsfw && state.nsfw_only,
+                    );
                     extra_worker.set_purity(state.content_purity.into());
+                    extra_worker.set_nsfw_only(state.nsfw_only);
                     state.extra_loading_space = true;
                     state.extra_loading_konachan = state.konachan_enabled;
                     state.extra_loading_alphacoders = state.has_alphacoders_api_key();
@@ -9673,10 +9732,12 @@ pub fn run_gui(
 
         // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, or color change.
         // Wait until Stage-2 hydration has booted network sources (or user explicitly opened Wallhaven tab/search).
+        let wh_blocked_by_nsfw_only = wallhaven_blocked_by_nsfw_only(&state);
         let want_wallhaven = (network_sources_booted
             || state.filter == FilterTab::Wallhaven
             || !state.query.trim().is_empty())
             && state.wallhaven_enabled
+            && !wh_blocked_by_nsfw_only
             && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
         let cur_wh_sig = wallhaven_query_signature(&state);
         if want_wallhaven {
@@ -9708,7 +9769,7 @@ pub fn run_gui(
                 state.wallhaven_loading_more = false;
                 frame_dirty = true;
             }
-            if !state.wallhaven_enabled && wh_loaded_sig.is_some() {
+            if (!state.wallhaven_enabled || wh_blocked_by_nsfw_only) && wh_loaded_sig.is_some() {
                 wh_loaded_sig = None;
                 replace_wallhaven_items(
                     &mut state,
@@ -9728,11 +9789,17 @@ pub fn run_gui(
         // debounced at 350 ms; clear stale previous-query extra-source items when query changes,
         // and bump generation + refetch whenever either query or ContentPurity changes.
         let cur_extra_query = state.query.trim().to_string();
-        let cur_extra_sig = (cur_extra_query.clone(), state.content_purity);
+        let cur_extra_nsfw_only = state.content_purity == ContentPurity::Nsfw && state.nsfw_only;
+        let cur_extra_sig = (
+            cur_extra_query.clone(),
+            state.content_purity,
+            cur_extra_nsfw_only,
+        );
         if network_sources_booted && cur_extra_sig != last_extra_sig {
             let query_changed = cur_extra_sig.0 != last_extra_sig.0;
+            let nsfw_only_changed = cur_extra_sig.2 != last_extra_sig.2;
             last_extra_sig = cur_extra_sig;
-            if query_changed {
+            if query_changed || nsfw_only_changed {
                 clear_extra_source_items(
                     &mut state,
                     &mut sources_by_id,
@@ -9749,6 +9816,7 @@ pub fn run_gui(
             state.alphacoders_page = 0;
             state.alphacoders_has_more = false;
             extra_worker.set_purity(state.content_purity.into());
+            extra_worker.set_nsfw_only(cur_extra_nsfw_only);
             state.extra_loading_space = true;
             state.extra_loading_konachan = state.konachan_enabled;
             state.extra_loading_alphacoders = state.has_alphacoders_api_key();
@@ -11974,6 +12042,188 @@ mod tests {
         state.wh_api_key_input = "wh_test_key_123".to_string();
         let keyed_spec = build_wallhaven_search_spec(&state);
         assert_eq!(keyed_spec.purity, WhPurity::IncludeNsfw);
+        let sig_all = wallhaven_query_signature(&state);
+        state.set_nsfw_only(true);
+        let only_spec = build_wallhaven_search_spec(&state);
+        assert_eq!(only_spec.purity, WhPurity::OnlyNsfw);
+        assert_ne!(
+            wallhaven_query_signature(&state),
+            sig_all,
+            "toggling ONLY NSFW must change Wallhaven query signature"
+        );
+        state.set_content_purity(ContentPurity::Sfw);
+        assert!(!state.nsfw_only);
+        assert_eq!(build_wallhaven_search_spec(&state).purity, WhPurity::Safe);
+    }
+
+    #[test]
+    fn v241_nsfw_only_blocks_keyless_wh_and_space_infinite_scroll_and_filters_saved_drawer_thumbs() {
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        state.viewport_w = 1280.0;
+        state.viewport_h = 800.0;
+        state.wallhaven_enabled = true;
+        state.wh_api_key_input.clear();
+        state.wallhaven_page = 1;
+        state.wallhaven_last_page = 10;
+        state.space_page = 1;
+        state.space_has_more = true;
+        state.set_content_purity(ContentPurity::Nsfw);
+        state.set_nsfw_only(true);
+        assert!(wallhaven_blocked_by_nsfw_only(&state));
+
+        // 1. Keyless Wallhaven infinite-scroll must NOT schedule page 2 under ONLY NSFW.
+        let mut wh_worker = WallhavenWorker::spawn_with_wake(None, None);
+        let now = Instant::now();
+        maybe_trigger_wallhaven_infinite_scroll(&mut state, &mut wh_worker, &None, now, now);
+        assert!(!state.wallhaven_loading_more);
+        assert!(!wh_worker.is_busy());
+
+        // 2. Space infinite-scroll must NOT schedule page 2 under ONLY NSFW (Space is SFW-only).
+        state.set_filter(FilterTab::Space);
+        let mut extra_worker = ExtraSourcesWorker::spawn_with_wake(ExtraSourceConfig::default(), None);
+        let backoff = [now; 4];
+        maybe_trigger_extra_infinite_scroll(&mut state, &mut extra_worker, now, &backoff);
+        assert!(!state.extra_loading_space);
+
+        // 3. Defense-in-depth admission gates reject non-NSFW cards under ONLY NSFW.
+        let mut sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+        let mut idx_map: HashMap<AssetId, usize> = HashMap::new();
+        state.wh_api_key_input = "valid_personal_key_12345".into();
+        assert!(!wallhaven_blocked_by_nsfw_only(&state));
+        let sfw_card = VerifiedWallhavenCard {
+            item: bp_catalog::connectors::byok::ByokItem {
+                rating: bp_catalog::ContentRating::Sfw,
+                id: "wallhaven-sfw1".into(),
+                title: "SFW".into(),
+                master_url: "https://w.wallhaven.cc/full/sf/wallhaven-sfw1.jpg".into(),
+                thumb_url: "https://th.wallhaven.cc/lg/sf/sfw1.jpg".into(),
+                width: 1920,
+                height: 1080,
+                source: "Wallhaven".into(),
+                page_url: "https://wallhaven.cc/w/sfw1".into(),
+                license: "Wallhaven".into(),
+                attribution: String::new(),
+                origin: bp_catalog::Origin::OptInWallhaven,
+            },
+            category: "general".into(),
+            tags: Vec::new(),
+            colors: Vec::new(),
+        };
+        let added_wh = append_wallhaven_items(&mut state, &mut sources, &mut idx_map, vec![sfw_card], None);
+        assert_eq!(added_wh, 0, "append_wallhaven_items must reject SFW card under ONLY NSFW");
+
+        let sfw_extra = crate::gui::extra_sources_worker::ExtraSourceUpdate {
+            generation: 1,
+            source: ExtraSourceKind::Konachan,
+            query_text: String::new(),
+            items: vec![bp_catalog::connectors::byok::ByokItem {
+                rating: bp_catalog::ContentRating::Sketchy,
+                id: "konachan-101".into(),
+                title: "SKETCHY".into(),
+                master_url: "https://konachan.com/image/101.jpg".into(),
+                thumb_url: "https://konachan.com/sample/101.jpg".into(),
+                width: 1920,
+                height: 1080,
+                source: "Konachan".into(),
+                page_url: "https://konachan.com/post/show/101".into(),
+                license: "Konachan".into(),
+                attribution: String::new(),
+                origin: bp_catalog::Origin::OptInKonachan,
+            }],
+            attribution: None,
+            page: 1,
+            has_more: false,
+            error: None,
+        };
+        let added_ex = merge_extra_source_items(&mut state, &mut sources, &mut idx_map, sfw_extra);
+        assert_eq!(added_ex, 0, "merge_extra_source_items must reject Sketchy item under ONLY NSFW");
+
+        // 4. Studio SAVED drawer thumbnail pipeline indexes visible_saved_items() under ONLY NSFW.
+        if bp_ui::has_native_presenter() {
+            let dir = std::env::temp_dir().join(format!("rastra_v241_saved_nsfw_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let nsfw_png = dir.join("nsfw_visible.png");
+            image::RgbaImage::from_pixel(32, 20, image::Rgba([220, 40, 80, 255]))
+                .save(&nsfw_png)
+                .unwrap();
+
+            state.view = GuiView::Studio;
+            state.studio_drawer_open = true;
+            state.saved_items.clear();
+            // Prepend 25 SFW items (> vis_rows + 2) before the single visible NSFW item!
+            for i in 0..25u64 {
+                state.saved_items.push(bp_ui::state::SavedWallpaperItem {
+                    id: 10_000 + i,
+                    title: format!("SFW {i}"),
+                    source_label: "LOCAL".into(),
+                    source: ItemSource::Local,
+                    rating: ContentRating::Sfw,
+                    kind: ItemKind::Image,
+                    path: dir.join("missing.png").to_string_lossy().into_owned(),
+                    thumb_image_id: 0,
+                    mtime_sec: 100 + i,
+                });
+            }
+            let nsfw_sv_id: AssetId = 99_999;
+            state.saved_items.push(bp_ui::state::SavedWallpaperItem {
+                id: nsfw_sv_id,
+                title: "NSFW VISIBLE".into(),
+                source_label: "WALLHAVEN".into(),
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Nsfw,
+                kind: ItemKind::Image,
+                path: nsfw_png.to_string_lossy().into_owned(),
+                thumb_image_id: 0,
+                mtime_sec: 999,
+            });
+            sources.insert(
+                nsfw_sv_id,
+                LibrarySource {
+                    target: nsfw_png.to_string_lossy().into_owned(),
+                    local_image: Some(nsfw_png.to_string_lossy().into_owned()),
+                    cached_object_path: None,
+                    thumb_url: None,
+                    catalog_v1: None,
+                    catalog_v2: None,
+                    wallhaven_item: None,
+                    extra_source_item: None,
+                    fallback_variant: 0,
+                },
+            );
+
+            let mut pres = Presenter::new_headless(640, 360, 1.0).expect("headless presenter");
+            let mut pipe = ThumbPipeline::new(dir.clone());
+            let mut v2_ctx = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut loaded = false;
+            while Instant::now() < deadline {
+                let _ = pipe.sync_saved_drawer_budgeted(
+                    &mut pres,
+                    &mut state,
+                    &mut sources,
+                    &mut v2_ctx,
+                    &idx_map,
+                    1,
+                    None,
+                );
+                if state
+                    .saved_items
+                    .iter()
+                    .find(|sv| sv.id == nsfw_sv_id)
+                    .is_some_and(|sv| sv.thumb_image_id >= 2)
+                {
+                    loaded = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                loaded,
+                "sync_saved_drawer_budgeted must load visible NSFW saved thumbnail even after 25 hidden SFW items"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

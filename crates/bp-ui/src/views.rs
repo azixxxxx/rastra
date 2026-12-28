@@ -364,12 +364,13 @@ pub fn studio_drawer_rect(state: &GuiState) -> (f32, f32, f32, f32) {
 
 /// Maximum vertical scroll offset in logical points for the Studio `SAVED` drawer list.
 pub fn studio_drawer_max_scroll_y(state: &GuiState) -> f32 {
-    if !state.studio_drawer_open || state.saved_items.is_empty() {
+    let saved = state.visible_saved_items();
+    if !state.studio_drawer_open || saved.is_empty() {
         return 0.0;
     }
     let (_, _, _, h) = studio_drawer_rect(state);
     let list_h = (h - STUDIO_DRAWER_HEADER_H).max(1.0);
-    let content_h = state.saved_items.len() as f32 * STUDIO_DRAWER_ROW_H;
+    let content_h = saved.len() as f32 * STUDIO_DRAWER_ROW_H;
     (content_h - list_h).max(0.0)
 }
 
@@ -380,6 +381,7 @@ fn draw_studio_saved_drawer(
     lw: f32,
 ) {
     let (dx, dy, dw, dh) = studio_drawer_rect(state);
+    let saved_items = state.visible_saved_items();
     b.cur_z = 13;
 
     if !state.studio_drawer_open {
@@ -403,7 +405,7 @@ fn draw_studio_saved_drawer(
         );
         b.raw_ticks(dx, dy, dw, dh, pal.tick_ink, 4.5, lw, false);
         b.blocker(dx, dy, dw, dh);
-        let label = format!("\u{25B8} SAVED \u{00B7} {}", state.saved_items.len());
+        let label = format!("\u{25B8} SAVED \u{00B7} {}", saved_items.len());
         let fitted = truncate_with_ellipsis(&label, dw - 12.0, BP_FONT_MONO_SEMI, 8.6, 0.22);
         b.raw_text(
             &fitted,
@@ -449,7 +451,7 @@ fn draw_studio_saved_drawer(
         BpUiColor::clear(),
         0.0,
     );
-    let hdr_txt = format!("SAVED \u{00B7} {}", state.saved_items.len());
+    let hdr_txt = format!("SAVED \u{00B7} {}", saved_items.len());
     let hdr_w = (dw - 60.0).max(64.0);
     let hdr_fitted = truncate_with_ellipsis(&hdr_txt, hdr_w, BP_FONT_SANS_BOLD, 9.6, 0.32);
     b.raw_text(
@@ -503,7 +505,7 @@ fn draw_studio_saved_drawer(
     let list_y = dy + hdr_h;
     let list_h = (dh - hdr_h).max(1.0);
 
-    if state.saved_items.is_empty() {
+    if saved_items.is_empty() {
         let mid_y = list_y + list_h * 0.5;
         let pad_x = 12.0;
         let msg_w = (dw - pad_x * 2.0).max(80.0);
@@ -586,7 +588,7 @@ fn draw_studio_saved_drawer(
     let row_h = STUDIO_DRAWER_ROW_H;
 
     b.raw_clip_push(dx + 1.0, list_y, (dw - 2.0).max(1.0), list_h);
-    for (idx, item) in state.saved_items.iter().enumerate() {
+    for (idx, item) in saved_items.iter().enumerate() {
         let ry = list_y + idx as f32 * row_h - scroll;
         if ry + row_h <= list_y || ry >= list_y + list_h {
             continue;
@@ -730,7 +732,7 @@ fn draw_studio_saved_drawer(
             BP_UI_FLAG_TEXT_VCENTER,
         );
 
-        if idx + 1 < state.saved_items.len() {
+        if idx + 1 < saved_items.len() {
             b.raw_line(
                 dx + 10.0,
                 ry + row_h,
@@ -772,7 +774,7 @@ fn draw_studio_saved_drawer(
 
     // Subtle 2px scroll thumb along right edge of list when content overflows
     if max_scroll > 0.5 {
-        let content_h = state.saved_items.len() as f32 * row_h;
+        let content_h = saved_items.len() as f32 * row_h;
         let thumb_h = (list_h * (list_h / content_h)).clamp(18.0, list_h);
         let thumb_y = list_y + (scroll / max_scroll) * (list_h - thumb_h);
         b.raw_rect(
@@ -1088,11 +1090,11 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     let is_live = state.fx_state.active_category == FxCategory::Live;
     let is_all = state.fx_state.active_category == FxCategory::All;
     let cat_count = if is_live {
-        ALL_LIVE_FX.len()
+        1 + ALL_LIVE_FX.len()
     } else {
         studio_fx_filtered(state.fx_state.active_category, &state.fx_state.fx_search).len()
     };
-    let chip_cols = if is_live { 3 } else { 4 };
+    let chip_cols = 4;
     let total_rows = cat_count.div_ceil(chip_cols).max(1);
     let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
     let is_modular_fx =
@@ -1510,12 +1512,24 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         for row in 0..lay.visible_rows {
             for col in 0..lay.chip_cols {
                 let idx = row * lay.chip_cols + col;
-                let Some(desc) = ALL_LIVE_FX.get(idx) else {
-                    continue;
+                let (action, active, short_label) = if idx == 0 {
+                    (
+                        HitAction::SelectStudioFx(StudioFxId::Clean as u8),
+                        studio_fx_is_active(state, StudioFxId::Clean),
+                        studio_fx_desc(StudioFxId::Clean).short_label,
+                    )
+                } else {
+                    let Some(desc) = ALL_LIVE_FX.get(idx - 1) else {
+                        continue;
+                    };
+                    (
+                        HitAction::select_live_fx(desc.id as u8),
+                        state.fx_state.live_fx == Some(desc.id),
+                        desc.short_label,
+                    )
                 };
                 let cx = ix + col as f32 * (cw + lay.chip_gap);
-                let active = state.fx_state.live_fx == Some(desc.id);
-                let hovered = state.hovered_hit == Some(HitAction::select_live_fx(desc.id as u8));
+                let hovered = state.hovered_hit == Some(action);
                 b.raw_rect(
                     cx,
                     cy,
@@ -1543,7 +1557,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 let lbl_x = cx + if active { 9.0 } else { 2.0 };
                 let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
                 let chip_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
-                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, chip_font, 7.6, 0.15);
+                let lbl = truncate_with_ellipsis(short_label, lbl_w, chip_font, 7.4, 0.15);
                 b.raw_text(
                     &lbl,
                     lbl_x,
@@ -1551,12 +1565,12 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     lbl_w,
                     lay.chip_h,
                     chip_font,
-                    7.6,
+                    7.4,
                     if active || hovered { pal.ink } else { pal.muted },
                     0.15,
                     BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
                 );
-                b.hit(HitAction::select_live_fx(desc.id as u8), cx, cy, cw, lay.chip_h);
+                b.hit(action, cx, cy, cw, lay.chip_h);
             }
             cy += lay.chip_h + if row + 1 < lay.visible_rows { lay.chip_gap } else { 0.0 };
         }
@@ -3040,11 +3054,13 @@ pub fn filters_popover_rect(state: &GuiState) -> Option<(f32, f32, f32, f32)> {
 }
 
 fn filters_popover_ideal_h(state: &GuiState) -> f32 {
-    let show_wh_nsfw_hint =
-        state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key();
+    let show_nsfw_feed = state.content_purity == ContentPurity::Nsfw;
+    let show_wh_nsfw_hint = show_nsfw_feed && !state.has_wallhaven_api_key();
     let show_kind_row = state.has_visible_video_or_scene_items();
-    let extra_rows = (usize::from(show_wh_nsfw_hint) + usize::from(show_kind_row)) as f32;
-    (296.0 + extra_rows * 22.5).min(FILTER_POPOVER_H)
+    let extra_rows = (usize::from(show_nsfw_feed)
+        + usize::from(show_wh_nsfw_hint)
+        + usize::from(show_kind_row)) as f32;
+    (273.5 + extra_rows * 22.5).min(FILTER_POPOVER_H)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3154,13 +3170,14 @@ fn draw_filters_popover(
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
 
-    // Top global section: `CONTENT: SFW | SKETCHY | NSFW` (synced 1:1 with bottom purity pill)
-    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "CONTENT:", true, &[
-        ("SFW", state.content_purity == ContentPurity::Sfw, false, HitAction::set_content_purity(0)),
-        ("SKETCHY", state.content_purity == ContentPurity::Sketchy, true, HitAction::set_content_purity(1)),
-        ("NSFW", state.content_purity == ContentPurity::Nsfw, true, HitAction::set_content_purity(2)),
-    ]);
-    cy += row_step;
+    // Show dedicated `FEED: ALL | ONLY NSFW` toggle ONLY when global Purity is `NSFW`.
+    if state.content_purity == ContentPurity::Nsfw {
+        draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "FEED:", true, &[
+            ("ALL", !state.nsfw_only, false, HitAction::set_nsfw_only(false)),
+            ("ONLY NSFW", state.nsfw_only, true, HitAction::set_nsfw_only(true)),
+        ]);
+        cy += row_step;
+    }
 
     let lbl_w = 72.0f32.min(iw * 0.24);
     let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.80) } else { pal.muted };

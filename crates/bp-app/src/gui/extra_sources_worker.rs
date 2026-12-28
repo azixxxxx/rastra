@@ -94,6 +94,7 @@ pub(crate) struct ExtraSourcesWorker {
     rx: Receiver<ExtraSourceUpdate>,
     config: ExtraSourceConfig,
     purity: ContentPurity,
+    nsfw_only: bool,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -154,6 +155,7 @@ impl ExtraSourcesWorker {
             rx,
             config,
             purity: ContentPurity::Sfw,
+            nsfw_only: false,
             handle,
         }
     }
@@ -179,6 +181,14 @@ impl ExtraSourcesWorker {
     /// Update the global content purity used by `Konachan` and `AlphaCoders` queries.
     pub(crate) fn set_purity(&mut self, purity: ContentPurity) {
         self.purity = purity;
+        if purity != ContentPurity::Nsfw {
+            self.nsfw_only = false;
+        }
+    }
+
+    /// Update the dedicated `ONLY NSFW` flag (fail-closed: always `false` unless `purity == Nsfw`).
+    pub(crate) fn set_nsfw_only(&mut self, nsfw_only: bool) {
+        self.nsfw_only = nsfw_only && self.purity == ContentPurity::Nsfw;
     }
 
     #[cfg(test)]
@@ -190,6 +200,9 @@ impl ExtraSourcesWorker {
     /// so in-flight higher-rating results can never arrive after a purity step-down purge.
     pub(crate) fn purge_and_set_purity(&mut self, purity: ContentPurity) {
         self.purity = purity;
+        if purity != ContentPurity::Nsfw {
+            self.nsfw_only = false;
+        }
         for slot in self.generations.iter() {
             bump_generation(slot);
         }
@@ -303,7 +316,8 @@ impl ExtraSourcesWorker {
             source,
             query: ExtraSourceQuery::new(trimmed, page.max(1))
                 .with_per_page(per_page)
-                .with_purity(self.purity),
+                .with_purity(self.purity)
+                .with_nsfw_only(self.purity == ContentPurity::Nsfw && self.nsfw_only),
             ready_at: Instant::now(),
         });
         self.shared.1.notify_all();
@@ -360,7 +374,8 @@ impl ExtraSourcesWorker {
                     source,
                     query: ExtraSourceQuery::new(trimmed_query, page.max(1))
                         .with_per_page(per_page)
-                        .with_purity(self.purity),
+                        .with_purity(self.purity)
+                        .with_nsfw_only(self.purity == ContentPurity::Nsfw && self.nsfw_only),
                     ready_at,
                 });
             }

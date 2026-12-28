@@ -565,6 +565,7 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
 pub struct AlphaCodersClient {
     api_key: String,
     purity: ContentPurity,
+    nsfw_only: bool,
     filter: AlphaCodersFilter,
     limiter: Option<Arc<Mutex<AlphaCodersRateLimiter>>>,
 }
@@ -574,6 +575,7 @@ impl fmt::Debug for AlphaCodersClient {
         f.debug_struct("AlphaCodersClient")
             .field("api_key", &"<redacted>")
             .field("purity", &self.purity)
+            .field("nsfw_only", &self.nsfw_only)
             .field("filter", &self.filter)
             .field("custom_limiter", &self.limiter.is_some())
             .finish()
@@ -588,6 +590,7 @@ impl AlphaCodersClient {
         Ok(Self {
             api_key: key,
             purity: ContentPurity::Sfw,
+            nsfw_only: false,
             filter: AlphaCodersFilter::default(),
             limiter: None,
         })
@@ -606,6 +609,15 @@ impl AlphaCodersClient {
     /// Override the default SFW limit for subsequent requests.
     pub fn with_purity(mut self, purity: ContentPurity) -> Self {
         self.purity = purity;
+        if purity != ContentPurity::Nsfw {
+            self.nsfw_only = false;
+        }
+        self
+    }
+
+    /// Restrict results strictly to `ContentRating::Nsfw` items when `purity == ContentPurity::Nsfw`.
+    pub fn with_nsfw_only(mut self, nsfw_only: bool) -> Self {
+        self.nsfw_only = nsfw_only && self.purity == ContentPurity::Nsfw;
         self
     }
 
@@ -755,12 +767,13 @@ impl AlphaCodersClient {
                 got: resp.body.len() as u64,
             });
         }
-        parse_page_with_purity(
+        parse_page_filtered(
             &resp.body,
             endpoint,
             self.filter,
             Some(&self.api_key),
             self.purity,
+            self.purity == ContentPurity::Nsfw && self.nsfw_only,
         )
     }
 }
@@ -772,7 +785,7 @@ pub fn parse_page(
     filter: AlphaCodersFilter,
     redact_secret: Option<&str>,
 ) -> Result<SourcePage, CatalogError> {
-    parse_page_with_purity(body, endpoint, filter, redact_secret, ContentPurity::Sfw)
+    parse_page_filtered(body, endpoint, filter, redact_secret, ContentPurity::Sfw, false)
 }
 
 /// Parse a response at an explicit rating limit. Missing rating metadata is
@@ -783,6 +796,17 @@ pub fn parse_page_with_purity(
     filter: AlphaCodersFilter,
     redact_secret: Option<&str>,
     purity: ContentPurity,
+) -> Result<SourcePage, CatalogError> {
+    parse_page_filtered(body, endpoint, filter, redact_secret, purity, false)
+}
+
+fn parse_page_filtered(
+    body: &[u8],
+    endpoint: &AlphaCodersEndpoint,
+    filter: AlphaCodersFilter,
+    redact_secret: Option<&str>,
+    purity: ContentPurity,
+    nsfw_only: bool,
 ) -> Result<SourcePage, CatalogError> {
     if body.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(CatalogError::SizeCap {
@@ -814,8 +838,9 @@ pub fn parse_page_with_purity(
     }
 
     let mut items = Vec::new();
+    let eff_nsfw_only = purity == ContentPurity::Nsfw && nsfw_only;
     for row in rows {
-        if let Some(item) = parse_item(row, filter, purity) {
+        if let Some(item) = parse_item(row, filter, purity, eff_nsfw_only) {
             if !items.iter().any(|existing: &ByokItem| existing.id == item.id) {
                 items.push(item);
             }
@@ -888,9 +913,14 @@ fn item_rating(row: &Value) -> Option<ContentRating> {
     Some(rating)
 }
 
-fn parse_item(row: &Value, filter: AlphaCodersFilter, purity: ContentPurity) -> Option<ByokItem> {
+fn parse_item(
+    row: &Value,
+    filter: AlphaCodersFilter,
+    purity: ContentPurity,
+    nsfw_only: bool,
+) -> Option<ByokItem> {
     let rating = item_rating(row)?;
-    if !purity.allows(rating) {
+    if !purity.allows(rating) || (nsfw_only && rating != ContentRating::Nsfw) {
         return None;
     }
     if let Some(content_type) = row.str_field("content_type") {
@@ -1133,5 +1163,43 @@ mod tests {
             "Thu, 01 Jan 1970 00:00:00 GMT".into(),
         )]);
         assert_eq!(past.retry_after, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn nsfw_only_keeps_strictly_nsfw_items_and_fails_closed_below_nsfw() {
+        let key = "test_personal_key_123456";
+        let config = ExtraSourceConfig {
+            alphacoders_api_key: Some(key.into()),
+            ..Default::default()
+        };
+        let mut discovery =
+            ExtraSourceDiscovery::new(config).with_alphacoders_limiter(Arc::default());
+        let mut fetcher = MemoryFetcher::default();
+        let body = br#"{"contents":[
+          {"id":1,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/1.jpg"},
+          {"id":2,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/2.jpg","tags":[{"name":"Ecchi"}]},
+          {"id":3,"width":1920,"height":1080,"src":"https://images2.alphacoders.com/3.jpg","rating":"safe","nsfw":true}
+        ]}"#;
+        let endpoint = AlphaCodersEndpoint::Contents {
+            sort: AlphaCodersSort::HighestRated,
+            page: 1,
+        };
+        fetcher.insert(&build_url(key, &endpoint).unwrap(), 200, body.to_vec());
+
+        let q = ExtraSourceQuery::new("", 1)
+            .with_purity(ContentPurity::Nsfw)
+            .with_nsfw_only(true);
+        assert!(q.nsfw_only);
+        let page = discovery
+            .fetch_page(&mut fetcher, ExtraSourceKind::AlphaCoders, &q)
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "alphacoders-3");
+        assert_eq!(page.items[0].rating, ContentRating::Nsfw);
+
+        let q_sfw = ExtraSourceQuery::new("", 1)
+            .with_purity(ContentPurity::Sfw)
+            .with_nsfw_only(true);
+        assert!(!q_sfw.nsfw_only);
     }
 }

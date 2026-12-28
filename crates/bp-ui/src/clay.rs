@@ -93,6 +93,7 @@ pub enum ExtendedHitAction {
     SetWallhavenTopRange(u8),
     SetWallhavenTopic(u8),
     SetContentPurity(u8),
+    SetNsfwOnly(bool),
     SetColorFilter(Option<u32>),
 }
 
@@ -112,6 +113,8 @@ impl HitAction {
     const EXT_AC_KEY_CLEAR: usize = usize::MAX - 7;
     const EXT_AC_KEY_FOCUS: usize = usize::MAX - 8;
     const EXT_WH_KEY_FOCUS: usize = usize::MAX - 9;
+    const EXT_NSFW_ONLY_OFF: usize = usize::MAX - 10;
+    const EXT_NSFW_ONLY_ON: usize = usize::MAX - 11;
     const EXT_LIVE_FX_HI: usize = usize::MAX - 0x0100;
     const EXT_LIVE_FX_LO: usize = usize::MAX - 0x01FF;
     const EXT_WH_SORT_HI: usize = usize::MAX - 0x0200;
@@ -176,6 +179,15 @@ impl HitAction {
     }
 
     #[inline]
+    pub const fn set_nsfw_only(on: bool) -> HitAction {
+        HitAction::SelectItem(if on {
+            Self::EXT_NSFW_ONLY_ON
+        } else {
+            Self::EXT_NSFW_ONLY_OFF
+        })
+    }
+
+    #[inline]
     pub const fn set_color_filter(rgb: Option<u32>) -> HitAction {
         match rgb {
             None => HitAction::SelectItem(Self::EXT_COLOR_NONE),
@@ -206,6 +218,10 @@ impl HitAction {
             Some(ExtendedHitAction::FocusAlphaCodersKey)
         } else if v == Self::EXT_WH_KEY_FOCUS {
             Some(ExtendedHitAction::FocusWallhavenKey)
+        } else if v == Self::EXT_NSFW_ONLY_OFF {
+            Some(ExtendedHitAction::SetNsfwOnly(false))
+        } else if v == Self::EXT_NSFW_ONLY_ON {
+            Some(ExtendedHitAction::SetNsfwOnly(true))
         } else if v >= Self::EXT_LIVE_FX_LO && v <= Self::EXT_LIVE_FX_HI {
             Some(ExtendedHitAction::SelectLiveFx((Self::EXT_LIVE_FX_HI - v) as u8))
         } else if v >= Self::EXT_WH_SORT_LO && v <= Self::EXT_WH_SORT_HI {

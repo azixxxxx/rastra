@@ -59,11 +59,11 @@ static void bp_d3d_pv_release_targets(BpD3dPreview *pv) {
     REL(pv->out_tex); REL(pv->out_rtv); REL(pv->out_srv);
     REL(pv->luma_tex); REL(pv->luma_rtv); REL(pv->luma_stage);
     pv->width = pv->height = 0; pv->bytes = 0; pv->last_luma_ms = 0;
-    pv->has_luma = false; pv->luma_pending = false; pv->compile_pending = false; pv->luma = 0.0f;
+    pv->has_luma = false; pv->luma_pending = false; pv->luma = 0.0f;
 }
 static void bp_d3d_pv_release_all(BpD3dPreview *pv) {
     bp_ui_dxbc_pool_invalidate(pv->pool);
-    bp_d3d_pv_release_targets(pv);
+    bp_d3d_pv_release_targets(pv); pv->compile_pending = false;
     REL(pv->depth_tex); REL(pv->depth_srv); REL(pv->def_depth_tex); REL(pv->def_depth_srv);
     pv->depth_w = pv->depth_h = 0; pv->depth_bytes = 0;
     for (UINT i = 0; i < BP_D3D_PV_SHADER_CAP; ++i) { REL(pv->shaders[i].vs); REL(pv->shaders[i].ps); pv->shaders[i].hash = 0; }
@@ -74,10 +74,10 @@ static void bp_d3d_pv_release_all(BpD3dPreview *pv) {
 }
 void *bp_ui_d3d11_preview_create(void) {
     BpD3dPreview *pv = (BpD3dPreview *)calloc(1u, sizeof(*pv)); if (!pv) return NULL;
-    pv->pool = bp_ui_dxbc_pool_create(); if (!pv->pool) { free(pv); return NULL; }
-    return pv;
+    pv->pool = bp_ui_dxbc_pool_create(); if (!pv->pool) { free(pv); return NULL; } return pv;
 }
-void bp_ui_d3d11_preview_clear(void *state) { if (state) { ((BpD3dPreview *)state)->last_fx = NULL; bp_d3d_pv_release_targets(state); } }
+void bp_ui_d3d11_preview_clear(void *state) {
+    if (!state) return; BpD3dPreview *pv = (BpD3dPreview *)state; pv->last_fx = NULL; pv->compile_pending = false; bp_d3d_pv_release_targets(pv); }
 void bp_ui_d3d11_preview_destroy(void *state) {
     if (!state) return; BpD3dPreview *pv = (BpD3dPreview *)state;
     bp_d3d_pv_release_all(pv); bp_ui_dxbc_pool_destroy(pv->pool); pv->pool = NULL; free(pv);

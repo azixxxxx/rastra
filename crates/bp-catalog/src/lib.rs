@@ -198,6 +198,8 @@ pub struct ExtraSourceQuery {
     pub per_page: u16,
     /// Maximum rating for community content. Defaults to SFW.
     pub purity: ContentPurity,
+    /// When `true` and `purity == ContentPurity::Nsfw`, admit only explicit (`ContentRating::Nsfw`) items.
+    pub nsfw_only: bool,
 }
 
 impl Default for ExtraSourceQuery {
@@ -207,6 +209,7 @@ impl Default for ExtraSourceQuery {
             page: 1,
             per_page: 0,
             purity: ContentPurity::Sfw,
+            nsfw_only: false,
         }
     }
 }
@@ -224,6 +227,15 @@ impl ExtraSourceQuery {
     /// Select the maximum content rating for this request.
     pub fn with_purity(mut self, purity: ContentPurity) -> Self {
         self.purity = purity;
+        if purity != ContentPurity::Nsfw {
+            self.nsfw_only = false;
+        }
+        self
+    }
+
+    /// Restrict results strictly to `ContentRating::Nsfw` items when `purity == ContentPurity::Nsfw`.
+    pub fn with_nsfw_only(mut self, nsfw_only: bool) -> Self {
+        self.nsfw_only = nsfw_only && self.purity == ContentPurity::Nsfw;
         self
     }
 
@@ -335,7 +347,10 @@ impl ExtraSourceDiscovery {
     ) -> Result<SourcePage, CatalogError> {
         let page = query.page.max(1);
         let trimmed = query.query.trim();
-        let client = self.alphacoders_client()?.with_purity(query.purity);
+        let client = self
+            .alphacoders_client()?
+            .with_purity(query.purity)
+            .with_nsfw_only(query.purity == ContentPurity::Nsfw && query.nsfw_only);
         if trimmed.is_empty() {
             client.contents_with_transport(
                 transport,
@@ -358,7 +373,10 @@ impl ExtraSourceDiscovery {
         let trimmed = query.query.trim();
         match source {
             ExtraSourceKind::AlphaCoders => {
-                let client = self.alphacoders_client()?.with_purity(query.purity);
+                let client = self
+                    .alphacoders_client()?
+                    .with_purity(query.purity)
+                    .with_nsfw_only(query.purity == ContentPurity::Nsfw && query.nsfw_only);
                 if trimmed.is_empty() {
                     client.contents(
                         fetcher,
@@ -376,7 +394,8 @@ impl ExtraSourceDiscovery {
                     trimmed,
                     page,
                     query.purity,
-                );
+                )
+                .with_nsfw_only(query.purity == ContentPurity::Nsfw && query.nsfw_only);
                 if query.per_page > 0 {
                     kq = kq.with_limit(query.per_page);
                 }

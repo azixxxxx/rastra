@@ -283,6 +283,8 @@ pub enum Purity {
     IncludeSketchy,
     /// SFW, sketchy and NSFW (`111`, strictly requires a non-empty personal API key).
     IncludeNsfw,
+    /// NSFW only (`001`, strictly requires a non-empty personal API key).
+    OnlyNsfw,
 }
 
 impl Purity {
@@ -292,12 +294,13 @@ impl Purity {
             Self::Safe => "100",
             Self::IncludeSketchy => "110",
             Self::IncludeNsfw => "111",
+            Self::OnlyNsfw => "001",
         }
     }
 
     /// True when this purity level requires a non-empty personal Wallhaven API key.
     pub const fn requires_api_key(self) -> bool {
-        matches!(self, Self::IncludeNsfw)
+        matches!(self, Self::IncludeNsfw | Self::OnlyNsfw)
     }
 
     /// Downgrade NSFW purity to `Safe` when unauthenticated; keep `Safe`/`IncludeSketchy`.
@@ -315,7 +318,7 @@ impl From<Purity> for ContentPurity {
         match value {
             Purity::Safe => Self::Sfw,
             Purity::IncludeSketchy => Self::Sketchy,
-            Purity::IncludeNsfw => Self::Nsfw,
+            Purity::IncludeNsfw | Purity::OnlyNsfw => Self::Nsfw,
         }
     }
 }
@@ -769,6 +772,7 @@ impl Search {
         };
         if !self.effective_categories().allows_name(category_name)
             || !ContentPurity::from(self.purity).allows(rating)
+            || (self.purity == Purity::OnlyNsfw && rating != ContentRating::Nsfw)
         {
             return None;
         }
@@ -1891,5 +1895,28 @@ mod tests {
         .to_string();
         assert!(!url_cookie_err.contains("URL_SECRET_555"), "{url_cookie_err}");
         assert!(!url_cookie_err.contains("COOKIE_SECRET_999"), "{url_cookie_err}");
+    }
+
+    #[test]
+    fn only_nsfw_purity_uses_001_mask_requires_key_and_rejects_non_nsfw_cards() {
+        assert_eq!(Purity::OnlyNsfw.mask(), "001");
+        assert!(Purity::OnlyNsfw.requires_api_key());
+        assert_eq!(ContentPurity::from(Purity::OnlyNsfw), ContentPurity::Nsfw);
+        assert_eq!(Purity::OnlyNsfw.clamp_for_auth(false), Purity::Safe);
+        assert_eq!(Purity::OnlyNsfw.clamp_for_auth(true), Purity::OnlyNsfw);
+
+        let mut search = Search::new("", 1);
+        search.purity = Purity::OnlyNsfw;
+        assert!(search.url().contains("&purity=001&"), "url={}", search.url());
+
+        let body = br#"{"data":[
+            {"id":"sfw001","category":"general","purity":"sfw","dimension_x":1920,"dimension_y":1080,"path":"https://w.wallhaven.cc/full/sf/wallhaven-sfw001.jpg"},
+            {"id":"skt002","category":"general","purity":"sketchy","dimension_x":1920,"dimension_y":1080,"path":"https://w.wallhaven.cc/full/sk/wallhaven-skt002.jpg"},
+            {"id":"nsf003","category":"general","purity":"nsfw","dimension_x":1920,"dimension_y":1080,"path":"https://w.wallhaven.cc/full/ns/wallhaven-nsf003.jpg"}
+        ],"meta":{"current_page":1,"last_page":1,"total":3}}"#;
+        let (items, _) = search.parse(body).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item.id, "wallhaven-nsf003");
+        assert_eq!(items[0].item.rating, ContentRating::Nsfw);
     }
 }

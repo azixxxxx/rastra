@@ -2164,13 +2164,6 @@ fn fx_fbm3(p_in: vec2<f32>) -> f32 {
     return clamp(acc, 0.0, 1.0);
 }
 
-fn fx_curl2(p: vec2<f32>) -> vec2<f32> {
-    let e = 0.04;
-    let dx = (fx_vnoise2(p + vec2<f32>(e, 0.0)) - fx_vnoise2(p - vec2<f32>(e, 0.0))) / (2.0 * e);
-    let dy = (fx_vnoise2(p + vec2<f32>(0.0, e)) - fx_vnoise2(p - vec2<f32>(0.0, e))) / (2.0 * e);
-    return vec2<f32>(dy, -dx);
-}
-
 // Smooth 3-tap equilateral low-pass semantic mask (zero checkerboard moire blobs!).
 // Returns vec4(R_rigid_smooth, M_sky_smooth, M_water_smooth, Z_pseudo_depth).
 fn fx_semantic_masks(uv: vec2<f32>, res: vec2<f32>, horizon_in: f32, c0: vec3<f32>) -> vec4<f32> {
@@ -3150,56 +3143,61 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
             col = fx_soft_shoulder(glitched);
         }
     } else if (mode == 25) {
-        // Living Scene (Tier 1 smooth semantic masks + Tier 2 depth_tex hook, 10 taps max):
-        // Crisp 5-tap Catmull-Rom depth-guided parallax + dual-phase UV flow advection with zero background tearing.
+        // Living Scene (Tier 1 smooth depth stratification + Tier 2 depth_tex hook, <= 10 taps):
+        // Crisp 5-tap Catmull-Rom 3D depth-guided camera sway, gentle focal breathing zoom,
+        // organic drifting volumetric mist, cinematic diagonal light wash, and ambient highlight shimmer (ZERO water ripples!).
         let amp = select(clamp(scale * 0.88, 0.40, 1.0), clamp(fx.c13.x, 0.0, 1.0), has_v2 && fx.c13.x > 0.01);
         let horizon_in = select(0.0, fx.c14.z, has_v2);
-        let sweep_amp = select(0.45, clamp(fx.c15.x, 0.0, 1.0), has_v2 && fx.c15.x > 0.01);
-        let depth_str = select(0.72, clamp(fx.c15.y, 0.0, 1.0), has_v2 && fx.c15.y > 0.01);
-        let focus_plane = select(0.50, clamp(fx.c15.z, 0.0, 1.0), has_v2 && fx.c15.z > 0.01);
+        let sweep_amp = select(0.62, clamp(fx.c15.x, 0.0, 1.0), has_v2 && fx.c15.x > 0.01);
+        let depth_str = select(0.82, clamp(fx.c15.y, 0.0, 1.0), has_v2 && fx.c15.y > 0.01);
+        let focus_plane = select(0.48, clamp(fx.c15.z, 0.0, 1.0), has_v2 && fx.c15.z > 0.01);
         let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
 
         let sem = fx_semantic_masks(cuv, res, horizon_in, col);
         let rigid = sem.x;
         let m_sky = sem.y;
-        let m_water = sem.z;
-        let z_depth = fx_sample_depth_map(cuv, sem.w, depth_mode);
-        let horizon = select(0.58, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
+        let horizon = select(0.56, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
+        // Smooth spatially continuous depth for UV parallax (zero high-frequency pixel tearing on thin lines/cables).
+        let smooth_pseudo_z = clamp(fx_sstep(0.08, 0.96, cuv.y), 0.0, 1.0);
+        let z_depth = fx_sample_depth_map(cuv, smooth_pseudo_z, depth_mode);
+        let rel_depth = z_depth - focus_plane;
 
+        let phase = wt_anim * speed;
         let has_mouse = dot(frame.mouse, frame.mouse) > 0.0001;
         let mouse_off = select(vec2<f32>(0.0, 0.0), (frame.mouse - vec2<f32>(0.5, 0.5)) * 1.15, has_mouse);
-        let auto_sway = vec2<f32>(sin(wt_anim * 0.44 * speed), cos(wt_anim * 0.31 * speed) * 0.55) * 0.34;
-        let parallax = (mouse_off + auto_sway) * ((z_depth - focus_plane) * 0.0082 * depth_str * amp * (1.0 - rigid * 0.42));
+        let orbit = vec2<f32>(sin(phase * 0.58) * 0.78 + sin(phase * 0.27 + 1.1) * 0.22, cos(phase * 0.44) * 0.48);
+        let cam_pan = mouse_off + orbit * 0.82;
+        let parallax = cam_pan * (rel_depth * 0.0092 * depth_str * amp);
+        let breath = sin(phase * 0.48 + 0.4) * 0.0072 * amp;
+        let dolly = (cuv - vec2<f32>(0.5, 0.5)) * (-breath * (0.45 + 0.55 * z_depth));
+        let uv_off = clamp(parallax + dolly, vec2<f32>(-0.014, -0.014), vec2<f32>(0.014, 0.014));
 
-        // Smooth dual-phase flow advection strictly inside non-rigid sky & water bands (zero edge tearing!)
-        let fluid_mask = clamp(max(m_sky * 0.72, m_water) * (1.0 - rigid * 0.88), 0.0, 1.0);
-        let flow_dir = fx_curl2(cuv * vec2<f32>(2.4, 1.8) + vec2<f32>(wt_anim * 0.05 * speed, 0.0));
-        let w_eval = fx_living_water_eval(cuv, wt_anim, speed, amp * 0.82, horizon, m_water);
-        let base_flow = clamp(flow_dir * (0.0042 * amp * m_sky * (1.0 - rigid * 0.85)) + w_eval.xy, vec2<f32>(-0.0065), vec2<f32>(0.0065));
+        let luv = fx_mirror_uv(cuv + uv_off);
+        var lcol = fx_sample_bicubic_rgb(luv, chroma);
 
-        let ph0 = fract(wt_anim * 0.16 * speed);
-        let ph1 = fract(ph0 + 0.5);
-        let tri_w = abs(2.0 * ph0 - 1.0);
-        let luv0 = fx_mirror_uv(cuv + parallax + base_flow * (0.45 + 0.55 * ph0));
-        var lcol = fx_sample_bicubic_rgb(luv0, chroma);
-        if (fluid_mask > 0.02) {
-            let luv1 = fx_mirror_uv(cuv + parallax + base_flow * (0.45 + 0.55 * ph1));
-            lcol = mix(lcol, fx_sample(luv1), tri_w * fluid_mask * 0.45);
-        }
-
-        // Subtle atmospheric mist shimmer + crisp water caustics + cinematic diagonal light sweep
+        // Organic drifting volumetric mist + horizon atmospheric glow + cinematic diagonal light sweep + highlight shimmer
         let l_lum = fx_luma(lcol);
-        let hi_damp = 1.0 - fx_sstep(0.76, 0.95, l_lum) * 0.72;
-        let mist = fx_fbm3(cuv * vec2<f32>(3.2, 2.2) + vec2<f32>(wt_anim * 0.08 * speed, -wt_anim * 0.02 * speed));
-        let sky_tint = mix(vec3<f32>(0.62, 0.80, 1.0), vec3<f32>(1.0, 0.96, 0.88), fx_sstep(0.18, 0.58, l_lum));
-        lcol = lcol + sky_tint * (0.055 * amp * m_sky * fx_sstep(0.46, 0.86, mist) * hi_damp);
-        let caustic_col = mix(vec3<f32>(0.55, 0.82, 1.0), lcol * 1.25 + vec3<f32>(0.18), 0.55);
-        lcol = lcol + caustic_col * (w_eval.z * 0.42 * hi_damp);
+        let hi_damp = 1.0 - fx_sstep(0.76, 0.95, l_lum) * 0.76;
+        let dark_lift = fx_sstep(0.03, 0.34, l_lum);
 
-        let sweep_pos = fract(wt_anim * 0.065 * speed + 0.25) * 1.8 - 0.40;
-        let sweep = exp(-abs((cuv.x * 0.72 + cuv.y * 0.44) - sweep_pos) * 5.8);
-        let sweep_lift = sweep * sweep_amp * amp * (0.06 + 0.10 * l_lum) * hi_damp;
-        col = fx_soft_shoulder(lcol + lcol * sweep_lift + sky_tint * (sweep_lift * 0.48));
+        let mist_a = fx_fbm3(cuv * vec2<f32>(2.3, 1.6) + vec2<f32>(phase * 0.092, -phase * 0.022));
+        let mist_b = fx_fbm3(cuv * vec2<f32>(4.0, 2.6) + vec2<f32>(-phase * 0.062, phase * 0.016));
+        let mist_density = fx_sstep(0.34, 0.82, mist_a * 0.65 + mist_b * 0.35);
+        let horizon_band = exp(-abs(cuv.y - horizon) * 3.8) * (1.0 - z_depth * 0.42);
+        let atmo_mask = clamp(max(m_sky * 0.72, horizon_band * 0.94) * (1.0 - rigid * 0.32), 0.0, 1.0);
+        let atmo_col = mix(vec3<f32>(0.52, 0.74, 1.0), vec3<f32>(1.0, 0.91, 0.74), fx_sstep(0.16, 0.56, l_lum));
+        lcol = lcol + atmo_col * (0.105 * amp * atmo_mask * mist_density * hi_damp);
+
+        let diag_coord = cuv.x * 0.74 + cuv.y * 0.46;
+        let sweep_c = 0.50 + 0.44 * sin(phase * 0.42 - 0.5);
+        let sweep_band = exp(-abs(diag_coord - sweep_c) * 4.2);
+        let sweep_k = sweep_band * (0.68 + 0.32 * mist_a) * sweep_amp * amp * hi_damp;
+        lcol = lcol + lcol * (sweep_k * (0.15 + 0.12 * dark_lift)) + atmo_col * (sweep_k * (0.055 + 0.045 * dark_lift));
+
+        let hi_mask = fx_sstep(0.56, 0.90, l_lum) * (1.0 - fx_sstep(0.92, 0.99, l_lum) * 0.65);
+        let shimmer = (0.5 + 0.5 * sin(phase * 1.45 + cuv.x * 5.0 - cuv.y * 3.5 + mist_b * 3.8)) * hi_mask;
+        lcol = lcol + (lcol * 0.65 + atmo_col * 0.35) * (0.095 * amp * shimmer * hi_damp);
+        col = fx_soft_shoulder(lcol);
     } else if (mode == 26) {
         // Water Flow (7 taps): horizon-gated Catmull-Rom directional advection + Fresnel caustic shimmer on DARK & BRIGHT.
         let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c13.y, 0.0, 1.0), has_v2 && fx.c13.y > 0.01);
