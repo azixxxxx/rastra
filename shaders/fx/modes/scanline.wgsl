@@ -1,133 +1,91 @@
-// MIT - Rastra v2.3.0 FX Mode 90: `scanline` (Broadcast Sony PVM / Trinitron Precision Scanlines)
-// Crisp narrow phosphor beams with unmistakable dark inter-scanline gaps, minimal neighbor overlap,
-// highlight-gated horizontal phosphor bloom via fx_bright_pass, and resolution-locked micro-grille (<= 5 mode taps).
-
-fn fx_scanline_beam_sigma(c: vec3<f32>, beam_focus: f32) -> vec3<f32> {
-    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let min_sig = mix(0.105, 0.145, beam_focus);
-    let max_sig = mix(0.225, 0.285, beam_focus);
-    return vec3<f32>(
-        mix(min_sig, max_sig, fx_pow_safe(clamped.r, 0.75)),
-        mix(min_sig, max_sig, fx_pow_safe(clamped.g, 0.75)),
-        mix(min_sig, max_sig, fx_pow_safe(clamped.b, 0.75))
-    );
-}
-
-fn fx_scanline_gauss(dist: f32, sigma: vec3<f32>) -> vec3<f32> {
-    let d2 = dist * dist;
-    let inv2s2 = vec3<f32>(
-        0.5 / max(sigma.r * sigma.r, 1e-4),
-        0.5 / max(sigma.g * sigma.g, 1e-4),
-        0.5 / max(sigma.b * sigma.b, 1e-4)
-    );
-    return vec3<f32>(
-        exp(-d2 * inv2s2.r),
-        exp(-d2 * inv2s2.g),
-        exp(-d2 * inv2s2.b)
-    );
-}
+// MIT - Rastra v2.4.0 FX Mode 90: `scanline` (Sony PVM / Trinitron Precision CRT Scanlines)
+// Full-resolution native UV sampling (zero vertical downsampling or blur), integer-row phased
+// phosphor scanlines (works cleanly down to 2px pitch with zero phase cancellation), dark-safe
+// shadow protection, energy-neutral Trinitron RGB aperture grille, and highlight-only bloom
+// (3 taps chroma=0, 5 taps chroma>0).
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let scale_clamped = clamp(ctx.scale, 0.45, 2.4);
-    let pitch_px = clamp(6.8 * max(ctx.px_scale, 0.80) * scale_clamped * (1.20 - 0.40 * ctx.param_a), 3.5, 20.0);
-    let beam_focus = clamp(0.30 + 0.55 * ctx.param_b, 0.0, 1.0);
-    let grille_amt = clamp(0.14 + 0.12 * ctx.param_c, 0.0, 0.28);
+    let res = ctx.res;
+    let inv_res = vec2<f32>(1.0) / res;
 
-    // Strictly bit-exact static when ctx.motion == 0.0.
+    // Sliders: PITCH = param_a, DEPTH = param_b, GLOW = param_c.
+    // Compensate default ctx.scale (0.75) so PITCH smoothly spans 7..2 px across [0.0..1.0] (4px at 0.5).
+    let scale_norm = clamp(ctx.scale / 0.75, 0.65, 2.5);
+    let raw_pitch = mix(7.0, 2.0, clamp(ctx.param_a, 0.0, 1.0)) * max(ctx.px_scale, 0.95) * scale_norm;
+    let pitch_px = max(2.0, floor(raw_pitch + 0.5));
+    let depth_amt = clamp(0.28 + 0.62 * ctx.param_b, 0.0, 0.92);
+    let glow_amt = clamp(0.20 + 0.80 * ctx.param_c, 0.0, 1.0);
+
+    // Bit-exact static when ctx.motion == 0.0.
     let has_motion = ctx.motion > 0.0001;
     let ph = fx_motion_phase(ctx.motion, ctx.speed);
 
-    let y_px = ctx.uv.y * ctx.res.y;
-    let scan_coord = y_px / pitch_px;
+    // Tap 1 (or 1..3 when chroma > 0): sample native full-resolution ctx.uv (ZERO vertical blur!).
+    let base = fx_sample_rgb(ctx.uv, ctx.chroma);
+    let lum = fx_luma(base);
+
+    // Taps +2: horizontal highlight-only phosphor bloom (total 3 taps at chroma=0, 5 taps at chroma>0).
+    let dx = (1.75 * max(ctx.px_scale, 0.85)) * inv_res.x;
+    let h_l = fx_bright_pass(fx_sample(vec2<f32>(clamp(ctx.uv.x - dx, 0.0, 1.0), ctx.uv.y)), 0.44);
+    let h_r = fx_bright_pass(fx_sample(vec2<f32>(clamp(ctx.uv.x + dx, 0.0, 1.0), ctx.uv.y)), 0.44);
+
+    // Integer physical row index prevents half-pixel phase cancellation at pitch_px == 2.0!
+    // At pitch=2: even rows -> row_f=0.0 (dy=1.0 gap), odd rows -> row_f=0.5 (dy=0.0 peak).
+    let y_idx = floor(ctx.uv.y * res.y);
+    let scan_coord = y_idx / pitch_px;
     let row_idx = floor(scan_coord);
     let row_f = scan_coord - row_idx;
-    let dy_curr = abs(row_f - 0.5);
-    let dy_prev = row_f + 0.5;
-    let dy_next = 1.5 - row_f;
+    let dy = abs(row_f - 0.5) * 2.0; // 0.0 at beam center, 1.0 at inter-scanline gap
 
-    let inv_ry = 1.0 / max(ctx.res.y, 1.0);
-    let v_curr = clamp((row_idx + 0.5) * pitch_px * inv_ry, 0.0, 1.0);
-    let v_prev = clamp((row_idx - 0.5) * pitch_px * inv_ry, 0.0, 1.0);
-    let v_next = clamp((row_idx + 1.5) * pitch_px * inv_ry, 0.0, 1.0);
+    // Luminance-adaptive CRT beam profile: bright phosphors bloom slightly wider; darks stay razor-tight.
+    let beam_exp = mix(2.35, 1.40, fx_sstep(0.10, 0.90, lum));
+    let beam_core = clamp(1.0 - fx_pow_safe(clamp(dy, 0.0, 1.0), beam_exp), 0.0, 1.0);
 
-    // Taps 1-3: current and neighboring broadcast raster rows.
-    let c_curr = fx_sample_rgb(vec2<f32>(ctx.uv.x, v_curr), ctx.chroma);
-    let c_prev = fx_sample(vec2<f32>(ctx.uv.x, v_prev));
-    let c_next = fx_sample(vec2<f32>(ctx.uv.x, v_next));
+    // Dark-safe scanline depth: protect deep midnight sky (luma < 0.05) from crossing the 0.015 crush
+    // threshold while giving neon lights, midtones & bright scenes crisp Sony PVM dark raster gaps
+    // and luminous energy-compensated active phosphor peaks!
+    let sky_guard = fx_sstep(0.024, 0.11, lum);
+    let eff_depth = depth_amt * mix(0.32, 1.0, sky_guard);
+    let peak_gain = 1.0 + depth_amt * mix(0.80, 0.36, fx_sstep(0.25, 0.90, lum));
+    let trough_floor = mix(0.82, max(1.0 - eff_depth * 0.84, 0.22), sky_guard);
+    let scan_mul = mix(trough_floor, peak_gain, beam_core);
 
-    // Taps 4-5: horizontal bright-row phosphor bloom (5 mode taps total).
-    let dx = (2.2 * ctx.px_scale) / max(ctx.res.x, 1.0);
-    let h_l = fx_bright_pass(fx_sample(vec2<f32>(clamp(ctx.uv.x - dx, 0.0, 1.0), v_curr)), 0.36);
-    let h_r = fx_bright_pass(fx_sample(vec2<f32>(clamp(ctx.uv.x + dx, 0.0, 1.0), v_curr)), 0.36);
+    var col = base * scan_mul;
+    // Subtle CRT cathode phosphor scan-line presence on dark active beams (gaps remain pure dark).
+    col = col + vec3<f32>(0.006, 0.009, 0.013) * (beam_core * (0.45 + 0.55 * glow_amt) * (1.0 - sky_guard * 0.75));
 
-    let lum_curr = fx_luma(c_curr);
+    // Highlight-only horizontal phosphor bloom gated to bright scanline peaks (zero hazy gray wash).
+    let hi_peak = fx_bright_pass(base, 0.46);
+    let h_bleed = ((h_l + h_r) * 0.44 + hi_peak * 0.22) * (0.42 * glow_amt) * (0.30 + 0.70 * beam_core);
+    col = col + h_bleed;
 
-    // Broadcast rolling refresh scan-bar + interlaced phosphor field shimmer when motion > 0.
-    var bar_boost = 0.0;
-    var bar_glow = 0.0;
-    var interlace_mod = 1.0;
-    var beam_bloom_mod = 0.0;
+    // Crisp energy-neutral Sony Trinitron vertical RGB aperture grille (mean = 1.0 across triad).
+    let triad_px = max(1.0, floor(ctx.px_scale + 0.5));
+    let sub_idx = u32(floor(ctx.uv.x * res.x / triad_px)) % 3u;
+    let triad_mask = vec3<f32>(
+        select(0.86, 1.28, sub_idx == 0u),
+        select(0.86, 1.28, sub_idx == 1u),
+        select(0.86, 1.28, sub_idx == 2u)
+    );
+    let grille_str = (0.18 + 0.34 * glow_amt) * mix(0.30, 1.0, sky_guard) * (1.0 - 0.32 * fx_sstep(0.65, 0.96, lum));
+    col = col * mix(vec3<f32>(1.0), triad_mask, grille_str);
+
+    // Rolling CRT refresh bar + subtle interlaced field shimmer when ctx.motion > 0.
     if (has_motion) {
-        let bar_pos = fract(ph * 0.36);
+        let bar_pos = fract(ph * 0.38);
         let raw_dy = ctx.uv.y - bar_pos;
         let wrap_dy = raw_dy - floor(raw_dy + 0.5);
-
-        let lead_core = exp(-(wrap_dy * wrap_dy) / (2.0 * 0.055 * 0.055));
-        let trail_dist = max(-wrap_dy, 0.0);
-        let trail_mask = 1.0 - fx_sstep(-0.004, 0.025, wrap_dy);
-        let trail_decay = exp(-trail_dist * 5.8) * trail_mask;
-        let refresh_env = clamp(lead_core * 0.90 + trail_decay * 0.58, 0.0, 1.0);
-
-        bar_boost = refresh_env * 0.52 * ctx.motion;
-        bar_glow = lead_core * 0.18 * ctx.motion;
-        beam_bloom_mod = refresh_env * 0.14 * ctx.motion;
-
+        let lead = exp(-(wrap_dy * wrap_dy) / (2.0 * 0.045 * 0.045));
+        let trail_d = max(-wrap_dy, 0.0);
+        let trail = exp(-trail_d * 6.5) * (1.0 - fx_sstep(-0.004, 0.02, wrap_dy));
+        let env = clamp(lead * 0.85 + trail * 0.50, 0.0, 1.0);
         let row_parity = row_idx - floor(row_idx * 0.5) * 2.0;
-        let field_shimmer = sin(ph * 8.4 + row_parity * FX_PI + ctx.uv.y * 12.0);
-        interlace_mod = 1.0 + field_shimmer * 0.11 * ctx.motion;
+        let field_mod = 1.0 + sin(ph * 8.4 + row_parity * FX_PI + ctx.uv.y * 10.0) * 0.09 * ctx.motion;
+        let bar_tint = mix(base, vec3<f32>(0.82, 0.94, 1.0), 0.24);
+        col = col * (field_mod + env * 0.42 * ctx.motion) + bar_tint * (lead * 0.14 * ctx.motion * (0.35 + 0.65 * beam_core));
     }
 
-    // Crisp luminance-modulated phosphor beams with low neighbor overlap (0.18) for authentic PVM dark gaps.
-    let focus_eff = clamp(beam_focus + beam_bloom_mod, 0.0, 1.0);
-    let sig_curr = fx_scanline_beam_sigma(c_curr, focus_eff);
-    let sig_prev = fx_scanline_beam_sigma(c_prev, focus_eff);
-    let sig_next = fx_scanline_beam_sigma(c_next, focus_eff);
-
-    let w_curr = fx_scanline_gauss(dy_curr, sig_curr);
-    let w_prev = fx_scanline_gauss(dy_prev, sig_prev);
-    let w_next = fx_scanline_gauss(dy_next, sig_next);
-
-    // Energy-compensated active beam peak so perceived brightness stays punchy across dark & bright scenes.
-    let peak_comp = mix(1.54, 1.36, fx_sstep(0.15, 0.88, lum_curr));
-    let beam_rgb = (c_curr * w_curr + (c_prev * w_prev + c_next * w_next) * 0.16) * peak_comp;
-
-    // Low dark-phosphor floor (0.04..0.08) preserves unmistakable PVM raster gap contrast.
-    let dark_w = 1.0 - fx_sstep(0.05, 0.50, lum_curr);
-    let phosphor_floor = c_curr * (0.045 + 0.035 * dark_w);
-
-    // Highlight-gated horizontal phosphor bleed along active scanlines.
-    let h_bleed = (h_l + h_r) * (0.20 + 0.18 * ctx.param_b) * (0.28 + 0.72 * w_curr);
-
-    var col = beam_rgb + phosphor_floor * (1.0 - w_curr * 0.75) + h_bleed;
-
-    if (has_motion) {
-        let bar_tint = mix(c_curr, vec3<f32>(0.82, 0.94, 1.0), 0.28);
-        col = col * (interlace_mod + bar_boost) + bar_tint * bar_glow * (0.30 + 0.70 * w_curr);
-    }
-
-    // Resolution-locked Sony Trinitron vertical RGB micro-grille (energy-neutral mean = 1.0).
-    let ag_pitch = max(1.0, ctx.px_scale);
-    let ag_phase = (ctx.uv.x * ctx.res.x / ag_pitch) * (FX_TAU / 3.0);
-    let ag_triad = vec3<f32>(
-        0.5 + 0.5 * cos(ag_phase),
-        0.5 + 0.5 * cos(ag_phase - FX_TAU * 0.33333334),
-        0.5 + 0.5 * cos(ag_phase - FX_TAU * 0.66666667)
-    );
-    let ag_mask_amt = grille_amt * (1.0 - 0.40 * fx_sstep(0.55, 0.95, lum_curr));
-    let ag_mask = mix(vec3<f32>(1.0), vec3<f32>(0.84) + ag_triad * 0.32, ag_mask_amt);
-    col = col * ag_mask;
-
-    let mono_phosphor = vec3<f32>(fx_luma(col)) * vec3<f32>(0.90, 0.96, 1.0);
-    col = mix(mono_phosphor, col, clamp(ctx.color_mix, 0.0, 1.0));
+    let mono_phosphor = vec3<f32>(fx_luma(col)) * vec3<f32>(0.92, 0.98, 1.0);
+    col = mix(mono_phosphor, col, ctx.color_mix);
     return fx_soft_shoulder(col);
 }
