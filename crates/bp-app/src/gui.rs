@@ -1548,7 +1548,7 @@ fn shortcut_action_from_text_event(mods: u32, utf8_char: u32) -> Option<GlobalSh
     }
 }
 
-fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
+fn hover_chrome_region(hits: &[HitRegion], px: f32, py: f32) -> Option<HitRegion> {
     let top = hits
         .iter()
         .rev()
@@ -1569,6 +1569,10 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::OpenAssetStudio(_)
         | HitAction::SetFilter(_)
         | HitAction::ToggleFilters
+        | HitAction::SetResolutionFilter(_)
+        | HitAction::SetAspectFilter(_)
+        | HitAction::SetKindFilter(_)
+        | HitAction::SetWallhavenCategory(_)
         | HitAction::ToggleSearch
         | HitAction::ToggleImport
         | HitAction::ResetFilters
@@ -1580,26 +1584,36 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::SetFps(_)
         | HitAction::TogglePauseFs
         | HitAction::TogglePauseBat
-        | HitAction::SetAutoAdapt(_) => Some(top.action),
+        | HitAction::SetAutoAdapt(_) => Some(top),
         HitAction::SelectItem(_)
             if matches!(
                 top.action.extended(),
                 Some(
                     ExtendedHitAction::SetWallhavenTopic(_)
                         | ExtendedHitAction::SetContentPurity(_)
+                        | ExtendedHitAction::SetWallhavenSorting(_)
+                        | ExtendedHitAction::SetWallhavenTopRange(_)
+                        | ExtendedHitAction::SetColorFilter(_)
                         | ExtendedHitAction::FocusAlphaCodersKey
                         | ExtendedHitAction::FocusWallhavenKey
+                        | ExtendedHitAction::ToggleWallhavenKeyEdit
+                        | ExtendedHitAction::ClearWallhavenKey
+                        | ExtendedHitAction::ToggleAlphaCodersKeyEdit
+                        | ExtendedHitAction::ClearAlphaCodersKey
                         | ExtendedHitAction::ToggleKonachanEnabled
                 )
             ) =>
         {
-            Some(top.action)
+            Some(top)
         }
-        HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => {
-            Some(top.action)
-        }
+        HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => Some(top),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
+    hover_chrome_region(hits, px, py).map(|r| r.action)
 }
 
 fn is_text_input_hit(action: HitAction) -> bool {
@@ -1624,6 +1638,45 @@ fn is_text_input_hit(action: HitAction) -> bool {
                 | ExtendedHitAction::FocusAlphaCodersKey
         )
     )
+}
+
+/// Handle outside-click dismissal and click-through blocking while Library's `FILTERS` popover
+/// is open. Returns `true` when the click was consumed (popover dismissed or absorbed by the
+/// popover's own blocker) so underlying Library cards can never be accidentally triggered.
+fn handle_filters_outside_click(
+    state: &mut GuiState,
+    hit: Option<HitRegion>,
+    px: f32,
+    py: f32,
+) -> bool {
+    if !state.filters_open || state.view != GuiView::Library {
+        return false;
+    }
+    let inside_popover = bp_ui::views::filters_popover_rect(state).is_some_and(|(x, y, w, h)| {
+        px >= x && px <= x + w && py >= y && py <= y + h
+    });
+    if inside_popover {
+        return hit.is_some_and(|h| h.action.is_blocker());
+    }
+    match hit.map(|h| h.action) {
+        None => {
+            state.filters_open = false;
+            true
+        }
+        Some(
+            HitAction::SelectAsset(_)
+            | HitAction::ApplyAsset(_)
+            | HitAction::OpenAssetStudio(_),
+        ) => {
+            state.filters_open = false;
+            true
+        }
+        Some(act) if act.is_blocker() => {
+            state.filters_open = false;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Translate raw internal error strings (`BP_ERR_*`, `io::Error`, HTTP/transport errors,
@@ -3059,6 +3112,42 @@ fn content_purity_inspect_name(p: ContentPurity) -> &'static str {
     }
 }
 
+fn res_filter_inspect_name(r: ResolutionFilter) -> &'static str {
+    match r {
+        ResolutionFilter::Any => "any",
+        ResolutionFilter::Fhd1080p => "1080p",
+        ResolutionFilter::Qhd2k => "2k",
+        ResolutionFilter::Uhd4k => "4k",
+    }
+}
+
+fn aspect_filter_inspect_name(a: AspectFilter) -> &'static str {
+    match a {
+        AspectFilter::Any => "any",
+        AspectFilter::Ratio16x9 => "16x9",
+        AspectFilter::Ratio16x10 => "16x10",
+        AspectFilter::Ratio21x9 => "21x9",
+    }
+}
+
+fn kind_filter_inspect_name(k: KindFilter) -> &'static str {
+    match k {
+        KindFilter::All => "all",
+        KindFilter::Images => "images",
+        KindFilter::Video => "video",
+        KindFilter::Scenes => "scenes",
+    }
+}
+
+fn wh_category_inspect_name(c: WallhavenCategory) -> &'static str {
+    match c {
+        WallhavenCategory::All => "all",
+        WallhavenCategory::General => "general",
+        WallhavenCategory::Anime => "anime",
+        WallhavenCategory::People => "people",
+    }
+}
+
 fn hit_action_inspect_name(action: HitAction) -> String {
     if action.is_blocker() {
         return "Block".to_string();
@@ -3169,6 +3258,25 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.import_open.hash(&mut h);
     state.wh_api_key_editing.hash(&mut h);
     state.ac_api_key_editing.hash(&mut h);
+    state.has_wallhaven_api_key().hash(&mut h);
+    state.has_alphacoders_api_key().hash(&mut h);
+    (!state.wh_api_key_draft.trim().is_empty()).hash(&mut h);
+    (!state.ac_api_key_draft.trim().is_empty()).hash(&mut h);
+    res_filter_inspect_name(state.res_filter).hash(&mut h);
+    aspect_filter_inspect_name(state.aspect_filter).hash(&mut h);
+    kind_filter_inspect_name(state.kind_filter).hash(&mut h);
+    wh_category_inspect_name(state.wallhaven_category).hash(&mut h);
+    state.wallhaven_sorting.label().hash(&mut h);
+    state.wallhaven_top_range.label().hash(&mut h);
+    state.color_filter.hash(&mut h);
+    state.konachan_enabled.hash(&mut h);
+    state.active_popover_filter_count().hash(&mut h);
+    state
+        .items
+        .iter()
+        .filter(|it| it.rating != ContentRating::Sfw)
+        .count()
+        .hash(&mut h);
     state.query.hash(&mut h);
     state.wallhaven_topic.label().hash(&mut h);
     state.wallhaven_page.hash(&mut h);
@@ -3207,62 +3315,145 @@ fn build_ui_inspect_json(
     preview_pending: bool,
     hits: &[HitRegion],
 ) -> String {
-    let hits_json: Vec<serde_json::Value> = hits
+    #[derive(serde::Serialize)]
+    struct InspectHit {
+        action: String,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+    #[derive(serde::Serialize)]
+    struct InspectPayload<'a> {
+        frame_id: u64,
+        present_id: u64,
+        viewport_w: f64,
+        viewport_h: f64,
+        ui_scale: f64,
+        view: &'static str,
+        theme_id: &'static str,
+        filter: &'static str,
+        purity: &'static str,
+        selected_id: Option<String>,
+        applied_id: Option<String>,
+        applied_dirty: bool,
+        ipc_busy: bool,
+        preview_pending: bool,
+        studio_drawer_open: bool,
+        filters_open: bool,
+        search_open: bool,
+        import_open: bool,
+        wh_key_editing: bool,
+        ac_key_editing: bool,
+        has_wallhaven_key: bool,
+        has_alphacoders_key: bool,
+        wh_key_draft_nonempty: bool,
+        ac_key_draft_nonempty: bool,
+        res_filter: &'static str,
+        aspect_filter: &'static str,
+        kind_filter: &'static str,
+        wallhaven_category: &'static str,
+        wallhaven_sorting: String,
+        wallhaven_top_range: String,
+        color_filter: Option<String>,
+        konachan_enabled: bool,
+        active_popover_filter_count: usize,
+        non_sfw_items_count: usize,
+        query: &'a str,
+        wallhaven_topic: &'static str,
+        wallhaven_page: u32,
+        wallhaven_loading_more: bool,
+        wallhaven_searching: bool,
+        scroll_y: f64,
+        max_scroll_y: f64,
+        filtered_count: usize,
+        hovered_asset_id: Option<String>,
+        hovered_hit: Option<String>,
+        auto_adapt: bool,
+        drag_over_window: bool,
+        daemon_running: bool,
+        daemon_paused: bool,
+        daemon_auto_paused: bool,
+        saved_count: usize,
+        items_count: usize,
+        status: &'a str,
+        status_visible: bool,
+        status_is_error: bool,
+        hits: Vec<InspectHit>,
+    }
+
+    let hits_json: Vec<InspectHit> = hits
         .iter()
-        .map(|hr| {
-            serde_json::json!({
-                "action": hit_action_inspect_name(hr.action),
-                "x": round2_finite(hr.x),
-                "y": round2_finite(hr.y),
-                "w": round2_finite(hr.w),
-                "h": round2_finite(hr.h),
-            })
+        .map(|hr| InspectHit {
+            action: hit_action_inspect_name(hr.action),
+            x: round2_finite(hr.x),
+            y: round2_finite(hr.y),
+            w: round2_finite(hr.w),
+            h: round2_finite(hr.h),
         })
         .collect();
-    let payload = serde_json::json!({
-        "frame_id": frame_id,
-        "present_id": present_id,
-        "viewport_w": round2_finite(state.viewport_w),
-        "viewport_h": round2_finite(state.viewport_h),
-        "ui_scale": round3_finite(state.ui_scale),
-        "view": gui_view_inspect_name(state.view),
-        "theme_id": state.theme_id.as_id(),
-        "filter": filter_tab_inspect_name(state.filter),
-        "purity": content_purity_inspect_name(state.content_purity),
-        "selected_id": state.effective_selected_id().map(|id| format!("{id:016x}")),
-        "applied_id": state.applied_asset_id.map(|id| format!("{id:016x}")),
-        "applied_dirty": state.applied_dirty,
-        "ipc_busy": state.ipc_busy,
-        "preview_pending": preview_pending,
-        "studio_drawer_open": state.studio_drawer_open,
-        "filters_open": state.filters_open,
-        "search_open": state.search_open,
-        "import_open": state.import_open,
-        "wh_key_editing": state.wh_api_key_editing,
-        "ac_key_editing": state.ac_api_key_editing,
-        "query": state.query,
-        "wallhaven_topic": state.wallhaven_topic.label(),
-        "wallhaven_page": state.wallhaven_page,
-        "wallhaven_loading_more": state.wallhaven_loading_more,
-        "wallhaven_searching": state.wallhaven_searching,
-        "scroll_y": round2_finite(state.scroll_y),
-        "max_scroll_y": round2_finite(state.masonry.max_scroll_y()),
-        "filtered_count": state.masonry.item_count(),
-        "hovered_asset_id": state.hovered_asset_id.map(|id| format!("{id:016x}")),
-        "hovered_hit": state.hovered_hit.map(hit_action_inspect_name),
-        "auto_adapt": state.auto_adapt,
-        "drag_over_window": state.drag_over_window,
-        "daemon_running": state.daemon_running,
-        "daemon_paused": state.daemon_paused,
-        "daemon_auto_paused": state.daemon_auto_paused,
-        "saved_count": state.saved_items.len(),
-        "items_count": state.items.len(),
-        "status": state.status,
-        "status_visible": state.status_is_visible(),
-        "status_is_error": state.status_is_error(),
-        "hits": hits_json,
-    });
-    payload.to_string()
+    let payload = InspectPayload {
+        frame_id,
+        present_id,
+        viewport_w: round2_finite(state.viewport_w),
+        viewport_h: round2_finite(state.viewport_h),
+        ui_scale: round3_finite(state.ui_scale),
+        view: gui_view_inspect_name(state.view),
+        theme_id: state.theme_id.as_id(),
+        filter: filter_tab_inspect_name(state.filter),
+        purity: content_purity_inspect_name(state.content_purity),
+        selected_id: state.effective_selected_id().map(|id| format!("{id:016x}")),
+        applied_id: state.applied_asset_id.map(|id| format!("{id:016x}")),
+        applied_dirty: state.applied_dirty,
+        ipc_busy: state.ipc_busy,
+        preview_pending,
+        studio_drawer_open: state.studio_drawer_open,
+        filters_open: state.filters_open,
+        search_open: state.search_open,
+        import_open: state.import_open,
+        wh_key_editing: state.wh_api_key_editing,
+        ac_key_editing: state.ac_api_key_editing,
+        has_wallhaven_key: state.has_wallhaven_api_key(),
+        has_alphacoders_key: state.has_alphacoders_api_key(),
+        wh_key_draft_nonempty: !state.wh_api_key_draft.trim().is_empty(),
+        ac_key_draft_nonempty: !state.ac_api_key_draft.trim().is_empty(),
+        res_filter: res_filter_inspect_name(state.res_filter),
+        aspect_filter: aspect_filter_inspect_name(state.aspect_filter),
+        kind_filter: kind_filter_inspect_name(state.kind_filter),
+        wallhaven_category: wh_category_inspect_name(state.wallhaven_category),
+        wallhaven_sorting: state.wallhaven_sorting.label().to_ascii_lowercase(),
+        wallhaven_top_range: state.wallhaven_top_range.label().to_ascii_lowercase(),
+        color_filter: state.color_filter.map(|c| format!("{c:06x}")),
+        konachan_enabled: state.konachan_enabled,
+        active_popover_filter_count: state.active_popover_filter_count(),
+        non_sfw_items_count: state
+            .items
+            .iter()
+            .filter(|it| it.rating != ContentRating::Sfw)
+            .count(),
+        query: &state.query,
+        wallhaven_topic: state.wallhaven_topic.label(),
+        wallhaven_page: state.wallhaven_page,
+        wallhaven_loading_more: state.wallhaven_loading_more,
+        wallhaven_searching: state.wallhaven_searching,
+        scroll_y: round2_finite(state.scroll_y),
+        max_scroll_y: round2_finite(state.masonry.max_scroll_y()),
+        filtered_count: state.masonry.item_count(),
+        hovered_asset_id: state.hovered_asset_id.map(|id| format!("{id:016x}")),
+        hovered_hit: state.hovered_hit.map(hit_action_inspect_name),
+        auto_adapt: state.auto_adapt,
+        drag_over_window: state.drag_over_window,
+        daemon_running: state.daemon_running,
+        daemon_paused: state.daemon_paused,
+        daemon_auto_paused: state.daemon_auto_paused,
+        saved_count: state.saved_items.len(),
+        items_count: state.items.len(),
+        status: &state.status,
+        status_visible: state.status_is_visible(),
+        status_is_error: state.status_is_error(),
+        hits: hits_json,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 impl UiTestInspector {
@@ -3934,9 +4125,15 @@ fn append_wallhaven_items(
     let mut used_ids: HashSet<AssetId> = state.items.iter().map(|it| it.id).collect();
     let mut added = 0usize;
 
+    let wh_allowed = if state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key()
+    {
+        ContentPurity::Sketchy
+    } else {
+        state.content_purity
+    };
     for card in cards {
         let rating = ContentRating::from(card.item.rating);
-        if !state.content_purity.allows(rating) {
+        if !wh_allowed.allows(rating) {
             continue;
         }
         if !existing_wh_ids.insert(card.item.id.clone()) {
@@ -4172,14 +4369,448 @@ fn inspect_saved_candidate_file(
     Some((norm_path, kind, mtime_sec))
 }
 
+const NON_SFW_LEDGER_FILENAME: &str = "non_sfw_ratings.json";
+
+/// Canonical normalized path key used uniformly across `NonSfwLedger`, `refresh_saved_items`,
+/// and purity step-down purge path matching.
+fn norm_path_key(p: &Path) -> String {
+    let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    ascii_lower(&strip_windows_verbatim_prefix(&c.to_string_lossy()))
+}
+
+fn item_source_ledger_tag(s: ItemSource) -> &'static str {
+    match s {
+        ItemSource::Wallhaven => "wallhaven",
+        ItemSource::Konachan => "konachan",
+        ItemSource::AlphaCoders => "alphacoders",
+        ItemSource::Space => "space",
+        ItemSource::Curated => "curated",
+        ItemSource::PolyHaven => "polyhaven",
+        ItemSource::BuiltinShader => "shader",
+        ItemSource::Local => "local",
+    }
+}
+
+fn item_source_from_ledger_tag(tag: &str) -> ItemSource {
+    match tag {
+        "wallhaven" => ItemSource::Wallhaven,
+        "konachan" => ItemSource::Konachan,
+        "alphacoders" => ItemSource::AlphaCoders,
+        "space" => ItemSource::Space,
+        "curated" => ItemSource::Curated,
+        "polyhaven" => ItemSource::PolyHaven,
+        "shader" => ItemSource::BuiltinShader,
+        _ => ItemSource::Local,
+    }
+}
+
+fn remove_cache_bounded_file(path: &Path, cache_canon: &Path) {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            fs::canonicalize(parent)
+                .map(|cp| cp.join(name))
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
+    });
+    if resolved.starts_with(cache_canon) {
+        remove_cached_file_logged(&resolved);
+    }
+}
+
+/// Persisted + session-wide registry of every non-SFW item seen in Rastra so purity step-down,
+/// Wallhaven key-clear purges, and cold-start `saved_items` scans remain 100% fail-closed even
+/// after items rotate out of `state.items` or across process restarts.
+#[derive(Clone, Debug)]
+struct NonSfwRecord {
+    source: ItemSource,
+    rating: ContentRating,
+    thumb_url: Option<String>,
+    wallhaven_item: Option<(String, String)>,
+    extra_source_item: Option<(String, String)>,
+    cached_object_paths: Vec<PathBuf>,
+    master_disk_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct NonSfwLedger {
+    by_id: HashMap<AssetId, NonSfwRecord>,
+    /// Set to `true` if `non_sfw_ratings.json` existed on disk but was corrupt/unreadable,
+    /// forcing cold-start discovery to fail closed on community/BYOK cache directories.
+    corrupt_fail_closed: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedNonSfwEntry {
+    asset_id: u64,
+    source: String,
+    rating: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_disk_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cached_object_paths: Vec<String>,
+}
+
+impl NonSfwLedger {
+    fn ledger_path(cache_root: &Path) -> PathBuf {
+        cache_root.join(NON_SFW_LEDGER_FILENAME)
+    }
+
+    fn load_from_cache_root(cache_root: &Path) -> Self {
+        let path = Self::ledger_path(cache_root);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("rastra: non_sfw ledger metadata failed (failing closed): {e}");
+                return Self {
+                    by_id: HashMap::new(),
+                    corrupt_fail_closed: true,
+                };
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            eprintln!("rastra: refusing non-regular non_sfw ledger (failing closed)");
+            return Self {
+                by_id: HashMap::new(),
+                corrupt_fail_closed: true,
+            };
+        }
+        let Ok(bytes) = read_file_capped(&path, MAX_JSON_FILE_BYTES) else {
+            eprintln!("rastra: failed reading non_sfw ledger (failing closed)");
+            return Self {
+                by_id: HashMap::new(),
+                corrupt_fail_closed: true,
+            };
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<PersistedNonSfwEntry>>(&bytes) else {
+            eprintln!("rastra: corrupt non_sfw ledger JSON (failing closed)");
+            return Self {
+                by_id: HashMap::new(),
+                corrupt_fail_closed: true,
+            };
+        };
+        let mut by_id = HashMap::with_capacity(entries.len());
+        for e in entries {
+            let rating = match e.rating {
+                1 => ContentRating::Sketchy,
+                2 => ContentRating::Nsfw,
+                _ => continue,
+            };
+            let source = item_source_from_ledger_tag(&e.source);
+            by_id.insert(
+                e.asset_id,
+                NonSfwRecord {
+                    source,
+                    rating,
+                    thumb_url: e.thumb_url,
+                    wallhaven_item: None,
+                    extra_source_item: None,
+                    cached_object_paths: e
+                        .cached_object_paths
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                    master_disk_path: e.master_disk_path.map(PathBuf::from),
+                },
+            );
+        }
+        Self {
+            by_id,
+            corrupt_fail_closed: false,
+        }
+    }
+
+    fn persist_to_cache_root(&self, cache_root: &Path) {
+        if self.corrupt_fail_closed && self.by_id.is_empty() {
+            return;
+        }
+        let path = Self::ledger_path(cache_root);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && (meta.file_type().is_symlink() || meta.is_dir())
+        {
+            eprintln!("rastra: refusing to overwrite non-regular non_sfw ledger");
+            return;
+        }
+        if let Err(e) = fs::create_dir_all(cache_root) {
+            eprintln!("rastra: mkdir for non_sfw ledger failed: {e}");
+            return;
+        }
+        let mut entries: Vec<PersistedNonSfwEntry> = self
+            .by_id
+            .iter()
+            .filter(|(_, rec)| rec.rating != ContentRating::Sfw)
+            .map(|(&aid, rec)| PersistedNonSfwEntry {
+                asset_id: aid,
+                source: item_source_ledger_tag(rec.source).to_string(),
+                rating: rec.rating as u8,
+                thumb_url: rec.thumb_url.clone(),
+                master_disk_path: rec
+                    .master_disk_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                cached_object_paths: rec
+                    .cached_object_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            })
+            .collect();
+        entries.sort_by_key(|e| e.asset_id);
+        let Ok(json) = serde_json::to_vec(&entries) else {
+            return;
+        };
+        let pid = std::process::id();
+        static LEDGER_SEQ: AtomicU64 = AtomicU64::new(1);
+        for _ in 0..8u8 {
+            let seq = LEDGER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = cache_root.join(format!("{NON_SFW_LEDGER_FILENAME}.{pid}.{seq}.tmp"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp) {
+                Ok(mut f) => {
+                    if f.write_all(&json).is_ok() {
+                        drop(f);
+                        let mut renamed = false;
+                        for attempt in 0..6u8 {
+                            match fs::rename(&tmp, &path) {
+                                Ok(()) => {
+                                    renamed = true;
+                                    break;
+                                }
+                                Err(e)
+                                    if attempt + 1 < 6
+                                        && UiTestInspector::is_transient_rename_err(&e) =>
+                                {
+                                    thread::sleep(Duration::from_millis(8 * u64::from(attempt + 1)));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if !renamed {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                    } else {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn push_unique_path(paths: &mut Vec<PathBuf>, p: PathBuf) -> bool {
+        let key = norm_path_key(&p);
+        if paths.iter().any(|existing| norm_path_key(existing) == key) {
+            return false;
+        }
+        paths.push(p);
+        true
+    }
+
+    fn record_items(
+        &mut self,
+        items: &[LibraryItem],
+        sources_by_id: &HashMap<AssetId, LibrarySource>,
+        env: &AppEnv,
+    ) {
+        let mut changed = false;
+        for it in items {
+            if it.rating == ContentRating::Sfw {
+                continue;
+            }
+            let src = sources_by_id.get(&it.id);
+            let master_disk_path = src.and_then(|s| {
+                s.wallhaven_item
+                    .as_ref()
+                    .map(|(id, url)| wallhaven_master_cache_path(id, url, env))
+                    .or_else(|| {
+                        s.extra_source_item
+                            .as_ref()
+                            .map(|(id, url)| extra_source_master_cache_path(id, url, env))
+                    })
+            });
+            let mut initial_paths = Vec::new();
+            if let Some(cp) = src.and_then(|s| s.cached_object_path.clone()) {
+                Self::push_unique_path(&mut initial_paths, cp);
+            }
+            if let Some(entry) = self.by_id.get_mut(&it.id) {
+                if (it.rating as u8) > (entry.rating as u8) {
+                    entry.rating = it.rating;
+                    changed = true;
+                }
+                if entry.thumb_url.is_none()
+                    && let Some(tu) = src.and_then(|s| s.thumb_url.clone())
+                {
+                    entry.thumb_url = Some(tu);
+                    changed = true;
+                }
+                if entry.wallhaven_item.is_none()
+                    && let Some(wi) = src.and_then(|s| s.wallhaven_item.clone())
+                {
+                    entry.wallhaven_item = Some(wi);
+                    changed = true;
+                }
+                if entry.extra_source_item.is_none()
+                    && let Some(ei) = src.and_then(|s| s.extra_source_item.clone())
+                {
+                    entry.extra_source_item = Some(ei);
+                    changed = true;
+                }
+                if entry.master_disk_path.is_none() && master_disk_path.is_some() {
+                    entry.master_disk_path = master_disk_path;
+                    changed = true;
+                }
+                for p in initial_paths {
+                    if Self::push_unique_path(&mut entry.cached_object_paths, p) {
+                        changed = true;
+                    }
+                }
+            } else {
+                self.by_id.insert(
+                    it.id,
+                    NonSfwRecord {
+                        source: it.source,
+                        rating: it.rating,
+                        thumb_url: src.and_then(|s| s.thumb_url.clone()),
+                        wallhaven_item: src.and_then(|s| s.wallhaven_item.clone()),
+                        extra_source_item: src.and_then(|s| s.extra_source_item.clone()),
+                        cached_object_paths: initial_paths,
+                        master_disk_path,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            let cache_root = PathBuf::from(env.catalog_cache_dir());
+            self.persist_to_cache_root(&cache_root);
+        }
+    }
+
+    fn record_applied_path(&mut self, aid: AssetId, path: &Path, env: &AppEnv) {
+        if let Some(rec) = self.by_id.get_mut(&aid)
+            && Self::push_unique_path(&mut rec.cached_object_paths, path.to_path_buf())
+        {
+            let cache_root = PathBuf::from(env.catalog_cache_dir());
+            self.persist_to_cache_root(&cache_root);
+        }
+    }
+
+    fn lookup_by_norm_path(&self, low_path: &str) -> Option<(ItemSource, ContentRating)> {
+        let mut best: Option<(ItemSource, ContentRating)> = None;
+        for rec in self.by_id.values() {
+            let matches_master = rec
+                .master_disk_path
+                .as_deref()
+                .is_some_and(|p| norm_path_key(p) == low_path);
+            let matches_cached = rec
+                .cached_object_paths
+                .iter()
+                .any(|p| norm_path_key(p) == low_path);
+            if matches_master || matches_cached {
+                match best {
+                    None => best = Some((rec.source, rec.rating)),
+                    Some((_, r)) if (rec.rating as u8) > (r as u8) => {
+                        best = Some((rec.source, rec.rating));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
+    fn drain_matching<F>(&mut self, mut pred: F, cache_root: &Path) -> Vec<(AssetId, NonSfwRecord)>
+    where
+        F: FnMut(&NonSfwRecord) -> bool,
+    {
+        let ids: Vec<AssetId> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, rec)| pred(rec).then_some(id))
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(rec) = self.by_id.remove(&id) {
+                out.push((id, rec));
+            }
+        }
+        if !out.is_empty() {
+            self.persist_to_cache_root(cache_root);
+        }
+        out
+    }
+}
+
+fn delete_non_sfw_record_disk_files(rec: &NonSfwRecord, cache_root: &Path, env: &AppEnv) {
+    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    if let Some(url) = rec.thumb_url.as_deref()
+        && !url.is_empty()
+    {
+        let thumb_file = cache_root
+            .join("thumbs")
+            .join(format!("{:016x}.bin", asset_id_from_key(url)));
+        remove_cache_bounded_file(&thumb_file, &cache_canon);
+    }
+    if let Some((wh_id, wh_url)) = &rec.wallhaven_item {
+        let wh_master = wallhaven_master_cache_path(wh_id, wh_url, env);
+        remove_cache_bounded_file(&wh_master, &cache_canon);
+    }
+    if let Some((ex_id, ex_url)) = &rec.extra_source_item {
+        let ex_master = extra_source_master_cache_path(ex_id, ex_url, env);
+        remove_cache_bounded_file(&ex_master, &cache_canon);
+    }
+    if let Some(mp) = &rec.master_disk_path {
+        remove_cache_bounded_file(mp, &cache_canon);
+    }
+    for cp in &rec.cached_object_paths {
+        remove_cache_bounded_file(cp, &cache_canon);
+    }
+}
+
 /// Scan local downloaded/cached/imported wallpapers on disk and synchronize `state.saved_items`
-/// + `sources_by_id` (capped to [`MAX_SAVED_WALLPAPERS`] most recent by `mtime` descending).
+/// and `sources_by_id` (capped to [`MAX_SAVED_WALLPAPERS`] most recent by `mtime` descending).
+///
+/// Automatically hydrates the persisted `<cache_root>/non_sfw_ratings.json` ledger on cold start
+/// so previously cached NSFW/Sketchy files never bypass `ContentPurity::Sfw`.
 fn refresh_saved_items(
     state: &mut GuiState,
     sources_by_id: &mut HashMap<AssetId, LibrarySource>,
     cfg: &WallpaperConfig,
     env: &AppEnv,
     just_touched_path: Option<&str>,
+) {
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    let persisted_ledger = NonSfwLedger::load_from_cache_root(&cache_root);
+    refresh_saved_items_with_ledger(
+        state,
+        sources_by_id,
+        cfg,
+        env,
+        just_touched_path,
+        Some(&persisted_ledger),
+    );
+}
+
+fn refresh_saved_items_with_ledger(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    cfg: &WallpaperConfig,
+    env: &AppEnv,
+    just_touched_path: Option<&str>,
+    non_sfw_ledger: Option<&NonSfwLedger>,
 ) {
     let cache_root = PathBuf::from(env.catalog_cache_dir());
     purge_stale_space_feed_cache(&cache_root);
@@ -4216,6 +4847,7 @@ fn refresh_saved_items(
     #[derive(Clone)]
     struct DiskCandidate {
         norm_path: String,
+        source: ItemSource,
         source_label: &'static str,
         kind: ItemKind,
         mtime_sec: u64,
@@ -4224,8 +4856,8 @@ fn refresh_saved_items(
     let mut seen_paths: HashMap<String, usize> = HashMap::new();
     let mut candidates: Vec<DiskCandidate> = Vec::new();
     let mut push_candidate =
-        |norm_path: String, source_label: &'static str, kind: ItemKind, mtime_sec: u64| {
-            let key = ascii_lower(&norm_path);
+        |norm_path: String, source: ItemSource, source_label: &'static str, kind: ItemKind, mtime_sec: u64| {
+            let key = norm_path_key(Path::new(&norm_path));
             if let Some(&existing_idx) = seen_paths.get(&key) {
                 if mtime_sec > candidates[existing_idx].mtime_sec {
                     candidates[existing_idx].mtime_sec = mtime_sec;
@@ -4236,6 +4868,7 @@ fn refresh_saved_items(
             seen_paths.insert(key, idx);
             candidates.push(DiskCandidate {
                 norm_path,
+                source,
                 source_label,
                 kind,
                 mtime_sec,
@@ -4251,7 +4884,7 @@ fn refresh_saved_items(
             if let Some((p, kind, mtime)) =
                 inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
             {
-                push_candidate(p, "WALLHAVEN", kind, mtime);
+                push_candidate(p, ItemSource::Wallhaven, "WALLHAVEN", kind, mtime);
             }
         }
     }
@@ -4265,19 +4898,19 @@ fn refresh_saved_items(
                 .and_then(|s| s.to_str())
                 .map(ascii_lower)
                 .unwrap_or_default();
-            let label = if low_name.starts_with("space_feeds") {
-                "OBSERVATORY"
+            let (src_kind, label) = if low_name.starts_with("space_feeds") {
+                (ItemSource::Space, "OBSERVATORY")
             } else if low_name.starts_with("konachan") {
-                "ANIME"
+                (ItemSource::Konachan, "ANIME")
             } else if low_name.starts_with("alphacoders") {
-                "ALPHA"
+                (ItemSource::AlphaCoders, "ALPHA")
             } else {
-                "DOWNLOADED"
+                (ItemSource::Local, "DOWNLOADED")
             };
             if let Some((p, kind, mtime)) =
                 inspect_saved_candidate_file(&path, Some(&cache_canon))
             {
-                push_candidate(p, label, kind, mtime);
+                push_candidate(p, src_kind, label, kind, mtime);
             }
         }
     }
@@ -4288,7 +4921,7 @@ fn refresh_saved_items(
             if let Some((p, kind, mtime)) =
                 inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
             {
-                push_candidate(p, "GALLERY", kind, mtime);
+                push_candidate(p, ItemSource::Curated, "GALLERY", kind, mtime);
             }
         }
     }
@@ -4296,7 +4929,7 @@ fn refresh_saved_items(
     // 4. Persisted local_videos, session/custom-dir Local items, and active local file
     for video in &cfg.local_videos {
         if let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(&video.path), None) {
-            push_candidate(p, "LOCAL", kind, mtime.max(video.added_unix_sec));
+            push_candidate(p, ItemSource::Local, "LOCAL", kind, mtime.max(video.added_unix_sec));
         }
     }
     for it in &state.items {
@@ -4307,7 +4940,7 @@ fn refresh_saved_items(
             && let Some((p, kind, mtime)) =
                 inspect_saved_candidate_file(Path::new(&src.target), None)
         {
-            push_candidate(p, "LOCAL", kind, mtime);
+            push_candidate(p, ItemSource::Local, "LOCAL", kind, mtime);
         }
     }
     let active_trim = cfg.active_id.trim();
@@ -4317,13 +4950,13 @@ fn refresh_saved_items(
         && !active_trim.starts_with("https://")
         && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(active_trim), None)
     {
-        push_candidate(p, "LOCAL", kind, mtime);
+        push_candidate(p, ItemSource::Local, "LOCAL", kind, mtime);
     }
     if let Some(raw_tp) = just_touched_path
         && let Some((p, kind, mtime)) =
             inspect_saved_candidate_file(Path::new(raw_tp.trim()), None)
     {
-        push_candidate(p, "LOCAL", kind, mtime);
+        push_candidate(p, ItemSource::Local, "LOCAL", kind, mtime);
     }
 
     if let Some(ref tk) = touched_key {
@@ -4346,11 +4979,11 @@ fn refresh_saved_items(
     });
     candidates.truncate(MAX_SAVED_WALLPAPERS);
 
-    // Build O(N) lookup maps against existing items & sources so matched files inherit clean titles & resident thumbs.
-    let item_by_id: HashMap<AssetId, (String, u32, ItemSource)> = state
+    // Build O(N) lookup maps against existing items & sources so matched files inherit clean titles, ratings & resident thumbs.
+    let item_by_id: HashMap<AssetId, (String, u32, ItemSource, ContentRating)> = state
         .items
         .iter()
-        .map(|it| (it.id, (it.title.clone(), it.thumb_image_id, it.source)))
+        .map(|it| (it.id, (it.title.clone(), it.thumb_image_id, it.source, it.rating)))
         .collect();
     let prev_saved_thumbs: HashMap<AssetId, u32> = state
         .saved_items
@@ -4358,34 +4991,36 @@ fn refresh_saved_items(
         .filter(|sv| sv.thumb_image_id >= 2)
         .map(|sv| (sv.id, sv.thumb_image_id))
         .collect();
+    let prev_saved_ratings: HashMap<String, ContentRating> = state
+        .saved_items
+        .iter()
+        .filter(|sv| sv.rating != ContentRating::Sfw)
+        .map(|sv| (norm_path_key(Path::new(&sv.path)), sv.rating))
+        .collect();
 
     let mut by_path: HashMap<String, AssetId> = HashMap::new();
     let mut by_resolved_prefix: HashMap<String, AssetId> = HashMap::new();
-    let normalize_key = |p: &Path| -> String {
-        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        ascii_lower(&strip_windows_verbatim_prefix(&c.to_string_lossy()))
-    };
     for (&aid, src) in sources_by_id.iter() {
         if !src.target.is_empty()
             && !src.target.starts_with("shader:")
             && !src.target.starts_with("http://")
             && !src.target.starts_with("https://")
         {
-            by_path.entry(normalize_key(Path::new(&src.target))).or_insert(aid);
+            by_path.entry(norm_path_key(Path::new(&src.target))).or_insert(aid);
         }
         if let Some(ref li) = src.local_image {
-            by_path.entry(normalize_key(Path::new(li))).or_insert(aid);
+            by_path.entry(norm_path_key(Path::new(li))).or_insert(aid);
         }
         if let Some(ref co) = src.cached_object_path {
-            by_path.entry(normalize_key(co)).or_insert(aid);
+            by_path.entry(norm_path_key(co)).or_insert(aid);
         }
         if let Some((ref wh_id, ref wh_url)) = src.wallhaven_item {
             let wh_p = wallhaven_master_cache_path(wh_id, wh_url, env);
-            by_path.entry(normalize_key(&wh_p)).or_insert(aid);
+            by_path.entry(norm_path_key(&wh_p)).or_insert(aid);
         }
         if let Some((ref ex_id, ref ex_url)) = src.extra_source_item {
             let ex_p = extra_source_master_cache_path(ex_id, ex_url, env);
-            by_path.entry(normalize_key(&ex_p)).or_insert(aid);
+            by_path.entry(norm_path_key(&ex_p)).or_insert(aid);
         }
         if let Some(ref v1) = src.catalog_v1 {
             by_resolved_prefix
@@ -4399,11 +5034,21 @@ fn refresh_saved_items(
         }
     }
 
+    let fail_closed_community = non_sfw_ledger.is_some_and(|l| l.corrupt_fail_closed);
     let mut saved = Vec::with_capacity(candidates.len());
     for (rank, cand) in candidates.into_iter().enumerate() {
-        let low_path = ascii_lower(&cand.norm_path);
+        let low_path = norm_path_key(Path::new(&cand.norm_path));
+        if fail_closed_community
+            && state.content_purity != ContentPurity::Nsfw
+            && matches!(
+                cand.source,
+                ItemSource::Wallhaven | ItemSource::Konachan | ItemSource::AlphaCoders
+            )
+        {
+            continue;
+        }
         let matched_aid = by_path.get(&low_path).copied().or_else(|| {
-            if cand.source_label != "GALLERY" {
+            if cand.source != ItemSource::Curated {
                 return None;
             }
             let stem = Path::new(&cand.norm_path).file_stem()?.to_str()?;
@@ -4411,7 +5056,8 @@ fn refresh_saved_items(
             by_resolved_prefix.get(&prefix).copied()
         });
 
-        let (aid, title, source_label, thumb_image_id) = if let Some(existing_aid) = matched_aid {
+        let ledger_info = non_sfw_ledger.and_then(|l| l.lookup_by_norm_path(&low_path));
+        let (aid, title, source, source_label, thumb_image_id, rating) = if let Some(existing_aid) = matched_aid {
             if let Some(src) = sources_by_id.get_mut(&existing_aid)
                 && cand.kind == ItemKind::Image
                 && src.local_image.is_none()
@@ -4419,7 +5065,7 @@ fn refresh_saved_items(
             {
                 src.cached_object_path = Some(PathBuf::from(&cand.norm_path));
             }
-            if let Some((it_title, it_thumb, it_src)) = item_by_id.get(&existing_aid) {
+            if let Some((it_title, it_thumb, it_src, it_rating)) = item_by_id.get(&existing_aid) {
                 let lbl = match it_src {
                     ItemSource::Wallhaven => "WALLHAVEN",
                     ItemSource::Space => "OBSERVATORY",
@@ -4434,7 +5080,10 @@ fn refresh_saved_items(
                 } else {
                     prev_saved_thumbs.get(&existing_aid).copied().unwrap_or(0)
                 };
-                (existing_aid, it_title.clone(), lbl, th)
+                let r = ledger_info
+                    .map(|(_, lr)| if (lr as u8) > (*it_rating as u8) { lr } else { *it_rating })
+                    .unwrap_or(*it_rating);
+                (existing_aid, it_title.clone(), *it_src, lbl, th, r)
             } else {
                 let fallback_title = sources_by_id
                     .get(&existing_aid)
@@ -4448,13 +5097,18 @@ fn refresh_saved_items(
                         derive_saved_title_from_path(&cand.norm_path, cand.source_label)
                     });
                 let th = prev_saved_thumbs.get(&existing_aid).copied().unwrap_or(0);
-                (existing_aid, fallback_title, cand.source_label, th)
+                let src = ledger_info.map(|(ls, _)| ls).unwrap_or(cand.source);
+                let r = ledger_info
+                    .map(|(_, lr)| lr)
+                    .or_else(|| prev_saved_ratings.get(&low_path).copied())
+                    .unwrap_or(ContentRating::Sfw);
+                (existing_aid, fallback_title, src, cand.source_label, th, r)
             }
         } else {
             let mut det_id = asset_id_from_key(&format!("saved:{low_path}"));
             while sources_by_id
                 .get(&det_id)
-                .is_some_and(|s| ascii_lower(&s.target) != low_path)
+                .is_some_and(|s| norm_path_key(Path::new(&s.target)) != low_path)
             {
                 det_id = det_id.wrapping_add(1).max(1);
             }
@@ -4468,6 +5122,19 @@ fn refresh_saved_items(
             } else {
                 None
             };
+            let derived = derive_saved_title_from_path(&cand.norm_path, cand.source_label);
+            let th = prev_saved_thumbs.get(&det_id).copied().unwrap_or(0);
+            let src = ledger_info.map(|(ls, _)| ls).unwrap_or(cand.source);
+            let r = ledger_info
+                .map(|(_, lr)| lr)
+                .or_else(|| prev_saved_ratings.get(&low_path).copied())
+                .unwrap_or(ContentRating::Sfw);
+            let is_wh_keyless_nsfw = src == ItemSource::Wallhaven
+                && r == ContentRating::Nsfw
+                && !state.has_wallhaven_api_key();
+            if !state.content_purity.allows(r) || is_wh_keyless_nsfw {
+                continue;
+            }
             sources_by_id.insert(
                 det_id,
                 LibrarySource {
@@ -4482,16 +5149,23 @@ fn refresh_saved_items(
                     fallback_variant: rank,
                 },
             );
-            let derived = derive_saved_title_from_path(&cand.norm_path, cand.source_label);
-            let th = prev_saved_thumbs.get(&det_id).copied().unwrap_or(0);
-            (det_id, derived, cand.source_label, th)
+            (det_id, derived, src, cand.source_label, th, r)
         };
+
+        let is_wh_keyless_nsfw = source == ItemSource::Wallhaven
+            && rating == ContentRating::Nsfw
+            && !state.has_wallhaven_api_key();
+        if !state.content_purity.allows(rating) || is_wh_keyless_nsfw {
+            continue;
+        }
 
         saved.push(SavedWallpaperItem {
             id: aid,
             title,
+            source,
             source_label: source_label.to_string(),
             kind: cand.kind,
+            rating,
             path: cand.norm_path,
             thumb_image_id,
             mtime_sec: cand.mtime_sec,
@@ -5313,11 +5987,43 @@ fn apply_purity_step_down_purge(
     in_flight_apply_asset: &mut Option<AssetId>,
     master_resolver: &mut MasterResolver,
     preview_engine: &mut StudioPreviewEngine,
+    non_sfw_ledger: &mut NonSfwLedger,
     cache_root: &Path,
     env: &AppEnv,
     preview_dirty: &mut bool,
 ) {
-    for &aid in purged_ids {
+    let mut all_purged: HashSet<AssetId> = purged_ids.iter().copied().collect();
+    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+
+    // 1. Purge all tracked non-SFW records exceeding `next_purity`, including items that
+    //    previously rotated out of `state.items` and were re-discovered in `saved_items` from disk.
+    let drained_records =
+        non_sfw_ledger.drain_matching(|rec| !next_purity.allows(rec.rating), cache_root);
+    let mut purged_path_keys: HashSet<String> = HashSet::new();
+    for (aid, rec) in &drained_records {
+        all_purged.insert(*aid);
+        if let Some(mp) = &rec.master_disk_path {
+            purged_path_keys.insert(norm_path_key(mp));
+        }
+        for cp in &rec.cached_object_paths {
+            purged_path_keys.insert(norm_path_key(cp));
+        }
+        delete_non_sfw_record_disk_files(rec, cache_root, env);
+    }
+
+    // 2. Also purge any `saved_items` matching a disallowed rating or drained disk path.
+    for sv in &state.saved_items {
+        let low_p = norm_path_key(Path::new(&sv.path));
+        if !next_purity.allows(sv.rating)
+            || all_purged.contains(&sv.id)
+            || purged_path_keys.contains(&low_p)
+        {
+            all_purged.insert(sv.id);
+            remove_cache_bounded_file(Path::new(&sv.path), &cache_canon);
+        }
+    }
+
+    for &aid in &all_purged {
         if let Some(slot) = thumb_pipe.lru.remove(aid) {
             pres.free_image(slot);
         }
@@ -5328,7 +6034,7 @@ fn apply_purity_step_down_purge(
     }
     *item_idx_by_id = rebuild_item_index_map(&state.items);
 
-    if in_flight_apply_asset.is_some_and(|aid| purged_ids.contains(&aid)) {
+    if in_flight_apply_asset.is_some_and(|aid| all_purged.contains(&aid)) {
         apply_worker.cancel();
         state.ipc_busy = false;
         *ipc_busy_since = None;
@@ -5346,6 +6052,144 @@ fn apply_purity_step_down_purge(
     state.extra_loading_alphacoders = false;
     thumb_pipe.worker.bump_generation_and_drain();
 
+    let cur_cfg = load_config_fast(env);
+    refresh_saved_items_with_ledger(state, sources_by_id, &cur_cfg, env, None, Some(non_sfw_ledger));
+    state.saved_items.retain(|sv| !all_purged.contains(&sv.id));
+
+    let sel_was_purged = hero_or_sel_purged
+        || state
+            .effective_selected_id()
+            .is_some_and(|sid| all_purged.contains(&sid));
+    let hero_still_allowed = preview_engine.uploaded_hero_id().is_none_or(|hid| {
+        !all_purged.contains(&hid)
+            && (state
+                .items
+                .iter()
+                .any(|it| it.id == hid && next_purity.allows(it.rating))
+                || state
+                    .saved_items
+                    .iter()
+                    .any(|sv| sv.id == hid && next_purity.allows(sv.rating)))
+    });
+    if sel_was_purged || !hero_still_allowed {
+        master_resolver.cancel_master();
+        master_resolver.cancel_shader();
+        master_resolver.cancel_depth();
+        if sel_was_purged {
+            select_theme_default_shader(state, sources_by_id);
+        }
+        preview_engine.release_hero(pres, state);
+        *preview_dirty = true;
+    }
+}
+
+/// Immediately purge any `ContentRating::Nsfw` Wallhaven items, GPU slots, disk cache files,
+/// `saved_items` entries (including rotated-out items), and Studio hero whenever the user clears
+/// their personal Wallhaven API key (since keyless Wallhaven is strictly capped to `Sketchy`).
+#[allow(clippy::too_many_arguments)]
+fn purge_wallhaven_nsfw_on_key_cleared(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    item_idx_by_id: &mut HashMap<AssetId, usize>,
+    pres: &mut Presenter,
+    thumb_pipe: &mut ThumbPipeline,
+    wh_worker: &mut WallhavenWorker,
+    wh_loaded_sig: &mut Option<WallhavenQuerySig>,
+    apply_worker: &ApplyWorker,
+    ipc_busy_since: &mut Option<Instant>,
+    in_flight_apply_asset: &mut Option<AssetId>,
+    master_resolver: &mut MasterResolver,
+    preview_engine: &mut StudioPreviewEngine,
+    non_sfw_ledger: &mut NonSfwLedger,
+    cache_root: &Path,
+    env: &AppEnv,
+    preview_dirty: &mut bool,
+) {
+    wh_worker.cancel_and_drain();
+    *wh_loaded_sig = None;
+    state.wallhaven_searching = false;
+    state.wallhaven_loading_more = false;
+
+    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    let mut hero_or_sel_purged = state
+        .effective_selected_id()
+        .and_then(|id| item_idx_by_id.get(&id))
+        .and_then(|&idx| state.items.get(idx))
+        .is_some_and(|it| {
+            it.source == ItemSource::Wallhaven && it.rating == ContentRating::Nsfw
+        })
+        || preview_engine
+            .uploaded_hero_id()
+            .and_then(|id| item_idx_by_id.get(&id))
+            .and_then(|&idx| state.items.get(idx))
+            .is_some_and(|it| {
+                it.source == ItemSource::Wallhaven && it.rating == ContentRating::Nsfw
+            });
+
+    let mut all_purged: HashSet<AssetId> = state.purge_wallhaven_nsfw_items().into_iter().collect();
+
+    let drained_records = non_sfw_ledger.drain_matching(
+        |rec| rec.source == ItemSource::Wallhaven && rec.rating == ContentRating::Nsfw,
+        cache_root,
+    );
+    let mut purged_path_keys: HashSet<String> = HashSet::new();
+    for (aid, rec) in &drained_records {
+        all_purged.insert(*aid);
+        if let Some(mp) = &rec.master_disk_path {
+            purged_path_keys.insert(norm_path_key(mp));
+        }
+        for cp in &rec.cached_object_paths {
+            purged_path_keys.insert(norm_path_key(cp));
+        }
+        delete_non_sfw_record_disk_files(rec, cache_root, env);
+    }
+
+    for sv in &state.saved_items {
+        let low_p = norm_path_key(Path::new(&sv.path));
+        if (sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw)
+            || all_purged.contains(&sv.id)
+            || purged_path_keys.contains(&low_p)
+        {
+            all_purged.insert(sv.id);
+            remove_cache_bounded_file(Path::new(&sv.path), &cache_canon);
+        }
+    }
+
+    if all_purged.is_empty() {
+        return;
+    }
+
+    if state
+        .effective_selected_id()
+        .is_some_and(|sid| all_purged.contains(&sid))
+        || preview_engine
+            .uploaded_hero_id()
+            .is_some_and(|hid| all_purged.contains(&hid))
+    {
+        hero_or_sel_purged = true;
+    }
+
+    for &aid in &all_purged {
+        if let Some(slot) = thumb_pipe.lru.remove(aid) {
+            pres.free_image(slot);
+        }
+        preview_engine.forget_hero(aid);
+        if let Some(src) = sources_by_id.remove(&aid) {
+            delete_purged_source_disk_files(&src, cache_root, env);
+        }
+    }
+    *item_idx_by_id = rebuild_item_index_map(&state.items);
+    if in_flight_apply_asset.is_some_and(|aid| all_purged.contains(&aid)) {
+        apply_worker.cancel();
+        state.ipc_busy = false;
+        *ipc_busy_since = None;
+        *in_flight_apply_asset = None;
+        state.clear_status_tag(StatusTag::Applying);
+    }
+    thumb_pipe.worker.bump_generation_and_drain();
+    let cur_cfg = load_config_fast(env);
+    refresh_saved_items_with_ledger(state, sources_by_id, &cur_cfg, env, None, Some(non_sfw_ledger));
+    state.saved_items.retain(|sv| !all_purged.contains(&sv.id));
     if hero_or_sel_purged {
         master_resolver.cancel_master();
         master_resolver.cancel_shader();
@@ -5354,8 +6198,6 @@ fn apply_purity_step_down_purge(
         preview_engine.release_hero(pres, state);
         *preview_dirty = true;
     }
-    let cur_cfg = load_config_fast(env);
-    refresh_saved_items(state, sources_by_id, &cur_cfg, env, None);
 }
 
 /// Switch GUI views while enforcing GUI RAM budgets:
@@ -5686,6 +6528,7 @@ pub fn run_gui(
     let mut wh_rate_limit_until = Instant::now();
     let mut extra_backoff_until = [Instant::now(); 4];
     let mut last_extra_sig = (state.query.trim().to_string(), state.content_purity);
+    let mut non_sfw_ledger = NonSfwLedger::load_from_cache_root(&cache_root);
     let mut active_pinned_catalog_id: Option<String> = None;
     let mut network_sources_booted = false;
     let mut was_minimized = false;
@@ -5713,7 +6556,8 @@ pub fn run_gui(
     while !state.quit_requested {
         let loop_t0 = Instant::now();
         let now = loop_t0;
-        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
+        let real_dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+        let dt = real_dt.max(0.001);
         last_tick = now;
         let _ = wake.take();
 
@@ -6051,6 +6895,26 @@ pub fn run_gui(
                                     .has_wallhaven_api_key()
                                     .then(|| state.wh_api_key_input.trim().to_string());
                                 wh_worker.set_api_key(next_key.clone());
+                                if next_key.is_none() {
+                                    purge_wallhaven_nsfw_on_key_cleared(
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &mut item_idx_by_id,
+                                        &mut pres,
+                                        &mut thumb_pipe,
+                                        &mut wh_worker,
+                                        &mut wh_loaded_sig,
+                                        &apply_worker,
+                                        &mut ipc_busy_since,
+                                        &mut in_flight_apply_asset,
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut non_sfw_ledger,
+                                        &cache_root,
+                                        env,
+                                        &mut preview_dirty,
+                                    );
+                                }
                                 if flush_config_or_toast(
                                     &mut config_saver,
                                     &mut state,
@@ -6339,12 +7203,21 @@ pub fn run_gui(
                         );
                         preview_dirty = true;
                     } else {
-                        let next_chrome_hover = hover_chrome_hit(&last_hits, px, py);
-                        if state.hovered_hit != next_chrome_hover {
+                        let next_chrome_region = hover_chrome_region(&last_hits, px, py);
+                        let next_chrome_hover = next_chrome_region.map(|r| r.action);
+                        let next_chrome_rect = next_chrome_region.map(|r| (r.x, r.y, r.w, r.h));
+                        if state.hovered_hit != next_chrome_hover
+                            || state.hovered_hit_rect != next_chrome_rect
+                        {
                             state.hovered_hit = next_chrome_hover;
+                            state.hovered_hit_rect = next_chrome_rect;
                             frame_dirty = true;
                         }
-                        let hovered = hover_asset_from_hits(&last_hits, px, py, &state.items);
+                        let hovered = if state.filters_open {
+                            None
+                        } else {
+                            hover_asset_from_hits(&last_hits, px, py, &state.items)
+                        };
                         state.set_hovered_asset(hovered);
                     }
                 }
@@ -6365,6 +7238,9 @@ pub fn run_gui(
                         .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h);
                     if !hit.is_some_and(|h| is_text_input_hit(h.action)) {
                         state.blur_text_inputs();
+                    }
+                    if handle_filters_outside_click(&mut state, hit, px, py) {
+                        continue;
                     }
                     if let Some(h) = hit {
                         match h.action {
@@ -6669,6 +7545,26 @@ pub fn run_gui(
                                                         .has_wallhaven_api_key()
                                                         .then(|| state.wh_api_key_input.trim().to_string());
                                                     wh_worker.set_api_key(next_key.clone());
+                                                    if next_key.is_none() {
+                                                        purge_wallhaven_nsfw_on_key_cleared(
+                                                            &mut state,
+                                                            &mut sources_by_id,
+                                                            &mut item_idx_by_id,
+                                                            &mut pres,
+                                                            &mut thumb_pipe,
+                                                            &mut wh_worker,
+                                                            &mut wh_loaded_sig,
+                                                            &apply_worker,
+                                                            &mut ipc_busy_since,
+                                                            &mut in_flight_apply_asset,
+                                                            &mut master_resolver,
+                                                            &mut preview_engine,
+                                                            &mut non_sfw_ledger,
+                                                            &cache_root,
+                                                            env,
+                                                            &mut preview_dirty,
+                                                        );
+                                                    }
                                                     if flush_config_or_toast(
                                                         &mut config_saver,
                                                         &mut state,
@@ -6695,6 +7591,24 @@ pub fn run_gui(
                                             secret_origins.wallhaven =
                                                 WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
+                                            purge_wallhaven_nsfw_on_key_cleared(
+                                                &mut state,
+                                                &mut sources_by_id,
+                                                &mut item_idx_by_id,
+                                                &mut pres,
+                                                &mut thumb_pipe,
+                                                &mut wh_worker,
+                                                &mut wh_loaded_sig,
+                                                &apply_worker,
+                                                &mut ipc_busy_since,
+                                                &mut in_flight_apply_asset,
+                                                &mut master_resolver,
+                                                &mut preview_engine,
+                                                &mut non_sfw_ledger,
+                                                &cache_root,
+                                                env,
+                                                &mut preview_dirty,
+                                            );
                                             if flush_config_or_toast(
                                                 &mut config_saver,
                                                 &mut state,
@@ -6870,12 +7784,37 @@ pub fn run_gui(
                                                         &mut in_flight_apply_asset,
                                                         &mut master_resolver,
                                                         &mut preview_engine,
+                                                        &mut non_sfw_ledger,
                                                         &cache_root,
                                                         env,
                                                         &mut preview_dirty,
                                                     );
+                                                    let msg = if purged.is_empty() {
+                                                        format!("CONTENT: {}", next_p.label())
+                                                    } else if purged.len() == 1 {
+                                                        format!(
+                                                            "CONTENT: {} · PURGED 1 ITEM",
+                                                            next_p.label()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "CONTENT: {} · PURGED {} ITEMS",
+                                                            next_p.label(),
+                                                            purged.len()
+                                                        )
+                                                    };
+                                                    state.set_status_info(msg);
                                                 } else if next_p != prev_p {
                                                     extra_worker.set_purity(next_p.into());
+                                                    let msg = if next_p == ContentPurity::Nsfw
+                                                        && !state.has_wallhaven_api_key()
+                                                    {
+                                                        "CONTENT: NSFW · ADD WH KEY FOR WALLHAVEN 18+"
+                                                            .to_string()
+                                                    } else {
+                                                        format!("CONTENT: {}", next_p.label())
+                                                    };
+                                                    state.set_status_info(msg);
                                                 }
                                             }
                                         }
@@ -7296,7 +8235,9 @@ pub fn run_gui(
                             }
                             HitAction::ToggleFilters => {
                                 state.filters_open = !state.filters_open;
-                                if !state.filters_open {
+                                if state.filters_open {
+                                    state.set_hovered_asset(None);
+                                } else {
                                     state.cancel_wh_api_key_edit();
                                     state.cancel_ac_api_key_edit();
                                 }
@@ -7340,6 +8281,7 @@ pub fn run_gui(
                                 state.set_wallhaven_enabled(true);
                             }
                             HitAction::ResetFilters => {
+                                let had_any = state.has_any_filter();
                                 let prev_p = state.content_purity;
                                 let purged_before: Vec<AssetId> = if prev_p != ContentPurity::Sfw {
                                     state
@@ -7378,10 +8320,14 @@ pub fn run_gui(
                                         &mut in_flight_apply_asset,
                                         &mut master_resolver,
                                         &mut preview_engine,
+                                        &mut non_sfw_ledger,
                                         &cache_root,
                                         env,
                                         &mut preview_dirty,
                                     );
+                                }
+                                if had_any {
+                                    state.set_status_info("FILTERS RESET".to_string());
                                 }
                             }
                             HitAction::ToggleSearch => {
@@ -7822,6 +8768,7 @@ pub fn run_gui(
                 {
                     // Link downloaded 4K master back into Studio and forget any synthetic hero (`D04-P1-7`).
                     src.cached_object_path = Some(PathBuf::from(applied_path));
+                    non_sfw_ledger.record_applied_path(outcome.asset_id, Path::new(applied_path), env);
                     preview_engine.forget_hero(outcome.asset_id);
                     if state.view == GuiView::Studio
                         && state.effective_selected_id() == Some(outcome.asset_id)
@@ -7842,12 +8789,13 @@ pub fn run_gui(
                     secret_origins,
                     env,
                 );
-                refresh_saved_items(
+                refresh_saved_items_with_ledger(
                     &mut state,
                     &mut sources_by_id,
                     &cfg,
                     env,
                     outcome.applied_target.as_deref(),
+                    Some(&non_sfw_ledger),
                 );
             } else if outcome.status.eq_ignore_ascii_case("CANCELLED") {
                 state.set_status_info("CANCELLED".to_string());
@@ -8147,6 +9095,7 @@ pub fn run_gui(
                     Some(update.raw_query),
                 );
             }
+            non_sfw_ledger.record_items(&state.items, &sources_by_id, env);
             maybe_trigger_wallhaven_infinite_scroll(
                 &mut state,
                 &mut wh_worker,
@@ -8223,6 +9172,7 @@ pub fn run_gui(
                     &mut item_idx_by_id,
                     extra_update,
                 );
+                non_sfw_ledger.record_items(&state.items, &sources_by_id, env);
             }
         }
 
@@ -8452,7 +9402,7 @@ pub fn run_gui(
             }
         }
         let status_was_visible = state.status_is_visible();
-        let _ = state.tick_status(dt);
+        let _ = state.tick_status(real_dt);
         let status_changed = status_was_visible != state.status_is_visible();
         let motion_active = state.motion.step(dt, state.ipc_busy);
         if motion_active || fade_active || status_changed || scroll_hover_dirty {
@@ -8477,11 +9427,19 @@ pub fn run_gui(
                 if let Some((cx, cy)) = last_cursor {
                     let prev_hovered = state.hovered_asset_id;
                     let prev_chrome = state.hovered_hit;
-                    let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
+                    let prev_chrome_rect = state.hovered_hit_rect;
+                    let hovered = if state.filters_open {
+                        None
+                    } else {
+                        hover_asset_from_hits(&last_hits, cx, cy, &state.items)
+                    };
                     state.set_hovered_asset(hovered);
-                    state.hovered_hit = hover_chrome_hit(&last_hits, cx, cy);
+                    let next_chrome_region = hover_chrome_region(&last_hits, cx, cy);
+                    state.hovered_hit = next_chrome_region.map(|r| r.action);
+                    state.hovered_hit_rect = next_chrome_region.map(|r| (r.x, r.y, r.w, r.h));
                     hover_dirty_next = state.hovered_asset_id != prev_hovered
-                        || state.hovered_hit != prev_chrome;
+                        || state.hovered_hit != prev_chrome
+                        || state.hovered_hit_rect != prev_chrome_rect;
                 }
             }
             if let Err(rc) = present_res {
@@ -8504,7 +9462,7 @@ pub fn run_gui(
                 || fade_active
                 || state.active_drag != ActiveDrag::None
                 || hover_dirty_next
-                || preview_dirty;
+                || (state.view == GuiView::Studio && preview_dirty);
         }
 
         // 4. Bounded background thumbnail uploads AFTER Present (`O2.2`/`O2.4`: <= 2 uploads or <= 1 ms/frame).
@@ -10497,6 +11455,8 @@ mod tests {
         state.ipc_busy = true;
         state.applied_asset_id = Some(nsfw_id);
         let mut master_resolver = MasterResolver::spawn();
+        let mut non_sfw_ledger = NonSfwLedger::default();
+        non_sfw_ledger.record_items(&state.items, &sources, &env);
         let mut preview_dirty = false;
 
         // Step down NSFW -> SFW: must purge item, source, GPU LRU slot, disk files, cancel in-flight apply, and reset Studio hero!
@@ -10519,6 +11479,7 @@ mod tests {
             &mut in_flight_apply_asset,
             &mut master_resolver,
             &mut preview_engine,
+            &mut non_sfw_ledger,
             Path::new(&env.catalog_cache_dir()),
             &env,
             &mut preview_dirty,
@@ -11645,6 +12606,493 @@ mod tests {
             &env,
         ));
         assert!(state.status_is_error());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v240_mt09_filters_outside_click_api_key_draft_redaction_and_keyless_nsfw_purge() {
+        // 1. Popover outside-click dismissal vs inside-popover click blocking.
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1280.0;
+        s.viewport_h = 800.0;
+        s.filters_open = true;
+        s.sync_layout();
+        let (px, py, pw, ph) =
+            bp_ui::views::filters_popover_rect(&s).expect("popover rect");
+
+        // Inside popover blocker -> absorbed (true), popover stays open!
+        let inside_block = Some(HitRegion {
+            action: HitAction::BLOCK,
+            x: px,
+            y: py,
+            w: pw,
+            h: ph,
+        });
+        assert!(handle_filters_outside_click(
+            &mut s,
+            inside_block,
+            px + 20.0,
+            py + 20.0
+        ));
+        assert!(s.filters_open, "click inside popover blocker must keep popover open");
+
+        // Inside popover interactive control -> NOT consumed (false), popover stays open!
+        let inside_ctrl = Some(HitRegion {
+            action: HitAction::SetResolutionFilter(3),
+            x: px + 80.0,
+            y: py + 60.0,
+            w: 60.0,
+            h: 20.0,
+        });
+        assert!(!handle_filters_outside_click(
+            &mut s,
+            inside_ctrl,
+            px + 90.0,
+            py + 70.0
+        ));
+        assert!(s.filters_open);
+
+        // Outside click on empty canvas (`None`) -> closes popover & consumes click!
+        assert!(handle_filters_outside_click(&mut s, None, 12.0, 120.0));
+        assert!(!s.filters_open, "click on empty canvas must dismiss popover");
+
+        // Outside click on Library card (`ApplyAsset` / `SelectAsset`) -> closes popover & consumes click!
+        s.filters_open = true;
+        let card_hit = Some(HitRegion {
+            action: HitAction::ApplyAsset(999),
+            x: 10.0,
+            y: 120.0,
+            w: 200.0,
+            h: 200.0,
+        });
+        assert!(handle_filters_outside_click(&mut s, card_hit, 40.0, 160.0));
+        assert!(!s.filters_open, "outside click on card must dismiss popover without triggering card");
+
+        // Explicit chrome control outside popover (`ThemeSwatch`) -> passes through!
+        s.filters_open = true;
+        let swatch_hit = Some(HitRegion {
+            action: HitAction::ThemeSwatch(2),
+            x: 960.0,
+            y: 30.0,
+            w: 16.0,
+            h: 20.0,
+        });
+        assert!(!handle_filters_outside_click(&mut s, swatch_hit, 968.0, 40.0));
+        assert!(s.filters_open);
+
+        // 2. API key draft/commit clears plaintext draft buffer and inspect JSON redacts all secrets.
+        s.start_wh_api_key_edit();
+        for ch in "test_wh_secret_abc123".chars() {
+            s.push_wh_api_key_char(ch);
+        }
+        s.push_wh_api_key_char(' '); // non-graphic whitespace ignored
+        s.push_wh_api_key_char('Ж'); // non-ASCII UTF-8 ignored safely
+        assert!(!s.has_wallhaven_api_key(), "uncommitted draft must not activate key");
+
+        let inspect_draft = build_ui_inspect_json(1, 1, &s, false, &[]);
+        assert!(
+            !inspect_draft.contains("test_wh_secret"),
+            "inspect JSON must never leak uncommitted WH draft"
+        );
+        let vd: serde_json::Value = serde_json::from_str(&inspect_draft).expect("valid json");
+        assert_eq!(vd["has_wallhaven_key"], false);
+        assert_eq!(vd["wh_key_draft_nonempty"], true);
+
+        // Commit clears draft buffer in memory and activates key.
+        assert!(s.commit_wh_api_key());
+        assert!(s.has_wallhaven_api_key());
+        assert!(
+            s.wh_api_key_draft.is_empty(),
+            "commit_wh_api_key must clear plaintext draft buffer"
+        );
+
+        let inspect_saved = build_ui_inspect_json(2, 2, &s, false, &[]);
+        assert!(
+            !inspect_saved.contains("test_wh_secret"),
+            "inspect JSON must never leak committed WH key"
+        );
+        let vs: serde_json::Value = serde_json::from_str(&inspect_saved).expect("valid json");
+        assert_eq!(vs["has_wallhaven_key"], true);
+        assert_eq!(vs["wh_key_draft_nonempty"], false);
+
+        // Same for AlphaCoders key draft/commit.
+        s.start_ac_api_key_edit();
+        for ch in "test_ac_secret_xyz789".chars() {
+            s.push_ac_api_key_char(ch);
+        }
+        assert!(s.commit_ac_api_key());
+        assert!(s.has_alphacoders_api_key());
+        assert!(
+            s.ac_api_key_draft.is_empty(),
+            "commit_ac_api_key must clear plaintext draft buffer"
+        );
+
+        // 3. Clearing Wallhaven API key while on NSFW immediately purges NSFW Wallhaven items,
+        //    GPU LRU slots, disk cache files, and rejects late NSFW Wallhaven responses.
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt09_wh_key_purge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let env = AppEnv {
+            os_tag: if cfg!(windows) { 2 } else { 1 },
+            home: tmp.to_string_lossy().into_owned(),
+            appdata: tmp.join("appdata").to_string_lossy().into_owned(),
+            local_appdata: tmp.join("localappdata").to_string_lossy().into_owned(),
+            system_root: String::new(),
+        };
+        let cache_root = PathBuf::from(env.catalog_cache_dir());
+        fs::create_dir_all(cache_root.join("thumbs")).expect("mkdir thumbs");
+        let _ = s.set_content_purity(ContentPurity::Nsfw);
+
+        let wh_nsfw_id = asset_id_from_key("wh:nsfw_test_01");
+        let wh_thumb_url = "https://th.wallhaven.cc/small/ns/nsfw01.jpg".to_string();
+        let wh_thumb_path = cache_root
+            .join("thumbs")
+            .join(format!("{:016x}.bin", asset_id_from_key(&wh_thumb_url)));
+        fs::write(&wh_thumb_path, b"thumb-bytes").expect("seed thumb");
+
+        s.items.push(LibraryItem {
+            id: wh_nsfw_id,
+            title: "WH NSFW ITEM".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Wallhaven,
+            rating: ContentRating::Nsfw,
+            width: 3840,
+            height: 2160,
+            tags: vec!["art".into()],
+            category: Some("general".into()),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 2,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.56,
+        });
+        let mut sources_by_id: HashMap<AssetId, LibrarySource> = HashMap::new();
+        sources_by_id.insert(
+            wh_nsfw_id,
+            LibrarySource {
+                target: "https://w.wallhaven.cc/full/ns/wallhaven-nsfw01.jpg".into(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: Some(wh_thumb_url),
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: Some((
+                    "nsfw01".into(),
+                    "https://w.wallhaven.cc/full/ns/wallhaven-nsfw01.jpg".into(),
+                )),
+                extra_source_item: None,
+                fallback_variant: 0,
+            },
+        );
+        let mut pres = Presenter::new_headless(320, 180, 1.0).expect("headless presenter");
+        let mut thumb_pipe = ThumbPipeline::new(cache_root.clone());
+        let mut wh_worker = WallhavenWorker::spawn(Some("k".into()));
+        let mut wh_loaded_sig = Some(wallhaven_query_signature(&s));
+        let apply_worker = ApplyWorker::spawn();
+        let mut ipc_busy_since = None;
+        let mut in_flight_apply_asset = None;
+        let mut master_resolver = MasterResolver::spawn();
+        let mut non_sfw_ledger = NonSfwLedger::default();
+        non_sfw_ledger.record_items(&s.items, &sources_by_id, &env);
+        let mut preview_engine = StudioPreviewEngine::new(env.is_windows());
+        let mut preview_dirty = false;
+
+        // 3b. Simulate rotated-out NSFW Wallhaven master file cached on disk in `cache_root/wallhaven/`:
+        //     even after leaving `state.items` and being re-discovered in `state.saved_items`,
+        //     clearing the WH key MUST delete it from disk and purge it from `state.saved_items`!
+        let wh_rotated_id = asset_id_from_key("wh:rotated_nsfw_02");
+        let wh_rotated_url = "https://w.wallhaven.cc/full/ro/wallhaven-rot02.jpg".to_string();
+        let wh_rotated_master = wallhaven_master_cache_path("rot02", &wh_rotated_url, &env);
+        fs::create_dir_all(wh_rotated_master.parent().unwrap()).expect("mkdir wallhaven cache");
+        fs::write(&wh_rotated_master, b"rotated-nsfw-master").expect("seed rotated master");
+        s.items.push(LibraryItem {
+            id: wh_rotated_id,
+            title: "WH ROTATED NSFW".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Wallhaven,
+            rating: ContentRating::Nsfw,
+            width: 3840,
+            height: 2160,
+            tags: vec![],
+            category: Some("general".into()),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.56,
+        });
+        sources_by_id.insert(
+            wh_rotated_id,
+            LibrarySource {
+                target: wh_rotated_url.clone(),
+                local_image: None,
+                cached_object_path: Some(wh_rotated_master.clone()),
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: Some(("rot02".into(), wh_rotated_url)),
+                extra_source_item: None,
+                fallback_variant: 1,
+            },
+        );
+        non_sfw_ledger.record_items(&s.items, &sources_by_id, &env);
+        // Now rotate `wh_rotated_id` completely out of `state.items` & `sources_by_id` (like a new search)
+        // and let `refresh_saved_items_with_ledger` discover it from disk into `state.saved_items`.
+        s.items.retain(|it| it.id != wh_rotated_id);
+        sources_by_id.remove(&wh_rotated_id);
+        let mut item_idx_by_id = rebuild_item_index_map(&s.items);
+        let dummy_cfg = WallpaperConfig::default();
+        refresh_saved_items_with_ledger(
+            &mut s,
+            &mut sources_by_id,
+            &dummy_cfg,
+            &env,
+            None,
+            Some(&non_sfw_ledger),
+        );
+        assert!(
+            s.saved_items.iter().any(|sv| sv.rating == ContentRating::Nsfw),
+            "rotated NSFW master on disk should appear in saved_items while keyed NSFW is active"
+        );
+
+        s.clear_wallhaven_key();
+        purge_wallhaven_nsfw_on_key_cleared(
+            &mut s,
+            &mut sources_by_id,
+            &mut item_idx_by_id,
+            &mut pres,
+            &mut thumb_pipe,
+            &mut wh_worker,
+            &mut wh_loaded_sig,
+            &apply_worker,
+            &mut ipc_busy_since,
+            &mut in_flight_apply_asset,
+            &mut master_resolver,
+            &mut preview_engine,
+            &mut non_sfw_ledger,
+            &cache_root,
+            &env,
+            &mut preview_dirty,
+        );
+        assert!(
+            !s.items.iter().any(|it| it.id == wh_nsfw_id),
+            "clearing WH key must purge NSFW Wallhaven cards"
+        );
+        assert!(
+            !wh_thumb_path.exists(),
+            "clearing WH key must delete purged NSFW Wallhaven thumb on disk"
+        );
+        assert!(
+            !wh_rotated_master.exists(),
+            "clearing WH key must delete rotated-out NSFW Wallhaven master on disk"
+        );
+        assert!(
+            !s.saved_items
+                .iter()
+                .any(|sv| sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw),
+            "clearing WH key must purge rotated-out NSFW Wallhaven entries from saved_items"
+        );
+
+        // Late keyless NSFW Wallhaven batch must be rejected by append_wallhaven_items.
+        let added = append_wallhaven_items(
+            &mut s,
+            &mut sources_by_id,
+            &mut item_idx_by_id,
+            vec![VerifiedWallhavenCard {
+                item: bp_catalog::connectors::byok::ByokItem {
+                    id: "late99".into(),
+                    title: "LATE NSFW".into(),
+                    master_url: "https://w.wallhaven.cc/full/la/wallhaven-late99.jpg".into(),
+                    thumb_url: "https://th.wallhaven.cc/small/la/late99.jpg".into(),
+                    width: 3840,
+                    height: 2160,
+                    source: "Wallhaven".into(),
+                    page_url: "https://wallhaven.cc/w/late99".into(),
+                    license: "Wallhaven Unverified".into(),
+                    attribution: String::new(),
+                    rating: bp_catalog::ContentRating::Nsfw,
+                    origin: bp_catalog::license::Origin::OptInWallhaven,
+                },
+                category: "general".into(),
+                tags: vec![],
+                colors: vec![],
+            }],
+            None,
+        );
+        assert_eq!(added, 0, "keyless Wallhaven must reject late NSFW cards");
+
+        // 4. Rotated-out Konachan NSFW disk master re-discovered into `saved_items` must also be
+        //    purged from disk & `saved_items` when stepping down `NSFW -> SFW` via `apply_purity_step_down_purge`.
+        let ex_rot_id = asset_id_from_key("extra:konachan:rot_nsfw_77");
+        let ex_rot_url = "https://konachan.com/image/rot77.jpg".to_string();
+        let ex_rot_master = extra_source_master_cache_path("konachan:rot_nsfw_77", &ex_rot_url, &env);
+        fs::create_dir_all(ex_rot_master.parent().unwrap()).expect("mkdir extra_sources cache");
+        fs::write(&ex_rot_master, b"rotated-konachan-nsfw").expect("seed konachan nsfw master");
+        s.items.push(LibraryItem {
+            id: ex_rot_id,
+            title: "KONACHAN ROTATED NSFW".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Konachan,
+            rating: ContentRating::Nsfw,
+            width: 3840,
+            height: 2160,
+            tags: vec![],
+            category: Some("anime".into()),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.56,
+        });
+        sources_by_id.insert(
+            ex_rot_id,
+            LibrarySource {
+                target: ex_rot_url.clone(),
+                local_image: None,
+                cached_object_path: Some(ex_rot_master.clone()),
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: Some(("konachan:rot_nsfw_77".into(), ex_rot_url)),
+                fallback_variant: 2,
+            },
+        );
+        non_sfw_ledger.record_items(&s.items, &sources_by_id, &env);
+        s.items.retain(|it| it.id != ex_rot_id);
+        sources_by_id.remove(&ex_rot_id);
+        item_idx_by_id = rebuild_item_index_map(&s.items);
+        refresh_saved_items_with_ledger(
+            &mut s,
+            &mut sources_by_id,
+            &dummy_cfg,
+            &env,
+            None,
+            Some(&non_sfw_ledger),
+        );
+        assert!(
+            s.saved_items.iter().any(|sv| sv.rating == ContentRating::Nsfw),
+            "rotated Konachan NSFW file should appear in saved_items while NSFW purity is active"
+        );
+        let mut extra_worker = ExtraSourcesWorker::spawn_with_wake(ExtraSourceConfig::default(), None);
+        let purged_down = s.set_content_purity(ContentPurity::Sfw);
+        apply_purity_step_down_purge(
+            &purged_down,
+            false,
+            ContentPurity::Sfw,
+            &mut s,
+            &mut sources_by_id,
+            &mut item_idx_by_id,
+            &mut pres,
+            &mut thumb_pipe,
+            &mut wh_worker,
+            &mut wh_loaded_sig,
+            &mut extra_worker,
+            &apply_worker,
+            &mut ipc_busy_since,
+            &mut in_flight_apply_asset,
+            &mut master_resolver,
+            &mut preview_engine,
+            &mut non_sfw_ledger,
+            &cache_root,
+            &env,
+            &mut preview_dirty,
+        );
+        assert!(
+            !ex_rot_master.exists(),
+            "stepping down NSFW -> SFW must delete rotated-out extra-source NSFW master on disk"
+        );
+        assert!(
+            s.saved_items.iter().all(|sv| sv.rating == ContentRating::Sfw),
+            "stepping down NSFW -> SFW must leave zero non-SFW entries in saved_items"
+        );
+
+        // 5. Cold-start relaunch test (Mistral R2 P1-1):
+        //    Persist an NSFW Wallhaven file to `non_sfw_ratings.json` in Session 1, then simulate
+        //    a fresh cold-start Session 2 at safe-by-default `ContentPurity::Sfw` with empty
+        //    `state.items` & `sources_by_id` and call `refresh_saved_items` (no warm ledger).
+        //    The persisted NSFW file MUST NOT appear in `saved_items`!
+        let cold_wh_id = asset_id_from_key("wh:cold_start_nsfw_99");
+        let cold_wh_url = "https://w.wallhaven.cc/full/co/wallhaven-cold99.jpg".to_string();
+        let cold_wh_master = wallhaven_master_cache_path("cold99", &cold_wh_url, &env);
+        fs::create_dir_all(cold_wh_master.parent().unwrap()).expect("mkdir wallhaven cold");
+        fs::write(&cold_wh_master, b"cold-start-nsfw-payload").expect("seed cold nsfw");
+        let cold_sfw_master = cache_root.join("resolved").join("safe-dawn-0123456789abcdef.jpg");
+        fs::create_dir_all(cold_sfw_master.parent().unwrap()).expect("mkdir resolved cold");
+        fs::write(&cold_sfw_master, b"cold-start-sfw-payload").expect("seed cold sfw");
+
+        let mut session1_ledger = NonSfwLedger::default();
+        let cold_item = LibraryItem {
+            id: cold_wh_id,
+            title: "WH COLD NSFW".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Wallhaven,
+            rating: ContentRating::Nsfw,
+            width: 3840,
+            height: 2160,
+            tags: vec![],
+            category: Some("general".into()),
+            luma: None,
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.56,
+        };
+        let mut session1_sources = HashMap::new();
+        session1_sources.insert(
+            cold_wh_id,
+            LibrarySource {
+                target: cold_wh_url.clone(),
+                local_image: None,
+                cached_object_path: Some(cold_wh_master.clone()),
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: Some(("cold99".into(), cold_wh_url)),
+                extra_source_item: None,
+                fallback_variant: 0,
+            },
+        );
+        session1_ledger.record_items(&[cold_item], &session1_sources, &env);
+        assert!(
+            NonSfwLedger::ledger_path(&cache_root).is_file(),
+            "non_sfw_ratings.json must be persisted atomically on disk"
+        );
+
+        // Cold-start Session 2: fresh GuiState (SFW), empty sources, calling `refresh_saved_items`.
+        let mut s2 = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        assert_eq!(s2.content_purity, ContentPurity::Sfw);
+        let mut s2_sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+        refresh_saved_items(&mut s2, &mut s2_sources, &dummy_cfg, &env, None);
+        assert!(
+            !s2.saved_items.iter().any(|sv| norm_path_key(Path::new(&sv.path)) == norm_path_key(&cold_wh_master)),
+            "cold-start SFW scan must never surface persisted NSFW Wallhaven cache file"
+        );
+        assert!(
+            s2.saved_items.iter().any(|sv| norm_path_key(Path::new(&sv.path)) == norm_path_key(&cold_sfw_master)),
+            "cold-start SFW scan must still surface valid SFW GALLERY files"
+        );
+
+        // 5b. Corrupt `non_sfw_ratings.json` must fail closed on community caches at SFW purity.
+        fs::write(NonSfwLedger::ledger_path(&cache_root), b"{not valid json").expect("corrupt ledger");
+        let mut s3 = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut s3_sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+        refresh_saved_items(&mut s3, &mut s3_sources, &dummy_cfg, &env, None);
+        assert!(
+            !s3.saved_items.iter().any(|sv| sv.source == ItemSource::Wallhaven),
+            "corrupt non_sfw_ratings.json must fail closed on Wallhaven cache at SFW"
+        );
+        assert!(
+            s3.saved_items.iter().any(|sv| sv.source == ItemSource::Curated),
+            "corrupt non_sfw_ratings.json must still permit curated GALLERY files"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

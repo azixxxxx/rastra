@@ -2242,62 +2242,23 @@ fn draw_library_overlays(
     }
 
     // 3. Bottom-center compact 40px floating Filter Blade with 7 source tabs + 1-click ContentPurity pill
-    //    (compute `flt_x` / `flt_w` first for exact popover anchoring, `A04-23`).
-    let compact = vw <= 960.0;
-    let target_fw = if compact { 566.0 } else { FILTER_BLADE_W };
-    let fw = target_fw.min(vw - 24.0).max(320.0);
-    let fx = (vw - fw) * 0.5;
-    let fy = vh - 24.0 - FILTER_BLADE_H;
-
-    let base_tabs: [(&str, FilterTab, u8, f32); 7] = if compact {
-        [
-            ("ALL", FilterTab::All, FilterTab::All.code(), 38.0),
-            ("GAL", FilterTab::Curated, FilterTab::Curated.code(), 40.0),
-            ("WH", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 36.0),
-            ("ESA", FilterTab::Space, FilterTab::Space.code(), 40.0),
-            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 50.0),
-            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 50.0),
-            ("SHDR", FilterTab::Shaders, FilterTab::Shaders.code(), 46.0),
-        ]
-    } else {
-        [
-            ("ALL", FilterTab::All, FilterTab::All.code(), 40.0),
-            ("GALLERY", FilterTab::Curated, FilterTab::Curated.code(), 68.0),
-            ("WALLHAVEN", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 84.0),
-            ("WEBB/ESO", FilterTab::Space, FilterTab::Space.code(), 74.0),
-            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 54.0),
-            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 54.0),
-            ("SHADERS", FilterTab::Shaders, FilterTab::Shaders.code(), 68.0),
-        ]
-    };
-    let tab_gap = if compact { 2.0 } else { 3.0 };
-    let left_pad = if compact { 8.0 } else { 10.0 };
-    let right_pad = if compact { 8.0 } else { 10.0 };
-    let active_flt_count = state.active_popover_filter_count();
-    let flt_w = if compact {
-        56.0
-    } else if active_flt_count > 0 {
-        76.0
-    } else {
-        68.0
-    };
-    let pur_w = if compact { 34.0 } else { 58.0 };
-    let pur_gap = if compact { 4.0 } else { 6.0 };
-    let sr_w = if compact { 28.0 } else { 72.0 };
-    let imp_min_w = if compact { 32.0 } else { 74.0 };
-    let div_total = if compact { 31.0 } else { 35.0 };
-    let tabs_avail = (fw - left_pad - right_pad - flt_w - pur_gap - pur_w - sr_w - imp_min_w - div_total - tab_gap * 6.0).max(120.0);
-    let base_sum: f32 = base_tabs.iter().map(|t| t.3).sum();
-    let tab_scale = if base_sum > tabs_avail { tabs_avail / base_sum } else { 1.0 };
-    let tabs: [(&str, FilterTab, u8, f32); 7] = base_tabs.map(|(lbl, ft, code, tw)| {
-        (lbl, ft, code, (tw * tab_scale).floor().max(18.0))
-    });
-    let mut tab_cursor = fx + left_pad;
-    for (ti, &(_, _, _, tw)) in tabs.iter().enumerate() {
-        tab_cursor += tw + if ti + 1 < tabs.len() { tab_gap } else { 0.0 };
-    }
-    let flt_div_x = tab_cursor + if compact { 4.0 } else { 5.0 };
-    let flt_x = flt_div_x + if compact { 5.0 } else { 6.0 };
+    //    (compute `flt_x` / `flt_w` via shared layout helper for exact popover anchoring, `A04-23`).
+    let blade = filter_blade_layout(state, vw, vh);
+    let compact = blade.compact;
+    let fw = blade.fw;
+    let fx = blade.fx;
+    let fy = blade.fy;
+    let left_pad = blade.left_pad;
+    let right_pad = blade.right_pad;
+    let tab_gap = blade.tab_gap;
+    let tabs = blade.tabs;
+    let active_flt_count = blade.active_flt_count;
+    let flt_div_x = blade.flt_div_x;
+    let flt_x = blade.flt_x;
+    let flt_w = blade.flt_w;
+    let pur_w = blade.pur_w;
+    let pur_gap = blade.pur_gap;
+    let sr_w = blade.sr_w;
 
     let mut fb = elem_floating(UiBuilder::hash("flt_blade", 0), fx, fy, fw, FILTER_BLADE_H, false, 14, false);
     fb.style.kind = BP_UI_CMD_GLASS;
@@ -2354,7 +2315,7 @@ fn draw_library_overlays(
 
     b.raw_line(flt_div_x, fy + 10.0, flt_div_x, fy + 30.0, pal.hairline, lw, false, 0.0);
     let flt_active = state.filters_open || active_flt_count > 0;
-    let flt_hovered = state.hovered_hit == Some(HitAction::ToggleFilters);
+    let flt_hovered = state.is_hit_hovered_at(HitAction::ToggleFilters, flt_x, fy, flt_w, FILTER_BLADE_H);
     if flt_active {
         b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, active_fill, if state.filters_open || flt_hovered { pal.accent } else { pal.hairline }, 1.0);
         b.raw_rect(flt_x + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
@@ -2385,7 +2346,7 @@ fn draw_library_overlays(
     let pur_x = snap_pt(flt_x + flt_w + pur_gap, b.scale);
     let pur_y = snap_pt(fy + 7.0, b.scale);
     let pur_act = HitAction::set_content_purity(state.content_purity.cycle_next() as u8);
-    let pur_hovered = state.hovered_hit == Some(pur_act);
+    let pur_hovered = state.is_hit_hovered_at(pur_act, pur_x, fy, pur_w, FILTER_BLADE_H);
     let (pur_fill, pur_border, pur_border_w, pur_ink) = match state.content_purity {
         ContentPurity::Sfw => (
             pal.ink.with_alpha(if pur_hovered {
@@ -2642,16 +2603,7 @@ fn draw_library_overlays(
     // 4. Floating `FILTERS` popover + `SEARCH` / `IMPORT` bars above the blade/strip (z=16..17).
     let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 12.0 };
     let bar_h = 38.0;
-    let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
-    let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
-    let pop_h = avail_pop_h.min(filters_popover_ideal_h(state));
-    let show_popover = state.filters_open && pop_h >= 196.0;
-
-    if show_popover {
-        let pop_w = FILTER_POPOVER_W.min(vw - 48.0).max(300.0);
-        let flt_center = flt_x + flt_w * 0.5;
-        let pop_x = (flt_center - pop_w * 0.5).clamp(24.0, (vw - 24.0 - pop_w).max(24.0));
-        let pop_y = (next_overlay_bottom - pop_h).max(min_top);
+    if let Some((pop_x, pop_y, pop_w, pop_h)) = filters_popover_rect_for(state, vw, vh) {
         draw_filters_popover(state, b, pal, pop_x, pop_y, pop_w, pop_h, lw);
         next_overlay_bottom = pop_y - 10.0;
     }
@@ -2806,6 +2758,132 @@ fn draw_wallhaven_topic_strip(
     }
 }
 
+struct FilterBladeLayout {
+    compact: bool,
+    fw: f32,
+    fx: f32,
+    fy: f32,
+    left_pad: f32,
+    right_pad: f32,
+    tab_gap: f32,
+    tabs: [(&'static str, FilterTab, u8, f32); 7],
+    active_flt_count: usize,
+    flt_div_x: f32,
+    flt_x: f32,
+    flt_w: f32,
+    pur_w: f32,
+    pur_gap: f32,
+    sr_w: f32,
+}
+
+fn filter_blade_layout(state: &GuiState, vw: f32, vh: f32) -> FilterBladeLayout {
+    let compact = vw <= 960.0;
+    let target_fw = if compact { 566.0 } else { FILTER_BLADE_W };
+    let fw = target_fw.min(vw - 24.0).max(320.0);
+    let fx = (vw - fw) * 0.5;
+    let fy = vh - 24.0 - FILTER_BLADE_H;
+
+    let base_tabs: [(&str, FilterTab, u8, f32); 7] = if compact {
+        [
+            ("ALL", FilterTab::All, FilterTab::All.code(), 38.0),
+            ("GAL", FilterTab::Curated, FilterTab::Curated.code(), 40.0),
+            ("WH", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 36.0),
+            ("ESA", FilterTab::Space, FilterTab::Space.code(), 40.0),
+            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 50.0),
+            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 50.0),
+            ("SHDR", FilterTab::Shaders, FilterTab::Shaders.code(), 46.0),
+        ]
+    } else {
+        [
+            ("ALL", FilterTab::All, FilterTab::All.code(), 40.0),
+            ("GALLERY", FilterTab::Curated, FilterTab::Curated.code(), 68.0),
+            ("WALLHAVEN", FilterTab::Wallhaven, FilterTab::Wallhaven.code(), 84.0),
+            ("WEBB/ESO", FilterTab::Space, FilterTab::Space.code(), 74.0),
+            ("ANIME", FilterTab::Konachan, FilterTab::Konachan.code(), 54.0),
+            ("ALPHA", FilterTab::AlphaCoders, FilterTab::AlphaCoders.code(), 54.0),
+            ("SHADERS", FilterTab::Shaders, FilterTab::Shaders.code(), 68.0),
+        ]
+    };
+    let tab_gap = if compact { 2.0 } else { 3.0 };
+    let left_pad = if compact { 8.0 } else { 10.0 };
+    let right_pad = if compact { 8.0 } else { 10.0 };
+    let active_flt_count = state.active_popover_filter_count();
+    let flt_w = if compact {
+        56.0
+    } else if active_flt_count > 0 {
+        76.0
+    } else {
+        68.0
+    };
+    let pur_w = if compact { 34.0 } else { 58.0 };
+    let pur_gap = if compact { 4.0 } else { 6.0 };
+    let sr_w = if compact { 28.0 } else { 72.0 };
+    let imp_min_w = if compact { 32.0 } else { 74.0 };
+    let div_total = if compact { 31.0 } else { 35.0 };
+    let tabs_avail = (fw - left_pad - right_pad - flt_w - pur_gap - pur_w - sr_w - imp_min_w - div_total - tab_gap * 6.0).max(120.0);
+    let base_sum: f32 = base_tabs.iter().map(|t| t.3).sum();
+    let tab_scale = if base_sum > tabs_avail { tabs_avail / base_sum } else { 1.0 };
+    let tabs: [(&str, FilterTab, u8, f32); 7] = base_tabs.map(|(lbl, ft, code, tw)| {
+        (lbl, ft, code, (tw * tab_scale).floor().max(18.0))
+    });
+    let mut tab_cursor = fx + left_pad;
+    for (ti, &(_, _, _, tw)) in tabs.iter().enumerate() {
+        tab_cursor += tw + if ti + 1 < tabs.len() { tab_gap } else { 0.0 };
+    }
+    let flt_div_x = tab_cursor + if compact { 4.0 } else { 5.0 };
+    let flt_x = flt_div_x + if compact { 5.0 } else { 6.0 };
+    FilterBladeLayout {
+        compact,
+        fw,
+        fx,
+        fy,
+        left_pad,
+        right_pad,
+        tab_gap,
+        tabs,
+        active_flt_count,
+        flt_div_x,
+        flt_x,
+        flt_w,
+        pur_w,
+        pur_gap,
+        sr_w,
+    }
+}
+
+fn filters_popover_rect_for(state: &GuiState, vw: f32, vh: f32) -> Option<(f32, f32, f32, f32)> {
+    if state.view != GuiView::Library || !state.filters_open {
+        return None;
+    }
+    let blade = filter_blade_layout(state, vw, vh);
+    let mut next_overlay_bottom = blade.fy - 10.0;
+    if state.filter == FilterTab::Wallhaven {
+        let strip_y = blade.fy - 8.0 - TOPIC_STRIP_H;
+        next_overlay_bottom = strip_y - 10.0;
+    }
+    let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 12.0 };
+    let bar_h = 38.0;
+    let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
+    let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
+    let pop_h = avail_pop_h.min(filters_popover_ideal_h(state));
+    if pop_h < 196.0 {
+        return None;
+    }
+    let pop_w = FILTER_POPOVER_W.min(vw - 48.0).max(300.0);
+    let flt_center = blade.flt_x + blade.flt_w * 0.5;
+    let pop_x = (flt_center - pop_w * 0.5).clamp(24.0, (vw - 24.0 - pop_w).max(24.0));
+    let pop_y = (next_overlay_bottom - pop_h).max(min_top);
+    Some((pop_x, pop_y, pop_w, pop_h))
+}
+
+/// Shared geometry for Library's floating `FILTERS` popover (single source of truth for
+/// rendering and outside-click dismissal).
+pub fn filters_popover_rect(state: &GuiState) -> Option<(f32, f32, f32, f32)> {
+    let vw = state.viewport_w.max(MIN_VIEWPORT_W);
+    let vh = state.viewport_h.max(MIN_VIEWPORT_H);
+    filters_popover_rect_for(state, vw, vh)
+}
+
 fn filters_popover_ideal_h(state: &GuiState) -> f32 {
     let show_wh_nsfw_hint =
         state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key();
@@ -2855,19 +2933,74 @@ fn draw_filters_popover(
     let iw = w - 32.0;
     let mut cy = y + if tight_pop { 8.0 } else { 10.0 };
 
-    b.raw_text("FILTERS / SOURCES & CATALOG", ix, cy, iw * 0.72, 16.0, BP_FONT_SANS_BOLD, 10.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
     let can_reset = state.has_any_filter();
+    let close_w = 20.0;
+    let close_x = snap_pt(ix + iw - close_w, b.scale);
     let rst_w = 56.0;
-    let rst_x = ix + iw - rst_w;
-    b.raw_rect(rst_x, cy, rst_w, 16.0, if can_reset { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, pal.hairline, lw);
-    b.raw_text("RESET", rst_x, cy, rst_w, 16.0, BP_FONT_MONO_SEMI, 8.2, if can_reset { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    let rst_x = snap_pt(close_x - 4.0 - rst_w, b.scale);
+    let hdr_w = (rst_x - ix - 8.0).max(80.0);
+    let hdr_txt = truncate_with_ellipsis("FILTERS / SOURCES & CATALOG", hdr_w, BP_FONT_SANS_BOLD, 10.0, 0.35);
+    b.raw_text(&hdr_txt, ix, cy, hdr_w, 16.0, BP_FONT_SANS_BOLD, 10.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
+
+    let rst_hovered = state.hovered_hit == Some(HitAction::ResetFilters);
+    b.raw_rect(
+        rst_x,
+        cy,
+        rst_w,
+        16.0,
+        if rst_hovered {
+            pal.ink.with_alpha(0.14)
+        } else if can_reset {
+            pal.ink.with_alpha(0.08)
+        } else {
+            BpUiColor::clear()
+        },
+        if rst_hovered { pal.accent } else { pal.hairline },
+        lw,
+    );
+    b.raw_text(
+        "RESET",
+        rst_x,
+        cy,
+        rst_w,
+        16.0,
+        BP_FONT_MONO_SEMI,
+        8.2,
+        if can_reset || rst_hovered { pal.ink } else { pal.muted },
+        0.25,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
     b.hit(HitAction::ResetFilters, rst_x, cy, rst_w, 16.0);
+
+    let close_hovered = state.is_hit_hovered_at(HitAction::ToggleFilters, close_x, cy, close_w, 16.0);
+    b.raw_rect(
+        close_x,
+        cy,
+        close_w,
+        16.0,
+        if close_hovered { pal.ink.with_alpha(0.14) } else { BpUiColor::clear() },
+        if close_hovered { pal.accent } else { pal.hairline },
+        lw,
+    );
+    b.raw_text(
+        "\u{00D7}",
+        close_x,
+        cy,
+        close_w,
+        16.0,
+        BP_FONT_SANS_MED,
+        10.5,
+        if close_hovered { pal.ink } else { pal.muted },
+        0.0,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+    b.hit(HitAction::ToggleFilters, close_x, cy, close_w, 16.0);
     cy += if tight_pop { 19.0 } else { 21.0 };
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
 
     // Top global section: `CONTENT: SFW | SKETCHY | NSFW` (synced 1:1 with bottom purity pill)
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "CONTENT:", true, &[
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "CONTENT:", true, &[
         ("SFW", state.content_purity == ContentPurity::Sfw, false, HitAction::set_content_purity(0)),
         ("SKETCHY", state.content_purity == ContentPurity::Sketchy, true, HitAction::set_content_purity(1)),
         ("NSFW", state.content_purity == ContentPurity::Nsfw, true, HitAction::set_content_purity(2)),
@@ -2885,7 +3018,16 @@ fn draw_filters_popover(
         let box_y = snap_pt(cy, b.scale);
         let box_w = snap_pt(sx + sw, b.scale) - box_x;
         let box_h = snap_pt(row_h, b.scale);
-        b.raw_rect(box_x, box_y, box_w, box_h, pal.ink.with_alpha(0.06), pal.accent, lw);
+        let hint_hovered = state.is_hit_hovered_at(HitAction::FocusWallhavenKey, box_x, box_y, box_w, box_h);
+        b.raw_rect(
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            pal.ink.with_alpha(if hint_hovered { 0.12 } else { 0.06 }),
+            pal.accent,
+            lw,
+        );
         b.raw_rect(box_x + 6.0, box_y + (box_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
         let hint_w = (box_w - btn_w - 18.0).max(80.0);
         let hint_txt = truncate_with_ellipsis("WALLHAVEN 18+ NEEDS API KEY", hint_w, BP_FONT_MONO_REG, 7.6, 0.18);
@@ -2897,7 +3039,7 @@ fn draw_filters_popover(
         cy += row_step;
     }
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", raster_filters_enabled, &[
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "RES:", raster_filters_enabled, &[
         ("ANY", state.res_filter == ResolutionFilter::Any, false, HitAction::SetResolutionFilter(0)),
         ("1080P+", state.res_filter == ResolutionFilter::Fhd1080p, true, HitAction::SetResolutionFilter(1)),
         ("2K+", state.res_filter == ResolutionFilter::Qhd2k, true, HitAction::SetResolutionFilter(2)),
@@ -2905,7 +3047,7 @@ fn draw_filters_popover(
     ]);
     cy += row_step;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "ASPECT:", raster_filters_enabled, &[
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "ASPECT:", raster_filters_enabled, &[
         ("ANY", state.aspect_filter == AspectFilter::Any, false, HitAction::SetAspectFilter(0)),
         ("16:9", state.aspect_filter == AspectFilter::Ratio16x9, true, HitAction::SetAspectFilter(1)),
         ("16:10", state.aspect_filter == AspectFilter::Ratio16x10, true, HitAction::SetAspectFilter(2)),
@@ -2914,7 +3056,7 @@ fn draw_filters_popover(
     cy += row_step;
 
     if show_kind_row {
-        draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "KIND:", true, &[
+        draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "KIND:", true, &[
             ("ALL", state.kind_filter == KindFilter::All, false, HitAction::SetKindFilter(0)),
             ("IMAGES", state.kind_filter == KindFilter::Images, true, HitAction::SetKindFilter(1)),
             ("VIDEO", state.kind_filter == KindFilter::Video, true, HitAction::SetKindFilter(2)),
@@ -2926,7 +3068,7 @@ fn draw_filters_popover(
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "WH CAT:", raster_filters_enabled, &[
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "WH CAT:", raster_filters_enabled, &[
         ("ALL", state.wallhaven_category == WallhavenCategory::All, false, HitAction::SetWallhavenCategory(0)),
         ("GEN", state.wallhaven_category == WallhavenCategory::General, true, HitAction::SetWallhavenCategory(1)),
         ("ANIME", state.wallhaven_category == WallhavenCategory::Anime, true, HitAction::SetWallhavenCategory(2)),
@@ -2939,27 +3081,49 @@ fn draw_filters_popover(
         .enumerate()
         .map(|(i, &s)| (s.label(), state.wallhaven_sorting == s, i > 0, HitAction::set_wallhaven_sorting(i as u8)))
         .collect();
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "SORT:", raster_filters_enabled, &sort_opts);
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "SORT:", raster_filters_enabled, &sort_opts);
     cy += row_step;
 
     let range_enabled = raster_filters_enabled && state.wallhaven_sorting == WallhavenSorting::Toplist;
     let range_opts: Vec<(&str, bool, bool, HitAction)> = ALL_WALLHAVEN_TOP_RANGES
         .iter()
         .enumerate()
-        .map(|(i, &r)| (r.label(), state.wallhaven_top_range == r, range_enabled, HitAction::set_wallhaven_top_range(i as u8)))
+        .map(|(i, &r)| {
+            (
+                r.label(),
+                state.wallhaven_top_range == r,
+                range_enabled && r != crate::state::WallhavenTopRange::Month1,
+                HitAction::set_wallhaven_top_range(i as u8),
+            )
+        })
         .collect();
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RANGE:", range_enabled, &range_opts);
+    draw_compact_seg_row(state, b, pal, lw, ix, cy, iw, row_h, "RANGE:", range_enabled, &range_opts);
     cy += row_step;
 
-    // Color swatches row (when room allows — reserve space for Extra Sources & API keys on tight heights)
-    let reserve_after_color = if tight_pop { row_step * 3.0 + div_pad + 4.0 } else { row_step * 2.0 + 16.0 };
+    // Color swatches row (always reserve room for divider + ANIME + WH KEY + AC KEY rows).
+    let reserve_after_color = div_pad + row_step * 3.0 + 8.0;
     if cy + row_h + reserve_after_color <= y + h {
         let col_lbl = if raster_filters_enabled { lbl_col } else { pal.muted.with_alpha(0.55) };
         b.raw_text("COLOR:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, col_lbl, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let any_w = 34.0;
         let any_active = state.color_filter.is_none();
-        b.raw_rect(sx, cy, any_w, row_h, if any_active { pal.ink.with_alpha(0.12) } else { BpUiColor::clear() }, pal.hairline, 1.0);
-        b.raw_text("ANY", sx, cy, any_w, row_h, BP_FONT_MONO_REG, 7.8, if any_active && raster_filters_enabled { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let any_hovered = raster_filters_enabled && state.hovered_hit == Some(HitAction::set_color_filter(None));
+        b.raw_rect(
+            sx,
+            cy,
+            any_w,
+            row_h,
+            if any_active {
+                pal.ink.with_alpha(0.14)
+            } else if any_hovered {
+                pal.ink.with_alpha(0.08)
+            } else {
+                BpUiColor::clear()
+            },
+            if any_hovered { pal.accent } else { pal.hairline },
+            1.0,
+        );
+        b.raw_text("ANY", sx, cy, any_w, row_h, BP_FONT_MONO_REG, 7.8, if (any_active || any_hovered) && raster_filters_enabled { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         if raster_filters_enabled {
             b.hit(HitAction::set_color_filter(None), sx, cy, any_w, row_h);
         }
@@ -2979,8 +3143,11 @@ fn draw_filters_popover(
             let g = ((rgb >> 8) & 0xFF) as u8;
             let bl = (rgb & 0xFF) as u8;
             let selected = state.color_filter == Some(rgb);
+            let sw_hovered = raster_filters_enabled && state.hovered_hit == Some(HitAction::set_color_filter(Some(rgb)));
             if selected {
                 b.raw_rect(cx - 1.5, sw_y - 1.5, sw_size + 3.0, sw_size + 3.0, BpUiColor::clear(), pal.accent, 1.5);
+            } else if sw_hovered {
+                b.raw_rect(cx - 1.5, sw_y - 1.5, sw_size + 3.0, sw_size + 3.0, BpUiColor::clear(), pal.ink.with_alpha(0.75), 1.0);
             }
             b.raw_rect(cx, sw_y, sw_size, sw_size, BpUiColor::srgb(r, g, bl, sw_alpha), pal.hairline, 1.0);
             if raster_filters_enabled {
@@ -3000,8 +3167,15 @@ fn draw_filters_popover(
     if cy + row_h <= y + h - 4.0 {
         b.raw_text("ANIME:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let k_on = state.konachan_enabled;
-        let chip_fill = if k_on { pal.accent } else { pal.ink.with_alpha(0.06) };
-        let chip_border = if k_on { pal.accent } else { pal.hairline };
+        let k_hovered = state.hovered_hit == Some(HitAction::ToggleKonachanEnabled);
+        let chip_fill = if k_on {
+            pal.accent
+        } else if k_hovered {
+            pal.ink.with_alpha(0.12)
+        } else {
+            pal.ink.with_alpha(0.06)
+        };
+        let chip_border = if k_on || k_hovered { pal.accent } else { pal.hairline };
         let chip_ink = if k_on { pal.accent_ink } else { pal.ink };
         b.raw_rect(sx, cy, sw, row_h, chip_fill, chip_border, lw);
         let k_raw = if k_on {
@@ -3031,9 +3205,13 @@ fn draw_filters_popover(
         let clr_w = if has_k { 34.0 } else { 0.0 };
         let btns_w = (if editing { save_w + 4.0 } else { 0.0 }) + (if has_k { clr_w + 4.0 } else { 0.0 });
         let key_w = (sw - btns_w).max(80.0);
-        let key_border = if editing { pal.accent } else { pal.hairline };
+        let input_act = if editing { focus_act } else { edit_act };
+        let input_hovered = state.hovered_hit == Some(input_act);
+        let key_border = if editing || input_hovered { pal.accent } else { pal.hairline };
         let key_fill = if editing {
             pal.ink.with_alpha(0.10)
+        } else if input_hovered {
+            pal.ink.with_alpha(0.06)
         } else {
             BpUiColor::clear()
         };
@@ -3046,12 +3224,14 @@ fn draw_filters_popover(
         } else {
             "ADD PERSONAL KEY (OPTIONAL)".to_string()
         };
-        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.0, 0.25);
+        let text_pad_l = if editing && !has_display_key { 10.0 } else { 7.0 };
+        let text_w = (key_w - text_pad_l - 7.0).max(24.0);
+        let key_txt = truncate_with_ellipsis(&display_txt, text_w, BP_FONT_MONO_REG, 8.0, 0.25);
         b.raw_text(
             &key_txt,
-            sx + 7.0,
+            sx + text_pad_l,
             cy_row,
-            key_w - 14.0,
+            text_w,
             row_h,
             BP_FONT_MONO_REG,
             8.0,
@@ -3060,25 +3240,46 @@ fn draw_filters_popover(
             BP_UI_FLAG_TEXT_VCENTER,
         );
         if editing {
-            let caret_x = sx + 7.0 + if has_display_key {
-                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.0, 0.25).min(key_w - 16.0) + 1.5
+            let caret_x = if has_display_key {
+                sx + text_pad_l
+                    + crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.0, 0.25)
+                        .min(text_w - 2.0)
+                    + 1.5
             } else {
-                0.0
+                sx + 6.0
             };
             b.raw_rect(caret_x, cy_row + 3.5, lw.max(1.0), (row_h - 7.0).max(8.0), pal.accent, BpUiColor::clear(), 0.0);
         }
         // Clicking the input while editing keeps focus without wiping the draft;
         // clicking while idle starts editing.
-        b.hit(if editing { focus_act } else { edit_act }, sx, cy_row, key_w, row_h);
+        b.hit(input_act, sx, cy_row, key_w, row_h);
         let mut bx_btn = sx + key_w + 4.0;
         if editing {
-            b.raw_rect(bx_btn, cy_row, save_w, row_h, pal.accent, BpUiColor::clear(), 0.0);
+            let save_hovered = state.hovered_hit == Some(edit_act);
+            b.raw_rect(
+                bx_btn,
+                cy_row,
+                save_w,
+                row_h,
+                pal.accent,
+                if save_hovered { pal.ink } else { BpUiColor::clear() },
+                if save_hovered { lw } else { 0.0 },
+            );
             b.raw_text("SAVE", bx_btn, cy_row, save_w, row_h, BP_FONT_SANS_BOLD, 7.8, pal.accent_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.hit(edit_act, bx_btn, cy_row, save_w, row_h);
             bx_btn += save_w + 4.0;
         }
         if has_k {
-            b.raw_rect(bx_btn, cy_row, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
+            let clr_hovered = state.hovered_hit == Some(clear_act);
+            b.raw_rect(
+                bx_btn,
+                cy_row,
+                clr_w,
+                row_h,
+                pal.ink.with_alpha(if clr_hovered { 0.14 } else { 0.06 }),
+                if clr_hovered { pal.accent } else { pal.hairline },
+                1.0,
+            );
             b.raw_text("CLR", bx_btn, cy_row, clr_w, row_h, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.hit(clear_act, bx_btn, cy_row, clr_w, row_h);
         }
@@ -3140,6 +3341,7 @@ fn draw_filters_popover(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_compact_seg_row(
+    state: &GuiState,
     b: &mut UiBuilder,
     pal: &ThemePalette,
     lw: f32,
@@ -3174,6 +3376,7 @@ fn draw_compact_seg_row(
             snap_pt(sx + ((i + 1) as f32 * sw) / n as f32, b.scale)
         };
         let ow = (nx - ox).max(1.0);
+        let hovered = enabled && state.is_hit_hovered_at(act, ox, sy, ow, sh);
         if active {
             let fill = if !enabled {
                 pal.ink.with_alpha(0.06)
@@ -3183,6 +3386,8 @@ fn draw_compact_seg_row(
                 pal.ink.with_alpha(0.14)
             };
             b.raw_rect(ox, sy, ow, sh, fill, BpUiColor::clear(), 0.0);
+        } else if hovered {
+            b.raw_rect(ox, sy, ow, sh, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
         }
         if i > 0 && !active && !opts[i - 1].1 {
             b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, frame_col, lw, false, 0.0);
@@ -4620,12 +4825,18 @@ mod tests {
             .map(|i| SavedWallpaperItem {
                 id: asset_id_from_key(&format!("saved:test:{i}")),
                 title: format!("CARINA CLIFFS {i:02}"),
+                source: if i % 2 == 0 {
+                    ItemSource::Wallhaven
+                } else {
+                    ItemSource::Space
+                },
                 source_label: if i % 2 == 0 {
                     "WALLHAVEN".into()
                 } else {
                     "OBSERVATORY".into()
                 },
                 kind: ItemKind::Image,
+                rating: crate::state::ContentRating::Sfw,
                 path: format!("/tmp/saved_{i}.jpg"),
                 thumb_image_id: if i < 3 { (i as u32) + 2 } else { 0 },
                 mtime_sec: 1_700_000_000 + i,
@@ -4988,5 +5199,133 @@ mod tests {
         assert!(t_ac.contains("BROWSE ALL"));
         assert!(h_ac.iter().any(|h| h.action == HitAction::FocusAlphaCodersKey));
         assert!(!s.filters_open, "ALPHA tab must not auto-open FILTERS popover");
+    }
+
+    #[test]
+    fn v240_mt09_filters_popover_placement_blocking_redaction_and_close_button() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        for &(vw, vh) in &[(1280.0f32, 800.0f32), (1120.0, 720.0), (1120.0, 680.0)] {
+            for &tab in &[FilterTab::All, FilterTab::Wallhaven] {
+                let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+                s.viewport_w = vw;
+                s.viewport_h = vh;
+                s.set_filter(tab);
+                s.filters_open = true;
+                let _ = s.set_content_purity(ContentPurity::Nsfw);
+                s.set_status_info("CONTENT: NSFW · ADD WH KEY FOR WALLHAVEN 18+".to_string());
+                s.sync_layout();
+
+                let (px, py, pw, ph) =
+                    filters_popover_rect(&s).expect("filters popover must fit viewport");
+                assert!(px >= 23.5 && px + pw <= vw - 23.5, "popover X clipped at {vw}x{vh}");
+                assert!(
+                    py >= CMD_BLADE_TOP + CMD_BLADE_H + 10.0,
+                    "popover top collided with Command Blade at {vw}x{vh}"
+                );
+                let blade_top = vh - 24.0 - FILTER_BLADE_H;
+                let max_bot = if tab == FilterTab::Wallhaven {
+                    blade_top - 8.0 - TOPIC_STRIP_H - 8.0
+                } else {
+                    blade_top - 8.0
+                };
+                assert!(
+                    py + ph <= max_bot + 0.5,
+                    "popover bottom ({}) collided with Filter Blade/Topic Strip ({max_bot}) at {vw}x{vh}",
+                    py + ph
+                );
+
+                // Secret redaction check: raw draft & committed keys must NEVER appear in frame text!
+                s.start_wh_api_key_edit();
+                for ch in "RAW_WH_SECRET_987654".chars() {
+                    s.push_wh_api_key_char(ch);
+                }
+                s.ac_api_key_input = "RAW_AC_SECRET_123456".to_string();
+                let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                let txt = String::from_utf8_lossy(frame.text_bytes());
+                assert!(!txt.contains("RAW_WH_SECRET"), "raw WH draft leaked to UI text!");
+                assert!(!txt.contains("RAW_AC_SECRET"), "raw AC key leaked to UI text!");
+                assert!(txt.contains("SAVE"), "WH KEY editing must render SAVE button");
+                assert!(txt.contains("CLR"), "saved AC KEY must render CLR button");
+
+                // Popover header [ RESET ] and [ × ] close button must not overlap.
+                let rst = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::ResetFilters)
+                    .expect("ResetFilters hit");
+                let pop_close = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::ToggleFilters && h.y < blade_top)
+                    .expect("popover header [x] close hit");
+                assert!(
+                    rst.x + rst.w <= pop_close.x + 0.5,
+                    "RESET ({}) overlaps popover close [x] ({})",
+                    rst.x + rst.w,
+                    pop_close.x
+                );
+
+                // Disambiguated hover rect: hovering bottom Filter Blade FILTERS button must NOT
+                // echo hover onto the popover header [x] close button (nor purity pill onto CONTENT:).
+                let blade_flt = hits
+                    .iter()
+                    .find(|h| h.action == HitAction::ToggleFilters && h.y >= blade_top)
+                    .expect("bottom Filter Blade ToggleFilters hit");
+                s.hovered_hit = Some(HitAction::ToggleFilters);
+                s.hovered_hit_rect = Some((blade_flt.x, blade_flt.y, blade_flt.w, blade_flt.h));
+                assert!(
+                    s.is_hit_hovered_at(HitAction::ToggleFilters, blade_flt.x, blade_flt.y, blade_flt.w, blade_flt.h),
+                    "bottom FILTERS button must register hover at its own rect"
+                );
+                assert!(
+                    !s.is_hit_hovered_at(HitAction::ToggleFilters, pop_close.x, pop_close.y, pop_close.w, pop_close.h),
+                    "popover [x] button must NOT echo hover from bottom FILTERS button"
+                );
+                s.hovered_hit = None;
+                s.hovered_hit_rect = None;
+
+                // Empty space inside popover header title must resolve to HitAction::BLOCK,
+                // never falling through to SelectAsset cards underneath.
+                let probe_x = px + 40.0;
+                let probe_y = py + 14.0;
+                let top_hit = hits
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        probe_x >= h.x
+                            && probe_x <= h.x + h.w
+                            && probe_y >= h.y
+                            && probe_y <= h.y + h.h
+                    })
+                    .expect("hit at popover header title");
+                assert!(
+                    top_hit.action.is_blocker(),
+                    "empty space inside popover must hit BLOCK, got {:?}",
+                    top_hit.action
+                );
+
+                // Popover blocker (z=17) must stay strictly above any card hover overlay (z=8).
+                let first_id = s.items[0].id;
+                s.hovered_asset_id = Some(first_id);
+                let (_, hits_hov) = ui.build_frame(&s, 1.0 / 60.0);
+                let top_after_hov = hits_hov
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        probe_x >= h.x
+                            && probe_x <= h.x + h.w
+                            && probe_y >= h.y
+                            && probe_y <= h.y + h.h
+                    })
+                    .expect("popover hit above hovered card");
+                assert!(
+                    top_after_hov.action.is_blocker(),
+                    "popover BLOCK must sit above hovered card overlays, got {:?}",
+                    top_after_hov.action
+                );
+            }
+        }
     }
 }

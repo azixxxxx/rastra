@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('blade', 'library')]
+    [ValidateSet('blade', 'library', 'filters')]
     [string]$Suite = 'blade',
     [string]$BinaryPath = 'target\release\rastra.exe',
     [string]$ScreenshotDir = '',
@@ -258,6 +258,84 @@ public static class RastraWin32Driver
 
     [DllImport("user32.dll")]
     private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
+
+    private const uint CF_UNICODETEXT = 13;
+    private const uint GMEM_MOVEABLE_DDESHARE = 0x2002;
+
+    public static void SetClipboardText(string text)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            if (OpenClipboard(IntPtr.Zero))
+            {
+                try
+                {
+                    EmptyClipboard();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+                        IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE_DDESHARE, (UIntPtr)bytes.Length);
+                        if (hGlobal == IntPtr.Zero)
+                            throw new InvalidOperationException("GlobalAlloc failed for clipboard");
+                        bool transferred = false;
+                        try
+                        {
+                            IntPtr locked = GlobalLock(hGlobal);
+                            if (locked == IntPtr.Zero)
+                                throw new InvalidOperationException("GlobalLock failed for clipboard");
+                            try
+                            {
+                                Marshal.Copy(bytes, 0, locked, bytes.Length);
+                            }
+                            finally
+                            {
+                                GlobalUnlock(locked);
+                            }
+                            if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
+                                throw new InvalidOperationException("SetClipboardData failed");
+                            transferred = true;
+                        }
+                        finally
+                        {
+                            if (!transferred)
+                                GlobalFree(hGlobal);
+                        }
+                    }
+                    return;
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(25);
+        }
+        throw new InvalidOperationException("Failed to open Win32 clipboard after retries");
+    }
 
     public static void InitDpi()
     {
@@ -698,7 +776,7 @@ function Wait-InspectCondition([string]$label, [scriptblock]$predicate, [int]$ti
         Start-Sleep -Milliseconds 25
     }
     $diag = if ($null -ne $last) {
-        "present_id=$($last.present_id) view=$($last.view) theme=$($last.theme_id) filter=$($last.filter) filtered=$($last.filtered_count) scroll=$($last.scroll_y)/$($last.max_scroll_y) topic=$($last.wallhaven_topic) hov=$($last.hovered_asset_id) ipc_busy=$($last.ipc_busy) selected=$($last.selected_id) applied=$($last.applied_id) status_vis=$($last.status_visible) status='$($last.status)' daemon_run=$($last.daemon_running) paused=$($last.daemon_paused) search=$($last.search_open) query='$($last.query)' drawer=$($last.studio_drawer_open) vp=$($last.viewport_w)x$($last.viewport_h)"
+        "present_id=$($last.present_id) view=$($last.view) theme=$($last.theme_id) filter=$($last.filter) purity=$($last.purity) filters=$($last.filters_open) filtered=$($last.filtered_count) scroll=$($last.scroll_y)/$($last.max_scroll_y) topic=$($last.wallhaven_topic) hov=$($last.hovered_asset_id) ipc_busy=$($last.ipc_busy) selected=$($last.selected_id) applied=$($last.applied_id) status_vis=$($last.status_visible) status='$($last.status)' daemon_run=$($last.daemon_running) paused=$($last.daemon_paused) search=$($last.search_open) query='$($last.query)' drawer=$($last.studio_drawer_open) vp=$($last.viewport_w)x$($last.viewport_h)"
     } else {
         "no inspect JSON available (last_err='$script:lastReadInspectErr')"
     }
@@ -894,6 +972,98 @@ function Assert-CardHoverOverlay($snap, [string]$assetId, [string]$label) {
         }
     }
     return @{ apply = $app; fx = $fx }
+}
+
+function Assert-FiltersPopoverLayout($snap, [string]$label) {
+    Assert-LibraryLayout $snap $label
+    if (-not $snap.filters_open) {
+        throw "[$label] Expected filters_open=true"
+    }
+    $vw = [double]$snap.viewport_w
+    $vh = [double]$snap.viewport_h
+    $popBlock = @($snap.hits | Where-Object { $_.action -eq 'Block' -and [double]$_.h -ge 190.0 -and [double]$_.w -ge 290.0 }) | Select-Object -Last 1
+    if ($null -eq $popBlock) {
+        throw "[$label] FILTERS popover Block rect not found"
+    }
+    $px = [double]$popBlock.x
+    $py = [double]$popBlock.y
+    $pw = [double]$popBlock.w
+    $ph = [double]$popBlock.h
+    if ($px -lt 20.0 -or ($px + $pw) -gt ($vw - 20.0 + 0.5)) {
+        throw "[$label] Popover X clipped outside ${vw}x${vh}: ($px,$py,${pw}x${ph})"
+    }
+    $cmdBottom = 64.0
+    if ($py -lt ($cmdBottom + 8.0)) {
+        throw "[$label] Popover top ($py) collides with Command Blade ($cmdBottom)"
+    }
+    $bladeTop = $vh - 24.0 - 40.0
+    $maxBot = if ($snap.filter -eq 'wallhaven') { $bladeTop - 8.0 - 26.0 - 6.0 } else { $bladeTop - 6.0 }
+    if (($py + $ph) -gt ($maxBot + 1.0)) {
+        throw "[$label] Popover bottom ($($py + $ph)) collides with Filter Blade/Topic Strip ($maxBot) at ${vw}x${vh}"
+    }
+    $rst = Get-HitRect $snap 'ResetFilters'
+    $popCloseHits = @($snap.hits | Where-Object { $_.action -eq 'ToggleFilters' -and [double]$_.y -lt $bladeTop })
+    if ($popCloseHits.Count -eq 0) {
+        throw "[$label] Missing popover header [x] close button"
+    }
+    $popClose = $popCloseHits[$popCloseHits.Count - 1]
+    if (Rects-Overlap $rst $popClose) {
+        throw "[$label] Popover RESET overlaps header [x] close button"
+    }
+    $requiredInPop = @(
+        'ResetFilters',
+        'SetResolutionFilter:0', 'SetResolutionFilter:1', 'SetResolutionFilter:2', 'SetResolutionFilter:3',
+        'SetAspectFilter:0', 'SetAspectFilter:1', 'SetAspectFilter:2', 'SetAspectFilter:3',
+        'SetWallhavenCategory:0', 'SetWallhavenCategory:1', 'SetWallhavenCategory:2', 'SetWallhavenCategory:3',
+        'SetWallhavenSorting:0', 'SetWallhavenSorting:1', 'SetWallhavenSorting:2', 'SetWallhavenSorting:3', 'SetWallhavenSorting:4', 'SetWallhavenSorting:5',
+        'SetColorFilter:none',
+        'ToggleKonachanEnabled'
+    )
+    foreach ($act in $requiredInPop) {
+        $h = Get-HitRect $snap $act
+        if ($h.x -lt ($px - 1.0) -or $h.y -lt ($py - 1.0) -or ($h.x + $h.w) -gt ($px + $pw + 1.0) -or ($h.y + $h.h) -gt ($py + $ph + 1.0)) {
+            throw "[$label] Popover control '$act' spilled outside popover ($px,$py,${pw}x${ph}): ($($h.x),$($h.y),$($h.w),$($h.h))"
+        }
+    }
+    return $popBlock
+}
+
+function Get-FilterBladeToggleHit($snap) {
+    $bladeTop = [double]$snap.viewport_h - 65.0
+    $matches = @($snap.hits | Where-Object { $_.action -eq 'ToggleFilters' -and [double]$_.y -ge $bladeTop })
+    if ($matches.Count -eq 0) {
+        throw "Bottom Filter Blade ToggleFilters hit not found"
+    }
+    return $matches[$matches.Count - 1]
+}
+
+function Get-PopoverCloseHit($snap) {
+    $bladeTop = [double]$snap.viewport_h - 65.0
+    $matches = @($snap.hits | Where-Object { $_.action -eq 'ToggleFilters' -and [double]$_.y -lt $bladeTop })
+    if ($matches.Count -eq 0) {
+        throw "Popover header [x] ToggleFilters hit not found"
+    }
+    return $matches[$matches.Count - 1]
+}
+
+function Get-PurityHitInBand($snap, [int]$code, [bool]$inPopover) {
+    $bladeTop = [double]$snap.viewport_h - 65.0
+    $matches = @($snap.hits | Where-Object {
+        $_.action -eq "SetContentPurity:$code" -and (
+            ($inPopover -and [double]$_.y -lt $bladeTop) -or
+            ((-not $inPopover) -and [double]$_.y -ge $bladeTop)
+        )
+    })
+    if ($matches.Count -eq 0) {
+        throw "SetContentPurity:$code hit not found (inPopover=$inPopover)"
+    }
+    return $matches[$matches.Count - 1]
+}
+
+function Click-Rect($snap, $rect) {
+    $cx = [double]$rect.x + ([double]$rect.w * 0.5)
+    $cy = [double]$rect.y + ([double]$rect.h * 0.5)
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, $cx, $cy, [double]$snap.ui_scale)
 }
 
 function Save-Shot([string]$fileName) {
@@ -1442,6 +1612,435 @@ try {
     Start-Sleep -Milliseconds 150
     [void](Save-Shot "lib_20_import_hover.png")
     Record-Pass "[ + IMPORT ] hit target ($($impHit.w)x$($impHit.h)) & hover feedback verified without blocking OS modal"
+
+    } elseif ($Suite -eq 'filters') {
+
+    $testWhKey = 'test_wh_key_1234567890'
+    $testAcKey = 'test_ac_key_9876543210'
+    $cfgPath = Join-Path $testAppData 'Rastra\config.json'
+
+    # F1. Resize to 1280x800 and verify Global Purity Pill (SFW -> SKETCHY -> NSFW -> SFW) + Wallhaven 18+ hint + instant downgrade purge.
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Resize to 1280x800 for filters suite" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    Assert-LibraryLayout $snap "flt-init-1280"
+    if ($snap.purity -ne 'sfw') {
+        throw "Expected safe-by-default purity='sfw', got '$($snap.purity)'"
+    }
+
+    # Click Filter Blade purity pill: SFW -> SKETCHY.
+    Click-Rect $snap (Get-PurityHitInBand $snap 1 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill -> SKETCHY" {
+        param($s) ($s.purity -eq 'sketchy') -and $s.status_visible -and (-not $s.status_is_error)
+    }
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "flt_01_purity_sketchy.png")
+
+    # Click Filter Blade purity pill: SKETCHY -> NSFW (keyless -> must show actionable Wallhaven 18+ hint + ADD KEY CTA).
+    Click-Rect $snap (Get-PurityHitInBand $snap 2 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill -> NSFW + keyless hint" {
+        param($s) ($s.purity -eq 'nsfw') -and $s.status_visible -and (-not $s.status_is_error)
+    }
+    $hintHit = Get-HitRect $snap 'FocusWallhavenKey'
+    if ($hintHit.w -lt 120.0 -or $hintHit.h -lt 18.0) {
+        throw "Keyless NSFW Wallhaven hint rect unexpectedly small: $($hintHit.w)x$($hintHit.h)"
+    }
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "flt_02_purity_nsfw_hint.png")
+
+    # Clicking [ ADD KEY ] on the floating NSFW hint opens FILTERS popover and focuses WH KEY cleanly!
+    Click-Rect $snap $hintHit
+    $snap = Wait-InspectCondition "Floating ADD KEY hint opens FILTERS and focuses WH KEY" {
+        param($s) $s.filters_open -and $s.wh_key_editing
+    }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B) # Esc 1 -> cancels WH key edit, keeps popover open
+    $snap = Wait-InspectCondition "First Esc cancels WH key edit while keeping popover open" {
+        param($s) $s.filters_open -and (-not $s.wh_key_editing)
+    }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B) # Esc 2 -> closes popover
+    $snap = Wait-InspectCondition "Second Esc closes FILTERS popover" {
+        param($s) -not $s.filters_open
+    }
+
+    # Click Filter Blade purity pill: NSFW -> SFW (instant downgrade purge!).
+    Click-Rect $snap (Get-PurityHitInBand $snap 0 $false)
+    $snap = Wait-InspectCondition "Blade Purity pill downgrade NSFW -> SFW purges non-SFW items" {
+        param($s) ($s.purity -eq 'sfw') -and ([int]$s.non_sfw_items_count -eq 0) -and $s.status_visible -and (-not $s.status_is_error)
+    }
+    if (@($snap.hits | Where-Object { $_.action -eq 'FocusWallhavenKey' }).Count -gt 0) {
+        throw "Keyless NSFW hint lingered after downgrading back to SFW!"
+    }
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "flt_03_purity_sfw.png")
+    Record-Pass "Global Purity Pill (SFW -> SKETCHY -> NSFW + ADD KEY hint -> SFW instant purge) verified"
+
+    # F2. Open/Close FILTERS Popover (1280x800 & 1120x720), Dismissal (Esc / [x] / FILTERS toggle / outside click), and Click-Through Blocking.
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Open FILTERS popover at 1280x800" { param($s) $s.filters_open }
+    $popRect = Assert-FiltersPopoverLayout $snap "flt-pop-1280"
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "flt_04_popover_twilight_1280.png")
+
+    # Click-through isolation: hover & click empty header title area INSIDE popover (Block at z=17).
+    $selBeforeBlock = $snap.selected_id
+    $appBeforeBlock = $snap.applied_id
+    $insideEmptyX = [double]$popRect.x + 36.0
+    $insideEmptyY = [double]$popRect.y + 16.0
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, $insideEmptyX, $insideEmptyY, [double]$snap.ui_scale)
+    Start-Sleep -Milliseconds 100
+    $snap = Read-InspectJson
+    if ($null -ne $snap.hovered_asset_id) {
+        throw "BUG: Hovering inside FILTERS popover leaked hover to underlying Library card ($($snap.hovered_asset_id))!"
+    }
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, $insideEmptyX, $insideEmptyY, [double]$snap.ui_scale)
+    Start-Sleep -Milliseconds 180
+    $snap = Read-InspectJson
+    if (-not $snap.filters_open) {
+        throw "BUG: Clicking empty space INSIDE FILTERS popover closed the popover!"
+    }
+    if ($snap.selected_id -ne $selBeforeBlock -or $snap.applied_id -ne $appBeforeBlock -or $snap.view -ne 'library') {
+        throw "BUG: Click inside FILTERS popover bled through to underlying Library card!"
+    }
+
+    # Close via popover header [x] button.
+    Click-Rect $snap (Get-PopoverCloseHit $snap)
+    $snap = Wait-InspectCondition "Popover header [x] closes FILTERS" { param($s) -not $s.filters_open }
+
+    # Re-open then close by clicking bottom Filter Blade FILTERS toggle button again.
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Re-open FILTERS popover" { param($s) $s.filters_open }
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Clicking Filter Blade FILTERS button toggles closed" { param($s) -not $s.filters_open }
+
+    # Re-open then close via Esc.
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Re-open FILTERS for Esc close" { param($s) $s.filters_open }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "Esc closes FILTERS popover" { param($s) -not $s.filters_open }
+
+    # Re-open then click OUTSIDE popover (over Library grid to the left of popover) -> must close popover WITHOUT triggering card!
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Re-open FILTERS for outside-click dismissal" { param($s) $s.filters_open }
+    $popRect2 = Assert-FiltersPopoverLayout $snap "flt-pop-outside-check"
+    $selBeforeOut = $snap.selected_id
+    $appBeforeOut = $snap.applied_id
+    $outsideX = [Math]::Max(24.0, [double]$popRect2.x * 0.5)
+    $outsideY = [double]$popRect2.y + ([double]$popRect2.h * 0.5)
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, $outsideX, $outsideY, [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Outside click closes FILTERS popover cleanly" { param($s) -not $s.filters_open }
+    if ($snap.applied_id -ne $appBeforeOut -or $snap.view -ne 'library' -or $snap.selected_id -ne $selBeforeOut) {
+        throw "BUG: Outside click dismissing FILTERS popover accidentally triggered an underlying Library card!"
+    }
+
+    # Verify crisp placement at 1120x720 on WALLHAVEN tab (with Topic Strip active!).
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1120, 720, $false)
+    $snap = Wait-InspectCondition "Resize to 1120x720" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1120.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 720.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'SetFilter:2')
+    $snap = Wait-InspectCondition "Switch to WALLHAVEN at 1120x720" { param($s) $s.filter -eq 'wallhaven' }
+    Click-Rect $snap (Get-FilterBladeToggleHit $snap)
+    $snap = Wait-InspectCondition "Open FILTERS at 1120x720 over WALLHAVEN + Topic Strip" { param($s) $s.filters_open }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-wallhaven-1120")
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "flt_05_popover_wallhaven_1120.png")
+
+    # Restore 1280x800 and return to ALL tab with popover open.
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Restore 1280x800" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'SetFilter:0')
+    $snap = Wait-InspectCondition "Return to ALL tab with popover open" { param($s) $s.filter -eq 'all' -and $s.filters_open }
+    Record-Pass "FILTERS popover placement (1280x800 & 1120x720), click-through blocking, and all 4 close paths ([x]/toggle/Esc/outside) verified"
+
+    # F3. Click EVERY filter chip inside FILTERS popover + live effect + RESET.
+    $baselineCount = [int]$snap.filtered_count
+
+    # CONTENT row inside popover: SKETCHY -> NSFW (with inline hint) -> SFW.
+    Click-Rect $snap (Get-PurityHitInBand $snap 1 $true)
+    $snap = Wait-InspectCondition "Popover CONTENT -> SKETCHY" { param($s) $s.purity -eq 'sketchy' }
+    Click-Rect $snap (Get-PurityHitInBand $snap 2 $true)
+    $snap = Wait-InspectCondition "Popover CONTENT -> NSFW" { param($s) $s.purity -eq 'nsfw' }
+    [void](Get-HitRect $snap 'FocusWallhavenKey')
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-nsfw-hint-1280")
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "flt_06_popover_nsfw_hint.png")
+    Click-Rect $snap (Get-PurityHitInBand $snap 0 $true)
+    $snap = Wait-InspectCondition "Popover CONTENT downgrade NSFW -> SFW" {
+        param($s) ($s.purity -eq 'sfw') -and ([int]$s.non_sfw_items_count -eq 0)
+    }
+
+    # RES row: 1080P+ -> 2K+ -> 4K+ -> ANY.
+    foreach ($rc in @(
+        @{ code = 1; name = '1080p' },
+        @{ code = 2; name = '2k' },
+        @{ code = 3; name = '4k' },
+        @{ code = 0; name = 'any' }
+    )) {
+        [void](Click-Action $snap "SetResolutionFilter:$($rc.code)")
+        $want = $rc.name
+        $snap = Wait-InspectCondition "RES -> $want" { param($s) $s.res_filter -eq $want }
+        if ($want -eq '4k' -and [int]$snap.filtered_count -ge $baselineCount) {
+            throw "RES 4K+ filter did not narrow Library results (4k=$($snap.filtered_count), baseline=$baselineCount)"
+        }
+    }
+
+    # ASPECT row: 16:9 -> 16:10 -> 21:9 -> ANY.
+    foreach ($ac in @(
+        @{ code = 1; name = '16x9' },
+        @{ code = 2; name = '16x10' },
+        @{ code = 3; name = '21x9' },
+        @{ code = 0; name = 'any' }
+    )) {
+        [void](Click-Action $snap "SetAspectFilter:$($ac.code)")
+        $want = $ac.name
+        $snap = Wait-InspectCondition "ASPECT -> $want" { param($s) $s.aspect_filter -eq $want }
+        if ($want -eq '21x9' -and [int]$snap.filtered_count -ge $baselineCount) {
+            throw "ASPECT 21:9 filter did not narrow Library results (21x9=$($snap.filtered_count), baseline=$baselineCount)"
+        }
+    }
+
+    # WH CAT row: GEN -> ANIME -> PPL -> ALL.
+    foreach ($cc in @(
+        @{ code = 1; name = 'general' },
+        @{ code = 2; name = 'anime' },
+        @{ code = 3; name = 'people' },
+        @{ code = 0; name = 'all' }
+    )) {
+        [void](Click-Action $snap "SetWallhavenCategory:$($cc.code)")
+        $want = $cc.name
+        $snap = Wait-InspectCondition "WH CAT -> $want" { param($s) $s.wallhaven_category -eq $want }
+    }
+
+    # SORT row: HOT/NEW/FAV/RND/REL (RANGE disabled) -> TOP (RANGE enabled).
+    foreach ($sc in @(
+        @{ code = 1; name = 'hot' },
+        @{ code = 2; name = 'new' },
+        @{ code = 3; name = 'fav' },
+        @{ code = 4; name = 'rnd' },
+        @{ code = 5; name = 'rel' }
+    )) {
+        [void](Click-Action $snap "SetWallhavenSorting:$($sc.code)")
+        $want = $sc.name
+        $snap = Wait-InspectCondition "SORT -> $want" { param($s) $s.wallhaven_sorting -eq $want }
+        if (@($snap.hits | Where-Object { $_.action -match '^SetWallhavenTopRange:' }).Count -ne 0) {
+            throw "RANGE hits should be disabled when SORT=$want"
+        }
+    }
+    [void](Click-Action $snap 'SetWallhavenSorting:0')
+    $snap = Wait-InspectCondition "SORT -> top re-enables RANGE" { param($s) $s.wallhaven_sorting -eq 'top' }
+
+    # RANGE row: 1D -> 1W -> 6M -> 1Y -> 1M.
+    foreach ($rg in @(
+        @{ code = 0; name = '1d' },
+        @{ code = 1; name = '1w' },
+        @{ code = 3; name = '6m' },
+        @{ code = 4; name = '1y' },
+        @{ code = 2; name = '1m' }
+    )) {
+        [void](Click-Action $snap "SetWallhavenTopRange:$($rg.code)")
+        $want = $rg.name
+        $snap = Wait-InspectCondition "RANGE -> $want" { param($s) $s.wallhaven_top_range -eq $want }
+    }
+
+    # COLOR row: click swatch -> active -> click same swatch toggles OFF -> click another -> click ANY clears.
+    [void](Click-Action $snap 'SetColorFilter:cc3333')
+    $snap = Wait-InspectCondition "COLOR -> cc3333" { param($s) $s.color_filter -eq 'cc3333' }
+    [void](Click-Action $snap 'SetColorFilter:cc3333')
+    $snap = Wait-InspectCondition "COLOR cc3333 toggle-off -> null" { param($s) $null -eq $s.color_filter }
+    [void](Click-Action $snap 'SetColorFilter:0066cc')
+    $snap = Wait-InspectCondition "COLOR -> 0066cc" { param($s) $s.color_filter -eq '0066cc' }
+    [void](Click-Action $snap 'SetColorFilter:none')
+    $snap = Wait-InspectCondition "COLOR ANY -> null" { param($s) $null -eq $s.color_filter }
+
+    # ANIME Konachan toggle ON -> OFF.
+    [void](Click-Action $snap 'ToggleKonachanEnabled')
+    $snap = Wait-InspectCondition "ANIME Konachan toggle ON" { param($s) [bool]$s.konachan_enabled }
+    [void](Click-Action $snap 'ToggleKonachanEnabled')
+    $snap = Wait-InspectCondition "ANIME Konachan toggle OFF" { param($s) -not [bool]$s.konachan_enabled }
+
+    # Multi-filter + RESET clears every filter and downgrades SKETCHY -> SFW cleanly.
+    [void](Click-Action $snap 'SetResolutionFilter:3')
+    [void](Click-Action $snap 'SetAspectFilter:1')
+    [void](Click-Action $snap 'SetWallhavenSorting:1')
+    Click-Rect $snap (Get-PurityHitInBand $snap 1 $true)
+    $snap = Wait-InspectCondition "Multi-filter state active before RESET" {
+        param($s) ($s.res_filter -eq '4k') -and ($s.aspect_filter -eq '16x9') -and ($s.wallhaven_sorting -eq 'hot') -and ($s.purity -eq 'sketchy') -and ([int]$s.active_popover_filter_count -ge 3)
+    }
+    $narrowedCount = [int]$snap.filtered_count
+    [void](Click-Action $snap 'ResetFilters')
+    $snap = Wait-InspectCondition "RESET clears all filters and restores SFW" {
+        param($s) ($s.res_filter -eq 'any') -and ($s.aspect_filter -eq 'any') -and ($s.wallhaven_sorting -eq 'top') -and ($s.purity -eq 'sfw') -and ([int]$s.active_popover_filter_count -eq 0) -and ([int]$s.non_sfw_items_count -eq 0) -and ([int]$s.filtered_count -gt $narrowedCount) -and ([int]$s.filtered_count -ge 50)
+    }
+    Record-Pass "Every FILTERS popover control (CONTENT/RES/ASPECT/WH CAT/SORT/RANGE/COLOR/ANIME/RESET) verified live"
+
+    # F4. API Key Inputs (Wallhaven & AlphaCoders): Type, Backspace, Draft vs Esc-Cancel, Ctrl+V Paste, SAVE/Enter Commit, Persistence, CLR, & Zero Secret Leak.
+    # --- Wallhaven API key ---
+    [void](Click-Action $snap 'ToggleWallhavenKeyEdit')
+    $snap = Wait-InspectCondition "WH KEY input focused" { param($s) $s.wh_key_editing -and (-not $s.has_wallhaven_key) }
+    [RastraWin32Driver]::SendUnicodeText($guiHwnd, 'ab')
+    $snap = Wait-InspectCondition "WH KEY draft accepts typing" { param($s) $s.wh_key_draft_nonempty -and (-not $s.has_wallhaven_key) }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x08) # Backspace
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x08) # Backspace
+    $snap = Wait-InspectCondition "WH KEY Backspace empties draft" { param($s) (-not $s.wh_key_draft_nonempty) -and (-not $s.has_wallhaven_key) }
+    [RastraWin32Driver]::SendUnicodeText($guiHwnd, $testWhKey)
+    $snap = Wait-InspectCondition "WH KEY typed dummy key stays uncommitted draft" { param($s) $s.wh_key_draft_nonempty -and (-not $s.has_wallhaven_key) }
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "flt_07_wh_key_draft_masked.png")
+
+    # Esc cancels draft without committing or closing popover.
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "Esc cancels WH KEY draft and keeps popover open" {
+        param($s) (-not $s.wh_key_editing) -and (-not $s.has_wallhaven_key) -and (-not $s.wh_key_draft_nonempty) -and $s.filters_open
+    }
+    if ((Test-Path -LiteralPath $cfgPath) -and ([System.IO.File]::ReadAllText($cfgPath).Contains($testWhKey))) {
+        throw "SECURITY BUG: Uncommitted WH KEY leaked to config.json after Esc cancel!"
+    }
+
+    # Re-focus, paste via Win32 clipboard + Ctrl+V, clear clipboard, click [ SAVE ] button.
+    [void](Click-Action $snap 'ToggleWallhavenKeyEdit')
+    $snap = Wait-InspectCondition "Re-focus WH KEY for Ctrl+V paste" { param($s) $s.wh_key_editing }
+    [RastraWin32Driver]::SetClipboardText($testWhKey)
+    try {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $true, [uint16][char]'V')
+        $snap = Wait-InspectCondition "Ctrl+V pasted WH KEY into draft" { param($s) $s.wh_key_draft_nonempty -and (-not $s.has_wallhaven_key) }
+    } finally {
+        try { [RastraWin32Driver]::SetClipboardText('') } catch { Write-Warning "Clipboard cleanup warning: $($_.Exception.Message)" }
+    }
+    # Click [ SAVE ] button (while editing, input box is FocusWallhavenKey and SAVE button is ToggleWallhavenKeyEdit).
+    [void](Click-Action $snap 'ToggleWallhavenKeyEdit')
+    $snap = Wait-InspectCondition "SAVE commits WH KEY cleanly" {
+        param($s) (-not $s.wh_key_editing) -and $s.has_wallhaven_key -and (-not $s.wh_key_draft_nonempty) -and $s.status_visible -and (-not $s.status_is_error)
+    }
+    if ($snap.status.Contains($testWhKey)) {
+        throw "SECURITY BUG: Raw WH API key leaked in status toast!"
+    }
+    $rawInspect1 = [System.IO.File]::ReadAllText($inspectFile)
+    if ($rawInspect1.Contains($testWhKey)) {
+        throw "SECURITY BUG: Raw WH API key leaked in RASTRA_UI_TEST_INSPECT_FILE!"
+    }
+    if (-not (Test-Path -LiteralPath $cfgPath) -or -not ([System.IO.File]::ReadAllText($cfgPath).Contains($testWhKey))) {
+        throw "WH API key was not persisted to isolated temp config.json ($cfgPath)"
+    }
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "flt_08_wh_key_saved_masked.png")
+
+    # Clear WH KEY via [ CLR ] -> removes from state and temp config.json.
+    [void](Click-Action $snap 'ClearWallhavenKey')
+    $snap = Wait-InspectCondition "CLR removes WH KEY" {
+        param($s) (-not $s.has_wallhaven_key) -and (-not $s.wh_key_editing) -and $s.status_visible -and (-not $s.status_is_error)
+    }
+    if ([System.IO.File]::ReadAllText($cfgPath).Contains($testWhKey)) {
+        throw "WH API key remained in temp config.json after CLR!"
+    }
+
+    # --- AlphaCoders API key ---
+    [void](Click-Action $snap 'ToggleAlphaCodersKeyEdit')
+    $snap = Wait-InspectCondition "AC KEY input focused" { param($s) $s.ac_key_editing -and (-not $s.has_alphacoders_key) }
+    [RastraWin32Driver]::SendUnicodeText($guiHwnd, $testAcKey)
+    $snap = Wait-InspectCondition "AC KEY typed dummy key stays uncommitted draft" { param($s) $s.ac_key_draft_nonempty -and (-not $s.has_alphacoders_key) }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x08) # Backspace
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B) # Esc cancel
+    $snap = Wait-InspectCondition "Esc cancels AC KEY draft and keeps popover open" {
+        param($s) (-not $s.ac_key_editing) -and (-not $s.has_alphacoders_key) -and (-not $s.ac_key_draft_nonempty) -and $s.filters_open
+    }
+
+    # Re-focus, paste via Ctrl+V, commit via Enter, verify persistence + redaction, then CLR.
+    [void](Click-Action $snap 'ToggleAlphaCodersKeyEdit')
+    $snap = Wait-InspectCondition "Re-focus AC KEY for Ctrl+V paste" { param($s) $s.ac_key_editing }
+    [RastraWin32Driver]::SetClipboardText($testAcKey)
+    try {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $true, [uint16][char]'V')
+        $snap = Wait-InspectCondition "Ctrl+V pasted AC KEY into draft" { param($s) $s.ac_key_draft_nonempty -and (-not $s.has_alphacoders_key) }
+    } finally {
+        try { [RastraWin32Driver]::SetClipboardText('') } catch { Write-Warning "Clipboard cleanup warning: $($_.Exception.Message)" }
+    }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x0D) # Enter commits
+    $snap = Wait-InspectCondition "Enter commits AC KEY cleanly" {
+        param($s) (-not $s.ac_key_editing) -and $s.has_alphacoders_key -and (-not $s.ac_key_draft_nonempty)
+    }
+    if ($snap.status.Contains($testAcKey)) {
+        throw "SECURITY BUG: Raw AC API key leaked in status toast!"
+    }
+    $rawInspect2 = [System.IO.File]::ReadAllText($inspectFile)
+    if ($rawInspect2.Contains($testAcKey)) {
+        throw "SECURITY BUG: Raw AC API key leaked in RASTRA_UI_TEST_INSPECT_FILE!"
+    }
+    if (-not ([System.IO.File]::ReadAllText($cfgPath).Contains($testAcKey))) {
+        throw "AC API key was not persisted to isolated temp config.json ($cfgPath)"
+    }
+    [void](Click-Action $snap 'ClearAlphaCodersKey')
+    $snap = Wait-InspectCondition "CLR removes AC KEY" {
+        param($s) (-not $s.has_alphacoders_key) -and (-not $s.ac_key_editing)
+    }
+    if ([System.IO.File]::ReadAllText($cfgPath).Contains($testAcKey)) {
+        throw "AC API key remained in temp config.json after CLR!"
+    }
+
+    # Verify ZERO raw secrets in GUI or daemon stdout/stderr logs!
+    foreach ($logName in @('gui.out.log', 'gui.err.log', 'daemon.out.log', 'daemon.err.log')) {
+        $lp = Join-Path $tempRoot $logName
+        if (Test-Path -LiteralPath $lp) {
+            $fsLog = [System.IO.File]::Open($lp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try {
+                $srLog = New-Object System.IO.StreamReader($fsLog, [System.Text.Encoding]::UTF8)
+                $logBody = $srLog.ReadToEnd()
+            } finally {
+                $fsLog.Dispose()
+            }
+            if ($logBody.Contains($testWhKey) -or $logBody.Contains($testAcKey)) {
+                throw "SECURITY BUG: Raw API key leaked into $logName!"
+            }
+        }
+    }
+    Record-Pass "API Key inputs (WH & AC: Type, Backspace, Esc cancel, Ctrl+V paste, SAVE/Enter commit, config persist, CLR, zero leaks in inspect/toast/logs) verified"
+
+    # F5. All 5 themes contrast & readability screenshots (TWILIGHT SLATE already captured in flt_04, plus MORNING MIST, LIMESTONE BRAUN, BLUEPRINT FOG, CELADON SAGE).
+    [void](Click-Action $snap 'ThemeSwatch:1')
+    $snap = Wait-InspectCondition "Switch to MORNING MIST with open FILTERS popover" {
+        param($s) ($s.theme_id -eq 'morning_mist') -and $s.filters_open
+    }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-morning-mist")
+    Start-Sleep -Milliseconds 260
+    [void](Save-Shot "flt_09_popover_morning_mist.png")
+
+    [void](Click-Action $snap 'ThemeSwatch:2')
+    $snap = Wait-InspectCondition "Switch to LIMESTONE BRAUN with open FILTERS popover" {
+        param($s) ($s.theme_id -eq 'limestone_braun') -and $s.filters_open
+    }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-limestone")
+    Start-Sleep -Milliseconds 260
+    [void](Save-Shot "flt_10_popover_limestone.png")
+
+    [void](Click-Action $snap 'ThemeSwatch:3')
+    $snap = Wait-InspectCondition "Switch to BLUEPRINT FOG with open FILTERS popover" {
+        param($s) ($s.theme_id -eq 'blueprint_fog') -and $s.filters_open
+    }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-blueprint")
+    Start-Sleep -Milliseconds 260
+    [void](Save-Shot "flt_11_popover_blueprint.png")
+
+    [void](Click-Action $snap 'ThemeSwatch:4')
+    $snap = Wait-InspectCondition "Switch to CELADON SAGE with open FILTERS popover" {
+        param($s) ($s.theme_id -eq 'celadon_sage') -and $s.filters_open
+    }
+    [void](Assert-FiltersPopoverLayout $snap "flt-pop-celadon")
+    Start-Sleep -Milliseconds 260
+    [void](Save-Shot "flt_12_popover_celadon.png")
+
+    [void](Click-Action $snap 'ThemeSwatch:0')
+    $snap = Wait-InspectCondition "Restore TWILIGHT SLATE" { param($s) $s.theme_id -eq 'twilight_slate' }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "Close FILTERS popover via Esc" { param($s) -not $s.filters_open }
+    Record-Pass "FILTERS popover 5-theme contrast (TWILIGHT SLATE, MORNING MIST, LIMESTONE BRAUN, BLUEPRINT FOG, CELADON SAGE) verified"
 
     }
 
