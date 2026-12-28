@@ -11,7 +11,10 @@ use crate::binary::{
     join_path_style, read_file_capped, read_to_string_capped, read_u32_le,
 };
 use crate::pkg::{parse_pkg_index, pkg_index_read, sanitize_entry_path};
-use crate::tex::{DecodedTex, decode_tex_primary, decompress_bc_to_rgba, parse_tex_with_budget};
+use crate::tex::{
+    DecodedTex, FIF_MP4, FIF_UNKNOWN, decode_tex_primary_with_budget,
+    decompress_bc_to_rgba_with_budget, parse_tex_with_budget,
+};
 
 /// Maximum cumulative decoded RGBA bytes across all layers of one scene (256 MiB).
 pub const SCENE_MAX_TEX_BYTES: u64 = 268_435_456;
@@ -743,24 +746,38 @@ fn decode_scene_texture(
     let low = ascii_lower(path);
     if low.ends_with(".tex") {
         let (tw, th) = precheck_tex_dims(bytes, path)?;
-        // TEXB0003 encoded PNG/JPEG commonly carries 0x0 header dimensions.
-        // Real dimensions and the cumulative budget are checked after decoding.
+        // Fast reject on non-zero header dims before LZ4 decompression; real mipmap dimensions
+        // are always re-validated below before any RGBA decode allocation.
         if tw != 0 && th != 0 {
-        let _pre = check_tex_budget(tw, th, total_so_far, path)?;
+            let _pre = check_tex_budget(tw, th, total_so_far, path)?;
         }
-        let remaining = SCENE_MAX_TEX_BYTES.saturating_sub(total_so_far) as usize;
+        let remaining_u64 = SCENE_MAX_TEX_BYTES.saturating_sub(total_so_far);
+        let remaining = usize::try_from(remaining_u64).unwrap_or(usize::MAX);
         let tex = parse_tex_with_budget(bytes, remaining)
             .map_err(|e| format!("invalid tex {path}: {}", e.msg))?;
-        let decoded =
-            decode_tex_primary(&tex).map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
+        let mip = tex
+            .images
+            .first()
+            .and_then(|img| img.mipmaps.first())
+            .ok_or_else(|| format!("tex decode failed {path}: tex file has no mipmaps"))?;
+        if tex.image_format == FIF_MP4 {
+            return Err(format!("video texture unsupported in scene layer: {path}"));
+        }
+        if tex.image_format != FIF_UNKNOWN {
+            // Decode directly from the parsed mip slice without cloning up to 64 MiB.
+            return decode_encoded_bytes(&mip.bytes, path, total_so_far);
+        }
+        // Enforce the cumulative 256 MiB RGBA budget against real mip dims BEFORE decoding.
+        let expected_need = check_tex_budget(mip.width, mip.height, total_so_far, path)?;
+        let decoded = decode_tex_primary_with_budget(&tex, remaining_u64)
+            .map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
         match decoded {
             DecodedTex::Rgba {
                 width,
                 height,
                 pixels,
             } => {
-                let need = check_tex_budget(width, height, total_so_far, path)?;
-                if pixels.len() as u64 != need {
+                if pixels.len() as u64 != expected_need {
                     return Err(format!("tex RGBA byte size mismatch: {path}"));
                 }
                 Ok((width, height, pixels))
@@ -777,9 +794,10 @@ fn decode_scene_texture(
                 height,
                 blocks,
             } => {
-                let pixels = decompress_bc_to_rgba(format, width, height, &blocks)
-                    .map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
                 let need = check_tex_budget(width, height, total_so_far, path)?;
+                let pixels =
+                    decompress_bc_to_rgba_with_budget(format, width, height, &blocks, remaining_u64)
+                        .map_err(|e| format!("tex decode failed {path}: {}", e.msg))?;
                 if pixels.len() as u64 != need {
                     return Err(format!("tex RGBA byte size mismatch: {path}"));
                 }
@@ -908,7 +926,16 @@ fn load_scene_from_dir_text(scene_text: &str, base_dir: &str) -> Result<SceneDoc
             ));
         }
         let full = resolve_contained_path(base_dir, &res.path)?;
-        let tex_bytes = read_file_capped(&full, MAX_TEX_FILE_BYTES)
+        let low_path = ascii_lower(&res.path);
+        let read_cap = if low_path.ends_with(".png")
+            || low_path.ends_with(".jpg")
+            || low_path.ends_with(".jpeg")
+        {
+            MAX_IMAGE_FILE_BYTES
+        } else {
+            MAX_TEX_FILE_BYTES
+        };
+        let tex_bytes = read_file_capped(&full, read_cap)
             .map_err(|e| format!("scene texture missing or unreadable ({}): {e}", res.path))?;
         let (w, h, rgba) = decode_scene_texture(&tex_bytes, &res.path, total)?;
         let need = w as u64 * h as u64 * 4;
@@ -2510,5 +2537,19 @@ mod tests {
             sanitize_scene_path("materials/bg.json").expect("valid"),
             "materials/bg.json"
         );
+    }
+
+    #[test]
+    fn scene_tex_enforces_budget_before_rgba_expansion_even_with_spoofed_header_dims() {
+        // Build a valid R8 64x64 .tex (4 KiB raw payload, 16 KiB decoded RGBA), then spoof
+        // header texture_width/texture_height (offsets 26..34) to 1x1 so only mip dims reflect 64x64.
+        let mut tex = build_tex_v2(TexFormat::R8, 64, 64, &vec![42u8; 64 * 64], false);
+        tex[26..30].copy_from_slice(&1u32.to_le_bytes());
+        tex[30..34].copy_from_slice(&1u32.to_le_bytes());
+        // Leave 8 KiB remaining: enough for 4 KiB R8 parse, NOT enough for 16 KiB RGBA decode.
+        let near_cap = SCENE_MAX_TEX_BYTES - 8192;
+        let err = decode_scene_texture(&tex, "spoofed_r8.tex", near_cap)
+            .expect_err("spoofed header dims must not bypass cumulative RGBA budget");
+        assert!(err.contains("budget"), "unexpected error: {err}");
     }
 }

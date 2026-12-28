@@ -13,6 +13,10 @@ use crate::errors::{ImportError, Result};
 pub const MAX_WGSL_NESTING_DEPTH: usize = 64;
 /// Maximum consecutive unary operator chain accepted before recursive WGSL parsing.
 pub const MAX_WGSL_UNARY_CHAIN: usize = 64;
+/// Maximum binary operator chain per comma/statement-delimited expression before recursive lowering.
+pub const MAX_WGSL_EXPR_CHAIN: usize = 256;
+/// Maximum consecutive postfix member/index accesses (`x.x.x`, `a[0][0]`) before recursive lowering.
+pub const MAX_WGSL_POSTFIX_CHAIN: usize = 64;
 
 /// Reject parser recursion bombs before `naga` sees untrusted WGSL.
 ///
@@ -23,7 +27,10 @@ pub fn prefilter_wgsl_structure(source: &str) -> Result<()> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut angle_depth = 0usize;
     let mut unary = 0usize;
+    let mut expr_ops = 0usize;
+    let mut postfix = 0usize;
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
@@ -62,21 +69,130 @@ pub fn prefilter_wgsl_structure(source: &str) -> Result<()> {
                 }
             }
             unary = 0;
+            postfix = 0;
             continue;
         }
+        // Handle multi-byte tokens (`->`, `<=`, `>=`, `<<`, `>>`, `&&`, `||`, `==`, `!=`) so they
+        // are not miscounted as generic `<`/`>` or separate unary operators.
+        if i + 1 < bytes.len() {
+            match (bytes[i], bytes[i + 1]) {
+                (b'-', b'>') => {
+                    unary = 0;
+                    postfix = 0;
+                    i += 2;
+                    continue;
+                }
+                (b'&', b'&') | (b'|', b'|') => {
+                    angle_depth = 0;
+                    unary = 0;
+                    postfix = 0;
+                    expr_ops += 1;
+                    if expr_ops > MAX_WGSL_EXPR_CHAIN {
+                        return Err(ImportError::SafetyLimitExceeded(format!(
+                            "WGSL expression operator chain exceeds {MAX_WGSL_EXPR_CHAIN}"
+                        )));
+                    }
+                    i += 2;
+                    continue;
+                }
+                (b'<', b'=')
+                | (b'>', b'=')
+                | (b'<', b'<')
+                | (b'>', b'>')
+                | (b'=', b'=')
+                | (b'!', b'=') => {
+                    unary = 0;
+                    postfix = 0;
+                    expr_ops += 1;
+                    if expr_ops > MAX_WGSL_EXPR_CHAIN {
+                        return Err(ImportError::SafetyLimitExceeded(format!(
+                            "WGSL expression operator chain exceeds {MAX_WGSL_EXPR_CHAIN}"
+                        )));
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match bytes[i] {
-            b'(' | b'{' | b'[' => {
+            b'(' | b'{' => {
                 depth += 1;
                 if depth > MAX_WGSL_NESTING_DEPTH {
                     return Err(ImportError::SafetyLimitExceeded(format!(
                         "WGSL nesting depth exceeds {MAX_WGSL_NESTING_DEPTH}"
                     )));
                 }
+                if bytes[i] == b'{' {
+                    angle_depth = 0;
+                    expr_ops = 0;
+                }
+                unary = 0;
+                postfix = 0;
+            }
+            b'[' => {
+                depth += 1;
+                if depth > MAX_WGSL_NESTING_DEPTH {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "WGSL nesting depth exceeds {MAX_WGSL_NESTING_DEPTH}"
+                    )));
+                }
+                postfix += 1;
+                if postfix > MAX_WGSL_POSTFIX_CHAIN {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "WGSL postfix access chain exceeds {MAX_WGSL_POSTFIX_CHAIN}"
+                    )));
+                }
                 unary = 0;
             }
-            b')' | b'}' | b']' => {
+            b')' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if bytes[i] == b'}' {
+                    angle_depth = 0;
+                    expr_ops = 0;
+                }
+                unary = 0;
+                postfix = 0;
+            }
+            b']' => {
                 depth = depth.saturating_sub(1);
                 unary = 0;
+            }
+            b';' | b',' => {
+                angle_depth = 0;
+                expr_ops = 0;
+                unary = 0;
+                postfix = 0;
+            }
+            b'<' => {
+                angle_depth += 1;
+                if angle_depth > MAX_WGSL_NESTING_DEPTH {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "WGSL generic nesting depth exceeds {MAX_WGSL_NESTING_DEPTH}"
+                    )));
+                }
+                unary = 0;
+                postfix = 0;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                unary = 0;
+                postfix = 0;
+            }
+            b'.' => {
+                unary = 0;
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                    postfix += 1;
+                    if postfix > MAX_WGSL_POSTFIX_CHAIN {
+                        return Err(ImportError::SafetyLimitExceeded(format!(
+                            "WGSL postfix access chain exceeds {MAX_WGSL_POSTFIX_CHAIN}"
+                        )));
+                    }
+                }
             }
             b'!' | b'~' | b'-' | b'+' | b'*' | b'&' => {
                 unary += 1;
@@ -85,6 +201,29 @@ pub fn prefilter_wgsl_structure(source: &str) -> Result<()> {
                         "WGSL unary operator chain exceeds {MAX_WGSL_UNARY_CHAIN}"
                     )));
                 }
+                if matches!(bytes[i], b'-' | b'+' | b'*' | b'&') {
+                    expr_ops += 1;
+                    if expr_ops > MAX_WGSL_EXPR_CHAIN {
+                        return Err(ImportError::SafetyLimitExceeded(format!(
+                            "WGSL expression operator chain exceeds {MAX_WGSL_EXPR_CHAIN}"
+                        )));
+                    }
+                }
+                postfix = 0;
+            }
+            b'/' | b'%' | b'|' | b'^' => {
+                unary = 0;
+                postfix = 0;
+                expr_ops += 1;
+                if expr_ops > MAX_WGSL_EXPR_CHAIN {
+                    return Err(ImportError::SafetyLimitExceeded(format!(
+                        "WGSL expression operator chain exceeds {MAX_WGSL_EXPR_CHAIN}"
+                    )));
+                }
+            }
+            b'=' | b':' | b'?' => {
+                unary = 0;
+                postfix = 0;
             }
             b if b.is_ascii_whitespace() => {}
             _ => unary = 0,
@@ -165,5 +304,52 @@ mod tests {
     fn structural_prefilter_skips_nested_comments_and_literals() {
         let source = "/* outer /* !!! ((( */\n@fragment fn shader_fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
         assert!(prefilter_wgsl_structure(source).is_ok());
+    }
+
+    #[test]
+    fn structural_prefilter_rejects_generic_binary_member_and_index_recursion_bombs() {
+        let generic_bomb = format!(
+            "alias T = {}f32{};",
+            "array<".repeat(80),
+            ">".repeat(80)
+        );
+        assert!(matches!(
+            validate_wgsl(&generic_bomb),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
+
+        let binary_bomb = format!(
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> {{ let x = 1.0{}; return vec4<f32>(x); }}",
+            " + 1.0".repeat(300)
+        );
+        assert!(matches!(
+            validate_wgsl(&binary_bomb),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
+
+        let member_bomb = format!(
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> {{ let v = vec4<f32>(1.0); let x = v{}; return vec4<f32>(x); }}",
+            ".x".repeat(80)
+        );
+        assert!(matches!(
+            validate_wgsl(&member_bomb),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
+
+        let index_bomb = format!(
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> {{ var a: array<f32, 1>; let x = a{}; return vec4<f32>(x); }}",
+            "[0]".repeat(80)
+        );
+        assert!(matches!(
+            validate_wgsl(&index_bomb),
+            Err(ImportError::SafetyLimitExceeded(_))
+        ));
+
+        // Normal shader with many comparisons across statements and multiplications must still pass.
+        let normal = format!(
+            "@fragment fn shader_fs() -> @location(0) vec4<f32> {{ var a = 1.0; {} let y = a * 1.0 * 2.0; return vec4<f32>(y); }}",
+            "if (a < 2.0 && a < 3.0) { a = a + 0.01; }\n".repeat(40)
+        );
+        assert!(prefilter_wgsl_structure(&normal).is_ok());
     }
 }

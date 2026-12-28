@@ -336,26 +336,56 @@ pub fn migrate_config_display<T: AsRef<str>>(
     out
 }
 
+/// Return the backup config file path paired with `path`.
+pub fn config_backup_path(path: &str) -> String {
+    format!("{path}.bak")
+}
+
 pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(WallpaperConfig::default()),
-        Err(e) => return Err(e),
-        Ok(m) if m.is_dir() => return Err(io::Error::from(ErrorKind::IsADirectory)),
-        Ok(m) if !m.is_file() => return Err(io::Error::other("expected a regular config file")),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot stat config {path}: {e}"),
+            ));
+        }
+        Ok(m) if m.is_dir() => {
+            return Err(io::Error::new(
+                ErrorKind::IsADirectory,
+                format!("config path is a directory: {path}"),
+            ));
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(io::Error::other(format!(
+                "expected a regular config file: {path}"
+            )));
+        }
         Ok(_) => (),
     }
     let mut bytes = Vec::new();
-    File::open(path)?
+    File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open config {path}: {e}")))?
         .take(MAX_JSON_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_JSON_FILE_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "config exceeds 4 MiB",
+            format!("config {path} exceeds 4 MiB"),
         ));
     }
-    let mut cfg: WallpaperConfig =
-        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let mut cfg: WallpaperConfig = serde_json::from_slice(&bytes).map_err(|e| {
+        let bak = config_backup_path(path);
+        let hint = if Path::new(&bak).is_file() {
+            format!(" (backup available at {bak})")
+        } else {
+            String::new()
+        };
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("cannot parse config {path}: {e}{hint}"),
+        )
+    })?;
     cfg.fps_limit = if cfg.fps_limit <= 0 {
         60
     } else {
@@ -368,12 +398,35 @@ pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
     Ok(cfg)
 }
 
-/// Legacy read-only callers can still display defaults. Never save over a bad file.
+/// Legacy read-only callers can still display defaults (or recover from `.bak`).
+/// Never saves over a corrupt config file.
 pub fn load_config(path: &str) -> WallpaperConfig {
-    load_config_checked(path).unwrap_or_else(|e| {
-        eprintln!("rastra: cannot read config: {e}");
-        WallpaperConfig::default()
-    })
+    match load_config_checked(path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if e.kind() == ErrorKind::InvalidData {
+                let bak = config_backup_path(path);
+                if Path::new(&bak).is_file() {
+                    match load_config_checked(&bak) {
+                        Ok(recovered) => {
+                            eprintln!(
+                                "rastra: {e}; recovered last known-good config from {bak}"
+                            );
+                            return recovered;
+                        }
+                        Err(bak_err) => {
+                            eprintln!(
+                                "rastra: {e}; backup recovery also failed ({bak_err})"
+                            );
+                            return WallpaperConfig::default();
+                        }
+                    }
+                }
+            }
+            eprintln!("rastra: cannot read config {path}: {e}");
+            WallpaperConfig::default()
+        }
+    }
 }
 
 pub fn save_config(path: &str, cfg: &WallpaperConfig) -> io::Result<()> {
@@ -412,6 +465,92 @@ fn validate_config_finite(cfg: &WallpaperConfig) -> io::Result<()> {
     Ok(())
 }
 
+fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut tmp = std::path::PathBuf::new();
+    let mut file_opt = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = dest.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        tmp = std::path::PathBuf::from(tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(f) => {
+                file_opt = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot create config temp file: {e}"),
+                ));
+            }
+        }
+    }
+    let mut file = file_opt.ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::AlreadyExists,
+            "exhausted unique config temp file names",
+        )
+    })?;
+
+    let write_res = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match fs::rename(&tmp, dest) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, dest)?;
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+                && let Ok(dir) = File::open(parent)
+                && let Err(e) = dir.sync_all()
+            {
+                eprintln!("rastra: config parent dir sync failed: {e}");
+            }
+            Ok(())
+        }
+    })();
+    if write_res.is_err()
+        && let Err(e) = fs::remove_file(&tmp)
+        && e.kind() != ErrorKind::NotFound
+    {
+        eprintln!("rastra: config cleanup failed: {e}");
+    }
+    write_res
+}
+
 /// Synchronize config writes using a cross-platform OS advisory lock (`File::lock`: `flock` on
 /// Unix, `LockFileEx` on Windows) plus an in-process mutex, then atomically stage to a unique
 /// temp file and rename over `path`. Automatically recovers if an earlier process crashed.
@@ -421,7 +560,6 @@ pub fn save_config_checked(
     cfg: &WallpaperConfig,
     expected: Option<&WallpaperConfig>,
 ) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     validate_config_finite(cfg)?;
@@ -469,37 +607,23 @@ pub fn save_config_checked(
             ));
         }
 
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = dest.as_os_str().to_owned();
-        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-        let tmp = Path::new(&tmp_name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+        // Preserve the previous known-good config in `<path>.bak` before atomic replacement.
+        if dest.is_file()
+            && let Ok(prev_bytes) = serde_json::to_vec(&current)
+            && prev_bytes.len() as u64 <= MAX_JSON_FILE_BYTES
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let bak = config_backup_path(path);
+            if let Err(e) = atomic_write_0600(Path::new(&bak), &prev_bytes) {
+                eprintln!("rastra: config backup {bak} failed: {e}");
+            }
         }
-        let mut file = options.open(tmp).map_err(|e| {
-            io::Error::new(e.kind(), format!("cannot create config temp file: {e}"))
-        })?;
-        let write_res = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(tmp, dest)
-        })();
-        if write_res.is_err()
-            && let Err(e) = fs::remove_file(tmp)
-            && e.kind() != ErrorKind::NotFound
-        {
-            eprintln!("rastra: config cleanup failed: {e}");
-        }
-        write_res
+
+        atomic_write_0600(dest, &bytes)
     })();
 
-    let _ = lock_file.unlock();
+    if let Err(e) = lock_file.unlock() {
+        eprintln!("rastra: config unlock failed: {e}");
+    }
     result
 }
 
@@ -976,5 +1100,48 @@ mod tests {
         fs::write(file, b"{bad").unwrap();
         assert!(save_config(file, &stale).is_err());
         assert_eq!(fs::read(file).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn save_config_writes_backup_and_load_config_recovers_corrupt_primary() {
+        let tmp = TempDir::new("config_bak_recover");
+        let path = tmp.0.join("config.json");
+        let file = path.to_str().unwrap();
+        let v1 = WallpaperConfig {
+            active_id: "shader:monolith_shaft".to_string(),
+            shader_speed: 1.5,
+            ..Default::default()
+        };
+        let v2 = WallpaperConfig {
+            active_id: "shader:celadon_dew".to_string(),
+            shader_speed: 0.75,
+            ..Default::default()
+        };
+        save_config(file, &v1).unwrap();
+        save_config(file, &v2).unwrap();
+
+        let bak = config_backup_path(file);
+        assert!(Path::new(&bak).is_file(), "second save must keep .bak");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Corrupt primary JSON: checked load fails with path + backup hint, while read-only
+        // load_config recovers v1 from .bak without overwriting the corrupt primary file.
+        fs::write(file, b"{truncated").unwrap();
+        let err = load_config_checked(file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains(file), "err missing path: {err}");
+        assert!(
+            err.to_string().contains(".bak"),
+            "err missing backup hint: {err}"
+        );
+        assert_eq!(load_config(file), v1);
+        assert_eq!(fs::read(file).unwrap(), b"{truncated");
     }
 }

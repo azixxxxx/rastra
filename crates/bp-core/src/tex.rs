@@ -589,8 +589,16 @@ fn build_bc3_alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
     a
 }
 
-fn decode_dxt_blocks(src: &[u8], w: u32, h: u32, format: TexFormat) -> Result<Vec<u8>, ParseError> {
+fn decode_dxt_blocks_with_budget(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    format: TexFormat,
+    max_out_bytes: u64,
+) -> Result<Vec<u8>, ParseError> {
     tex_validate_raster_dims(w, h, 0)?;
+    let limit = max_out_bytes.min(TEX_MAX_DECOMPRESSED);
+    let out_len = tex_checked_bytes(w, h, 4, limit, 0)?;
     let wu = w as u64;
     let hu = h as u64;
     let bw = wu.div_ceil(4);
@@ -607,7 +615,6 @@ fn decode_dxt_blocks(src: &[u8], w: u32, h: u32, format: TexFormat) -> Result<Ve
         ));
     }
 
-    let out_len = tex_checked_bytes(w, h, 4, TEX_MAX_DECOMPRESSED, 0)?;
     let mut out = vec![0u8; out_len as usize];
 
     for by in 0..bh {
@@ -678,6 +685,23 @@ fn decode_dxt_blocks(src: &[u8], w: u32, h: u32, format: TexFormat) -> Result<Ve
     Ok(out)
 }
 
+/// Decompress a `BC1`/`BC2`/`BC3` block buffer into straight RGBA8 pixels on the CPU
+/// while enforcing an explicit output byte cap (`<= TEX_MAX_DECOMPRESSED`) before allocation.
+pub fn decompress_bc_to_rgba_with_budget(
+    format: BcFormat,
+    w: u32,
+    h: u32,
+    blocks: &[u8],
+    max_out_bytes: u64,
+) -> Result<Vec<u8>, ParseError> {
+    let tex_format = match format {
+        BcFormat::Bc1 => TexFormat::Dxt1,
+        BcFormat::Bc2 => TexFormat::Dxt3,
+        BcFormat::Bc3 => TexFormat::Dxt5,
+    };
+    decode_dxt_blocks_with_budget(blocks, w, h, tex_format, max_out_bytes)
+}
+
 /// Decompress a `BC1`/`BC2`/`BC3` block buffer into straight RGBA8 pixels on the CPU.
 pub fn decompress_bc_to_rgba(
     format: BcFormat,
@@ -685,12 +709,7 @@ pub fn decompress_bc_to_rgba(
     h: u32,
     blocks: &[u8],
 ) -> Result<Vec<u8>, ParseError> {
-    let tex_format = match format {
-        BcFormat::Bc1 => TexFormat::Dxt1,
-        BcFormat::Bc2 => TexFormat::Dxt3,
-        BcFormat::Bc3 => TexFormat::Dxt5,
-    };
-    decode_dxt_blocks(blocks, w, h, tex_format)
+    decompress_bc_to_rgba_with_budget(format, w, h, blocks, TEX_MAX_DECOMPRESSED)
 }
 
 fn bc_format_for(format: TexFormat) -> Option<BcFormat> {
@@ -702,8 +721,15 @@ fn bc_format_for(format: TexFormat) -> Option<BcFormat> {
     }
 }
 
-fn validate_bc_blocks(bc: BcFormat, w: u32, h: u32, blocks: &[u8]) -> Result<u64, ParseError> {
+fn validate_bc_blocks(
+    bc: BcFormat,
+    w: u32,
+    h: u32,
+    blocks: &[u8],
+    max_out_bytes: u64,
+) -> Result<u64, ParseError> {
     tex_validate_raster_dims(w, h, 0)?;
+    let limit = max_out_bytes.min(TEX_MAX_DECOMPRESSED);
     let wu = w as u64;
     let hu = h as u64;
     let bw = wu.div_ceil(4);
@@ -713,7 +739,7 @@ fn validate_bc_blocks(bc: BcFormat, w: u32, h: u32, blocks: &[u8]) -> Result<u64
         return Err(parse_err("DXT block payload exceeds limit", 0));
     }
     // Keep the same decoded-RGBA limit as the CPU fallback without allocating pixels.
-    tex_checked_bytes(w, h, 4, TEX_MAX_DECOMPRESSED, 0)?;
+    tex_checked_bytes(w, h, 4, limit, 0)?;
     let need = bw * bh * block_bytes;
     if (blocks.len() as u64) < need {
         return Err(parse_err(
@@ -724,10 +750,12 @@ fn validate_bc_blocks(bc: BcFormat, w: u32, h: u32, blocks: &[u8]) -> Result<u64
     Ok(need)
 }
 
-/// Decode the primary image/mipmap of a parsed `TexFile` for direct GPU upload.
-/// `Dxt1`/`Dxt3`/`Dxt5` return `DecodedTex::CompressedBc` (`BC1`/`BC2`/`BC3`)
-/// without CPU decompression; other formats fall through to `decode_tex_primary`.
-pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
+/// Decode the primary image/mipmap of a parsed `TexFile` for direct GPU upload with a strict
+/// decoded-output byte cap enforced before allocation.
+pub fn decode_tex_primary_gpu_with_budget(
+    tex: &TexFile,
+    max_out_bytes: u64,
+) -> Result<DecodedTex, ParseError> {
     let mip = tex
         .images
         .first()
@@ -736,19 +764,30 @@ pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
     if tex.image_format == FIF_UNKNOWN
         && let Some(bc) = bc_format_for(tex.header.format)
     {
-            let need = validate_bc_blocks(bc, mip.width, mip.height, &mip.bytes)?;
-            return Ok(DecodedTex::CompressedBc {
-                format: bc,
-                width: mip.width,
-                height: mip.height,
-                blocks: mip.bytes[..need as usize].to_vec(),
-            });
-        }
-    decode_tex_primary(tex)
+        let need = validate_bc_blocks(bc, mip.width, mip.height, &mip.bytes, max_out_bytes)?;
+        return Ok(DecodedTex::CompressedBc {
+            format: bc,
+            width: mip.width,
+            height: mip.height,
+            blocks: mip.bytes[..need as usize].to_vec(),
+        });
+    }
+    decode_tex_primary_with_budget(tex, max_out_bytes)
 }
 
-/// Decode the primary image/mipmap of a parsed `TexFile` into RGBA8, encoded image bytes, or MP4.
-pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
+/// Decode the primary image/mipmap of a parsed `TexFile` for direct GPU upload.
+/// `Dxt1`/`Dxt3`/`Dxt5` return `DecodedTex::CompressedBc` (`BC1`/`BC2`/`BC3`)
+/// without CPU decompression; other formats fall through to `decode_tex_primary`.
+pub fn decode_tex_primary_gpu(tex: &TexFile) -> Result<DecodedTex, ParseError> {
+    decode_tex_primary_gpu_with_budget(tex, TEX_MAX_DECOMPRESSED)
+}
+
+/// Decode the primary image/mipmap of a parsed `TexFile` into RGBA8, encoded image bytes, or MP4,
+/// enforcing `max_out_bytes` (`<= TEX_MAX_DECOMPRESSED`) before allocating any decoded output buffer.
+pub fn decode_tex_primary_with_budget(
+    tex: &TexFile,
+    max_out_bytes: u64,
+) -> Result<DecodedTex, ParseError> {
     let mip = tex
         .images
         .first()
@@ -757,13 +796,20 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
     let mip_bytes = &mip.bytes;
     let w = mip.width;
     let h = mip.height;
+    let limit = max_out_bytes.min(TEX_MAX_DECOMPRESSED);
 
     if tex.image_format == FIF_MP4 {
+        if (mip_bytes.len() as u64) > limit {
+            return Err(parse_err("tex MP4 payload exceeds decode budget", 0));
+        }
         return Ok(DecodedTex::VideoMp4 {
             bytes: mip_bytes.clone(),
         });
     }
     if tex.image_format != FIF_UNKNOWN {
+        if (mip_bytes.len() as u64) > limit {
+            return Err(parse_err("tex encoded image exceeds decode budget", 0));
+        }
         return Ok(DecodedTex::EncodedImage {
             image_format: tex.image_format,
             bytes: mip_bytes.clone(),
@@ -772,10 +818,10 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
 
     let wu = w as u64;
     let hu = h as u64;
-    let px_count = wu * hu;
+    let px_count = wu.checked_mul(hu).ok_or_else(|| parse_err("tex dimensions overflow", 0))?;
     match tex.header.format {
         TexFormat::Rgba8888 => {
-            let need = tex_checked_bytes(w, h, 4, TEX_MAX_DECOMPRESSED, 0)?;
+            let need = tex_checked_bytes(w, h, 4, limit, 0)?;
             if (mip_bytes.len() as u64) < need {
                 return Err(parse_err("RGBA8888 payload truncated", 0));
             }
@@ -786,11 +832,11 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
             })
         }
         TexFormat::Rg88 => {
+            let out_len = tex_checked_bytes(w, h, 4, limit, 0)?;
             let need = tex_checked_bytes(w, h, 2, TEX_MAX_DECOMPRESSED, 0)?;
             if (mip_bytes.len() as u64) < need {
                 return Err(parse_err("RG88 payload truncated", 0));
             }
-            let out_len = tex_checked_bytes(w, h, 4, TEX_MAX_DECOMPRESSED, 0)?;
             let mut out = Vec::with_capacity(out_len as usize);
             for i in 0..px_count {
                 let base = (i * 2) as usize;
@@ -806,11 +852,11 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
             })
         }
         TexFormat::R8 => {
+            let out_len = tex_checked_bytes(w, h, 4, limit, 0)?;
             let need = tex_checked_bytes(w, h, 1, TEX_MAX_DECOMPRESSED, 0)?;
             if (mip_bytes.len() as u64) < need {
                 return Err(parse_err("R8 payload truncated", 0));
             }
-            let out_len = tex_checked_bytes(w, h, 4, TEX_MAX_DECOMPRESSED, 0)?;
             let mut out = Vec::with_capacity(out_len as usize);
             for i in 0..px_count {
                 let g = mip_bytes[i as usize];
@@ -826,7 +872,8 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
             })
         }
         TexFormat::Dxt1 | TexFormat::Dxt3 | TexFormat::Dxt5 => {
-            let pixels = decode_dxt_blocks(mip_bytes, w, h, tex.header.format)?;
+            let pixels =
+                decode_dxt_blocks_with_budget(mip_bytes, w, h, tex.header.format, limit)?;
             Ok(DecodedTex::Rgba {
                 width: w,
                 height: h,
@@ -834,6 +881,11 @@ pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
             })
         }
     }
+}
+
+/// Decode the primary image/mipmap of a parsed `TexFile` into RGBA8, encoded image bytes, or MP4.
+pub fn decode_tex_primary(tex: &TexFile) -> Result<DecodedTex, ParseError> {
+    decode_tex_primary_with_budget(tex, TEX_MAX_DECOMPRESSED)
 }
 
 /// Build a synthetic `.tex` file (used by unit tests and smoke tools).
@@ -1388,5 +1440,38 @@ mod tests {
         bin.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         let err = parse_tex(&bin).expect_err("corrupt lz4 must fail");
         assert!(err.msg.contains("LZ4") || err.msg.contains("size mismatch"));
+    }
+
+    #[test]
+    fn tex_decode_with_budget_blocks_r8_rg88_and_dxt_rgba_expansion() {
+        // 64x64 RGBA8 = 16384 bytes; R8 payload is only 4096 bytes, RG88 is 8192, DXT1 is 2048.
+        let r8 = parse_tex(&build_tex_v2(TexFormat::R8, 64, 64, &vec![128u8; 64 * 64], false))
+            .expect("parse r8");
+        assert!(decode_tex_primary_with_budget(&r8, 16383).is_err());
+        assert!(decode_tex_primary_with_budget(&r8, 16384).is_ok());
+
+        let rg88 = parse_tex(&build_tex_v2(
+            TexFormat::Rg88,
+            64,
+            64,
+            &vec![128u8; 64 * 64 * 2],
+            false,
+        ))
+        .expect("parse rg88");
+        assert!(decode_tex_primary_with_budget(&rg88, 16383).is_err());
+        assert!(decode_tex_primary_with_budget(&rg88, 16384).is_ok());
+
+        let dxt1 = parse_tex(&build_tex_v2(
+            TexFormat::Dxt1,
+            64,
+            64,
+            &vec![0u8; 16 * 16 * 8],
+            false,
+        ))
+        .expect("parse dxt1");
+        assert!(decode_tex_primary_with_budget(&dxt1, 16383).is_err());
+        assert!(decode_tex_primary_gpu_with_budget(&dxt1, 16383).is_err());
+        assert!(decode_tex_primary_with_budget(&dxt1, 16384).is_ok());
+        assert!(decode_tex_primary_gpu_with_budget(&dxt1, 16384).is_ok());
     }
 }

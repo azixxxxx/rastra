@@ -116,6 +116,125 @@ fn movie_boxes(
     Ok(())
 }
 
+/// Read an EBML variable-length integer (ID when `mask_marker == false`, data size when `true`).
+fn read_ebml_vint(file: &mut File, pos: u64, end: u64, mask_marker: bool) -> Option<(u64, u64)> {
+    if pos >= end {
+        return None;
+    }
+    let first = read_at::<1>(file, pos).ok()?[0];
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos.checked_add(len as u64)? > end {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    file.read_exact(&mut buf[..len]).ok()?;
+    let mut val = if mask_marker {
+        u64::from(buf[0] & ((1u8 << (8 - len)) - 1))
+    } else {
+        u64::from(buf[0])
+    };
+    for &b in &buf[1..len] {
+        val = (val << 8) | u64::from(b);
+    }
+    // Check all-ones unknown size sentinel when reading data sizes.
+    if mask_marker {
+        let all_ones = (1u64 << (7 * len)) - 1;
+        if val == all_ones {
+            return Some((end - (pos + len as u64), len as u64));
+        }
+    }
+    Some((val, len as u64))
+}
+
+/// Best-effort bounded EBML/WebM/MKV duration parser (`Segment -> Info -> TimestampScale + Duration`).
+/// Leaves `duration_ms` unchanged on minimal header-only fixtures that have no `Info` element.
+fn parse_ebml_duration_ms(file: &mut File, size: u64) -> Option<u64> {
+    const ID_SEGMENT: u64 = 0x1853_8067;
+    const ID_INFO: u64 = 0x1549_A966;
+    const ID_TIMESTAMP_SCALE: u64 = 0x2AD7B1;
+    const ID_DURATION: u64 = 0x4489;
+
+    let mut pos = 0u64;
+    let mut budget = 4096usize;
+    let mut seg_range = None;
+    while pos < size && budget > 0 {
+        budget -= 1;
+        let (id, id_len) = read_ebml_vint(file, pos, size, false)?;
+        let (len, sz_len) = read_ebml_vint(file, pos + id_len, size, true)?;
+        let data_start = pos.checked_add(id_len)?.checked_add(sz_len)?;
+        let data_end = data_start.saturating_add(len).min(size);
+        if id == ID_SEGMENT {
+            seg_range = Some((data_start, data_end));
+            break;
+        }
+        if data_end <= pos {
+            break;
+        }
+        pos = data_end;
+    }
+    let (mut spos, send) = seg_range?;
+    let mut info_range = None;
+    while spos < send && budget > 0 {
+        budget -= 1;
+        let (id, id_len) = read_ebml_vint(file, spos, send, false)?;
+        let (len, sz_len) = read_ebml_vint(file, spos + id_len, send, true)?;
+        let data_start = spos.checked_add(id_len)?.checked_add(sz_len)?;
+        let data_end = data_start.saturating_add(len).min(send);
+        if id == ID_INFO {
+            info_range = Some((data_start, data_end));
+            break;
+        }
+        if data_end <= spos {
+            break;
+        }
+        spos = data_end;
+    }
+    let (mut ipos, iend) = info_range?;
+    let mut scale_ns: u64 = 1_000_000;
+    let mut raw_duration: Option<f64> = None;
+    while ipos < iend && budget > 0 {
+        budget -= 1;
+        let (id, id_len) = read_ebml_vint(file, ipos, iend, false)?;
+        let (len, sz_len) = read_ebml_vint(file, ipos + id_len, iend, true)?;
+        let data_start = ipos.checked_add(id_len)?.checked_add(sz_len)?;
+        let data_end = data_start.checked_add(len).filter(|&e| e <= iend)?;
+        if id == ID_TIMESTAMP_SCALE && (1..=8).contains(&len) {
+            let mut buf = [0u8; 8];
+            file.seek(SeekFrom::Start(data_start)).ok()?;
+            file.read_exact(&mut buf[8 - len as usize..]).ok()?;
+            let v = u64::from_be_bytes(buf);
+            if v > 0 {
+                scale_ns = v;
+            }
+        } else if id == ID_DURATION {
+            if len == 4 {
+                let b = read_at::<4>(file, data_start).ok()?;
+                raw_duration = Some(f64::from(f32::from_be_bytes(b)));
+            } else if len == 8 {
+                let b = read_at::<8>(file, data_start).ok()?;
+                raw_duration = Some(f64::from_be_bytes(b));
+            }
+        }
+        if data_end <= ipos {
+            break;
+        }
+        ipos = data_end;
+    }
+    let dur = raw_duration?;
+    if !dur.is_finite() || dur <= 0.0 {
+        return None;
+    }
+    let ms = (dur * (scale_ns as f64) / 1_000_000.0).ceil();
+    if !ms.is_finite() || ms < 0.0 || ms > (u64::MAX as f64) {
+        return None;
+    }
+    Some(ms as u64)
+}
+
 fn stream_hash(reader: impl Read, expected: u64) -> io::Result<String> {
     let mut limited = reader.take(expected + 1);
     let mut hash = digest::Sha256::new();
@@ -186,7 +305,9 @@ fn inspect_video_impl(
     };
     let magic = read_at::<8>(&mut file, 0)?;
     match info.container.as_str() {
-        "webm" | "mkv" if magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => {}
+        "webm" | "mkv" if magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => {
+            info.duration_ms = parse_ebml_duration_ms(&mut file, size);
+        }
         "mp4" | "mov" | "m4v" if &magic[4..] == b"ftyp" => {
             movie_boxes(&mut file, 0, size, b"root", &mut info, &mut 16384)?
         }
@@ -423,5 +544,52 @@ mod tests {
             assert!(public_text(bad, 80).is_err());
         }
         assert_eq!(encoded("é &+?#"), "%C3%A9%20%26%2B%3F%23");
+    }
+
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7f {
+            vec![0x80 | (len as u8)]
+        } else if len < 0x3fff {
+            vec![0x40 | ((len >> 8) as u8), (len & 0xff) as u8]
+        } else {
+            panic!("test helper size too large");
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend(ebml_vint_size(payload.len()));
+        out.extend(payload);
+        out
+    }
+
+    fn synthetic_webm(duration_ms: f64) -> Vec<u8> {
+        let ebml_hdr = ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &[0x42, 0x86, 0x81, 0x01]);
+        let ts_scale = ebml_elem(&[0x2a, 0xd7, 0xb1], &1_000_000u32.to_be_bytes());
+        let dur = ebml_elem(&[0x44, 0x89], &duration_ms.to_be_bytes());
+        let mut info_body = ts_scale;
+        info_body.extend(dur);
+        let info = ebml_elem(&[0x15, 0x49, 0xa9, 0x66], &info_body);
+        let mut seg_body = info;
+        seg_body.extend(vec![0u8; 1024]);
+        let seg = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+        [ebml_hdr, seg].concat()
+    }
+
+    #[test]
+    fn webm_ebml_duration_enforces_60s_submission_cap() {
+        let path = std::env::temp_dir().join(format!("rastra-webm-dur-{}.webm", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, synthetic_webm(60_000.0)).unwrap();
+        let ok = Submission::validate(&path, "WebM Sixty", "cc0-1.0", None, None).unwrap();
+        assert_eq!(ok.video.duration_ms, Some(60_000));
+
+        fs::write(&path, synthetic_webm(60_500.0)).unwrap();
+        let err = Submission::validate(&path, "WebM Long", "cc0-1.0", None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("60 seconds"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_file(&path);
     }
 }

@@ -331,6 +331,9 @@ pub fn pkg_index_read<'a>(idx: &PkgIndex, data: &'a [u8], path: &str) -> Option<
 }
 
 /// Parse a Wallpaper Engine `.pkg` binary buffer (`PKGV0001` or `PKGV0002`).
+///
+/// Allocates an owned copy of every entry payload (bounded by `PKG_MAX_TOTAL_BYTES`).
+/// Untrusted callers should prefer zero-copy [`parse_pkg_index`] + [`pkg_index_read`].
 pub fn parse_pkg(data: &[u8]) -> Result<PkgArchive, PkgError> {
     let idx = parse_pkg_index(data)?;
     let mut entries: Vec<PkgEntry> = Vec::with_capacity(idx.entries.len());

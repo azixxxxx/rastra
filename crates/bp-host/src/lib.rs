@@ -746,6 +746,35 @@ pub trait WallpaperHost {
 }
 
 /// Live OS implementation backed by `host/native/{macos,windows}/*`.
+const MAX_HOST_MONITORS: i32 = 64;
+
+fn clamp_host_monitor_count(raw_count: i32) -> i32 {
+    if raw_count <= 0 {
+        0
+    } else if raw_count > MAX_HOST_MONITORS {
+        eprintln!(
+            "rastra: native host reported {raw_count} monitors; clamping to {MAX_HOST_MONITORS}"
+        );
+        MAX_HOST_MONITORS
+    } else {
+        raw_count
+    }
+}
+
+fn decode_ipc_response_slice(resp_buf: &[u8], resp_len: usize) -> Result<String, BpErr> {
+    if resp_len > resp_buf.len() {
+        return Err(BP_ERR_INTERNAL);
+    }
+    Ok(String::from_utf8_lossy(&resp_buf[..resp_len]).into_owned())
+}
+
+fn decode_nul_terminated_path(buf: &[u8]) -> Result<String, BpErr> {
+    let Some(end) = buf.iter().position(|&b| b == 0) else {
+        return Err(BP_ERR_INTERNAL);
+    };
+    Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveHost;
 
@@ -760,7 +789,7 @@ impl WallpaperHost for LiveHost {
     }
 
     fn list_monitors(&self) -> Vec<MonitorInfo> {
-        let count = unsafe { bp_host_monitor_count() };
+        let count = clamp_host_monitor_count(unsafe { bp_host_monitor_count() });
         if count <= 0 {
             return Vec::new();
         }
@@ -777,7 +806,8 @@ impl WallpaperHost for LiveHost {
                 name: [0u8; 128],
                 display_id: [0u8; 128],
             };
-            if unsafe { bp_host_monitor_info(idx, &mut raw) } == BP_OK {
+            let rc = unsafe { bp_host_monitor_info(idx, &mut raw) };
+            if rc == BP_OK {
                 out.push(MonitorInfo {
                     index: raw.index,
                     x: raw.x,
@@ -789,6 +819,10 @@ impl WallpaperHost for LiveHost {
                     name: decode_fixed_cstr(&raw.name, "Display"),
                     display_id: decode_fixed_cstr(&raw.display_id, &format!("monitor-{}", raw.index)),
                 });
+            } else {
+                eprintln!(
+                    "rastra: bp_host_monitor_info(idx={idx}) failed with code {rc}"
+                );
             }
         }
         out
@@ -904,8 +938,7 @@ impl WallpaperHost for LiveHost {
         if rc != BP_OK {
             return Err(rc);
         }
-        let clamped = resp_len.min(resp_buf.len());
-        Ok(String::from_utf8_lossy(&resp_buf[..clamped]).into_owned())
+        decode_ipc_response_slice(&resp_buf, resp_len)
     }
 
     fn spawn_daemon(&self, exe_path: &str, socket_path: &str) -> BpErr {
@@ -1230,8 +1263,7 @@ impl WallpaperHost for LiveHost {
         if rc != BP_OK {
             return Err(rc);
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+        decode_nul_terminated_path(&buf)
     }
 
     fn haptic_tick(&self) {
@@ -1766,5 +1798,25 @@ mod tests {
             Err(BP_ERR_INVALID_ARG)
         );
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn ffi_boundary_helpers_reject_oversized_ipc_non_nul_path_and_huge_monitor_count() {
+        assert_eq!(clamp_host_monitor_count(-3), 0);
+        assert_eq!(clamp_host_monitor_count(0), 0);
+        assert_eq!(clamp_host_monitor_count(4), 4);
+        assert_eq!(clamp_host_monitor_count(100_000), MAX_HOST_MONITORS);
+
+        assert_eq!(decode_ipc_response_slice(b"{\"ok\":true}", 11), Ok("{\"ok\":true}".into()));
+        assert_eq!(decode_ipc_response_slice(b"abc", 4), Err(BP_ERR_INTERNAL));
+
+        assert_eq!(
+            decode_nul_terminated_path(b"/tmp/wall.png\0garbage"),
+            Ok("/tmp/wall.png".into())
+        );
+        assert_eq!(
+            decode_nul_terminated_path(b"/tmp/unterminated"),
+            Err(BP_ERR_INTERNAL)
+        );
     }
 }

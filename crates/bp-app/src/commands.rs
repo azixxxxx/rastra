@@ -33,7 +33,7 @@ use bp_core::builtin_shader_items;
 use bp_core::catalog_builtin::{CatalogEntry, builtin_open_catalog, format_catalog_table};
 use bp_core::config::{
     PersistedFxConfig, ScaleMode, WallpaperConfig, config_path_for, load_config,
-    load_config_checked, save_config_checked, scale_mode_from_str,
+    load_config_checked, migrate_config_display, save_config_checked, scale_mode_from_str,
 };
 use bp_core::depth_engine::{
     DEPTH_MODEL_MAX_BYTES, DepthModelManifest, DepthModelStatus, cleanup_stale_downloading_marker,
@@ -805,6 +805,7 @@ fn print_help(out: &mut dyn Write) -> u8 {
         crate::cli::SUBMIT_USAGE,
         crate::cli::IMPORT_USAGE,
         crate::cli::SHADER_USAGE,
+        crate::cli::FX_QA_USAGE,
         "rastra gui --selftest-resize <OUT_DIR>",
     ] {
         emit!(out, "  {usage}");
@@ -2275,10 +2276,14 @@ fn cmd_fx_ipc(
         }
         if let Some(sp) = fa.speed {
             r.params_json = format!("{{\"speed\":{sp}}}");
-            if let Some(sid) = match_builtin_shader_id(&saved_cfg.active_id)
-                && let Ok(p) = compile_library_shader_for_os(sid, env.os_shader_tag(), sp)
-            {
-                r.packed_params = p.params_bytes;
+            if let Some(sid) = match_builtin_shader_id(&saved_cfg.active_id) {
+                match compile_library_shader_for_os(sid, env.os_shader_tag(), sp) {
+                    Ok(p) => r.packed_params = p.params_bytes,
+                    Err(e) => {
+                        emit!(err, "shader compile failed: {e}");
+                        return 1;
+                    }
+                }
             }
         }
         r
@@ -2339,42 +2344,66 @@ fn spawn_daemon_restore_worker(
             cmd: "status".to_string(),
             ..IpcRequest::default()
         };
-        let Ok(status_json) = encode_ipc_request(&status_req) else {
-            return;
+        let status_json = match encode_ipc_request(&status_req) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!(
+                    "rastra: daemon autostart restore status encode failed ({}): {}",
+                    e.code, e.msg
+                );
+                return;
+            }
         };
         let status_frame = ipc_frame(&status_json);
-        let Ok(apply_json) = encode_ipc_request(&req) else {
-            return;
+        let apply_json = match encode_ipc_request(&req) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!(
+                    "rastra: daemon autostart restore apply encode failed ({}): {}",
+                    e.code, e.msg
+                );
+                return;
+            }
         };
         let apply_frame = ipc_frame(&apply_json);
 
+        let mut last_err: Option<i32> = None;
         for _ in 0..40 {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(reply) = live.ipc_request(&socket_path, &status_frame) {
-                if !restore_owner_matches(&reply, status_req.id, std::process::id())
-                    || cancel.load(Ordering::Acquire)
-                {
-                    return;
-                }
-                match live.ipc_request(&socket_path, &apply_frame) {
-                    Err(rc) => {
-                        eprintln!("rastra: daemon autostart restore apply failed (code {rc})");
+            match live.ipc_request(&socket_path, &status_frame) {
+                Ok(reply) => {
+                    if !restore_owner_matches(&reply, status_req.id, std::process::id())
+                        || cancel.load(Ordering::Acquire)
+                    {
+                        return;
                     }
-                    Ok(apply_reply) => {
-                        let parsed = decode_ipc_reply(req.id, Ok(apply_reply));
-                        if !parsed.ok {
-                            eprintln!(
-                                "rastra: daemon autostart restore rejected ({}): {}",
-                                parsed.error_code, parsed.error_msg
-                            );
+                    match live.ipc_request(&socket_path, &apply_frame) {
+                        Err(rc) => {
+                            eprintln!("rastra: daemon autostart restore apply failed (code {rc})");
+                        }
+                        Ok(apply_reply) => {
+                            let parsed = decode_ipc_reply(req.id, Ok(apply_reply));
+                            if !parsed.ok {
+                                eprintln!(
+                                    "rastra: daemon autostart restore rejected ({}): {}",
+                                    parsed.error_code, parsed.error_msg
+                                );
+                            }
                         }
                     }
+                    return;
                 }
-                return;
+                Err(rc) => last_err = Some(rc),
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if !cancel.load(Ordering::Acquire) {
+            eprintln!(
+                "rastra: daemon autostart restore timed out waiting for IPC socket (last_err={:?})",
+                last_err
+            );
         }
     })
 }
@@ -2401,18 +2430,26 @@ fn cmd_daemon(
             let cfg_path = env.config_path();
             if Path::new(&cfg_path).exists() {
                 match load_config_checked(&cfg_path) {
-                    Ok(cfg) => match build_restore_request_from_config(&cfg, env) {
-                        Ok(req) => {
-                            restore_handle = Some(spawn_daemon_restore_worker(
-                                da.socket_path.clone(),
-                                req,
-                                Arc::clone(&cancel),
-                            ));
+                    Ok(raw_cfg) => {
+                        let disp_ids: Vec<String> = host
+                            .list_monitors()
+                            .into_iter()
+                            .map(|m| m.display_id)
+                            .collect();
+                        let cfg = migrate_config_display(raw_cfg, &disp_ids);
+                        match build_restore_request_from_config(&cfg, env) {
+                            Ok(req) => {
+                                restore_handle = Some(spawn_daemon_restore_worker(
+                                    da.socket_path.clone(),
+                                    req,
+                                    Arc::clone(&cancel),
+                                ));
+                            }
+                            Err(e) => {
+                                emit!(err, "warning: skipping daemon restore: {e}");
+                            }
                         }
-                        Err(e) => {
-                            emit!(err, "warning: skipping daemon restore: {e}");
-                        }
-                    },
+                    }
                     Err(e) => {
                         emit!(err, "warning: skipping daemon restore (corrupt config): {e}");
                     }
@@ -2510,7 +2547,12 @@ fn cmd_next(
     }
     let cfg_path = env.config_path();
     let original = cli_try!(err, load_config_checked(&cfg_path));
-    let mut cfg = original.clone();
+    let disp_ids: Vec<String> = host
+        .list_monitors()
+        .into_iter()
+        .map(|m| m.display_id)
+        .collect();
+    let mut cfg = migrate_config_display(original.clone(), &disp_ids);
     let candidates = collect_next_candidates(&cfg, na.shader_only);
     let Some(next_target) = pick_next_target(&cfg.active_id, &candidates) else {
         emit!(err, "no wallpapers available to cycle");
@@ -2584,15 +2626,64 @@ fn cmd_play_daemon(
         return 1;
     }
     let mons = host.list_monitors();
-    let disp = resolve_display_id(&pa.display_id, pa.monitor_idx, &mons);
     let cfg_path = env.config_path();
     let original = cli_try!(err, load_config_checked(&cfg_path));
-    let prev_cfg = original.clone();
+    let disp_ids: Vec<String> = mons.iter().map(|m| m.display_id.clone()).collect();
+    let prev_cfg = migrate_config_display(original.clone(), &disp_ids);
+    let disp = if pa.has_flag("--display")
+        || pa.has_flag("--monitor")
+        || pa.display_id != "all"
+        || pa.monitor_idx >= 0
+    {
+        resolve_display_id(&pa.display_id, pa.monitor_idx, &mons)
+    } else {
+        prev_cfg.display_id.clone()
+    };
+    let scale_mode = if pa.has_flag("--scale") {
+        pa.scale_mode
+    } else {
+        prev_cfg.scale_mode
+    };
+    let fps_limit = if pa.has_flag("--fps") {
+        pa.fps_limit
+    } else {
+        prev_cfg.fps_limit
+    };
+    let render_scale = if pa.has_flag("--render-scale") {
+        pa.render_scale
+    } else {
+        prev_cfg.render_scale
+    };
+    let shader_speed = if pa.has_flag("--speed") {
+        pa.shader_speed
+    } else {
+        prev_cfg.shader_speed
+    };
+    let volume = if pa.has_flag("--volume") {
+        pa.volume
+    } else {
+        prev_cfg.volume
+    };
+    let muted = if pa.has_flag("--muted") || pa.has_flag("--unmuted") {
+        pa.muted
+    } else {
+        prev_cfg.muted
+    };
+    let pause_fs = if pa.has_flag("--no-pause-fullscreen") {
+        pa.pause_fs
+    } else {
+        prev_cfg.pause_on_fullscreen
+    };
+    let pause_bat = if pa.has_flag("--no-pause-battery") {
+        pa.pause_bat
+    } else {
+        prev_cfg.pause_on_battery
+    };
     let mut effective_fx_v2 = FxConfigV2::from(&prev_cfg.fx);
     if pa.fx.any_set {
         effective_fx_v2 = pa.fx.patch_v2(effective_fx_v2);
     }
-    effective_fx_v2.speed = clamp_shader_speed(pa.shader_speed);
+    effective_fx_v2.speed = clamp_shader_speed(shader_speed);
     let fx_opt = if fx_v2_is_active(&effective_fx_v2) || effective_fx_v2.base.split_enabled {
         Some(&effective_fx_v2)
     } else {
@@ -2602,14 +2693,14 @@ fn cmd_play_daemon(
         1,
         &pa.target,
         &disp,
-        pa.scale_mode,
-        pa.fps_limit,
-        pa.render_scale,
-        pa.shader_speed,
-        pa.volume,
-        pa.muted,
-        pa.pause_fs,
-        pa.pause_bat,
+        scale_mode,
+        fps_limit,
+        render_scale,
+        shader_speed,
+        volume,
+        muted,
+        pause_fs,
+        pause_bat,
         fx_opt,
         env,
     ) {
@@ -2650,7 +2741,7 @@ fn cmd_play_daemon(
         scale_mode: scale_mode_from_str(&req.scale),
         fps_limit: req.fps,
         render_scale: req.render_scale,
-        shader_speed: pa.shader_speed,
+        shader_speed: clamp_shader_speed(shader_speed),
         volume: req.volume,
         muted: req.muted,
         pause_on_fullscreen: req.pause_fs,
@@ -2673,6 +2764,16 @@ fn cmd_play(
     err: &mut dyn Write,
 ) -> u8 {
     if pa.daemon {
+        return cmd_play_daemon(pa, host, env, out, err);
+    }
+    if pa.fx.any_set || pa.has_flag("--render-scale") {
+        if pa.duration_sec > 0 {
+            emit!(
+                err,
+                "BP_ERR_INVALID_ARG: --fx and --render-scale require daemon mode (pass --daemon or omit --duration)"
+            );
+            return 1;
+        }
         return cmd_play_daemon(pa, host, env, out, err);
     }
 
@@ -2803,6 +2904,7 @@ fn cmd_play(
 
     if low.ends_with(".mp4")
         || low.ends_with(".mov")
+        || low.ends_with(".m4v")
         || low.ends_with(".webm")
         || low.ends_with(".mkv")
     {

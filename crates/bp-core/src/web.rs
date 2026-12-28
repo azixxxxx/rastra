@@ -163,6 +163,67 @@ fn validate_local_http_target(t: &str) -> Result<String, String> {
     Err("non-local http web target rejected".to_string())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_local_target(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err("control character rejected in percent-encoded web target".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .map_err(|_| "invalid UTF-8 in percent-encoded local web target".to_string())
+}
+
+fn validate_local_html_segments(path: &str) -> Result<(), String> {
+    let low = ascii_lower(path);
+    if low.starts_with("//") || low.starts_with("/\\") || low.starts_with('\\') {
+        return Err("protocol-relative, UNC, or rooted-backslash web target rejected".to_string());
+    }
+    if path.contains("://") {
+        return Err("scheme-like local web target rejected".to_string());
+    }
+    if is_windows_drive_path(path) {
+        if path[2..].contains(':') {
+            return Err("alternate data stream rejected in local web target".to_string());
+        }
+    } else if path.contains(':') {
+        return Err("scheme-like local web target rejected".to_string());
+    }
+    let mut segments = path.split(['/', '\\']);
+    if path.starts_with('/') {
+        segments.next();
+    }
+    if segments.any(|seg| {
+        let trimmed = seg.trim_end_matches([' ', '.']);
+        trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed != seg
+    }) {
+        return Err("path traversal rejected in local web target".to_string());
+    }
+    Ok(())
+}
+
 /// Validate a Web wallpaper target: local `.html`/`.htm`, `https://`, or local http.
 pub fn validate_web_target(target: &str) -> Result<String, String> {
     if has_control_chars(target) {
@@ -191,25 +252,10 @@ pub fn validate_web_target(target: &str) -> Result<String, String> {
         return Err("protocol-relative, UNC, or rooted-backslash web target rejected".to_string());
     }
     if low.ends_with(".html") || low.ends_with(".htm") {
-        if t.contains("://") {
-            return Err("scheme-like local web target rejected".to_string());
-        }
-        if is_windows_drive_path(t) {
-            if t[2..].contains(':') {
-                return Err("alternate data stream rejected in local web target".to_string());
-            }
-        } else if t.contains(':') {
-            return Err("scheme-like local web target rejected".to_string());
-        }
-        let mut segments = t.split(['/', '\\']);
-        if t.starts_with('/') {
-            segments.next();
-        }
-        if segments.any(|seg| {
-            let trimmed = seg.trim_end_matches([' ', '.']);
-            trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed != seg
-        }) {
-            return Err("path traversal rejected in local web target".to_string());
+        validate_local_html_segments(t)?;
+        if t.contains('%') {
+            let decoded = percent_decode_local_target(t)?;
+            validate_local_html_segments(&decoded)?;
         }
         return Ok(t.to_string());
     }
@@ -375,6 +421,14 @@ mod tests {
         assert!(validate_web_target("a/./secret.html").is_err());
         assert!(validate_web_target("a//secret.html").is_err());
         assert!(validate_web_target("C:\\wallpapers\\index.html:evil.html").is_err());
+        // Percent-encoded traversal, separator, ADS, and NUL smuggling must also be rejected.
+        assert!(validate_web_target("%2e%2e%2fsecret.html").is_err());
+        assert!(validate_web_target("dir/%2e%2e/secret.html").is_err());
+        assert!(validate_web_target("dir/%2e%2e%5csecret.html").is_err());
+        assert!(validate_web_target("index%00.html").is_err());
+        assert!(validate_web_target("index%3aads.html").is_err());
+        assert!(validate_web_target("100% fun/index.html").is_ok());
+        assert!(validate_web_target("/Users/Азим/wall/index.html").is_ok());
     }
 
     #[test]

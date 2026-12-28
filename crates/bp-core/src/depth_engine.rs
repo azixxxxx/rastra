@@ -355,7 +355,7 @@ fn sweep_stale_part_files(dir: &Path, now_unix: u64) {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .is_some_and(|d| now_unix.saturating_sub(d.as_secs()) > DOWNLOADING_STALE_SECS);
         if pid_dead || age_stale {
-            let _ = fs::remove_file(&path);
+            remove_file_logged(&path, "stale depth part file");
         }
     }
 }
@@ -468,7 +468,20 @@ fn model_status_impl(cache_dir: &Path, verify_sha256: bool) -> DepthModelStatus 
         }
     };
 
-    let Some(schema) = extract_json_str(&raw, "schema") else {
+    let manifest_val = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            return DepthModelStatus::Error {
+                message: "depth manifest must be a JSON object".to_string(),
+            };
+        }
+        Err(e) => {
+            return DepthModelStatus::Error {
+                message: format!("depth manifest JSON invalid: {e}"),
+            };
+        }
+    };
+    let Some(schema) = manifest_val.get("schema").and_then(serde_json::Value::as_str) else {
         return DepthModelStatus::Error {
             message: "depth manifest missing schema".to_string(),
         };
@@ -478,40 +491,63 @@ fn model_status_impl(cache_dir: &Path, verify_sha256: bool) -> DepthModelStatus 
             message: format!("unexpected depth manifest schema '{schema}'"),
         };
     }
-    if let Some(id) = extract_json_str(&raw, "id")
-        && id != DEPTH_MODEL_ID
-    {
-        return DepthModelStatus::Error {
-            message: format!("unexpected depth manifest id '{id}'"),
+    if let Some(id_val) = manifest_val.get("id") {
+        let Some(id) = id_val.as_str() else {
+            return DepthModelStatus::Error {
+                message: "depth manifest id malformed".to_string(),
+            };
         };
+        if id != DEPTH_MODEL_ID {
+            return DepthModelStatus::Error {
+                message: format!("unexpected depth manifest id '{id}'"),
+            };
+        }
     }
-    let Some(filename) = extract_json_str(&raw, "filename") else {
+    let Some(filename) = manifest_val
+        .get("filename")
+        .and_then(serde_json::Value::as_str)
+    else {
         return DepthModelStatus::Error {
             message: "depth manifest missing filename".to_string(),
         };
     };
-    if filename.is_empty()
+    if filename != DEPTH_MODEL_FILENAME
         || filename.contains('/')
         || filename.contains('\\')
+        || filename.contains(':')
         || filename.contains("..")
+        || filename.chars().any(char::is_control)
     {
         return DepthModelStatus::Error {
             message: "depth manifest filename invalid".to_string(),
         };
     }
-    let Some(expected_sha) = extract_json_str(&raw, "sha256") else {
+    let Some(expected_sha) = manifest_val
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+    else {
         return DepthModelStatus::Error {
             message: "depth manifest missing sha256".to_string(),
         };
     };
-    if !is_hex_sha256(&expected_sha) {
+    if !is_hex_sha256(expected_sha) {
         return DepthModelStatus::Error {
             message: "depth manifest sha256 malformed".to_string(),
         };
     }
-    let manifest_bytes = extract_json_u64(&raw, "bytes");
+    let manifest_bytes = match manifest_val.get("bytes") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return DepthModelStatus::Error {
+                    message: "depth manifest bytes malformed".to_string(),
+                };
+            }
+        },
+    };
 
-    let weights_path = dir.join(&filename);
+    let weights_path = dir.join(filename);
     let weights_meta = match fs::metadata(&weights_path) {
         Ok(m) if m.is_file() => m,
         _ => {
@@ -540,7 +576,7 @@ fn model_status_impl(cache_dir: &Path, verify_sha256: bool) -> DepthModelStatus 
         return DepthModelStatus::Ready {
             model_path: weights_path,
             bytes: stat_bytes,
-            sha256: expected_sha,
+            sha256: expected_sha.to_string(),
             backend: preferred_backend_name().to_string(),
         };
     }
@@ -619,11 +655,11 @@ fn stage_verified_copy_in_dir(
     match copy_res {
         Ok((actual_sha, bytes)) => {
             if bytes == 0 {
-                let _ = fs::remove_file(&stage_path);
+                remove_file_logged(&stage_path, "empty staged depth model");
                 return Err("downloaded model file is empty".to_string());
             }
             if actual_sha != expected_sha {
-                let _ = fs::remove_file(&stage_path);
+                remove_file_logged(&stage_path, "mismatched staged depth model");
                 return Err(format!(
                     "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
                 ));
@@ -631,7 +667,7 @@ fn stage_verified_copy_in_dir(
             Ok((stage_path, actual_sha, bytes))
         }
         Err(e) => {
-            let _ = fs::remove_file(&stage_path);
+            remove_file_logged(&stage_path, "failed staged depth model");
             Err(e)
         }
     }
@@ -683,7 +719,7 @@ pub fn commit_verified_model(
         let (local_stage, sha, len) =
             stage_verified_copy_in_dir(staged_path, &dir, &expected, DEPTH_MODEL_MAX_BYTES)?;
         if let Err(rename_err) = fs::rename(&local_stage, &dest_weights) {
-            let _ = fs::remove_file(&local_stage);
+            remove_file_logged(&local_stage, "failed depth model rename staging");
             return Err(format!(
                 "atomic commit of depth model weights failed: {rename_err}"
             ));
@@ -1101,6 +1137,17 @@ fn joint_bilateral_v(
     }
 }
 
+fn remove_file_logged(path: &Path, context: &str) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "rastra: failed to remove {context} {}: {e}",
+            path.display()
+        );
+    }
+}
+
 fn write_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
@@ -1109,11 +1156,11 @@ fn write_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
         Ok(())
     })();
     if let Err(e) = write_res {
-        let _ = fs::remove_file(tmp);
+        remove_file_logged(tmp, "atomic temp file");
         return Err(format!("write {} failed: {e}", tmp.display()));
     }
     if let Err(e) = fs::rename(tmp, dest) {
-        let _ = fs::remove_file(tmp);
+        remove_file_logged(tmp, "atomic temp file");
         return Err(format!("commit {} failed: {e}", dest.display()));
     }
     Ok(())
@@ -1133,45 +1180,6 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
-}
-
-fn extract_json_u64(raw: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = raw.find(&needle)?;
-    let after_key = &raw[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn extract_json_str(raw: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = raw.find(&needle)?;
-    let after_key = &raw[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 // ---- Pure-Rust streaming SHA-256 (FIPS 180-4, zero external crates) ----
@@ -1628,5 +1636,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cache);
         let _ = fs::remove_dir_all(&blocked_cache);
+    }
+
+    #[test]
+    fn manifest_rejects_drive_relative_non_canonical_filename_and_bad_json() {
+        let cache = temp_cache("manifest_strict");
+        let dir = model_dir(&cache);
+        fs::create_dir_all(&dir).unwrap();
+        let sha = "a".repeat(64);
+        for bad_manifest in [
+            format!(
+                r#"{{"schema":"{DEPTH_MODEL_MANIFEST_SCHEMA}","id":"{DEPTH_MODEL_ID}","filename":"C:evil.onnx","sha256":"{sha}","bytes":4}}"#
+            ),
+            format!(
+                r#"{{"schema":"{DEPTH_MODEL_MANIFEST_SCHEMA}","id":"{DEPTH_MODEL_ID}","filename":"other.onnx","sha256":"{sha}","bytes":4}}"#
+            ),
+            r#"["not","an","object"]"#.to_string(),
+            "{not valid json".to_string(),
+        ] {
+            fs::write(dir.join(DEPTH_MODEL_MANIFEST_FILE), &bad_manifest).unwrap();
+            assert!(
+                matches!(model_status_fast(&cache), DepthModelStatus::Error { .. }),
+                "expected Error for manifest: {bad_manifest}"
+            );
+        }
+        let _ = fs::remove_dir_all(&cache);
     }
 }

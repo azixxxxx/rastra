@@ -1333,3 +1333,193 @@ fn cli_depth_model_status_and_remove_json() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dispatch_play_daemon_preserves_saved_speed_and_playback_settings_when_omitted() {
+    let dir = make_temp_dir("play_preserve_settings");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let cfg_path = env.config_path();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&[
+                "play",
+                "aurora",
+                "--daemon",
+                "--speed",
+                "1.6",
+                "--fps",
+                "30",
+                "--render-scale",
+                "0.75",
+                "--scale",
+                "fit",
+                "--volume",
+                "25",
+                "--unmuted",
+                "--no-pause-battery",
+                "--monitor",
+                "1",
+            ]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    // Subsequent `play <other> --daemon` omitting those flags must preserve all persisted settings.
+    out.clear();
+    err.clear();
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["play", "celadon_dew", "--daemon"]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let cfg = load_config(&cfg_path);
+    assert_eq!(cfg.active_id, "shader:celadon_dew");
+    assert!((cfg.shader_speed - 1.6).abs() < 1e-4);
+    assert_eq!(cfg.fps_limit, 30);
+    assert!((cfg.render_scale - 0.75).abs() < 1e-4);
+    assert_eq!(cfg.scale_mode, ScaleMode::Fit);
+    assert_eq!(cfg.volume, 25);
+    assert!(!cfg.muted);
+    assert!(!cfg.pause_on_battery);
+    assert_eq!(cfg.display_id, "studio");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dispatch_play_with_fx_without_daemon_routes_to_daemon_and_rejects_with_duration() {
+    let dir = make_temp_dir("play_fx_route");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    // Without --duration, --fx routes through daemon so FX flags are never silently dropped.
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["play", "aurora", "--fx", "ascii", "--fx-bloom", "0.6"]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let cfg = load_config(&env.config_path());
+    assert_eq!(cfg.fx.mode, "ascii");
+    assert!((cfg.fx.bloom - 0.6).abs() < 1e-4);
+
+    // With --duration > 0 and no --daemon, reject explicitly instead of silently ignoring FX.
+    out.clear();
+    err.clear();
+    assert_eq!(
+        dispatch_cli(
+            &vec_s(&["play", "aurora", "--fx", "ascii", "--duration", "2"]),
+            &host,
+            &env,
+            &mut out,
+            &mut err,
+        ),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err).contains("require daemon mode"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fx_none_with_sibling_flags_preserves_explicit_bloom_split_and_palette() {
+    let CliCmd::Play(pa) = parse_cli(&vec_s(&[
+        "play",
+        "aurora",
+        "--daemon",
+        "--fx",
+        "none",
+        "--fx-bloom",
+        "0.5",
+        "--fx-split",
+        "0.6",
+        "--fx-palette",
+        "pico8",
+    ])) else {
+        panic!("expected Play command");
+    };
+    let mut initial = bp_core::effects::FxConfigV2::default();
+    initial.base.mode = bp_core::effects::FxMode::Ascii;
+    initial.speed = 1.5;
+    let patched = pa.fx.patch_v2(initial);
+    assert_eq!(patched.base.mode, bp_core::effects::FxMode::None);
+    assert!((patched.base.bloom - 0.5).abs() < 1e-4);
+    assert!(patched.base.split_enabled);
+    assert!((patched.base.split_pos - 0.6).abs() < 1e-4);
+    assert_eq!(patched.base.palette, bp_core::effects::FxPalette::Pico8);
+    assert!((patched.speed - 1.5).abs() < 1e-4);
+}
+
+#[test]
+fn parse_cli_subcommand_help_and_fx_qa_usage_and_legacy_monitor_migration() {
+    for argv in [
+        vec_s(&["daemon", "--help"]),
+        vec_s(&["gui", "--help"]),
+        vec_s(&["play", "--help"]),
+        vec_s(&["play", "aurora", "--help"]),
+        vec_s(&["next", "-h"]),
+    ] {
+        assert!(
+            matches!(parse_cli(&argv), CliCmd::Help),
+            "expected Help for {argv:?}"
+        );
+    }
+    assert!(matches!(
+        parse_cli(&vec_s(&["fx-qa", "--help"])),
+        CliCmd::Usage(crate::cli::FX_QA_USAGE)
+    ));
+
+    let dir = make_temp_dir("help_and_migrate");
+    let env = mock_env(&dir);
+    let host = MockHost::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(dispatch_cli(&vec_s(&["help"]), &host, &env, &mut out, &mut err), 0);
+    assert!(String::from_utf8_lossy(&out).contains("rastra fx-qa"));
+
+    // Legacy config with display_id="all" and monitor_index=1 migrates to "studio" on `next`.
+    save_config(
+        &env.config_path(),
+        &WallpaperConfig {
+            active_id: "shader:aurora".to_string(),
+            monitor_index: 1,
+            display_id: "all".to_string(),
+            ..WallpaperConfig::default()
+        },
+    )
+    .unwrap();
+    out.clear();
+    err.clear();
+    assert_eq!(
+        dispatch_cli(&vec_s(&["next", "--shader-only"]), &host, &env, &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let migrated = load_config(&env.config_path());
+    assert_eq!(migrated.display_id, "studio");
+    let _ = fs::remove_dir_all(&dir);
+}

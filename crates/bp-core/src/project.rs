@@ -532,6 +532,7 @@ pub fn classify_file_ext(path: &str) -> Option<WallpaperType> {
     let low = ascii_lower(path);
     if low.ends_with(".mp4")
         || low.ends_with(".mov")
+        || low.ends_with(".m4v")
         || low.ends_with(".webm")
         || low.ends_with(".mkv")
     {

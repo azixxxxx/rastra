@@ -503,6 +503,11 @@ pub(crate) fn rewrite_identifiers(
 
 /// Find `void name(...) { ... }` outside comments and string literals.
 pub(crate) fn find_function_definition(source: &str, name: &str) -> Option<(usize, usize, usize)> {
+    // Reject oversized or unbalanced/deeply nested sources in O(N) before scanning candidates,
+    // preventing O(N^2) rescanning on pathological nested `void main() { void main() { ...`.
+    if source.len() > crate::errors::MAX_SHADER_SOURCE_BYTES || !quick_balanced_delimiters(source) {
+        return None;
+    }
     let bytes = source.as_bytes();
     let mut identifiers: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -639,9 +644,9 @@ pub(crate) fn find_function_definition(source: &str, name: &str) -> Option<(usiz
 /// Convert GLSL function signatures to WGSL in O(N) time (`A14-P1-03`, `A14-P1-05`).
 /// Preserves comments, checks leading identifier boundaries, and handles `void` return types.
 pub fn convert_function_signatures(source: &str) -> String {
-    // Validate structure once before signature conversion. Malformed input is returned
-    // unchanged so the normal transpiler reports the typed error without an O(N²) scan.
-    if !quick_balanced_delimiters(source) {
+    // Validate size and structure once before signature conversion. Oversized or malformed input
+    // is returned unchanged so the normal transpiler reports the typed error in O(N) time.
+    if source.len() > crate::errors::MAX_SHADER_SOURCE_BYTES || !quick_balanced_delimiters(source) {
         return source.to_string();
     }
     let mut result = String::with_capacity(source.len());
@@ -1034,6 +1039,9 @@ fn find_top_level_comma(s: &str) -> Option<usize> {
 /// raw byte indexing. P1.5 fix: parenthesizes arguments, caps output at 512 KiB,
 /// skips `//` and `/* */` comments during scanning.
 pub fn expand_mod_calls(wgsl_source: &str) -> String {
+    if wgsl_source.len() > crate::errors::MAX_SHADER_SOURCE_BYTES {
+        return wgsl_source.to_string();
+    }
     let mut current = wgsl_source.to_string();
     for _ in 0..MAX_TRANSLATION_PASSES {
         if !current.contains("bp_mod(") {
@@ -1356,5 +1364,21 @@ mod tests {
     fn transpile_atan2_builtin() {
         let result = transpile_glsl_body("float a = atan(y, x);").unwrap();
         assert!(result.contains("atan2"), "got: {result}");
+    }
+
+    #[test]
+    fn find_function_definition_rejects_unbalanced_quadratic_bomb_in_linear_time() {
+        let bomb = "void main() { ".repeat(4000);
+        assert!(find_function_definition(&bomb, "main").is_none());
+    }
+
+    #[test]
+    fn public_glsl_helpers_respect_source_size_cap() {
+        let big = format!(
+            "float f(float x) {{ return bp_mod(x, 1.0); }} {}",
+            " ".repeat(crate::errors::MAX_SHADER_SOURCE_BYTES)
+        );
+        assert_eq!(convert_function_signatures(&big), big);
+        assert_eq!(expand_mod_calls(&big), big);
     }
 }

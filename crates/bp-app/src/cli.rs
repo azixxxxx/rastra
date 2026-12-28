@@ -76,7 +76,9 @@ impl FxFlagSet {
         if self.supplied.iter().any(|flag| flag == "--fx") {
             if self.mode.eq_ignore_ascii_case("none") {
                 let speed = base.speed;
+                let patched_base = self.patch(FxConfig::default());
                 return FxConfigV2 {
+                    base: patched_base,
                     speed,
                     ..FxConfigV2::default()
                 };
@@ -256,6 +258,7 @@ pub struct PlayArgs {
     pub fx: FxFlagSet,
     pub daemon: bool,
     pub socket_path: String,
+    pub supplied_flags: Vec<String>,
 }
 
 impl PlayArgs {
@@ -276,7 +279,12 @@ impl PlayArgs {
             fx: FxFlagSet::default(),
             daemon: false,
             socket_path: String::new(),
+            supplied_flags: Vec::new(),
         }
+    }
+
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.supplied_flags.iter().any(|f| f == flag)
     }
 }
 
@@ -760,6 +768,7 @@ fn parse_gui_args(args: &[String], start: usize) -> CliCmd {
                 ga.query = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for gui: {other}")),
         }
     }
@@ -792,6 +801,7 @@ fn parse_cache_args(args: &[String], start: usize) -> CliCmd {
                 quota_mib = Some(v);
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for cache: {other}")),
         }
     }
@@ -836,6 +846,7 @@ fn parse_catalog_search_args(args: &[String], start: usize) -> CliCmd {
                 sa.limit = args[i + 1].parse::<usize>().unwrap_or(24).clamp(1, 200);
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other if other.starts_with("--") => {
                 return CliCmd::Error(format!("unknown flag for catalog search: {other}"));
             }
@@ -878,6 +889,7 @@ fn parse_catalog_args(args: &[String], start: usize) -> CliCmd {
                     i += 1;
                 }
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for catalog: {other}")),
         }
     }
@@ -898,6 +910,7 @@ fn parse_import_args(args: &[String], start: usize) -> CliCmd {
                 out_path = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for import: {other}")),
         }
     }
@@ -925,6 +938,7 @@ fn parse_daemon_args(args: &[String], start: usize) -> CliCmd {
                 da.duration_sec = args[i + 1].parse::<i32>().unwrap_or(0);
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for daemon: {other}")),
         }
     }
@@ -948,6 +962,7 @@ fn parse_next_args(args: &[String], start: usize) -> CliCmd {
                 na.shader_only = true;
                 i += 1;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for next: {other}")),
         }
     }
@@ -967,6 +982,7 @@ fn parse_stop_args(args: &[String], start: usize) -> CliCmd {
                 sa.socket_path = args[i + 1].clone();
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for stop: {other}")),
         }
     }
@@ -1018,6 +1034,7 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
         match args[i].as_str() {
             "--monitor" if i + 1 < args.len() => {
                 pa.monitor_idx = parse_monitor_arg(&args[i + 1]);
+                pa.supplied_flags.push("--monitor".to_string());
                 i += 2;
             }
             "--display" if i + 1 < args.len() => {
@@ -1027,32 +1044,39 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
                 } else {
                     d.to_string()
                 };
+                pa.supplied_flags.push("--display".to_string());
                 i += 2;
             }
             "--scale" if i + 1 < args.len() => {
                 pa.scale_mode = scale_mode_from_str(&args[i + 1]);
+                pa.supplied_flags.push("--scale".to_string());
                 i += 2;
             }
             "--fps" if i + 1 < args.len() => {
                 pa.fps_limit = clamp_fps(args[i + 1].parse::<i32>().unwrap_or(60));
+                pa.supplied_flags.push("--fps".to_string());
                 i += 2;
             }
             "--render-scale" if i + 1 < args.len() => {
                 let raw = args[i + 1].parse::<f32>().unwrap_or(0.75);
                 pa.render_scale = clamp_render_scale(raw);
+                pa.supplied_flags.push("--render-scale".to_string());
                 i += 2;
             }
             "--speed" if i + 1 < args.len() => {
                 let raw = args[i + 1].parse::<f32>().unwrap_or(1.0);
                 pa.shader_speed = clamp_shader_speed(raw);
+                pa.supplied_flags.push("--speed".to_string());
                 i += 2;
             }
             "--volume" if i + 1 < args.len() => {
                 pa.volume = args[i + 1].parse::<i32>().unwrap_or(50).clamp(0, 100);
+                pa.supplied_flags.push("--volume".to_string());
                 i += 2;
             }
             "--duration" if i + 1 < args.len() => {
                 pa.duration_sec = args[i + 1].parse::<i32>().unwrap_or(0);
+                pa.supplied_flags.push("--duration".to_string());
                 i += 2;
             }
             "--socket" if i + 1 < args.len() => {
@@ -1061,24 +1085,29 @@ fn parse_play_args(args: &[String], start: usize) -> CliCmd {
             }
             "--muted" => {
                 pa.muted = true;
+                pa.supplied_flags.push("--muted".to_string());
                 i += 1;
             }
             "--unmuted" => {
                 pa.muted = false;
+                pa.supplied_flags.push("--unmuted".to_string());
                 i += 1;
             }
             "--no-pause-fullscreen" => {
                 pa.pause_fs = false;
+                pa.supplied_flags.push("--no-pause-fullscreen".to_string());
                 i += 1;
             }
             "--no-pause-battery" => {
                 pa.pause_bat = false;
+                pa.supplied_flags.push("--no-pause-battery".to_string());
                 i += 1;
             }
             "--daemon" => {
                 pa.daemon = true;
                 i += 1;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for play: {other}")),
         }
     }
@@ -1115,6 +1144,7 @@ fn parse_smoke_args(args: &[String], start: usize) -> CliCmd {
                 sa.force_cpu = true;
                 i += 1;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for smoke-render: {other}")),
         }
     }
@@ -1156,6 +1186,7 @@ fn parse_fx_ipc_args(args: &[String], start: usize, cmd: &str) -> CliCmd {
                 fa.speed = Some(clamp_shader_speed(raw));
                 i += 2;
             }
+            "--help" | "-h" => return CliCmd::Help,
             other => return CliCmd::Error(format!("unknown flag for {cmd}: {other}")),
         }
     }
@@ -1274,6 +1305,20 @@ fn validate_arguments(args: &[String]) -> Result<(), String> {
 pub fn parse_cli(args: &[String]) -> CliCmd {
     if args.is_empty() {
         return CliCmd::Gui(GuiArgs::default());
+    }
+    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+        match args[0].as_str() {
+            "submit-video" => return CliCmd::Usage(SUBMIT_USAGE),
+            "import-video" => return CliCmd::Usage(IMPORT_USAGE),
+            "shader-qa" => return CliCmd::Usage(SHADER_USAGE),
+            "fx-qa" => return CliCmd::Usage(FX_QA_USAGE),
+            "depth-model" => return CliCmd::Usage(DEPTH_MODEL_USAGE),
+            "gui" | "daemon" | "next" | "stop" | "status" | "metrics" | "pause" | "autostart"
+            | "scan" | "catalog" | "cache" | "import" | "inspect" | "unpack" | "play"
+            | "smoke-render" | "set" | "apply" | "update-params" | "doctor" | "shaders"
+            | "monitors" => return CliCmd::Help,
+            _ => {}
+        }
     }
     if let Err(e) = validate_arguments(args) {
         return CliCmd::Error(e);

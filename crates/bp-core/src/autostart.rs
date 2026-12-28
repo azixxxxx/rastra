@@ -273,17 +273,17 @@ pub fn macos_autostart_enable_at(
     let plist = generate_macos_launch_agent_plist(exe_path)?;
     let parent = posix_parent(plist_path);
     if !parent.is_empty() {
-        std::fs::create_dir_all(&parent).map_err(|_| {
+        std::fs::create_dir_all(&parent).map_err(|e| {
             autostart_err(
                 "BP_ERR_IO",
-                format!("failed to create LaunchAgents directory: {parent}"),
+                format!("failed to create LaunchAgents directory {parent}: {e}"),
             )
         })?;
     }
-    atomic_write_0644(plist_path, plist.as_bytes()).map_err(|_| {
+    atomic_write_0644(plist_path, plist.as_bytes()).map_err(|e| {
         autostart_err(
             "BP_ERR_IO",
-            format!("failed to write LaunchAgent plist: {plist_path}"),
+            format!("failed to write LaunchAgent plist {plist_path}: {e}"),
         )
     })?;
     Ok(AutostartStatus {
@@ -303,18 +303,26 @@ pub fn macos_autostart_disable_at(
             "empty LaunchAgent plist path",
         ));
     }
-    let exists = std::fs::metadata(plist_path).is_ok();
-    if !exists {
-        return Ok(AutostartStatus {
-            enabled: false,
-            target: plist_path.to_string(),
-            detail: "macOS LaunchAgent already disabled".to_string(),
-        });
+    match std::fs::symlink_metadata(plist_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AutostartStatus {
+                enabled: false,
+                target: plist_path.to_string(),
+                detail: "macOS LaunchAgent already disabled".to_string(),
+            });
+        }
+        Err(e) => {
+            return Err(autostart_err(
+                "BP_ERR_IO",
+                format!("failed to inspect LaunchAgent plist {plist_path}: {e}"),
+            ));
+        }
     }
-    std::fs::remove_file(plist_path).map_err(|_| {
+    std::fs::remove_file(plist_path).map_err(|e| {
         autostart_err(
             "BP_ERR_IO",
-            format!("failed to remove LaunchAgent plist: {plist_path}"),
+            format!("failed to remove LaunchAgent plist {plist_path}: {e}"),
         )
     })?;
     Ok(AutostartStatus {
@@ -869,5 +877,30 @@ mod tests {
         assert_eq!(bad_win.code, "BP_ERR_INVALID_ARG");
         let bad_rel = win_reg_add_args("relative\\bp.exe").expect_err("relative");
         assert_eq!(bad_rel.code, "BP_ERR_INVALID_ARG");
+
+        // Verify Cyrillic + space Windows paths round-trip cleanly through reg.exe args.
+        let cyrillic_args =
+            win_reg_add_args("C:\\Users\\Азим Суханов\\AppData\\Local\\Rastra\\rastra.exe")
+                .expect("cyrillic path");
+        assert_eq!(
+            cyrillic_args[7],
+            "\"C:\\Users\\Азим Суханов\\AppData\\Local\\Rastra\\rastra.exe\" daemon"
+        );
+    }
+
+    #[test]
+    fn macos_autostart_disable_propagates_non_notfound_error() {
+        let dir = std::env::temp_dir().join(format!("bp_auto_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Passing a file as parent directory forces NotADirectory (not NotFound).
+        let blocking_file = dir.join("not_a_dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        let bad_plist = blocking_file.join("com.rastra.daemon.plist");
+        let err = macos_autostart_disable_at(bad_plist.to_str().unwrap())
+            .expect_err("NotADirectory must not be misclassified as already disabled");
+        assert_eq!(err.code, "BP_ERR_IO");
+        assert!(err.msg.contains("failed to inspect LaunchAgent plist"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
