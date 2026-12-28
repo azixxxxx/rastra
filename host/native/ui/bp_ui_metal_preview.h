@@ -17,3 +17,4 @@ BpUiErr bp_ui_metal_preview_upload_depth_r8(void *state, id<MTLDevice> device,
     const uint8_t *r8, uint32_t width, uint32_t height);
 id<MTLTexture> bp_ui_metal_preview_texture(void *state);
 uint64_t bp_ui_metal_preview_bytes(void *state);
+bool bp_ui_metal_preview_pending(const void *state);

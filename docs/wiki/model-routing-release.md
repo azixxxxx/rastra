@@ -1,6 +1,6 @@
-# Roadmap, Model Routing & Release Architecture (`v2.3.1`)
+# Roadmap, Model Routing & Release Architecture (`v2.3.2`)
 
-## Release Milestones (`v0.1.1 -> v2.3.1`, strict macOS + Win11 parity)
+## Release Milestones (`v0.1.1 -> v2.3.2`, strict macOS + Win11 parity)
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -9,7 +9,8 @@
 | **v1.1.0 (`ADR-0009`)** | Catalog v2 compressed LZ4 shards, 187-concept bilingual RU/EN precision search, virtualized Library, Wallhaven session worker | Shipped |
 | **v2.0.0 – v2.2.x (`ADR-0010`, `ADR-0011`)** | Full-res HiDPI Studio (`render_scale = 1.0`), 95 curated shaders, infinite Wallhaven + API key, extra discovery connectors, Living Photo Tier-1 & Tier-2 depth engine, community video pipeline | Shipped |
 | **v2.3.0** | 69 modular WGSL FX (`shaders/fx/`, `fx_pack`, `fx-qa`), 256-byte `FxParams` v2, 5×2 Studio category matrix | Shipped |
-| **v2.3.1 (`ADR-0012`)** | Win11 hybrid `STATIC_DIB` & 10 `/DELAYLOAD` DLLs (`23.77 MiB` Commit `-88.8%`, `0.176 MiB` WSPriv, `22.0 ms` warm switch, `120/120` soak 0 leaks), 69-FX GPU optimization (`D3DCompile /O1`, 0 `array<` spills, `-38%` size, `58.2+ FPS` `@ 2880×1800`), 7 Library tabs (`POLY` removed), hardened `SPACE`, global `ContentPurity` + instant purge, Studio/Displays polish (`LAUNCH AT LOGIN`, WCAG AA, `384 KiB` Clay arena), `707` tests | **Active (`2.3.1`)** |
+| **v2.3.1 (`ADR-0012`)** | Win11 hybrid `STATIC_DIB` & 10 `/DELAYLOAD` DLLs, 69-FX GPU optimization (`D3DCompile /O1`, 0 `array<` spills, `58.2+ FPS` `@ 2880×1800`), 7 Library tabs (`POLY` removed), global `ContentPurity` + instant purge, Studio/Displays polish (`LAUNCH AT LOGIN`, `384 KiB` Clay arena) | Shipped |
+| **v2.3.2** | Win11 `24H2/26H2` raised `Progman` static WARP DirectComposition presenter (`bp_win_static_dcomp.c`: 100% DWM-visible static images & static FX, `0.20 MiB` WSPriv, `igc64=False`), 1-click rapid FX switching (`preview_pending` + coalescing DXBC/Metal compile queues + locked wake), calm Command Blade `SAVING` indicator, transparent `GALLERY`/`WEBB/ESO` tabs + bulletproof astrophotography filter (`space_feeds` v2), collapsible Studio left `SAVED` drawer, legacy `X4000` fix | **Active (`2.3.2`)** |
 
 ## Model Routing Matrix (Mirrors `AGENTS.md`)
 

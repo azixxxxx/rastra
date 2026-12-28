@@ -604,28 +604,122 @@ fn space_words(text: &str) -> String {
     words
 }
 
-/// Screen an image ID, title and the opening of its RSS description. Only
-/// secondary press-release images require positive evidence of a photograph.
+const SPACE_REJECT_ID_PREFIXES: [&str; 6] = ["ann", "sci", "iaup", "poster", "logo", "opo"];
+const SPACE_REJECT_ID_SUBSTRINGS: [&str; 11] = [
+    "chart",
+    "banner",
+    "greeting",
+    "career",
+    "calendar",
+    "map",
+    "diagram",
+    "workshop",
+    "spectrum",
+    "newsletter",
+    "mirror",
+];
+
+/// Positive celestial astrophotography cues required on every admitted space image.
+const SPACE_POSITIVE_PHOTO_CUES: [&str; 42] = [
+    "nebula",
+    "galaxy",
+    "galaxies",
+    "star",
+    "stars",
+    "cluster",
+    "supernova",
+    "remnant",
+    "planet",
+    "jupiter",
+    "saturn",
+    "uranus",
+    "neptune",
+    "mars",
+    "comet",
+    "asteroid",
+    "aurora",
+    "milky way",
+    "cosmic",
+    "pillars",
+    "globule",
+    "protostar",
+    "protostars",
+    "nircam",
+    "miri",
+    "wfc3",
+    "deep field",
+    "cosmos",
+    "filament",
+    "quasar",
+    "pulsar",
+    "exoplanet",
+    "cassiopeia",
+    "carina",
+    "orion",
+    "andromeda",
+    "dust",
+    "starbirth",
+    "nebulae",
+    "stellar",
+    "planetary",
+    "galactic",
+];
+
+fn contains_space_term(haystack: &str, raw_term: &str) -> bool {
+    let norm = space_words(raw_term);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let exact = format!(" {trimmed} ");
+    if haystack.contains(&exact) {
+        return true;
+    }
+    let poss_s = format!(" {trimmed}'s ");
+    if haystack.contains(&poss_s) {
+        return true;
+    }
+    let poss_pl = format!(" {trimmed}' ");
+    haystack.contains(&poss_pl)
+}
+
+/// Returns `true` when an observatory `image_id` matches a known non-photo technical/promo ID.
+pub fn is_rejected_space_image_id(image_id: &str) -> bool {
+    let id = image_id.to_ascii_lowercase();
+    SPACE_REJECT_ID_PREFIXES.iter().any(|p| id.starts_with(p))
+        || SPACE_REJECT_ID_SUBSTRINGS.iter().any(|s| id.contains(s))
+}
+
+/// Screen an image ID, title and the opening of its RSS description.
+/// Rejects non-photo IDs, hardware/maintenance/promo/diagram/chart items, and requires at least
+/// one positive celestial astrophotography cue on every admitted item.
 pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> SpaceImageClass {
     use SpaceImageClass::{Photo, Reject};
-    let id = image_id.to_ascii_lowercase();
-    if id.contains("chart")
-        || ["ann", "iaup", "poster", "logo", "opo"]
-            .iter()
-            .any(|p| id.starts_with(p))
-    {
+    if is_rejected_space_image_id(image_id) {
         return Reject("technical image id");
     }
 
-    let title = space_words(title);
-    let summary = if summary.len() <= SUMMARY_BYTES {
+    let title_words = space_words(title);
+    let summary_raw = if summary.len() <= SUMMARY_BYTES {
         space_words(summary)
     } else {
         space_words(&truncate_utf8(summary, SUMMARY_BYTES))
     };
+    // Preserve gravitational-lensing idiom ("house of mirrors") while rejecting VLT mirror hardware.
+    let title_clean = title_words.replace(" house of mirrors ", " gravitational lens ");
+    let summary_clean = summary_raw.replace(" house of mirrors ", " gravitational lens ");
+
+    // Constellation star charts (`eso2616e`) and chemical-composition graphs (`eso2616c`) carry
+    // those phrases in the title, whereas genuine telescope sky photos (`potm2611a`, `eso2616a`,
+    // `eso2616d`) mention the host constellation or chemical composition in the body summary.
+    for title_only_term in ["constellation", "constellations", "chemical composition"] {
+        if contains_space_term(&title_clean, title_only_term) {
+            return Reject(title_only_term);
+        }
+    }
+
     let contains = |term: &str| {
-        let phrase = format!(" {term} ");
-        title.contains(&phrase) || summary.contains(&phrase)
+        contains_space_term(&title_clean, term) || contains_space_term(&summary_clean, term)
     };
     // "spectrum" also covers MIRI, transmission and emission spectra.
     for term in [
@@ -669,6 +763,8 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
         "sky map",
         "sky chart",
         "finder chart",
+        "map",
+        "maps",
         "location of",
         "ecliptic",
         "in context",
@@ -684,6 +780,34 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
         "labelled",
         "labeled",
         "comparison",
+        "engineer",
+        "engineers",
+        "engineering",
+        "technician",
+        "technicians",
+        "mirror",
+        "mirrors",
+        "ut4",
+        "re-installing",
+        "reinstalling",
+        "protective cover",
+        "entering the dome",
+        "analysis",
+        "calendar",
+        "calendars",
+        "cover page",
+        "newsletter",
+        "newsletters",
+        "workshop",
+        "workshops",
+        "seasons greetings",
+        "greetings",
+        "careers",
+        "career",
+        "banner",
+        "banners",
+        "artist",
+        "artists",
         "artist's impression",
         "artist impression",
         "artists impression",
@@ -692,7 +816,12 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
         "artists concept",
         "artist's rendering",
         "artist rendering",
+        "concept",
+        "concepts",
         "concept art",
+        "impression",
+        "rendering",
+        "renderings",
         "illustration",
         "illustrations",
         "simulation",
@@ -709,32 +838,26 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
         "poster",
         "posters",
         "cleanroom",
+        "award",
+        "awards",
+        "prize",
+        "exhibition",
+        "planetarium",
+        "book",
+        "report",
+        "press release",
         "press conference",
+        "conference",
+        "meeting",
+        "telescope hardware",
     ] {
         if contains(term) {
             return Reject(term);
         }
     }
 
-    let secondary = ["weic", "heic", "eso"].iter().any(|p| id.starts_with(p))
-        && matches!(id.as_bytes().last(), Some(b'b'..=b'z'));
-    if secondary
-        && ![
-            "image",
-            "view",
-            "mosaic",
-            "close up",
-            "field",
-            "nebula",
-            "galaxy",
-            "cluster",
-            "star",
-            "planet",
-        ]
-        .into_iter()
-        .any(contains)
-    {
-        return Reject("secondary image without photo cue");
+    if !SPACE_POSITIVE_PHOTO_CUES.iter().any(|cue| contains(cue)) {
+        return Reject("missing celestial astrophotography cue");
     }
     Photo
 }
@@ -1188,32 +1311,181 @@ mod tests {
     }
 
     #[test]
-    fn keeps_photos_and_requires_evidence_only_for_secondary_releases() {
-        for title in [
-            "Horsehead Nebula in the constellation Orion",
-            "Webb deep field",
-            "Infrared image of M51",
-            "Carina Nebula captured by Webb",
-            "Galaxy photographed with a spectrograph",
-            "Close‑up of M51",
+    fn keeps_photos_and_requires_positive_celestial_cue_for_all_items() {
+        for (title, summary) in [
+            ("Horsehead Nebula in Orion", "Located in the constellation Orion"),
+            ("Webb deep field", ""),
+            ("Infrared galaxy image of M51", ""),
+            ("Carina Nebula captured by Webb", ""),
+            ("Galaxy photographed with a spectrograph", ""),
+            ("Close‑up of spiral galaxy M51", ""),
         ] {
-            assert_eq!(classify_space_image("weic23b", title, ""), Photo, "{title}");
+            assert_eq!(
+                classify_space_image("weic23b", title, summary),
+                Photo,
+                "{title}"
+            );
         }
         for id in [
             "potw22c", "potm99z", "weic12a", "heic99a", "eso10a", "eso1234",
         ] {
-            assert_eq!(classify_space_image(id, "M51", ""), Photo);
+            assert!(
+                matches!(classify_space_image(id, "M51", ""), Reject(_)),
+                "items without celestial photo cue must be rejected: {id}"
+            );
+            assert_eq!(classify_space_image(id, "M51 spiral galaxy", ""), Photo);
         }
         for id in ["WEIC12B", "heic12c", "eso123z"] {
             assert!(matches!(
-                classify_space_image(id, "M51", "Starlight"),
+                classify_space_image(id, "M51", "A telescope view"),
                 Reject(_)
             ));
-            assert_eq!(classify_space_image(id, "M51", "A telescope view"), Photo);
+            assert_eq!(classify_space_image(id, "M51", "Spiral galaxy view"), Photo);
             assert!(matches!(
                 classify_space_image(id, "M51", "Galaxy with compass"),
                 Reject(_)
             ));
+        }
+    }
+
+    #[test]
+    fn rejects_all_v232_live_rss_junk_and_admits_verified_deep_space_photos() {
+        // All 9 real junk leaks inspected on esawebb.org, esahubble.org, and eso.org must be rejected.
+        let real_junk = [
+            ("ST-ECF-Newsletters-Banner", "ST-ECF Newsletters", ""),
+            (
+                "Seasons_Greetings_2026-landscape-EN",
+                "Seasons Greetings 2026",
+                "The European Southern Observatory wishes you happy holidays!",
+            ),
+            (
+                "engineering_careers",
+                "Engineering careers",
+                "We regularly recruit experienced engineers in different fields.",
+            ),
+            (
+                "sci26008a",
+                "Cover page of the 2027 ESA/Hubble and ESA/Webb calendar",
+                "This is the cover page for the 2027 ESA/Hubble and ESA/Webb Calendar.",
+            ),
+            ("sci26005", "Rocky Worlds DDT Workshop", ""),
+            (
+                "sci26009a",
+                "Neptune TOI-1130 b Analysis",
+                "Combined analysis of CHEOPS, TESS, JWST/NIRISS and JWST/NIRSPEC data.",
+            ),
+            (
+                "potw2652a",
+                "Rise and shine",
+                "The main mirror of Yepun, the fourth Unit Telescope of ESO's VLT, is coming back home.",
+            ),
+            (
+                "potw2652b",
+                "Mirror image",
+                "An engineer pauses at the edge of the main mirror of Yepun.",
+            ),
+            (
+                "potw2652c",
+                "Re-installing the mirror of UT4",
+                "The 8.2-metre main mirror of the UT4 telescope is guided back into place.",
+            ),
+            (
+                "potw2652d",
+                "The primary and tertiary mirrors of UT4",
+                "This image shows the main mirror of the UT4 telescope.",
+            ),
+            (
+                "potw2652e",
+                "The main mirror of UT4 entering the dome",
+                "A yellow platform lift carries Yepun's freshly recoated main mirror.",
+            ),
+            (
+                "potw2652f",
+                "Removing the protective cover of the UT4 main mirror",
+                "Once the mirror is inside the telescope dome, its protective cover comes off.",
+            ),
+            (
+                "potw2652g",
+                "Engineers re-installing UT4’s main mirror",
+                "Two engineers work from a platform high up in Yepun's telescope dome.",
+            ),
+            (
+                "potw2652h",
+                "Engineers re-installing UT4’s main mirror",
+                "Not every step in reinstalling an 8.2-metre telescope mirror is high-tech.",
+            ),
+            (
+                "potw2652i",
+                "An engineer working on UT4’s main mirror",
+                "An engineer follows each step as the team puts the main mirror back in place.",
+            ),
+            (
+                "eso2616e",
+                "The star DESI 1917 in the constellation Pisces",
+                "",
+            ),
+            (
+                "eso2616e",
+                "The star DESI 1917 in the constellation Pisces",
+                "This chart shows the location of the star DESI 1917 in the constellation Pisces.",
+            ),
+            (
+                "eso2616c",
+                "The chemical composition of DESI 1917",
+                "",
+            ),
+            (
+                "eso2616c",
+                "The chemical composition of DESI 1917",
+                "This diagram shows an illustration of the star DESI 1917, together with its chemical composition.",
+            ),
+        ];
+        for (id, title, summary) in real_junk {
+            assert!(
+                matches!(classify_space_image(id, title, summary), Reject(_)),
+                "expected junk item ({id}, {title:?}) to be rejected"
+            );
+        }
+
+        // Verified real deep-space astrophotography items from Webb, Hubble, and ESO must pass.
+        let real_photos = [
+            (
+                "weic2623a",
+                "Hebe and GN-z11 in GOODS North Field (NIRCam Image)",
+                "Only the James Webb Space Telescope is currently capable of detecting very faint objects in the early Universe.",
+            ),
+            (
+                "potm2611a",
+                "Heavyweight stars at the heart of the Carina Nebula",
+                "The misty panorama revealed in the latest ESA/Webb Picture of the Month comes to us from the Carina Nebula, 7500 light-years away in the eponymous constellation Carina.",
+            ),
+            (
+                "potm2611a",
+                "New view of NGC 4394 raises the bar",
+                "A brilliant galaxy featuring a galactic bar takes centre stage in today's ESA/Hubble Picture of the Month. This galaxy is called NGC 4394, and it's located in the constellation Coma Berenices.",
+            ),
+            (
+                "weic2624a",
+                "Cassiopeia A (MIRI image)",
+                "The James Webb Space Telescope reveals the hot dust that makes up the supernova remnant Cassiopeia A (Cas A).",
+            ),
+            (
+                "weic2622a",
+                "Cat’s Head Nebula (Hubble WFC3, Webb NIRCam, and Webb MIRI images)",
+                "The NASA/ESA Hubble and James Webb Space Telescopes stared at a star-forming scene within the Carina Nebula.",
+            ),
+            (
+                "eso2615a",
+                "The RUBIES-UDS-QG-z7 galaxy and the region around it",
+                "This image shows RUBIES-UDS-QG-z7, the youngest dead galaxy yet found. It stopped creating new stars shortly after it formed.",
+            ),
+        ];
+        for (id, title, summary) in real_photos {
+            assert_eq!(
+                classify_space_image(id, title, summary),
+                Photo,
+                "expected real deep-space photo ({id}, {title:?}) to pass"
+            );
         }
     }
 
@@ -1283,7 +1555,7 @@ mod tests {
                 <description>&lt;p&gt;Crédit : ESO/P. Horálek&lt;/p&gt;&lt;p&gt;Credit: ESO/L. Calçada.&lt;/p&gt;</description>
             </item>
             <item>
-                <title>NGC 3324</title>
+                <title>NGC 3324 Nebula</title>
                 <link>https://www.eso.org/public/images/eso2603a/</link>
                 <description>&lt;p&gt;星雲 — NGC 3324&lt;/p&gt;</description>
             </item>

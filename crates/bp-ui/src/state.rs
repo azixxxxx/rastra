@@ -622,7 +622,7 @@ pub enum ItemSource {
     Local,
 }
 
-/// Top-level Library blade tabs (`ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`).
+/// Top-level Library blade tabs (`ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS`).
 /// Discriminants preserve stable `HitAction::SetFilter` codes (`4` tombstoned from retired `POLY`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1054,6 +1054,18 @@ pub enum SourceFetchStatus {
     Error(String),
 }
 
+/// Discovered on-disk cached/downloaded/imported wallpaper shown in Studio's collapsible `SAVED` drawer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedWallpaperItem {
+    pub id: AssetId,
+    pub title: String,
+    pub source_label: String,
+    pub kind: ItemKind,
+    pub path: String,
+    pub thumb_image_id: u32,
+    pub mtime_sec: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct LibraryItem {
     /// Stable non-zero identifier used across virtualization, hover, hit-test, and LRU thumbnails.
@@ -1257,6 +1269,9 @@ pub struct GuiState {
     pub scroll_y: f32,
     pub library_scroll_y: f32,
     pub studio_scroll_y: f32,
+    pub studio_drawer_open: bool,
+    pub studio_drawer_scroll_y: f32,
+    pub saved_items: Vec<SavedWallpaperItem>,
     pub library_rev: u64,
     pub catalog_rev: u64,
     pub masonry: MasonryLayout,
@@ -1328,6 +1343,8 @@ impl std::fmt::Debug for GuiState {
             .field("viewport_w", &self.viewport_w)
             .field("viewport_h", &self.viewport_h)
             .field("items_len", &self.items.len())
+            .field("saved_items_len", &self.saved_items.len())
+            .field("studio_drawer_open", &self.studio_drawer_open)
             .field("selected_idx", &self.selected_idx)
             .field("filter", &self.filter)
             .field("query", &self.query)
@@ -1417,6 +1434,9 @@ impl GuiState {
             scroll_y: 0.0,
             library_scroll_y: 0.0,
             studio_scroll_y: 0.0,
+            studio_drawer_open: false,
+            studio_drawer_scroll_y: 0.0,
+            saved_items: Vec::new(),
             library_rev: 1,
             catalog_rev: 1,
             masonry: MasonryLayout::default(),
@@ -1823,6 +1843,9 @@ impl GuiState {
             if let Some(it) = self.items.iter().find(|it| it.id == aid) {
                 return it.kind == ItemKind::Shader;
             }
+            if let Some(sv) = self.saved_items.iter().find(|it| it.id == aid) {
+                return sv.kind == ItemKind::Shader;
+            }
         }
         self.items
             .get(self.selected_idx)
@@ -2039,6 +2062,8 @@ impl GuiState {
             self.motion.drop_overlay_alpha.set_target(0.0, self.motion.reduced_motion);
         } else if self.status_is_visible() {
             self.dismiss_status();
+        } else if self.view == GuiView::Studio && self.studio_drawer_open {
+            self.studio_drawer_open = false;
         }
         // Intentionally never sets `quit_requested = true`.
     }
@@ -2630,16 +2655,26 @@ impl GuiState {
         self.sync_layout();
     }
 
-    /// Keep `selected_idx` and `selected_asset_id` strictly synchronized (`A03-05`/`A04-07`).
+    /// Keep `selected_idx` and `selected_asset_id` strictly synchronized (`A03-05`/`A04-07`),
+    /// preserving standalone `saved_items` selections in Studio.
     pub fn reconcile_selection(&mut self) {
         if self.items.is_empty() {
             self.selected_idx = 0;
-            self.selected_asset_id = None;
+            if self
+                .selected_asset_id
+                .is_none_or(|aid| !self.saved_items.iter().any(|it| it.id == aid))
+            {
+                self.selected_asset_id = None;
+            }
             return;
         }
         if let Some(aid) = self.selected_asset_id {
             if let Some(idx) = self.items.iter().position(|it| it.id == aid) {
                 self.selected_idx = idx;
+                return;
+            }
+            if self.saved_items.iter().any(|it| it.id == aid) {
+                self.selected_idx = self.selected_idx.min(self.items.len() - 1);
                 return;
             }
         }
@@ -2650,7 +2685,9 @@ impl GuiState {
 
     pub fn effective_selected_id(&self) -> Option<AssetId> {
         if let Some(aid) = self.selected_asset_id {
-            if self.items.iter().any(|it| it.id == aid) {
+            if self.items.iter().any(|it| it.id == aid)
+                || self.saved_items.iter().any(|it| it.id == aid)
+            {
                 return Some(aid);
             }
         }

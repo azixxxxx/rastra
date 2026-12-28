@@ -251,6 +251,7 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ENTERSIZEMOVE: p->resize_timer = SetTimer(hwnd, 1, 16, NULL); return 0;
     case WM_EXITSIZEMOVE: if (p->resize_timer) KillTimer(hwnd, p->resize_timer); p->resize_timer = 0; bp_ui_win_present_cached(p); return 0;
     case WM_TIMER: if (wp == 2) { KillTimer(hwnd, 2); bp_ui_idle_trim(p); } else if (wp == 1) bp_ui_win_present_cached(p); return 0;
+    case BP_UI_WM_DXBC_WAKE: return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: ValidateRect(hwnd, NULL); return 0;
     case WM_CLOSE: bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); return 0;
@@ -305,7 +306,7 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt, uint32_t height_
     if (bp_ui_win_dll_ready(L"shell32.dll")) DragAcceptFiles(p->hwnd, TRUE); ShowWindow(p->hwnd, SW_SHOWNORMAL); return p;
 }
 void bp_ui_presenter_destroy(BpUiPresenter *p) {
-    if (!p) return; p->cache_valid = false; if (p->resize_timer) KillTimer(p->hwnd, p->resize_timer);
+    if (!p) return; p->cache_valid = false; bp_ui_d3d11_preview_set_wake_hwnd(p->preview, NULL); if (p->resize_timer) KillTimer(p->hwnd, p->resize_timer);
     if (p->hwnd && !DestroyWindow(p->hwnd)) {
         fprintf(stderr, "rastra UI: DestroyWindow failed: %lu\n", (unsigned long)GetLastError());
         SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);

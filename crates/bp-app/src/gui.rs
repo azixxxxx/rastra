@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bp_catalog::connectors::space_feeds::is_rejected_space_image_id;
 use bp_catalog::connectors::wallhaven::{
     Categories as WhCategories, Purity as WhPurity, Sorting as WhSorting, TopRange as WhTopRange,
 };
@@ -49,8 +50,8 @@ use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
     ALL_FX_PALETTES, ActiveDrag, AspectFilter, ContentPurity, ContentRating, FilterTab, FitMode,
     FxMode, FxPalette, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
-    MonitorSpec, ResolutionFilter, SourceFetchStatus, StatusTag, StudioFxId, WallhavenCategory,
-    WallhavenSorting, WallhavenTopRange, WallhavenTopic, is_error_status,
+    MonitorSpec, ResolutionFilter, SavedWallpaperItem, SourceFetchStatus, StatusTag, StudioFxId,
+    WallhavenCategory, WallhavenSorting, WallhavenTopRange, WallhavenTopic, is_error_status,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId, theme_palette};
 use bp_ui::views::{AUTOSTART_DISABLE_SENTINEL, AUTOSTART_ENABLE_SENTINEL};
@@ -491,6 +492,14 @@ pub(crate) fn sanitize_production_display_id(
     }
 }
 
+fn set_saved_item_thumb(saved_items: &mut [SavedWallpaperItem], aid: AssetId, slot: u32) {
+    for sv in saved_items {
+        if sv.id == aid {
+            sv.thumb_image_id = slot;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SyncVisibleOutcome {
     resident: usize,
@@ -596,6 +605,7 @@ impl ThumbPipeline {
                     it.thumb_image_id = 0;
                     it.sharp_alpha = 0.0;
                 }
+                set_saved_item_thumb(&mut state.saved_items, *evicted_id, 0);
             }
             match pres.upload_image(plan.slot, &ready.rgba, ready.width, ready.height) {
                 Ok(()) => {
@@ -617,6 +627,7 @@ impl ThumbPipeline {
                             0.0
                         };
                     }
+                    set_saved_item_thumb(&mut state.saved_items, ready.asset_id, plan.slot);
                 }
                 Err(rc) => {
                     eprintln!(
@@ -643,6 +654,7 @@ impl ThumbPipeline {
                         it.sharp_alpha = 1.0;
                     }
                 }
+                set_saved_item_thumb(&mut state.saved_items, aid, slot);
                 continue;
             }
             if let Some(src) = sources_by_id.get_mut(&aid) {
@@ -693,8 +705,161 @@ impl ThumbPipeline {
                 it.thumb_image_id = 0;
                 it.sharp_alpha = 0.0;
             }
+            set_saved_item_thumb(&mut state.saved_items, aid, 0);
         }
         count
+    }
+
+    /// Schedule and upload lazy background thumbnails for visible rows in Studio's `SAVED` drawer.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_saved_drawer_budgeted(
+        &mut self,
+        pres: &mut Presenter,
+        state: &mut GuiState,
+        sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+        v2_ctx: &mut Option<CatalogV2Context>,
+        item_idx_by_id: &HashMap<AssetId, usize>,
+        generation: u64,
+        upload_budget: Option<(usize, Duration)>,
+    ) -> SyncVisibleOutcome {
+        if !state.studio_drawer_open || state.saved_items.is_empty() {
+            return SyncVisibleOutcome::default();
+        }
+        let drawer_gen = generation.max(1);
+        let (_, _, _, dh) = bp_ui::views::studio_drawer_rect(state);
+        let list_h = (dh - bp_ui::views::STUDIO_DRAWER_HEADER_H).max(1.0);
+        let max_scroll = bp_ui::views::studio_drawer_max_scroll_y(state);
+        let scroll = if state.studio_drawer_scroll_y.is_finite() {
+            state.studio_drawer_scroll_y.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let row_h = bp_ui::views::STUDIO_DRAWER_ROW_H;
+        let first_vis = (scroll / row_h).floor().max(0.0) as usize;
+        let vis_rows = (list_h / row_h).ceil().max(1.0) as usize + 1;
+        let start = first_vis.saturating_sub(2);
+        let end = (first_vis + vis_rows + 2).min(state.saved_items.len());
+        if start >= end {
+            return SyncVisibleOutcome::default();
+        }
+
+        let mut prio_ids: Vec<AssetId> = Vec::with_capacity(end - start);
+        let mut pinned: HashSet<AssetId> = HashSet::new();
+        for (offset, sv) in state.saved_items[start..end].iter().enumerate() {
+            let row_idx = start + offset;
+            prio_ids.push(sv.id);
+            if row_idx >= first_vis
+                && row_idx < first_vis + vis_rows
+                && pinned.len() < MAX_PINNED_ONSCREEN_THUMBS
+            {
+                pinned.insert(sv.id);
+            }
+        }
+        let allowed_set: HashSet<AssetId> = prio_ids.iter().copied().collect();
+        self.lru.touch_visible(&prio_ids);
+
+        let mut uploaded = 0usize;
+        let upload_t0 = Instant::now();
+        loop {
+            if let Some((max_uploads, max_dur)) = upload_budget
+                && (uploaded >= max_uploads || upload_t0.elapsed() >= max_dur)
+            {
+                break;
+            }
+            let Some(ready) = self.worker.pop_ready(drawer_gen) else {
+                break;
+            };
+            if !allowed_set.contains(&ready.asset_id) {
+                continue;
+            }
+            let incoming_bytes = (ready.width as u64)
+                .saturating_mul(ready.height as u64)
+                .saturating_mul(4);
+            let Ok(plan) = self.lru.prepare_insert(ready.asset_id, incoming_bytes, &pinned) else {
+                continue;
+            };
+            for (evicted_id, evicted_slot) in &plan.evicted {
+                pres.free_image(*evicted_slot);
+                self.worker.forget_asset(drawer_gen, *evicted_id);
+                if let Some(&idx) = item_idx_by_id.get(evicted_id)
+                    && let Some(it) = state.items.get_mut(idx)
+                {
+                    it.thumb_image_id = 0;
+                    it.sharp_alpha = 0.0;
+                }
+                set_saved_item_thumb(&mut state.saved_items, *evicted_id, 0);
+            }
+            match pres.upload_image(plan.slot, &ready.rgba, ready.width, ready.height) {
+                Ok(()) => {
+                    uploaded += 1;
+                    self.lru.commit_insert(
+                        ready.asset_id,
+                        plan.slot,
+                        ready.width,
+                        ready.height,
+                        ready.generation,
+                    );
+                    if let Some(&idx) = item_idx_by_id.get(&ready.asset_id)
+                        && let Some(it) = state.items.get_mut(idx)
+                    {
+                        it.thumb_image_id = plan.slot;
+                        it.sharp_alpha = 1.0;
+                    }
+                    set_saved_item_thumb(&mut state.saved_items, ready.asset_id, plan.slot);
+                }
+                Err(rc) => {
+                    eprintln!(
+                        "rastra: saved drawer upload_image failed (slot {}, code {rc})",
+                        plan.slot
+                    );
+                    self.lru.abort_plan(&plan);
+                }
+            }
+        }
+        let has_pending = self.worker.has_pending_ready(drawer_gen);
+
+        let mut jobs = Vec::new();
+        let mut resident = 0usize;
+        for aid in prio_ids {
+            if let Some(slot) = self.lru.peek_slot(aid) {
+                resident += 1;
+                if let Some(&idx) = item_idx_by_id.get(&aid)
+                    && let Some(it) = state.items.get_mut(idx)
+                {
+                    it.thumb_image_id = slot;
+                }
+                set_saved_item_thumb(&mut state.saved_items, aid, slot);
+                continue;
+            }
+            if let Some(src) = sources_by_id.get_mut(&aid) {
+                let has_local = src
+                    .local_image
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file())
+                    || src
+                        .cached_object_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file());
+                if has_local {
+                    jobs.push(prepare_visible_thumb_job(
+                        aid,
+                        drawer_gen,
+                        ItemSource::Local,
+                        src,
+                        v2_ctx,
+                        false,
+                    ));
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            self.worker.schedule(drawer_gen, jobs);
+        }
+        SyncVisibleOutcome {
+            resident,
+            uploaded,
+            has_pending,
+        }
     }
 
     /// Drop any `ItemSource::Space` items flagged by `ThumbWorker`'s post-decode scientific-plot
@@ -749,6 +914,7 @@ impl ThumbPipeline {
             it.thumb_image_id = 0;
             it.sharp_alpha = 0.0;
         }
+        set_saved_item_thumb(&mut state.saved_items, aid, 0);
     }
 
     fn gpu_used_bytes(&self) -> u64 {
@@ -1257,6 +1423,8 @@ fn build_gui_state_and_sources(
         state.sync_layout();
     }
 
+    refresh_saved_items(&mut state, &mut sources, cfg, env, None);
+
     (state, sources, v2_ctx, tier_name, has_real_monitors)
 }
 
@@ -1380,7 +1548,10 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::TogglePause
         | HitAction::Apply
         | HitAction::ThemeSwatch(_)
-        | HitAction::DismissStatus => Some(top.action),
+        | HitAction::DismissStatus
+        | HitAction::ToggleStudioDrawer
+        | HitAction::SelectSavedAsset(_)
+        | HitAction::ApplySavedAsset(_) => Some(top.action),
         HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => {
             Some(top.action)
         }
@@ -2454,6 +2625,7 @@ fn apply_hydration_snapshot(
     secret_origins: &mut GuiSecretOrigins,
     has_real_monitors: &mut bool,
     edits: &StartupUserEdits,
+    env: &AppEnv,
 ) -> bool {
     if snapshot.generation <= *applied_generation {
         return false;
@@ -2557,6 +2729,7 @@ fn apply_hydration_snapshot(
 
     state.mark_library_dirty();
     state.sync_layout();
+    refresh_saved_items(state, sources_by_id, cfg, env, None);
     true
 }
 
@@ -3138,13 +3311,20 @@ fn submit_apply_async(
     let Some(src) = sources_by_id.get(&asset_id) else {
         return false;
     };
-    let Some(&idx) = item_idx_by_id.get(&asset_id) else {
+    let title = item_idx_by_id
+        .get(&asset_id)
+        .and_then(|&idx| state.items.get(idx))
+        .map(|it| it.title.clone())
+        .or_else(|| {
+            state
+                .saved_items
+                .iter()
+                .find(|sv| sv.id == asset_id)
+                .map(|sv| sv.title.clone())
+        });
+    let Some(title) = title else {
         return false;
     };
-    let Some(item) = state.items.get(idx) else {
-        return false;
-    };
-    let title = item.title.clone();
     let source = if let Some(entry) = &src.catalog_v1 {
         state.set_status_busy(format!("DOWNLOADING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::CatalogV1(entry.clone())
@@ -3316,6 +3496,521 @@ fn append_wallhaven_items(
     added
 }
 
+const SPACE_FEEDS_CACHE_PREFIX_V2: &str = "space_feeds_v2";
+
+fn extra_source_cache_prefix(source: ExtraSourceKind) -> &'static str {
+    match source {
+        ExtraSourceKind::SpaceFeeds => SPACE_FEEDS_CACHE_PREFIX_V2,
+        other => other.id(),
+    }
+}
+
+/// Purge legacy unscreened `space_feeds_*` cached master files and any rejected observatory IDs
+/// on disk so stale junk never lingers in `<cache_root>/extra_sources/` or Studio's `SAVED` drawer.
+fn purge_stale_space_feed_cache(cache_root: &Path) {
+    let extra_dir = cache_root.join("extra_sources");
+    let Ok(entries) = fs::read_dir(&extra_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = ascii_lower(fname);
+        if !low.starts_with("space_feeds_") {
+            continue;
+        }
+        let Some(v2_rest) = low.strip_prefix("space_feeds_v2_") else {
+            remove_cached_file_logged(&path);
+            continue;
+        };
+        let stem = Path::new(v2_rest)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(v2_rest);
+        let raw_id = stem
+            .strip_prefix("esawebb-")
+            .or_else(|| stem.strip_prefix("esahubble-"))
+            .or_else(|| stem.strip_prefix("eso-"))
+            .unwrap_or(stem);
+        if is_rejected_space_image_id(raw_id) {
+            remove_cached_file_logged(&path);
+        }
+    }
+}
+
+const MAX_SAVED_WALLPAPERS: usize = 200;
+
+fn sanitize_id_for_saved_match(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn strip_resolved_sha_suffix(stem: &str) -> &str {
+    if stem.len() > 17 {
+        let split_at = stem.len() - 17;
+        let bytes = stem.as_bytes();
+        if bytes[split_at] == b'-' && bytes[split_at + 1..].iter().all(u8::is_ascii_hexdigit) {
+            return &stem[..split_at];
+        }
+    }
+    stem
+}
+
+fn derive_saved_title_from_path(path: &str, source_label: &str) -> String {
+    let raw_stem = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("WALLPAPER");
+    let stem = if source_label == "GALLERY" {
+        strip_resolved_sha_suffix(raw_stem)
+    } else {
+        raw_stem
+    };
+    let mut cleaned = stem.trim();
+    for prefix in [
+        "space_feeds_v2_esawebb-",
+        "space_feeds_v2_esahubble-",
+        "space_feeds_v2_eso-",
+        "space_feeds_v2_",
+        "space_feeds_",
+        "konachan_konachan-",
+        "konachan_",
+        "alphacoders_alphacoders-",
+        "alphacoders_",
+        "polyhaven_",
+        "wallhaven-",
+        "wh_",
+        "wh-",
+    ] {
+        if cleaned.len() > prefix.len()
+            && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            cleaned = &cleaned[prefix.len()..];
+            break;
+        }
+    }
+    let human: String = cleaned
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    if human.is_empty() {
+        format!("{source_label} WALLPAPER")
+    } else if human.chars().all(|c| c.is_ascii_digit()) {
+        format!("{source_label} #{human}")
+    } else {
+        human
+    }
+}
+
+fn inspect_saved_candidate_file(
+    path: &Path,
+    cache_confined_root: Option<&Path>,
+) -> Option<(String, ItemKind, u64)> {
+    let fname = path.file_name()?.to_str()?;
+    let low_name = ascii_lower(fname);
+    if low_name.starts_with('.')
+        || low_name.ends_with(".tmp")
+        || low_name.ends_with(".part")
+        || low_name.ends_with(".lock")
+        || low_name.ends_with(".bak")
+    {
+        return None;
+    }
+    if cache_confined_root.is_some() {
+        let lmeta = fs::symlink_metadata(path).ok()?;
+        if lmeta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let kind = if is_supported_image_ext(&low_name) {
+        ItemKind::Image
+    } else if low_name.ends_with(".mp4")
+        || low_name.ends_with(".mov")
+        || low_name.ends_with(".webm")
+        || low_name.ends_with(".mkv")
+        || low_name.ends_with(".m4v")
+    {
+        ItemKind::Video
+    } else if low_name.ends_with(".wgsl")
+        || low_name.ends_with(".fs")
+        || low_name.ends_with(".glsl")
+        || low_name.ends_with(".frag")
+    {
+        ItemKind::Shader
+    } else if low_name.ends_with(".pkg") || low_name.ends_with(".bp-scene.json") {
+        ItemKind::Scene
+    } else {
+        return None;
+    };
+    if matches!(kind, ItemKind::Image | ItemKind::Shader) && meta.len() > IMAGE_MAX_BYTES {
+        return None;
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(root) = cache_confined_root
+        && !canon.starts_with(root)
+    {
+        return None;
+    }
+    let norm_path = strip_windows_verbatim_prefix(&canon.to_string_lossy());
+    let mtime_sec = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((norm_path, kind, mtime_sec))
+}
+
+/// Scan local downloaded/cached/imported wallpapers on disk and synchronize `state.saved_items`
+/// + `sources_by_id` (capped to [`MAX_SAVED_WALLPAPERS`] most recent by `mtime` descending).
+fn refresh_saved_items(
+    state: &mut GuiState,
+    sources_by_id: &mut HashMap<AssetId, LibrarySource>,
+    cfg: &WallpaperConfig,
+    env: &AppEnv,
+    just_touched_path: Option<&str>,
+) {
+    let cache_root = PathBuf::from(env.catalog_cache_dir());
+    purge_stale_space_feed_cache(&cache_root);
+
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let touched_key: Option<String> = just_touched_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("shader:") && !s.starts_with("http"))
+        .and_then(|raw| {
+            let p = Path::new(raw);
+            if !p.is_file() {
+                return None;
+            }
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            // Touch mtime on Rastra-owned cache files so recency order persists across restarts
+            // without ever mutating timestamps on personal user files outside `catalog_cache_dir`.
+            let cache_canon =
+                fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+            if canon.starts_with(&cache_canon)
+                && let Ok(f) = fs::OpenOptions::new().write(true).open(&canon)
+                && let Err(e) = f.set_modified(std::time::SystemTime::now())
+            {
+                eprintln!("rastra: set_modified on cached master skipped: {e}");
+            }
+            Some(ascii_lower(&strip_windows_verbatim_prefix(
+                &canon.to_string_lossy(),
+            )))
+        });
+
+    #[derive(Clone)]
+    struct DiskCandidate {
+        norm_path: String,
+        source_label: &'static str,
+        kind: ItemKind,
+        mtime_sec: u64,
+    }
+
+    let mut seen_paths: HashMap<String, usize> = HashMap::new();
+    let mut candidates: Vec<DiskCandidate> = Vec::new();
+    let mut push_candidate =
+        |norm_path: String, source_label: &'static str, kind: ItemKind, mtime_sec: u64| {
+            let key = ascii_lower(&norm_path);
+            if let Some(&existing_idx) = seen_paths.get(&key) {
+                if mtime_sec > candidates[existing_idx].mtime_sec {
+                    candidates[existing_idx].mtime_sec = mtime_sec;
+                }
+                return;
+            }
+            let idx = candidates.len();
+            seen_paths.insert(key, idx);
+            candidates.push(DiskCandidate {
+                norm_path,
+                source_label,
+                kind,
+                mtime_sec,
+            });
+        };
+
+    const MAX_SAVED_SCAN_PER_DIR: usize = 2048;
+    let cache_canon = fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+
+    // 1. catalog_cache_dir/wallhaven/*
+    if let Ok(entries) = fs::read_dir(cache_root.join("wallhaven")) {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+            {
+                push_candidate(p, "WALLHAVEN", kind, mtime);
+            }
+        }
+    }
+
+    // 2. catalog_cache_dir/extra_sources/*
+    if let Ok(entries) = fs::read_dir(cache_root.join("extra_sources")) {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+            let path = e.path();
+            let low_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ascii_lower)
+                .unwrap_or_default();
+            let label = if low_name.starts_with("space_feeds") {
+                "OBSERVATORY"
+            } else if low_name.starts_with("konachan") {
+                "ANIME"
+            } else if low_name.starts_with("alphacoders") {
+                "ALPHA"
+            } else {
+                "DOWNLOADED"
+            };
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&path, Some(&cache_canon))
+            {
+                push_candidate(p, label, kind, mtime);
+            }
+        }
+    }
+
+    // 3. catalog_cache_dir/resolved/*
+    if let Ok(entries) = fs::read_dir(cache_root.join("resolved")) {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+            {
+                push_candidate(p, "GALLERY", kind, mtime);
+            }
+        }
+    }
+
+    // 4. Persisted local_videos, session/custom-dir Local items, and active local file
+    for video in &cfg.local_videos {
+        if let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(&video.path), None) {
+            push_candidate(p, "LOCAL", kind, mtime.max(video.added_unix_sec));
+        }
+    }
+    for it in &state.items {
+        if it.source == ItemSource::Local
+            && let Some(src) = sources_by_id.get(&it.id)
+            && !src.target.is_empty()
+            && !src.target.starts_with("shader:")
+            && let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(Path::new(&src.target), None)
+        {
+            push_candidate(p, "LOCAL", kind, mtime);
+        }
+    }
+    let active_trim = cfg.active_id.trim();
+    if !active_trim.is_empty()
+        && !active_trim.starts_with("shader:")
+        && !active_trim.starts_with("http://")
+        && !active_trim.starts_with("https://")
+        && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(active_trim), None)
+    {
+        push_candidate(p, "LOCAL", kind, mtime);
+    }
+    if let Some(raw_tp) = just_touched_path
+        && let Some((p, kind, mtime)) =
+            inspect_saved_candidate_file(Path::new(raw_tp.trim()), None)
+    {
+        push_candidate(p, "LOCAL", kind, mtime);
+    }
+
+    if let Some(ref tk) = touched_key {
+        let top_mtime = candidates
+            .iter()
+            .map(|c| c.mtime_sec)
+            .max()
+            .unwrap_or(now_sec)
+            .max(now_sec)
+            .saturating_add(1);
+        if let Some(&idx) = seen_paths.get(tk) {
+            candidates[idx].mtime_sec = top_mtime;
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.mtime_sec
+            .cmp(&a.mtime_sec)
+            .then_with(|| a.norm_path.cmp(&b.norm_path))
+    });
+    candidates.truncate(MAX_SAVED_WALLPAPERS);
+
+    // Build O(N) lookup maps against existing items & sources so matched files inherit clean titles & resident thumbs.
+    let item_by_id: HashMap<AssetId, (String, u32, ItemSource)> = state
+        .items
+        .iter()
+        .map(|it| (it.id, (it.title.clone(), it.thumb_image_id, it.source)))
+        .collect();
+    let prev_saved_thumbs: HashMap<AssetId, u32> = state
+        .saved_items
+        .iter()
+        .filter(|sv| sv.thumb_image_id >= 2)
+        .map(|sv| (sv.id, sv.thumb_image_id))
+        .collect();
+
+    let mut by_path: HashMap<String, AssetId> = HashMap::new();
+    let mut by_resolved_prefix: HashMap<String, AssetId> = HashMap::new();
+    let normalize_key = |p: &Path| -> String {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        ascii_lower(&strip_windows_verbatim_prefix(&c.to_string_lossy()))
+    };
+    for (&aid, src) in sources_by_id.iter() {
+        if !src.target.is_empty()
+            && !src.target.starts_with("shader:")
+            && !src.target.starts_with("http://")
+            && !src.target.starts_with("https://")
+        {
+            by_path.entry(normalize_key(Path::new(&src.target))).or_insert(aid);
+        }
+        if let Some(ref li) = src.local_image {
+            by_path.entry(normalize_key(Path::new(li))).or_insert(aid);
+        }
+        if let Some(ref co) = src.cached_object_path {
+            by_path.entry(normalize_key(co)).or_insert(aid);
+        }
+        if let Some((ref wh_id, ref wh_url)) = src.wallhaven_item {
+            let wh_p = wallhaven_master_cache_path(wh_id, wh_url, env);
+            by_path.entry(normalize_key(&wh_p)).or_insert(aid);
+        }
+        if let Some((ref ex_id, ref ex_url)) = src.extra_source_item {
+            let ex_p = extra_source_master_cache_path(ex_id, ex_url, env);
+            by_path.entry(normalize_key(&ex_p)).or_insert(aid);
+        }
+        if let Some(ref v1) = src.catalog_v1 {
+            by_resolved_prefix
+                .entry(sanitize_id_for_saved_match(&v1.id))
+                .or_insert(aid);
+        }
+        if let Some(ref v2) = src.catalog_v2 {
+            by_resolved_prefix
+                .entry(sanitize_id_for_saved_match(&v2.entry_id))
+                .or_insert(aid);
+        }
+    }
+
+    let mut saved = Vec::with_capacity(candidates.len());
+    for (rank, cand) in candidates.into_iter().enumerate() {
+        let low_path = ascii_lower(&cand.norm_path);
+        let matched_aid = by_path.get(&low_path).copied().or_else(|| {
+            if cand.source_label != "GALLERY" {
+                return None;
+            }
+            let stem = Path::new(&cand.norm_path).file_stem()?.to_str()?;
+            let prefix = strip_resolved_sha_suffix(stem).to_ascii_lowercase();
+            by_resolved_prefix.get(&prefix).copied()
+        });
+
+        let (aid, title, source_label, thumb_image_id) = if let Some(existing_aid) = matched_aid {
+            if let Some(src) = sources_by_id.get_mut(&existing_aid)
+                && cand.kind == ItemKind::Image
+                && src.local_image.is_none()
+                && src.cached_object_path.is_none()
+            {
+                src.cached_object_path = Some(PathBuf::from(&cand.norm_path));
+            }
+            if let Some((it_title, it_thumb, it_src)) = item_by_id.get(&existing_aid) {
+                let lbl = match it_src {
+                    ItemSource::Wallhaven => "WALLHAVEN",
+                    ItemSource::Space => "OBSERVATORY",
+                    ItemSource::Konachan => "ANIME",
+                    ItemSource::AlphaCoders => "ALPHA",
+                    ItemSource::Curated => "GALLERY",
+                    ItemSource::Local => "LOCAL",
+                    _ => cand.source_label,
+                };
+                let th = if *it_thumb >= 2 {
+                    *it_thumb
+                } else {
+                    prev_saved_thumbs.get(&existing_aid).copied().unwrap_or(0)
+                };
+                (existing_aid, it_title.clone(), lbl, th)
+            } else {
+                let fallback_title = sources_by_id
+                    .get(&existing_aid)
+                    .and_then(|s| {
+                        s.catalog_v2
+                            .as_ref()
+                            .map(|v| v.title.to_ascii_uppercase())
+                            .or_else(|| s.catalog_v1.as_ref().map(|v| v.title.to_ascii_uppercase()))
+                    })
+                    .unwrap_or_else(|| {
+                        derive_saved_title_from_path(&cand.norm_path, cand.source_label)
+                    });
+                let th = prev_saved_thumbs.get(&existing_aid).copied().unwrap_or(0);
+                (existing_aid, fallback_title, cand.source_label, th)
+            }
+        } else {
+            let mut det_id = asset_id_from_key(&format!("saved:{low_path}"));
+            while sources_by_id
+                .get(&det_id)
+                .is_some_and(|s| ascii_lower(&s.target) != low_path)
+            {
+                det_id = det_id.wrapping_add(1).max(1);
+            }
+            let local_image = if cand.kind == ItemKind::Image {
+                Some(cand.norm_path.clone())
+            } else if cand.kind == ItemKind::Video {
+                let poster = cache_root
+                    .join("video_thumbs_v2")
+                    .join(format!("{:016x}.png", asset_id_from_key(&cand.norm_path)));
+                poster.is_file().then(|| poster.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            sources_by_id.insert(
+                det_id,
+                LibrarySource {
+                    target: cand.norm_path.clone(),
+                    local_image,
+                    cached_object_path: None,
+                    thumb_url: None,
+                    catalog_v1: None,
+                    catalog_v2: None,
+                    wallhaven_item: None,
+                    extra_source_item: None,
+                    fallback_variant: rank,
+                },
+            );
+            let derived = derive_saved_title_from_path(&cand.norm_path, cand.source_label);
+            let th = prev_saved_thumbs.get(&det_id).copied().unwrap_or(0);
+            (det_id, derived, cand.source_label, th)
+        };
+
+        saved.push(SavedWallpaperItem {
+            id: aid,
+            title,
+            source_label: source_label.to_string(),
+            kind: cand.kind,
+            path: cand.norm_path,
+            thumb_image_id,
+            mtime_sec: cand.mtime_sec,
+        });
+    }
+
+    state.saved_items = saved;
+    let max_drawer = bp_ui::views::studio_drawer_max_scroll_y(state);
+    state.studio_drawer_scroll_y = if state.studio_drawer_scroll_y.is_finite() {
+        state.studio_drawer_scroll_y.clamp(0.0, max_drawer)
+    } else {
+        0.0
+    };
+}
+
 /// Clear stale previous-query items belonging to extra sources (`source_filter == None` clears
 /// all 4 extra sources; `Some(kind)` clears only that source) while preserving shaders, curated
 /// catalog entries, local files, and Wallhaven cards (`D03-P1-19`).
@@ -3325,7 +4020,8 @@ fn clear_extra_source_items(
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     source_filter: Option<ExtraSourceKind>,
 ) -> usize {
-    let prefix = source_filter.map(|k| format!("{}:", k.id()));
+    let prefix = source_filter.map(|k| format!("{}:", extra_source_cache_prefix(k)));
+    let legacy_prefix = source_filter.map(|k| format!("{}:", k.id()));
     let old_ids: Vec<AssetId> = state
         .items
         .iter()
@@ -3334,9 +4030,12 @@ fn clear_extra_source_items(
                 .get(&it.id)
                 .and_then(|s| s.extra_source_item.as_ref())
                 .is_some_and(|(key, _)| {
-                    prefix
-                        .as_deref()
-                        .is_none_or(|p| key.starts_with(p))
+                    prefix.as_deref().is_none_or(|p| {
+                        key.starts_with(p)
+                            || legacy_prefix
+                                .as_deref()
+                                .is_some_and(|lp| key.starts_with(lp))
+                    })
                 })
         })
         .map(|it| it.id)
@@ -3377,7 +4076,8 @@ fn merge_extra_source_items(
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     update: ExtraSourceUpdate,
 ) -> usize {
-    let source_prefix = format!("{}:", update.source.id());
+    let source_prefix = format!("{}:", extra_source_cache_prefix(update.source));
+    let legacy_prefix = format!("{}:", update.source.id());
     let mut removed_any = false;
     if update.page <= 1 {
         let incoming_keys: HashSet<String> = update
@@ -3393,7 +4093,8 @@ fn merge_extra_source_items(
                     .get(&it.id)
                     .and_then(|s| s.extra_source_item.as_ref())
                     .is_some_and(|(key, _)| {
-                        key.starts_with(&source_prefix) && !incoming_keys.contains(key)
+                        (key.starts_with(&source_prefix) || key.starts_with(&legacy_prefix))
+                            && !incoming_keys.contains(key)
                     })
             })
             .map(|it| it.id)
@@ -4162,6 +4863,8 @@ fn apply_purity_step_down_purge(
         preview_engine.release_hero(pres, state);
         *preview_dirty = true;
     }
+    let cur_cfg = load_config_fast(env);
+    refresh_saved_items(state, sources_by_id, &cur_cfg, env, None);
 }
 
 /// Switch GUI views while enforcing GUI RAM budgets:
@@ -4318,6 +5021,24 @@ pub fn run_gui(
                     true,
                 );
                 if resident >= target_count {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else if state.view == GuiView::Studio && state.studio_drawer_open {
+            let target_count = state.saved_items.len().min(16);
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                let out = thumb_pipe.sync_saved_drawer_budgeted(
+                    &mut pres,
+                    &mut state,
+                    &mut sources_by_id,
+                    &mut v2_ctx,
+                    &item_idx_by_id,
+                    1,
+                    None,
+                );
+                if out.resident >= target_count && !out.has_pending {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -4545,6 +5266,9 @@ pub fn run_gui(
                         let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
                         state.fx_state.chip_scroll_y =
                             state.fx_state.chip_scroll_y.clamp(0.0, max_chip);
+                        let max_drawer = bp_ui::views::studio_drawer_max_scroll_y(&state);
+                        state.studio_drawer_scroll_y =
+                            state.studio_drawer_scroll_y.clamp(0.0, max_drawer);
                         preview_dirty = true;
                         maybe_trigger_wallhaven_infinite_scroll(
                             &mut state,
@@ -4573,21 +5297,42 @@ pub fn run_gui(
                             &mut item_idx_by_id,
                             env,
                         ) {
+                            cfg = load_config_fast(env);
+                            refresh_saved_items(
+                                &mut state,
+                                &mut sources_by_id,
+                                &cfg,
+                                env,
+                                Some(&dropped),
+                            );
                             preview_dirty = true;
                         }
                     }
                 }
                 BP_EV_SCROLL => {
+                    let cursor_pt = last_cursor.or_else(|| {
+                        (ev.x.abs() > 0.01 || ev.y.abs() > 0.01).then_some((px, py))
+                    });
+                    let in_studio_drawer = state.view == GuiView::Studio
+                        && state.studio_drawer_open
+                        && cursor_pt.is_some_and(|(cx, cy)| {
+                            let (dx, dy, dw, dh) = bp_ui::views::studio_drawer_rect(&state);
+                            cx >= dx && cx <= dx + dw && cy >= dy && cy <= dy + dh
+                        });
                     let in_fx_slab = state.view == GuiView::Studio
-                        && last_cursor.is_some_and(|(cx, cy)| {
+                        && cursor_pt.is_some_and(|(cx, cy)| {
                             let (sx, sy, sw, sh) = bp_ui::views::fx_slab_rect(&state);
                             cx >= sx && cx <= sx + sw && cy >= sy && cy <= sy + sh
                         });
-                    if in_fx_slab {
+                    if in_studio_drawer {
+                        let max_drawer = bp_ui::views::studio_drawer_max_scroll_y(&state);
+                        state.studio_drawer_scroll_y =
+                            (state.studio_drawer_scroll_y - ev.dy * 28.0).clamp(0.0, max_drawer);
+                    } else if in_fx_slab {
                         let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
                         state.fx_state.chip_scroll_y =
                             (state.fx_state.chip_scroll_y - ev.dy * 24.0).clamp(0.0, max_chip);
-                    } else {
+                    } else if !(state.view == GuiView::Studio && state.studio_drawer_open) {
                         let raw = (state.scroll_y - ev.dy * 24.0).max(0.0);
                         state.scroll_y = match state.view {
                             GuiView::Library => raw.min(state.masonry.max_scroll_y()),
@@ -4926,6 +5671,14 @@ pub fn run_gui(
                             ) {
                                 state.import_open = false;
                                 state.import_path.clear();
+                                cfg = load_config_fast(env);
+                                refresh_saved_items(
+                                    &mut state,
+                                    &mut sources_by_id,
+                                    &cfg,
+                                    env,
+                                    Some(&path_in),
+                                );
                                 preview_dirty = true;
                             }
                         } else if state.view == GuiView::Studio
@@ -5037,6 +5790,12 @@ pub fn run_gui(
                         } else if state.view == GuiView::Studio {
                             if state.fx_state.fx_search_focused {
                                 state.push_fx_search_char(ch);
+                            } else if ch == '[' && !state.has_text_input_focus() {
+                                state.studio_drawer_open = !state.studio_drawer_open;
+                                let max_drawer =
+                                    bp_ui::views::studio_drawer_max_scroll_y(&state);
+                                state.studio_drawer_scroll_y =
+                                    state.studio_drawer_scroll_y.clamp(0.0, max_drawer);
                             } else if ch == '/' {
                                 state.set_fx_category(bp_ui::FxCategory::All);
                                 state.fx_state.fx_search_focused = true;
@@ -5221,6 +5980,70 @@ pub fn run_gui(
                                 {
                                     ipc_busy_since = Some(now);
                                     in_flight_apply_asset = Some(aid);
+                                }
+                            }
+                            HitAction::ToggleStudioDrawer => {
+                                state.studio_drawer_open = !state.studio_drawer_open;
+                                let max_drawer =
+                                    bp_ui::views::studio_drawer_max_scroll_y(&state);
+                                state.studio_drawer_scroll_y =
+                                    state.studio_drawer_scroll_y.clamp(0.0, max_drawer);
+                            }
+                            HitAction::SelectSavedAsset(aid) => {
+                                if sources_by_id.contains_key(&aid) {
+                                    state.selected_asset_id = Some(aid);
+                                    if let Some(&idx) = item_idx_by_id.get(&aid) {
+                                        state.selected_idx = idx;
+                                        state.ensure_studio_selection_visible();
+                                    }
+                                    state.applied_dirty =
+                                        fx_touched && state.applied_asset_id == Some(aid);
+                                    user_edits.touched_selection = true;
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(aid),
+                                    );
+                                    preview_engine.invalidate();
+                                    preview_dirty = true;
+                                }
+                            }
+                            HitAction::ApplySavedAsset(aid) => {
+                                if sources_by_id.contains_key(&aid) {
+                                    state.selected_asset_id = Some(aid);
+                                    if let Some(&idx) = item_idx_by_id.get(&aid) {
+                                        state.selected_idx = idx;
+                                        state.ensure_studio_selection_visible();
+                                    }
+                                    user_edits.touched_selection = true;
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(aid),
+                                    );
+                                    preview_engine.invalidate();
+                                    preview_dirty = true;
+                                    if !(state.ipc_busy && in_flight_apply_asset == Some(aid))
+                                        && submit_apply_async(
+                                            &mut state,
+                                            &apply_worker,
+                                            &sources_by_id,
+                                            &v2_ctx,
+                                            &item_idx_by_id,
+                                            aid,
+                                            &cfg,
+                                            fx_touched,
+                                            &ga.socket_path,
+                                            env,
+                                            active_pinned_catalog_id.as_deref(),
+                                            has_real_monitors,
+                                        )
+                                    {
+                                        ipc_busy_since = Some(now);
+                                        in_flight_apply_asset = Some(aid);
+                                    }
                                 }
                             }
                             HitAction::SelectAsset(aid) => {
@@ -6087,6 +6910,14 @@ pub fn run_gui(
                                         &mut item_idx_by_id,
                                         env,
                                     ) {
+                                        cfg = load_config_fast(env);
+                                        refresh_saved_items(
+                                            &mut state,
+                                            &mut sources_by_id,
+                                            &cfg,
+                                            env,
+                                            Some(&picked),
+                                        );
                                         preview_dirty = true;
                                     }
                                 } else {
@@ -6354,6 +7185,7 @@ pub fn run_gui(
                 &mut secret_origins,
                 &mut has_real_monitors,
                 &user_edits,
+                env,
             ) {
                 config_saver.persist_display_id = true;
                 if !user_edits.touched_wh_key {
@@ -6487,6 +7319,9 @@ pub fn run_gui(
                         preview_dirty = true;
                     }
                 }
+                if let Some(ref applied_path) = outcome.applied_target {
+                    cfg.active_id = applied_path.clone();
+                }
                 let _ = flush_config_or_toast(
                     &mut config_saver,
                     &mut state,
@@ -6495,6 +7330,13 @@ pub fn run_gui(
                     outcome.applied_target.as_deref(),
                     secret_origins,
                     env,
+                );
+                refresh_saved_items(
+                    &mut state,
+                    &mut sources_by_id,
+                    &cfg,
+                    env,
+                    outcome.applied_target.as_deref(),
                 );
             } else if outcome.status.eq_ignore_ascii_case("CANCELLED") {
                 state.set_status_info("CANCELLED".to_string());
@@ -6518,7 +7360,15 @@ pub fn run_gui(
             let is_video = item_idx_by_id
                 .get(&master_out.asset_id)
                 .and_then(|&idx| state.items.get(idx))
-                .is_some_and(|it| it.kind == ItemKind::Video);
+                .map(|it| it.kind == ItemKind::Video)
+                .or_else(|| {
+                    state
+                        .saved_items
+                        .iter()
+                        .find(|sv| sv.id == master_out.asset_id)
+                        .map(|sv| sv.kind == ItemKind::Video)
+                })
+                .unwrap_or(false);
             match master_out.result {
                 Ok(decoded) => {
                     if gen_ok && state.effective_selected_id() == Some(master_out.asset_id) {
@@ -6919,7 +7769,15 @@ pub fn run_gui(
                     let is_video = item_idx_by_id
                         .get(&aid)
                         .and_then(|&idx| state.items.get(idx))
-                        .is_some_and(|it| it.kind == ItemKind::Video);
+                        .map(|it| it.kind == ItemKind::Video)
+                        .or_else(|| {
+                            state
+                                .saved_items
+                                .iter()
+                                .find(|sv| sv.id == aid)
+                                .map(|sv| sv.kind == ItemKind::Video)
+                        })
+                        .unwrap_or(false);
                     if let Some(local_path) =
                         StudioPreviewEngine::resolve_local_master_path(src, is_video, env)
                     {
@@ -7103,9 +7961,12 @@ pub fn run_gui(
                 scroll_hover_dirty = false;
                 if let Some((cx, cy)) = last_cursor {
                     let prev_hovered = state.hovered_asset_id;
+                    let prev_chrome = state.hovered_hit;
                     let hovered = hover_asset_from_hits(&last_hits, cx, cy, &state.items);
                     state.set_hovered_asset(hovered);
-                    hover_dirty_next = state.hovered_asset_id != prev_hovered;
+                    state.hovered_hit = hover_chrome_hit(&last_hits, cx, cy);
+                    hover_dirty_next = state.hovered_asset_id != prev_hovered
+                        || state.hovered_hit != prev_chrome;
                 }
             }
             if let Err(rc) = present_res {
@@ -7157,6 +8018,20 @@ pub fn run_gui(
                 &item_idx_by_id,
                 true,
                 false,
+                Some((MAX_THUMB_UPLOADS_PER_FRAME, MAX_THUMB_UPLOAD_BUDGET)),
+            );
+            has_pending_thumb_uploads = sync_out.has_pending;
+            if sync_out.uploaded > 0 || sync_out.has_pending {
+                frame_dirty = true;
+            }
+        } else if state.view == GuiView::Studio && state.studio_drawer_open {
+            let sync_out = thumb_pipe.sync_saved_drawer_budgeted(
+                &mut pres,
+                &mut state,
+                &mut sources_by_id,
+                &mut v2_ctx,
+                &item_idx_by_id,
+                last_window.generation,
                 Some((MAX_THUMB_UPLOADS_PER_FRAME, MAX_THUMB_UPLOAD_BUDGET)),
             );
             has_pending_thumb_uploads = sync_out.has_pending;
@@ -8521,6 +9396,20 @@ mod tests {
             }
         };
 
+        let test_dir = std::env::temp_dir().join(format!(
+            "rastra_o21_hydrate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        let test_env = AppEnv {
+            os_tag: 1,
+            home: test_dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+
         // Generation 2 applies cleanly and preserves all user interactions.
         assert!(apply_hydration_snapshot(
             make_snapshot(2, 0xaaaa),
@@ -8533,6 +9422,7 @@ mod tests {
             &mut secret_origins,
             &mut has_real_monitors,
             &edits,
+            &test_env,
         ));
         assert_eq!(applied_gen, 2);
         assert!(has_real_monitors);
@@ -8559,6 +9449,7 @@ mod tests {
             &mut secret_origins,
             &mut has_real_monitors,
             &edits,
+            &test_env,
         ));
         assert!(!apply_hydration_snapshot(
             make_snapshot(2, 0xcccc),
@@ -8571,9 +9462,11 @@ mod tests {
             &mut secret_origins,
             &mut has_real_monitors,
             &edits,
+            &test_env,
         ));
         assert!(!item_idx.contains_key(&0xbbbb));
         assert!(!item_idx.contains_key(&0xcccc));
+        let _ = fs::remove_dir_all(&test_dir);
     }
 
     #[test]
@@ -9622,5 +10515,336 @@ mod tests {
         assert!(apply_os_autostart(true, &bad_win_env, &bad_win_exe_host).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v232_refresh_saved_items_discovers_sources_purges_stale_space_and_bubbles_recency() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_v232_saved_drawer_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let cache_root = PathBuf::from(env.catalog_cache_dir());
+        let wh_dir = cache_root.join("wallhaven");
+        let ex_dir = cache_root.join("extra_sources");
+        let res_dir = cache_root.join("resolved");
+        let local_dir = dir.join("user_wallpapers");
+        for d in [&wh_dir, &ex_dir, &res_dir, &local_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Valid files across all 4 scan roots + stale legacy space_feeds + rejected sci ID + 0-byte/.tmp
+        let wh_file = wh_dir.join("wh_9x2k1l.jpg");
+        let obs_v2_ok = ex_dir.join("space_feeds_v2_esawebb-weic2623a.jpg");
+        let obs_v1_stale = ex_dir.join("space_feeds_eso-potw2652a.jpg");
+        let obs_v2_rej = ex_dir.join("space_feeds_v2_esahubble-sci26008a.jpg");
+        let anime_ok = ex_dir.join("konachan_konachan-384920.jpg");
+        let alpha_ok = ex_dir.join("alphacoders_alphacoders-2001.jpg");
+        let gal_ok = res_dir.join("wikimedia-alps-dawn-0123456789abcdef.jpg");
+        let local_ok = local_dir.join("evening_monolith.png");
+        let zero_file = wh_dir.join("empty.jpg");
+        let tmp_file = res_dir.join(".staging.jpg.tmp");
+
+        for f in [
+            &wh_file,
+            &obs_v2_ok,
+            &obs_v1_stale,
+            &obs_v2_rej,
+            &anime_ok,
+            &alpha_ok,
+            &gal_ok,
+            &local_ok,
+            &tmp_file,
+        ] {
+            fs::write(f, b"\x89PNG\r\n\x1a\nfake-image-payload").unwrap();
+        }
+        fs::write(&zero_file, b"").unwrap();
+
+        let cfg = WallpaperConfig {
+            active_id: local_ok.to_string_lossy().into_owned(),
+            ..WallpaperConfig::default()
+        };
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let mut sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+
+        refresh_saved_items(&mut state, &mut sources, &cfg, &env, None);
+
+        // Stale v1 `space_feeds_*` and rejected `sci26008a` files must be purged from disk immediately!
+        assert!(
+            !obs_v1_stale.exists(),
+            "legacy v1 space_feeds file must be purged on first load"
+        );
+        assert!(
+            !obs_v2_rej.exists(),
+            "rejected sci26008a space_feeds_v2 file must be purged on first load"
+        );
+        assert!(obs_v2_ok.exists(), "valid weic2623a file must remain on disk");
+
+        // Exactly 6 valid saved wallpapers discovered (zero-byte & .tmp excluded).
+        assert_eq!(state.saved_items.len(), 6);
+        let labels: HashSet<&str> = state
+            .saved_items
+            .iter()
+            .map(|s| s.source_label.as_str())
+            .collect();
+        for expected in ["WALLHAVEN", "OBSERVATORY", "ANIME", "ALPHA", "GALLERY", "LOCAL"] {
+            assert!(
+                labels.contains(expected),
+                "missing expected saved source_label {expected}: {labels:?}"
+            );
+        }
+        let gal_item = state
+            .saved_items
+            .iter()
+            .find(|s| s.source_label == "GALLERY")
+            .unwrap();
+        assert_eq!(
+            gal_item.title, "WIKIMEDIA ALPS DAWN",
+            "resolved SHA suffix must be stripped cleanly from GALLERY title"
+        );
+        // Every discovered saved item must be registered in `sources_by_id` for 1-click preview & apply.
+        for sv in &state.saved_items {
+            assert!(
+                sources.contains_key(&sv.id),
+                "saved item {} missing from sources_by_id",
+                sv.title
+            );
+        }
+
+        // Touching `local_ok` on apply/import must bubble it immediately to index 0!
+        let local_str = local_ok.to_string_lossy().into_owned();
+        refresh_saved_items(&mut state, &mut sources, &cfg, &env, Some(&local_str));
+        assert_eq!(state.saved_items[0].source_label, "LOCAL");
+        assert_eq!(state.saved_items[0].title, "EVENING MONOLITH");
+
+        // Selecting a standalone saved asset updates `effective_selected_id` and survives `sync_layout`.
+        let standalone_id = state.saved_items[0].id;
+        state.selected_asset_id = Some(standalone_id);
+        state.sync_layout();
+        assert_eq!(state.effective_selected_id(), Some(standalone_id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v232_headless_visual_qa_renders() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let external_qa_dir = std::env::var_os("RASTRA_V232_QA_DIR").map(PathBuf::from);
+        let root = std::env::temp_dir().join(format!(
+            "rastra_v232_headless_qa_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = external_qa_dir.clone().unwrap_or_else(|| root.join("renders"));
+        let env = AppEnv {
+            os_tag: 1,
+            home: root.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let cache_dir = PathBuf::from(env.catalog_cache_dir());
+        let wh_dir = cache_dir.join("wallhaven");
+        let ex_dir = cache_dir.join("extra_sources");
+        let res_dir = cache_dir.join("resolved");
+        let local_dir = root.join("local");
+        for d in [&out_dir, &wh_dir, &ex_dir, &res_dir, &local_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let write_gradient_png = |path: &Path, c0: [u8; 3], c1: [u8; 3]| {
+            let mut img = image::RgbaImage::new(320, 180);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                let tx = x as f32 / 319.0;
+                let ty = y as f32 / 179.0;
+                let r = (c0[0] as f32 * (1.0 - tx) + c1[0] as f32 * tx).round() as u8;
+                let g = (c0[1] as f32 * (1.0 - ty) + c1[1] as f32 * ty).round() as u8;
+                let b = (c0[2] as f32 * (1.0 - 0.5 * (tx + ty))
+                    + c1[2] as f32 * 0.5 * (tx + ty))
+                    .round() as u8;
+                *px = image::Rgba([r, g, b, 255]);
+            }
+            img.save_with_format(path, image::ImageFormat::Png).unwrap();
+        };
+
+        let sample_specs: [(&Path, &str, [u8; 3], [u8; 3]); 12] = [
+            (&ex_dir, "space_feeds_v2_esawebb-weic2623a.png", [22, 46, 98], [218, 122, 54]),
+            (&wh_dir, "wh_aurora_ridge.png", [18, 64, 78], [94, 210, 178]),
+            (&res_dir, "carina-cliffs-nircam-0123456789abcdef.png", [48, 30, 74], [228, 152, 76]),
+            (&local_dir, "tokyo_night_monolith.png", [24, 28, 46], [198, 72, 108]),
+            (&ex_dir, "konachan_konachan-384920.png", [52, 44, 88], [164, 138, 224]),
+            (&ex_dir, "alphacoders_alphacoders-2001.png", [20, 56, 48], [116, 196, 146]),
+            (&wh_dir, "wh_basalt_coast.png", [30, 38, 48], [142, 168, 194]),
+            (&res_dir, "pillars-of-creation-fedcba9876543210.png", [42, 26, 52], [210, 128, 86]),
+            (&wh_dir, "wh_alpine_mist.png", [44, 66, 82], [186, 212, 224]),
+            (&ex_dir, "space_feeds_v2_eso-eso2615a.png", [16, 24, 58], [134, 162, 236]),
+            (&wh_dir, "wh_desert_dune.png", [88, 54, 34], [232, 182, 118]),
+            (&res_dir, "tarantula-nebula-1122334455667788.png", [36, 22, 62], [214, 96, 138]),
+        ];
+        let mut active_local = String::new();
+        for (idx, (dir_ref, fname, c0, c1)) in sample_specs.iter().enumerate() {
+            let p = dir_ref.join(fname);
+            write_gradient_png(&p, *c0, *c1);
+            if idx == 3 {
+                active_local = p.to_string_lossy().into_owned();
+            }
+        }
+
+        let render_scene = |w_pt: u32,
+                            h_pt: u32,
+                            scale: f32,
+                            state: &mut GuiState,
+                            pres: &mut Presenter,
+                            out_png: &Path| {
+            let w_px = (w_pt as f32 * scale).round() as u32;
+            let h_px = (h_pt as f32 * scale).round() as u32;
+            state.viewport_w = w_pt as f32;
+            state.viewport_h = h_pt as f32;
+            state.mark_library_dirty();
+            state.sync_layout();
+            let init_deadline = Instant::now() + Duration::from_secs(3);
+            let mut ui_ctx = loop {
+                match UiContext::init(w_pt as f32, h_pt as f32) {
+                    Ok(ctx) => break ctx,
+                    Err(-8) if Instant::now() < init_deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(rc) => panic!("clay init failed: {rc}"),
+                }
+            };
+            for _ in 0..8 {
+                state.motion.step(1.0 / 60.0, state.ipc_busy);
+                let (_f, _h, _w) = ui_ctx.build_frame_with_window(state, 1.0 / 60.0);
+            }
+            let (frame, _hits, _win) = ui_ctx.build_frame_with_window(state, 1.0 / 60.0);
+            pres.render_headless_png(&frame, w_px, h_px, scale, out_png)
+                .expect("headless png render");
+            let bytes = fs::metadata(out_png).expect("png exists").len();
+            assert!(bytes > 10_000, "rendered PNG too small ({bytes} B): {}", out_png.display());
+        };
+
+        // 1) Studio expanded SAVED drawer (12 overflowing rows -> real thumbs + scrollbar + SAVING blade)
+        {
+            let scale = 2.0f32;
+            let mut pres = Presenter::new_headless(2560, 1520, scale).expect("headless presenter");
+            let mut hero_rgba = vec![0u8; 640 * 360 * 4];
+            for y in 0..360usize {
+                for x in 0..640usize {
+                    let i = (y * 640 + x) * 4;
+                    hero_rgba[i] = (24 + (x * 110 / 640)) as u8;
+                    hero_rgba[i + 1] = (34 + (y * 90 / 360)) as u8;
+                    hero_rgba[i + 2] = (68 + ((x + y) * 110 / 1000)) as u8;
+                    hero_rgba[i + 3] = 255;
+                }
+            }
+            pres.upload_image(1, &hero_rgba, 640, 360)
+                .expect("upload hero backdrop");
+
+            let cfg = WallpaperConfig {
+                active_id: active_local.clone(),
+                ..WallpaperConfig::default()
+            };
+            let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+            state.hero_image_id = 1;
+            state.daemon_running = true;
+            state.studio_drawer_open = true;
+            state.ipc_busy = true;
+            let mut sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+            refresh_saved_items(&mut state, &mut sources, &cfg, &env, Some(&active_local));
+            assert_eq!(state.saved_items.len(), 12);
+            state.selected_asset_id = Some(state.saved_items[0].id);
+
+            let idx_map = rebuild_item_index_map(&state.items);
+            let mut v2_ctx = None;
+            let mut pipe = ThumbPipeline::new(cache_dir.clone());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let out = pipe.sync_saved_drawer_budgeted(
+                    &mut pres,
+                    &mut state,
+                    &mut sources,
+                    &mut v2_ctx,
+                    &idx_map,
+                    1,
+                    None,
+                );
+                if out.resident >= 10 && !out.has_pending {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            assert!(
+                state.saved_items.iter().filter(|s| s.thumb_image_id >= 2).count() >= 8,
+                "expected decoded drawer thumbnails"
+            );
+
+            render_scene(
+                1280,
+                760,
+                scale,
+                &mut state,
+                &mut pres,
+                &out_dir.join("01_studio_drawer_open_saving.png"),
+            );
+
+            // 2) Studio expanded SAVED drawer empty state (Limestone Braun light theme)
+            state.saved_items.clear();
+            state.ipc_busy = false;
+            state.auto_adapt = false;
+            state.theme_id = ThemeId::LimestoneBraun;
+            render_scene(
+                1280,
+                760,
+                scale,
+                &mut state,
+                &mut pres,
+                &out_dir.join("02_studio_drawer_empty_light.png"),
+            );
+        }
+
+        // 3) Library WEBB/ESO active tab at 1280x760 & compact 960x640 tab bar check
+        {
+            let scale = 2.0f32;
+            let mut pres_1280 =
+                Presenter::new_headless(2560, 1520, scale).expect("headless presenter 1280");
+            let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+            state.daemon_running = true;
+            state.filter = FilterTab::Space;
+            state.extra_loading_space = true;
+            render_scene(
+                1280,
+                760,
+                scale,
+                &mut state,
+                &mut pres_1280,
+                &out_dir.join("03_library_webb_eso_1280.png"),
+            );
+
+            let mut pres_960 =
+                Presenter::new_headless(1920, 1280, scale).expect("headless presenter 960");
+            state.extra_loading_space = false;
+            state.filter = FilterTab::Curated;
+            state.theme_id = ThemeId::CeladonSage;
+            render_scene(
+                960,
+                640,
+                scale,
+                &mut state,
+                &mut pres_960,
+                &out_dir.join("04_library_compact_960.png"),
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

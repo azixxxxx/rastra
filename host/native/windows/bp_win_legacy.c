@@ -52,7 +52,7 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
     MSG msg;
     while (true) {
         DWORD timeout = 1;
-        if (display->dib) {
+        if (bp_win_display_is_static(display)) {
             uint64_t elapsed = (bp_win_now_us() - started) / 1000ULL;
             uint64_t limit = duration_sec > 0 ? (uint64_t)duration_sec * 1000ULL : UINT64_MAX;
             if (elapsed >= limit) break;
@@ -66,7 +66,7 @@ static BpErr bp_win_direct_loop(BpWinDisplay *display, int32_t mode, float time_
         }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
-        if (display->dib) continue;
+        if (bp_win_display_is_static(display)) continue;
         if (now - last_policy >= 1000000ULL) {
             last_policy = now;
             paused = (pause_fs && bp_host_is_fullscreen_active()) ||

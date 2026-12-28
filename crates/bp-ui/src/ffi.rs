@@ -392,6 +392,7 @@ extern "C" {
         time_sec: f32,
         out_luma: *mut f32,
     ) -> i32;
+    pub fn bp_ui_presenter_preview_pending(p: *const BpUiPresenter) -> bool;
     pub fn bp_ui_presenter_poll_events(p: *mut BpUiPresenter, out: *mut BpUiEvent, cap: u32)
     -> u32;
     pub fn bp_ui_presenter_take_dropped_path(

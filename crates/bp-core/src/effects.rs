@@ -1423,16 +1423,16 @@ fn fx_sample(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn fx_sample_rgb(uv: vec2<f32>, chroma: f32) -> vec3<f32> {
-    let base = fx_sample(uv);
+    var out = fx_sample(uv);
     if (chroma > 0.0001) {
         let off = (uv - vec2<f32>(0.5, 0.5)) * (0.025 * chroma);
-        return vec3<f32>(
+        out = vec3<f32>(
             fx_sample(uv + off).r,
-            base.g,
+            out.g,
             fx_sample(uv - off).b
         );
     }
-    return base;
+    return out;
 }
 
 fn fx_cbrt_safe(x: f32) -> f32 {
@@ -1909,6 +1909,7 @@ fn fx_smart_dither(
     let exposed = fx_adaptive_exposure(src, probe.x);
     let lum = clamp(fx_luma(exposed), 0.0, 1.0);
     let eff_levels = max(levels, 4.0);
+    var out = vec3<f32>(0.0, 0.0, 0.0);
     if (pal_id == 0) {
         let v = sqrt(lum);
         let scaled = v * eff_levels;
@@ -1923,10 +1924,12 @@ fn fx_smart_dither(
         let mono_lo = vec3<f32>(0.032, 0.022, 0.056);
         let mono_hi = mix(tint, vec3<f32>(0.88, 0.96, 1.0), 0.38);
         let mono_ramp = fx_mix_oklab(mono_lo, mono_hi, q_p);
-        return fx_soft_shoulder(mix(mono_ramp, tinted, mixv));
+        out = fx_soft_shoulder(mix(mono_ramp, tinted, mixv));
+    } else {
+        let dith = clamp(exposed + vec3<f32>((thr - 0.5) / max(levels, 2.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+        out = fx_palette_map(dith, pal_id, tint);
     }
-    let dith = clamp(exposed + vec3<f32>((thr - 0.5) / max(levels, 2.0)), vec3<f32>(0.0), vec3<f32>(1.0));
-    return fx_palette_map(dith, pal_id, tint);
+    return out;
 }
 
 // Per-tap thresholded 9-tap dual-ring bloom with fx_px_scale() radius scaling and flat-wall suppression.

@@ -365,11 +365,35 @@ impl GuiMotion {
                 self.ipc_phase = 0.5;
             } else {
                 let dt = if dt_sec.is_finite() { dt_sec.clamp(0.0, 0.05) } else { 0.0 };
-                self.ipc_phase = (self.ipc_phase + dt * 1.35) % 1.0;
+                self.ipc_phase = (self.ipc_phase + dt * 0.70) % 1.0;
             }
         } else {
             self.ipc_phase = 0.0;
         }
         a || b || c || d || e || (ipc_busy && !self.reduced_motion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{theme_palette, ThemeId};
+
+    #[test]
+    fn calm_ipc_phase_rate_and_reduced_motion_fallback() {
+        let pal = theme_palette(ThemeId::TwilightSlate);
+        let mut m = GuiMotion::new(pal, false);
+        assert!(m.step(0.05, true));
+        assert!(
+            (m.ipc_phase - 0.035).abs() < 1e-5,
+            "expected calm 0.70 Hz ipc_phase increment (0.035), got {}",
+            m.ipc_phase
+        );
+        assert!(!m.step(0.05, false));
+        assert_eq!(m.ipc_phase, 0.0);
+
+        let mut reduced = GuiMotion::new(pal, true);
+        assert!(!reduced.step(0.05, true));
+        assert!((reduced.ipc_phase - 0.5).abs() < 1e-5);
     }
 }

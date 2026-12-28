@@ -329,6 +329,12 @@ impl Presenter {
         }
     }
 
+    /// Returns `true` when the latest `render_preview_ex` call has an async shader or FX
+    /// pipeline compile still in flight, so callers must retry instead of caching `last_sig`.
+    pub fn preview_pending(&self) -> bool {
+        unsafe { ffi::bp_ui_presenter_preview_pending(self.raw) }
+    }
+
     pub fn free_image(&mut self, id: u32) {
         unsafe { ffi::bp_ui_presenter_free_image(self.raw, id) }
     }
@@ -466,6 +472,9 @@ impl Presenter {
     }
     pub fn render_preview_ex(&mut self, _: &PreviewRequest<'_>) -> Result<f32, i32> {
         Err(-2)
+    }
+    pub fn preview_pending(&self) -> bool {
+        false
     }
     pub fn free_image(&mut self, _: u32) {}
     pub fn upload_depth_r8(&mut self, _: Option<&[u8]>, _: u32, _: u32) -> Result<(), i32> {
@@ -2360,13 +2369,14 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                     }
                     let txt = String::from_utf8_lossy(frame.text_bytes());
                     assert!(!txt.contains("POLY"), "POLY tab/note must be completely removed");
-                    for req in ["ALL", "CURATED", "SPACE", "ANIME", "ALPHA"] {
-                        assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
-                    }
                     if compact {
-                        assert!(txt.contains("WH") && txt.contains("SHDR"));
+                        for req in ["ALL", "GAL", "WH", "ESA", "ANIME", "ALPHA", "SHDR"] {
+                            assert!(txt.contains(req), "missing compact tab label {req} at {vw}x{vh}");
+                        }
                     } else {
-                        assert!(txt.contains("WALLHAVEN") && txt.contains("SHADERS"));
+                        for req in ["ALL", "GALLERY", "WALLHAVEN", "WEBB/ESO", "ANIME", "ALPHA", "SHADERS"] {
+                            assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
+                        }
                     }
                 }
             }

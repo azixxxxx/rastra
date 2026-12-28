@@ -150,7 +150,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
         const BpWinDisplay *prior = NULL;
         for (int j = 0; transition && j < live->display_count; j++) {
             const BpWinDisplay *old = &live->displays[j];
-            if (!old->paused && !old->device_lost && !strcmp(old->monitor.display_id, m->display_id)) { prior = old; break; }
+            if (!old->paused && !old->device_lost && !old->static_dcomp && !strcmp(old->monitor.display_id, m->display_id)) { prior = old; break; }
         }
         err = bp_stage_display(&next[i], m, prior, cfg, mode, i, time, pixels, width, height);
         if (err != BP_OK) break;
@@ -174,7 +174,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     for (int i = 0; i < count; i++) {
         BpWinDisplay *d = &live->displays[i];
         *d = next[i];
-        if (d->dib || d->shader || d->scene || bp_win_media_frame_server(d->media)) live->frames++;
+        if (bp_win_display_is_static(d) || d->shader || d->scene || bp_win_media_frame_server(d->media)) live->frames++;
         SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
         if (d->shader) bp_win_shader_rebind(d->shader, d);
         if (d->media) bp_win_media_rebind(d->media, d);
@@ -228,7 +228,7 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
     }
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *d = &daemon->displays[i];
-        if (!d->paused && !d->dib && (d->animated || d->transition_snapshot || d->image_dirty ||
+        if (!d->paused && !bp_win_display_is_static(d) && (d->animated || d->transition_snapshot || d->image_dirty ||
             bp_win_fx_has_grain(d->fx) || (d->scene && bp_win_scene_is_animated(d->scene)))) return;
     }
     bp_win_device_trim();

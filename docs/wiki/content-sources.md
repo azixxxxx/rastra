@@ -1,4 +1,4 @@
-# Content Sources, Catalog v1/v2 & Caching (`v2.3.1`)
+# Content Sources, Catalog v1/v2 & Caching (`v2.3.2`)
 
 > **Status: `v2.3.1` specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006b](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md), [ADR-0009](../adr/0009-catalog-v2-precision-search-and-virtualized-library.md), [ADR-0011](../adr/0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md), and [ADR-0012](../adr/0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md)). License: MIT.**
 
@@ -157,13 +157,13 @@ bp-catalog gc --root <dir> --quota-mib <n>
 - **DiskCache buckets (`crates/bp-catalog/src/cache.rs` + `v2_cache.rs`)**: beyond `CachePut`, dedicated bounded LRU buckets live under `<cache_root>/buckets/<name>/`: `manifest` (`16 MiB`/`64` items, revision-pinned indexes + lazy shards, keys persisted for pruning), `search_response` (`15m` TTL, `4 MiB`/`128` items, raw queries never persisted), `tag_proof` (`24h` TTL, `8 MiB`/`4096` items), and `thumbnail` (`64 MiB`/`2048` items, `2 MiB` per 480px file; SHA-256 computed post-bounded-download, origin tracked separately from the hashed key, single-owner batched metadata save via `flush()`).
 - **Catalog host allowlist additions**: `images2.metmuseum.org` (Met image redirect target), `openaccess-cdn.clevelandart.org`, `api.nga.gov`, `iip.smk.dk`, `iiif.wellcomecollection.org`.
 
-## 8. Extra Sources, `SPACE` Hardening & Global `ContentPurity` (`v2.1 -> v2.3.1`)
+## 8. Extra Sources, `WEBB/ESO` Hardening & Global `ContentPurity` (`v2.1 -> v2.3.2`)
 
 Rastra provides live-verified connectors behind a unified discovery facade (`ExtraSourceKind`, `SourcePage`, `ExtraSourceDiscovery` in `crates/bp-catalog/src/lib.rs`). All connectors enforce `#![forbid(unsafe_code)]`, zero network/HTTP crates, strict HTTPS CDN host allowlists, non-blocking rate limiting with mutex poison recovery, and secret redaction.
 
-In **`v2.3.1` (`ADR-0012`)**:
-- **7 Active Library Tabs**: `ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`. **`POLY` (Poly Haven)** was removed from Library tabs and active discovery (source code `4` tombstoned in `crates/bp-ui/src/state.rs`).
-- **Hardened `SPACE` Feeds (`space_feeds.rs`)**: ESA Webb, ESA Hubble, ESO, and NASA feeds actively reject constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities so only photographic deep-space imagery enters the `SPACE` tab.
+In **`v2.3.2`**:
+- **7 Transparent Library Tabs**: `ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS` (`CURATED` renamed to `GALLERY`, `SPACE` renamed to `WEBB/ESO`; `POLY` removed in `v2.3.1`, code `4` tombstoned in `crates/bp-ui/src/state.rs`).
+- **Bulletproof `WEBB/ESO` Astrophotography Filter (`space_feeds.rs`, cache `v2`)**: ESA/Webb, ESA/Hubble, and ESO RSS feeds require a positive celestial photography cue on every item and reject press-release banners, calendars, workshops, holiday cards, HR/career graphics, telescope hardware/engineer photos, constellation star charts, chemical-composition graphs, spectra plots, and diagrams. Legacy non-`v2` cached RSS files are purged automatically on startup.
 - **Global `ContentPurity` (`SFW | SKETCHY | NSFW`)**:
   - Controlled via a 1-click Library purity pill synchronized with `FILTERS`.
   - Governs `ANIME` (`konachan.net` for `SFW`, `konachan.com` for `SKETCHY`/`NSFW`, zero-key), `WALLHAVEN` (`SKETCHY` works without a key; `NSFW` requires a personal API key, degrades to `SKETCHY` and shows a non-blocking `ADD KEY` hint when absent), and `ALPHA` (Alpha Coders BYOK).

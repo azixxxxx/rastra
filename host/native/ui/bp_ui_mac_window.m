@@ -321,6 +321,9 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *opaque, const char *sha
         [p recalcBytes]; return err;
     }
 }
+bool bp_ui_presenter_preview_pending(const BpUiPresenter *opaque) {
+    @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque; return p && bp_ui_metal_preview_pending(p->preview); }
+}
 bool bp_ui_presenter_prefers_reduced_motion(void) { @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; } }
 void bp_ui_presenter_set_title(BpUiPresenter *opaque, const char *title) {
     @autoreleasepool { BpUiMetalPresenter *p = (__bridge BpUiMetalPresenter *)opaque;
