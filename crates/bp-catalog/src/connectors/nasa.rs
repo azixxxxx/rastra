@@ -1,6 +1,7 @@
 //! NASA Images API / SVS / JWST / ESA Hubble connector (`US-PD` / `Public Domain`).
 
-use crate::connectors::{truncate_utf8, Candidate};
+use crate::connectors::space_feeds::{classify_space_image, SpaceImageClass};
+use crate::connectors::{strip_html, truncate_utf8, Candidate};
 use crate::error::CatalogError;
 use crate::json::{self, Value};
 use crate::url::encode_query;
@@ -10,6 +11,16 @@ pub fn search_url(query: &str, page_size: u16) -> String {
     format!(
         "https://images-api.nasa.gov/search?q={}&media_type=image,video&page_size={}",
         encode_query(query),
+        page_size.clamp(1, 100)
+    )
+}
+
+/// Paginated NASA Images API search endpoint (`page` clamped to `1..=100`).
+pub fn search_url_page(query: &str, page: u16, page_size: u16) -> String {
+    format!(
+        "https://images-api.nasa.gov/search?q={}&media_type=image,video&page={}&page_size={}",
+        encode_query(query),
+        page.clamp(1, 100),
         page_size.clamp(1, 100)
     )
 }
@@ -34,7 +45,34 @@ pub struct NasaItem {
     pub media_type: String,
 }
 
+fn has_third_party_rights_restriction(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "all rights reserved",
+        "copyright",
+        "\u{00a9}",
+        "cc by-nc",
+        "cc-by-nc",
+        "cc by-sa",
+        "cc-by-sa",
+        "cc by-nd",
+        "cc-by-nd",
+        "noncommercial",
+        "non-commercial",
+        "sharealike",
+        "share-alike",
+        "getty images",
+        "reuters",
+        "associated press",
+        "ap photo",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// Parse `https://images-api.nasa.gov/search` JSON into items.
+/// Filters out diagrams, charts, artist concepts, portraits/logos via [`classify_space_image`],
+/// rejects third-party restricted rights notices, cleans HTML/entities, and deduplicates by id.
 pub fn parse_search(body: &[u8]) -> Result<Vec<NasaItem>, CatalogError> {
     let root = json::parse(body)?;
     let items = root
@@ -42,17 +80,62 @@ pub fn parse_search(body: &[u8]) -> Result<Vec<NasaItem>, CatalogError> {
         .and_then(|c| c.get("items"))
         .and_then(Value::as_array)
         .ok_or_else(|| CatalogError::Invalid("NASA response missing collection.items".into()))?;
-    let mut out = Vec::new();
+    let mut out: Vec<NasaItem> = Vec::new();
     for item in items {
         let Some(data) = item.get("data").and_then(Value::as_array).and_then(|a| a.first()) else {
             continue;
         };
         let Some(nasa_id) = data.str_field("nasa_id") else { continue };
-        if nasa_id.is_empty() || !nasa_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        if nasa_id.is_empty()
+            || !nasa_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
             continue;
         }
-        let title = data.str_field("title").unwrap_or(nasa_id);
-        let center = data.str_field("center").unwrap_or("NASA");
+        if out.iter().any(|existing| existing.nasa_id.eq_ignore_ascii_case(nasa_id)) {
+            continue;
+        }
+        let raw_title = data.str_field("title").unwrap_or("");
+        let clean_title = strip_html(raw_title);
+        let title = if clean_title.is_empty() {
+            nasa_id.replace(['_', '-'], " ")
+        } else {
+            clean_title
+        };
+        let raw_center = data.str_field("center").unwrap_or("NASA");
+        let clean_center = strip_html(raw_center);
+        let center = if clean_center.is_empty() {
+            "NASA".to_string()
+        } else {
+            clean_center
+        };
+        let description = strip_html(data.str_field("description").unwrap_or(""));
+        let secondary_creator = strip_html(data.str_field("secondary_creator").unwrap_or(""));
+        let keywords: Vec<String> = data
+            .get("keywords")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(32)
+                    .filter_map(Value::as_str)
+                    .map(strip_html)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rights_text = format!("{title} {description} {secondary_creator}");
+        if has_third_party_rights_restriction(&rights_text) {
+            continue;
+        }
+        let summary = if keywords.is_empty() {
+            description
+        } else if description.is_empty() {
+            keywords.join(" ")
+        } else {
+            format!("{description} {}", keywords.join(" "))
+        };
+        if classify_space_image(nasa_id, &title, &summary) != SpaceImageClass::Photo {
+            continue;
+        }
         let media_type = data.str_field("media_type").unwrap_or("image");
         let thumb_url = item
             .get("links")
@@ -63,8 +146,8 @@ pub fn parse_search(body: &[u8]) -> Result<Vec<NasaItem>, CatalogError> {
             .to_string();
         out.push(NasaItem {
             nasa_id: nasa_id.to_string(),
-            title: truncate_utf8(title, 200),
-            center: truncate_utf8(center, 120),
+            title: truncate_utf8(&title, 200),
+            center: truncate_utf8(&center, 120),
             thumb_url,
             media_type: media_type.to_string(),
         });
@@ -169,5 +252,25 @@ mod tests {
             collection_url("carina_nebula"),
             "https://images-assets.nasa.gov/image/carina_nebula/collection.json"
         );
+        assert_eq!(
+            search_url_page("carina nebula", 3, 25),
+            "https://images-api.nasa.gov/search?q=carina%20nebula&media_type=image,video&page=3&page_size=25"
+        );
+    }
+
+    #[test]
+    fn filters_diagrams_copyright_html_and_duplicates() {
+        let body = br#"{"collection":{"items":[
+            {"data":[{"nasa_id":"sky_map_1","title":"Sky map of Orion","center":"GSFC","media_type":"image"}]},
+            {"data":[{"nasa_id":"concept_1","title":"Exoplanet","description":"Artist's concept of a gas giant","center":"JPL","media_type":"image"}]},
+            {"data":[{"nasa_id":"rights_1","title":"Milky Way","secondary_creator":"Copyright Getty Images","center":"NASA","media_type":"image"}]},
+            {"data":[{"nasa_id":"carina_1","title":"<i>Carina &amp; Nebula&#8217;s Cliffs</i>","center":"<b>STScI</b>","media_type":"image"}]},
+            {"data":[{"nasa_id":"CARINA_1","title":"Duplicate ID","center":"STScI","media_type":"image"}]}
+        ]}}"#;
+        let items = parse_search(body).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].nasa_id, "carina_1");
+        assert_eq!(items[0].title, "Carina & Nebula\u{2019}s Cliffs");
+        assert_eq!(items[0].center, "STScI");
     }
 }

@@ -142,6 +142,8 @@ impl BoundedBucket {
         }
         let buckets_root = cache_root.join("buckets");
         fs::create_dir_all(&buckets_root)?;
+        super::ensure_safe_dir(cache_root)?;
+        super::ensure_safe_dir(&buckets_root)?;
         let dir = buckets_root.join(name);
         fs::create_dir_all(&dir)?;
         super::ensure_safe_dir(&dir)?;
@@ -309,7 +311,11 @@ impl BoundedBucket {
             Ok(())
         })();
         if let Err(e) = write_result {
-            let _ = fs::remove_file(&tmp);
+            if let Err(re) = fs::remove_file(&tmp) {
+                if re.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("rastra: failed to remove temp bucket part {}: {re}", tmp.display());
+                }
+            }
             return Err(e);
         }
         let lock_path = self.dir.join(".bucket.lock");
@@ -318,7 +324,11 @@ impl BoundedBucket {
             let base = self.sync_base()?;
             self.items = base;
             if let Err(e) = fs::rename(&tmp, &dest) {
-                let _ = fs::remove_file(&tmp);
+                if let Err(re) = fs::remove_file(&tmp) {
+                    if re.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("rastra: failed to remove failed bucket part {}: {re}", tmp.display());
+                    }
+                }
                 return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
             }
             let stored_at = self
@@ -443,6 +453,37 @@ impl BoundedBucket {
             let before_evict_bytes = self.total_bytes();
             self.evict_lru(None);
             freed_bytes = freed_bytes.saturating_add(before_evict_bytes.saturating_sub(self.total_bytes()));
+            // Also sweep stale `meta.json.*.tmp` leftovers from crashed atomic saves.
+            for entry in fs::read_dir(&self.dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if !(name.starts_with("meta.json.") && name.ends_with(".tmp")) {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if modified > stale_before {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed_files += 1;
+                        freed_bytes = freed_bytes.saturating_add(size);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(CatalogError::Io(format!("gc {}: {e}", path.display()))),
+                }
+            }
             self.dirty = true;
             self.save_locked()?;
             let total_bytes = self.total_bytes();
@@ -455,10 +496,11 @@ impl BoundedBucket {
         })
     }
 
-    /// Latest on-disk items merged with any unsaved local state (for batched buckets).
+    /// Latest on-disk items merged with any unsaved local state (preserving deferred atime bumps
+    /// in autosave buckets as well as batched bucket mutations).
     fn sync_base(&self) -> Result<Vec<BucketItem>, CatalogError> {
         let disk = prune_missing_items(&self.dir, read_bucket_items(&self.dir, &self.name)?);
-        if self.autosave {
+        if self.autosave && !self.dirty {
             Ok(disk)
         } else {
             Ok(merge_items(disk, &self.items, &self.removed))
@@ -537,11 +579,19 @@ impl BoundedBucket {
             Ok(())
         })();
         if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp);
+            if let Err(re) = fs::remove_file(&tmp) {
+                if re.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("rastra: failed to remove temp bucket meta {}: {re}", tmp.display());
+                }
+            }
             return Err(e);
         }
         if let Err(e) = fs::rename(&tmp, &meta) {
-            let _ = fs::remove_file(&tmp);
+            if let Err(re) = fs::remove_file(&tmp) {
+                if re.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("rastra: failed to remove uncommitted bucket meta {}: {re}", tmp.display());
+                }
+            }
             return Err(CatalogError::Io(format!("commit {}: {e}", meta.display())));
         }
         self.items = merged;
@@ -587,15 +637,23 @@ fn read_bucket_items(dir: &Path, name: &str) -> Result<Vec<BucketItem>, CatalogE
     match parsed {
         Ok(items) => Ok(items),
         Err(e @ (CatalogError::Json(_) | CatalogError::Invalid(_))) => {
-            // Quarantine corrupt metadata and reinitialize an empty index (self-healing).
-            let backup = dir.join(format!("meta.json.corrupt.{}", crate::cache::unix_now()));
+            // Quarantine corrupt metadata with a process-unique suffix and reinitialize clean.
+            let backup = dir.join(format!(
+                "meta.json.corrupt.{}.{}",
+                crate::cache::unix_now(),
+                crate::fetcher::unique_temp_tag()
+            ));
             eprintln!(
                 "rastra: bucket {name} metadata corrupt ({e}); quarantining to {}",
                 backup.display()
             );
             if let Err(re) = fs::rename(&meta_path, &backup) {
                 eprintln!("rastra: failed to quarantine corrupt bucket metadata: {re}");
-                let _ = fs::remove_file(&meta_path);
+                if let Err(de) = fs::remove_file(&meta_path) {
+                    if de.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("rastra: failed to remove corrupt bucket metadata: {de}");
+                    }
+                }
             }
             Ok(Vec::new())
         }
@@ -627,10 +685,16 @@ fn merge_items(
         }
         if let Some(pos) = disk.iter().position(|d| d.key_hash == item.key_hash) {
             let d = &disk[pos];
-            if d.sha256 != item.sha256 && d.atime > item.atime {
-                continue;
+            if d.sha256 != item.sha256 {
+                if d.atime > item.atime {
+                    continue;
+                }
+                disk[pos] = item.clone();
+            } else {
+                let mut merged = if d.atime >= item.atime { d.clone() } else { item.clone() };
+                merged.atime = d.atime.max(item.atime);
+                disk[pos] = merged;
             }
-            disk[pos] = item.clone();
         } else {
             disk.push(item.clone());
         }
@@ -1006,10 +1070,16 @@ impl ThumbnailBucket {
     ) -> Result<ThumbnailOutcome, CatalogError> {
         validate_key(key)?;
         if !is_catalog_asset_url(url) && !is_byok_asset_url(url) {
-            return Err(CatalogError::Url(format!("thumbnail URL host not allowed: {url}")));
+            return Err(CatalogError::Url(format!(
+                "thumbnail URL host not allowed: {}",
+                crate::url::redact_url_for_log(url)
+            )));
         }
         let Some((host, _)) = parse_https(url) else {
-            return Err(CatalogError::Url(format!("thumbnail URL rejected: {url}")));
+            return Err(CatalogError::Url(format!(
+                "thumbnail URL rejected: {}",
+                crate::url::redact_url_for_log(url)
+            )));
         };
         let origin = format!("https://{host}");
         let mut req = FetchRequest::get(url, THUMBNAIL_MAX_BYTES).with_header("User-Agent", "RastraCatalog/1.1");
@@ -1410,5 +1480,57 @@ mod tests {
         assert!(thumbnail_license_ok("Pixabay Content License"));
         assert!(!thumbnail_license_ok("CC-BY-SA-4.0"));
         assert!(!thumbnail_license_ok("Proprietary"));
+    }
+
+    #[test]
+    fn autosave_bucket_preserves_lru_atime_across_subsequent_put_and_gc_sweeps_stale_tmp() {
+        let root = temp_root("lru_autosave");
+        let spec = BucketSpec {
+            name: "manifest",
+            max_bytes: 1000,
+            max_items: 2,
+            max_item_bytes: 400,
+            default_ttl: None,
+            autosave: true,
+            store_keys: true,
+        };
+        let mut b = BoundedBucket::open(&root, &spec).unwrap();
+        b.put("hot", None, &vec![1u8; 300], 10).unwrap();
+        b.put("cold", None, &vec![2u8; 300], 20).unwrap();
+        // Reading "hot" bumps its atime to 50; next put must evict "cold" (20), NOT "hot" (50)!
+        assert!(b.get("hot", 50).unwrap().is_some());
+        b.put("fresh", None, &vec![3u8; 300], 60).unwrap();
+        assert!(b.keys().iter().any(|k| k == "hot"), "hot key should survive LRU eviction");
+        assert!(b.keys().iter().any(|k| k == "fresh"));
+        assert!(!b.keys().iter().any(|k| k == "cold"), "cold key should be evicted");
+
+        // Stale meta.json.*.tmp is cleaned by gc.
+        let stale_tmp = root.join("buckets/manifest/meta.json.999.1.tmp");
+        fs::write(&stale_tmp, b"partial").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let gc = b.gc(100).unwrap();
+        assert_eq!(gc.removed_files, 1);
+        assert!(!stale_tmp.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbnail_url_rejection_redacts_secret_query_params() {
+        let root = temp_root("thumb_redact");
+        let mut tb = ThumbnailBucket::open(&root).unwrap();
+        let mut f = crate::fetcher::MemoryFetcher::default();
+        let err = tb
+            .fetch_and_store(&mut f, "k", "https://evil.example/img.jpg?key=TOP_SECRET_999", 10)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("TOP_SECRET_999"), "leaked secret in error: {err}");
+        assert!(err.contains("[REDACTED]"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

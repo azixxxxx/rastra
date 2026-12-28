@@ -347,11 +347,17 @@ pub fn wallhaven_translate(text: &str) -> String {
     let lowered = text.to_lowercase().replace('ё', "е");
     let mut tokens: Vec<(String, String)> = Vec::new();
     for raw in lowered.split_whitespace() {
+        if is_disallowed_selector_token(raw) {
+            continue;
+        }
         let (prefix, body) = split_wallhaven_prefix(raw);
+        if is_disallowed_selector_token(body) {
+            continue;
+        }
         // Expand internal hyphens so hyphenated compounds match bilingual concept phrases.
         for piece in body.split('-').filter(|p| !p.is_empty()) {
             let cleaned = clean_wallhaven_token(piece);
-            if cleaned.is_empty() {
+            if cleaned.is_empty() || is_disallowed_selector_token(&cleaned) {
                 continue;
             }
             tokens.push((prefix.to_string(), cleaned));
@@ -427,6 +433,15 @@ pub fn wallhaven_translate(text: &str) -> String {
     // Order-invariant deterministic q= for cache-hit stability (Wallhaven ANDs terms).
     out.sort();
     out.join(" ")
+}
+
+fn is_disallowed_selector_token(raw: &str) -> bool {
+    let normalized = raw.trim().replace("%3a", ":").replace("%3A", ":");
+    let stripped = normalized.trim_start_matches(['+', '-', '~']);
+    let Some((key, _)) = stripped.split_once(':') else {
+        return false;
+    };
+    matches!(key, "rating" | "purity" | "score" | "order")
 }
 
 fn clean_wallhaven_token(tok: &str) -> String {

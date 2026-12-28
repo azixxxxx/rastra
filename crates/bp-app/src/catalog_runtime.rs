@@ -19,7 +19,8 @@ use bp_catalog::index::index_v2::{
 };
 use bp_catalog::url::{is_catalog_asset_url, parse_https};
 use bp_catalog::{
-    CatalogError, FetchRequest, FetchResponse, HttpFetcher, Index, builtin_index,
+    CatalogError, FetchFileResponse, FetchRequest, FetchResponse, HttpFetcher, Index,
+    builtin_index,
 };
 use bp_core::binary::{join_path_style, read_file_capped};
 use bp_core::config::WallpaperConfig;
@@ -58,8 +59,12 @@ impl<'a> HostHttpFetcher<'a> {
     ) -> Result<(FetchResponse, Option<Duration>), CatalogError> {
         static DL_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tmp = std::env::temp_dir().join(format!(
-            "bp_http_fetch_{}_{seq}.bin",
+            "bp_http_fetch_{}_{seq}_{nanos:x}.bin",
             std::process::id()
         ));
         let tmp_str = tmp.to_string_lossy().into_owned();
@@ -91,6 +96,16 @@ impl<'a> HostHttpFetcher<'a> {
                     info.http_status
                 };
                 if status == 200 && info.err_code == BP_OK {
+                    let is_regular = fs::symlink_metadata(&tmp)
+                        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_regular {
+                        cleanup_temp_file(&tmp);
+                        return Err(CatalogError::Io(format!(
+                            "non-regular HTTP buffer at {}",
+                            tmp.display()
+                        )));
+                    }
                     let body = read_file_capped(&tmp, req.max_bytes).map_err(CatalogError::Io);
                     cleanup_temp_file(&tmp);
                     Ok((
@@ -115,25 +130,25 @@ impl<'a> HostHttpFetcher<'a> {
             }
             Err(code) => {
                 cleanup_temp_file(&tmp);
-                match code {
-                    BP_ERR_CANCELLED => Err(CatalogError::Cancelled),
-                    BP_ERR_TOO_LARGE => Err(CatalogError::SizeCap {
-                        cap: req.max_bytes,
-                        got: req.max_bytes.saturating_add(1),
-                    }),
-                    BP_ERR_TIMEOUT => Err(CatalogError::Fetch(format!("timeout: {safe_url}"))),
-                    BP_ERR_INTEGRITY => Err(CatalogError::Fetch(format!(
-                        "integrity check failed: {safe_url}"
-                    ))),
-                    BP_ERR_INVALID_ARG => Err(CatalogError::Invalid(format!(
-                        "host HTTP rejected request policy: {safe_url}"
-                    ))),
-                    other => Err(CatalogError::Fetch(format!(
-                        "host HTTP error ({other}): {safe_url}"
-                    ))),
-                }
+                Err(map_host_http_error(code, req.max_bytes, &safe_url))
             }
         }
+    }
+}
+
+fn map_host_http_error(code: i32, max_bytes: u64, safe_url: &str) -> CatalogError {
+    match code {
+        BP_ERR_CANCELLED => CatalogError::Cancelled,
+        BP_ERR_TOO_LARGE => CatalogError::SizeCap {
+            cap: max_bytes,
+            got: max_bytes.saturating_add(1),
+        },
+        BP_ERR_TIMEOUT => CatalogError::Fetch(format!("timeout: {safe_url}")),
+        BP_ERR_INTEGRITY => CatalogError::Fetch(format!("integrity check failed: {safe_url}")),
+        BP_ERR_INVALID_ARG => CatalogError::Invalid(format!(
+            "host HTTP rejected request policy: {safe_url}"
+        )),
+        other => CatalogError::Fetch(format!("host HTTP error ({other}): {safe_url}")),
     }
 }
 
@@ -163,6 +178,87 @@ impl HttpFetcher for HostHttpFetcher<'_> {
             headers.push(("Retry-After".to_string(), delay.as_secs().max(1).to_string()));
         }
         Ok((resp, headers))
+    }
+
+    fn fetch_to_file(
+        &mut self,
+        req: &FetchRequest,
+        dest: &Path,
+    ) -> Result<FetchFileResponse, CatalogError> {
+        if fs::symlink_metadata(dest).is_ok() {
+            return Err(CatalogError::Io(format!(
+                "refusing to overwrite existing destination file {}",
+                dest.display()
+            )));
+        }
+        let dest_str = dest.to_string_lossy().into_owned();
+        let headers: Vec<HttpHeader> = req
+            .headers
+            .iter()
+            .map(|(name, value)| HttpHeader {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        let safe_url = bp_catalog::url::redact_url_for_log(&req.url);
+        match self.host.http_download_ex(
+            &req.url,
+            &dest_str,
+            req.max_bytes,
+            self.timeout_ms,
+            None,
+            &headers,
+        ) {
+            Ok(info) => {
+                let status = if info.http_status == 0 && info.err_code == BP_OK {
+                    200
+                } else {
+                    info.http_status
+                };
+                if status == 200 && info.err_code == BP_OK {
+                    let meta = match fs::symlink_metadata(dest) {
+                        Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => m,
+                        Ok(_) => {
+                            cleanup_temp_file(dest);
+                            return Err(CatalogError::Io(format!(
+                                "non-regular downloaded file {}",
+                                dest.display()
+                            )));
+                        }
+                        Err(e) => {
+                            cleanup_temp_file(dest);
+                            return Err(CatalogError::Io(format!(
+                                "stat downloaded file {}: {e}",
+                                dest.display()
+                            )));
+                        }
+                    };
+                    if meta.len() > req.max_bytes {
+                        cleanup_temp_file(dest);
+                        return Err(CatalogError::SizeCap {
+                            cap: req.max_bytes,
+                            got: meta.len(),
+                        });
+                    }
+                    Ok(FetchFileResponse {
+                        status: 200,
+                        bytes: meta.len(),
+                        final_url: req.url.clone(),
+                    })
+                } else {
+                    cleanup_temp_file(dest);
+                    Ok(FetchFileResponse {
+                        status,
+                        bytes: 0,
+                        final_url: req.url.clone(),
+                    })
+                }
+            }
+            Err(code) => {
+                cleanup_temp_file(dest);
+                Err(map_host_http_error(code, req.max_bytes, &safe_url))
+            }
+        }
     }
 }
 
@@ -212,7 +308,8 @@ pub fn resolve_wallhaven_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Option<
 }
 
 /// Read optional user Alpha Coders BYOK API key from `RASTRA_ALPHACODERS_API_KEY`, config, or
-/// `<config_dir>/alphacoders.key`. Never logged or placed into URLs.
+/// `<config_dir>/alphacoders.key`. Never logged or persisted in catalog metadata (Alpha Coders
+/// API v4.0 authenticates via the `auth=` query parameter, which is redacted in all logs/errors).
 pub fn resolve_alphacoders_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Option<String> {
     resolve_secret_key(
         "RASTRA_ALPHACODERS_API_KEY",
@@ -234,35 +331,41 @@ fn resolve_secret_key(
             return Some(trimmed.to_string());
         }
     }
-    if let Some(k) = cfg_value {
+    if let Some(k) = cfg_value.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(k.to_string());
     }
     let cfg_path = PathBuf::from(env.config_path());
     if let Some(parent) = cfg_path.parent() {
         let key_file = parent.join(key_filename);
-        if key_file.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&key_file) {
-                    let mode = meta.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        eprintln!(
-                            "rastra: ignoring world/group-readable {} (mode {:o}); use chmod 600",
-                            key_file.display(),
-                            mode & 0o777
-                        );
-                        return None;
-                    }
-                }
+        let Ok(meta) = fs::symlink_metadata(&key_file) else {
+            return None;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            eprintln!(
+                "rastra: ignoring non-regular or symlinked secret key file {}",
+                key_file.display()
+            );
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "rastra: ignoring world/group-readable {} (mode {:o}); use chmod 600",
+                    key_file.display(),
+                    mode & 0o777
+                );
+                return None;
             }
-            if let Ok(bytes) = read_file_capped(&key_file, 256)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        }
+        if let Ok(bytes) = read_file_capped(&key_file, 256)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -743,10 +846,10 @@ pub fn resolve_v2_detail_with_timeout(
             Ok(Some(bytes)) => match decode_details(shard, &bytes) {
                 Ok(decoded) => {
                     let arc = Arc::new(decoded);
-                    let out = pick(&arc);
+                    let out = pick(&arc)?;
                     shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
                     shard_cache.insert(lru_key, arc);
-                    return out;
+                    return Ok(out);
                 }
                 Err(_) => {
                     let mut guard = lock_bucket(b);
@@ -780,10 +883,10 @@ pub fn resolve_v2_detail_with_timeout(
                             }
                         }
                         let arc = Arc::new(decoded);
-                        let out = pick(&arc);
+                        let out = pick(&arc)?;
                         shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
                         shard_cache.insert(lru_key, arc);
-                        return out;
+                        return Ok(out);
                     }
                     Err(e) => {
                         eprintln!(
@@ -818,10 +921,10 @@ pub fn resolve_v2_detail_with_timeout(
             }
         }
         let arc = Arc::new(decoded);
-        let out = pick(&arc);
+        let out = pick(&arc)?;
         shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
         shard_cache.insert(lru_key, arc);
-        return out;
+        return Ok(out);
     }
 
     // 3. Lazy network fetch via native `HostHttpFetcher` with bounded timeout (no bucket lock held).
@@ -853,10 +956,10 @@ pub fn resolve_v2_detail_with_timeout(
         }
     }
     let arc = Arc::new(decoded);
-    let out = pick(&arc);
+    let out = pick(&arc)?;
     shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
     shard_cache.insert(lru_key, arc);
-    out
+    Ok(out)
 }
 
 /// Pack a `[u8; 3]` RGB triple into `0x00RRGGBB`.
@@ -1470,6 +1573,76 @@ mod tests {
         .unwrap_err();
         assert!(err2.contains("host rejected"), "{err2}");
         assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn host_http_fetcher_fetch_to_file_streams_to_dest_and_refuses_overwrite() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_stream_file_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let payload = vec![0x5a; 4096];
+        let host = ShardFetchHost {
+            shard_bytes: payload.clone(),
+            calls: AtomicUsize::new(0),
+            timeout_seen: AtomicUsize::new(0),
+        };
+        let mut fetcher = HostHttpFetcher::new(&host);
+        let dest = root.join("streamed.part");
+        let req = FetchRequest::get("https://images.metmuseum.org/a.jpg", 8192);
+        let resp = fetcher.fetch_to_file(&req, &dest).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.bytes, 4096);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        // Second call to the same path must refuse to overwrite an existing file.
+        let err = fetcher.fetch_to_file(&req, &dest).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        cleanup_temp_dir(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_secret_key_rejects_symlinked_key_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_secret_symlink_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("real_secret.txt");
+        fs::write(&target, "wh_secret_via_symlink").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let env = AppEnv {
+            os_tag: 1,
+            home: root.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let cfg_path = PathBuf::from(env.config_path());
+        let cfg_dir = cfg_path.parent().unwrap();
+        fs::create_dir_all(cfg_dir).unwrap();
+        symlink(&target, cfg_dir.join("wallhaven.key")).unwrap();
+
+        let cfg = WallpaperConfig::default();
+        assert_eq!(
+            resolve_secret_key(
+                "RASTRA_TEST_UNSET_KEY_VAR",
+                cfg.wallhaven_api_key.as_opt_str(),
+                "wallhaven.key",
+                &env
+            ),
+            None
+        );
         cleanup_temp_dir(&root);
     }
 }

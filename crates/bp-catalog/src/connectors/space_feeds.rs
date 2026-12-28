@@ -632,35 +632,82 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
         "spectrum",
         "spectra",
         "spectroscopy",
+        "spectral",
         "nirspec",
         "transit depth",
         "ppm",
         "light curve",
+        "light curves",
+        "lightcurve",
         "wavelength",
+        "wavelengths",
         "spectral plot",
         "fingerprints of",
         "graph",
+        "graphs",
         "chart",
+        "charts",
         "diagram",
+        "diagrams",
         "infographic",
+        "infographics",
         "schematic",
+        "schematics",
         "histogram",
+        "histograms",
+        "plot",
+        "plots",
         "plot of",
         "data plot",
+        "data visualization",
+        "white paper",
         "constellation map",
+        "constellation chart",
+        "constellation diagram",
+        "star map",
+        "star chart",
         "sky map",
+        "sky chart",
+        "finder chart",
         "location of",
         "ecliptic",
         "in context",
         "compass",
         "scale bar",
+        "cross section",
+        "blueprint",
+        "flowchart",
+        "timeline",
+        "orbit diagram",
+        "trajectory",
         "annotated",
         "labelled",
         "labeled",
         "comparison",
         "artist's impression",
+        "artist impression",
+        "artists impression",
+        "artist's concept",
+        "artist concept",
+        "artists concept",
+        "artist's rendering",
+        "artist rendering",
+        "concept art",
         "illustration",
+        "illustrations",
         "simulation",
+        "simulations",
+        "headshot",
+        "portrait",
+        "portraits",
+        "selfie",
+        "staff photo",
+        "group photo",
+        "logo",
+        "emblem",
+        "seal",
+        "poster",
+        "posters",
         "cleanroom",
         "press conference",
     ] {
@@ -683,7 +730,6 @@ pub fn classify_space_image(image_id: &str, title: &str, summary: &str) -> Space
             "cluster",
             "star",
             "planet",
-            "observatory",
         ]
         .into_iter()
         .any(contains)
@@ -854,18 +900,37 @@ fn extract_verbatim_credit(observatory: SpaceObservatory, raw: &RssRawItem) -> S
         .replace("</div>", "\n");
     for line in normalized.lines() {
         let plain = strip_html(line);
-        for marker in ["Credit:", "Credits:"] {
-            if let Some(idx) = plain.find(marker) {
-                let candidate = plain[idx + marker.len()..]
-                    .trim()
-                    .trim_end_matches('.');
-                if !candidate.is_empty() {
-                    return truncate_utf8(candidate, 240);
-                }
-            }
+        if let Some(candidate) = extract_credit_after_marker(&plain) {
+            return truncate_utf8(candidate, 240);
         }
     }
     observatory.default_credit().to_string()
+}
+
+fn extract_credit_after_marker(plain: &str) -> Option<&str> {
+    let bytes = plain.as_bytes();
+    for i in 0..bytes.len() {
+        // Require start of string or non-alphanumeric boundary before "credit".
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let rest = &plain[i..];
+        let after_word = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("credits") {
+            &rest[7..]
+        } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("credit") {
+            &rest[6..]
+        } else {
+            continue;
+        };
+        let after_ws = after_word.trim_start();
+        if let Some(after_colon) = after_ws.strip_prefix(':') {
+            let candidate = after_colon.trim().trim_end_matches('.');
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 struct CachedFeed {
@@ -1074,6 +1139,17 @@ mod tests {
             "Fingerprints of stars",
             "Wavelength [micron]",
             "Planet [ppm]",
+            "Star map of Orion",
+            "Star chart of the Southern Sky",
+            "Artist concept of a space station",
+            "Artist's concept of an exoplanet",
+            "White paper on star formation",
+            "Headshot of mission scientist",
+            "ESA logo",
+            "Mission poster 2026",
+            "Emission spectra plots",
+            "Orbit diagram of Comet Halley",
+            "Cross-section of mirror assembly",
         ] {
             assert!(
                 matches!(classify_space_image("potw1", title, ""), Reject(_)),
@@ -1084,6 +1160,14 @@ mod tests {
                 "{title}"
             );
         }
+        assert!(matches!(
+            classify_space_image("weic12b", "Observatory staff photo", ""),
+            Reject(_)
+        ));
+        assert!(matches!(
+            classify_space_image("weic12b", "Observatory building", ""),
+            Reject(_)
+        ));
         for id in [
             "ANN123",
             "iaup99",
@@ -1154,5 +1238,30 @@ mod tests {
             );
         }
         assert_eq!(f.requests.len(), 1);
+    }
+
+    #[test]
+    fn double_encoded_entities_and_case_insensitive_credit_handled() {
+        let xml = r#"<rss><channel>
+            <item>
+                <title>Sky&amp;#32;map of Orion</title>
+                <link>https://esawebb.org/images/potw1/</link>
+            </item>
+            <item>
+                <title>Artist&amp;#39;s concept of exoplanet</title>
+                <link>https://esawebb.org/images/potw2/</link>
+            </item>
+            <item>
+                <title>Carina &amp;amp; Orion Nebula</title>
+                <link>https://www.eso.org/public/images/potw3/</link>
+                <description>&lt;p&gt;Deep space.&lt;/p&gt;&lt;p&gt;CREDIT : ESO/P. Horálek.&lt;/p&gt;</description>
+            </item>
+        </channel></rss>"#;
+        let webb = parse_observatory_feed(SpaceObservatory::EsaWebb, xml.as_bytes()).unwrap();
+        assert!(webb.is_empty(), "double-encoded chart & artist concept must be rejected");
+        let eso = parse_observatory_feed(SpaceObservatory::Eso, xml.as_bytes()).unwrap();
+        assert_eq!(eso.len(), 1);
+        assert_eq!(eso[0].title, "Carina & Orion Nebula");
+        assert_eq!(eso[0].credit, "ESO/P. Horálek");
     }
 }

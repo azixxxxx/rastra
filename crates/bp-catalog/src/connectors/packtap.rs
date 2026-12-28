@@ -1,10 +1,11 @@
 //! Community open JSON pack taps (`rastra-pack.json` subscriber model).
 
+use crate::connectors::strip_html;
 use crate::error::CatalogError;
 use crate::index::{validate_entry, Entry, Index, INDEX_SCHEMA};
 use crate::json::{self, Value};
 use crate::license::is_tos_excluded_source;
-use crate::url::validate_pack_tap_url;
+use crate::url::{redact_url_for_log, validate_pack_tap_url};
 
 /// Pack tap schema identifier.
 pub const PACK_SCHEMA: &str = "rastra.pack.v1";
@@ -31,7 +32,7 @@ pub fn parse_pack_tap(body: &[u8]) -> Result<PackTap, CatalogError> {
     if root.str_field("schema") != Some(PACK_SCHEMA) {
         return Err(CatalogError::Invalid(format!("pack schema must be '{PACK_SCHEMA}'")));
     }
-    let name = root.str_field("name").unwrap_or("").trim().to_string();
+    let name = strip_html(root.str_field("name").unwrap_or(""));
     if name.is_empty() || name.len() > 120 {
         return Err(CatalogError::Invalid("pack name required (<= 120 bytes)".into()));
     }
@@ -89,7 +90,10 @@ pub fn parse_subscriptions(body: &[u8]) -> Result<Vec<String>, CatalogError> {
     for v in arr {
         let url = v.as_str().ok_or_else(|| CatalogError::Invalid("tap must be string".into()))?;
         if !validate_pack_tap_url(url) {
-            return Err(CatalogError::Url(format!("pack tap URL rejected: {url}")));
+            return Err(CatalogError::Url(format!(
+                "pack tap URL rejected: {}",
+                redact_url_for_log(url)
+            )));
         }
         if !out.iter().any(|u: &String| u == url) {
             out.push(url.to_string());

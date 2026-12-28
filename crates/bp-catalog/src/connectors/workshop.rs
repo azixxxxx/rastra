@@ -128,8 +128,8 @@ fn scan_item(id: u64, dir: &Path) -> Option<WorkshopItem> {
 }
 
 fn sanitize_field(raw: &str, max: usize) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-    crate::connectors::truncate_utf8(cleaned.trim(), max)
+    let cleaned = crate::connectors::strip_html(raw);
+    crate::connectors::truncate_utf8(&cleaned, max)
 }
 
 fn detect_scripted(dir: &Path, project: &Value, kind: &str) -> bool {

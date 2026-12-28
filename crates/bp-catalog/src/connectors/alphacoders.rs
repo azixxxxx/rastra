@@ -216,10 +216,86 @@ pub fn parse_rate_limit_headers(headers: &[(String, String)]) -> RateLimitHeader
             if let Ok(secs) = trimmed.parse::<u64>() {
                 let clamped = secs.clamp(1, MAX_RETRY_AFTER.as_secs());
                 out.retry_after = Some(Duration::from_secs(clamped));
+            } else if let Some(delta) = parse_http_date_delta(trimmed) {
+                let clamped = delta.clamp(1, MAX_RETRY_AFTER.as_secs());
+                out.retry_after = Some(Duration::from_secs(clamped));
             }
         }
     }
     out
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`Wed, 21 Oct 2026 07:28:00 GMT`) into seconds from now.
+fn parse_http_date_delta(raw: &str) -> Option<u64> {
+    let target = parse_imf_fixdate_unix(raw)?;
+    let now = crate::cache::unix_now();
+    Some(target.saturating_sub(now))
+}
+
+fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
+    // Format: "Wed, 21 Oct 2026 07:28:00 GMT"
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[3].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let total = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    Some(total)
+}
+
+/// Howard Hinnant's civil-from-epoch day count (1970-01-01 = 0) with calendar validation.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
 }
 
 /// Header-aware transport for Alpha Coders requests.
@@ -393,6 +469,11 @@ pub fn build_url(api_key: &str, endpoint: &AlphaCodersEndpoint) -> Result<String
             if cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(CatalogError::Invalid(
                     "Alpha Coders: search term contains control characters".into(),
+                ));
+            }
+            if marker_rating(cleaned).is_none() {
+                return Err(CatalogError::Invalid(
+                    "Alpha Coders: prohibited search term".into(),
                 ));
             }
             let p = (*page).clamp(1, MAX_FREE_PAGES);
@@ -1026,5 +1107,35 @@ mod tests {
             let row = json::parse(format!("{{{fields}}}").as_bytes()).unwrap();
             assert_eq!(item_rating(&row), expected, "{fields}");
         }
+    }
+
+    #[test]
+    fn rejects_prohibited_search_terms_and_parses_http_date_retry_after() {
+        let key = "test_personal_key_123456";
+        for bad in ["loli", "SHOTA", "gore"] {
+            assert!(
+                build_url(
+                    key,
+                    &AlphaCodersEndpoint::Search { term: bad.into(), page: 1 }
+                )
+                .is_err(),
+                "prohibited term {bad} must fail"
+            );
+        }
+
+        // RFC 7231 IMF-fixdate parsing: epoch sanity + future date clamped to MAX_RETRY_AFTER.
+        assert_eq!(parse_imf_fixdate_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_imf_fixdate_unix("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480));
+        assert_eq!(parse_imf_fixdate_unix("Mon, 31 Feb 2026 00:00:00 GMT"), None);
+        let parsed = parse_rate_limit_headers(&[(
+            "Retry-After".into(),
+            "Fri, 01 Jan 2099 00:00:00 GMT".into(),
+        )]);
+        assert_eq!(parsed.retry_after, Some(MAX_RETRY_AFTER));
+        let past = parse_rate_limit_headers(&[(
+            "Retry-After".into(),
+            "Thu, 01 Jan 1970 00:00:00 GMT".into(),
+        )]);
+        assert_eq!(past.retry_after, Some(Duration::from_secs(1)));
     }
 }

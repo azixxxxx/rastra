@@ -2,7 +2,7 @@
 //! plus streaming SHA-256 verified atomic downloads.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,27 @@ impl std::fmt::Debug for FetchResponse {
     }
 }
 
+/// Result metadata for a file-backed download via [`HttpFetcher::fetch_to_file`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct FetchFileResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Bytes written to the destination file (`0` when `status != 200`).
+    pub bytes: u64,
+    /// Final URL after redirects (empty when unknown).
+    pub final_url: String,
+}
+
+impl std::fmt::Debug for FetchFileResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchFileResponse")
+            .field("status", &self.status)
+            .field("bytes", &self.bytes)
+            .field("final_url", &crate::url::redact_url_for_log(&self.final_url))
+            .finish()
+    }
+}
+
 /// Minimal synchronous HTTP transport trait. Zero TLS crates in Rust: `bp-host` implements this
 /// over `NSURLSession` (macOS) and `WinHTTP` (Windows 11).
 pub trait HttpFetcher {
@@ -121,6 +142,53 @@ pub trait HttpFetcher {
         req: &FetchRequest,
     ) -> Result<(FetchResponse, Vec<(String, String)>), CatalogError> {
         self.fetch(req).map(|resp| (resp, Vec::new()))
+    }
+
+    /// Perform a bounded GET request and write the body directly to a new file at `dest`
+    /// without buffering the entire payload in memory when the transport supports disk streaming.
+    ///
+    /// On non-200 status or error, `dest` is not left behind. The default implementation falls
+    /// back to [`HttpFetcher::fetch`] and writes atomically via `create_new`.
+    fn fetch_to_file(
+        &mut self,
+        req: &FetchRequest,
+        dest: &Path,
+    ) -> Result<FetchFileResponse, CatalogError> {
+        let resp = self.fetch(req)?;
+        if resp.status != 200 {
+            return Ok(FetchFileResponse {
+                status: resp.status,
+                bytes: 0,
+                final_url: resp.final_url,
+            });
+        }
+        let bytes = resp.body.len() as u64;
+        if bytes > req.max_bytes {
+            return Err(CatalogError::SizeCap {
+                cap: req.max_bytes,
+                got: bytes,
+            });
+        }
+        let mut file = OpenOptions::new().write(true).create_new(true).open(dest)?;
+        let write_result = (|| -> Result<(), CatalogError> {
+            for chunk in resp.body.chunks(32 * 1024) {
+                file.write_all(chunk)?;
+            }
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = write_result {
+            if let Err(cleanup) = cleanup_file(dest) {
+                return Err(CatalogError::Io(format!("{e}; {cleanup}")));
+            }
+            return Err(e);
+        }
+        Ok(FetchFileResponse {
+            status: 200,
+            bytes,
+            final_url: resp.final_url,
+        })
     }
 }
 
@@ -202,8 +270,9 @@ pub struct DownloadStats {
     pub sha256: String,
 }
 
-/// Fetch `req.url`, stream bytes through SHA-256 into `<dest>.part`, verify the expected hash,
-/// fsync, and atomically rename to `dest`. A failed download never leaves a partial `dest` file.
+/// Fetch `req.url`, stream bytes to `<dest>.<tag>.part`, stream-hash via SHA-256 without
+/// buffering the full payload in memory, verify the expected hash, and atomically rename to `dest`.
+/// A failed download never leaves a partial `dest` or `.part` file.
 pub fn download_verified(
     fetcher: &mut dyn HttpFetcher,
     req: &FetchRequest,
@@ -213,34 +282,12 @@ pub fn download_verified(
     if !is_hex_lower(expected_sha256, 64) {
         return Err(CatalogError::Invalid("expected_sha256 must be 64 lowercase hex".into()));
     }
-    let resp = fetcher.fetch(req)?;
-    if resp.status != 200 {
-        return Err(CatalogError::Fetch(format!(
-            "{}: HTTP {}",
-            crate::url::redact_url_for_log(&req.url),
-            resp.status
-        )));
-    }
-    let bytes = resp.body.len() as u64;
-    if bytes > req.max_bytes {
-        return Err(CatalogError::SizeCap { cap: req.max_bytes, got: bytes });
-    }
-    let part = unique_part_path(dest);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let write_result = (|| -> Result<String, CatalogError> {
-        let mut file = File::create(&part)?;
-        let mut hasher = Sha256::new();
-        for chunk in resp.body.chunks(32 * 1024) {
-            hasher.update(chunk);
-            file.write_all(chunk)?;
-        }
-        file.sync_all()?;
-        Ok(hasher.finalize_hex())
-    })();
-    let actual = match write_result {
-        Ok(h) => h,
+    let part = unique_part_path(dest);
+    let resp = match fetcher.fetch_to_file(req, &part) {
+        Ok(resp) => resp,
         Err(e) => {
             if let Err(cleanup) = cleanup_file(&part) {
                 return Err(CatalogError::Io(format!("{e}; {cleanup}")));
@@ -248,11 +295,39 @@ pub fn download_verified(
             return Err(e);
         }
     };
+    if resp.status != 200 {
+        cleanup_file(&part)?;
+        return Err(CatalogError::Fetch(format!(
+            "{}: HTTP {}",
+            crate::url::redact_url_for_log(&req.url),
+            resp.status
+        )));
+    }
+    if resp.bytes > req.max_bytes {
+        cleanup_file(&part)?;
+        return Err(CatalogError::SizeCap { cap: req.max_bytes, got: resp.bytes });
+    }
+    let (bytes, actual) = match hash_file(&part) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Err(cleanup) = cleanup_file(&part) {
+                return Err(CatalogError::Io(format!("{e}; {cleanup}")));
+            }
+            return Err(e);
+        }
+    };
+    if bytes > req.max_bytes {
+        cleanup_file(&part)?;
+        return Err(CatalogError::SizeCap { cap: req.max_bytes, got: bytes });
+    }
     if actual != expected_sha256 {
         cleanup_file(&part)?;
         return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
     }
-    fs::rename(&part, dest)?;
+    if let Err(e) = fs::rename(&part, dest) {
+        let _ = cleanup_file(&part);
+        return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
+    }
     Ok(DownloadStats { bytes, sha256: actual })
 }
 
@@ -411,5 +486,36 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         assert!(dbg.contains("body_len: 4"), "{dbg}");
         assert!(!dbg.contains("[1, 2, 3"), "body must not be dumped: {dbg}");
+    }
+
+    #[test]
+    fn download_verified_cleans_part_on_rename_error_and_refuses_existing_dest_part() {
+        let dir = temp_dir("rename_err");
+        let body = b"valid-payload".to_vec();
+        let hash = sha256_hex(&body);
+        let url = "https://images.metmuseum.org/x.jpg";
+        let mut f = MemoryFetcher::default();
+        f.insert(url, 200, body.clone());
+        // Making `dest` an existing non-empty directory forces fs::rename to fail cross-platform.
+        let dest = dir.join("blocked_dir");
+        fs::create_dir_all(dest.join("child")).unwrap();
+        let err = download_verified(&mut f, &FetchRequest::get(url, IMAGE_MAX_BYTES), &hash, &dest)
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        let leftover_parts = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".part"));
+        assert!(!leftover_parts, "failed rename must not leave .part behind");
+
+        // fetch_to_file uses create_new and refuses to overwrite an existing file.
+        let existing = dir.join("preexisting.part");
+        fs::write(&existing, b"keep").unwrap();
+        let err = f
+            .fetch_to_file(&FetchRequest::get(url, IMAGE_MAX_BYTES), &existing)
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

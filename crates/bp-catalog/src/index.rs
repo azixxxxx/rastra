@@ -431,18 +431,22 @@ impl Index {
         for entry in &self.entries {
             validate_entry(entry)?;
         }
+        let dhashes: Vec<u64> = self
+            .entries
+            .iter()
+            .map(|e| u64::from_str_radix(&e.dhash64, 16).unwrap_or(0))
+            .collect();
         for i in 0..self.entries.len() {
             let a = &self.entries[i];
-            let a_bits = u64::from_str_radix(&a.dhash64, 16).unwrap_or(0);
-            for b in &self.entries[i + 1..] {
+            let a_bits = dhashes[i];
+            for (offset, b) in self.entries[i + 1..].iter().enumerate() {
                 if a.sha256 == b.sha256 {
                     return Err(CatalogError::Invalid(format!(
                         "duplicate sha256 for '{}' and '{}'",
                         a.id, b.id
                     )));
                 }
-                let b_bits = u64::from_str_radix(&b.dhash64, 16).unwrap_or(0);
-                let dist = (a_bits ^ b_bits).count_ones();
+                let dist = (a_bits ^ dhashes[i + 1 + offset]).count_ones();
                 if dist <= 6 {
                     return Err(CatalogError::Invalid(format!(
                         "near-duplicate dHash ({} bits <= 6) for '{}' and '{}'",
@@ -633,7 +637,10 @@ pub fn load_manifest(
     let mut last_err: Option<CatalogError> = None;
     for (source, url) in candidates {
         if crate::url::parse_https(url).is_none() {
-            last_err = Some(CatalogError::Url(format!("manifest endpoint rejected: {url}")));
+            last_err = Some(CatalogError::Url(format!(
+                "manifest endpoint rejected: {}",
+                crate::url::redact_url_for_log(url)
+            )));
             continue;
         }
         let req = FetchRequest::get(url, MAX_MANIFEST_BYTES);
@@ -654,11 +661,23 @@ pub fn load_manifest(
                 }
                 Err(e) => last_err = Some(e),
             },
-            Ok(resp) => last_err = Some(CatalogError::Fetch(format!("{url}: HTTP {}", resp.status))),
+            Ok(resp) => {
+                last_err = Some(CatalogError::Fetch(format!(
+                    "{}: HTTP {}",
+                    crate::url::redact_url_for_log(url),
+                    resp.status
+                )))
+            }
             Err(e) => last_err = Some(e),
         }
     }
-    match offline.verify(verifier) {
+    // Bundled offline fallback uses sha256-digest when compiled into the binary; enforce ed25519
+    // verifier only when the offline manifest itself carries an ed25519 signature.
+    let offline_verifier = match offline.signature.as_ref().map(|s| s.alg.as_str()) {
+        Some("sha256-digest") => None,
+        _ => verifier,
+    };
+    match offline.verify(offline_verifier) {
         Ok(_) => Ok((offline.clone(), ManifestSource::Offline)),
         Err(e) => Err(last_err.unwrap_or(e)),
     }

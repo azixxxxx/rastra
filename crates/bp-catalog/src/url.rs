@@ -303,45 +303,74 @@ pub fn validate_pack_tap_url(url: &str) -> bool {
     true
 }
 
-/// Strip credentials from query parameters before a URL is placed into logs or errors.
-/// Masks `key`, `apikey`, `api_key`, `token`, `access_token`, `sig`, `signature`, `secret`,
-/// `password`, and `auth` values (case-insensitive) with `[REDACTED]`.
+/// Strip credentials from query parameters (and fragment key=value pairs) before a URL is placed
+/// into logs or errors. Masks `key`, `apikey`, `api_key`, `api-key`, `token`, `access_token`,
+/// `sig`, `signature`, `secret`, `password`, `passwd`, and `auth` values (case-insensitive,
+/// including `[]` array suffixes and percent-encoded names) with `[REDACTED]`.
 pub fn redact_url_for_log(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((u, f)) => (u, Some(f)),
+        None => (url, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    if query.is_none() && frag.is_none_or(|f| !f.contains('=')) {
         return url.to_string();
-    };
-    let (query, frag) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
-    };
+    }
     let sensitive = |name: &str| -> bool {
-        let lower = percent_decode(name).to_ascii_lowercase();
+        let decoded = percent_decode(name).to_ascii_lowercase();
+        let trimmed = decoded.trim_end_matches("[]");
         matches!(
-            lower.as_str(),
-            "key" | "apikey" | "api_key" | "token" | "access_token" | "sig" | "signature"
-                | "secret" | "password" | "auth" | "authorization"
-        ) || lower.contains("token")
-            || lower.contains("secret")
-            || lower.ends_with("key")
+            trimmed,
+            "key"
+                | "apikey"
+                | "api_key"
+                | "api-key"
+                | "token"
+                | "access_token"
+                | "access-token"
+                | "sig"
+                | "signature"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "auth"
+                | "authorization"
+        ) || trimmed.contains("token")
+            || trimmed.contains("secret")
+            || trimmed.contains("passwd")
+            || trimmed.contains("password")
+            || trimmed.ends_with("key")
+    };
+    let redact_pairs = |pairs: &str, out: &mut String| {
+        for (i, pair) in pairs.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            match pair.split_once('=') {
+                Some((name, _)) if sensitive(name) => {
+                    out.push_str(name);
+                    out.push_str("=[REDACTED]");
+                }
+                _ => out.push_str(pair),
+            }
+        }
     };
     let mut out = String::with_capacity(url.len());
     out.push_str(base);
-    out.push('?');
-    for (i, pair) in query.split('&').enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        match pair.split_once('=') {
-            Some((name, _)) if sensitive(name) => {
-                out.push_str(name);
-                out.push_str("=[REDACTED]");
-            }
-            _ => out.push_str(pair),
-        }
+    if let Some(q) = query {
+        out.push('?');
+        redact_pairs(q, &mut out);
     }
     if let Some(f) = frag {
         out.push('#');
-        out.push_str(f);
+        if f.contains('=') {
+            redact_pairs(f, &mut out);
+        } else {
+            out.push_str(f);
+        }
     }
     out
 }
@@ -503,6 +532,14 @@ mod tests {
             redact_url_for_log("https://images-assets.nasa.gov/image/x/x~orig.jpg"),
             "https://images-assets.nasa.gov/image/x/x~orig.jpg"
         );
+        let extra = redact_url_for_log(
+            "https://api.example.org/v1?key[]=ARR_SECRET&api-key=DASH_SECRET&keyword=nebula#access_token=FRAG_SECRET&ok=1",
+        );
+        assert!(!extra.contains("ARR_SECRET"), "{extra}");
+        assert!(!extra.contains("DASH_SECRET"), "{extra}");
+        assert!(!extra.contains("FRAG_SECRET"), "{extra}");
+        assert!(extra.contains("keyword=nebula"), "{extra}");
+        assert!(extra.contains("ok=1"), "{extra}");
     }
 
     #[test]

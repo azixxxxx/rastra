@@ -37,33 +37,106 @@ pub struct CommonsItem {
     pub attribution: String,
 }
 
-/// Map a Commons `LicenseShortName`/`License` pair to a whitelisted license string.
-/// Any ShareAlike, NonCommercial, NoDerivatives, GFDL, or unknown license returns `None`.
-pub fn map_license(short: &str, license: &str) -> Option<&'static str> {
-    let s = short.trim().to_ascii_lowercase();
-    let l = license.trim().to_ascii_lowercase();
-    for raw in [&s, &l] {
-        if raw.contains("sa")
-            && (raw.contains("cc") || raw.contains("by"))
-            && !raw.contains("public")
-            && raw != "pd"
-        {
-            return None;
-        }
-        if raw.contains("nc") || raw.contains("nd") || raw.contains("gfdl") || raw.contains("fal") {
-            return None;
+fn contains_restrictive_license(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for phrase in [
+        "non-commercial",
+        "noncommercial",
+        "non commercial",
+        "no-derivatives",
+        "noderivatives",
+        "no derivatives",
+        "noderivs",
+        "share-alike",
+        "sharealike",
+        "share alike",
+        "all rights reserved",
+        "copyright",
+        "fair use",
+        "gfdl",
+        "gnu free",
+        "free art",
+        "proprietary",
+    ] {
+        if lower.contains(phrase) {
+            return true;
         }
     }
-    if s == "cc0" || l == "cc0" || s.contains("cc0") {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for &tok in &tokens {
+        if matches!(tok, "nc" | "nd" | "fal" | "gfdl" | "sa") {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_single_field(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || contains_restrictive_license(&lower) {
+        return None;
+    }
+    if lower == "cc0"
+        || lower == "cc0-1.0"
+        || lower == "cc0 1.0"
+        || lower == "cc-zero"
+        || lower.starts_with("cc0 ")
+        || lower.starts_with("cc0-")
+    {
         return Some("CC0-1.0");
     }
-    if s == "public domain" || s == "pd" || s.starts_with("pd-") || l.contains("public domain") {
+    if lower == "public domain"
+        || lower == "pd"
+        || lower.starts_with("pd-")
+        || lower.starts_with("pd ")
+        || lower == "us-pd"
+        || lower.contains("public domain")
+    {
         return Some("Public Domain");
     }
-    if (s == "cc by 4.0" || l == "cc-by-4.0") && !s.contains("sa") && !l.contains("sa") {
+    if lower == "cc by 4.0"
+        || lower == "cc-by-4.0"
+        || lower == "cc-by 4.0"
+        || lower == "creative commons attribution 4.0"
+    {
         return Some("CC-BY-4.0");
     }
     None
+}
+
+/// Map a Commons `LicenseShortName`/`License` pair to a whitelisted license string.
+/// Any ShareAlike, NonCommercial, NoDerivatives, GFDL, conflicting, or unknown license returns `None`.
+pub fn map_license(short: &str, license: &str) -> Option<&'static str> {
+    let s = short.trim();
+    let l = license.trim();
+    if contains_restrictive_license(s) || contains_restrictive_license(l) {
+        return None;
+    }
+    match (s.is_empty(), l.is_empty()) {
+        (true, true) => None,
+        (false, true) => classify_single_field(s),
+        (true, false) => classify_single_field(l),
+        (false, false) => {
+            let ms = classify_single_field(s)?;
+            let ml = classify_single_field(l)?;
+            if ms == ml
+                || matches!(
+                    (ms, ml),
+                    ("CC0-1.0", "Public Domain") | ("Public Domain", "CC0-1.0")
+                )
+            {
+                Some(ms)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn meta_value(ext: &Value, key: &str) -> String {
@@ -124,16 +197,37 @@ pub fn is_eligible(item: &CommonsItem) -> bool {
         && crate::url::is_catalog_asset_url(&item.thumb_url)
 }
 
+fn clean_commons_title(raw: &str) -> String {
+    let without_prefix = raw.strip_prefix("File:").unwrap_or(raw);
+    let mut stem = without_prefix;
+    for ext in [".jpg", ".jpeg", ".png", ".webp", ".JPG", ".JPEG", ".PNG", ".WEBP"] {
+        if let Some(stripped) = stem.strip_suffix(ext) {
+            if !stripped.is_empty() {
+                stem = stripped;
+                break;
+            }
+        }
+    }
+    let replaced = stem.replace('_', " ");
+    let cleaned = strip_html(&replaced);
+    if cleaned.is_empty() {
+        strip_html(without_prefix)
+    } else {
+        cleaned
+    }
+}
+
 /// Convert an eligible Commons item into a catalog candidate.
 pub fn to_candidate(item: &CommonsItem, kind: &str) -> Option<Candidate> {
     if !is_eligible(item) {
         return None;
     }
     let clean = item.title.strip_prefix("File:").unwrap_or(&item.title);
+    let display_title = clean_commons_title(&item.title);
     let attribution = format!("{}, via Wikimedia Commons", item.attribution);
     Some(Candidate {
         id: format!("commons-{}", crate::connectors::slugify(clean)),
-        title: truncate_utf8(clean, 200),
+        title: truncate_utf8(&display_title, 200),
         source: "Wikimedia Commons".to_string(),
         license: item.license.clone(),
         attribution: truncate_utf8(&attribution, 480),
@@ -160,6 +254,40 @@ mod tests {
         assert_eq!(map_license("CC BY-ND 4.0", "cc-by-nd-4.0"), None);
         assert_eq!(map_license("GFDL", "gfdl"), None);
         assert_eq!(map_license("CC BY 2.0", "cc-by-2.0"), None);
+        // Contradictory metadata and full-word NC/ND/SA phrases must fail closed.
+        assert_eq!(
+            map_license("CC0", "Creative Commons Attribution-NonCommercial-ShareAlike 4.0"),
+            None
+        );
+        assert_eq!(
+            map_license("CC0", "Creative Commons Attribution-Non-Commercial 4.0"),
+            None
+        );
+        assert_eq!(
+            map_license("Public domain", "Creative Commons ShareAlike 4.0"),
+            None
+        );
+        assert_eq!(map_license("CC0", "No-Derivatives 4.0"), None);
+        assert_eq!(map_license("CC0", "Copyrighted"), None);
+        assert_eq!(map_license("CC0", "CC BY 2.0"), None);
+        assert_eq!(map_license("CC BY 4.0", ""), Some("CC-BY-4.0"));
+    }
+
+    #[test]
+    fn cleans_user_facing_title_without_breaking_id_slug() {
+        let item = CommonsItem {
+            title: "File:Alps_2024_&amp;_Lakes.jpg".into(),
+            url: "https://upload.wikimedia.org/wikipedia/commons/a/alps.jpg".into(),
+            thumb_url: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/alps.jpg/480px-alps.jpg".into(),
+            width: 6000,
+            height: 4000,
+            mime: "image/jpeg".into(),
+            license: "CC0-1.0".into(),
+            license_short: "CC0".into(),
+            attribution: "Jane Doe".into(),
+        };
+        let cand = to_candidate(&item, "image").unwrap();
+        assert_eq!(cand.title, "Alps 2024 & Lakes");
     }
 
     #[test]

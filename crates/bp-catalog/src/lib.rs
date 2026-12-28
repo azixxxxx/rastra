@@ -24,8 +24,8 @@ pub use cache::{
 };
 pub use error::CatalogError;
 pub use fetcher::{
-    download_verified, hash_file, size_cap_for_kind, verify_file, FetchRequest, FetchResponse,
-    HttpFetcher, IMAGE_MAX_BYTES, VIDEO_MAX_BYTES,
+    download_verified, hash_file, size_cap_for_kind, verify_file, FetchFileResponse, FetchRequest,
+    FetchResponse, HttpFetcher, IMAGE_MAX_BYTES, VIDEO_MAX_BYTES,
 };
 pub use index::{
     builtin_index, index_v2, load_manifest, validate_entry, Entry, Index, ManifestEndpoints,

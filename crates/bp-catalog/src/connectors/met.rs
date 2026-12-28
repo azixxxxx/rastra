@@ -1,7 +1,7 @@
 //! The Met Open Access API connector (400k+ `CC0`, keyless).
 //! The legacy `/search` endpoint is retired (HTTP 410); object lookups via `/objects/{id}` remain live.
 
-use crate::connectors::{truncate_utf8, Candidate};
+use crate::connectors::{strip_html, truncate_utf8, Candidate};
 use crate::error::CatalogError;
 use crate::json::{self, Value};
 use crate::url::encode_query;
@@ -49,15 +49,21 @@ pub fn parse_object(body: &[u8]) -> Result<MetObject, CatalogError> {
         .get("objectID")
         .and_then(Value::as_u64)
         .ok_or_else(|| CatalogError::Invalid("Met object missing objectID".into()))?;
+    let clean_title = strip_html(root.str_field("title").unwrap_or(""));
+    let title = if clean_title.is_empty() {
+        "Untitled".to_string()
+    } else {
+        truncate_utf8(&clean_title, 200)
+    };
     Ok(MetObject {
         object_id,
-        title: truncate_utf8(root.str_field("title").unwrap_or("Untitled"), 200),
+        title,
         is_public_domain: root.get("isPublicDomain").and_then(Value::as_bool).unwrap_or(false),
         primary_image: root.str_field("primaryImage").unwrap_or("").to_string(),
         primary_image_small: root.str_field("primaryImageSmall").unwrap_or("").to_string(),
-        artist: truncate_utf8(root.str_field("artistDisplayName").unwrap_or(""), 200),
-        date: truncate_utf8(root.str_field("objectDate").unwrap_or(""), 80),
-        medium: truncate_utf8(root.str_field("medium").unwrap_or(""), 160),
+        artist: truncate_utf8(&strip_html(root.str_field("artistDisplayName").unwrap_or("")), 200),
+        date: truncate_utf8(&strip_html(root.str_field("objectDate").unwrap_or("")), 80),
+        medium: truncate_utf8(&strip_html(root.str_field("medium").unwrap_or("")), 160),
         object_url: root.str_field("objectURL").unwrap_or("").to_string(),
     })
 }

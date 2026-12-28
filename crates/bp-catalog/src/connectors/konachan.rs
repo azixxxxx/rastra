@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::connectors::byok::{marker_rating, ByokItem};
-use crate::connectors::truncate_utf8;
+use crate::connectors::{strip_html, truncate_utf8};
 use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, HttpFetcher, IMAGE_MAX_BYTES};
 use crate::index::MAX_DIM;
@@ -565,11 +565,16 @@ fn parse_post(post: &Value, min_w: u32, min_h: u32, purity: ContentPurity) -> Op
 
 fn build_title(tags: &str, id: u64) -> String {
     let mut words = Vec::new();
-    for tag in tags.split_whitespace().take(4) {
-        let clean = tag.replace('_', " ");
-        let trimmed = clean.trim();
-        if !trimmed.is_empty() {
-            words.push(trimmed.to_string());
+    for tag in tags.split_whitespace() {
+        if words.len() >= 4 {
+            break;
+        }
+        if tag.contains(':') {
+            continue;
+        }
+        let clean = strip_html(&tag.replace('_', " "));
+        if !clean.is_empty() {
+            words.push(clean);
         }
     }
     if words.is_empty() {
@@ -682,5 +687,9 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            build_title("rating:s order:score night_sky &amp; stars", 42),
+            "night sky, &, stars"
+        );
     }
 }

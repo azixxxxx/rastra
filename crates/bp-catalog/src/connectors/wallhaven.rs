@@ -4,7 +4,8 @@
 //! opt-in `exact_tags` toggle for strict tag proof.
 #![forbid(unsafe_code)]
 
-use super::byok::{ByokItem, WALLHAVEN_LICENSE, WALLHAVEN_SOURCE};
+use super::byok::{marker_rating, ByokItem, WALLHAVEN_LICENSE, WALLHAVEN_SOURCE};
+use crate::connectors::strip_html;
 use crate::json::{self, Value};
 pub use crate::search::PALETTE_29;
 use crate::search::{Aspect, Kind, Query, Resolution, SearchItem, SearchOutcome};
@@ -417,8 +418,12 @@ pub struct Search {
 impl Search {
     /// Default to public SFW results.
     pub fn new(text: &str, page: u16) -> Self {
+        let mut query = Query::parse(text);
+        if marker_rating(text).is_none() {
+            query.conflict = true;
+        }
         Self {
-            query: Query::parse(text),
+            query,
             page: page.max(1),
             ..Self::default()
         }
@@ -564,29 +569,53 @@ impl Search {
         self.query.exact_tags()
     }
 
+    fn sanitize_q_terms(text: &str) -> String {
+        let mut kept: Vec<&str> = Vec::new();
+        for tok in text.split_whitespace() {
+            let lower = tok.to_ascii_lowercase().replace("%3a", ":");
+            let stripped = lower.trim_start_matches(['+', '-', '~']);
+            if let Some((key, _)) = stripped.split_once(':') {
+                if matches!(key, "rating" | "purity" | "score" | "order") {
+                    continue;
+                }
+            }
+            if marker_rating(tok).is_none() {
+                continue;
+            }
+            kept.push(tok);
+        }
+        kept.join(" ")
+    }
+
     /// Natural query text sent to Wallhaven `q=`. Uses the RU->EN translated natural query when
     /// available, otherwise reconstructs all query terms (never a single anchor word).
     fn q_text(&self) -> String {
         if self.query.exact_tags() {
             let mut parts: Vec<String> = Vec::new();
             for term in self.query.terms() {
+                if marker_rating(&term.name).is_none() {
+                    continue;
+                }
                 match term.tag_id {
                     Some(id) => parts.push(format!("id:{id}")),
                     None => parts.push(term.name.clone()),
                 }
             }
             parts.sort();
-            return parts.join(" ");
+            return Self::sanitize_q_terms(&parts.join(" "));
         }
         if !self.query.wallhaven_query().is_empty() {
-            return self.query.wallhaven_query().to_string();
+            return Self::sanitize_q_terms(self.query.wallhaven_query());
         }
         let mut parts: Vec<String> = Vec::new();
         for term in self.query.terms() {
+            if marker_rating(&term.name).is_none() {
+                continue;
+            }
             parts.push(term.name.clone());
         }
         parts.sort();
-        parts.join(" ")
+        Self::sanitize_q_terms(&parts.join(" "))
     }
 
     fn ratios_param(&self) -> Option<&str> {
@@ -635,7 +664,14 @@ impl Search {
     /// Note: `"dark"` / `"light"` are allowed and passed to Wallhaven via `q=`.
     fn possible(&self) -> bool {
         let cats = self.effective_categories();
+        let has_forbidden_term = self
+            .query
+            .terms()
+            .iter()
+            .any(|t| marker_rating(&t.name).is_none())
+            || marker_rating(self.query.wallhaven_query()).is_none();
         !self.query.conflict
+            && !has_forbidden_term
             && !cats.is_empty()
             && self.query.kind.is_none_or(|k| k == Kind::Image)
             && (!self.query.anime || cats.anime)
@@ -769,10 +805,18 @@ impl Search {
             .filter(|u| is_allowed_host(u, &["th.wallhaven.cc"]))
             .unwrap_or(master);
         let mut tags = Vec::new();
+        let purity_limit = ContentPurity::from(self.purity);
         if let Some(arr) = row.get("tags").and_then(Value::as_array) {
-            for tag in arr.iter().take(64) {
-                if let Some(name) = tag.str_field("name").filter(|n| n.len() <= 256) {
-                    tags.push(name.to_string());
+            for tag in arr.iter().take(512) {
+                if let Some(raw_name) = tag.str_field("name").filter(|n| n.len() <= 256) {
+                    let clean = strip_html(raw_name);
+                    let tag_rating = marker_rating(&clean)?;
+                    if !purity_limit.allows(tag_rating) {
+                        return None;
+                    }
+                    if tags.len() < 64 && !clean.is_empty() {
+                        tags.push(clean);
+                    }
                 }
             }
         }
@@ -1736,5 +1780,57 @@ mod tests {
         gate.starts.clear();
         let delay = gate.reserve(now);
         assert!(delay.is_ok());
+    }
+
+    #[test]
+    fn blocks_illegal_tags_strips_selectors_and_scrubs_tag_controls() {
+        // Outgoing illegal query is rejected offline before any network call.
+        for bad in ["loli", "SHOTA", "gore landscape", "scat"] {
+            let mut s = Search::new(bad, 1);
+            for purity in [Purity::Safe, Purity::IncludeSketchy, Purity::IncludeNsfw] {
+                s.purity = purity;
+                assert!(!s.possible(), "expected {bad} impossible under {purity:?}");
+            }
+        }
+
+        // Selector-like tokens are stripped from outgoing q=.
+        let sel = Search::new(
+            "rating:nsfw -rating:safe ~rating:q purity:sfw score:100 order:random rating%3Aexplicit nebula",
+            1,
+        );
+        let url = sel.url();
+        assert!(url.contains("q=nebula&"), "selectors leaked into URL: {url}");
+        assert!(!url.contains("rating"), "{url}");
+        assert!(!url.contains("score"), "{url}");
+        assert!(!url.contains("order"), "{url}");
+
+        // Incoming card with banned tag is dropped regardless of server purity or requested purity.
+        let banned_row = json::parse(
+            br#"{"id":"abc123","category":"general","purity":"sfw","dimension_x":3840,"dimension_y":2160,"path":"https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg","tags":[{"name":"nature"},{"name":"loli"}]}"#,
+        )
+        .unwrap();
+        for purity in [Purity::Safe, Purity::IncludeSketchy, Purity::IncludeNsfw] {
+            let mut s = Search::new("nature", 1);
+            s.purity = purity;
+            assert!(s.card(&banned_row).is_none(), "banned tag must be rejected under {purity:?}");
+        }
+
+        // Incoming card with misrated NSFW tag is dropped under Safe/Sketchy, admitted under NSFW.
+        let misrated = json::parse(
+            br#"{"id":"abc124","category":"general","purity":"sfw","dimension_x":3840,"dimension_y":2160,"path":"https://w.wallhaven.cc/full/ab/wallhaven-abc124.jpg","tags":[{"name":"nude"}]}"#,
+        )
+        .unwrap();
+        assert!(Search::new("", 1).card(&misrated).is_none());
+        let mut s_nsfw = Search::new("", 1);
+        s_nsfw.purity = Purity::IncludeNsfw;
+        assert!(s_nsfw.card(&misrated).is_some());
+
+        // Control chars and HTML entities are scrubbed from incoming tags.
+        let messy = json::parse(
+            br#"{"id":"abc125","category":"general","purity":"sfw","dimension_x":3840,"dimension_y":2160,"path":"https://w.wallhaven.cc/full/ab/wallhaven-abc125.jpg","tags":[{"name":"Sky &amp; Stars\u001b[2J"}]}"#,
+        )
+        .unwrap();
+        let card = Search::new("", 1).card(&messy).unwrap();
+        assert_eq!(card.tags, vec!["Sky & Stars [2J".to_string()]);
     }
 }

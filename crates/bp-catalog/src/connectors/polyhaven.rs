@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::connectors::byok::ByokItem;
-use crate::connectors::{slugify, truncate_utf8};
+use crate::connectors::{slugify, strip_html, truncate_utf8};
 use crate::error::CatalogError;
 use crate::fetcher::{FetchRequest, HttpFetcher, IMAGE_MAX_BYTES};
 use crate::json::{self, Value};
@@ -138,10 +138,10 @@ pub fn parse_backplate_assets(body: &[u8]) -> Result<Vec<PolyHavenAsset>, Catalo
 
         let name = meta
             .str_field("name")
-            .map(str::trim)
+            .map(strip_html)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_utf8(s, 140))
-            .unwrap_or_else(|| asset_id.clone());
+            .map(|s| truncate_utf8(&s, 140))
+            .unwrap_or_else(|| asset_id.replace(['_', '-'], " "));
 
         let categories = extract_string_array(meta.get("categories"), 24);
         let tags = extract_string_array(meta.get("tags"), 32);
@@ -152,7 +152,7 @@ pub fn parse_backplate_assets(body: &[u8]) -> Result<Vec<PolyHavenAsset>, Catalo
                 pairs
                     .iter()
                     .take(8)
-                    .map(|(author, _)| truncate_utf8(author.trim(), 80))
+                    .map(|(author, _)| truncate_utf8(&strip_html(author), 80))
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
             })

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::connectors::{strip_html, truncate_utf8};
 use crate::error::CatalogError;
 use crate::json;
 
@@ -39,15 +40,21 @@ pub fn parse_entries(bytes: &[u8], customer_dir: &Path) -> Result<Vec<AerialAsse
         if id.is_empty() || id.len() > 96 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             continue;
         }
-        let label = v
+        let raw_label = v
             .str_field("accessiblityLabel")
             .or_else(|| v.str_field("accessibilityLabel"))
             .unwrap_or(id);
+        let clean_label = strip_html(raw_label);
+        let label = if clean_label.is_empty() {
+            id.to_string()
+        } else {
+            truncate_utf8(&clean_label, 160)
+        };
         let remote_url = v.str_field("url").unwrap_or("").to_string();
         let local_path = find_local_mov(customer_dir, id);
         out.push(AerialAsset {
             id: id.to_string(),
-            label: label.to_string(),
+            label,
             remote_url,
             local_path,
             local_only: true,

@@ -78,15 +78,25 @@ pub fn parse_search(body: &[u8]) -> Result<Vec<ArticItem>, CatalogError> {
         {
             continue;
         }
-        let title = v.str_field("title").unwrap_or("Untitled");
-        let artist = v.str_field("artist_display").unwrap_or("Unknown artist");
-        let date = v.str_field("date_display").unwrap_or("");
+        let clean_title = strip_html(v.str_field("title").unwrap_or(""));
+        let title = if clean_title.is_empty() {
+            "Untitled".to_string()
+        } else {
+            clean_title
+        };
+        let clean_artist = strip_html(v.str_field("artist_display").unwrap_or(""));
+        let artist = if clean_artist.is_empty() {
+            "Unknown artist".to_string()
+        } else {
+            clean_artist
+        };
+        let date = strip_html(v.str_field("date_display").unwrap_or(""));
         out.push(ArticItem {
             id,
-            title: truncate_utf8(title, 200),
+            title: truncate_utf8(&title, 200),
             image_id: image_id.to_string(),
-            artist: truncate_utf8(&strip_html(artist), 200),
-            date: truncate_utf8(date, 80),
+            artist: truncate_utf8(&artist, 200),
+            date: truncate_utf8(&date, 80),
         });
     }
     Ok(out)
