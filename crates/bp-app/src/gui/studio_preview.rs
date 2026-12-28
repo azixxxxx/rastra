@@ -257,7 +257,20 @@ pub(crate) fn shader_thumb_path(cache_root: &Path, shader_id: &str) -> PathBuf {
     cache_root.join("shader_thumbs_v3").join(format!("{safe}.png"))
 }
 
-#[derive(Clone, PartialEq, Eq)]
+fn finish_preview_render(
+    last_sig: &mut Option<PreviewSignature>,
+    sig: PreviewSignature,
+    needs_animation: &mut bool,
+    pending: bool,
+) {
+    if pending {
+        *needs_animation = true;
+    } else {
+        *last_sig = Some(sig);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PreviewSignature {
     asset_id: AssetId,
     fx_bytes: [u8; FX_PARAMS_BYTES],
@@ -831,7 +844,7 @@ impl StudioPreviewEngine {
             ResolvedPreviewSource::BuiltinShader(_) | ResolvedPreviewSource::CustomShader(_) => (true, 0),
             ResolvedPreviewSource::UploadedSlot(slot) => (false, *slot),
         };
-        let needs_animation = is_shader || fx_animated;
+        let mut needs_animation = is_shader || fx_animated;
         let (target_w, target_h) = match &resolved {
             ResolvedPreviewSource::UploadedSlot(slot) if fx_active => {
                 let (sw, sh) = if *slot == HERO_IMAGE_SLOT {
@@ -910,9 +923,10 @@ impl StudioPreviewEngine {
                     host,
                     env,
                 ) {
+                    let pending = pres.preview_pending();
                     state.hero_image_id = HERO_IMAGE_SLOT;
                     state.set_wallpaper_luma(luma, bl_luma);
-                    self.last_sig = Some(sig);
+                    finish_preview_render(&mut self.last_sig, sig, &mut needs_animation, pending);
                 }
             }
             ResolvedPreviewSource::CustomShader(path) => {
@@ -944,6 +958,7 @@ impl StudioPreviewEngine {
                     env,
                 ) {
                     Ok((luma, bl_luma)) => {
+                        let pending = pres.preview_pending();
                         if self
                             .reported_shader_error
                             .as_ref()
@@ -953,7 +968,12 @@ impl StudioPreviewEngine {
                         }
                         state.hero_image_id = HERO_IMAGE_SLOT;
                         state.set_wallpaper_luma(luma, bl_luma);
-                        self.last_sig = Some(sig);
+                        finish_preview_render(
+                            &mut self.last_sig,
+                            sig,
+                            &mut needs_animation,
+                            pending,
+                        );
                     }
                     Err(Some(err)) => {
                         // D04-P2-8: cache compile failure & halt 30 FPS recompile loop until
@@ -1020,6 +1040,7 @@ impl StudioPreviewEngine {
                         height: target_h,
                         time_sec,
                     }) {
+                        let pending = pres.preview_pending();
                         self.preview_target_active = true;
                         state.hero_image_id = HERO_IMAGE_SLOT;
                         let est_bl = self
@@ -1028,7 +1049,12 @@ impl StudioPreviewEngine {
                             .map(|(_, full, bl)| (bl * (luma / full.max(0.05))).clamp(0.0, 1.0))
                             .unwrap_or(luma);
                         state.set_wallpaper_luma(luma, est_bl);
-                        self.last_sig = Some(sig);
+                        finish_preview_render(
+                            &mut self.last_sig,
+                            sig,
+                            &mut needs_animation,
+                            pending,
+                        );
                     }
                 }
             }
@@ -2314,5 +2340,128 @@ mod tests {
         }
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_pending_defers_last_sig_and_settles_on_completion() {
+        let sig_a = PreviewSignature {
+            asset_id: 42,
+            fx_bytes: [1u8; FX_PARAMS_BYTES],
+            fx_active: true,
+            speed_bits: 1.0f32.to_bits(),
+            source_slot: HERO_IMAGE_SLOT,
+            width: 640,
+            height: 360,
+            depth_active: false,
+        };
+        let sig_b = PreviewSignature {
+            fx_bytes: [2u8; FX_PARAMS_BYTES],
+            ..sig_a.clone()
+        };
+
+        let mut last_sig = Some(sig_a);
+        let mut needs_animation = false;
+        finish_preview_render(&mut last_sig, sig_b.clone(), &mut needs_animation, true);
+        assert!(
+            needs_animation,
+            "pending FX compile must keep render_studio retrying on next tick"
+        );
+        assert_ne!(
+            last_sig.as_ref(),
+            Some(&sig_b),
+            "pending FX compile must NOT cache new signature"
+        );
+
+        let mut settled_anim = false;
+        finish_preview_render(&mut last_sig, sig_b.clone(), &mut settled_anim, false);
+        assert!(
+            !settled_anim,
+            "static FX must settle back to 0% idle once compile finishes"
+        );
+        assert_eq!(last_sig.as_ref(), Some(&sig_b));
+    }
+
+    #[test]
+    fn rapid_static_fx_switching_settles_without_pending_stickiness() {
+        if !bp_ui::has_native_presenter() {
+            return;
+        }
+        let mut pres = Presenter::new_headless(STUDIO_PREVIEW_MIN_W, STUDIO_PREVIEW_MIN_H, 1.0)
+            .expect("headless presenter");
+        assert!(!pres.preview_pending());
+        let mut engine = StudioPreviewEngine::new(cfg!(target_os = "windows"));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.viewport_w = 640.0;
+        state.viewport_h = 360.0;
+        state.ui_scale = 1.0;
+        let host = MockHost::default();
+        let env = AppEnv {
+            os_tag: if cfg!(target_os = "windows") { 2 } else { 1 },
+            home: std::env::temp_dir().to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let base_fx = PersistedFxConfig::default();
+        let aid: AssetId = 909;
+        state.items = vec![LibraryItem {
+            id: aid,
+            title: "STATIC PHOTO".into(),
+            kind: ItemKind::Image,
+            source: ItemSource::Curated,
+            rating: ContentRating::Sfw,
+            width: 640,
+            height: 360,
+            tags: Vec::new(),
+            category: None,
+            luma: Some(0.5),
+            colors: Vec::new(),
+            thumb_image_id: 0,
+            lqip_image_id: 0,
+            sharp_alpha: 1.0,
+            height_ratio: 0.5625,
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            aid,
+            LibrarySource {
+                target: String::new(),
+                local_image: None,
+                cached_object_path: None,
+                thumb_url: None,
+                catalog_v1: None,
+                catalog_v2: None,
+                wallhaven_item: None,
+                extra_source_item: None,
+                fallback_variant: 4,
+            },
+        );
+        state.selected_idx = 0;
+        state.selected_asset_id = Some(aid);
+
+        for fx in [
+            StudioFxId::Ascii,
+            StudioFxId::Halftone,
+            StudioFxId::BayerDither,
+            StudioFxId::Quantize,
+            StudioFxId::Clean,
+        ] {
+            state.select_studio_fx(fx);
+            let anim = engine.render_studio(
+                &mut pres,
+                &mut state,
+                &sources,
+                &base_fx,
+                true,
+                1.0,
+                true,
+                &host,
+                &env,
+            );
+            assert!(!pres.preview_pending(), "sync headless render must not stay pending");
+            assert!(!anim, "static FX {fx:?} must settle to 0% idle after render");
+            assert!(engine.last_sig.is_some());
+            assert_eq!(state.hero_image_id, HERO_IMAGE_SLOT);
+        }
     }
 }

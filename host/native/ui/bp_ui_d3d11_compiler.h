@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#define BP_UI_WM_DXBC_WAKE (WM_APP + 7u)
+
 typedef enum BpUiDxbcStatus {
     BP_UI_DXBC_PENDING = 0,
     BP_UI_DXBC_READY   = 1,
@@ -35,6 +37,7 @@ void bp_ui_d3d_compiler_trim(bool force);
 bool bp_ui_win_dll_ready(const wchar_t *name);
 
 BpUiDxbcPool *bp_ui_dxbc_pool_create(void);
+void bp_ui_dxbc_pool_set_wake_hwnd(BpUiDxbcPool *pool, HWND hwnd);
 void bp_ui_dxbc_pool_invalidate(BpUiDxbcPool *pool);
 void bp_ui_dxbc_pool_destroy(BpUiDxbcPool *pool);
 BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(

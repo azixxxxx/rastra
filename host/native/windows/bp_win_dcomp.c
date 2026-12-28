@@ -27,6 +27,11 @@ static BpDCompCreateFn bp_win_dcomp_create_fn(void) {
     return fn;
 }
 
+HRESULT bp_win_create_dcomp_device(IUnknown *dxgi, IDCompositionDevice **out) {
+    BpDCompCreateFn fn = bp_win_dcomp_create_fn();
+    return fn ? fn(dxgi, &IID_IDCompositionDevice, (void **)out) : E_NOINTERFACE;
+}
+
 static void bp_win_release_graphics(BpWinDisplay *display);
 
 static HRESULT bp_win_create_graphics(BpWinDisplay *display, bool video) {
@@ -58,8 +63,7 @@ static HRESULT bp_win_create_graphics(BpWinDisplay *display, bool video) {
     if (FAILED(hr)) goto fail;
     display->frame_latency_waiter = IDXGISwapChain2_GetFrameLatencyWaitableObject(flip);
     if (!display->frame_latency_waiter) { hr = E_FAIL; goto fail; }
-    BpDCompCreateFn dcomp_create = bp_win_dcomp_create_fn();
-    hr = dcomp_create ? dcomp_create((IUnknown *)dxgi, &IID_IDCompositionDevice, (void **)&display->dcomp) : E_NOINTERFACE;
+    hr = bp_win_create_dcomp_device((IUnknown *)dxgi, &display->dcomp);
     if (FAILED(hr)) goto fail;
     hr = IDCompositionDevice_CreateTargetForHwnd(display->dcomp, display->hwnd, TRUE, &display->dcomp_target);
     if (FAILED(hr)) goto fail;
@@ -100,12 +104,16 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     if (display->frame_latency_waiter) CloseHandle(display->frame_latency_waiter);
     display->frame_latency_waiter = NULL;
     if (display->swapchain) IDXGISwapChain1_Release(display->swapchain);
-    if (display->context) ID3D11DeviceContext_Release(display->context);
-    bp_win_shared_device_release(display->device);
+    if (display->context) {
+        if (display->static_dcomp) { ID3D11DeviceContext_ClearState(display->context); ID3D11DeviceContext_Flush(display->context); }
+        ID3D11DeviceContext_Release(display->context);
+    }
+    if (display->static_dcomp) { if (display->device) ID3D11Device_Release(display->device); }
+    else bp_win_shared_device_release(display->device);
     display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
     display->image = NULL; display->sampler = NULL; display->visual = NULL;
     display->dcomp_target = NULL; display->dcomp = NULL; display->swapchain = NULL;
-    display->context = NULL; display->device = NULL;
+    display->context = NULL; display->device = NULL; display->static_dcomp = false;
 }
 
 void bp_win_display_bind_swapchain_root(BpWinDisplay *display) {
@@ -161,7 +169,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
 }
 
 bool bp_win_display_recover(BpWinDisplay *display) {
-    if (!display || display->dib || !display->hwnd || !IsWindow(display->hwnd)) return false;
+    if (!display || bp_win_display_is_static(display) || !display->hwnd || !IsWindow(display->hwnd)) return false;
     ID3D11Device *dead = display->device;
     if (display->transition_snapshot) { ID3D11Texture2D_Release(display->transition_snapshot); display->transition_snapshot = NULL; }
     display->transition_capture = false; display->transition_progress = 0.0f;
@@ -206,6 +214,18 @@ static BOOL CALLBACK bp_win_find_worker(HWND top, LPARAM param) {
     if (!worker) return TRUE;
     *(HWND *)param = worker;
     return FALSE;
+}
+
+bool bp_win_progman_is_raised(void) {
+    HWND progman = FindWindowW(L"Progman", NULL);
+    if (!progman) return false;
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, &result)) {
+        fprintf(stderr, "rastra: progman 0x052C probe failed: %lu\n", GetLastError());
+        return false;
+    }
+    HWND defview = FindWindowExW(progman, NULL, L"SHELLDLL_DefView", NULL);
+    return defview && (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
 }
 
 static bool bp_win_attach(HWND hwnd, const BpMonitorInfo *monitor) {

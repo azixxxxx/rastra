@@ -158,7 +158,7 @@ struct BpWinDisplay {
     UINT width, height;
     int32_t scale_mode;
     float render_scale;
-    bool paused, device_lost, image_dirty, animated;
+    bool paused, device_lost, image_dirty, animated, static_dcomp;
     BpWinShaderRenderer *shader;
     BpWinMediaRenderer *media;
     BpWinSceneRenderer *scene;

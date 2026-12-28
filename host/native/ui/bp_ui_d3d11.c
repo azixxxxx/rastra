@@ -343,3 +343,4 @@ BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t 
     }
     return bp_hr(hr);
 }
+bool bp_ui_presenter_preview_pending(const BpUiPresenter *p) { return p && bp_ui_d3d11_preview_pending(p->preview); }

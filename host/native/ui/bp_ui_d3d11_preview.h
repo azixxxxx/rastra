@@ -8,5 +8,7 @@ void bp_ui_d3d11_preview_destroy(void *state);
 void bp_ui_d3d11_preview_clear(void *state);
 ID3D11ShaderResourceView *bp_ui_d3d11_preview_srv(void *state);
 uint64_t bp_ui_d3d11_preview_bytes(void *state);
+bool bp_ui_d3d11_preview_pending(const void *state);
+void bp_ui_d3d11_preview_set_wake_hwnd(void *state, HWND hwnd);
 
 #endif

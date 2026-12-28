@@ -67,13 +67,21 @@ void bp_win_image_cache_put(const char *path, uint32_t target_w, uint32_t target
     const uint8_t *pixels, int32_t width, int32_t height);
 void bp_win_image_cache_trim(void);
 
+bool bp_win_progman_is_raised(void);
+HRESULT bp_win_create_dcomp_device(IUnknown *dxgi, IDCompositionDevice **out);
 BpErr bp_win_display_window(BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t scale_mode, bool dib);
+BpErr bp_win_static_readback(BpWinDisplay *gpu, UINT w, UINT h, void *out_bgra);
+BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu);
 BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
     const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu);
 void bp_win_static_paint(BpWinDisplay *d);
 BpErr bp_win_display_show(BpWinDisplay *d);
 void bp_win_static_finish(BpWinDisplay *d);
 BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const char *requested);
+static inline bool bp_win_display_is_static(const BpWinDisplay *d) {
+    return d && (d->dib != NULL || d->static_dcomp);
+}
 static inline float bp_win_display_dpr(const BpWinDisplay *d) {
     return (d->monitor.scale_milli > 0 ? (float)d->monitor.scale_milli / 1000.0f : 1.0f) *
         (d->render_scale > 0 ? d->render_scale : 1.0f);

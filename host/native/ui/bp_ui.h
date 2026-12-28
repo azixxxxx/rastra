@@ -474,6 +474,7 @@ BpUiErr bp_ui_presenter_render_preview_ex(
     float          time_sec,
     float         *out_luma
 );
+bool bp_ui_presenter_preview_pending(const BpUiPresenter *p);
 
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap);
 uint32_t bp_ui_presenter_take_dropped_path(BpUiPresenter *p, char *out_buf, uint32_t cap);
