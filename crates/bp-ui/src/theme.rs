@@ -20,12 +20,18 @@ pub const ALL_THEMES: [ThemeId; 5] = [
 
 impl ThemeId {
     pub fn from_id(id: &str) -> Self {
-        match id.trim().to_ascii_lowercase().as_str() {
+        let trimmed = id.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "twilight_slate" => Self::TwilightSlate,
             "morning_mist" => Self::MorningMist,
             "limestone_braun" => Self::LimestoneBraun,
             "blueprint_fog" => Self::BlueprintFog,
             "celadon_sage" => Self::CeladonSage,
-            _ => Self::TwilightSlate,
+            "" => Self::TwilightSlate,
+            other => {
+                eprintln!("rastra: unknown theme_id '{other}', falling back to twilight_slate");
+                Self::TwilightSlate
+            }
         }
     }
 
@@ -54,6 +60,7 @@ pub struct ThemePalette {
     pub ground: BpUiColor,
     pub glass_fill: BpUiColor,
     pub hairline: BpUiColor,
+    pub control_border: BpUiColor,
     pub ink: BpUiColor,
     pub muted: BpUiColor,
     pub accent: BpUiColor,
@@ -79,10 +86,11 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             ground: BpUiColor::srgb(38, 42, 48, 1.0),
             glass_fill: BpUiColor::srgb(52, 58, 67, 0.62),
             hairline: BpUiColor::srgb(106, 114, 126, 0.52),
+            control_border: BpUiColor::srgb(138, 148, 162, 1.0),
             ink: BpUiColor::srgb(234, 236, 239, 1.0),
             muted: BpUiColor::srgb(164, 173, 186, 1.0),
-            accent: BpUiColor::srgb(198, 76, 48, 1.0),
-            accent_ink: BpUiColor::srgb(255, 255, 255, 1.0),
+            accent: BpUiColor::srgb(217, 95, 67, 1.0),
+            accent_ink: BpUiColor::srgb(20, 22, 26, 1.0),
             accent_text: BpUiColor::srgb(242, 138, 112, 1.0),
             swatch_0: BpUiColor::srgb(38, 42, 48, 1.0),
             swatch_1: BpUiColor::srgb(68, 76, 88, 1.0),
@@ -101,6 +109,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             ground: BpUiColor::srgb(236, 238, 240, 1.0),
             glass_fill: BpUiColor::srgb(247, 249, 250, 0.68),
             hairline: BpUiColor::srgb(168, 176, 184, 0.72),
+            control_border: BpUiColor::srgb(122, 130, 140, 1.0),
             ink: BpUiColor::srgb(22, 24, 26, 1.0),
             muted: BpUiColor::srgb(90, 98, 106, 1.0),
             accent: BpUiColor::srgb(200, 56, 32, 1.0),
@@ -108,7 +117,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             accent_text: BpUiColor::srgb(176, 44, 24, 1.0),
             swatch_0: BpUiColor::srgb(236, 238, 240, 1.0),
             swatch_1: BpUiColor::srgb(207, 213, 218, 1.0),
-            swatch_2: BpUiColor::srgb(224, 74, 47, 1.0),
+            swatch_2: BpUiColor::srgb(200, 56, 32, 1.0),
             grain_alpha: 0.028,
             rim_alpha: 0.38,
             shadow_alpha: 0.14,
@@ -123,6 +132,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             ground: BpUiColor::srgb(232, 227, 218, 1.0),
             glass_fill: BpUiColor::srgb(244, 239, 230, 0.72),
             hairline: BpUiColor::srgb(174, 165, 150, 0.74),
+            control_border: BpUiColor::srgb(126, 118, 106, 1.0),
             ink: BpUiColor::srgb(29, 27, 24, 1.0),
             muted: BpUiColor::srgb(104, 96, 86, 1.0),
             accent: BpUiColor::srgb(174, 80, 24, 1.0),
@@ -130,7 +140,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             accent_text: BpUiColor::srgb(148, 64, 16, 1.0),
             swatch_0: BpUiColor::srgb(232, 227, 218, 1.0),
             swatch_1: BpUiColor::srgb(190, 174, 148, 1.0),
-            swatch_2: BpUiColor::srgb(200, 100, 40, 1.0),
+            swatch_2: BpUiColor::srgb(174, 80, 24, 1.0),
             grain_alpha: 0.030,
             rim_alpha: 0.42,
             shadow_alpha: 0.13,
@@ -145,6 +155,7 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             ground: BpUiColor::srgb(221, 228, 236, 1.0),
             glass_fill: BpUiColor::srgb(234, 240, 246, 0.66),
             hairline: BpUiColor::srgb(144, 162, 182, 0.78),
+            control_border: BpUiColor::srgb(104, 122, 142, 1.0),
             ink: BpUiColor::srgb(20, 29, 40, 1.0),
             muted: BpUiColor::srgb(78, 96, 116, 1.0),
             accent: BpUiColor::srgb(38, 83, 184, 1.0),
@@ -167,14 +178,15 @@ pub fn theme_palette(id: ThemeId) -> ThemePalette {
             ground: BpUiColor::srgb(223, 229, 223, 1.0),
             glass_fill: BpUiColor::srgb(239, 243, 239, 0.68),
             hairline: BpUiColor::srgb(146, 160, 148, 0.74),
+            control_border: BpUiColor::srgb(108, 124, 112, 1.0),
             ink: BpUiColor::srgb(24, 32, 27, 1.0),
             muted: BpUiColor::srgb(84, 98, 88, 1.0),
-            accent: BpUiColor::srgb(184, 162, 54, 1.0),
-            accent_ink: BpUiColor::srgb(24, 32, 27, 1.0),
+            accent: BpUiColor::srgb(133, 114, 24, 1.0),
+            accent_ink: BpUiColor::srgb(252, 253, 250, 1.0),
             accent_text: BpUiColor::srgb(104, 90, 20, 1.0),
             swatch_0: BpUiColor::srgb(168, 184, 170, 1.0),
             swatch_1: BpUiColor::srgb(206, 214, 200, 1.0),
-            swatch_2: BpUiColor::srgb(184, 162, 54, 1.0),
+            swatch_2: BpUiColor::srgb(133, 114, 24, 1.0),
             grain_alpha: 0.028,
             rim_alpha: 0.42,
             shadow_alpha: 0.14,
@@ -201,6 +213,7 @@ pub fn lerp_palette(from: &ThemePalette, to: &ThemePalette, t: f32) -> ThemePale
         ground: from.ground.lerp(to.ground, u),
         glass_fill: from.glass_fill.lerp(to.glass_fill, u),
         hairline: from.hairline.lerp(to.hairline, u),
+        control_border: from.control_border.lerp(to.control_border, u),
         ink: from.ink.lerp(to.ink, u),
         muted: from.muted.lerp(to.muted, u),
         accent: from.accent.lerp(to.accent, u),
@@ -347,33 +360,88 @@ fn linear_to_srgb_channel(l: f32) -> f32 {
     if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
 }
 
-fn ensure_contrast_color(fg: BpUiColor, bg: BpUiColor, min_ratio: f32, prefer_light: bool) -> BpUiColor {
-    if wcag_contrast_ratio(fg, bg) >= min_ratio {
-        return fg.with_alpha(1.0);
+fn search_pole_contrast(fg: BpUiColor, bg: BpUiColor, min_ratio: f32, target: BpUiColor) -> (BpUiColor, f32, bool) {
+    let fg_solid = fg.with_alpha(1.0);
+    if wcag_contrast_ratio(target, bg) < min_ratio {
+        return (target, wcag_contrast_ratio(target, bg), false);
     }
-    let target = if prefer_light {
-        BpUiColor::rgba(1.0, 1.0, 1.0, 1.0)
-    } else {
-        BpUiColor::rgba(0.0, 0.0, 0.0, 1.0)
-    };
     let mut lo = 0.0f32;
     let mut hi = 1.0f32;
-    for _ in 0..14 {
+    for _ in 0..16 {
         let mid = (lo + hi) * 0.5;
-        let cand = fg.lerp(target, mid).with_alpha(1.0);
+        let cand = fg_solid.lerp(target, mid).with_alpha(1.0);
         if wcag_contrast_ratio(cand, bg) >= min_ratio {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    fg.lerp(target, hi).with_alpha(1.0)
+    let best = fg_solid.lerp(target, hi).with_alpha(1.0);
+    (best, hi, true)
+}
+
+/// Adjust `fg` toward white or black until it meets `min_ratio` against `bg`.
+/// Uses background luminance (never blindly theme polarity) so convergence is always monotonic.
+fn ensure_contrast_color(fg: BpUiColor, bg: BpUiColor, min_ratio: f32, prefer_light: bool) -> BpUiColor {
+    let fg_solid = fg.with_alpha(1.0);
+    if wcag_contrast_ratio(fg_solid, bg) >= min_ratio {
+        return fg_solid;
+    }
+    let white = BpUiColor::rgba(1.0, 1.0, 1.0, 1.0);
+    let black = BpUiColor::rgba(0.0, 0.0, 0.0, 1.0);
+    let bg_luma = relative_luminance(bg);
+    let primary_light = if bg_luma < 0.18 {
+        true
+    } else if bg_luma > 0.36 {
+        false
+    } else {
+        prefer_light
+    };
+    let (first, second) = if primary_light { (white, black) } else { (black, white) };
+    let (c1, d1, ok1) = search_pole_contrast(fg_solid, bg, min_ratio, first);
+    if ok1 {
+        return c1;
+    }
+    let (c2, _d2, ok2) = search_pole_contrast(fg_solid, bg, min_ratio, second);
+    if ok2 {
+        return c2;
+    }
+    if d1 >= wcag_contrast_ratio(c2, bg) { c1 } else { c2 }
+}
+
+/// Ensure `accent` and `accent_ink` simultaneously satisfy `accent_ink/accent >= 4.5:1`
+/// without degrading `accent` contrast against dark/light glass (`>= 3.0:1`).
+fn ensure_button_accent_pair(
+    accent: BpUiColor,
+    preferred_ink: BpUiColor,
+    glass_is_dark: bool,
+) -> (BpUiColor, BpUiColor) {
+    let pref = preferred_ink.with_alpha(1.0);
+    if wcag_contrast_ratio(pref, accent) >= 4.5 {
+        return (accent, pref);
+    }
+    let light = BpUiColor::srgb(252, 253, 250, 1.0);
+    let dark = BpUiColor::srgb(16, 18, 22, 1.0);
+    let r_light = wcag_contrast_ratio(light, accent);
+    let r_dark = wcag_contrast_ratio(dark, accent);
+    if r_light >= 4.5 || r_dark >= 4.5 {
+        return (accent, if r_light >= r_dark { light } else { dark });
+    }
+    // Mid-luminance dead zone (~0.18..0.22): shift accent away from glass polarity so BOTH
+    // glass-vs-accent (>= 3:1) and ink-vs-accent (>= 4.5:1) strengthen simultaneously.
+    if glass_is_dark {
+        let nudged = ensure_contrast_color(accent, dark, 4.6, true);
+        (nudged, dark)
+    } else {
+        let nudged = ensure_contrast_color(accent, light, 4.6, false);
+        (nudged, light)
+    }
 }
 
 /// Resolve active theme enforcing translucent morning-dew glass (`0.60..=0.76` normally,
 /// stepping up to `0.98` only when extreme opposite-polarity wallpapers require `>= 7:1` ink
 /// and `>= 4.5:1` muted contrast per `docs/DESIGN.md:44`), plus `AUTO ADAPT TO WALLPAPER`
-/// hysteresis (`0.48 / 0.56`).
+/// hysteresis (`0.48 / 0.56`) and WCAG 1.4.11 (`>= 3:1`) UI accent/border contrast.
 pub fn resolve_theme_palette(
     selected: ThemeId,
     auto_adapt: bool,
@@ -394,6 +462,8 @@ pub fn resolve_theme_palette(
             }
             effective_id = ThemeId::TwilightSlate;
         } else if selected.is_dark() {
+            let sp = theme_palette(selected);
+            preserve_accent = Some((sp.accent, sp.accent_ink, sp.accent_text));
             effective_id = ThemeId::MorningMist;
         }
     } else {
@@ -445,8 +515,116 @@ pub fn resolve_theme_palette(
     pal.ink = ensure_contrast_color(pal.ink, host_gnd, 7.0, pal.is_dark);
     pal.muted = ensure_contrast_color(pal.muted, host_wp, 4.5, pal.is_dark);
     pal.muted = ensure_contrast_color(pal.muted, host_gnd, 4.5, pal.is_dark);
+    // Enforce WCAG 1.4.11 (>= 3.0:1) on UI accents and interactive control borders.
+    pal.accent = ensure_contrast_color(pal.accent, host_wp, 3.0, pal.is_dark);
+    pal.accent = ensure_contrast_color(pal.accent, host_gnd, 3.0, pal.is_dark);
+    let (adj_accent, adj_ink) = ensure_button_accent_pair(pal.accent, pal.accent_ink, pal.is_dark);
+    pal.accent = adj_accent;
+    pal.accent_ink = adj_ink;
+    pal.control_border = ensure_contrast_color(pal.control_border, host_wp, 3.0, pal.is_dark);
+    pal.control_border = ensure_contrast_color(pal.control_border, host_gnd, 3.0, pal.is_dark);
+    let tint_alpha = if pal.is_dark { 0.24 } else { 0.14 };
+    let tinted_wp = composite_over(pal.accent.with_alpha(tint_alpha), host_wp);
+    let tinted_gnd = composite_over(pal.accent.with_alpha(tint_alpha), host_gnd);
     pal.accent_text = ensure_contrast_color(pal.accent_text, host_wp, 4.5, pal.is_dark);
     pal.accent_text = ensure_contrast_color(pal.accent_text, host_gnd, 4.5, pal.is_dark);
+    pal.accent_text = ensure_contrast_color(pal.accent_text, tinted_wp, 4.5, pal.is_dark);
+    pal.accent_text = ensure_contrast_color(pal.accent_text, tinted_gnd, 4.5, pal.is_dark);
     pal.rim_alpha = (pal.rim_alpha + opposing * 0.10).clamp(0.20, 0.48);
     (pal, next_dark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v231_mt14_all_5_themes_meet_wcag_aa_and_non_text_ui_contrast() {
+        for &tid in &ALL_THEMES {
+            let base = theme_palette(tid);
+            assert_eq!(ThemeId::from_id(tid.as_id()), tid);
+            assert_eq!(base.swatch_2.r, base.accent.r);
+            assert_eq!(base.swatch_2.g, base.accent.g);
+            assert_eq!(base.swatch_2.b, base.accent.b);
+
+            let base_glass = composite_over(base.glass_fill, base.ground);
+            assert!(
+                wcag_contrast_ratio(base.accent, base_glass) >= 3.0,
+                "{} base accent vs glass < 3.0: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent, base_glass)
+            );
+            assert!(
+                wcag_contrast_ratio(base.accent_ink, base.accent) >= 4.5,
+                "{} base accent_ink vs accent < 4.5: {:.2}",
+                tid.as_id(),
+                wcag_contrast_ratio(base.accent_ink, base.accent)
+            );
+
+            for auto_adapt in [false, true] {
+                for &luma in &[0.0f32, 0.05, 0.25, 0.50, 0.75, 0.95, 1.0, f32::NAN] {
+                    let (rp, _) = resolve_theme_palette(tid, auto_adapt, luma, tid.is_dark());
+                    let safe_luma = if luma.is_finite() { luma.clamp(0.0, 1.0) } else { 0.25 };
+                    let bg_s = linear_to_srgb_channel(safe_luma);
+                    let wp_bg = BpUiColor::rgba(bg_s, bg_s, bg_s, 1.0);
+                    let host_wp = composite_over(rp.glass_fill, wp_bg);
+                    let host_gnd = composite_over(rp.glass_fill, rp.ground);
+                    let tint_a = if rp.is_dark { 0.24 } else { 0.14 };
+                    let tinted_gnd = composite_over(rp.accent.with_alpha(tint_a), host_gnd);
+
+                    assert!(
+                        wcag_contrast_ratio(rp.ink, host_wp) >= 6.95
+                            && wcag_contrast_ratio(rp.ink, host_gnd) >= 6.95,
+                        "{} ink < 7:1 (auto={auto_adapt}, luma={luma})",
+                        tid.as_id()
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.muted, host_wp) >= 4.45
+                            && wcag_contrast_ratio(rp.muted, host_gnd) >= 4.45,
+                        "{} muted < 4.5:1 (auto={auto_adapt}, luma={luma})",
+                        tid.as_id()
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.accent, host_wp) >= 2.98
+                            && wcag_contrast_ratio(rp.accent, host_gnd) >= 2.98,
+                        "{} accent vs glass < 3:1 (auto={auto_adapt}, luma={luma}): wp={:.2} gnd={:.2}",
+                        tid.as_id(),
+                        wcag_contrast_ratio(rp.accent, host_wp),
+                        wcag_contrast_ratio(rp.accent, host_gnd)
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.accent_ink, rp.accent) >= 4.48,
+                        "{} accent_ink vs accent < 4.5:1 (auto={auto_adapt}, luma={luma}): {:.2}",
+                        tid.as_id(),
+                        wcag_contrast_ratio(rp.accent_ink, rp.accent)
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.accent_text, tinted_gnd) >= 4.45,
+                        "{} accent_text vs tinted < 4.5:1 (auto={auto_adapt}, luma={luma}): {:.2}",
+                        tid.as_id(),
+                        wcag_contrast_ratio(rp.accent_text, tinted_gnd)
+                    );
+                    assert!(
+                        wcag_contrast_ratio(rp.control_border, host_wp) >= 2.98
+                            && wcag_contrast_ratio(rp.control_border, host_gnd) >= 2.98,
+                        "{} control_border < 3:1 (auto={auto_adapt}, luma={luma})",
+                        tid.as_id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v231_mt14_ensure_contrast_color_handles_inverted_background_polarity() {
+        let dark_ink = BpUiColor::srgb(24, 24, 24, 1.0);
+        let dark_bg = BpUiColor::srgb(20, 22, 26, 1.0);
+        // Even with prefer_light=false, dark background must push fg light rather than black.
+        let fixed = ensure_contrast_color(dark_ink, dark_bg, 7.0, false);
+        assert!(
+            wcag_contrast_ratio(fixed, dark_bg) >= 7.0,
+            "inverted polarity failed: {:.2}",
+            wcag_contrast_ratio(fixed, dark_bg)
+        );
+    }
 }

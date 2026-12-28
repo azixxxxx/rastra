@@ -37,6 +37,9 @@ pub const SWISS_INDEX_W: f32 = 264.0;
 pub const FX_RESET_SENTINEL: u8 = 255;
 /// Sentinel code carried via `HitAction::SetFilter(LIB_RETRY_SENTINEL)` for the Library `[ RETRY ]` button.
 pub const LIB_RETRY_SENTINEL: u8 = 255;
+/// Sentinel codes carried via `HitAction::SetRenderScale` for `LAUNCH AT LOGIN: ON | OFF`.
+pub const AUTOSTART_ENABLE_SENTINEL: u8 = 254;
+pub const AUTOSTART_DISABLE_SENTINEL: u8 = 255;
 
 #[inline]
 fn snap_pt(v: f32, scale: f32) -> f32 {
@@ -2796,12 +2799,12 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     let gap = 24.0;
     let slab_w = 436.0f32.min(((vw - 48.0 - gap) * 0.5).max(260.0));
-    let mut slab_h = 416.0f32.min((vh - CMD_BLADE_TOP - CMD_BLADE_H - 36.0).max(300.0));
-    let mut sy = (CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(20.0)).max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
-    if state.status_is_visible() && vh < 520.0 {
-        // On compact windows the toast sits at the bottom edge: keep both slabs clear of it so
-        // the toast never intercepts `SetAutoAdapt` clicks.
-        let toast_y = vh - 26.0 - 4.0;
+    let mut slab_h = 456.0f32.min((vh - CMD_BLADE_TOP - CMD_BLADE_H - 36.0).max(300.0));
+    let mut sy = (CMD_BLADE_TOP + CMD_BLADE_H + ((vh - CMD_BLADE_TOP - CMD_BLADE_H - slab_h) * 0.45).max(16.0))
+        .max(CMD_BLADE_TOP + CMD_BLADE_H + 12.0);
+    if state.status_is_visible() {
+        // Keep both slabs strictly above the bottom Displays toast at every viewport height.
+        let toast_y = if vh < 520.0 { vh - 26.0 - 4.0 } else { vh - 26.0 - 22.0 };
         let max_bottom = toast_y - 6.0;
         let min_top = CMD_BLADE_TOP + CMD_BLADE_H + 8.0;
         if sy + slab_h > max_bottom {
@@ -2810,7 +2813,7 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
             sy = (max_bottom - slab_h).max(min_top);
         }
     }
-    let compact_disp = slab_h < 380.0;
+    let compact_disp = slab_h < 390.0;
     let total_w = slab_w * 2.0 + gap;
     let sx = ((vw - total_w) * 0.5).max(12.0);
 
@@ -2833,81 +2836,170 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     let lx = sx + 22.0;
     let lw = slab_w - 44.0;
-    b.raw_text("DISPLAYS / TOPOLOGY", lx, sy + 16.0, lw, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.4, 0);
+    let hdr_y = sy + if compact_disp { 10.0 } else { 15.0 };
+    b.raw_text("DISPLAYS / TOPOLOGY", lx, hdr_y, lw, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.4, 0);
 
-    let wf_h = if compact_disp { 92.0 } else { 138.0 };
-    draw_monitor_wireframe(state, b, pal, lx, sy + 42.0, lw, wf_h);
+    let wf_y = sy + if compact_disp { 28.0 } else { 38.0 };
+    let wf_h = if compact_disp { 74.0 } else { 132.0 };
+    draw_monitor_wireframe(state, b, pal, lx, wf_y, lw, wf_h);
 
-    let footer_y = sy + slab_h - if compact_disp { 34.0 } else { 52.0 };
-    let mut ry = sy + 42.0 + wf_h + if compact_disp { 6.0 } else { 12.0 };
+    let footer_h = if compact_disp { 24.0 } else { 34.0 };
+    let footer_y = sy + slab_h - footer_h;
+    let login_h = if compact_disp { 20.0 } else { 24.0 };
+    let login_pad = if compact_disp { 4.0 } else { 7.0 };
+    let login_div_y = footer_y - login_h - login_pad * 2.0;
+    let login_y = login_div_y + login_pad;
+
+    let mut ry = wf_y + wf_h + if compact_disp { 4.0 } else { 8.0 };
     b.raw_line(lx, ry, lx + lw, ry, pal.hairline, lw_px, false, 0.0);
-    ry += if compact_disp { 8.0 } else { 12.0 };
-    let row_step = ((footer_y - ry - 6.0) / 5.0).clamp(22.0, 30.0);
-    let row_h = (row_step - 5.0).clamp(17.0, 24.0);
+    ry += if compact_disp { 5.0 } else { 10.0 };
+    let rows_avail = (login_div_y - ry - if compact_disp { 3.0 } else { 6.0 }).max(100.0);
+    let row_step = (rows_avail / 5.0).clamp(20.0, 32.0);
+    let row_h = (row_step - if compact_disp { 3.0 } else { 6.0 }).clamp(17.0, 24.0);
 
-    let mut target_opts: Vec<(String, bool, HitAction)> = state
-        .monitors
-        .iter()
-        .enumerate()
-        .take(6)
-        .map(|(i, m)| (format!("D{}", i + 1), state.target_display == m.id, HitAction::SelectMonitor(i)))
-        .collect();
-    target_opts.push(("ALL".to_string(), state.target_display == "all", HitAction::TargetAll));
+    let mut target_opts: Vec<(String, bool, HitAction)> = Vec::new();
+    if state.monitors.len() == 1 {
+        let m = &state.monitors[0];
+        let active = state.target_display == m.id || state.target_display == "all";
+        target_opts.push((format!("D1 · {}", m.label), active, HitAction::SelectMonitor(0)));
+    } else if !state.monitors.is_empty() {
+        let active_idx = state.monitors.iter().position(|m| m.id == state.target_display);
+        let max_named = if state.monitors.len() > 6 && active_idx.is_some_and(|i| i >= 5) {
+            5
+        } else {
+            state.monitors.len().min(6)
+        };
+        for (i, m) in state.monitors.iter().enumerate().take(max_named) {
+            target_opts.push((format!("D{}", i + 1), state.target_display == m.id, HitAction::SelectMonitor(i)));
+        }
+        if let Some(ai) = active_idx {
+            if ai >= max_named {
+                target_opts.push((format!("D{}", ai + 1), true, HitAction::SelectMonitor(ai)));
+            }
+        }
+        target_opts.push(("ALL".to_string(), state.target_display == "all", HitAction::TargetAll));
+    } else {
+        target_opts.push(("ALL".to_string(), true, HitAction::TargetAll));
+    }
     let target_refs: Vec<(&str, bool, HitAction)> = target_opts.iter().map(|(l, on, a)| (l.as_str(), *on, *a)).collect();
-    draw_seg_row(b, pal, lw_px, lx, ry, lw, row_h, "TARGET:", &target_refs);
+    draw_seg_row(b, pal, lw_px, state.hovered_hit, lx, ry, lw, row_h, "TARGET:", &target_refs);
     ry += row_step;
-    draw_seg_row(b, pal, lw_px, lx, ry, lw, row_h, "FIT:", &[
+    draw_seg_row(b, pal, lw_px, state.hovered_hit, lx, ry, lw, row_h, "FIT:", &[
         ("FILL", state.fit_mode == FitMode::Fill, HitAction::SetFit(0)),
         ("FIT", state.fit_mode == FitMode::Fit, HitAction::SetFit(1)),
         ("STRETCH", state.fit_mode == FitMode::Stretch, HitAction::SetFit(2)),
     ]);
     ry += row_step;
-    draw_seg_row(b, pal, lw_px, lx, ry, lw, row_h, "RENDER SCALE:", &[
+    draw_seg_row(b, pal, lw_px, state.hovered_hit, lx, ry, lw, row_h, "RENDER SCALE:", &[
         ("0.50", state.render_scale <= 0.62, HitAction::SetRenderScale(0)),
         ("0.75", state.render_scale > 0.62 && state.render_scale <= 0.87, HitAction::SetRenderScale(1)),
         ("1.00", state.render_scale > 0.87, HitAction::SetRenderScale(2)),
     ]);
     ry += row_step;
-    draw_seg_row(b, pal, lw_px, lx, ry, lw, row_h, "FPS:", &[
-        ("30", state.fps_limit <= 30, HitAction::SetFps(30)),
-        ("60", state.fps_limit > 30, HitAction::SetFps(60)),
-    ]);
+    let custom_fps_label = if state.fps_limit != 30 && state.fps_limit != 60 {
+        Some(format!("{}", state.fps_limit))
+    } else {
+        None
+    };
+    if let Some(ref cf) = custom_fps_label {
+        draw_seg_row(b, pal, lw_px, state.hovered_hit, lx, ry, lw, row_h, "FPS:", &[
+            ("30", false, HitAction::SetFps(30)),
+            ("60", false, HitAction::SetFps(60)),
+            (cf.as_str(), true, HitAction::SetFps(state.fps_limit)),
+        ]);
+    } else {
+        draw_seg_row(b, pal, lw_px, state.hovered_hit, lx, ry, lw, row_h, "FPS:", &[
+            ("30", state.fps_limit <= 30, HitAction::SetFps(30)),
+            ("60", state.fps_limit > 30, HitAction::SetFps(60)),
+        ]);
+    }
     ry += row_step;
 
-    let ctrl_border = pal.hairline.with_alpha((pal.hairline.a * 1.55).clamp(0.46, 0.88));
+    let ctrl_border = pal.control_border;
     let half_w = (lw - 8.0) * 0.5;
     for &(lbl, on, act, ox) in &[
         ("PAUSE FULLSCREEN", state.pause_fullscreen, HitAction::TogglePauseFs, lx),
         ("PAUSE BATTERY", state.pause_battery, HitAction::TogglePauseBat, lx + half_w + 8.0),
     ] {
-        b.raw_rect(ox, ry, half_w, row_h, if on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, ctrl_border, 1.0);
-        if on { b.raw_rect(ox + 6.0, ry + (row_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0); }
-        let cap = truncate_with_ellipsis(lbl, half_w - 16.0, BP_FONT_MONO_REG, 8.2, 0.2);
-        b.raw_text(&cap, ox + 8.0, ry, half_w - 12.0, row_h, BP_FONT_MONO_REG, 8.2, if on { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let hovered = state.hovered_hit == Some(act);
+        let fill = if on {
+            pal.accent.with_alpha(if pal.is_dark { 0.24 } else { 0.14 })
+        } else if hovered {
+            pal.ink.with_alpha(0.08)
+        } else {
+            BpUiColor::clear()
+        };
+        let border = if on { pal.accent } else if hovered { pal.ink.with_alpha(0.65) } else { ctrl_border };
+        let b_px = if on { 1.5 } else { lw_px };
+        b.raw_rect(ox, ry, half_w, row_h, fill, border, b_px);
+
+        let box_sz = 6.0;
+        let box_x = snap_pt(ox + 8.0, b.scale);
+        let box_y = snap_pt(ry + (row_h - box_sz) * 0.5, b.scale);
+        if on {
+            b.raw_rect(box_x, box_y, box_sz, box_sz, pal.accent, BpUiColor::clear(), 0.0);
+        } else {
+            b.raw_rect(box_x, box_y, box_sz, box_sz, BpUiColor::clear(), ctrl_border, lw_px);
+        }
+        let tag_w = 24.0;
+        let lbl_x = ox + 20.0;
+        let lbl_w = (half_w - 20.0 - tag_w - 6.0).max(40.0);
+        let lbl_font = if on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
+        let cap = truncate_with_ellipsis(lbl, lbl_w, lbl_font, 8.2, 0.2);
+        b.raw_text(
+            &cap,
+            lbl_x,
+            ry,
+            lbl_w,
+            row_h,
+            lbl_font,
+            8.2,
+            if on || hovered { pal.ink } else { pal.muted },
+            0.2,
+            BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.raw_text(
+            if on { "ON" } else { "OFF" },
+            ox + half_w - tag_w - 6.0,
+            ry,
+            tag_w,
+            row_h,
+            if on { BP_FONT_MONO_SEMI } else { BP_FONT_MONO_REG },
+            8.2,
+            if on { pal.accent_text } else { pal.muted },
+            0.25,
+            BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER,
+        );
         b.hit(act, ox, ry, half_w, row_h);
     }
 
-    let tele_raw = if !state.daemon_running {
-        "ENGINE OFFLINE · CLICK APPLY TO START".to_string()
-    } else if state.daemon_auto_paused {
-        format!(
-            "ENGINE AUTO-PAUSED · {:.1} MiB · GPU {:.1} ms",
-            state.daemon_rss_mb, state.daemon_gpu_ms
-        )
-    } else if state.daemon_paused {
-        format!(
-            "ENGINE PAUSED · {:.1} MiB · GPU {:.1} ms",
-            state.daemon_rss_mb, state.daemon_gpu_ms
-        )
+    // LAUNCH AT LOGIN row backed by `bp_core::autostart`
+    b.raw_line(lx, login_div_y, lx + lw, login_div_y, pal.hairline, lw_px, false, 0.0);
+    let login_lbl_w = (lw - 104.0).max(60.0);
+    let login_lbl = truncate_with_ellipsis("LAUNCH AT LOGIN:", login_lbl_w, BP_FONT_MONO_REG, 9.0, 0.25);
+    b.raw_text(&login_lbl, lx, login_y, login_lbl_w, login_h, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+    if state.autostart_supported {
+        draw_on_off_toggle(
+            b,
+            pal,
+            lw_px,
+            state.hovered_hit,
+            lx + lw - 92.0,
+            login_y,
+            92.0,
+            login_h,
+            state.autostart_enabled,
+            HitAction::SetRenderScale(AUTOSTART_ENABLE_SENTINEL),
+            HitAction::SetRenderScale(AUTOSTART_DISABLE_SENTINEL),
+        );
     } else {
-        format!(
-            "ENGINE ACTIVE · {:.1} MiB · GPU {:.1} ms",
-            state.daemon_rss_mb, state.daemon_gpu_ms
-        )
-    };
-    let tele = truncate_with_ellipsis(&tele_raw, lw, BP_FONT_MONO_REG, 9.0, 0.3);
+        b.raw_text("UNAVAILABLE", lx + lw - 92.0, login_y, 92.0, login_h, BP_FONT_MONO_REG, 8.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    }
+
+    let tele_raw = format_displays_footer_telemetry(state);
+    let tele = truncate_with_ellipsis(&tele_raw, lw, BP_FONT_MONO_REG, 8.8, 0.25);
     b.raw_line(lx, footer_y, lx + lw, footer_y, pal.hairline, lw_px, false, 0.0);
-    b.raw_text(&tele, lx, footer_y + if compact_disp { 10.0 } else { 17.0 }, lw, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.3, 0);
+    b.raw_text(&tele, lx, footer_y, lw, footer_h, BP_FONT_MONO_REG, 8.8, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
 
     // Right slab: APPEARANCE / THEMES
     let rx = sx + slab_w + gap;
@@ -2927,36 +3019,59 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     let tx = rx + 22.0;
     let tw = slab_w - 44.0;
-    b.raw_text("APPEARANCE / THEMES", tx, sy + 16.0, tw, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.4, 0);
+    b.raw_text("APPEARANCE / THEMES", tx, hdr_y, tw - 96.0, 16.0, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.4, 0);
+    if state.auto_adapt {
+        let mode_tag = if pal.is_dark { "AUTO · DARK" } else { "AUTO · LIGHT" };
+        b.raw_text(mode_tag, tx + tw - 96.0, hdr_y + 1.0, 96.0, 14.0, BP_FONT_MONO_SEMI, 8.5, pal.accent_text, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    }
 
-    let ay = sy + slab_h - if compact_disp { 38.0 } else { 46.0 };
-    let th_top = sy + 46.0;
-    let th_avail = (ay - 14.0 - th_top).max(160.0);
-    let th_step = th_avail / ALL_THEMES.len() as f32;
-    let th_h = (th_step - 8.0).clamp(28.0, 48.0);
+    let ay_h = if compact_disp { 22.0 } else { 24.0 };
+    let ay_pad = if compact_disp { 6.0 } else { 10.0 };
+    let ay_div_y = sy + slab_h - ay_h - ay_pad * 2.0;
+    let ay = ay_div_y + ay_pad;
+    let th_top = sy + if compact_disp { 32.0 } else { 44.0 };
+    let th_avail = (ay_div_y - if compact_disp { 8.0 } else { 12.0 } - th_top).max(140.0);
+    let th_gap = if compact_disp { 6.0 } else { 9.0 };
+    let th_h = ((th_avail - th_gap * (ALL_THEMES.len() as f32 - 1.0)) / ALL_THEMES.len() as f32).clamp(24.0, 56.0);
+    let th_step = th_h + th_gap;
     let mut ty = th_top;
     for (ti, &tid) in ALL_THEMES.iter().enumerate() {
         let tp = theme_palette(tid);
         // Highlight selected user theme (`A03-12`) instead of effective auto-adapt polarity.
         let active = tid == state.theme_id;
+        let hovered = state.hovered_hit == Some(HitAction::ThemeSwatch(ti));
+        let row_fill = if active {
+            pal.accent.with_alpha(if pal.is_dark { 0.16 } else { 0.10 })
+        } else if hovered {
+            pal.ink.with_alpha(0.07)
+        } else {
+            pal.ground.with_alpha(0.18)
+        };
+        let row_border = if active {
+            pal.accent
+        } else if hovered {
+            pal.ink.with_alpha(0.65)
+        } else {
+            ctrl_border
+        };
         b.raw_rect(
             tx,
             ty,
             tw,
             th_h,
-            if active { pal.accent.with_alpha(0.08) } else { pal.ground.with_alpha(0.18) },
-            if active { pal.accent } else { ctrl_border },
-            if active { 1.5 } else { 1.0 },
+            row_fill,
+            row_border,
+            if active { 1.5 } else { lw_px },
         );
         let sw_h = (th_h - 14.0).clamp(14.0, 22.0);
         let sw_y = ty + (th_h - sw_h) * 0.5;
         b.raw_rect(tx + 12.0, sw_y, 20.0, sw_h, tp.swatch_0, BpUiColor::clear(), 0.0);
         b.raw_rect(tx + 32.0, sw_y, 20.0, sw_h, tp.swatch_1, BpUiColor::clear(), 0.0);
         b.raw_rect(tx + 52.0, sw_y, 20.0, sw_h, tp.swatch_2, BpUiColor::clear(), 0.0);
-        b.raw_rect(tx + 12.0, sw_y, 60.0, sw_h, BpUiColor::clear(), pal.ink.with_alpha(0.28), 1.0);
+        b.raw_rect(tx + 12.0, sw_y, 60.0, sw_h, BpUiColor::clear(), ctrl_border, lw_px);
 
         let text_y = ty + (th_h - 12.0) * 0.5;
-        b.raw_text(tp.index_tag, tx + 84.0, text_y, 22.0, 14.0, BP_FONT_MONO_REG, 10.0, if active { pal.ink } else { pal.muted }, 0.25, 0);
+        b.raw_text(tp.index_tag, tx + 84.0, text_y, 22.0, 14.0, BP_FONT_MONO_REG, 10.0, if active || hovered { pal.ink } else { pal.muted }, 0.25, 0);
         let name_max = (tw - 110.0 - if active { 64.0 } else { 12.0 }).max(48.0);
         let name_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
         let fitted_name = truncate_with_ellipsis(tp.display_name, name_max, name_font, 10.0, 0.25);
@@ -2968,100 +3083,301 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         ty += th_step;
     }
 
-    b.raw_line(tx, ay - 8.0, tx + tw, ay - 8.0, pal.hairline, lw_px, false, 0.0);
-    let aa_lbl = truncate_with_ellipsis("AUTO ADAPT TO WALLPAPER:", (tw - 104.0).max(60.0), BP_FONT_MONO_REG, 9.2, 0.25);
-    b.raw_text(&aa_lbl, tx, ay + 7.0, (tw - 100.0).max(60.0), 14.0, BP_FONT_MONO_REG, 9.2, pal.muted, 0.25, 0);
-    let sw_x = tx + tw - 92.0;
-    b.raw_rect(sw_x, ay + 2.0, 92.0, 24.0, BpUiColor::clear(), ctrl_border, 1.0);
-    if state.auto_adapt {
-        b.raw_rect(sw_x, ay + 2.0, 46.0, 24.0, pal.accent, BpUiColor::clear(), 0.0);
-    } else {
-        b.raw_rect(sw_x + 46.0, ay + 2.0, 46.0, 24.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
-    }
-    b.raw_line(sw_x + 46.0, ay + 2.0, sw_x + 46.0, ay + 26.0, pal.hairline, lw_px, false, 0.0);
-    b.raw_text("ON", sw_x, ay + 2.0, 46.0, 24.0, BP_FONT_MONO_SEMI, 9.5, if state.auto_adapt { pal.accent_ink } else { pal.ink }, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-    b.raw_text("OFF", sw_x + 46.0, ay + 2.0, 46.0, 24.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-    b.hit(HitAction::SetAutoAdapt(true), sw_x, ay + 2.0, 46.0, 24.0);
-    b.hit(HitAction::SetAutoAdapt(false), sw_x + 46.0, ay + 2.0, 46.0, 24.0);
+    b.raw_line(tx, ay_div_y, tx + tw, ay_div_y, pal.hairline, lw_px, false, 0.0);
+    let aa_lbl_w = (tw - 104.0).max(60.0);
+    let aa_lbl = truncate_with_ellipsis("AUTO ADAPT TO WALLPAPER:", aa_lbl_w, BP_FONT_MONO_REG, 9.0, 0.25);
+    b.raw_text(&aa_lbl, tx, ay, aa_lbl_w, ay_h, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+    draw_on_off_toggle(
+        b,
+        pal,
+        lw_px,
+        state.hovered_hit,
+        tx + tw - 92.0,
+        ay,
+        92.0,
+        ay_h,
+        state.auto_adapt,
+        HitAction::SetAutoAdapt(true),
+        HitAction::SetAutoAdapt(false),
+    );
 }
 
-fn draw_monitor_wireframe(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32, y: f32, w: f32, h: f32) {
-    if state.monitors.is_empty() {
-        b.raw_text("NO DISPLAYS DETECTED", x, y + h * 0.42, w, 16.0, BP_FONT_MONO_REG, 9.5, pal.muted, 0.3, BP_UI_FLAG_TEXT_CENTER);
-        return;
+fn format_displays_footer_telemetry(state: &GuiState) -> String {
+    if !state.daemon_running {
+        return "ENGINE OFFLINE · CLICK APPLY TO START".to_string();
     }
-    // Sort by (x, y) while preserving original slice index for `D{i+1}` and `SelectMonitor(i)` (`A04-09`).
-    let mut order: Vec<(usize, &crate::state::MonitorSpec)> = state.monitors.iter().enumerate().collect();
-    order.sort_by_key(|&(_, m)| (m.x, m.y));
-
-    let min_x = order.iter().map(|(_, m)| m.x as i64).min().unwrap_or(0) as f32;
-    let min_y = order.iter().map(|(_, m)| m.y as i64).min().unwrap_or(0) as f32;
-    let max_x = order.iter().map(|(_, m)| m.x as i64 + m.width as i64).max().unwrap_or(1920) as f32;
-    let max_y = order.iter().map(|(_, m)| m.y as i64 + m.height as i64).max().unwrap_or(1080) as f32;
-    let gap_x = 220.0;
-    let gap_y = 260.0;
-    let mut h_ranks = vec![0.0f32; order.len()];
-    let mut v_ranks = vec![0.0f32; order.len()];
-    for i in 1..order.len() {
-        let (_, prev) = order[i - 1];
-        let (_, cur) = order[i];
-        if cur.x >= prev.x + prev.width as i32 {
-            h_ranks[i] = h_ranks[i - 1] + 1.0;
-        } else {
-            h_ranks[i] = h_ranks[i - 1];
+    let status = if state.daemon_auto_paused {
+        "ENGINE AUTO-PAUSED"
+    } else if state.daemon_paused {
+        "ENGINE PAUSED"
+    } else {
+        "ENGINE ACTIVE"
+    };
+    let has_rss = state.daemon_rss_mb.is_finite() && state.daemon_rss_mb > 0.05;
+    let has_gpu = state.daemon_gpu_ms.is_finite() && state.daemon_gpu_ms > 0.01;
+    match (has_rss, has_gpu) {
+        (true, true) => format!("{status} · {:.1} MiB · GPU {:.1} ms", state.daemon_rss_mb, state.daemon_gpu_ms),
+        (true, false) => format!("{status} · {:.1} MiB", state.daemon_rss_mb),
+        (false, true) => format!("{status} · GPU {:.1} ms", state.daemon_gpu_ms),
+        (false, false) => {
+            if state.daemon_auto_paused || state.daemon_paused {
+                status.to_string()
+            } else {
+                format!("{status} · READY")
+            }
         }
-        if cur.y >= prev.y + prev.height as i32 {
-            v_ranks[i] = v_ranks[i - 1] + 1.0;
-        } else {
-            v_ranks[i] = v_ranks[i - 1];
-        }
-    }
-    let max_h_rank = h_ranks.last().copied().unwrap_or(0.0);
-    let max_v_rank = v_ranks.last().copied().unwrap_or(0.0);
-    let span_w = (max_x - min_x).max(1.0) + gap_x * max_h_rank;
-    let span_h = (max_y - min_y).max(1.0) + gap_y * max_v_rank;
-    let draw_h = (h - 24.0).max(20.0);
-    let fit = (w / span_w).min(draw_h / span_h);
-    let ox = x + (w - span_w * fit) * 0.5;
-    let oy = y + (draw_h - span_h * fit) * 0.5;
-    let lw = snap_hairline_pt(1.0, b.scale);
-
-    for (pos, &(mi, m)) in order.iter().enumerate() {
-        let mw = ((m.width as f32 * fit).round()).max(0.0);
-        let mh = ((m.height as f32 * fit).round()).max(0.0);
-        let mx = (ox + ((m.x as f32 - min_x) + h_ranks[pos] * gap_x) * fit).round();
-        let my = (oy + ((m.y as f32 - min_y) + v_ranks[pos] * gap_y) * fit).round();
-        let active = state.target_display == "all" || state.target_display == m.id;
-        let stroke = if active { pal.accent } else { pal.hairline };
-
-        b.raw_rect(mx, my, mw, mh, BpUiColor::srgb(255, 255, 255, if active { 0.35 } else { 0.16 }), stroke, if active { 1.5 } else { lw });
-        if mw > 10.0 && mh > 10.0 {
-            b.raw_rect(mx + 4.0, my + 4.0, (mw - 8.0).max(0.0), (mh - 8.0).max(0.0), BpUiColor::clear(), stroke.with_alpha(0.45), lw);
-        }
-        if active && state.hero_image_id > 0 && mw > 12.0 && mh > 12.0 {
-            b.raw_image(mx + 5.0, my + 5.0, (mw - 10.0).max(0.0), (mh - 10.0).max(0.0), state.hero_image_id, 0.92, true, false);
-        }
-
-        let cap_raw = format!(
-            "D{} · {} · {}x{}{}",
-            mi + 1,
-            m.label,
-            m.width,
-            m.height,
-            if active { " · ACTIVE" } else { "" }
-        );
-        let cap_w = (mw + 14.0).min(w).max(36.0);
-        let cap_x = (mx + (mw - cap_w) * 0.5).clamp(x, (x + w - cap_w).max(x));
-        let cap = truncate_with_ellipsis(&cap_raw, cap_w, BP_FONT_MONO_REG, 8.0, 0.15);
-        b.raw_text(&cap, cap_x, my + mh + 6.0, cap_w, 12.0, BP_FONT_MONO_REG, 8.0, if active { pal.ink } else { pal.muted }, 0.15, BP_UI_FLAG_TEXT_CENTER);
-        b.hit(HitAction::SelectMonitor(mi), mx, my, mw, mh);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, lw: f32, x: f32, y: f32, w: f32, h: f32, label: &str, opts: &[(&str, bool, HitAction)]) {
-    let frame_border = pal.hairline.with_alpha((pal.hairline.a * 1.55).clamp(0.46, 0.88));
-    b.raw_text(label, x, y, 114.0, h, BP_FONT_MONO_REG, 9.2, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+fn draw_on_off_toggle(
+    b: &mut UiBuilder,
+    pal: &ThemePalette,
+    lw: f32,
+    hovered_hit: Option<HitAction>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_on: bool,
+    act_on: HitAction,
+    act_off: HitAction,
+) {
+    let sx = snap_pt(x, b.scale);
+    let sy = snap_pt(y, b.scale);
+    let sw = snap_pt(w, b.scale);
+    let sh = snap_pt(h, b.scale);
+    let half = snap_pt(sw * 0.5, b.scale);
+    let right_w = (sw - half).max(1.0);
+    let hover_on = hovered_hit == Some(act_on);
+    let hover_off = hovered_hit == Some(act_off);
+
+    if is_on {
+        b.raw_rect(sx, sy, half, sh, pal.accent, BpUiColor::clear(), 0.0);
+        if hover_off {
+            b.raw_rect(sx + half, sy, right_w, sh, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
+        }
+    } else {
+        if hover_on {
+            b.raw_rect(sx, sy, half, sh, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
+        }
+        // High-contrast inverted neutral active block so OFF is unmistakably selected on all 5 themes.
+        b.raw_rect(sx + half, sy, right_w, sh, pal.ink, BpUiColor::clear(), 0.0);
+    }
+
+    b.raw_text(
+        "ON",
+        sx,
+        sy,
+        half,
+        sh,
+        if is_on { BP_FONT_SANS_BOLD } else { BP_FONT_MONO_REG },
+        9.2,
+        if is_on { pal.accent_ink } else if hover_on { pal.ink } else { pal.muted },
+        0.25,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+    b.raw_text(
+        "OFF",
+        sx + half,
+        sy,
+        right_w,
+        sh,
+        if !is_on { BP_FONT_SANS_BOLD } else { BP_FONT_MONO_REG },
+        9.2,
+        if !is_on { pal.ground } else if hover_off { pal.ink } else { pal.muted },
+        0.25,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+    b.raw_rect(sx, sy, sw, sh, BpUiColor::clear(), pal.control_border, lw);
+    b.hit(act_on, sx, sy, half, sh);
+    b.hit(act_off, sx + half, sy, right_w, sh);
+}
+
+/// Pure i64-safe proportional multi-monitor layout projection (zero rank distortion, zero overflow,
+/// zero NaN, guaranteed minimum clickable dimensions).
+pub fn project_monitor_rects(
+    monitors: &[crate::state::MonitorSpec],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Vec<(usize, f32, f32, f32, f32)> {
+    if monitors.is_empty() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let mut order: Vec<(usize, &crate::state::MonitorSpec)> = monitors.iter().enumerate().collect();
+    order.sort_by_key(|&(_, m)| (m.x, m.y));
+
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for &(_, m) in &order {
+        let mx0 = m.x as i64;
+        let my0 = m.y as i64;
+        let mw = (m.width.max(1)) as i64;
+        let mh = (m.height.max(1)) as i64;
+        let mx1 = mx0.saturating_add(mw);
+        let my1 = my0.saturating_add(mh);
+        min_x = min_x.min(mx0);
+        min_y = min_y.min(my0);
+        max_x = max_x.max(mx1);
+        max_y = max_y.max(my1);
+    }
+
+    let span_w = (max_x.saturating_sub(min_x).max(1)) as f64;
+    let span_h = (max_y.saturating_sub(min_y).max(1)) as f64;
+    let avail_w = (w as f64 - 4.0).max(1.0);
+    let avail_h = (h as f64 - 4.0).max(1.0);
+    let fit = (avail_w / span_w).min(avail_h / span_h);
+    let fit = if fit.is_finite() && fit > 0.0 { fit } else { 1.0 };
+    let ox = x as f64 + (w as f64 - span_w * fit) * 0.5;
+    let oy = y as f64 + (h as f64 - span_h * fit) * 0.5;
+    let inset = if order.len() > 1 { 2.0 } else { 0.0 };
+    let min_box = 14.0f32.min(w).min(h).max(4.0);
+
+    let mut out = Vec::with_capacity(order.len());
+    for (mi, m) in order {
+        let mw_raw = ((m.width.max(1) as f64) * fit) as f32;
+        let mh_raw = ((m.height.max(1) as f64) * fit) as f32;
+        let mx_raw = (ox + ((m.x as i64).saturating_sub(min_x) as f64) * fit) as f32;
+        let my_raw = (oy + ((m.y as i64).saturating_sub(min_y) as f64) * fit) as f32;
+
+        let ix = if mw_raw > min_box + inset * 2.0 { inset } else { 0.0 };
+        let iy = if mh_raw > min_box + inset * 2.0 { inset } else { 0.0 };
+        let mut mw = (mw_raw - ix * 2.0).round().max(min_box).min(w);
+        let mut mh = (mh_raw - iy * 2.0).round().max(min_box).min(h);
+        let mut mx = (mx_raw + ix).round();
+        let mut my = (my_raw + iy).round();
+        if !mx.is_finite() { mx = x; }
+        if !my.is_finite() { my = y; }
+        if !mw.is_finite() { mw = min_box; }
+        if !mh.is_finite() { mh = min_box; }
+        mx = mx.clamp(x, (x + w - mw).max(x));
+        my = my.clamp(y, (y + h - mh).max(y));
+        out.push((mi, mx, my, mw, mh));
+    }
+    out
+}
+
+fn draw_monitor_wireframe(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32, y: f32, w: f32, h: f32) {
+    if state.monitors.is_empty() {
+        b.raw_text("NO DISPLAYS DETECTED", x, y + h * 0.40, w, 16.0, BP_FONT_MONO_REG, 9.5, pal.muted, 0.3, BP_UI_FLAG_TEXT_CENTER);
+        return;
+    }
+    let summary_h = 16.0;
+    let draw_h = (h - summary_h - 4.0).max(24.0);
+    let rects = project_monitor_rects(&state.monitors, x, y, w, draw_h);
+    let lw = snap_hairline_pt(1.0, b.scale);
+
+    let mut hovered_mi: Option<usize> = None;
+    for &(mi, mx, my, mw, mh) in &rects {
+        let Some(m) = state.monitors.get(mi) else { continue; };
+        let active = state.target_display == "all" || state.target_display == m.id;
+        let hovered = state.hovered_hit == Some(HitAction::SelectMonitor(mi));
+        if hovered {
+            hovered_mi = Some(mi);
+        }
+        let stroke = if active {
+            pal.accent
+        } else if hovered {
+            pal.ink.with_alpha(0.75)
+        } else {
+            pal.control_border
+        };
+        let fill = if pal.is_dark {
+            pal.ink.with_alpha(if active { 0.14 } else if hovered { 0.10 } else { 0.05 })
+        } else {
+            pal.ground.with_alpha(if active { 0.56 } else if hovered { 0.42 } else { 0.24 })
+        };
+
+        b.raw_rect(mx, my, mw, mh, fill, stroke, if active { 1.5 } else { lw });
+        if mw > 12.0 && mh > 12.0 {
+            b.raw_rect(mx + 4.0, my + 4.0, (mw - 8.0).max(0.0), (mh - 8.0).max(0.0), BpUiColor::clear(), stroke.with_alpha(0.45), lw);
+        }
+        if active && state.hero_image_id > 0 && mw > 14.0 && mh > 14.0 {
+            b.raw_image(mx + 5.0, my + 5.0, (mw - 10.0).max(0.0), (mh - 10.0).max(0.0), state.hero_image_id, 0.88, true, false);
+        }
+
+        // Compact inside-monitor badge so multi-monitor grids/stacks never have colliding captions.
+        if mw >= 22.0 && mh >= 16.0 {
+            let tag = if mw >= 72.0 && m.is_primary {
+                format!("D{} · MAIN", mi + 1)
+            } else {
+                format!("D{}", mi + 1)
+            };
+            let badge_w = (crate::text_fit::estimate_text_width(&tag, BP_FONT_MONO_SEMI, 8.0, 0.2) + 10.0)
+                .min((mw - 6.0).max(18.0));
+            let badge_h = 14.0f32.min((mh - 4.0).max(12.0));
+            let bx = snap_pt(mx + (mw - badge_w) * 0.5, b.scale);
+            let by = snap_pt(my + (mh - badge_h) * 0.5, b.scale);
+            let badge_bg = if active {
+                pal.accent
+            } else {
+                pal.glass_fill.with_alpha(0.88)
+            };
+            let badge_fg = if active { pal.accent_ink } else { pal.ink };
+            b.raw_rect(bx, by, badge_w, badge_h, badge_bg, if active { BpUiColor::clear() } else { pal.control_border }, if active { 0.0 } else { lw });
+            let fitted_tag = truncate_with_ellipsis(&tag, (badge_w - 4.0).max(10.0), BP_FONT_MONO_SEMI, 8.0, 0.2);
+            b.raw_text(&fitted_tag, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 8.0, badge_fg, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        }
+        b.hit(HitAction::SelectMonitor(mi), mx, my, mw, mh);
+    }
+
+    // Single non-overlapping summary strip below the wireframe diagram.
+    let summary_raw = if let Some((hi, m)) = hovered_mi.and_then(|hi| state.monitors.get(hi).map(|m| (hi, m))) {
+        let active = state.target_display == "all" || state.target_display == m.id;
+        format!(
+            "D{} · {} · {}x{} · {}",
+            hi + 1,
+            m.label,
+            m.width,
+            m.height,
+            if active { "ACTIVE" } else { "CLICK TO TARGET" }
+        )
+    } else if state.target_display == "all" {
+        if state.monitors.len() == 1 {
+            let m = &state.monitors[0];
+            format!("D1 · {} · {}x{} · ACTIVE", m.label, m.width, m.height)
+        } else {
+            format!("ALL DISPLAYS · {} CONNECTED · ACTIVE", state.monitors.len())
+        }
+    } else if let Some((ai, m)) = state.monitors.iter().enumerate().find(|(_, m)| m.id == state.target_display) {
+        format!("D{} · {} · {}x{} · ACTIVE", ai + 1, m.label, m.width, m.height)
+    } else {
+        format!("{} DISPLAYS CONNECTED", state.monitors.len())
+    };
+    let summary = truncate_with_ellipsis(&summary_raw, w, BP_FONT_MONO_REG, 8.4, 0.2);
+    b.raw_text(
+        &summary,
+        x,
+        y + draw_h + 4.0,
+        w,
+        summary_h,
+        BP_FONT_MONO_REG,
+        8.4,
+        pal.ink,
+        0.2,
+        BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_seg_row(
+    b: &mut UiBuilder,
+    pal: &ThemePalette,
+    lw: f32,
+    hovered_hit: Option<HitAction>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    opts: &[(&str, bool, HitAction)],
+) {
+    let frame_border = pal.control_border;
+    b.raw_text(label, x, y, 114.0, h, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, BP_UI_FLAG_TEXT_VCENTER);
     let sx = snap_pt(x + 118.0, b.scale);
     let sy = snap_pt(y, b.scale);
     let sw = (snap_pt(x + w, b.scale) - sx).max(80.0);
@@ -3075,21 +3391,25 @@ fn draw_seg_row(b: &mut UiBuilder, pal: &ThemePalette, lw: f32, x: f32, y: f32, 
             snap_pt(sx + ((i + 1) as f32 * sw) / n as f32, b.scale)
         };
         let ow = (nx - ox).max(1.0);
+        let hovered = hovered_hit == Some(act);
         if active {
             b.raw_rect(ox, sy, ow, sh, pal.accent, BpUiColor::clear(), 0.0);
+        } else if hovered {
+            b.raw_rect(ox, sy, ow, sh, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
         }
         if i > 0 && !active && !opts[i - 1].1 {
             b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, frame_border, lw, false, 0.0);
         }
+        let fitted = truncate_with_ellipsis(lbl, (ow - 4.0).max(12.0), if active { BP_FONT_SANS_BOLD } else { BP_FONT_MONO_REG }, 8.8, 0.2);
         b.raw_text(
-            lbl,
+            &fitted,
             ox,
             sy,
             ow,
             sh,
-            if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
-            9.0,
-            if active { pal.accent_ink } else { pal.ink },
+            if active { BP_FONT_SANS_BOLD } else { BP_FONT_MONO_REG },
+            8.8,
+            if active { pal.accent_ink } else if hovered { pal.ink } else { pal.muted },
             0.2,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -3150,7 +3470,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         } else if hovered {
             b.raw_rect(sx - 2.0, sy - 2.0, 15.0, 15.0, BpUiColor::clear(), pal.ink.with_alpha(0.55), 1.0);
         }
-        b.raw_rect(sx, sy, 11.0, 11.0, sw_col, pal.hairline, 1.0);
+        b.raw_rect(sx, sy, 11.0, 11.0, sw_col, pal.control_border, 1.0);
         b.hit(HitAction::ThemeSwatch(si), sx - 2.0, sy - 6.0, 15.0, 24.0);
         if hovered {
             hovered_swatch = Some((sx + 5.5, tp));
@@ -3231,10 +3551,11 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         } else if state.daemon_paused {
             format!("{disp_tag} · PAUSED")
         } else if state.daemon_auto_paused {
-            format!("{disp_tag} · AUTO")
-        } else {
-            let shown_fps = state.daemon_fps.unwrap_or(state.fps_limit);
+            format!("{disp_tag} · AUTO-PAUSED")
+        } else if let Some(shown_fps) = state.daemon_fps {
             format!("{disp_tag} · {shown_fps} FPS")
+        } else {
+            format!("{disp_tag} · ACTIVE")
         };
         let tele_col = if !state.daemon_running {
             pal.muted.with_alpha(0.75)
@@ -3243,7 +3564,9 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         } else {
             pal.muted
         };
-        b.raw_text(&tele_txt, pause_x - 110.0, by, 100.0, CMD_BLADE_H, BP_FONT_MONO_REG, 9.5, tele_col, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+        let tele_w = if bw >= 740.0 { 126.0 } else { 104.0 };
+        let tele_fitted = truncate_with_ellipsis(&tele_txt, tele_w, BP_FONT_MONO_REG, 9.2, 0.2);
+        b.raw_text(&tele_fitted, pause_x - tele_w - 10.0, by, tele_w, CMD_BLADE_H, BP_FONT_MONO_REG, 9.2, tele_col, 0.2, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
     }
 
     // Crisp 0px floating theme tooltip when hovering a swatch in the Command Blade.

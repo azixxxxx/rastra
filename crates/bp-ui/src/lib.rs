@@ -3216,4 +3216,93 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert!(!s.wh_api_key_editing && s.wh_api_key_draft.is_empty());
         assert!(!s.import_open && s.import_path == "/tmp/my-wall.png");
     }
+
+    #[test]
+    fn v231_mt14_displays_topology_toggles_autostart_and_toast_clearance() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 1. Multi-monitor 2x2 grid aligns top row and bottom row identically (zero rank skew).
+        let grid_2x2 = vec![
+            MonitorSpec { id: "m1".into(), label: "MAIN".into(), is_primary: true, x: 0, y: 0, width: 2560, height: 1440 },
+            MonitorSpec { id: "m2".into(), label: "EXT-2".into(), is_primary: false, x: 2560, y: 0, width: 2560, height: 1440 },
+            MonitorSpec { id: "m3".into(), label: "EXT-3".into(), is_primary: false, x: 0, y: 1440, width: 2560, height: 1440 },
+            MonitorSpec { id: "m4".into(), label: "EXT-4".into(), is_primary: false, x: 2560, y: 1440, width: 2560, height: 1440 },
+        ];
+        let rects = views::project_monitor_rects(&grid_2x2, 0.0, 0.0, 392.0, 112.0);
+        assert_eq!(rects.len(), 4);
+        let by_idx = |idx: usize| rects.iter().find(|r| r.0 == idx).copied().unwrap();
+        assert!((by_idx(0).2 - by_idx(1).2).abs() <= 1.0, "top row skewed: {:?} vs {:?}", by_idx(0), by_idx(1));
+        assert!((by_idx(2).2 - by_idx(3).2).abs() <= 1.0, "bottom row skewed: {:?} vs {:?}", by_idx(2), by_idx(3));
+        assert!((by_idx(0).1 - by_idx(2).1).abs() <= 1.0, "left col skewed");
+        assert!((by_idx(1).1 - by_idx(3).1).abs() <= 1.0, "right col skewed");
+
+        // 2. Adversarial degenerate 0x0, negative coords, and i32::MAX overflow safety.
+        let adv = vec![
+            MonitorSpec { id: "neg".into(), label: "LEFT".into(), is_primary: false, x: -1440, y: -600, width: 1440, height: 2560 },
+            MonitorSpec { id: "zero".into(), label: "DEGEN".into(), is_primary: false, x: 0, y: 0, width: 0, height: 0 },
+            MonitorSpec { id: "huge".into(), label: "HUGE".into(), is_primary: false, x: i32::MAX - 10, y: i32::MAX - 10, width: 3840, height: 2160 },
+        ];
+        let adv_rects = views::project_monitor_rects(&adv, 10.0, 20.0, 380.0, 100.0);
+        assert_eq!(adv_rects.len(), 3);
+        for (_, rx, ry, rw, rh) in adv_rects {
+            assert!(rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite());
+            assert!(rw >= 14.0 && rh >= 14.0, "degenerate monitor collapsed to unclickable size {rw}x{rh}");
+            assert!(rx >= 10.0 && rx + rw <= 390.5 && ry >= 20.0 && ry + rh <= 120.5);
+        }
+
+        // 3. Displays view across all 5 themes: LAUNCH AT LOGIN, AUTO ADAPT, PAUSE ON/OFF tags, zero fake 0.0 MiB.
+        for &tid in &ALL_THEMES {
+            let mut s = GuiState::new(GuiView::Displays, tid, true);
+            assert!(!s.daemon_running, "GuiState::new must not seed fake active daemon");
+            assert_eq!(s.daemon_rss_mb, 0.0);
+            s.autostart_supported = true;
+            s.autostart_enabled = true;
+            s.pause_fullscreen = true;
+            s.pause_battery = false;
+            s.set_auto_adapt(false);
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            assert!(txt.contains("LAUNCH AT LOGIN:"), "missing LAUNCH AT LOGIN on {}", tid.as_id());
+            assert!(txt.contains("AUTO ADAPT TO WALLPAPER:"), "missing AUTO ADAPT on {}", tid.as_id());
+            assert!(txt.contains("ON") && txt.contains("OFF"));
+            assert!(!txt.contains("IPC V1") && !txt.contains("IPC V2"));
+            assert!(hits.iter().any(|h| h.action == HitAction::SetRenderScale(views::AUTOSTART_ENABLE_SENTINEL)));
+            assert!(hits.iter().any(|h| h.action == HitAction::SetRenderScale(views::AUTOSTART_DISABLE_SENTINEL)));
+            assert!(hits.iter().any(|h| h.action == HitAction::SetAutoAdapt(true)));
+            assert!(hits.iter().any(|h| h.action == HitAction::SetAutoAdapt(false)));
+        }
+
+        // 4. Running daemon with 0.0 telemetry must NOT print fake "0.0 MiB · GPU 0.0 ms".
+        let mut live = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
+        live.daemon_running = true;
+        live.daemon_rss_mb = 0.0;
+        live.daemon_gpu_ms = 0.0;
+        let (f_ready, _) = ui.build_frame(&live, 1.0 / 60.0);
+        let t_ready = String::from_utf8_lossy(f_ready.text_bytes());
+        assert!(t_ready.contains("ENGINE ACTIVE · READY"));
+        assert!(!t_ready.contains("0.0 MiB"));
+
+        // 5. Auto-paused Command Blade uses clear "AUTO-PAUSED" copy and vh=530 toast clears slabs.
+        live.daemon_auto_paused = true;
+        live.viewport_w = 1120.0;
+        live.viewport_h = 530.0;
+        live.set_status("SETTINGS SAVED".into());
+        let (f_530, hits_530) = ui.build_frame(&live, 1.0 / 60.0);
+        let t_530 = String::from_utf8_lossy(f_530.text_bytes());
+        assert!(t_530.contains("AUTO-PAUSED"));
+        let toast_530 = hits_530.iter().find(|h| h.action == HitAction::DismissStatus).unwrap();
+        for h in hits_530.iter().filter(|h| matches!(h.action, HitAction::SetAutoAdapt(_))) {
+            assert!(h.y + h.h <= toast_530.y, "AUTO ADAPT overlapped toast at vh=530");
+        }
+
+        // 6. Manual set_theme preserves auto_adapt_dark hysteresis state.
+        let mut hs = GuiState::new(GuiView::Displays, ThemeId::CeladonSage, true);
+        hs.set_auto_adapt(true);
+        hs.set_wallpaper_luma(0.10, 0.10);
+        assert!(hs.auto_adapt_dark);
+        hs.set_auto_adapt(false);
+        hs.set_theme(ThemeId::BlueprintFog);
+        assert!(hs.auto_adapt_dark, "manual light theme must preserve prior auto_adapt_dark hysteresis");
+    }
 }

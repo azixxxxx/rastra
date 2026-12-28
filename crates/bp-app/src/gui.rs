@@ -27,6 +27,12 @@ use bp_catalog::connectors::wallhaven::{
 };
 use bp_catalog::index::index_v2::{CatalogTier, V2Details, V2Manifest};
 use bp_catalog::{Entry, ExtraSourceConfig, ExtraSourceKind, IMAGE_MAX_BYTES};
+use bp_core::autostart::{
+    WINDOWS_RUN_VALUE_NAME, autostart_validate_exe_path, macos_autostart_disable_at,
+    macos_autostart_enable_at, macos_autostart_status_at, macos_launch_agent_path,
+    macos_validate_home_dir, win_parse_run_query_output, win_reg_add_args, win_reg_delete_args,
+    win_reg_query_args, win_reg_query_run_key_args, win_resolve_reg_exe,
+};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
 use bp_core::config::{
     PersistedFxConfig, RedactedSecret, ScaleMode, WallpaperConfig, load_config_checked,
@@ -47,6 +53,7 @@ use bp_ui::state::{
     WallhavenSorting, WallhavenTopRange, WallhavenTopic, is_error_status,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId, theme_palette};
+use bp_ui::views::{AUTOSTART_DISABLE_SENTINEL, AUTOSTART_ENABLE_SENTINEL};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
@@ -846,33 +853,14 @@ fn build_gui_state_and_sources(
         state.ac_api_key_input = key;
     }
 
-    // Populate real detected monitors from ABI v3 host; never replace "all" with demo "d1".
+    // Populate real detected monitors from ABI v3 host; never retain demo "d1"/"d2" when empty.
     let detected = host.list_monitors();
     let has_real_monitors = !detected.is_empty();
-    if has_real_monitors {
-        state.monitors = detected
-            .iter()
-            .enumerate()
-            .map(|(i, m)| MonitorSpec {
-                id: if m.display_id.is_empty() {
-                    format!("display-{}", i + 1)
-                } else {
-                    m.display_id.clone()
-                },
-                label: if m.is_primary {
-                    "MAIN".to_string()
-                } else {
-                    format!("EXT-{}", i + 1)
-                },
-                is_primary: m.is_primary,
-                x: m.x,
-                y: m.y,
-                width: m.width.max(1) as u32,
-                height: m.height.max(1) as u32,
-            })
-            .collect();
-    }
+    state.monitors = monitors_to_specs(&detected);
     state.target_display = resolve_gui_target_display(&cfg.display_id, &detected);
+    let (auto_sup, auto_en) = query_os_autostart(env);
+    state.autostart_supported = auto_sup;
+    state.autostart_enabled = auto_en;
 
     // Populate real Library items: 28 built-in WGSL shaders + imported shaders + local dirs +
     // external `catalog/v2/` (5,399 curated items via `load_v2_or_v1`, or 60-item built-in v1 fallback).
@@ -1573,6 +1561,135 @@ fn should_accept_text_input(mods: u32, utf8_char: u32) -> Option<char> {
     Some(ch)
 }
 
+fn run_win_reg_gui(system_root: &str, args: &[String]) -> Option<std::process::Output> {
+    let reg_exe = win_resolve_reg_exe(system_root)?;
+    let mut cmd = std::process::Command::new(reg_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(args)
+        .output()
+        .map_err(|e| eprintln!("rastra: gui reg.exe: {e}"))
+        .ok()
+}
+
+/// Query current OS-level Launch-at-Login state cleanly (`(supported, enabled)`).
+fn query_os_autostart(env: &AppEnv) -> (bool, bool) {
+    if env.os_tag == 1 {
+        if !macos_validate_home_dir(&env.home) {
+            return (true, false);
+        }
+        let plist_path = macos_launch_agent_path(&env.home);
+        return (true, macos_autostart_status_at(&plist_path).enabled);
+    }
+    if env.os_tag == 2 {
+        let Some(res) = run_win_reg_gui(&env.system_root, &win_reg_query_args()) else {
+            return (true, false);
+        };
+        if !res.status.success() {
+            return (true, false);
+        }
+        let stdout_s = String::from_utf8_lossy(&res.stdout);
+        return (
+            true,
+            win_parse_run_query_output(&stdout_s, WINDOWS_RUN_VALUE_NAME).is_some(),
+        );
+    }
+    (false, false)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bootout_launch_agent_best_effort(plist_path: &str) {
+    let uid_out = std::process::Command::new("/usr/bin/id").arg("-u").output();
+    let uid = match uid_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let domain = format!("gui/{uid}");
+    if let Err(e) = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", &domain, plist_path])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        eprintln!("rastra: launchctl bootout skipped: {e}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_bootout_launch_agent_best_effort(_plist_path: &str) {}
+
+/// Enable or disable OS-level Launch-at-Login without blocking the UI thread.
+fn apply_os_autostart(
+    enable: bool,
+    env: &AppEnv,
+    host: &dyn WallpaperHost,
+) -> Result<bool, String> {
+    if env.os_tag == 1 {
+        if !macos_validate_home_dir(&env.home) {
+            return Err("HOME DIRECTORY INVALID".to_string());
+        }
+        let plist_path = macos_launch_agent_path(&env.home);
+        if enable {
+            let exe = host.current_exe_path();
+            if !autostart_validate_exe_path(&exe) {
+                return Err("EXECUTABLE PATH INVALID".to_string());
+            }
+            macos_autostart_enable_at(&plist_path, &exe)
+                .map(|st| st.enabled)
+                .map_err(|e| e.msg)
+        } else {
+            macos_bootout_launch_agent_best_effort(&plist_path);
+            macos_autostart_disable_at(&plist_path)
+                .map(|st| st.enabled)
+                .map_err(|e| e.msg)
+        }
+    } else if env.os_tag == 2 {
+        if enable {
+            let exe = host.current_exe_path();
+            let args = win_reg_add_args(&exe).map_err(|e| e.msg)?;
+            let res = run_win_reg_gui(&env.system_root, &args)
+                .ok_or_else(|| "COULD NOT RUN REG.EXE".to_string())?;
+            if res.status.success() {
+                Ok(true)
+            } else {
+                let err_s = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                Err(if err_s.is_empty() {
+                    "REGISTRY WRITE DENIED".to_string()
+                } else {
+                    err_s
+                })
+            }
+        } else {
+            let res = run_win_reg_gui(&env.system_root, &win_reg_delete_args())
+                .ok_or_else(|| "COULD NOT RUN REG.EXE".to_string())?;
+            if res.status.success() {
+                return Ok(false);
+            }
+            let parent_q = run_win_reg_gui(&env.system_root, &win_reg_query_run_key_args());
+            let val_q = run_win_reg_gui(&env.system_root, &win_reg_query_args());
+            if parent_q.is_some_and(|p| p.status.success())
+                && val_q.is_some_and(|v| !v.status.success())
+            {
+                return Ok(false);
+            }
+            let err_s = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            Err(if err_s.is_empty() {
+                "REGISTRY DELETE DENIED".to_string()
+            } else {
+                err_s
+            })
+        }
+    } else {
+        Err("UNSUPPORTED ON THIS OS".to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct DaemonTelemetry {
     daemon_running: bool,
@@ -1586,12 +1703,39 @@ struct DaemonTelemetry {
 enum DaemonIpcCmd {
     PollTelemetry,
     SetPaused(bool),
+    UpdateParams {
+        fps: i32,
+        render_scale: f32,
+        scale_mode: String,
+        pause_fs: bool,
+        pause_bat: bool,
+    },
+    ReloadDisplays,
+    SetAutostart {
+        enable: bool,
+        env: AppEnv,
+    },
     Shutdown,
 }
 
 enum DaemonIpcUpdate {
     Telemetry(DaemonTelemetry),
-    PauseResult { ok: bool, paused: bool },
+    PauseResult {
+        ok: bool,
+        paused: bool,
+    },
+    ParamsResult {
+        ok: bool,
+        error: Option<String>,
+    },
+    ReloadDisplaysResult {
+        ok: bool,
+    },
+    AutostartResult {
+        ok: bool,
+        enabled: bool,
+        error: Option<String>,
+    },
 }
 
 /// Decouple manual user pause (`"manual_paused"`) from desktop battery/fullscreen auto-pause
@@ -1772,6 +1916,101 @@ impl DaemonIpcWorker {
                                 w.notify();
                             }
                         }
+                        DaemonIpcCmd::UpdateParams {
+                            fps,
+                            render_scale,
+                            scale_mode,
+                            pause_fs,
+                            pause_bat,
+                        } => {
+                            let (ok, error) = if has_cap(host.host_caps(), BP_CAP_IPC_NATIVE) {
+                                let resp = ipc_send_raw(
+                                    &socket_path,
+                                    &IpcRequest {
+                                        v: 1,
+                                        id: 3,
+                                        cmd: "set_params".to_string(),
+                                        scale: scale_mode,
+                                        fps,
+                                        render_scale,
+                                        pause_fs,
+                                        pause_bat,
+                                        ..IpcRequest::default()
+                                    },
+                                    &host,
+                                );
+                                if resp.ok {
+                                    (true, None)
+                                } else {
+                                    let msg = if resp.error_msg.trim().is_empty() {
+                                        "ENGINE UNREACHABLE".to_string()
+                                    } else {
+                                        resp.error_msg
+                                    };
+                                    (false, Some(msg))
+                                }
+                            } else {
+                                (false, Some("IPC UNAVAILABLE".to_string()))
+                            };
+                            if upd_tx
+                                .send(DaemonIpcUpdate::ParamsResult { ok, error })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if let Some(w) = &wake {
+                                w.notify();
+                            }
+                        }
+                        DaemonIpcCmd::ReloadDisplays => {
+                            let ok = if has_cap(host.host_caps(), BP_CAP_IPC_NATIVE) {
+                                ipc_send_raw(
+                                    &socket_path,
+                                    &IpcRequest {
+                                        v: 1,
+                                        id: 4,
+                                        cmd: "reload_displays".to_string(),
+                                        ..IpcRequest::default()
+                                    },
+                                    &host,
+                                )
+                                .ok
+                            } else {
+                                false
+                            };
+                            if upd_tx
+                                .send(DaemonIpcUpdate::ReloadDisplaysResult { ok })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if let Some(w) = &wake {
+                                w.notify();
+                            }
+                        }
+                        DaemonIpcCmd::SetAutostart { enable, env } => {
+                            let upd = match apply_os_autostart(enable, &env, &host) {
+                                Ok(actual) => DaemonIpcUpdate::AutostartResult {
+                                    ok: true,
+                                    enabled: actual,
+                                    error: None,
+                                },
+                                Err(err_msg) => {
+                                    let (_, actual) = query_os_autostart(&env);
+                                    DaemonIpcUpdate::AutostartResult {
+                                        ok: false,
+                                        enabled: actual,
+                                        error: Some(err_msg),
+                                    }
+                                }
+                            };
+                            if upd_tx.send(upd).is_err() {
+                                break;
+                            }
+                            if let Some(w) = &wake {
+                                w.notify();
+                            }
+                        }
                     }
                 }
             }) {
@@ -1812,6 +2051,43 @@ impl DaemonIpcWorker {
             && let Err(e) = self.tx.send(DaemonIpcCmd::SetPaused(paused))
         {
             eprintln!("rastra: daemon IPC pause channel closed: {e}");
+        }
+    }
+
+    fn request_update_params(
+        &self,
+        fps: i32,
+        render_scale: f32,
+        scale_mode: &str,
+        pause_fs: bool,
+        pause_bat: bool,
+    ) {
+        if self.handle.is_some()
+            && let Err(e) = self.tx.send(DaemonIpcCmd::UpdateParams {
+                fps,
+                render_scale,
+                scale_mode: scale_mode.to_string(),
+                pause_fs,
+                pause_bat,
+            })
+        {
+            eprintln!("rastra: daemon IPC update_params channel closed: {e}");
+        }
+    }
+
+    fn request_reload_displays(&self) {
+        if self.handle.is_some()
+            && let Err(e) = self.tx.send(DaemonIpcCmd::ReloadDisplays)
+        {
+            eprintln!("rastra: daemon IPC reload_displays channel closed: {e}");
+        }
+    }
+
+    fn request_autostart(&self, enable: bool, env: AppEnv) {
+        if self.handle.is_some()
+            && let Err(e) = self.tx.send(DaemonIpcCmd::SetAutostart { enable, env })
+        {
+            eprintln!("rastra: daemon IPC autostart channel closed: {e}");
         }
     }
 
@@ -1962,6 +2238,7 @@ fn build_minimal_startup_state(
         .unwrap_or_else(|| ThemeId::from_id(&cfg.theme_id));
     let mut state = GuiState::new(view, theme_id, reduced_motion);
     apply_base_config_to_gui_state(&mut state, cfg, ga);
+    state.monitors.clear();
     state.target_display = "all".to_string();
     // Live startup starts neutral until real IPC telemetry arrives (no fake demo metrics).
     state.daemon_running = false;
@@ -2054,23 +2331,36 @@ fn monitors_to_specs(detected: &[MonitorInfo]) -> Vec<MonitorSpec> {
 }
 
 /// Apply a monitor snapshot without overwriting user display selections when still connected.
+/// Returns `(topology_changed, target_display_changed)`.
 fn apply_monitor_snapshot(
     state: &mut GuiState,
     has_real_monitors: &mut bool,
     detected: &[MonitorInfo],
     cfg_display_id: &str,
     user_touched_display: bool,
-) {
+) -> (bool, bool) {
+    let prev_sig: Vec<(String, i32, i32, u32, u32)> = state
+        .monitors
+        .iter()
+        .map(|m| (m.id.clone(), m.x, m.y, m.width, m.height))
+        .collect();
+    let prev_target = state.target_display.clone();
+
     *has_real_monitors = !detected.is_empty();
-    if *has_real_monitors {
-        state.monitors = monitors_to_specs(detected);
-    }
+    state.monitors = monitors_to_specs(detected);
     if user_touched_display {
         state.target_display =
             sanitize_production_display_id(&state.target_display, &state.monitors, *has_real_monitors);
     } else {
         state.target_display = resolve_gui_target_display(cfg_display_id, detected);
     }
+
+    let next_sig: Vec<(String, i32, i32, u32, u32)> = state
+        .monitors
+        .iter()
+        .map(|m| (m.id.clone(), m.x, m.y, m.width, m.height))
+        .collect();
+    (prev_sig != next_sig, prev_target != state.target_display)
 }
 
 /// Tracks user interactions performed before Stage-2 background hydration completes (`O2.1`),
@@ -2079,6 +2369,8 @@ fn apply_monitor_snapshot(
 struct StartupUserEdits {
     touched_selection: bool,
     touched_display: bool,
+    touched_theme: bool,
+    touched_autostart: bool,
     touched_wh_key: bool,
     touched_ac_key: bool,
     touched_konachan: bool,
@@ -2096,6 +2388,8 @@ struct HydrationSnapshot {
     catalog_tier: &'static str,
     preferred_active_asset_id: Option<AssetId>,
     monitors: Vec<MonitorInfo>,
+    autostart_supported: bool,
+    autostart_enabled: bool,
     depth_model_state: bp_ui::state::DepthModelUiState,
     wh_key: Option<String>,
     wh_key_origin: WallhavenKeyOrigin,
@@ -2119,6 +2413,7 @@ fn build_hydration_snapshot(
     let (wh_key, wh_key_origin) = resolve_wallhaven_api_key_with_origin(&pruned_cfg, env);
     let (ac_key, ac_key_origin) = resolve_alphacoders_api_key_with_origin(&pruned_cfg, env);
     let monitors = host.list_monitors();
+    let (autostart_supported, autostart_enabled) = query_os_autostart(env);
     let (hydrated_state, sources, v2_ctx, catalog_tier, _) =
         build_gui_state_and_sources(ga, &pruned_cfg, host, env);
     let preferred_active_asset_id = hydrated_state.selected_asset_id;
@@ -2131,6 +2426,8 @@ fn build_hydration_snapshot(
         catalog_tier,
         preferred_active_asset_id,
         monitors,
+        autostart_supported,
+        autostart_enabled,
         depth_model_state,
         wh_key,
         wh_key_origin,
@@ -2226,13 +2523,18 @@ fn apply_hydration_snapshot(
         state.reconcile_selection();
     }
 
-    apply_monitor_snapshot(
+    let _ = apply_monitor_snapshot(
         state,
         has_real_monitors,
         &snapshot.monitors,
         &cfg.display_id,
         edits.touched_display,
     );
+
+    if !edits.touched_autostart {
+        state.autostart_supported = snapshot.autostart_supported;
+        state.autostart_enabled = snapshot.autostart_enabled;
+    }
 
     if !edits.touched_depth {
         state.depth_model_state = snapshot.depth_model_state;
@@ -2544,15 +2846,35 @@ fn load_and_prune_gui_config(env: &AppEnv) -> WallpaperConfig {
 /// `config.json` `fsync` (`D03-P1-18`).
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
-/// Coalesces rapid GUI setting changes (theme, fit, FPS, render scale, monitor, pause toggles)
-/// into a single trailing `fsync` while flushing immediately on `APPLY`, API-key commit, and
-/// window close/exit (`D03-P1-18`).
-#[derive(Default)]
+/// Coalesces rapid GUI setting changes (sliders) into a single trailing `fsync` while flushing
+/// immediately on discrete Displays/Theme toggles, `APPLY`, API-key commit, and exit (`D03-P1-18`).
 struct DebouncedConfigSaver {
     dirty_since: Option<Instant>,
+    /// Prevent pre-hydration saves from clobbering a persisted `display_id` with Stage-1 `"all"`.
+    persist_display_id: bool,
+    /// Prevent CLI `--theme` preview override from silently overwriting persisted `theme_id`.
+    persist_theme_id: bool,
+}
+
+impl Default for DebouncedConfigSaver {
+    fn default() -> Self {
+        Self {
+            dirty_since: None,
+            persist_display_id: true,
+            persist_theme_id: true,
+        }
+    }
 }
 
 impl DebouncedConfigSaver {
+    fn for_live_session(persist_theme_id: bool) -> Self {
+        Self {
+            dirty_since: None,
+            persist_display_id: false,
+            persist_theme_id,
+        }
+    }
+
     fn mark_dirty(&mut self, now: Instant) {
         self.dirty_since = Some(now);
     }
@@ -2574,12 +2896,12 @@ impl DebouncedConfigSaver {
         fx_touched: bool,
         origins: GuiSecretOrigins,
         env: &AppEnv,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if !self.should_flush(now) {
-            return false;
+            return Ok(false);
         }
-        self.flush_now(state, base_fx, fx_touched, None, origins, env);
-        true
+        self.flush_now(state, base_fx, fx_touched, None, origins, env)?;
+        Ok(true)
     }
 
     fn flush_if_dirty(
@@ -2589,12 +2911,12 @@ impl DebouncedConfigSaver {
         fx_touched: bool,
         origins: GuiSecretOrigins,
         env: &AppEnv,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if !self.is_dirty() {
-            return false;
+            return Ok(false);
         }
-        self.flush_now(state, base_fx, fx_touched, None, origins, env);
-        true
+        self.flush_now(state, base_fx, fx_touched, None, origins, env)?;
+        Ok(true)
     }
 
     fn flush_now(
@@ -2605,9 +2927,21 @@ impl DebouncedConfigSaver {
         target: Option<&str>,
         origins: GuiSecretOrigins,
         env: &AppEnv,
-    ) {
-        self.dirty_since = None;
-        persist_gui_config(state, base_fx, fx_touched, target, origins, env);
+    ) -> Result<(), String> {
+        let res = persist_gui_config_scoped(
+            state,
+            base_fx,
+            fx_touched,
+            target,
+            origins,
+            env,
+            self.persist_display_id,
+            self.persist_theme_id,
+        );
+        if res.is_ok() {
+            self.dirty_since = None;
+        }
+        res
     }
 }
 
@@ -2650,6 +2984,7 @@ fn cancel_studio_selection_jobs(
     }
 }
 
+#[allow(dead_code)]
 fn persist_gui_config(
     state: &GuiState,
     base_fx: &PersistedFxConfig,
@@ -2657,49 +2992,128 @@ fn persist_gui_config(
     target: Option<&str>,
     origins: GuiSecretOrigins,
     env: &AppEnv,
-) {
+) -> Result<(), String> {
+    persist_gui_config_scoped(state, base_fx, fx_touched, target, origins, env, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_gui_config_scoped(
+    state: &GuiState,
+    base_fx: &PersistedFxConfig,
+    fx_touched: bool,
+    target: Option<&str>,
+    origins: GuiSecretOrigins,
+    env: &AppEnv,
+    persist_display_id: bool,
+    persist_theme_id: bool,
+) -> Result<(), String> {
     let cfg_path = env.config_path();
-    let original = match load_config_checked(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => {
+    for attempt in 0..2 {
+        let original = load_config_checked(&cfg_path).map_err(|e| {
             eprintln!("rastra: GUI config read failed before save: {e}");
-            return;
+            e.to_string()
+        })?;
+        let mut cfg = original.clone();
+        if let Some(t) = target {
+            cfg.active_id = t.to_string();
         }
-    };
-    let mut cfg = original.clone();
-    if let Some(t) = target {
-        cfg.active_id = t.to_string();
+        if persist_display_id {
+            cfg.display_id = state.target_display.clone();
+        }
+        cfg.scale_mode = ui_fit_to_scale_mode(state.fit_mode);
+        cfg.fps_limit = clamp_fps(state.fps_limit as i32);
+        cfg.render_scale = clamp_render_scale(state.render_scale);
+        cfg.shader_speed = clamp_shader_speed(state.fx_speed);
+        cfg.pause_on_fullscreen = state.pause_fullscreen;
+        cfg.pause_on_battery = state.pause_battery;
+        if persist_theme_id {
+            cfg.theme_id = state.theme_id.as_id().to_string();
+        }
+        cfg.theme_auto_adapt = state.auto_adapt;
+        if origins.konachan_persist {
+            cfg.konachan_enabled = state.konachan_enabled;
+        }
+        // Never copy env-var or `*.key` secrets into `config.json` on unrelated saves (`D03-P1-05`).
+        if matches!(
+            origins.wallhaven,
+            WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
+        ) {
+            cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
+        }
+        if matches!(
+            origins.alphacoders,
+            WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
+        ) {
+            cfg.alphacoders_api_key = RedactedSecret(state.ac_api_key_input.trim().to_string());
+        }
+        let fx_v2 = build_studio_fx_v2(state, base_fx, fx_touched);
+        cfg.fx = PersistedFxConfig::from(&fx_v2);
+        match save_config_checked(&cfg_path, &cfg, Some(&original)) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt == 0 && e.to_string().to_ascii_lowercase().contains("changed") => {
+                continue;
+            }
+            Err(e) => {
+                eprintln!("rastra: GUI config save failed: {e}");
+                return Err(e.to_string());
+            }
+        }
     }
-    cfg.display_id = state.target_display.clone();
-    cfg.scale_mode = ui_fit_to_scale_mode(state.fit_mode);
-    cfg.fps_limit = clamp_fps(state.fps_limit as i32);
-    cfg.render_scale = clamp_render_scale(state.render_scale);
-    cfg.shader_speed = clamp_shader_speed(state.fx_speed);
-    cfg.pause_on_fullscreen = state.pause_fullscreen;
-    cfg.pause_on_battery = state.pause_battery;
-    cfg.theme_id = state.theme_id.as_id().to_string();
-    cfg.theme_auto_adapt = state.auto_adapt;
-    if origins.konachan_persist {
-        cfg.konachan_enabled = state.konachan_enabled;
+    Err("CONFIG SAVE CONFLICT".to_string())
+}
+
+fn flush_config_or_toast(
+    config_saver: &mut DebouncedConfigSaver,
+    state: &mut GuiState,
+    base_fx: &PersistedFxConfig,
+    fx_touched: bool,
+    target: Option<&str>,
+    origins: GuiSecretOrigins,
+    env: &AppEnv,
+) -> bool {
+    match config_saver.flush_now(state, base_fx, fx_touched, target, origins, env) {
+        Ok(()) => true,
+        Err(e) => {
+            // Clear dirty after surfacing error toast so read-only FS errors don't spam every tick.
+            config_saver.dirty_since = None;
+            state.set_status_error(format!("SETTINGS SAVE FAILED: {e}"));
+            false
+        }
     }
-    // Never copy env-var or `*.key` secrets into `config.json` on unrelated saves (`D03-P1-05`).
-    if matches!(
-        origins.wallhaven,
-        WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
-    ) {
-        cfg.wallhaven_api_key = RedactedSecret(state.wh_api_key_input.trim().to_string());
+}
+
+fn push_live_daemon_params(daemon_ipc: &DaemonIpcWorker, state: &GuiState) {
+    if state.daemon_running {
+        daemon_ipc.request_update_params(
+            clamp_fps(state.fps_limit as i32),
+            clamp_render_scale(state.render_scale),
+            ui_fit_to_scale_mode(state.fit_mode).as_str(),
+            state.pause_fullscreen,
+            state.pause_battery,
+        );
     }
-    if matches!(
-        origins.alphacoders,
-        WallhavenKeyOrigin::Config | WallhavenKeyOrigin::UserEdited
-    ) {
-        cfg.alphacoders_api_key = RedactedSecret(state.ac_api_key_input.trim().to_string());
+}
+
+fn active_desktop_asset_id(
+    state: &GuiState,
+    cfg: &WallpaperConfig,
+    sources_by_id: &HashMap<AssetId, LibrarySource>,
+) -> Option<AssetId> {
+    if let Some(aid) = state.applied_asset_id
+        && sources_by_id.contains_key(&aid)
+    {
+        return Some(aid);
     }
-    let fx_v2 = build_studio_fx_v2(state, base_fx, fx_touched);
-    cfg.fx = PersistedFxConfig::from(&fx_v2);
-    if let Err(e) = save_config_checked(&cfg_path, &cfg, Some(&original)) {
-        eprintln!("rastra: GUI config save failed: {e}");
+    let active_low = ascii_lower(cfg.active_id.trim());
+    if active_low.is_empty() {
+        return None;
     }
+    state.items.iter().find_map(|it| {
+        sources_by_id
+            .get(&it.id)
+            .filter(|s| !s.target.is_empty() && ascii_lower(&s.target) == active_low)
+            .map(|_| it.id)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4035,7 +4449,7 @@ pub fn run_gui(
     let mut was_minimized = false;
 
     let mut detents = DetentTracker::default();
-    let mut config_saver = DebouncedConfigSaver::default();
+    let mut config_saver = DebouncedConfigSaver::for_live_session(ga.theme.is_none());
     let mut events = [BpUiEvent::default(); 64];
     let mut last_cursor: Option<(f32, f32)> = None;
     let mut scroll_hover_dirty = false;
@@ -4051,6 +4465,7 @@ pub fn run_gui(
     let mut ipc_busy_since: Option<Instant> = None;
     let mut in_flight_apply_asset: Option<AssetId> = None;
     let mut pause_ipc_pending = false;
+    let mut autostart_ipc_pending = false;
     let mut exit_code: u8 = 0;
 
     while !state.quit_requested {
@@ -4370,19 +4785,21 @@ pub fn run_gui(
                                     .has_wallhaven_api_key()
                                     .then(|| state.wh_api_key_input.trim().to_string());
                                 wh_worker.set_api_key(next_key.clone());
-                                config_saver.flush_now(
-                                    &state,
+                                if flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
                                     &cfg.fx,
                                     fx_touched,
                                     None,
                                     secret_origins,
                                     env,
-                                );
-                                state.set_status(if next_key.is_some() {
-                                    "WALLHAVEN API KEY SAVED".to_string()
-                                } else {
-                                    "WALLHAVEN API KEY CLEARED".to_string()
-                                });
+                                ) {
+                                    state.set_status(if next_key.is_some() {
+                                        "WALLHAVEN API KEY SAVED".to_string()
+                                    } else {
+                                        "WALLHAVEN API KEY CLEARED".to_string()
+                                    });
+                                }
                             }
                         } else if state.view == GuiView::Library && state.ac_api_key_editing {
                             let changed = state.commit_ac_api_key();
@@ -4398,8 +4815,9 @@ pub fn run_gui(
                                 );
                                 state.alphacoders_page = 0;
                                 state.alphacoders_has_more = false;
-                                config_saver.flush_now(
-                                    &state,
+                                let saved = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
                                     &cfg.fx,
                                     fx_touched,
                                     None,
@@ -4415,10 +4833,14 @@ pub fn run_gui(
                                             1,
                                         )
                                         .is_some();
-                                    state.set_status("ALPHA CODERS API KEY SAVED".to_string());
+                                    if saved {
+                                        state.set_status("ALPHA CODERS API KEY SAVED".to_string());
+                                    }
                                 } else {
                                     state.extra_loading_alphacoders = false;
-                                    state.set_status("ALPHA CODERS API KEY CLEARED".to_string());
+                                    if saved {
+                                        state.set_status("ALPHA CODERS API KEY CLEARED".to_string());
+                                    }
                                 }
                             }
                         } else if state.view == GuiView::Library && state.search_open {
@@ -4708,19 +5130,49 @@ pub fn run_gui(
                             }
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
+                                    user_edits.touched_theme = true;
+                                    config_saver.persist_theme_id = true;
                                     // Explicit theme selection takes immediate effect even if Auto Adapt was ON.
-                                    if state.auto_adapt {
-                                        state.auto_adapt = false;
+                                    let was_auto = state.auto_adapt;
+                                    if was_auto {
+                                        state.set_auto_adapt(false);
                                     }
                                     state.set_theme(tid);
                                     let tp = theme_palette(tid);
-                                    state.set_status_info(format!("THEME: {}", tp.display_name));
-                                    config_saver.mark_dirty(now);
+                                    if flush_config_or_toast(
+                                        &mut config_saver,
+                                        &mut state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        secret_origins,
+                                        env,
+                                    ) {
+                                        state.set_status_info(if was_auto {
+                                            format!("THEME: {} (AUTO ADAPT OFF)", tp.display_name)
+                                        } else {
+                                            format!("THEME: {}", tp.display_name)
+                                        });
+                                    }
                                 }
                             }
                             HitAction::SetAutoAdapt(on) => {
                                 state.set_auto_adapt(on);
-                                config_saver.mark_dirty(now);
+                                if flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                ) {
+                                    state.set_status_info(if on {
+                                        "AUTO ADAPT: ON".to_string()
+                                    } else {
+                                        "AUTO ADAPT: OFF".to_string()
+                                    });
+                                }
                             }
                             HitAction::TogglePause => {
                                 if !state.daemon_running {
@@ -4872,19 +5324,21 @@ pub fn run_gui(
                                                         .has_wallhaven_api_key()
                                                         .then(|| state.wh_api_key_input.trim().to_string());
                                                     wh_worker.set_api_key(next_key.clone());
-                                                    config_saver.flush_now(
-                                                        &state,
+                                                    if flush_config_or_toast(
+                                                        &mut config_saver,
+                                                        &mut state,
                                                         &cfg.fx,
                                                         fx_touched,
                                                         None,
                                                         secret_origins,
                                                         env,
-                                                    );
-                                                    state.set_status(if next_key.is_some() {
-                                                        "WALLHAVEN API KEY SAVED".to_string()
-                                                    } else {
-                                                        "WALLHAVEN API KEY CLEARED".to_string()
-                                                    });
+                                                    ) {
+                                                        state.set_status(if next_key.is_some() {
+                                                            "WALLHAVEN API KEY SAVED".to_string()
+                                                        } else {
+                                                            "WALLHAVEN API KEY CLEARED".to_string()
+                                                        });
+                                                    }
                                                 }
                                             } else {
                                                 state.start_wh_api_key_edit();
@@ -4896,15 +5350,17 @@ pub fn run_gui(
                                             secret_origins.wallhaven =
                                                 WallhavenKeyOrigin::UserEdited;
                                             wh_worker.set_api_key(None);
-                                            config_saver.flush_now(
-                                                &state,
+                                            if flush_config_or_toast(
+                                                &mut config_saver,
+                                                &mut state,
                                                 &cfg.fx,
                                                 fx_touched,
                                                 None,
                                                 secret_origins,
                                                 env,
-                                            );
-                                            state.set_status("WALLHAVEN API KEY CLEARED".to_string());
+                                            ) {
+                                                state.set_status("WALLHAVEN API KEY CLEARED".to_string());
+                                            }
                                         }
                                         ExtendedHitAction::ToggleKonachanEnabled => {
                                             state.toggle_konachan_enabled();
@@ -4959,8 +5415,9 @@ pub fn run_gui(
                                                     );
                                                     state.alphacoders_page = 0;
                                                     state.alphacoders_has_more = false;
-                                                    config_saver.flush_now(
-                                                        &state,
+                                                    let saved = flush_config_or_toast(
+                                                        &mut config_saver,
+                                                        &mut state,
                                                         &cfg.fx,
                                                         fx_touched,
                                                         None,
@@ -4977,15 +5434,19 @@ pub fn run_gui(
                                                                     1,
                                                                 )
                                                                 .is_some();
-                                                        state.set_status(
-                                                            "ALPHA CODERS API KEY SAVED".to_string(),
-                                                        );
+                                                        if saved {
+                                                            state.set_status(
+                                                                "ALPHA CODERS API KEY SAVED".to_string(),
+                                                            );
+                                                        }
                                                     } else {
                                                         state.extra_loading_alphacoders = false;
-                                                        state.set_status(
-                                                            "ALPHA CODERS API KEY CLEARED"
-                                                                .to_string(),
-                                                        );
+                                                        if saved {
+                                                            state.set_status(
+                                                                "ALPHA CODERS API KEY CLEARED"
+                                                                    .to_string(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             } else {
@@ -5008,17 +5469,19 @@ pub fn run_gui(
                                             state.alphacoders_page = 0;
                                             state.alphacoders_has_more = false;
                                             state.extra_loading_alphacoders = false;
-                                            config_saver.flush_now(
-                                                &state,
+                                            if flush_config_or_toast(
+                                                &mut config_saver,
+                                                &mut state,
                                                 &cfg.fx,
                                                 fx_touched,
                                                 None,
                                                 secret_origins,
                                                 env,
-                                            );
-                                            state.set_status(
-                                                "ALPHA CODERS API KEY CLEARED".to_string(),
-                                            );
+                                            ) {
+                                                state.set_status(
+                                                    "ALPHA CODERS API KEY CLEARED".to_string(),
+                                                );
+                                            }
                                         }
                                         ExtendedHitAction::FocusAlphaCodersKey => {
                                             state.focus_alphacoders_key_input();
@@ -5621,52 +6084,238 @@ pub fn run_gui(
                             }
                             HitAction::SelectMonitor(idx) => {
                                 user_edits.touched_display = true;
-                                state.applied_dirty = true;
+                                config_saver.persist_display_id = true;
                                 if has_real_monitors
                                     && let Some(m) = state.monitors.get(idx)
                                 {
                                     state.target_display = m.id.clone();
-                                    config_saver.mark_dirty(now);
+                                    let saved = flush_config_or_toast(
+                                        &mut config_saver,
+                                        &mut state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        secret_origins,
+                                        env,
+                                    );
+                                    if state.daemon_running {
+                                        if let Some(aid) = active_desktop_asset_id(&state, &cfg, &sources_by_id)
+                                            && !state.ipc_busy
+                                            && submit_apply_async(
+                                                &mut state,
+                                                &apply_worker,
+                                                &sources_by_id,
+                                                &v2_ctx,
+                                                &item_idx_by_id,
+                                                aid,
+                                                &cfg,
+                                                fx_touched,
+                                                &ga.socket_path,
+                                                env,
+                                                active_pinned_catalog_id.as_deref(),
+                                                has_real_monitors,
+                                            )
+                                        {
+                                            ipc_busy_since = Some(now);
+                                            in_flight_apply_asset = Some(aid);
+                                        } else {
+                                            state.applied_dirty = true;
+                                            if saved {
+                                                state.set_status_info(format!("TARGET D{} SAVED — CLICK APPLY", idx + 1));
+                                            }
+                                        }
+                                    } else {
+                                        state.applied_dirty = true;
+                                    }
                                 } else {
                                     state.target_display = "all".to_string();
+                                    state.applied_dirty = true;
+                                    if flush_config_or_toast(
+                                        &mut config_saver,
+                                        &mut state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        secret_origins,
+                                        env,
+                                    ) {
+                                        state.set_status_info("DETECTING DISPLAYS — TARGET SET TO ALL".to_string());
+                                    }
                                 }
                             }
                             HitAction::TargetAll => {
                                 user_edits.touched_display = true;
-                                state.applied_dirty = true;
+                                config_saver.persist_display_id = true;
                                 state.target_display = "all".to_string();
-                                config_saver.mark_dirty(now);
+                                let saved = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.daemon_running {
+                                    if let Some(aid) = active_desktop_asset_id(&state, &cfg, &sources_by_id)
+                                        && !state.ipc_busy
+                                        && submit_apply_async(
+                                            &mut state,
+                                            &apply_worker,
+                                            &sources_by_id,
+                                            &v2_ctx,
+                                            &item_idx_by_id,
+                                            aid,
+                                            &cfg,
+                                            fx_touched,
+                                            &ga.socket_path,
+                                            env,
+                                            active_pinned_catalog_id.as_deref(),
+                                            has_real_monitors,
+                                        )
+                                    {
+                                        ipc_busy_since = Some(now);
+                                        in_flight_apply_asset = Some(aid);
+                                    } else {
+                                        state.applied_dirty = true;
+                                        if saved {
+                                            state.set_status_info("TARGET ALL SAVED — CLICK APPLY".to_string());
+                                        }
+                                    }
+                                } else {
+                                    state.applied_dirty = true;
+                                }
                             }
                             HitAction::SetFit(fi) => {
-                                state.applied_dirty = true;
                                 state.fit_mode = match fi {
                                     1 => FitMode::Fit,
                                     2 => FitMode::Stretch,
                                     _ => FitMode::Fill,
                                 };
-                                config_saver.mark_dirty(now);
+                                let _ = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.daemon_running {
+                                    if let Some(aid) = active_desktop_asset_id(&state, &cfg, &sources_by_id)
+                                        && !state.ipc_busy
+                                        && submit_apply_async(
+                                            &mut state,
+                                            &apply_worker,
+                                            &sources_by_id,
+                                            &v2_ctx,
+                                            &item_idx_by_id,
+                                            aid,
+                                            &cfg,
+                                            fx_touched,
+                                            &ga.socket_path,
+                                            env,
+                                            active_pinned_catalog_id.as_deref(),
+                                            has_real_monitors,
+                                        )
+                                    {
+                                        ipc_busy_since = Some(now);
+                                        in_flight_apply_asset = Some(aid);
+                                    } else {
+                                        push_live_daemon_params(&daemon_ipc, &state);
+                                        state.applied_dirty = true;
+                                    }
+                                } else {
+                                    state.applied_dirty = true;
+                                }
                             }
                             HitAction::SetRenderScale(ri) => {
-                                state.applied_dirty = true;
-                                state.render_scale = match ri {
-                                    0 => 0.50,
-                                    2 => 1.00,
-                                    _ => 0.75,
-                                };
-                                config_saver.mark_dirty(now);
+                                if ri == AUTOSTART_ENABLE_SENTINEL || ri == AUTOSTART_DISABLE_SENTINEL {
+                                    if !state.autostart_supported {
+                                        state.set_status_error(
+                                            "LAUNCH AT LOGIN UNAVAILABLE ON THIS OS".to_string(),
+                                        );
+                                    } else {
+                                        let want = ri == AUTOSTART_ENABLE_SENTINEL;
+                                        if want != state.autostart_enabled && !autostart_ipc_pending {
+                                            user_edits.touched_autostart = true;
+                                            state.autostart_enabled = want;
+                                            autostart_ipc_pending = true;
+                                            daemon_ipc.request_autostart(want, env.clone());
+                                        }
+                                    }
+                                } else {
+                                    state.render_scale = match ri {
+                                        0 => 0.50,
+                                        2 => 1.00,
+                                        _ => 0.75,
+                                    };
+                                    let _ = flush_config_or_toast(
+                                        &mut config_saver,
+                                        &mut state,
+                                        &cfg.fx,
+                                        fx_touched,
+                                        None,
+                                        secret_origins,
+                                        env,
+                                    );
+                                    if state.daemon_running {
+                                        push_live_daemon_params(&daemon_ipc, &state);
+                                    } else {
+                                        state.applied_dirty = true;
+                                    }
+                                }
                             }
                             HitAction::SetFps(fps) => {
-                                state.applied_dirty = true;
                                 state.fps_limit = clamp_fps(fps as i32) as u32;
-                                config_saver.mark_dirty(now);
+                                let _ = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.daemon_running {
+                                    push_live_daemon_params(&daemon_ipc, &state);
+                                } else {
+                                    state.applied_dirty = true;
+                                }
                             }
                             HitAction::TogglePauseFs => {
                                 state.pause_fullscreen = !state.pause_fullscreen;
-                                config_saver.mark_dirty(now);
+                                let _ = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.daemon_running {
+                                    push_live_daemon_params(&daemon_ipc, &state);
+                                } else {
+                                    state.applied_dirty = true;
+                                }
                             }
                             HitAction::TogglePauseBat => {
                                 state.pause_battery = !state.pause_battery;
-                                config_saver.mark_dirty(now);
+                                let _ = flush_config_or_toast(
+                                    &mut config_saver,
+                                    &mut state,
+                                    &cfg.fx,
+                                    fx_touched,
+                                    None,
+                                    secret_origins,
+                                    env,
+                                );
+                                if state.daemon_running {
+                                    push_live_daemon_params(&daemon_ipc, &state);
+                                } else {
+                                    state.applied_dirty = true;
+                                }
                             }
                         }
                     }
@@ -5692,6 +6341,7 @@ pub fn run_gui(
                 &mut has_real_monitors,
                 &user_edits,
             ) {
+                config_saver.persist_display_id = true;
                 if !user_edits.touched_wh_key {
                     let wh_key = state
                         .has_wallhaven_api_key()
@@ -5729,17 +6379,24 @@ pub fn run_gui(
         }
 
         if let Some(detected_monitors) = monitor_probe.poll_latest() {
-            apply_monitor_snapshot(
+            let (topology_changed, target_changed) = apply_monitor_snapshot(
                 &mut state,
                 &mut has_real_monitors,
                 &detected_monitors,
                 &cfg.display_id,
                 user_edits.touched_display,
             );
+            if target_changed {
+                config_saver.persist_display_id = true;
+                config_saver.mark_dirty(now);
+            }
+            if topology_changed && state.daemon_running {
+                daemon_ipc.request_reload_displays();
+            }
             frame_dirty = true;
         }
 
-        // Drain non-blocking daemon telemetry and TogglePause responses (`D03-P1-01/15`).
+        // Drain non-blocking daemon telemetry, TogglePause, live params, reload_displays & autostart.
         for ipc_upd in daemon_ipc.drain_updates() {
             frame_dirty = true;
             match ipc_upd {
@@ -5749,6 +6406,7 @@ pub fn run_gui(
                     if ok {
                         state.daemon_paused = paused;
                         state.daemon_auto_paused = false;
+                        daemon_ipc.request_telemetry();
                         state.set_status_info(if paused {
                             "WALLPAPER PAUSED".to_string()
                         } else {
@@ -5756,6 +6414,34 @@ pub fn run_gui(
                         });
                     } else {
                         state.set_status_error("COULD NOT REACH WALLPAPER ENGINE".to_string());
+                    }
+                }
+                DaemonIpcUpdate::ParamsResult { ok, error } => {
+                    if ok {
+                        daemon_ipc.request_telemetry();
+                    } else {
+                        state.applied_dirty = true;
+                        let detail = error.unwrap_or_else(|| "UNREACHABLE".to_string());
+                        state.set_status_error(format!("ENGINE UPDATE FAILED: {detail}"));
+                    }
+                }
+                DaemonIpcUpdate::ReloadDisplaysResult { ok } => {
+                    if !ok {
+                        state.set_status_error("COULD NOT RELOAD DISPLAYS ON ENGINE".to_string());
+                    }
+                }
+                DaemonIpcUpdate::AutostartResult { ok, enabled, error } => {
+                    autostart_ipc_pending = false;
+                    state.autostart_enabled = enabled;
+                    if ok {
+                        state.set_status_info(if enabled {
+                            "LAUNCH AT LOGIN ENABLED".to_string()
+                        } else {
+                            "LAUNCH AT LOGIN DISABLED".to_string()
+                        });
+                    } else {
+                        let detail = error.unwrap_or_else(|| "OS ERROR".to_string());
+                        state.set_status_error(format!("LAUNCH AT LOGIN FAILED: {detail}"));
                     }
                 }
             }
@@ -5787,8 +6473,9 @@ pub fn run_gui(
                         preview_dirty = true;
                     }
                 }
-                config_saver.flush_now(
-                    &state,
+                let _ = flush_config_or_toast(
+                    &mut config_saver,
+                    &mut state,
                     &cfg.fx,
                     fx_touched,
                     outcome.applied_target.as_deref(),
@@ -6351,8 +7038,15 @@ pub fn run_gui(
         if now.duration_since(last_ipc_poll) >= Duration::from_secs(2) {
             last_ipc_poll = now;
             daemon_ipc.request_telemetry();
+            if state.view == GuiView::Displays {
+                monitor_probe.request_refresh();
+            }
         }
-        config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, secret_origins, env);
+        if let Err(e) = config_saver.flush_if_due(now, &state, &cfg.fx, fx_touched, secret_origins, env) {
+            config_saver.dirty_since = None;
+            state.set_status_error(format!("SETTINGS SAVE FAILED: {e}"));
+            frame_dirty = true;
+        }
 
         // Advance optical fade-in, hover, status TTL, and motion springs.
         let mut fade_active = false;
@@ -6489,7 +7183,9 @@ pub fn run_gui(
     }
 
     // D03-P1-18: flush any trailing dirty GUI config edits cleanly before exit.
-    config_saver.flush_if_dirty(&state, &cfg.fx, fx_touched, secret_origins, env);
+    if let Err(e) = config_saver.flush_if_dirty(&state, &cfg.fx, fx_touched, secret_origins, env) {
+        eprintln!("rastra: final GUI config flush failed: {e}");
+    }
     host.preview_release();
     exit_code
 }
@@ -7239,7 +7935,8 @@ mod tests {
                 konachan_persist: false,
             },
             &env,
-        );
+        )
+        .expect("env save");
         let after_env = load_config_checked(&env.config_path()).unwrap();
         assert!(after_env.wallhaven_api_key.as_opt_str().is_none());
         assert!(after_env.alphacoders_api_key.as_opt_str().is_none());
@@ -7255,7 +7952,8 @@ mod tests {
                 konachan_persist: false,
             },
             &env,
-        );
+        )
+        .expect("keyfile save");
         let after_kf = load_config_checked(&env.config_path()).unwrap();
         assert!(after_kf.wallhaven_api_key.as_opt_str().is_none());
         assert!(after_kf.alphacoders_api_key.as_opt_str().is_none());
@@ -7275,7 +7973,8 @@ mod tests {
                 konachan_persist: true,
             },
             &env,
-        );
+        )
+        .expect("user save");
         let after_user = load_config_checked(&env.config_path()).unwrap();
         assert_eq!(
             after_user.wallhaven_api_key.as_opt_str(),
@@ -7353,48 +8052,54 @@ mod tests {
             alphacoders: WallhavenKeyOrigin::None,
             konachan_persist: false,
         };
-        assert!(!saver.flush_if_due(
-            t0 + Duration::from_millis(200),
-            &s,
-            &initial.fx,
-            false,
-            no_origins,
-            &env,
-        ));
+        assert!(!saver
+            .flush_if_due(
+                t0 + Duration::from_millis(200),
+                &s,
+                &initial.fx,
+                false,
+                no_origins,
+                &env,
+            )
+            .unwrap());
         assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, initial.fps_limit);
 
         // Second rapid click at +250 ms resets trailing 400 ms window.
         s.fps_limit = 60;
         saver.mark_dirty(t0 + Duration::from_millis(250));
-        assert!(!saver.flush_if_due(
-            t0 + Duration::from_millis(500),
-            &s,
-            &initial.fx,
-            false,
-            no_origins,
-            &env,
-        ));
+        assert!(!saver
+            .flush_if_due(
+                t0 + Duration::from_millis(500),
+                &s,
+                &initial.fx,
+                false,
+                no_origins,
+                &env,
+            )
+            .unwrap());
 
         // After >= 400 ms quiet period (250 + 400 = 650 ms), trailing flush writes once.
-        assert!(saver.flush_if_due(
-            t0 + Duration::from_millis(650),
-            &s,
-            &initial.fx,
-            false,
-            no_origins,
-            &env,
-        ));
+        assert!(saver
+            .flush_if_due(
+                t0 + Duration::from_millis(650),
+                &s,
+                &initial.fx,
+                false,
+                no_origins,
+                &env,
+            )
+            .unwrap());
         assert!(!saver.is_dirty());
         assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, 60);
 
         // Dirty edit flushed immediately on window close/exit (`flush_if_dirty`).
         s.fps_limit = 45;
         saver.mark_dirty(t0 + Duration::from_millis(700));
-        assert!(saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env));
+        assert!(saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env).unwrap());
         assert!(!saver.is_dirty());
         assert_eq!(load_config_checked(&env.config_path()).unwrap().fps_limit, 45);
         // Clean exit is a no-op.
-        assert!(!saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env));
+        assert!(!saver.flush_if_dirty(&s, &initial.fx, false, no_origins, &env).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7708,6 +8413,8 @@ mod tests {
         let edits = StartupUserEdits {
             touched_selection: true,
             touched_display: true,
+            touched_theme: false,
+            touched_autostart: false,
             touched_wh_key: true,
             touched_ac_key: false,
             touched_konachan: false,
@@ -7766,6 +8473,8 @@ mod tests {
                 v2_ctx: None,
                 catalog_tier: "v2",
                 preferred_active_asset_id: Some(extra_curated_id),
+                autostart_supported: true,
+                autostart_enabled: false,
                 monitors: vec![
                     MonitorInfo {
                         index: 0,
@@ -8707,5 +9416,121 @@ mod tests {
         engine.set_uploaded_depth(Some(101));
         cancel_studio_selection_jobs(&mut resolver, &mut engine, &mut pres, Some(202));
         assert_eq!(engine.uploaded_depth_asset(), None);
+    }
+
+    #[test]
+    fn v231_mt14_displays_persistence_hotplug_and_autostart_error_handling() {
+        let dir = std::env::temp_dir().join(format!("rastra_mt14_disp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 1,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let initial = WallpaperConfig {
+            display_id: "display-99".to_string(),
+            theme_id: "celadon_sage".to_string(),
+            ..WallpaperConfig::default()
+        };
+        save_config_checked(&env.config_path(), &initial, None).unwrap();
+
+        // 1. Pre-hydration / CLI --theme scoped saver must NOT clobber persisted display_id or theme_id.
+        let mut s = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
+        s.target_display = "all".to_string();
+        s.fps_limit = 30;
+        let mut saver = DebouncedConfigSaver::for_live_session(false);
+        let no_origins = GuiSecretOrigins {
+            wallhaven: WallhavenKeyOrigin::None,
+            alphacoders: WallhavenKeyOrigin::None,
+            konachan_persist: false,
+        };
+        assert!(flush_config_or_toast(
+            &mut saver,
+            &mut s,
+            &initial.fx,
+            false,
+            None,
+            no_origins,
+            &env,
+        ));
+        let persisted = load_config_checked(&env.config_path()).unwrap();
+        assert_eq!(persisted.fps_limit, 30);
+        assert_eq!(persisted.display_id, "display-99", "pre-hydration save must keep display_id");
+        assert_eq!(persisted.theme_id, "celadon_sage", "CLI --theme override must not overwrite config");
+
+        // 2. Unwritable config path surfaces error toast instead of swallowing failure.
+        let bad_env = AppEnv {
+            os_tag: 1,
+            home: dir.join("not-a-dir-file").to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        fs::write(&bad_env.home, b"blocker").unwrap();
+        assert!(!flush_config_or_toast(
+            &mut saver,
+            &mut s,
+            &initial.fx,
+            false,
+            None,
+            no_origins,
+            &bad_env,
+        ));
+        assert!(s.status_is_error());
+        assert!(s.status.contains("SETTINGS SAVE FAILED"));
+
+        // 3. Hotplug snapshot clears stale monitors on empty probe & clamps removed target_display.
+        let mut has_real = true;
+        let mons_2 = vec![
+            MonitorInfo {
+                index: 0,
+                display_id: "d-main".into(),
+                name: "Main".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 2.0,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                display_id: "d-ext".into(),
+                name: "Ext".into(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+        let (changed, _) = apply_monitor_snapshot(&mut s, &mut has_real, &mons_2, "d-ext", false);
+        assert!(changed && has_real && s.monitors.len() == 2 && s.target_display == "d-ext");
+        // Unplug external monitor: target_display must clamp to "all" and report target_changed.
+        let (changed2, target_reset) = apply_monitor_snapshot(&mut s, &mut has_real, &mons_2[..1], "d-ext", true);
+        assert!(changed2 && target_reset && s.monitors.len() == 1 && s.target_display == "all");
+        // Empty probe must clear state.monitors cleanly (never leave stale demo monitors).
+        let (changed3, _) = apply_monitor_snapshot(&mut s, &mut has_real, &[], "all", true);
+        assert!(changed3 && !has_real && s.monitors.is_empty());
+
+        // 4. Autostart roundtrip + invalid HOME non-blocking error handling.
+        let (sup, en0) = query_os_autostart(&env);
+        assert!(sup && !en0);
+        let host = bp_host::MockHost {
+            exe_path: "/Applications/Rastra.app/Contents/MacOS/rastra".to_string(),
+            ..bp_host::MockHost::default()
+        };
+        assert!(apply_os_autostart(true, &env, &host).expect("enable"));
+        assert_eq!(query_os_autostart(&env), (true, true));
+        assert!(!apply_os_autostart(false, &env, &host).expect("disable"));
+        assert_eq!(query_os_autostart(&env), (true, false));
+        let bad_auto_env = AppEnv { os_tag: 1, home: "relative/home".into(), ..env.clone() };
+        assert!(apply_os_autostart(true, &bad_auto_env, &host).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

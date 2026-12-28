@@ -1295,6 +1295,8 @@ pub struct GuiState {
     pub daemon_fps: Option<u32>,
     pub pause_fullscreen: bool,
     pub pause_battery: bool,
+    pub autostart_enabled: bool,
+    pub autostart_supported: bool,
     pub daemon_running: bool,
     pub daemon_paused: bool,
     pub daemon_auto_paused: bool,
@@ -1446,11 +1448,13 @@ impl GuiState {
             daemon_fps: None,
             pause_fullscreen: true,
             pause_battery: true,
-            daemon_running: true,
+            autostart_enabled: false,
+            autostart_supported: cfg!(any(target_os = "macos", target_os = "windows")),
+            daemon_running: false,
             daemon_paused: false,
             daemon_auto_paused: false,
-            daemon_rss_mb: 26.4,
-            daemon_gpu_ms: 1.4,
+            daemon_rss_mb: 0.0,
+            daemon_gpu_ms: 0.0,
             ipc_busy: false,
             status: String::new(),
             status_kind: StatusKind::Info,
@@ -1474,14 +1478,18 @@ impl GuiState {
     pub fn set_theme(&mut self, id: ThemeId) {
         self.theme_id = id;
         let (pal, next_dark) = resolve_theme_palette(id, self.auto_adapt, self.wallpaper_luma, self.auto_adapt_dark);
-        self.auto_adapt_dark = next_dark;
+        if self.auto_adapt {
+            self.auto_adapt_dark = next_dark;
+        }
         self.motion.theme_fade.transition_to(pal, self.motion.reduced_motion);
     }
 
     pub fn set_auto_adapt(&mut self, on: bool) {
         self.auto_adapt = on;
         let (pal, next_dark) = resolve_theme_palette(self.theme_id, on, self.wallpaper_luma, self.auto_adapt_dark);
-        self.auto_adapt_dark = next_dark;
+        if on {
+            self.auto_adapt_dark = next_dark;
+        }
         self.motion.theme_fade.transition_to(pal, self.motion.reduced_motion);
     }
 
@@ -1496,7 +1504,9 @@ impl GuiState {
         self.bottom_left_luma = clamped_bl;
         let (pal, next_dark) =
             resolve_theme_palette(self.theme_id, self.auto_adapt, self.wallpaper_luma, self.auto_adapt_dark);
-        self.auto_adapt_dark = next_dark;
+        if self.auto_adapt {
+            self.auto_adapt_dark = next_dark;
+        }
         self.motion.theme_fade.transition_to(pal, self.motion.reduced_motion);
     }
 
