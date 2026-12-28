@@ -239,7 +239,7 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         bool disp_fx_anim = bp_win_fx_bytes_animated(daemon->fx_params, daemon->fx_params_len);
         for (int i = 0; i < cur_disp; i++) {
             BpWinDisplay *d = &daemon->displays[i];
-            if (d->dib || d->paused || daemon->mode == BP_MODE_WEB) continue;
+            if (bp_win_display_is_static(d) || d->paused || daemon->mode == BP_MODE_WEB) continue;
             bool local_fx_anim = bp_win_fx_has_grain(d->fx) || (bp_win_fx_is_active(d->fx) && disp_fx_anim);
             if ((daemon->mode == BP_MODE_IMAGE || daemon->mode == BP_MODE_SCENE) &&
                 !d->image_dirty && !local_fx_anim && !d->transition_snapshot &&

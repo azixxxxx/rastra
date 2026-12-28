@@ -19,8 +19,9 @@ typedef struct { float resolution[2], time, dpr, mouse[2], seed, pad; } BpPrevie
     id<MTLRenderPipelineState> copyPso; id<MTLComputePipelineState> lumaPso; id<MTLSamplerState> linSampler;
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *shaderCache, *fxCache;
     NSMutableArray<NSNumber *> *shaderOrder, *fxOrder; NSMutableSet<NSNumber *> *compilingKeys, *failedKeys;
+    NSNumber *wantedKeys[2]; dispatch_queue_t compileQueues[2];
     dispatch_semaphore_t lumaSem; uint32_t width, height; uint64_t bytes, depthBytes, lastLumaMs;
-    _Atomic uint32_t lumaBits; _Atomic uint64_t gen; bool hasLuma, destroyed;
+    _Atomic uint32_t lumaBits; _Atomic uint64_t gen; bool hasLuma, compilePending, destroyed;
 } @end
 @implementation BpPreviewState @end
 static uint64_t bp_preview_ms(void) { return (uint64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL); }
@@ -36,8 +37,7 @@ static void bp_pv_store_luma(BpPreviewState *st, float f) {
 }
 static void bp_pv_sanitize_fx(uint8_t fxp[BP_PV_FX_V2_BYTES]) {
     float v[64]; memcpy(v, fxp, sizeof(v)); static const float def[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0};
-    for (int i = 0; i < 64; i++) if (!isfinite(v[i])) v[i] = i < 16 ? def[i] : (i == 34 || i == 47 ? 1.0f : 0.0f);
-    memcpy(fxp, v, sizeof(v));
+    for (int i = 0; i < 64; i++) if (!isfinite(v[i])) v[i] = i < 16 ? def[i] : (i == 34 || i == 47 ? 1.0f : 0.0f); memcpy(fxp, v, sizeof(v));
 }
 static const char *bp_pv_helper_msl =
     "#include <metal_stdlib>\nusing namespace metal;\n"
@@ -56,10 +56,13 @@ void *bp_ui_metal_preview_create(void) {
     st->shaderCache = [NSMutableDictionary dictionary]; st->fxCache = [NSMutableDictionary dictionary];
     st->shaderOrder = [NSMutableArray array]; st->fxOrder = [NSMutableArray array];
     st->compilingKeys = [NSMutableSet set]; st->failedKeys = [NSMutableSet set];
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    st->compileQueues[0] = dispatch_queue_create("rastra.ui.preview.shader", attr); st->compileQueues[1] = dispatch_queue_create("rastra.ui.preview.fx", attr);
     st->lumaSem = dispatch_semaphore_create(1); return (__bridge_retained void *)st;
 }
 static void bp_preview_clear_locked(BpPreviewState *st) {
     atomic_fetch_add_explicit(&st->gen, 1u, memory_order_acq_rel); [st->failedKeys removeAllObjects];
+    st->wantedKeys[0] = nil; st->wantedKeys[1] = nil; st->compilePending = false;
     st->lastFx = nil; st->baseTex = nil; st->target = nil; st->lumaTexture = nil;
     st->width = st->height = 0; st->bytes = 0; st->lastLumaMs = 0; st->hasLuma = false; bp_pv_store_luma(st, 0.0f);
 }
@@ -99,24 +102,24 @@ static id<MTLRenderPipelineState> bp_pv_compile_pso(id<MTLDevice> dev, NSString 
 }
 static void bp_pv_cache_insert_locked(BpPreviewState *st, bool isFx, NSNumber *key, id<MTLRenderPipelineState> pso) {
     NSMutableDictionary *c = isFx ? st->fxCache : st->shaderCache; NSMutableArray *order = isFx ? st->fxOrder : st->shaderOrder;
-    NSUInteger cap = isFx ? BP_PV_FX_CACHE_CAP : BP_PV_SHADER_CACHE_CAP;
+    NSUInteger cap = isFx ? BP_PV_FX_CACHE_CAP : BP_PV_SHADER_CACHE_CAP; NSNumber *want = st->wantedKeys[isFx ? 1 : 0];
     if (!c[key]) {
-        while (order.count >= cap) { NSNumber *e = order.firstObject; [order removeObjectAtIndex:0]; if (e) [c removeObjectForKey:e]; }
+        while (order.count >= cap) {
+            NSUInteger evict = (want && order.count > 1 && [order[0] isEqual:want]) ? 1u : 0u;
+            NSNumber *e = order[evict]; [order removeObjectAtIndex:evict]; if (e) [c removeObjectForKey:e];
+        }
         [order addObject:key];
     }
     c[key] = pso;
 }
 static void bp_pv_bind_device_locked(BpPreviewState *st, id<MTLDevice> dev) {
-    if (st->device == dev) return;
-    bp_preview_clear_locked(st); bp_pv_reset_caches_locked(st); st->device = dev;
+    if (st->device != dev) { bp_preview_clear_locked(st); bp_pv_reset_caches_locked(st); st->device = dev; }
 }
-BpUiErr bp_ui_metal_preview_upload_depth_r8(void *opaque, id<MTLDevice> device,
-    const uint8_t *r8, uint32_t width, uint32_t height) {
+BpUiErr bp_ui_metal_preview_upload_depth_r8(void *opaque, id<MTLDevice> device, const uint8_t *r8, uint32_t width, uint32_t height) {
     @autoreleasepool {
         BpPreviewState *st = (__bridge BpPreviewState *)opaque;
         if (!st || !device || (r8 && (!width || !height || width > 4096u || height > 4096u))) return BP_UI_ERR_INVALID_ARG;
-        id<MTLTexture> tex = r8 ? bp_pv_mk_r8(device, r8, width, height) : nil;
-        if (r8 && !tex) return BP_UI_ERR_OOM;
+        id<MTLTexture> tex = r8 ? bp_pv_mk_r8(device, r8, width, height) : nil; if (r8 && !tex) return BP_UI_ERR_OOM;
         os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, device);
         if (!st->destroyed && st->device == device) { st->depthTex = tex; st->depthBytes = tex ? (uint64_t)width * height : 0u; }
         os_unfair_lock_unlock(&st->lock); return BP_UI_OK;
@@ -128,42 +131,41 @@ static void bp_pv_mark_failed_locked(BpPreviewState *st, NSNumber *key) {
 static id<MTLRenderPipelineState> bp_pv_get_pso(BpPreviewState *st, id<MTLDevice> dev, bool isFx, bool syncMode,
     const char *src, size_t len, NSString *vsName, NSString *fsName, bool *outPending) {
     if (outPending) *outPending = false;
-    NSNumber *key = @(bp_pv_hash(src, len));
-    os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, dev);
+    int ch = isFx ? 1 : 0; NSNumber *key = @(bp_pv_hash(src, len));
+    os_unfair_lock_lock(&st->lock); bp_pv_bind_device_locked(st, dev); st->wantedKeys[ch] = key;
     id<MTLRenderPipelineState> cached = (isFx ? st->fxCache : st->shaderCache)[key];
     if (cached) { os_unfair_lock_unlock(&st->lock); return cached; }
     if (!syncMode) {
         if ([st->failedKeys containsObject:key]) { os_unfair_lock_unlock(&st->lock); return nil; }
-        BOOL already = [st->compilingKeys containsObject:key];
-        if (!already) [st->compilingKeys addObject:key];
-        os_unfair_lock_unlock(&st->lock);
-        if (outPending) *outPending = true;
+        BOOL already = [st->compilingKeys containsObject:key]; if (!already) [st->compilingKeys addObject:key];
+        dispatch_queue_t q = st->compileQueues[ch] ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        os_unfair_lock_unlock(&st->lock); if (outPending) *outPending = true;
         if (!already) {
             NSString *text = [[NSString alloc] initWithBytes:src length:len encoding:NSUTF8StringEncoding];
             if (!text) {
                 os_unfair_lock_lock(&st->lock); [st->compilingKeys removeObject:key]; bp_pv_mark_failed_locked(st, key);
                 os_unfair_lock_unlock(&st->lock); if (outPending) *outPending = false; return nil;
             }
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                @autoreleasepool {
-                    id<MTLRenderPipelineState> compiled = bp_pv_compile_pso(dev, text, vsName, fsName);
-                    os_unfair_lock_lock(&st->lock); [st->compilingKeys removeObject:key];
-                    if (!st->destroyed && st->device == dev) {
-                        if (compiled) bp_pv_cache_insert_locked(st, isFx, key, compiled);
-                        else bp_pv_mark_failed_locked(st, key);
-                    }
-                    os_unfair_lock_unlock(&st->lock); CFRunLoopWakeUp(CFRunLoopGetMain());
+            dispatch_async(q, ^{ @autoreleasepool {
+                os_unfair_lock_lock(&st->lock);
+                bool stillWanted = !st->destroyed && st->device == dev && [st->wantedKeys[ch] isEqual:key];
+                if (!stillWanted) { [st->compilingKeys removeObject:key]; os_unfair_lock_unlock(&st->lock); return; }
+                os_unfair_lock_unlock(&st->lock);
+                id<MTLRenderPipelineState> compiled = bp_pv_compile_pso(dev, text, vsName, fsName);
+                os_unfair_lock_lock(&st->lock); [st->compilingKeys removeObject:key];
+                bool wake = !st->destroyed && st->device == dev && [st->wantedKeys[ch] isEqual:key];
+                if (!st->destroyed && st->device == dev) {
+                    if (compiled) bp_pv_cache_insert_locked(st, isFx, key, compiled); else bp_pv_mark_failed_locked(st, key);
                 }
-            });
+                os_unfair_lock_unlock(&st->lock); if (wake) CFRunLoopWakeUp(CFRunLoopGetMain());
+            } });
         }
         return nil;
     }
     os_unfair_lock_unlock(&st->lock);
     NSString *text = [[NSString alloc] initWithBytes:src length:len encoding:NSUTF8StringEncoding];
-    id<MTLRenderPipelineState> pso = text ? bp_pv_compile_pso(dev, text, vsName, fsName) : nil;
-    if (!pso) return nil;
-    os_unfair_lock_lock(&st->lock);
-    if (!st->destroyed && st->device == dev) bp_pv_cache_insert_locked(st, isFx, key, pso);
+    id<MTLRenderPipelineState> pso = text ? bp_pv_compile_pso(dev, text, vsName, fsName) : nil; if (!pso) return nil;
+    os_unfair_lock_lock(&st->lock); if (!st->destroyed && st->device == dev) bp_pv_cache_insert_locked(st, isFx, key, pso);
     os_unfair_lock_unlock(&st->lock); return pso;
 }
 static BpUiErr bp_pv_ensure_helpers(BpPreviewState *st, id<MTLDevice> dev,
@@ -182,15 +184,14 @@ static BpUiErr bp_pv_ensure_helpers(BpPreviewState *st, id<MTLDevice> dev,
             lp = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:NULL error:&err]; if (!lp) return BP_UI_ERR_COMPILE;
         }
         if (!cp) {
-            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
-            rd.vertexFunction = [lib newFunctionWithName:@"cp_vs"]; rd.fragmentFunction = [lib newFunctionWithName:@"cp_fs"];
-            rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = [lib newFunctionWithName:@"cp_vs"];
+            rd.fragmentFunction = [lib newFunctionWithName:@"cp_fs"]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
             cp = [dev newRenderPipelineStateWithDescriptor:rd error:&err]; if (!cp) return BP_UI_ERR_COMPILE;
         }
         if (!smp) {
             MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
-            sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-            smp = [dev newSamplerStateWithDescriptor:sd]; if (!smp) return BP_UI_ERR_DEVICE;
+            sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; smp = [dev newSamplerStateWithDescriptor:sd];
+            if (!smp) return BP_UI_ERR_DEVICE;
         }
         if (!dd) { uint8_t mid = 0x80u; dd = bp_pv_mk_r8(dev, &mid, 1u, 1u); if (!dd) return BP_UI_ERR_DEVICE; }
         os_unfair_lock_lock(&st->lock);
@@ -224,13 +225,11 @@ static BpUiErr bp_pv_ensure_targets(BpPreviewState *st, id<MTLDevice> dev, uint3
 }
 static float bp_pv_compute_luma_bytes(id<MTLTexture> lumaTex) {
     uint8_t px[64] = {0}; [lumaTex getBytes:px bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
-    uint32_t sum = 0; for (uint32_t i = 0; i < 64; i++) sum += px[i];
-    return (float)sum / (64.0f * 255.0f);
+    uint32_t sum = 0; for (uint32_t i = 0; i < 64; i++) sum += px[i]; return (float)sum / (64.0f * 255.0f);
 }
 static void bp_pv_commit_luma_locked(BpPreviewState *st, uint64_t curGen, float lv, uint64_t now, bool setMs) {
-    if (!st->destroyed && atomic_load_explicit(&st->gen, memory_order_acquire) == curGen) {
-        bp_pv_store_luma(st, lv); st->hasLuma = true; if (setMs) st->lastLumaMs = now;
-    }
+    if (st->destroyed || atomic_load_explicit(&st->gen, memory_order_acquire) != curGen) return;
+    bp_pv_store_luma(st, lv); st->hasLuma = true; if (setMs) st->lastLumaMs = now;
 }
 static void bp_pv_encode_luma(id<MTLCommandBuffer> cmd, id<MTLComputePipelineState> lumaPso,
     id<MTLSamplerState> samp, id<MTLTexture> target, id<MTLTexture> lumaTex) {
@@ -255,11 +254,12 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
         bool shPending = false, fxPending = false;
         id<MTLRenderPipelineState> shaderPso = hasShader
             ? bp_pv_get_pso(st, device, false, sync_mode, shader_src, shader_len, @"shader_vs", @"shader_fs", &shPending) : nil;
-        if (hasShader && !shaderPso && !shPending) return BP_UI_ERR_COMPILE;
-        id<MTLRenderPipelineState> fxPso = hasFx
+        id<MTLRenderPipelineState> fxPso = (!hasShader || shaderPso || shPending) && hasFx
             ? bp_pv_get_pso(st, device, true, sync_mode, fx_src, fx_len, @"fx_vs", @"fx_fs", &fxPending) : nil;
-        if (hasFx && !fxPso && !fxPending) return BP_UI_ERR_COMPILE;
-        uint8_t fxp[BP_PV_FX_V2_BYTES] = {0}; os_unfair_lock_lock(&st->lock);
+        if ((hasShader && !shaderPso && !shPending) || (hasFx && !fxPso && !fxPending)) {
+            os_unfair_lock_lock(&st->lock); st->compilePending = false; os_unfair_lock_unlock(&st->lock); return BP_UI_ERR_COMPILE;
+        }
+        uint8_t fxp[BP_PV_FX_V2_BYTES] = {0}; os_unfair_lock_lock(&st->lock); st->compilePending = shPending || fxPending;
         bool copyFb = fxPending && !hasShader && source_tex != nil && st->target == nil;
         if (!hasFx || !hasShader) st->lastFx = nil;
         if (fxPending && shaderPso) { fxPso = st->lastFx; hasFx = fxPso != nil; memcpy(fxp, st->lastParams, sizeof(fxp)); }
@@ -288,25 +288,22 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
         }
         id<MTLTexture> pass2In = hasShader ? baseTex : source_tex;
         if (hasFx || (!hasShader && source_tex)) {
-            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = targetTex; rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor]; rpd.colorAttachments[0].texture = targetTex;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd]; if (!enc) return BP_UI_ERR_DEVICE;
             if (hasFx) {
                 if (!fxPending) {
                     if (fx_params && fx_params_len) { memcpy(fxp, fx_params, fx_params_len); bp_pv_sanitize_fx(fxp); }
                     else { const float d[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0}; memcpy(fxp, d, 64u); }
                     if (hasShader) {
-                        os_unfair_lock_lock(&st->lock); st->lastFx = fxPso;
-                        memcpy(st->lastParams, fxp, sizeof(fxp)); os_unfair_lock_unlock(&st->lock);
+                        os_unfair_lock_lock(&st->lock); st->lastFx = fxPso; memcpy(st->lastParams, fxp, sizeof(fxp)); os_unfair_lock_unlock(&st->lock);
                     }
                 }
                 [enc setRenderPipelineState:fxPso]; [enc setVertexBytes:&frame length:sizeof(frame) atIndex:0];
                 [enc setFragmentBytes:&frame length:sizeof(frame) atIndex:0]; [enc setFragmentBytes:fxp length:sizeof(fxp) atIndex:1];
                 [enc setFragmentTexture:pass2In atIndex:0]; [enc setFragmentTexture:depthTex atIndex:1]; [enc setFragmentSamplerState:samp atIndex:0];
             } else {
-                float res2[2] = {(float)width, (float)height}; [enc setRenderPipelineState:copyPso];
-                [enc setFragmentBytes:res2 length:sizeof(res2) atIndex:0];
+                float res2[2] = {(float)width, (float)height}; [enc setRenderPipelineState:copyPso]; [enc setFragmentBytes:res2 length:sizeof(res2) atIndex:0];
                 [enc setFragmentTexture:pass2In atIndex:0]; [enc setFragmentSamplerState:samp atIndex:0];
             }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
@@ -324,8 +321,8 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
             bp_pv_encode_luma(cmd, lumaPso, samp, targetTex, lumaTex);
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { @autoreleasepool {
                 if (cb.status == MTLCommandBufferStatusCompleted) {
-                    float lv = bp_pv_compute_luma_bytes(lumaTex);
-                    os_unfair_lock_lock(&st->lock); bp_pv_commit_luma_locked(st, curGen, lv, 0, false); os_unfair_lock_unlock(&st->lock);
+                    float lv = bp_pv_compute_luma_bytes(lumaTex); os_unfair_lock_lock(&st->lock);
+                    bp_pv_commit_luma_locked(st, curGen, lv, 0, false); os_unfair_lock_unlock(&st->lock);
                 }
                 dispatch_semaphore_signal(sem);
             } }];
@@ -334,9 +331,8 @@ BpUiErr bp_ui_metal_preview_render_ex(void *opaque, id<MTLDevice> device, id<MTL
         if (out_luma) *out_luma = bp_pv_load_luma(st); return BP_UI_OK;
     }
 }
-BpUiErr bp_ui_metal_preview_render(void *opaque, id<MTLDevice> device, id<MTLCommandQueue> queue,
-    const char *source, size_t source_len, const uint8_t *params, size_t params_len,
-    uint32_t width, uint32_t height, float time_sec, bool sync_mode, float *out_luma) {
+BpUiErr bp_ui_metal_preview_render(void *opaque, id<MTLDevice> device, id<MTLCommandQueue> queue, const char *source, size_t source_len,
+    const uint8_t *params, size_t params_len, uint32_t width, uint32_t height, float time_sec, bool sync_mode, float *out_luma) {
     return bp_ui_metal_preview_render_ex(opaque, device, queue, source, source_len, params, params_len,
         nil, NULL, 0, NULL, 0, width, height, time_sec, 1.0f, sync_mode, out_luma);
 }
@@ -347,4 +343,8 @@ id<MTLTexture> bp_ui_metal_preview_texture(void *opaque) {
 uint64_t bp_ui_metal_preview_bytes(void *opaque) {
     BpPreviewState *st = (__bridge BpPreviewState *)opaque; if (!st) return 0;
     os_unfair_lock_lock(&st->lock); uint64_t b = st->bytes + st->depthBytes; os_unfair_lock_unlock(&st->lock); return b;
+}
+bool bp_ui_metal_preview_pending(const void *opaque) {
+    BpPreviewState *st = (__bridge BpPreviewState *)opaque; if (!st) return false;
+    os_unfair_lock_lock(&st->lock); bool p = st->compilePending; os_unfair_lock_unlock(&st->lock); return p;
 }

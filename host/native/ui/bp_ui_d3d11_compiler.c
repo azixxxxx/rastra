@@ -146,36 +146,69 @@ enum { BP_SLOT_EMPTY = 0, BP_SLOT_RUNNING = 1, BP_SLOT_READY = 2, BP_SLOT_FAILED
 typedef struct BpUiDxbcSlot {
     uint64_t hash, gen; size_t len, vs_len, ps_len; HRESULT hr; uint8_t state; uint8_t *vs, *ps;
 } BpUiDxbcSlot;
+typedef struct BpUiDxbcQueued {
+    bool active; char *src; size_t len; uint64_t hash, gen; char vs_entry[32], ps_entry[32];
+} BpUiDxbcQueued;
 struct BpUiDxbcPool {
-    SRWLOCK lock; volatile LONG refs; bool destroyed; uint32_t inflight; uint64_t gen; BpUiDxbcSlot slots[2];
+    SRWLOCK lock; volatile LONG refs; bool destroyed; uint32_t inflight; uint64_t gen; HWND wake_hwnd;
+    BpUiDxbcSlot slots[2]; BpUiDxbcQueued queued[2];
 };
 typedef struct BpUiDxbcJob {
     BpUiDxbcPool *pool; char *src; size_t len; uint64_t hash, gen; bool is_fx; char vs_entry[32], ps_entry[32];
 } BpUiDxbcJob;
 
 static void bp_ui_dxbc_slot_clear(BpUiDxbcSlot *s) { free(s->vs); free(s->ps); memset(s, 0, sizeof(*s)); }
+static void bp_ui_dxbc_queued_clear(BpUiDxbcQueued *q) { free(q->src); memset(q, 0, sizeof(*q)); }
 static void bp_ui_dxbc_pool_release(BpUiDxbcPool *pool) {
     if (InterlockedDecrement(&pool->refs) == 0) {
-        bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]); free(pool);
+        bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]);
+        bp_ui_dxbc_queued_clear(&pool->queued[0]); bp_ui_dxbc_queued_clear(&pool->queued[1]); free(pool);
     }
 }
 BpUiDxbcPool *bp_ui_dxbc_pool_create(void) {
     BpUiDxbcPool *pool = (BpUiDxbcPool *)calloc(1u, sizeof(*pool)); if (!pool) return NULL;
     InitializeSRWLock(&pool->lock); pool->refs = 1; pool->gen = 1u; return pool;
 }
+void bp_ui_dxbc_pool_set_wake_hwnd(BpUiDxbcPool *pool, HWND hwnd) {
+    if (!pool) return;
+    AcquireSRWLockExclusive(&pool->lock); pool->wake_hwnd = hwnd; ReleaseSRWLockExclusive(&pool->lock);
+}
 void bp_ui_dxbc_pool_invalidate(BpUiDxbcPool *pool) {
     if (!pool) return;
     AcquireSRWLockExclusive(&pool->lock);
     pool->gen += 1u; bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]);
+    bp_ui_dxbc_queued_clear(&pool->queued[0]); bp_ui_dxbc_queued_clear(&pool->queued[1]);
     ReleaseSRWLockExclusive(&pool->lock);
 }
 void bp_ui_dxbc_pool_destroy(BpUiDxbcPool *pool) {
     if (!pool) return;
     AcquireSRWLockExclusive(&pool->lock);
-    pool->destroyed = true; pool->gen += 1u;
+    pool->destroyed = true; pool->gen += 1u; pool->wake_hwnd = NULL;
     bp_ui_dxbc_slot_clear(&pool->slots[0]); bp_ui_dxbc_slot_clear(&pool->slots[1]);
+    bp_ui_dxbc_queued_clear(&pool->queued[0]); bp_ui_dxbc_queued_clear(&pool->queued[1]);
     ReleaseSRWLockExclusive(&pool->lock);
     bp_ui_dxbc_pool_release(pool);
+}
+static BpUiDxbcJob *bp_ui_dxbc_pop_queued_locked(BpUiDxbcPool *pool, HWND *wake) {
+    if (pool->destroyed || pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) return NULL;
+    for (int i = 0; i < 2; ++i) {
+        int ch = i == 0 ? 1 : 0;
+        BpUiDxbcQueued *q = &pool->queued[ch];
+        if (!q->active || q->gen != pool->gen) { bp_ui_dxbc_queued_clear(q); continue; }
+        BpUiDxbcJob *job = (BpUiDxbcJob *)calloc(1u, sizeof(*job));
+        if (!job) {
+            BpUiDxbcSlot *ns = &pool->slots[ch]; bp_ui_dxbc_slot_clear(ns);
+            ns->hash = q->hash; ns->len = q->len; ns->gen = q->gen; ns->state = BP_SLOT_FAILED; ns->hr = E_OUTOFMEMORY;
+            bp_ui_dxbc_queued_clear(q); if (wake && !*wake) *wake = pool->wake_hwnd; continue;
+        }
+        job->pool = pool; job->src = q->src; job->len = q->len; job->hash = q->hash; job->gen = q->gen; job->is_fx = ch == 1;
+        memcpy(job->vs_entry, q->vs_entry, sizeof(job->vs_entry)); memcpy(job->ps_entry, q->ps_entry, sizeof(job->ps_entry));
+        q->src = NULL; memset(q, 0, sizeof(*q));
+        BpUiDxbcSlot *ns = &pool->slots[ch]; bp_ui_dxbc_slot_clear(ns);
+        ns->hash = job->hash; ns->len = job->len; ns->gen = job->gen; ns->state = BP_SLOT_RUNNING;
+        pool->inflight += 1u; InterlockedIncrement(&pool->refs); return job;
+    }
+    return NULL;
 }
 static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
     (void)inst;
@@ -184,22 +217,39 @@ static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
     HRESULT hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->vs_entry, "vs_5_0", &vs, &vs_len);
     AcquireSRWLockShared(&pool->lock);
     BpUiDxbcSlot *current = &pool->slots[job->is_fx ? 1 : 0];
-    bool wanted = !pool->destroyed && current->gen == job->gen && current->hash == job->hash && current->len == job->len;
+    bool wanted = !pool->destroyed && pool->gen == job->gen && current->gen == job->gen
+        && current->hash == job->hash && current->len == job->len;
     ReleaseSRWLockShared(&pool->lock);
     if (SUCCEEDED(hr) && wanted) hr = bp_ui_d3d_compile_owned(job->src, job->len, "preview.hlsl", job->ps_entry, "ps_5_0", &ps, &ps_len);
     if (FAILED(hr)) { free(vs); free(ps); vs = ps = NULL; vs_len = ps_len = 0u; }
 
+    HWND wake = NULL; BpUiDxbcJob *next_job = NULL;
     AcquireSRWLockExclusive(&pool->lock);
     if (pool->inflight > 0u) pool->inflight -= 1u;
     BpUiDxbcSlot *s = &pool->slots[job->is_fx ? 1 : 0];
     if (wanted && !pool->destroyed && pool->gen == job->gen && s->gen == job->gen
         && s->hash == job->hash && s->len == job->len && s->state == BP_SLOT_RUNNING) {
         if (SUCCEEDED(hr) && vs && ps) {
-            s->vs = vs; s->vs_len = vs_len; s->ps = ps; s->ps_len = ps_len; s->state = BP_SLOT_READY;
-            vs = ps = NULL;
+            s->vs = vs; s->vs_len = vs_len; s->ps = ps; s->ps_len = ps_len; s->state = BP_SLOT_READY; vs = ps = NULL;
         } else { s->state = BP_SLOT_FAILED; s->hr = hr; }
+        wake = pool->wake_hwnd;
     }
+    next_job = bp_ui_dxbc_pop_queued_locked(pool, &wake);
     ReleaseSRWLockExclusive(&pool->lock);
+
+    if (next_job && !TrySubmitThreadpoolCallback(bp_ui_dxbc_worker, next_job, NULL)) {
+        AcquireSRWLockExclusive(&pool->lock);
+        if (pool->inflight > 0u) pool->inflight -= 1u;
+        BpUiDxbcSlot *ns = &pool->slots[next_job->is_fx ? 1 : 0];
+        if (ns->gen == next_job->gen && ns->hash == next_job->hash && ns->len == next_job->len) {
+            bp_ui_dxbc_slot_clear(ns);
+            ns->hash = next_job->hash; ns->len = next_job->len; ns->gen = next_job->gen; ns->state = BP_SLOT_FAILED; ns->hr = E_FAIL;
+            if (!wake) wake = pool->wake_hwnd;
+        }
+        ReleaseSRWLockExclusive(&pool->lock);
+        free(next_job->src); free(next_job); bp_ui_dxbc_pool_release(pool);
+    }
+    if (wake) (void)PostMessageW(wake, BP_UI_WM_DXBC_WAKE, 0, 0);
     free(vs); free(ps); free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
 }
 BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uint64_t hash,
@@ -211,31 +261,38 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
 
     AcquireSRWLockExclusive(&pool->lock);
     if (pool->destroyed) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
-    BpUiDxbcSlot *s = &pool->slots[is_fx ? 1 : 0];
+    int ch = is_fx ? 1 : 0; BpUiDxbcSlot *s = &pool->slots[ch]; BpUiDxbcQueued *q = &pool->queued[ch];
     if (s->gen == pool->gen && s->hash == hash && s->len == len) {
         if (s->state == BP_SLOT_READY) {
             *out_vs = s->vs; *out_vs_len = s->vs_len; *out_ps = s->ps; *out_ps_len = s->ps_len;
-            s->vs = s->ps = NULL; memset(s, 0, sizeof(*s));
+            s->vs = s->ps = NULL; memset(s, 0, sizeof(*s)); bp_ui_dxbc_queued_clear(q);
             ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_READY;
         }
         if (s->state == BP_SLOT_FAILED && s->hr == E_OUTOFMEMORY) {
             bp_ui_dxbc_slot_clear(s);
         } else {
-            uint8_t st = s->state;
-            ReleaseSRWLockExclusive(&pool->lock);
-            return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
+            uint8_t st = s->state; bp_ui_dxbc_queued_clear(q);
+            ReleaseSRWLockExclusive(&pool->lock); return st == BP_SLOT_RUNNING ? BP_UI_DXBC_PENDING : BP_UI_DXBC_FAILED;
         }
     }
-    bp_ui_dxbc_slot_clear(s); // Drop stale results even when both worker slots are occupied.
-    if (pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING; }
+    if (q->active && q->gen == pool->gen && q->hash == hash && q->len == len) {
+        ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING;
+    }
+    bp_ui_dxbc_slot_clear(s); bp_ui_dxbc_queued_clear(q);
+    if (pool->inflight >= BP_UI_DXBC_MAX_INFLIGHT) {
+        char *copy = (char *)malloc(len);
+        if (!copy) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
+        memcpy(copy, src, len);
+        q->active = true; q->src = copy; q->len = len; q->hash = hash; q->gen = pool->gen;
+        snprintf(q->vs_entry, sizeof(q->vs_entry), "%s", vs_entry); snprintf(q->ps_entry, sizeof(q->ps_entry), "%s", ps_entry);
+        ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_PENDING;
+    }
 
-    BpUiDxbcJob *job = (BpUiDxbcJob *)calloc(1u, sizeof(*job));
-    char *copy = job ? (char *)malloc(len) : NULL;
+    BpUiDxbcJob *job = (BpUiDxbcJob *)calloc(1u, sizeof(*job)); char *copy = job ? (char *)malloc(len) : NULL;
     if (!job || !copy) { free(copy); free(job); ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
     memcpy(copy, src, len);
     job->pool = pool; job->src = copy; job->len = len; job->hash = hash; job->gen = pool->gen; job->is_fx = is_fx;
-    snprintf(job->vs_entry, sizeof(job->vs_entry), "%s", vs_entry);
-    snprintf(job->ps_entry, sizeof(job->ps_entry), "%s", ps_entry);
+    snprintf(job->vs_entry, sizeof(job->vs_entry), "%s", vs_entry); snprintf(job->ps_entry, sizeof(job->ps_entry), "%s", ps_entry);
 
     s->hash = hash; s->len = len; s->gen = pool->gen; s->state = BP_SLOT_RUNNING;
     pool->inflight += 1u; InterlockedIncrement(&pool->refs);
@@ -246,8 +303,7 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
         if (pool->inflight > 0u) pool->inflight -= 1u;
         if (s->gen == job->gen && s->hash == hash && s->len == len) bp_ui_dxbc_slot_clear(s);
         ReleaseSRWLockExclusive(&pool->lock);
-        free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
-        return BP_UI_DXBC_FAILED;
+        free(job->src); free(job); bp_ui_dxbc_pool_release(pool); return BP_UI_DXBC_FAILED;
     }
     return BP_UI_DXBC_PENDING;
 }

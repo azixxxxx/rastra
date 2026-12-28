@@ -115,14 +115,14 @@ void bp_win_supervisor_destroy(HWND supervisor) {
     DestroyWindow(supervisor);
 }
 
-static BpErr bp_static_readback(BpWinDisplay *gpu, BpWinDisplay *d) {
-    if (!gpu || !d || !gpu->rtv || !gpu->device || !gpu->context || !d->dib_bits) return BP_ERR_INVALID_ARG;
-    if (!d->width || !d->height || gpu->width != d->width || gpu->height != d->height) return BP_ERR_INVALID_ARG;
-    if ((uint64_t)d->width * (uint64_t)d->height > 67108864ULL) return BP_ERR_TOO_LARGE;
+BpErr bp_win_static_readback(BpWinDisplay *gpu, UINT w, UINT h, void *out_bgra) {
+    if (!gpu || !gpu->rtv || !gpu->device || !gpu->context || !out_bgra) return BP_ERR_INVALID_ARG;
+    if (!w || !h || gpu->width != w || gpu->height != h) return BP_ERR_INVALID_ARG;
+    if ((uint64_t)w * (uint64_t)h > 67108864ULL) return BP_ERR_TOO_LARGE;
     ID3D11Resource *back = NULL;
     ID3D11RenderTargetView_GetResource(gpu->rtv, &back);
     if (!back) return BP_ERR_DEVICE_LOST;
-    D3D11_TEXTURE2D_DESC desc = { d->width, d->height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+    D3D11_TEXTURE2D_DESC desc = { w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
         D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
     ID3D11Texture2D *staging = NULL;
     HRESULT hr = ID3D11Device_CreateTexture2D(gpu->device, &desc, NULL, &staging);
@@ -132,12 +132,12 @@ static BpErr bp_static_readback(BpWinDisplay *gpu, BpWinDisplay *d) {
         D3D11_MAPPED_SUBRESOURCE map;
         hr = ID3D11DeviceContext_Map(gpu->context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map);
         if (SUCCEEDED(hr)) {
-            size_t row = (size_t)d->width * 4u;
+            size_t row = (size_t)w * 4u;
             if (!map.pData || (size_t)map.RowPitch < row) {
                 hr = E_FAIL;
             } else {
-                for (UINT y = 0; y < d->height; y++)
-                    memcpy((uint8_t *)d->dib_bits + (size_t)y * row,
+                for (UINT y = 0; y < h; y++)
+                    memcpy((uint8_t *)out_bgra + (size_t)y * row,
                         (uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch, row);
             }
             ID3D11DeviceContext_Unmap(gpu->context, (ID3D11Resource *)staging, 0);
@@ -185,13 +185,15 @@ BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scal
         return BP_ERR_INVALID_ARG;
     if (scale_mode < BP_SCALE_FILL || scale_mode > BP_SCALE_STRETCH) return BP_ERR_INVALID_ARG;
     if ((uint64_t)m->width * (uint64_t)m->height > 67108864ULL) return BP_ERR_TOO_LARGE;
+    if (bp_win_progman_is_raised())
+        return bp_win_static_dcomp_create(d, m, scale_mode, rgba, width, height, gpu);
     BpErr err = bp_win_display_window(d, m, 1.0f, scale_mode, true);
     if (err != BP_OK) return err;
     BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = m->width,
         .biHeight = -m->height, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
     d->dib = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &d->dib_bits, NULL, 0);
     if (!d->dib || !d->dib_bits) { err = BP_ERR_IO; goto fail; }
-    if (gpu) err = bp_static_readback(gpu, d);
+    if (gpu) err = bp_win_static_readback(gpu, d->width, d->height, d->dib_bits);
     else bp_static_pixels(d->dib_bits, m->width, m->height, rgba, width, height, scale_mode);
     if (err != BP_OK) goto fail;
     HDC dc = GetDC(d->hwnd);
