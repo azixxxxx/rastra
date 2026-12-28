@@ -3,11 +3,11 @@
 use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBuilder};
 use crate::ffi::*;
 use crate::state::{
-    is_error_status, live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter,
-    ContentPurity, DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
-    GuiView, ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory,
-    WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
-    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
+    live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter, ContentPurity,
+    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
+    ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenSorting,
+    STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES, ALL_FX_PALETTES,
+    ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
     ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
@@ -51,7 +51,9 @@ impl Drop for FrameAbortGuard {
 pub fn cmd_blade_origin(vw: f32) -> (f32, f32, f32) {
     let vw = if vw.is_finite() { vw.max(1.0) } else { MIN_VIEWPORT_W };
     let max_w = (vw - 24.0).max(320.0);
-    let w = CMD_BLADE_W.min((vw - 260.0).max(680.0)).min(max_w);
+    // Reserve 140pt symmetric side clearance on >= 960pt viewports so both macOS traffic lights
+    // (76pt left) and Windows 11 caption buttons (136pt right) stay clear at 1024px and up.
+    let w = CMD_BLADE_W.min((vw - 280.0).max(680.0)).min(max_w);
     // Symmetric horizontal margins; apply the traffic-light/caption left inset only when the
     // spare width supports it so the right margin never collapses to `0 pt` on narrow windows.
     let spare = (vw - w).max(0.0);
@@ -200,14 +202,18 @@ pub fn build_frame_with_window<'a>(
 
     b.close(); // root
 
-    // Non-blocking async IPC progress hairline under Command Blade
+    // Non-blocking async IPC progress hairline inset cleanly along the Command Blade bottom edge
+    // (stays clear of the outer `+` drafting corner ticks).
     if state.ipc_busy {
         b.cur_z = 25;
         let (bx, by, bw) = cmd_blade_origin(vw);
-        let seg_w = bw * 0.22;
-        let prog_x = bx + (bw - seg_w) * state.motion.ipc_phase;
-        b.raw_line(bx, by + CMD_BLADE_H + 1.0, bx + bw, by + CMD_BLADE_H + 1.0, pal.hairline, lw, false, 0.0);
-        b.raw_line(prog_x, by + CMD_BLADE_H + 1.0, prog_x + seg_w, by + CMD_BLADE_H + 1.0, pal.accent, snap_hairline_pt(2.0, scale), false, 0.0);
+        let inset_x = bx + 2.0;
+        let track_w = (bw - 4.0).max(20.0);
+        let seg_w = track_w * 0.24;
+        let prog_x = inset_x + (track_w - seg_w) * state.motion.ipc_phase.clamp(0.0, 1.0);
+        let py = snap_pt(by + CMD_BLADE_H - 1.5, scale);
+        b.raw_line(inset_x, py, inset_x + track_w, py, pal.hairline, lw, false, 0.0);
+        b.raw_line(prog_x, py, prog_x + seg_w, py, pal.accent, snap_hairline_pt(2.0, scale), false, 0.0);
     }
 
     // Drag-and-Drop drafting overlay (`+ DROP MEDIA TO IMPORT +`)
@@ -237,13 +243,15 @@ fn draw_status_toast(
         return;
     }
     b.cur_z = 20;
-    let is_err = is_error_status(raw);
+    let is_err = state.status_is_error();
+    let is_busy = state.status_is_busy();
     let max_tw = (vw - 64.0).clamp(220.0, 560.0);
-    let text_max = (max_tw - 54.0).max(110.0);
+    let max_text_w = (max_tw - 56.0).max(110.0);
     let msg = raw.to_uppercase();
-    let fitted = truncate_with_ellipsis(&msg, text_max, BP_FONT_MONO_SEMI, 8.8, 0.25);
-    let est_w = crate::text_fit::estimate_text_width(&fitted, BP_FONT_MONO_SEMI, 8.8, 0.25);
-    let tw = (est_w + 54.0).clamp(186.0, max_tw);
+    let est_w = crate::text_fit::estimate_text_width(&msg, BP_FONT_MONO_SEMI, 8.8, 0.25);
+    let tw = (est_w + 56.0).clamp(186.0, max_tw);
+    let actual_text_w = (tw - 56.0).min(max_text_w).max(80.0);
+    let fitted = truncate_with_ellipsis(&msg, actual_text_w, BP_FONT_MONO_SEMI, 8.8, 0.25);
     let th = 26.0;
     let tx = (vw - tw) * 0.5;
     let ty = if state.view == GuiView::Displays {
@@ -251,14 +259,25 @@ fn draw_status_toast(
     } else {
         CMD_BLADE_TOP + CMD_BLADE_H + 10.0
     };
-    let border = if is_err { pal.accent } else { pal.hairline };
+    let hovered = state.hovered_hit == Some(HitAction::DismissStatus);
+    let border = if is_err {
+        pal.accent
+    } else if hovered {
+        pal.ink.with_alpha(0.45)
+    } else {
+        pal.hairline
+    };
     b.raw_glass(tx, ty, tw, th, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.76)), border, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
     b.raw_ticks(tx, ty, tw, th, if is_err { pal.accent } else { pal.tick_ink }, 4.0, lw, false);
     b.hit(HitAction::DismissStatus, tx, ty, tw, th);
-    b.raw_rect(tx + 11.0, ty + 10.5, 5.0, 5.0, if is_err { pal.accent } else { pal.ink }, BpUiColor::clear(), 0.0);
-    b.raw_text(&fitted, tx + 23.0, ty, text_max, th, BP_FONT_MONO_SEMI, 8.8, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+    let dot_col = if is_err || is_busy { pal.accent } else { pal.ink };
+    b.raw_rect(tx + 11.0, ty + 10.5, 5.0, 5.0, dot_col, BpUiColor::clear(), 0.0);
+    b.raw_text(&fitted, tx + 23.0, ty, actual_text_w, th, BP_FONT_MONO_SEMI, 8.8, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
     // Subtle clickable `×` dismiss affordance on the right edge
     let x_div = tx + tw - 24.0;
+    if hovered {
+        b.raw_rect(x_div, ty + 1.0, 23.0, th - 2.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
+    }
     b.raw_line(x_div, ty + 6.0, x_div, ty + th - 6.0, pal.hairline.with_alpha(0.65), lw, false, 0.0);
     b.raw_text(
         "\u{00D7}",
@@ -268,7 +287,7 @@ fn draw_status_toast(
         th,
         BP_FONT_SANS_MED,
         10.5,
-        pal.muted,
+        if hovered { pal.ink } else { pal.muted },
         0.0,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
@@ -440,8 +459,8 @@ pub fn fx_slab_width(vw: f32) -> f32 {
 }
 
 pub fn fx_slab_rect(state: &GuiState) -> (f32, f32, f32, f32) {
-    let vw = state.viewport_w.max(320.0);
-    let vh = state.viewport_h.max(240.0);
+    let vw = state.viewport_w.max(MIN_VIEWPORT_W);
+    let vh = state.viewport_h.max(MIN_VIEWPORT_H);
     let w = fx_slab_width(vw);
     let x = vw - if vw < 720.0 { 24.0 } else { 32.0 } - w;
     let lay = fx_slab_layout(state, vh);
@@ -1620,7 +1639,7 @@ fn draw_library_overlays(
     let want_bars = usize::from(state.search_open) + usize::from(state.import_open);
     let avail_pop_h = (next_overlay_bottom - min_top - if want_bars > 0 { bar_h + 10.0 } else { 0.0 }).max(0.0);
     let pop_h = avail_pop_h.min(filters_popover_ideal_h(state));
-    let show_popover = state.filters_open && pop_h >= 210.0;
+    let show_popover = state.filters_open && pop_h >= 196.0;
 
     if show_popover {
         let pop_w = FILTER_POPOVER_W.min(vw - 48.0).max(300.0);
@@ -2378,19 +2397,21 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.hit(act, ox, ry, half_w, row_h);
     }
 
-    let tele_raw = if state.daemon_auto_paused {
+    let tele_raw = if !state.daemon_running {
+        "ENGINE OFFLINE · CLICK APPLY TO START".to_string()
+    } else if state.daemon_auto_paused {
         format!(
-            "IPC V1 · {:.1} MiB · GPU {:.1} ms · AUTO-PAUSED",
+            "ENGINE AUTO-PAUSED · {:.1} MiB · GPU {:.1} ms",
             state.daemon_rss_mb, state.daemon_gpu_ms
         )
     } else if state.daemon_paused {
         format!(
-            "IPC V1 · {:.1} MiB · GPU {:.1} ms · PAUSED",
+            "ENGINE PAUSED · {:.1} MiB · GPU {:.1} ms",
             state.daemon_rss_mb, state.daemon_gpu_ms
         )
     } else {
         format!(
-            "IPC V1 · {:.1} MiB · GPU {:.1} ms",
+            "ENGINE ACTIVE · {:.1} MiB · GPU {:.1} ms",
             state.daemon_rss_mb, state.daemon_gpu_ms
         )
     };
@@ -2597,17 +2618,22 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
 
     // Brand block: 10x10 sharp accent square + RASTRA bold grotesk
     b.raw_rect(bx + 16.0, by + 15.0, 10.0, 10.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("RASTRA", bx + 34.0, by, 112.0, CMD_BLADE_H, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, BP_UI_FLAG_TEXT_VCENTER);
+    b.raw_text("RASTRA", bx + 34.0, by, 88.0, CMD_BLADE_H, BP_FONT_SANS_BOLD, 12.0, pal.ink, 0.55, BP_UI_FLAG_TEXT_VCENTER);
 
     // Nav tabs: LIBRARY | STUDIO | DISPLAYS + sliding 2px underline spring
-    let nav_x = bx + 178.0;
+    let nav_x = bx + 136.0;
     let tabs = [
         ("LIBRARY", 0.0, 58.0, state.view == GuiView::Library, HitAction::TabLibrary),
         ("STUDIO", 72.0, 54.0, state.view == GuiView::Studio, HitAction::TabStudio),
         ("DISPLAYS", 140.0, 66.0, state.view == GuiView::Displays, HitAction::TabDisplays),
     ];
     for (ti, &(lbl, ox, tw, active, act)) in tabs.iter().enumerate() {
-        b.raw_text(lbl, nav_x + ox, by, tw, CMD_BLADE_H, if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED }, 10.5, if active { pal.ink } else { pal.muted }, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let hovered = state.hovered_hit == Some(act);
+        if hovered && !active {
+            b.raw_rect(nav_x + ox, by + 1.0, tw, CMD_BLADE_H - 2.0, pal.ink.with_alpha(0.06), BpUiColor::clear(), 0.0);
+        }
+        let ink = if active || hovered { pal.ink } else { pal.muted };
+        b.raw_text(lbl, nav_x + ox, by, tw, CMD_BLADE_H, if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED }, 10.5, ink, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(act, nav_x + ox, by, tw, CMD_BLADE_H);
         if ti < 2 {
             let dvx = nav_x + ox + tw + 7.0;
@@ -2618,46 +2644,128 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     let ul_w = state.motion.tab_underline_w.value;
     b.raw_rect(ul_x, by + CMD_BLADE_H - 2.0, ul_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
 
-    // Right cluster: telemetry + [ || ] + [ APPLY ] + 5 crisp 10x10 theme swatches
+    // Right cluster: telemetry + [ || ] + [ APPLY ] + 5 crisp 11x11 theme swatches
     let sw_start = bx + bw - 16.0 - (5.0 * 11.0 + 4.0 * 5.0);
+    let mut hovered_swatch: Option<(f32, ThemePalette)> = None;
     for (si, &tid) in ALL_THEMES.iter().enumerate() {
         let tp = theme_palette(tid);
         let sx = sw_start + si as f32 * 16.0;
         let sy = by + 14.5;
         // Highlight user-selected theme (`A03-12`).
         let active = tid == state.theme_id;
+        let hovered = state.hovered_hit == Some(HitAction::ThemeSwatch(si));
         let sw_col = if tid.is_dark() { tp.ground } else { tp.swatch_1 };
         if active {
             b.raw_rect(sx - 2.0, sy - 2.0, 15.0, 15.0, BpUiColor::clear(), pal.ink, 1.0);
+        } else if hovered {
+            b.raw_rect(sx - 2.0, sy - 2.0, 15.0, 15.0, BpUiColor::clear(), pal.ink.with_alpha(0.55), 1.0);
         }
         b.raw_rect(sx, sy, 11.0, 11.0, sw_col, pal.hairline, 1.0);
         b.hit(HitAction::ThemeSwatch(si), sx - 2.0, sy - 6.0, 15.0, 24.0);
+        if hovered {
+            hovered_swatch = Some((sx + 5.5, tp));
+        }
     }
 
     b.raw_line(sw_start - 12.0, by + 11.0, sw_start - 12.0, by + 29.0, pal.hairline, lw, false, 0.0);
 
-    let apply_x = sw_start - 74.0;
-    b.raw_rect(apply_x, by + 8.0, 52.0, 24.0, pal.accent, BpUiColor::clear(), 0.0);
-    b.raw_text("APPLY", apply_x, by + 8.0, 52.0, 24.0, BP_FONT_SANS_BOLD, 10.0, pal.accent_ink, 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-    b.hit(HitAction::Apply, apply_x, by + 6.0, 52.0, 28.0);
+    let apply_w = 60.0;
+    let apply_x = sw_start - 22.0 - apply_w;
+    let selected_id = state.effective_selected_id();
+    let can_apply = selected_id.is_some();
+    let is_applied = can_apply
+        && !state.ipc_busy
+        && !state.applied_dirty
+        && state.applied_asset_id == selected_id;
+    let apply_hovered = state.hovered_hit == Some(HitAction::Apply);
+    if !can_apply {
+        b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, pal.ink.with_alpha(0.06), pal.hairline, lw);
+        b.raw_text("APPLY", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.5, pal.muted.with_alpha(0.55), 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    } else if state.ipc_busy {
+        b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, pal.accent.with_alpha(0.76), BpUiColor::clear(), 0.0);
+        b.raw_text("SAVING", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
+    } else if is_applied {
+        let fill = pal.accent.with_alpha(if apply_hovered { 0.22 } else { 0.12 });
+        b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, fill, pal.accent, lw);
+        b.raw_text("APPLIED", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.0, pal.accent_text, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
+    } else {
+        let fill = if apply_hovered { pal.accent.with_alpha(0.90) } else { pal.accent };
+        let border = if apply_hovered { pal.ink.with_alpha(0.45) } else { BpUiColor::clear() };
+        b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, fill, border, if apply_hovered { lw } else { 0.0 });
+        b.raw_text("APPLY", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.8, pal.accent_ink, 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
+    }
 
     let pause_x = apply_x - 32.0;
-    b.raw_rect(pause_x, by + 8.0, 24.0, 24.0, BpUiColor::srgb(255, 255, 255, 0.10), pal.hairline, 1.0);
-    b.raw_text(if state.daemon_paused { "▶" } else { "||" }, pause_x, by + 8.0, 24.0, 24.0, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+    let pause_hovered = state.hovered_hit == Some(HitAction::TogglePause);
+    let effectively_paused = state.daemon_running && (state.daemon_paused || state.daemon_auto_paused);
+    let (pause_fill, pause_border, pause_ink, pause_glyph) = if !state.daemon_running {
+        (
+            pal.ink.with_alpha(if pause_hovered { 0.08 } else { 0.03 }),
+            pal.hairline.with_alpha(0.65),
+            pal.muted.with_alpha(0.55),
+            "||",
+        )
+    } else if effectively_paused {
+        (
+            pal.accent.with_alpha(if pause_hovered { 0.24 } else { 0.14 }),
+            pal.accent,
+            pal.ink,
+            "▶",
+        )
+    } else {
+        (
+            pal.ink.with_alpha(if pause_hovered { 0.14 } else { 0.06 }),
+            if pause_hovered { pal.ink.with_alpha(0.45) } else { pal.hairline },
+            pal.ink,
+            "||",
+        )
+    };
+    b.raw_rect(pause_x, by + 8.0, 24.0, 24.0, pause_fill, pause_border, lw);
+    b.raw_text(pause_glyph, pause_x, by + 8.0, 24.0, 24.0, BP_FONT_MONO_SEMI, 9.5, pause_ink, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     b.hit(HitAction::TogglePause, pause_x, by + 6.0, 24.0, 28.0);
 
-    // Hide telemetry below `bw < 690` so it never collides with `DISPLAYS` tab (`A04-17`).
-    if bw >= 690.0 {
+    // Hide telemetry below `bw < 680` so it never collides with `DISPLAYS` tab (`A04-17`).
+    if bw >= 680.0 {
         let disp_tag = if state.target_display == "all" {
             "ALL".to_string()
         } else if let Some(i) = state.monitors.iter().position(|m| m.id == state.target_display) {
             format!("D{}", i + 1)
         } else {
-            "D1".to_string()
+            "ALL".to_string()
         };
-        let shown_fps = state.daemon_fps.unwrap_or(state.fps_limit);
-        let tele_txt = format!("{disp_tag} · {shown_fps} FPS");
-        b.raw_text(&tele_txt, pause_x - 98.0, by, 86.0, CMD_BLADE_H, BP_FONT_MONO_REG, 9.5, pal.muted, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+        let tele_txt = if !state.daemon_running {
+            format!("{disp_tag} · OFFLINE")
+        } else if state.daemon_paused {
+            format!("{disp_tag} · PAUSED")
+        } else if state.daemon_auto_paused {
+            format!("{disp_tag} · AUTO")
+        } else {
+            let shown_fps = state.daemon_fps.unwrap_or(state.fps_limit);
+            format!("{disp_tag} · {shown_fps} FPS")
+        };
+        let tele_col = if !state.daemon_running {
+            pal.muted.with_alpha(0.75)
+        } else if effectively_paused {
+            pal.accent_text
+        } else {
+            pal.muted
+        };
+        b.raw_text(&tele_txt, pause_x - 110.0, by, 100.0, CMD_BLADE_H, BP_FONT_MONO_REG, 9.5, tele_col, 0.25, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    }
+
+    // Crisp 0px floating theme tooltip when hovering a swatch in the Command Blade.
+    if let Some((center_x, tp)) = hovered_swatch {
+        b.cur_z = 24;
+        let tip = format!("{} {}", tp.index_tag, tp.display_name);
+        let tip_w = (crate::text_fit::estimate_text_width(&tip, BP_FONT_MONO_SEMI, 8.2, 0.25) + 18.0).clamp(96.0, 180.0);
+        let tip_h = 20.0;
+        let tip_x = snap_pt((center_x - tip_w * 0.5).clamp(12.0, (vw - tip_w - 12.0).max(12.0)), b.scale);
+        let tip_y = snap_pt(by + CMD_BLADE_H + 6.0, b.scale);
+        b.raw_glass(tip_x, tip_y, tip_w, tip_h, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.84)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+        b.raw_text(&tip, tip_x, tip_y, tip_w, tip_h, BP_FONT_MONO_SEMI, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     }
 }
 

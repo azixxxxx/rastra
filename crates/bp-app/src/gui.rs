@@ -43,10 +43,10 @@ use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
     ALL_FX_PALETTES, ActiveDrag, AspectFilter, ContentPurity, ContentRating, FilterTab, FitMode,
     FxMode, FxPalette, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
-    MonitorSpec, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenSorting,
-    WallhavenTopRange, WallhavenTopic,
+    MonitorSpec, ResolutionFilter, StatusTag, StudioFxId, WallhavenCategory, WallhavenSorting,
+    WallhavenTopRange, WallhavenTopic, is_error_status,
 };
-use bp_ui::theme::{ALL_THEMES, ThemeId};
+use bp_ui::theme::{ALL_THEMES, ThemeId, theme_palette};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
 use bp_ui::{DetentTracker, Presenter, UiContext};
 
@@ -1345,6 +1345,187 @@ fn sanitize_live_ui_scale(scale: f32) -> f32 {
     }
 }
 
+/// Watchdog ceiling so a stalled/crashed apply worker can never latch `ipc_busy` forever.
+const IPC_BUSY_WATCHDOG: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalShortcut {
+    ViewLibrary,
+    ViewStudio,
+    ViewDisplays,
+    ToggleSearch,
+}
+
+fn shortcut_action_from_text_event(mods: u32, utf8_char: u32) -> Option<GlobalShortcut> {
+    let ctrl = (mods & BP_MOD_CTRL) != 0;
+    let alt = (mods & BP_MOD_ALT) != 0;
+    let super_mod = (mods & BP_MOD_SUPER) != 0;
+    let is_altgr = ctrl && alt && !super_mod;
+    let primary_cmd = super_mod || (ctrl && !is_altgr);
+    if !primary_cmd || alt {
+        return None;
+    }
+    let ch = char::from_u32(utf8_char)?;
+    match ch.to_ascii_lowercase() {
+        '1' => Some(GlobalShortcut::ViewLibrary),
+        '2' => Some(GlobalShortcut::ViewStudio),
+        '3' => Some(GlobalShortcut::ViewDisplays),
+        'f' => Some(GlobalShortcut::ToggleSearch),
+        _ => None,
+    }
+}
+
+fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
+    let top = hits
+        .iter()
+        .rev()
+        .copied()
+        .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)?;
+    match top.action {
+        HitAction::TabLibrary
+        | HitAction::TabStudio
+        | HitAction::TabDisplays
+        | HitAction::TogglePause
+        | HitAction::Apply
+        | HitAction::ThemeSwatch(_)
+        | HitAction::DismissStatus => Some(top.action),
+        _ => None,
+    }
+}
+
+fn is_text_input_hit(action: HitAction) -> bool {
+    if matches!(
+        action,
+        HitAction::FocusSearch
+            | HitAction::ToggleSearch
+            | HitAction::FocusImport
+            | HitAction::ToggleImport
+            | HitAction::FocusFxSearch
+            | HitAction::ClearFxSearch
+    ) {
+        return true;
+    }
+    matches!(
+        action.extended(),
+        Some(
+            ExtendedHitAction::ToggleWallhavenKeyEdit
+                | ExtendedHitAction::FocusWallhavenKey
+                | ExtendedHitAction::ToggleAlphaCodersKeyEdit
+                | ExtendedHitAction::FocusAlphaCodersKey
+        )
+    )
+}
+
+/// Translate raw internal error strings (`BP_ERR_*`, `io::Error`, HTTP/transport errors,
+/// Naga compiler diagnostics, worker failures) into concise, plain-English user-facing copy.
+fn humanize_status_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "SOMETHING WENT WRONG — PLEASE RETRY".to_string();
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if up.contains("BP_ERR_NOT_FOUND") {
+        return "COULD NOT APPLY — DISPLAY NOT FOUND".to_string();
+    }
+    if up.contains("BP_ERR_IPC_DISCONNECT")
+        || up.contains("PIPE CLOSED")
+        || up.contains("CONNECTION REFUSED")
+    {
+        return "WALLPAPER ENGINE OFFLINE — RETRY APPLY".to_string();
+    }
+    if up.contains("BP_ERR_IPC_BUSY") {
+        return "ENGINE BUSY — TRY AGAIN IN A MOMENT".to_string();
+    }
+    if up.contains("BP_ERR_UNSUPPORTED") {
+        return "NOT SUPPORTED ON THIS SYSTEM".to_string();
+    }
+    if up.contains("BP_ERR_INVALID_ARG") {
+        return "INVALID WALLPAPER OR DISPLAY SETTING".to_string();
+    }
+    if up.contains("BP_ERR_TIMEOUT") || up.contains("TIMEOUT") || up.contains("TIMED OUT") {
+        return "REQUEST TIMED OUT — CHECK CONNECTION".to_string();
+    }
+    if up.contains("HTTP 429") || up.contains("RATE LIMIT") || up.contains("COOLDOWN") {
+        return "RATE LIMITED — PLEASE WAIT A MOMENT".to_string();
+    }
+    if up.contains("HTTP 401") || up.contains("HTTP 403") || up.contains("UNAUTHORIZED") {
+        return "ACCESS DENIED — CHECK API KEY".to_string();
+    }
+    if up.contains("HTTP 404") {
+        return "WALLPAPER NO LONGER AVAILABLE".to_string();
+    }
+    if up.contains("HTTP 5") {
+        return "SERVER TEMPORARILY UNAVAILABLE".to_string();
+    }
+    if up.contains("LICENSE REJECTED") {
+        return "SKIPPED — INCOMPATIBLE LICENSE".to_string();
+    }
+    if up.contains("VERIFICATION FAILED") || up.contains("SHA") || up.contains("CHECKSUM") {
+        return "DOWNLOAD CORRUPTED — PLEASE RETRY".to_string();
+    }
+    if up.contains("NO SUCH FILE") || up.contains("OS ERROR 2") || up.contains("NOT FOUND") {
+        return "FILE NOT FOUND — CHECK PATH".to_string();
+    }
+    if up.contains("PERMISSION DENIED") || up.contains("OS ERROR 13") {
+        return "PERMISSION DENIED".to_string();
+    }
+    if up.contains("SHADER ERR") {
+        return "SHADER COULD NOT COMPILE".to_string();
+    }
+    if up.contains("GPU UPLOAD FAILED") {
+        return "COULD NOT LOAD PREVIEW ON GPU".to_string();
+    }
+    if up.contains("CATALOG V2 CONTEXT") {
+        return "CATALOG STILL LOADING — TRY AGAIN".to_string();
+    }
+    if up.contains("DEPTH AI")
+        && (up.contains("PANICKED")
+            || up.contains("EXITED")
+            || up.contains("UNEXPECTED")
+            || up.contains("ERR"))
+    {
+        return "DEPTH MODEL INSTALL FAILED — RETRY".to_string();
+    }
+    if up.contains("WORKER UNAVAILABLE")
+        || up.contains("INSTALLER PANICKED")
+        || up.contains("INSTALLER EXITED")
+        || up.contains("UNEXPECTED STATUS")
+    {
+        return "BACKGROUND TASK STOPPED — PLEASE RETRY".to_string();
+    }
+    if up.contains("TRANSPORT")
+        || up.contains("DNS")
+        || up.contains("OFFLINE")
+        || up.contains("NETWORK")
+        || up.contains("REDIRECT REJECTED")
+        || up.contains("INVALID JSON")
+    {
+        return "COULD NOT REACH CATALOG — CHECK CONNECTION".to_string();
+    }
+    if up.starts_with("IMPORT ERR") || up.starts_with("IMPORT SAVE ERR") {
+        return "COULD NOT IMPORT FILE".to_string();
+    }
+    if up.starts_with("HD ERR") {
+        return "COULD NOT LOAD HD PREVIEW".to_string();
+    }
+    if up.starts_with("APPLY ERR") || up.starts_with("PREPARE ERR") {
+        return "COULD NOT APPLY WALLPAPER — PLEASE RETRY".to_string();
+    }
+    if up.starts_with("CATALOG ERR") {
+        return "COULD NOT DOWNLOAD WALLPAPER".to_string();
+    }
+    // Strip any stray raw `BP_ERR_*` token or `(os error N)` suffix if an unknown error reaches here.
+    if up.contains("BP_ERR_") || up.contains("OS ERROR") || up.contains("ERR:") {
+        return "OPERATION FAILED — PLEASE RETRY".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn set_human_error(state: &mut GuiState, raw: &str) {
+    eprintln!("rastra: ui error: {}", raw.trim());
+    state.set_status_error(humanize_status_error(raw));
+}
+
 fn should_accept_text_input(mods: u32, utf8_char: u32) -> Option<char> {
     let ctrl = (mods & BP_MOD_CTRL) != 0;
     let alt = (mods & BP_MOD_ALT) != 0;
@@ -1747,6 +1928,10 @@ fn build_minimal_startup_state(
     let mut state = GuiState::new(view, theme_id, reduced_motion);
     apply_base_config_to_gui_state(&mut state, cfg, ga);
     state.target_display = "all".to_string();
+    // Live startup starts neutral until real IPC telemetry arrives (no fake demo metrics).
+    state.daemon_running = false;
+    state.daemon_rss_mb = 0.0;
+    state.daemon_gpu_ms = 0.0;
 
     // Seed purely in-memory built-in shaders (no disk `is_file()` probes) so Frame 0 is immediately interactive.
     let mut items = Vec::with_capacity(builtin_shader_metas().len());
@@ -2472,23 +2657,26 @@ fn submit_apply_async(
     env: &AppEnv,
     active_pinned_catalog_id: Option<&str>,
     has_real_monitors: bool,
-) {
+) -> bool {
     let Some(src) = sources_by_id.get(&asset_id) else {
-        return;
+        return false;
     };
     let Some(&idx) = item_idx_by_id.get(&asset_id) else {
-        return;
+        return false;
     };
-    let title = state.items[idx].title.clone();
+    let Some(item) = state.items.get(idx) else {
+        return false;
+    };
+    let title = item.title.clone();
     let source = if let Some(entry) = &src.catalog_v1 {
-        state.set_status(format!("DOWNLOADING {title}..."));
+        state.set_status_busy(format!("DOWNLOADING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::CatalogV1(entry.clone())
     } else if let Some(v2_ref) = &src.catalog_v2 {
         let Some(ctx) = v2_ctx else {
-            state.set_status("CATALOG V2 CONTEXT UNAVAILABLE".to_string());
-            return;
+            set_human_error(state, "CATALOG V2 CONTEXT UNAVAILABLE");
+            return false;
         };
-        state.set_status(format!("DOWNLOADING {title}..."));
+        state.set_status_busy(format!("DOWNLOADING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::CatalogV2 {
             bucket_root: ctx.bucket_root.clone(),
             local_v2_dir: ctx.local_v2_dir.clone(),
@@ -2504,19 +2692,19 @@ fn submit_apply_async(
             detail_index: v2_ref.detail_index,
         }
     } else if let Some((id, master_url)) = &src.wallhaven_item {
-        state.set_status(format!("DOWNLOADING {title}..."));
+        state.set_status_busy(format!("DOWNLOADING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::Wallhaven {
             id: id.clone(),
             master_url: master_url.clone(),
         }
     } else if let Some((id, master_url)) = &src.extra_source_item {
-        state.set_status(format!("DOWNLOADING {title}..."));
+        state.set_status_busy(format!("DOWNLOADING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::ExtraSource {
             id: id.clone(),
             master_url: master_url.clone(),
         }
     } else {
-        state.set_status(format!("APPLYING {title}..."));
+        state.set_status_busy(format!("APPLYING {title}..."), Some(StatusTag::Applying));
         ApplyTargetSource::Local(src.target.clone())
     };
 
@@ -2543,6 +2731,7 @@ fn submit_apply_async(
         env: env.clone(),
         prev_pinned_catalog_id: active_pinned_catalog_id.map(str::to_string),
     });
+    true
 }
 
 fn replace_wallhaven_items(
@@ -3109,10 +3298,11 @@ fn import_dropped_or_picked_path(
     sources_by_id: &mut HashMap<AssetId, LibrarySource>,
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     env: &AppEnv,
-) {
+) -> bool {
     let p = Path::new(path_str);
     if !p.exists() {
-        return;
+        state.set_status_error("FILE NOT FOUND — CHECK PATH".to_string());
+        return false;
     }
     let low = ascii_lower(path_str);
     let final_target = if low.ends_with(".fs")
@@ -3125,11 +3315,9 @@ fn import_dropped_or_picked_path(
         let mut sink_err = Vec::new();
         let rc = import_single_file(path_str, None, env, &mut sink_out, &mut sink_err);
         if rc != 0 {
-            state.set_status(format!(
-                "IMPORT ERR: {}",
-                String::from_utf8_lossy(&sink_err).trim()
-            ));
-            return;
+            let err_txt = String::from_utf8_lossy(&sink_err);
+            set_human_error(state, &format!("IMPORT ERR: {}", err_txt.trim()));
+            return false;
         }
         let stem = p
             .file_stem()
@@ -3139,8 +3327,9 @@ fn import_dropped_or_picked_path(
         if wgsl_dest.exists() {
             wgsl_dest.to_string_lossy().into_owned()
         } else {
-            state.set_status(String::from_utf8_lossy(&sink_out).trim().to_string());
-            return;
+            let label = stem.to_ascii_uppercase();
+            state.set_status_info(format!("IMPORTED {label}"));
+            return true;
         }
     } else {
         path_str.to_string()
@@ -3166,21 +3355,21 @@ fn import_dropped_or_picked_path(
         let original = match load_config_checked(&cfg_path) {
             Ok(c) => c,
             Err(e) => {
-                state.set_status(format!("IMPORT ERR: {e}"));
-                return;
+                set_human_error(state, &format!("IMPORT ERR: {e}"));
+                return false;
             }
         };
         let mut next_cfg = original.clone();
         let video = match next_cfg.register_local_video_fast(p, None) {
             Ok(v) => v,
             Err(e) => {
-                state.set_status(format!("IMPORT ERR: {e}"));
-                return;
+                set_human_error(state, &format!("IMPORT ERR: {e}"));
+                return false;
             }
         };
         if let Err(e) = save_config_checked(&cfg_path, &next_cfg, Some(&original)) {
-            state.set_status(format!("IMPORT SAVE ERR: {e}"));
-            return;
+            set_human_error(state, &format!("IMPORT SAVE ERR: {e}"));
+            return false;
         }
         let ratio = match (video.width, video.height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => (h as f32 / w as f32).clamp(0.58, 1.28),
@@ -3223,8 +3412,8 @@ fn import_dropped_or_picked_path(
     {
         state.selected_idx = existing_idx;
         state.selected_asset_id = Some(existing_id);
-        state.set_status(format!("IMPORTED {title}"));
-        return;
+        state.set_status_info(format!("IMPORTED {title}"));
+        return true;
     }
 
     let mut id = asset_id_from_key(&final_target);
@@ -3268,7 +3457,8 @@ fn import_dropped_or_picked_path(
     state.selected_asset_id = Some(id);
     state.mark_library_dirty();
     state.sync_layout();
-    state.set_status(format!("IMPORTED {title}"));
+    state.set_status_info(format!("IMPORTED {title}"));
+    true
 }
 
 fn remove_cached_file_logged(path: &Path) {
@@ -3688,6 +3878,9 @@ pub fn run_gui(
     let mut last_tick = start_t;
     let mut last_preview_tick = start_t - Duration::from_secs(1);
     let mut last_ipc_poll = start_t;
+    let mut ipc_busy_since: Option<Instant> = None;
+    let mut in_flight_apply_asset: Option<AssetId> = None;
+    let mut pause_ipc_pending = false;
     let mut exit_code: u8 = 0;
 
     while !state.quit_requested {
@@ -3770,14 +3963,15 @@ pub fn run_gui(
                 BP_EV_DROP_FILES => {
                     state.set_drag_over(false);
                     while let Some(dropped) = pres.take_dropped_path() {
-                        import_dropped_or_picked_path(
+                        if import_dropped_or_picked_path(
                             &dropped,
                             &mut state,
                             &mut sources_by_id,
                             &mut item_idx_by_id,
                             env,
-                        );
-                        preview_dirty = true;
+                        ) {
+                            preview_dirty = true;
+                        }
                     }
                 }
                 BP_EV_SCROLL => {
@@ -3826,7 +4020,51 @@ pub fn run_gui(
                             preview_dirty = true;
                         }
                     }
-                    BP_KEY_UP => {
+                    BP_KEY_TAB if !state.has_text_input_focus() => {
+                        let next_view = match (state.view, shift) {
+                            (GuiView::Library, false) | (GuiView::Displays, true) => {
+                                GuiView::Studio
+                            }
+                            (GuiView::Studio, false) | (GuiView::Library, true) => {
+                                GuiView::Displays
+                            }
+                            (GuiView::Displays, false) | (GuiView::Studio, true) => {
+                                GuiView::Library
+                            }
+                        };
+                        switch_gui_view(
+                            next_view,
+                            &mut state,
+                            &mut pres,
+                            &mut preview_engine,
+                            &mut master_resolver,
+                            &mut thumb_pipe,
+                            &item_idx_by_id,
+                            last_window.generation,
+                        );
+                        match next_view {
+                            GuiView::Library => state.sync_layout(),
+                            GuiView::Studio => {
+                                preview_engine.invalidate();
+                                preview_dirty = true;
+                            }
+                            GuiView::Displays => {
+                                monitor_probe.request_refresh();
+                            }
+                        }
+                    }
+                    BP_KEY_SPACE if !state.has_text_input_focus() && !state.filters_open => {
+                        if !state.daemon_running {
+                            state.set_status_info(
+                                "WALLPAPER ENGINE OFFLINE — CLICK APPLY TO START".to_string(),
+                            );
+                        } else if !pause_ipc_pending {
+                            pause_ipc_pending = true;
+                            let next_paused = !(state.daemon_paused || state.daemon_auto_paused);
+                            daemon_ipc.request_pause(next_paused);
+                        }
+                    }
+                    BP_KEY_UP if !state.has_text_input_focus() => {
                         state.selected_idx = state.selected_idx.saturating_sub(1);
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
@@ -3834,7 +4072,10 @@ pub fn run_gui(
                         master_resolver.cancel_depth();
                         preview_dirty = true;
                     }
-                    BP_KEY_DOWN if state.selected_idx + 1 < state.items.len() => {
+                    BP_KEY_DOWN
+                        if !state.has_text_input_focus()
+                            && state.selected_idx + 1 < state.items.len() =>
+                    {
                         state.selected_idx += 1;
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
@@ -3974,21 +4215,28 @@ pub fn run_gui(
                             // D03-P1-16: Enter on open Import bar never falls through to APPLY.
                             let path_in = state.import_path.trim().to_string();
                             if path_in.is_empty() {
-                                state.set_status("ENTER A FILE PATH TO IMPORT".to_string());
-                            } else {
-                                import_dropped_or_picked_path(
-                                    &path_in,
-                                    &mut state,
-                                    &mut sources_by_id,
-                                    &mut item_idx_by_id,
-                                    env,
-                                );
+                                state.set_status_info("ENTER A FILE PATH TO IMPORT".to_string());
+                            } else if import_dropped_or_picked_path(
+                                &path_in,
+                                &mut state,
+                                &mut sources_by_id,
+                                &mut item_idx_by_id,
+                                env,
+                            ) {
                                 state.import_open = false;
                                 state.import_path.clear();
                                 preview_dirty = true;
                             }
-                        } else if let Some(aid) = state.effective_selected_id() {
-                            submit_apply_async(
+                        } else if state.view == GuiView::Studio
+                            && state.fx_state.fx_search_focused
+                        {
+                            // Keep the active FX search filter and unfocus without applying.
+                            state.fx_state.fx_search_focused = false;
+                        } else if !state.has_text_input_focus()
+                            && !state.filters_open
+                            && let Some(aid) = state.effective_selected_id()
+                            && !(state.ipc_busy && in_flight_apply_asset == Some(aid))
+                            && submit_apply_async(
                                 &mut state,
                                 &apply_worker,
                                 &sources_by_id,
@@ -4001,15 +4249,80 @@ pub fn run_gui(
                                 env,
                                 active_pinned_catalog_id.as_deref(),
                                 has_real_monitors,
-                            );
+                            )
+                        {
+                            ipc_busy_since = Some(now);
+                            in_flight_apply_asset = Some(aid);
                         }
                     }
                     _ => {}
                 },
                 BP_EV_TEXT_INPUT => {
-                    // A05-10 & D03-P1-06: hidden Library inputs never capture keystrokes in Studio/Displays,
-                    // and Cmd/Ctrl shortcuts never inject literal characters (except Windows AltGr).
-                    if let Some(ch) = should_accept_text_input(ev.mods, ev.utf8_char) {
+                    if let Some(shortcut) = shortcut_action_from_text_event(ev.mods, ev.utf8_char) {
+                        match shortcut {
+                            GlobalShortcut::ViewLibrary => {
+                                switch_gui_view(
+                                    GuiView::Library,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
+                                state.sync_layout();
+                            }
+                            GlobalShortcut::ViewStudio => {
+                                switch_gui_view(
+                                    GuiView::Studio,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
+                                preview_engine.invalidate();
+                                preview_dirty = true;
+                            }
+                            GlobalShortcut::ViewDisplays => {
+                                switch_gui_view(
+                                    GuiView::Displays,
+                                    &mut state,
+                                    &mut pres,
+                                    &mut preview_engine,
+                                    &mut master_resolver,
+                                    &mut thumb_pipe,
+                                    &item_idx_by_id,
+                                    last_window.generation,
+                                );
+                                monitor_probe.request_refresh();
+                            }
+                            GlobalShortcut::ToggleSearch => {
+                                if state.view != GuiView::Library {
+                                    switch_gui_view(
+                                        GuiView::Library,
+                                        &mut state,
+                                        &mut pres,
+                                        &mut preview_engine,
+                                        &mut master_resolver,
+                                        &mut thumb_pipe,
+                                        &item_idx_by_id,
+                                        last_window.generation,
+                                    );
+                                    state.sync_layout();
+                                }
+                                state.search_open = true;
+                                state.import_open = false;
+                                state.cancel_wh_api_key_edit();
+                                state.cancel_ac_api_key_edit();
+                            }
+                        }
+                    } else if let Some(ch) = should_accept_text_input(ev.mods, ev.utf8_char) {
+                        // A05-10 & D03-P1-06: hidden Library inputs never capture keystrokes in Studio/Displays,
+                        // and Cmd/Ctrl shortcuts never inject literal characters (except Windows AltGr).
                         if state.view == GuiView::Library {
                             if state.wh_api_key_editing {
                                 state.push_wh_api_key_char(ch);
@@ -4028,6 +4341,7 @@ pub fn run_gui(
                                 state.fx_state.fx_search_focused = true;
                             } else if ch == '\\' && state.toggle_split_shortcut() {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 preview_dirty = true;
                             }
                         }
@@ -4045,6 +4359,7 @@ pub fn run_gui(
                         if state.active_drag != ActiveDrag::Speed {
                             fx_touched = true;
                         }
+                        state.applied_dirty = true;
                         handle_slider_drag(
                             &mut state,
                             &mut detents,
@@ -4056,6 +4371,11 @@ pub fn run_gui(
                         );
                         preview_dirty = true;
                     } else {
+                        let next_chrome_hover = hover_chrome_hit(&last_hits, px, py);
+                        if state.hovered_hit != next_chrome_hover {
+                            state.hovered_hit = next_chrome_hover;
+                            frame_dirty = true;
+                        }
                         let hovered = hover_asset_from_hits(&last_hits, px, py, &state.items);
                         state.set_hovered_asset(hovered);
                     }
@@ -4075,6 +4395,9 @@ pub fn run_gui(
                         .rev()
                         .copied()
                         .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h);
+                    if !hit.is_some_and(|h| is_text_input_hit(h.action)) {
+                        state.blur_text_inputs();
+                    }
                     if let Some(h) = hit {
                         match h.action {
                             HitAction::TabLibrary => {
@@ -4120,7 +4443,13 @@ pub fn run_gui(
                             }
                             HitAction::ThemeSwatch(i) => {
                                 if let Some(&tid) = ALL_THEMES.get(i) {
+                                    // Explicit theme selection takes immediate effect even if Auto Adapt was ON.
+                                    if state.auto_adapt {
+                                        state.auto_adapt = false;
+                                    }
                                     state.set_theme(tid);
+                                    let tp = theme_palette(tid);
+                                    state.set_status_info(format!("THEME: {}", tp.display_name));
                                     config_saver.mark_dirty(now);
                                 }
                             }
@@ -4129,11 +4458,22 @@ pub fn run_gui(
                                 config_saver.mark_dirty(now);
                             }
                             HitAction::TogglePause => {
-                                daemon_ipc.request_pause(!state.daemon_paused);
+                                if !state.daemon_running {
+                                    state.set_status_info(
+                                        "WALLPAPER ENGINE OFFLINE — CLICK APPLY TO START"
+                                            .to_string(),
+                                    );
+                                } else if !pause_ipc_pending {
+                                    pause_ipc_pending = true;
+                                    let next_paused =
+                                        !(state.daemon_paused || state.daemon_auto_paused);
+                                    daemon_ipc.request_pause(next_paused);
+                                }
                             }
                             HitAction::Apply => {
-                                if let Some(aid) = state.effective_selected_id() {
-                                    submit_apply_async(
+                                if let Some(aid) = state.effective_selected_id()
+                                    && !(state.ipc_busy && in_flight_apply_asset == Some(aid))
+                                    && submit_apply_async(
                                         &mut state,
                                         &apply_worker,
                                         &sources_by_id,
@@ -4146,7 +4486,10 @@ pub fn run_gui(
                                         env,
                                         active_pinned_catalog_id.as_deref(),
                                         has_real_monitors,
-                                    );
+                                    )
+                                {
+                                    ipc_busy_since = Some(now);
+                                    in_flight_apply_asset = Some(aid);
                                 }
                             }
                             HitAction::SelectAsset(aid) => {
@@ -4160,20 +4503,25 @@ pub fn run_gui(
                                     user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     preview_dirty = true;
-                                    submit_apply_async(
-                                        &mut state,
-                                        &apply_worker,
-                                        &sources_by_id,
-                                        &v2_ctx,
-                                        &item_idx_by_id,
-                                        aid,
-                                        &cfg,
-                                        fx_touched,
-                                        &ga.socket_path,
-                                        env,
-                                        active_pinned_catalog_id.as_deref(),
-                                        has_real_monitors,
-                                    );
+                                    if !(state.ipc_busy && in_flight_apply_asset == Some(aid))
+                                        && submit_apply_async(
+                                            &mut state,
+                                            &apply_worker,
+                                            &sources_by_id,
+                                            &v2_ctx,
+                                            &item_idx_by_id,
+                                            aid,
+                                            &cfg,
+                                            fx_touched,
+                                            &ga.socket_path,
+                                            env,
+                                            active_pinned_catalog_id.as_deref(),
+                                            has_real_monitors,
+                                        )
+                                    {
+                                        ipc_busy_since = Some(now);
+                                        in_flight_apply_asset = Some(aid);
+                                    }
                                 }
                             }
                             HitAction::OpenAssetStudio(aid) => {
@@ -4199,6 +4547,7 @@ pub fn run_gui(
                                     match ext {
                                         ExtendedHitAction::ToggleDepthAi => {
                                             user_edits.touched_depth = true;
+                                            state.applied_dirty = true;
                                             handle_toggle_depth_ai(
                                                 &mut state,
                                                 &mut master_resolver,
@@ -4212,11 +4561,15 @@ pub fn run_gui(
                                                 user_edits.touched_depth = true;
                                                 state.depth_model_state =
                                                     bp_ui::state::DepthModelUiState::Downloading(10);
-                                                state.set_status("DOWNLOADING DEPTH AI MODEL...".to_string());
+                                                state.set_status_busy(
+                                                    "DOWNLOADING DEPTH AI MODEL...".to_string(),
+                                                    Some(StatusTag::DepthInstall),
+                                                );
                                             }
                                         }
                                         ExtendedHitAction::SelectLiveFx(_) => {
                                             fx_touched = true;
+                                            state.applied_dirty = true;
                                             state.apply_extended_action(ext);
                                             preview_dirty = true;
                                         }
@@ -4280,7 +4633,10 @@ pub fn run_gui(
                                                         1,
                                                     )
                                                     .is_some();
-                                                state.set_status("KONACHAN SFW ENABLED".to_string());
+                                                state.set_status_info(format!(
+                                                    "KONACHAN {} ENABLED",
+                                                    state.content_purity.pill_label()
+                                                ));
                                             } else {
                                                 clear_extra_source_items(
                                                     &mut state,
@@ -4291,7 +4647,10 @@ pub fn run_gui(
                                                 state.konachan_page = 0;
                                                 state.konachan_has_more = false;
                                                 state.extra_loading_konachan = false;
-                                                state.set_status("KONACHAN SFW DISABLED".to_string());
+                                                state.set_status_info(format!(
+                                                    "KONACHAN {} DISABLED",
+                                                    state.content_purity.pill_label()
+                                                ));
                                             }
                                         }
                                         ExtendedHitAction::ToggleAlphaCodersKeyEdit => {
@@ -4444,20 +4803,25 @@ pub fn run_gui(
                                     user_edits.touched_selection = true;
                                     master_resolver.cancel_depth();
                                     preview_dirty = true;
-                                    submit_apply_async(
-                                        &mut state,
-                                        &apply_worker,
-                                        &sources_by_id,
-                                        &v2_ctx,
-                                        &item_idx_by_id,
-                                        aid,
-                                        &cfg,
-                                        fx_touched,
-                                        &ga.socket_path,
-                                        env,
-                                        active_pinned_catalog_id.as_deref(),
-                                        has_real_monitors,
-                                    );
+                                    if !(state.ipc_busy && in_flight_apply_asset == Some(aid))
+                                        && submit_apply_async(
+                                            &mut state,
+                                            &apply_worker,
+                                            &sources_by_id,
+                                            &v2_ctx,
+                                            &item_idx_by_id,
+                                            aid,
+                                            &cfg,
+                                            fx_touched,
+                                            &ga.socket_path,
+                                            env,
+                                            active_pinned_catalog_id.as_deref(),
+                                            has_real_monitors,
+                                        )
+                                    {
+                                        ipc_busy_since = Some(now);
+                                        in_flight_apply_asset = Some(aid);
+                                    }
                                 }
                             }
                             HitAction::OpenItemStudio(i) => {
@@ -4483,6 +4847,7 @@ pub fn run_gui(
                             }
                             HitAction::SetFxMode(code) => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.fx_mode = match code {
                                     1 => FxMode::Ascii,
                                     2 => FxMode::Halftone,
@@ -4504,6 +4869,7 @@ pub fn run_gui(
                             HitAction::SelectStudioFx(id) => {
                                 if let Some(fx_id) = bp_ui::studio_fx_from_u8(id) {
                                     fx_touched = true;
+                                    state.applied_dirty = true;
                                     state.select_studio_fx(fx_id);
                                     preview_dirty = true;
                                 }
@@ -4514,32 +4880,38 @@ pub fn run_gui(
                             HitAction::SetFxPalette(pi) => {
                                 if let Some(&p) = ALL_FX_PALETTES.get(pi as usize) {
                                     fx_touched = true;
+                                    state.applied_dirty = true;
                                     state.fx_palette = p;
                                     preview_dirty = true;
                                 }
                             }
                             HitAction::SetFxBayer(sz) => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.fx_bayer = sz;
                                 preview_dirty = true;
                             }
                             HitAction::TogglePostCrt => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.post_crt = !state.post_crt;
                                 preview_dirty = true;
                             }
                             HitAction::TogglePostChroma => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.post_chroma = !state.post_chroma;
                                 preview_dirty = true;
                             }
                             HitAction::TogglePostGrain => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.post_grain = !state.post_grain;
                                 preview_dirty = true;
                             }
                             HitAction::ToggleSplit => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.split_enabled = !state.split_enabled;
                                 preview_dirty = true;
                             }
@@ -4823,14 +5195,15 @@ pub fn run_gui(
                                     Some("Import Wallpaper or Shader"),
                                     Some("png,jpg,jpeg,mp4,mov,webm,mkv,m4v,wgsl,fs,glsl,hex,gpl,pkg"),
                                 ) {
-                                    import_dropped_or_picked_path(
+                                    if import_dropped_or_picked_path(
                                         &picked,
                                         &mut state,
                                         &mut sources_by_id,
                                         &mut item_idx_by_id,
                                         env,
-                                    );
-                                    preview_dirty = true;
+                                    ) {
+                                        preview_dirty = true;
+                                    }
                                 } else {
                                     state.import_open = !state.import_open;
                                     if state.import_open {
@@ -4840,6 +5213,7 @@ pub fn run_gui(
                             }
                             HitAction::SelectMonitor(idx) => {
                                 user_edits.touched_display = true;
+                                state.applied_dirty = true;
                                 if has_real_monitors
                                     && let Some(m) = state.monitors.get(idx)
                                 {
@@ -4851,10 +5225,12 @@ pub fn run_gui(
                             }
                             HitAction::TargetAll => {
                                 user_edits.touched_display = true;
+                                state.applied_dirty = true;
                                 state.target_display = "all".to_string();
                                 config_saver.mark_dirty(now);
                             }
                             HitAction::SetFit(fi) => {
+                                state.applied_dirty = true;
                                 state.fit_mode = match fi {
                                     1 => FitMode::Fit,
                                     2 => FitMode::Stretch,
@@ -4863,6 +5239,7 @@ pub fn run_gui(
                                 config_saver.mark_dirty(now);
                             }
                             HitAction::SetRenderScale(ri) => {
+                                state.applied_dirty = true;
                                 state.render_scale = match ri {
                                     0 => 0.50,
                                     2 => 1.00,
@@ -4871,6 +5248,7 @@ pub fn run_gui(
                                 config_saver.mark_dirty(now);
                             }
                             HitAction::SetFps(fps) => {
+                                state.applied_dirty = true;
                                 state.fps_limit = clamp_fps(fps as i32) as u32;
                                 config_saver.mark_dirty(now);
                             }
@@ -4959,11 +5337,17 @@ pub fn run_gui(
             match ipc_upd {
                 DaemonIpcUpdate::Telemetry(snap) => apply_daemon_telemetry(&mut state, snap),
                 DaemonIpcUpdate::PauseResult { ok, paused } => {
+                    pause_ipc_pending = false;
                     if ok {
                         state.daemon_paused = paused;
-                        if paused {
-                            state.daemon_auto_paused = false;
-                        }
+                        state.daemon_auto_paused = false;
+                        state.set_status_info(if paused {
+                            "WALLPAPER PAUSED".to_string()
+                        } else {
+                            "WALLPAPER RESUMED".to_string()
+                        });
+                    } else {
+                        state.set_status_error("COULD NOT REACH WALLPAPER ENGINE".to_string());
                     }
                 }
             }
@@ -4973,10 +5357,14 @@ pub fn run_gui(
         if let Some(outcome) = apply_worker.poll_latest() {
             frame_dirty = true;
             state.ipc_busy = false;
-            state.set_status(outcome.status);
+            ipc_busy_since = None;
+            in_flight_apply_asset = None;
             active_pinned_catalog_id = outcome.pinned_catalog_id;
             if outcome.ok {
                 state.daemon_running = true;
+                state.applied_asset_id = Some(outcome.asset_id);
+                state.applied_dirty = false;
+                state.set_status_info(outcome.status);
                 if let Some(applied_path) = outcome.applied_target.as_deref()
                     && Path::new(applied_path).is_file()
                     && let Some(src) = sources_by_id.get_mut(&outcome.asset_id)
@@ -4999,7 +5387,19 @@ pub fn run_gui(
                     secret_origins,
                     env,
                 );
+            } else if outcome.status.eq_ignore_ascii_case("CANCELLED") {
+                state.set_status_info("CANCELLED".to_string());
+            } else {
+                set_human_error(&mut state, &outcome.status);
             }
+        } else if state.ipc_busy
+            && ipc_busy_since.is_some_and(|t0| now.duration_since(t0) >= IPC_BUSY_WATCHDOG)
+        {
+            state.ipc_busy = false;
+            ipc_busy_since = None;
+            in_flight_apply_asset = None;
+            state.set_status_error("APPLY TIMED OUT — PLEASE RETRY".to_string());
+            frame_dirty = true;
         }
 
         // Poll non-blocking 4K Studio MasterResolver, off-thread Shader Compiler, Tier-2 Depth Worker,
@@ -5032,13 +5432,11 @@ pub fn run_gui(
                             master_resolver.clear_depth_failure(master_out.asset_id);
                             preview_dirty = true;
                             frame_dirty = true;
-                            if state.status == "LOADING HD..." {
-                                state.dismiss_status();
-                            }
+                            state.clear_status_tag(StatusTag::LoadingHd);
                         } else {
                             master_resolver.note_master_failure(master_out.asset_id);
-                            if state.status == "LOADING HD..." {
-                                state.set_status("HD ERR: GPU UPLOAD FAILED".to_string());
+                            if state.status_tag == Some(StatusTag::LoadingHd) {
+                                set_human_error(&mut state, "HD ERR: GPU UPLOAD FAILED");
                                 frame_dirty = true;
                             }
                         }
@@ -5052,8 +5450,8 @@ pub fn run_gui(
                     }
                 }
                 Err(msg) if msg != "cancelled" => {
-                    if gen_ok && state.status == "LOADING HD..." {
-                        state.set_status(format!("HD ERR: {msg}"));
+                    if gen_ok && state.status_tag == Some(StatusTag::LoadingHd) {
+                        set_human_error(&mut state, &format!("HD ERR: {msg}"));
                         frame_dirty = true;
                     }
                 }
@@ -5073,7 +5471,7 @@ pub fn run_gui(
                 || state.effective_selected_id() == Some(shader_out.asset_id);
             if gen_ok && asset_matches {
                 if let Some(msg) = err_toast {
-                    state.set_status(msg);
+                    set_human_error(&mut state, &msg);
                 }
                 preview_dirty = true;
                 frame_dirty = true;
@@ -5100,7 +5498,13 @@ pub fn run_gui(
         }
         if let Some(install_out) = master_resolver.poll_model_install() {
             state.depth_model_state = install_out.ui_state;
-            state.set_status(install_out.status_msg);
+            if state.depth_model_state == bp_ui::state::DepthModelUiState::Error
+                || is_error_status(&install_out.status_msg)
+            {
+                set_human_error(&mut state, &install_out.status_msg);
+            } else {
+                state.set_status_info(install_out.status_msg);
+            }
             if state.depth_model_state == bp_ui::state::DepthModelUiState::Ready {
                 state.depth_ai_enabled = true;
                 preview_dirty = true;
@@ -5217,8 +5621,10 @@ pub fn run_gui(
             if !update.status.is_empty() {
                 if wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty() {
                     eprintln!("rastra: offline Wallhaven startup preload: {}", update.status);
+                } else if is_error_status(&update.status) {
+                    set_human_error(&mut state, &update.status);
                 } else {
-                    state.set_status(update.status);
+                    state.set_status_info(update.status);
                 }
             }
             if update.done {
@@ -5273,11 +5679,14 @@ pub fn run_gui(
                         | (FilterTab::AlphaCoders, ExtraSourceKind::AlphaCoders)
                 );
                 if active_tab_matches {
-                    state.set_status(format!(
-                        "{} ERR: {}",
-                        extra_update.source.display_name().to_ascii_uppercase(),
-                        err_msg
-                    ));
+                    set_human_error(
+                        &mut state,
+                        &format!(
+                            "{} ERR: {}",
+                            extra_update.source.display_name().to_ascii_uppercase(),
+                            err_msg
+                        ),
+                    );
                 }
             } else {
                 match extra_update.source {
@@ -5346,8 +5755,7 @@ pub fn run_gui(
                 preview_engine.shader_compile_target(sel_id, &state, &sources_by_id)
             {
                 master_resolver.cancel_master();
-                if state.status == "LOADING HD..." {
-                    state.dismiss_status();
+                if state.clear_status_tag(StatusTag::LoadingHd) {
                     frame_dirty = true;
                 }
                 if !preview_engine.has_compiled_shader(&key, is_custom) {
@@ -5427,13 +5835,15 @@ pub fn run_gui(
                 });
                 if let Some((aid, ms, show_loading_toast)) = master_plan {
                     if master_resolver.schedule_master(aid, ms, env.clone()) && show_loading_toast {
-                        state.set_status("LOADING HD...".to_string());
+                        state.set_status_busy(
+                            "LOADING HD PREVIEW...".to_string(),
+                            Some(StatusTag::LoadingHd),
+                        );
                         frame_dirty = true;
                     }
                 } else {
                     master_resolver.cancel_master();
-                    if state.status == "LOADING HD..." {
-                        state.dismiss_status();
+                    if state.clear_status_tag(StatusTag::LoadingHd) {
                         frame_dirty = true;
                     }
                 }
@@ -7605,5 +8015,69 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v231_mt11_humanize_status_errors_shortcuts_and_import_feedback() {
+        for raw in [
+            "APPLY ERR: BP_ERR_NOT_FOUND",
+            "APPLY ERR: BP_ERR_IPC_DISCONNECT",
+            "APPLY ERR: BP_ERR_IPC_BUSY",
+            "PREPARE ERR: BP_ERR_INVALID_ARG",
+            "CATALOG ERR: BP_ERR_UNSUPPORTED: native HTTPS downloader unavailable",
+            "IMPORT ERR: No such file or directory (os error 2)",
+            "SHADER ERR: naga parse failed at line 42",
+            "DEPTH AI ERR: INSTALLER PANICKED",
+            "WALLHAVEN: HTTP 429 cooldown",
+            "WALLHAVEN: WORKER UNAVAILABLE",
+            "CATALOG V2 CONTEXT UNAVAILABLE",
+            "HD ERR: GPU UPLOAD FAILED",
+        ] {
+            let clean = humanize_status_error(raw);
+            assert!(!clean.is_empty(), "empty message for {raw}");
+            assert!(!clean.contains("BP_ERR_"), "raw error code leaked in {clean:?}");
+            assert!(!clean.contains("os error"), "OS error leaked in {clean:?}");
+            assert!(!clean.contains("ERR:"), "raw ERR: prefix leaked in {clean:?}");
+            assert!(!clean.contains("PANICKED"), "panic jargon leaked in {clean:?}");
+            assert!(!clean.contains("WORKER"), "worker jargon leaked in {clean:?}");
+        }
+
+        // Global shortcuts Cmd/Ctrl + 1/2/3/F must work and never fire on Windows AltGr.
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_SUPER, '1' as u32),
+            Some(GlobalShortcut::ViewLibrary)
+        );
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_CTRL, '2' as u32),
+            Some(GlobalShortcut::ViewStudio)
+        );
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_SUPER, '3' as u32),
+            Some(GlobalShortcut::ViewDisplays)
+        );
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_CTRL, 'f' as u32),
+            Some(GlobalShortcut::ToggleSearch)
+        );
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_CTRL | BP_MOD_ALT, '1' as u32),
+            None
+        );
+
+        // Invalid import path must fail with clear feedback instead of silently succeeding.
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = HashMap::new();
+        let env = AppEnv::from_system();
+        let ok = import_dropped_or_picked_path(
+            "/nonexistent/rastra/missing-file-12345.png",
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        );
+        assert!(!ok);
+        assert!(state.status_is_error());
+        assert!(state.status.contains("FILE NOT FOUND"));
     }
 }

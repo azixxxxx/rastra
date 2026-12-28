@@ -361,11 +361,15 @@ impl GuiMotion {
         let d = self.drop_overlay_alpha.step(dt_sec, self.reduced_motion);
         let e = self.theme_fade.step(dt_sec, self.reduced_motion);
         if ipc_busy {
-            let dt = if dt_sec.is_finite() { dt_sec.clamp(0.0, 0.05) } else { 0.0 };
-            self.ipc_phase = (self.ipc_phase + dt * 1.35) % 1.0;
+            if self.reduced_motion {
+                self.ipc_phase = 0.5;
+            } else {
+                let dt = if dt_sec.is_finite() { dt_sec.clamp(0.0, 0.05) } else { 0.0 };
+                self.ipc_phase = (self.ipc_phase + dt * 1.35) % 1.0;
+            }
         } else {
             self.ipc_phase = 0.0;
         }
-        a || b || c || d || e || ipc_busy
+        a || b || c || d || e || (ipc_busy && !self.reduced_motion)
     }
 }

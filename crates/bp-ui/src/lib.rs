@@ -26,10 +26,11 @@ pub use state::{
     is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_desc, studio_fx_filtered,
     studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, ContentPurity, ContentRating,
     DepthModelUiState, FilterCacheKey, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
-    GuiView, LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StudioFxId, WallhavenPurity,
-    WallhavenSorting, WallhavenTopRange, WallhavenTopic, ALL_CONTENT_PURITIES, ALL_FILTER_TABS,
-    ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES, ALL_WALLHAVEN_SORTINGS,
-    ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    GuiView, LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StatusKind, StatusTag, StudioFxId,
+    WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic, ALL_CONTENT_PURITIES,
+    ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES,
+    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
+    WALLHAVEN_COLOR_SWATCHES,
 };
 pub use theme::{theme_palette, ThemeId, ThemePalette, ALL_THEMES};
 use virtual_grid::VisibleWindow;
@@ -2827,5 +2828,83 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert_eq!(purged_sketchy, vec![20]);
         assert!(!lib.items.iter().any(|it| it.id == 20));
         assert_eq!(lib.items.len(), 2); // shader 10 + local video 40
+    }
+
+    #[test]
+    fn v231_mt11_typed_status_and_focus_hygiene() {
+        // Normal titles containing substrings like "ERR" or "BLOCK" must NEVER trigger error styling.
+        assert!(!is_error_status("APPLIED TERRACE"));
+        assert!(!is_error_status("APPLYING TERRACE..."));
+        assert!(!is_error_status("APPLIED BLOCKBUSTER"));
+        assert!(is_error_status("APPLY ERR: PIPE CLOSED"));
+        assert!(is_error_status("COULD NOT APPLY — DISPLAY NOT FOUND"));
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.set_status("APPLIED TERRACE".to_string());
+        assert_eq!(s.status_kind, StatusKind::Info);
+        assert!(!s.status_is_error());
+        assert!((s.status_ttl_sec - state::STATUS_TTL_INFO_SEC).abs() < 1e-4);
+
+        // Typed busy tag clears cleanly without brittle string matching.
+        s.set_status_busy("LOADING HD PREVIEW...".to_string(), Some(StatusTag::LoadingHd));
+        assert!(s.status_is_busy());
+        assert!(s.clear_status_tag(StatusTag::LoadingHd));
+        assert!(!s.status_is_visible());
+
+        // Focus hygiene: FX search clears when switching away from Studio and on blur_text_inputs.
+        s.fx_state.fx_search_focused = true;
+        assert!(s.has_text_input_focus());
+        s.set_view(GuiView::Library);
+        assert!(!s.fx_state.fx_search_focused);
+        assert!(!s.has_text_input_focus());
+        s.import_open = true;
+        s.import_path = "/tmp/typo.png".to_string();
+        assert!(s.has_text_input_focus());
+        s.handle_escape();
+        assert!(!s.import_open && s.import_path.is_empty());
+    }
+
+    #[test]
+    fn v231_mt11_command_blade_clearance_states_hover_and_zero_jargon() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 1024x640 must clear both macOS traffic lights (76pt) and Win11 caption controls (136pt).
+        let (x1024, _, w1024) = views::cmd_blade_origin(1024.0);
+        assert!(x1024 >= 136.0, "left margin at 1024pt={x1024}");
+        assert!(1024.0 - (x1024 + w1024) >= 136.0, "right margin at 1024pt={}", 1024.0 - (x1024 + w1024));
+
+        // Offline daemon + hovered swatch tooltip + Displays footer zero dev jargon.
+        let mut dp = GuiState::new(GuiView::Displays, ThemeId::BlueprintFog, true);
+        dp.daemon_running = false;
+        dp.hovered_hit = Some(HitAction::ThemeSwatch(0));
+        let (f_dp, _) = ui.build_frame(&dp, 1.0 / 60.0);
+        let txt_dp = String::from_utf8_lossy(f_dp.text_bytes());
+        assert!(!txt_dp.contains("IPC V1"), "Displays footer must not leak IPC V1 dev jargon");
+        assert!(txt_dp.contains("ENGINE OFFLINE"));
+        assert!(txt_dp.contains("OFFLINE"));
+        assert!(txt_dp.contains("01 TWILIGHT SLATE"), "hovering swatch 0 must show theme tooltip");
+
+        // Auto-paused & Applied/Busy states in Command Blade.
+        let mut st = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        st.daemon_running = true;
+        st.daemon_auto_paused = true;
+        st.applied_asset_id = st.effective_selected_id();
+        st.applied_dirty = false;
+        let (f_auto, _) = ui.build_frame(&st, 1.0 / 60.0);
+        let txt_auto = String::from_utf8_lossy(f_auto.text_bytes());
+        assert!(txt_auto.contains("AUTO"), "auto-paused daemon must reflect AUTO in Command Blade");
+        assert!(txt_auto.contains("▶"), "auto-paused daemon must display ▶ resume glyph");
+        assert!(txt_auto.contains("APPLIED"), "clean applied asset must display APPLIED state");
+
+        // Reduced motion keeps ipc_phase static without requesting continuous redraws.
+        assert!(!st.motion.step(1.0 / 60.0, true));
+        assert!((st.motion.ipc_phase - 0.5).abs() < 1e-4);
+
+        // Empty catalog disables APPLY hit action cleanly.
+        st.items.clear();
+        st.selected_asset_id = None;
+        let (_, hits_empty) = ui.build_frame(&st, 1.0 / 60.0);
+        assert!(!hits_empty.iter().any(|h| h.action == HitAction::Apply));
     }
 }

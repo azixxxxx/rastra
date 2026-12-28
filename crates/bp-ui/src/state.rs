@@ -30,17 +30,51 @@ pub const STUDIO_INDEX_ROW_H: f32 = 30.0;
 pub const STATUS_TTL_INFO_SEC: f32 = 3.5;
 pub const STATUS_TTL_ERROR_SEC: f32 = 8.0;
 
+/// Explicit toast severity so normal titles (e.g. `"TERRACE"`) never false-positive as errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Busy,
+    Error,
+}
+
+/// Structured tag for replaceable background progress toasts (replaces brittle string comparisons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusTag {
+    LoadingHd,
+    Applying,
+    DepthInstall,
+}
+
 /// Returns `true` when a status toast string represents an error condition.
+///
+/// Uses token/phrase matching rather than raw `.contains("ERR")` so normal wallpaper titles
+/// such as `"APPLIED TERRACE"` or `"APPLYING BLOCKBUSTER..."` are never misclassified as errors.
 pub fn is_error_status(msg: &str) -> bool {
     let up = msg.to_ascii_uppercase();
-    up.contains("ERR")
-        || up.contains("FAIL")
+    up.starts_with("ERR:")
+        || up.contains(" ERR:")
+        || up.contains(" ERR ")
+        || up.ends_with(" ERR")
+        || up.contains("ERROR")
+        || up.contains("FAILED")
+        || up.contains("FAIL:")
+        || up.contains("COULD NOT")
+        || up.contains("COULDN'T")
+        || up.contains("CANNOT")
         || up.contains("INVALID")
         || up.contains("HTTP 4")
         || up.contains("HTTP 5")
-        || up.contains("BLOCK")
-        || up.contains("DENY")
+        || up.contains("BLOCKED")
+        || up.contains("DENIED")
         || up.contains("TIMEOUT")
+        || up.contains("TIMED OUT")
+        || up.contains("UNAVAILABLE")
+        || up.contains("REJECTED")
+        || up.contains("OFFLINE")
+        || up.contains("NOT FOUND")
+        || up.contains("CORRUPTED")
+        || up.contains("RATE LIMIT")
 }
 
 /// Studio FX 5x2 Bauhaus category matrix (`GRID|PRINT|GEO|GLASS|LIGHT` / `PAINT|GLITCH|WARP|LIVE|ALL`, v2.3.0).
@@ -1252,15 +1286,19 @@ pub struct GuiState {
     pub daemon_gpu_ms: f32,
     pub ipc_busy: bool,
     pub status: String,
+    pub status_kind: StatusKind,
+    pub status_tag: Option<StatusTag>,
     pub status_dismissed: bool,
     pub status_ttl_sec: f32,
     pub status_scope: Option<GuiView>,
 
     // Interaction & motion
     pub active_drag: ActiveDrag,
+    pub hovered_hit: Option<crate::clay::HitAction>,
+    pub applied_asset_id: Option<AssetId>,
+    pub applied_dirty: bool,
     pub motion: GuiMotion,
     pub quit_requested: bool,
-    pub apply_requested: bool,
     pub haptic_count: u32,
 }
 
@@ -1395,13 +1433,17 @@ impl GuiState {
             daemon_gpu_ms: 1.4,
             ipc_busy: false,
             status: String::new(),
+            status_kind: StatusKind::Info,
+            status_tag: None,
             status_dismissed: false,
             status_ttl_sec: 0.0,
             status_scope: None,
             active_drag: ActiveDrag::None,
+            hovered_hit: None,
+            applied_asset_id: None,
+            applied_dirty: false,
             motion: GuiMotion::new(pal, reduced_motion),
             quit_requested: false,
-            apply_requested: false,
             haptic_count: 0,
         };
         s.sync_tab_spring_snap();
@@ -1447,28 +1489,87 @@ impl GuiState {
     pub fn set_status(&mut self, msg: String) {
         let trimmed = msg.trim();
         if trimmed.is_empty() {
-            self.status.clear();
-            self.status_dismissed = true;
-            self.status_ttl_sec = 0.0;
-            self.status_scope = None;
+            self.clear_status();
             return;
         }
-        let ttl = if trimmed.ends_with("...") || trimmed.ends_with('\u{2026}') {
-            f32::INFINITY
+        if trimmed.ends_with("...") || trimmed.ends_with('\u{2026}') {
+            self.set_status_busy(msg, None);
         } else if is_error_status(trimmed) {
-            STATUS_TTL_ERROR_SEC
+            self.set_status_error(msg);
         } else {
-            STATUS_TTL_INFO_SEC
-        };
+            self.set_status_info(msg);
+        }
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status.clear();
+        self.status_kind = StatusKind::Info;
+        self.status_tag = None;
+        self.status_dismissed = true;
+        self.status_ttl_sec = 0.0;
+        self.status_scope = None;
+    }
+
+    pub fn set_status_info(&mut self, msg: String) {
+        if msg.trim().is_empty() {
+            self.clear_status();
+            return;
+        }
         self.status = msg;
+        self.status_kind = StatusKind::Info;
+        self.status_tag = None;
         self.status_dismissed = false;
-        self.status_ttl_sec = ttl;
+        self.status_ttl_sec = STATUS_TTL_INFO_SEC;
         self.status_scope = Some(self.view);
+    }
+
+    pub fn set_status_busy(&mut self, msg: String, tag: Option<StatusTag>) {
+        if msg.trim().is_empty() {
+            self.clear_status();
+            return;
+        }
+        self.status = msg;
+        self.status_kind = StatusKind::Busy;
+        self.status_tag = tag;
+        self.status_dismissed = false;
+        self.status_ttl_sec = f32::INFINITY;
+        self.status_scope = Some(self.view);
+    }
+
+    pub fn set_status_error(&mut self, msg: String) {
+        if msg.trim().is_empty() {
+            self.clear_status();
+            return;
+        }
+        self.status = msg;
+        self.status_kind = StatusKind::Error;
+        self.status_tag = None;
+        self.status_dismissed = false;
+        self.status_ttl_sec = STATUS_TTL_ERROR_SEC;
+        self.status_scope = Some(self.view);
+    }
+
+    pub fn clear_status_tag(&mut self, tag: StatusTag) -> bool {
+        if self.status_tag == Some(tag) && self.status_is_visible() {
+            self.dismiss_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn status_is_error(&self) -> bool {
+        self.status_kind == StatusKind::Error
+    }
+
+    pub fn status_is_busy(&self) -> bool {
+        self.status_kind == StatusKind::Busy
     }
 
     pub fn dismiss_status(&mut self) {
         self.status_dismissed = true;
         self.status_ttl_sec = 0.0;
+        self.status_tag = None;
     }
 
     /// Returns `true` when the toast has remaining TTL, is not dismissed, and is in scope.
@@ -1480,11 +1581,33 @@ impl GuiState {
             return false;
         }
         if let Some(scope) = self.status_scope {
-            if scope != self.view && !is_error_status(&self.status) {
+            if scope != self.view && self.status_kind != StatusKind::Error {
                 return false;
             }
         }
         true
+    }
+
+    /// Returns `true` when any text input in the active view currently owns keyboard focus.
+    pub fn has_text_input_focus(&self) -> bool {
+        (self.view == GuiView::Library
+            && (self.wh_api_key_editing
+                || self.ac_api_key_editing
+                || self.search_open
+                || self.import_open))
+            || (self.view == GuiView::Studio && self.fx_state.fx_search_focused)
+    }
+
+    /// Dismiss active text-input focus and uncommitted API key drafts (e.g. on outside click).
+    pub fn blur_text_inputs(&mut self) {
+        self.fx_state.fx_search_focused = false;
+        self.cancel_wh_api_key_edit();
+        self.cancel_ac_api_key_edit();
+        self.search_open = false;
+        if self.import_open {
+            self.import_open = false;
+            self.import_path.clear();
+        }
     }
 
     /// Decrement toast TTL by `dt_sec`. Returns `true` while active or on the exact expiry frame.
@@ -1667,11 +1790,13 @@ impl GuiState {
                     } else {
                         0.0
                     };
+                    self.fx_state.fx_search_focused = false;
                 }
                 GuiView::Displays => {}
             }
             self.active_drag = ActiveDrag::None;
-            if self.status_scope.is_some_and(|sc| sc != v) && !is_error_status(&self.status) {
+            self.hovered_hit = None;
+            if self.status_scope.is_some_and(|sc| sc != v) && self.status_kind != StatusKind::Error {
                 self.dismiss_status();
             }
             self.view = v;
@@ -1730,6 +1855,7 @@ impl GuiState {
             self.cancel_ac_api_key_edit();
         } else if self.import_open {
             self.import_open = false;
+            self.import_path.clear();
         } else if self.filters_open {
             self.filters_open = false;
         } else if self.search_open {

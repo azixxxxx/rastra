@@ -7,13 +7,51 @@ use crate::ffi::BP_FONT_MONO_REG;
 /// Unicode horizontal ellipsis (`U+2026`).
 pub const ELLIPSIS: &str = "\u{2026}";
 
+#[inline]
+fn is_zero_width_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    )
+}
+
+#[inline]
+fn is_emoji_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(cp, 0x2600..=0x27BF | 0x1F300..=0x1FAFF)
+}
+
+#[inline]
+fn is_wide_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
+}
+
 /// Estimate the advance width of a single Unicode scalar in logical points.
 ///
 /// Accounts for monospace vs proportional sans, uppercase vs lowercase, narrow Latin glyphs,
-/// and wide Cyrillic glyphs (`Ш`, `Щ`, `Ж`, `Ю`, `Ы`, `М`, `Ф`, `Д`).
+/// wide Cyrillic glyphs (`Ш`, `Щ`, `Ж`, `Ю`, `Ы`, `М`, `Ф`, `Д`), East-Asian wide/fullwidth CJK,
+/// emoji, and zero-width combining marks.
 #[inline]
 pub fn estimate_char_width(ch: char, font_id: u16, font_size: f32, letter_spacing: f32) -> f32 {
-    if font_size <= 0.0 || !font_size.is_finite() {
+    if font_size <= 0.0 || !font_size.is_finite() || is_zero_width_char(ch) {
         return 0.0;
     }
     let ls = if letter_spacing.is_finite() && letter_spacing > 0.0 {
@@ -21,6 +59,12 @@ pub fn estimate_char_width(ch: char, font_id: u16, font_size: f32, letter_spacin
     } else {
         0.0
     };
+    if is_emoji_char(ch) {
+        return font_size * 1.35 + ls;
+    }
+    if is_wide_cjk_char(ch) {
+        return font_size * 1.05 + ls;
+    }
     let em = if font_id >= BP_FONT_MONO_REG {
         0.62
     } else {
@@ -217,5 +261,21 @@ mod tests {
         let tail = tail_with_ellipsis(path, 160.0, BP_FONT_MONO_REG, 9.5, 0.25);
         assert!(tail.starts_with('…'));
         assert!(tail.ends_with("4k.png"));
+    }
+
+    #[test]
+    fn cjk_emoji_and_combining_marks_widths_are_accurate() {
+        let ascii_w = estimate_char_width('A', BP_FONT_MONO_REG, 10.0, 0.0);
+        let cjk_w = estimate_char_width('壁', BP_FONT_MONO_REG, 10.0, 0.0);
+        let emoji_w = estimate_char_width('🌅', BP_FONT_MONO_REG, 10.0, 0.0);
+        let comb_w = estimate_char_width('\u{0301}', BP_FONT_MONO_REG, 10.0, 0.0);
+        assert!(cjk_w > ascii_w * 1.4, "CJK must be wider than narrow ASCII: cjk={cjk_w} ascii={ascii_w}");
+        assert!(emoji_w > cjk_w, "emoji must be wider than CJK: emoji={emoji_w} cjk={cjk_w}");
+        assert_eq!(comb_w, 0.0, "combining marks must have zero advance width");
+
+        let cjk_title = "建築の朝露ライブ壁紙デザインシステム";
+        let fitted = truncate_with_ellipsis(cjk_title, 100.0, BP_FONT_MONO_REG, 10.0, 0.25);
+        assert!(fitted.ends_with('…'));
+        assert!(estimate_text_width(&fitted, BP_FONT_MONO_REG, 10.0, 0.25) <= 100.0);
     }
 }
