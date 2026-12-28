@@ -233,7 +233,7 @@ fn status_toast_rect(state: &GuiState, vw: f32, vh: f32) -> Option<(f32, f32, f3
     if raw.is_empty() || !state.status_is_visible() {
         return None;
     }
-    let min_x = if state.view == GuiView::Studio && state.studio_drawer_open {
+    let min_x = if state.view == GuiView::Studio {
         let (dx, _, dw, _) = studio_drawer_rect(state);
         dx + dw + 12.0
     } else {
@@ -249,7 +249,7 @@ fn status_toast_rect(state: &GuiState, vw: f32, vh: f32) -> Option<(f32, f32, f3
     let actual_text_w = (tw - 56.0).min(max_text_w).max(80.0);
     let th = 26.0;
     let centered_x = (vw - tw) * 0.5;
-    let tx = if state.view == GuiView::Studio && state.studio_drawer_open {
+    let tx = if state.view == GuiView::Studio {
         centered_x.clamp(min_x, (max_right - tw).max(min_x))
     } else {
         centered_x
@@ -810,15 +810,32 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         b.raw_line(sx, 0.0, sx, vh, line_col, lw, false, 0.0);
         let badge_w = 152.0;
         let badge_h = 24.0;
-        let bx = (sx - badge_w * 0.5).clamp(16.0, vw - badge_w - 16.0);
+        let (drw_x, drw_y, drw_w, drw_h) = studio_drawer_rect(state);
+        let badge_min_x = (drw_x + drw_w + 12.0).min((vw - badge_w - 16.0).max(16.0));
+        let badge_max_x = (vw - badge_w - 16.0).max(badge_min_x);
+        let bx = (sx - badge_w * 0.5).clamp(badge_min_x, badge_max_x);
         let by = if state.status_is_visible() {
             CMD_BLADE_TOP + CMD_BLADE_H + 46.0
         } else {
             CMD_BLADE_TOP + CMD_BLADE_H + 20.0
         };
+        let split_hovered = state.hovered_hit == Some(HitAction::DragSplitWipe)
+            || state.active_drag == crate::state::ActiveDrag::SplitWipe;
         b.cur_z = 11;
-        b.raw_glass(bx, by, badge_w, badge_h, pal.glass_fill, pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-        b.raw_ticks(bx, by, badge_w, badge_h, pal.tick_ink, 4.0, lw, false);
+        b.raw_glass(
+            bx,
+            by,
+            badge_w,
+            badge_h,
+            pal.glass_fill.with_alpha(pal.glass_fill.a.max(if split_hovered { 0.84 } else { 0.74 })),
+            if split_hovered { pal.accent } else { pal.hairline },
+            lw,
+            pal.grain_alpha,
+            pal.rim_alpha,
+            pal.shadow_alpha,
+            false,
+        );
+        b.raw_ticks(bx, by, badge_w, badge_h, if split_hovered { pal.accent } else { pal.tick_ink }, 4.0, lw, false);
         // Clip the vertical drag strip around the Swiss Index rect so it never hijacks row clicks.
         let strip_x = sx - 16.0;
         let strip_w = 32.0;
@@ -843,7 +860,6 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         let gx = snap_pt(sx - grip_w * 0.5, b.scale);
         let gy = snap_pt(vh * 0.5 - grip_h * 0.5, b.scale);
         let (_, slab_y, _, slab_h) = fx_slab_rect(state);
-        let (drw_x, drw_y, drw_w, drw_h) = studio_drawer_rect(state);
         let grip_hits_idx = !state.studio_drawer_open
             && max_rows > 0
             && gx < idx_x + idx_w
@@ -1289,7 +1305,16 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     if show_reset {
         let rx = snap_pt(ix + iw - if show_ab { ab_w + 5.0 + reset_w } else { reset_w }, b.scale);
         let ry = snap_pt(cy + (hdr_h - btn_h) * 0.5, b.scale);
-        b.raw_rect(rx, ry, reset_w, btn_h, BpUiColor::clear(), border_idle, lw);
+        let reset_hov = state.hovered_hit == Some(HitAction::SetFxMode(FX_RESET_SENTINEL));
+        b.raw_rect(
+            rx,
+            ry,
+            reset_w,
+            btn_h,
+            if reset_hov { pal.ink.with_alpha(0.09) } else { BpUiColor::clear() },
+            if reset_hov { pal.accent } else { border_idle },
+            lw,
+        );
         b.raw_text(
             "RESET",
             rx,
@@ -1298,7 +1323,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             btn_h,
             BP_FONT_MONO_SEMI,
             7.6,
-            pal.muted,
+            if reset_hov { pal.ink } else { pal.muted },
             0.20,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -1308,13 +1333,20 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         let ab_x = snap_pt(ix + iw - ab_w, b.scale);
         let ab_y = snap_pt(cy + (hdr_h - btn_h) * 0.5, b.scale);
         let ab_on = state.split_enabled;
+        let ab_hov = state.hovered_hit == Some(HitAction::ToggleSplit);
         b.raw_rect(
             ab_x,
             ab_y,
             ab_w,
             btn_h,
-            if ab_on { pal.ink.with_alpha(0.11) } else { BpUiColor::clear() },
-            if ab_on { pal.accent } else { border_idle },
+            if ab_on {
+                pal.ink.with_alpha(0.11)
+            } else if ab_hov {
+                pal.ink.with_alpha(0.07)
+            } else {
+                BpUiColor::clear()
+            },
+            if ab_on || ab_hov { pal.accent } else { border_idle },
             lw,
         );
         if ab_on {
@@ -1331,7 +1363,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             btn_h,
             if ab_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_SEMI },
             7.8,
-            if ab_on { pal.ink } else { pal.muted },
+            if ab_on || ab_hov { pal.ink } else { pal.muted },
             0.20,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -1357,13 +1389,19 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         let tx = ix + col as f32 * tab_w;
         let ty = cy + row as f32 * tab_row_h;
         let active = cat == state.fx_state.active_category;
+        let hovered = state.hovered_hit == Some(HitAction::SetFxCategory(ti as u8));
         if active {
             b.raw_rect(tx + 1.0, ty + 1.0, tab_w - 2.0, tab_row_h - 2.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
             b.raw_rect(tx, ty + tab_row_h - 2.0, tab_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
-        } else if cat == active_owner_cat
-            && (state.fx_state.live_fx.is_some() || state.fx_state.selected_fx != StudioFxId::Clean)
-        {
-            b.raw_rect(tx + tab_w - 6.0, ty + 3.0, 3.0, 3.0, pal.accent, BpUiColor::clear(), 0.0);
+        } else {
+            if hovered {
+                b.raw_rect(tx + 1.0, ty + 1.0, tab_w - 2.0, tab_row_h - 2.0, pal.ink.with_alpha(0.06), BpUiColor::clear(), 0.0);
+            }
+            if cat == active_owner_cat
+                && (state.fx_state.live_fx.is_some() || state.fx_state.selected_fx != StudioFxId::Clean)
+            {
+                b.raw_rect(tx + tab_w - 6.0, ty + 3.0, 3.0, 3.0, pal.accent, BpUiColor::clear(), 0.0);
+            }
         }
         b.raw_text(
             cat.label(),
@@ -1373,7 +1411,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             tab_row_h,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             7.8,
-            if active { pal.ink } else { pal.muted },
+            if active || hovered { pal.ink } else { pal.muted },
             0.20,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -1459,13 +1497,26 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 };
                 let cx = ix + col as f32 * (cw + lay.chip_gap);
                 let active = state.fx_state.live_fx == Some(desc.id);
+                let hovered = state.hovered_hit == Some(HitAction::select_live_fx(desc.id as u8));
                 b.raw_rect(
                     cx,
                     cy,
                     cw,
                     lay.chip_h,
-                    if active { pal.ink.with_alpha(0.10) } else { BpUiColor::clear() },
-                    if active { pal.ink.with_alpha(0.55) } else { border_idle },
+                    if active {
+                        pal.ink.with_alpha(0.10)
+                    } else if hovered {
+                        pal.ink.with_alpha(0.06)
+                    } else {
+                        BpUiColor::clear()
+                    },
+                    if active {
+                        pal.ink.with_alpha(0.55)
+                    } else if hovered {
+                        pal.accent
+                    } else {
+                        border_idle
+                    },
                     1.0,
                 );
                 if active {
@@ -1482,7 +1533,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     lay.chip_h,
                     if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
                     7.6,
-                    if active { pal.ink } else { pal.muted },
+                    if active || hovered { pal.ink } else { pal.muted },
                     0.15,
                     BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
                 );
@@ -1498,7 +1549,25 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             let ai_on = !is_shader
                 && state.depth_ai_enabled
                 && state.depth_model_state == DepthModelUiState::Ready;
-            b.raw_rect(ix, cy, iw, dh, if ai_on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, border_idle, 1.0);
+            let depth_hov = matches!(
+                state.hovered_hit,
+                Some(HitAction::ToggleDepthAi | HitAction::InstallDepthModel)
+            );
+            b.raw_rect(
+                ix,
+                cy,
+                iw,
+                dh,
+                if ai_on {
+                    pal.ink.with_alpha(0.08)
+                } else if depth_hov {
+                    pal.ink.with_alpha(0.05)
+                } else {
+                    BpUiColor::clear()
+                },
+                if depth_hov { pal.accent } else { border_idle },
+                1.0,
+            );
             if ai_on {
                 b.raw_rect(ix + 7.0, cy + (dh - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
             }
@@ -1526,12 +1595,12 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     } else {
                         (pal.ink.with_alpha(0.08), pal.ink, "OFF")
                     };
-                    b.raw_rect(bx, cy, btn_w, dh, fill, if state.depth_ai_enabled { BpUiColor::clear() } else { border_idle }, if state.depth_ai_enabled { 0.0 } else { 1.0 });
+                    b.raw_rect(bx, cy, btn_w, dh, fill, if state.depth_ai_enabled { BpUiColor::clear() } else if depth_hov { pal.accent } else { border_idle }, if state.depth_ai_enabled { 0.0 } else { 1.0 });
                     b.raw_text(cap, bx, cy, btn_w, dh, BP_FONT_SANS_BOLD, 8.0, ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                     b.hit(HitAction::ToggleDepthAi, ix, cy, iw, dh);
                 }
                 DepthModelUiState::NotInstalled => {
-                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
+                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(if depth_hov { 0.14 } else { 0.08 }), pal.accent, 1.0);
                     b.raw_text("GET (50 MB)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                     b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
                 }
@@ -1550,9 +1619,10 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                         "DOWNLOADING...".to_string()
                     };
                     b.raw_text(&cap, bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
                 }
                 DepthModelUiState::Error => {
-                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
+                    b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(if depth_hov { 0.14 } else { 0.08 }), pal.accent, 1.0);
                     b.raw_text("RETRY (50 MB)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.accent_text, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                     b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
                 }
@@ -1573,13 +1643,26 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 };
                 let cx = ix + col as f32 * (cw + lay.chip_gap);
                 let active = studio_fx_is_active(state, desc.id);
+                let hovered = state.hovered_hit == Some(HitAction::SelectStudioFx(desc.id as u8));
                 b.raw_rect(
                     cx,
                     cy,
                     cw,
                     lay.chip_h,
-                    if active { pal.ink.with_alpha(0.10) } else { BpUiColor::clear() },
-                    if active { pal.ink.with_alpha(0.55) } else { border_idle },
+                    if active {
+                        pal.ink.with_alpha(0.10)
+                    } else if hovered {
+                        pal.ink.with_alpha(0.06)
+                    } else {
+                        BpUiColor::clear()
+                    },
+                    if active {
+                        pal.ink.with_alpha(0.55)
+                    } else if hovered {
+                        pal.accent
+                    } else {
+                        border_idle
+                    },
                     1.0,
                 );
                 if active {
@@ -1596,7 +1679,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     lay.chip_h,
                     if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
                     7.4,
-                    if active { pal.ink } else { pal.muted },
+                    if active || hovered { pal.ink } else { pal.muted },
                     0.15,
                     BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
                 );
@@ -5326,6 +5409,123 @@ mod tests {
                     top_after_hov.action
                 );
             }
+        }
+    }
+
+    #[test]
+    fn v240_mt10_studio_reset_split_badge_clearance_and_depth_ai_hits() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        // 1. reset_studio_fx resets EVERY Studio FX control including split_pos, CRT/Chroma, and FxState params.
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.select_studio_fx(StudioFxId::BayerDither);
+        s.fx_scale = 1.65;
+        s.fx_density = 96.0;
+        s.fx_speed = 1.8;
+        s.fx_palette = FxPalette::GameBoy;
+        s.fx_bayer = 8;
+        s.post_crt = true;
+        s.fx_crt = 0.72;
+        s.post_chroma = true;
+        s.fx_chroma = 0.64;
+        s.post_grain = true;
+        s.fx_grain = 22.0;
+        s.fx_state.motion = 0.8;
+        s.fx_state.param_a = 0.9;
+        s.fx_state.param_b = 0.1;
+        s.fx_state.param_c = 0.75;
+        s.fx_state.blur_radius = 4.0;
+        s.split_enabled = true;
+        s.set_split_pos(0.84, true);
+        s.depth_ai_enabled = true;
+        s.active_drag = crate::state::ActiveDrag::SplitWipe;
+        assert!(s.fx_is_modified());
+
+        s.reset_studio_fx();
+        assert_eq!(s.fx_mode, FxMode::Clean);
+        assert_eq!(s.fx_state.selected_fx, StudioFxId::Clean);
+        assert!(s.fx_state.live_fx.is_none());
+        assert_eq!(s.fx_palette, FxPalette::Orig);
+        assert_eq!(s.fx_bayer, 4);
+        assert!((s.fx_scale - 0.75).abs() < 1e-4);
+        assert!((s.fx_density - 64.0).abs() < 1e-4);
+        assert!((s.fx_speed - 1.0).abs() < 1e-4);
+        assert!(!s.post_crt && (s.fx_crt - 0.35).abs() < 1e-4);
+        assert!(!s.post_chroma && (s.fx_chroma - 0.25).abs() < 1e-4);
+        assert!(!s.post_grain && s.fx_grain == 0.0);
+        assert!(!s.split_enabled && (s.split_pos - 0.50).abs() < 1e-4);
+        assert!((s.motion.split_pos.value - 0.50).abs() < 1e-4);
+        assert!(!s.depth_ai_enabled);
+        assert_eq!(s.active_drag, crate::state::ActiveDrag::None);
+        assert_eq!(s.fx_state.blur_radius, 0.0);
+        assert!(!s.fx_is_active());
+        assert!(!s.fx_is_modified());
+
+        // 2. A/B Split badge must NEVER collide with collapsed SAVED pill or expanded SAVED drawer at split_pos=0.08..0.92.
+        s.select_studio_fx(StudioFxId::Halftone);
+        s.split_enabled = true;
+        for &(vw, vh) in &[(1280.0f32, 800.0f32), (1120.0, 720.0)] {
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            for &drawer_open in &[false, true] {
+                s.studio_drawer_open = drawer_open;
+                let (dx, dy, dw, dh) = studio_drawer_rect(&s);
+                for &sp in &[0.08f32, 0.15, 0.50, 0.88] {
+                    s.set_split_pos(sp, true);
+                    let (_, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                    let badge = hits
+                        .iter()
+                        .find(|h| {
+                            h.action == HitAction::DragSplitWipe
+                                && (h.w - 152.0).abs() < 1.0
+                                && (h.h - 24.0).abs() < 1.0
+                        })
+                        .expect("split badge hit");
+                    let overlaps_drawer = badge.x < dx + dw - 0.5
+                        && dx < badge.x + badge.w - 0.5
+                        && badge.y < dy + dh - 0.5
+                        && dy < badge.y + badge.h - 0.5;
+                    assert!(
+                        !overlaps_drawer,
+                        "split badge ({},{},{}x{}) overlapped SAVED drawer ({dx},{dy},{dw}x{dh}) at {vw}x{vh} drawer={drawer_open} sp={sp}",
+                        badge.x, badge.y, badge.w, badge.h
+                    );
+                }
+            }
+        }
+
+        // 3. Depth AI row emits honest hits on Photos across all 4 states, and displays non-clickable PHOTOS ONLY on Shaders when Ready.
+        s.studio_drawer_open = false;
+        s.split_enabled = false;
+        s.set_fx_category(FxCategory::Live);
+        s.depth_model_state = DepthModelUiState::Ready;
+        assert!(s.selected_item_is_shader());
+        let (f_sh, h_sh) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_sh.text_bytes()).contains("PHOTOS ONLY"));
+        assert!(!h_sh.iter().any(|h| h.action == HitAction::ToggleDepthAi));
+
+        let photo_id = s
+            .items
+            .iter()
+            .find(|it| it.kind == ItemKind::Image)
+            .expect("photo item")
+            .id;
+        s.select_asset(photo_id);
+        for (st, want) in [
+            (DepthModelUiState::NotInstalled, HitAction::InstallDepthModel),
+            (DepthModelUiState::Downloading(42), HitAction::InstallDepthModel),
+            (DepthModelUiState::Error, HitAction::InstallDepthModel),
+            (DepthModelUiState::Ready, HitAction::ToggleDepthAi),
+        ] {
+            s.depth_model_state = st;
+            let (_, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(
+                hits.iter().any(|h| h.action == want),
+                "Depth AI state {st:?} on photo must emit clickable hit {want:?}"
+            );
         }
     }
 }

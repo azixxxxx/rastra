@@ -1565,6 +1565,14 @@ fn hover_chrome_region(hits: &[HitRegion], px: f32, py: f32) -> Option<HitRegion
         | HitAction::ToggleStudioDrawer
         | HitAction::SelectSavedAsset(_)
         | HitAction::ApplySavedAsset(_)
+        | HitAction::SetFxMode(_)
+        | HitAction::SetFxCategory(_)
+        | HitAction::SelectStudioFx(_)
+        | HitAction::SetFxPalette(_)
+        | HitAction::SetFxBayer(_)
+        | HitAction::ToggleSplit
+        | HitAction::DragSplitWipe
+        | HitAction::ToggleFxMotion
         | HitAction::ApplyAsset(_)
         | HitAction::OpenAssetStudio(_)
         | HitAction::SetFilter(_)
@@ -1601,6 +1609,9 @@ fn hover_chrome_region(hits: &[HitRegion], px: f32, py: f32) -> Option<HitRegion
                         | ExtendedHitAction::ToggleAlphaCodersKeyEdit
                         | ExtendedHitAction::ClearAlphaCodersKey
                         | ExtendedHitAction::ToggleKonachanEnabled
+                        | ExtendedHitAction::SelectLiveFx(_)
+                        | ExtendedHitAction::ToggleDepthAi
+                        | ExtendedHitAction::InstallDepthModel
                 )
             ) =>
         {
@@ -3235,6 +3246,33 @@ fn hit_action_inspect_name(action: HitAction) -> String {
     }
 }
 
+fn active_drag_inspect_name(d: ActiveDrag) -> &'static str {
+    match d {
+        ActiveDrag::None => "none",
+        ActiveDrag::Scale => "scale",
+        ActiveDrag::Density => "density",
+        ActiveDrag::Speed => "speed",
+        ActiveDrag::Grain => "grain",
+        ActiveDrag::Crt => "crt",
+        ActiveDrag::Chroma => "chroma",
+        ActiveDrag::SplitWipe => "split_wipe",
+        ActiveDrag::FxMotion => "fx_motion",
+        ActiveDrag::FxParam(0) => "fx_param_0",
+        ActiveDrag::FxParam(1) => "fx_param_1",
+        ActiveDrag::FxParam(_) => "fx_param_2",
+        ActiveDrag::FxChipScroll => "fx_chip_scroll",
+    }
+}
+
+fn depth_model_state_inspect_name(s: bp_ui::state::DepthModelUiState) -> String {
+    match s {
+        bp_ui::state::DepthModelUiState::NotInstalled => "not_installed".to_string(),
+        bp_ui::state::DepthModelUiState::Downloading(pct) => format!("downloading:{pct}"),
+        bp_ui::state::DepthModelUiState::Ready => "ready".to_string(),
+        bp_ui::state::DepthModelUiState::Error => "error".to_string(),
+    }
+}
+
 fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegion]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -3253,6 +3291,37 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.ipc_busy.hash(&mut h);
     preview_pending.hash(&mut h);
     state.studio_drawer_open.hash(&mut h);
+    (round2_finite(state.studio_drawer_scroll_y).to_bits()).hash(&mut h);
+    (round2_finite(bp_ui::views::studio_drawer_max_scroll_y(state)).to_bits()).hash(&mut h);
+    state.fx_state.active_category.label().hash(&mut h);
+    (state.fx_state.selected_fx as u8).hash(&mut h);
+    state.fx_state.live_fx.map(|id| id as u8).hash(&mut h);
+    state.fx_mode.short_label().hash(&mut h);
+    state.fx_palette.label().hash(&mut h);
+    state.fx_is_active().hash(&mut h);
+    state.fx_is_modified().hash(&mut h);
+    (round2_finite(state.fx_scale).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_density).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_speed).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_grain).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_state.motion).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_state.param_a).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_state.param_b).to_bits()).hash(&mut h);
+    (round2_finite(state.fx_state.param_c).to_bits()).hash(&mut h);
+    state.post_crt.hash(&mut h);
+    state.post_chroma.hash(&mut h);
+    state.post_grain.hash(&mut h);
+    state.split_enabled.hash(&mut h);
+    (round3_finite(state.split_pos).to_bits()).hash(&mut h);
+    (round3_finite(state.motion.split_pos.value).to_bits()).hash(&mut h);
+    active_drag_inspect_name(state.active_drag).hash(&mut h);
+    state.depth_ai_enabled.hash(&mut h);
+    state.depth_model_state.hash(&mut h);
+    (round2_finite(state.fx_state.chip_scroll_y).to_bits()).hash(&mut h);
+    state.fx_state.fx_search.hash(&mut h);
+    state.fx_state.fx_search_focused.hash(&mut h);
+    state.hero_image_id.hash(&mut h);
+    state.selected_item_is_shader().hash(&mut h);
     state.filters_open.hash(&mut h);
     state.search_open.hash(&mut h);
     state.import_open.hash(&mut h);
@@ -3340,6 +3409,39 @@ fn build_ui_inspect_json(
         ipc_busy: bool,
         preview_pending: bool,
         studio_drawer_open: bool,
+        studio_drawer_scroll_y: f64,
+        studio_drawer_max_scroll_y: f64,
+        fx_category: &'static str,
+        selected_fx: &'static str,
+        selected_fx_id: u8,
+        live_fx: Option<&'static str>,
+        fx_mode: &'static str,
+        fx_palette: &'static str,
+        fx_is_active: bool,
+        fx_is_modified: bool,
+        fx_scale: f64,
+        fx_density: f64,
+        fx_speed: f64,
+        fx_grain: f64,
+        fx_motion: f64,
+        fx_param_a: f64,
+        fx_param_b: f64,
+        fx_param_c: f64,
+        post_crt: bool,
+        post_chroma: bool,
+        post_grain: bool,
+        split_enabled: bool,
+        split_pos: f64,
+        split_visual_pos: f64,
+        active_drag: &'static str,
+        depth_ai_enabled: bool,
+        depth_model_state: String,
+        studio_max_scroll_y: f64,
+        fx_chip_scroll_y: f64,
+        fx_search: &'a str,
+        fx_search_focused: bool,
+        hero_image_id: u32,
+        selected_is_shader: bool,
         filters_open: bool,
         search_open: bool,
         import_open: bool,
@@ -3392,6 +3494,11 @@ fn build_ui_inspect_json(
             h: round2_finite(hr.h),
         })
         .collect();
+    let studio_max_scroll = state
+        .items
+        .len()
+        .saturating_sub(bp_ui::state::STUDIO_INDEX_VISIBLE_ROWS) as f32
+        * bp_ui::state::STUDIO_INDEX_ROW_H;
     let payload = InspectPayload {
         frame_id,
         present_id,
@@ -3408,6 +3515,42 @@ fn build_ui_inspect_json(
         ipc_busy: state.ipc_busy,
         preview_pending,
         studio_drawer_open: state.studio_drawer_open,
+        studio_drawer_scroll_y: round2_finite(state.studio_drawer_scroll_y),
+        studio_drawer_max_scroll_y: round2_finite(bp_ui::views::studio_drawer_max_scroll_y(state)),
+        fx_category: state.fx_state.active_category.label(),
+        selected_fx: bp_ui::studio_fx_desc(state.fx_state.selected_fx).short_label,
+        selected_fx_id: state.fx_state.selected_fx as u8,
+        live_fx: state
+            .fx_state
+            .live_fx
+            .map(|id| bp_ui::live_fx_desc(id).short_label),
+        fx_mode: state.fx_mode.short_label(),
+        fx_palette: state.fx_palette.label(),
+        fx_is_active: state.fx_is_active(),
+        fx_is_modified: state.fx_is_modified(),
+        fx_scale: round2_finite(state.fx_scale),
+        fx_density: round2_finite(state.fx_density),
+        fx_speed: round2_finite(state.fx_speed),
+        fx_grain: round2_finite(state.fx_grain),
+        fx_motion: round2_finite(state.fx_state.motion),
+        fx_param_a: round2_finite(state.fx_state.param_a),
+        fx_param_b: round2_finite(state.fx_state.param_b),
+        fx_param_c: round2_finite(state.fx_state.param_c),
+        post_crt: state.post_crt,
+        post_chroma: state.post_chroma,
+        post_grain: state.post_grain,
+        split_enabled: state.split_enabled,
+        split_pos: round3_finite(state.split_pos),
+        split_visual_pos: round3_finite(state.motion.split_pos.value),
+        active_drag: active_drag_inspect_name(state.active_drag),
+        depth_ai_enabled: state.depth_ai_enabled,
+        depth_model_state: depth_model_state_inspect_name(state.depth_model_state),
+        studio_max_scroll_y: round2_finite(studio_max_scroll),
+        fx_chip_scroll_y: round2_finite(state.fx_state.chip_scroll_y),
+        fx_search: &state.fx_state.fx_search,
+        fx_search_focused: state.fx_state.fx_search_focused,
+        hero_image_id: state.hero_image_id,
+        selected_is_shader: state.selected_item_is_shader(),
         filters_open: state.filters_open,
         search_open: state.search_open,
         import_open: state.import_open,
@@ -3819,6 +3962,16 @@ fn handle_toggle_depth_ai(
     preview_engine: &mut StudioPreviewEngine,
     pres: &mut Presenter,
 ) {
+    if state.selected_item_is_shader() {
+        state.depth_ai_enabled = false;
+        master_resolver.cancel_depth();
+        if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+            eprintln!("rastra: clear depth texture failed (code {rc})");
+        }
+        preview_engine.set_uploaded_depth(None);
+        state.set_status_info("3D DEPTH PARALLAX REQUIRES A PHOTO WALLPAPER".to_string());
+        return;
+    }
     state.toggle_depth_ai();
     if !state.depth_ai_enabled {
         master_resolver.cancel_depth();
@@ -3826,6 +3979,9 @@ fn handle_toggle_depth_ai(
             eprintln!("rastra: clear depth texture failed (code {rc})");
         }
         preview_engine.set_uploaded_depth(None);
+        state.set_status_info("3D DEPTH PARALLAX: OFF".to_string());
+    } else {
+        state.set_status_info("3D DEPTH PARALLAX: ON".to_string());
     }
 }
 
@@ -4405,15 +4561,18 @@ fn item_source_from_ledger_tag(tag: &str) -> ItemSource {
 }
 
 fn remove_cache_bounded_file(path: &Path, cache_canon: &Path) {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            fs::canonicalize(parent)
-                .map(|cp| cp.join(name))
-                .unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            path.to_path_buf()
+    let resolved = match fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return;
+            };
+            let Ok(cp) = fs::canonicalize(parent) else {
+                return;
+            };
+            cp.join(name)
         }
-    });
+    };
     if resolved.starts_with(cache_canon) {
         remove_cached_file_logged(&resolved);
     }
@@ -4755,7 +4914,9 @@ impl NonSfwLedger {
 }
 
 fn delete_non_sfw_record_disk_files(rec: &NonSfwRecord, cache_root: &Path, env: &AppEnv) {
-    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    let Ok(cache_canon) = fs::canonicalize(cache_root) else {
+        return;
+    };
     if let Some(url) = rec.thumb_url.as_deref()
         && !url.is_empty()
     {
@@ -5920,28 +6081,32 @@ fn remove_cached_file_logged(path: &Path) {
     }
 }
 
-/// Delete on-disk cached thumbnail and Wallhaven/ExtraSource master files for a purged item.
+/// Delete on-disk cached thumbnail and Wallhaven/ExtraSource master files for a purged item,
+/// strictly bounded inside canonical `cache_root`.
 fn delete_purged_source_disk_files(src: &LibrarySource, cache_root: &Path, env: &AppEnv) {
+    let Ok(cache_canon) = fs::canonicalize(cache_root) else {
+        return;
+    };
     if let Some(url) = src.thumb_url.as_deref()
         && !url.is_empty()
     {
         let thumb_file = cache_root
             .join("thumbs")
             .join(format!("{:016x}.bin", asset_id_from_key(url)));
-        remove_cached_file_logged(&thumb_file);
+        remove_cache_bounded_file(&thumb_file, &cache_canon);
     }
     if let Some((wh_id, wh_url)) = &src.wallhaven_item {
         let wh_master = wallhaven_master_cache_path(wh_id, wh_url, env);
-        remove_cached_file_logged(&wh_master);
+        remove_cache_bounded_file(&wh_master, &cache_canon);
     }
     if let Some((ex_id, ex_url)) = &src.extra_source_item {
         let ex_master = extra_source_master_cache_path(ex_id, ex_url, env);
-        remove_cached_file_logged(&ex_master);
+        remove_cache_bounded_file(&ex_master, &cache_canon);
     }
     if let Some(cached_obj) = &src.cached_object_path
         && (src.wallhaven_item.is_some() || src.extra_source_item.is_some())
     {
-        remove_cached_file_logged(cached_obj);
+        remove_cache_bounded_file(cached_obj, &cache_canon);
     }
 }
 
@@ -7164,6 +7329,16 @@ pub fn run_gui(
                                 state.push_fx_search_char(ch);
                             } else if ch == '[' && !state.has_text_input_focus() {
                                 state.studio_drawer_open = !state.studio_drawer_open;
+                                if state.studio_drawer_open {
+                                    refresh_saved_items_with_ledger(
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &cfg,
+                                        env,
+                                        None,
+                                        Some(&non_sfw_ledger),
+                                    );
+                                }
                                 let max_drawer =
                                     bp_ui::views::studio_drawer_max_scroll_y(&state);
                                 state.studio_drawer_scroll_y =
@@ -7368,6 +7543,16 @@ pub fn run_gui(
                             }
                             HitAction::ToggleStudioDrawer => {
                                 state.studio_drawer_open = !state.studio_drawer_open;
+                                if state.studio_drawer_open {
+                                    refresh_saved_items_with_ledger(
+                                        &mut state,
+                                        &mut sources_by_id,
+                                        &cfg,
+                                        env,
+                                        None,
+                                        Some(&non_sfw_ledger),
+                                    );
+                                }
                                 let max_drawer =
                                     bp_ui::views::studio_drawer_max_scroll_y(&state);
                                 state.studio_drawer_scroll_y =
@@ -8929,7 +9114,9 @@ pub fn run_gui(
             } else {
                 state.set_status_info(install_out.status_msg);
             }
-            if state.depth_model_state == bp_ui::state::DepthModelUiState::Ready {
+            if state.depth_model_state == bp_ui::state::DepthModelUiState::Ready
+                && !state.selected_item_is_shader()
+            {
                 state.depth_ai_enabled = true;
                 preview_dirty = true;
             }
@@ -9321,12 +9508,15 @@ pub fn run_gui(
                 }
             }
 
+            let preview_pending_now = pres.preview_pending();
             if preview_dirty
+                || (preview_pending_now
+                    && now.duration_since(last_preview_tick) >= Duration::from_millis(16))
                 || (preview_animated
                     && !state.daemon_paused
                     && now.duration_since(last_preview_tick) >= Duration::from_millis(33))
             {
-                let force_now = preview_dirty;
+                let force_now = preview_dirty || preview_pending_now;
                 preview_dirty = false;
                 last_preview_tick = now;
                 let t = start_t.elapsed().as_secs_f32();
@@ -9525,10 +9715,16 @@ pub fn run_gui(
         }
 
         // 5. Event-driven wakeup wait (`O2.2`: zero fixed 8/16/33 ms post-Present sleeps).
-        let studio_animated_now = state.view == GuiView::Studio && preview_animated;
-        let studio_next_tick_in = studio_animated_now.then(|| {
-            Duration::from_millis(33).saturating_sub(now.duration_since(last_preview_tick))
-        });
+        let preview_pending_wait = state.view == GuiView::Studio && pres.preview_pending();
+        let studio_animated_now =
+            state.view == GuiView::Studio && (preview_animated || preview_pending_wait);
+        let studio_tick_interval = if preview_pending_wait {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(33)
+        };
+        let studio_next_tick_in = studio_animated_now
+            .then(|| studio_tick_interval.saturating_sub(now.duration_since(last_preview_tick)));
         let workers_active = !hydration_done
             || state.ipc_busy
             || state.wallhaven_searching
@@ -9544,7 +9740,7 @@ pub fn run_gui(
             fade_active,
             dragging: state.active_drag != ActiveDrag::None,
             studio_preview_animated: studio_animated_now,
-            daemon_paused: state.daemon_paused,
+            daemon_paused: state.daemon_paused && !preview_pending_wait,
             studio_next_tick_in,
             recent_input: now.duration_since(last_input_at) < Duration::from_millis(250),
             workers_active,
@@ -13095,5 +13291,143 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v240_mt10_delete_purged_source_disk_files_strictly_bounded_to_cache_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt10_cache_bound_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_root = tmp.join("cache");
+        let outside_dir = tmp.join("outside");
+        fs::create_dir_all(cache_root.join("wallhaven")).expect("mkdir cache wallhaven");
+        fs::create_dir_all(cache_root.join("thumbs")).expect("mkdir cache thumbs");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let mut env = AppEnv::from_system();
+        env.os_tag = 2;
+        env.local_appdata = tmp.join("local_app").to_string_lossy().into_owned();
+        env.appdata = tmp.join("roaming_app").to_string_lossy().into_owned();
+        env.home = tmp.join("home").to_string_lossy().into_owned();
+
+        let inside_obj = cache_root.join("wallhaven").join("inside_obj.png");
+        let outside_victim = outside_dir.join("victim.png");
+        let traversal_path = cache_root
+            .join("wallhaven")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("victim.png");
+        fs::write(&inside_obj, b"inside").expect("write inside");
+        fs::write(&outside_victim, b"precious").expect("write outside");
+
+        let mk_src = |cached: PathBuf| LibrarySource {
+            target: "https://w.wallhaven.cc/full/ab/wallhaven-ab1234.png".into(),
+            local_image: None,
+            cached_object_path: Some(cached),
+            thumb_url: None,
+            catalog_v1: None,
+            catalog_v2: None,
+            wallhaven_item: Some((
+                "ab1234".into(),
+                "https://w.wallhaven.cc/full/ab/wallhaven-ab1234.png".into(),
+            )),
+            extra_source_item: None,
+            fallback_variant: 0,
+        };
+        let src_outside = mk_src(outside_victim.clone());
+        delete_purged_source_disk_files(&src_outside, &cache_root, &env);
+        assert!(
+            outside_victim.is_file(),
+            "delete_purged_source_disk_files must NEVER delete files outside canonical cache_root"
+        );
+
+        let src_traversal = mk_src(traversal_path);
+        delete_purged_source_disk_files(&src_traversal, &cache_root, &env);
+        assert!(
+            outside_victim.is_file(),
+            "path traversal via cached_object_path must NEVER delete outside files"
+        );
+
+        let src_inside = mk_src(inside_obj.clone());
+        delete_purged_source_disk_files(&src_inside, &cache_root, &env);
+        assert!(
+            !inside_obj.exists(),
+            "cached_object_path inside canonical cache_root must be deleted on purge"
+        );
+        assert!(outside_victim.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v240_mt10_split_cover_uv_alignment_and_studio_chrome_hover() {
+        // 16:9 photo preview (1920x1080) inside 16:10 viewport (1280x800):
+        // visible horizontal UV fraction = (16/10) / (16/9) = 0.90.
+        let uv_left = studio_preview::map_viewport_split_to_cover_uv(0.12, 1920, 1080, 1280.0, 800.0);
+        assert!((uv_left - 0.158).abs() < 0.002, "got {uv_left}");
+        let uv_mid = studio_preview::map_viewport_split_to_cover_uv(0.50, 1920, 1080, 1280.0, 800.0);
+        assert!((uv_mid - 0.50).abs() < 1e-4, "got {uv_mid}");
+        let uv_right = studio_preview::map_viewport_split_to_cover_uv(0.88, 1920, 1080, 1280.0, 800.0);
+        assert!((uv_right - 0.842).abs() < 0.002, "got {uv_right}");
+        // Same-aspect or portrait image: no horizontal crop -> 1:1 passthrough.
+        assert!((studio_preview::map_viewport_split_to_cover_uv(0.12, 1280, 800, 1280.0, 800.0) - 0.12).abs() < 1e-4);
+        assert!((studio_preview::map_viewport_split_to_cover_uv(0.12, 1080, 1920, 1280.0, 800.0) - 0.12).abs() < 1e-4);
+
+        // Studio FX & Depth AI controls must register chrome hover feedback.
+        let studio_actions = [
+            HitAction::SetFxMode(bp_ui::views::FX_RESET_SENTINEL),
+            HitAction::SetFxCategory(1),
+            HitAction::SelectStudioFx(16),
+            HitAction::ToggleSplit,
+            HitAction::DragSplitWipe,
+            HitAction::select_live_fx(25),
+            HitAction::ToggleDepthAi,
+            HitAction::InstallDepthModel,
+        ];
+        for action in studio_actions {
+            let hits = [HitRegion { action, x: 10.0, y: 10.0, w: 60.0, h: 24.0 }];
+            assert_eq!(
+                hover_chrome_hit(&hits, 30.0, 20.0),
+                Some(action),
+                "Studio control {action:?} must register chrome hover"
+            );
+        }
+    }
+
+    #[test]
+    fn v240_mt10_depth_ai_toggle_honest_feedback_on_shader_vs_photo() {
+        let mut pres = Presenter::new_headless(320, 180, 1.0).expect("headless presenter");
+        let mut resolver = MasterResolver::spawn();
+        let mut engine = StudioPreviewEngine::new(cfg!(windows));
+        let mut state = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        state.depth_model_state = bp_ui::state::DepthModelUiState::Ready;
+
+        // Default item 0 ("AURORA") is a Shader -> Depth AI must refuse enabling with clear message.
+        assert!(state.selected_item_is_shader());
+        handle_toggle_depth_ai(&mut state, &mut resolver, &mut engine, &mut pres);
+        assert!(!state.depth_ai_enabled);
+        assert!(state.status_is_visible());
+        assert!(state.status.contains("PHOTO"));
+
+        // Switch to a Photo item ("MIST FIELD") -> Depth AI toggles ON then OFF cleanly with feedback.
+        let photo_id = state
+            .items
+            .iter()
+            .find(|it| it.kind == ItemKind::Image)
+            .expect("photo item")
+            .id;
+        state.select_asset(photo_id);
+        assert!(!state.selected_item_is_shader());
+
+        handle_toggle_depth_ai(&mut state, &mut resolver, &mut engine, &mut pres);
+        assert!(state.depth_ai_enabled);
+        assert!(state.status.contains("ON"));
+
+        handle_toggle_depth_ai(&mut state, &mut resolver, &mut engine, &mut pres);
+        assert!(!state.depth_ai_enabled);
+        assert!(state.status.contains("OFF"));
     }
 }

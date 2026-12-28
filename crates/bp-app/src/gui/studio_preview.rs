@@ -96,6 +96,41 @@ pub(crate) fn studio_preview_dims(
     (w.max(STUDIO_PREVIEW_MIN_W), h.max(STUDIO_PREVIEW_MIN_H))
 }
 
+/// Map a viewport-normalized A/B split position (`0..1`) into source-texture UV space when
+/// `BP_UI_FLAG_IMAGE_COVER` crops a wider preview texture horizontally into the viewport
+/// (e.g. a `16:9` photo on a `16:10` display). Guarantees 0.0px alignment between the GPU
+/// split shader boundary and the floating UI hairline across the full `0.05..0.95` range.
+pub(crate) fn map_viewport_split_to_cover_uv(
+    split_vp: f32,
+    target_w: u32,
+    target_h: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> f32 {
+    let s = if split_vp.is_finite() {
+        split_vp.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    if target_w == 0
+        || target_h == 0
+        || !viewport_w.is_finite()
+        || !viewport_h.is_finite()
+        || viewport_w <= 1.0
+        || viewport_h <= 1.0
+    {
+        return s;
+    }
+    let src_aspect = target_w as f32 / target_h as f32;
+    let vp_aspect = viewport_w / viewport_h;
+    if src_aspect > vp_aspect + 1e-4 {
+        let visible_frac = (vp_aspect / src_aspect).clamp(0.05, 1.0);
+        (0.5 + (s - 0.5) * visible_frac).clamp(0.0, 1.0)
+    } else {
+        s
+    }
+}
+
 /// Compute aspect-preserving Studio FX target dimensions for an image source `(src_w, src_h)`.
 ///
 /// Matches the source photo's exact aspect ratio within `STUDIO_PREVIEW_MAX_W x STUDIO_PREVIEW_MAX_H`
@@ -823,9 +858,6 @@ impl StudioPreviewEngine {
         } else {
             fx_v2.depth_mode = 0.0;
         }
-        let fx_bytes_vec = pack_fx_params_v2(&fx_v2);
-        let mut fx_bytes = [0u8; FX_PARAMS_BYTES];
-        fx_bytes.copy_from_slice(&fx_bytes_vec[..FX_PARAMS_BYTES]);
         let fx_active = fx_v2_is_active(&fx_v2) || fx_v2.base.split_enabled || depth_active;
         let fx_animated = fx_active && is_animated_v2(&fx_v2);
 
@@ -877,6 +909,18 @@ impl StudioPreviewEngine {
             }
             _ => (render_w, render_h),
         };
+        if fx_v2.base.split_enabled {
+            fx_v2.base.split_pos = map_viewport_split_to_cover_uv(
+                fx_v2.base.split_pos,
+                target_w,
+                target_h,
+                state.viewport_w,
+                state.viewport_h,
+            );
+        }
+        let fx_bytes_vec = pack_fx_params_v2(&fx_v2);
+        let mut fx_bytes = [0u8; FX_PARAMS_BYTES];
+        fx_bytes.copy_from_slice(&fx_bytes_vec[..FX_PARAMS_BYTES]);
         let sig = PreviewSignature {
             asset_id: sel_id.unwrap_or(0),
             fx_bytes,
@@ -1049,7 +1093,7 @@ impl StudioPreviewEngine {
                         let est_bl = self
                             .hero_luma
                             .filter(|(id, _, _)| Some(*id) == sel_id)
-                            .map(|(_, full, bl)| (bl * (luma / full.max(0.05))).clamp(0.0, 1.0))
+                            .map(|(_, _, bl)| (bl * 0.65 + luma * 0.35).clamp(0.0, 1.0))
                             .unwrap_or(luma);
                         state.set_wallpaper_luma(luma, est_bl);
                         finish_preview_render(
@@ -1136,16 +1180,25 @@ impl StudioPreviewEngine {
             }
         }
 
-        // If the card already has a resident GPU thumbnail slot (2..=128), sample it directly
-        // while `MasterResolver` upgrades it to the crisp 4K master in the background.
-        if let Some(it) = item
-            && it.thumb_image_id >= 2
-        {
+        // If the card (or standalone saved wallpaper) already has a resident GPU thumbnail slot
+        // (2..=128), sample it directly while `MasterResolver` upgrades it to the crisp 4K master.
+        let resident_thumb = item
+            .map(|it| it.thumb_image_id)
+            .filter(|&slot| slot >= 2)
+            .or_else(|| {
+                state
+                    .saved_items
+                    .iter()
+                    .find(|sv| sv.id == aid)
+                    .map(|sv| sv.thumb_image_id)
+                    .filter(|&slot| slot >= 2)
+            });
+        if let Some(slot) = resident_thumb {
             self.uploaded_hero = None;
             self.hero_is_master = false;
             self.hero_luma = None;
             self.hero_depth_sample = None;
-            return ResolvedPreviewSource::UploadedSlot(it.thumb_image_id);
+            return ResolvedPreviewSource::UploadedSlot(slot);
         }
 
         // Reuse existing synthetic fallback in slot 1 if still awaiting master/thumb.

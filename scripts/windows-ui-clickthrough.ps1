@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('blade', 'library', 'filters')]
+    [ValidateSet('blade', 'library', 'filters', 'studio-saved')]
     [string]$Suite = 'blade',
     [string]$BinaryPath = 'target\release\rastra.exe',
     [string]$ScreenshotDir = '',
@@ -313,7 +313,7 @@ public static class RastraWin32Driver
                             }
                             finally
                             {
-                                GlobalUnlock(locked);
+                                GlobalUnlock(hGlobal);
                             }
                             if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
                                 throw new InvalidOperationException("SetClipboardData failed");
@@ -512,6 +512,118 @@ public static class RastraWin32Driver
             {
                 try { SendOneMouse(MOUSEEVENTF_LEFTUP); } catch { }
             }
+        }
+    }
+
+    public static void FastClickClientLogical(IntPtr hwnd, double lx, double ly, double uiScale, int holdMs, int postMs)
+    {
+        POINT pt = new POINT
+        {
+            X = (int)Math.Round(lx * uiScale),
+            Y = (int)Math.Round(ly * uiScale)
+        };
+        if (!ClientToScreen(hwnd, ref pt))
+            throw new InvalidOperationException("ClientToScreen failed");
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (pt.X < vx || pt.X >= vx + vw || pt.Y < vy || pt.Y >= vy + vh)
+            throw new InvalidOperationException("Target fast-click point (" + pt.X + "," + pt.Y + ") lies outside virtual screen");
+        if (!SetCursorPos(pt.X, pt.Y))
+            throw new InvalidOperationException("SetCursorPos failed");
+        Thread.Sleep(10);
+        bool leftDown = false;
+        try
+        {
+            SendOneMouse(MOUSEEVENTF_LEFTDOWN);
+            leftDown = true;
+            Thread.Sleep(Math.Max(10, holdMs));
+            SendOneMouse(MOUSEEVENTF_LEFTUP);
+            leftDown = false;
+            if (postMs > 0) Thread.Sleep(postMs);
+        }
+        finally
+        {
+            if (leftDown)
+            {
+                try { SendOneMouse(MOUSEEVENTF_LEFTUP); } catch { }
+            }
+        }
+    }
+
+    public static void DragClientLogical(IntPtr hwnd, double x1, double y1, double x2, double y2, double uiScale, int steps, bool allowOutsideWindow)
+    {
+        EnsureFocused(hwnd, "DragClientLogical");
+        MoveClientLogical(hwnd, x1, y1, uiScale);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        int nSteps = Math.Max(4, steps);
+        bool leftDown = false;
+        try
+        {
+            SendOneMouse(MOUSEEVENTF_LEFTDOWN);
+            leftDown = true;
+            Thread.Sleep(25);
+            for (int i = 1; i <= nSteps; i++)
+            {
+                double t = (double)i / (double)nSteps;
+                double lx = x1 + (x2 - x1) * t;
+                double ly = y1 + (y2 - y1) * t;
+                POINT pt = new POINT
+                {
+                    X = (int)Math.Round(lx * uiScale),
+                    Y = (int)Math.Round(ly * uiScale)
+                };
+                if (!ClientToScreen(hwnd, ref pt))
+                    throw new InvalidOperationException("ClientToScreen failed during drag");
+                if (allowOutsideWindow)
+                {
+                    pt.X = Math.Max(vx + 2, Math.Min(vx + vw - 3, pt.X));
+                    pt.Y = Math.Max(vy + 2, Math.Min(vy + vh - 3, pt.Y));
+                }
+                else if (pt.X < vx || pt.X >= vx + vw || pt.Y < vy || pt.Y >= vy + vh)
+                {
+                    throw new InvalidOperationException("Drag point (" + pt.X + "," + pt.Y + ") lies outside virtual screen");
+                }
+                SetCursorPos(pt.X, pt.Y);
+                Thread.Sleep(16);
+            }
+            Thread.Sleep(25);
+            SendOneMouse(MOUSEEVENTF_LEFTUP);
+            leftDown = false;
+            Thread.Sleep(35);
+        }
+        finally
+        {
+            if (leftDown)
+            {
+                try { SendOneMouse(MOUSEEVENTF_LEFTUP); } catch { }
+            }
+        }
+    }
+
+    public static void WriteSolidPng(string path, int width, int height, int r, int g, int b)
+    {
+        using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+        {
+            using (var gr = Graphics.FromImage(bmp))
+            using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                new Rectangle(0, 0, width, height),
+                Color.FromArgb(255, Math.Max(0, Math.Min(255, r)), Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, b))),
+                Color.FromArgb(255, Math.Max(0, Math.Min(255, r / 3 + 28)), Math.Max(0, Math.Min(255, g / 3 + 32)), Math.Max(0, Math.Min(255, b / 3 + 42))),
+                35f))
+            {
+                gr.FillRectangle(brush, 0, 0, width, height);
+                using (var pen = new Pen(Color.FromArgb(220, 240, 242, 246), 3f))
+                {
+                    gr.DrawRectangle(pen, 24, 24, width - 48, height - 48);
+                    gr.DrawLine(pen, 24, height / 2, width - 24, height / 2);
+                }
+            }
+            bmp.Save(path, ImageFormat.Png);
         }
     }
 
@@ -2041,6 +2153,532 @@ try {
     [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
     $snap = Wait-InspectCondition "Close FILTERS popover via Esc" { param($s) -not $s.filters_open }
     Record-Pass "FILTERS popover 5-theme contrast (TWILIGHT SLATE, MORNING MIST, LIMESTONE BRAUN, BLUEPRINT FOG, CELADON SAGE) verified"
+
+    } elseif ($Suite -eq 'studio-saved') {
+
+    function Get-StudioDrawerBlock($s) {
+        $matches = @($s.hits | Where-Object {
+            $_.action -eq 'Block' -and [Math]::Abs([double]$_.x - 24.0) -lt 1.5 -and [Math]::Abs([double]$_.y - 84.0) -lt 1.5
+        })
+        if ($matches.Count -eq 0) { return $null }
+        return $matches[$matches.Count - 1]
+    }
+
+    function Get-FxSlabBlock($s) {
+        $matches = @($s.hits | Where-Object {
+            $_.action -eq 'Block' -and [double]$_.w -ge 310.0 -and [double]$_.h -ge 200.0 -and ([double]$_.x + [double]$_.w) -ge ([double]$s.viewport_w - 40.0)
+        })
+        if ($matches.Count -eq 0) {
+            throw "FX Slab Block rect not found at view=$($s.view) vp=$($s.viewport_w)x$($s.viewport_h)"
+        }
+        return $matches[$matches.Count - 1]
+    }
+
+    function Assert-StudioLayout($s, [string]$label) {
+        Assert-CommandBladeAndLayout $s $label
+        $drw = Get-StudioDrawerBlock $s
+        $fx = Get-FxSlabBlock $s
+        if ($null -eq $drw) {
+            throw "[$label] SAVED drawer Block rect missing"
+        }
+        if (Rects-Overlap $drw $fx) {
+            throw "[$label] SAVED drawer overlaps FX slab: drw=($($drw.x),$($drw.y),$($drw.w)x$($drw.h)) fx=($($fx.x),$($fx.y),$($fx.w)x$($fx.h))"
+        }
+        if ($s.status_visible) {
+            $toast = Get-HitRect $s 'DismissStatus'
+            if (Rects-Overlap $drw $toast) {
+                throw "[$label] Status toast overlaps SAVED drawer: drw=($($drw.x),$($drw.y),$($drw.w)x$($drw.h)) toast=($($toast.x),$($toast.y),$($toast.w)x$($toast.h))"
+            }
+            if (Rects-Overlap $fx $toast) {
+                throw "[$label] Status toast overlaps FX slab: fx=($($fx.x),$($fx.y),$($fx.w)x$($fx.h)) toast=($($toast.x),$($toast.y),$($toast.w)x$($toast.h))"
+            }
+        }
+        if ($s.split_enabled) {
+            $badgeHits = @($s.hits | Where-Object { $_.action -eq 'DragSplitWipe' -and [Math]::Abs([double]$_.w - 152.0) -lt 1.5 -and [Math]::Abs([double]$_.h - 24.0) -lt 1.5 })
+            if ($badgeHits.Count -eq 0) {
+                throw "[$label] A/B split badge DragSplitWipe hit missing while split_enabled=true"
+            }
+            $badge = $badgeHits[$badgeHits.Count - 1]
+            if (Rects-Overlap $drw $badge) {
+                throw "[$label] A/B split badge overlaps SAVED drawer: drw=($($drw.x),$($drw.y),$($drw.w)x$($drw.h)) badge=($($badge.x),$($badge.y),$($badge.w)x$($badge.h))"
+            }
+            if ($s.status_visible) {
+                $toast = Get-HitRect $s 'DismissStatus'
+                if (Rects-Overlap $badge $toast) {
+                    throw "[$label] A/B split badge overlaps status toast"
+                }
+            }
+        }
+    }
+
+    # S1. Resize to 1280x800, enter STUDIO, verify Empty SAVED Drawer + Swiss Index mutual exclusion + open/close paths (toggle, [x], '[' shortcut, Esc priority).
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Resize to 1280x800 for studio-saved" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'TabStudio')
+    $snap = Wait-InspectCondition "Enter STUDIO view" { param($s) $s.view -eq 'studio' }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss startup toast" { param($s) -not $s.status_visible }
+    }
+    Assert-StudioLayout $snap "stu-init-1280"
+    if ($snap.studio_drawer_open) {
+        throw "Expected SAVED drawer collapsed initially"
+    }
+    if (@($snap.hits | Where-Object { $_.action -match '^SelectItem:[0-4]$' }).Count -lt 3) {
+        throw "Expected Swiss Index rows visible when SAVED drawer is collapsed"
+    }
+
+    # Open empty SAVED drawer via collapsed pill click.
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Open empty SAVED drawer" {
+        param($s) $s.studio_drawer_open -and ([int]$s.saved_count -eq 0)
+    }
+    if (@($snap.hits | Where-Object { $_.action -match '^SelectItem:\d+$' }).Count -ne 0) {
+        throw "BUG: Swiss Index remained clickable while SAVED drawer was expanded!"
+    }
+    Assert-StudioLayout $snap "stu-saved-empty-1280"
+    Start-Sleep -Milliseconds 220
+    [void](Save-Shot "stu_01_saved_empty_1280.png")
+
+    # Close via header [x] button -> Swiss Index reappears.
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Close SAVED drawer via header [x]" { param($s) -not $s.studio_drawer_open }
+    if (@($snap.hits | Where-Object { $_.action -match '^SelectItem:[0-4]$' }).Count -lt 3) {
+        throw "Swiss Index did not reappear after closing SAVED drawer"
+    }
+
+    # Open via '[' shortcut, verify Esc priority (toast first, then drawer).
+    [RastraWin32Driver]::SendUnicodeChar($guiHwnd, '[')
+    $snap = Wait-InspectCondition "'[' opens SAVED drawer" { param($s) $s.studio_drawer_open }
+    [void](Click-Action $snap 'ThemeSwatch:1')
+    $snap = Wait-InspectCondition "ThemeSwatch:1 toast visible with drawer open" {
+        param($s) ($s.theme_id -eq 'morning_mist') -and $s.studio_drawer_open -and $s.status_visible
+    }
+    Assert-StudioLayout $snap "stu-saved-empty-toast-light"
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "1st Esc dismisses toast while keeping SAVED drawer open" {
+        param($s) (-not $s.status_visible) -and $s.studio_drawer_open
+    }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "2nd Esc closes SAVED drawer" { param($s) -not $s.studio_drawer_open }
+    [void](Click-Action $snap 'ThemeSwatch:0')
+    $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss theme restore toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "SAVED drawer empty state, toggle/[x]/'[' shortcut, Esc priority (toast -> drawer), and Swiss Index mutual exclusion verified"
+
+    # S2. Populated SAVED Drawer (14 local cached PNGs), wheel scroll, hover, click load onto Studio canvas, [>] quick-apply + toast non-overlap, and 1120x720 layout.
+    $resolvedDir = Join-Path $testLocalAppData 'Rastra\catalog\resolved'
+    [void][System.IO.Directory]::CreateDirectory($resolvedDir)
+    $paletteSpecs = @(
+        @{ name = 'alpine_ridge'; r = 56; g = 104; b = 162 },
+        @{ name = 'vermilion_grid'; r = 198; g = 74; b = 52 },
+        @{ name = 'celadon_mist'; r = 114; g = 152; b = 128 },
+        @{ name = 'limestone_arch'; r = 208; g = 194; b = 172 },
+        @{ name = 'cobalt_blueprint'; r = 38; g = 88; b = 174 },
+        @{ name = 'obsidian_monolith'; r = 44; g = 48; b = 58 },
+        @{ name = 'ochre_dunes'; r = 186; g = 132; b = 64 },
+        @{ name = 'aurora_valley'; r = 48; g = 148; b = 138 },
+        @{ name = 'concrete_studio'; r = 136; g = 140; b = 146 },
+        @{ name = 'terrace_dawn'; r = 192; g = 118; b = 96 },
+        @{ name = 'slate_horizon'; r = 68; g = 84; b = 104 },
+        @{ name = 'brass_pavilion'; r = 156; g = 132; b = 58 },
+        @{ name = 'nordic_fjord'; r = 52; g = 116; b = 142 },
+        @{ name = 'bauhaus_atelier'; r = 168; g = 62; b = 68 }
+    )
+    $baseUtc = [DateTime]::UtcNow.AddMinutes(-20)
+    for ($si = 0; $si -lt $paletteSpecs.Count; $si++) {
+        $ps = $paletteSpecs[$si]
+        $pngPath = Join-Path $resolvedDir ("{0}_{1:d2}.png" -f $ps.name, $si)
+        [RastraWin32Driver]::WriteSolidPng($pngPath, 640, 360, $ps.r, $ps.g, $ps.b)
+        [System.IO.File]::SetLastWriteTimeUtc($pngPath, $baseUtc.AddSeconds($si * 30))
+    }
+
+    # Clicking SAVED pill refreshes from disk and displays all 14 cached wallpapers newest-first.
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Populated SAVED drawer discovers all 14 PNGs" {
+        param($s) $s.studio_drawer_open -and ([int]$s.saved_count -ge 14) -and ([double]$s.studio_drawer_max_scroll_y -gt 40.0)
+    } 6000
+    Assert-StudioLayout $snap "stu-saved-populated-1280"
+    Start-Sleep -Milliseconds 300
+
+    # Hover a saved row and verify hover feedback before capturing populated screenshot.
+    $savedSelHits = @($snap.hits | Where-Object { $_.action -match '^SelectSavedAsset:[0-9a-f]{16}$' })
+    if ($savedSelHits.Count -lt 4) {
+        throw "Expected >= 4 visible SelectSavedAsset rows, got $($savedSelHits.Count)"
+    }
+    $hoverRow = $savedSelHits[1]
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$hoverRow.x + [double]$hoverRow.w * 0.45), ([double]$hoverRow.y + [double]$hoverRow.h * 0.5), [double]$snap.ui_scale)
+    $wantHoverAction = $hoverRow.action
+    $snap = Wait-InspectCondition "Hover saved row registers hovered_hit" { param($s) $s.hovered_hit -eq $wantHoverAction }
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "stu_02_saved_populated_1280.png")
+
+    # Scroll SAVED drawer down & up via real mouse wheel.
+    $drwRect = Get-StudioDrawerBlock $snap
+    $drwMidX = [double]$drwRect.x + [double]$drwRect.w * 0.5
+    $drwMidY = [double]$drwRect.y + [double]$drwRect.h * 0.5
+    for ($ws = 0; $ws -lt 5; $ws++) {
+        [RastraWin32Driver]::SendMouseWheel($guiHwnd, $drwMidX, $drwMidY, [double]$snap.ui_scale, -240)
+    }
+    $snap = Wait-InspectCondition "SAVED drawer wheel scroll down" {
+        param($s) ([double]$s.studio_drawer_scroll_y -gt 20.0) -and ([double]$s.studio_drawer_scroll_y -le ([double]$s.studio_drawer_max_scroll_y + 0.5))
+    }
+    for ($ws = 0; $ws -lt 10; $ws++) {
+        [RastraWin32Driver]::SendMouseWheel($guiHwnd, $drwMidX, $drwMidY, [double]$snap.ui_scale, 240)
+    }
+    $snap = Wait-InspectCondition "SAVED drawer wheel scroll clamps back to 0.0" {
+        param($s) ([double]$s.studio_drawer_scroll_y -ge -0.01) -and ([double]$s.studio_drawer_scroll_y -le 0.5)
+    }
+
+    # Click saved item #2 to load onto Studio canvas.
+    $pickSaved = @($snap.hits | Where-Object { $_.action -match '^SelectSavedAsset:[0-9a-f]{16}$' })[1]
+    $pickSavedId = $pickSaved.action.Substring('SelectSavedAsset:'.Length)
+    Click-Rect $snap $pickSaved
+    $snap = Wait-InspectCondition "Clicking saved item loads onto Studio canvas" {
+        param($s) ($s.selected_id -eq $pickSavedId) -and (-not $s.selected_is_shader) -and ([int]$s.hero_image_id -gt 0)
+    } 6000
+
+    # Click quick-apply [>] on saved item #0 -> applies to daemon, toast visible with ZERO drawer overlap!
+    $quickApp = @($snap.hits | Where-Object { $_.action -match '^ApplySavedAsset:[0-9a-f]{16}$' })[0]
+    $quickAppId = $quickApp.action.Substring('ApplySavedAsset:'.Length)
+    Click-Rect $snap $quickApp
+    $snap = Wait-InspectCondition "Quick-apply [>] from SAVED drawer completes cleanly" {
+        param($s) (-not $s.ipc_busy) -and ($s.applied_id -eq $quickAppId) -and $s.status_visible -and (-not $s.status_is_error)
+    } 12000
+    Assert-StudioLayout $snap "stu-saved-apply-toast-1280"
+    Start-Sleep -Milliseconds 220
+    [void](Save-Shot "stu_03_saved_apply_toast_1280.png")
+
+    # Verify SAVED drawer + status toast + FX slab at compact 1120x720.
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1120, 720, $false)
+    $snap = Wait-InspectCondition "Resize to 1120x720 with SAVED drawer open" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1120.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 720.0) -le 6.0)
+    } 4000
+    Assert-StudioLayout $snap "stu-saved-open-1120"
+    Start-Sleep -Milliseconds 220
+    [void](Save-Shot "stu_04_saved_1120.png")
+
+    # Close SAVED drawer and restore 1280x800.
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Close SAVED drawer" { param($s) -not $s.studio_drawer_open }
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Restore 1280x800" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss quick-apply toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "Populated SAVED drawer (14 items, wheel scroll, hover, click load, [>] quick-apply, toast non-overlap at 1280x800 & 1120x720) verified"
+
+    # S3. Swiss Index vertical rail: wheel scroll, hover, row click, Down/Up keyboard nav.
+    $swissRows = @($snap.hits | Where-Object { $_.action -match '^SelectItem:\d+$' })
+    if ($swissRows.Count -lt 5) {
+        throw "Expected 5 visible Swiss Index rows, got $($swissRows.Count)"
+    }
+    $swissMidX = [double]$swissRows[2].x + [double]$swissRows[2].w * 0.5
+    $swissMidY = [double]$swissRows[2].y + [double]$swissRows[2].h * 0.5
+    for ($sw = 0; $sw -lt 4; $sw++) {
+        [RastraWin32Driver]::SendMouseWheel($guiHwnd, $swissMidX, $swissMidY, [double]$snap.ui_scale, -240)
+    }
+    $snap = Wait-InspectCondition "Swiss Index mouse wheel scrolls down" {
+        param($s) ([double]$s.scroll_y -gt 20.0) -and ([double]$s.scroll_y -le ([double]$s.studio_max_scroll_y + 0.5))
+    }
+    for ($sw = 0; $sw -lt 8; $sw++) {
+        [RastraWin32Driver]::SendMouseWheel($guiHwnd, $swissMidX, $swissMidY, [double]$snap.ui_scale, 240)
+    }
+    $snap = Wait-InspectCondition "Swiss Index mouse wheel scrolls back to 0" {
+        param($s) ([double]$s.scroll_y -ge -0.01) -and ([double]$s.scroll_y -le 0.5)
+    }
+    $row2 = Get-HitRect $snap 'SelectItem:2'
+    $selBeforeSwiss = $snap.selected_id
+    Click-Rect $snap $row2
+    $snap = Wait-InspectCondition "Click Swiss Index row 2 updates selection" { param($s) $s.selected_id -ne $selBeforeSwiss }
+    $selAfterRow2 = $snap.selected_id
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x28) # VK_DOWN
+    $snap = Wait-InspectCondition "Down arrow steps Swiss Index forward" { param($s) $s.selected_id -ne $selAfterRow2 }
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x26) # VK_UP
+    $snap = Wait-InspectCondition "Up arrow steps Swiss Index back" { param($s) $s.selected_id -eq $selAfterRow2 }
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "stu_05_swiss_index_1280.png")
+    Record-Pass "Swiss Index vertical rail (wheel scroll/clamp, row click, Down/Up keyboard nav) verified"
+
+    # S4. 50-Click Rapid FX Switching Stress Storm across ALL 9 categories (GRID/PRINT/GEO/GLASS/LIGHT/PAINT/GLITCH/WARP/LIVE) at 50-70ms cadence!
+    # Re-select our crisp saved photo so FX rendering works on a real high-contrast image.
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Open SAVED drawer to pick photo for FX storm" { param($s) $s.studio_drawer_open }
+    $stormPhoto = @($snap.hits | Where-Object { $_.action -match '^SelectSavedAsset:[0-9a-f]{16}$' })[0]
+    $stormPhotoId = $stormPhoto.action.Substring('SelectSavedAsset:'.Length)
+    Click-Rect $snap $stormPhoto
+    $snap = Wait-InspectCondition "Select saved photo for FX storm" { param($s) $s.selected_id -eq $stormPhotoId }
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Collapse SAVED drawer before FX storm" { param($s) -not $s.studio_drawer_open }
+
+    [RastraWin32Driver]::EnsureFocused($guiHwnd, "50-click-fx-storm")
+    $stormClicks = 0
+    $lastClickedKind = ''
+    $lastClickedCode = -1
+    $swStorm = [System.Diagnostics.Stopwatch]::StartNew()
+    $catSequence = @(0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7)
+    $catIdx = 0
+    while ($stormClicks -lt 50) {
+        $catCode = $catSequence[$catIdx % $catSequence.Count]
+        $catIdx++
+        $catHit = Get-HitRect $snap "SetFxCategory:$catCode"
+        [RastraWin32Driver]::FastClickClientLogical(
+            $guiHwnd,
+            ([double]$catHit.x + [double]$catHit.w * 0.5),
+            ([double]$catHit.y + [double]$catHit.h * 0.5),
+            [double]$snap.ui_scale,
+            18,
+            24
+        )
+        $catLabels = @('GRID','PRINT','GEO','GLASS','LIGHT','PAINT','GLITCH','WARP','LIVE','ALL')
+        $wantCat = $catLabels[$catCode]
+        $snap = Wait-InspectCondition "FX storm category -> $wantCat" { param($s) $s.fx_category -eq $wantCat } 3000
+        $fxHits = if ($catCode -eq 8) {
+            @($snap.hits | Where-Object { $_.action -match '^SelectLiveFx:\d+$' })
+        } else {
+            @($snap.hits | Where-Object { $_.action -match '^SelectStudioFx:\d+$' -and $_.action -ne 'SelectStudioFx:0' })
+        }
+        $picksThisCat = [Math]::Min(3, [Math]::Min($fxHits.Count, 50 - $stormClicks))
+        for ($pi = 0; $pi -lt $picksThisCat; $pi++) {
+            $fh = $fxHits[($stormClicks + $pi) % $fxHits.Count]
+            [RastraWin32Driver]::FastClickClientLogical(
+                $guiHwnd,
+                ([double]$fh.x + [double]$fh.w * 0.5),
+                ([double]$fh.y + [double]$fh.h * 0.5),
+                [double]$snap.ui_scale,
+                16,
+                40
+            )
+            $stormClicks++
+            if ($fh.action.StartsWith('SelectLiveFx:')) {
+                $lastClickedKind = 'live'
+                $lastClickedCode = [int]$fh.action.Substring('SelectLiveFx:'.Length)
+            } else {
+                $lastClickedKind = 'studio'
+                $lastClickedCode = [int]$fh.action.Substring('SelectStudioFx:'.Length)
+            }
+        }
+        $curSnap = Read-InspectJson
+        if ($null -ne $curSnap) { $snap = $curSnap }
+    }
+    $swStorm.Stop()
+
+    # Verify 1-click latest-wins: final FX matches click #50, settles (preview_pending=false), zero freeze/crash/toast spam!
+    $snap = Wait-InspectCondition "50-click FX storm settles on click #50 (${lastClickedKind}:$lastClickedCode)" {
+        param($s)
+        if ($s.preview_pending) { return $false }
+        if ($lastClickedKind -eq 'studio') {
+            return ([int]$s.selected_fx_id -eq $lastClickedCode) -and ($null -eq $s.live_fx)
+        } else {
+            return ($null -ne $s.live_fx)
+        }
+    } 10000
+    $presAfterStorm = [long]$snap.present_id
+    if ($snap.status_visible -and $snap.status_is_error) {
+        throw "BUG: 50-click rapid FX storm produced an error toast: '$($snap.status)'"
+    }
+    # Confirm UI did not freeze and latest-wins sticks across 250ms settle window (no stale worker overwriting click #50).
+    Start-Sleep -Milliseconds 250
+    $snapCheck = Read-InspectJson
+    if ($lastClickedKind -eq 'studio' -and [int]$snapCheck.selected_fx_id -ne $lastClickedCode) {
+        throw "BUG: Stale FX overwrote click #50! expected=$lastClickedCode got=$($snapCheck.selected_fx_id)"
+    }
+    $snap = $snapCheck
+    [void](Save-Shot "stu_06_after_50click_storm.png")
+
+    # Verify FX switching ALSO compiles & settles cleanly while desktop daemon is paused (Bug 9 regression check)!
+    [void](Click-Action $snap 'TogglePause')
+    $snap = Wait-InspectCondition "Pause daemon for paused-FX test" { param($s) [bool]$s.daemon_paused }
+    [void](Click-Action $snap 'SetFxCategory:1') # PRINT
+    $snap = Wait-InspectCondition "PRINT category while paused" { param($s) $s.fx_category -eq 'PRINT' }
+    [void](Click-Action $snap 'SelectStudioFx:16') # HALFTONE
+    $snap = Wait-InspectCondition "HALFTONE compiles & settles while daemon paused" {
+        param($s) ([int]$s.selected_fx_id -eq 16) -and (-not $s.preview_pending)
+    } 8000
+    [void](Click-Action $snap 'TogglePause')
+    $snap = Wait-InspectCondition "Resume daemon after paused-FX test" { param($s) -not [bool]$s.daemon_paused }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Clear pause toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "50-Click Rapid FX Switching Storm ($stormClicks clicks in $($swStorm.ElapsedMilliseconds)ms across 9 categories, latest-wins=${lastClickedKind}:$lastClickedCode, 0 freeze/toast spam, + paused-daemon compile verified)"
+
+    # S5. A/B Split-Wipe: Toggle ON, drag 0.12 -> 0.50 magnetic detent -> 0.88, drag OUTSIDE window + release (zero stuck drag), toggle OFF.
+    [void](Click-Action $snap 'ToggleSplit')
+    $snap = Wait-InspectCondition "A/B Split toggle ON" {
+        param($s) $s.split_enabled -and ([Math]::Abs([double]$s.split_pos - 0.50) -le 0.01)
+    }
+    Assert-StudioLayout $snap "stu-split-init"
+
+    $vw = [double]$snap.viewport_w
+    $vh = [double]$snap.viewport_h
+    $dragY = $vh * 0.42
+    # Drag left to ~0.12 -> verify non-overlap with SAVED pill!
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, $vw * 0.50, $dragY, $vw * 0.12, $dragY, [double]$snap.ui_scale, 12, $false)
+    $snap = Wait-InspectCondition "A/B Split drag left to ~0.12" {
+        param($s) ($s.active_drag -eq 'none') -and ([double]$s.split_pos -ge 0.07) -and ([double]$s.split_pos -le 0.18)
+    }
+    Assert-StudioLayout $snap "stu-split-left-012"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "stu_07_split_left.png")
+
+    # Drag back toward center (0.492 -> inside 0.025 magnetic detent radius!) -> MUST snap to EXACT 0.500!
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, $vw * [double]$snap.split_pos, $dragY, $vw * 0.492, $dragY, [double]$snap.ui_scale, 14, $false)
+    $snap = Wait-InspectCondition "A/B Split magnetic center detent snaps to 0.500" {
+        param($s) ($s.active_drag -eq 'none') -and ([Math]::Abs([double]$s.split_pos - 0.50) -le 0.002) -and ([Math]::Abs([double]$s.split_visual_pos - 0.50) -le 0.002)
+    }
+    Assert-StudioLayout $snap "stu-split-detent-050"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "stu_08_split_center_detent.png")
+
+    # Drag right to ~0.88.
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, $vw * 0.50, $dragY, $vw * 0.88, $dragY, [double]$snap.ui_scale, 14, $false)
+    $snap = Wait-InspectCondition "A/B Split drag right to ~0.88" {
+        param($s) ($s.active_drag -eq 'none') -and ([double]$s.split_pos -ge 0.82) -and ([double]$s.split_pos -le 0.94)
+    }
+
+    # Drag OUTSIDE window bounds (past top-right outside client area) and release mouse-up -> ZERO stuck drag!
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, $vw * [double]$snap.split_pos, $dragY, $vw + 65.0, -45.0, [double]$snap.ui_scale, 12, $true)
+    $snap = Wait-InspectCondition "A/B Split mouse-up outside window clears active_drag" {
+        param($s) $s.active_drag -eq 'none'
+    }
+    $posAfterOutsideRelease = [double]$snap.split_pos
+    # Move cursor back across canvas without pressing button -> split_pos MUST NOT move!
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, $vw * 0.35, $dragY, [double]$snap.ui_scale)
+    Start-Sleep -Milliseconds 120
+    $snap = Read-InspectJson
+    if ([Math]::Abs([double]$snap.split_pos - $posAfterOutsideRelease) -gt 0.005 -or $snap.active_drag -ne 'none') {
+        throw "BUG: Split drag stuck after outside-window mouse-up! before=$posAfterOutsideRelease now=$($snap.split_pos) drag=$($snap.active_drag)"
+    }
+
+    # Toggle A/B Split OFF cleanly.
+    [void](Click-Action $snap 'ToggleSplit')
+    $snap = Wait-InspectCondition "A/B Split toggle OFF" {
+        param($s) (-not $s.split_enabled) -and (@($s.hits | Where-Object { $_.action -eq 'DragSplitWipe' }).Count -eq 0)
+    }
+    Record-Pass "A/B Split-Wipe (toggle ON, drag 0.12/0.50/0.88, exact 0.500 magnetic detent, zero SAVED overlap, outside-window release, toggle OFF) verified"
+
+    # S6. [ RESET ] button: modify FX mode + sliders + palette + grain + split, then click [ RESET ] -> 1-click full CLEAN reset!
+    [void](Click-Action $snap 'SetFxCategory:1') # PRINT
+    $snap = Wait-InspectCondition "PRINT tab for RESET test" { param($s) $s.fx_category -eq 'PRINT' }
+    [void](Click-Action $snap 'SelectStudioFx:17') # BAYER DITHER (has SCALE, LEVELS, GRAIN, PALETTE, BAYER)
+    $snap = Wait-InspectCondition "Select BAYER DITHER" { param($s) [int]$s.selected_fx_id -eq 17 }
+    [void](Click-Action $snap 'SetFxPalette:2') # GB
+    $snap = Wait-InspectCondition "Set palette GB" { param($s) $s.fx_palette -eq 'GB' }
+    $scaleHit = Get-HitRect $snap 'DragScale'
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, ([double]$scaleHit.x + [double]$scaleHit.w * 0.85), ([double]$scaleHit.y + [double]$scaleHit.h * 0.5), [double]$snap.ui_scale)
+    $grainHit = Get-HitRect $snap 'DragGrain'
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, ([double]$grainHit.x + [double]$grainHit.w * 0.65), ([double]$grainHit.y + [double]$grainHit.h * 0.5), [double]$snap.ui_scale)
+    [void](Click-Action $snap 'ToggleSplit')
+    $snap = Wait-InspectCondition "Modified FX state ready before RESET" {
+        param($s) $s.fx_is_modified -and $s.split_enabled -and $s.post_grain -and ([double]$s.fx_grain -gt 5.0) -and ([double]$s.fx_scale -gt 1.2) -and ($s.fx_palette -eq 'GB')
+    }
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, $vw * [double]$snap.split_pos, $dragY, $vw * 0.78, $dragY, [double]$snap.ui_scale, 8, $false)
+    $snap = Wait-InspectCondition "Split dragged to ~0.78 before RESET" { param($s) [double]$s.split_pos -gt 0.70 }
+
+    [void](Click-Action $snap 'SetFxMode:255') # [ RESET ]
+    $snap = Wait-InspectCondition "[ RESET ] restores every Studio FX param to CLEAN defaults" {
+        param($s)
+        ($s.selected_fx -eq 'CLEAN') -and
+        ($s.fx_mode -eq 'CLEAN') -and
+        ($null -eq $s.live_fx) -and
+        ($s.fx_palette -eq 'ORIG') -and
+        ([Math]::Abs([double]$s.fx_scale - 0.75) -le 0.01) -and
+        ([Math]::Abs([double]$s.fx_density - 64.0) -le 0.5) -and
+        ([Math]::Abs([double]$s.fx_speed - 1.0) -le 0.01) -and
+        ([double]$s.fx_grain -le 0.01) -and
+        (-not $s.post_grain) -and
+        (-not $s.post_crt) -and
+        (-not $s.post_chroma) -and
+        (-not $s.split_enabled) -and
+        ([Math]::Abs([double]$s.split_pos - 0.50) -le 0.005) -and
+        (-not $s.depth_ai_enabled) -and
+        (-not $s.fx_is_active) -and
+        (-not $s.fx_is_modified) -and
+        $s.status_visible -and (-not $s.status_is_error)
+    } 5000
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "stu_09_after_reset.png")
+    [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+    $snap = Wait-InspectCondition "Dismiss reset toast" { param($s) -not $s.status_visible }
+    Record-Pass "[ RESET ] button reset FX mode, sliders, grain, palette, split_enabled, split_pos (0.50), and depth_ai to CLEAN in 1 click"
+
+    # S7. Depth AI Control UX: LIVE tab -> verify honest feedback (NotInstalled -> GET 50 MB -> Downloading/Ready/Error, or Ready toggle on photo + PHOTOS ONLY on shader).
+    [void](Click-Action $snap 'SetFxCategory:8') # LIVE
+    $snap = Wait-InspectCondition "Switch to LIVE category for Depth AI check" { param($s) $s.fx_category -eq 'LIVE' }
+    [void](Click-Action $snap 'SelectLiveFx:25') # LIVING PHOTO
+    $snap = Wait-InspectCondition "Select LIVING PHOTO" { param($s) $s.live_fx -eq 'LIVING' }
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "stu_10_depth_ai_live.png")
+
+    if ($snap.depth_model_state -eq 'not_installed' -or $snap.depth_model_state -eq 'error') {
+        $depthHit = Get-HitRect $snap 'InstallDepthModel'
+        Click-Rect $snap $depthHit
+        $snap = Wait-InspectCondition "Depth AI GET (50 MB) produces immediate honest feedback" {
+            param($s) ($s.depth_model_state -like 'downloading:*') -or ($s.depth_model_state -eq 'ready') -or ($s.depth_model_state -eq 'error' -and $s.status_visible)
+        } 8000
+        if ($snap.depth_model_state -like 'downloading:*') {
+            # Clicking again while downloading must show honest "ALREADY IN PROGRESS" toast (zero silent no-op).
+            $dlHit = Get-HitRect $snap 'InstallDepthModel'
+            Click-Rect $snap $dlHit
+            $snap = Wait-InspectCondition "Clicking Depth AI during download shows honest status" {
+                param($s) $s.status_visible -and (-not [string]::IsNullOrWhiteSpace($s.status))
+            } 3000
+        }
+    } elseif ($snap.depth_model_state -eq 'ready') {
+        [void](Click-Action $snap 'ToggleDepthAi')
+        $snap = Wait-InspectCondition "Depth AI toggles ON on photo" { param($s) $s.depth_ai_enabled -and $s.status_visible }
+        [void](Click-Action $snap 'ToggleDepthAi')
+        $snap = Wait-InspectCondition "Depth AI toggles OFF on photo" { param($s) (-not $s.depth_ai_enabled) -and $s.status_visible }
+    }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss Depth AI toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "Depth AI control verified (state=$($snap.depth_model_state), honest status feedback, zero silent no-op)"
+
+    # S8. All 5 Themes Visual Craft Pass in Studio with SAVED drawer open + active FX + A/B split!
+    [void](Click-Action $snap 'SetFxCategory:0') # GRID
+    $snap = Wait-InspectCondition "GRID tab for 5-theme pass" { param($s) $s.fx_category -eq 'GRID' }
+    [void](Click-Action $snap 'SelectStudioFx:1') # ASCII MATRIX
+    $snap = Wait-InspectCondition "ASCII MATRIX active" { param($s) ([int]$s.selected_fx_id -eq 1) -and (-not $s.preview_pending) } 6000
+    [void](Click-Action $snap 'ToggleSplit')
+    $snap = Wait-InspectCondition "Split ON for 5-theme pass" { param($s) $s.split_enabled }
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "SAVED drawer open for 5-theme pass" { param($s) $s.studio_drawer_open }
+
+    $studioThemes = @(
+        @{ idx = 0; id = 'twilight_slate'; shot = 'stu_11_theme_twilight.png' },
+        @{ idx = 1; id = 'morning_mist'; shot = 'stu_12_theme_morning_mist.png' },
+        @{ idx = 2; id = 'limestone_braun'; shot = 'stu_13_theme_limestone.png' },
+        @{ idx = 3; id = 'blueprint_fog'; shot = 'stu_14_theme_blueprint.png' },
+        @{ idx = 4; id = 'celadon_sage'; shot = 'stu_15_theme_celadon.png' }
+    )
+    foreach ($st in $studioThemes) {
+        [void](Click-Action $snap "ThemeSwatch:$($st.idx)")
+        $wantTid = $st.id
+        $snap = Wait-InspectCondition "Studio theme -> $wantTid" { param($s) $s.theme_id -eq $wantTid }
+        Assert-StudioLayout $snap "stu-theme-$wantTid"
+        Start-Sleep -Milliseconds 260
+        [void](Save-Shot $st.shot)
+    }
+    [void](Click-Action $snap 'ThemeSwatch:0')
+    $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' }
+    Record-Pass "Studio 5-theme readability (TWILIGHT SLATE, MORNING MIST, LIMESTONE BRAUN, BLUEPRINT FOG, CELADON SAGE) with SAVED drawer + FX + A/B split verified"
 
     }
 

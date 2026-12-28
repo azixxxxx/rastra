@@ -1793,9 +1793,17 @@ impl GuiState {
     pub fn fx_is_modified(&self) -> bool {
         self.fx_is_active()
             || self.split_enabled
+            || self.post_crt
+            || self.post_chroma
+            || self.post_grain
+            || self.depth_ai_enabled
+            || self.fx_bayer != 4
+            || self.fx_state.motion > 0.001
             || (self.fx_speed - 1.0).abs() > 0.01
             || (self.fx_scale - 0.75).abs() > 0.01
             || (self.fx_density - 64.0).abs() > 0.5
+            || (self.fx_crt - 0.35).abs() > 0.01
+            || (self.fx_chroma - 0.25).abs() > 0.01
             || (self.fx_state.param_a - 0.5).abs() > 0.01
             || (self.fx_state.param_b - 0.5).abs() > 0.01
             || (self.fx_state.param_c - 0.5).abs() > 0.01
@@ -1803,25 +1811,35 @@ impl GuiState {
 
     /// Reset all Studio FX modes, sliders, palettes, split compare, and depth toggle to clean defaults.
     pub fn reset_studio_fx(&mut self) {
+        let active_category = self.fx_state.active_category;
+        let chip_scroll_y = self.fx_state.chip_scroll_y;
+        let fx_search = std::mem::take(&mut self.fx_state.fx_search);
+        let fx_search_focused = self.fx_state.fx_search_focused;
         self.fx_mode = FxMode::Clean;
-        self.fx_state.selected_fx = StudioFxId::Clean;
-        self.fx_state.live_fx = None;
-        self.fx_state.matrix_rain = false;
-        self.fx_state.motion = 0.0;
-        self.fx_state.param_a = 0.5;
-        self.fx_state.param_b = 0.5;
-        self.fx_state.param_c = 0.5;
+        self.fx_state = FxState {
+            active_category,
+            selected_fx: StudioFxId::Clean,
+            chip_scroll_y,
+            fx_search,
+            fx_search_focused,
+            ..FxState::default()
+        };
         self.fx_palette = FxPalette::Orig;
         self.fx_bayer = 4;
         self.fx_scale = 0.75;
         self.fx_density = 64.0;
         self.fx_speed = 1.0;
         self.post_crt = false;
+        self.fx_crt = 0.35;
         self.post_chroma = false;
+        self.fx_chroma = 0.25;
         self.post_grain = false;
         self.fx_grain = 0.0;
         self.split_enabled = false;
+        self.set_split_pos(crate::motion::DETENT_SPLIT, true);
         self.depth_ai_enabled = false;
+        self.active_drag = ActiveDrag::None;
+        self.motion.detents.reset();
     }
 
     /// Auto-disable `[ A/B ]` split wipe if turning off a slider/palette leaves zero active FX.
