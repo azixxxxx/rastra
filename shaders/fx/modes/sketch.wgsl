@@ -1,14 +1,39 @@
-// MIT - Rastra v2.3.0 FX Mode 50: `sketch` (Bold Expressive Charcoal & Graphite Sketch)
-// Single 3x3 chromatic+luma Scharr stencil (`<= 9` mode taps, cut from 18!) + bold
-// charcoal silhouettes + tangent-steered shading on bright sketchbook `fx_paper_substrate`.
+// MIT - Rastra v2.4.0 FX Mode 50: `sketch` (Razor-Sharp Charcoal & Graphite Pencil Sketch)
+// Single 3x3 chromatic+luma Scharr stencil (`9` total mode taps always, static & anim, even chroma > 0!)
+// hand-drawn graphite/charcoal stroke ridges (ZERO blurry fur/scuff wash!), canonicalized
+// tangent steering, deep velvet charcoal shadows, clean ivory sketchbook paper.
 
-fn sketch_stroke_layer(p: vec2<f32>, dir: vec2<f32>, freq_along: f32, freq_across: f32, seed: vec2<f32>) -> f32 {
+fn sketch_pencil_strokes(
+    p: vec2<f32>,
+    dir: vec2<f32>,
+    spacing: f32,
+    dark: f32,
+    thr_lo: f32,
+    stroke_w: f32,
+    tooth: f32,
+    seed: vec2<f32>
+) -> f32 {
     let perp = vec2<f32>(-dir.y, dir.x);
     let along = dot(p, dir);
     let across = dot(p, perp);
-    let n1 = fx_vnoise2(vec2<f32>(along * freq_along, across * freq_across) + seed);
-    let n2 = fx_vnoise2(vec2<f32>(along * freq_along * 2.1, across * freq_across * 1.9) + seed * 1.7 + vec2<f32>(11.3, 5.7));
-    return clamp(n1 * 0.65 + n2 * 0.35, 0.0, 1.0);
+
+    // Subtle organic pencil wobble + hand-pressure breaks along each stroke.
+    let wob = (fx_vnoise2(vec2<f32>(along * 0.018, across * 0.012) + seed) - 0.5) * 0.52;
+    let u = across / max(spacing, 2.5) + wob;
+    let lid = floor(u);
+    let dist = abs(fract(u) - 0.5) * 2.0;
+
+    // Individual graphite stroke pressure & dash-length modulation.
+    let pres = fx_vnoise2(vec2<f32>(along * 0.024 + lid * 1.73, lid * 2.41) + seed * 1.3);
+    let line_jit = (fx_hash21(vec2<f32>(lid + seed.x, floor(along * 0.012) + seed.y)) - 0.5) * 0.08;
+    let act = fx_sstep(thr_lo + line_jit, thr_lo + 0.16 + line_jit, dark);
+
+    let nib = 0.72 + 0.48 * pres;
+    let width = clamp(act * (0.26 + 0.34 * dark) * stroke_w * nib, 0.0, 0.86);
+    // Razor-sharp 1 px analytical pencil-stroke ridge coverage modulated by paper tooth.
+    let cov = clamp(0.5 + (width - dist) * spacing * 0.5, 0.0, 1.0);
+    let bite = clamp(0.76 + 0.36 * tooth + 0.18 * dark, 0.0, 1.0);
+    return cov * bite * fx_sstep(0.02, 0.12, act);
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
@@ -17,14 +42,14 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let boil_step = select(0.0, fx_step_wrap(floor(phase * 9.0)), has_motion);
     let boil_seed = select(vec2<f32>(0.0, 0.0), vec2<f32>(boil_step * 7.31, boil_step * 13.17), has_motion);
 
-    let line_weight = 0.72 + 0.68 * ctx.param_a;
-    let shade_amt = 0.55 + 0.85 * ctx.param_b;
-    let tooth_amt = 0.45 + 0.75 * ctx.param_c;
+    let line_weight = 0.78 + 0.62 * ctx.param_a;
+    let shade_amt = 0.65 + 0.70 * ctx.param_b;
+    let tooth_amt = 0.40 + 0.65 * ctx.param_c;
     let inv_res = vec2<f32>(1.0, 1.0) / max(ctx.res, vec2<f32>(1.0, 1.0));
-    let stroke_scale = max(ctx.px_scale * max(ctx.scale, 0.35), 0.35);
+    let stroke_scale = max(ctx.px_scale * max(ctx.scale, 0.40), 0.40);
     let p_px = ctx.uv * ctx.res / stroke_scale;
 
-    // Organic hand-drawn line boil UV displacement when motion > 0 (skipped cleanly when static).
+    // Organic hand-drawn line boil UV displacement when motion > 0 (zero when static).
     var boil_uv_off = vec2<f32>(0.0, 0.0);
     if (has_motion) {
         boil_uv_off = vec2<f32>(
@@ -34,12 +59,9 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     }
     let uv_s = clamp(ctx.uv + boil_uv_off, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
 
-    // Single 3x3 stencil (8 new taps static, 9 animated) computing both luma and chromatic edges.
-    let st = vec2<f32>(1.45 * max(1.0, ctx.px_scale)) * inv_res;
-    var c_mc = ctx.rgb;
-    if (has_motion) {
-        c_mc = fx_sample(uv_s);
-    }
+    // Single 3x3 stencil (`9` total mode taps always; skips ctx.rgb auto-tap so chroma > 0 stays <= 9!).
+    let st = vec2<f32>(1.30 * max(1.0, ctx.px_scale)) * inv_res;
+    let c_mc = fx_sample(uv_s);
     let c_tl = fx_sample(uv_s + vec2<f32>(-st.x, -st.y));
     let c_tc = fx_sample(uv_s + vec2<f32>(0.0, -st.y));
     let c_tr = fx_sample(uv_s + vec2<f32>(st.x, -st.y));
@@ -73,33 +95,39 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let gy_rgb = c_bc - c_tc;
     let chroma_edge = sqrt(max(dot(gx_rgb, gx_rgb) + dot(gy_rgb, gy_rgb), 0.0)) * 0.52;
 
-    // Adaptive exposure keeps silhouette contours bold on dark scenes without amplifying flat sky noise.
-    let exposed = fx_adaptive_exposure(c_mc, mean_luma);
+    // Balanced exposure keeping deep charcoal darks rich while lifting dark silhouettes cleanly.
+    let exposed = mix(c_mc, fx_adaptive_exposure(c_mc, mean_luma), 0.42);
     let exp_luma = fx_luma(exposed);
-    let dark_boost = mix(2.25, 1.0, fx_sstep(0.05, 0.44, mean_luma));
+    let dark_boost = mix(2.10, 1.0, fx_sstep(0.05, 0.42, mean_luma));
 
-    // Analytic hand-drawn contour wobble along tangent (zero extra taps!).
-    let wob_mod = 1.0 + fx_snoise(vec2<f32>(dot(p_px, tangent) * 0.055, dot(p_px, normal) * 0.045) + boil_seed * 0.6) * 0.22;
-    let raw_edge = max(luma_edge * 1.85, chroma_edge * 0.92);
+    // Analytic hand-drawn contour wobble along canonicalized tangent (zero sign-flip seams!).
+    let tan_fix = select(-tangent, tangent, tangent.x + tangent.y >= 0.0);
+    let wob_mod = 1.0 + fx_snoise(vec2<f32>(dot(p_px, tan_fix) * 0.055, dot(p_px, normal) * 0.045) + boil_seed * 0.6) * 0.18;
+    let raw_edge = max(luma_edge * 1.95, chroma_edge * 0.95);
     let adapted_edge = raw_edge * dark_boost * line_weight * wob_mod;
 
-    // Clean bright sketchbook paper via `fx_paper_substrate`.
+    // Clean bright ivory sketchbook paper via `fx_paper_substrate` + crisp micro-tooth.
     let paper_boil = select(vec2<f32>(0.0, 0.0), vec2<f32>(boil_step * 4.13, boil_step * 2.71), has_motion);
-    let paper_tooth = fx_vnoise2(p_px * 0.34 + paper_boil);
-    var paper_col = fx_paper_substrate(ctx.uv, vec3<f32>(0.965, 0.948, 0.905), clamp(0.45 * tooth_amt, 0.0, 1.0));
+    let paper_tooth = clamp(
+        fx_vnoise2(p_px * 0.42 + paper_boil) * 0.72 + fx_ign(floor(p_px * 1.5)) * 0.28,
+        0.0,
+        1.0
+    );
+    var paper_col = fx_paper_substrate(ctx.uv, vec3<f32>(0.972, 0.955, 0.916), clamp(0.42 * tooth_amt, 0.0, 1.0));
 
     let vc = ctx.uv - vec2<f32>(0.5, 0.5);
-    paper_col = paper_col * (1.0 - clamp(dot(vc, vc) * 0.14, 0.0, 0.09));
+    paper_col = paper_col * (1.0 - clamp(dot(vc, vc) * 0.10, 0.0, 0.07));
 
-    // Bold expressive charcoal outlines (non-eroded pressure so lines read decisively!).
-    let pressure = 0.86 + 0.14 * paper_tooth;
-    let contour = clamp(fx_sstep(0.055, 0.185, adapted_edge) * pressure, 0.0, 1.0);
+    // Razor-crisp expressive charcoal contours (narrow crisp edge window!).
+    let pressure = 0.88 + 0.12 * paper_tooth;
+    let contour = clamp(fx_sstep(0.058, 0.125, adapted_edge) * pressure, 0.0, 1.0);
 
-    // Directional graphite shading steered along local tangent.
+    // Directional graphite/charcoal shading steered along canonicalized local tangent.
     let artist_dir = vec2<f32>(0.819152, -0.573576);
-    let steer_w = fx_sstep(0.03, 0.26, coherence);
-    let stroke_dir = fx_norm_safe(mix(artist_dir, tangent, steer_w), artist_dir);
-    let cross_dir = fx_norm_safe(stroke_dir * 0.56 + vec2<f32>(-stroke_dir.y, stroke_dir.x) * 0.83, vec2<f32>(0.56, 0.83));
+    let steer_w = fx_sstep(0.04, 0.28, coherence) * 0.65;
+    let stroke_dir = fx_norm_safe(mix(artist_dir, tan_fix, steer_w), artist_dir);
+    let cross_dir = fx_norm_safe(stroke_dir * 0.45 + vec2<f32>(-stroke_dir.y, stroke_dir.x) * 0.89, vec2<f32>(0.45, 0.89));
+    let third_dir = vec2<f32>(-0.258819, -0.965926);
 
     let drift = select(
         vec2<f32>(0.0, 0.0),
@@ -108,42 +136,43 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     );
     let p_hatch = p_px + drift;
 
-    // Clean bright highlights stay pure sketchbook paper; shadows receive expressive charcoal shading.
-    let tone_luma = clamp(exp_luma * 0.78 + mean_luma * 0.22, 0.0, 1.0);
+    // Clean bright highlights stay pristine sketchbook paper; shadows build up to deep rich charcoal!
+    let tone_luma = clamp(exp_luma * 0.82 + mean_luma * 0.18, 0.0, 1.0);
     let dark = clamp(1.0 - tone_luma, 0.0, 1.0);
-    let highlight_guard = 1.0 - fx_sstep(0.70, 0.88, tone_luma);
+    let highlight_guard = 1.0 - fx_sstep(0.74, 0.90, tone_luma);
 
-    let dens_fac = clamp(ctx.density / 80.0, 0.65, 1.50);
-    let s_light = sketch_stroke_layer(p_hatch, stroke_dir, 0.052 * dens_fac, 0.30 * dens_fac, vec2<f32>(1.7, 3.3));
-    let s_mid = sketch_stroke_layer(p_hatch, stroke_dir, 0.072 * dens_fac, 0.46 * dens_fac, vec2<f32>(19.4, 7.1));
-    let s_cross = sketch_stroke_layer(p_hatch, cross_dir, 0.068 * dens_fac, 0.44 * dens_fac, vec2<f32>(31.8, 14.2));
+    let base_sp = clamp(6.4 * (80.0 / max(ctx.density, 28.0)), 4.2, 10.5);
+    let t1 = sketch_pencil_strokes(p_hatch, stroke_dir, base_sp, dark, 0.14, line_weight * 0.85, paper_tooth, vec2<f32>(1.7, 3.3));
+    let t2 = sketch_pencil_strokes(p_hatch, cross_dir, base_sp * 0.92, dark, 0.40, line_weight * 0.92, paper_tooth, vec2<f32>(19.4, 7.1));
+    let t3 = sketch_pencil_strokes(p_hatch, third_dir, base_sp * 0.85, dark, 0.66, line_weight * 0.98, paper_tooth, vec2<f32>(31.8, 14.2));
 
-    let tier1 = fx_sstep(0.18, 0.56, dark) * fx_sstep(0.36, 0.78, s_light) * 0.36;
-    let tier2 = fx_sstep(0.40, 0.78, dark) * fx_sstep(0.32, 0.74, s_mid) * 0.42;
-    let tier3 = fx_sstep(0.62, 0.94, dark) * fx_sstep(0.34, 0.78, s_cross) * 0.38;
+    // Deep charcoal core tone fills darkest shadows solidly with paper-tooth micro-texture!
+    let charcoal_mass = fx_sstep(0.74, 0.97, dark) * (0.72 + 0.28 * paper_tooth);
+    let hatch_comb = 1.0 - (1.0 - t1 * 0.72) * (1.0 - t2 * 0.78) * (1.0 - t3 * 0.82);
+    let shading = clamp(max(hatch_comb * shade_amt, charcoal_mass * 0.94) * highlight_guard, 0.0, 0.94);
 
-    let graphite_tooth = mix(1.0, 0.65 + 0.50 * paper_tooth, clamp(tooth_amt * 0.65, 0.0, 1.0));
-    let shading = clamp((tier1 + tier2 + tier3) * shade_amt * graphite_tooth * highlight_guard, 0.0, 0.84);
-
-    let ink_density = clamp(max(shading, contour * 0.96) + shading * contour * 0.10, 0.0, 0.97);
+    // Subtle chalk-rim relief on dark-on-dark edges so nocturnal buildings separate crisply from night sky!
+    let dark_scene = 1.0 - fx_sstep(0.05, 0.24, mean_luma);
+    let rim_lift = fx_sstep(0.032, 0.095, luma_edge) * fx_sstep(0.008, 0.045, mc - mean_luma) * dark_scene;
+    let ink_density = clamp(max(shading, contour * 0.98) * (1.0 - rim_lift * 0.75), 0.0, 0.98);
 
     // Rich deep charcoal-graphite core + delicate optional colored-pencil tint.
     let cinfo = fx_color_info(exposed);
-    let charcoal_core = vec3<f32>(0.068, 0.065, 0.074);
-    let graphite_soft = vec3<f32>(0.185, 0.180, 0.194);
-    let base_graphite = mix(graphite_soft, charcoal_core, contour);
+    let charcoal_core = vec3<f32>(0.045, 0.044, 0.052);
+    let graphite_mid = vec3<f32>(0.135, 0.132, 0.146);
+    let base_graphite = mix(graphite_mid, charcoal_core, clamp(contour + fx_sstep(0.60, 0.92, dark), 0.0, 1.0));
 
-    let pencil_pigment = clamp(exposed * 0.55 + vec3<f32>(0.04, 0.036, 0.042), vec3<f32>(0.0), vec3<f32>(1.0));
+    let pencil_pigment = clamp(exposed * 0.52 + vec3<f32>(0.035, 0.032, 0.038), vec3<f32>(0.0), vec3<f32>(1.0));
     let stroke_col = mix(
         base_graphite,
-        mix(base_graphite, pencil_pigment, 0.45),
-        ctx.color_mix * fx_sstep(0.06, 0.35, cinfo.chroma) * (1.0 - contour * 0.55)
+        mix(base_graphite, pencil_pigment, 0.42),
+        ctx.color_mix * fx_sstep(0.06, 0.35, cinfo.chroma) * (1.0 - contour * 0.60)
     );
 
     let wash_tint = mix(
         vec3<f32>(1.0),
-        clamp(exposed * 0.48 + vec3<f32>(0.54, 0.53, 0.52), vec3<f32>(0.0), vec3<f32>(1.0)),
-        0.18 * ctx.color_mix * fx_sstep(0.10, 0.45, cinfo.chroma) * highlight_guard
+        clamp(exposed * 0.42 + vec3<f32>(0.58, 0.57, 0.56), vec3<f32>(0.0), vec3<f32>(1.0)),
+        0.12 * ctx.color_mix * fx_sstep(0.10, 0.45, cinfo.chroma) * highlight_guard
     );
     let tinted_paper = paper_col * wash_tint;
 

@@ -1,16 +1,16 @@
-// MIT - Rastra v2.3.0 FX Mode 46: `engraving` (Copperplate & Banknote Burin Engraving)
-// Bold undulating variable-thickness horizontal banknote lines (`7.5-24 px` pitch)
-// staying crisp thin waves in bright sky and swelling into rich deep black ink in shadows
-// on warm ivory parchment (`fx_paper_substrate`, `9` mode taps).
+// MIT - Rastra v2.4.0 FX Mode 46: `engraving` (Intaglio Copperplate & Banknote Burin Engraving)
+// Refined contour-following variable-width burin strokes (`5.5-15 px` pitch) with slope-aware
+// 1 px analytical anti-aliasing, clean solid-shadow seam closure, delicate highlight taper
+// on crisp ivory parchment (`fx_paper_substrate`, `9` mode taps, bit-exact static).
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let nb = fx_neighborhood(ctx.uv, ctx.res);
     let px = ctx.uv * ctx.res;
     let px_s = max(ctx.px_scale, 0.5);
 
-    // Bold readable undulating line period (7.5-24 px scaled).
-    let target_lines = clamp(ctx.density * 0.72 / max(ctx.scale, 0.25), 22.0, 105.0);
-    let period_px = clamp(ctx.res.y / target_lines, 7.5 * px_s, 24.0 * px_s);
+    // Refined banknote/copperplate line pitch (~7.5-8.5 px at 720p default, scalable).
+    let target_lines = clamp(ctx.density * 1.15 / max(ctx.scale, 0.25), 36.0, 145.0);
+    let period_px = clamp(ctx.res.y / target_lines, 5.5 * px_s, 15.0 * px_s);
     let inv_period = 1.0 / period_px;
 
     // Horizontal banknote lines at default param_b = 0.5, tiltable via param_b.
@@ -20,8 +20,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let line_t = vec2<f32>(ca, sa);
     let line_n = vec2<f32>(-sa, ca);
 
-    // Secondary cross-burin angle (~50 deg offset) reserved for deep shadow massing.
-    let cross_angle = base_angle + 0.88;
+    // Secondary cross-burin angle (~52 deg offset) for deep diamond shadow massing.
+    let cross_angle = base_angle + 0.90757;
     let cc = cos(cross_angle);
     let sc = sin(cross_angle);
     let cross_t = vec2<f32>(cc, sc);
@@ -30,12 +30,14 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let p_centered = px - ctx.res * 0.5;
     let u_along = dot(p_centered, line_t) * inv_period;
     let v_across = dot(p_centered, line_n) * inv_period;
-    let cu_along = dot(p_centered, cross_t) * inv_period * 1.10;
-    let cv_across = dot(p_centered, cross_n) * inv_period * 1.10;
+    let cross_period_px = period_px * 0.92;
+    let cu_along = dot(p_centered, cross_t) / cross_period_px;
+    let cv_across = dot(p_centered, cross_n) / cross_period_px;
 
-    // Adaptive exposure + local contrast so shadows reach true black without losing detail.
-    let exposed = fx_adaptive_exposure(mix(nb.rgb, nb.mean_rgb, 0.28), nb.mean_luma);
-    let local_luma = clamp(fx_luma(exposed) + nb.local_contrast * 0.24, 0.0, 1.0);
+    // Balanced tonal range preserving full white parchment highlights and structured dark shadows.
+    let raw_l = fx_luma(mix(nb.rgb, nb.mean_rgb, 0.20));
+    let exp_rgb = mix(nb.rgb, fx_adaptive_exposure(nb.rgb, nb.mean_luma), 0.45);
+    let local_luma = clamp(mix(raw_l, fx_luma(exp_rgb), 0.50) + nb.local_contrast * 0.36, 0.0, 1.0);
     let darkness = clamp(1.0 - local_luma, 0.0, 1.0);
 
     // Bit-exact static when ctx.motion == 0.0.
@@ -43,63 +45,80 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let m_phase = fx_motion_phase(ctx.motion, ctx.speed);
     let wave_primary = select(
         0.0,
-        sin(m_phase * 1.95 + nb.mean_luma * 6.8 + u_along * 0.22) * 0.34 * ctx.motion
-            + cos(m_phase * 1.25 - v_across * 0.14 + nb.edge * 4.5) * 0.14 * ctx.motion,
+        sin(m_phase * 1.95 + nb.mean_luma * 6.4 + u_along * 0.22) * 0.28 * ctx.motion
+            + cos(m_phase * 1.25 - v_across * 0.14 + nb.edge * 4.2) * 0.12 * ctx.motion,
         m_on
     );
     let wave_cross = select(
         0.0,
-        cos(m_phase * 1.55 - nb.mean_luma * 6.2 + cu_along * 0.20) * 0.28 * ctx.motion,
+        cos(m_phase * 1.55 - nb.mean_luma * 5.8 + cu_along * 0.20) * 0.24 * ctx.motion,
         m_on
     );
     let shimmer = select(
         0.0,
-        sin(m_phase * 2.3 + local_luma * 9.0 + u_along * 0.16) * 0.06 * ctx.motion,
+        sin(m_phase * 2.3 + local_luma * 9.0 + u_along * 0.16) * 0.055 * ctx.motion,
         m_on
     );
 
-    // Undulating woodcut/copperplate groove flow driven by luminance relief and local gradient.
-    let grad_warp_p = clamp(dot(nb.grad, line_n) * 3.4, -0.80, 0.80);
-    let relief_p = (local_luma - 0.5) * (2.2 + 1.4 * ctx.param_a);
-    let hand_undul = sin(u_along * 0.24 + local_luma * 3.4) * 0.30
-        + (fx_vnoise2(vec2<f32>(u_along * 0.10, v_across * 0.16)) - 0.5) * 0.34;
+    // Restrained, organic contour-hugging relief warp (zero staircase kinks at object boundaries!).
+    let grad_warp_p = clamp(dot(nb.grad, line_n) * 1.15, -0.35, 0.35);
+    let relief_p = (nb.mean_luma - 0.5) * (0.62 + 0.42 * ctx.param_a);
+    let hand_undul = sin(u_along * 0.20 + nb.mean_luma * 2.4) * 0.11
+        + (fx_vnoise2(vec2<f32>(u_along * 0.09, v_across * 0.14)) - 0.5) * 0.14;
     let coord_p = v_across + relief_p + grad_warp_p + hand_undul + wave_primary;
 
     let dist_p = abs(fract(coord_p) - 0.5);
-    let aa_p = clamp(0.92 * inv_period, 0.025, 0.125);
+    // Analytical slope compensation keeps warped lines razor-sharp 1 px anti-aliased without dpdx hazards.
+    let slope_p = 1.0 + abs(dot(nb.grad, line_n)) * 1.4;
 
-    // Crisp thin wavy hairlines stay visible in bright sky (`w_min = 0.068`),
-    // swelling smoothly up to `0.50` solid deep black copperplate masses in shadows!
-    let burin_gain = 0.86 + 0.30 * ctx.param_a;
-    let shadow_swell = fx_sstep(0.58, 0.92, darkness) * 0.10;
-    let w_primary = clamp(0.068 + darkness * 0.39 * burin_gain + shadow_swell + shimmer, 0.0, 0.505);
-    let spec_cut = 1.0 - fx_sstep(0.96, 0.995, local_luma);
-    let cov_primary = (1.0 - fx_sstep(w_primary - aa_p, w_primary + aa_p, dist_p)) * spec_cut;
+    // Graceful burin taper: open clean parchment in brightest highlights, crisp fine engraving lines
+    // through midtones, swelling smoothly into rich solid black copperplate ink in deepest shadows.
+    let burin_gain = 0.86 + 0.28 * ctx.param_a;
+    let hi_taper = 1.0 - fx_sstep(0.84, 0.96, local_luma);
+    let min_w = max(0.055, 0.85 * inv_period) * hi_taper;
+    let shadow_swell = fx_sstep(0.76, 0.98, darkness) * 0.15;
+    let w_primary = clamp(min_w + darkness * 0.35 * burin_gain + shadow_swell + shimmer, 0.0, 0.52);
 
-    // Cross-burin hatching reinforces deep shadows cleanly.
-    let grad_warp_c = clamp(dot(nb.grad, cross_n) * 2.6, -0.70, 0.70);
-    let relief_c = (local_luma - 0.5) * 1.7;
+    let d_px_p = (dist_p - w_primary) * period_px / slope_p;
+    let solid_p = fx_sstep(0.485, 0.505, w_primary);
+    let cov_primary = clamp(0.5 - d_px_p, 0.0, 1.0) * fx_sstep(0.01, 0.06, hi_taper + darkness);
+
+    // Cross-burin diamond hatching reinforces deep shadows cleanly (1 px analytical AA).
+    let grad_warp_c = clamp(dot(nb.grad, cross_n) * 0.95, -0.30, 0.30);
+    let relief_c = (nb.mean_luma - 0.5) * 0.52;
     let coord_c = cv_across + relief_c + grad_warp_c + wave_cross;
     let dist_c = abs(fract(coord_c) - 0.5);
-    let aa_c = clamp(0.95 * inv_period * 1.10, 0.03, 0.14);
+    let slope_c = 1.0 + abs(dot(nb.grad, cross_n)) * 1.3;
 
-    let cross_mask = fx_sstep(0.56, 0.90, darkness) * (0.45 + 0.55 * ctx.param_c);
-    let w_cross = clamp(cross_mask * 0.28 + shimmer * 0.4, 0.0, 0.30);
-    let cov_cross = (1.0 - fx_sstep(w_cross - aa_c, w_cross + aa_c, dist_c)) * fx_sstep(0.02, 0.14, cross_mask);
+    let cross_mask = fx_sstep(0.54, 0.86, darkness) * (0.48 + 0.52 * ctx.param_c);
+    let w_cross = clamp(cross_mask * 0.28 + shimmer * 0.35, 0.0, 0.32);
+    let d_px_c = (dist_c - w_cross) * cross_period_px / slope_c;
+    let cov_cross = clamp(0.5 - d_px_c, 0.0, 1.0) * fx_sstep(0.02, 0.12, cross_mask);
 
-    // Bold burin silhouette contour along strong image edges.
-    let edge_ink = fx_sstep(0.042, 0.18, nb.edge) * (0.62 + 0.34 * darkness);
-    let press_var = 0.93 + 0.07 * fx_vnoise2(vec2<f32>(u_along * 0.85, floor(coord_p) * 1.7));
-    let ink_cov = clamp(max(cov_primary, cov_cross * 0.84) * press_var + edge_ink * 0.72, 0.0, 0.98);
+    // Crisp burin silhouette contour along structural edges (narrow crisp window).
+    let edge_ink = fx_sstep(0.052, 0.120, nb.edge) * (0.72 + 0.28 * darkness);
+    let press_var = 0.95 + 0.05 * fx_vnoise2(vec2<f32>(u_along * 0.85, floor(coord_p) * 1.7));
+    let line_cov = max(max(cov_primary, cov_cross * 0.88) * press_var, solid_p);
+    var ink_cov = clamp(max(line_cov, edge_ink * 0.92), 0.0, 0.99);
 
-    // Crisp warm ivory parchment via shared `fx_paper_substrate` (zero muddy grey haze!).
-    let paper_base = fx_paper_substrate(ctx.uv, vec3<f32>(0.96, 0.925, 0.84), 0.45);
-    let subtle_wash = mix(paper_base, paper_base * clamp(exposed * 0.35 + vec3<f32>(0.68), vec3<f32>(0.0), vec3<f32>(1.0)), ctx.color_mix * 0.22);
+    // Subtle highlight-engraved rim along dark-on-dark edges so nocturnal silhouettes read cleanly!
+    let dark_scene = 1.0 - fx_sstep(0.05, 0.22, nb.mean_luma);
+    let rim_cut = fx_sstep(0.032, 0.095, nb.edge) * fx_sstep(0.008, 0.045, nb.local_contrast) * dark_scene;
+    ink_cov = clamp(ink_cov * (1.0 - rim_cut * 0.82), 0.0, 0.99);
 
-    // Deep warm charcoal-black copperplate ink.
-    let ink_classic = vec3<f32>(0.048, 0.042, 0.038);
-    let ink_tinted = clamp(mix(ink_classic, exposed * 0.26 + vec3<f32>(0.025, 0.022, 0.024), 0.42), vec3<f32>(0.02), vec3<f32>(0.28));
-    let ink_col = mix(ink_classic, ink_tinted, ctx.color_mix * 0.35);
+    // Crisp warm ivory cotton parchment via shared `fx_paper_substrate` (zero muddy grey haze!).
+    let paper_base = fx_paper_substrate(ctx.uv, vec3<f32>(0.972, 0.945, 0.880), 0.38);
+    let hi_keep = 1.0 - fx_sstep(0.76, 0.92, raw_l);
+    let subtle_wash = mix(
+        paper_base,
+        paper_base * clamp(exp_rgb * 0.30 + vec3<f32>(0.72), vec3<f32>(0.0), vec3<f32>(1.0)),
+        ctx.color_mix * 0.16 * hi_keep
+    );
+
+    // Deep warm charcoal-black copperplate intaglio ink.
+    let ink_classic = vec3<f32>(0.032, 0.028, 0.026);
+    let ink_tinted = clamp(mix(ink_classic, exp_rgb * 0.24 + vec3<f32>(0.018, 0.016, 0.018), 0.38), vec3<f32>(0.015), vec3<f32>(0.24));
+    let ink_col = mix(ink_classic, ink_tinted, ctx.color_mix * 0.32);
 
     return clamp(mix(subtle_wash, ink_col, ink_cov), vec3<f32>(0.0), vec3<f32>(1.0));
 }
