@@ -166,7 +166,7 @@ In **`v2.3.1` (`ADR-0012`)**:
 - **Hardened `SPACE` Feeds (`space_feeds.rs`)**: ESA Webb, ESA Hubble, ESO, and NASA feeds actively reject constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities so only photographic deep-space imagery enters the `SPACE` tab.
 - **Global `ContentPurity` (`SFW | SKETCHY | NSFW`)**:
   - Controlled via a 1-click Library purity pill synchronized with `FILTERS`.
-  - Governs `ANIME` (`konachan.net` for `SFW`, `konachan.com` for `SKETCHY`/`NSFW`, zero-key), `WALLHAVEN` (`SKETCHY`/`NSFW` prompt for an optional personal API key via a non-blocking `ADD KEY` hint), and `ALPHA` (Alpha Coders BYOK).
+  - Governs `ANIME` (`konachan.net` for `SFW`, `konachan.com` for `SKETCHY`/`NSFW`, zero-key), `WALLHAVEN` (`SKETCHY` works without a key; `NSFW` requires a personal API key, degrades to `SKETCHY` and shows a non-blocking `ADD KEY` hint when absent), and `ALPHA` (Alpha Coders BYOK).
   - Enforces unconditional illegal-tag bans across every purity level.
   - Downgrading purity triggers an **instant multi-layer purge** clearing grid rows, `filter_cache`, `GpuThumbLru`, on-disk thumbnails, in-flight worker generations, `ApplyWorker::cancel()`, and the Studio hero.
 

@@ -910,19 +910,23 @@ fn extract_verbatim_credit(observatory: SpaceObservatory, raw: &RssRawItem) -> S
 fn extract_credit_after_marker(plain: &str) -> Option<&str> {
     let bytes = plain.as_bytes();
     for i in 0..bytes.len() {
+        // Only ASCII alphabetic starts can match "credit"/"credits" and are guaranteed UTF-8 boundaries.
+        if !bytes[i].is_ascii_alphabetic() {
+            continue;
+        }
         // Require start of string or non-alphanumeric boundary before "credit".
         if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
             continue;
         }
-        let rest = &plain[i..];
-        let after_word = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("credits") {
-            &rest[7..]
-        } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("credit") {
-            &rest[6..]
+        let after_idx = if bytes.len() - i >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"credits")
+        {
+            i + 7
+        } else if bytes.len() - i >= 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"credit") {
+            i + 6
         } else {
             continue;
         };
-        let after_ws = after_word.trim_start();
+        let after_ws = plain[after_idx..].trim_start();
         if let Some(after_colon) = after_ws.strip_prefix(':') {
             let candidate = after_colon.trim().trim_end_matches('.');
             if !candidate.is_empty() {
@@ -1263,5 +1267,31 @@ mod tests {
         assert_eq!(eso.len(), 1);
         assert_eq!(eso[0].title, "Carina & Orion Nebula");
         assert_eq!(eso[0].credit, "ESO/P. Horálek");
+    }
+
+    #[test]
+    fn non_ascii_description_never_panics_in_credit_extraction() {
+        let xml = r#"<rss><channel>
+            <item>
+                <title>Côte d’Azur Deep Field</title>
+                <link>https://www.eso.org/public/images/eso2601a/</link>
+                <description>&lt;p&gt;Observatoire de la Côte d’Azur — deep field © 2026.&lt;/p&gt;</description>
+            </item>
+            <item>
+                <title>Carina Nebula Detail</title>
+                <link>https://www.eso.org/public/images/eso2602a/</link>
+                <description>&lt;p&gt;Crédit : ESO/P. Horálek&lt;/p&gt;&lt;p&gt;Credit: ESO/L. Calçada.&lt;/p&gt;</description>
+            </item>
+            <item>
+                <title>NGC 3324</title>
+                <link>https://www.eso.org/public/images/eso2603a/</link>
+                <description>&lt;p&gt;星雲 — NGC 3324&lt;/p&gt;</description>
+            </item>
+        </channel></rss>"#;
+        let eso = parse_observatory_feed(SpaceObservatory::Eso, xml.as_bytes()).unwrap();
+        assert_eq!(eso.len(), 3);
+        assert_eq!(eso[0].credit, SpaceObservatory::Eso.default_credit());
+        assert_eq!(eso[1].credit, "ESO/L. Calçada");
+        assert_eq!(eso[2].credit, SpaceObservatory::Eso.default_credit());
     }
 }

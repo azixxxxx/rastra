@@ -223,16 +223,20 @@ pub(crate) fn cap_shard_cache_lru(
     order: &mut VecDeque<String>,
     shard_id: u16,
 ) {
-    for candidate in [
-        format!("details-{shard_id:02}.lz4"),
-        format!("details-{shard_id:03}.lz4"),
-    ] {
-        if cache.contains_key(&candidate) {
-            if let Some(pos) = order.iter().position(|k| k == &candidate) {
-                order.remove(pos);
-            }
-            order.push_back(candidate);
+    let prefix = format!("{shard_id}:");
+    let legacy_2 = format!("details-{shard_id:02}.lz4");
+    let legacy_3 = format!("details-{shard_id:03}.lz4");
+    let mut matched: Vec<String> = cache
+        .keys()
+        .filter(|k| k.starts_with(&prefix) || *k == &legacy_2 || *k == &legacy_3)
+        .cloned()
+        .collect();
+    matched.sort();
+    for candidate in matched {
+        if let Some(pos) = order.iter().position(|k| k == &candidate) {
+            order.remove(pos);
         }
+        order.push_back(candidate);
     }
     if cache.len() > order.len() {
         let mut missing: Vec<String> = cache
@@ -8907,6 +8911,42 @@ mod tests {
         assert_eq!(cache.len(), 4);
         assert!(cache.contains_key("details-03.lz4"), "touched shard 3 must survive");
         assert!(!cache.contains_key("details-04.lz4"), "LRU shard 4 must be evicted");
+
+        // Also verify real `{shard_id}:{sha256}` keys used by `catalog_runtime::resolve_v2_detail`.
+        let mut real_cache: HashMap<String, Arc<V2Details>> = HashMap::new();
+        let mut real_order: VecDeque<String> = VecDeque::new();
+        for sid in 0u16..7 {
+            let key = format!("{sid}:sha{sid:061x}");
+            real_cache.insert(
+                key,
+                Arc::new(V2Details {
+                    shard_id: sid,
+                    entries: Vec::new(),
+                }),
+            );
+            cap_shard_cache_lru(&mut real_cache, &mut real_order, sid);
+            assert!(real_cache.len() <= SHARD_CACHE_CAP);
+        }
+        assert_eq!(real_cache.len(), 4);
+        cap_shard_cache_lru(&mut real_cache, &mut real_order, 3);
+        let key7 = format!("7:sha{:061x}", 7);
+        real_cache.insert(
+            key7,
+            Arc::new(V2Details {
+                shard_id: 7,
+                entries: Vec::new(),
+            }),
+        );
+        cap_shard_cache_lru(&mut real_cache, &mut real_order, 7);
+        assert_eq!(real_cache.len(), 4);
+        assert!(
+            real_cache.contains_key(&format!("3:sha{:061x}", 3)),
+            "touched real shard 3 key must survive LRU eviction"
+        );
+        assert!(
+            !real_cache.contains_key(&format!("4:sha{:061x}", 4)),
+            "untouched real shard 4 key must be evicted"
+        );
     }
 
     #[test]

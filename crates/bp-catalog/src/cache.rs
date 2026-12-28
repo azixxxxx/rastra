@@ -119,11 +119,14 @@ fn ensure_safe_dir(path: &Path) -> Result<(), CatalogError> {
     }
 }
 
+/// True when `meta` describes a regular file (never a symlink or Windows reparse point).
+fn is_regular_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
+}
+
 /// True for an existing regular file (never follows symlinks or Windows reparse points).
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink() && !is_reparse_point(&m))
-        .unwrap_or(false)
+    fs::symlink_metadata(path).map(|m| is_regular_meta(&m)).unwrap_or(false)
 }
 
 #[path = "v2_cache.rs"]
@@ -309,7 +312,7 @@ pub struct DiskCache {
 impl DiskCache {
     /// Open or initialize the cache at `config.root`.
     pub fn open(config: CacheConfig) -> Result<Self, CatalogError> {
-        fs::create_dir_all(&config.root)?;
+        ensure_safe_dir(&config.root)?;
         ensure_safe_dir(&config.root.join("objects"))?;
         let lock_path = config.root.join(".cache.lock");
         let key = lock_key(&config.root);
@@ -324,7 +327,7 @@ impl DiskCache {
                 let Ok(meta) = fs::symlink_metadata(objects.join(&e.sha256)) else {
                     return false;
                 };
-                if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                if !is_regular_meta(&meta) {
                     return false;
                 }
                 if e.bytes != meta.len() {
@@ -400,7 +403,7 @@ impl DiskCache {
             let Ok(meta) = fs::symlink_metadata(objects.join(&e.sha256)) else {
                 return false;
             };
-            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            if !is_regular_meta(&meta) {
                 return false;
             }
             e.bytes = meta.len();
@@ -1636,5 +1639,19 @@ mod tests {
         assert_eq!(report.total_bytes, 2048, "tampered bytes must be reconciled from disk");
         assert!(!stale_tmp.exists(), "stale index.json.*.tmp must be cleaned by gc");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_symlink_cache_root() {
+        let base = temp_root("symlink_root");
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_root = base.join("link_root");
+        std::os::unix::fs::symlink(&real_dir, &link_root).unwrap();
+        let cfg = CacheConfig::from_quota_mib(&link_root, 512).unwrap();
+        let err = DiskCache::open(cfg).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)), "expected Io error, got {err:?}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

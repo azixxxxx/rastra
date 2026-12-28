@@ -519,19 +519,14 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(file);
         #[cfg(windows)]
         {
-            let mut last_err = None;
             for attempt in 0..5 {
                 match fs::rename(&tmp, dest) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
+                    Ok(()) => return Ok(()),
                     Err(e)
                         if (e.kind() == ErrorKind::PermissionDenied
                             || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
                             && attempt < 4 =>
                     {
-                        last_err = Some(e);
                         std::thread::sleep(std::time::Duration::from_millis(
                             15 * (attempt as u64 + 1),
                         ));
@@ -539,10 +534,7 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(e) = last_err {
-                return Err(e);
-            }
-            Ok(())
+            unreachable!("retry loop always returns on Ok or final attempt Err")
         }
         #[cfg(not(windows))]
         {

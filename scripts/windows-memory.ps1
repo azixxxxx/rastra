@@ -56,6 +56,7 @@ $script:DaemonStdoutTask = $null
 $script:DaemonStderrTask = $null
 $script:DaemonDurationSec = [Math]::Max(90, 45 + ($SoakCycles * 35))
 $script:Gates = @()
+$script:SpawnedPids = New-Object 'System.Collections.Generic.HashSet[int]'
 
 # Source-verified delay-loaded GPU/media/UI DLLs plus common vendor UMD names.
 $script:ForbiddenModules = @(
@@ -78,6 +79,73 @@ function ConvertTo-NativeArgument([string]$Value) {
     $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
     $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
     return '"' + $escaped + '"'
+}
+
+function Stop-RastraProcessTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [Diagnostics.Process]$Process,
+
+        [int]$WaitMs = 5000
+    )
+
+    try {
+        if ($Process.HasExited) {
+            return $true
+        }
+    } catch {
+        return $true
+    }
+
+    $pidToKill = $Process.Id
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & taskkill.exe /PID $pidToKill /T /F 2>$null | Out-Null
+    } catch {
+        # Fall back to Stop-Process below if taskkill is unavailable.
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    if (-not $Process.WaitForExit($WaitMs)) {
+        try {
+            if (-not $Process.HasExited) {
+                Stop-Process -Id $pidToKill -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Final WaitForExit below determines whether termination succeeded.
+        }
+        return [bool]$Process.WaitForExit($WaitMs)
+    }
+
+    return $true
+}
+
+function Assert-NoSpawnedRastraAlive {
+    $lingering = @()
+    foreach ($trackedPid in @($script:SpawnedPids)) {
+        $alive = Get-Process -Id $trackedPid -ErrorAction SilentlyContinue
+        if ($null -ne $alive) {
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & taskkill.exe /PID $trackedPid /T /F 2>$null | Out-Null
+            } catch {
+                Stop-Process -Id $trackedPid -Force -ErrorAction SilentlyContinue
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            Start-Sleep -Milliseconds 100
+            $stillAlive = Get-Process -Id $trackedPid -ErrorAction SilentlyContinue
+            if ($null -ne $stillAlive) {
+                $lingering += $trackedPid
+            }
+        }
+    }
+    if ($lingering.Count -gt 0) {
+        throw "Spawned rastra PID(s) still running after cleanup: $($lingering -join ', ')"
+    }
 }
 
 function Invoke-RastraProcess {
@@ -105,16 +173,20 @@ function Invoke-RastraProcess {
     $process.StartInfo = $psi
 
     if (-not $process.Start()) {
+        $process.Dispose()
         throw "Failed to start $($script:Binary)"
     }
 
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    [void]$script:SpawnedPids.Add($process.Id)
+    $stopwatch = $null
     $peakWorkingSet = [int64]0
     $peakPrivate = [int64]0
 
     try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+
         while (-not $process.HasExited) {
             if ($process.WaitForExit(20)) {
                 break
@@ -136,9 +208,8 @@ function Invoke-RastraProcess {
             }
 
             if ($stopwatch.Elapsed.TotalMilliseconds -ge $TimeoutMs) {
-                if (-not $process.HasExited) {
-                    Stop-Process -Id $process.Id -Force -ErrorAction Stop
-                    $process.WaitForExit(5000) | Out-Null
+                if (-not (Stop-RastraProcessTree -Process $process -WaitMs 5000)) {
+                    throw "rastra PID $($process.Id) timed out after $TimeoutMs ms and did not exit"
                 }
                 throw "rastra timed out after $TimeoutMs ms: $($Arguments -join ' ')"
             }
@@ -164,8 +235,18 @@ function Invoke-RastraProcess {
             WarningMatches = $warningMatches.Count
         }
     } finally {
-        $stopwatch.Stop()
-        $process.Dispose()
+        if ($null -ne $stopwatch) {
+            $stopwatch.Stop()
+        }
+        try {
+            if (-not $process.HasExited) {
+                if (-not (Stop-RastraProcessTree -Process $process -WaitMs 5000)) {
+                    Write-Warning "Failed to terminate rastra PID $($process.Id) during cleanup"
+                }
+            }
+        } finally {
+            $process.Dispose()
+        }
     }
 }
 
@@ -434,9 +515,11 @@ function Start-TestDaemon {
     $process.StartInfo = $psi
 
     if (-not $process.Start()) {
+        $process.Dispose()
         throw "Failed to start benchmark daemon"
     }
 
+    [void]$script:SpawnedPids.Add($process.Id)
     $script:DaemonProcess = $process
     $script:DaemonPid = $process.Id
     $script:DaemonStdoutTask = $process.StandardOutput.ReadToEndAsync()
@@ -477,8 +560,9 @@ function Stop-SpawnedDaemon {
         }
 
         if (-not $process.HasExited) {
-            Stop-Process -Id $process.Id -Force -ErrorAction Stop
-            $process.WaitForExit(5000) | Out-Null
+            if (-not (Stop-RastraProcessTree -Process $process -WaitMs 5000)) {
+                throw "Benchmark daemon PID $($process.Id) did not exit after forced termination"
+            }
         }
     }
 
@@ -896,6 +980,16 @@ try {
             $cleanupFailure = $_
         } finally {
             $script:DaemonProcess.Dispose()
+        }
+    }
+
+    try {
+        Assert-NoSpawnedRastraAlive
+    } catch {
+        if ($null -eq $cleanupFailure) {
+            $cleanupFailure = $_
+        } else {
+            Write-Host "Process cleanup verification also failed: $($_.Exception.Message)"
         }
     }
 

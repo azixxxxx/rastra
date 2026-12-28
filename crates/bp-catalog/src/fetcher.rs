@@ -325,7 +325,9 @@ pub fn download_verified(
         return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
     }
     if let Err(e) = fs::rename(&part, dest) {
-        let _ = cleanup_file(&part);
+        if let Err(cleanup) = cleanup_file(&part) {
+            return Err(CatalogError::Io(format!("commit {}: {e}; {cleanup}", dest.display())));
+        }
         return Err(CatalogError::Io(format!("commit {}: {e}", dest.display())));
     }
     Ok(DownloadStats { bytes, sha256: actual })
