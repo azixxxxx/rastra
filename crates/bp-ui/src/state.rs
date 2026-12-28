@@ -1738,9 +1738,15 @@ impl GuiState {
 
     pub fn select_studio_fx(&mut self, id: StudioFxId) {
         let desc = studio_fx_desc(id);
+        let was_particles = self.fx_state.live_fx == Some(LiveFxId::Particles);
         let changed = self.fx_state.selected_fx != id || self.fx_state.live_fx.is_some();
         if self.fx_state.active_category != FxCategory::All {
             self.fx_state.active_category = desc.category;
+        }
+        if was_particles {
+            // Particles repurposes `fx_palette` as weather kind (AUTO|SNOW|FLIES|RAIN|EMBER);
+            // reset to Orig when leaving Particles so weather presets never leak as retro palettes.
+            self.fx_palette = FxPalette::Orig;
         }
         if changed {
             self.fx_state.param_a = 0.5;
@@ -1969,6 +1975,11 @@ impl GuiState {
     }
 
     pub fn select_live_fx(&mut self, id: LiveFxId) {
+        if self.fx_state.live_fx != Some(id) {
+            // LIVE environmental modes never inherit retro studio palettes, and Particles
+            // repurposes `fx_palette` as weather kind (AUTO|SNOW|FLIES|RAIN|EMBER).
+            self.fx_palette = FxPalette::Orig;
+        }
         self.fx_state.active_category = FxCategory::Live;
         self.fx_state.live_fx = Some(id);
         self.fx_state.selected_fx = StudioFxId::Clean;
