@@ -865,7 +865,7 @@ fn g_fx_live_v231_modular_fx_suite_never_kills_live_shader_motion() {
     ];
 
     for (label, cfg) in &static_cases {
-        let fx_src = generate_fx_shader_for_mode(cfg.base.mode, is_windows, false);
+        let fx_src = generate_fx_shader_for_mode(cfg.effective_mode(), is_windows, false);
         let fxp = pack_fx_params_v2(cfg);
 
         for (tag, t_a, t_b) in [("early", 0.2f32, 2.6f32), ("6h", 21600.0f32, 21602.4f32)] {

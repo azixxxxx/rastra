@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::binary::{MAX_JSON_FILE_BYTES, ascii_lower, join_path_style};
+use crate::binary::{
+    MAX_JSON_FILE_BYTES, ascii_lower, join_path_style, rename_replace_retry, win_retry,
+};
 
 /// How a wallpaper scales onto a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -350,8 +352,16 @@ pub fn config_backup_path(path: &str) -> String {
     format!("{path}.bak")
 }
 
+fn open_read_retry(path: &str) -> io::Result<File> {
+    win_retry(|| File::open(path))
+}
+
+fn symlink_metadata_retry(path: &str) -> io::Result<fs::Metadata> {
+    win_retry(|| fs::symlink_metadata(path))
+}
+
 pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
-    match fs::symlink_metadata(path) {
+    match symlink_metadata_retry(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(WallpaperConfig::default()),
         Err(e) => {
             return Err(io::Error::new(
@@ -373,7 +383,7 @@ pub fn load_config_checked(path: &str) -> io::Result<WallpaperConfig> {
         Ok(_) => (),
     }
     let mut bytes = Vec::new();
-    File::open(path)
+    open_read_retry(path)
         .map_err(|e| io::Error::new(e.kind(), format!("cannot open config {path}: {e}")))?
         .take(MAX_JSON_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -517,28 +527,9 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        {
-            for attempt in 0..5 {
-                match fs::rename(&tmp, dest) {
-                    Ok(()) => return Ok(()),
-                    Err(e)
-                        if (e.kind() == ErrorKind::PermissionDenied
-                            || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
-                            && attempt < 4 =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            15 * (attempt as u64 + 1),
-                        ));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            unreachable!("retry loop always returns on Ok or final attempt Err")
-        }
+        rename_replace_retry(&tmp, dest)?;
         #[cfg(not(windows))]
         {
-            fs::rename(&tmp, dest)?;
             if let Some(parent) = dest.parent()
                 && !parent.as_os_str().is_empty()
                 && let Ok(dir) = File::open(parent)
@@ -546,8 +537,8 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
             {
                 eprintln!("rastra: config parent dir sync failed: {e}");
             }
-            Ok(())
         }
+        Ok(())
     })();
     if write_res.is_err()
         && let Err(e) = fs::remove_file(&tmp)
@@ -594,8 +585,7 @@ pub fn save_config_checked(
         use std::os::unix::fs::OpenOptionsExt;
         lock_opts.mode(0o600);
     }
-    let lock_file = lock_opts
-        .open(lock_path)
+    let lock_file = win_retry(|| lock_opts.open(lock_path))
         .map_err(|e| io::Error::new(e.kind(), format!("cannot open config lock file: {e}")))?;
     lock_file
         .lock()
@@ -1154,5 +1144,35 @@ mod tests {
         );
         assert_eq!(load_config(file), v1);
         assert_eq!(fs::read(file).unwrap(), b"{truncated");
+    }
+
+    #[test]
+    fn concurrent_save_and_load_survive_sharing_contention() {
+        let tmp = TempDir::new("config_concurrent");
+        let path = tmp.0.join("config.json");
+        let file = path.to_string_lossy().into_owned();
+        save_config(&file, &WallpaperConfig::default()).unwrap();
+
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let f = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..10usize {
+                    let cfg = WallpaperConfig {
+                        active_id: format!("shader:thread_{tid}_{iter}"),
+                        fps_limit: 30 + ((tid * 10 + iter) % 60) as i32,
+                        ..WallpaperConfig::default()
+                    };
+                    save_config(&f, &cfg).expect("concurrent save");
+                    let loaded = load_config_checked(&f).expect("concurrent load");
+                    assert!(loaded.active_id.starts_with("shader:thread_"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        let final_cfg = load_config_checked(&file).expect("final load");
+        assert!(final_cfg.active_id.starts_with("shader:thread_"));
     }
 }

@@ -93,6 +93,7 @@ fn parse_hex_color(s: &str, line: usize) -> Result<[u8; 3]> {
 /// Format: one `RRGGBB` hex color per line. Lines starting with `;` or `#`
 /// followed by non-hex are comments. Empty lines are skipped.
 fn parse_hex_palette(content: &str, name: &str) -> Result<Palette> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut colors = Vec::new();
 
     for (line_idx, line) in content.lines().enumerate() {
@@ -145,6 +146,7 @@ fn parse_hex_palette(content: &str, name: &str) -> Result<Palette> {
 /// 0   0   0       Black
 /// ```
 fn parse_gpl_palette(content: &str, name: &str) -> Result<Palette> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut lines = content.lines();
 
     // First line must be "GIMP Palette"
@@ -230,6 +232,7 @@ fn parse_gpl_palette(content: &str, name: &str) -> Result<Palette> {
 /// ...
 /// ```
 fn parse_pal_palette(content: &str, name: &str) -> Result<Palette> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut lines = content.lines();
 
     // First line: "JASC-PAL"
@@ -296,6 +299,14 @@ fn parse_pal_palette(content: &str, name: &str) -> Result<Palette> {
         })?;
 
         colors.push([r, g, b]);
+
+        if colors.len() > MAX_PALETTE_COLORS {
+            return Err(ImportError::PaletteColorCountOutOfRange {
+                count: colors.len(),
+                min: MIN_PALETTE_COLORS,
+                max: MAX_PALETTE_COLORS,
+            });
+        }
     }
 
     if colors.len() != expected_count {
@@ -438,12 +449,14 @@ pub fn import_palette(data: &[u8], filename: &str) -> Result<Palette> {
             parse_gpl_palette(content, &name)
         }
         PaletteFormat::Pal => {
-            // Try JASC text format first, then RIFF binary
-            if data.starts_with(b"JASC-PAL") {
-                let content = std::str::from_utf8(data).map_err(|_| ImportError::PaletteEntryInvalid {
-                    line: 0,
-                    detail: "invalid UTF-8 in .pal file".into(),
-                })?;
+            // Try JASC text format first (tolerating optional Windows UTF-8 BOM), then RIFF binary
+            let text_bytes = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+            if text_bytes.starts_with(b"JASC-PAL") {
+                let content =
+                    std::str::from_utf8(text_bytes).map_err(|_| ImportError::PaletteEntryInvalid {
+                        line: 0,
+                        detail: "invalid UTF-8 in .pal file".into(),
+                    })?;
                 parse_pal_palette(content, &name)
             } else if data.starts_with(b"RIFF") {
                 parse_riff_pal_palette(data, &name)
@@ -671,5 +684,29 @@ mod tests {
         assert_eq!(pal.len(), 2);
         assert_eq!(pal.colors[0], [255, 0, 0]);
         assert_eq!(pal.colors[1], [0, 255, 0]);
+    }
+
+    #[test]
+    fn windows_utf8_bom_and_jasc_overlong_entries_handled_cleanly() {
+        let bom_hex = "\u{FEFF}ff0000\r\n00ff00\r\n";
+        let p_hex = import_palette(bom_hex.as_bytes(), "win.hex").expect("BOM hex");
+        assert_eq!(p_hex.colors, vec![[255, 0, 0], [0, 255, 0]]);
+
+        let bom_gpl = "\u{FEFF}GIMP Palette\r\n255 0 0 Red\r\n0 255 0 Green\r\n";
+        let p_gpl = import_palette(bom_gpl.as_bytes(), "win.gpl").expect("BOM gpl");
+        assert_eq!(p_gpl.colors, vec![[255, 0, 0], [0, 255, 0]]);
+
+        let bom_pal = "\u{FEFF}JASC-PAL\r\n0100\r\n2\r\n255 0 0\r\n0 255 0\r\n";
+        let p_pal = import_palette(bom_pal.as_bytes(), "win.pal").expect("BOM jasc pal");
+        assert_eq!(p_pal.colors, vec![[255, 0, 0], [0, 255, 0]]);
+
+        let mut overlong = String::from("JASC-PAL\n0100\n2\n");
+        for _ in 0..80 {
+            overlong.push_str("1 2 3\n");
+        }
+        assert!(matches!(
+            import_palette(overlong.as_bytes(), "overlong.pal"),
+            Err(ImportError::PaletteColorCountOutOfRange { .. })
+        ));
     }
 }

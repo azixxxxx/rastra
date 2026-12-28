@@ -270,6 +270,39 @@ impl FxMode {
         Self::ZigZag,
     ];
 
+    /// All 29 active legacy WGSL modes (`1..=5`, `7..=30`; code `6` tombstoned to `Halftone`).
+    pub const LEGACY_MODES: [Self; 29] = [
+        Self::Ascii,
+        Self::Halftone,
+        Self::BayerDither,
+        Self::RetroQuantize,
+        Self::BrailleLed,
+        Self::BlueNoiseDither,
+        Self::PixelArt,
+        Self::MatrixRain,
+        Self::Duotone,
+        Self::Posterize,
+        Self::InkSobel,
+        Self::Thermal,
+        Self::GaussianBlur,
+        Self::FrostedGlass,
+        Self::TiltShift,
+        Self::RadialBlur,
+        Self::Bloom,
+        Self::Halation,
+        Self::OrtonGlow,
+        Self::LiquidRefraction,
+        Self::Kaleidoscope,
+        Self::Vhs,
+        Self::Glitch,
+        Self::LivingScene,
+        Self::WaterFlow,
+        Self::Sunbeams,
+        Self::Breeze,
+        Self::Particles,
+        Self::Twinkle,
+    ];
+
     /// All 69 modular WGSL modes (`31..=99`).
     pub const MODULAR_MODES: [Self; 69] = [
         Self::Lego,
@@ -875,6 +908,17 @@ impl Default for FxConfigV2 {
     }
 }
 
+impl FxConfigV2 {
+    /// Effective primary mode after applying the legacy `None + matrix_rain -> MatrixRain` rule.
+    pub const fn effective_mode(&self) -> FxMode {
+        if self.matrix_rain && matches!(self.base.mode, FxMode::None) {
+            FxMode::MatrixRain
+        } else {
+            self.base.mode
+        }
+    }
+}
+
 impl From<&FxConfig> for FxConfigV2 {
     fn from(cfg: &FxConfig) -> Self {
         Self {
@@ -1112,11 +1156,7 @@ impl FxParams {
             0.0
         };
         let bg_packed = bg_base + anim_bit;
-        let eff_mode = if v2.matrix_rain && cfg.mode == FxMode::None {
-            FxMode::MatrixRain
-        } else {
-            cfg.mode
-        };
+        let eff_mode = v2.effective_mode();
         let motion = clamp_nan_lo(v2.motion, 0.0, 1.0);
         let param_a = clamp_nan_def(v2.param_a, 0.5, 0.0, 1.0);
         let param_b = clamp_nan_def(v2.param_b, 0.5, 0.0, 1.0);
@@ -3424,68 +3464,419 @@ pub fn compile_modular_fx_hlsl(wgsl: &str) -> Result<String, ShaderError> {
     compile_wgsl_to_hlsl_with_map(wgsl, &bindings, false)
 }
 
-/// Return WGSL source for `mode`: modular (`fx_std + modes/<slug> + fx_post`) for `mode >= 31`,
-/// or the legacy canonical FX post-pass for `mode <= 30`.
-pub fn generate_fx_wgsl_for_mode(mode: FxMode) -> String {
+/// True if legacy `mode` consumes `fx_sample_depth_map` (Tier-2 AI depth map at `@binding(4)`).
+pub const fn legacy_mode_uses_depth(mode: FxMode) -> bool {
+    matches!(mode, FxMode::LivingScene | FxMode::Breeze)
+}
+
+fn legacy_helpers_wgsl() -> &'static str {
+    let pos = FX_WGSL_BODY
+        .find("\nfn fx_fs_main(")
+        .expect("canonical FX_WGSL_BODY must define fx_fs_main");
+    &FX_WGSL_BODY[..pos]
+}
+
+fn legacy_entry_points_wgsl() -> &'static str {
+    let pos = FX_WGSL_BODY
+        .find("\n@vertex\nfn fx_vs(")
+        .expect("canonical FX_WGSL_BODY must define fx_vs");
+    &FX_WGSL_BODY[pos..]
+}
+
+fn extract_legacy_mode_branch(mode: FxMode) -> Option<&'static str> {
+    if mode.is_modular() || matches!(mode, FxMode::None | FxMode::Bloom) {
+        return None;
+    }
+    let marker = match mode {
+        FxMode::Ascii => "    if (mode == 1) {\n".to_owned(),
+        FxMode::Halftone => "    } else if (mode == 2 || mode == 6) {\n".to_owned(),
+        other => format!("    }} else if (mode == {}) {{\n", other.code()),
+    };
+    let start_hdr = FX_WGSL_BODY
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing legacy WGSL branch for {}", mode.slug()));
+    let body_start = start_hdr + marker.len();
+    let tail = &FX_WGSL_BODY[body_start..];
+    let body_len = tail
+        .find("\n    } else if (mode == ")
+        .or_else(|| tail.find("\n    }\n\n    if (mode != 3"))
+        .unwrap_or_else(|| panic!("unterminated legacy WGSL branch for {}", mode.slug()));
+    Some(&tail[..body_len])
+}
+
+fn emit_single_legacy_fs_main(mode: FxMode) -> String {
+    let branch = extract_legacy_mode_branch(mode);
+    let uses = |ident: &str| branch.is_some_and(|b| fx_pack::wgsl_contains_ident(b, ident));
+    let need_density = uses("density");
+    let need_scale = mode == FxMode::Bloom || uses("scale");
+    let need_bsize = mode == FxMode::BayerDither || uses("bsize");
+    let need_mixv = uses("mixv");
+    let need_pxs = uses("pxs");
+    let need_cuv = uses("cuv");
+
+    let mut s = String::with_capacity(4096);
+    s.push_str(
+        "fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {\n\
+         \x20   let res = max(frame.resolution, vec2<f32>(1.0, 1.0));\n\
+         \x20   let wt = fx_wrap_time(frame.time);\n",
+    );
+    if need_density {
+        s.push_str("    let density = max(fx.c0.y, 1.0);\n");
+    }
+    if need_scale {
+        s.push_str("    let scale = max(fx.c0.z, 0.01);\n");
+    }
+    if need_bsize {
+        s.push_str(
+            "    var bsize = i32(floor(fx.c0.w + 0.5));\n\
+             \x20   if (bsize <= 2) { bsize = 2; } else if (bsize <= 4) { bsize = 4; } else { bsize = 8; }\n",
+        );
+    }
+    s.push_str(
+        "    let pal_id = i32(floor(fx.c1.x + 0.5));\n\
+         \x20   let crt = clamp(fx.c1.y, 0.0, 1.0);\n\
+         \x20   let chroma = clamp(fx.c1.z, 0.0, 1.0);\n\
+         \x20   let grain = clamp(fx.c1.w, 0.0, 1.0);\n\
+         \x20   let split_on = fx.c2.x;\n\
+         \x20   let split_pos = clamp(fx.c2.y, 0.0, 1.0);\n",
+    );
+    if need_mixv {
+        s.push_str("    let mixv = clamp(fx.c2.z, 0.0, 1.0);\n");
+    }
+    s.push_str(
+        "    let contrast = clamp(fx.c2.w, 0.5, 2.0);\n\
+         \x20   let tint = clamp(fx.c3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));\n\n\
+         \x20   let has_v2 = fx.c8.w >= 0.5;\n\
+         \x20   let packed_low16 = max(fx.c3.w, 0.0) - floor(max(fx.c3.w, 0.0) / 65536.0) * 65536.0;\n\
+         \x20   let legacy_bloom = clamp((packed_low16 - floor(packed_low16 / 256.0) * 256.0) / 255.0, 0.0, 1.0);\n\
+         \x20   let legacy_glitch = clamp(floor(packed_low16 / 256.0) / 255.0, 0.0, 1.0);\n\n",
+    );
+    if mode == FxMode::Bloom {
+        s.push_str(
+            "    var bloom = select(legacy_bloom, clamp(fx.c4.x, 0.0, 1.0), has_v2);\n\
+             \x20   bloom = max(bloom, clamp(scale * 0.85, 0.50, 1.0));\n",
+        );
+    } else {
+        s.push_str("    let bloom = select(legacy_bloom, clamp(fx.c4.x, 0.0, 1.0), has_v2);\n");
+    }
+    s.push_str(
+        "    let glitch = select(legacy_glitch, clamp(fx.c4.y, 0.0, 1.0), has_v2);\n\
+         \x20   let vignette = select(0.0, clamp(fx.c4.z, 0.0, 1.0), has_v2);\n\
+         \x20   let speed = select(1.0, max(fx.c8.z, 0.1), has_v2);\n\n\
+         \x20   var suv = uv;\n\
+         \x20   var inb = 1.0;\n\
+         \x20   var r2 = 0.0;\n\
+         \x20   if (crt > 0.0001) {\n\
+         \x20       let cc0 = uv - vec2<f32>(0.5, 0.5);\n\
+         \x20       r2 = dot(cc0, cc0);\n\
+         \x20       suv = vec2<f32>(0.5, 0.5) + cc0 * (1.0 + 0.12 * crt * r2);\n\
+         \x20       inb = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);\n\
+         \x20   }\n\n",
+    );
+    if mode != FxMode::Glitch {
+        s.push_str(
+            "    if (glitch > 0.0001) {\n\
+             \x20       let slice_y = floor(suv.y * 28.0);\n\
+             \x20       let sh = fx_hash(vec2<f32>(slice_y, 3.7), wt * 0.7 * speed);\n\
+             \x20       if (sh > 0.68) {\n\
+             \x20           let g_shift = (sh - 0.84) * 0.22 * glitch;\n\
+             \x20           suv.x = fx_mirror_uv(vec2<f32>(suv.x + g_shift, suv.y)).x;\n\
+             \x20       }\n\
+             \x20   }\n\n",
+        );
+    }
+    if need_pxs {
+        s.push_str("    let pxs = fx_px_scale();\n");
+    }
+    if mode != FxMode::Glitch {
+        s.push_str("    var col = fx_sample_rgb(suv, chroma + glitch * 0.55);\n");
+    } else {
+        s.push_str("    var col = fx_sample_rgb(suv, chroma);\n");
+    }
+    if need_cuv {
+        s.push_str("    let cuv = clamp(suv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));\n");
+    }
+    s.push('\n');
+
+    if let Some(body) = branch {
+        s.push_str("    {\n");
+        s.push_str(body);
+        s.push_str("\n    }\n\n");
+    }
+
+    match mode {
+        FxMode::BayerDither
+        | FxMode::RetroQuantize
+        | FxMode::BlueNoiseDither
+        | FxMode::PixelArt
+        | FxMode::MatrixRain
+        | FxMode::Particles => {}
+        _ => {
+            s.push_str(
+                "    if (pal_id != 0) {\n\
+                 \x20       col = fx_palette_map(col, pal_id, tint);\n\
+                 \x20   }\n\n",
+            );
+        }
+    }
+
+    let thr_line = if mode == FxMode::Bloom {
+        "        let thr = min(base_thr, 0.28);\n"
+    } else {
+        "        let thr = base_thr;\n"
+    };
+    s.push_str("    if (bloom > 0.0001) {\n        let base_thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);\n");
+    s.push_str(thr_line);
+    s.push_str(
+        "        let b_add = fx_bloom_tap(suv, res, bloom, thr, -1.0);\n\
+         \x20       col = fx_soft_shoulder(col + b_add);\n\
+         \x20   }\n\n\
+         \x20   if (crt > 0.0001) {\n\
+         \x20       let scan = 0.5 + 0.5 * sin(suv.y * res.y * 2.0943951);\n\
+         \x20       col = col * (1.0 - crt * 0.28 * (1.0 - scan));\n\
+         \x20       let pxi = u32(floor(clamp(suv.x, 0.0, 1.0) * res.x));\n\
+         \x20       let pm = pxi - (pxi / 3u) * 3u;\n\
+         \x20       let pmask = vec3<f32>(\n\
+         \x20           select(0.96, 1.06, pm == 0u),\n\
+         \x20           select(0.96, 1.06, pm == 1u),\n\
+         \x20           select(0.96, 1.06, pm == 2u)\n\
+         \x20       );\n\
+         \x20       col = col * mix(vec3<f32>(1.0), pmask, crt * 0.6);\n\
+         \x20       col = col * clamp(1.0 - crt * 0.5 * r2, 0.0, 1.0);\n\
+         \x20       col = col * inb;\n\
+         \x20   }\n\n\
+         \x20   if (grain > 0.0001) {\n\
+         \x20       let gp = floor(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * res);\n\
+         \x20       let gr = fx_hash(gp, wt) - 0.5;\n\
+         \x20       col = col + vec3<f32>(gr) * (grain * 0.35);\n\
+         \x20   }\n\n\
+         \x20   if (vignette > 0.0001) {\n\
+         \x20       let vc = uv - vec2<f32>(0.5, 0.5);\n\
+         \x20       let vmask = clamp(1.0 - dot(vc, vc) * (1.85 * vignette), 0.15, 1.0);\n\
+         \x20       col = col * vmask;\n\
+         \x20   }\n\n\
+         \x20   col = (col - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);\n\
+         \x20   let eff_tint = select(tint, vec3<f32>(1.0), dot(tint, tint) < 1e-6);\n\
+         \x20   col = col * eff_tint;\n\
+         \x20   col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));\n\n\
+         \x20   if (split_on >= 0.5) {\n\
+         \x20       if (uv.x < split_pos) {\n\
+         \x20           col = fx_sample(uv);\n\
+         \x20       }\n\
+         \x20       if (u32(floor(uv.x * res.x)) == u32(floor(clamp(split_pos, 0.0, 0.9999) * res.x))) {\n\
+         \x20           col = vec3<f32>(1.0, 1.0, 1.0);\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   return col;\n\
+         }\n",
+    );
+    s
+}
+
+fn assemble_legacy_fx_mode_wgsl(mode: FxMode, with_depth: bool) -> String {
+    let eff_depth = with_depth && legacy_mode_uses_depth(mode);
+    let depth_hdr = if eff_depth {
+        FX_DEPTH_HEADER_TIER2
+    } else {
+        FX_DEPTH_HEADER_TIER1
+    };
+    let mut helpers_all = String::with_capacity(depth_hdr.len() + legacy_helpers_wgsl().len() + 4);
+    helpers_all.push_str(depth_hdr);
+    helpers_all.push('\n');
+    helpers_all.push_str(legacy_helpers_wgsl());
+
+    let fs_main = emit_single_legacy_fs_main(mode);
+    let entry_pts = legacy_entry_points_wgsl();
+    let pruned_helpers = fx_pack::prune_wgsl_helpers(&helpers_all, &[&fs_main, entry_pts]);
+
+    let mut out = String::with_capacity(
+        FX_WGSL_BINDINGS_BASE.len() + pruned_helpers.len() + fs_main.len() + entry_pts.len() + 640,
+    );
+    out.push_str("// MIT — Rastra v2.4 Single-Mode Pruned Legacy GPU FX Post-Pass\n");
+    out.push_str(
+        "struct Frame {\n    resolution: vec2<f32>,\n    time: f32,\n    dt: f32,\n    mouse: vec2<f32>,\n    speed: f32,\n    pad: f32,\n};\n\n",
+    );
+    out.push_str(&emit_fx_params_wgsl_struct());
+    out.push_str(FX_WGSL_BINDINGS_BASE);
+    out.push_str(&pruned_helpers);
+    out.push('\n');
+    out.push_str(&fs_main);
+    out.push_str(entry_pts);
+    out
+}
+
+/// Compile any legacy FX WGSL source via `naga` to Metal Shading Language 2.4 (`fx_vs`/`fx_fs`).
+pub fn compile_legacy_fx_msl(wgsl: &str, with_depth: bool) -> Result<String, ShaderError> {
+    if with_depth {
+        compile_modular_fx_msl(wgsl)
+    } else {
+        let resources = [
+            (
+                0,
+                0,
+                msl::BindTarget {
+                    buffer: Some(0),
+                    ..msl::BindTarget::default()
+                },
+            ),
+            (
+                0,
+                1,
+                msl::BindTarget {
+                    buffer: Some(1),
+                    ..msl::BindTarget::default()
+                },
+            ),
+            (
+                0,
+                2,
+                msl::BindTarget {
+                    texture: Some(0),
+                    ..msl::BindTarget::default()
+                },
+            ),
+            (
+                0,
+                3,
+                msl::BindTarget {
+                    sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                    ..msl::BindTarget::default()
+                },
+            ),
+        ];
+        compile_wgsl_to_msl_with_map(wgsl, &["fx_vs", "fx_fs"], &resources)
+    }
+}
+
+/// Compile any legacy FX WGSL source via `naga` to D3D11 HLSL SM 5.0 (`fx_vs`/`fx_fs`).
+pub fn compile_legacy_fx_hlsl(wgsl: &str, with_depth: bool) -> Result<String, ShaderError> {
+    if with_depth {
+        compile_modular_fx_hlsl(wgsl)
+    } else {
+        let bindings = [
+            (
+                0,
+                0,
+                hlsl::BindTarget {
+                    space: 0,
+                    register: 0,
+                    binding_array_size: None,
+                },
+            ),
+            (
+                0,
+                1,
+                hlsl::BindTarget {
+                    space: 0,
+                    register: 1,
+                    binding_array_size: None,
+                },
+            ),
+            (
+                0,
+                2,
+                hlsl::BindTarget {
+                    space: 0,
+                    register: 0,
+                    binding_array_size: None,
+                },
+            ),
+            (
+                0,
+                3,
+                hlsl::BindTarget {
+                    space: 0,
+                    register: 0,
+                    binding_array_size: None,
+                },
+            ),
+        ];
+        compile_wgsl_to_hlsl_with_map(wgsl, &bindings, false)
+    }
+}
+
+/// Return lean, single-mode pruned WGSL source for `mode` and depth tier:
+/// modular (`fx_std + modes/<slug> + fx_post`) for `mode >= 31`, or pruned single-mode
+/// legacy FX WGSL for `mode <= 30`.
+pub fn generate_fx_wgsl_for_mode_with_depth(mode: FxMode, with_depth: bool) -> String {
     if mode.is_modular() {
         fx_pack::assemble_modular_fx_wgsl(mode.slug())
             .unwrap_or_else(|| panic!("missing modular FX WGSL for {}", mode.slug()))
     } else {
-        generate_fx_wgsl()
+        assemble_legacy_fx_mode_wgsl(mode, with_depth)
     }
 }
 
-static CACHED_MODULAR_MSL: OnceLock<Mutex<HashMap<FxMode, String>>> = OnceLock::new();
-static CACHED_MODULAR_HLSL: OnceLock<Mutex<HashMap<FxMode, String>>> = OnceLock::new();
+/// Return lean, single-mode pruned WGSL source for `mode` (Tier-1 1-texture ABI for legacy modes).
+pub fn generate_fx_wgsl_for_mode(mode: FxMode) -> String {
+    generate_fx_wgsl_for_mode_with_depth(mode, false)
+}
+
+static CACHED_MODE_MSL: OnceLock<Mutex<HashMap<(FxMode, bool), String>>> = OnceLock::new();
+static CACHED_MODE_HLSL: OnceLock<Mutex<HashMap<(FxMode, bool), String>>> = OnceLock::new();
+
+/// Generate (cached per-mode) Metal Shading Language 2.4 source for `mode` and depth tier.
+pub fn generate_fx_msl_for_mode_with_depth(mode: FxMode, with_depth: bool) -> String {
+    let eff_depth = !mode.is_modular() && with_depth && legacy_mode_uses_depth(mode);
+    let key = (mode, eff_depth);
+    let cache = CACHED_MODE_MSL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let wgsl = generate_fx_wgsl_for_mode_with_depth(mode, eff_depth);
+    let msl = if mode.is_modular() {
+        compile_modular_fx_msl(&wgsl)
+    } else {
+        compile_legacy_fx_msl(&wgsl, eff_depth)
+    }
+    .unwrap_or_else(|e| panic!("FX WGSL for {} failed MSL compile: {e}", mode.slug()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, msl.clone());
+    msl
+}
+
+/// Generate (cached per-mode) D3D11 HLSL SM 5.0 source for `mode` and depth tier.
+pub fn generate_fx_hlsl_for_mode_with_depth(mode: FxMode, with_depth: bool) -> String {
+    let eff_depth = !mode.is_modular() && with_depth && legacy_mode_uses_depth(mode);
+    let key = (mode, eff_depth);
+    let cache = CACHED_MODE_HLSL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let wgsl = generate_fx_wgsl_for_mode_with_depth(mode, eff_depth);
+    let hlsl = if mode.is_modular() {
+        compile_modular_fx_hlsl(&wgsl)
+    } else {
+        compile_legacy_fx_hlsl(&wgsl, eff_depth)
+    }
+    .unwrap_or_else(|e| panic!("FX WGSL for {} failed HLSL compile: {e}", mode.slug()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, hlsl.clone());
+    hlsl
+}
 
 /// Generate (cached per-mode) Metal Shading Language 2.4 source for `mode`.
 pub fn generate_fx_msl_for_mode(mode: FxMode) -> String {
-    if !mode.is_modular() {
-        return generate_fx_msl();
-    }
-    let cache = CACHED_MODULAR_MSL.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&mode) {
-        return hit.clone();
-    }
-    let wgsl = generate_fx_wgsl_for_mode(mode);
-    let msl = compile_modular_fx_msl(&wgsl)
-        .unwrap_or_else(|e| panic!("modular FX WGSL for {} failed MSL compile: {e}", mode.slug()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(mode, msl.clone());
-    msl
+    generate_fx_msl_for_mode_with_depth(mode, false)
 }
 
 /// Generate (cached per-mode) D3D11 HLSL SM 5.0 source for `mode`.
 pub fn generate_fx_hlsl_for_mode(mode: FxMode) -> String {
-    if !mode.is_modular() {
-        return generate_fx_hlsl();
-    }
-    let cache = CACHED_MODULAR_HLSL.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&mode) {
-        return hit.clone();
-    }
-    let wgsl = generate_fx_wgsl_for_mode(mode);
-    let hlsl = compile_modular_fx_hlsl(&wgsl).unwrap_or_else(|e| {
-        panic!("modular FX WGSL for {} failed HLSL compile: {e}", mode.slug())
-    });
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(mode, hlsl.clone());
-    hlsl
+    generate_fx_hlsl_for_mode_with_depth(mode, false)
 }
 
 /// Generate the FX post-pass shader for `mode`, target OS, and depth tier.
 pub fn generate_fx_shader_for_mode(mode: FxMode, is_windows: bool, with_depth: bool) -> String {
-    if mode.is_modular() {
-        if is_windows {
-            generate_fx_hlsl_for_mode(mode)
-        } else {
-            generate_fx_msl_for_mode(mode)
-        }
-    } else if with_depth {
-        generate_fx_shader_for_os_with_depth(is_windows)
+    if is_windows {
+        generate_fx_hlsl_for_mode_with_depth(mode, with_depth)
     } else {
-        generate_fx_shader_for_os(is_windows)
+        generate_fx_msl_for_mode_with_depth(mode, with_depth)
     }
+}
+
+/// Generate the FX post-pass shader for a full `FxConfigV2`, honoring `None + matrix_rain -> MatrixRain`.
+pub fn generate_fx_shader_for_v2(v2: &FxConfigV2, is_windows: bool, with_depth: bool) -> String {
+    generate_fx_shader_for_mode(v2.effective_mode(), is_windows, with_depth)
 }
 
 /// Compatibility binding-slot verifier kept solely for existing gallery QA tests.
@@ -3889,5 +4280,114 @@ mod tests {
             assert!(wgsl.contains("fn fx_pal_step("));
             assert!(!wgsl.contains("array<"), "legacy WGSL must have zero local arrays");
         }
+    }
+
+    #[test]
+    fn single_mode_legacy_30_fx_prune_helpers_and_compile_tier1_and_tier2() {
+        assert_eq!(FxMode::LEGACY_MODES.len(), 29);
+        let mono_hlsl_len = generate_fx_hlsl().len();
+
+        let all_legacy: Vec<FxMode> = std::iter::once(FxMode::None)
+            .chain(FxMode::LEGACY_MODES.iter().copied())
+            .collect();
+        assert_eq!(all_legacy.len(), 30);
+
+        for mode in all_legacy {
+            assert!(!mode.is_modular(), "{} must keep is_modular() == false", mode.slug());
+            let wgsl = generate_fx_wgsl_for_mode(mode);
+            let msl = generate_fx_msl_for_mode(mode);
+            let hlsl = generate_fx_hlsl_for_mode(mode);
+
+            assert!(
+                hlsl.len() < 48_000 && hlsl.len() * 2 < mono_hlsl_len,
+                "{}: single-mode HLSL too large ({} B vs mono {} B)",
+                mode.slug(),
+                hlsl.len(),
+                mono_hlsl_len
+            );
+            assert!(
+                msl.len() < 48_000,
+                "{}: single-mode MSL too large ({} B)",
+                mode.slug(),
+                msl.len()
+            );
+            assert!(msl.contains("fx_vs") && msl.contains("fx_fs") && msl.contains("fx_fs_main"));
+            assert!(hlsl.contains("fx_vs") && hlsl.contains("fx_fs"));
+            assert!(!msl.contains("texture(1)"), "{}: Tier-1 MSL must not bind texture(1)", mode.slug());
+            assert!(!hlsl.contains("register(t1)"), "{}: Tier-1 HLSL must not bind t1", mode.slug());
+
+            // Unused heavy helpers must be pruned away from simple modes like None / Halftone / Bloom.
+            if matches!(mode, FxMode::None | FxMode::Halftone | FxMode::Bloom) {
+                assert!(!wgsl.contains("fn fx_living_twinkle_eval("));
+                assert!(!wgsl.contains("fn fx_living_particles_eval("));
+                assert!(!wgsl.contains("fn fx_matrix_glyph_aa("));
+            }
+            if mode == FxMode::Particles {
+                assert!(!wgsl.contains("fn fx_palette_map("));
+            }
+            // Verify zero unused prologue bindings in `fx_fs_main` (prevents `-Werror,-Wunused-variable`
+            // on macOS `xcrun metal -Wall -Werror` because naga emits named WGSL `let`s in MSL).
+            let fs_main_src = &wgsl[wgsl.find("fn fx_fs_main(").expect("fx_fs_main")..];
+            for var_name in [
+                "res",
+                "wt",
+                "density",
+                "scale",
+                "bsize",
+                "pal_id",
+                "crt",
+                "chroma",
+                "grain",
+                "split_on",
+                "split_pos",
+                "mixv",
+                "contrast",
+                "tint",
+                "has_v2",
+                "packed_low16",
+                "legacy_bloom",
+                "legacy_glitch",
+                "bloom",
+                "glitch",
+                "vignette",
+                "speed",
+                "suv",
+                "inb",
+                "r2",
+                "pxs",
+                "col",
+                "cuv",
+            ] {
+                let decl_let = format!("let {var_name} =");
+                let decl_var = format!("var {var_name} =");
+                if let Some(pos) = fs_main_src.find(&decl_let).or_else(|| fs_main_src.find(&decl_var)) {
+                    let after_semi = pos + fs_main_src[pos..].find(';').expect("stmt semi") + 1;
+                    assert!(
+                        fx_pack::wgsl_contains_ident(&fs_main_src[after_semi..], var_name),
+                        "{}: prologue binding `{var_name}` declared but never read (macOS -Wall -Werror hazard)",
+                        mode.slug()
+                    );
+                }
+            }
+        }
+
+        // Tier-2 depth variants for LivingScene & Breeze must bind depth_tex (texture(1) / t1).
+        for mode in [FxMode::LivingScene, FxMode::Breeze] {
+            let msl_d = generate_fx_shader_for_mode(mode, false, true);
+            let hlsl_d = generate_fx_shader_for_mode(mode, true, true);
+            assert!(msl_d.contains("texture(1)"), "{}: Tier-2 MSL missing texture(1)", mode.slug());
+            assert!(hlsl_d.contains("register(t1)"), "{}: Tier-2 HLSL missing t1", mode.slug());
+        }
+
+        // None + matrix_rain resolves effective_mode() -> MatrixRain.
+        let rain_v2 = FxConfigV2 {
+            base: FxConfig {
+                mode: FxMode::None,
+                ..FxConfig::default()
+            },
+            matrix_rain: true,
+            ..FxConfigV2::default()
+        };
+        assert_eq!(rain_v2.effective_mode(), FxMode::MatrixRain);
     }
 }

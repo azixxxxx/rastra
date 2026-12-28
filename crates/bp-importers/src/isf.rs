@@ -510,6 +510,7 @@ pub fn convert_isf_to_wgsl(source: &str) -> Result<String> {
             max: crate::errors::MAX_SHADER_SOURCE_BYTES,
         });
     }
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
 
     let (json_str, body) = extract_metadata_block(source)?;
     ensure_block_comments_closed(body)?;

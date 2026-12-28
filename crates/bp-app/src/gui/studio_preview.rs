@@ -913,7 +913,7 @@ impl StudioPreviewEngine {
                     &sid,
                     false,
                     state.fx_speed,
-                    fx_v2.base.mode,
+                    fx_v2.effective_mode(),
                     fx_active,
                     depth_active,
                     fx_slice,
@@ -947,7 +947,7 @@ impl StudioPreviewEngine {
                     &path,
                     true,
                     state.fx_speed,
-                    fx_v2.base.mode,
+                    fx_v2.effective_mode(),
                     fx_active,
                     depth_active,
                     fx_slice,
@@ -1027,8 +1027,11 @@ impl StudioPreviewEngine {
                     }
                     self.last_sig = Some(sig);
                 } else {
-                    let fx_src_owned =
-                        generate_fx_shader_for_mode(fx_v2.base.mode, self.is_windows, depth_active);
+                    let fx_src_owned = generate_fx_shader_for_mode(
+                        fx_v2.effective_mode(),
+                        self.is_windows,
+                        depth_active,
+                    );
                     let fx_src_opt = Some(fx_src_owned.as_str());
                     if let Ok(luma) = pres.render_preview_ex(&PreviewRequest {
                         shader_src: None,

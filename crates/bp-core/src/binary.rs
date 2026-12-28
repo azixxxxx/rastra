@@ -207,6 +207,116 @@ pub fn join_path_style(base: &str, rel: &str) -> String {
     format!("{trimmed}{sep}{rel_norm}")
 }
 
+/// True if `err` is a transient Windows sharing/lock/access error (`ERROR_ACCESS_DENIED = 5`,
+/// `ERROR_SHARING_VIOLATION = 32`, `ERROR_LOCK_VIOLATION = 33`) that may clear on retry.
+#[cfg(windows)]
+pub(crate) fn is_win_transient_lock_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Retry a fallible filesystem operation on transient Windows sharing/lock/access errors
+/// (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`, `ERROR_LOCK_VIOLATION = 33`).
+pub(crate) fn win_retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u64 {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) if is_win_transient_lock_err(&e) && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("retry loop returns on Ok or final Err")
+    }
+    #[cfg(not(windows))]
+    {
+        op()
+    }
+}
+
+/// Atomic same-directory rename replacing `dest`, retrying transient Windows sharing/lock
+/// violations (e.g. concurrent reader, Defender scan, or Explorer indexer).
+pub(crate) fn rename_replace_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+    win_retry(|| std::fs::rename(src, dest))
+}
+
+fn is_win_reserved_device_stem(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches([' ', '.']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Normalize a canonicalized path string by stripping the Windows verbatim prefix (`\\?\` /
+/// `\\?\UNC\`) ONLY when safe:
+/// - `\\?\UNC\<server>\<share>...` (case-insensitive `UNC`) -> `\\<server>\<share>...`
+/// - `\\?\<A-Z>:\...` -> `<A-Z>:\...`
+/// - Volume GUIDs (`\\?\Volume{...}\`) and other device namespaces are left untouched.
+/// - Preserves `\\?\` when UTF-16 length `>= 248`, or any segment has trailing `.`/` ` or a
+///   Win32 reserved device stem (`CON`, `NUL`, `COM1`, ...).
+pub(crate) fn strip_win_verbatim(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let Some(after_prefix) = raw.strip_prefix(r"\\?\") else {
+        return raw.into_owned();
+    };
+    let candidate = if after_prefix
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"UNC\"))
+    {
+        let unc_tail = &after_prefix[4..];
+        let mut parts = unc_tail.split('\\');
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+            return raw.into_owned();
+        };
+        if server.is_empty() || share.is_empty() {
+            return raw.into_owned();
+        }
+        format!(r"\\{unc_tail}")
+    } else if matches!(
+        after_prefix.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    ) {
+        after_prefix.to_string()
+    } else {
+        return raw.into_owned();
+    };
+    let safe_segments = candidate
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| !seg.ends_with(['.', ' ']) && !is_win_reserved_device_stem(seg));
+    if candidate.encode_utf16().count() < 248 && safe_segments {
+        candidate
+    } else {
+        raw.into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +386,39 @@ mod tests {
         assert_eq!(join_path_style("/Users/demo", "Pictures/Rastra"), "/Users/demo/Pictures/Rastra");
         assert_eq!(join_path_style("C:\\Users\\demo", "Pictures/Rastra"), "C:\\Users\\demo\\Pictures\\Rastra");
         assert_eq!(join_path_style("/base/", "file"), "/base/file");
+    }
+
+    #[test]
+    fn strip_win_verbatim_handles_drive_unc_volume_guid_reserved_and_utf16_limits() {
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\C:\Users\Demo\scene.json")),
+            r"C:\Users\Demo\scene.json"
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\UNC\filesrv\share\wp.png")),
+            r"\\filesrv\share\wp.png"
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\unc\filesrv\share\wp.png")),
+            r"\\filesrv\share\wp.png"
+        );
+        // Volume GUIDs and incomplete UNC must stay verbatim.
+        let vol = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\wp\scene.json";
+        assert_eq!(strip_win_verbatim(Path::new(vol)), vol);
+        let bad_unc = r"\\?\UNC\onlyserver";
+        assert_eq!(strip_win_verbatim(Path::new(bad_unc)), bad_unc);
+        // Reserved device names and trailing dots/spaces stay verbatim.
+        let reserved = r"\\?\C:\dir\CON.txt";
+        assert_eq!(strip_win_verbatim(Path::new(reserved)), reserved);
+        let trailing_dot = r"\\?\C:\dir\weird.\file.png";
+        assert_eq!(strip_win_verbatim(Path::new(trailing_dot)), trailing_dot);
+        // UTF-16 length boundary: 247 UTF-16 code units strips; 248 stays verbatim.
+        let p247 = format!(r"\\?\C:\{}", "a".repeat(244));
+        assert_eq!(strip_win_verbatim(Path::new(&p247)), format!(r"C:\{}", "a".repeat(244)));
+        let p248 = format!(r"\\?\C:\{}", "a".repeat(245));
+        assert_eq!(strip_win_verbatim(Path::new(&p248)), p248);
+        // Non-ASCII UTF-8 (>248 bytes, <248 UTF-16 code units) still strips cleanly.
+        let cjk = format!(r"\\?\C:\{}", "漢".repeat(100));
+        assert_eq!(strip_win_verbatim(Path::new(&cjk)), format!(r"C:\{}", "漢".repeat(100)));
     }
 }

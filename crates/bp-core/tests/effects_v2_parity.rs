@@ -492,11 +492,23 @@ fn legacy_29_fx_zero_black_crush_and_zero_nan_on_dark_and_bright_gpu() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    // 1. Verify strict Apple Metal compiler validation (-Wall -Werror) on Tier 1 and Tier 2 MSL.
-    for (label, msl) in [
-        ("tier1", generate_fx_msl()),
-        ("tier2_depth", generate_fx_msl_with_depth()),
-    ] {
+    // 1. Verify strict Apple Metal compiler validation (-Wall -Werror) on Tier 1/2 monolithic
+    // and ALL 30 single-mode legacy MSL shaders (+ Tier-2 depth variants for LivingScene & Breeze).
+    let mut msl_targets: Vec<(String, String)> = vec![
+        ("tier1_mono".to_owned(), generate_fx_msl()),
+        ("tier2_depth_mono".to_owned(), generate_fx_msl_with_depth()),
+    ];
+    msl_targets.push(("single_none".to_owned(), generate_fx_msl_for_mode(FxMode::None)));
+    for mode in LEGACY_29_MODES {
+        msl_targets.push((format!("single_{}", mode.slug()), generate_fx_msl_for_mode(mode)));
+    }
+    for mode in [FxMode::LivingScene, FxMode::Breeze] {
+        msl_targets.push((
+            format!("single_depth_{}", mode.slug()),
+            bp_core::effects::generate_fx_msl_for_mode_with_depth(mode, true),
+        ));
+    }
+    for (label, msl) in &msl_targets {
         let mut child = Command::new("xcrun")
             .args([
                 "-sdk",

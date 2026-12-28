@@ -210,7 +210,78 @@ fn mode_uses_ctx_rgb(mode_wgsl: &str) -> bool {
     compact.matches("FxContext").count() > 1
 }
 
-struct StdFnSpan<'a> {
+/// True if `src` contains standalone WGSL identifier token `needle` outside comments.
+pub(crate) fn wgsl_contains_ident(src: &str, needle: &str) -> bool {
+    let masked = mask_wgsl_comments(src);
+    let mut found = false;
+    scan_ident_tokens(&masked, |tok| {
+        if tok == needle {
+            found = true;
+        }
+    });
+    found
+}
+
+fn rewind_leading_attrs(masked: &[u8], mut start: usize) -> usize {
+    loop {
+        let mut i = start;
+        while i > 0 && masked[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return start;
+        }
+        // Handle `@attr(...)`
+        if masked[i - 1] == b')' {
+            let mut paren_depth = 1usize;
+            i -= 1;
+            while i > 0 && paren_depth > 0 {
+                i -= 1;
+                if masked[i] == b')' {
+                    paren_depth += 1;
+                } else if masked[i] == b'(' {
+                    paren_depth -= 1;
+                }
+            }
+            if paren_depth != 0 {
+                return start;
+            }
+            while i > 0 && masked[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+        }
+        // Expect `@ident`
+        let ident_end = i;
+        while i > 0 && is_wgsl_ident_cont(masked[i - 1]) {
+            i -= 1;
+        }
+        if i == ident_end || i == 0 || masked[i - 1] != b'@' {
+            return start;
+        }
+        start = i - 1;
+    }
+}
+
+fn extend_trailing_line_end(raw: &[u8], mut end: usize, consume_semi: bool) -> usize {
+    while end < raw.len() && (raw[end] == b' ' || raw[end] == b'\t') {
+        end += 1;
+    }
+    if consume_semi && end < raw.len() && raw[end] == b';' {
+        end += 1;
+        while end < raw.len() && (raw[end] == b' ' || raw[end] == b'\t') {
+            end += 1;
+        }
+    }
+    if end < raw.len() && raw[end] == b'\r' {
+        end += 1;
+    }
+    if end < raw.len() && raw[end] == b'\n' {
+        end += 1;
+    }
+    end
+}
+
+struct StdItemSpan<'a> {
     name: &'a str,
     start: usize,
     end: usize,
@@ -218,8 +289,9 @@ struct StdFnSpan<'a> {
     body_end: usize,
 }
 
-fn parse_top_level_fns<'a>(src: &'a str, masked: &[u8]) -> Vec<StdFnSpan<'a>> {
-    let mut fns = Vec::new();
+fn parse_top_level_items<'a>(src: &'a str, masked: &[u8], keyword: &[u8]) -> Vec<StdItemSpan<'a>> {
+    let raw = src.as_bytes();
+    let mut items = Vec::new();
     let mut i = 0usize;
     let mut depth = 0usize;
     while i < masked.len() {
@@ -238,7 +310,7 @@ fn parse_top_level_fns<'a>(src: &'a str, masked: &[u8]) -> Vec<StdFnSpan<'a>> {
                 while i < masked.len() && is_wgsl_ident_cont(masked[i]) {
                     i += 1;
                 }
-                if &masked[tok_start..i] != b"fn" {
+                if &masked[tok_start..i] != keyword {
                     continue;
                 }
                 let mut j = i;
@@ -261,30 +333,25 @@ fn parse_top_level_fns<'a>(src: &'a str, masked: &[u8]) -> Vec<StdFnSpan<'a>> {
                     break;
                 }
                 let body_start = j;
-                let mut fn_depth = 1usize;
+                let mut item_depth = 1usize;
                 j += 1;
-                while j < masked.len() && fn_depth > 0 {
+                while j < masked.len() && item_depth > 0 {
                     if masked[j] == b'{' {
-                        fn_depth += 1;
+                        item_depth += 1;
                     } else if masked[j] == b'}' {
-                        fn_depth -= 1;
+                        item_depth -= 1;
                     }
                     j += 1;
                 }
-                if fn_depth != 0 {
+                if item_depth != 0 {
                     break;
                 }
                 let body_end = j;
-                let mut end = body_end;
-                if end < masked.len() && masked[end] == b'\r' {
-                    end += 1;
-                }
-                if end < masked.len() && masked[end] == b'\n' {
-                    end += 1;
-                }
-                fns.push(StdFnSpan {
+                let start = rewind_leading_attrs(masked, tok_start);
+                let end = extend_trailing_line_end(raw, body_end, true);
+                items.push(StdItemSpan {
                     name,
-                    start: tok_start,
+                    start,
                     end,
                     body_start,
                     body_end,
@@ -296,54 +363,236 @@ fn parse_top_level_fns<'a>(src: &'a str, masked: &[u8]) -> Vec<StdFnSpan<'a>> {
             }
         }
     }
-    fns
+    items
 }
 
-/// Tree-shake unreachable `fn` definitions from `std_wgsl` (naga's MSL/HLSL backends emit
-/// every function in a module without DCE) and specialize `FX_MODE_NEEDS_CTX_RGB`.
-fn prune_std_wgsl(std_wgsl: &str, mode_wgsl: &str, post_wgsl: &str) -> String {
-    let masked_std = mask_wgsl_comments(std_wgsl);
-    let masked_mode = mask_wgsl_comments(mode_wgsl);
-    let masked_post = mask_wgsl_comments(post_wgsl);
-    let fns = parse_top_level_fns(std_wgsl, &masked_std);
+struct StdDeclSpan<'a> {
+    name: &'a str,
+    start: usize,
+    end: usize,
+    stmt_start: usize,
+    stmt_end: usize,
+}
+
+fn parse_top_level_decls<'a>(src: &'a str, masked: &[u8], keyword: &[u8]) -> Vec<StdDeclSpan<'a>> {
+    let raw = src.as_bytes();
+    let mut decls = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < masked.len() {
+        match masked[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && is_wgsl_ident_start(b) => {
+                let tok_start = i;
+                i += 1;
+                while i < masked.len() && is_wgsl_ident_cont(masked[i]) {
+                    i += 1;
+                }
+                if &masked[tok_start..i] != keyword {
+                    continue;
+                }
+                let mut j = i;
+                while j < masked.len() && masked[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                // Skip optional address-space template `var<uniform>` / `var<private>`.
+                if keyword == b"var" && j < masked.len() && masked[j] == b'<' {
+                    let mut angle = 1usize;
+                    j += 1;
+                    while j < masked.len() && angle > 0 {
+                        if masked[j] == b'<' {
+                            angle += 1;
+                        } else if masked[j] == b'>' {
+                            angle -= 1;
+                        }
+                        j += 1;
+                    }
+                    while j < masked.len() && masked[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                }
+                if j >= masked.len() || !is_wgsl_ident_start(masked[j]) {
+                    continue;
+                }
+                let name_start = j;
+                j += 1;
+                while j < masked.len() && is_wgsl_ident_cont(masked[j]) {
+                    j += 1;
+                }
+                let name = &src[name_start..j];
+                while j < masked.len() && masked[j] != b';' {
+                    j += 1;
+                }
+                if j >= masked.len() {
+                    break;
+                }
+                let stmt_end = j + 1;
+                let start = rewind_leading_attrs(masked, tok_start);
+                let end = extend_trailing_line_end(raw, stmt_end, false);
+                decls.push(StdDeclSpan {
+                    name,
+                    start,
+                    end,
+                    stmt_start: start,
+                    stmt_end,
+                });
+                i = end;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    decls
+}
+
+/// Transitively tree-shake unreachable top-level `fn`, `struct`, `const`, and optional
+/// `depth_tex` declarations from `helpers_wgsl` given entry/root WGSL chunks in `roots_wgsl`.
+///
+/// Used by BOTH the 69 modular FX modes (`fx_std.wgsl`) and the 30 single-mode legacy FX
+/// shaders (`effects.rs`) because `naga`'s MSL/HLSL backends emit every module function
+/// without dead-code elimination.
+pub fn prune_wgsl_helpers(helpers_wgsl: &str, roots_wgsl: &[&str]) -> String {
+    let masked_helpers = mask_wgsl_comments(helpers_wgsl);
+    let masked_roots: Vec<Vec<u8>> = roots_wgsl.iter().map(|s| mask_wgsl_comments(s)).collect();
+    let fns = parse_top_level_items(helpers_wgsl, &masked_helpers, b"fn");
+    let structs = parse_top_level_items(helpers_wgsl, &masked_helpers, b"struct");
+    let consts = parse_top_level_decls(helpers_wgsl, &masked_helpers, b"const");
+    let vars = parse_top_level_decls(helpers_wgsl, &masked_helpers, b"var");
 
     let mut fn_index: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, f) in fns.iter().enumerate() {
         fn_index.insert(f.name, idx);
     }
 
-    let mut reachable: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<usize> = Vec::new();
-    for src_masked in [&masked_mode, &masked_post] {
-        scan_ident_tokens(src_masked, |tok| {
+    let mut reachable_fns: HashSet<usize> = HashSet::new();
+    let mut fn_queue: Vec<usize> = Vec::new();
+    for root_masked in &masked_roots {
+        scan_ident_tokens(root_masked, |tok| {
             if let Some(&idx) = fn_index.get(tok)
-                && reachable.insert(idx)
+                && reachable_fns.insert(idx)
             {
-                queue.push(idx);
+                fn_queue.push(idx);
             }
         });
     }
-    while let Some(idx) = queue.pop() {
+    while let Some(idx) = fn_queue.pop() {
         let f = &fns[idx];
-        scan_ident_tokens(&masked_std[f.body_start..f.body_end], |tok| {
+        // Scan signature + body so helper calls and types in both are discovered.
+        scan_ident_tokens(&masked_helpers[f.start..f.body_end], |tok| {
             if let Some(&dep) = fn_index.get(tok)
-                && reachable.insert(dep)
+                && reachable_fns.insert(dep)
             {
-                queue.push(dep);
+                fn_queue.push(dep);
             }
         });
     }
 
-    let mut pruned = String::with_capacity(std_wgsl.len());
-    let mut cursor = 0usize;
-    for (idx, f) in fns.iter().enumerate() {
-        if !reachable.contains(&idx) {
-            pruned.push_str(&std_wgsl[cursor..f.start]);
-            cursor = f.end;
+    let mut live_idents: HashSet<String> = HashSet::new();
+    for root_masked in &masked_roots {
+        scan_ident_tokens(root_masked, |tok| {
+            live_idents.insert(tok.to_owned());
+        });
+    }
+    for &idx in &reachable_fns {
+        let f = &fns[idx];
+        scan_ident_tokens(&masked_helpers[f.start..f.body_end], |tok| {
+            live_idents.insert(tok.to_owned());
+        });
+    }
+
+    let depth_tex_used = live_idents.contains("depth_tex");
+    let mut kept_vars: HashSet<usize> = HashSet::new();
+    for (idx, v) in vars.iter().enumerate() {
+        if v.name == "depth_tex" && !depth_tex_used {
+            continue;
+        }
+        kept_vars.insert(idx);
+        scan_ident_tokens(&masked_helpers[v.stmt_start..v.stmt_end], |tok| {
+            live_idents.insert(tok.to_owned());
+        });
+    }
+
+    // Fixed-point reachability over top-level `struct` and `const` declarations so
+    // chained `const A = B + 1.0;` and struct-typed constants/globals stay intact.
+    let mut reachable_structs: HashSet<usize> = HashSet::new();
+    let mut reachable_consts: HashSet<usize> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for (idx, st) in structs.iter().enumerate() {
+            if !reachable_structs.contains(&idx) && live_idents.contains(st.name) {
+                reachable_structs.insert(idx);
+                changed = true;
+                scan_ident_tokens(&masked_helpers[st.body_start..st.body_end], |tok| {
+                    if live_idents.insert(tok.to_owned()) {
+                        changed = true;
+                    }
+                });
+            }
+        }
+        for (idx, c) in consts.iter().enumerate() {
+            if !reachable_consts.contains(&idx) && live_idents.contains(c.name) {
+                reachable_consts.insert(idx);
+                changed = true;
+                scan_ident_tokens(&masked_helpers[c.stmt_start..c.stmt_end], |tok| {
+                    if live_idents.insert(tok.to_owned()) {
+                        changed = true;
+                    }
+                });
+            }
+        }
+        if !changed {
+            break;
         }
     }
-    pruned.push_str(&std_wgsl[cursor..]);
 
+    // Merge unreachable fn, struct, const, and optional var spans into sorted non-overlapping drop ranges.
+    let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, f) in fns.iter().enumerate() {
+        if !reachable_fns.contains(&idx) {
+            drop_ranges.push((f.start, f.end));
+        }
+    }
+    for (idx, st) in structs.iter().enumerate() {
+        if !reachable_structs.contains(&idx) {
+            drop_ranges.push((st.start, st.end));
+        }
+    }
+    for (idx, c) in consts.iter().enumerate() {
+        if !reachable_consts.contains(&idx) {
+            drop_ranges.push((c.start, c.end));
+        }
+    }
+    for (idx, v) in vars.iter().enumerate() {
+        if !kept_vars.contains(&idx) {
+            drop_ranges.push((v.start, v.end));
+        }
+    }
+    drop_ranges.sort_unstable_by_key(|r| r.0);
+
+    let mut pruned = String::with_capacity(helpers_wgsl.len());
+    let mut cursor = 0usize;
+    for (start, end) in drop_ranges {
+        if start >= cursor {
+            pruned.push_str(&helpers_wgsl[cursor..start]);
+            cursor = end;
+        }
+    }
+    pruned.push_str(&helpers_wgsl[cursor..]);
+    pruned
+}
+
+/// Tree-shake unreachable `fn`/`struct`/`const`/optional `depth_tex` definitions from `std_wgsl`
+/// and specialize `FX_MODE_NEEDS_CTX_RGB`.
+fn prune_std_wgsl(std_wgsl: &str, mode_wgsl: &str, post_wgsl: &str) -> String {
+    let mut pruned = prune_wgsl_helpers(std_wgsl, &[mode_wgsl, post_wgsl]);
     if !mode_uses_ctx_rgb(mode_wgsl) {
         pruned = pruned.replacen(
             "const FX_MODE_NEEDS_CTX_RGB: bool = true;",
@@ -351,37 +600,7 @@ fn prune_std_wgsl(std_wgsl: &str, mode_wgsl: &str, post_wgsl: &str) -> String {
             1,
         );
     }
-
-    // Prune unused top-level `const` declarations in `std_wgsl` so strict `xcrun metal -Wall -Werror`
-    // never trips `-Wunused-const-variable` after dead functions are stripped.
-    let mut live_idents: HashSet<String> = HashSet::new();
-    for src_masked in [&masked_mode, &masked_post] {
-        scan_ident_tokens(src_masked, |tok| {
-            live_idents.insert(tok.to_owned());
-        });
-    }
-    for &idx in &reachable {
-        let f = &fns[idx];
-        scan_ident_tokens(&masked_std[f.body_start..f.body_end], |tok| {
-            live_idents.insert(tok.to_owned());
-        });
-    }
-
-    let mut final_std = String::with_capacity(pruned.len());
-    for line in pruned.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("const ") {
-            let name_end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            let const_name = &rest[..name_end];
-            if !const_name.is_empty() && !live_idents.contains(const_name) {
-                continue;
-            }
-        }
-        final_std.push_str(line);
-    }
-    final_std
+    pruned
 }
 
 /// Replace standalone WGSL identifier tokens (outside comments) with literal values.
@@ -488,5 +707,72 @@ fn helper_dead(x: f32) -> f32 { return x * 2.0; }
 
         let assembled_yes = assemble_modular_fx_from_parts(std_src, mode_with_rgb, post);
         assert!(assembled_yes.contains("const FX_MODE_NEEDS_CTX_RGB: bool = true;"));
+    }
+
+    #[test]
+    fn prune_wgsl_helpers_strips_unused_structs_and_depth_tex_transitively() {
+        let helpers = r#"
+struct Frame { resolution: vec2<f32>, };
+struct FxParams { c0: vec4<f32>, };
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> fx: FxParams;
+struct UnusedStruct { a: f32, };
+struct UsedInner { x: f32, };
+struct UsedOuter { inner: UsedInner, };
+@group(0) @binding(4) var depth_tex: texture_2d<f32>;
+
+fn use_outer() -> UsedOuter { return UsedOuter(UsedInner(1.0)); }
+fn use_depth(uv: vec2<f32>) -> f32 { return textureSampleLevel(depth_tex, source_samp, uv, 0.0).r; }
+fn dead_fn(u: UnusedStruct) -> f32 { return u.a; }
+"#;
+        let root_no_depth = "fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> { let o = use_outer(); return vec3<f32>(o.inner.x); }";
+        let pruned_no = prune_wgsl_helpers(helpers, &[root_no_depth]);
+        assert!(pruned_no.contains("struct Frame"));
+        assert!(pruned_no.contains("struct FxParams"));
+        assert!(pruned_no.contains("struct UsedOuter"));
+        assert!(pruned_no.contains("struct UsedInner"));
+        assert!(!pruned_no.contains("struct UnusedStruct"));
+        assert!(!pruned_no.contains("var depth_tex"));
+        assert!(!pruned_no.contains("fn use_depth"));
+        assert!(!pruned_no.contains("fn dead_fn"));
+
+        let root_with_depth = "fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(use_depth(uv)); }";
+        let pruned_yes = prune_wgsl_helpers(helpers, &[root_with_depth]);
+        assert!(pruned_yes.contains("var depth_tex"));
+        assert!(pruned_yes.contains("fn use_depth"));
+        assert!(!pruned_yes.contains("fn use_outer"));
+        assert!(!pruned_yes.contains("struct UsedOuter"));
+    }
+
+    #[test]
+    fn prune_wgsl_helpers_handles_attrs_trailing_comments_chained_consts_and_global_structs() {
+        let helpers = r#"
+struct Frame { resolution: vec2<f32>, };
+struct ExtraUniform { v: f32, };
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(5) var<uniform> extra: ExtraUniform;
+const BASE_K: f32 = 2.0;
+const DERIVED_K: f32 =
+    BASE_K * 3.0;
+const DEAD_MULTI: f32 =
+    99.0 + 1.0;
+/* comment containing const FAKE_IN_COMMENT: f32 = 1.0; */
+@must_use
+fn dead_decorated() -> f32 { return 1.0; } /* trailing block
+comment preserved */
+fn live_fn() -> f32 { return DERIVED_K; }
+"#;
+        let root = "fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(live_fn()); }";
+        let pruned = prune_wgsl_helpers(helpers, &[root]);
+        assert!(pruned.contains("struct Frame"));
+        assert!(pruned.contains("struct ExtraUniform"));
+        assert!(pruned.contains("const BASE_K"));
+        assert!(pruned.contains("const DERIVED_K"));
+        assert!(!pruned.contains("DEAD_MULTI"));
+        assert!(!pruned.contains("99.0 + 1.0"));
+        assert!(!pruned.contains("dead_decorated"));
+        assert!(!pruned.contains("@must_use"));
+        assert!(pruned.contains("/* trailing block\ncomment preserved */"));
+        assert!(pruned.contains("FAKE_IN_COMMENT"));
     }
 }

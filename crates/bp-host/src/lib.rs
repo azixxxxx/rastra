@@ -865,6 +865,11 @@ impl WallpaperHost for LiveHost {
         let Ok(c_out) = CString::new(out_png_path) else {
             return BP_ERR_INVALID_ARG;
         };
+        let shader_ptr = if shader_src.is_empty() {
+            std::ptr::null()
+        } else {
+            shader_src.as_ptr().cast::<c_char>()
+        };
         let params_ptr = if params.is_empty() {
             std::ptr::null()
         } else {
@@ -872,7 +877,7 @@ impl WallpaperHost for LiveHost {
         };
         unsafe {
             bp_host_render_shader_png(
-                shader_src.as_ptr().cast::<c_char>(),
+                shader_ptr,
                 shader_src.len(),
                 params_ptr,
                 params.len(),
@@ -888,12 +893,22 @@ impl WallpaperHost for LiveHost {
         let Ok(c_out) = CString::new(out_png_path) else {
             return BP_ERR_INVALID_ARG;
         };
-        unsafe { bp_host_save_rgba_png(rgba.as_ptr(), rgba.len(), width, height, c_out.as_ptr()) }
+        let rgba_ptr = if rgba.is_empty() {
+            std::ptr::null()
+        } else {
+            rgba.as_ptr()
+        };
+        unsafe { bp_host_save_rgba_png(rgba_ptr, rgba.len(), width, height, c_out.as_ptr()) }
     }
 
     fn render_image_fx_png(&self, opts: &RenderImageFxOpts<'_>) -> BpErr {
         let Ok(c_out) = CString::new(opts.out_png_path) else {
             return BP_ERR_INVALID_ARG;
+        };
+        let rgba_ptr = if opts.rgba.is_empty() {
+            std::ptr::null()
+        } else {
+            opts.rgba.as_ptr()
         };
         let fx_src_ptr = if opts.fx_src.is_empty() {
             std::ptr::null()
@@ -907,7 +922,7 @@ impl WallpaperHost for LiveHost {
         };
         unsafe {
             bp_host_render_image_fx_png(
-                opts.rgba.as_ptr(),
+                rgba_ptr,
                 opts.rgba.len(),
                 opts.width,
                 opts.height,
@@ -925,10 +940,15 @@ impl WallpaperHost for LiveHost {
         let c_sock = CString::new(socket_path).map_err(|_| BP_ERR_INVALID_ARG)?;
         let mut resp_buf = vec![0u8; BP_IPC_MAX_FRAME_BYTES + 1];
         let mut resp_len: usize = 0;
+        let req_ptr = if request.is_empty() {
+            std::ptr::null()
+        } else {
+            request.as_ptr()
+        };
         let rc = unsafe {
             bp_host_ipc_request(
                 c_sock.as_ptr(),
-                request.as_ptr(),
+                req_ptr,
                 request.len(),
                 resp_buf.as_mut_ptr(),
                 resp_buf.len(),
@@ -1011,6 +1031,11 @@ impl WallpaperHost for LiveHost {
     }
 
     fn run_shader(&self, opts: &RunShaderOpts<'_>) -> BpErr {
+        let shader_ptr = if opts.shader_src.is_empty() {
+            std::ptr::null()
+        } else {
+            opts.shader_src.as_ptr().cast::<c_char>()
+        };
         let params_ptr = if opts.params.is_empty() {
             std::ptr::null()
         } else {
@@ -1018,7 +1043,7 @@ impl WallpaperHost for LiveHost {
         };
         unsafe {
             bp_host_run_shader_msl(
-                opts.shader_src.as_ptr().cast::<c_char>(),
+                shader_ptr,
                 opts.shader_src.len(),
                 params_ptr,
                 opts.params.len(),
@@ -1059,9 +1084,14 @@ impl WallpaperHost for LiveHost {
         scale_mode: i32,
         duration_sec: i32,
     ) -> BpErr {
+        let rgba_ptr = if rgba.is_empty() {
+            std::ptr::null()
+        } else {
+            rgba.as_ptr()
+        };
         unsafe {
             bp_host_run_rgba_image(
-                rgba.as_ptr(),
+                rgba_ptr,
                 rgba.len(),
                 width,
                 height,

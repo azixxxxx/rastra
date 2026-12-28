@@ -470,8 +470,10 @@ pub fn write_contained_file(
     let mut file = File::create_new(&tmp)?;
     let result = write(&mut file).and_then(|()| file.flush());
     drop(file);
-    if let Err(e) = result.and_then(|()| fs::rename(&tmp, &dest)) {
-        if let Err(cleanup) = fs::remove_file(&tmp) {
+    if let Err(e) = result.and_then(|()| crate::binary::rename_replace_retry(&tmp, &dest)) {
+        if let Err(cleanup) = fs::remove_file(&tmp)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
             return Err(io::Error::other(format!("{e}, cleanup failed: {cleanup}")));
         }
         return Err(e);

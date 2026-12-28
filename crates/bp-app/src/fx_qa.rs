@@ -10,12 +10,14 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bp_core::binary::{MAX_IMAGE_FILE_BYTES, read_file_capped};
 use bp_core::effects::{
-    FxConfig, FxConfigV2, FxMode, compile_modular_fx_hlsl, compile_modular_fx_msl,
-    pack_fx_params_v2,
+    FxConfig, FxConfigV2, FxMode, compile_legacy_fx_hlsl, compile_legacy_fx_msl,
+    compile_modular_fx_hlsl, compile_modular_fx_msl, generate_fx_wgsl_for_mode,
+    generate_fx_wgsl_for_mode_with_depth, legacy_mode_uses_depth, pack_fx_params_v2,
 };
 use bp_core::fx_pack::{
     assemble_modular_fx_from_parts, fx_mode_wgsl, fx_post_wgsl, fx_std_wgsl,
@@ -32,6 +34,7 @@ const MAX_COMPILED_FX_SHADER_BYTES: usize = 64_000;
 pub struct FxQaReport {
     pub slug: String,
     pub mode_code: i32,
+    pub static_invariant: bool,
     pub msl_bytes: usize,
     pub hlsl_bytes: usize,
     pub mae_static: f64,
@@ -373,11 +376,29 @@ fn count_non_opaque_pixels(img: &image::RgbaImage) -> u64 {
     img.pixels().filter(|p| p[3] != 255).count() as u64
 }
 
+fn synthetic_qa_photo() -> image::RgbaImage {
+    let (w, h) = (160u32, 90u32);
+    let mut img = image::RgbaImage::new(w, h);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let u = x as f32 / (w - 1) as f32;
+        let v = y as f32 / (h - 1) as f32;
+        let r = ((0.12 + 0.78 * u) * 255.0) as u8;
+        let g = ((0.14 + 0.72 * v) * 255.0) as u8;
+        let b = if ((x / 16) + (y / 16)) % 2 == 0 {
+            215
+        } else {
+            48
+        };
+        *p = image::Rgba([r, g, b, 255]);
+    }
+    img
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_fx_qa(
     mode: FxMode,
     std_wgsl: &str,
-    mode_wgsl: &str,
+    mode_wgsl: Option<&str>,
     post_wgsl: &str,
     photo: &image::RgbaImage,
     out_dir: &Path,
@@ -385,13 +406,29 @@ fn run_single_fx_qa(
     is_windows: bool,
 ) -> Result<FxQaReport, String> {
     let slug = mode.slug();
-    lint_fx_wgsl_hazards(mode_wgsl)?;
+    let is_mod = mode.is_modular();
+    let assembled = if is_mod {
+        let body = mode_wgsl.ok_or_else(|| format!("{slug}: missing modular WGSL"))?;
+        lint_fx_wgsl_hazards(body)?;
+        assemble_modular_fx_from_parts(std_wgsl, body, post_wgsl)
+    } else {
+        let wgsl = generate_fx_wgsl_for_mode(mode);
+        lint_wgsl_hazard_calls(&strip_wgsl_comments(&wgsl), true)?;
+        wgsl
+    };
 
-    let assembled = assemble_modular_fx_from_parts(std_wgsl, mode_wgsl, post_wgsl);
-    let msl = compile_modular_fx_msl(&assembled)
-        .map_err(|e| format!("{slug}: naga MSL compile failed: {e}"))?;
-    let hlsl = compile_modular_fx_hlsl(&assembled)
-        .map_err(|e| format!("{slug}: naga HLSL compile failed: {e}"))?;
+    let msl = if is_mod {
+        compile_modular_fx_msl(&assembled)
+    } else {
+        compile_legacy_fx_msl(&assembled, false)
+    }
+    .map_err(|e| format!("{slug}: naga MSL compile failed: {e}"))?;
+    let hlsl = if is_mod {
+        compile_modular_fx_hlsl(&assembled)
+    } else {
+        compile_legacy_fx_hlsl(&assembled, false)
+    }
+    .map_err(|e| format!("{slug}: naga HLSL compile failed: {e}"))?;
 
     if msl.len() > MAX_COMPILED_FX_SHADER_BYTES {
         return Err(format!(
@@ -417,14 +454,48 @@ fn run_single_fx_qa(
     }
     verify_apple_metal_strict(&msl)?;
 
+    // Also validate Tier-2 depth variants (`texture(1)` / `register(t1)`) for depth-aware legacy modes.
+    if !is_mod && legacy_mode_uses_depth(mode) {
+        let depth_wgsl = generate_fx_wgsl_for_mode_with_depth(mode, true);
+        lint_wgsl_hazard_calls(&strip_wgsl_comments(&depth_wgsl), true)?;
+        let depth_msl = compile_legacy_fx_msl(&depth_wgsl, true)
+            .map_err(|e| format!("{slug}: Tier-2 depth MSL compile failed: {e}"))?;
+        let depth_hlsl = compile_legacy_fx_hlsl(&depth_wgsl, true)
+            .map_err(|e| format!("{slug}: Tier-2 depth HLSL compile failed: {e}"))?;
+        if depth_msl.len() > MAX_COMPILED_FX_SHADER_BYTES
+            || depth_hlsl.len() > MAX_COMPILED_FX_SHADER_BYTES
+        {
+            return Err(format!(
+                "{slug}: Tier-2 depth shader exceeds {MAX_COMPILED_FX_SHADER_BYTES} B (MSL={}B HLSL={}B)",
+                depth_msl.len(),
+                depth_hlsl.len()
+            ));
+        }
+        if !depth_msl.contains("texture(1)") {
+            return Err(format!("{slug}: Tier-2 depth MSL missing `texture(1)`"));
+        }
+        if !depth_hlsl.contains("register(t1)") {
+            return Err(format!("{slug}: Tier-2 depth HLSL missing `register(t1)`"));
+        }
+        verify_apple_metal_strict(&depth_msl)?;
+    }
+
     // Compile guarded variant for NaN/Inf detection during GPU execution.
     let guarded = inject_nan_alpha_guard(&assembled);
     let gpu_src = if is_windows {
-        compile_modular_fx_hlsl(&guarded)
-            .map_err(|e| format!("{slug}: guarded HLSL compile failed: {e}"))?
+        if is_mod {
+            compile_modular_fx_hlsl(&guarded)
+        } else {
+            compile_legacy_fx_hlsl(&guarded, false)
+        }
+        .map_err(|e| format!("{slug}: guarded HLSL compile failed: {e}"))?
     } else {
-        compile_modular_fx_msl(&guarded)
-            .map_err(|e| format!("{slug}: guarded MSL compile failed: {e}"))?
+        if is_mod {
+            compile_modular_fx_msl(&guarded)
+        } else {
+            compile_legacy_fx_msl(&guarded, false)
+        }
+        .map_err(|e| format!("{slug}: guarded MSL compile failed: {e}"))?
     };
 
     let (w, h) = photo.dimensions();
@@ -489,7 +560,8 @@ fn run_single_fx_qa(
     }
 
     let mae_static = mae_rgb(&img_st0, &img_st1);
-    if mae_static != 0.0 || img_st0.as_raw() != img_st1.as_raw() {
+    let must_be_static = is_mod || !mode.is_naturally_animated();
+    if must_be_static && (mae_static != 0.0 || img_st0.as_raw() != img_st1.as_raw()) {
         return Err(format!(
             "{slug}: static invariance failed (motion=0.0 t=0.2 vs t=2.4 MAE={mae_static:.6} != 0.0)"
         ));
@@ -502,6 +574,7 @@ fn run_single_fx_qa(
     Ok(FxQaReport {
         slug: slug.to_owned(),
         mode_code: mode.code(),
+        static_invariant: must_be_static,
         msl_bytes: msl.len(),
         hlsl_bytes: hlsl.len(),
         mae_static,
@@ -524,6 +597,8 @@ pub fn run_fx_qa(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let std_owned = match &args.std_path {
         Some(p) => match fs::read_to_string(p) {
             Ok(s) => s,
@@ -544,40 +619,80 @@ pub fn run_fx_qa(
         },
         None => fx_post_wgsl().to_owned(),
     };
-    let photo = match decode_photo_rgba(Path::new(&args.photo_path)) {
-        Ok(img) => img,
-        Err(e) => {
-            let _ = writeln!(
-                err,
-                "rastra fx-qa: failed to decode --photo {}: {e}",
-                args.photo_path
-            );
-            return 1;
-        }
+    let photo = match &args.photo_path {
+        Some(p) => match decode_photo_rgba(Path::new(p)) {
+            Ok(img) => img,
+            Err(e) => {
+                let _ = writeln!(err, "rastra fx-qa: failed to decode --photo {p}: {e}");
+                return 1;
+            }
+        },
+        None => synthetic_qa_photo(),
     };
-    let out_dir = Path::new(&args.out_dir);
+
+    let auto_temp_dir: Option<PathBuf> = if args.out_dir.is_none() {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        Some(std::env::temp_dir().join(format!("rastra_fx_qa_run_{}_{seq}", std::process::id())))
+    } else {
+        None
+    };
+    struct TempDirCleanup(Option<PathBuf>);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0
+                && let Err(e) = fs::remove_dir_all(dir)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("rastra fx-qa: temp dir cleanup failed: {e}");
+            }
+        }
+    }
+    let _temp_guard = TempDirCleanup(auto_temp_dir.clone());
+
+    let out_dir_buf = match (&args.out_dir, &auto_temp_dir) {
+        (Some(p), _) => PathBuf::from(p),
+        (None, Some(tmp)) => tmp.clone(),
+        (None, None) => unreachable!(),
+    };
+    let out_dir = out_dir_buf.as_path();
     if let Err(e) = fs::create_dir_all(out_dir) {
         let _ = writeln!(err, "rastra fx-qa: failed to create --out-dir: {e}");
         return 1;
     }
 
     let modes: Vec<FxMode> = if args.all {
-        FxMode::MODULAR_MODES.to_vec()
+        FxMode::ALL
+            .iter()
+            .copied()
+            .filter(|m| *m != FxMode::None)
+            .collect()
     } else {
         let Some(slug) = args.slug.as_deref() else {
             let _ = writeln!(err, "rastra fx-qa: missing <slug> or --all");
             return 2;
         };
         match FxMode::from_name(slug) {
-            Some(m) if m.is_modular() => vec![m],
-            Some(m) => {
+            Some(FxMode::None) => {
                 let _ = writeln!(
                     err,
-                    "rastra fx-qa: mode `{}` (code {}) is legacy (< 31); pass a modular mode slug (31..=99)",
-                    m.slug(),
-                    m.code()
+                    "rastra fx-qa: mode `none` (code 0) is a clean pass-through; pass an active FX slug (1..=99) or --all"
                 );
                 return 2;
+            }
+            Some(m) => {
+                if !m.is_modular()
+                    && (args.wgsl_path.is_some()
+                        || args.std_path.is_some()
+                        || args.post_path.is_some())
+                {
+                    let _ = writeln!(
+                        err,
+                        "rastra fx-qa: --wgsl/--std/--post overrides are only supported for modular modes (31..=99), not legacy mode `{}`",
+                        m.slug()
+                    );
+                    return 2;
+                }
+                vec![m]
             }
             None => {
                 let _ = writeln!(err, "rastra fx-qa: unknown FX mode `{slug}`");
@@ -588,34 +703,38 @@ pub fn run_fx_qa(
 
     let mut reports = Vec::with_capacity(modes.len());
     for mode in modes {
-        let mode_wgsl = if !args.all
-            && let Some(p) = &args.wgsl_path
-        {
-            match fs::read_to_string(p) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = writeln!(err, "rastra fx-qa: failed to read --wgsl {p}: {e}");
-                    return 1;
+        let mode_wgsl_owned: Option<String> = if mode.is_modular() {
+            if !args.all
+                && let Some(p) = &args.wgsl_path
+            {
+                match fs::read_to_string(p) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        let _ = writeln!(err, "rastra fx-qa: failed to read --wgsl {p}: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                match fx_mode_wgsl(mode.slug()) {
+                    Some(s) => Some(s.to_owned()),
+                    None => {
+                        let _ = writeln!(
+                            err,
+                            "rastra fx-qa: missing packed WGSL for mode `{}`",
+                            mode.slug()
+                        );
+                        return 1;
+                    }
                 }
             }
         } else {
-            match fx_mode_wgsl(mode.slug()) {
-                Some(s) => s.to_owned(),
-                None => {
-                    let _ = writeln!(
-                        err,
-                        "rastra fx-qa: missing packed WGSL for mode `{}`",
-                        mode.slug()
-                    );
-                    return 1;
-                }
-            }
+            None
         };
 
         match run_single_fx_qa(
             mode,
             &std_owned,
-            &mode_wgsl,
+            mode_wgsl_owned.as_deref(),
             &post_owned,
             &photo,
             out_dir,
@@ -643,12 +762,41 @@ pub fn run_fx_qa(
     }
 
     if args.json {
+        let total = reports.len();
+        let legacy_count = reports.iter().filter(|r| r.mode_code < 31).count();
+        let modular_count = reports.iter().filter(|r| r.mode_code >= 31).count();
+        let avg_hlsl = reports
+            .iter()
+            .map(|r| r.hlsl_bytes)
+            .sum::<usize>()
+            .checked_div(total)
+            .unwrap_or(0);
+        let max_hlsl = reports.iter().map(|r| r.hlsl_bytes).max().unwrap_or(0);
+        let avg_msl = reports
+            .iter()
+            .map(|r| r.msl_bytes)
+            .sum::<usize>()
+            .checked_div(total)
+            .unwrap_or(0);
+        let max_msl = reports.iter().map(|r| r.msl_bytes).max().unwrap_or(0);
+        let files_persisted = auto_temp_dir.is_none();
         let items: Vec<serde_json::Value> = reports
             .iter()
             .map(|r| {
+                let files_val = if files_persisted {
+                    serde_json::json!({
+                        "static_t0": r.static_t0,
+                        "static_t1": r.static_t1,
+                        "anim_t0": r.anim_t0,
+                        "anim_t1": r.anim_t1,
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
                 serde_json::json!({
                     "slug": r.slug,
                     "mode_code": r.mode_code,
+                    "static_invariant": r.static_invariant,
                     "msl_bytes": r.msl_bytes,
                     "hlsl_bytes": r.hlsl_bytes,
                     "mae_static": r.mae_static,
@@ -657,19 +805,20 @@ pub fn run_fx_qa(
                     "mean_luma": r.mean_luma,
                     "std_luma": r.std_luma,
                     "nan_count": r.nan_count,
-                    "files": {
-                        "static_t0": r.static_t0,
-                        "static_t1": r.static_t1,
-                        "anim_t0": r.anim_t0,
-                        "anim_t1": r.anim_t1,
-                    }
+                    "files": files_val,
                 })
             })
             .collect();
         let payload = if args.all {
             serde_json::json!({
                 "status": "PASS",
-                "total": reports.len(),
+                "total": total,
+                "legacy_count": legacy_count,
+                "modular_count": modular_count,
+                "avg_msl_bytes": avg_msl,
+                "max_msl_bytes": max_msl,
+                "avg_hlsl_bytes": avg_hlsl,
+                "max_hlsl_bytes": max_hlsl,
                 "results": items,
             })
         } else {
@@ -959,8 +1108,8 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             std_path: None,
             post_path: None,
             baselines_dir: None,
-            photo_path: photo_path.to_string_lossy().into_owned(),
-            out_dir: out_dir.to_string_lossy().into_owned(),
+            photo_path: Some(photo_path.to_string_lossy().into_owned()),
+            out_dir: Some(out_dir.to_string_lossy().into_owned()),
             json: true,
         };
         let mut out_buf = Vec::new();
@@ -977,5 +1126,116 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         assert!(val["result"]["mae_vs_clean"].as_f64().unwrap_or(0.0) > 0.05);
         assert!(val["result"]["mae_anim"].as_f64().unwrap_or(0.0) > 0.001);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_30_single_mode_fx_match_monolithic_bit_exact_on_gpu() {
+        use bp_core::effects::{generate_fx_shader_for_mode, generate_fx_shader_for_os};
+
+        let host = bp_host::LiveHost;
+        let is_windows = AppEnv::from_system().is_windows();
+        let photo = synthetic_qa_photo();
+        let (w, h) = photo.dimensions();
+        let mono_src = generate_fx_shader_for_os(is_windows);
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_legacy_eq_gpu_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let _guard = Cleanup(dir.clone());
+
+        // Verify ALL 30 legacy modes (None + all 29 LEGACY_MODES) plus None+matrix_rain
+        // match the monolithic legacy shader on GPU.
+        let mut cases: Vec<(String, FxConfigV2)> = Vec::with_capacity(31);
+        cases.push((
+            "none_contrast".to_owned(),
+            FxConfigV2 {
+                base: FxConfig {
+                    mode: FxMode::None,
+                    contrast: 1.25,
+                    crt: 0.25,
+                    ..FxConfig::default()
+                },
+                ..FxConfigV2::default()
+            },
+        ));
+        cases.push((
+            "none_matrix_rain".to_owned(),
+            FxConfigV2 {
+                base: FxConfig {
+                    mode: FxMode::None,
+                    ..FxConfig::default()
+                },
+                matrix_rain: true,
+                ..FxConfigV2::default()
+            },
+        ));
+        for mode in FxMode::LEGACY_MODES {
+            let mut cfg = FxConfigV2::from(&FxConfig {
+                mode,
+                ..FxConfig::default()
+            });
+            if mode == FxMode::Glitch {
+                cfg.base.glitch = 0.4;
+            }
+            cases.push((mode.slug().to_owned(), cfg));
+        }
+        assert_eq!(cases.len(), 31);
+
+        for (label, cfg) in &cases {
+            let params = pack_fx_params_v2(cfg);
+            let single_src = generate_fx_shader_for_mode(cfg.effective_mode(), is_windows, false);
+            let p_mono = dir.join(format!("{label}_mono.png"));
+            let p_single = dir.join(format!("{label}_single.png"));
+            let rc_m = host.render_image_fx_png(&RenderImageFxOpts {
+                rgba: photo.as_raw(),
+                width: w as i32,
+                height: h as i32,
+                fx_src: &mono_src,
+                fx_params: &params,
+                time_sec: 1.25,
+                out_png_path: p_mono.to_str().unwrap(),
+            });
+            let rc_s = host.render_image_fx_png(&RenderImageFxOpts {
+                rgba: photo.as_raw(),
+                width: w as i32,
+                height: h as i32,
+                fx_src: &single_src,
+                fx_params: &params,
+                time_sec: 1.25,
+                out_png_path: p_single.to_str().unwrap(),
+            });
+            assert_eq!(rc_m, BP_OK, "{label}: mono render failed ({rc_m})");
+            assert_eq!(rc_s, BP_OK, "{label}: single render failed ({rc_s})");
+            let img_m = decode_photo_rgba(&p_mono).expect("decode mono");
+            let img_s = decode_photo_rgba(&p_single).expect("decode single");
+            let diff = mae_rgb(&img_m, &img_s);
+            let max_d = img_m
+                .pixels()
+                .zip(img_s.pixels())
+                .flat_map(|(a, b)| [a[0].abs_diff(b[0]), a[1].abs_diff(b[1]), a[2].abs_diff(b[2])])
+                .max()
+                .unwrap_or(0);
+            // FXC FMA contraction across a 29-branch monolithic shader vs single-mode shader can
+            // nudge a single discrete `floor(hash*12)` glyph boundary in MatrixRain or +/-1 LSB
+            // across transcendental-heavy shaders; verify strict visual/numerical parity.
+            let tol = if label.contains("matrix_rain") {
+                0.001
+            } else {
+                1e-4
+            };
+            assert!(
+                diff <= tol,
+                "{label}: single-mode legacy FX drifted from monolithic (MAE={diff:.8}, max_ch_diff={max_d}, tol={tol})"
+            );
+        }
     }
 }

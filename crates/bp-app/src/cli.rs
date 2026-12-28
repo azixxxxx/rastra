@@ -437,7 +437,7 @@ pub struct VideoArgs {
 pub const SUBMIT_USAGE: &str = "rastra submit-video <path> --title <TITLE> --license <cc0-1.0|cc-by-4.0> [--author <AUTHOR>] [--tags <CSV>] [--out-dir <DIR>] [--json]";
 pub const IMPORT_USAGE: &str = "rastra import-video <path> [--title <TITLE>] [--json]";
 pub const SHADER_USAGE: &str = "rastra shader-qa [--render-dir <DIR>] [--json]";
-pub const FX_QA_USAGE: &str = "rastra fx-qa (<slug>|--all) [--wgsl <PATH>] [--std <PATH>] [--post <PATH>] [--baselines <DIR>] --photo <PNG> --out-dir <DIR> [--json]";
+pub const FX_QA_USAGE: &str = "rastra fx-qa (<slug>|--all) [--wgsl <PATH>] [--std <PATH>] [--post <PATH>] [--baselines <DIR>] [--photo <PNG>] [--out-dir <DIR>] [--json]";
 pub const DEPTH_MODEL_USAGE: &str = "rastra depth-model status|install|remove [--json]";
 
 /// Parsed command-line options for `rastra fx-qa`.
@@ -449,8 +449,8 @@ pub struct FxQaArgs {
     pub std_path: Option<String>,
     pub post_path: Option<String>,
     pub baselines_dir: Option<String>,
-    pub photo_path: String,
-    pub out_dir: String,
+    pub photo_path: Option<String>,
+    pub out_dir: Option<String>,
     pub json: bool,
 }
 
@@ -486,9 +486,6 @@ fn parse_fx_qa(args: &[String]) -> CliCmd {
     if all == slug.is_some() {
         return CliCmd::Error(FX_QA_USAGE.into());
     }
-    let (Some(photo_path), Some(out_dir)) = (photo_path, out_dir) else {
-        return CliCmd::Error(FX_QA_USAGE.into());
-    };
     CliCmd::FxQa(FxQaArgs {
         slug,
         all,

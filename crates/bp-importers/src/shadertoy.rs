@@ -184,6 +184,7 @@ pub fn convert_shadertoy_to_wgsl(source: &str) -> Result<String> {
             max: crate::errors::MAX_SHADER_SOURCE_BYTES,
         });
     }
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     if source.trim().is_empty() {
         return Err(ImportError::EmptySource);
     }

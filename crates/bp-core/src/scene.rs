@@ -422,7 +422,7 @@ fn resolve_contained_path(base_dir: &str, rel_path: &str) -> Result<String, Stri
     if !canon_full.starts_with(&canon_base) {
         return Err(format!("scene path escapes base directory: {path}"));
     }
-    Ok(canon_full.to_string_lossy().into_owned())
+    Ok(crate::binary::strip_win_verbatim(&canon_full))
 }
 
 fn dir_read_text(base_dir: &str, raw_path: &str) -> Result<String, String> {

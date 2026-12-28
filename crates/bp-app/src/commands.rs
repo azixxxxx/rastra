@@ -438,12 +438,11 @@ fn attach_fx_v2_to_request(
         return Ok(());
     }
     let with_depth = fx_v2.depth_mode >= 0.5;
+    let eff_mode = fx_v2.effective_mode();
     if is_windows {
-        req.fx_hlsl =
-            bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, true, with_depth);
+        req.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(eff_mode, true, with_depth);
     } else {
-        req.fx_msl =
-            bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, false, with_depth);
+        req.fx_msl = bp_core::effects::generate_fx_shader_for_mode(eff_mode, false, with_depth);
     }
     req.packed_fx = pack_fx_params_v2(fx_v2);
     req.fx_json = fx_config_to_json(&fx_v2.base).map_err(|e| IpcError {
@@ -2261,10 +2260,11 @@ fn cmd_fx_ipc(
             pause_bat: saved_cfg.pause_on_battery,
             ..IpcRequest::default()
         };
+        let eff_mode = fx_v2.effective_mode();
         if env.is_windows() {
-            r.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, true, false);
+            r.fx_hlsl = bp_core::effects::generate_fx_shader_for_mode(eff_mode, true, false);
         } else {
-            r.fx_msl = bp_core::effects::generate_fx_shader_for_mode(fx_v2.base.mode, false, false);
+            r.fx_msl = bp_core::effects::generate_fx_shader_for_mode(eff_mode, false, false);
         }
         r.packed_fx = pack_fx_params_v2(&fx_v2);
         match fx_config_to_json(&fx_v2.base) {

@@ -309,8 +309,19 @@ fn is_pid_definitely_dead(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        match Command::new("tasklist")
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Some(tasklist_exe) = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
+            .filter(|p| p.is_file())
+        else {
+            // Fail closed (conservative: assume alive) if SystemRoot\System32\tasklist.exe
+            // cannot be resolved — never fall back to bare PATH lookup.
+            return false;
+        };
+        match Command::new(tasklist_exe)
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             Ok(out) if out.status.success() => {
@@ -709,7 +720,7 @@ pub fn commit_verified_model(
         if sha != expected {
             return Err(format!("SHA-256 mismatch: expected {expected}, got {sha}"));
         }
-        fs::rename(staged_path, &dest_weights).map_err(|rename_err| {
+        crate::binary::rename_replace_retry(staged_path, &dest_weights).map_err(|rename_err| {
             format!("atomic commit of depth model weights failed: {rename_err}")
         })?;
         (sha, len)
@@ -718,7 +729,7 @@ pub fn commit_verified_model(
         // then commit strictly via same-directory atomic `fs::rename`.
         let (local_stage, sha, len) =
             stage_verified_copy_in_dir(staged_path, &dir, &expected, DEPTH_MODEL_MAX_BYTES)?;
-        if let Err(rename_err) = fs::rename(&local_stage, &dest_weights) {
+        if let Err(rename_err) = crate::binary::rename_replace_retry(&local_stage, &dest_weights) {
             remove_file_logged(&local_stage, "failed depth model rename staging");
             return Err(format!(
                 "atomic commit of depth model weights failed: {rename_err}"
@@ -1159,7 +1170,7 @@ fn write_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
         remove_file_logged(tmp, "atomic temp file");
         return Err(format!("write {} failed: {e}", tmp.display()));
     }
-    if let Err(e) = fs::rename(tmp, dest) {
+    if let Err(e) = crate::binary::rename_replace_retry(tmp, dest) {
         remove_file_logged(tmp, "atomic temp file");
         return Err(format!("commit {} failed: {e}", dest.display()));
     }

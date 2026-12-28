@@ -509,13 +509,13 @@ try {
             throw "fx-qa did not return PASS: $($qaRun.Output)"
         }
 
-        if ([int]$qaJson.total -ne 69) {
-            throw "fx-qa expected 69 effects, got $($qaJson.total)"
+        if ([int]$qaJson.total -ne 98) {
+            throw "fx-qa expected 98 active effects (29 legacy + 69 modular), got $($qaJson.total)"
         }
 
         $qaResults = @($qaJson.results)
-        if ($qaResults.Count -ne 69) {
-            throw "fx-qa expected 69 result rows, got $($qaResults.Count)"
+        if ($qaResults.Count -ne 98) {
+            throw "fx-qa expected 98 result rows, got $($qaResults.Count)"
         }
 
         $nanTotal = [int64]0
@@ -523,14 +523,16 @@ try {
 
         foreach ($item in $qaResults) {
             $nanTotal += [int64]$item.nan_count
-            $staticMaeTotal += [double]$item.mae_static
 
             if ([int64]$item.nan_count -ne 0) {
                 throw "fx-qa NaN/Inf pixels for $($item.slug): $($item.nan_count)"
             }
 
-            if ([double]$item.mae_static -ne 0.0) {
-                throw "fx-qa static invariance failed for $($item.slug): $($item.mae_static)"
+            if ($item.static_invariant -eq $true) {
+                $staticMaeTotal += [double]$item.mae_static
+                if ([double]$item.mae_static -ne 0.0) {
+                    throw "fx-qa static invariance failed for $($item.slug): $($item.mae_static)"
+                }
             }
         }
 
@@ -538,13 +540,15 @@ try {
             Get-ChildItem -LiteralPath $qaOutputDirectory -Filter "*.png" -File
         ).Count
 
-        if ($qaPngCount -ne 276) {
-            throw "fx-qa expected 276 PNGs, got $qaPngCount"
+        if ($qaPngCount -ne 392) {
+            throw "fx-qa expected 392 PNGs (98 modes x 4 renders), got $qaPngCount"
         }
 
         $fxQaReport = [pscustomobject]@{
             Status = "PASS"
-            Total = 69
+            Total = 98
+            LegacyCount = [int]$qaJson.legacy_count
+            ModularCount = [int]$qaJson.modular_count
             NanPixels = $nanTotal
             StaticMaeTotal = $staticMaeTotal
             MaxMslBytes = ($qaResults | Measure-Object -Property msl_bytes -Maximum).Maximum
@@ -555,7 +559,7 @@ try {
             PeakWorkingSetMiB = $qaRun.PeakWorkingSetMiB
             PeakPrivateMiB = $qaRun.PeakPrivateMiB
             Results = $qaResults
-            Note = "Windows path uses naga HLSL plus D3DCompile /O1."
+            Note = "Windows path uses naga HLSL plus D3DCompile /O1 (98/98 active FX)."
         }
     }
 

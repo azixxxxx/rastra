@@ -150,23 +150,23 @@ fn parse_f64_or(s: &str, def: f32) -> f32 {
 }
 
 fn parse_vec2_str(s: &str, def_x: f32, def_y: f32) -> (f32, f32) {
-    let parts: Vec<&str> = s.trim().split(' ').collect();
-    if parts.len() < 2 {
+    let mut parts = s.split_whitespace();
+    let (Some(p0), Some(p1)) = (parts.next(), parts.next()) else {
         return (def_x, def_y);
-    }
-    let x = parse_f64_or(parts[0], def_x);
-    let y = parse_f64_or(parts[1], def_y);
+    };
+    let x = parse_f64_or(p0, def_x);
+    let y = parse_f64_or(p1, def_y);
     (x, y)
 }
 
 fn parse_vec3_str(s: &str, def_r: f32, def_g: f32, def_b: f32) -> (f32, f32, f32) {
-    let parts: Vec<&str> = s.trim().split(' ').collect();
-    if parts.len() < 3 {
+    let mut parts = s.split_whitespace();
+    let (Some(p0), Some(p1), Some(p2)) = (parts.next(), parts.next(), parts.next()) else {
         return (def_r, def_g, def_b);
-    }
-    let r = parse_f64_or(parts[0], def_r);
-    let g = parse_f64_or(parts[1], def_g);
-    let b = parse_f64_or(parts[2], def_b);
+    };
+    let r = parse_f64_or(p0, def_r);
+    let g = parse_f64_or(p1, def_g);
+    let b = parse_f64_or(p2, def_b);
     (r, g, b)
 }
 
@@ -589,13 +589,13 @@ pub fn resolve_project_subpath(root_dir: &str, raw_rel: &str) -> Option<String> 
             if !canon.starts_with(&canon_root) {
                 return None;
             }
-            return Some(canon.to_string_lossy().into_owned());
+            return Some(crate::binary::strip_win_verbatim(&canon));
         }
         let canon = std::fs::canonicalize(&joined).ok()?;
         if !canon.starts_with(&canon_root) {
             return None;
         }
-        return Some(canon.to_string_lossy().into_owned());
+        return Some(crate::binary::strip_win_verbatim(&canon));
     }
     // File does not exist yet: still ensure no existing parent segment escapes via symlink.
     let mut probe = std::path::PathBuf::from(root_dir);
