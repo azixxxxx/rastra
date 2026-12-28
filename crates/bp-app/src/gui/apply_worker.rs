@@ -199,6 +199,21 @@ impl ApplyWorker {
         self.latest_gen.load(Ordering::SeqCst)
     }
 
+    /// Cancel any pending or in-flight apply job and drain queued outcomes immediately
+    /// (used during Strict Instant Purge on `ContentPurity` step-down).
+    pub fn cancel(&self) -> u64 {
+        let generation = self
+            .latest_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.pending = None;
+            self.shared.1.notify_all();
+        }
+        while self.rx.try_recv().is_ok() {}
+        generation
+    }
+
     /// Non-blocking drain of completed outcomes matching the active generation.
     pub fn poll_latest(&self) -> Option<ApplyOutcome> {
         let cur = self.current_generation();
@@ -304,7 +319,7 @@ fn is_stale(latest_gen: &AtomicU64, generation: u64) -> bool {
 }
 
 fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -554,7 +569,11 @@ pub(crate) fn download_wallhaven_master(
         return Err(format!("Wallhaven download HTTP {}", res.http_status));
     }
     if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
-        let _ = fs::remove_file(&dest);
+        if let Err(rm_err) = fs::remove_file(&dest)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to remove incomplete Wallhaven master: {rm_err}");
+        }
         return Err("Wallhaven download integrity incomplete".to_string());
     }
     // Verify file on disk matches the streaming SHA-256 computed by the native transport.
@@ -599,7 +618,11 @@ pub(crate) fn download_extra_source_master(
         return Err(format!("Extra source download HTTP {}", res.http_status));
     }
     if res.bytes_written == 0 || res.sha256_hex.len() != 64 {
-        let _ = fs::remove_file(&dest);
+        if let Err(rm_err) = fs::remove_file(&dest)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("rastra: failed to remove incomplete extra-source master: {rm_err}");
+        }
         return Err("Extra source download integrity incomplete".to_string());
     }
     if let Err(e) = verify_file(Path::new(&dest), &res.sha256_hex, IMAGE_MAX_BYTES) {

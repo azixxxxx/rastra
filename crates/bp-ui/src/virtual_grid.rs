@@ -275,7 +275,8 @@ impl MasonryLayout {
     }
 
     /// Binary-search the 4 precomputed columns to build one [`VisibleWindow`] capped at
-    /// [`MAX_VISIBLE_CARDS`] (`32`). Complexity is `O(MASONRY_COLS * log N + visible)`.
+    /// [`MAX_VISIBLE_CARDS`] (`64`, expanding up to `MAX_ONSCREEN_HARD_CAP` = `96` on tall viewports).
+    /// Complexity is `O(MASONRY_COLS * log N + visible)`.
     pub fn visible_window(
         &self,
         raw_scroll_y: f32,
@@ -767,6 +768,73 @@ mod tests {
 
         // Keep exact metrics visible when run with --nocapture.
         eprintln!("stress_10k: max_final_cmds={max_cmds}/{CLAY_MAX_FINAL_CMDS}, arena={max_arena}/{CLAY_ARENA_CAP_BYTES}");
+    }
+
+    #[test]
+    fn v231_mt13_library_keyboard_grid_navigation_and_scroll_visibility() {
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1280.0;
+        s.viewport_h = 760.0;
+        s.items = (0..40usize)
+            .map(|i| {
+                let is_shader = i % 2 == 0;
+                LibraryItem {
+                    id: asset_id_from_key(&format!("nav:{i}")),
+                    title: format!("CARD {i:02}"),
+                    kind: if is_shader { ItemKind::Shader } else { ItemKind::Image },
+                    source: if is_shader {
+                        ItemSource::BuiltinShader
+                    } else {
+                        ItemSource::Curated
+                    },
+                    rating: ContentRating::Sfw,
+                    width: if is_shader { 0 } else { 2560 },
+                    height: if is_shader { 0 } else { 1440 },
+                    tags: Vec::new(),
+                    category: None,
+                    luma: Some(0.4),
+                    colors: Vec::new(),
+                    thumb_image_id: 0,
+                    lqip_image_id: 0,
+                    sharp_alpha: 1.0,
+                    height_ratio: 0.92,
+                }
+            })
+            .collect();
+        // Filter to Curated only (20 odd-indexed items; even-indexed shaders are hidden).
+        s.set_filter(FilterTab::Curated);
+        s.mark_library_dirty();
+        s.sync_layout();
+        let filtered = s.filtered_indices();
+        assert_eq!(filtered.len(), 20);
+
+        // Start from hidden item 0 -> stepping right lands on first visible filtered item.
+        s.selected_idx = 0;
+        s.selected_asset_id = Some(s.items[0].id);
+        let first = s.step_library_selection(1).expect("step into filtered list");
+        assert_eq!(first, s.items[filtered[0]].id);
+
+        // Right (+1), Down (+4), Left (-1), Up (-4) only visit filtered items.
+        let right = s.step_library_selection(1).unwrap();
+        assert_eq!(right, s.items[filtered[1]].id);
+        let down = s.step_library_selection(MASONRY_COLS as isize).unwrap();
+        assert_eq!(down, s.items[filtered[5]].id);
+        let left = s.step_library_selection(-1).unwrap();
+        assert_eq!(left, s.items[filtered[4]].id);
+        let up = s.step_library_selection(-(MASONRY_COLS as isize)).unwrap();
+        assert_eq!(up, s.items[filtered[0]].id);
+
+        // Stepping down repeatedly to the bottom scrolls the grid so the selected card stays visible.
+        for _ in 0..6 {
+            s.step_library_selection(MASONRY_COLS as isize);
+        }
+        assert_eq!(s.effective_selected_id(), Some(s.items[filtered[19]].id));
+        assert!(s.scroll_y > 0.0 && (s.scroll_y - s.library_scroll_y).abs() < 0.01);
+        let card = s
+            .masonry
+            .find_card_by_asset_id(s.items[filtered[19]].id, s.scroll_y)
+            .expect("selected card in masonry");
+        assert!(card.y >= MASONRY_TOP_INSET - 0.5 && card.y + card.h <= s.viewport_h - MASONRY_BOTTOM_INSET + 0.5);
     }
 
     #[cfg(bp_ui_has_presenter)]

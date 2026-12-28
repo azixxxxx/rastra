@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bp_catalog::index::index_v2::{V2Details, V2Manifest};
 use bp_catalog::url::{is_byok_asset_url, is_catalog_asset_url, parse_https, redact_url_for_log};
-use bp_catalog::{FetchRequest, HttpFetcher};
+use bp_catalog::{FetchRequest, HttpFetcher, IMAGE_MAX_BYTES};
 use bp_host::{BP_CAP_HTTP_STREAM, BP_CAP_SCALED_DECODE, LiveHost, WallpaperHost, has_cap};
 use bp_ui::artwork;
 use bp_ui::state::ItemSource;
@@ -196,7 +196,7 @@ impl Drop for DoneGuard {
     }
 }
 
-type FailureMap = Arc<Mutex<HashMap<(u64, AssetId), (Instant, u32)>>>;
+type FailureMap = Arc<Mutex<HashMap<AssetId, (Instant, u32)>>>;
 
 /// Condvar-backed signal for ready-channel room (replaces 4 ms busy-poll).
 #[derive(Default)]
@@ -350,8 +350,6 @@ impl ThumbWorker {
         let gen_changed = generation != self.current_generation;
         if gen_changed {
             self.current_generation = generation;
-            let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-            fail.retain(|(g, _), _| *g == generation);
         }
         let fresh: Vec<ThumbJob> = jobs
             .into_iter()
@@ -376,8 +374,8 @@ impl ThumbWorker {
                     continue;
                 }
                 // Respect exponential backoff after transient failures; keep attempts intact
-                // until a retry succeeds so `[5, 15, 60]` backoff advances across retries.
-                if let Some((retry_at, _attempts)) = fail.get(&key).copied()
+                // across layout generation bumps until a retry succeeds or explicit forget/purge.
+                if let Some((retry_at, _attempts)) = fail.get(&job.asset_id).copied()
                     && now < retry_at
                 {
                     continue;
@@ -484,7 +482,7 @@ impl ThumbWorker {
             *epoch = epoch.wrapping_add(1);
         }
         let mut fail = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        fail.remove(&(generation, id));
+        fail.remove(&id);
     }
 
     /// Non-blocking drain of `ItemSource::Space` assets rejected by the post-decode plot/aspect screen.
@@ -510,6 +508,10 @@ impl ThumbWorker {
         self.pending_ready.clear();
         while self.ready_rx.try_recv().is_ok() {}
         self.failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rejected_assets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.ready_space.notify_all();
         self.limiter.notify_all();
         next_gen
@@ -576,13 +578,12 @@ enum JobOutcome {
     RejectedSpace(AssetId),
 }
 
-fn record_failure(failures: &FailureMap, generation: u64, asset_id: AssetId) {
+fn record_failure(failures: &FailureMap, asset_id: AssetId) {
     let mut fail = failures.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (generation, asset_id);
-    let attempts = fail.get(&key).map(|(_, a)| *a).unwrap_or(0);
+    let attempts = fail.get(&asset_id).map(|(_, a)| *a).unwrap_or(0);
     let idx = (attempts as usize).min(RETRY_BACKOFF_SECS.len() - 1);
     let delay = Duration::from_secs(RETRY_BACKOFF_SECS[idx]);
-    fail.insert(key, (Instant::now() + delay, attempts.saturating_add(1)));
+    fail.insert(asset_id, (Instant::now() + delay, attempts.saturating_add(1)));
     while fail.len() > 1024 {
         let Some(oldest) = fail.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) else {
             break;
@@ -650,12 +651,12 @@ fn worker_loop(
         match &outcome {
             JobOutcome::TransientFailure => {
                 if !is_stale_or_shutdown(&shared, job.generation) {
-                    record_failure(&failures, job.generation, job.asset_id);
+                    record_failure(&failures, job.asset_id);
                 }
             }
             JobOutcome::Ready(_) | JobOutcome::RejectedSpace(_) => {
                 let mut fail = failures.lock().unwrap_or_else(|e| e.into_inner());
-                fail.remove(&(job.generation, job.asset_id));
+                fail.remove(&job.asset_id);
             }
         }
         let invalidated = if let Ok(mut st) = shared.0.lock() {
@@ -670,7 +671,7 @@ fn worker_loop(
         match outcome {
             JobOutcome::TransientFailure => continue,
             JobOutcome::RejectedSpace(aid) => {
-                if !is_shutdown(&shared) {
+                if !invalidated && !is_shutdown(&shared) {
                     {
                         let mut rej = rejected_assets.lock().unwrap_or_else(|e| e.into_inner());
                         if !rej.contains(&aid) {
@@ -849,7 +850,7 @@ fn execute_job(
             let Some(_permit) = limiter.acquire(url, shared, job.generation) else {
                 return JobOutcome::TransientFailure;
             };
-            if download_thumb_via_host(host, url, &thumb_dir, &thumb_file) {
+            if download_thumb_via_host(host, url, &thumb_dir, &thumb_file, shared, job.generation) {
                 if let Some(p_str) = thumb_file.to_str() {
                     match decode_path_to_ready(job, p_str, host) {
                         DecodedThumb::Ready(frame) => return JobOutcome::Ready(frame),
@@ -898,6 +899,12 @@ fn execute_job(
 }
 
 fn decode_path_to_ready(job: &ThumbJob, path: &str, host: &dyn WallpaperHost) -> DecodedThumb {
+    // Enforce the repository's 64 MiB image size ceiling before handing local files to the native decoder.
+    if let Ok(meta) = fs::metadata(path)
+        && (!meta.is_file() || meta.len() == 0 || meta.len() > IMAGE_MAX_BYTES)
+    {
+        return DecodedThumb::Failed;
+    }
     let Ok((rgba, w, h)) = host.decode_scaled_rgba(path, THUMB_DECODE_W, THUMB_DECODE_H) else {
         return DecodedThumb::Failed;
     };
@@ -928,6 +935,8 @@ fn download_thumb_via_host(
     url: &str,
     thumb_dir: &Path,
     dest: &Path,
+    shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    generation: u64,
 ) -> bool {
     if !is_catalog_asset_url(url) && !is_byok_asset_url(url) {
         eprintln!(
@@ -954,11 +963,17 @@ fn download_thumb_via_host(
     };
     let ok = match fetcher.fetch(&req) {
         Ok(resp) if resp.status == 200 && !resp.body.is_empty() => {
-            if let Err(e) = fs::write(&tmp, &resp.body) {
+            if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
+                // Generation bumped (e.g. purity step-down purge) while HTTP download was in-flight:
+                // refuse to commit a purged thumbnail back onto disk.
+                false
+            } else if let Err(e) = fs::write(&tmp, &resp.body) {
                 eprintln!(
                     "rastra: failed to write thumbnail temp file {}: {e}",
                     tmp.display()
                 );
+                false
+            } else if shared.is_some_and(|sh| is_stale_or_shutdown(sh, generation)) {
                 false
             } else if let Err(e) = fs::rename(&tmp, dest) {
                 eprintln!(
@@ -1537,15 +1552,15 @@ mod tests {
     #[test]
     fn exponential_backoff_advances_attempts_across_retries() {
         let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
-        record_failure(&failures, 1, 77);
-        let (t1, a1) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        record_failure(&failures, 77);
+        let (t1, a1) = failures.lock().unwrap().get(&77).copied().unwrap();
         assert_eq!(a1, 1);
-        record_failure(&failures, 1, 77);
-        let (t2, a2) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        record_failure(&failures, 77);
+        let (t2, a2) = failures.lock().unwrap().get(&77).copied().unwrap();
         assert_eq!(a2, 2);
         assert!(t2 > t1 + Duration::from_secs(5), "second backoff should jump from 5s to 15s");
-        record_failure(&failures, 1, 77);
-        let (t3, a3) = failures.lock().unwrap().get(&(1, 77)).copied().unwrap();
+        record_failure(&failures, 77);
+        let (t3, a3) = failures.lock().unwrap().get(&77).copied().unwrap();
         assert_eq!(a3, 3);
         assert!(t3 > t2 + Duration::from_secs(30), "third backoff should jump from 15s to 60s");
     }

@@ -5,10 +5,11 @@ use crate::ffi::*;
 use crate::state::{
     live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter, ContentPurity,
     DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
-    ItemSource, KindFilter, LiveFxId, ResolutionFilter, StudioFxId, WallhavenCategory,
-    WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
-    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
-    ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
+    ItemKind, ItemSource, KindFilter, LibraryItem, LiveFxId, ResolutionFilter, SourceFetchStatus,
+    StudioFxId, WallhavenCategory, WallhavenSorting, STUDIO_INDEX_ROW_H,
+    STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES, ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX,
+    ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
+    WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
 use crate::theme::{
@@ -25,7 +26,7 @@ pub const CMD_BLADE_W: f32 = 820.0;
 pub const CMD_BLADE_H: f32 = 40.0;
 pub const CMD_BLADE_TOP: f32 = 24.0;
 pub const LIBRARY_TOP_INSET: f32 = MASONRY_TOP_INSET;
-pub const FILTER_BLADE_W: f32 = 780.0;
+pub const FILTER_BLADE_W: f32 = 816.0;
 pub const FILTER_BLADE_H: f32 = 40.0;
 pub const TOPIC_STRIP_H: f32 = 26.0;
 pub const FILTER_POPOVER_W: f32 = 480.0;
@@ -34,6 +35,8 @@ pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
 /// Sentinel code carried via `HitAction::SetFxMode(FX_RESET_SENTINEL)` for the Studio `[ RESET ]` button.
 pub const FX_RESET_SENTINEL: u8 = 255;
+/// Sentinel code carried via `HitAction::SetFilter(LIB_RETRY_SENTINEL)` for the Library `[ RETRY ]` button.
+pub const LIB_RETRY_SENTINEL: u8 = 255;
 
 #[inline]
 fn snap_pt(v: f32, scale: f32) -> f32 {
@@ -1394,7 +1397,8 @@ fn draw_library_masonry(
             b.open(&ph);
             b.close();
             let title_max = (card.w - 24.0).max(16.0);
-            let title = truncate_with_ellipsis(&item.title, title_max, BP_FONT_SANS_SEMI, 10.5, 0.35);
+            let clean_ph = clean_card_title(&item.title, item.source);
+            let title = truncate_with_ellipsis(&clean_ph, title_max, BP_FONT_SANS_SEMI, 10.5, 0.35);
             b.raw_text(
                 &title,
                 card.x + 12.0,
@@ -1412,6 +1416,98 @@ fn draw_library_masonry(
     }
 }
 
+/// Strip internal source prefixes, raw IDs, and dev jargon from card titles shown in hover metadata.
+pub fn clean_card_title(raw: &str, source: ItemSource) -> String {
+    let mut s = raw.trim().replace('_', " ");
+    let prefixes = [
+        "WALLHAVEN-",
+        "WALLHAVEN:",
+        "WALLHAVEN ",
+        "WH-",
+        "WH:",
+        "EXTRA:",
+        "CATALOG:",
+        "KONACHAN-",
+        "KONACHAN ",
+        "ALPHACODERS-",
+        "AC-",
+        "UNVERIFIED ",
+        "BYOK ",
+    ];
+    loop {
+        let up = s.to_ascii_uppercase();
+        if let Some(p) = prefixes.iter().find(|&&p| up.starts_with(p)) {
+            s = s[p.len()..].trim().to_string();
+        } else {
+            break;
+        }
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let kept: Vec<&str> = tokens
+        .into_iter()
+        .filter(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '#' | '[' | ']' | '(' | ')' | ','));
+            if clean.is_empty() {
+                return false;
+            }
+            if tok.starts_with('#') && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return false;
+            }
+            let has_digit = clean.chars().any(|c| c.is_ascii_digit());
+            let all_digits = clean.chars().all(|c| c.is_ascii_digit());
+            // Drop raw numeric IDs (>= 4 digits) and opaque alphanumeric hashes (e.g. `9X2K1L`).
+            if all_digits && clean.len() >= 4 {
+                return false;
+            }
+            let looks_like_id = has_digit
+                && clean.len() >= 5
+                && clean.chars().all(|c| c.is_ascii_alphanumeric())
+                && clean.chars().filter(|c| c.is_ascii_digit()).count() >= 2;
+            !looks_like_id
+        })
+        .collect();
+    let joined = kept.join(" ").trim().to_string();
+    if joined.is_empty() {
+        match source {
+            ItemSource::Wallhaven => "WALLHAVEN WALLPAPER".to_string(),
+            ItemSource::Space => "SPACE IMAGERY".to_string(),
+            ItemSource::Konachan => "ANIME ARTWORK".to_string(),
+            ItemSource::AlphaCoders => "ALPHA CODERS".to_string(),
+            ItemSource::BuiltinShader => "LIVE SHADER".to_string(),
+            _ => "WALLPAPER".to_string(),
+        }
+    } else {
+        joined.to_ascii_uppercase()
+    }
+}
+
+fn card_meta_tag(item: &LibraryItem) -> String {
+    match item.kind {
+        ItemKind::Shader => "SHADER".to_string(),
+        ItemKind::Video => {
+            if item.width >= 3840 {
+                "4K VIDEO".to_string()
+            } else {
+                "VIDEO".to_string()
+            }
+        }
+        ItemKind::Scene => "SCENE".to_string(),
+        ItemKind::Image => {
+            if item.width >= 3840 && item.height >= 2160 {
+                "4K".to_string()
+            } else if item.width >= 2560 && item.height >= 1440 {
+                "2K".to_string()
+            } else if item.width >= 1920 && item.height >= 1080 {
+                "1080P".to_string()
+            } else if item.width > 0 && item.height > 0 {
+                format!("{}x{}", item.width, item.height)
+            } else {
+                "IMAGE".to_string()
+            }
+        }
+    }
+}
+
 fn draw_library_overlays(
     state: &GuiState,
     window: &VisibleWindow,
@@ -1423,10 +1519,12 @@ fn draw_library_overlays(
     let lw = snap_hairline_pt(1.0, b.scale);
 
     // 1. Selected card gets crisp 1px accent frame + corner ticks ONLY.
-    //    Hover action badge `[ ▶ APPLY | FX ]` renders ONLY on the hovered card (`A04-05`).
+    //    Hover action badge `[ ▶ APPLY | FX ]` renders ONLY on the hovered card (`A04-05`),
+    //    strictly separated from top-left source badges and optional bottom hover metadata.
     b.cur_z = 8;
     let active_sel_id = state.effective_selected_id();
     let hovered_id = state.hovered_asset_id;
+    let lib_safe_top = CMD_BLADE_TOP + CMD_BLADE_H + 8.0;
     // Visible viewport safe area accounting for Filter Blade + Topic Strip / Search / Import overlays.
     let mut lib_safe_bottom = vh - 24.0 - FILTER_BLADE_H - 8.0;
     if state.filter == FilterTab::Wallhaven {
@@ -1435,6 +1533,8 @@ fn draw_library_overlays(
     if state.search_open || state.import_open {
         lib_safe_bottom -= 38.0 + 10.0;
     }
+    let card_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
+    let badge_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.84));
     for card in &window.cards {
         let is_selected = active_sel_id == Some(card.asset_id);
         let is_hovered = hovered_id == Some(card.asset_id);
@@ -1445,62 +1545,94 @@ fn draw_library_overlays(
             continue;
         };
         if is_selected {
-            b.raw_rect(card.x, card.y, card.w, card.h, BpUiColor::clear(), pal.accent, 1.0);
+            b.raw_rect(card.x, card.y, card.w, card.h, BpUiColor::clear(), pal.accent, 1.5);
             b.raw_ticks(card.x, card.y, card.w, card.h, pal.accent, 6.5, lw, false);
             b.raw_rect(card.x + card.w - 11.0, card.y + 6.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
         }
+
+        let vis_top = card.y.max(lib_safe_top);
+        let vis_bot = (card.y + card.h).min(lib_safe_bottom);
+        let vis_h = (vis_bot - vis_top).max(0.0);
+
+        let source_badge = match item.source {
+            ItemSource::Wallhaven => Some("WALLHAVEN"),
+            ItemSource::Space => Some("ESA / ESO · CC-BY"),
+            ItemSource::Konachan => Some("KONACHAN"),
+            ItemSource::AlphaCoders => Some("ALPHA CODERS"),
+            _ => None,
+        };
+        let mut content_top = vis_top;
+        let show_source_badge =
+            source_badge.is_some() && vis_h >= 28.0 && (!is_hovered || vis_h >= 82.0);
+        if show_source_badge {
+            if let Some(badge) = source_badge {
+                let max_tag_w = (card.w - 22.0).max(52.0);
+                let est_w = crate::text_fit::estimate_text_width(badge, BP_FONT_MONO_SEMI, 7.6, 0.2);
+                let tag_w = (est_w + 14.0).clamp(52.0, max_tag_w);
+                let tag_h = 18.0;
+                let tag_x = card.x + 8.0;
+                let tag_y = vis_top + 6.0;
+                let tag_txt = truncate_with_ellipsis(badge, tag_w - 8.0, BP_FONT_MONO_SEMI, 7.6, 0.2);
+                b.raw_glass(tag_x, tag_y, tag_w, tag_h, badge_glass, pal.hairline, lw, pal.grain_alpha, 0.28, 0.14, false);
+                b.raw_text(&tag_txt, tag_x, tag_y, tag_w, tag_h, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                content_top = tag_y + tag_h + 6.0;
+            }
+        }
+
         if is_hovered {
             let tick_c = if is_selected {
                 pal.accent
             } else if pal.is_dark {
-                BpUiColor::srgb(234, 236, 239, 0.88)
+                BpUiColor::srgb(234, 236, 239, 0.90)
             } else {
-                BpUiColor::srgb(24, 30, 26, 0.88)
+                BpUiColor::srgb(24, 30, 26, 0.90)
             };
             if !is_selected {
                 b.raw_ticks(card.x, card.y, card.w, card.h, tick_c, 6.5, lw, false);
             }
-            // Centered sharp double-framed frosted badge `[ ▶ APPLY | FX ]` with proportional split,
-            // clamped inside the visible viewport safe area (never under Command Blade / Filter Blade).
-            let bw = 122.0f32.min(card.w - 12.0).max(96.0);
-            let bh = 112.0f32.min(card.h - 12.0).max(60.0);
+
+            // Optional bottom clean metadata strip (title + resolution/kind), strictly below `[ ▶ APPLY | FX ]`.
+            let mut content_bot = vis_bot;
+            let meta_h = 18.0;
+            if vis_h >= 122.0 && card.w >= 120.0 {
+                let meta_x = card.x + 8.0;
+                let meta_w = (card.w - 16.0).max(60.0);
+                let meta_y = vis_bot - meta_h - 6.0;
+                let clean_title = clean_card_title(&item.title, item.source);
+                let kind_tag = card_meta_tag(item);
+                let meta_raw = format!("{clean_title} · {kind_tag}");
+                let meta_txt = truncate_with_ellipsis(&meta_raw, meta_w - 12.0, BP_FONT_MONO_SEMI, 7.6, 0.2);
+                b.raw_glass(meta_x, meta_y, meta_w, meta_h, badge_glass, pal.hairline, lw, pal.grain_alpha, 0.24, 0.14, false);
+                b.raw_text(&meta_txt, meta_x + 6.0, meta_y, meta_w - 12.0, meta_h, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                content_bot = meta_y - 6.0;
+            }
+
+            // Centered sharp double-framed frosted badge `[ ▶ APPLY | FX ]` strictly between
+            // `content_top` (below source badge) and `content_bot` (above hover metadata).
+            let avail_h = (content_bot - content_top).max(40.0);
+            let bw = 122.0f32.min(card.w - 16.0).max(96.0);
+            let bh = 104.0f32.min(avail_h).max(40.0);
             let bx = (card.x + (card.w - bw) * 0.5).clamp(8.0, (vw - bw - 8.0).max(8.0));
-            let vis_top = card.y.max(CMD_BLADE_TOP + CMD_BLADE_H + 8.0);
-            let vis_bot = (card.y + card.h).min(lib_safe_bottom);
             let centered_y = card.y + (card.h - bh) * 0.5;
-            let by = centered_y.clamp(vis_top, (vis_bot - bh).max(vis_top));
+            let by = centered_y.clamp(content_top, (content_bot - bh).max(content_top));
             let split_x = (bx + bw * 0.64).round();
             let apply_w = (split_x - bx).max(48.0);
             let fx_w = (bx + bw - split_x).max(28.0);
-            let badge_fill = pal.glass_fill.with_alpha(0.72);
             let badge_border = if pal.is_dark {
-                BpUiColor::srgb(234, 236, 239, 0.80)
+                BpUiColor::srgb(234, 236, 239, 0.84)
             } else {
-                BpUiColor::srgb(255, 255, 255, 0.92)
+                BpUiColor::srgb(255, 255, 255, 0.94)
             };
-            b.raw_glass(bx, by, bw, bh, badge_fill, badge_border, lw, pal.grain_alpha, 0.45, 0.16, true);
-            b.raw_rect(bx + bw - 16.0, by + 11.0, 6.0, 6.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_glass(bx, by, bw, bh, card_glass, badge_border, lw, pal.grain_alpha, 0.45, 0.18, true);
+            if bh >= 56.0 {
+                b.raw_rect(bx + bw - 15.0, by + 10.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            }
             b.raw_text("▶ APPLY", bx + 4.0, by, (apply_w - 6.0).max(24.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.raw_line(split_x, by + bh * 0.5 - 6.0, split_x, by + bh * 0.5 + 6.0, pal.ink.with_alpha(0.72), lw, false, 0.0);
+            b.raw_line(split_x, by + bh * 0.5 - 6.0, split_x, by + bh * 0.5 + 6.0, pal.ink.with_alpha(0.76), lw, false, 0.0);
             b.raw_text("FX", split_x + 2.0, by, (fx_w - 4.0).max(16.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.blocker(bx, by, bw, bh);
             b.hit(HitAction::ApplyAsset(card.asset_id), bx, by, apply_w, bh);
             b.hit(HitAction::OpenAssetStudio(card.asset_id), split_x, by, fx_w, bh);
-        }
-
-        let source_badge = match item.source {
-            ItemSource::Wallhaven => Some("UNVERIFIED · WH"),
-            ItemSource::Space => Some("ESA / ESO · CC-BY"),
-            ItemSource::Konachan => Some("KONACHAN · ANIME"),
-            ItemSource::AlphaCoders => Some("ALPHA · BYOK"),
-            _ => None,
-        };
-        if let Some(badge) = source_badge {
-            let tag_w = 114.0f32.min(card.w - 16.0).max(60.0);
-            let tag_h = 18.0;
-            let tag_txt = truncate_with_ellipsis(badge, tag_w - 8.0, BP_FONT_MONO_REG, 7.6, 0.2);
-            b.raw_glass(card.x + 8.0, card.y + 8.0, tag_w, tag_h, pal.glass_fill.with_alpha(0.76), pal.hairline, lw, pal.grain_alpha, 0.25, 0.12, false);
-            b.raw_text(&tag_txt, card.x + 8.0, card.y + 8.0, tag_w, tag_h, BP_FONT_MONO_REG, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         }
     }
 
@@ -1541,11 +1673,18 @@ fn draw_library_overlays(
     let tab_gap = if compact { 2.0 } else { 3.0 };
     let left_pad = if compact { 8.0 } else { 10.0 };
     let right_pad = if compact { 8.0 } else { 10.0 };
-    let flt_w = if compact { 56.0 } else { 68.0 };
-    let pur_w = if compact { 34.0 } else { 42.0 };
-    let pur_gap = if compact { 4.0 } else { 5.0 };
+    let active_flt_count = state.active_popover_filter_count();
+    let flt_w = if compact {
+        56.0
+    } else if active_flt_count > 0 {
+        76.0
+    } else {
+        68.0
+    };
+    let pur_w = if compact { 34.0 } else { 58.0 };
+    let pur_gap = if compact { 4.0 } else { 6.0 };
     let sr_w = if compact { 28.0 } else { 72.0 };
-    let imp_min_w = if compact { 32.0 } else { 72.0 };
+    let imp_min_w = if compact { 32.0 } else { 74.0 };
     let div_total = if compact { 31.0 } else { 35.0 };
     let tabs_avail = (fw - left_pad - right_pad - flt_w - pur_gap - pur_w - sr_w - imp_min_w - div_total - tab_gap * 6.0).max(120.0);
     let base_sum: f32 = base_tabs.iter().map(|t| t.3).sum();
@@ -1563,7 +1702,7 @@ fn draw_library_overlays(
     let mut fb = elem_floating(UiBuilder::hash("flt_blade", 0), fx, fy, fw, FILTER_BLADE_H, false, 14, false);
     fb.style.kind = BP_UI_CMD_GLASS;
     fb.style.flags = BP_UI_FLAG_TICKS_EXT;
-    fb.style.bg = pal.glass_fill;
+    fb.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.82));
     fb.style.border_or_bg2 = pal.hairline;
     fb.style.border_w = lw;
     fb.style.grain_alpha = pal.grain_alpha;
@@ -1577,8 +1716,8 @@ fn draw_library_overlays(
     b.blocker(fx, fy, fw, FILTER_BLADE_H);
 
     let mut tx = fx + left_pad;
-    let active_fill = if pal.is_dark { pal.ink.with_alpha(0.14) } else { BpUiColor::srgb(255, 255, 255, 0.72) };
-    let inactive_ink = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
+    let active_fill = if pal.is_dark { pal.ink.with_alpha(0.16) } else { BpUiColor::srgb(255, 255, 255, 0.78) };
+    let inactive_ink = if pal.is_dark { pal.ink.with_alpha(0.80) } else { pal.muted };
     let font_sz = if compact { 7.8 } else { 9.2 };
     let font_ls = if compact { 0.15 } else { 0.25 };
     let dot_sz = if compact { 4.0 } else { 5.0 };
@@ -1611,13 +1750,18 @@ fn draw_library_overlays(
     }
 
     b.raw_line(flt_div_x, fy + 10.0, flt_div_x, fy + 30.0, pal.hairline, lw, false, 0.0);
-    let flt_active = state.filters_open || state.has_active_popover_filters();
+    let flt_active = state.filters_open || active_flt_count > 0;
     if flt_active {
         b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, active_fill, if state.filters_open { pal.accent } else { pal.hairline }, 1.0);
         b.raw_rect(flt_x + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
     }
+    let flt_lbl = if !compact && active_flt_count > 0 {
+        format!("FILTERS {active_flt_count}")
+    } else {
+        "FILTERS".to_string()
+    };
     b.raw_text(
-        "FILTERS",
+        &flt_lbl,
         flt_x + if flt_active { active_text_shift } else { 0.0 },
         fy + 7.0,
         (flt_w - if flt_active { active_text_shift } else { 0.0 }).max(16.0),
@@ -1630,25 +1774,47 @@ fn draw_library_overlays(
     );
     b.hit(HitAction::ToggleFilters, flt_x, fy, flt_w, FILTER_BLADE_H);
 
-    // Compact 1-click `[ SFW ] / [ SKT ] / [ 18+ ]` purity pill right next to `FILTERS`.
+    // 1-click ContentPurity pill (`SFW | SKETCHY | NSFW` on desktop, `SFW | SKT | 18+` compact)
+    // with distinct visual tiers synced 1:1 with the `FILTERS` drawer `CONTENT:` control.
     let pur_x = snap_pt(flt_x + flt_w + pur_gap, b.scale);
     let pur_y = snap_pt(fy + 7.0, b.scale);
-    let (pur_fill, pur_border, pur_ink) = match state.content_purity {
-        ContentPurity::Sfw => (BpUiColor::clear(), pal.hairline, inactive_ink),
-        ContentPurity::Sketchy => (active_fill, pal.accent, pal.ink),
-        ContentPurity::Nsfw => (pal.accent, pal.accent, pal.accent_ink),
+    let (pur_fill, pur_border, pur_border_w, pur_ink) = match state.content_purity {
+        ContentPurity::Sfw => (
+            pal.ink.with_alpha(if pal.is_dark { 0.08 } else { 0.05 }),
+            pal.hairline,
+            lw,
+            pal.ink,
+        ),
+        ContentPurity::Sketchy => (
+            pal.accent.with_alpha(if pal.is_dark { 0.28 } else { 0.20 }),
+            pal.accent,
+            1.5,
+            pal.ink,
+        ),
+        ContentPurity::Nsfw => (pal.accent, pal.accent, 1.5, pal.accent_ink),
     };
-    b.raw_rect(pur_x, pur_y, pur_w, 26.0, pur_fill, pur_border, lw);
+    b.raw_rect(pur_x, pur_y, pur_w, 26.0, pur_fill, pur_border, pur_border_w);
+    let pur_txt = if compact {
+        state.content_purity.pill_label()
+    } else {
+        state.content_purity.label()
+    };
+    let show_sketchy_dot = !compact && state.content_purity == ContentPurity::Sketchy;
+    if show_sketchy_dot {
+        b.raw_rect(pur_x + 5.0, pur_y + 11.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+    }
+    let pur_tx = pur_x + if show_sketchy_dot { 7.0 } else { 0.0 };
+    let pur_tw = (pur_w - if show_sketchy_dot { 7.0 } else { 0.0 }).max(18.0);
     b.raw_text(
-        state.content_purity.pill_label(),
-        pur_x,
+        pur_txt,
+        pur_tx,
         pur_y,
-        pur_w,
+        pur_tw,
         26.0,
         if state.content_purity == ContentPurity::Sfw { BP_FONT_MONO_SEMI } else { BP_FONT_SANS_BOLD },
-        if compact { 7.6 } else { 8.4 },
+        if compact { 7.6 } else { 8.2 },
         pur_ink,
-        0.20,
+        0.18,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
     b.hit(
@@ -1662,13 +1828,17 @@ fn draw_library_overlays(
     let sr_div = pur_x + pur_w + if compact { 5.0 } else { 6.0 };
     b.raw_line(sr_div, fy + 10.0, sr_div, fy + 30.0, pal.hairline, lw, false, 0.0);
     let sr_x = sr_div + if compact { 5.0 } else { 6.0 };
-    if state.search_open || !state.query.trim().is_empty() {
+    let sr_has_query = !state.query.trim().is_empty();
+    if state.search_open || sr_has_query {
         b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, active_fill, if state.search_open { pal.accent } else { pal.hairline }, 1.0);
     }
     let mag_x = sr_x + if compact { (sr_w - 11.0) * 0.5 } else { 8.0 };
     let mag_y = fy + (FILTER_BLADE_H - 11.0) * 0.5;
-    let mag_col = if state.search_open || !state.query.trim().is_empty() { pal.ink } else { inactive_ink };
+    let mag_col = if state.search_open || sr_has_query { pal.ink } else { inactive_ink };
     draw_search_loupe(b, mag_x, mag_y, mag_col);
+    if sr_has_query {
+        b.raw_rect(sr_x + sr_w - 7.0, fy + 10.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+    }
     if !compact {
         b.raw_text(
             "SEARCH",
@@ -1836,8 +2006,9 @@ fn draw_library_overlays(
     }
 
     b.cur_z = 16;
+    let bar_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
     let draw_bar = |b: &mut UiBuilder, x: f32, y: f32, w: f32, raw_text: &str, is_empty: bool, size: f32, ls: f32, act: HitAction| {
-        b.raw_glass(x, y, w, bar_h, pal.glass_fill, pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+        b.raw_glass(x, y, w, bar_h, bar_glass, pal.accent, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
         b.raw_ticks(x, y, w, bar_h, pal.tick_ink, 5.0, lw, false);
         b.blocker(x, y, w, bar_h);
         let text_max = (w - 30.0).max(16.0);
@@ -1854,8 +2025,8 @@ fn draw_library_overlays(
         b.hit(act, x, y, w, bar_h);
     };
 
-    let q_txt = if state.query.is_empty() { "SEARCH CATALOG... (ESC CLOSE)" } else { &state.query };
-    let p_txt = if state.import_path.is_empty() { "DROP MEDIA OR TYPE PATH... (ESC CLOSE)" } else { &state.import_path };
+    let q_txt = if state.query.is_empty() { "SEARCH WALLPAPERS... (ENTER SEARCH · ESC CLOSE)" } else { &state.query };
+    let p_txt = if state.import_path.is_empty() { "DROP MEDIA OR ENTER FILE PATH... (ENTER IMPORT · ESC)" } else { &state.import_path };
     let can_stack_two = next_overlay_bottom - (bar_h * 2.0 + 10.0) >= min_top;
 
     if state.search_open && state.import_open && !can_stack_two {
@@ -1895,7 +2066,7 @@ fn draw_wallhaven_topic_strip(
 ) {
     let mut strip = elem_floating(UiBuilder::hash("wh_topics", 0), x, y, w, TOPIC_STRIP_H, false, 14, false);
     strip.style.kind = BP_UI_CMD_GLASS;
-    strip.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.72));
+    strip.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.82));
     strip.style.border_or_bg2 = pal.hairline;
     strip.style.border_w = lw;
     strip.style.grain_alpha = pal.grain_alpha;
@@ -1948,7 +2119,7 @@ fn draw_wallhaven_topic_strip(
 fn filters_popover_ideal_h(state: &GuiState) -> f32 {
     let show_wh_nsfw_hint =
         state.content_purity == ContentPurity::Nsfw && !state.has_wallhaven_api_key();
-    let show_kind_row = state.has_video_or_scene_items();
+    let show_kind_row = state.has_visible_video_or_scene_items();
     let extra_rows = (usize::from(show_wh_nsfw_hint) + usize::from(show_kind_row)) as f32;
     (296.0 + extra_rows * 22.5).min(FILTER_POPOVER_H)
 }
@@ -1967,7 +2138,7 @@ fn draw_filters_popover(
     let mut pop = elem_floating(UiBuilder::hash("flt_pop", 0), x, y, w, h, false, 16, false);
     pop.style.kind = BP_UI_CMD_GLASS;
     pop.style.flags = BP_UI_FLAG_TICKS_EXT;
-    pop.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.76));
+    pop.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
     pop.style.border_or_bg2 = pal.hairline;
     pop.style.border_w = lw;
     pop.style.grain_alpha = pal.grain_alpha;
@@ -1982,7 +2153,8 @@ fn draw_filters_popover(
 
     let has_key = state.has_wallhaven_api_key();
     let show_wh_nsfw_hint = state.content_purity == ContentPurity::Nsfw && !has_key;
-    let show_kind_row = state.has_video_or_scene_items();
+    let show_kind_row = state.has_visible_video_or_scene_items();
+    let raster_filters_enabled = state.filter != FilterTab::Shaders;
     let ideal_full_h = filters_popover_ideal_h(state);
     let compact_pop = h + 0.5 < ideal_full_h;
     let tight_pop = h < 260.0;
@@ -2004,7 +2176,7 @@ fn draw_filters_popover(
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
 
-    // Top global section: `CONTENT: SFW | SKETCHY | NSFW` (never locked when Wallhaven key is absent!)
+    // Top global section: `CONTENT: SFW | SKETCHY | NSFW` (synced 1:1 with bottom purity pill)
     draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "CONTENT:", true, &[
         ("SFW", state.content_purity == ContentPurity::Sfw, false, HitAction::set_content_purity(0)),
         ("SKETCHY", state.content_purity == ContentPurity::Sketchy, true, HitAction::set_content_purity(1)),
@@ -2013,7 +2185,7 @@ fn draw_filters_popover(
     cy += row_step;
 
     let lbl_w = 72.0f32.min(iw * 0.24);
-    let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.76) } else { pal.muted };
+    let lbl_col = if pal.is_dark { pal.ink.with_alpha(0.80) } else { pal.muted };
     let sx = ix + lbl_w + 6.0;
     let sw = (iw - lbl_w - 6.0).max(80.0);
 
@@ -2035,7 +2207,7 @@ fn draw_filters_popover(
         cy += row_step;
     }
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "RES:", raster_filters_enabled, &[
         ("ANY", state.res_filter == ResolutionFilter::Any, false, HitAction::SetResolutionFilter(0)),
         ("1080P+", state.res_filter == ResolutionFilter::Fhd1080p, true, HitAction::SetResolutionFilter(1)),
         ("2K+", state.res_filter == ResolutionFilter::Qhd2k, true, HitAction::SetResolutionFilter(2)),
@@ -2043,7 +2215,7 @@ fn draw_filters_popover(
     ]);
     cy += row_step;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "ASPECT:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "ASPECT:", raster_filters_enabled, &[
         ("ANY", state.aspect_filter == AspectFilter::Any, false, HitAction::SetAspectFilter(0)),
         ("16:9", state.aspect_filter == AspectFilter::Ratio16x9, true, HitAction::SetAspectFilter(1)),
         ("16:10", state.aspect_filter == AspectFilter::Ratio16x10, true, HitAction::SetAspectFilter(2)),
@@ -2064,7 +2236,7 @@ fn draw_filters_popover(
     b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
     cy += div_pad;
 
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "WH CAT:", true, &[
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "WH CAT:", raster_filters_enabled, &[
         ("ALL", state.wallhaven_category == WallhavenCategory::All, false, HitAction::SetWallhavenCategory(0)),
         ("GEN", state.wallhaven_category == WallhavenCategory::General, true, HitAction::SetWallhavenCategory(1)),
         ("ANIME", state.wallhaven_category == WallhavenCategory::Anime, true, HitAction::SetWallhavenCategory(2)),
@@ -2077,10 +2249,10 @@ fn draw_filters_popover(
         .enumerate()
         .map(|(i, &s)| (s.label(), state.wallhaven_sorting == s, i > 0, HitAction::set_wallhaven_sorting(i as u8)))
         .collect();
-    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "SORT:", true, &sort_opts);
+    draw_compact_seg_row(b, pal, lw, ix, cy, iw, row_h, "SORT:", raster_filters_enabled, &sort_opts);
     cy += row_step;
 
-    let range_enabled = state.wallhaven_sorting == WallhavenSorting::Toplist;
+    let range_enabled = raster_filters_enabled && state.wallhaven_sorting == WallhavenSorting::Toplist;
     let range_opts: Vec<(&str, bool, bool, HitAction)> = ALL_WALLHAVEN_TOP_RANGES
         .iter()
         .enumerate()
@@ -2092,12 +2264,15 @@ fn draw_filters_popover(
     // Color swatches row (when room allows — reserve space for Extra Sources & API keys on tight heights)
     let reserve_after_color = if tight_pop { row_step * 3.0 + div_pad + 4.0 } else { row_step * 2.0 + 16.0 };
     if cy + row_h + reserve_after_color <= y + h {
-        b.raw_text("COLOR:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+        let col_lbl = if raster_filters_enabled { lbl_col } else { pal.muted.with_alpha(0.55) };
+        b.raw_text("COLOR:", ix, cy, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, col_lbl, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let any_w = 34.0;
         let any_active = state.color_filter.is_none();
         b.raw_rect(sx, cy, any_w, row_h, if any_active { pal.ink.with_alpha(0.12) } else { BpUiColor::clear() }, pal.hairline, 1.0);
-        b.raw_text("ANY", sx, cy, any_w, row_h, BP_FONT_MONO_REG, 7.8, if any_active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-        b.hit(HitAction::set_color_filter(None), sx, cy, any_w, row_h);
+        b.raw_text("ANY", sx, cy, any_w, row_h, BP_FONT_MONO_REG, 7.8, if any_active && raster_filters_enabled { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        if raster_filters_enabled {
+            b.hit(HitAction::set_color_filter(None), sx, cy, any_w, row_h);
+        }
 
         let sw_x0 = sx + any_w + 6.0;
         let sw_avail = (sx + sw - sw_x0).max(80.0);
@@ -2107,6 +2282,7 @@ fn draw_filters_popover(
             .min(row_h - 3.0)
             .max(10.0);
         let sw_y = cy + (row_h - sw_size) * 0.5;
+        let sw_alpha = if raster_filters_enabled { 1.0 } else { 0.45 };
         for (ci, &rgb) in WALLHAVEN_COLOR_SWATCHES.iter().enumerate() {
             let cx = sw_x0 + ci as f32 * (sw_size + sw_gap);
             let r = ((rgb >> 16) & 0xFF) as u8;
@@ -2116,13 +2292,15 @@ fn draw_filters_popover(
             if selected {
                 b.raw_rect(cx - 1.5, sw_y - 1.5, sw_size + 3.0, sw_size + 3.0, BpUiColor::clear(), pal.accent, 1.5);
             }
-            b.raw_rect(cx, sw_y, sw_size, sw_size, BpUiColor::srgb(r, g, bl, 1.0), pal.hairline, 1.0);
-            b.hit(HitAction::set_color_filter(Some(rgb)), cx - 1.0, cy, sw_size + 2.0, row_h);
+            b.raw_rect(cx, sw_y, sw_size, sw_size, BpUiColor::srgb(r, g, bl, sw_alpha), pal.hairline, 1.0);
+            if raster_filters_enabled {
+                b.hit(HitAction::set_color_filter(Some(rgb)), cx - 1.0, cy, sw_size + 2.0, row_h);
+            }
         }
         cy += row_step;
     }
 
-    // Extra Sources & BYOK Keys section divider
+    // Extra Sources & Personal Keys section divider
     if cy + div_pad + row_h <= y + h - 4.0 {
         b.raw_line(ix, cy, ix + iw, cy, pal.hairline, lw, false, 0.0);
         cy += div_pad;
@@ -2137,9 +2315,9 @@ fn draw_filters_popover(
         let chip_ink = if k_on { pal.accent_ink } else { pal.ink };
         b.raw_rect(sx, cy, sw, row_h, chip_fill, chip_border, lw);
         let k_raw = if k_on {
-            format!("KONACHAN {} (>=1920P) · ON", state.content_purity.pill_label())
+            format!("KONACHAN {} (>=1920P) · ON", state.content_purity.label())
         } else {
-            format!("KONACHAN {} (>=1920P) · OFF", state.content_purity.pill_label())
+            format!("KONACHAN {} (>=1920P) · OFF", state.content_purity.label())
         };
         let k_txt = truncate_with_ellipsis(&k_raw, sw - 12.0, BP_FONT_MONO_SEMI, 8.0, 0.2);
         b.raw_text(&k_txt, sx + 6.0, cy, sw - 12.0, row_h, if k_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, chip_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
@@ -2147,34 +2325,38 @@ fn draw_filters_popover(
         cy += row_step;
     }
 
-    // Helper closure for masked API-key rows (Wallhaven & Alpha Coders share identical UX)
+    // Helper closure for masked API-key rows: explicit [SAVE] button while editing,
+    // non-destructive focus on clicking input box, and [CLR] button when a key is saved.
     let draw_key_row = |b: &mut UiBuilder,
                         cy_row: f32,
                         label: &str,
                         has_k: bool,
                         editing: bool,
                         masked: String,
+                        focus_act: HitAction,
                         edit_act: HitAction,
                         clear_act: HitAction| {
         b.raw_text(label, ix, cy_row, lbl_w, row_h, BP_FONT_MONO_REG, 8.6, lbl_col, 0.25, BP_UI_FLAG_TEXT_VCENTER);
-        let clr_w = if has_k { 38.0 } else { 0.0 };
-        let key_w = (sw - if has_k { clr_w + 5.0 } else { 0.0 }).max(80.0);
+        let save_w = if editing { 42.0 } else { 0.0 };
+        let clr_w = if has_k { 34.0 } else { 0.0 };
+        let btns_w = (if editing { save_w + 4.0 } else { 0.0 }) + (if has_k { clr_w + 4.0 } else { 0.0 });
+        let key_w = (sw - btns_w).max(80.0);
         let key_border = if editing { pal.accent } else { pal.hairline };
         let key_fill = if editing {
             pal.ink.with_alpha(0.10)
         } else {
             BpUiColor::clear()
         };
-        b.raw_rect(sx, cy_row, key_w, row_h, key_fill, key_border, 1.0);
+        b.raw_rect(sx, cy_row, key_w, row_h, key_fill, key_border, if editing { 1.5 } else { 1.0 });
         let has_display_key = !masked.is_empty();
         let display_txt = if has_display_key {
-            masked
+            if editing { masked } else { format!("{masked} · SAVED") }
         } else if editing {
-            "TYPE OR PASTE KEY... (ESC)".to_string()
+            "TYPE KEY · ENTER TO SAVE".to_string()
         } else {
-            "PERSONAL KEY (OPTIONAL)".to_string()
+            "ADD PERSONAL KEY (OPTIONAL)".to_string()
         };
-        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.0, 0.3);
+        let key_txt = truncate_with_ellipsis(&display_txt, key_w - 14.0, BP_FONT_MONO_REG, 8.0, 0.25);
         b.raw_text(
             &key_txt,
             sx + 7.0,
@@ -2184,23 +2366,31 @@ fn draw_filters_popover(
             BP_FONT_MONO_REG,
             8.0,
             if has_display_key { pal.ink } else { pal.muted },
-            0.3,
+            0.25,
             BP_UI_FLAG_TEXT_VCENTER,
         );
         if editing {
             let caret_x = sx + 7.0 + if has_display_key {
-                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.0, 0.3).min(key_w - 16.0) + 1.5
+                crate::text_fit::estimate_text_width(&key_txt, BP_FONT_MONO_REG, 8.0, 0.25).min(key_w - 16.0) + 1.5
             } else {
                 0.0
             };
             b.raw_rect(caret_x, cy_row + 3.5, lw.max(1.0), (row_h - 7.0).max(8.0), pal.accent, BpUiColor::clear(), 0.0);
         }
-        b.hit(edit_act, sx, cy_row, key_w, row_h);
+        // Clicking the input while editing keeps focus without wiping the draft;
+        // clicking while idle starts editing.
+        b.hit(if editing { focus_act } else { edit_act }, sx, cy_row, key_w, row_h);
+        let mut bx_btn = sx + key_w + 4.0;
+        if editing {
+            b.raw_rect(bx_btn, cy_row, save_w, row_h, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_text("SAVE", bx_btn, cy_row, save_w, row_h, BP_FONT_SANS_BOLD, 7.8, pal.accent_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(edit_act, bx_btn, cy_row, save_w, row_h);
+            bx_btn += save_w + 4.0;
+        }
         if has_k {
-            let clx = sx + key_w + 5.0;
-            b.raw_rect(clx, cy_row, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
-            b.raw_text("CLR", clx, cy_row, clr_w, row_h, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(clear_act, clx, cy_row, clr_w, row_h);
+            b.raw_rect(bx_btn, cy_row, clr_w, row_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
+            b.raw_text("CLR", bx_btn, cy_row, clr_w, row_h, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(clear_act, bx_btn, cy_row, clr_w, row_h);
         }
     };
 
@@ -2215,6 +2405,7 @@ fn draw_filters_popover(
             has_key,
             state.wh_api_key_editing,
             state.wallhaven_api_key_masked(),
+            HitAction::FocusWallhavenKey,
             HitAction::ToggleWallhavenKeyEdit,
             HitAction::ClearWallhavenKey,
         );
@@ -2230,6 +2421,7 @@ fn draw_filters_popover(
             has_ac_key,
             state.ac_api_key_editing,
             state.alphacoders_api_key_masked(),
+            HitAction::FocusAlphaCodersKey,
             HitAction::ToggleAlphaCodersKeyEdit,
             HitAction::ClearAlphaCodersKey,
         );
@@ -2237,15 +2429,19 @@ fn draw_filters_popover(
     }
 
     if cy + 10.0 <= y + h {
-        let note_col = if pal.is_dark { pal.ink.with_alpha(0.68) } else { pal.muted };
-        let note_raw = if has_key && has_ac_key {
-            "WALLHAVEN + ALPHA CODERS KEYS ACTIVE · ALL EXTRA SOURCES READY"
+        let note_col = if pal.is_dark { pal.ink.with_alpha(0.74) } else { pal.muted };
+        let note_raw = if state.wh_api_key_editing || state.ac_api_key_editing {
+            "STORED LOCALLY ONLY · PRESS ENTER OR SAVE · ESC CANCELS"
+        } else if !raster_filters_enabled {
+            "PROCEDURAL SHADERS ADAPT AUTOMATICALLY TO ANY DISPLAY"
+        } else if has_key && has_ac_key {
+            "WALLHAVEN + ALPHA CODERS KEYS ACTIVE · ALL SOURCES READY"
         } else if has_ac_key {
-            "ALPHA CODERS KEY ACTIVE · ADD WH KEY TO UNLOCK WALLHAVEN 18+"
+            "ALPHA CODERS KEY ACTIVE · ADD WH KEY FOR WALLHAVEN 18+"
         } else if has_key {
-            "WALLHAVEN KEY ACTIVE · ADD AC KEY TO BROWSE ALPHA CODERS TAB"
+            "WALLHAVEN KEY ACTIVE · ADD AC KEY FOR ALPHA CODERS TAB"
         } else {
-            "SPACE & ANIME BUILT-IN · ADD WH/AC KEYS FOR WH 18+ & ALPHA TAB"
+            "SPACE & ANIME READY · ADD WH/AC KEYS FOR WH 18+ & ALPHA"
         };
         let note = truncate_with_ellipsis(note_raw, iw, BP_FONT_MONO_REG, 7.6, 0.2);
         b.raw_text(&note, ix, cy, iw, 12.0, BP_FONT_MONO_REG, 7.6, note_col, 0.2, BP_UI_FLAG_TEXT_VCENTER);
@@ -2335,15 +2531,17 @@ fn draw_library_empty_state(
     vh: f32,
     lw: f32,
 ) {
-    let cw = 420.0f32.min(vw - 48.0).max(280.0);
+    let cw = 436.0f32.min(vw - 48.0).max(280.0);
     let ch = 132.0;
     let cx = (vw - cw) * 0.5;
-    let cy = ((vh - ch) * 0.44).max(CMD_BLADE_TOP + CMD_BLADE_H + 36.0);
+    let min_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 20.0 };
+    let max_bot = vh - 24.0 - FILTER_BLADE_H - if state.filter == FilterTab::Wallhaven { TOPIC_STRIP_H + 18.0 } else { 14.0 };
+    let cy = ((min_top + max_bot - ch) * 0.5).clamp(min_top, (max_bot - ch).max(min_top));
 
     let mut card = elem_floating(UiBuilder::hash("empty_state", 0), cx, cy, cw, ch, false, 10, false);
     card.style.kind = BP_UI_CMD_GLASS;
     card.style.flags = BP_UI_FLAG_TICKS_EXT;
-    card.style.bg = pal.glass_fill;
+    card.style.bg = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
     card.style.border_or_bg2 = pal.hairline;
     card.style.border_w = lw;
     card.style.grain_alpha = pal.grain_alpha;
@@ -2362,85 +2560,192 @@ fn draw_library_empty_state(
         FilterTab::AlphaCoders => state.extra_loading_alphacoders,
         _ => false,
     };
+    let is_loading = (state.wallhaven_searching
+        && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All))
+        || loading_extra;
     let need_ac_key = state.filter == FilterTab::AlphaCoders && !state.has_alphacoders_api_key();
     let need_konachan = state.filter == FilterTab::Konachan && !state.konachan_enabled;
+    let need_wallhaven = state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled;
+    let fetch_status = state.active_source_fetch_status();
+    let is_network_tab = matches!(
+        state.filter,
+        FilterTab::Wallhaven | FilterTab::Space | FilterTab::Konachan | FilterTab::AlphaCoders
+    );
 
     b.raw_rect(cx + 18.0, cy + 20.0, 6.0, 6.0, pal.accent, BpUiColor::clear(), 0.0);
-    let title = if state.wallhaven_searching && state.filter == FilterTab::Wallhaven {
-        "SEARCHING WALLHAVEN..."
-    } else if loading_extra {
-        match state.filter {
-            FilterTab::Space => "LOADING ESA / ESO SPACE...",
-            FilterTab::Konachan => "LOADING KONACHAN...",
-            FilterTab::AlphaCoders => "LOADING ALPHA CODERS...",
-            _ => "LOADING...",
-        }
-    } else if need_ac_key {
-        "ALPHA CODERS KEY REQUIRED"
-    } else if state.wallhaven_searching {
-        "SEARCHING WALLHAVEN..."
-    } else {
-        "NO EXACT MATCHES"
-    };
-    b.raw_text(title, cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.5, pal.ink, 0.45, 0);
-
-    let reason_raw = if state.wallhaven_searching && matches!(state.filter, FilterTab::Wallhaven | FilterTab::All) {
-        if state.query.trim().is_empty() {
-            "LOADING WALLHAVEN TOPLIST...".to_string()
+    type EmptyCta = Option<(&'static str, HitAction)>;
+    let (title, reason_raw, primary_cta, secondary_cta): (&'static str, String, EmptyCta, EmptyCta) = if is_loading {
+        let (t, r) = if state.wallhaven_searching && state.filter == FilterTab::Wallhaven {
+            let r = if state.query.trim().is_empty() {
+                "LOADING WALLHAVEN WALLPAPERS...".to_string()
+            } else {
+                format!("SEARCHING WALLHAVEN FOR \"{}\"", state.query.trim().to_uppercase())
+            };
+            ("LOADING WALLHAVEN...", r)
+        } else if loading_extra {
+            match state.filter {
+                FilterTab::Space => (
+                    "LOADING SPACE IMAGERY...",
+                    "FETCHING ESA WEBB, HUBBLE & ESO CATALOG...".to_string(),
+                ),
+                FilterTab::Konachan => (
+                    "LOADING ANIME FEED...",
+                    "FETCHING KONACHAN WALLPAPERS...".to_string(),
+                ),
+                FilterTab::AlphaCoders => (
+                    "LOADING ALPHA CODERS...",
+                    "FETCHING ALPHA CODERS WALLPAPERS...".to_string(),
+                ),
+                _ => ("LOADING CATALOG...", "FETCHING WALLPAPERS...".to_string()),
+            }
         } else {
-            format!("FETCHING WALLHAVEN FOR \"{}\"", state.query.trim().to_uppercase())
-        }
-    } else if loading_extra {
-        match state.filter {
-            FilterTab::Space => "FETCHING ESA WEBB, HUBBLE & ESO IMAGERY...".to_string(),
-            FilterTab::Konachan => "FETCHING KONACHAN (>=1920P) WALLPAPERS...".to_string(),
-            FilterTab::AlphaCoders => "FETCHING ALPHA CODERS WALLPAPERS...".to_string(),
-            _ => "LOADING...".to_string(),
-        }
+            (
+                "SEARCHING CATALOG...",
+                "FETCHING MATCHING WALLPAPERS...".to_string(),
+            )
+        };
+        let clear = state
+            .has_any_filter()
+            .then_some(("CLEAR FILTERS", HitAction::ResetFilters));
+        (t, r, None, clear)
     } else if need_ac_key {
-        "ADD YOUR ALPHA CODERS API KEY IN FILTERS (AC KEY)".to_string()
+        (
+            "ALPHA CODERS KEY REQUIRED",
+            "ADD YOUR ALPHA CODERS API KEY IN FILTERS TO BROWSE".to_string(),
+            Some(("ADD ALPHA KEY", HitAction::FocusAlphaCodersKey)),
+            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+        )
     } else if need_konachan {
-        "KONACHAN ANIME FEED IS DISABLED (OPT-IN)".to_string()
-    } else if !state.query.trim().is_empty() {
-        format!("NO VERIFIED ITEMS MATCH \"{}\"", state.query.trim().to_uppercase())
-    } else if state.filter == FilterTab::Wallhaven && !state.wallhaven_enabled {
-        "WALLHAVEN LIVE SEARCH IS DISABLED (OPT-IN)".to_string()
+        (
+            "ANIME FEED DISABLED",
+            "ENABLE KONACHAN IN FILTERS TO BROWSE ANIME WALLPAPERS".to_string(),
+            Some(("ENABLE ANIME", HitAction::ToggleKonachanEnabled)),
+            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+        )
+    } else if need_wallhaven {
+        (
+            "WALLHAVEN DISABLED",
+            "ENABLE WALLHAVEN TO BROWSE ONLINE WALLPAPERS".to_string(),
+            Some(("ENABLE WALLHAVEN", HitAction::EnableWallhaven)),
+            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+        )
     } else {
-        "NO ITEMS MATCH THE ACTIVE HARD FILTERS".to_string()
+        match fetch_status {
+            SourceFetchStatus::RateLimited => (
+                "RATE LIMITED (429)",
+                "TOO MANY REQUESTS — WAIT A MOMENT, THEN RETRY".to_string(),
+                Some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                state
+                    .has_any_filter()
+                    .then_some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            ),
+            SourceFetchStatus::Offline => (
+                "OFFLINE — CATALOG UNREACHABLE",
+                "CHECK YOUR INTERNET CONNECTION AND TRY AGAIN".to_string(),
+                Some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                state
+                    .has_any_filter()
+                    .then_some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            ),
+            SourceFetchStatus::AuthError => {
+                let key_act = if state.filter == FilterTab::AlphaCoders {
+                    HitAction::FocusAlphaCodersKey
+                } else {
+                    HitAction::FocusWallhavenKey
+                };
+                (
+                    "API KEY REJECTED",
+                    "CHECK OR REPLACE YOUR PERSONAL API KEY IN FILTERS".to_string(),
+                    Some(("UPDATE KEY", key_act)),
+                    Some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                )
+            }
+            SourceFetchStatus::Error(msg) => (
+                "COULD NOT LOAD WALLPAPERS",
+                if msg.trim().is_empty() {
+                    "THE SOURCE RETURNED AN ERROR — PLEASE RETRY".to_string()
+                } else {
+                    msg.to_ascii_uppercase()
+                },
+                Some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                state
+                    .has_any_filter()
+                    .then_some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            ),
+            SourceFetchStatus::Idle => {
+                let r = if !state.query.trim().is_empty() {
+                    format!("NO WALLPAPERS MATCH \"{}\"", state.query.trim().to_uppercase())
+                } else if state.active_popover_filter_count() > 0 {
+                    "NO WALLPAPERS MATCH THE ACTIVE FILTERS".to_string()
+                } else if is_network_tab {
+                    "NO WALLPAPERS LOADED FOR THIS SOURCE YET".to_string()
+                } else {
+                    "NO WALLPAPERS IN THIS VIEW YET".to_string()
+                };
+                if state.has_any_filter() {
+                    (
+                        "NO MATCHING WALLPAPERS",
+                        r,
+                        Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+                        is_network_tab.then_some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                    )
+                } else if is_network_tab {
+                    (
+                        "NO WALLPAPERS LOADED",
+                        r,
+                        Some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
+                        None,
+                    )
+                } else {
+                    (
+                        "NO MATCHING WALLPAPERS",
+                        r,
+                        None,
+                        Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+                    )
+                }
+            }
+        }
     };
-    let reason = truncate_with_ellipsis(&reason_raw, cw - 36.0, BP_FONT_MONO_REG, 9.0, 0.25);
-    b.raw_text(&reason, cx + 18.0, cy + 44.0, cw - 36.0, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.25, 0);
+
+    b.raw_text(title, cx + 32.0, cy + 16.0, cw - 48.0, 16.0, BP_FONT_SANS_BOLD, 12.2, pal.ink, 0.40, 0);
+    let reason = truncate_with_ellipsis(&reason_raw, cw - 36.0, BP_FONT_MONO_REG, 9.0, 0.22);
+    b.raw_text(&reason, cx + 18.0, cy + 44.0, cw - 36.0, 14.0, BP_FONT_MONO_REG, 9.0, pal.muted, 0.22, 0);
     b.raw_line(cx + 18.0, cy + 68.0, cx + cw - 18.0, cy + 68.0, pal.hairline, lw, false, 0.0);
 
     let btn_y = cy + 84.0;
     let btn_h = 28.0;
-    let cta: Option<(&str, HitAction)> = if need_ac_key {
-        Some(("ADD ALPHA KEY", HitAction::FocusAlphaCodersKey))
-    } else if need_konachan {
-        Some(("ENABLE KONACHAN", HitAction::ToggleKonachanEnabled))
-    } else if !state.wallhaven_enabled {
-        Some(("ENABLE WALLHAVEN", HitAction::EnableWallhaven))
-    } else {
-        None
-    };
-    if let Some((cta_lbl, cta_act)) = cta {
-        let bw = 176.0f32.min((cw - 48.0) * 0.56);
-        let bx = cx + 18.0;
-        b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
-        b.raw_text(cta_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-        b.hit(cta_act, bx, btn_y, bw, btn_h);
+    match (primary_cta, secondary_cta) {
+        (Some((p_lbl, p_act)), Some((s_lbl, s_act))) => {
+            let bw = 176.0f32.min((cw - 48.0) * 0.54);
+            let bx = cx + 18.0;
+            b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_text(p_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(p_act, bx, btn_y, bw, btn_h);
 
-        let rx = bx + bw + 10.0;
-        let rw = (cx + cw - 18.0 - rx).max(88.0);
-        b.raw_rect(rx, btn_y, rw, btn_h, BpUiColor::clear(), pal.hairline, 1.0);
-        b.raw_text("RESET FILTERS", rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-        b.hit(HitAction::ResetFilters, rx, btn_y, rw, btn_h);
-    } else {
-        let rw = 152.0;
-        let rx = cx + (cw - rw) * 0.5;
-        b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.08), pal.hairline, 1.0);
-        b.raw_text("RESET FILTERS", rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-        b.hit(HitAction::ResetFilters, rx, btn_y, rw, btn_h);
+            let rx = bx + bw + 10.0;
+            let rw = (cx + cw - 18.0 - rx).max(88.0);
+            b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
+            b.raw_text(s_lbl, rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(s_act, rx, btn_y, rw, btn_h);
+        }
+        (Some((p_lbl, p_act)), None) => {
+            let bw = 168.0;
+            let bx = cx + (cw - bw) * 0.5;
+            b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_text(p_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(p_act, bx, btn_y, bw, btn_h);
+        }
+        (None, Some((s_lbl, s_act))) => {
+            let rw = 156.0;
+            let rx = cx + (cw - rw) * 0.5;
+            b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.08), pal.hairline, 1.0);
+            b.raw_text(s_lbl, rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.hit(s_act, rx, btn_y, rw, btn_h);
+        }
+        (None, None) => {
+            b.raw_text("PLEASE WAIT...", cx + 18.0, btn_y, cw - 36.0, btn_h, BP_FONT_MONO_REG, 8.8, pal.muted, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        }
     }
 }
 

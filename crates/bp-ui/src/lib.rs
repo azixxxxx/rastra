@@ -26,8 +26,8 @@ pub use state::{
     is_error_status, live_fx_desc, live_fx_from_u8, studio_fx_desc, studio_fx_filtered,
     studio_fx_from_core_code, studio_fx_from_u8, ActiveDrag, ContentPurity, ContentRating,
     DepthModelUiState, FilterCacheKey, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState,
-    GuiView, LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, StatusKind, StatusTag, StudioFxId,
-    WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic, ALL_CONTENT_PURITIES,
+    GuiView, LibraryItem, LiveFxDesc, LiveFxId, MonitorSpec, SourceFetchStatus, StatusKind,
+    StatusTag, StudioFxId, WallhavenPurity, WallhavenSorting, WallhavenTopRange, WallhavenTopic, ALL_CONTENT_PURITIES,
     ALL_FILTER_TABS, ALL_FX_CATEGORIES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_PURITIES,
     ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS, ALL_WALLHAVEN_TOP_RANGES,
     WALLHAVEN_COLOR_SWATCHES,
@@ -3017,5 +3017,203 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         assert_eq!(studio_fx_desc(StudioFxId::AnimatedAscii).short_label, "ASC WAVE");
         assert_eq!(studio_fx_desc(StudioFxId::Halation).short_label, "HALATION");
         assert_eq!(studio_fx_desc(StudioFxId::DigitalDistortion).short_label, "DISTORT");
+    }
+
+    #[test]
+    fn v231_mt13_library_empty_states_badge_clearance_filter_blade_and_keys() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        // 1. Card title cleanup strips dev prefixes, raw IDs, and hashes.
+        assert_eq!(
+            views::clean_card_title("WALLHAVEN-9X2K1L", ItemSource::Wallhaven),
+            "WALLHAVEN WALLPAPER"
+        );
+        assert_eq!(
+            views::clean_card_title("WH: CYBERPUNK_CITY #482910", ItemSource::Wallhaven),
+            "CYBERPUNK CITY"
+        );
+        assert_eq!(
+            views::clean_card_title("MIST FIELD", ItemSource::Curated),
+            "MIST FIELD"
+        );
+
+        // 2. Empty states: loading, 429 rate-limit, offline, auth error, zero-match with CLEAR FILTERS / RETRY.
+        let mut empty = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        empty.items.clear();
+        empty.set_filter(FilterTab::Wallhaven);
+        empty.mark_library_dirty();
+        empty.sync_layout();
+
+        empty.wallhaven_searching = true;
+        let (f_load, _) = ui.build_frame(&empty, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_load.text_bytes()).contains("LOADING WALLHAVEN"));
+        empty.wallhaven_searching = false;
+
+        empty.wh_fetch_status = SourceFetchStatus::RateLimited;
+        let (f_429, hits_429) = ui.build_frame(&empty, 1.0 / 60.0);
+        let t_429 = String::from_utf8_lossy(f_429.text_bytes());
+        assert!(t_429.contains("RATE LIMITED (429)") && t_429.contains("RETRY"));
+        assert!(hits_429.iter().any(|h| h.action == HitAction::SetFilter(views::LIB_RETRY_SENTINEL)));
+
+        empty.wh_fetch_status = SourceFetchStatus::Offline;
+        let (f_off, hits_off) = ui.build_frame(&empty, 1.0 / 60.0);
+        let t_off = String::from_utf8_lossy(f_off.text_bytes());
+        assert!(t_off.contains("OFFLINE") && t_off.contains("RETRY"));
+        assert!(hits_off.iter().any(|h| h.action == HitAction::SetFilter(views::LIB_RETRY_SENTINEL)));
+
+        empty.wh_fetch_status = SourceFetchStatus::AuthError;
+        let (f_auth, hits_auth) = ui.build_frame(&empty, 1.0 / 60.0);
+        let t_auth = String::from_utf8_lossy(f_auth.text_bytes());
+        assert!(t_auth.contains("API KEY REJECTED") && t_auth.contains("UPDATE KEY"));
+        assert!(hits_auth.iter().any(|h| h.action == HitAction::FocusWallhavenKey));
+
+        empty.wh_fetch_status = SourceFetchStatus::Idle;
+        empty.set_query("NONEXISTENT_XYZ".into());
+        let (f_zero, hits_zero) = ui.build_frame(&empty, 1.0 / 60.0);
+        let t_zero = String::from_utf8_lossy(f_zero.text_bytes());
+        assert!(t_zero.contains("NO MATCHING WALLPAPERS") && t_zero.contains("CLEAR FILTERS"));
+        assert!(hits_zero.iter().any(|h| h.action == HitAction::ResetFilters));
+
+        // 3. Card hover overlays: zero dev jargon, high-contrast glass >= 0.86, zero overlap with source badge.
+        for &(vw, vh) in &[(1024.0f32, 640.0), (1280.0, 760.0)] {
+            let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+            s.viewport_w = vw;
+            s.viewport_h = vh;
+            s.items = vec![LibraryItem {
+                id: 777,
+                title: "WALLHAVEN-9X2K1L".into(),
+                kind: ItemKind::Image,
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Sfw,
+                width: 3840,
+                height: 2160,
+                tags: Vec::new(),
+                category: Some("general".into()),
+                luma: Some(0.4),
+                colors: Vec::new(),
+                thumb_image_id: 0,
+                lqip_image_id: 0,
+                sharp_alpha: 1.0,
+                height_ratio: 0.62,
+            }];
+            s.selected_idx = 0;
+            s.selected_asset_id = Some(777);
+            s.hovered_idx = Some(0);
+            s.hovered_asset_id = Some(777);
+            s.mark_library_dirty();
+            s.sync_layout();
+
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            assert!(txt.contains("WALLHAVEN"));
+            assert!(!txt.contains("UNVERIFIED"), "dev jargon leaked on card badge");
+            assert!(!txt.contains("BYOK"), "dev jargon leaked on card badge");
+            assert!(!txt.contains("9X2K1L"), "raw Wallhaven ID leaked on hover metadata");
+
+            let apply_hit = hits
+                .iter()
+                .find(|h| h.action == HitAction::ApplyAsset(777))
+                .expect("ApplyAsset hitbox");
+            let fx_hit = hits
+                .iter()
+                .find(|h| h.action == HitAction::OpenAssetStudio(777))
+                .expect("OpenAssetStudio hitbox");
+            let action_top = apply_hit.y.min(fx_hit.y);
+            let action_bot = (apply_hit.y + apply_hit.h).max(fx_hit.y + fx_hit.h);
+            // Verify double-framed [▶ APPLY | FX] glass uses high contrast alpha >= 0.85 and
+            // does not overlap the top-left source badge glass command.
+            let mut found_double_glass = false;
+            for cmd in frame.cmds() {
+                if cmd.kind == ffi::BP_UI_CMD_GLASS && (cmd.flags & ffi::BP_UI_FLAG_GLASS_DOUBLE) != 0 {
+                    found_double_glass = true;
+                    assert!(cmd.color.a >= 0.85, "card hover glass alpha too low: {}", cmd.color.a);
+                }
+                if cmd.kind == ffi::BP_UI_CMD_GLASS
+                    && (cmd.flags & ffi::BP_UI_FLAG_GLASS_DOUBLE) == 0
+                    && (cmd.h - 18.0).abs() < 0.5
+                    && cmd.x >= 0.0
+                    && cmd.x < apply_hit.x + apply_hit.w
+                {
+                    let no_v_overlap = cmd.y + cmd.h <= action_top + 0.5 || cmd.y >= action_bot - 0.5;
+                    assert!(
+                        no_v_overlap,
+                        "source/meta badge ({}..{}) overlaps [APPLY|FX] ({}..{}) at {vw}x{vh}",
+                        cmd.y,
+                        cmd.y + cmd.h,
+                        action_top,
+                        action_bot
+                    );
+                }
+            }
+            assert!(found_double_glass);
+
+            // Bottom Filter Blade: all 7 tabs + FILTERS + purity + SEARCH + IMPORT inside viewport, zero overlap.
+            let mut blade_hits: Vec<HitRegion> = hits
+                .iter()
+                .copied()
+                .filter(|h| {
+                    matches!(
+                        h.action,
+                        HitAction::SetFilter(_)
+                            | HitAction::ToggleFilters
+                            | HitAction::ToggleSearch
+                            | HitAction::ToggleImport
+                    ) || matches!(h.action.extended(), Some(ExtendedHitAction::SetContentPurity(_)))
+                })
+                .collect();
+            assert_eq!(blade_hits.len(), 11, "expected 11 bottom Filter Blade controls at {vw}x{vh}");
+            blade_hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+            for (i, h) in blade_hits.iter().enumerate() {
+                assert!(h.x >= 0.0 && h.x + h.w <= vw + 0.5, "blade control {i} out of bounds at {vw}x{vh}");
+                if i > 0 {
+                    let prev = blade_hits[i - 1];
+                    assert!(
+                        h.x >= prev.x + prev.w - 0.5,
+                        "blade controls {} and {} overlap at {vw}x{vh}",
+                        i - 1,
+                        i
+                    );
+                }
+            }
+        }
+
+        // 4. Purity pill synced without polluting FILTERS count, dynamic KIND hiding per tab,
+        //    and non-destructive API key editing + blur_text_inputs preserving import_path.
+        let mut s = GuiState::new(GuiView::Library, ThemeId::CeladonSage, true);
+        s.set_content_purity(ContentPurity::Sketchy);
+        assert_eq!(s.active_popover_filter_count(), 0);
+        s.set_resolution_filter(state::ResolutionFilter::Uhd4k);
+        assert_eq!(s.active_popover_filter_count(), 1);
+        let (f_cnt, _) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_cnt = String::from_utf8_lossy(f_cnt.text_bytes());
+        assert!(t_cnt.contains("FILTERS 1") && t_cnt.contains("SKETCHY"));
+
+        // Dynamic KIND hiding: hidden on Wallhaven/Space/Shaders even when Curated has a Video.
+        s.filters_open = true;
+        s.set_filter(FilterTab::All);
+        assert!(s.has_visible_video_or_scene_items());
+        s.set_filter(FilterTab::Wallhaven);
+        assert!(!s.has_visible_video_or_scene_items());
+        let (f_wh_pop, hits_wh_pop) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(!String::from_utf8_lossy(f_wh_pop.text_bytes()).contains("KIND:"));
+        assert!(!hits_wh_pop.iter().any(|h| matches!(h.action, HitAction::SetKindFilter(_))));
+
+        // API key edit UX: clicking input while editing does not wipe draft; SAVE button renders.
+        s.start_wh_api_key_edit();
+        s.push_wh_api_key_char('A');
+        s.push_wh_api_key_char('B');
+        s.start_wh_api_key_edit();
+        assert_eq!(s.wh_api_key_draft, "AB", "re-focusing while editing must keep draft");
+        let (f_key, hits_key) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_key.text_bytes()).contains("SAVE"));
+        assert!(hits_key.iter().any(|h| h.action == HitAction::ToggleWallhavenKeyEdit));
+
+        // blur_text_inputs cancels uncommitted key draft & closes search/import while keeping import_path.
+        s.import_open = true;
+        s.import_path = "/tmp/my-wall.png".into();
+        s.blur_text_inputs();
+        assert!(!s.wh_api_key_editing && s.wh_api_key_draft.is_empty());
+        assert!(!s.import_open && s.import_path == "/tmp/my-wall.png");
     }
 }

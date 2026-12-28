@@ -1042,6 +1042,18 @@ pub enum FitMode {
     Stretch,
 }
 
+/// Per-source network fetch status surfaced in Library empty states (prevents offline/429
+/// errors from silently collapsing into a misleading "NO WALLPAPERS FOUND" card).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SourceFetchStatus {
+    #[default]
+    Idle,
+    Offline,
+    RateLimited,
+    AuthError,
+    Error(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct LibraryItem {
     /// Stable non-zero identifier used across virtualization, hover, hit-test, and LRU thumbnails.
@@ -1225,6 +1237,10 @@ pub struct GuiState {
     pub extra_loading_poly: bool,
     pub extra_loading_konachan: bool,
     pub extra_loading_alphacoders: bool,
+    pub wh_fetch_status: SourceFetchStatus,
+    pub space_fetch_status: SourceFetchStatus,
+    pub konachan_fetch_status: SourceFetchStatus,
+    pub alphacoders_fetch_status: SourceFetchStatus,
     pub space_page: u16,
     pub space_has_more: bool,
     pub polyhaven_page: u16,
@@ -1379,6 +1395,10 @@ impl GuiState {
             extra_loading_poly: false,
             extra_loading_konachan: false,
             extra_loading_alphacoders: false,
+            wh_fetch_status: SourceFetchStatus::Idle,
+            space_fetch_status: SourceFetchStatus::Idle,
+            konachan_fetch_status: SourceFetchStatus::Idle,
+            alphacoders_fetch_status: SourceFetchStatus::Idle,
             space_page: 0,
             space_has_more: false,
             polyhaven_page: 0,
@@ -1599,15 +1619,19 @@ impl GuiState {
     }
 
     /// Dismiss active text-input focus and uncommitted API key drafts (e.g. on outside click).
+    /// Preserves `import_path` so an accidental click outside the Import bar never destroys a typed path.
     pub fn blur_text_inputs(&mut self) {
         self.fx_state.fx_search_focused = false;
         self.cancel_wh_api_key_edit();
         self.cancel_ac_api_key_edit();
         self.search_open = false;
-        if self.import_open {
-            self.import_open = false;
-            self.import_path.clear();
-        }
+        self.import_open = false;
+    }
+
+    /// Dismiss only uncommitted API key edits without closing an open Search bar.
+    pub fn blur_api_key_edits(&mut self) {
+        self.cancel_wh_api_key_edit();
+        self.cancel_ac_api_key_edit();
     }
 
     /// Decrement toast TTL by `dt_sec`. Returns `true` while active or on the exact expiry frame.
@@ -1795,11 +1819,98 @@ impl GuiState {
             .is_some_and(|it| it.kind == ItemKind::Shader)
     }
 
-    /// Returns `true` when `items` contains at least one `Video` or `Scene` entry (controls `KIND:` row).
+    /// Returns `true` when `items` contains at least one `Video` or `Scene` entry.
     pub fn has_video_or_scene_items(&self) -> bool {
         self.items
             .iter()
             .any(|it| matches!(it.kind, ItemKind::Video | ItemKind::Scene))
+    }
+
+    /// Returns `true` when the `KIND:` filter row is relevant for the active Library tab
+    /// (only `ALL` and `CURATED` can surface local/curated videos or scenes).
+    pub fn has_visible_video_or_scene_items(&self) -> bool {
+        match self.filter {
+            FilterTab::All => self.has_video_or_scene_items(),
+            FilterTab::Curated => self.items.iter().any(|it| {
+                matches!(it.source, ItemSource::Curated | ItemSource::Local)
+                    && matches!(it.kind, ItemKind::Video | ItemKind::Scene)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Active fetch status for the currently selected Library source tab.
+    pub fn active_source_fetch_status(&self) -> &SourceFetchStatus {
+        match self.filter {
+            FilterTab::Wallhaven => &self.wh_fetch_status,
+            FilterTab::Space => &self.space_fetch_status,
+            FilterTab::Konachan => &self.konachan_fetch_status,
+            FilterTab::AlphaCoders => &self.alphacoders_fetch_status,
+            FilterTab::All => {
+                if self.wh_fetch_status != SourceFetchStatus::Idle {
+                    &self.wh_fetch_status
+                } else if self.space_fetch_status != SourceFetchStatus::Idle {
+                    &self.space_fetch_status
+                } else {
+                    &SourceFetchStatus::Idle
+                }
+            }
+            _ => &SourceFetchStatus::Idle,
+        }
+    }
+
+    /// Reset fetch status back to `Idle` for a source tab (e.g. on manual retry or filter reset).
+    pub fn clear_source_fetch_status(&mut self, tab: FilterTab) {
+        match tab {
+            FilterTab::Wallhaven => self.wh_fetch_status = SourceFetchStatus::Idle,
+            FilterTab::Space => self.space_fetch_status = SourceFetchStatus::Idle,
+            FilterTab::Konachan => self.konachan_fetch_status = SourceFetchStatus::Idle,
+            FilterTab::AlphaCoders => self.alphacoders_fetch_status = SourceFetchStatus::Idle,
+            FilterTab::All => {
+                self.wh_fetch_status = SourceFetchStatus::Idle;
+                self.space_fetch_status = SourceFetchStatus::Idle;
+                self.konachan_fetch_status = SourceFetchStatus::Idle;
+                self.alphacoders_fetch_status = SourceFetchStatus::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    /// Count active popover filters applicable to the current tab (excluding `content_purity`,
+    /// which is always directly visible on its dedicated Filter Blade pill).
+    pub fn active_popover_filter_count(&self) -> usize {
+        if self.filter == FilterTab::Shaders {
+            return 0;
+        }
+        let mut count = 0usize;
+        if self.res_filter != ResolutionFilter::Any {
+            count += 1;
+        }
+        if self.aspect_filter != AspectFilter::Any {
+            count += 1;
+        }
+        if self.kind_filter != KindFilter::All && self.has_visible_video_or_scene_items() {
+            count += 1;
+        }
+        let is_wh_tab = matches!(self.filter, FilterTab::All | FilterTab::Wallhaven);
+        if is_wh_tab {
+            if self.wallhaven_category != WallhavenCategory::All {
+                count += 1;
+            }
+            if self.wallhaven_sorting != WallhavenSorting::Toplist
+                || self.wallhaven_top_range != WallhavenTopRange::Month1
+            {
+                count += 1;
+            }
+        }
+        if matches!(
+            self.filter,
+            FilterTab::All | FilterTab::Wallhaven | FilterTab::Curated
+        ) && self.color_filter.is_some()
+        {
+            count += 1;
+        }
+        count
     }
 
     pub fn select_live_fx(&mut self, id: LiveFxId) {
@@ -2014,6 +2125,12 @@ impl GuiState {
             self.hovered_asset_id = None;
             self.hovered_idx = None;
         }
+        if self
+            .applied_asset_id
+            .is_some_and(|aid| purged.contains(&aid))
+        {
+            self.applied_asset_id = None;
+        }
         self.items.retain(|it| allowed.allows(it.rating));
         if sel_was_purged {
             self.select_default_shader_fallback();
@@ -2204,7 +2321,11 @@ impl GuiState {
     }
 
     /// Begin editing the Wallhaven API key: snapshot the committed key into the draft buffer.
+    /// No-op when already editing so clicking inside the input never wipes an in-progress draft.
     pub fn start_wh_api_key_edit(&mut self) {
+        if self.wh_api_key_editing {
+            return;
+        }
         self.cancel_ac_api_key_edit();
         self.wh_api_key_draft = self.wh_api_key_input.clone();
         self.wh_api_key_editing = true;
@@ -2279,7 +2400,11 @@ impl GuiState {
     }
 
     /// Begin editing the Alpha Coders API key: snapshot the committed key into the draft buffer.
+    /// No-op when already editing so clicking inside the input never wipes an in-progress draft.
     pub fn start_ac_api_key_edit(&mut self) {
+        if self.ac_api_key_editing {
+            return;
+        }
         self.cancel_wh_api_key_edit();
         self.ac_api_key_draft = self.ac_api_key_input.clone();
         self.ac_api_key_editing = true;
@@ -2555,6 +2680,60 @@ impl GuiState {
         };
         self.scroll_y = target_start as f32 * STUDIO_INDEX_ROW_H;
         self.studio_scroll_y = self.scroll_y;
+    }
+
+    /// Scroll the Library masonry grid just enough to keep the selected card inside the visible
+    /// viewport safe area between the Command Blade and bottom Filter Blade.
+    pub fn ensure_library_selection_visible(&mut self) {
+        if self.view != GuiView::Library {
+            return;
+        }
+        let Some(aid) = self.effective_selected_id() else {
+            return;
+        };
+        let Some(card) = self.masonry.find_card_by_asset_id(aid, self.scroll_y) else {
+            return;
+        };
+        let safe_top = crate::virtual_grid::MASONRY_TOP_INSET;
+        let safe_bot = (self.viewport_h - crate::virtual_grid::MASONRY_BOTTOM_INSET).max(safe_top + 80.0);
+        let max_s = self.masonry.max_scroll_y();
+        let next_scroll = if card.y < safe_top {
+            (self.scroll_y - (safe_top - card.y)).clamp(0.0, max_s)
+        } else if card.y + card.h > safe_bot {
+            (self.scroll_y + (card.y + card.h - safe_bot)).clamp(0.0, max_s)
+        } else {
+            return;
+        };
+        self.scroll_y = next_scroll;
+        self.library_scroll_y = next_scroll;
+    }
+
+    /// Move Library keyboard selection by `delta` over the currently visible `filtered_indices()`
+    /// (never selecting hidden/filtered-out items) and scroll the masonry wall to keep it visible.
+    pub fn step_library_selection(&mut self, delta: isize) -> Option<AssetId> {
+        let filtered = self.filtered_indices_arc();
+        if filtered.is_empty() {
+            return None;
+        }
+        let cur_pos = self
+            .effective_selected_id()
+            .and_then(|aid| filtered.iter().position(|&idx| self.items.get(idx).is_some_and(|it| it.id == aid)));
+        let next_pos = match cur_pos {
+            Some(pos) => (pos as isize + delta).clamp(0, (filtered.len() - 1) as isize) as usize,
+            None => {
+                if delta < 0 {
+                    filtered.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let item_idx = filtered[next_pos];
+        let aid = self.items.get(item_idx)?.id;
+        self.selected_idx = item_idx;
+        self.selected_asset_id = Some(aid);
+        self.ensure_library_selection_visible();
+        Some(aid)
     }
 
     pub fn select_asset(&mut self, id: AssetId) -> Option<usize> {

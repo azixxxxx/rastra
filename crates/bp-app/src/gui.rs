@@ -26,7 +26,7 @@ use bp_catalog::connectors::wallhaven::{
     Categories as WhCategories, Purity as WhPurity, Sorting as WhSorting, TopRange as WhTopRange,
 };
 use bp_catalog::index::index_v2::{CatalogTier, V2Details, V2Manifest};
-use bp_catalog::{Entry, ExtraSourceConfig, ExtraSourceKind};
+use bp_catalog::{Entry, ExtraSourceConfig, ExtraSourceKind, IMAGE_MAX_BYTES};
 use bp_core::binary::{MAX_JSON_FILE_BYTES, ascii_lower, read_file_capped};
 use bp_core::config::{
     PersistedFxConfig, RedactedSecret, ScaleMode, WallpaperConfig, load_config_checked,
@@ -43,8 +43,8 @@ use bp_ui::motion::OPTICAL_FADE_LQIP_SEC;
 use bp_ui::state::{
     ALL_FX_PALETTES, ActiveDrag, AspectFilter, ContentPurity, ContentRating, FilterTab, FitMode,
     FxMode, FxPalette, GuiState, GuiView, ItemKind, ItemSource, KindFilter, LibraryItem,
-    MonitorSpec, ResolutionFilter, StatusTag, StudioFxId, WallhavenCategory, WallhavenSorting,
-    WallhavenTopRange, WallhavenTopic, is_error_status,
+    MonitorSpec, ResolutionFilter, SourceFetchStatus, StatusTag, StudioFxId, WallhavenCategory,
+    WallhavenSorting, WallhavenTopRange, WallhavenTopic, is_error_status,
 };
 use bp_ui::theme::{ALL_THEMES, ThemeId, theme_palette};
 use bp_ui::virtual_grid::{AssetId, VisibleWindow, asset_id_from_key};
@@ -1529,6 +1529,34 @@ fn set_human_error(state: &mut GuiState, raw: &str) {
     state.set_status_error(humanize_status_error(raw));
 }
 
+/// Classify a source fetch error into a structured [`SourceFetchStatus`] for Library empty states.
+fn classify_fetch_status(raw: &str, rate_limited: bool) -> SourceFetchStatus {
+    let up = raw.trim().to_ascii_uppercase();
+    if rate_limited || up.contains("429") || up.contains("RATE LIMIT") || up.contains("COOLDOWN") {
+        return SourceFetchStatus::RateLimited;
+    }
+    if up.contains("401")
+        || up.contains("403")
+        || up.contains("UNAUTHORIZED")
+        || up.contains("INVALID API KEY")
+        || up.contains("ACCESS DENIED")
+    {
+        return SourceFetchStatus::AuthError;
+    }
+    if up.contains("OFFLINE")
+        || up.contains("TRANSPORT")
+        || up.contains("DNS")
+        || up.contains("TIMEOUT")
+        || up.contains("TIMED OUT")
+        || up.contains("CONNECTION")
+        || up.contains("NETWORK")
+        || up.contains("UNREACHABLE")
+    {
+        return SourceFetchStatus::Offline;
+    }
+    SourceFetchStatus::Error(humanize_status_error(raw))
+}
+
 fn should_accept_text_input(mods: u32, utf8_char: u32) -> Option<char> {
     let ctrl = (mods & BP_MOD_CTRL) != 0;
     let alt = (mods & BP_MOD_ALT) != 0;
@@ -1780,8 +1808,10 @@ impl DaemonIpcWorker {
     }
 
     fn request_pause(&self, paused: bool) {
-        if self.handle.is_some() {
-            let _ = self.tx.send(DaemonIpcCmd::SetPaused(paused));
+        if self.handle.is_some()
+            && let Err(e) = self.tx.send(DaemonIpcCmd::SetPaused(paused))
+        {
+            eprintln!("rastra: daemon IPC pause channel closed: {e}");
         }
     }
 
@@ -1819,7 +1849,9 @@ impl Drop for DaemonIpcWorker {
             false
         };
         if exited {
-            let _ = h.join();
+            if h.join().is_err() {
+                eprintln!("rastra: daemon IPC worker panicked on shutdown");
+            }
         } else {
             drop(h);
         }
@@ -2081,7 +2113,7 @@ fn build_hydration_snapshot(
 ) -> HydrationSnapshot {
     let pruned_cfg = load_and_prune_gui_config(env);
     let cache_root = PathBuf::from(env.catalog_cache_dir());
-    let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
+    bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
     let depth_model_state =
         core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
     let (wh_key, wh_key_origin) = resolve_wallhaven_api_key_with_origin(&pruned_cfg, env);
@@ -2264,8 +2296,9 @@ impl StartupHydrationWorker {
         if latest.is_some()
             && let Some(h) = self.handle.take()
             && h.is_finished()
+            && h.join().is_err()
         {
-            let _ = h.join();
+            eprintln!("rastra: startup hydration worker panicked");
         }
         latest
     }
@@ -2295,7 +2328,9 @@ impl Drop for StartupHydrationWorker {
             false
         };
         if exited {
-            let _ = h.join();
+            if h.join().is_err() {
+                eprintln!("rastra: daemon IPC worker panicked on shutdown");
+            }
         } else {
             drop(h);
         }
@@ -2432,7 +2467,9 @@ impl Drop for MonitorProbeWorker {
             false
         };
         if exited {
-            let _ = h.join();
+            if h.join().is_err() {
+                eprintln!("rastra: daemon IPC worker panicked on shutdown");
+            }
         } else {
             drop(h);
         }
@@ -3338,6 +3375,36 @@ fn handle_slider_drag(
     }
 }
 
+fn normalize_import_path(raw: &str, env: &AppEnv) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if let Some(rest) = unquoted.strip_prefix("~/").or_else(|| unquoted.strip_prefix("~\\"))
+        && !env.home.trim().is_empty()
+    {
+        return PathBuf::from(&env.home).join(rest);
+    }
+    PathBuf::from(unquoted)
+}
+
+fn is_supported_image_ext(low: &str) -> bool {
+    low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".bmp")
+        || low.ends_with(".gif")
+        || low.ends_with(".heic")
+        || low.ends_with(".avif")
+        || low.ends_with(".tif")
+        || low.ends_with(".tiff")
+}
+
 fn import_dropped_or_picked_path(
     path_str: &str,
     state: &mut GuiState,
@@ -3345,27 +3412,76 @@ fn import_dropped_or_picked_path(
     item_idx_by_id: &mut HashMap<AssetId, usize>,
     env: &AppEnv,
 ) -> bool {
-    let p = Path::new(path_str);
-    if !p.exists() {
-        state.set_status_error("FILE NOT FOUND — CHECK PATH".to_string());
+    let candidate = normalize_import_path(path_str, env);
+    if candidate.as_os_str().is_empty() {
+        state.set_status_error("ENTER A FILE PATH TO IMPORT".to_string());
         return false;
     }
-    let low = ascii_lower(path_str);
-    let final_target = if low.ends_with(".fs")
+    let canon = match fs::canonicalize(&candidate) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            state.set_status_error("FILE NOT FOUND — CHECK PATH".to_string());
+            return false;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            state.set_status_error("PERMISSION DENIED".to_string());
+            return false;
+        }
+        Err(e) => {
+            set_human_error(state, &format!("IMPORT ERR: {e}"));
+            return false;
+        }
+    };
+    let meta = match fs::metadata(&canon) {
+        Ok(m) => m,
+        Err(e) => {
+            set_human_error(state, &format!("IMPORT ERR: {e}"));
+            return false;
+        }
+    };
+    if !meta.is_file() {
+        state.set_status_error("SELECT A FILE, NOT A FOLDER".to_string());
+        return false;
+    }
+    if meta.len() == 0 {
+        state.set_status_error("FILE IS EMPTY".to_string());
+        return false;
+    }
+    let canon_str = canon.to_string_lossy().into_owned();
+    let low = ascii_lower(&canon_str);
+    let is_video = low.ends_with(".mp4")
+        || low.ends_with(".mov")
+        || low.ends_with(".webm")
+        || low.ends_with(".mkv")
+        || low.ends_with(".m4v");
+    let is_importable_shader = low.ends_with(".fs")
         || low.ends_with(".glsl")
         || low.ends_with(".frag")
         || low.ends_with(".hex")
-        || low.ends_with(".gpl")
-    {
+        || low.ends_with(".gpl");
+    let is_shader = is_importable_shader || low.ends_with(".wgsl");
+    let is_scene = low.ends_with(".pkg") || low.ends_with(".bp-scene.json");
+    let is_image = is_supported_image_ext(&low);
+    if !is_video && !is_shader && !is_scene && !is_image {
+        state.set_status_error("UNSUPPORTED FILE TYPE".to_string());
+        return false;
+    }
+    // Enforce the 64 MiB image/shader import ceiling while allowing local streamed 4K videos.
+    if !is_video && !is_scene && meta.len() > IMAGE_MAX_BYTES {
+        state.set_status_error("FILE TOO LARGE — MAX 64 MB".to_string());
+        return false;
+    }
+
+    let final_target = if is_importable_shader {
         let mut sink_out = Vec::new();
         let mut sink_err = Vec::new();
-        let rc = import_single_file(path_str, None, env, &mut sink_out, &mut sink_err);
+        let rc = import_single_file(&canon_str, None, env, &mut sink_out, &mut sink_err);
         if rc != 0 {
             let err_txt = String::from_utf8_lossy(&sink_err);
             set_human_error(state, &format!("IMPORT ERR: {}", err_txt.trim()));
             return false;
         }
-        let stem = p
+        let stem = canon
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
@@ -3378,19 +3494,14 @@ fn import_dropped_or_picked_path(
             return true;
         }
     } else {
-        path_str.to_string()
+        canon_str.clone()
     };
 
-    let is_video = low.ends_with(".mp4")
-        || low.ends_with(".mov")
-        || low.ends_with(".webm")
-        || low.ends_with(".mkv")
-        || low.ends_with(".m4v");
     let kind = if is_video {
         ItemKind::Video
-    } else if low.ends_with(".wgsl") || low.ends_with(".fs") || low.ends_with(".glsl") {
+    } else if is_shader {
         ItemKind::Shader
-    } else if low.ends_with(".pkg") || low.ends_with(".bp-scene.json") {
+    } else if is_scene {
         ItemKind::Scene
     } else {
         ItemKind::Image
@@ -3406,7 +3517,7 @@ fn import_dropped_or_picked_path(
             }
         };
         let mut next_cfg = original.clone();
-        let video = match next_cfg.register_local_video_fast(p, None) {
+        let video = match next_cfg.register_local_video_fast(&canon, None) {
             Ok(v) => v,
             Err(e) => {
                 set_human_error(state, &format!("IMPORT ERR: {e}"));
@@ -3442,7 +3553,7 @@ fn import_dropped_or_picked_path(
             0,
             0,
             if kind == ItemKind::Image {
-                Some(path_str.to_string())
+                Some(canon_str)
             } else {
                 None
             },
@@ -3577,6 +3688,9 @@ fn apply_purity_step_down_purge(
     wh_worker: &mut WallhavenWorker,
     wh_loaded_sig: &mut Option<WallhavenQuerySig>,
     extra_worker: &mut ExtraSourcesWorker,
+    apply_worker: &ApplyWorker,
+    ipc_busy_since: &mut Option<Instant>,
+    in_flight_apply_asset: &mut Option<AssetId>,
     master_resolver: &mut MasterResolver,
     preview_engine: &mut StudioPreviewEngine,
     cache_root: &Path,
@@ -3587,11 +3701,20 @@ fn apply_purity_step_down_purge(
         if let Some(slot) = thumb_pipe.lru.remove(aid) {
             pres.free_image(slot);
         }
+        preview_engine.forget_hero(aid);
         if let Some(src) = sources_by_id.remove(&aid) {
             delete_purged_source_disk_files(&src, cache_root, env);
         }
     }
     *item_idx_by_id = rebuild_item_index_map(&state.items);
+
+    if in_flight_apply_asset.is_some_and(|aid| purged_ids.contains(&aid)) {
+        apply_worker.cancel();
+        state.ipc_busy = false;
+        *ipc_busy_since = None;
+        *in_flight_apply_asset = None;
+        state.clear_status_tag(StatusTag::Applying);
+    }
 
     wh_worker.cancel_and_drain();
     *wh_loaded_sig = None;
@@ -3601,7 +3724,7 @@ fn apply_purity_step_down_purge(
     state.extra_loading_space = false;
     state.extra_loading_konachan = false;
     state.extra_loading_alphacoders = false;
-    let _ = thumb_pipe.worker.bump_generation_and_drain();
+    thumb_pipe.worker.bump_generation_and_drain();
 
     if hero_or_sel_purged {
         master_resolver.cancel_master();
@@ -3674,7 +3797,7 @@ pub fn run_gui(
         let (mut state, mut sources_by_id, mut v2_ctx, catalog_tier, _has_real_monitors) =
             build_gui_state_and_sources(ga, &cfg, host, env);
         let cache_root = PathBuf::from(env.catalog_cache_dir());
-        let _ = bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
+        bp_core::depth_engine::cleanup_stale_downloading_marker(&cache_root);
         state.depth_model_state =
             core_depth_status_to_ui(&bp_core::depth_engine::model_status_fast(&cache_root));
         let mut item_idx_by_id = rebuild_item_index_map(&state.items);
@@ -4115,34 +4238,111 @@ pub fn run_gui(
                             daemon_ipc.request_pause(next_paused);
                         }
                     }
-                    BP_KEY_UP if !state.has_text_input_focus() => {
-                        state.selected_idx = state.selected_idx.saturating_sub(1);
-                        state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
-                        state.ensure_studio_selection_visible();
-                        user_edits.touched_selection = true;
-                        cancel_studio_selection_jobs(
-                            &mut master_resolver,
-                            &mut preview_engine,
-                            &mut pres,
-                            state.selected_asset_id,
-                        );
-                        preview_dirty = true;
-                    }
-                    BP_KEY_DOWN
-                        if !state.has_text_input_focus()
-                            && state.selected_idx + 1 < state.items.len() =>
+                    BP_KEY_LEFT
+                        if state.view == GuiView::Library
+                            && !state.has_text_input_focus()
+                            && !state.filters_open =>
                     {
-                        state.selected_idx += 1;
-                        state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
-                        state.ensure_studio_selection_visible();
-                        user_edits.touched_selection = true;
-                        cancel_studio_selection_jobs(
-                            &mut master_resolver,
-                            &mut preview_engine,
-                            &mut pres,
-                            state.selected_asset_id,
-                        );
-                        preview_dirty = true;
+                        if let Some(aid) = state.step_library_selection(-1) {
+                            user_edits.touched_selection = true;
+                            cancel_studio_selection_jobs(
+                                &mut master_resolver,
+                                &mut preview_engine,
+                                &mut pres,
+                                Some(aid),
+                            );
+                            preview_dirty = true;
+                        }
+                    }
+                    BP_KEY_RIGHT
+                        if state.view == GuiView::Library
+                            && !state.has_text_input_focus()
+                            && !state.filters_open =>
+                    {
+                        if let Some(aid) = state.step_library_selection(1) {
+                            user_edits.touched_selection = true;
+                            cancel_studio_selection_jobs(
+                                &mut master_resolver,
+                                &mut preview_engine,
+                                &mut pres,
+                                Some(aid),
+                            );
+                            preview_dirty = true;
+                            maybe_trigger_wallhaven_infinite_scroll(
+                                &mut state,
+                                &mut wh_worker,
+                                &wh_seed,
+                                now,
+                                wh_rate_limit_until,
+                            );
+                            maybe_trigger_extra_infinite_scroll(
+                                &mut state,
+                                &mut extra_worker,
+                                now,
+                                &extra_backoff_until,
+                            );
+                        }
+                    }
+                    BP_KEY_UP if !state.has_text_input_focus() && !state.filters_open => {
+                        let next_aid = if state.view == GuiView::Library {
+                            state.step_library_selection(
+                                -(bp_ui::virtual_grid::MASONRY_COLS as isize),
+                            )
+                        } else {
+                            state.selected_idx = state.selected_idx.saturating_sub(1);
+                            state.selected_asset_id =
+                                state.items.get(state.selected_idx).map(|i| i.id);
+                            state.ensure_studio_selection_visible();
+                            state.selected_asset_id
+                        };
+                        if next_aid.is_some() {
+                            user_edits.touched_selection = true;
+                            cancel_studio_selection_jobs(
+                                &mut master_resolver,
+                                &mut preview_engine,
+                                &mut pres,
+                                next_aid,
+                            );
+                            preview_dirty = true;
+                        }
+                    }
+                    BP_KEY_DOWN if !state.has_text_input_focus() && !state.filters_open => {
+                        let next_aid = if state.view == GuiView::Library {
+                            state.step_library_selection(bp_ui::virtual_grid::MASONRY_COLS as isize)
+                        } else if state.selected_idx + 1 < state.items.len() {
+                            state.selected_idx += 1;
+                            state.selected_asset_id =
+                                state.items.get(state.selected_idx).map(|i| i.id);
+                            state.ensure_studio_selection_visible();
+                            state.selected_asset_id
+                        } else {
+                            None
+                        };
+                        if next_aid.is_some() {
+                            user_edits.touched_selection = true;
+                            cancel_studio_selection_jobs(
+                                &mut master_resolver,
+                                &mut preview_engine,
+                                &mut pres,
+                                next_aid,
+                            );
+                            preview_dirty = true;
+                            if state.view == GuiView::Library {
+                                maybe_trigger_wallhaven_infinite_scroll(
+                                    &mut state,
+                                    &mut wh_worker,
+                                    &wh_seed,
+                                    now,
+                                    wh_rate_limit_until,
+                                );
+                                maybe_trigger_extra_infinite_scroll(
+                                    &mut state,
+                                    &mut extra_worker,
+                                    now,
+                                    &extra_backoff_until,
+                                );
+                            }
+                        }
                     }
                     BP_KEY_BACKSP if state.view == GuiView::Library => {
                         if state.wh_api_key_editing {
@@ -4245,8 +4445,9 @@ pub fn run_gui(
                                 state.wallhaven_page = 0;
                                 state.wallhaven_last_page = 0;
                                 state.wallhaven_loading_more = false;
+                                state.clear_source_fetch_status(FilterTab::Wallhaven);
                                 let spec = build_wallhaven_search_spec(&state);
-                                wh_worker.schedule_page(spec, 1, false, None);
+                                wh_worker.schedule_page_immediate(spec, 1, false, None);
                                 wh_loaded_sig = Some(wallhaven_query_signature(&state));
                                 state.wallhaven_searching = true;
                             }
@@ -4267,6 +4468,9 @@ pub fn run_gui(
                                 state.alphacoders_has_more = false;
                             }
                             last_extra_sig = (q_trim.clone(), state.content_purity);
+                            state.clear_source_fetch_status(FilterTab::Space);
+                            state.clear_source_fetch_status(FilterTab::Konachan);
+                            state.clear_source_fetch_status(FilterTab::AlphaCoders);
                             extra_worker.set_purity(state.content_purity.into());
                             state.extra_loading_space = true;
                             state.extra_loading_konachan = state.konachan_enabled;
@@ -4554,6 +4758,7 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::SelectAsset(aid) => {
+                                state.filters_open = false;
                                 state.select_asset(aid);
                                 user_edits.touched_selection = true;
                                 cancel_studio_selection_jobs(
@@ -4565,6 +4770,7 @@ pub fn run_gui(
                                 preview_dirty = true;
                             }
                             HitAction::ApplyAsset(aid) => {
+                                state.filters_open = false;
                                 if state.select_asset(aid).is_some() {
                                     user_edits.touched_selection = true;
                                     cancel_studio_selection_jobs(
@@ -4596,6 +4802,7 @@ pub fn run_gui(
                                 }
                             }
                             HitAction::OpenAssetStudio(aid) => {
+                                state.filters_open = false;
                                 if state.select_asset(aid).is_some() {
                                     user_edits.touched_selection = true;
                                     cancel_studio_selection_jobs(
@@ -4850,6 +5057,9 @@ pub fn run_gui(
                                                         &mut wh_worker,
                                                         &mut wh_loaded_sig,
                                                         &mut extra_worker,
+                                                        &apply_worker,
+                                                        &mut ipc_busy_since,
+                                                        &mut in_flight_apply_asset,
                                                         &mut master_resolver,
                                                         &mut preview_engine,
                                                         &cache_root,
@@ -5128,12 +5338,90 @@ pub fn run_gui(
                                 state.fx_state.fx_search_focused = false;
                             }
                             HitAction::SetFilter(fi) => {
+                                if fi == bp_ui::views::LIB_RETRY_SENTINEL {
+                                    wh_rate_limit_until = now;
+                                    extra_backoff_until = [now; 4];
+                                    wh_silent_startup = false;
+                                    state.clear_source_fetch_status(state.filter);
+                                    let q_now = state.query.trim().to_string();
+                                    match state.filter {
+                                        FilterTab::Wallhaven => {
+                                            state.wallhaven_enabled = true;
+                                            wh_seed = None;
+                                            state.wallhaven_page = 0;
+                                            state.wallhaven_last_page = 0;
+                                            state.wallhaven_loading_more = false;
+                                            let spec = build_wallhaven_search_spec(&state);
+                                            wh_worker.schedule_page_immediate(spec, 1, false, None);
+                                            wh_loaded_sig = Some(wallhaven_query_signature(&state));
+                                            state.wallhaven_searching = true;
+                                        }
+                                        FilterTab::Space => {
+                                            state.extra_loading_space = extra_worker
+                                                .schedule_source_immediate(
+                                                    ExtraSourceKind::SpaceFeeds,
+                                                    &q_now,
+                                                    1,
+                                                )
+                                                .is_some();
+                                        }
+                                        FilterTab::Konachan => {
+                                            state.konachan_enabled = true;
+                                            extra_worker
+                                                .update_config(build_extra_source_config(&state));
+                                            state.extra_loading_konachan = extra_worker
+                                                .schedule_source_immediate(
+                                                    ExtraSourceKind::Konachan,
+                                                    &q_now,
+                                                    1,
+                                                )
+                                                .is_some();
+                                        }
+                                        FilterTab::AlphaCoders => {
+                                            if state.has_alphacoders_api_key() {
+                                                state.extra_loading_alphacoders = extra_worker
+                                                    .schedule_source_immediate(
+                                                        ExtraSourceKind::AlphaCoders,
+                                                        &q_now,
+                                                        1,
+                                                    )
+                                                    .is_some();
+                                            } else {
+                                                state.focus_alphacoders_key_input();
+                                            }
+                                        }
+                                        FilterTab::All => {
+                                            if state.wallhaven_enabled {
+                                                wh_seed = None;
+                                                state.wallhaven_page = 0;
+                                                state.wallhaven_last_page = 0;
+                                                state.wallhaven_loading_more = false;
+                                                let spec = build_wallhaven_search_spec(&state);
+                                                wh_worker.schedule_page_immediate(
+                                                    spec, 1, false, None,
+                                                );
+                                                wh_loaded_sig =
+                                                    Some(wallhaven_query_signature(&state));
+                                                state.wallhaven_searching = true;
+                                            }
+                                            extra_worker.set_purity(state.content_purity.into());
+                                            state.extra_loading_space = true;
+                                            state.extra_loading_konachan = state.konachan_enabled;
+                                            state.extra_loading_alphacoders =
+                                                state.has_alphacoders_api_key();
+                                            extra_worker.schedule_all_enabled_immediate(&q_now, 1);
+                                        }
+                                        _ => {}
+                                    }
+                                    continue;
+                                }
                                 let tab = FilterTab::from_u8(fi).unwrap_or(FilterTab::All);
                                 let was_konachan = state.konachan_enabled;
                                 state.set_filter(tab);
                                 let q_now = state.query.trim().to_string();
                                 match tab {
                                     FilterTab::Space if !state.extra_loading_space => {
+                                        state.clear_source_fetch_status(FilterTab::Space);
                                         state.extra_loading_space = extra_worker
                                             .schedule_source_immediate(
                                                 ExtraSourceKind::SpaceFeeds,
@@ -5158,6 +5446,7 @@ pub fn run_gui(
                                         if (!was_konachan || !has_konachan_items)
                                             && !state.extra_loading_konachan
                                         {
+                                            state.clear_source_fetch_status(FilterTab::Konachan);
                                             state.extra_loading_konachan = extra_worker
                                                 .schedule_source_immediate(
                                                     ExtraSourceKind::Konachan,
@@ -5180,6 +5469,9 @@ pub fn run_gui(
                                                 .iter()
                                                 .any(|it| it.source == ItemSource::AlphaCoders);
                                             if !has_ac_items && !state.extra_loading_alphacoders {
+                                                state.clear_source_fetch_status(
+                                                    FilterTab::AlphaCoders,
+                                                );
                                                 state.extra_loading_alphacoders = extra_worker
                                                     .schedule_source_immediate(
                                                         ExtraSourceKind::AlphaCoders,
@@ -5258,6 +5550,7 @@ pub fn run_gui(
                                             .uploaded_hero_id()
                                             .is_some_and(|id| purged_before.contains(&id)));
                                 state.reset_filters();
+                                state.clear_source_fetch_status(FilterTab::All);
                                 if prev_p != ContentPurity::Sfw {
                                     apply_purity_step_down_purge(
                                         &purged_before,
@@ -5271,6 +5564,9 @@ pub fn run_gui(
                                         &mut wh_worker,
                                         &mut wh_loaded_sig,
                                         &mut extra_worker,
+                                        &apply_worker,
+                                        &mut ipc_busy_since,
+                                        &mut in_flight_apply_asset,
                                         &mut master_resolver,
                                         &mut preview_engine,
                                         &cache_root,
@@ -5669,6 +5965,7 @@ pub fn run_gui(
                 state.wallhaven_last_page = 0;
                 state.wallhaven_total = 0;
                 state.wallhaven_loading_more = false;
+                state.clear_source_fetch_status(FilterTab::Wallhaven);
                 let spec = build_wallhaven_search_spec(&state);
                 wh_worker.schedule_page(spec, 1, false, None);
                 state.wallhaven_searching = true;
@@ -5751,6 +6048,11 @@ pub fn run_gui(
             if let Some(seed) = update.seed {
                 wh_seed = Some(seed);
             }
+            if update.rate_limited || is_error_status(&update.status) {
+                state.wh_fetch_status = classify_fetch_status(&update.status, update.rate_limited);
+            } else if !update.items.is_empty() || update.done {
+                state.wh_fetch_status = SourceFetchStatus::Idle;
+            }
             if !update.status.is_empty() {
                 if wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty() {
                     eprintln!("rastra: offline Wallhaven startup preload: {}", update.status);
@@ -5801,6 +6103,13 @@ pub fn run_gui(
             }
             if let Some(err_msg) = &extra_update.error {
                 extra_backoff_until[slot] = now + Duration::from_secs(10);
+                let status_kind = classify_fetch_status(err_msg, false);
+                match extra_update.source {
+                    ExtraSourceKind::SpaceFeeds => state.space_fetch_status = status_kind,
+                    ExtraSourceKind::Konachan => state.konachan_fetch_status = status_kind,
+                    ExtraSourceKind::AlphaCoders => state.alphacoders_fetch_status = status_kind,
+                    ExtraSourceKind::PolyHaven => {}
+                }
                 eprintln!(
                     "rastra: extra source {} offline/unavailable: {err_msg}",
                     extra_update.source.id()
@@ -5828,14 +6137,17 @@ pub fn run_gui(
                         state.polyhaven_has_more = extra_update.has_more;
                     }
                     ExtraSourceKind::SpaceFeeds => {
+                        state.space_fetch_status = SourceFetchStatus::Idle;
                         state.space_page = extra_update.page;
                         state.space_has_more = extra_update.has_more;
                     }
                     ExtraSourceKind::Konachan => {
+                        state.konachan_fetch_status = SourceFetchStatus::Idle;
                         state.konachan_page = extra_update.page;
                         state.konachan_has_more = extra_update.has_more;
                     }
                     ExtraSourceKind::AlphaCoders => {
+                        state.alphacoders_fetch_status = SourceFetchStatus::Idle;
                         state.alphacoders_page = extra_update.page;
                         state.alphacoders_has_more = extra_update.has_more;
                     }
@@ -8001,10 +8313,15 @@ mod tests {
         let mut wh_worker = WallhavenWorker::spawn_with_wake(None, None);
         let mut wh_loaded_sig = Some(wallhaven_query_signature(&state));
         let mut extra_worker = ExtraSourcesWorker::spawn_with_wake(ExtraSourceConfig::default(), None);
+        let apply_worker = ApplyWorker::spawn_with_wake(None);
+        let mut ipc_busy_since = Some(Instant::now());
+        let mut in_flight_apply_asset = Some(nsfw_id);
+        state.ipc_busy = true;
+        state.applied_asset_id = Some(nsfw_id);
         let mut master_resolver = MasterResolver::spawn();
         let mut preview_dirty = false;
 
-        // Step down NSFW -> SFW: must purge item, source, GPU LRU slot, disk files, and reset Studio hero!
+        // Step down NSFW -> SFW: must purge item, source, GPU LRU slot, disk files, cancel in-flight apply, and reset Studio hero!
         let purged = state.set_content_purity(ContentPurity::Sfw);
         assert_eq!(purged, vec![nsfw_id]);
         apply_purity_step_down_purge(
@@ -8019,6 +8336,9 @@ mod tests {
             &mut wh_worker,
             &mut wh_loaded_sig,
             &mut extra_worker,
+            &apply_worker,
+            &mut ipc_busy_since,
+            &mut in_flight_apply_asset,
             &mut master_resolver,
             &mut preview_engine,
             Path::new(&env.catalog_cache_dir()),
@@ -8031,6 +8351,10 @@ mod tests {
         assert!(!thumb_pipe.lru.contains(nsfw_id), "GPU thumb LRU slot must be freed");
         assert!(!thumb_disk.exists(), "cached NSFW thumb file on disk must be deleted");
         assert!(!master_disk.exists(), "cached NSFW master file on disk must be deleted");
+        assert!(!state.ipc_busy, "in-flight apply for purged asset must be cancelled");
+        assert_eq!(in_flight_apply_asset, None);
+        assert_eq!(ipc_busy_since, None);
+        assert_eq!(state.applied_asset_id, None, "purged applied_asset_id must be cleared");
         assert_eq!(
             state.effective_selected_id(),
             Some(shader_id),
@@ -8038,6 +8362,120 @@ mod tests {
         );
         assert_eq!(preview_engine.uploaded_hero_id(), None, "HERO_IMAGE_SLOT must be released");
         assert!(preview_dirty);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v231_mt13_import_canonicalize_64mib_limit_and_fetch_status_classification() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_mt13_import_limits_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let mut idx_map = rebuild_item_index_map(&state.items);
+
+        // 1. Folder path rejected cleanly.
+        assert!(!import_dropped_or_picked_path(
+            dir.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert!(state.status_is_error() && state.status.contains("FOLDER"));
+
+        // 2. Empty file rejected cleanly.
+        let empty_png = dir.join("empty.png");
+        fs::write(&empty_png, b"").unwrap();
+        assert!(!import_dropped_or_picked_path(
+            empty_png.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert!(state.status_is_error() && state.status.contains("EMPTY"));
+
+        // 3. Unsupported extension rejected cleanly.
+        let notes_txt = dir.join("notes.txt");
+        fs::write(&notes_txt, b"hello").unwrap();
+        assert!(!import_dropped_or_picked_path(
+            notes_txt.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert!(state.status_is_error() && state.status.contains("UNSUPPORTED"));
+
+        // 4. Image exceeding 64 MiB limit rejected cleanly.
+        let huge_png = dir.join("huge.png");
+        let f = fs::File::create(&huge_png).unwrap();
+        f.set_len(IMAGE_MAX_BYTES + 1).unwrap();
+        drop(f);
+        assert!(!import_dropped_or_picked_path(
+            huge_png.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert!(state.status_is_error() && state.status.contains("64 MB"));
+
+        // 5. Quoted & tilde-prefixed valid PNG canonicalizes and deduplicates cleanly.
+        let valid_png = dir.join("alpine.png");
+        fs::write(&valid_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let before_len = state.items.len();
+        assert!(import_dropped_or_picked_path(
+            "  \"~/alpine.png\"  ",
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert!(!state.status_is_error());
+        assert_eq!(state.items.len(), before_len + 1);
+        let canon = fs::canonicalize(&valid_png).unwrap();
+        let added_id = state.selected_asset_id.unwrap();
+        assert_eq!(sources.get(&added_id).unwrap().target, canon.to_string_lossy());
+        // Re-importing the exact same file via raw path deduplicates instead of duplicating.
+        assert!(import_dropped_or_picked_path(
+            valid_png.to_str().unwrap(),
+            &mut state,
+            &mut sources,
+            &mut idx_map,
+            &env,
+        ));
+        assert_eq!(state.items.len(), before_len + 1);
+
+        // 6. Structured fetch status classification covers 429, 401/403, offline, and generic errors.
+        assert_eq!(
+            classify_fetch_status("WALLHAVEN: HTTP 429 cooldown", true),
+            SourceFetchStatus::RateLimited
+        );
+        assert_eq!(
+            classify_fetch_status("HTTP 401 Unauthorized", false),
+            SourceFetchStatus::AuthError
+        );
+        assert_eq!(
+            classify_fetch_status("transport timeout DNS failure", false),
+            SourceFetchStatus::Offline
+        );
+        assert!(matches!(
+            classify_fetch_status("HTTP 502 bad gateway", false),
+            SourceFetchStatus::Error(_)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

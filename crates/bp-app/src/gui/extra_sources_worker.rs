@@ -90,6 +90,7 @@ pub(crate) struct ExtraSourcesWorker {
     generations: Arc<[AtomicU64; 4]>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    tx: Sender<ExtraSourceUpdate>,
     rx: Receiver<ExtraSourceUpdate>,
     config: ExtraSourceConfig,
     purity: ContentPurity,
@@ -126,12 +127,13 @@ impl ExtraSourcesWorker {
         let gen_bg = Arc::clone(&generations);
         let sh_bg = Arc::clone(&shared);
         let done_bg = Arc::clone(&done);
+        let tx_bg = tx.clone();
         let init_cfg = config.clone();
         let handle = match thread::Builder::new()
             .name("rastra-extra-sources".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
-                worker_loop(gen_bg, sh_bg, tx, init_cfg, wake);
+                worker_loop(gen_bg, sh_bg, tx_bg, init_cfg, wake);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -147,6 +149,7 @@ impl ExtraSourcesWorker {
             generations,
             shared,
             done,
+            tx,
             rx,
             config,
             purity: ContentPurity::Sfw,
@@ -237,6 +240,11 @@ impl ExtraSourcesWorker {
         self.schedule_all_enabled_with_delay(query_text.trim(), page, Duration::ZERO)
     }
 
+    /// True if the background worker thread failed to spawn or exited unexpectedly.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d)
+    }
+
     /// Schedule an immediate fetch for a single active source (tab switch refresh or infinite scroll)
     /// without cancelling other sources' in-flight work.
     pub(crate) fn schedule_source_immediate(
@@ -253,10 +261,25 @@ impl ExtraSourcesWorker {
             _ => 18,
         };
         let trimmed = query_text.trim();
+        let next_gen = bump_generation(&self.generations[source_slot(source)]);
+        if self.is_dead() {
+            if let Err(e) = self.tx.send(ExtraSourceUpdate {
+                generation: next_gen,
+                source,
+                query_text: trimmed.to_string(),
+                items: Vec::new(),
+                attribution: source.required_attribution_banner(),
+                page: page.max(1),
+                has_more: false,
+                error: Some("WORKER UNAVAILABLE".to_string()),
+            }) {
+                eprintln!("rastra: extra sources update channel closed: {e}");
+            }
+            return Some(next_gen);
+        }
         let Ok(mut st) = self.shared.0.lock() else {
             return None;
         };
-        let next_gen = bump_generation(&self.generations[source_slot(source)]);
         st.queue.retain(|j| j.source != source);
         st.queue.push_back(PendingExtraJob {
             generation: next_gen,
@@ -283,6 +306,23 @@ impl ExtraSourcesWorker {
         for (i, slot) in self.generations.iter().enumerate() {
             gens[i] = bump_generation(slot);
             last_gen = gens[i];
+        }
+        if self.is_dead() {
+            for source in sources {
+                if let Err(e) = self.tx.send(ExtraSourceUpdate {
+                    generation: gens[source_slot(source)],
+                    source,
+                    query_text: trimmed_query.to_string(),
+                    items: Vec::new(),
+                    attribution: source.required_attribution_banner(),
+                    page: page.max(1),
+                    has_more: false,
+                    error: Some("WORKER UNAVAILABLE".to_string()),
+                }) {
+                    eprintln!("rastra: extra sources update channel closed: {e}");
+                }
+            }
+            return last_gen;
         }
         if let Ok(mut st) = self.shared.0.lock() {
             st.queue.clear();

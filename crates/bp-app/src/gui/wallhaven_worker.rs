@@ -279,6 +279,11 @@ impl WallhavenWorker {
         })
     }
 
+    /// True if the background worker thread failed to spawn or exited unexpectedly.
+    pub fn is_dead(&self) -> bool {
+        self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d)
+    }
+
     /// Cancel any in-flight or debounced search immediately.
     pub fn cancel(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -313,8 +318,30 @@ impl WallhavenWorker {
         append: bool,
         seed: Option<String>,
     ) -> u64 {
+        self.schedule_page_internal(spec, page, append, seed, false)
+    }
+
+    /// Immediate dispatch variant (skips the 350 ms input debounce, e.g. on Search Enter or Retry).
+    pub fn schedule_page_immediate(
+        &mut self,
+        spec: WallhavenSearchSpec,
+        page: u16,
+        append: bool,
+        seed: Option<String>,
+    ) -> u64 {
+        self.schedule_page_internal(spec, page, append, seed, true)
+    }
+
+    fn schedule_page_internal(
+        &mut self,
+        spec: WallhavenSearchSpec,
+        page: u16,
+        append: bool,
+        seed: Option<String>,
+        immediate: bool,
+    ) -> u64 {
         let page_clamped = page.max(1);
-        let worker_dead = self.handle.is_none() || self.done.0.lock().is_ok_and(|d| *d);
+        let worker_dead = self.is_dead();
         if append {
             if self.generation == 0 {
                 self.generation = 1;
@@ -350,7 +377,7 @@ impl WallhavenWorker {
             if append && (st.pending.is_some() || st.in_flight_generation == Some(gen_id)) {
                 return gen_id;
             }
-            let job = if append || raw_owned.is_empty() {
+            let job = if immediate || append || raw_owned.is_empty() {
                 self.edits.schedule_immediate(search.clone())
             } else {
                 self.edits.schedule(search.clone())
@@ -710,8 +737,11 @@ fn worker_loop(
                 }
             }
         }
+        let superseded = shared.0.lock().is_ok_and(|st| {
+            st.shutdown || st.pending.as_ref().is_some_and(|p| p.generation != pending.generation)
+        });
         clear_in_flight(&shared);
-        if cancelled {
+        if cancelled || superseded {
             continue;
         }
 
