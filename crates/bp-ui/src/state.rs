@@ -2218,12 +2218,16 @@ impl GuiState {
     pub fn set_filter(&mut self, tab: FilterTab) {
         let auto_enable = (tab == FilterTab::Wallhaven && !self.wallhaven_enabled)
             || (tab == FilterTab::Konachan && !self.konachan_enabled);
-        if self.filter != tab || auto_enable {
+        let tab_changed = self.filter != tab;
+        if tab_changed || auto_enable {
             self.filter = tab;
             if tab == FilterTab::Wallhaven {
                 self.wallhaven_enabled = true;
             } else if tab == FilterTab::Konachan {
                 self.konachan_enabled = true;
+            }
+            if tab_changed && !self.ipc_busy && self.status_scope == Some(GuiView::Library) {
+                self.dismiss_status();
             }
             self.reset_scroll_and_hover();
             self.sync_layout();
@@ -2307,8 +2311,13 @@ impl GuiState {
     }
 
     pub fn set_wallhaven_topic(&mut self, topic: WallhavenTopic) {
-        if self.wallhaven_topic != topic {
-            self.wallhaven_topic = topic;
+        let next = if topic != WallhavenTopic::All && self.wallhaven_topic == topic {
+            WallhavenTopic::All
+        } else {
+            topic
+        };
+        if self.wallhaven_topic != next {
+            self.wallhaven_topic = next;
             self.reset_scroll_and_hover();
             self.sync_layout();
         }
@@ -2628,6 +2637,16 @@ impl GuiState {
 
     pub fn pop_query_char(&mut self) {
         if self.query.pop().is_some() {
+            self.reset_scroll_and_hover();
+            self.sync_layout();
+        }
+    }
+
+    /// Clear the active Library search query while keeping the Search bar focus unchanged.
+    pub fn clear_query(&mut self) {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.wallhaven_results_query = None;
             self.reset_scroll_and_hover();
             self.sync_layout();
         }
