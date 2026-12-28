@@ -30,8 +30,8 @@ use bp_ui::virtual_grid::AssetId;
 use crate::catalog_runtime::resolve_v2_detail;
 use crate::commands::{AppEnv, install_depth_model_verified};
 use crate::gui::apply_worker::{
-    download_extra_source_master_cancellable, download_wallhaven_master_cancellable,
-    resolve_verified_catalog_entry_cancellable,
+    download_extra_source_master_gated, download_wallhaven_master_gated,
+    resolve_verified_catalog_entry_gated,
 };
 use crate::gui::studio_preview::{
     FileMetaStamp, MAX_CUSTOM_WGSL_BYTES, compact_shader_err, decode_studio_image,
@@ -234,6 +234,7 @@ pub(crate) struct MasterResolver {
     wake: Option<Arc<WakeSignal>>,
 
     master_gen: Arc<AtomicU64>,
+    master_commit_gate: Arc<Mutex<()>>,
     master_shared: Arc<(Mutex<MasterShared>, Condvar)>,
     master_done: Arc<(Mutex<bool>, Condvar)>,
     master_rx: Receiver<MasterOutcome>,
@@ -273,6 +274,7 @@ impl MasterResolver {
 
     pub(crate) fn spawn_with_wake(wake: Option<Arc<WakeSignal>>) -> Self {
         let master_gen = Arc::new(AtomicU64::new(0));
+        let master_commit_gate = Arc::new(Mutex::new(()));
         let master_shared = Arc::new((
             Mutex::new(MasterShared {
                 pending: None,
@@ -284,6 +286,7 @@ impl MasterResolver {
         let (master_tx, master_rx) = mpsc::channel::<MasterOutcome>();
 
         let m_gen_bg = Arc::clone(&master_gen);
+        let m_gate_bg = Arc::clone(&master_commit_gate);
         let m_sh_bg = Arc::clone(&master_shared);
         let m_done_bg = Arc::clone(&master_done);
         let m_wake_bg = wake.clone();
@@ -291,7 +294,7 @@ impl MasterResolver {
             .name("rastra-master-resolver".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(m_done_bg);
-                master_worker_loop(m_gen_bg, m_sh_bg, master_tx, m_wake_bg);
+                master_worker_loop(m_gen_bg, m_gate_bg, m_sh_bg, master_tx, m_wake_bg);
             }) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -370,6 +373,7 @@ impl MasterResolver {
         Self {
             wake,
             master_gen,
+            master_commit_gate,
             master_shared,
             master_done,
             master_rx,
@@ -524,17 +528,29 @@ impl MasterResolver {
         true
     }
 
-    /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card)
-    /// and immediately release any buffered 4K RGBA outcome from `master_rx`.
+    /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card,
+    /// or during Strict Instant Purge) and immediately synchronize with any in-progress disk
+    /// publish rename so no cancelled download can publish files after `cancel_master()` returns.
     /// Preserves per-asset failure cooldowns so alternating offline cards does not bypass backoff.
     pub(crate) fn cancel_master(&mut self) {
-        if self.active_master_asset.is_some() {
-            bump_gen(&self.master_gen);
-            self.active_master_asset = None;
+        bump_gen(&self.master_gen);
+        self.active_master_asset = None;
+        {
             let mut st = self.master_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.pending = None;
         }
+        // Synchronize after releasing `master_shared` so an in-flight publish rename completes
+        // or aborts before callers purge disk files / ledger entries.
+        {
+            let _gate = self.master_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+        }
         while self.master_rx.try_recv().is_ok() {}
+    }
+
+    /// Synchronize with any in-progress publish/rename critical section on the master resolver
+    /// without cancelling an allowed in-flight job.
+    pub(crate) fn sync_commit_gate(&self) {
+        let _gate = self.master_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
     }
 
     /// Returns `true` when `asset_id` currently has an in-flight 4K master job.
@@ -932,11 +948,13 @@ fn is_stale(gen_atom: &AtomicU64, expected: u64) -> bool {
 fn resolve_master_job(
     job: &MasterJob,
     gen_atom: &AtomicU64,
+    commit_gate: &Mutex<()>,
     host: &dyn WallpaperHost,
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
     shard_order: &mut std::collections::VecDeque<String>,
 ) -> Result<DecodedMaster, String> {
     let cancel = Some((gen_atom, job.generation));
+    let gate = Some(commit_gate);
     let path_str = match &job.source {
         MasterSource::LocalFile(p) => p.to_string_lossy().into_owned(),
         MasterSource::VideoPoster { video_path } => {
@@ -947,7 +965,7 @@ fn resolve_master_job(
             poster.to_string_lossy().into_owned()
         }
         MasterSource::CatalogV1(entry) => {
-            resolve_verified_catalog_entry_cancellable(entry, host, &job.env, cancel)?
+            resolve_verified_catalog_entry_gated(entry, host, &job.env, cancel, gate)?
         }
         MasterSource::CatalogV2 {
             bucket_root,
@@ -995,13 +1013,13 @@ fn resolve_master_job(
                 attribution: detail.attribution,
                 default_fx: detail.default_fx,
             };
-            resolve_verified_catalog_entry_cancellable(&entry, host, &job.env, cancel)?
+            resolve_verified_catalog_entry_gated(&entry, host, &job.env, cancel, gate)?
         }
         MasterSource::Wallhaven { id, master_url } => {
-            download_wallhaven_master_cancellable(id, master_url, host, &job.env, cancel)?
+            download_wallhaven_master_gated(id, master_url, host, &job.env, cancel, gate)?
         }
         MasterSource::ExtraSource { id, master_url } => {
-            download_extra_source_master_cancellable(id, master_url, host, &job.env, cancel)?
+            download_extra_source_master_gated(id, master_url, host, &job.env, cancel, gate)?
         }
     };
 
@@ -1021,6 +1039,7 @@ fn resolve_master_job(
 
 fn master_worker_loop(
     gen_atom: Arc<AtomicU64>,
+    commit_gate: Arc<Mutex<()>>,
     shared: Arc<(Mutex<MasterShared>, Condvar)>,
     tx: Sender<MasterOutcome>,
     wake: Option<Arc<WakeSignal>>,
@@ -1050,7 +1069,14 @@ fn master_worker_loop(
             continue;
         }
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resolve_master_job(&job, &gen_atom, &host, &mut shard_cache, &mut shard_order)
+            resolve_master_job(
+                &job,
+                &gen_atom,
+                &commit_gate,
+                &host,
+                &mut shard_cache,
+                &mut shard_order,
+            )
         })) {
             Ok(r) => r,
             Err(_) => Err("master resolver job panicked".to_string()),

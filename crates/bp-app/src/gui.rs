@@ -4625,18 +4625,56 @@ fn item_source_from_ledger_tag(tag: &str) -> ItemSource {
     }
 }
 
+/// Returns `true` ONLY when `symlink_metadata` explicitly confirms `ErrorKind::NotFound`.
+/// Permission, access, and other I/O errors return `false` (fail-closed).
+fn is_confirmed_not_found(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn remove_cache_bounded_file(path: &Path, cache_canon: &Path) -> bool {
     let resolved = match fs::canonicalize(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if is_confirmed_not_found(path) {
+                return true;
+            }
+            // Broken symlink still exists at `path`: resolve parent so we can remove it if bounded.
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return !path.exists();
+                return false;
             };
-            let Ok(cp) = fs::canonicalize(parent) else {
-                return !path.exists();
+            match fs::canonicalize(parent) {
+                Ok(cp) => cp.join(name),
+                Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(pe) => {
+                    eprintln!(
+                        "rastra: canonicalize parent failed during purge (fail-closed) {}: {pe}",
+                        path.display()
+                    );
+                    return false;
+                }
+            }
+        }
+        Err(e) => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                eprintln!(
+                    "rastra: canonicalize failed during purge (fail-closed) {}: {e}",
+                    path.display()
+                );
+                return false;
             };
-            cp.join(name)
+            match fs::canonicalize(parent) {
+                Ok(cp) => cp.join(name),
+                Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                    return is_confirmed_not_found(path);
+                }
+                Err(pe) => {
+                    eprintln!(
+                        "rastra: canonicalize parent failed during purge (fail-closed) {}: {pe}",
+                        path.display()
+                    );
+                    return false;
+                }
+            }
         }
     };
     if resolved.starts_with(cache_canon) {
@@ -4757,8 +4795,13 @@ impl NonSfwLedger {
     }
 
     fn has_existing_disk_file(rec: &NonSfwRecord) -> bool {
-        rec.master_disk_path.as_deref().is_some_and(Path::exists)
-            || rec.cached_object_paths.iter().any(|p| p.exists())
+        rec.master_disk_path
+            .as_deref()
+            .is_some_and(|p| !is_confirmed_not_found(p))
+            || rec
+                .cached_object_paths
+                .iter()
+                .any(|p| !is_confirmed_not_found(p))
     }
 
     fn prune_to_budget(&mut self, active_ids: &HashSet<AssetId>) -> bool {
@@ -4788,7 +4831,10 @@ impl NonSfwLedger {
     }
 
     fn persist_to_cache_root(&self, cache_root: &Path) {
-        if self.corrupt_fail_closed && self.by_id.is_empty() {
+        // Never replace a corrupt/untrusted ledger file with partial in-memory state; preserve
+        // `corrupt_fail_closed` across restarts so previously cached community files never
+        // resurface as SFW.
+        if self.corrupt_fail_closed {
             return;
         }
         let path = Self::ledger_path(cache_root);
@@ -6458,10 +6504,81 @@ fn apply_purity_step_down_purge(
     env: &AppEnv,
     preview_dirty: &mut bool,
 ) -> usize {
+    // 0. Collect candidate purged IDs and paths BEFORE cancelling workers or deleting files.
     let mut all_purged: HashSet<AssetId> = purged_ids.iter().copied().collect();
-    let cache_canon = fs::canonicalize(cache_root).ok();
+    let mut purged_path_keys: HashSet<String> = HashSet::new();
+    for (&aid, rec) in &non_sfw_ledger.by_id {
+        if !next_purity.allows(rec.rating) {
+            all_purged.insert(aid);
+            if let Some(mp) = &rec.master_disk_path {
+                purged_path_keys.insert(norm_path_key(mp));
+            }
+            for cp in &rec.cached_object_paths {
+                purged_path_keys.insert(norm_path_key(cp));
+            }
+        }
+    }
+    for sv in &state.saved_items {
+        let low_p = norm_path_key(Path::new(&sv.path));
+        if !next_purity.allows(sv.rating)
+            || all_purged.contains(&sv.id)
+            || purged_path_keys.contains(&low_p)
+        {
+            all_purged.insert(sv.id);
+        }
+    }
 
-    // 1. Purge all tracked non-SFW records exceeding `next_purity`, including items that
+    // 1. Cancel & synchronize ALL background downloaders BEFORE deleting any disk files or
+    //    dropping ledger entries so no in-flight worker can publish a disallowed file after purge.
+    let in_flight_allowed = in_flight_apply_asset.is_none_or(|aid| {
+        !all_purged.contains(&aid)
+            && (state
+                .items
+                .iter()
+                .any(|it| it.id == aid && next_purity.allows(it.rating))
+                || state
+                    .saved_items
+                    .iter()
+                    .any(|sv| sv.id == aid && next_purity.allows(sv.rating)))
+    });
+    if !in_flight_allowed {
+        apply_worker.cancel();
+        state.ipc_busy = false;
+        *ipc_busy_since = None;
+        *in_flight_apply_asset = None;
+        *in_flight_apply_sig = None;
+        state.clear_status_tag(StatusTag::Applying);
+    } else {
+        apply_worker.sync_commit_gate();
+    }
+    if !all_purged.is_empty() || hero_or_sel_purged {
+        master_resolver.cancel_master();
+    } else {
+        master_resolver.sync_commit_gate();
+    }
+    wh_worker.cancel_and_drain();
+    *wh_loaded_sig = None;
+    state.wallhaven_searching = false;
+    state.wallhaven_loading_more = false;
+    extra_worker.purge_and_set_purity(next_purity.into());
+    state.extra_loading_space = false;
+    state.extra_loading_konachan = false;
+    state.extra_loading_alphacoders = false;
+    thumb_pipe.worker.bump_generation_and_drain();
+
+    let cache_canon = match fs::canonicalize(cache_root) {
+        Ok(c) => Some(c),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "rastra: canonicalize cache_root {} failed during purge (fail-closed): {e}",
+                cache_root.display()
+            );
+            None
+        }
+    };
+
+    // 2. Purge all tracked non-SFW records exceeding `next_purity`, including items that
     //    previously rotated out of `state.items` and were re-discovered in `saved_items` from disk.
     //    Fail closed: only drop ledger entries whose disk files were confirmed deleted/absent.
     let drained_records = non_sfw_ledger.purge_matching(
@@ -6469,7 +6586,6 @@ fn apply_purity_step_down_purge(
         |rec| delete_non_sfw_record_disk_files(rec, cache_root, env),
         cache_root,
     );
-    let mut purged_path_keys: HashSet<String> = HashSet::new();
     for (aid, rec) in &drained_records {
         all_purged.insert(*aid);
         if let Some(mp) = &rec.master_disk_path {
@@ -6480,7 +6596,7 @@ fn apply_purity_step_down_purge(
         }
     }
 
-    // 2. Also purge any `saved_items` matching a disallowed rating or drained disk path.
+    // 3. Also purge any `saved_items` matching a disallowed rating or drained disk path.
     for sv in &state.saved_items {
         let low_p = norm_path_key(Path::new(&sv.path));
         if !next_purity.allows(sv.rating)
@@ -6490,7 +6606,7 @@ fn apply_purity_step_down_purge(
             all_purged.insert(sv.id);
             let removed = match cache_canon.as_deref() {
                 Some(canon) => remove_cache_bounded_file(Path::new(&sv.path), canon),
-                None => !Path::new(&sv.path).exists(),
+                None => is_confirmed_not_found(Path::new(&sv.path)),
             };
             if !removed && sv.rating != ContentRating::Sfw {
                 non_sfw_ledger.record_locked_saved_file(
@@ -6515,25 +6631,6 @@ fn apply_purity_step_down_purge(
     }
     *item_idx_by_id = rebuild_item_index_map(&state.items);
 
-    if in_flight_apply_asset.is_some_and(|aid| all_purged.contains(&aid)) {
-        apply_worker.cancel();
-        state.ipc_busy = false;
-        *ipc_busy_since = None;
-        *in_flight_apply_asset = None;
-        *in_flight_apply_sig = None;
-        state.clear_status_tag(StatusTag::Applying);
-    }
-
-    wh_worker.cancel_and_drain();
-    *wh_loaded_sig = None;
-    state.wallhaven_searching = false;
-    state.wallhaven_loading_more = false;
-    extra_worker.purge_and_set_purity(next_purity.into());
-    state.extra_loading_space = false;
-    state.extra_loading_konachan = false;
-    state.extra_loading_alphacoders = false;
-    thumb_pipe.worker.bump_generation_and_drain();
-
     let cur_cfg = load_config_fast(env);
     refresh_saved_items_with_ledger(state, sources_by_id, &cur_cfg, env, None, Some(non_sfw_ledger));
     state.saved_items.retain(|sv| !all_purged.contains(&sv.id));
@@ -6554,7 +6651,6 @@ fn apply_purity_step_down_purge(
                     .any(|sv| sv.id == hid && next_purity.allows(sv.rating)))
     });
     if sel_was_purged || !hero_still_allowed {
-        master_resolver.cancel_master();
         master_resolver.cancel_shader();
         master_resolver.cancel_depth();
         if sel_was_purged {
@@ -6594,7 +6690,6 @@ fn purge_wallhaven_nsfw_on_key_cleared(
     state.wallhaven_searching = false;
     state.wallhaven_loading_more = false;
 
-    let cache_canon = fs::canonicalize(cache_root).ok();
     let mut hero_or_sel_purged = state
         .effective_selected_id()
         .and_then(|id| item_idx_by_id.get(&id))
@@ -6611,13 +6706,64 @@ fn purge_wallhaven_nsfw_on_key_cleared(
             });
 
     let mut all_purged: HashSet<AssetId> = state.purge_wallhaven_nsfw_items().into_iter().collect();
+    let mut purged_path_keys: HashSet<String> = HashSet::new();
+    for (&aid, rec) in &non_sfw_ledger.by_id {
+        if rec.source == ItemSource::Wallhaven && rec.rating == ContentRating::Nsfw {
+            all_purged.insert(aid);
+            if let Some(mp) = &rec.master_disk_path {
+                purged_path_keys.insert(norm_path_key(mp));
+            }
+            for cp in &rec.cached_object_paths {
+                purged_path_keys.insert(norm_path_key(cp));
+            }
+        }
+    }
+    for sv in &state.saved_items {
+        let low_p = norm_path_key(Path::new(&sv.path));
+        if (sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw)
+            || all_purged.contains(&sv.id)
+            || purged_path_keys.contains(&low_p)
+        {
+            all_purged.insert(sv.id);
+        }
+    }
+
+    if all_purged.is_empty() {
+        return;
+    }
+
+    // Cancel & synchronize all downloaders BEFORE deleting files or dropping ledger entries.
+    let in_flight_wh_nsfw = in_flight_apply_asset.is_some_and(|aid| all_purged.contains(&aid));
+    if in_flight_wh_nsfw {
+        apply_worker.cancel();
+        state.ipc_busy = false;
+        *ipc_busy_since = None;
+        *in_flight_apply_asset = None;
+        *in_flight_apply_sig = None;
+        state.clear_status_tag(StatusTag::Applying);
+    } else {
+        apply_worker.sync_commit_gate();
+    }
+    master_resolver.cancel_master();
+    thumb_pipe.worker.bump_generation_and_drain();
+
+    let cache_canon = match fs::canonicalize(cache_root) {
+        Ok(c) => Some(c),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "rastra: canonicalize cache_root {} failed during key-clear purge (fail-closed): {e}",
+                cache_root.display()
+            );
+            None
+        }
+    };
 
     let drained_records = non_sfw_ledger.purge_matching(
         |rec| rec.source == ItemSource::Wallhaven && rec.rating == ContentRating::Nsfw,
         |rec| delete_non_sfw_record_disk_files(rec, cache_root, env),
         cache_root,
     );
-    let mut purged_path_keys: HashSet<String> = HashSet::new();
     for (aid, rec) in &drained_records {
         all_purged.insert(*aid);
         if let Some(mp) = &rec.master_disk_path {
@@ -6637,7 +6783,7 @@ fn purge_wallhaven_nsfw_on_key_cleared(
             all_purged.insert(sv.id);
             let removed = match cache_canon.as_deref() {
                 Some(canon) => remove_cache_bounded_file(Path::new(&sv.path), canon),
-                None => !Path::new(&sv.path).exists(),
+                None => is_confirmed_not_found(Path::new(&sv.path)),
             };
             if !removed && sv.rating != ContentRating::Sfw {
                 non_sfw_ledger.record_locked_saved_file(
@@ -6649,10 +6795,6 @@ fn purge_wallhaven_nsfw_on_key_cleared(
                 );
             }
         }
-    }
-
-    if all_purged.is_empty() {
-        return;
     }
 
     if state
@@ -6675,20 +6817,10 @@ fn purge_wallhaven_nsfw_on_key_cleared(
         }
     }
     *item_idx_by_id = rebuild_item_index_map(&state.items);
-    if in_flight_apply_asset.is_some_and(|aid| all_purged.contains(&aid)) {
-        apply_worker.cancel();
-        state.ipc_busy = false;
-        *ipc_busy_since = None;
-        *in_flight_apply_asset = None;
-        *in_flight_apply_sig = None;
-        state.clear_status_tag(StatusTag::Applying);
-    }
-    thumb_pipe.worker.bump_generation_and_drain();
     let cur_cfg = load_config_fast(env);
     refresh_saved_items_with_ledger(state, sources_by_id, &cur_cfg, env, None, Some(non_sfw_ledger));
     state.saved_items.retain(|sv| !all_purged.contains(&sv.id));
     if hero_or_sel_purged {
-        master_resolver.cancel_master();
         master_resolver.cancel_shader();
         master_resolver.cancel_depth();
         select_theme_default_shader(state, sources_by_id);
@@ -12885,16 +13017,10 @@ mod tests {
             state.viewport_h = h_pt as f32;
             state.mark_library_dirty();
             state.sync_layout();
-            let init_deadline = Instant::now() + Duration::from_secs(3);
-            let mut ui_ctx = loop {
-                match UiContext::init(w_pt as f32, h_pt as f32) {
-                    Ok(ctx) => break ctx,
-                    Err(-8) if Instant::now() < init_deadline => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(rc) => panic!("clay init failed: {rc}"),
-                }
-            };
+            let _clay_guard = crate::tests::APP_CLAY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut ui_ctx = UiContext::init(w_pt as f32, h_pt as f32).expect("clay init failed");
             for _ in 0..8 {
                 state.motion.step(1.0 / 60.0, state.ipc_busy);
                 let (_f, _h, _w) = ui_ctx.build_frame_with_window(state, 1.0 / 60.0);
@@ -13783,6 +13909,72 @@ mod tests {
             "corrupt non_sfw_ratings.json must still permit curated GALLERY files"
         );
 
+        // 5c. Recording a new non-SFW item during a corrupt-ledger session must NEVER overwrite
+        //     the corrupt file with partial JSON; a subsequent cold restart must still fail closed
+        //     and keep older unrated Wallhaven files hidden at SFW purity.
+        let mut corrupt_session_ledger = NonSfwLedger::load_from_cache_root(&cache_root);
+        assert!(corrupt_session_ledger.corrupt_fail_closed);
+        let new_wh_id: AssetId = 0xDEAD_BEEF_CAFE_0001;
+        let new_wh_master = cache_root.join("wallhaven").join("wh_new_nsfw_99.jpg");
+        fs::write(&new_wh_master, b"new-nsfw-wallhaven-bytes").expect("write new nsfw wallhaven file");
+        corrupt_session_ledger.record_locked_saved_file(
+            new_wh_id,
+            ItemSource::Wallhaven,
+            ContentRating::Nsfw,
+            &new_wh_master,
+            &cache_root,
+        );
+        let reloaded_after_write = NonSfwLedger::load_from_cache_root(&cache_root);
+        assert!(
+            reloaded_after_write.corrupt_fail_closed,
+            "corrupt ledger state must survive recording a new non-SFW item and restarting"
+        );
+        let mut s4 = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut s4_sources: HashMap<AssetId, LibrarySource> = HashMap::new();
+        refresh_saved_items(&mut s4, &mut s4_sources, &dummy_cfg, &env, None);
+        assert!(
+            !s4.saved_items.iter().any(|sv| sv.source == ItemSource::Wallhaven),
+            "restarted SFW session after recording a new item must still fail closed on old unrated Wallhaven files"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v240_mt28_access_error_retains_ledger_entry_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt28_access_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_root = tmp.join("cache");
+        let wh_dir = cache_root.join("wallhaven");
+        fs::create_dir_all(&wh_dir).expect("mkdir wallhaven");
+        let nsfw_file = wh_dir.join("locked_nsfw.png");
+        fs::write(&nsfw_file, b"nsfw-bytes").expect("write nsfw file");
+
+        let cache_canon = fs::canonicalize(&cache_root).expect("canon cache_root");
+        // Remove search/execute permission on parent dir so `canonicalize` / `symlink_metadata`
+        // fails with `PermissionDenied` (NOT `NotFound`).
+        fs::set_permissions(&wh_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let removed = remove_cache_bounded_file(&nsfw_file, &cache_canon);
+        let confirmed_absent = is_confirmed_not_found(&nsfw_file);
+
+        // Restore permissions before assertions so cleanup always succeeds even on failure.
+        let _ = fs::set_permissions(&wh_dir, fs::Permissions::from_mode(0o700));
+
+        assert!(
+            !removed,
+            "PermissionDenied during canonicalize/stat must fail closed (return false)"
+        );
+        assert!(
+            !confirmed_absent,
+            "PermissionDenied must never be treated as ErrorKind::NotFound"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

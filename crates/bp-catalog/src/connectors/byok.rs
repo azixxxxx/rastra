@@ -373,7 +373,7 @@ fn eval_with_unicode_ws_stripped(text: &str) -> Option<ContentRating> {
     if text.chars().any(|c| c.is_whitespace() && !c.is_ascii()) {
         let stripped: String = text
             .chars()
-            .filter(|c| !(c.is_whitespace() && !c.is_ascii()))
+            .filter(|c| !c.is_whitespace() || c.is_ascii())
             .collect();
         rating = rating.max(eval_marker_pass(&stripped)?);
     }

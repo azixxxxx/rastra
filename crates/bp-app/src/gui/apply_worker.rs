@@ -252,11 +252,17 @@ impl ApplyWorker {
             st.pending = None;
             self.shared.1.notify_all();
         }
-        // Synchronize with any in-progress pin commit section so a cancelled job cannot commit
-        // pins after `cancel()` returns.
+        // Synchronize with any in-progress publish/pin commit section so a cancelled job cannot
+        // commit files or pins after `cancel()` returns.
         let _gate = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
         while self.rx.try_recv().is_ok() {}
         generation
+    }
+
+    /// Synchronize with any in-progress publish/rename critical section on the apply worker
+    /// without cancelling an allowed in-flight job.
+    pub fn sync_commit_gate(&self) {
+        let _gate = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
     }
 
     /// Non-blocking drain of completed outcomes matching the active generation.
@@ -545,7 +551,7 @@ pub(crate) fn resolve_verified_catalog_entry_cancellable(
     resolve_verified_catalog_entry_gated(entry, host, env, cancel, None)
 }
 
-fn resolve_verified_catalog_entry_gated(
+pub(crate) fn resolve_verified_catalog_entry_gated(
     entry: &Entry,
     host: &dyn WallpaperHost,
     env: &AppEnv,
@@ -860,7 +866,7 @@ pub(crate) fn download_wallhaven_master_cancellable(
     download_wallhaven_master_gated(id, master_url, host, env, cancel, None)
 }
 
-fn download_wallhaven_master_gated(
+pub(crate) fn download_wallhaven_master_gated(
     id: &str,
     master_url: &str,
     host: &dyn WallpaperHost,
@@ -897,7 +903,7 @@ pub(crate) fn download_extra_source_master_cancellable(
     download_extra_source_master_gated(id, master_url, host, env, cancel, None)
 }
 
-fn download_extra_source_master_gated(
+pub(crate) fn download_extra_source_master_gated(
     id: &str,
     master_url: &str,
     host: &dyn WallpaperHost,
@@ -1718,6 +1724,131 @@ mod tests {
             .expect_err("mismatched locked dest must NEVER be accepted by rename fallback");
         assert!(err.contains("publish rename failed"), "unexpected error: {err}");
         *host.lock_slot.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v240_mt28_cancel_before_rename_blocks_nsfw_publish_deterministically() {
+        use bp_host::{
+            BP_ERR_IO, BP_ERR_UNSUPPORTED, BpErr, HttpDownloadResult, HttpHeader, MonitorInfo,
+            RenderImageFxOpts, RunShaderOpts, RunVideoOpts, RunWebOpts,
+        };
+        use std::sync::{Arc, Barrier};
+
+        struct BarrierDownloadHost {
+            before_rename: Arc<Barrier>,
+            after_cancel: Arc<Barrier>,
+        }
+        impl WallpaperHost for BarrierDownloadHost {
+            fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 1 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn http_download_ex(
+                &self,
+                _: &str,
+                staged_path: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[HttpHeader],
+            ) -> Result<HttpDownloadResult, BpErr> {
+                let payload = b"nsfw-master-bytes-must-never-publish";
+                fs::write(staged_path, payload).map_err(|_| BP_ERR_IO)?;
+                // Pause right after staging & before `download_staged_master` enters `commit_gate` + `rename_replace_retry`.
+                self.before_rename.wait();
+                self.after_cancel.wait();
+                Ok(HttpDownloadResult {
+                    err_code: BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: payload.len() as u64,
+                    sha256_hex: sha256_hex(payload),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rastra-mt28-cancel-before-rename-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let env = AppEnv {
+            os_tag: 0,
+            home: dir.to_string_lossy().into_owned(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            system_root: String::new(),
+        };
+        let url = "https://w.wallhaven.cc/full/ns/wallhaven-ns9999.jpg";
+        let dest = wallhaven_master_cache_path("ns9999", url, &env);
+
+        let gen_atom = Arc::new(AtomicU64::new(1));
+        let commit_gate = Arc::new(Mutex::new(()));
+        let before_rename = Arc::new(Barrier::new(2));
+        let after_cancel = Arc::new(Barrier::new(2));
+
+        let g_bg = Arc::clone(&gen_atom);
+        let gate_bg = Arc::clone(&commit_gate);
+        let b1 = Arc::clone(&before_rename);
+        let b2 = Arc::clone(&after_cancel);
+        let env_bg = env.clone();
+        let worker = std::thread::spawn(move || {
+            let host = BarrierDownloadHost {
+                before_rename: b1,
+                after_cancel: b2,
+            };
+            download_wallhaven_master_gated(
+                "ns9999",
+                url,
+                &host,
+                &env_bg,
+                Some((&g_bg, 1)),
+                Some(&gate_bg),
+            )
+        });
+
+        // Wait until the downloader has written the `.part` file and is paused immediately before
+        // returning from `http_download_ex`. Hold `commit_gate` BEFORE releasing the worker so the
+        // worker passes the pre-gate `is_cancelled` + `verify_file` checks and blocks directly at
+        // the `commit_gate` lock right before `rename_replace_retry`.
+        before_rename.wait();
+        {
+            let _held_gate = commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            after_cancel.wait();
+            // Give the worker a moment to finish `verify_file` and reach `commit_gate.lock()`.
+            std::thread::sleep(Duration::from_millis(25));
+            // Simulate purity step-down cancellation while holding `commit_gate` before releasing.
+            gen_atom.store(2, Ordering::SeqCst);
+        }
+
+        let err = worker
+            .join()
+            .expect("downloader thread join")
+            .expect_err("cancelled NSFW download must return Err");
+        assert_eq!(err, "cancelled");
+        assert!(
+            !dest.exists(),
+            "cancelled NSFW master must NEVER be published after purity step-down purge: {}",
+            dest.display()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

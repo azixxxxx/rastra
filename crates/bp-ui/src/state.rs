@@ -2283,8 +2283,8 @@ impl GuiState {
         self.items
             .retain(|it| !(it.source == ItemSource::Wallhaven && it.rating == ContentRating::Nsfw));
         self.saved_items.retain(|sv| {
-            !(sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw)
-                && !purged.contains(&sv.id)
+            !(purged.contains(&sv.id)
+                || (sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw))
         });
         if sel_was_purged {
             self.select_default_shader_fallback();

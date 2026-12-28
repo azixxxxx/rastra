@@ -2675,21 +2675,21 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
         let peak = max(src.r, max(src.g, src.b));
         let act = clamp(max(lum, 0.78 * peak), 0.0, 1.0);
 
-        // Smooth luminance-driven dot activation (eliminates dashed horizontal bar breakup!)
-        let dot_on = fx_sstep(0.05, 0.24, act);
+        // Smooth luminance-driven dot activation (eliminates dashed horizontal bar breakup while keeping dark scenes legible)
+        let dot_on = fx_sstep(0.03, 0.20, act);
         let d_sf = length(sf);
-        let lens_r = mix(0.24, 0.42, fx_sstep(0.08, 0.82, act));
+        let lens_r = mix(0.28, 0.42, fx_sstep(0.06, 0.80, act));
         let aa_s = clamp(0.85 / max(sub_sz.x, 1.5), 0.04, 0.18);
         let dot_core = (1.0 - fx_sstep(lens_r - aa_s, lens_r + aa_s, d_sf)) * dot_on;
         let core_hot = exp(-d_sf * d_sf * 14.0) * dot_on;
-        let dot_halo = exp(-d_sf * d_sf * 6.5) * 0.42 * dot_on * fx_sstep(0.08, 0.50, act);
+        let dot_halo = exp(-d_sf * d_sf * 5.2) * (0.14 + 0.42 * dot_on) * fx_sstep(0.03, 0.36, act);
 
         let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
         let amber = vec3<f32>(1.0, 0.66, 0.22) * tint;
         let vivid_src = clamp(mix(vec3<f32>(lum), src, 1.18) * 1.22, vec3<f32>(0.0), vec3<f32>(1.0));
-        let diode_base = mix(amber * (0.45 + 0.75 * act), vivid_src, eff_mix);
+        let diode_base = mix(amber * (0.48 + 0.72 * act), vivid_src, eff_mix);
         let diode_hot = mix(diode_base, vec3<f32>(1.0, 0.97, 0.88), fx_sstep(0.50, 0.95, peak) * core_hot * 0.45);
-        let pcb_gutter = vec3<f32>(0.014, 0.016, 0.022) + src * (0.06 * fx_sstep(0.40, 0.90, lum));
+        let pcb_gutter = vec3<f32>(0.022, 0.024, 0.030) + src * (0.08 * fx_sstep(0.32, 0.88, lum));
         let lit_col = pcb_gutter + diode_hot * dot_halo;
         col = fx_soft_shoulder(mix(lit_col, diode_hot, dot_core));
     } else if (mode == 7) {
@@ -3884,9 +3884,9 @@ fn emit_single_legacy_fs_main(mode: FxMode) -> String {
     let thr_line = if mode == FxMode::Bloom {
         "        let thr = clamp(0.18 + 0.58 * param_b, 0.18, 0.82);\n        let b_rad = 0.65 + 0.90 * param_c;\n"
     } else {
-        "        let thr = base_thr;\n        let b_rad = 1.0;\n"
+        "        let thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);\n        let b_rad = 1.0;\n"
     };
-    s.push_str("    if (bloom > 0.0001) {\n        let base_thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);\n");
+    s.push_str("    if (bloom > 0.0001) {\n");
     s.push_str(thr_line);
     s.push_str(
         "        let b_add = fx_bloom_tap(suv, res, bloom, thr, b_rad);\n\

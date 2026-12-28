@@ -299,6 +299,7 @@ pub fn is_rejected_space_thumb(rgba: &[u8], width: u32, height: u32) -> bool {
 /// Background thumbnail loader pool with bounded `6`-frame ready RGBA channel.
 pub struct ThumbWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    commit_gate: Arc<Mutex<()>>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
     rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>>,
@@ -332,6 +333,7 @@ impl ThumbWorker {
             }),
             Condvar::new(),
         ));
+        let commit_gate = Arc::new(Mutex::new(()));
         let ready_space = Arc::new(ReadySpace::default());
         let failures: FailureMap = Arc::new(Mutex::new(HashMap::new()));
         let rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -342,6 +344,7 @@ impl ThumbWorker {
         let mut handles = Vec::with_capacity(THUMB_WORKER_COUNT);
         for idx in 0..THUMB_WORKER_COUNT {
             let shared_bg = Arc::clone(&shared);
+            let commit_gate_bg = Arc::clone(&commit_gate);
             let ready_bg = Arc::clone(&ready_space);
             let failures_bg = Arc::clone(&failures);
             let rejected_bg = Arc::clone(&rejected_assets);
@@ -362,6 +365,7 @@ impl ThumbWorker {
                     }
                     worker_loop(
                         shared_bg,
+                        commit_gate_bg,
                         ready_bg,
                         failures_bg,
                         rejected_bg,
@@ -388,6 +392,7 @@ impl ThumbWorker {
 
         Self {
             shared,
+            commit_gate,
             ready_space,
             failures,
             rejected_assets,
@@ -616,6 +621,12 @@ impl ThumbWorker {
             st.queue.clear();
             st.asset_epochs.clear();
         }
+        // Synchronize with any in-progress thumbnail rename commit section (after releasing
+        // `shared.0` to preserve strict `commit_gate -> shared.0` lock order) so no stale
+        // worker can publish a purged thumbnail back onto disk after this call returns.
+        {
+            let _gate = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+        }
         self.pending_ready.clear();
         while self.ready_rx.try_recv().is_ok() {}
         self.failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -707,6 +718,7 @@ fn record_failure(failures: &FailureMap, asset_id: AssetId) {
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    commit_gate: Arc<Mutex<()>>,
     ready_space: Arc<ReadySpace>,
     failures: FailureMap,
     rejected_assets: Arc<Mutex<Vec<(u64, AssetId)>>>,
@@ -751,7 +763,7 @@ fn worker_loop(
         };
 
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute_job(
+            execute_job_gated(
                 &job,
                 &host,
                 &cache_root,
@@ -760,6 +772,7 @@ fn worker_loop(
                 &limiter,
                 &dest_locks,
                 Some(&shared),
+                Some(&commit_gate),
                 safety_epoch,
                 start_epoch,
             )
@@ -893,6 +906,7 @@ enum DecodedThumb {
     Failed,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_job(
     job: &ThumbJob,
@@ -903,6 +917,35 @@ fn execute_job(
     limiter: &HostLimiter,
     dest_locks: &DestLocks,
     shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    safety_epoch: u64,
+    asset_epoch: u64,
+) -> JobOutcome {
+    execute_job_gated(
+        job,
+        host,
+        cache_root,
+        shard_cache,
+        shard_order,
+        limiter,
+        dest_locks,
+        shared,
+        None,
+        safety_epoch,
+        asset_epoch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_job_gated(
+    job: &ThumbJob,
+    host: &dyn WallpaperHost,
+    cache_root: &Path,
+    shard_cache: &mut HashMap<String, Arc<V2Details>>,
+    shard_order: &mut VecDeque<String>,
+    limiter: &HostLimiter,
+    dest_locks: &DestLocks,
+    shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    commit_gate: Option<&Mutex<()>>,
     safety_epoch: u64,
     asset_epoch: u64,
 ) -> JobOutcome {
@@ -1049,6 +1092,7 @@ fn execute_job(
                     &thumb_dir,
                     &thumb_file,
                     shared,
+                    commit_gate,
                     safety_epoch,
                     job.generation,
                     job.asset_id,
@@ -1140,6 +1184,7 @@ fn download_thumb_via_host(
     thumb_dir: &Path,
     dest: &Path,
     shared: Option<&Arc<(Mutex<SharedState>, Condvar)>>,
+    commit_gate: Option<&Mutex<()>>,
     safety_epoch: u64,
     generation: u64,
     asset_id: AssetId,
@@ -1183,46 +1228,49 @@ fn download_thumb_via_host(
                     tmp.display()
                 );
                 false
-            } else if shared.is_some_and(|sh| {
-                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
-            }) {
-                false
-            } else if let Err(e) = rename_replace_retry(&tmp, dest) {
-                // Only reuse a locked existing `dest` on Windows if it is a regular non-reparse
-                // file whose bytes match the freshly downloaded `resp.body` exactly.
-                let dest_matches = fs::symlink_metadata(dest).is_ok_and(|m| {
-                    is_regular_meta(&m) && m.len() == resp.body.len() as u64
-                }) && bp_core::binary::read_file_capped(dest, MAX_THUMB_DOWNLOAD_BYTES)
-                    .is_ok_and(|existing| existing == resp.body);
-                if dest_matches {
-                    if let Err(rm_err) = remove_file_retry(&tmp) {
+            } else {
+                let _gate = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                if shared.is_some_and(|sh| {
+                    is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+                }) {
+                    false
+                } else if let Err(e) = rename_replace_retry(&tmp, dest) {
+                    // Only reuse a locked existing `dest` on Windows if it is a regular non-reparse
+                    // file whose bytes match the freshly downloaded `resp.body` exactly.
+                    let dest_matches = fs::symlink_metadata(dest).is_ok_and(|m| {
+                        is_regular_meta(&m) && m.len() == resp.body.len() as u64
+                    }) && bp_core::binary::read_file_capped(dest, MAX_THUMB_DOWNLOAD_BYTES)
+                        .is_ok_and(|existing| existing == resp.body);
+                    if dest_matches {
+                        if let Err(rm_err) = remove_file_retry(&tmp) {
+                            eprintln!(
+                                "rastra: failed to clean duplicate thumbnail temp {}: {rm_err}",
+                                tmp.display()
+                            );
+                        }
+                        true
+                    } else {
                         eprintln!(
-                            "rastra: failed to clean duplicate thumbnail temp {}: {rm_err}",
-                            tmp.display()
+                            "rastra: failed to commit thumbnail {} -> {}: {e}",
+                            tmp.display(),
+                            dest.display()
+                        );
+                        false
+                    }
+                } else if shared.is_some_and(|sh| {
+                    is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
+                }) {
+                    // Post-rename staleness re-check closes the Strict Instant Purge check-then-rename window.
+                    if let Err(rm_err) = remove_file_retry(dest) {
+                        eprintln!(
+                            "rastra: failed to remove post-purge thumbnail {}: {rm_err}",
+                            dest.display()
                         );
                     }
-                    true
-                } else {
-                    eprintln!(
-                        "rastra: failed to commit thumbnail {} -> {}: {e}",
-                        tmp.display(),
-                        dest.display()
-                    );
                     false
+                } else {
+                    true
                 }
-            } else if shared.is_some_and(|sh| {
-                is_job_stale_or_shutdown(sh, safety_epoch, generation, asset_id, asset_epoch)
-            }) {
-                // Post-rename staleness re-check closes the Strict Instant Purge check-then-rename window.
-                if let Err(rm_err) = remove_file_retry(dest) {
-                    eprintln!(
-                        "rastra: failed to remove post-purge thumbnail {}: {rm_err}",
-                        dest.display()
-                    );
-                }
-                false
-            } else {
-                true
             }
         }
         Ok(_) => false,

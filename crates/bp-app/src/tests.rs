@@ -1191,10 +1191,14 @@ fn host_http_fetcher_wires_http_download_ex_preserves_retry_after_and_redacts_se
     assert!(!format!("{cfg:?}").contains("secret_key_never_logged"));
 }
 
+/// Serialize `bp-app` unit tests that initialize the process-global Clay arena (`UiContext::init`).
+pub(crate) static APP_CLAY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "macos")]
 #[test]
 fn presenter_upload_image_slot_one_clears_metal_preview_texture() {
     use bp_ui::{GuiState, GuiView, Presenter, ThemeId, UiContext};
+    let _clay_guard = APP_CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     const GREEN_MSL: &str = r#"
 #include <metal_stdlib>
