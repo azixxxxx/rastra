@@ -1,26 +1,29 @@
-# `bp-catalog` - Legally-Clean 4K/8K Content Platform (`v1.0.0`)
+# `bp-catalog` — Legally-Clean 4K/8K Content Platform (`v2.3.1`)
 
-Zero-dependency Rust crate (`#![forbid(unsafe_code)]`, `std` only) implementing the Rastra
-`MIT` content platform per `ADR-0006`:
+Minimal-dependency Rust crate (`#![forbid(unsafe_code)]`, `std` + `lz4_flex`) implementing the Rastra
+`MIT` content platform per `ADR-0006b`, `ADR-0009`, `ADR-0011`, and `ADR-0012`:
 
 - **Strict license policy** (`license`): whitelist `Public Domain`, `US-PD`, `CC0-1.0`, `CC-BY-4.0`,
   `MIT`, `BSD-3-Clause`, `Apache-2.0`; hard reject `CC-BY-SA*`, `CC BY-NC-SA*`, `NC`, `ND`.
   Pexels and Unsplash are rejected everywhere in the built-in catalog (ToS ban on standalone
-  wallpaper apps). Pixabay and opt-in Wallhaven are BYOK-only and never enter `catalog/v1/index.json`.
-- **Signed/verified index** (`index`): `catalog/v1/index.json` schema `rastra.catalog.v1`,
-  canonical SHA-256 digest signature (`sha256-digest`) with pluggable `ed25519` verification via
-  `SignatureVerifier`, Cloudflare R2 / GitHub raw manifest loader with offline bundled fallback.
-- **Connectors** (`connectors`): NASA Images/SVS/JWST/Hubble (`US-PD`), Art Institute of Chicago
-  IIIF (`CC0`, mandatory `AIC-User-Agent`), The Met Open Access (`CC0`, object endpoint), Wikimedia
-  Commons Featured (`CC0`/`CC-BY-4.0` strict filter), read-only macOS Apple Aerials scanner
-  (`entries.json`, local-only, zero redistribution), community `rastra-pack.json` taps, Steam
-  Workshop `431960` scanner tagging SceneScript items `SCRIPTED/UNSUPPORTED`, BYOK Pixabay and
-  off-by-default opt-in Wallhaven (`Unverified Community Source`).
+  wallpaper apps). Community adapters (`Wallhaven`, `Konachan`, `Alpha Coders`, BYOK `Pixabay`)
+  never enter built-in `catalog/v1/index.json` or `catalog/v2/`.
+- **Catalog v1 & LZ4 Catalog v2** (`index`, `index_v2`):
+  - `catalog/v1/index.json` (`rastra.catalog.v1`, `59` verified entries, `~72 KB`) zero-network
+    offline fallback with canonical `sha256-digest` and pluggable `ed25519` `SignatureVerifier`.
+  - `catalog/v2/` (`rastra.catalog.v2`, `lz4_flex`) two-tier compressed index (`index.lz4` +
+    lazy `details-<NN>.lz4` shards) with atomic revision-pinned updates and rollback.
+- **Precision smart search** (`search`, `dictionary`): 187 bilingual RU/EN concepts, resolution/aspect/luma/palette filters, fail-closed exact tag matching.
+- **Connectors & `ContentPurity`** (`connectors`, `lib.rs`):
+  - Built-in verified sources: hardened `SPACE` feeds (`space_feeds.rs`: ESA Webb, ESA Hubble, ESO, NASA, filtering out constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities), Art Institute of Chicago IIIF (`CC0`), The Met Open Access (`CC0`), Wikimedia Commons Featured (`CC0`/`CC-BY-4.0`), Cleveland Museum of Art, NGA, SMK, Wellcome Collection, plus local read-only Apple Aerials (`entries.json`) and Steam Workshop `431960` scanners.
+  - Community discovery: `WALLHAVEN` (enabled by default in the Library UI, infinite pagination + optional personal API key), `ANIME` (`konachan.net`/`konachan.com`), and `ALPHA` (Alpha Coders BYOK). `POLY` (Poly Haven) is removed from active Library tabs and discovery in `v2.3.1`.
+  - Global **`ContentPurity`** (`SFW | SKETCHY | NSFW`) governs `ANIME`, `WALLHAVEN`, and `ALPHA` with unconditional illegal-tag bans and instant multi-layer downgrade purging.
 - **Transport** (`fetcher`): `HttpFetcher` trait wired in `bp-host` to `NSURLSession`/`WinHTTP`
   (zero `reqwest`/`tokio`/TLS crates), streaming SHA-256 verified downloads with atomic `.part`
-  commit, `64 MiB` image / `256 MiB` video caps.
-- **LRU disk cache** (`cache`): default `2 GiB`, configurable `512 MiB..20 GiB`, active-wallpaper
-  pinning, streaming SHA-256 verification, atomic `.part` commit, `status` / `gc`.
+  commit, `64 MiB` image / `256 MiB` video caps, and full API key redaction in logs/errors.
+- **LRU disk cache & v2 buckets** (`cache`, `v2_cache`): default `2 GiB` (`512 MiB..20 GiB`),
+  active-wallpaper pinning, streaming SHA-256 verification, atomic `.part` commit, plus bounded
+  buckets (`manifest`, `search_response`, `tag_proof`, `thumbnail`).
 - **Strict JSON** (`json`) and pure-Rust **SHA-256** (`sha256`) with size/depth caps for untrusted
   manifests and API payloads.
 

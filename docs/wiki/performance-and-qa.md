@@ -1,80 +1,83 @@
-# Performance Budgets & QA Gates
+# Performance Budgets & QA Gates (`v2.3.1`)
 
-## `v1.0.0` GA Target G5 Budgets (ADR-0006)
+## `v2.3.1` Measured G5 Results & Budgets (ADR-0006b, ADR-0012)
 
-Target budgets for the Rust + naga + clay.h architecture. Measured values are filled in as gates G3/G4/G5 execute on macOS arm64 and Predator Windows 11 x64.
+Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `x86_64`** (`2880×1800` Retina display, `1920×1080` photo, default `render_scale = 1.0`).
 
-| Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`) |
+| Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`, Predator) |
 |---|---:|---:|---:|
-| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | target | target |
-| GUI closed | `0.0 MiB` | target | target |
-| GUI live (`1280x760@2x`) | `<= 45 MiB` Mac / `<= 35 MiB` Win | target | target |
-| Daemon RSS (`aurora`, `render_scale=0.75`) | `<= 28 MiB` Mac / `<= 35 MiB` Win | target | target |
-| Daemon peak footprint | `<= 45 MiB` Mac / `<= 45 MiB` Win | target | target |
-| Daemon paused (Win) | `<= 18 MiB` via `IDXGIDevice3::Trim()` | N/A | target |
-| Static wallpaper (Image/Scene without grain) | `0.00%` CPU / `0.00%` GPU | target | target |
-| Static + grain | capped at `24 fps` | target | target |
-| Active `60 fps` CPU | Mac `< 2.0%` E-core QoS / Win `< 0.6%` | target | target |
-| Warm shader switch | `< 5 ms` | target | target |
-| Cold GUI start to Frame 1 | `< 100 ms` | target | target |
-| Desktop transitions | `350 ms` zero-alloc GPU dissolve + `200 ms` pause flywheel | target | target |
-| Preview SSD writes | `0 B/s` (in-memory ring via ABI v3) | target | target |
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | **`~3.4 MiB`** | **`~3.93 MiB`** |
+| GUI closed | `0.0 MiB` | **`0.0 MiB`** | **`0.0 MiB`** |
+| Headless D3D11 GUI churn (`10/10`) | `<= 45 MiB`, Clay `< 384 KiB` | headless PNG PASS | **`10/10 PASS`**, `18.8–38.5 MiB` GPU, Clay `64.60%` of `384 KiB` |
+| Win11 `BASELINE_IDLE` daemon | minimal | N/A | **`3.79 MiB` Commit** (`1.83 MiB` `WSPriv`, `38` DLLs, `0` GPU/Media/Net/DWrite) |
+| Win11 `INITIAL_STATIC_DIB` (`1920×1080`) | `<= 32 MiB` Commit / `< 2 MiB` `WSPriv` | N/A | **`23.77 MiB` Commit** (`-88.8%` vs `v2.3.0` `211.86 MiB`), **`0.176 MiB` `WSPriv`**, `0.359 MiB` `WS64`, **`39` DLLs** (`0` GPU/Media/DWrite/FXC) |
+| Win11 warm `aurora` switch (`2s` grace) | `< 35 ms` | N/A | **`22.0 ms`** (`12.8×` faster than `281.2 ms` without grace) |
+| Win11 120-switch soak (`10 × 12` modes) | `0` GDI/USER leaks | N/A | **`120/120 PASS`**, `0` GDI (`8->8`), `0` USER (`6->6`), settled `0.172 MiB` `WSPriv` |
+| Static wallpaper (no active GPU FX) | `0.00%` CPU / `0.00%` GPU | **`0.00%` / `0.00%`** | **`0.00%` / `0.00%`** (`STATIC_DIB`) |
+| Sustained `@ 2880×1800` `photo+animated_ascii` | `~60 fps` / `< 1%` CPU | Metal PASS | **`58.22 FPS`** (`2.089 ms/frame`, **`0.67%` total CPU**) |
+| Sustained `@ 2880×1800` `photo+flow_field` | `~60 fps` / `< 1%` CPU | Metal PASS | **`58.25 FPS`** (`3.810 ms/frame`, **`0.51%` total CPU**) |
+| Modular 69-FX `fx-qa --all` | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** (`max_msl` **`39,524 B`**, `-37.8%`) | **`69/69 PASS`** `D3DCompile /O1` (`max_hlsl` **`35,466 B`**, `-38.8%`) |
+| Local `array<` GPU spills (`shaders/fx/`, `transition.rs`) | `0` hits | **`0` hits** | **`0` hits** |
+| Preview SSD writes | `0 B/s` (ABI v3 in-memory ring) | **`0 B/s`** | **`0 B/s`** |
+| Test suite & compiler warnings | `0` warnings | **`707 passed`**, `0` clippy | **`~690+ passed`**, `0` clippy, **`0` MSVC `/W3`** |
 
-### Key Optimization Levers (ADR-0006)
+### Key Optimization Levers (`ADR-0006b` + `ADR-0012`)
 
-1. **Binary diet**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows.
-2. **clay.h UI**: C99 single-header layout engine with `384 KiB` static arena, zero `malloc` — eliminates the `137 MB` `pkg/ui` runtime floor.
-3. **naga shader pipeline**: compile-time WGSL -> MSL/HLSL translation with precompiled `.metallib`/DXBC caches — no runtime JIT spikes.
-4. **ABI v3 zero-copy**: `bp_host_render_preview_rgba` in-memory ring (`0 B/s` SSD), `bp_host_decode_scaled_rgba` hardware 1/8 DCT downscale, `bp_host_http_download` streaming with on-the-fly SHA-256.
-5. **Daemon hygiene**: `IDXGIDevice3::Trim()` on pause (Win `<= 18 MiB`), E-core QoS on macOS, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` on Windows.
-6. **Zero bloat dependencies**: inbox OS APIs (`NSURLSession`/`WinHTTP`, `ImageIO`/`WIC`, `CommonCrypto`/`BCrypt`) over heavy Rust crates. `reqwest`/`tokio`/`wgpu`/`egui`/`iced` are banned.
+1. **Binary diet**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows (`~3.4 MiB` macOS, `~3.93 MiB` Win11).
+2. **Windows 11 Hybrid `STATIC_DIB` + 10 `/DELAYLOAD` DLLs**: `bp_win_static.c` renders static photos via 32-bit exact-size RB-swizzle GDI DIB while tearing down D3D11/DXGI/DirectComposition; `crates/bp-app/build.rs` delay-loads 10 DLLs behind SEH-safe System32-pinned probes (`bp_win_delay.c`), cutting static Commit `211.86 -> 23.77 MiB` (`-88.8%`) and `WorkingSetPrivate` to `0.176 MiB`.
+3. **2s `ID3D11Device` grace reuse & idle-trimmed RGBA cache**: `bp_win_graphics.c` (`RASTRA_GRAPHICS_GRACE_MS=2000`) cuts warm `aurora` switch latency from `281.2 ms` to `22.0 ms` (`12.8×`); `bp_win_image_cache.c` trims decoded RGBA buffers after `2s` idle.
+4. **69-FX GPU shader optimization**: fixed `BP_UI_D3DCOMPILE_OPT_L1` from `(1u << 14)` (`/O0`) to `0u` (`/O1`), eliminated all local `array<` GPU stack-array spills across `shaders/fx/` and `transition.rs` (`tr_bayer8` bitwise), and tree-shook the modular WGSL stdlib (`max_msl` `63,516 -> 39,524 B`, `max_hlsl` `57,920 -> 35,466 B`).
+5. **`clay.h` UI (`384 KiB` static arena)**: zero `malloc` layout engine raised from `252 -> 384 KiB` (`64.60%` peak usage under headless D3D11 churn).
+6. **Zero bloat dependencies**: inbox OS APIs (`NSURLSession`/`WinHTTP`, `ImageIO`/`WIC`, `CommonCrypto`/`BCrypt`) over heavy Rust crates (`reqwest`/`tokio`/`wgpu`/`egui`/`iced` remain banned).
 
-## Verification Gates (G0-G7)
+## Verification Gates (G0–G7)
 
 | Gate | Exact Check | Required |
 |---|---|---|
 | **G0** | `cargo check --workspace --all-targets` | All PRs |
-| **G1** | `cargo test --workspace` (`>= 106` tests) | All PRs |
-| **G2** | `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings) | All PRs |
-| **G3** | macOS arm64 release build + Metal/CPU `smoke-render` + headless GUI PNG > 0 bytes + live IPC | All PRs |
-| **G4** | Predator Windows 11 x64 native build + `cargo test` + D3D11/DComp/HLSL/GUI headless PNG + CI | All PRs |
-| **G5** | Extreme perf budgets (table above) | `gate:perf` & releases |
-| **G6** | Independent review: DeepSeek V4.1 Flash (all PRs) + Gemini Neon (all `.m`/`.c`, ABI, security, ADR) | All PRs |
-| **G7** | Visual QA of macOS + Win11 headless PNGs against `docs/DESIGN.md` & `docs/design/01..04.jpg` | GUI & renderer PRs |
+| **G1** | `cargo test --workspace` (`707 passed` macOS, `~690+` Win11; `bp-importers`: `115` tests, `community_shaders.rs`: `16`) | All PRs |
+| **G2** | `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings) + `0` MSVC `/W3` C warnings | All PRs |
+| **G3** | macOS arm64 release build + Metal/CPU `smoke-render` + `fx-qa --all` + headless GUI PNG > 0 bytes + live IPC | All PRs |
+| **G4** | Predator Windows 11 x64 native build + `cargo test` + `windows-smoke.ps1` + D3D11/DComp/HLSL/GUI headless PNG + CI | All PRs |
+| **G5** | Extreme perf budgets (`windows-memory.ps1 -Strict`, `windows-fx-perf.ps1`, macOS RSS/binary checks) | `gate:perf` & releases |
+| **G6** | Independent review (author != reviewer) covering core/parsers, native `.m`/`.c`, ABI, security, and ADRs | All PRs |
+| **G7** | Visual QA of macOS + Win11 headless PNGs against `docs/DESIGN.md` | GUI & renderer PRs |
 
 **Process hygiene**: every live daemon test passes `--duration N`; confirm `pgrep -fl rastra` (macOS) and `Get-Process rastra` (Windows) return nothing afterwards.
 
-### `bp-importers` Crate Gates (this branch)
+## Repeatable Windows 11 Benchmark Scripts
 
-| Gate | Command | Result |
-|---|---|---|
-| G0 | `cargo check --all-targets` (in `crates/bp-importers`) | PASS |
-| G1 | `cargo test` (in `crates/bp-importers`) | PASS — 76 tests (61 unit + 15 integration) |
-| G2 | `cargo clippy --all-targets -- -D warnings` | PASS — 0 warnings |
-| Shader | All 12 `shaders/community/*.wgsl` -> naga MSL + HLSL SM 5.0 | PASS — 15/15 tests |
+Both scripts run completely isolated from user config/cache/daemons (unique `--socket`, `--duration`, and temporary `APPDATA`/`LOCALAPPDATA`, cleaned up in `finally`):
+
+```powershell
+# Static DIB & /DELAYLOAD memory + warm switch + optional 120-switch (10x12) soak
+.\scripts\windows-memory.ps1 -Binary target\release\rastra.exe -SoakCycles 10 -Strict -JsonOut mem.json
+
+# 69-FX fx-qa --all + smoke-render FX timings + headless D3D11 GUI check
+.\scripts\windows-fx-perf.ps1 -Binary target\release\rastra.exe -Frames 5 -JsonOut fx.json
+```
 
 ## Historical Baselines (`v0.1.0`–`v1.0.0-rc1`, Blood architecture)
 
 These baselines are retained for reference. The Blood `v0.0.19` architecture is permanently archived on tag `v1.0.0-blood-rc1`.
 
-### `v1.0.0-rc1` Measured Highlights (Blood, superseded by ADR-0006)
+### `v1.0.0-rc1` Measured Highlights (Blood, superseded by ADR-0006b)
 
 | Metric | macOS 15+ (`arm64`) | Windows 11 (`x86_64`) |
 |---|---:|---:|
 | Binary size | `4.13 MiB` | `4.11 MiB` |
 | Shader daemon RSS (`aurora`, `render_scale=0.75`) | `42.84 MiB` warm | `55.56 MiB` WS |
 | GPU frame time (`aurora`) | `2.87 ms` | `0.218 ms` submit |
-| Warm shader switch | `40 ms` | `1 ms` |
 | GUI peak footprint | `137-157 MB` (`pkg/ui` floor) | N/A (headless) |
 
-### Why ADR-0006 Was Necessary
+### Why ADR-0006b Was Necessary
 
-1. **`pkg/ui` runtime memory floor (`137-157 MB` on macOS `@2x`)**: `~101 MB` of unmapped Metal regions cannot be reduced from application code.
-2. **Experimental Windows toolchain**: Blood `0.0.19` does not support `--emit staticlib` on Windows, fails self-host bootstrap, requires a 45-minute 2-stage seed-IR Windows CI workflow.
-3. **Hybrid `Blood + Rust/Zig staticlib` rejected**: dual-compiler CI, MSVC CRT friction, double-FFI marshaling for zero gain.
+1. **`pkg/ui` runtime memory floor (`137-157 MB` on macOS `@2x`)**: `~101 MB` of unmapped Metal regions could not be reduced from application code.
+2. **Experimental Windows toolchain**: Blood `0.0.19` lacked `--emit staticlib` on Windows and required a 45-minute 2-stage seed-IR Windows CI workflow.
+3. **Hybrid `Blood + Rust/Zig staticlib` rejected**: dual-compiler CI, MSVC CRT friction, and double-FFI marshaling for zero gain.
 
 ## Manual Hardware QA Checklists (cannot run in headless CI)
 
-- **macOS**: behind Finder icons & desktop widgets; Space switching & Mission Control; fullscreen video/game pause on secondary display only; AC <-> Battery <-> Low Power Mode; display hotplug & resolution/Retina scale change; sleep/wake; `AVQueuePlayer` 4K loop gapless check; `LaunchAgent` autostart cycle.
-- **Windows 11 (`22H2/24H2+`)**: behind desktop icons on `Progman` (`24H2+`) and `WorkerW` fallback; **10x `explorer.exe` restarts** without losing wallpaper or exiting daemon; desktop click does NOT pause wallpaper; `Fill`/`Fit`/`Stretch` accuracy; multi-monitor (`-1`) coverage; borderless fullscreen game pause; `HKCU Run` autostart cycle; graceful IPC shutdown with zero orphan `HWND`.
-- **72-hour soak (`v1.0.0` GA)**: RSS drift `<= 5%`, zero crashes, zero GPU device-lost leaks.
+- **macOS**: behind Finder icons & desktop widgets; Space switching & Mission Control; fullscreen video/game pause on secondary display only; AC <-> Battery <-> Low Power Mode; display hotplug & Retina scale change; sleep/wake; `AVQueuePlayer` 4K loop gapless check; `LaunchAgent` autostart cycle (`LAUNCH AT LOGIN`).
+- **Windows 11 (`22H2/24H2+`)**: behind desktop icons on `Progman` (`24H2+`) and `WorkerW` fallback; **10× `explorer.exe` restarts** without losing wallpaper or exiting daemon; desktop click does NOT pause wallpaper; `Fill`/`Fit`/`Stretch` accuracy; multi-monitor (`-1`) coverage; borderless fullscreen game pause; `HKCU Run` autostart cycle (`LAUNCH AT LOGIN`); graceful IPC shutdown with zero orphan `HWND`.
+- **Extended soak**: 120-switch Windows 11 stress soak (`120/120 PASS`, `0` GDI/USER handle leaks, settled `WSPriv = 0.172 MiB`); long-duration soak target RSS drift `<= 5%`, zero crashes, zero GPU device-lost leaks.

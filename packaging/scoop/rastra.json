@@ -1,5 +1,5 @@
 {
-    "version": "2.3.0",
+    "version": "2.3.1",
     "description": "Live wallpaper engine and real-time GPU Effects Studio for Windows 11 x64, built in Rust with clay.h.",
     "homepage": "https://github.com/azixxxxx/rastra",
     "license": {
@@ -8,7 +8,7 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/azixxxxx/rastra/releases/download/v2.3.0/rastra-2.3.0-windows-x64.zip",
+            "url": "https://github.com/azixxxxx/rastra/releases/download/v2.3.1/rastra-2.3.1-windows-x64.zip",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000",
             "bin": "rastra.exe"
         }

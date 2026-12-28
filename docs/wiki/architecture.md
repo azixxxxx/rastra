@@ -1,17 +1,19 @@
-# Architecture
+# Architecture (`v2.3.1`)
 
-## Cargo Workspace (ADR-0006, `v1.0.0` GA)
+## Cargo Workspace (ADR-0006b .. ADR-0012)
 
-Rastra is a **single Cargo workspace** compiling to **one release binary** (`rastra` / `rastra.exe`, `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
+Rastra is a **single Cargo workspace** (`MSRV 1.88`) compiling to **one release binary** (`rastra` / `rastra.exe`: `~3.4 MiB` on macOS arm64, `~3.93 MiB` on Windows 11 x64; `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
 
 ```text
-rastra (bp-app, entry binary)
-  ├── bp-core     (.pkg/.tex parsers, scene/project JSON, naga WGSL->MSL/HLSL,
-  │                ADR-0004 FX shader generator, transition shaders, IPC v1 schema)
-  ├── bp-catalog  (4K/8K open content platform, license whitelist, 2 GiB LRU cache)
+rastra (bp-app, entry binary + gui/* workers + fx-qa / shader-qa)
+  ├── bp-core      (.pkg/.tex/scene/project parsers, naga WGSL->MSL/HLSL, 95 curated shaders,
+  │                 69 modular FX + fx_pack LZ4 + 256B FxParams v2, transition.rs, depth_engine,
+  │                 video_submission, IPC v1 schema)
+  ├── bp-catalog   (Catalog v1 + LZ4 v2, 187-concept search, Wallhaven/Space/Anime/Alpha
+  │                 connectors, global ContentPurity, license whitelist, 2 GiB LRU cache + buckets)
   ├── bp-importers (ISF/Shadertoy -> WGSL converters, retro palette importer)
-  ├── bp-host     (build.rs compiles host/native/* via cc; safe FFI over bp_host.h ABI v3)
-  ├── bp-ui       (clay.h layout engine, gui_motion 120Hz springs, 5 themes)
+  ├── bp-host      (build.rs compiles host/native/* via cc; safe FFI over bp_host.h ABI v3)
+  ├── bp-ui        (clay.h 384 KiB static arena, 120Hz springs, 5 WCAG AA themes, 3 views)
   └── native: host/native/{macos,windows,ui}/* (C23/ObjC, <= 350 LOC per file)
 ```
 
@@ -22,66 +24,67 @@ Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood
 - One persistent per-session daemon (`rastra daemon`) owns all monitors, pause policies, renderers, and FX pipelines. Both the floating Control Center GUI and CLI act as thin `bp-ipc v1` clients.
 - `play --daemon` and GUI Apply spawn the daemon only when its Unix socket / Named Pipe is unavailable, wait up to 2 seconds for readiness, then send `apply`.
 - Normal `stop` sends IPC only. `stop --force` validates the canonical executable path and process start time before sending a signal.
-- Closing the GUI releases its process memory immediately while wallpapers keep running in the daemon.
+- Closing the GUI releases its process memory immediately (`0.0 MiB`) while wallpapers keep running in the daemon.
 
 ```mermaid
 flowchart LR
-  GUI["Control Center (clay.h, 0px Bauhaus, on-demand)"] -- "JSON-lines IPC v1" --> D
+  GUI["Control Center (clay.h, 384 KiB arena, on-demand)"] -- "JSON-lines IPC v1" --> D
   CLI["CLI rastra"] -- "JSON-lines IPC v1" --> D
   D["rastra daemon (1 per session, all monitors)"] --> P["Event-driven Policy (occlusion, power, fullscreen, sleep)"]
-  D --> R["Per-monitor Renderers (Shader / Video / Web / Scene / Image) + FX Post-Pass"]
+  D --> R["Per-monitor Renderers (STATIC_DIB / Shader / Video / Web / Scene / Image) + FX Post-Pass"]
   R --> M["macOS: CAMetalDisplayLink, AVQueuePlayer, Metal FX/Scene, WKWebView"]
-  R --> W["Win11: DirectComposition + D3D11, IMFMediaEngineEx, HLSL FX/Scene, WebView2"]
+  R --> W["Win11: STATIC_DIB + /DELAYLOAD, DirectComposition + D3D11 (2s grace), IMFMediaEngineEx, HLSL FX/Scene, WebView2"]
   A["Autostart (LaunchAgent / HKCU Run)"] --> D
 ```
 
-## File Map (`v1.0.0` GA, ADR-0006)
+## File Map (`v2.3.1`)
 
-### `crates/bp-core/` — Core parsers, FX, naga shader pipeline
+### `crates/bp-core/` — Core parsers, FX, shaders & naga pipeline
 
-- `.pkg` zero-copy index parser + traversal-safe extractor (`PKGV0001`/`PKGV0002`)
+- `.pkg` zero-copy index parser + traversal-safe extractor (`PKGV0001`/`PKGV0002`, `512 MiB` copy cap)
 - `.tex` parser with direct `BC1/BC2/BC3` compressed GPU pass-through (`256 MiB` preflight cap)
-- `project.json`/`scene.json` tolerant parsers (`256 MiB` cap), `WallpaperConfig` with persisted `FxConfig`
-- `bp-ipc` v1 NDJSON schema & validation
-- **naga WGSL -> MSL & HLSL SM 5.0** translation pipeline
-- ADR-0004 FX shader generator: single-pass fused `Source + FX`, `ASCII`, `2x4 Braille/LED`, `Halftone`, `4-angle CMYK`, `Bayer 2/4/8`, `64x64 Blue-Noise`, `Quantize` + `C64`/custom, `CRT`, `Chromatic`, `Dual-Kawase Bloom`, `Glitch`, `Grain`, `A/B Split`
-- `transition` shader generator (`350ms` dew/wipe/bayer)
+- `project.json`/`scene.json` tolerant parsers (`256 MiB` cap), `WallpaperConfig` (default `render_scale = 1.0`), `depth_engine` (optional on-demand `Depth-Anything-V2-Small` 2.5D depth maps), `video_submission`, and `bp-ipc` v1 NDJSON schema
+- **naga WGSL -> MSL & HLSL SM 5.0** pipeline for all **95** curated shaders (`shader_catalog.rs`, 5 removed weak shaders kept as `LEGACY_ALIASES`)
+- **Modular 69-FX GPU studio (`effects.rs`, `fx_pack.rs`, `shaders/fx/`)**: 256-byte `FxParams` v2 (`CMYK` tombstoned -> `Halftone`), `fx_std` / `fx_post` tree-shaken stdlib, zero local `array<` GPU spills, `max_msl` `39,524 B` and `max_hlsl` `35,466 B`
+- `transition.rs` shader generator (`350 ms` dew/wipe/bayer, bitwise `tr_bayer8` with zero array spills)
 
-### `crates/bp-catalog/` — Open 4K/8K content platform
+### `crates/bp-catalog/` — Open 4K/8K content platform & discovery
 
-- Legally-clean `MIT` catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
-- NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured
-- macOS Apple Aerials (`entries.json`) scanner, Steam Workshop `431960` scanner
-- Open community JSON pack taps (`rastra-pack.json`), optional BYOK (`Pixabay`, opt-in `Wallhaven`)
-- `2 GiB` LRU disk cache with streaming `SHA-256`
+- Legally-clean `MIT` built-in catalog (`catalog/v1/index.json` 59 entries + LZ4 `catalog/v2/` with lazy shards; whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; strict rejection of `CC-BY-SA`/`CC BY-NC-SA`)
+- Built-in verified sources: hardened `SPACE` feeds (`space_feeds.rs`: ESA Webb/Hubble/ESO + NASA), AIC IIIF, The Met Open Access, Wikimedia Featured, Cleveland Museum of Art, NGA, SMK, Wellcome Collection, local read-only Apple Aerials & Steam Workshop `431960` scanners
+- Live community discovery: `WALLHAVEN` (enabled by default in UI, infinite pagination + optional personal API key), `ANIME` (`konachan.net`/`konachan.com`), and `ALPHA` (Alpha Coders BYOK). `POLY` (Poly Haven) removed from active Library tabs and discovery in `v2.3.1`
+- Global **`ContentPurity`** (`SFW | SKETCHY | NSFW`) with unconditional illegal-tag bans and instant multi-layer downgrade purge
+- Bilingual 187-concept precision search (`search.rs`, `dictionary.rs`)
+- `2 GiB` LRU disk cache with streaming `SHA-256` and dedicated v2 buckets (`manifest`, `search_response`, `tag_proof`, `thumbnail`)
 
-### `crates/bp-importers/` — Importers (this branch)
+### `crates/bp-importers/` — Local shader & palette importers
 
-- **ISF (`.fs`) -> WGSL converter**: parses `/*{ ... }*/` JSON metadata (`INPUTS`, `float`/`bool`/`color`/`point2D`), translates GLSL fragment body to WGSL targeting the standard `Frame` uniform. Validates every output through `naga::front::wgsl::parse_str`.
-- **Shadertoy (`mainImage`) -> WGSL converter**: translates `iTime`, `iResolution`, `iFrame`, `iMouse`, `vec2/3/4`, `mat2/3/4`, `mod`, `atan(y,x)` for user-supplied local `.glsl`/paste files. ZERO bundled `CC BY-NC-SA` shaders.
-- **Retro Palette Importer** (ADR-0004): parses `.hex` (Lospec), `.gpl` (GIMP), `.pal` (JASC/RIFF) into compact `[u8; 3]` RGB tables for `Quantize` FX. Strict `<= 64 KiB` cap, `2..=64` colors.
-- **Strict input budgets**: `<= 512 KiB` shader source cap, recursion/loop safety (`MAX_NESTING_DEPTH = 64`), zero swallowed errors.
-- `#![forbid(unsafe_code)]`, minimal deps (`naga` + `serde_json` only).
+- **ISF (`.fs`) -> WGSL** and **Shadertoy (`mainImage`) -> WGSL** local converters validated via `naga::front::wgsl::parse_str`. ZERO bundled `CC BY-NC-SA` shaders.
+- **Retro Palette Importer**: `.hex` (Lospec), `.gpl` (GIMP), `.pal` (JASC/RIFF) -> `[u8; 3]` tables (`2..=64` colors, `<= 64 KiB` cap).
+- `#![forbid(unsafe_code)]`, minimal deps (`naga` + `serde_json`), `<= 512 KiB` shader source cap, `MAX_NESTING_DEPTH = 64`, `115` Cargo tests (`16` in `community_shaders.rs`).
 
 ### `crates/bp-host/` — Native FFI wrapper
 
-- `build.rs` using `cc` crate compiling `host/native/macos/*.m` and `host/native/windows/*.c` (`<= 350` LOC per file)
+- `build.rs` using `cc` crate compiling `host/native/macos/*.m` and `host/native/windows/*.c` (`<= 350` LOC per file, `0` MSVC `/W3` warnings)
 - Safe Rust FFI over `host/native/bp_host.h` (ABI v3 additive functions)
 
-### `crates/bp-ui/` — clay.h UI engine
+### `crates/bp-ui/` — `clay.h` UI engine
 
-- **`clay.h`** (C99 single-header, `384 KiB` static arena, zero `malloc`) layout engine
-- `gui_motion` (`120Hz` critically-damped Bauhaus springs, `180ms` theme crossfade, on-canvas `A/B Split`, magnetic detents, Drag-and-Drop drafting overlay)
-- Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_d3d11.c}` (`2x BGRA8` swapchain, `1/4`-res Kawase blur, `64x64` blue-noise grain, `1024x1024` `R8` glyph atlas)
+- **`clay.h`** (C99 single-header, **`384 KiB` static arena**, zero `malloc`) layout engine (`64.60%` peak utilization under headless churn)
+- `gui_motion` (`120Hz` critically-damped Bauhaus springs, `180ms` theme crossfade, header `[ A/B ]`, magnetic detents, Drag-and-Drop drafting overlay)
+- 5 WCAG AA contrast-guarded themes (`ensure_contrast_color`: `7.0` ink / `4.5` muted / `3.0` accents/borders), 7 Library tabs, 1-click `ContentPurity` pill + `FILTERS` sync, dynamic `KIND` row, `5×2` Studio FX matrix, contextual retro palettes, `LAUNCH AT LOGIN`, `APPLY / SAVING / APPLIED`, and isolated `Ctrl/Cmd+1/2/3/F` shortcuts
+- Thin unified native GPU presenter `host/native/ui/{bp_ui_metal.m, bp_ui_d3d11.c, bp_ui_d3d11_compiler.c}` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u` `/O1`, `2x BGRA8` swapchain, `1/4`-res Kawase blur, `64×64` blue-noise grain, `1024×1024` `R8` glyph atlas)
 
-### `crates/bp-app/` — Single release binary
+### `crates/bp-app/` — Single release binary & QA runners
 
 - `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`
-- `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` on Windows 11
+- `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` and 10 MSVC `/DELAYLOAD` DLL entries (`crates/bp-app/build.rs`) on Windows 11
+- `gui/*` async runtime (`wallhaven_worker`, `thumb_cache`, `thumb_worker`, `ApplyWorker`, `MasterResolver`) with decoupled Studio preview (`manual_paused` vs `paused`)
+- Built-in QA runners: `fx-qa --all` (69 modular FX verification) and `shader-qa` (95 shader gallery verification)
 
-### `shaders/community/` — 12 Curated Architectural WGSL Shaders (this branch)
+### `shaders/community/` — 12 Curated Architectural WGSL Shaders
 
-Museum-grade, calm Bauhaus/pastel architectural generative shaders matching the 5 themes. Every `.wgsl` compiles cleanly through naga to BOTH MSL and HLSL SM 5.0 (verified by Cargo tests in `bp-importers`).
+Part of the 95 curated shaders; every `.wgsl` compiles cleanly through `naga` to BOTH MSL and HLSL SM 5.0 (verified by `16` tests in `crates/bp-importers/tests/community_shaders.rs`):
 
 | Shader | Theme | Description |
 |---|---|---|
@@ -91,23 +94,26 @@ Museum-grade, calm Bauhaus/pastel architectural generative shaders matching the 
 | `blueprint_iso_grid.wgsl` | Blueprint Fog | Isometric drafting grid, cobalt lines |
 | `celadon_dew_ripples.wgsl` | Celadon Sage | Concentric dew ripples, brass accent ring |
 | `bauhaus_kinetic_planes.wgsl` | Bauhaus primary | Kinetic geometric planes in primary colors |
-| `swiss_horizon_dither.wgsl` | Swiss International | Horizon bands with Bayer 4x4 dithering |
+| `swiss_horizon_dither.wgsl` | Swiss International | Horizon bands with Bayer 4×4 dithering |
 | `travertine_caustics.wgsl` | Travertine | Domain-warped caustic light over stone |
 | `mineral_strata.wgsl` | Mineral geological | Horizontal sedimentary strata layers |
 | `paper_grain_field.wgsl` | Paper texture | Multi-scale paper fiber grain field |
 | `orbital_arc_sweep.wgsl` | Orbital mechanics | Sweeping orbital arcs with light trails |
 | `smoked_slate_aurora.wgsl` | Smoked Slate | Soft aurora curtains over dark slate |
 
-### `host/native/` — Native OS/GPU layer (retained from Blood baseline)
+### `host/native/` — Native OS/GPU layer (`<= 350` LOC/file)
 
-All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). Every `.m`/`.c` file `<= 350` LOC. ABI changes to `host/native/bp_host.h` require an ADR and Gemini Neon review.
+All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI changes to `host/native/bp_host.h` require an ADR and review.
 
 - **macOS** (`host/native/macos/*.m`): `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `CAMetalDisplayLink`, `AVQueuePlayer`/`AVPlayerLooper`, Metal FX & scene compositor, hardened `WKWebView`, `NSStatusItem` tray, `NSOpenPanel`, `NSHapticFeedbackManager`.
-- **Windows 11** (`host/native/windows/*.c`): supervisor HWND + `TaskbarCreated`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx`, HLSL SM 5.0 via `d3dcompiler_47.dll`, Named Pipe IPC, zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
-- **ABI v3 additions** (`host/native/bp_host.h`): `bp_host_render_preview_rgba` (zero-disk-I/O 60fps preview ring), `bp_host_decode_scaled_rgba` (hardware 1/8 DCT downscale), `bp_host_http_download` (streaming inbox OS TLS 1.3 + SHA-256), `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`.
+- **Windows 11** (`host/native/windows/*.c`):
+  - **Hybrid `STATIC_DIB` & `/DELAYLOAD`**: `bp_win_static.c` + `bp_win_dcomp.c` render static photos via 32-bit exact-size RB-swizzle DIB with zero GPU/Media/DWrite DLLs loaded (`23.77 MiB` Commit, `0.176 MiB` `WorkingSetPrivate`, `39` DLLs); `bp_win_delay.c` provides SEH-safe System32-pinned probes for 10 `/DELAYLOAD` DLLs.
+  - **Grace reuse & image cache**: `bp_win_graphics.c` reuses `ID3D11Device` across a `2s` grace window (`22.0 ms` warm `aurora` switch vs `281.2 ms` cold); `bp_win_image_cache.c` trims cached RGBA buffers after `2s` idle.
+  - **GPU / Video / Web / Shell**: supervisor HWND + `TaskbarCreated`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx`, dynamic `LoadLibraryExW` `d3dcompiler_47.dll` with `/O1` and DXBC cache, Named Pipe IPC with canonical mutex, zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
+- **ABI v3 additions** (`host/native/bp_host.h`): `bp_host_render_preview_rgba`, `bp_host_decode_scaled_rgba`, `bp_host_http_download`, `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`, plus additive Studio depth upload `bp_ui_presenter_upload_depth_r8` (`bp_ui.h`).
 
-### Scripts & CI
+### Scripts, Packaging & CI
 
-- `scripts/`: build wrappers, packaging scripts, smoke tests.
-- `.github/workflows/`: `ci.yml` (G0-G4 across macOS arm64 & `windows-2025`), `release.yml` (tag/dispatch builds, verified unified `SHA256SUMS.txt`, GitHub Releases).
-- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop release manifest templates.
+- `scripts/`: `build-macos.sh`, `build-windows.ps1`, `package-macos.sh`, `package-windows.ps1`, `windows-smoke.ps1`, `windows-memory.ps1`, `windows-fx-perf.ps1`, `curate-catalog.py`, `update-manifests.py`.
+- `.github/workflows/`: `ci.yml` (`native-hygiene`, `macos-arm64`, `windows-2025`), `release.yml` (`version`, `verified-artifacts`, `release`).
+- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop manifests (`2.3.1`).

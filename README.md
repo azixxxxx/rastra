@@ -1,96 +1,95 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Rastra
+# Rastra (`v2.3.1`)
 
-Open-source (**MIT**), lightweight live wallpaper engine written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
+Open-source (**MIT**), lightweight live wallpaper engine and real-time **ASCII Magic-style GPU Effects Studio** written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with strict feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
-Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1`. Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome). Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding are out of scope for `v1.0`.
+Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1`. Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome). Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding remain out of scope.
 
-## Architecture (`v1.0.0` GA, ADR-0006)
+## Architecture (`v2.3.1`, ADR-0006b .. ADR-0012)
 
 ```text
 rastra/
 ├── AGENTS.md                 # Agent invariants, gates, model routing
 ├── HANDOFF.md                # Rolling session handoff snapshot
 ├── LICENSE                   # MIT License
-├── Cargo.toml                # Rust workspace manifest
+├── Cargo.toml                # Rust workspace manifest (v2.3.1, MSRV 1.88)
 ├── crates/
-│   ├── bp-core/              # .pkg/.tex parsers, scene/project JSON, naga WGSL->MSL/HLSL, FX generator, IPC v1
-│   ├── bp-catalog/           # 4K/8K open content platform, license whitelist, 2 GiB LRU cache
+│   ├── bp-core/              # .pkg/.tex/scene/project parsers, naga WGSL->MSL/HLSL, 69 modular FX + fx_pack, depth engine, video submissions, IPC v1
+│   ├── bp-catalog/           # Catalog v1 + LZ4 v2, smart search (187 concepts), Wallhaven/Space/Anime/Alpha connectors, ContentPurity, 2 GiB LRU cache
 │   ├── bp-importers/         # ISF/Shadertoy -> WGSL converters, retro palette importer
 │   ├── bp-host/              # build.rs (cc) + safe FFI over host/native/bp_host.h (ABI v3)
-│   ├── bp-ui/                # clay.h layout engine, gui_motion 120Hz springs, 5 themes
-│   └── bp-app/               # Single release binary (rastra / rastra.exe)
+│   ├── bp-ui/                # clay.h layout engine (384 KiB static arena), 120Hz springs, 5 WCAG AA themes
+│   └── bp-app/               # Single release binary (rastra / rastra.exe, ~3.4 MiB macOS / ~3.93 MiB Win11)
 ├── shaders/
-│   ├── *.wgsl                # 16+ built-in architectural WGSL shaders
-│   └── community/*.wgsl      # 12 curated community architectural WGSL shaders
+│   ├── *.wgsl                # Built-in curated WGSL shaders (95 total incl. community)
+│   ├── community/*.wgsl      # 12 curated community architectural WGSL shaders
+│   └── fx/                   # 69 modular WGSL FX modes + tree-shaken stdlib (0 local array spills)
 ├── host/native/              # C23/ObjC native OS/GPU layer (<= 350 LOC/file)
 │   ├── bp_host.h             # ABI v3 header
 │   ├── macos/*.m             # Metal, AVFoundation, WKWebView, NSStatusItem
-│   ├── windows/*.c           # D3D11, DirectComposition, MediaFoundation, WebView2
-│   └── ui/                   # clay.h presenters (bp_ui_metal.m, bp_ui_d3d11.c)
-├── docs/                     # Design system, wiki, and ADRs (0001..0007)
-├── packaging/                # Homebrew Cask, WinGet 1.6.0, and Scoop manifests
-├── scripts/                  # Build, package, and smoke-test scripts
+│   ├── windows/*.c           # Hybrid STATIC_DIB, /DELAYLOAD, D3D11, DirectComposition, MediaFoundation, WebView2
+│   └── ui/                   # clay.h presenters (bp_ui_metal.m, bp_ui_d3d11.c, bp_ui_d3d11_compiler.c)
+├── docs/                     # Design system, wiki, and ADRs (0001..0012)
+├── packaging/                # Homebrew Cask, WinGet 1.6.0, and Scoop manifests (2.3.1)
+├── scripts/                  # Build, package, smoke, and Win11 memory/FX benchmark scripts
 └── .github/workflows/        # ci.yml (G0-G4) and release.yml
 ```
 
-## Features in `v1.0.0` GA
+## Highlights in `v2.3.1`
 
-- **Rust core (`crates/bp-core`)** — zero `unsafe`, fully unit-tested:
-  - `.pkg` (`PKGV0001`/`PKGV0002`) zero-copy index parser, lookup, builder, and traversal-safe extractor.
+- **Rust core (`crates/bp-core`)** — zero `unsafe`, thoroughly unit-tested:
+  - `.pkg` (`PKGV0001`/`PKGV0002`) zero-copy index parser, lookup, builder, and traversal-safe extractor (`512 MiB` copy cap).
   - `.tex` parser with direct `BC1/BC2/BC3` compressed GPU pass-through and `256 MiB` preflight memory budget.
-  - Tolerant `project.json` and `scene.json` parsers (`256 MiB` cap), Steam Workshop (`431960`) scanner, `WallpaperConfig` with persisted `FxConfig`, and the `bp-ipc v1` NDJSON schema.
-  - **naga WGSL -> MSL & HLSL SM 5.0** translation pipeline for all shaders.
-- **Importers (`crates/bp-importers`)** — `#![forbid(unsafe_code)]`, minimal deps (`naga` + `serde_json`):
-  - **ISF (`.fs`) -> WGSL**: parses `/*{ ... }*/` JSON metadata (`INPUTS`, `float`/`bool`/`color`/`point2D`), translates GLSL fragment to WGSL targeting the standard `Frame` uniform. Validates every output through naga.
-  - **Shadertoy (`mainImage`) -> WGSL**: translates `iTime`, `iResolution`, `iFrame`, `iMouse`, `vec2/3/4`, `mat2/3/4`, `mod`, `atan(y,x)` for user-supplied local `.glsl`/paste files. ZERO bundled `CC BY-NC-SA` shaders.
-  - **Retro Palette Importer**: parses `.hex` (Lospec), `.gpl` (GIMP), `.pal` (JASC/RIFF) into `[u8; 3]` RGB tables for `Quantize` FX. `2..=64` colors, `<= 64 KiB` cap.
-  - Strict budgets: `<= 512 KiB` shader source, recursion/loop safety, zero swallowed errors, 76 tests.
-- **Real-time ASCII Magic GPU Effects Studio (ADR-0004)**:
-  - Stackable GPU post-processing over shaders, images, looping video, and 2D parallax scenes on both Metal and D3D11.
-  - Core stylization modes: `none`, `ascii`, `halftone`, `bayer_dither`, `retro_quantize`.
-  - Retro palettes: `original`, `1bit` (`mono`), `gameboy` (`gb`), `cga`, `pico8`, `c64`, custom (via palette importer).
-  - Post-processing: `density`, `scale`, `crt`, `chromatic`, `grain`, `color_mix`, `contrast`, RGB tint, live A/B split wipe.
-- **12 Curated Community WGSL Shaders (`shaders/community/`)** — museum-grade, calm Bauhaus/pastel architectural generative shaders matching the 5 themes. Every shader compiles cleanly through naga to BOTH MSL and HLSL SM 5.0 (verified by Cargo tests):
-  `monolith_beam`, `limestone_silk`, `alpine_mist_layers`, `blueprint_iso_grid`, `celadon_dew_ripples`, `bauhaus_kinetic_planes`, `swiss_horizon_dither`, `travertine_caustics`, `mineral_strata`, `paper_grain_field`, `orbital_arc_sweep`, `smoked_slate_aurora`.
+  - Tolerant `project.json` and `scene.json` parsers (`256 MiB` cap), Steam Workshop (`431960`) scanner, `WallpaperConfig` (default `render_scale = 1.0`), `depth_engine` (optional on-demand `Depth-Anything-V2-Small` 2.5D depth maps), `video_submission`, and `bp-ipc v1` NDJSON schema.
+  - **naga WGSL -> MSL & HLSL SM 5.0** pipeline for all **95** curated built-in/community shaders and **69** modular GPU FX (`shaders/fx/`, packed via `fx_pack`).
+- **Real-time ASCII Magic GPU Effects Studio (ADR-0004, ADR-0010 .. ADR-0012)**:
+  - **93 Studio FX (`+ 6` Live FX = 99 total, including 69 modular modes)** organized in a `5×2` category matrix (`GRID | PRINT | GEO | GLASS | LIGHT / PAINT | GLITCH | WARP | LIVE | ALL`) with 256-byte `FxParams` v2, contextual retro palettes (`ORIG | 1-BIT | GB | CGA | PICO-8` + custom), zero no-op sliders in `ORIGINAL`, `[ RESET ]`, and header `[ A/B ]` (`BEFORE · % · AFTER`) split wipe.
+  - Zero local `array<` GPU stack-array spills across `shaders/fx/` and `transition.rs` (bitwise `tr_bayer8`), tree-shaken WGSL stdlib (`max_msl` `39,524 B`, `max_hlsl` `35,466 B`), and Windows `D3DCompile /O1` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u`).
+  - **69/69 `fx-qa --all` PASS** on both macOS Metal and Windows 11 `D3DCompile /O1` (`0` warnings, `0` NaN, `0.0` `mae_static`). Live built-in shaders continue animating with static modular FX and during async FX compilation; Studio preview is decoupled from desktop auto-pause (`manual_paused` vs `paused`).
+- **Importers (`crates/bp-importers`)** — `#![forbid(unsafe_code)]`, minimal deps (`naga` + `serde_json`, `115` tests):
+  - **ISF (`.fs`) -> WGSL** and **Shadertoy (`mainImage`) -> WGSL** local converters validated through `naga`. ZERO bundled `CC BY-NC-SA` shaders.
+  - **Retro Palette Importer**: `.hex` (Lospec), `.gpl` (GIMP), `.pal` (JASC/RIFF) into `[u8; 3]` RGB tables (`2..=64` colors, `<= 64 KiB` cap).
 - **Floating Studio Control Center (`crates/bp-ui` + `clay.h`)**:
-  - Sharp `0px` Bauhaus geometry with morning-dew liquid glass (`docs/DESIGN.md`) and 5 switchable themes: `01 TWILIGHT SLATE`, `02 MORNING MIST`, `03 LIMESTONE BRAUN`, `04 BLUEPRINT FOG`, `05 CELADON SAGE` (plus `AUTO ADAPT TO WALLPAPER`).
-  - Three floating views: **STUDIO** (live preview canvas, Swiss index, FX slab), **LIBRARY** (4-column masonry wall with filters, search, import), **DISPLAYS** (monitor topology, target/fit/render-scale/FPS/pause toggles, theme switcher).
-  - `120Hz` critically-damped `gui_motion` springs, `180ms` theme crossfade, magnetic detents, Drag-and-Drop drafting overlay.
-  - `<= 45 MiB` live `@2x`, `0.0 MiB` when closed (daemon-hosted tray).
+  - Sharp `0px` Bauhaus geometry with morning-dew liquid glass ([docs/DESIGN.md](docs/DESIGN.md)), `384 KiB` static Clay arena (`0` heap allocations), and 5 WCAG AA contrast-guarded themes (`01 TWILIGHT SLATE` .. `05 CELADON SAGE` + `AUTO ADAPT TO WALLPAPER`).
+  - Three floating views:
+    - **STUDIO**: full-res live GPU preview canvas, unboxed Swiss index, decluttered FX slab (`[ RESET ]`, header `[ A/B ]`, contextual palettes, clear chip names like `ASC WAVE`), `APPLY / SAVING / APPLIED` state.
+    - **LIBRARY**: 7 tabs (`ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`, `POLY` removed), full-bleed virtualized masonry wall, `FILTERS` popover (dynamic `KIND` row hidden when no imported videos/scenes exist), and 1-click global `ContentPurity` pill (`SFW | SKETCHY | NSFW`) with instant multi-layer downgrade purge.
+    - **DISPLAYS**: monitor topology, target/fit/render-scale/FPS toggles, `LAUNCH AT LOGIN`, unmistakable `ON`/`OFF` controls, 5-theme selector, clean engine telemetry (zero internal `IPC V1` or synthetic metrics), and isolated `Ctrl/Cmd+1/2/3/F` shortcuts across macOS and Win11.
 - **Native Hosts (`crates/bp-host` + `host/native/`, `BP_HOST_ABI_VERSION == 3`)**:
   - **macOS 15+ `arm64`**: persistent daemon, `flock` + `0600` Unix socket IPC (`LOCAL_PEERCRED`), `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `AVQueuePlayer`/`AVPlayerLooper` video, `CAMetalDisplayLink` shaders, Metal FX & scene compositor, hardened `WKWebView`, `NSStatusItem` tray, `NSOpenPanel`, `NSHapticFeedbackManager`.
-  - **Windows 11 `x86_64`**: supervisor HWND + `TaskbarCreated` resilience, dual-mode `24H2+` `Progman` / pre-`24H2` `WorkerW`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx` looping video, HLSL SM 5.0 via `d3dcompiler_47.dll` with DXBC disk cache, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL), zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
-  - **ABI v3 additions**: `bp_host_render_preview_rgba` (zero-disk-I/O 60fps preview ring), `bp_host_decode_scaled_rgba` (hardware 1/8 DCT downscale), `bp_host_http_download` (streaming TLS 1.3 + SHA-256), `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`.
-- **Curated Open 4K/8K Catalog (`crates/bp-catalog`)**:
-  - Legally-clean **MIT**-compatible catalog (whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; zero `CC BY-NC-SA`/`CC-BY-SA`).
-  - NASA SVS/JWST/Hubble, AIC IIIF (`50k+ CC0`), The Met Open Access (`400k+ CC0`), Wikimedia Featured, macOS Apple Aerials, Steam Workshop `431960` scanner.
-  - `2 GiB` LRU disk cache with streaming `SHA-256`.
+  - **Windows 11 `x86_64`**: hybrid `STATIC_DIB` static wallpaper presenter + 10 MSVC `/DELAYLOAD` DLLs (`bp_win_delay.c` System32-pinned SEH probe) + `2s` `ID3D11Device` grace reuse (`bp_win_graphics.c`) + `2s` idle-trimmed RGBA image cache (`bp_win_image_cache.c`); supervisor HWND + `TaskbarCreated` resilience; dual-mode `24H2+` `Progman` / pre-`24H2` `WorkerW`; DirectComposition + D3D11 flip swapchain; `IMFMediaEngineEx` looping video; on-demand `d3dcompiler_47.dll` (`LoadLibraryExW`) with DXBC cache; Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL); zero-DLL WebView2; `Shell_NotifyIconW` tray; `IFileOpenDialog`.
+- **Open 4K/8K Catalog & Multi-Source Discovery (`crates/bp-catalog`)**:
+  - Legally-clean **MIT** built-in catalog (`catalog/v1/index.json` + compressed LZ4 `catalog/v2/`, whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; zero `CC BY-NC-SA`/`CC-BY-SA`).
+  - Built-in hardened `SPACE` feeds (ESA Webb/Hubble/ESO + NASA, filtering out constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities), museum CC0 collections (AIC IIIF, The Met, Cleveland, NGA, SMK, Wellcome), Apple Aerials & Steam Workshop `431960` local scanners.
+  - Community discovery: `WALLHAVEN` (infinite pagination + optional personal API key), `ANIME` (`konachan.net`/`konachan.com`), and `ALPHA` (Alpha Coders BYOK), all governed by global `ContentPurity` (`SFW | SKETCHY | NSFW`) with unconditional illegal-tag bans.
+  - `2 GiB` LRU disk cache with streaming `SHA-256` and bounded v2 buckets (`manifest`, `search_response`, `tag_proof`, `thumbnail`).
 
-## Performance Budgets (G5, ADR-0006)
+## Verified `v2.3.1` Performance & Budgets (G5, ADR-0006b & ADR-0012)
 
-Detailed breakdowns and gate definitions live in [docs/wiki/performance-and-qa.md](docs/wiki/performance-and-qa.md).
+Full measurements and QA gates live in [docs/wiki/performance-and-qa.md](docs/wiki/performance-and-qa.md).
 
-| Metric | Budget |
-|---|---:|
-| Binary size | `<= 5.5 MiB` (ceiling `<= 10 MiB`) |
-| GUI closed | `0.0 MiB` |
-| GUI live (`1280x760@2x`) | `<= 45 MiB` Mac / `<= 35 MiB` Win |
-| Daemon RSS (`aurora`, `render_scale=0.75`) | `<= 28 MiB` Mac / `<= 35 MiB` Win |
-| Daemon peak | `<= 45 MiB` |
-| Static wallpaper | `0.00%` CPU / `0.00%` GPU |
-| Active `60 fps` CPU | Mac `< 2.0%` / Win `< 0.6%` |
-| Warm shader switch | `< 5 ms` |
-| Cold GUI start to Frame 1 | `< 100 ms` |
-| Preview SSD writes | `0 B/s` |
+| Metric | Budget | Measured (`v2.3.1`) |
+|---|---:|---|
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | `~3.4 MiB` macOS / `~3.93 MiB` Win11 |
+| GUI closed | `0.0 MiB` | `0.0 MiB` (daemon-hosted tray) |
+| Win11 `BASELINE_IDLE` daemon | minimal | `3.79 MiB` Commit / `1.83 MiB` WSPriv / `38` DLLs |
+| Win11 `INITIAL_STATIC_DIB` (`1920×1080` on `2880×1800`) | `<= 32 MiB` Commit / `< 2 MiB` WSPriv | **`23.77 MiB` Commit** (`-88.8%` vs `v2.3.0`) / **`0.176 MiB` WSPriv** / `0.359 MiB` WS64 / `39` DLLs (0 GPU/Media/DWrite DLLs) |
+| Win11 warm `aurora` switch (with `2s` D3D11 grace) | `< 35 ms` | **`22.0 ms`** (`12.8×` faster than `281.2 ms` cold) |
+| Win11 120-switch soak (`10 × 12` modes) | `0` handle leaks | **`120/120 PASS`**, `0` GDI (`8->8`), `0` USER (`6->6`), settled `0.172 MiB` WSPriv |
+| Win11 sustained `@ 2880×1800` live FX | `~60 fps` / `< 1%` CPU | `photo+animated_ascii`: **`58.22 FPS`** (`2.089 ms`, `0.67%` CPU); `photo+flow_field`: **`58.25 FPS`** (`3.810 ms`, `0.51%` CPU) |
+| 69 modular FX (`fx-qa --all`) | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** Mac Metal + Win11 `D3DCompile /O1`; `max_msl` `39,524 B` (`-37.8%`), `max_hlsl` `35,466 B` (`-38.8%`) |
+| Headless D3D11 GUI churn (`10/10`) | `<= 45 MiB`, arena `< 384 KiB` | **`10/10 PASS`**, `18.8–38.5 MiB` GPU, Clay `64.60%` of `384 KiB` |
+| Static wallpaper CPU / GPU | `0.00%` / `0.00%` | `0.00%` CPU / `0.00%` GPU |
+| Preview SSD writes | `0 B/s` | `0 B/s` (ABI v3 in-memory ring) |
+| Test suite & warnings | `0` warnings | `707 passed` macOS / `~690+` Win11, `0` clippy & `0` MSVC `/W3` warnings |
 
 ## Install & Verification (Open Distribution Only)
 
 Rastra ships exclusively through open channels without Mac App Store or paid code-signing certificates.
 
 - **GitHub Releases**: download `.dmg` / `.tar.gz` (macOS `arm64`), `.zip` (Windows 11 `x64`), and unified `SHA256SUMS.txt`.
-- **Package-manager release manifest templates**:
+- **Package-manager release manifest templates (`2.3.1`)**:
   - **Homebrew Cask (macOS)**: `packaging/homebrew/rastra.rb`
   - **WinGet 1.6.0 (Windows 11)**: `packaging/winget/`
   - **Scoop (Windows 11)**: `packaging/scoop/rastra.json`
@@ -116,26 +115,24 @@ Get-FileHash .\rastra-*-windows-x64.zip -Algorithm SHA256
 
 ### Prerequisites
 
-- Rust `1.95.0+` (`rustup` recommended)
+- Rust `1.88+` (`Cargo.toml` `rust-version = "1.88"`, `rustup` recommended)
 - macOS 15+ Apple Silicon: system Clang + Metal SDK
 - Windows 11 `22H2/24H2+` `x86_64`: MSVC Build Tools + Windows 10/11 SDK
 
-### Build & Test
+### Build, Test & Benchmarks
 
 ```sh
-cargo check --workspace --all-targets          # G0: type/borrow check
-cargo test --workspace                          # G1: all unit & golden tests
-cargo clippy --workspace --all-targets -- -D warnings  # G2: zero-warning lint
-cargo build --release -p bp-app                 # G3/G4: release binary
+cargo check --workspace --all-targets                    # G0: type/borrow check
+cargo test --workspace                                   # G1: all unit & golden tests
+cargo clippy --workspace --all-targets -- -D warnings    # G2: zero-warning lint
+cargo build --release -p bp-app                          # G3/G4: release binary
 ```
 
-### Importers Crate (standalone)
+Windows 11 repeatable benchmark scripts:
 
-```sh
-cd crates/bp-importers
-cargo check --all-targets
-cargo test                                       # 76 tests: 61 unit + 15 shader compilation
-cargo clippy --all-targets -- -D warnings
+```powershell
+.\scripts\windows-memory.ps1 -Strict -SoakCycles 10
+.\scripts\windows-fx-perf.ps1 -Frames 5
 ```
 
 ## CLI Usage
@@ -143,33 +140,40 @@ cargo clippy --all-targets -- -D warnings
 ```sh
 rastra [gui] [--headless-render <out.png> --frames N]
 rastra --version | help
-rastra shaders                                 # List all built-in + community shaders
+rastra shaders                                 # List all 95 curated built-in & community shaders
 rastra monitors                                # List detected displays
 rastra doctor                                  # Print host capabilities & environment
 rastra scan [dir]                              # Scan Steam Workshop (431960) or a custom folder
 rastra catalog [--json]                        # Show curated open 4K/8K catalog
+rastra cache status|gc [--quota-mib N]         # Inspect or prune catalog LRU cache
 rastra import <dir>                            # Add a local directory to catalog roots
 rastra import-shader <file.fs|file.glsl>       # Convert ISF/Shadertoy -> WGSL
 rastra import-palette <file.hex|file.gpl|file.pal>  # Import retro palette
+rastra import-video <url|file>                 # Import verified community video
+rastra submit-video <url>                      # Prepare community video submission
+rastra depth-model install|status|remove       # Manage optional Tier-2 AI 2.5D depth model
 rastra inspect <file.pkg|.tex|project.json|scene.json|dir>
 rastra unpack <file.pkg> <out_dir> [--decode-tex]
 rastra play <target> [--fx <mode>] [--monitor N|all] [--display ID|all] [--scale fill|fit|stretch] [--fps 30|60] [--render-scale 0.5..1.0] [--duration SEC] [--daemon] [--socket <path>]
 rastra set|update-params [target] [--fx <mode>] [--fx-density N] [--fx-scale X] [--fx-palette P] [--socket <path>]
 rastra apply <target> [--fx <mode>] [--socket <path>]
-rastra daemon [--foreground] [--socket <path>] [--duration SEC]
+rastra next [--socket <path>]                  # Advance to next wallpaper
+rastra daemon [--foreground] [--no-restore] [--socket <path>] [--duration SEC]
 rastra status [--socket <path>]
 rastra metrics [--socket <path>]
 rastra pause on|off [--socket <path>]
 rastra stop [--force] [--socket <path>]
 rastra autostart enable|disable|status         # User-level LaunchAgent / HKCU Run
 rastra smoke-render <shader-id|image|scene.json|.pkg> <out.png> [--width W] [--height H] [--time T] [--fx <mode>] [--cpu]
+rastra fx-qa --all --photo <in.png> --out-dir <dir> [--json]
+rastra shader-qa --render-dir <dir> [--json]
 ```
 
-> Default `render_scale` is `0.75`.
+> Default `render_scale` is `1.0`.
 
 ## Documentation
 
-See [docs/wiki/README.md](docs/wiki/README.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/adr/](docs/adr/).
+See [docs/wiki/README.md](docs/wiki/README.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/adr/README.md](docs/adr/README.md).
 
 ## License
 

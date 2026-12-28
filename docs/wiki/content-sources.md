@@ -1,10 +1,10 @@
-# Content Sources, Catalog v1 & Caching
+# Content Sources, Catalog v1/v2 & Caching (`v2.3.1`)
 
-> **Status: v1.0.0 GA specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), and [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)). License: MIT.**
+> **Status: `v2.3.1` specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006b](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md), [ADR-0009](../adr/0009-catalog-v2-precision-search-and-virtualized-library.md), [ADR-0011](../adr/0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md), and [ADR-0012](../adr/0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md)). License: MIT.**
 
-Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
+Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json` + LZ4 `catalog/v2/`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
 
-## 1. Source Matrix (`v1.0.0`)
+## 1. Source Matrix (`v2.3.1`)
 
 | Source | Integration & Access | Default State | License / Policy |
 |---|---|---|---|
@@ -16,7 +16,7 @@ Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json`) f
 | **Community Open Pack Taps** | User-subscribed JSON manifests named `rastra-pack.json` validated through the same schema & whitelist | Opt-in per tap | Whitelist enforced on import; untrusted remote JSON parsed in Rust only. |
 | **Steam Workshop (`431960`)** | Local `libraryfolders.vdf` scanner reading item `project.json` and `scene.json` metadata only (no asset copying) | Local scan only | Never redistribute Workshop items; `SceneScript` items are tagged `SCRIPTED/UNSUPPORTED` (no QuickJS). |
 | **Pixabay (user-BYOK)** | Optional user-supplied API key stored locally by the user | Disabled by default | Excluded from built-in index; never embed API keys in binaries. |
-| **Wallhaven** | Optional opt-in community adapter labeled **Unverified Community Source** | Off by default | Excluded from built-in index; licenses are not guaranteed clean. |
+| **Wallhaven** | Community discovery adapter (`WALLHAVEN` tab, infinite pagination + optional personal API key) labeled **Unverified Community Source** | Enabled by default in Library UI (governed by global `ContentPurity`) | Excluded from built-in MIT index; licenses are not guaranteed clean. |
 
 ### Excluded Sources
 
@@ -139,7 +139,7 @@ bp-catalog gc --root <dir> --quota-mib <n>
 
 ## 7. Catalog v2 (`rastra.catalog.v2`, ADR-0009)
 
-`v1.0.0` keeps `catalog/v1/index.json` (`83 KB`, 60 items, `>= 3840x2160`, ceiling `300 KB`) untouched as the zero-network first-launch fallback. `v1.1.0` adds a compressed external two-tier catalog in `catalog/v2/` with no embedded Base64 JPEGs:
+`v2.3.1` keeps `catalog/v1/index.json` (`71,956 B`, `59` items, `>= 3840x2160`, ceiling `300 KB`) as the zero-network first-launch fallback alongside the compressed external two-tier catalog in `catalog/v2/` with no embedded Base64 JPEGs:
 
 | File | Role | Hard cap |
 |---|---|---|
@@ -157,19 +157,28 @@ bp-catalog gc --root <dir> --quota-mib <n>
 - **DiskCache buckets (`crates/bp-catalog/src/cache.rs` + `v2_cache.rs`)**: beyond `CachePut`, dedicated bounded LRU buckets live under `<cache_root>/buckets/<name>/`: `manifest` (`16 MiB`/`64` items, revision-pinned indexes + lazy shards, keys persisted for pruning), `search_response` (`15m` TTL, `4 MiB`/`128` items, raw queries never persisted), `tag_proof` (`24h` TTL, `8 MiB`/`4096` items), and `thumbnail` (`64 MiB`/`2048` items, `2 MiB` per 480px file; SHA-256 computed post-bounded-download, origin tracked separately from the hashed key, single-owner batched metadata save via `flush()`).
 - **Catalog host allowlist additions**: `images2.metmuseum.org` (Met image redirect target), `openaccess-cdn.clevelandart.org`, `api.nga.gov`, `iip.smk.dk`, `iiif.wellcomecollection.org`.
 
-## 8. Rastra v2.1 Extra Sources (`bp-catalog::ExtraSourceDiscovery`)
+## 8. Extra Sources, `SPACE` Hardening & Global `ContentPurity` (`v2.1 -> v2.3.1`)
 
-Rastra `v2.1` adds four live-verified Wallhaven-grade connectors behind a unified discovery facade (`ExtraSourceKind`, `SourcePage`, `ExtraSourceDiscovery` in `crates/bp-catalog/src/lib.rs`). All four modules enforce `#![forbid(unsafe_code)]`, zero external crates, strict HTTPS CDN host allowlists, non-blocking rate limiting with mutex poison recovery, and secret redaction.
+Rastra provides live-verified connectors behind a unified discovery facade (`ExtraSourceKind`, `SourcePage`, `ExtraSourceDiscovery` in `crates/bp-catalog/src/lib.rs`). All connectors enforce `#![forbid(unsafe_code)]`, zero network/HTTP crates, strict HTTPS CDN host allowlists, non-blocking rate limiting with mutex poison recovery, and secret redaction.
 
-| Source | Module & Tier | Auth Model | Rate Limits & Headers | License & Mandatory Attribution | Verified Hosts |
+In **`v2.3.1` (`ADR-0012`)**:
+- **7 Active Library Tabs**: `ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`. **`POLY` (Poly Haven)** was removed from Library tabs and active discovery (source code `4` tombstoned in `crates/bp-ui/src/state.rs`).
+- **Hardened `SPACE` Feeds (`space_feeds.rs`)**: ESA Webb, ESA Hubble, ESO, and NASA feeds actively reject constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities so only photographic deep-space imagery enters the `SPACE` tab.
+- **Global `ContentPurity` (`SFW | SKETCHY | NSFW`)**:
+  - Controlled via a 1-click Library purity pill synchronized with `FILTERS`.
+  - Governs `ANIME` (`konachan.net` for `SFW`, `konachan.com` for `SKETCHY`/`NSFW`, zero-key), `WALLHAVEN` (`SKETCHY`/`NSFW` prompt for an optional personal API key via a non-blocking `ADD KEY` hint), and `ALPHA` (Alpha Coders BYOK).
+  - Enforces unconditional illegal-tag bans across every purity level.
+  - Downgrading purity triggers an **instant multi-layer purge** clearing grid rows, `filter_cache`, `GpuThumbLru`, on-disk thumbnails, in-flight worker generations, `ApplyWorker::cancel()`, and the Studio hero.
+
+| Source | Module & Tier | Auth Model | Rate Limits & Headers | License & Policy | Verified Hosts |
 |---|---|---|---|---|---|
-| **Alpha Coders API v4.0** *(Anime, Abstract/3D/Minimal, Cars/Supercars, Cyberpunk/Sci-Fi, Nature, Space)* | `connectors/alphacoders.rs` (BYOK Opt-In, never Built-in) | Free personal BYOK API key (`?auth=`, redacted in all logs/errors/`Debug`) | Free tier `<= 30 req/min`, `500 req/day`, `200` pages (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After` on HTTP 429); descriptive `User-Agent` | `Alpha Coders Personal BYOK` (personal & open-source apps permitted; community copyrights -> never Built-in MIT index). Preserve submitter credit when returned. | API: `api.alphacoders.com`; CDN: `images.alphacoders.com`, `images2..99.alphacoders.com`, `mfiles.alphacoders.com`, `wall.alphacoders.com`; Pages: `wall.alphacoders.com`, `alphacoders.com` |
-| **Konachan.net** *(Anime, Scenery, JDM/Cars)* | `connectors/konachan.rs` (Opt-In Unverified Community, never Built-in) | Zero-key (explicit `opt_in == true` required) | Fair-use non-blocking `1 req/s` (`5s` cooldown on HTTP 429/503); `User-Agent: Rastra/2.1 (+https://github.com/azixxxxx/rastra)` | `Konachan Unverified` (third-party artist copyrights unverified; never Built-in MIT index). Always enforces `rating:safe`, `width:>=1920`, `order:score`, and client-side landscape (`width > height`, `>= 1920x1080`) + SFW (`rating == "s"`) guards. | `konachan.net`, `konachan.com` |
-| **Poly Haven API** *(6K–8K Rectilinear Backplates: Nature, Skies, Architecture)* | `connectors/polyhaven.rs` (Built-in `Origin::Builtin`, MIT-safe) | Zero-key | Fair-use with 6h in-memory index/files cache; mandatory descriptive `User-Agent: Rastra/2.1 (+https://github.com/azixxxxx/rastra)` | **`CC0-1.0`** (whitelisted built-in). Extracts strictly rectilinear `backplates/*/jpg_pretty` (never 360-degree equirectangular HDRIs for 2D wallpapers). **Mandatory UI credit:** `"Powered by Poly Haven"` + author credits when present. | API: `api.polyhaven.com`; CDN: `dl.polyhaven.org`, `cdn.polyhaven.org`, `cdn.polyhaven.com` |
-| **ESA/Webb + ESA/Hubble + ESO Feeds** *(4K–16K Deep Space & Atacama Nightscapes)* | `connectors/space_feeds.rs` (Built-in `Origin::Builtin`, MIT-safe) | Zero-key | Fair-use RSS 2.0 XML (`<= 2 MiB` pure-Rust parser) with 6h in-memory cache; descriptive `User-Agent` | **`CC-BY-4.0`** (whitelisted built-in). Derives 4K+ `large` and 2K `wallpaper5` URLs + `screen` thumbnails. **Mandatory verbatim credit lines:** `"ESA/Webb, NASA & CSA"`, `"ESA/Hubble & NASA"`, `"ESO"` (or exact per-item credit when embedded in the feed), with no implied agency endorsement. | Feeds/Pages: `esawebb.org`, `esahubble.org`, `www.eso.org`; CDN: `cdn.esawebb.org`, `cdn.esahubble.org`, `cdn.eso.org` |
+| **Alpha Coders API v4.0** (`ALPHA`) | `connectors/alphacoders.rs` (BYOK Opt-In, never Built-in) | Free personal BYOK API key (`?auth=`, redacted in all logs/errors/`Debug`) | Free tier `<= 30 req/min`, `500 req/day`, `200` pages (`X-RateLimit-*`, `Retry-After` on HTTP 429) | `Alpha Coders Personal BYOK` (never Built-in MIT index). Follows global `ContentPurity` + illegal-tag bans; preserve submitter credit. | API: `api.alphacoders.com`; CDN: `images.alphacoders.com`, `images2..99.alphacoders.com`, `mfiles.alphacoders.com`, `wall.alphacoders.com`; Pages: `wall.alphacoders.com`, `alphacoders.com` |
+| **Konachan** (`ANIME`) | `connectors/konachan.rs` (Community, never Built-in) | Zero-key | Fair-use non-blocking `1 req/s` (`5s` cooldown on HTTP 429/503) | `Konachan Unverified` (never Built-in MIT index). Follows global `ContentPurity` (`konachan.net` SFW / `konachan.com` SKETCHY & NSFW) with landscape (`>= 1920x1080`) + unconditional illegal-tag guards. | `konachan.net`, `konachan.com` |
+| **ESA/Webb + ESA/Hubble + ESO + NASA** (`SPACE`) | `connectors/space_feeds.rs` (Built-in `Origin::Builtin`, MIT-safe) | Zero-key | Fair-use RSS 2.0 XML (`<= 2 MiB` pure-Rust parser) with 6h in-memory cache | **`CC-BY-4.0` / `US-PD`** (whitelisted built-in). Hardened in `v2.3.1` to reject charts, spectra, diagrams, graphs, and double-encoded HTML entities. Mandatory verbatim credits (`"ESA/Webb, NASA & CSA"`, `"ESA/Hubble & NASA"`, `"ESO"`). | Feeds/Pages: `esawebb.org`, `esahubble.org`, `www.eso.org`; CDN: `cdn.esawebb.org`, `cdn.esahubble.org`, `cdn.eso.org` |
+| **Poly Haven API** *(Removed from active discovery in `v2.3.1`)* | `connectors/polyhaven.rs` (retained in crate, tombstoned code `4` in UI) | Zero-key | 6h cache | `CC0-1.0`. No longer exposed in Library tabs or active discovery as of `v2.3.1`. | API: `api.polyhaven.com`; CDN: `dl.polyhaven.org`, `cdn.polyhaven.org`, `cdn.polyhaven.com` |
 
-### v2.1 Security & Hygiene Guarantees
+### Security & Hygiene Guarantees
 
-- **Zero credential leakage**: Alpha Coders keys are redacted by `url::redact_url_for_log`, `FetchRequest::fmt`, `AlphaCodersClient::fmt`, `ExtraSourceConfig::fmt`, and `alphacoders::sanitize_error_text` (including case-transformed and URL-encoded copies).
+- **Zero credential leakage**: Wallhaven and Alpha Coders keys are redacted by `url::redact_url_for_log`, `FetchRequest::fmt`, `AlphaCodersClient::fmt`, `ExtraSourceConfig::fmt`, and `alphacoders::sanitize_error_text` (including case-transformed and URL-encoded copies).
 - **Zero lock across I/O**: Rate-limiter mutexes in `alphacoders.rs` and `konachan.rs` are locked strictly for in-memory timestamp inspection/updates, released before any HTTP call, and recover cleanly from poison (`unwrap_or_else(|p| p.into_inner())`).
-- **SSRF & malformed input safety**: Every returned image/thumbnail/page URL is verified against strict per-source HTTPS allowlists (`url::is_alphacoders_asset_url`, `url::is_konachan_asset_url`, `url::is_polyhaven_asset_url`, `url::is_space_cdn_url`); Konachan strips query/tag injection tokens and `rating:*` overrides; `space_feeds.rs` parses RSS 2.0 XML in bounded pure Rust (`<= 2 MiB`, single-pass entity decoding, CDATA support, zero panics on corrupt XML).
+- **SSRF & malformed input safety**: Every returned image/thumbnail/page URL is verified against strict per-source HTTPS allowlists (`url::is_alphacoders_asset_url`, `url::is_konachan_asset_url`, `url::is_space_cdn_url`; legacy `url::is_polyhaven_asset_url` retained for module tests); Konachan strips query/tag injection tokens and `rating:*` overrides; `space_feeds.rs` parses RSS 2.0 XML in bounded pure Rust (`<= 2 MiB`, entity decoding, CDATA support, zero panics on corrupt XML).

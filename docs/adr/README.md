@@ -4,7 +4,7 @@
 
 > **Duplicate `ADR-0006` Numbering Resolution (`D15-P1-9`)**: Two ADRs share the `0006-*` filename prefix for historical reasons. Both filenames are preserved verbatim so existing links in `AGENTS.md`, `HANDOFF.md`, and cross-references remain unbroken:
 > - **`ADR-0006a` (Historical Blood `v0.1.5`)**: [`0006-gpu-effects-post-pass-and-additive-fx-helper.md`](0006-gpu-effects-post-pass-and-additive-fx-helper.md) — original Blood `v0.1.5` 64-byte `FxParams` post-pass (referenced by `ADR-0007`; superseded in Rust by `FxParamsV2` in `ADR-0006b` and `ADR-0010`).
-> - **`ADR-0006b` (Active Rust `v1.0.0` GA)**: [`0006-rust-core-clay-ui-and-extreme-optimization.md`](0006-rust-core-clay-ui-and-extreme-optimization.md) — active Rust + `naga` + `clay.h` architecture referenced as `ADR-0006` by `AGENTS.md`, `ADR-0008`, `ADR-0010`, and `ADR-0011`.
+> - **`ADR-0006b` (Active Rust Core Architecture)**: [`0006-rust-core-clay-ui-and-extreme-optimization.md`](0006-rust-core-clay-ui-and-extreme-optimization.md) — active Rust + `naga` + `clay.h` architecture referenced as `ADR-0006` by `AGENTS.md`, `ADR-0008`, `ADR-0010`, `ADR-0011`, and `ADR-0012`.
 
 ## Index
 
@@ -21,4 +21,5 @@
 | `ADR-0008` | [`0008-host-abi-v3-native-helpers.md`](0008-host-abi-v3-native-helpers.md) | Active ABI v3 | Preview ring, scaled decode, streaming HTTP, dialog, tray, transitions |
 | `ADR-0009` | [`0009-catalog-v2-precision-search-and-virtualized-library.md`](0009-catalog-v2-precision-search-and-virtualized-library.md) | Active (`v1.1.0+`, license superseded by MIT `8c01708`) | Catalog v2 LZ4 shards, smart search, Wallhaven, virtualized Library |
 | `ADR-0010` | [`0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md`](0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md) | Active (`v2.0`, shader count amended to 95 by `ADR-0011`) | HiDPI/fullscreen, 24+ live Studio FX, 100->95 shaders, Library polish |
-| `ADR-0011` | [`0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md`](0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md) | Active (`v2.1+`) | Full-res Studio/95 shaders, Wallhaven API key, extra sources, Living Photo |
+| `ADR-0011` | [`0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md`](0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md) | Active (`v2.1+`, amended by `ADR-0012`) | Full-res Studio/95 shaders, Wallhaven API key, extra sources, Living Photo |
+| `ADR-0012` | [`0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md`](0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md) | **Active (`v2.3.1`)** | Win11 hybrid `STATIC_DIB` & `/DELAYLOAD` RAM diet, 69-FX GPU perf, `ContentPurity`, Studio/Displays polish |

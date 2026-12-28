@@ -4,6 +4,7 @@
 - **Date**: 2026-12-27
 - **License**: MIT (`LICENSE`)
 - **Extends**: [ADR-0006b](0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0010](0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md)
+- **Amended by**: [ADR-0012](0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md) (`v2.3.1`: default `render_scale = 1.0`, modular 69-FX pipeline, `POLY` removed from Library tabs & active discovery, global `ContentPurity` across `ANIME`/`WALLHAVEN`/`ALPHA`, `SPACE` feed hardening, Win11 `STATIC_DIB` + `/DELAYLOAD` RAM diet, `384 KiB` Clay arena)
 
 ## 1. Verified User-Reported Defects on `v2.0.0` (`807e5aa`)
 

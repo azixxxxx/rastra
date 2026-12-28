@@ -1,6 +1,6 @@
 # FFI ABI & IPC Protocol
 
-## ABI v3 (`host/native/bp_host.h`, ADR-0006)
+## ABI v3 (`host/native/bp_host.h`, ADR-0006b & ADR-0008)
 
 All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `crates/bp-host/build.rs`. Shared layouts are declared with `#[repr(C)]` in `crates/bp-host/src/abi.rs` and pinned by `_Static_assert(sizeof(...))` / `_Static_assert(offsetof(...))` in the header. Structs larger than 64 bytes are not `Copy`.
 
@@ -16,7 +16,7 @@ All C/ObjC functions are prefixed `bp_host_*` and allowlisted in `crates/bp-host
 - `BpErr` is `int32_t`: `BP_OK=0`, `BP_ERR_INVALID_ARG=-1`, `BP_ERR_UNSUPPORTED=-2`, `BP_ERR_NOT_FOUND=-3`, `BP_ERR_PERMISSION=-4`, `BP_ERR_IO=-5`, `BP_ERR_COMPILE_FAILED=-6`, `BP_ERR_DEVICE_LOST=-7`, `BP_ERR_IPC_BUSY=-8`, `BP_ERR_IPC_DISCONNECT=-9`, `BP_ERR_INTERNAL=-10`.
 - Native functions map `errno` / `GetLastError()` into `BpErr`. Detailed OS errors go to stderr or the IPC `error.msg`, never directly through FFI.
 
-### ABI v3 Additive Extensions (ADR-0006)
+### ABI v3 Additive Extensions (ADR-0006b, ADR-0008, ADR-0011)
 
 | Function | macOS | Windows 11 | Purpose |
 |---|---|---|---|
@@ -46,8 +46,8 @@ The schema lives in pure Rust `crates/bp-core/src/ipc.rs`, with zero FFI. Transp
 - Request IDs are `u64`; responses echo the request ID.
 
 ```json
-{"v":1,"id":1,"cmd":"apply","target":"shader:aurora","display":"all","scale":"fill","fps":60,"render_scale":0.75,"muted":true,"volume":50,"pause_fs":true,"pause_bat":true,"msl":"<compiled MSL>","hlsl":"<compiled HLSL>","params":{},"packed_params":[0,1,2,3]}
-{"v":1,"id":2,"cmd":"set_params","display":"all","params":{"speed":0.8},"packed_params":[0,1,2,3]}
+{"v":1,"id":1,"cmd":"apply","target":"shader:aurora","display":"all","scale":"fill","fps":60,"render_scale":1.0,"muted":true,"volume":50,"pause_fs":true,"pause_bat":true,"msl":"<compiled MSL>","hlsl":"<compiled HLSL>","fx_msl":"<optional FX MSL>","fx_hlsl":"<optional FX HLSL>","packed_fx":[0,1,2,3],"fx_json":{},"fx_depth_path":"","params":{},"packed_params":[0,1,2,3]}
+{"v":1,"id":2,"cmd":"set_params","display":"all","params":{"speed":0.8},"packed_params":[0,1,2,3],"packed_fx":[0,1,2,3]}
 {"v":1,"id":3,"cmd":"pause","paused":true}
 {"v":1,"id":4,"cmd":"status"}
 {"v":1,"id":5,"cmd":"metrics"}
@@ -55,7 +55,7 @@ The schema lives in pure Rust `crates/bp-core/src/ipc.rs`, with zero FFI. Transp
 {"v":1,"id":7,"cmd":"stop"}
 ```
 
-`msl`, `hlsl`, `params`, `packed_params`, and FX payload fields (`fx` / packed 64-byte `FxParams`) are optional. `params` is always a JSON object: named shader controls for `set_params`/`update_params`, or Web properties for web apply. `packed_params` is always a byte array and carries shader uniform bytes.
+`msl`, `hlsl`, `params`, `packed_params`, and modular FX payload fields (`fx_msl`, `fx_hlsl`, `packed_fx` carrying 256-byte `FxParams` v2, `fx_json`, and optional `fx_depth_path` for Tier-2 R8 depth maps) are optional. `params` is always a JSON object: named shader controls for `set_params`/`update_params`, or Web properties for web apply. `packed_params` is always a byte array and carries shader uniform bytes. Default `render_scale` is `1.0`. `status` exposes both `paused` and `manual_paused` so Studio preview remains independent of desktop auto-pause.
 
 Response envelope:
 
@@ -79,7 +79,7 @@ Commands are idempotent where possible. `apply` swaps the active renderer in pla
 
 ### Windows 11 (`bp_win_ipc.c`, `bp_win_ipc_client.c`, `bp_win_process.c`)
 
-- Single-instance guard: per-user Named Mutex.
+- Single-instance guard: per-user canonical Named Mutex `Local\RastraDaemon_<canonical_name>` matched via `CompareStringOrdinal` (`bp_win_ipc.c`) so isolated `--socket` benchmark/test daemons never collide with the user's primary daemon.
 - Transport: overlapped Named Pipe configured with `PIPE_REJECT_REMOTE_CLIENTS` and a current-user SID DACL.
 - Bare `--socket` names are normalized to `\\.\pipe\<name>` inside `bp_win_ipc_client.c`.
 - `stop --force` uses `terminate_pid` with self-kill protection, `QueryFullProcessImageNameW` canonical path check, and process start-time validation.

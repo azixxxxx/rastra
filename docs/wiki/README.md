@@ -1,40 +1,50 @@
-# Rastra Wiki
+# Rastra Wiki (`v2.3.1`)
 
-Concise, agent-oriented engineering reference for Rastra (`rastra.core`, `rastra.host`, `rastra.app`) as of **`v1.0.0-rc1`**.
-Every existing file path reflects the verified repository layout. Post-`v1.0` items are explicitly labeled **`(post-v1.0)`**.
+Concise, agent-oriented engineering reference for Rastra (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) as of **`v2.3.1`**.
+Every file path reflects the verified Rust + `clay.h` + native C23/ObjC repository layout. Legacy Blood `v0.0.19` notes are archived for historical reference only.
 
-## Reading Order by Task
+## Reading Order by Task (Stable-First -> Volatile-Last for KV Cache)
 
-- **Every new agent (Stable-First -> Volatile-Last for KV cache)**: `AGENTS.md` -> `blood-v0.0.19-quirks.md` -> `architecture.md` -> 1-2 topic pages below -> `HANDOFF.md` (LAST).
-- **Core parsers / formats / config**: add `we-formats.md`.
-- **Native macOS / Win11 / shaders / FX**: add `platforms-and-shaders.md` and `ffi-and-ipc.md`.
-- **Testing / perf / release**: add `performance-and-qa.md`, `reproducible-builds.md`, and `model-routing-release.md`.
-- **Catalog / Workshop / importers**: add `content-sources.md`.
+- **Every new agent**: `AGENTS.md` -> `docs/adr/0006-rust-core-clay-ui-and-extreme-optimization.md` -> `docs/DESIGN.md` -> 1-2 topic pages below -> `HANDOFF.md` (**LAST**).
+- **Core parsers / formats / config**: `architecture.md` + `we-formats.md`.
+- **Native macOS / Win11 / shaders / 69-FX**: `platforms-and-shaders.md` + `ffi-and-ipc.md`.
+- **Testing / perf / Win11 benchmarks / release**: `performance-and-qa.md` + `reproducible-builds.md` + `model-routing-release.md`.
+- **Catalog / smart search / `ContentPurity` / community videos**: `content-sources.md` + `smart-search.md` + `community-videos.md`.
 
-## Index (9 Core Pages)
+## Index (11 Pages)
 
 | Page | Purpose |
 |---|---|
-| [architecture.md](architecture.md) | 3-package graph, single-binary daemon model, full macOS & Windows native file map |
-| [blood-v0.0.19-quirks.md](blood-v0.0.19-quirks.md) | Mandatory Blood `v0.0.19` syntax, ownership, effects, FFI, runtime, and store-lock rules |
-| [ffi-and-ipc.md](ffi-and-ipc.md) | `bp_host.h` ABI v2 (`pkg/abi`, `BP_CAP_*`, `BP_MODE_SCENE`), `core/ipc.blood` JSON-lines v1, Unix socket / Named Pipe ACLs |
-| [we-formats.md](we-formats.md) | Wallpaper Engine `.pkg`, `.tex`, `project.json`, `scene.json` layouts, 2D parallax caps, hardening |
-| [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 DComp/D3D11/MediaEngine/WebView2, WGSL->MSL/HLSL, ASCII Magic FX |
-| [performance-and-qa.md](performance-and-qa.md) | `v1.0.0-rc1` measured G5 tables, historical `v0.1.0`–`v0.2.0` baselines, gates G0-G7, manual hardware QA |
-| [content-sources.md](content-sources.md) | Curated open 4K/8K catalog, license whitelist, Workshop `431960`, local imports, cache design |
-| [reproducible-builds.md](reproducible-builds.md) | Cross-OS `package.lock` BLAKE3 normalization (`scripts/blood`), pinned Windows compiler bootstrap |
-| [model-routing-release.md](model-routing-release.md) | Release milestones (`v0.1.1`–`v1.0.0-rc1`), model routing matrix (StepFun peak hours, fallbacks), CI & release workflows |
+| [architecture.md](architecture.md) | 6-crate Cargo workspace, single-binary daemon model, `v2.3.1` macOS & Windows 11 native file map |
+| [ffi-and-ipc.md](ffi-and-ipc.md) | `bp_host.h` ABI v3 (`BP_CAP_*`, `BP_MODE_*`), `crates/bp-core/src/ipc.rs` JSON-lines v1, 256 B `FxParams` v2, Unix socket / Named Pipe ACLs |
+| [we-formats.md](we-formats.md) | Wallpaper Engine `.pkg`, `.tex`, `project.json`, `scene.json` Rust parsers (`crates/bp-core`), 2D parallax caps, hardening |
+| [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 `STATIC_DIB` + `/DELAYLOAD` + DComp/D3D11/MediaEngine/WebView2, naga WGSL->MSL/HLSL, 95 shaders & 69 modular FX |
+| [performance-and-qa.md](performance-and-qa.md) | `v2.3.1` verified Predator Win11 & macOS measurements, G5 budgets, gates G0-G7, Win11 benchmark scripts, hardware QA |
+| [content-sources.md](content-sources.md) | Curated MIT 4K/8K catalog v1 + LZ4 v2, license whitelist, hardened `SPACE`, `ContentPurity`, Workshop `431960`, LRU cache buckets |
+| [smart-search.md](smart-search.md) | Bilingual RU/EN 187-concept precision search, Wallhaven live worker, global `ContentPurity` rules |
+| [community-videos.md](community-videos.md) | Community looping video submission (`submit-video` / `import-video`) workflow and validation gates |
+| [reproducible-builds.md](reproducible-builds.md) | Cargo `Cargo.lock` offline/locked builds, MSRV `1.88`, CI jobs, and historical Blood lock archive note |
+| [model-routing-release.md](model-routing-release.md) | Release milestones (`v0.1.1` -> `v2.3.1`), model routing matrix (StepFun off-peak policy), CI & release workflows |
+| [blood-v0.0.19-quirks.md](blood-v0.0.19-quirks.md) | *(Archived)* Historical Blood `v0.0.19` cheat sheet for tag `v1.0.0-blood-rc1` |
 
 ## Architecture Decision Records (`docs/adr/`)
 
-- [0001-three-packages-single-binary-native-ipc.md](../adr/0001-three-packages-single-binary-native-ipc.md)
-- [0002-windows-directcomposition-and-media-engine.md](../adr/0002-windows-directcomposition-and-media-engine.md)
-- [0003-blood-hlsl-emitter-for-windows-shaders.md](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md)
-- [0004-product-vision-ascii-magic-effects-and-open-sources.md](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md)
-- [0005-daemon-ipc-and-abi-v2.md](../adr/0005-daemon-ipc-and-abi-v2.md)
-- [0006-gpu-effects-post-pass-and-additive-fx-helper.md](../adr/0006-gpu-effects-post-pass-and-additive-fx-helper.md)
-- [0007-we-2d-scenes-webview-sandbox-and-open-catalog.md](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md)
+See the full annotated index in [docs/adr/README.md](../adr/README.md):
+
+- [ADR-0001](../adr/0001-three-packages-single-binary-native-ipc.md) — 3-layer separation, single binary, native IPC
+- [ADR-0002](../adr/0002-windows-directcomposition-and-media-engine.md) — Windows 11 DirectComposition, Supervisor HWND, `IMFMediaEngineEx`
+- [ADR-0003](../adr/0003-blood-hlsl-emitter-for-windows-shaders.md) — Historical Blood HLSL emitter (superseded by `naga`)
+- [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md) — Product vision, GPU Effects Studio, open sources
+- [ADR-0005](../adr/0005-daemon-ipc-and-abi-v2.md) — Persistent daemon, `bp-ipc v1`, ABI v2 baseline
+- [ADR-0006a](../adr/0006-gpu-effects-post-pass-and-additive-fx-helper.md) — Historical Blood `v0.1.5` 64 B `FxParams` post-pass
+- [ADR-0006b](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md) — Active Rust workspace + `naga` + `clay.h` + Gate G5 budgets
+- [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md) — 2D scenes, hardened WebView sandbox, open catalog
+- [ADR-0008](../adr/0008-host-abi-v3-native-helpers.md) — Host ABI v3 native helpers
+- [ADR-0009](../adr/0009-catalog-v2-precision-search-and-virtualized-library.md) — Catalog v2 LZ4 shards, precision search, virtualized Library
+- [ADR-0010](../adr/0010-rastra-v2-hidpi-live-fx-100-shaders-and-quality-library.md) — HiDPI/fullscreen, live Studio FX, curated shaders, Library polish
+- [ADR-0011](../adr/0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md) — Full-res Studio, 95 shaders, infinite Wallhaven, extra sources, Living Photo
+- [ADR-0012](../adr/0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md) — `v2.3.1` Win11 hybrid `STATIC_DIB` & `/DELAYLOAD`, 69-FX GPU perf, `ContentPurity`, UI/Displays polish
 
 ## Doc-Sync Rule
 
-When changing ABI, CLI flags, IPC commands, budgets, or toolchain versions, update the matching wiki page and `HANDOFF.md` in the same PR. Do not duplicate function signatures that agents can read directly with `blood map --sig`.
+When changing ABI, CLI flags, IPC commands, budgets, or toolchain versions, update the matching wiki page and `HANDOFF.md` in the same PR. Keep docs aligned 1:1 with the Rust and C/ObjC source of truth.

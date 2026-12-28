@@ -1,45 +1,51 @@
-# Reproducible Blood package fetches
+# Reproducible Builds & CI (`v2.3.1`)
 
-`package.lock` is portable across macOS, Linux, and Windows when Blood is invoked through `scripts/blood` (`scripts\blood.cmd` on Windows). The build scripts and CI already use these wrappers.
+## Cargo Workspace Determinism (`Cargo.toml` + `Cargo.lock`)
 
-## Root cause in Blood 0.0.19
+Rastra uses a single Cargo workspace (`MSRV 1.88`, Rust `edition = "2024"`) with a committed `Cargo.lock` and minimal, audited dependencies (`cc`, `image`, `lz4_flex`, `naga`, `serde`, `serde_json`). All network, TLS, image-scaling, and OS shell functionality uses inbox platform APIs (`NSURLSession`/`WinHTTP`, `ImageIO`/`WIC`, `CommonCrypto`/`BCrypt`).
 
-Blood hashes each regular file as `len(rel) || rel || exec_bit || len(body) || body` with BLAKE3 derive-key domain `blood.pkg.tree.v1`. The execute bit comes from the filesystem, not the Git tree. Upstream `pkg/ui` is the only locked package with executable files:
-
-- `build-shaders.sh`
-- `mac/build-metallib.sh`
-- `win/build-dxil.sh`
-
-POSIX preserves `100755`; NTFS does not. CRLF is not involved: Blood exports with `core.autocrlf=false`, `core.attributesFile=NUL`, and the upstream tree pins LF. The two valid digests for the same 232-file `pkg/ui` tree are:
-
-| Filesystem mode | `pkg/ui` digest |
-|---|---|
-| POSIX execute bits present | `blake3:84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f` |
-| Execute bits absent, including NTFS | `blake3:998f1368c098a44df71c70d736f761e5c2a4e892b7e0b238aa36de04d325c992` |
-
-The committed lock uses the second digest.
-
-## Normalization boundary
-
-Blood exports dependencies with `git checkout-index`, not `git clone`, so Git hooks do not run. On POSIX, `scripts/blood` sets the documented absolute `BLOOD_GIT` override to `scripts/git-portable`. That wrapper delegates every command to the real Git and clears execute bits only after a successful `checkout-index` of `pkg/ui`, before Blood computes the digest. Windows needs no shim because NTFS already has the normalized mode.
-
-The wrappers also use an ignored project-local `BLOOD_PKG_CACHE` (`.blood-pkg-cache/`). This avoids stale pre-migration entries in the user cache and keeps fetches reproducible. Set `BLOOD_BIN` to an absolute compiler path when Blood is not installed in the default location.
+### Standard Verification Commands
 
 ```sh
-./scripts/blood pkg fetch
-./scripts/blood check --all-errors
-./scripts/blood test --all-errors
-./scripts/blood lint --json
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release -p bp-app --locked
 ```
 
-```powershell
-$env:BLOOD_BIN = "C:\absolute\path\to\blood.exe"
-.\scripts\blood.cmd pkg fetch
-.\scripts\blood.cmd check --all-errors
-.\scripts\blood.cmd test --all-errors
-.\scripts\blood.cmd lint --json
+When running in offline worktrees or air-gapped verification steps, pass `--offline`:
+
+```sh
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test --workspace --offline
 ```
 
-## Windows compiler bootstrap in CI
+### Release Build Profile (`Cargo.toml`)
 
-Blood `v0.0.19` has no official Windows release archive. CI therefore verifies the pinned source archive at commit `2d107f137191b2c89b36998034017627a48fbf34` with SHA-256 `aac3f00958fc688548b9e7a66cdfa21f4eee339b04891795dd5c960d8e649b3d`, emits Windows seed IR on `macos-15`, and builds the compiler plus `std-store` on `windows-2025`. No step resolves `HEAD` or installs a newer Blood version.
+```toml
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+```
+
+- **macOS (`arm64`)**: `scripts/build-macos.sh` / `scripts/package-macos.sh` (`~3.4 MiB` binary, ad-hoc signed `.app`/`.dmg` + `.tar.gz`).
+- **Windows 11 (`x86_64`)**: `scripts/build-windows.ps1` / `scripts/package-windows.ps1` (`~3.93 MiB` binary, `/SUBSYSTEM:WINDOWS`, PerMonitorV2 `RT_MANIFEST #1`, 10 `/DELAYLOAD` DLLs, `0` MSVC `/W3` warnings).
+- **Packaging manifests**: `scripts/update-manifests.py` updates Homebrew Cask, Scoop, and WinGet 1.6.0 manifests deterministically from `SHA256SUMS.txt` and validates consistency (also enforced by `packaging_manifests_are_self_consistent_and_current` in `crates/bp-app/tests/v20_video_ci.rs`).
+
+## CI Jobs (`.github/workflows/ci.yml` & `release.yml`)
+
+- **`ci.yml`**:
+  1. `native-hygiene`: verifies `<= 350` LOC native C/ObjC invariant and repo hygiene.
+  2. `macos-arm64`: runs G0–G3 (`cargo check`, `cargo test`, `cargo clippy -D warnings`, release build, Metal/CPU `smoke-render`, headless GUI PNG).
+  3. `windows-2025`: runs G0–G2 + G4 release build and `scripts/windows-smoke.ps1` (PerMonitorV2 manifest extraction via `mt.exe`, CPU/GPU `smoke-render`, headless GUI PNG, `shader-qa`, resize self-test).
+- **`release.yml`**:
+  1. `version`: extracts and verifies release semver.
+  2. `verified-artifacts`: invokes `ci.yml` to produce verified macOS and Windows archives.
+  3. `release` (`ubuntu-latest`): builds unified `SHA256SUMS.txt`, validates checksums, and publishes the GitHub Release.
+
+## Historical Archive Note (Blood `v0.0.19`)
+
+The legacy `package.lock` BLAKE3 execute-bit normalization (`scripts/blood`, `scripts/blood.cmd`, and Windows seed-IR bootstrap) applied solely to the archived Blood `v0.0.19` codebase on git tag `v1.0.0-blood-rc1` and is no longer part of the active Rust workspace.

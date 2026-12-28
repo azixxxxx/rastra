@@ -1,8 +1,8 @@
-# Wallpaper Engine Binary & JSON Formats
+# Wallpaper Engine Binary & JSON Formats (`v2.3.1`)
 
-Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
+Implemented in safe pure Rust (`crates/bp-core/src/{pkg,tex,project,scene}.rs`), zero `unsafe`, zero FFI, grounded in RePKG reader layouts.
 
-## `.pkg` Archive (`core/pkg_archive.blood`)
+## `.pkg` Archive (`crates/bp-core/src/pkg.rs`)
 
 - **Magic**: `i32` LE length (max 32) + UTF-8 string (`PKGV0001` or `PKGV0002`).
 - **Entry table**: `i32` LE `entry_count` (`<= 65536`), followed by `entry_count` records:
@@ -10,9 +10,9 @@ Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
   - `i32` LE `offset` (relative to `data_start`, immediately after the entry table).
   - `i32` LE `length`.
 - **Bounds check**: `data_start + offset + length <= data.len()` using overflow-safe subtraction.
-- **Zero-copy index**: `parse_pkg_index` validates the entry table and returns zero-copy `PkgEntrySpan`s; `pkg_index_read` extracts individual entries without copying the whole archive. `parse_pkg` caps copied payloads at 512 MiB.
+- **Zero-copy index**: `parse_pkg_index` validates the entry table and returns zero-copy `PkgEntrySpan`s; `pkg_index_read` extracts individual entries without copying the whole archive. `PKG_MAX_TOTAL_BYTES` caps copied payloads at `512 MiB`.
 
-## `.tex` Texture (`core/tex.blood`)
+## `.tex` Texture (`crates/bp-core/src/tex.rs`)
 
 1. **Magics**: NUL-terminated `"TEXV0005"`, then NUL-terminated `"TEXI0001"`.
 2. **Header (28 bytes, LE)**: `format: i32` (`0=RGBA8888, 4=DXT5, 6=DXT3, 7=DXT1, 8=RG88, 9=R8`), `flags: u32` (`1=NoInterpolation, 2=ClampUVs, 4=IsGif, 32=IsVideoTexture`), `texture_width`, `texture_height`, `image_width`, `image_height`, `unk0`.
@@ -23,20 +23,20 @@ Implemented in pure Blood (`core/`), zero FFI, grounded in RePKG reader layouts.
    - V1: `w, h, byte_count, bytes`.
    - V2/V3: `w, h, is_lz4 (==1), decompressed_size, byte_count, bytes`.
    - V4 (MP4): `param1 (==1), param2 (==2), condition_json (NUL-str), param3 (==1), w, h, is_lz4, decompressed_size, byte_count, bytes`.
-5. **Decompression & decoding**: `lz4.decompress_block` (per-mip cap 64 MiB), pure-Blood decoders for `RGBA8888`, `RG88`, `R8`, `DXT1` (BC1), `DXT3` (BC2), `DXT5` (BC3). Encoded images and `FIF_MP4` pass through as `DecodedTex.EncodedImage` / `DecodedTex.VideoMp4`.
-6. **Hardening**: preflight accounts every image/mipmap before allocation, caps total decompressed bytes at `256 MiB`, validates raster dimensions at `16384x16384`, and uses checked byte-size math in DXT/RGBA/RG88/R8 decoders.
+5. **Decompression & decoding**: `lz4_flex` block decompression (per-mip cap `64 MiB`), pure-Rust decoders for `RGBA8888`, `RG88`, `R8`, `DXT1` (BC1), `DXT3` (BC2), `DXT5` (BC3) with direct GPU pass-through where supported. Encoded images and `FIF_MP4` pass through cleanly.
+6. **Hardening**: preflight accounts every image/mipmap before allocation, caps total decompressed bytes at `256 MiB`, validates raster dimensions at `16384×16384`, and uses checked byte-size math in DXT/RGBA/RG88/R8 decoders.
 
-## `project.json` & `scene.json` (`core/project.blood`, `core/scene.blood`)
+## `project.json` & `scene.json` (`crates/bp-core/src/{project,scene}.rs`)
 
-- **`project.json`**: tolerant DOM parsing (`std.json.Value.parse`) ignoring unknown Workshop fields. Extracts `title`, `description`, `file`, `type`, `preview`, `workshopid`, `tags`, and `general.properties` (`name`, `text`, `type`, `value`, `min`, `max`).
-- **`scene.json` & `.bp-scene.json` v1 (`v1.0.0-rc1`)**:
-  - `core/scene.blood` parses loose `scene.json` / `.bp-scene.json` bundles and `.pkg` archives directly via `parse_pkg_index` + `pkg_index_read`.
-  - Pre-decode caps enforced in `core/` and natively on both macOS (`CGImageSourceCopyPropertiesAtIndex`) and Windows (WIC `GetSize`): `SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative, `SCENE_MAX_DIM = 16384`.
+- **`project.json`**: tolerant JSON parsing (`serde_json`) ignoring unknown Workshop fields. Extracts `title`, `description`, `file`, `type`, `preview`, `workshopid`, `tags`, and `general.properties` (`name`, `text`, `type`, `value`, `min`, `max`).
+- **`scene.json` & `.bp-scene.json`**:
+  - `crates/bp-core/src/scene.rs` parses loose `scene.json` / `.bp-scene.json` bundles and `.pkg` archives directly via `parse_pkg_index` + `pkg_index_read`.
+  - Pre-decode caps enforced in `bp-core` and natively on both macOS (`CGImageSourceCopyPropertiesAtIndex`) and Windows (WIC `GetSize`): `SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB` cumulative, `SCENE_MAX_DIM = 16384`.
   - Shared parallax + normal/additive blend math runs identically across CPU (`composite_scene_rgba_at`), Metal (`bp_mac_scene.m`), and D3D11 (`bp_win_scene.c`) with live FX chaining.
 - **Workshop discovery**: `parse_steam_library_folders_vdf` reads all Steam library `path` values with Windows unescaping and deduplication; CLI and GUI use `discover_workshop_roots` plus `cfg.custom_dirs` (`rastra import <dir>`).
 - **Container caveat**: `.webm` and `.mkv` are forwarded to `AVFoundation` on macOS, which generally does not support them natively; use `.mp4`/`.mov` (H.264/HEVC) for cross-platform looping video.
-- **Scope boundary**: `SceneScript`/QuickJS and proprietary 3D particle systems are out of scope for `v1.0`.
+- **Scope boundary**: `SceneScript`/QuickJS and proprietary 3D particle systems remain out of scope.
 
 ## Synthetic Test Fixtures
 
-Unit tests in `core/*_tests.blood` construct minimal synthetic `.pkg`, `.tex`, `project.json`, `scene.json`, and `libraryfolders.vdf` payloads inline. Never commit copyrighted Steam Workshop assets.
+Unit tests in `crates/bp-core` construct minimal synthetic `.pkg`, `.tex`, `project.json`, `scene.json`, and `libraryfolders.vdf` payloads inline. Never commit copyrighted Steam Workshop assets.

@@ -1,34 +1,36 @@
-# Roadmap, Model Routing & Release Architecture
+# Roadmap, Model Routing & Release Architecture (`v2.3.1`)
 
-## Release Milestones (`v0.1.1 -> v1.0.0-rc1`, strict macOS + Win11 parity)
+## Release Milestones (`v0.1.1 -> v2.3.1`, strict macOS + Win11 parity)
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **v0.1.1 Hardened Foundation** | CI Blood pin + SHA-256 + headless GUI smoke, zero-warning lint, `StopOutcome` & PID path guards, GUI `Rescan` texture release, `.tex`/`.pkg` hardening, `libraryfolders.vdf`, macOS/Windows bug fixes | Shipped |
-| **v0.1.2 Daemon, IPC & ABI v2 (macOS)** | `core/ipc.blood` (`v:1`), `bp_mac_ipc.m` (`flock` + `0600` socket + `LOCAL_PEERCRED`), ABI v2 (`pkg/abi`, `bp_host_caps`, `BpErr`, `display_id`), split `bp_mac_*.m` (`<= 350` LOC), `CAMetalDisplayLink`, `render_scale`, `MTLBinaryArchive`, async thumbs | Shipped |
-| **v0.1.3 Real Windows 11 Engine** | `windows-2025` CI job (G4), supervisor HWND + `TaskbarCreated`, DirectComposition + D3D11, `IMFMediaEngineEx`, `Fill`/`Fit`/`Stretch` & multi-monitor, DXBC cache, `core/shader_hlsl.blood`, Named Pipe IPC | Shipped |
-| **v0.1.4 Studio UI (`docs/DESIGN.md`)** | Floating `0px` Bauhaus + Morning-Dew Liquid Glass Control Center across `STUDIO`, `LIBRARY`, `DISPLAYS` with 5 built-in themes + `AUTO ADAPT` | Shipped |
-| **v0.1.5 ASCII Magic GPU Effects Studio** | Stackable WGSL -> MSL / HLSL SM 5.0 FX post-pass (`ascii`, `halftone`, `bayer_dither`, `retro_quantize`, retro palettes, `crt`, `chromatic`, `grain`, A/B split) over shaders, images, and video | Shipped |
-| **v0.2.0 Scenes, WebView Sandbox & Open Catalog** | WE 2D parallax scenes (`core/scene.blood`, `bp_mac_scene.m`, `bp_win_scene.c`), hardened `WKWebView` & zero-DLL Windows WebView2 (`bp_win_web.c`), curated open 4K/8K catalog (`core/catalog.blood`), `catalog`/`import` CLI | Shipped |
-| **v1.0.0-rc1 Release Candidate** | Version bump to `1.0.0-rc1`, `open:shader-*-builtin` alias fix, `lib_filter_blade` high-contrast scrim, autostart (`LaunchAgent` / `HKCU Run`), packaging manifests (Homebrew/WinGet/Scoop), `.github/workflows/release.yml`, full docs sync | Active RC1 |
-| **v1.0.0 GA & Post-`v1.0`** | 72h soak test (`RSS drift <= 5%`), final signed hardware QA checklists, optional pinned-SHA256 catalog downloader & LRU `cache gc`, ISF/Shadertoy local importers | Post-RC1 |
+| **v0.1.1 – v0.2.0 (Blood baseline)** | Daemon + IPC v1, ABI v2, macOS Metal & Win11 DirectComposition/D3D11/MediaEngine, 0px Bauhaus UI, initial FX post-pass, 2D scenes, hardened WebView, open catalog | Archived (`v1.0.0-blood-rc1`) |
+| **v1.0.0 GA (`ADR-0006b`, `ADR-0008`)** | Full rewrite to single Cargo workspace (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`), `naga` WGSL -> MSL/HLSL, `clay.h` 0px UI, ABI v3, ISF/Shadertoy/palette importers | Shipped |
+| **v1.1.0 (`ADR-0009`)** | Catalog v2 compressed LZ4 shards, 187-concept bilingual RU/EN precision search, virtualized Library, Wallhaven session worker | Shipped |
+| **v2.0.0 – v2.2.x (`ADR-0010`, `ADR-0011`)** | Full-res HiDPI Studio (`render_scale = 1.0`), 95 curated shaders, infinite Wallhaven + API key, extra discovery connectors, Living Photo Tier-1 & Tier-2 depth engine, community video pipeline | Shipped |
+| **v2.3.0** | 69 modular WGSL FX (`shaders/fx/`, `fx_pack`, `fx-qa`), 256-byte `FxParams` v2, 5×2 Studio category matrix | Shipped |
+| **v2.3.1 (`ADR-0012`)** | Win11 hybrid `STATIC_DIB` & 10 `/DELAYLOAD` DLLs (`23.77 MiB` Commit `-88.8%`, `0.176 MiB` WSPriv, `22.0 ms` warm switch, `120/120` soak 0 leaks), 69-FX GPU optimization (`D3DCompile /O1`, 0 `array<` spills, `-38%` size, `58.2+ FPS` `@ 2880×1800`), 7 Library tabs (`POLY` removed), hardened `SPACE`, global `ContentPurity` + instant purge, Studio/Displays polish (`LAUNCH AT LOGIN`, WCAG AA, `384 KiB` Clay arena), `707` tests | **Active (`2.3.1`)** |
 
-## Model Routing Matrix
+## Model Routing Matrix (Mirrors `AGENTS.md`)
 
 | Model | Owned Areas | Operational Rules |
 |---|---|---|
-| **Gemini Neon** (`gemini-4-neon`) | `host/native/bp_host.h`, `host/host.blood`, `docs/adr/*`, `docs/DESIGN.md`, architecture/security/G7 visual reviews | **Mandatory reviewer** for all `.m`/`.c` native code, ABI v2, security, and release sign-off. Use `xhigh` for ADR/security. |
-| **Gemini Helium** (`gemini-helium`) | `app/gui*.blood`, WGSL effects shaders, tests, docs/wiki sync, `.github/workflows/release.yml`, StepFun peak-hour surge capacity | Always verify GUI against `docs/DESIGN.md` and `docs/design/*.jpg`. |
-| **DeepSeek V4.1 Flash** (`stepfun-plan/deepseek-v4.1-flash`; fallback `openkodo/deepseek-v4.1-flash-1214`) | `core/*`, `core/shader_hlsl.blood`, unit/property/golden tests, **mandatory bug review of every PR (G6)** | Keep chunks **`<= 250k` tokens**. Prefix `docs/wiki/blood-v0.0.19-quirks.md`. **StepFun plan is OFF-PEAK ONLY** (check `TZ=Asia/Shanghai date "+%u %H:%M"`). |
-| **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*`, `scripts/*`, `.github/workflows/*`, video/frame QA | **OFF-PEAK ONLY (2x credits during peak)**. Peak: Mon-Fri `09:00-12:00` & `14:00-18:00` CST (`04:00-07:00` & `09:00-13:00` MSK). In peak hours, route to **Gemini Neon** / **Gemini Helium**. |
+| **Gemini Neon** (`gemini-4-neon`, `high`/`xhigh`) | Root/Mega-Branch orchestration, `host/native/bp_host.h`, `crates/bp-host`, `docs/adr/*`, `docs/DESIGN.md`, architecture/security/G7 visual reviews | Architectural forks, ABI v3 changes, release sign-off, StepFun peak-hour heavy fallback. |
+| **GPT-6.3 Astra** (`codex/gpt-6.3-astra`, `high`/`xhigh`) | Architecture Council, search/catalog connectors, hard systems debugging & cross-verification | Keep scope strictly inside assigned branch ownership. |
+| **Gemini Carbon** (`antigravity/gemini-4-carbon`, `high`) | Architecture Council, systems/GPU/UX design & heavy implementation fallback | Cross-platform GPU/UI design and architecture councils. |
+| **Claude Opus** (`claudeAgent`, when enabled) | Architecture Council & high-level adversarial design reviews | Optional council seat when provider is enabled. |
+| **Gemini Helium** (`gemini-helium`, `high`/`xhigh`) | `crates/bp-ui` (`clay.h` views, 5 themes, `gui_motion`, virtualized Library), WGSL shaders, tests, docs/wiki sync, peak-hour surge | Always verify GUI visually against `docs/DESIGN.md`. |
+| **Mistral 5 Flash** (`acpRegistry_mistral_vibe/mistral-5-0-flash`, `high`/`max`) | **Primary G6 Security / C / Win32 / ABI / Privacy Auditor**, `crates/bp-importers`, WGSL shaders, docs, fast peak-hour surge | Mandatory `max` audit on all native C/Win32 PRs. |
+| **DeepSeek V4.1 Flash** (`stepfun-plan/deepseek-v4.1-flash`) | `crates/bp-core`, `crates/bp-catalog`, unit/golden tests, **primary G6 integration & parser reviewer** | Keep chunks `<= 250k` tokens. **OFF-PEAK ONLY** (check `TZ=Asia/Shanghai date "+%u %H:%M"`). |
+| **Step 5** (`stepfun-plan/step-5`) | `host/native/macos/*`, `host/native/windows/*`, `host/native/ui/*`, `scripts/*`, `.github/workflows/*`, Predator Win11 builds & runtime QA | **OFF-PEAK ONLY (2× credits during peak)**: Mon–Fri `09:00–12:00` & `14:00–18:00` CST (`04:00–07:00` & `09:00–13:00` MSK). Every C/Win32 branch requires Mistral 5 Flash `max` G6 audit + live target-OS build. |
 
-**Universal concurrency rule**: **1 agent = 1 `git worktree`** (separate `.blood/` store), author != reviewer, and every `.m`/`.c` change requires Gemini Neon review before merge. Rastra is licensed under standard **MIT** (`LICENSE`).
+**Universal concurrency rule**: **1 agent = 1 `git worktree`** (so parallel Cargo builds run concurrently with zero lock conflicts), author != reviewer, and Rastra is licensed under standard **MIT** (`LICENSE`). Keep commit messages free of `Co-Authored-By` AI vendor trailers.
 
 ## GitHub Repository & Release Architecture
 
-- **Branching**: trunk-based; `main` protected (requires G0-G4 + review). Short branches: `feat/<area>-<slug>`, `fix/<id>`, `agent/<model>/BP-<area>-<nnn>`. Conventional Commits in English.
+- **Branching**: trunk-based; `main` protected (requires G0–G4 + review). Short branches: `feat/<area>-<slug>`, `fix/<id>`. Conventional Commits in English.
 - **Workflows**:
-  - `.github/workflows/ci.yml`: pinned Blood `0.0.19` installer/source archive SHA-256 verification; 4 jobs (`macos-arm64`, `windows-cross-ir`, `windows-seed-ir`, `windows-2025` with G4 WARP & headless GUI smoke).
-  - `.github/workflows/release.yml`: triggered on `push.tags: ['v*']` and `workflow_dispatch` (optional `version` input); runs `macos-arm64` (`./scripts/package-macos.sh`, signature/checksum verify), `windows-x64` (`.\scripts\package-windows.ps1`, checksum + extracted `--version` verify), and `release` (`ubuntu-latest`, merges unified `SHA256SUMS.txt`, verifies via `sha256sum -c`, strips stray OS metadata, publishes GitHub Release with automatic `--prerelease` for `-rc`/`-alpha`/`-beta` tags and unsigned quarantine/SmartScreen notes).
-- **Distribution channels**: GitHub Releases, Homebrew Cask (`packaging/homebrew/rastra.rb`), WinGet (`packaging/winget/`), Scoop (`packaging/scoop/rastra.json`). Open distribution only — no Mac App Store and no paid code-signing certificates.
+  - `.github/workflows/ci.yml`: 3 Cargo-based jobs — `native-hygiene` (C/ObjC LOC/style & manifest checks), `macos-arm64` (G0–G3 release build, `cargo test`, `cargo clippy -D warnings`, Metal/CPU `smoke-render`, headless GUI PNG), and `windows-2025` (G0–G2 + G4 release build, `scripts/windows-smoke.ps1`, PerMonitorV2 manifest check, headless D3D11 GUI PNG).
+  - `.github/workflows/release.yml`: triggered on `push.tags: ['v*']` and `workflow_dispatch`; runs 3 jobs — `version` (validates tag/semver), `verified-artifacts` (reuses `ci.yml` to build & verify macOS arm64 + Windows x64 packages), and `release` (`ubuntu-latest`, assembles & verifies unified `SHA256SUMS.txt`, publishes GitHub Release with unsigned quarantine/SmartScreen guidance).
+- **Distribution channels**: GitHub Releases, Homebrew Cask (`packaging/homebrew/rastra.rb`), WinGet 1.6.0 (`packaging/winget/`), Scoop (`packaging/scoop/rastra.json`). Open distribution only — no Mac App Store and no paid code-signing certificates.
 - **Wiki hosting**: lives inside `docs/wiki/` versioned with code.
