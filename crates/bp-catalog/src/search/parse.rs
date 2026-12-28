@@ -495,7 +495,10 @@ pub fn wallhaven_translate(text: &str) -> String {
 }
 
 fn is_disallowed_selector_token(raw: &str) -> bool {
-    let decoded = crate::url::percent_decode_fixpoint(raw.trim());
+    let (decoded, converged) = crate::url::percent_decode_fixpoint_checked(raw.trim());
+    if !converged {
+        return true;
+    }
     let normalized: String = prefold_search_text(&decoded)
         .chars()
         .map(|c| match c {

@@ -156,7 +156,11 @@ pub fn parse_https(url: &str) -> Option<(String, String)> {
 }
 
 fn path_has_traversal(path: &str) -> bool {
-    let decoded = percent_decode_fixpoint(path);
+    let (decoded, converged) = percent_decode_fixpoint_checked(path);
+    if !converged {
+        // Fail closed on pathological deep percent-encoding chains (>32 layers).
+        return true;
+    }
     for candidate in [path, decoded.as_str()] {
         let lower = candidate.to_ascii_lowercase();
         if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
@@ -326,7 +330,12 @@ pub fn redact_url_for_log(url: &str) -> String {
         return url.to_string();
     }
     let sensitive = |name: &str| -> bool {
-        let decoded = percent_decode_fixpoint(&name.replace('+', " ")).to_ascii_lowercase();
+        let (decoded_raw, converged) = percent_decode_fixpoint_checked(&name.replace('+', " "));
+        if !converged {
+            // Fail closed: redact any parameter name obscured by >32 percent-encoding layers.
+            return true;
+        }
+        let decoded = decoded_raw.to_ascii_lowercase();
         let trimmed = decoded.trim().trim_end_matches("[]");
         matches!(
             trimmed,
@@ -450,9 +459,29 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
     while let Some(pos) = find_earliest_http_url(rest) {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+        let mut end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .unwrap_or(after.len());
+        // Strip unmatched trailing wrapper `)` / `]` (e.g. `(https://host?key=SECRET)`) while
+        // preserving balanced parens in paths (`a(b)?apikey=...`) and IPv6 literals (`[::1]/?key=...`).
+        loop {
+            let slice = &after[..end];
+            if slice.ends_with(')')
+                && slice.bytes().filter(|&b| b == b')').count()
+                    > slice.bytes().filter(|&b| b == b'(').count()
+            {
+                end -= 1;
+                continue;
+            }
+            if slice.ends_with(']')
+                && slice.bytes().filter(|&b| b == b']').count()
+                    > slice.bytes().filter(|&b| b == b'[').count()
+            {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
         out.push_str(&redact_url_for_log(&after[..end]));
         rest = &after[end..];
     }
@@ -481,21 +510,26 @@ pub(crate) fn percent_decode_str(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Percent-decode `%XX` escapes iteratively until fixpoint (capped at 4 passes to defeat
-/// multi-layer percent-encoding obfuscation without unbounded work).
-pub(crate) fn percent_decode_fixpoint(input: &str) -> String {
+/// Maximum iterative percent-decode layers before failing closed.
+pub(crate) const MAX_PERCENT_DECODE_PASSES: usize = 32;
+
+/// Percent-decode `%XX` escapes iteratively until fixpoint (capped at [`MAX_PERCENT_DECODE_PASSES`]
+/// passes). Returns `(decoded, converged)` where `converged == false` indicates an adversarial
+/// `>32`-layer encoding chain so security callers can fail closed.
+pub(crate) fn percent_decode_fixpoint_checked(input: &str) -> (String, bool) {
     let mut cur = input.to_string();
-    for _ in 0..4 {
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
         if !cur.contains('%') {
-            break;
+            return (cur, true);
         }
         let next = percent_decode_str(&cur);
         if next == cur {
-            break;
+            return (cur, true);
         }
         cur = next;
     }
-    cur
+    let converged = !cur.contains('%') || percent_decode_str(&cur) == cur;
+    (cur, converged)
 }
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved kept).
@@ -670,8 +704,35 @@ mod tests {
         for leaked in ["alice", "hunter2", "HTTP_SECRET", "bob", "pw", "HTTPS_SECRET"] {
             assert!(!mixed.contains(leaked), "leaked {leaked} in {mixed}");
         }
-        // Double-encoded path traversal is rejected.
+        // Double- and deeply-encoded path traversal is rejected (including L6+ and >32-layer fail-closed).
         assert!(parse_https("https://evil.com/a/%252e%252e/b").is_none());
+        assert!(parse_https("https://evil.com/a/%25252525252e%25252525252e/b").is_none());
+        let deep_key = format!("https://x.test/?%{}6bey=TOP_SECRET", "25".repeat(5));
+        let red_deep = redact_url_for_log(&deep_key);
+        assert!(!red_deep.contains("TOP_SECRET"), "{red_deep}");
+        let huge_key = format!("https://x.test/?%{}6bey=HUGE_SECRET", "25".repeat(40));
+        let red_huge = redact_url_for_log(&huge_key);
+        assert!(!red_huge.contains("HUGE_SECRET"), "{red_huge}");
+
+        // Parentheses in path, IPv6 brackets, unbalanced `)` before query, and outer wrappers.
+        let with_parens = redact_urls_in_text("failed https://host/a(b)?apikey=PAREN_SEC x");
+        assert!(!with_parens.contains("PAREN_SEC"), "{with_parens}");
+        assert!(with_parens.contains("https://host/a(b)?apikey=[REDACTED] x"), "{with_parens}");
+
+        let with_ipv6 = redact_urls_in_text("err http://[::1]/?key=IPV6_SEC done");
+        assert!(!with_ipv6.contains("IPV6_SEC"), "{with_ipv6}");
+        assert!(with_ipv6.contains("http://[::1]/?key=[REDACTED] done"), "{with_ipv6}");
+
+        let with_unbalanced = redact_urls_in_text("err https://host/a)?apikey=UNBAL_SEC ok");
+        assert!(!with_unbalanced.contains("UNBAL_SEC"), "{with_unbalanced}");
+
+        let wrapped = redact_urls_in_text("(https://example.com/?key=WRAP_SEC) [https://example.com/?token=BRK_SEC]");
+        assert!(!wrapped.contains("WRAP_SEC"), "{wrapped}");
+        assert!(!wrapped.contains("BRK_SEC"), "{wrapped}");
+        assert_eq!(
+            wrapped,
+            "(https://example.com/?key=[REDACTED]) [https://example.com/?token=[REDACTED]]"
+        );
     }
 
     #[test]

@@ -655,6 +655,12 @@ fn read_secret_file_no_follow(parent: &Path, key_file: &Path) -> Option<String> 
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x2_0000);
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux aarch64 `<asm-generic/fcntl.h>`: O_NOFOLLOW = 0o0100000 = 0x8000 (0x10000 is O_DIRECT).
+        opts.custom_flags(0x8000);
+    }
     let file = opts.open(key_file).ok()?;
     let fmeta = file.metadata().ok()?;
     if !is_regular_meta(&fmeta) {
@@ -2173,6 +2179,7 @@ mod tests {
         cleanup_temp_dir(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn exe_ancestor_walk_handles_windows_verbatim_and_unc_paths() {
         let verbatim = Path::new(r"\\?\C:\repo\target\debug\build\bp-app\abc123\out\rastra.exe");
@@ -2189,6 +2196,18 @@ mod tests {
         assert!(
             unc_dirs.contains(&PathBuf::from(r"\\fileserver\share\repo\catalog\v2")),
             "expected UNC ancestor walk to reach repo catalog/v2, got: {unc_dirs:?}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn exe_ancestor_walk_handles_posix_paths() {
+        let exe = Path::new("/opt/repo/target/debug/build/bp-app/abc123/out/rastra");
+        let mut dirs = Vec::new();
+        push_exe_ancestor_catalog_v2_dirs(exe, &mut dirs);
+        assert!(
+            dirs.contains(&PathBuf::from("/opt/repo/catalog/v2")),
+            "expected POSIX ancestor walk to reach repo catalog/v2, got: {dirs:?}"
         );
     }
 

@@ -474,7 +474,8 @@ pub(crate) fn configure_no_follow(opts: &mut OpenOptions) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x10000;
+        // Linux aarch64 `<asm-generic/fcntl.h>`: O_NOFOLLOW = 0o0100000 = 0x8000 (0x10000 is O_DIRECT).
+        const O_NOFOLLOW: i32 = 0x8000;
         opts.custom_flags(O_NOFOLLOW);
     }
 }

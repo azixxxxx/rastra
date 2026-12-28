@@ -583,6 +583,8 @@ pub fn prune_wgsl_helpers(helpers_wgsl: &str, roots_wgsl: &[&str]) -> String {
         if start >= cursor {
             pruned.push_str(&helpers_wgsl[cursor..start]);
             cursor = end;
+        } else if end > cursor {
+            cursor = end;
         }
     }
     pruned.push_str(&helpers_wgsl[cursor..]);

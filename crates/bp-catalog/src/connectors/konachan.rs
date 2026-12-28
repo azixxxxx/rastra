@@ -199,7 +199,10 @@ pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
 }
 
 fn contains_colon_or_encoded(token: &str) -> bool {
-    let decoded = crate::url::percent_decode_fixpoint(token);
+    let (decoded, converged) = crate::url::percent_decode_fixpoint_checked(token);
+    if !converged {
+        return true;
+    }
     [token, decoded.as_str()].iter().any(|s| {
         s.chars()
             .any(|c| matches!(c, ':' | '\u{FF1A}' | '\u{A789}' | '\u{2236}'))

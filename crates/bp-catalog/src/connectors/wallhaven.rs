@@ -572,7 +572,10 @@ impl Search {
     fn sanitize_q_terms(text: &str) -> String {
         let mut kept: Vec<&str> = Vec::new();
         for tok in text.split_whitespace() {
-            let decoded = crate::url::percent_decode_fixpoint(tok);
+            let (decoded, converged) = crate::url::percent_decode_fixpoint_checked(tok);
+            if !converged {
+                continue;
+            }
             let normalized: String = decoded
                 .chars()
                 .filter(|&c| !super::byok::is_ignorable_obfuscation_char(c))

@@ -182,14 +182,14 @@ fn classify_cyrillic_token(token: &str) -> Option<ContentRating> {
     }
 }
 
-/// Apply leetspeak substitution (`0->o`, `3->e`, `4->a`, `5->s`, `7->t`) and enumerate all
-/// `1` -> `'i'`/`'l'` combinations (up to 4 `'1'` digits = 16 variants) so mixed tokens like
-/// `1ol1`, `10l1`, `l011`, and `lo11` cannot evade detection.
+/// Apply leetspeak substitution (`0->o`, `3->e`, `4->a`, `5->s`, `6->g`, `7->t`, `8->b`) and
+/// enumerate all `1` -> `'i'`/`'l'` combinations (up to 4 `'1'` digits = 16 variants) so mixed
+/// tokens like `1ol1`, `10l1`, `l011`, `lo11`, `cu8`, and `6ore` cannot evade detection.
 fn classify_with_leet(token: &str) -> Option<ContentRating> {
     let mut rating = classify_normalized_token(token)?;
     let has_leet_digit = token
         .bytes()
-        .any(|b| matches!(b, b'0' | b'1' | b'3' | b'4' | b'5' | b'7'));
+        .any(|b| matches!(b, b'0' | b'1' | b'3' | b'4' | b'5' | b'6' | b'7' | b'8'));
     let has_letter = token.bytes().any(|b| b.is_ascii_alphabetic());
     if !has_leet_digit || !has_letter {
         return Some(rating);
@@ -202,7 +202,9 @@ fn classify_with_leet(token: &str) -> Option<ContentRating> {
             '3' => 'e',
             '4' => 'a',
             '5' => 's',
+            '6' => 'g',
             '7' => 't',
+            '8' => 'b',
             '1' => {
                 one_positions.push(base.len());
                 '1'
@@ -387,16 +389,20 @@ pub(super) fn marker_rating(text: &str) -> Option<ContentRating> {
     let mut rating = eval_with_unicode_ws_stripped(text)?;
     if text.contains('%') {
         let mut cur = text.to_string();
-        for _ in 0..4 {
+        for _ in 0..crate::url::MAX_PERCENT_DECODE_PASSES {
             let next = crate::url::percent_decode_str(&cur);
             if next == cur {
                 break;
             }
             rating = rating.max(eval_with_unicode_ws_stripped(&next)?);
-            if !next.contains('%') {
+            cur = next;
+            if !cur.contains('%') {
                 break;
             }
-            cur = next;
+        }
+        // Fail closed if adversarial >32-layer percent-encoding still has undecoded escapes.
+        if cur.contains('%') && crate::url::percent_decode_str(&cur) != cur {
+            return None;
         }
     }
     Some(rating)
@@ -698,7 +704,12 @@ mod tests {
             "%6c%6f%6c%69",
             "%256c%256f%256c%2569",
             "%25256c%25256f%25256c%252569",
+            "%252525256c%252525256f%252525256c%2525252569",
+            "%252525252525256c%252525252525256f%252525252525256c%2525252525252569",
             "l%6fli",
+            "cu8",
+            "6ore",
+            "8estiality",
             "lo\u{00a0}li",         // NBSP Zs space
             "1ol1",                 // mixed 1 -> l/i
             "10l1",

@@ -4625,23 +4625,31 @@ fn item_source_from_ledger_tag(tag: &str) -> ItemSource {
     }
 }
 
-fn remove_cache_bounded_file(path: &Path, cache_canon: &Path) {
+fn remove_cache_bounded_file(path: &Path, cache_canon: &Path) -> bool {
     let resolved = match fs::canonicalize(path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return;
+                return !path.exists();
             };
             let Ok(cp) = fs::canonicalize(parent) else {
-                return;
+                return !path.exists();
             };
             cp.join(name)
         }
     };
     if resolved.starts_with(cache_canon) {
-        remove_cached_file_logged(&resolved);
+        remove_cached_file_logged(&resolved)
+    } else {
+        true
     }
 }
+
+/// Hard cap on tracked non-SFW metadata entries in `non_sfw_ratings.json` so long browsing
+/// sessions can never grow past `MAX_JSON_FILE_BYTES` (4 MiB) and trip `corrupt_fail_closed`.
+/// Disk-backed records (whose files exist on disk) are always preserved first.
+const MAX_NON_SFW_LEDGER_ENTRIES: usize = 2048;
 
 /// Persisted + session-wide registry of every non-SFW item seen in Rastra so purity step-down,
 /// Wallhaven key-clear purges, and cold-start `saved_items` scans remain 100% fail-closed even
@@ -4696,7 +4704,7 @@ impl NonSfwLedger {
                 };
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if !crate::catalog_runtime::is_regular_meta(&meta) {
             eprintln!("rastra: refusing non-regular non_sfw ledger (failing closed)");
             return Self {
                 by_id: HashMap::new(),
@@ -4748,13 +4756,44 @@ impl NonSfwLedger {
         }
     }
 
+    fn has_existing_disk_file(rec: &NonSfwRecord) -> bool {
+        rec.master_disk_path.as_deref().is_some_and(Path::exists)
+            || rec.cached_object_paths.iter().any(|p| p.exists())
+    }
+
+    fn prune_to_budget(&mut self, active_ids: &HashSet<AssetId>) -> bool {
+        if self.by_id.len() <= MAX_NON_SFW_LEDGER_ENTRIES {
+            return false;
+        }
+        let before = self.by_id.len();
+        // First pass: drop scrolled-past browsing entries that have no files on disk and are not
+        // currently in `state.items` (disk-backed non-SFW entries are never dropped here).
+        self.by_id
+            .retain(|id, rec| active_ids.contains(id) || Self::has_existing_disk_file(rec));
+        if self.by_id.len() > MAX_NON_SFW_LEDGER_ENTRIES {
+            // Second pass: if still over cap, evict non-disk entries even if active, keeping
+            // every disk-backed non-SFW record intact.
+            let mut non_disk: Vec<AssetId> = self
+                .by_id
+                .iter()
+                .filter_map(|(&id, rec)| (!Self::has_existing_disk_file(rec)).then_some(id))
+                .collect();
+            non_disk.sort_unstable();
+            let need_drop = self.by_id.len().saturating_sub(MAX_NON_SFW_LEDGER_ENTRIES);
+            for id in non_disk.into_iter().take(need_drop) {
+                self.by_id.remove(&id);
+            }
+        }
+        self.by_id.len() != before
+    }
+
     fn persist_to_cache_root(&self, cache_root: &Path) {
         if self.corrupt_fail_closed && self.by_id.is_empty() {
             return;
         }
         let path = Self::ledger_path(cache_root);
         if let Ok(meta) = fs::symlink_metadata(&path)
-            && (meta.file_type().is_symlink() || meta.is_dir())
+            && (crate::catalog_runtime::is_symlink_or_reparse(&meta) || meta.is_dir())
         {
             eprintln!("rastra: refusing to overwrite non-regular non_sfw ledger");
             return;
@@ -4763,30 +4802,58 @@ impl NonSfwLedger {
             eprintln!("rastra: mkdir for non_sfw ledger failed: {e}");
             return;
         }
-        let mut entries: Vec<PersistedNonSfwEntry> = self
-            .by_id
-            .iter()
-            .filter(|(_, rec)| rec.rating != ContentRating::Sfw)
-            .map(|(&aid, rec)| PersistedNonSfwEntry {
-                asset_id: aid,
-                source: item_source_ledger_tag(rec.source).to_string(),
-                rating: rec.rating as u8,
-                thumb_url: rec.thumb_url.clone(),
-                master_disk_path: rec
-                    .master_disk_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                cached_object_paths: rec
-                    .cached_object_paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
-            })
-            .collect();
-        entries.sort_by_key(|e| e.asset_id);
-        let Ok(json) = serde_json::to_vec(&entries) else {
-            return;
+        let build_entries = |disk_only: bool| -> Vec<PersistedNonSfwEntry> {
+            let mut entries: Vec<PersistedNonSfwEntry> = self
+                .by_id
+                .iter()
+                .filter(|(_, rec)| {
+                    rec.rating != ContentRating::Sfw
+                        && (!disk_only || Self::has_existing_disk_file(rec))
+                })
+                .map(|(&aid, rec)| PersistedNonSfwEntry {
+                    asset_id: aid,
+                    source: item_source_ledger_tag(rec.source).to_string(),
+                    rating: rec.rating as u8,
+                    thumb_url: rec.thumb_url.clone(),
+                    master_disk_path: rec
+                        .master_disk_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    cached_object_paths: rec
+                        .cached_object_paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                })
+                .collect();
+            entries.sort_by_key(|e| e.asset_id);
+            entries
         };
+        let mut entries = build_entries(false);
+        let mut json = match serde_json::to_vec(&entries) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("rastra: failed serializing non_sfw ledger: {e}");
+                return;
+            }
+        };
+        if json.len() as u64 > MAX_JSON_FILE_BYTES {
+            entries = build_entries(true);
+            json = match serde_json::to_vec(&entries) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("rastra: failed serializing compacted non_sfw ledger: {e}");
+                    return;
+                }
+            };
+            if json.len() as u64 > MAX_JSON_FILE_BYTES {
+                eprintln!(
+                    "rastra: compacted non_sfw ledger exceeds {MAX_JSON_FILE_BYTES} bytes ({} bytes); skipping write",
+                    json.len()
+                );
+                return;
+            }
+        }
         let pid = std::process::id();
         static LEDGER_SEQ: AtomicU64 = AtomicU64::new(1);
         for _ in 0..8u8 {
@@ -4801,37 +4868,53 @@ impl NonSfwLedger {
             }
             match opts.open(&tmp) {
                 Ok(mut f) => {
-                    if f.write_all(&json).is_ok() {
+                    if let Err(e) = f.write_all(&json) {
+                        eprintln!(
+                            "rastra: failed writing temp non_sfw ledger {}: {e}",
+                            tmp.display()
+                        );
                         drop(f);
-                        let mut renamed = false;
-                        for attempt in 0..6u8 {
-                            match fs::rename(&tmp, &path) {
-                                Ok(()) => {
-                                    renamed = true;
-                                    break;
-                                }
-                                Err(e)
-                                    if attempt + 1 < 6
-                                        && UiTestInspector::is_transient_rename_err(&e) =>
-                                {
-                                    thread::sleep(Duration::from_millis(8 * u64::from(attempt + 1)));
-                                }
-                                Err(_) => break,
-                            }
+                        if let Err(re) = crate::catalog_runtime::remove_file_retry(&tmp)
+                            && re.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!(
+                                "rastra: failed cleaning temp non_sfw ledger {}: {re}",
+                                tmp.display()
+                            );
                         }
-                        if !renamed {
-                            let _ = fs::remove_file(&tmp);
+                        return;
+                    }
+                    drop(f);
+                    if let Err(e) = crate::catalog_runtime::rename_replace_retry(&tmp, &path) {
+                        eprintln!(
+                            "rastra: failed persisting non_sfw ledger {}: {e}",
+                            path.display()
+                        );
+                        if let Err(re) = crate::catalog_runtime::remove_file_retry(&tmp)
+                            && re.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!(
+                                "rastra: failed cleaning temp non_sfw ledger {}: {re}",
+                                tmp.display()
+                            );
                         }
-                    } else {
-                        drop(f);
-                        let _ = fs::remove_file(&tmp);
                     }
                     return;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return,
+                Err(e) => {
+                    eprintln!(
+                        "rastra: failed creating temp non_sfw ledger {}: {e}",
+                        tmp.display()
+                    );
+                    return;
+                }
             }
         }
+        eprintln!(
+            "rastra: exhausted temp file attempts persisting non_sfw ledger {}",
+            path.display()
+        );
     }
 
     fn push_unique_path(paths: &mut Vec<PathBuf>, p: PathBuf) -> bool {
@@ -4917,9 +5000,53 @@ impl NonSfwLedger {
                 changed = true;
             }
         }
+        let active_ids: HashSet<AssetId> = items.iter().map(|it| it.id).collect();
+        if self.prune_to_budget(&active_ids) {
+            changed = true;
+        }
         if changed {
             let cache_root = PathBuf::from(env.catalog_cache_dir());
             self.persist_to_cache_root(&cache_root);
+        }
+    }
+
+    fn record_locked_saved_file(
+        &mut self,
+        aid: AssetId,
+        source: ItemSource,
+        rating: ContentRating,
+        path: &Path,
+        cache_root: &Path,
+    ) {
+        if rating == ContentRating::Sfw {
+            return;
+        }
+        let mut changed = false;
+        if let Some(entry) = self.by_id.get_mut(&aid) {
+            if (rating as u8) > (entry.rating as u8) {
+                entry.rating = rating;
+                changed = true;
+            }
+            if Self::push_unique_path(&mut entry.cached_object_paths, path.to_path_buf()) {
+                changed = true;
+            }
+        } else {
+            self.by_id.insert(
+                aid,
+                NonSfwRecord {
+                    source,
+                    rating,
+                    thumb_url: None,
+                    wallhaven_item: None,
+                    extra_source_item: None,
+                    cached_object_paths: vec![path.to_path_buf()],
+                    master_disk_path: None,
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            self.persist_to_cache_root(cache_root);
         }
     }
 
@@ -4956,9 +5083,19 @@ impl NonSfwLedger {
         best
     }
 
-    fn drain_matching<F>(&mut self, mut pred: F, cache_root: &Path) -> Vec<(AssetId, NonSfwRecord)>
+    /// Purge matching records fail-closed: invoke `delete_fn(rec)` FIRST and only remove the
+    /// record from `self.by_id` (and `non_sfw_ratings.json`) if all disk files were confirmed
+    /// deleted or already absent. Locked files keep their ledger entry so `refresh_saved_items`
+    /// never resurfaces them as `SFW`.
+    fn purge_matching<F, D>(
+        &mut self,
+        mut pred: F,
+        mut delete_fn: D,
+        cache_root: &Path,
+    ) -> Vec<(AssetId, NonSfwRecord)>
     where
         F: FnMut(&NonSfwRecord) -> bool,
+        D: FnMut(&NonSfwRecord) -> bool,
     {
         let ids: Vec<AssetId> = self
             .by_id
@@ -4966,44 +5103,64 @@ impl NonSfwLedger {
             .filter_map(|(&id, rec)| pred(rec).then_some(id))
             .collect();
         let mut out = Vec::with_capacity(ids.len());
+        let mut removed_any = false;
         for id in ids {
-            if let Some(rec) = self.by_id.remove(&id) {
-                out.push((id, rec));
+            let Some(rec) = self.by_id.get(&id).cloned() else {
+                continue;
+            };
+            if delete_fn(&rec) {
+                self.by_id.remove(&id);
+                removed_any = true;
+            } else {
+                eprintln!(
+                    "rastra: retaining non_sfw ledger entry {id:016x} after failed file removal (fail-closed)"
+                );
             }
+            out.push((id, rec));
         }
-        if !out.is_empty() {
+        if removed_any {
             self.persist_to_cache_root(cache_root);
         }
         out
     }
 }
 
-fn delete_non_sfw_record_disk_files(rec: &NonSfwRecord, cache_root: &Path, env: &AppEnv) {
-    let Ok(cache_canon) = fs::canonicalize(cache_root) else {
-        return;
+fn delete_non_sfw_record_disk_files(rec: &NonSfwRecord, cache_root: &Path, env: &AppEnv) -> bool {
+    let cache_canon = match fs::canonicalize(cache_root) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            eprintln!(
+                "rastra: canonicalize cache_root {} failed during purge (fail-closed): {e}",
+                cache_root.display()
+            );
+            return false;
+        }
     };
+    let mut all_removed = true;
     if let Some(url) = rec.thumb_url.as_deref()
         && !url.is_empty()
     {
         let thumb_file = cache_root
             .join("thumbs")
             .join(format!("{:016x}.bin", asset_id_from_key(url)));
-        remove_cache_bounded_file(&thumb_file, &cache_canon);
+        all_removed &= remove_cache_bounded_file(&thumb_file, &cache_canon);
     }
     if let Some((wh_id, wh_url)) = &rec.wallhaven_item {
         let wh_master = wallhaven_master_cache_path(wh_id, wh_url, env);
-        remove_cache_bounded_file(&wh_master, &cache_canon);
+        all_removed &= remove_cache_bounded_file(&wh_master, &cache_canon);
     }
     if let Some((ex_id, ex_url)) = &rec.extra_source_item {
         let ex_master = extra_source_master_cache_path(ex_id, ex_url, env);
-        remove_cache_bounded_file(&ex_master, &cache_canon);
+        all_removed &= remove_cache_bounded_file(&ex_master, &cache_canon);
     }
     if let Some(mp) = &rec.master_disk_path {
-        remove_cache_bounded_file(mp, &cache_canon);
+        all_removed &= remove_cache_bounded_file(mp, &cache_canon);
     }
     for cp in &rec.cached_object_paths {
-        remove_cache_bounded_file(cp, &cache_canon);
+        all_removed &= remove_cache_bounded_file(cp, &cache_canon);
     }
+    all_removed
 }
 
 /// Scan local downloaded/cached/imported wallpapers on disk and synchronize `state.saved_items`
@@ -6148,11 +6305,79 @@ fn import_dropped_or_picked_path(
     true
 }
 
-fn remove_cached_file_logged(path: &Path) {
-    if let Err(e) = fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("rastra: failed to remove purged cache file {}: {e}", path.display());
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApplySignature {
+    asset_id: AssetId,
+    target_display: String,
+    fit_mode: FitMode,
+    render_scale_bits: u32,
+    fps_limit: u32,
+    fx_speed_bits: u32,
+    depth_ai_enabled: bool,
+    pause_fullscreen: bool,
+    pause_battery: bool,
+    fx_packed: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct InFlightApply {
+    sig: ApplySignature,
+    applied_fx: PersistedFxConfig,
+}
+
+fn current_apply_signature(
+    state: &GuiState,
+    asset_id: AssetId,
+    base_fx: &PersistedFxConfig,
+    fx_touched: bool,
+) -> ApplySignature {
+    let fx = build_studio_fx_v2(state, base_fx, fx_touched);
+    ApplySignature {
+        asset_id,
+        target_display: state.target_display.clone(),
+        fit_mode: state.fit_mode,
+        render_scale_bits: state.render_scale.to_bits(),
+        fps_limit: state.fps_limit,
+        fx_speed_bits: state.fx_speed.to_bits(),
+        depth_ai_enabled: state.depth_ai_enabled,
+        pause_fullscreen: state.pause_fullscreen,
+        pause_battery: state.pause_battery,
+        fx_packed: bp_core::effects::pack_fx_params_v2(&fx),
+    }
+}
+
+fn current_in_flight_apply(
+    state: &GuiState,
+    asset_id: AssetId,
+    base_fx: &PersistedFxConfig,
+    fx_touched: bool,
+) -> InFlightApply {
+    let fx = build_studio_fx_v2(state, base_fx, fx_touched);
+    InFlightApply {
+        sig: ApplySignature {
+            asset_id,
+            target_display: state.target_display.clone(),
+            fit_mode: state.fit_mode,
+            render_scale_bits: state.render_scale.to_bits(),
+            fps_limit: state.fps_limit,
+            fx_speed_bits: state.fx_speed.to_bits(),
+            depth_ai_enabled: state.depth_ai_enabled,
+            pause_fullscreen: state.pause_fullscreen,
+            pause_battery: state.pause_battery,
+            fx_packed: bp_core::effects::pack_fx_params_v2(&fx),
+        },
+        applied_fx: PersistedFxConfig::from(&fx),
+    }
+}
+
+fn remove_cached_file_logged(path: &Path) -> bool {
+    match crate::catalog_runtime::remove_file_retry(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            eprintln!("rastra: failed to remove purged cache file {}: {e}", path.display());
+            false
+        }
     }
 }
 
@@ -6225,20 +6450,25 @@ fn apply_purity_step_down_purge(
     apply_worker: &ApplyWorker,
     ipc_busy_since: &mut Option<Instant>,
     in_flight_apply_asset: &mut Option<AssetId>,
+    in_flight_apply_sig: &mut Option<InFlightApply>,
     master_resolver: &mut MasterResolver,
     preview_engine: &mut StudioPreviewEngine,
     non_sfw_ledger: &mut NonSfwLedger,
     cache_root: &Path,
     env: &AppEnv,
     preview_dirty: &mut bool,
-) {
+) -> usize {
     let mut all_purged: HashSet<AssetId> = purged_ids.iter().copied().collect();
     let cache_canon = fs::canonicalize(cache_root).ok();
 
     // 1. Purge all tracked non-SFW records exceeding `next_purity`, including items that
     //    previously rotated out of `state.items` and were re-discovered in `saved_items` from disk.
-    let drained_records =
-        non_sfw_ledger.drain_matching(|rec| !next_purity.allows(rec.rating), cache_root);
+    //    Fail closed: only drop ledger entries whose disk files were confirmed deleted/absent.
+    let drained_records = non_sfw_ledger.purge_matching(
+        |rec| !next_purity.allows(rec.rating),
+        |rec| delete_non_sfw_record_disk_files(rec, cache_root, env),
+        cache_root,
+    );
     let mut purged_path_keys: HashSet<String> = HashSet::new();
     for (aid, rec) in &drained_records {
         all_purged.insert(*aid);
@@ -6248,7 +6478,6 @@ fn apply_purity_step_down_purge(
         for cp in &rec.cached_object_paths {
             purged_path_keys.insert(norm_path_key(cp));
         }
-        delete_non_sfw_record_disk_files(rec, cache_root, env);
     }
 
     // 2. Also purge any `saved_items` matching a disallowed rating or drained disk path.
@@ -6259,8 +6488,18 @@ fn apply_purity_step_down_purge(
             || purged_path_keys.contains(&low_p)
         {
             all_purged.insert(sv.id);
-            if let Some(canon) = cache_canon.as_deref() {
-                remove_cache_bounded_file(Path::new(&sv.path), canon);
+            let removed = match cache_canon.as_deref() {
+                Some(canon) => remove_cache_bounded_file(Path::new(&sv.path), canon),
+                None => !Path::new(&sv.path).exists(),
+            };
+            if !removed && sv.rating != ContentRating::Sfw {
+                non_sfw_ledger.record_locked_saved_file(
+                    sv.id,
+                    sv.source,
+                    sv.rating,
+                    Path::new(&sv.path),
+                    cache_root,
+                );
             }
         }
     }
@@ -6281,6 +6520,7 @@ fn apply_purity_step_down_purge(
         state.ipc_busy = false;
         *ipc_busy_since = None;
         *in_flight_apply_asset = None;
+        *in_flight_apply_sig = None;
         state.clear_status_tag(StatusTag::Applying);
     }
 
@@ -6323,6 +6563,7 @@ fn apply_purity_step_down_purge(
         preview_engine.release_hero(pres, state);
         *preview_dirty = true;
     }
+    all_purged.len()
 }
 
 /// Immediately purge any `ContentRating::Nsfw` Wallhaven items, GPU slots, disk cache files,
@@ -6340,6 +6581,7 @@ fn purge_wallhaven_nsfw_on_key_cleared(
     apply_worker: &ApplyWorker,
     ipc_busy_since: &mut Option<Instant>,
     in_flight_apply_asset: &mut Option<AssetId>,
+    in_flight_apply_sig: &mut Option<InFlightApply>,
     master_resolver: &mut MasterResolver,
     preview_engine: &mut StudioPreviewEngine,
     non_sfw_ledger: &mut NonSfwLedger,
@@ -6370,8 +6612,9 @@ fn purge_wallhaven_nsfw_on_key_cleared(
 
     let mut all_purged: HashSet<AssetId> = state.purge_wallhaven_nsfw_items().into_iter().collect();
 
-    let drained_records = non_sfw_ledger.drain_matching(
+    let drained_records = non_sfw_ledger.purge_matching(
         |rec| rec.source == ItemSource::Wallhaven && rec.rating == ContentRating::Nsfw,
+        |rec| delete_non_sfw_record_disk_files(rec, cache_root, env),
         cache_root,
     );
     let mut purged_path_keys: HashSet<String> = HashSet::new();
@@ -6383,7 +6626,6 @@ fn purge_wallhaven_nsfw_on_key_cleared(
         for cp in &rec.cached_object_paths {
             purged_path_keys.insert(norm_path_key(cp));
         }
-        delete_non_sfw_record_disk_files(rec, cache_root, env);
     }
 
     for sv in &state.saved_items {
@@ -6393,8 +6635,18 @@ fn purge_wallhaven_nsfw_on_key_cleared(
             || purged_path_keys.contains(&low_p)
         {
             all_purged.insert(sv.id);
-            if let Some(canon) = cache_canon.as_deref() {
-                remove_cache_bounded_file(Path::new(&sv.path), canon);
+            let removed = match cache_canon.as_deref() {
+                Some(canon) => remove_cache_bounded_file(Path::new(&sv.path), canon),
+                None => !Path::new(&sv.path).exists(),
+            };
+            if !removed && sv.rating != ContentRating::Sfw {
+                non_sfw_ledger.record_locked_saved_file(
+                    sv.id,
+                    sv.source,
+                    sv.rating,
+                    Path::new(&sv.path),
+                    cache_root,
+                );
             }
         }
     }
@@ -6428,6 +6680,7 @@ fn purge_wallhaven_nsfw_on_key_cleared(
         state.ipc_busy = false;
         *ipc_busy_since = None;
         *in_flight_apply_asset = None;
+        *in_flight_apply_sig = None;
         state.clear_status_tag(StatusTag::Applying);
     }
     thumb_pipe.worker.bump_generation_and_drain();
@@ -6793,7 +7046,7 @@ pub fn run_gui(
     let mut last_depth_dl_poll = start_t;
     let mut ipc_busy_since: Option<Instant> = None;
     let mut in_flight_apply_asset: Option<AssetId> = None;
-    let mut in_flight_apply_sig: Option<(String, FitMode)> = None;
+    let mut in_flight_apply_sig: Option<InFlightApply> = None;
     let mut pause_ipc_pending = false;
     let mut autostart_ipc_pending = false;
     let mut exit_code: u8 = 0;
@@ -6894,12 +7147,13 @@ pub fn run_gui(
                             env,
                         ) {
                             cfg = load_config_fast(env);
-                            refresh_saved_items(
+                            refresh_saved_items_with_ledger(
                                 &mut state,
                                 &mut sources_by_id,
                                 &cfg,
                                 env,
                                 Some(&dropped),
+                                Some(&non_sfw_ledger),
                             );
                             preview_dirty = true;
                         }
@@ -7152,6 +7406,7 @@ pub fn run_gui(
                                         &apply_worker,
                                         &mut ipc_busy_since,
                                         &mut in_flight_apply_asset,
+                                        &mut in_flight_apply_sig,
                                         &mut master_resolver,
                                         &mut preview_engine,
                                         &mut non_sfw_ledger,
@@ -7288,12 +7543,13 @@ pub fn run_gui(
                                 state.import_open = false;
                                 state.import_path.clear();
                                 cfg = load_config_fast(env);
-                                refresh_saved_items(
+                                refresh_saved_items_with_ledger(
                                     &mut state,
                                     &mut sources_by_id,
                                     &cfg,
                                     env,
                                     Some(&path_in),
+                                    Some(&non_sfw_ledger),
                                 );
                                 preview_dirty = true;
                             }
@@ -7323,7 +7579,7 @@ pub fn run_gui(
                         {
                             ipc_busy_since = Some(now);
                             in_flight_apply_asset = Some(aid);
-                            in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                            in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                         }
                     }
                     _ => {}
@@ -7623,7 +7879,7 @@ pub fn run_gui(
                                 {
                                     ipc_busy_since = Some(now);
                                     in_flight_apply_asset = Some(aid);
-                                    in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                    in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                 }
                             }
                             HitAction::ToggleStudioDrawer => {
@@ -7650,8 +7906,6 @@ pub fn run_gui(
                                         state.selected_idx = idx;
                                         state.ensure_studio_selection_visible();
                                     }
-                                    state.applied_dirty =
-                                        fx_touched && state.applied_asset_id == Some(aid);
                                     user_edits.touched_selection = true;
                                     cancel_studio_selection_jobs(
                                         &mut master_resolver,
@@ -7697,7 +7951,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
-                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                        in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                     }
                                 }
                             }
@@ -7742,7 +7996,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
-                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                        in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                     }
                                 }
                             }
@@ -7829,6 +8083,7 @@ pub fn run_gui(
                                                             &apply_worker,
                                                             &mut ipc_busy_since,
                                                             &mut in_flight_apply_asset,
+                                                            &mut in_flight_apply_sig,
                                                             &mut master_resolver,
                                                             &mut preview_engine,
                                                             &mut non_sfw_ledger,
@@ -7874,6 +8129,7 @@ pub fn run_gui(
                                                 &apply_worker,
                                                 &mut ipc_busy_since,
                                                 &mut in_flight_apply_asset,
+                                                &mut in_flight_apply_sig,
                                                 &mut master_resolver,
                                                 &mut preview_engine,
                                                 &mut non_sfw_ledger,
@@ -8039,7 +8295,7 @@ pub fn run_gui(
                                                             }));
                                                 let purged = state.set_content_purity(next_p);
                                                 if (next_p as u8) < (prev_p as u8) {
-                                                    apply_purity_step_down_purge(
+                                                    let total_purged = apply_purity_step_down_purge(
                                                         &purged,
                                                         hero_or_sel_purged,
                                                         next_p,
@@ -8054,6 +8310,7 @@ pub fn run_gui(
                                                         &apply_worker,
                                                         &mut ipc_busy_since,
                                                         &mut in_flight_apply_asset,
+                                                        &mut in_flight_apply_sig,
                                                         &mut master_resolver,
                                                         &mut preview_engine,
                                                         &mut non_sfw_ledger,
@@ -8061,9 +8318,9 @@ pub fn run_gui(
                                                         env,
                                                         &mut preview_dirty,
                                                     );
-                                                    let msg = if purged.is_empty() {
+                                                    let msg = if total_purged == 0 {
                                                         format!("CONTENT: {}", next_p.label())
-                                                    } else if purged.len() == 1 {
+                                                    } else if total_purged == 1 {
                                                         format!(
                                                             "CONTENT: {} · PURGED 1 ITEM",
                                                             next_p.label()
@@ -8072,7 +8329,7 @@ pub fn run_gui(
                                                         format!(
                                                             "CONTENT: {} · PURGED {} ITEMS",
                                                             next_p.label(),
-                                                            purged.len()
+                                                            total_purged
                                                         )
                                                     };
                                                     state.set_status_info(msg);
@@ -8143,7 +8400,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
-                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                        in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                     }
                                 }
                             }
@@ -8588,7 +8845,7 @@ pub fn run_gui(
                                 state.reset_filters();
                                 state.clear_source_fetch_status(FilterTab::All);
                                 if prev_p != ContentPurity::Sfw {
-                                    apply_purity_step_down_purge(
+                                    let _ = apply_purity_step_down_purge(
                                         &purged_before,
                                         hero_or_sel_purged,
                                         ContentPurity::Sfw,
@@ -8603,6 +8860,7 @@ pub fn run_gui(
                                         &apply_worker,
                                         &mut ipc_busy_since,
                                         &mut in_flight_apply_asset,
+                                        &mut in_flight_apply_sig,
                                         &mut master_resolver,
                                         &mut preview_engine,
                                         &mut non_sfw_ledger,
@@ -8653,12 +8911,13 @@ pub fn run_gui(
                                         env,
                                     ) {
                                         cfg = load_config_fast(env);
-                                        refresh_saved_items(
+                                        refresh_saved_items_with_ledger(
                                             &mut state,
                                             &mut sources_by_id,
                                             &cfg,
                                             env,
                                             Some(&picked),
+                                            Some(&non_sfw_ledger),
                                         );
                                         preview_dirty = true;
                                     }
@@ -8711,7 +8970,7 @@ pub fn run_gui(
                                         {
                                             ipc_busy_since = Some(now);
                                             in_flight_apply_asset = Some(aid);
-                                            in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                            in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                         } else {
                                             state.applied_dirty = true;
                                             if saved {
@@ -8778,7 +9037,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
-                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                        in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                     } else {
                                         state.applied_dirty = true;
                                         if saved {
@@ -8828,7 +9087,7 @@ pub fn run_gui(
                                     {
                                         ipc_busy_since = Some(now);
                                         in_flight_apply_asset = Some(aid);
-                                        in_flight_apply_sig = Some((state.target_display.clone(), state.fit_mode));
+                                        in_flight_apply_sig = Some(current_in_flight_apply(&state, aid, &cfg.fx, fx_touched));
                                     } else {
                                         push_live_daemon_params(&daemon_ipc, &state);
                                         state.applied_dirty = true;
@@ -9075,9 +9334,14 @@ pub fn run_gui(
             if outcome.ok {
                 state.daemon_running = true;
                 state.applied_asset_id = Some(outcome.asset_id);
-                let sig_still_current = applied_sig.as_ref().is_none_or(|(disp, fit)| {
-                    *disp == state.target_display && *fit == state.fit_mode
-                });
+                let current_sig =
+                    current_apply_signature(&state, outcome.asset_id, &cfg.fx, fx_touched);
+                let sig_still_current = applied_sig
+                    .as_ref()
+                    .is_none_or(|applied| applied.sig == current_sig);
+                if let Some(applied) = applied_sig {
+                    cfg.fx = applied.applied_fx;
+                }
                 state.applied_dirty = !sig_still_current;
                 state.set_status_info(outcome.status);
                 if let Some(applied_path) = outcome.applied_target.as_deref()
@@ -9102,7 +9366,7 @@ pub fn run_gui(
                     &mut config_saver,
                     &mut state,
                     &cfg.fx,
-                    fx_touched,
+                    fx_touched && sig_still_current,
                     outcome.applied_target.as_deref(),
                     secret_origins,
                     env,
@@ -11785,6 +12049,12 @@ mod tests {
         let apply_worker = ApplyWorker::spawn_with_wake(None);
         let mut ipc_busy_since = Some(Instant::now());
         let mut in_flight_apply_asset = Some(nsfw_id);
+        let mut in_flight_apply_sig = Some(current_in_flight_apply(
+            &state,
+            nsfw_id,
+            &PersistedFxConfig::default(),
+            false,
+        ));
         state.ipc_busy = true;
         state.applied_asset_id = Some(nsfw_id);
         let mut master_resolver = MasterResolver::spawn();
@@ -11795,7 +12065,7 @@ mod tests {
         // Step down NSFW -> SFW: must purge item, source, GPU LRU slot, disk files, cancel in-flight apply, and reset Studio hero!
         let purged = state.set_content_purity(ContentPurity::Sfw);
         assert_eq!(purged, vec![nsfw_id]);
-        apply_purity_step_down_purge(
+        let total_purged = apply_purity_step_down_purge(
             &purged,
             true,
             ContentPurity::Sfw,
@@ -11810,6 +12080,7 @@ mod tests {
             &apply_worker,
             &mut ipc_busy_since,
             &mut in_flight_apply_asset,
+            &mut in_flight_apply_sig,
             &mut master_resolver,
             &mut preview_engine,
             &mut non_sfw_ledger,
@@ -11817,6 +12088,8 @@ mod tests {
             &env,
             &mut preview_dirty,
         );
+        assert!(total_purged >= 1);
+        assert!(in_flight_apply_sig.is_none());
 
         assert!(!state.items.iter().any(|it| it.id == nsfw_id));
         assert!(!sources.contains_key(&nsfw_id));
@@ -13273,6 +13546,7 @@ mod tests {
             "rotated NSFW master on disk should appear in saved_items while keyed NSFW is active"
         );
 
+        let mut in_flight_apply_sig: Option<InFlightApply> = None;
         s.clear_wallhaven_key();
         purge_wallhaven_nsfw_on_key_cleared(
             &mut s,
@@ -13285,6 +13559,7 @@ mod tests {
             &apply_worker,
             &mut ipc_busy_since,
             &mut in_flight_apply_asset,
+            &mut in_flight_apply_sig,
             &mut master_resolver,
             &mut preview_engine,
             &mut non_sfw_ledger,
@@ -13395,7 +13670,7 @@ mod tests {
         );
         let mut extra_worker = ExtraSourcesWorker::spawn_with_wake(ExtraSourceConfig::default(), None);
         let purged_down = s.set_content_purity(ContentPurity::Sfw);
-        apply_purity_step_down_purge(
+        let _ = apply_purity_step_down_purge(
             &purged_down,
             false,
             ContentPurity::Sfw,
@@ -13410,6 +13685,7 @@ mod tests {
             &apply_worker,
             &mut ipc_busy_since,
             &mut in_flight_apply_asset,
+            &mut in_flight_apply_sig,
             &mut master_resolver,
             &mut preview_engine,
             &mut non_sfw_ledger,
@@ -13740,6 +14016,108 @@ mod tests {
             let hits = [HitRegion { action, x: 10.0, y: 10.0, w: 60.0, h: 20.0 }];
             assert_eq!(hover_chrome_hit(&hits, 30.0, 18.0), Some(action));
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v240_mt27_final_g6_regressions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt27_g6_reg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let env = AppEnv {
+            os_tag: if cfg!(windows) { 2 } else { 1 },
+            home: tmp.to_string_lossy().into_owned(),
+            appdata: tmp.join("appdata").to_string_lossy().into_owned(),
+            local_appdata: tmp.join("localappdata").to_string_lossy().into_owned(),
+            system_root: String::new(),
+        };
+        let cache_root = PathBuf::from(env.catalog_cache_dir());
+        let wh_dir = cache_root.join("wallhaven");
+        fs::create_dir_all(&wh_dir).unwrap();
+
+        // 1. G6-02: If file deletion fails (e.g. locked on Windows), purge_matching must retain
+        //    the NonSfwLedger entry so refresh_saved_items_with_ledger stays fail-closed at SFW.
+        let locked_id = asset_id_from_key("wh:locked_nsfw_27");
+        let locked_url = "https://w.wallhaven.cc/full/lo/wallhaven-locked27.jpg".to_string();
+        let locked_master = wallhaven_master_cache_path("locked27", &locked_url, &env);
+        fs::write(&locked_master, b"locked-nsfw-bytes").unwrap();
+        let mut ledger = NonSfwLedger::default();
+        ledger.by_id.insert(
+            locked_id,
+            NonSfwRecord {
+                source: ItemSource::Wallhaven,
+                rating: ContentRating::Nsfw,
+                thumb_url: None,
+                wallhaven_item: Some(("locked27".into(), locked_url)),
+                extra_source_item: None,
+                cached_object_paths: vec![locked_master.clone()],
+                master_disk_path: Some(locked_master.clone()),
+            },
+        );
+        ledger.persist_to_cache_root(&cache_root);
+
+        let purged = ledger.purge_matching(|rec| rec.rating == ContentRating::Nsfw, |_| false, &cache_root);
+        assert_eq!(purged.len(), 1);
+        assert!(
+            ledger.by_id.contains_key(&locked_id),
+            "failed deletion must retain record in NonSfwLedger fail-closed"
+        );
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources = HashMap::new();
+        let dummy_cfg = WallpaperConfig::default();
+        refresh_saved_items_with_ledger(&mut s, &mut sources, &dummy_cfg, &env, None, Some(&ledger));
+        assert!(
+            !s.saved_items
+                .iter()
+                .any(|sv| norm_path_key(Path::new(&sv.path)) == norm_path_key(&locked_master)),
+            "locked NSFW file must remain hidden at SFW purity"
+        );
+
+        // 2. G6-03: prune_to_budget bounds non-disk browsing entries while keeping disk-backed records.
+        for i in 0..(MAX_NON_SFW_LEDGER_ENTRIES + 64) {
+            ledger.by_id.insert(
+                0xA000_0000 + i as u64,
+                NonSfwRecord {
+                    source: ItemSource::Wallhaven,
+                    rating: ContentRating::Sketchy,
+                    thumb_url: None,
+                    wallhaven_item: None,
+                    extra_source_item: None,
+                    cached_object_paths: Vec::new(),
+                    master_disk_path: None,
+                },
+            );
+        }
+        let pruned = ledger.prune_to_budget(&HashSet::new());
+        assert!(pruned);
+        assert!(ledger.by_id.len() <= MAX_NON_SFW_LEDGER_ENTRIES);
+        assert!(
+            ledger.by_id.contains_key(&locked_id),
+            "disk-backed NonSfwRecord must never be evicted by budget pruning"
+        );
+
+        // 3. G6-04: ApplySignature must detect FX, speed, depth AI, render scale, and fps changes.
+        let mut gs = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let base_fx = PersistedFxConfig::default();
+        let aid = asset_id_from_key("shader:aurora");
+        let sig0 = current_apply_signature(&gs, aid, &base_fx, true);
+        gs.fx_speed = 1.5;
+        assert_ne!(sig0, current_apply_signature(&gs, aid, &base_fx, true));
+        gs.fx_speed = 1.0;
+        gs.depth_ai_enabled = true;
+        assert_ne!(sig0, current_apply_signature(&gs, aid, &base_fx, true));
+        gs.depth_ai_enabled = false;
+        gs.render_scale = 0.75;
+        assert_ne!(sig0, current_apply_signature(&gs, aid, &base_fx, true));
+        gs.render_scale = 1.0;
+        gs.fps_limit = 30;
+        assert_ne!(sig0, current_apply_signature(&gs, aid, &base_fx, true));
+        gs.fps_limit = 60;
+        gs.fx_state.param_a = 0.9;
+        assert_ne!(sig0, current_apply_signature(&gs, aid, &base_fx, true));
 
         let _ = fs::remove_dir_all(&tmp);
     }

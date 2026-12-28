@@ -312,6 +312,7 @@ fn is_pid_definitely_dead(pid: u32) -> bool {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let Some(tasklist_exe) = std::env::var_os("SystemRoot")
+            .filter(|root| !root.is_empty() && Path::new(root).is_absolute())
             .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
             .filter(|p| p.is_file())
         else {
