@@ -71,7 +71,7 @@ BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_
     if (SUCCEEDED(hr)) hr = IDXGISwapChain_GetBuffer(d->swapchain, 0, &IID_ID3D11Texture2D, (void **)&back);
     if (SUCCEEDED(hr) && back) {
         ID3D11DeviceContext_UpdateSubresource(d->context, (ID3D11Resource *)back, 0u, NULL,
-            bgra, (UINT)row, (UINT)(row * (size_t)d->height));
+            bgra, (UINT)row, (UINT)(row * (size_t)m->height));
         ID3D11Texture2D_Release(back);
         back = NULL;
     }

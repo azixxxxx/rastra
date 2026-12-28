@@ -3613,7 +3613,10 @@ fn derive_saved_title_from_path(path: &str, source_label: &str) -> String {
     }
 }
 
-fn inspect_saved_candidate_file(path: &Path) -> Option<(String, ItemKind, u64)> {
+fn inspect_saved_candidate_file(
+    path: &Path,
+    cache_confined_root: Option<&Path>,
+) -> Option<(String, ItemKind, u64)> {
     let fname = path.file_name()?.to_str()?;
     let low_name = ascii_lower(fname);
     if low_name.starts_with('.')
@@ -3623,6 +3626,12 @@ fn inspect_saved_candidate_file(path: &Path) -> Option<(String, ItemKind, u64)> 
         || low_name.ends_with(".bak")
     {
         return None;
+    }
+    if cache_confined_root.is_some() {
+        let lmeta = fs::symlink_metadata(path).ok()?;
+        if lmeta.file_type().is_symlink() {
+            return None;
+        }
     }
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
@@ -3652,6 +3661,11 @@ fn inspect_saved_candidate_file(path: &Path) -> Option<(String, ItemKind, u64)> 
         return None;
     }
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(root) = cache_confined_root
+        && !canon.starts_with(root)
+    {
+        return None;
+    }
     let norm_path = strip_windows_verbatim_prefix(&canon.to_string_lossy());
     let mtime_sec = meta
         .modified()
@@ -3732,10 +3746,15 @@ fn refresh_saved_items(
             });
         };
 
+    const MAX_SAVED_SCAN_PER_DIR: usize = 2048;
+    let cache_canon = fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+
     // 1. catalog_cache_dir/wallhaven/*
     if let Ok(entries) = fs::read_dir(cache_root.join("wallhaven")) {
-        for e in entries.flatten() {
-            if let Some((p, kind, mtime)) = inspect_saved_candidate_file(&e.path()) {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+            {
                 push_candidate(p, "WALLHAVEN", kind, mtime);
             }
         }
@@ -3743,7 +3762,7 @@ fn refresh_saved_items(
 
     // 2. catalog_cache_dir/extra_sources/*
     if let Ok(entries) = fs::read_dir(cache_root.join("extra_sources")) {
-        for e in entries.flatten() {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
             let path = e.path();
             let low_name = path
                 .file_name()
@@ -3759,7 +3778,9 @@ fn refresh_saved_items(
             } else {
                 "DOWNLOADED"
             };
-            if let Some((p, kind, mtime)) = inspect_saved_candidate_file(&path) {
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&path, Some(&cache_canon))
+            {
                 push_candidate(p, label, kind, mtime);
             }
         }
@@ -3767,8 +3788,10 @@ fn refresh_saved_items(
 
     // 3. catalog_cache_dir/resolved/*
     if let Ok(entries) = fs::read_dir(cache_root.join("resolved")) {
-        for e in entries.flatten() {
-            if let Some((p, kind, mtime)) = inspect_saved_candidate_file(&e.path()) {
+        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+            if let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+            {
                 push_candidate(p, "GALLERY", kind, mtime);
             }
         }
@@ -3776,7 +3799,7 @@ fn refresh_saved_items(
 
     // 4. Persisted local_videos, session/custom-dir Local items, and active local file
     for video in &cfg.local_videos {
-        if let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(&video.path)) {
+        if let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(&video.path), None) {
             push_candidate(p, "LOCAL", kind, mtime.max(video.added_unix_sec));
         }
     }
@@ -3785,7 +3808,8 @@ fn refresh_saved_items(
             && let Some(src) = sources_by_id.get(&it.id)
             && !src.target.is_empty()
             && !src.target.starts_with("shader:")
-            && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(&src.target))
+            && let Some((p, kind, mtime)) =
+                inspect_saved_candidate_file(Path::new(&src.target), None)
         {
             push_candidate(p, "LOCAL", kind, mtime);
         }
@@ -3795,12 +3819,13 @@ fn refresh_saved_items(
         && !active_trim.starts_with("shader:")
         && !active_trim.starts_with("http://")
         && !active_trim.starts_with("https://")
-        && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(active_trim))
+        && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(active_trim), None)
     {
         push_candidate(p, "LOCAL", kind, mtime);
     }
     if let Some(raw_tp) = just_touched_path
-        && let Some((p, kind, mtime)) = inspect_saved_candidate_file(Path::new(raw_tp.trim()))
+        && let Some((p, kind, mtime)) =
+            inspect_saved_candidate_file(Path::new(raw_tp.trim()), None)
     {
         push_candidate(p, "LOCAL", kind, mtime);
     }

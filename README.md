@@ -1,19 +1,19 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Rastra (`v2.3.1`)
+# Rastra (`v2.3.2`)
 
 Open-source (**MIT**), lightweight live wallpaper engine and real-time **ASCII Magic-style GPU Effects Studio** written in **Rust** (`core` + `catalog` + `importers` + `host` + `ui` + `app`, `naga` WGSL -> MSL/HLSL) + **`clay.h`** (0px Bauhaus Morning-Dew Liquid Glass UI) + native C23/ObjC (`host/native/*`), with strict feature parity across **macOS 15+ Apple Silicon (`arm64`)** and **Windows 11 `22H2/24H2+` (`x86_64`)**.
 
 Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1`. Windows ARM64 and Intel Mac are outside the maintained scope (community forks and PRs are welcome). Proprietary `SceneScript`/QuickJS, audio reactivity, and desktop click forwarding remain out of scope.
 
-## Architecture (`v2.3.1`, ADR-0006b .. ADR-0012)
+## Architecture (`v2.3.2`, ADR-0006b .. ADR-0012)
 
 ```text
 rastra/
 ├── AGENTS.md                 # Agent invariants, gates, model routing
 ├── HANDOFF.md                # Rolling session handoff snapshot
 ├── LICENSE                   # MIT License
-├── Cargo.toml                # Rust workspace manifest (v2.3.1, MSRV 1.88)
+├── Cargo.toml                # Rust workspace manifest (v2.3.2, MSRV 1.88)
 ├── crates/
 │   ├── bp-core/              # .pkg/.tex/scene/project parsers, naga WGSL->MSL/HLSL, 69 modular FX + fx_pack, depth engine, video submissions, IPC v1
 │   ├── bp-catalog/           # Catalog v1 + LZ4 v2, smart search (187 concepts), Wallhaven/Space/Anime/Alpha connectors, ContentPurity, 2 GiB LRU cache
@@ -28,15 +28,15 @@ rastra/
 ├── host/native/              # C23/ObjC native OS/GPU layer (<= 350 LOC/file)
 │   ├── bp_host.h             # ABI v3 header
 │   ├── macos/*.m             # Metal, AVFoundation, WKWebView, NSStatusItem
-│   ├── windows/*.c           # Hybrid STATIC_DIB, /DELAYLOAD, D3D11, DirectComposition, MediaFoundation, WebView2
+│   ├── windows/*.c           # Hybrid STATIC_DIB + WARP DirectComposition (24H2/26H2), /DELAYLOAD, D3D11, MediaFoundation, WebView2
 │   └── ui/                   # clay.h presenters (bp_ui_metal.m, bp_ui_d3d11.c, bp_ui_d3d11_compiler.c)
 ├── docs/                     # Design system, wiki, and ADRs (0001..0012)
-├── packaging/                # Homebrew Cask, WinGet 1.6.0, and Scoop manifests (2.3.1)
+├── packaging/                # Homebrew Cask, WinGet 1.6.0, and Scoop manifests (2.3.2)
 ├── scripts/                  # Build, package, smoke, and Win11 memory/FX benchmark scripts
 └── .github/workflows/        # ci.yml (G0-G4) and release.yml
 ```
 
-## Highlights in `v2.3.1`
+## Highlights in `v2.3.2`
 
 - **Rust core (`crates/bp-core`)** — zero `unsafe`, thoroughly unit-tested:
   - `.pkg` (`PKGV0001`/`PKGV0002`) zero-copy index parser, lookup, builder, and traversal-safe extractor (`512 MiB` copy cap).
@@ -53,43 +53,43 @@ rastra/
 - **Floating Studio Control Center (`crates/bp-ui` + `clay.h`)**:
   - Sharp `0px` Bauhaus geometry with morning-dew liquid glass ([docs/DESIGN.md](docs/DESIGN.md)), `384 KiB` static Clay arena (`0` heap allocations), and 5 WCAG AA contrast-guarded themes (`01 TWILIGHT SLATE` .. `05 CELADON SAGE` + `AUTO ADAPT TO WALLPAPER`).
   - Three floating views:
-    - **STUDIO**: full-res live GPU preview canvas, unboxed Swiss index, decluttered FX slab (`[ RESET ]`, header `[ A/B ]`, contextual palettes, clear chip names like `ASC WAVE`), `APPLY / SAVING / APPLIED` state.
-    - **LIBRARY**: 7 tabs (`ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`, `POLY` removed), full-bleed virtualized masonry wall, `FILTERS` popover (dynamic `KIND` row hidden when no imported videos/scenes exist), and 1-click global `ContentPurity` pill (`SFW | SKETCHY | NSFW`) with instant multi-layer downgrade purge.
+    - **STUDIO**: full-res live GPU preview canvas, 1-click rapid FX switching (coalescing compiler queue + `preview_pending` sync on Metal & D3D11), collapsible left `SAVED` drawer (`[` shortcut, disk-discovered downloaded/imported wallpapers with thumbnails and quick-apply), unboxed Swiss index, decluttered FX slab (`[ RESET ]`, header `[ A/B ]`, contextual palettes), calm `APPLY / SAVING / APPLIED` Command Blade.
+    - **LIBRARY**: 7 transparent source tabs (`ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS`), full-bleed virtualized masonry wall, `FILTERS` popover (dynamic `KIND` row hidden when no imported videos/scenes exist), and 1-click global `ContentPurity` pill (`SFW | SKETCHY | NSFW`) with instant multi-layer downgrade purge.
     - **DISPLAYS**: monitor topology, target/fit/render-scale/FPS toggles, `LAUNCH AT LOGIN`, unmistakable `ON`/`OFF` controls, 5-theme selector, clean engine telemetry (zero internal `IPC V1` or synthetic metrics), and isolated `Ctrl/Cmd+1/2/3/F` shortcuts across macOS and Win11.
 - **Native Hosts (`crates/bp-host` + `host/native/`, `BP_HOST_ABI_VERSION == 3`)**:
   - **macOS 15+ `arm64`**: persistent daemon, `flock` + `0600` Unix socket IPC (`LOCAL_PEERCRED`), `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `AVQueuePlayer`/`AVPlayerLooper` video, `CAMetalDisplayLink` shaders, Metal FX & scene compositor, hardened `WKWebView`, `NSStatusItem` tray, `NSOpenPanel`, `NSHapticFeedbackManager`.
-  - **Windows 11 `x86_64`**: hybrid `STATIC_DIB` static wallpaper presenter + 10 MSVC `/DELAYLOAD` DLLs (`bp_win_delay.c` System32-pinned SEH probe) + `2s` `ID3D11Device` grace reuse (`bp_win_graphics.c`) + `2s` idle-trimmed RGBA image cache (`bp_win_image_cache.c`); supervisor HWND + `TaskbarCreated` resilience; dual-mode `24H2+` `Progman` / pre-`24H2` `WorkerW`; DirectComposition + D3D11 flip swapchain; `IMFMediaEngineEx` looping video; on-demand `d3dcompiler_47.dll` (`LoadLibraryExW`) with DXBC cache; Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL); zero-DLL WebView2; `Shell_NotifyIconW` tray; `IFileOpenDialog`.
+  - **Windows 11 `x86_64`**: hybrid static wallpaper presenter (`bp_win_static_dcomp.c` WARP DirectComposition on `24H2`/`26H2` raised `Progman` so static images & static FX composite 100% visibly without loading Intel GPU compiler DLLs, plus `STATIC_DIB` on classic `WorkerW`) + 10 MSVC `/DELAYLOAD` DLLs + `2s` `ID3D11Device` grace reuse + `2s` idle-trimmed RGBA image cache; supervisor HWND + `TaskbarCreated` resilience; DirectComposition + D3D11 flip swapchain; `IMFMediaEngineEx` looping video; on-demand `d3dcompiler_47.dll` with coalescing async DXBC pool & wake; Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS` + user-SID DACL); zero-DLL WebView2; `Shell_NotifyIconW` tray; `IFileOpenDialog`.
 - **Open 4K/8K Catalog & Multi-Source Discovery (`crates/bp-catalog`)**:
   - Legally-clean **MIT** built-in catalog (`catalog/v1/index.json` + compressed LZ4 `catalog/v2/`, whitelist `US-PD`/`CC0-1.0`/`CC-BY-4.0`/`MIT`; zero `CC BY-NC-SA`/`CC-BY-SA`).
   - Built-in hardened `SPACE` feeds (ESA Webb/Hubble/ESO + NASA, filtering out constellation charts, spectra plots, diagrams, white-paper graphs, and double-encoded HTML entities), museum CC0 collections (AIC IIIF, The Met, Cleveland, NGA, SMK, Wellcome), Apple Aerials & Steam Workshop `431960` local scanners.
   - Community discovery: `WALLHAVEN` (infinite pagination + optional personal API key), `ANIME` (`konachan.net`/`konachan.com`), and `ALPHA` (Alpha Coders BYOK), all governed by global `ContentPurity` (`SFW | SKETCHY | NSFW`) with unconditional illegal-tag bans.
   - `2 GiB` LRU disk cache with streaming `SHA-256` and bounded v2 buckets (`manifest`, `search_response`, `tag_proof`, `thumbnail`).
 
-## Verified `v2.3.1` Performance & Budgets (G5, ADR-0006b & ADR-0012)
+## Verified `v2.3.2` Performance & Budgets (G5, ADR-0006b & ADR-0012)
 
 Full measurements and QA gates live in [docs/wiki/performance-and-qa.md](docs/wiki/performance-and-qa.md).
 
-| Metric | Budget | Measured (`v2.3.1`) |
+| Metric | Budget | Measured (`v2.3.2`) |
 |---|---:|---|
-| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | `~3.4 MiB` macOS / `~3.93 MiB` Win11 |
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | `~3.4 MiB` macOS / `~3.97 MiB` Win11 |
 | GUI closed | `0.0 MiB` | `0.0 MiB` (daemon-hosted tray) |
 | Win11 `BASELINE_IDLE` daemon | minimal | `3.79 MiB` Commit / `1.83 MiB` WSPriv / `38` DLLs |
-| Win11 `INITIAL_STATIC_DIB` (`1920×1080` on `2880×1800`) | `<= 32 MiB` Commit / `< 2 MiB` WSPriv | **`23.77 MiB` Commit** (`-88.8%` vs `v2.3.0`) / **`0.176 MiB` WSPriv** / `0.359 MiB` WS64 / `39` DLLs (0 GPU/Media/DWrite DLLs) |
+| Win11 `STATIC_WARP_DCOMP` (`26H2` raised `Progman`, `2880×1800`) | visible DWM composite / `< 2 MiB` WSPriv | **100% visible on `Progman`**, **`0.20 MiB` WSPriv** (`0.39 MiB` WS64), `61.12 MiB` Commit, `igc64=False`, `igd10umt64xe=False` |
 | Win11 warm `aurora` switch (with `2s` D3D11 grace) | `< 35 ms` | **`22.0 ms`** (`12.8×` faster than `281.2 ms` cold) |
 | Win11 120-switch soak (`10 × 12` modes) | `0` handle leaks | **`120/120 PASS`**, `0` GDI (`8->8`), `0` USER (`6->6`), settled `0.172 MiB` WSPriv |
 | Win11 sustained `@ 2880×1800` live FX | `~60 fps` / `< 1%` CPU | `photo+animated_ascii`: **`58.22 FPS`** (`2.089 ms`, `0.67%` CPU); `photo+flow_field`: **`58.25 FPS`** (`3.810 ms`, `0.51%` CPU) |
-| 69 modular FX (`fx-qa --all`) | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** Mac Metal + Win11 `D3DCompile /O1`; `max_msl` `39,524 B` (`-37.8%`), `max_hlsl` `35,466 B` (`-38.8%`) |
-| Headless D3D11 GUI churn (`10/10`) | `<= 45 MiB`, arena `< 384 KiB` | **`10/10 PASS`**, `18.8–38.5 MiB` GPU, Clay `64.60%` of `384 KiB` |
+| 69 modular FX (`fx-qa --all`) | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** Mac Metal + Win11 `D3DCompile /O1` (`0` FXC warnings incl. legacy `X4000` fix) |
+| Headless D3D11 GUI (`1280×760@2x`) | `<= 45 MiB`, arena `< 384 KiB` | **`PASS`**, `33.8 MiB` GPU, Clay `254,016 / 393,216 B` (`64.6%`) |
 | Static wallpaper CPU / GPU | `0.00%` / `0.00%` | `0.00%` CPU / `0.00%` GPU |
 | Preview SSD writes | `0 B/s` | `0 B/s` (ABI v3 in-memory ring) |
-| Test suite & warnings | `0` warnings | `707 passed` macOS / `~690+` Win11, `0` clippy & `0` MSVC `/W3` warnings |
+| Test suite & warnings | `0` warnings | `717+ passed` macOS / `697 passed` Win11, `0` clippy & `0` MSVC `/W3` warnings |
 
 ## Install & Verification (Open Distribution Only)
 
 Rastra ships exclusively through open channels without Mac App Store or paid code-signing certificates.
 
 - **GitHub Releases**: download `.dmg` / `.tar.gz` (macOS `arm64`), `.zip` (Windows 11 `x64`), and unified `SHA256SUMS.txt`.
-- **Package-manager release manifest templates (`2.3.1`)**:
+- **Package-manager release manifest templates (`2.3.2`)**:
   - **Homebrew Cask (macOS)**: `packaging/homebrew/rastra.rb`
   - **WinGet 1.6.0 (Windows 11)**: `packaging/winget/`
   - **Scoop (Windows 11)**: `packaging/scoop/rastra.json`

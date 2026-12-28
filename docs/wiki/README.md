@@ -1,6 +1,6 @@
-# Rastra Wiki (`v2.3.1`)
+# Rastra Wiki (`v2.3.2`)
 
-Concise, agent-oriented engineering reference for Rastra (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) as of **`v2.3.1`**.
+Concise, agent-oriented engineering reference for Rastra (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) as of **`v2.3.2`**.
 Every file path reflects the verified Rust + `clay.h` + native C23/ObjC repository layout. Legacy Blood `v0.0.19` notes are archived for historical reference only.
 
 ## Reading Order by Task (Stable-First -> Volatile-Last for KV Cache)
@@ -19,8 +19,8 @@ Every file path reflects the verified Rust + `clay.h` + native C23/ObjC reposito
 | [ffi-and-ipc.md](ffi-and-ipc.md) | `bp_host.h` ABI v3 (`BP_CAP_*`, `BP_MODE_*`), `crates/bp-core/src/ipc.rs` JSON-lines v1, 256 B `FxParams` v2, Unix socket / Named Pipe ACLs |
 | [we-formats.md](we-formats.md) | Wallpaper Engine `.pkg`, `.tex`, `project.json`, `scene.json` Rust parsers (`crates/bp-core`), 2D parallax caps, hardening |
 | [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 `STATIC_DIB` + `/DELAYLOAD` + DComp/D3D11/MediaEngine/WebView2, naga WGSL->MSL/HLSL, 95 shaders & 69 modular FX |
-| [performance-and-qa.md](performance-and-qa.md) | `v2.3.1` verified Predator Win11 & macOS measurements, G5 budgets, gates G0-G7, Win11 benchmark scripts, hardware QA |
-| [content-sources.md](content-sources.md) | Curated MIT 4K/8K catalog v1 + LZ4 v2, license whitelist, hardened `SPACE`, `ContentPurity`, Workshop `431960`, LRU cache buckets |
+| [performance-and-qa.md](performance-and-qa.md) | `v2.3.2` verified Predator Win11 & macOS measurements, G5 budgets, gates G0-G7, Win11 benchmark scripts, hardware QA |
+| [content-sources.md](content-sources.md) | Curated MIT 4K/8K `GALLERY`, hardened `WEBB/ESO` observatory feeds, `ContentPurity`, Workshop `431960`, LRU cache buckets |
 | [smart-search.md](smart-search.md) | Bilingual RU/EN 187-concept precision search, Wallhaven live worker, global `ContentPurity` rules |
 | [community-videos.md](community-videos.md) | Community looping video submission (`submit-video` / `import-video`) workflow and validation gates |
 | [reproducible-builds.md](reproducible-builds.md) | Cargo `Cargo.lock` offline/locked builds, MSRV `1.88`, CI jobs, and historical Blood lock archive note |

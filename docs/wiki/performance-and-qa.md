@@ -1,25 +1,27 @@
-# Performance Budgets & QA Gates (`v2.3.1`)
+# Performance Budgets & QA Gates (`v2.3.2`)
 
-## `v2.3.1` Measured G5 Results & Budgets (ADR-0006b, ADR-0012)
+## `v2.3.2` Measured G5 Results & Budgets (ADR-0006b, ADR-0012)
 
-Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `x86_64`** (`2880×1800` Retina display, `1920×1080` photo, default `render_scale = 1.0`).
+Measured on **macOS 15+ Apple Silicon (`arm64`)** and **Predator Windows 11 `26H2` (`26300.10253`, `x86_64`)** (`2880×1800` Retina display, default `render_scale = 1.0`).
 
 | Metric | Budget | macOS 15+ (`arm64`) | Windows 11 (`x86_64`, Predator) |
 |---|---:|---:|---:|
-| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | **`~3.4 MiB`** | **`~3.93 MiB`** |
+| Binary size (`rastra` / `rastra.exe`) | `<= 5.5 MiB` (ceiling `<= 10 MiB`) | **`~3.4 MiB`** | **`~3.97 MiB`** |
 | GUI closed | `0.0 MiB` | **`0.0 MiB`** | **`0.0 MiB`** |
-| Headless D3D11 GUI churn (`10/10`) | `<= 45 MiB`, Clay `< 384 KiB` | headless PNG PASS | **`10/10 PASS`**, `18.8–38.5 MiB` GPU, Clay `64.60%` of `384 KiB` |
+| Headless D3D11 GUI (`1280×760@2x`) | `<= 45 MiB`, Clay `< 384 KiB` | headless PNG PASS | **`PASS`**, `33.8 MiB` GPU, Clay `254,016 / 393,216 B` (`64.6%`) |
 | Win11 `BASELINE_IDLE` daemon | minimal | N/A | **`3.79 MiB` Commit** (`1.83 MiB` `WSPriv`, `38` DLLs, `0` GPU/Media/Net/DWrite) |
-| Win11 `INITIAL_STATIC_DIB` (`1920×1080`) | `<= 32 MiB` Commit / `< 2 MiB` `WSPriv` | N/A | **`23.77 MiB` Commit** (`-88.8%` vs `v2.3.0` `211.86 MiB`), **`0.176 MiB` `WSPriv`**, `0.359 MiB` `WS64`, **`39` DLLs** (`0` GPU/Media/DWrite/FXC) |
+| Win11 `STATIC_WARP_DCOMP` (`26H2` raised `Progman`, `2880×1800`) | 100% DWM visible / `< 2 MiB` `WSPriv` | N/A | **100% visible on `Progman`** (`PrintWindow(Progman, 2)` pixel-exact), **`0.20 MiB` `WSPriv`**, `0.39 MiB` `WS64`, `61.12 MiB` Commit, **`igc64=False`, `igd10umt64xe=False`** |
+| Win11 `STATIC_DIB` (classic non-raised `WorkerW`) | `<= 32 MiB` Commit / `< 2 MiB` `WSPriv` | N/A | **`23.77 MiB` Commit**, **`0.176 MiB` `WSPriv`**, `39` DLLs |
+| Win11 `aurora -> image` transition + `bp_win_static_finish` | stays visible after handoff | N/A | **100% visible at `+1500ms`/`+4500ms`**, settled **`0.25 MiB` `WSPriv`** (`0.57 MiB` `WS64`) |
 | Win11 warm `aurora` switch (`2s` grace) | `< 35 ms` | N/A | **`22.0 ms`** (`12.8×` faster than `281.2 ms` without grace) |
 | Win11 120-switch soak (`10 × 12` modes) | `0` GDI/USER leaks | N/A | **`120/120 PASS`**, `0` GDI (`8->8`), `0` USER (`6->6`), settled `0.172 MiB` `WSPriv` |
-| Static wallpaper (no active GPU FX) | `0.00%` CPU / `0.00%` GPU | **`0.00%` / `0.00%`** | **`0.00%` / `0.00%`** (`STATIC_DIB`) |
+| Static wallpaper (no active GPU FX) | `0.00%` CPU / `0.00%` GPU | **`0.00%` / `0.00%`** | **`0.00%` / `0.00%`** (single-present `WARP DComp` / `STATIC_DIB`) |
 | Sustained `@ 2880×1800` `photo+animated_ascii` | `~60 fps` / `< 1%` CPU | Metal PASS | **`58.22 FPS`** (`2.089 ms/frame`, **`0.67%` total CPU**) |
 | Sustained `@ 2880×1800` `photo+flow_field` | `~60 fps` / `< 1%` CPU | Metal PASS | **`58.25 FPS`** (`3.810 ms/frame`, **`0.51%` total CPU**) |
-| Modular 69-FX `fx-qa --all` | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** (`max_msl` **`39,524 B`**, `-37.8%`) | **`69/69 PASS`** `D3DCompile /O1` (`max_hlsl` **`35,466 B`**, `-38.8%`) |
+| Modular 69-FX `fx-qa --all` + legacy `FX_WGSL_BODY` | `69/69 PASS`, `0` NaN, `0` warn | **`69/69 PASS`** (`max_msl` **`39,524 B`**) | **`69/69 PASS`** `D3DCompile /O1` (`0` FXC warnings, incl. legacy `X4000` fixed) |
 | Local `array<` GPU spills (`shaders/fx/`, `transition.rs`) | `0` hits | **`0` hits** | **`0` hits** |
 | Preview SSD writes | `0 B/s` (ABI v3 in-memory ring) | **`0 B/s`** | **`0 B/s`** |
-| Test suite & compiler warnings | `0` warnings | **`707 passed`**, `0` clippy | **`~690+ passed`**, `0` clippy, **`0` MSVC `/W3`** |
+| Test suite & compiler warnings | `0` warnings | **`717+ passed`**, `0` clippy | **`697 passed`**, `0` clippy, **`0` MSVC `/W3`** |
 
 ### Key Optimization Levers (`ADR-0006b` + `ADR-0012`)
 

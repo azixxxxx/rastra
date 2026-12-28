@@ -1,6 +1,6 @@
-# Rastra Design System (`v2.3.1`)
+# Rastra Design System (`v2.3.2`)
 
-Status: **Active** (updated 2026-12-28 for `v2.3.1`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
+Status: **Active** (updated 2026-12-28 for `v2.3.2`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
 
 ## 1. Visual Identity & Core Laws
 
@@ -56,7 +56,7 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
   2. Sharp nav tabs: `LIBRARY | STUDIO | DISPLAYS` (active tab carries a crisp `2px` bottom accent bar; keyboard shortcuts `Ctrl/Cmd+1`, `2`, `3`, `F` isolated from text inputs on both macOS and Win11).
   3. Monospace telemetry: active display & live daemon FPS.
   4. Sharp square Pause/Resume button `[ || ]` / `[ ▶ ]` (reflects explicit desktop pause; Studio preview remains decoupled via `manual_paused` vs `paused`).
-  5. Sharp solid accent action button with live state feedback: `[ APPLY ]` -> `[ SAVING ]` -> `[ APPLIED ]`.
+  5. Sharp solid accent action button with calm self-contained live feedback: `[ APPLY ]` -> `[ SAVING ]` (gentle breathing pulse + bottom ping-pong hairline strictly inside the `60px` button, never colliding with nav tab underline) -> `[ APPLIED ]`.
   6. 5 sharp `11×11px` theme color swatches (active swatch framed with crisp `1px` ink border) for one-click theme switching.
 
 ### View 1: `LIBRARY` (Default Start View, Full-Bleed Virtualized Masonry Wall)
@@ -64,7 +64,7 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
 - **Layer 0**: Edge-to-edge virtualized 4-column masonry artwork grid (`gap: 10px`, `0px` sharp tile corners, zero sidebar) showing hardware-downscaled thumbnails of local imports, 95 curated shaders, built-in curated/space collections, and live community feeds.
 - **Selected / Hovered Tile**: Framed by 4 crisp `+` corner brackets and a centered floating sharp `0px` frosted glass badge `[ ▶ APPLY | FX ]` (`APPLY` applies immediately; `FX` switches directly to `STUDIO` with full-res async master upgrade).
 - **Bottom-Center Floating Filter Blade**: `bottom: 24px`, `h: 40px`, `0px` corners, `+` corner ticks:
-  - **7 Source Tabs**: `ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS` (`POLY` removed in `v2.3.1`).
+  - **7 Transparent Source Tabs**: `ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS` (compact: `ALL | GAL | WH | ESA | ANIME | ALPHA | SHDR`).
   - **Global `ContentPurity` Switcher**: 1-click `SFW | SKETCHY | NSFW` pill synchronized with `FILTERS`; downgrading purity triggers an immediate multi-layer purge across grid rows, `filter_cache`, `GpuThumbLru`, disk thumbs, worker generations, `ApplyWorker::cancel()`, and the Studio hero.
   - **`FILTERS` Popover**: resolution, aspect ratio, luma/color, purity, and dynamic `KIND` row (automatically hidden when no imported videos or scenes exist).
   - Live search input (187 RU/EN concepts) and `[ + IMPORT ]` native file dialog.
@@ -72,7 +72,8 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
 ### View 2: `STUDIO` (Live Full-Res Effects Workspace)
 
 - **Layer 0 (Full-Bleed Live Canvas)**: Real-time GPU preview of the active wallpaper (4K image, video, 95 WGSL shaders, or WE 2D scene) rendered with the active **93 Studio FX (+6 Live = 99 total, 69 modular modes)** stack. Live built-in shaders continue animating when paired with static modular FX and during async FX compilation.
-- **Bottom-Left Unboxed Swiss Editorial Index**: Floating `left: 32px, bottom: 28px`, `w: 260px`. Zero opaque box — gentle contrast scrim + crisp `1px` horizontal hairline rows with a `5×5px` sharp accent square on the active row.
+- **Collapsible Left `SAVED` Wallpaper Drawer (`v2.3.2`)**: Floating top-left toggle pill `[ ▸ SAVED · N ]` (`[` shortcut) expands a frosted `272pt` sharp `0px` drawer listing locally downloaded, cached, imported, and recently applied wallpapers (newest first, hardware-clipped scrollable rows with `64×40` thumbnails, 1-click Studio selection, and `[ ▶ ]` quick-apply). Automatically hides the bottom-left Swiss Index while open so zero elements overlap.
+- **Bottom-Left Unboxed Swiss Editorial Index**: Floating `left: 32px, bottom: 28px`, `w: 260px` (visible when `SAVED` drawer is collapsed). Zero opaque box — gentle contrast scrim + crisp `1px` horizontal hairline rows with a `5×5px` sharp accent square on the active row.
 - **Bottom-Right Sharp Frosted Effects Slab (`v2.3.1` decluttered)**:
   - **Header**: Active FX name + compact range counter (`NN-MM/total`) + `[ RESET ]` + `[ A/B ]` (`BEFORE · % · AFTER` split wipe toggle, hidden when FX is `ORIGINAL`/`CLEAN`).
   - **Category Matrix (`5×2`)**: `GRID | PRINT | GEO | GLASS | LIGHT` / `PAINT | GLITCH | WARP | LIVE | ALL`, with clear readable chip names (e.g. `ASC WAVE`).

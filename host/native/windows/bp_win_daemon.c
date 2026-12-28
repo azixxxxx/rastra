@@ -73,7 +73,7 @@ static BpErr bp_stage_display(BpWinDisplay *d, const BpMonitorInfo *m, const BpW
     const BpWinDaemon *cfg, int32_t mode, int index, float time, const uint8_t *pixels, int width, int height) {
     bool fx = cfg->fx_len && bp_win_fx_bytes_active(cfg->fx_params, cfg->fx_params_len);
     bool still = mode == BP_MODE_IMAGE && !(fx && bp_win_fx_bytes_animated(cfg->fx_params, cfg->fx_params_len));
-    if (still && !fx && (!old || old->static_dcomp))
+    if (still && !fx && !old)
         return bp_win_static_create(d, m, cfg->scale_mode, pixels, width, height, NULL);
 
     float scale = cfg->auto_scale ? (mode == BP_MODE_SHADER && m->width >= 2560 ? 0.75f : 1.0f) : cfg->render_scale;

@@ -235,6 +235,7 @@ static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
         wake = pool->wake_hwnd;
     }
     next_job = bp_ui_dxbc_pop_queued_locked(pool, &wake);
+    if (wake) (void)PostMessageW(wake, BP_UI_WM_DXBC_WAKE, 0, 0);
     ReleaseSRWLockExclusive(&pool->lock);
 
     if (next_job && !TrySubmitThreadpoolCallback(bp_ui_dxbc_worker, next_job, NULL)) {
@@ -244,12 +245,11 @@ static VOID CALLBACK bp_ui_dxbc_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx) {
         if (ns->gen == next_job->gen && ns->hash == next_job->hash && ns->len == next_job->len) {
             bp_ui_dxbc_slot_clear(ns);
             ns->hash = next_job->hash; ns->len = next_job->len; ns->gen = next_job->gen; ns->state = BP_SLOT_FAILED; ns->hr = E_FAIL;
-            if (!wake) wake = pool->wake_hwnd;
+            if (!wake && pool->wake_hwnd) (void)PostMessageW(pool->wake_hwnd, BP_UI_WM_DXBC_WAKE, 0, 0);
         }
         ReleaseSRWLockExclusive(&pool->lock);
         free(next_job->src); free(next_job); bp_ui_dxbc_pool_release(pool);
     }
-    if (wake) (void)PostMessageW(wake, BP_UI_WM_DXBC_WAKE, 0, 0);
     free(vs); free(ps); free(job->src); free(job); bp_ui_dxbc_pool_release(pool);
 }
 BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uint64_t hash,
