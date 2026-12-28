@@ -1157,11 +1157,19 @@ impl FxParams {
         };
         let bg_packed = bg_base + anim_bit;
         let eff_mode = v2.effective_mode();
-        let motion = clamp_nan_lo(v2.motion, 0.0, 1.0);
+        let raw_motion = clamp_nan_lo(v2.motion, 0.0, 1.0);
+        let is_mod = eff_mode.is_modular();
+        // Legacy & LIVE naturally animated modes (`9, 21..=30`) have no Studio MOTION slider and
+        // `is_animated_v2` returns `true` unconditionally; avoid freezing them at `t = 0` when UI leaves `motion = 0.0`.
+        let motion = if !is_mod && eff_mode.is_naturally_animated() && raw_motion <= 0.0001 {
+            eff_mode.default_motion()
+        } else {
+            raw_motion
+        };
         let param_a = clamp_nan_def(v2.param_a, 0.5, 0.0, 1.0);
         let param_b = clamp_nan_def(v2.param_b, 0.5, 0.0, 1.0);
         let param_c = clamp_nan_def(v2.param_c, 0.5, 0.0, 1.0);
-        let is_mod = eff_mode.is_modular();
+        let pack_studio_params = is_mod || (eff_mode != FxMode::None && eff_mode.code() <= 24);
 
         Self {
             c0: [eff_mode.code() as f32, density, scale, bayer as f32],
@@ -1240,19 +1248,19 @@ impl FxParams {
                 } else {
                     clamp_nan_lo(v2.living_horizon, 0.0, 1.0)
                 },
-                if is_mod {
+                if pack_studio_params {
                     param_a
                 } else {
                     clamp_nan_lo(v2.living_particle_kind, 0.0, 4.0)
                 },
             ],
             c15: [
-                if is_mod {
+                if pack_studio_params {
                     param_b
                 } else {
                     clamp_nan_lo(v2.living_light_sweep, 0.0, 1.0)
                 },
-                if is_mod {
+                if pack_studio_params {
                     param_c
                 } else {
                     clamp_nan_lo(v2.living_depth_strength, 0.0, 1.0)
@@ -1457,9 +1465,80 @@ fn fx_safe_atan2(y: f32, x: f32) -> f32 {
     return select(atan2(y, x), 0.0, x * x + y * y < 1e-12);
 }
 
+fn fx_dark_guard(luma: f32) -> f32 {
+    return fx_sstep(0.014, 0.082, clamp(luma, 0.0, 1.0));
+}
+
 fn fx_sample(uv: vec2<f32>) -> vec3<f32> {
     let cuv = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
     return textureSampleLevel(source_tex, source_samp, cuv, 0.0).rgb;
+}
+
+// 5-tap Catmull-Rom bicubic sampler using hardware bilinear fetches (eliminates sub-pixel warp blur).
+fn fx_sample_bicubic(uv: vec2<f32>) -> vec3<f32> {
+    let res = fx_res();
+    let inv_res = vec2<f32>(1.0, 1.0) / res;
+    let sp = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * res;
+    let tc = floor(sp - vec2<f32>(0.5, 0.5)) + vec2<f32>(0.5, 0.5);
+    let f = sp - tc;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0, 1.0);
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = vec2<f32>(1.0, 1.0) - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let tc0 = (tc - vec2<f32>(1.0, 1.0)) * inv_res;
+    let tc12 = (tc + w2 / max(w12, vec2<f32>(1e-5, 1e-5))) * inv_res;
+    let tc3 = (tc + vec2<f32>(2.0, 2.0)) * inv_res;
+
+    let c_t = fx_sample(vec2<f32>(tc12.x, tc0.y));
+    let c_l = fx_sample(vec2<f32>(tc0.x, tc12.y));
+    let c_c = fx_sample(vec2<f32>(tc12.x, tc12.y));
+    let c_r = fx_sample(vec2<f32>(tc3.x, tc12.y));
+    let c_b = fx_sample(vec2<f32>(tc12.x, tc3.y));
+
+    let wt_t = w12.x * w0.y;
+    let wt_l = w0.x * w12.y;
+    let wt_c = w12.x * w12.y;
+    let wt_r = w3.x * w12.y;
+    let wt_b = w12.x * w3.y;
+    let wsum = max(wt_t + wt_l + wt_c + wt_r + wt_b, 1e-5);
+    let rgb = (c_t * wt_t + c_l * wt_l + c_c * wt_c + c_r * wt_r + c_b * wt_b) / wsum;
+    // Mild Catmull-Rom anti-blur clarity boost using already-fetched 4 cardinal neighbors (0 extra taps!).
+    let nb_avg = (c_t + c_l + c_r + c_b) * 0.25;
+    let crisp = rgb + (rgb - nb_avg) * 0.22;
+    return clamp(crisp, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fx_sample_bicubic_rgb(uv: vec2<f32>, chroma: f32) -> vec3<f32> {
+    var out = fx_sample_bicubic(uv);
+    if (chroma > 0.0001) {
+        let off = (uv - vec2<f32>(0.5, 0.5)) * (0.022 * chroma);
+        out = vec3<f32>(
+            fx_sample(uv + off).r,
+            out.g,
+            fx_sample(uv - off).b
+        );
+    }
+    return out;
+}
+
+// 4-tap highlight-preserving cell sampler (prevents 1px stars/neon windows from vanishing in dark mosaic/LED cells).
+fn fx_sample_peak_cell(center_uv: vec2<f32>, cell_uv: vec2<f32>) -> vec3<f32> {
+    let q = cell_uv * 0.28;
+    let c0 = fx_sample(center_uv + vec2<f32>(-q.x, -q.y));
+    let c1 = fx_sample(center_uv + vec2<f32>(q.x, -q.y));
+    let c2 = fx_sample(center_uv + vec2<f32>(-q.x, q.y));
+    let c3 = fx_sample(center_uv + vec2<f32>(q.x, q.y));
+    let avg = (c0 + c1 + c2 + c3) * 0.25;
+    let peak = max(max(c0, c1), max(c2, c3));
+    let peak_l = fx_luma(peak);
+    let avg_l = fx_luma(avg);
+    let dark_boost = (1.0 - fx_sstep(0.18, 0.58, avg_l)) * fx_sstep(0.06, 0.30, peak_l - avg_l);
+    return clamp(mix(avg, peak, clamp(0.18 + 0.62 * dark_boost, 0.0, 0.80)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fx_sample_rgb(uv: vec2<f32>, chroma: f32) -> vec3<f32> {
@@ -1520,8 +1599,9 @@ fn fx_adaptive_exposure(rgb: vec3<f32>, local_mean_luma: f32) -> vec3<f32> {
     let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let m = clamp(local_mean_luma, 0.0, 1.0);
     let pk = max(c.r, max(c.g, c.b));
-    let lift = 0.78 * (1.0 - fx_sstep(0.06, 0.46, m));
-    let reserve = 0.12 * fx_sstep(0.54, 0.92, m);
+    let dg = fx_dark_guard(max(fx_luma(c), pk * 0.78));
+    let lift = 0.40 * dg * (1.0 - fx_sstep(0.06, 0.44, m));
+    let reserve = 0.04 * fx_sstep(0.62, 0.94, m);
     return clamp(c * ((1.0 + lift * (1.0 - pk)) * (1.0 - reserve)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -1780,7 +1860,9 @@ fn fx_blue_noise64(px: vec2<f32>) -> f32 {
     let ig2 = fract(
         52.9829189 * fract(dot(p + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715)))
     );
-    return clamp((ig + (1.0 - ig2)) * 0.5, 0.0, 1.0);
+    // Exact inverse-CDF transform from triangular sum to uniform [0, 1] PDF (zero dark-sky brightening).
+    let u = clamp((ig + (1.0 - ig2)) * 0.5, 0.0, 1.0);
+    return clamp(select(1.0 - 2.0 * (1.0 - u) * (1.0 - u), 2.0 * u * u, u < 0.5), 0.0, 1.0);
 }
 
 fn fx_pal_step(c: vec3<f32>, rgb24: u32, best: vec4<f32>) -> vec4<f32> {
@@ -1832,29 +1914,54 @@ fn fx_palette_map(c: vec3<f32>, pal_id: i32, tint: vec3<f32>) -> vec3<f32> {
     return out;
 }
 
-fn fx_gaussian_13(uv: vec2<f32>, res: vec2<f32>, radius_px: f32) -> vec3<f32> {
-    let step_uv = vec2<f32>(radius_px * fx_px_scale(), radius_px * fx_px_scale()) / res;
+// 9-tap IGN-jittered dual-ring isotropic Gaussian blur (<= 10 taps, zero ringing, optional bokeh highlight energy).
+fn fx_gaussian_9(uv: vec2<f32>, res: vec2<f32>, radius_px: f32, bokeh_boost: f32) -> vec3<f32> {
+    let r_uv = vec2<f32>(radius_px * fx_px_scale(), radius_px * fx_px_scale()) / res;
+    let ang = fx_ign(floor(uv * res)) * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
     let c0 = fx_sample(uv);
-    var acc = c0 * 0.18;
-    let r1 = step_uv * 0.55;
-    let r2 = step_uv * 1.15;
-    let r3 = step_uv * 1.75;
-    acc = acc + (fx_sample(fx_mirror_uv(uv + vec2<f32>(r1.x, 0.0)))
-        + fx_sample(fx_mirror_uv(uv - vec2<f32>(r1.x, 0.0)))
-        + fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, r1.y)))
-        + fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, r1.y)))) * 0.105;
-    acc = acc + (fx_sample(fx_mirror_uv(uv + vec2<f32>(r2.x, r2.y)))
-        + fx_sample(fx_mirror_uv(uv + vec2<f32>(-r2.x, r2.y)))
-        + fx_sample(fx_mirror_uv(uv + vec2<f32>(r2.x, -r2.y)))
-        + fx_sample(fx_mirror_uv(uv + vec2<f32>(-r2.x, -r2.y)))) * 0.065;
-    acc = acc + (fx_sample(fx_mirror_uv(uv + vec2<f32>(r3.x, 0.0)))
-        + fx_sample(fx_mirror_uv(uv - vec2<f32>(r3.x, 0.0)))
-        + fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, r3.y)))
-        + fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, r3.y)))) * 0.035;
-    // Protect vivid bright chroma from desaturating toward muddy grey during wide blur.
-    let acc_l = fx_luma(acc);
-    let hi_c = fx_sstep(0.45, 0.90, max(acc.r, max(acc.g, acc.b)));
-    return clamp(mix(vec3<f32>(acc_l), acc, 1.0 + 0.08 * hi_c), vec3<f32>(0.0), vec3<f32>(1.0));
+    var acc = c0 * 0.20;
+    var wsum = 0.20;
+    let kb = clamp(bokeh_boost, 0.0, 1.0) * 1.45;
+
+    // Inner 4-tap rotated ring (0.58 * radius)
+    let r1 = r_uv * 0.58;
+    let v1a = vec2<f32>(ca, sa) * r1;
+    let v1b = vec2<f32>(-sa, ca) * r1;
+    let s0 = fx_sample(fx_mirror_uv(uv + v1a));
+    let s1 = fx_sample(fx_mirror_uv(uv - v1a));
+    let s2 = fx_sample(fx_mirror_uv(uv + v1b));
+    let s3 = fx_sample(fx_mirror_uv(uv - v1b));
+    let w0 = 0.13 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(s0)));
+    let w1 = 0.13 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(s1)));
+    let w2 = 0.13 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(s2)));
+    let w3 = 0.13 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(s3)));
+    acc = acc + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    wsum = wsum + w0 + w1 + w2 + w3;
+
+    // Outer 4-tap 45-degree offset ring (1.28 * radius)
+    let ang2 = ang + 0.78539816;
+    let ca2 = cos(ang2);
+    let sa2 = sin(ang2);
+    let r2 = r_uv * 1.28;
+    let v2a = vec2<f32>(ca2, sa2) * r2;
+    let v2b = vec2<f32>(-sa2, ca2) * r2;
+    let t0 = fx_sample(fx_mirror_uv(uv + v2a));
+    let t1 = fx_sample(fx_mirror_uv(uv - v2a));
+    let t2 = fx_sample(fx_mirror_uv(uv + v2b));
+    let t3 = fx_sample(fx_mirror_uv(uv - v2b));
+    let u0 = 0.07 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(t0)));
+    let u1 = 0.07 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(t1)));
+    let u2 = 0.07 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(t2)));
+    let u3 = 0.07 * (1.0 + kb * fx_sstep(0.58, 0.95, fx_luma(t3)));
+    acc = acc + t0 * u0 + t1 * u1 + t2 * u2 + t3 * u3;
+    wsum = wsum + u0 + u1 + u2 + u3;
+
+    let out = acc / max(wsum, 1e-5);
+    let out_l = fx_luma(out);
+    let hi_c = fx_sstep(0.45, 0.90, max(out.r, max(out.g, out.b)));
+    return clamp(mix(vec3<f32>(out_l), out, 1.0 + 0.08 * hi_c), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fx_soft_shoulder(c_in: vec3<f32>) -> vec3<f32> {
@@ -1948,7 +2055,7 @@ fn fx_smart_dither(
     let probe = fx_probe4_stats(cuv, vec2<f32>(3.0 * pxs) / res, src);
     let exposed = fx_adaptive_exposure(src, probe.x);
     let lum = clamp(fx_luma(exposed), 0.0, 1.0);
-    let eff_levels = max(levels, 4.0);
+    let eff_levels = max(levels, 3.0);
     var out = vec3<f32>(0.0, 0.0, 0.0);
     if (pal_id == 0) {
         let v = sqrt(lum);
@@ -1956,13 +2063,14 @@ fn fx_smart_dither(
         let q_lo = floor(scaled) / eff_levels;
         let q_hi = min(q_lo + 1.0 / eff_levels, 1.0);
         let q_p = select(q_lo, q_hi, fract(scaled) > clamp(thr, 0.001, 0.999));
-        // Protect dark non-black details from collapsing to 0.000 while keeping pure black untouched.
-        let qv = clamp(max(q_p * q_p, min(lum * 0.58, 0.026)), 0.0, 0.965);
-        let chroma_c = mix(vec3<f32>(lum), exposed, 1.14);
-        let c_lum = max(fx_luma(chroma_c), 0.028);
-        let tinted = clamp(chroma_c * clamp(qv / c_lum, 0.35, 2.25), vec3<f32>(0.0), vec3<f32>(1.0));
-        let mono_lo = vec3<f32>(0.032, 0.022, 0.056);
-        let mono_hi = mix(tint, vec3<f32>(0.88, 0.96, 1.0), 0.38);
+        // Preserve pure black sky while protecting dim non-black detail from black crush.
+        let dg = fx_dark_guard(lum);
+        let qv = clamp(max(q_p * q_p, min(lum * 0.55, 0.022) * dg), 0.0, 0.985);
+        let chroma_c = mix(vec3<f32>(lum), exposed, 1.15);
+        let c_lum = max(fx_luma(chroma_c), 0.024);
+        let tinted = clamp(chroma_c * clamp(qv / c_lum, 0.30, 2.35), vec3<f32>(0.0), vec3<f32>(1.0));
+        let mono_lo = vec3<f32>(0.018, 0.014, 0.032) * dg;
+        let mono_hi = mix(tint, vec3<f32>(0.92, 0.97, 1.0), 0.42);
         let mono_ramp = fx_mix_oklab(mono_lo, mono_hi, q_p);
         out = fx_soft_shoulder(mix(mono_ramp, tinted, mixv));
     } else {
@@ -1972,54 +2080,59 @@ fn fx_smart_dither(
     return out;
 }
 
-// Per-tap thresholded 9-tap dual-ring bloom with fx_px_scale() radius scaling and flat-wall suppression.
-fn fx_bloom_tap(uv: vec2<f32>, res: vec2<f32>, bloom: f32, thr_lo: f32, scene_mean: f32) -> vec3<f32> {
+// Saliency-gated 9-tap dual-ring bloom (<= 10 taps): blooms isolated peaks on DARK & BRIGHT without fogging uniform skies.
+fn fx_bloom_tap(uv: vec2<f32>, res: vec2<f32>, bloom: f32, thr_lo: f32, radius_scale: f32) -> vec3<f32> {
     let pxs = fx_px_scale();
-    let d1 = vec2<f32>(3.6 * pxs) / res;
-    let d2 = vec2<f32>(8.5 * pxs) / res;
+    let rsc = clamp(radius_scale, 0.45, 2.0);
+    let d1 = vec2<f32>(3.4 * pxs * rsc) / res;
+    let d2 = vec2<f32>(9.2 * pxs * rsc) / res;
     let c0 = fx_sample(uv);
     let s0 = fx_sample(fx_mirror_uv(uv + vec2<f32>(d1.x, d1.y)));
     let s1 = fx_sample(fx_mirror_uv(uv + vec2<f32>(-d1.x, d1.y)));
     let s2 = fx_sample(fx_mirror_uv(uv + vec2<f32>(d1.x, -d1.y)));
     let s3 = fx_sample(fx_mirror_uv(uv + vec2<f32>(-d1.x, -d1.y)));
 
+    let o0 = fx_sample(fx_mirror_uv(uv + vec2<f32>(d2.x, 0.0)));
+    let o1 = fx_sample(fx_mirror_uv(uv - vec2<f32>(d2.x, 0.0)));
+    let o2 = fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, d2.y)));
+    let o3 = fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, d2.y)));
+
     let l0 = fx_luma(c0);
-    let l1 = fx_luma(s0);
-    let l2 = fx_luma(s1);
-    let l3 = fx_luma(s2);
-    let l4 = fx_luma(s3);
-    let local_mean = l0 * 0.36 + (l1 + l2 + l3 + l4) * 0.16;
-    let ref_mean = select(local_mean, mix(local_mean, clamp(scene_mean, 0.0, 1.0), 0.35), scene_mean >= 0.0);
-    let l_min = min(l0, min(min(l1, l2), min(l3, l4)));
-    let l_max = max(l0, max(max(l1, l2), max(l3, l4)));
-    let local_contrast = l_max - l_min;
+    let l_in = (fx_luma(s0) + fx_luma(s1) + fx_luma(s2) + fx_luma(s3)) * 0.25;
+    let l_out = (fx_luma(o0) + fx_luma(o1) + fx_luma(o2) + fx_luma(o3)) * 0.25;
+    let l_max = max(l0, max(max(fx_luma(s2), fx_luma(s3)), max(fx_luma(o1), fx_luma(o3))));
+    let local_mean = l0 * 0.24 + l_in * 0.38 + l_out * 0.38;
 
-    let adaptive_thr = clamp(mix(thr_lo, 0.34 + 0.50 * ref_mean, 0.58), 0.18, 0.88);
-    let inner = fx_bright_pass(c0, adaptive_thr) * 0.30
-        + (fx_bright_pass(s0, adaptive_thr)
-            + fx_bright_pass(s1, adaptive_thr)
-            + fx_bright_pass(s2, adaptive_thr)
-            + fx_bright_pass(s3, adaptive_thr)) * 0.115;
+    // Use max(l_in, l_out) for high-key detection so dark bridge cables against bright daytime sky never lower threshold!
+    let sky_env = max(l_in, l_out);
+    let highkey = fx_sstep(0.70, 0.88, sky_env);
+    let adaptive_thr = clamp(mix(min(thr_lo, 0.34), 0.965, highkey), 0.18, 0.975);
+    let knee = mix(0.085, 0.028, highkey);
+    let lo_e = adaptive_thr - knee;
+    let hi_e = adaptive_thr + knee;
 
-    let o0 = fx_bright_pass(fx_sample(fx_mirror_uv(uv + vec2<f32>(d2.x, 0.0))), adaptive_thr);
-    let o1 = fx_bright_pass(fx_sample(fx_mirror_uv(uv - vec2<f32>(d2.x, 0.0))), adaptive_thr);
-    let o2 = fx_bright_pass(fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, d2.y))), adaptive_thr);
-    let o3 = fx_bright_pass(fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, d2.y))), adaptive_thr);
-    let outer = (o0 + o1 + o2 + o3) * 0.06;
+    let inner = c0 * fx_sstep(lo_e, hi_e, max(l0, 0.72 * max(c0.r, max(c0.g, c0.b)))) * 0.26
+        + (s0 * fx_sstep(lo_e, hi_e, max(fx_luma(s0), 0.72 * max(s0.r, max(s0.g, s0.b))))
+            + s1 * fx_sstep(lo_e, hi_e, max(fx_luma(s1), 0.72 * max(s1.r, max(s1.g, s1.b))))
+            + s2 * fx_sstep(lo_e, hi_e, max(fx_luma(s2), 0.72 * max(s2.r, max(s2.g, s2.b))))
+            + s3 * fx_sstep(lo_e, hi_e, max(fx_luma(s3), 0.72 * max(s3.r, max(s3.g, s3.b))))) * 0.135;
+    let outer = (o0 * fx_sstep(lo_e, hi_e, max(fx_luma(o0), 0.72 * max(o0.r, max(o0.g, o0.b))))
+        + o1 * fx_sstep(lo_e, hi_e, max(fx_luma(o1), 0.72 * max(o1.r, max(o1.g, o1.b))))
+        + o2 * fx_sstep(lo_e, hi_e, max(fx_luma(o2), 0.72 * max(o2.r, max(o2.g, o2.b))))
+        + o3 * fx_sstep(lo_e, hi_e, max(fx_luma(o3), 0.72 * max(o3.r, max(o3.g, o3.b))))) * 0.08;
 
-    let highkey = fx_sstep(0.58, 0.88, ref_mean);
-    let contrast_gate = mix(1.0, 0.10 + 0.90 * fx_sstep(0.015, 0.16, local_contrast), highkey);
-    let gain = bloom * mix(1.55, 0.72, highkey) * contrast_gate;
-    return (inner + outer) * gain;
+    let saliency_gate = mix(1.0, fx_sstep(0.025, 0.18, l_max - local_mean) * fx_sstep(0.94, 0.99, l_max), highkey);
+    let dark_boost = mix(2.35, 0.85, highkey);
+    return (inner + outer) * (bloom * dark_boost * saliency_gate);
 }
 
 fn fx_thermal_ramp(v: f32) -> vec3<f32> {
     let t = clamp(v, 0.0, 1.0);
-    let c0 = vec3<f32>(0.010, 0.006, 0.024);
-    let c1 = vec3<f32>(0.260, 0.042, 0.420);
-    let c2 = vec3<f32>(0.780, 0.120, 0.300);
-    let c3 = vec3<f32>(0.990, 0.560, 0.080);
-    let c4 = vec3<f32>(0.985, 0.960, 0.865);
+    let c0 = vec3<f32>(0.024, 0.016, 0.062);
+    let c1 = vec3<f32>(0.260, 0.042, 0.440);
+    let c2 = vec3<f32>(0.810, 0.120, 0.295);
+    let c3 = vec3<f32>(0.995, 0.565, 0.080);
+    let c4 = vec3<f32>(0.995, 0.985, 0.925);
     if (t < 0.22) { return fx_mix_oklab(c0, c1, t / 0.22); }
     if (t < 0.48) { return fx_mix_oklab(c1, c2, (t - 0.22) / 0.26); }
     if (t < 0.76) { return fx_mix_oklab(c2, c3, (t - 0.48) / 0.28); }
@@ -2058,125 +2171,135 @@ fn fx_curl2(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(dy, -dx);
 }
 
-// 1-pass 5-tap semantic mask analyzer returning vec4(R_rigid, M_sky, M_water, Z_pseudo_depth).
-fn fx_semantic_masks(uv: vec2<f32>, res: vec2<f32>, horizon_in: f32) -> vec4<f32> {
-    let step_uv = vec2<f32>(2.2, 2.2) / res;
-    let c = fx_sample(uv);
-    let l = fx_sample(uv - vec2<f32>(step_uv.x, 0.0));
-    let r = fx_sample(uv + vec2<f32>(step_uv.x, 0.0));
-    let u = fx_sample(uv - vec2<f32>(0.0, step_uv.y));
-    let d = fx_sample(uv + vec2<f32>(0.0, step_uv.y));
+// Smooth 3-tap equilateral low-pass semantic mask (zero checkerboard moire blobs!).
+// Returns vec4(R_rigid_smooth, M_sky_smooth, M_water_smooth, Z_pseudo_depth).
+fn fx_semantic_masks(uv: vec2<f32>, res: vec2<f32>, horizon_in: f32, c0: vec3<f32>) -> vec4<f32> {
+    let rad = vec2<f32>(7.5 * fx_px_scale()) / res;
+    let c1 = fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, -rad.y)));
+    let c2 = fx_sample(fx_mirror_uv(uv + vec2<f32>(rad.x * 0.866, rad.y * 0.5)));
+    let c3 = fx_sample(fx_mirror_uv(uv + vec2<f32>(-rad.x * 0.866, rad.y * 0.5)));
 
-    let lum = fx_luma(c);
-    let gx = fx_luma(r) - fx_luma(l);
-    let gy = fx_luma(d) - fx_luma(u);
-    let grad = sqrt(gx * gx + gy * gy);
+    let avg_c = (c1 + c2 + c3) * 0.3333333;
+    let l0 = fx_luma(c0);
+    let l_avg = fx_luma(avg_c);
+    let macro_diff = abs(fx_luma(c2) - fx_luma(c3)) + abs(fx_luma(c1) - (fx_luma(c2) + fx_luma(c3)) * 0.5);
+    let hf_var = abs(l0 - l_avg);
 
-    // Rigid structure mask R: protects crisp architecture, peaks, faces & text from jelly warp.
-    let edge_rigid = fx_sstep(0.052, 0.22, grad);
-    let vert_arch = fx_sstep(0.045, 0.16, abs(gx)) * fx_sstep(0.6, 1.5, abs(gx) / max(abs(gy), 0.015));
-    let warm_portrait = fx_sstep(0.05, 0.20, c.r - c.b) * fx_sstep(0.01, 0.12, c.r - c.g)
-        * fx_sstep(0.18, 0.72, lum) * (1.0 - fx_sstep(0.28, 0.56, length(uv - vec2<f32>(0.5, 0.44))));
-    let rigid = clamp(max(edge_rigid, max(vert_arch * 0.85, warm_portrait * 0.75)), 0.0, 1.0);
+    // Smooth low-frequency structure & texture guard (protects charts/text/buildings without patchy moire).
+    let rigid = clamp(fx_sstep(0.06, 0.28, macro_diff * 0.75 + hf_var * 0.55), 0.0, 1.0);
 
-    let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
-    let sky_y = 1.0 - fx_sstep(horizon - 0.18, horizon + 0.10, uv.y);
-    let sky_cue = 0.35 + 0.65 * fx_sstep(0.18, 0.72, lum + max(c.b - c.r, 0.0) * 0.42);
-    let m_sky = clamp(sky_y * (1.0 - rigid * 0.86) * sky_cue, 0.0, 1.0);
+    let horizon = select(0.58, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
+    let sky_y = 1.0 - fx_sstep(horizon - 0.18, horizon + 0.06, uv.y);
+    let m_sky = clamp(sky_y * (1.0 - rigid * 0.70), 0.0, 1.0);
 
-    let water_y = fx_sstep(horizon - 0.04, horizon + 0.16, uv.y);
-    let horiz_calm = 1.0 - fx_sstep(0.06, 0.24, abs(gx));
-    let water_cue = 0.46 + 0.54 * fx_sstep(0.06, 0.62, max(c.b, lum) - max(c.g - c.b, 0.0) * 0.22);
-    let m_water = clamp(water_y * (1.0 - rigid * 0.80) * (0.45 + 0.55 * horiz_calm) * water_cue, 0.0, 1.0);
+    let water_y = fx_sstep(horizon - 0.02, horizon + 0.10, uv.y);
+    let m_water = clamp(water_y * (1.0 - rigid * 0.45), 0.0, 1.0);
 
-    // Smooth perspective pseudo-depth Z (0 = far sky/horizon, 1 = near foreground subject).
-    let ground_z = fx_sstep(0.14, 0.95, uv.y) * 0.74;
-    let fg_struct = rigid * 0.28 * fx_sstep(0.10, 0.78, uv.y);
-    let pseudo_z = clamp(ground_z + fg_struct - m_sky * 0.34, 0.0, 1.0);
+    // Smooth perspective pseudo-depth Z (0 = far upper sky, 1 = near lower foreground).
+    let ground_z = fx_sstep(0.10, 0.96, uv.y) * 0.82;
+    let pseudo_z = clamp(ground_z + rigid * 0.14 * fx_sstep(0.18, 0.82, uv.y) - m_sky * 0.26, 0.0, 1.0);
 
     return vec4<f32>(rigid, m_sky, m_water, pseudo_z);
 }
 
-// Perspective capillary water wave offset (xy) + specular crest shimmer (z).
+// Fine photographic perspective capillary water ripples (xy) + crisp horizontal Fresnel glints (z).
 fn fx_living_water_eval(uv: vec2<f32>, wt: f32, speed: f32, amp: f32, horizon: f32, w_mask: f32) -> vec3<f32> {
-    let pd = clamp((uv.y - (horizon - 0.05)) / max(1.0 - horizon + 0.05, 0.12), 0.03, 1.0);
-    let persp_y = (1.0 / (pd + 0.16)) * 3.8;
-    let ph = wt * 1.45 * speed;
-    let w1 = sin(persp_y * 2.1 - ph + sin(uv.x * 11.0 + ph * 0.35) * 0.85);
-    let w2 = cos(persp_y * 4.6 - ph * 1.32 - uv.x * 18.0);
-    let w3 = sin(uv.x * 26.0 + persp_y * 3.2 + ph * 0.85);
-    let bank_fade = fx_sstep(0.02, 0.24, w_mask);
-    let wave_x = (w1 * 0.55 + w2 * 0.30 + w3 * 0.15) * (0.0052 * amp * bank_fade) * (0.45 + 0.55 * pd);
-    let wave_y = (w2 * 0.62 - w1 * 0.38) * (0.0022 * amp * bank_fade) * (0.35 + 0.65 * pd);
-    let crest = fx_sstep(0.58, 0.98, 0.5 + 0.32 * w1 + 0.24 * w2 + 0.14 * w3) * bank_fade * amp;
-    return vec3<f32>(wave_x, wave_y, crest);
+    let pd = clamp((uv.y - (horizon - 0.03)) / max(1.0 - horizon + 0.03, 0.12), 0.025, 1.0);
+    let persp_y = (1.0 / (pd + 0.12)) * 8.5;
+    let ph = wt * 2.15 * speed;
+    let w1 = sin(persp_y * 2.4 - ph + sin(uv.x * 22.0 + ph * 0.42) * 0.70);
+    let w2 = cos(persp_y * 5.2 - ph * 1.48 - uv.x * 38.0);
+    let w3 = sin(uv.x * 54.0 + persp_y * 3.8 + ph * 1.05);
+    let bank_fade = fx_sstep(0.02, 0.20, w_mask);
+    let wave_x = (w1 * 0.54 + w2 * 0.30 + w3 * 0.16) * (0.0058 * amp * bank_fade) * (0.40 + 0.60 * pd);
+    let wave_y = (w2 * 0.62 - w1 * 0.38) * (0.0018 * amp * bank_fade) * (0.35 + 0.65 * pd);
+    // Narrow fine horizontal capillary sparkle ridges (no wide synthetic rings!)
+    let raw_crest = 0.5 + 0.34 * w1 + 0.28 * w2 + 0.20 * w3;
+    let c_edge = fx_sstep(0.72, 0.98, raw_crest);
+    let caustic = c_edge * c_edge * bank_fade * amp;
+    return vec3<f32>(wave_x, wave_y, caustic);
 }
 
-// Volumetric diagonal sunbeams keyed on isolated sky peaks with occlusion-weighted falloff and flat-sky guard.
+// Volumetric crepuscular light shafts locked onto brightest upper-frame anchor (works on DARK moon & BRIGHT sun, 9 taps).
 fn fx_living_sunbeams_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, amp: f32) -> vec3<f32> {
-    let sky_l = fx_sample(vec2<f32>(0.22, 0.12));
-    let sky_c = fx_sample(vec2<f32>(0.50, 0.10));
-    let sky_r = fx_sample(vec2<f32>(0.78, 0.12));
-    let ll = fx_luma(sky_l);
-    let lc = fx_luma(sky_c);
-    let lr = fx_luma(sky_r);
-    let sun_bias = clamp((lr - ll) * 0.45, -0.32, 0.32);
-    let sun_pos = vec2<f32>(0.50 + sun_bias + 0.08 * sin(wt * 0.10 * speed), -0.10);
-    let sky_tint = mix(
-        mix(sky_l, sky_r, fx_sstep(-0.25, 0.25, sun_bias)),
-        sky_c,
-        0.35 * fx_sstep(0.2, 0.8, lc)
+    // 4 upper-frame probes locate the brightest anchor (moon on DARK, sun on BRIGHT, bright peak on DETAIL).
+    let p0 = fx_sample(vec2<f32>(0.20, 0.16));
+    let p1 = fx_sample(vec2<f32>(0.42, 0.15));
+    let p2 = fx_sample(vec2<f32>(0.64, 0.15));
+    let p3 = fx_sample(vec2<f32>(0.80, 0.16));
+    let l0 = fx_luma(p0);
+    let l1 = fx_luma(p1);
+    let l2 = fx_luma(p2);
+    let l3 = fx_luma(p3);
+    let w0 = l0 * l0 + 0.008;
+    let w1 = l1 * l1 + 0.008;
+    let w2 = l2 * l2 + 0.008;
+    let w3 = l3 * l3 + 0.008;
+    let wsum = w0 + w1 + w2 + w3;
+    let sun_x = (0.20 * w0 + 0.42 * w1 + 0.64 * w2 + 0.80 * w3) / wsum;
+    let sun_pos = vec2<f32>(clamp(sun_x + 0.09 * sin(wt * 0.55 * speed), 0.12, 0.88), 0.03);
+
+    let sky_avg = (l0 + l1 + l2 + l3) * 0.25;
+    let max_sky = max(max(l0, l1), max(l2, l3));
+    let dark_scene = 1.0 - fx_sstep(0.14, 0.48, sky_avg);
+    let anchor_col = (p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3) / wsum;
+    let max_ch = max(anchor_col.r, max(anchor_col.g, max(anchor_col.b, 0.12)));
+    let norm_anchor = clamp(anchor_col / max_ch, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ray_col = mix(
+        mix(vec3<f32>(1.0, 0.92, 0.74), norm_anchor, 0.42),
+        mix(vec3<f32>(0.64, 0.83, 1.0), norm_anchor, 0.30),
+        dark_scene
     );
-    let max_ch = max(sky_tint.r, max(sky_tint.g, max(sky_tint.b, 0.15)));
-    let ray_col = mix(vec3<f32>(1.0, 0.94, 0.82), clamp(sky_tint / max_ch, vec3<f32>(0.0), vec3<f32>(1.0)), 0.58);
 
+    let aspect = res.x / max(res.y, 1.0);
+    let delta = vec2<f32>((uv.x - sun_pos.x) * aspect, uv.y - sun_pos.y);
+    let dist_s = length(delta);
+    let ang = fx_safe_atan2(delta.y, delta.x);
+    let down_cone = fx_sstep(-0.18, 0.22, delta.y);
+
+    // Crisp multi-harmonic volumetric shafts with lively angular drift (clean dark gaps between rays!).
+    let r_a = 0.5 + 0.5 * sin(ang * 11.0 + wt * 0.72 * speed);
+    let r_b = 0.5 + 0.5 * sin(ang * 19.0 - wt * 0.54 * speed + 1.3);
+    let r_c = fx_fbm3(vec2<f32>(ang * 5.5 + wt * 0.32 * speed, dist_s * 1.1 - wt * 0.18 * speed));
+    let shaft_raw = r_a * 0.48 + r_b * 0.30 + r_c * 0.22;
+    let shaft_sharp = fx_sstep(0.42, 0.84, shaft_raw) * fx_sstep(0.36, 0.82, shaft_raw);
+    let radial_falloff = exp(-dist_s * 0.95) * down_cone;
+
+    // 5-tap occlusion march toward source anchor
     let to_sun = sun_pos - uv;
-    let ang = fx_safe_atan2(uv.y - sun_pos.y, uv.x - sun_pos.x);
-    let dist_s = length(to_sun);
-    let ray_shaft = fx_fbm3(vec2<f32>(ang * 7.5 + wt * 0.06 * speed, dist_s * 1.4 - wt * 0.04 * speed));
-    let shaft_mask = fx_sstep(0.32, 0.86, ray_shaft) * exp(-dist_s * 1.15);
-
-    let sky_avg = (ll + lc + lr) * 0.3333333;
-    let sky_spread = max(ll, max(lc, lr)) - min(ll, min(lc, lr));
-    let uniform_sky_damp = 1.0 - fx_sstep(0.72, 0.94, sky_avg) * (1.0 - fx_sstep(0.03, 0.20, sky_spread)) * 0.72;
-    let ray_lo = clamp(sky_avg * 0.65, 0.08, 0.62);
-    let ray_hi = clamp(ray_lo + 0.38, ray_lo + 0.12, 0.96);
+    let ray_lo = mix(0.030, clamp(sky_avg * 0.50, 0.08, 0.52), 1.0 - dark_scene);
+    let ray_hi = clamp(ray_lo + 0.36, ray_lo + 0.14, 0.94);
     var scatter = 0.0;
     var occ = 1.0;
-    for (var i = 1; i <= 6; i = i + 1) {
-        let frac = f32(i) / 7.0;
-        let tap = fx_sample(uv + to_sun * (frac * 0.52));
-        let tap_l = fx_luma(tap);
+    for (var i = 1; i <= 5; i = i + 1) {
+        let frac = f32(i) / 6.0;
+        let tap_l = fx_luma(fx_sample(fx_mirror_uv(uv + to_sun * (frac * 0.56))));
         let tl = fx_sstep(ray_lo, ray_hi, tap_l);
-        let peak_boost = 0.55 + 0.45 * fx_sstep(0.01, 0.22, tap_l - sky_avg * 0.82);
-        occ = occ * mix(0.68, 1.0, fx_sstep(0.08, 0.42, tap_l));
-        scatter = scatter + tl * peak_boost * occ * (1.0 - frac * 0.52);
+        occ = occ * mix(0.76, 1.0, fx_sstep(0.06, 0.36, tap_l));
+        scatter = scatter + (0.42 * dark_scene + tl * (0.72 + 0.28 * max_sky)) * occ * (1.0 - frac * 0.42);
     }
-    let rays = (scatter / 4.0) * (0.45 + 0.85 * shaft_mask)
-        * (1.0 - fx_sstep(0.55, 1.0, uv.y) * 0.45) * uniform_sky_damp;
+    let scatter_n = scatter * 0.26;
+    let sky_spread = max_sky - min(min(l0, l1), min(l2, l3));
+    let bright_guard = 1.0 - fx_sstep(0.76, 0.96, sky_avg) * (1.0 - fx_sstep(0.04, 0.22, sky_spread)) * 0.36;
 
-    // Subtle floating sunlit dust motes inside the beam cones
-    let aspect = res.x / res.y;
-    var dust = 0.0;
-    for (var l = 0; l < 2; l = l + 1) {
-        let fl = f32(l);
-        let grid_s = 12.0 + fl * 9.0;
-        let p = vec2<f32>(uv.x * aspect, uv.y) * grid_s + vec2<f32>(wt * (0.14 + fl * 0.08) * speed, -wt * (0.09 + fl * 0.05) * speed);
-        let cell = floor(p);
-        let f = p - cell - vec2<f32>(0.5, 0.5);
-        let h = fx_hash21(cell + vec2<f32>(17.3 + fl * 29.0, 41.7));
-        let h2 = fx_hash21(cell + vec2<f32>(71.1, 13.9 + fl * 19.0));
-        let vis = step(0.76, h);
-        let off = (vec2<f32>(h, h2) - vec2<f32>(0.5)) * 0.52;
-        let d = length(f - off);
-        let pulse = max(0.45 + 0.55 * sin(wt * (1.6 + h2 * 1.8) * speed + h * 6.2831853), 0.0);
-        dust = dust + exp(-d * (14.0 + fl * 5.0)) * vis * pulse * (0.35 + 0.65 * shaft_mask);
-    }
+    let beams = shaft_sharp * radial_falloff * (0.50 + 0.95 * scatter_n) * bright_guard;
 
-    return ray_col * clamp((rays * 0.52 + dust * 0.22 * uniform_sky_damp) * amp, 0.0, 0.68);
+    // Crisp floating sunlit/moonlit dust motes strictly inside the beam shafts
+    let p_dust = vec2<f32>(uv.x * aspect, uv.y) * 16.0 + vec2<f32>(wt * 0.34 * speed, -wt * 0.22 * speed);
+    let d_cell = floor(p_dust);
+    let d_f = p_dust - d_cell - vec2<f32>(0.5, 0.5);
+    let dh1 = fx_hash21(d_cell + vec2<f32>(19.3, 43.7));
+    let dh2 = fx_hash21(d_cell + vec2<f32>(71.9, 13.1));
+    let d_vis = step(0.66, dh1);
+    let d_len = length(d_f - (vec2<f32>(dh1, dh2) - vec2<f32>(0.5)) * 0.54);
+    let d_pulse = 0.45 + 0.55 * sin(wt * (2.2 + dh2 * 2.4) * speed + dh1 * 6.2831853);
+    let dust = exp(-d_len * d_len * 150.0) * d_vis * d_pulse * shaft_sharp * radial_falloff;
+
+    let intensity = mix(0.78, 0.88, dark_scene) * amp;
+    return ray_col * clamp((beams * 0.86 + dust * 0.65) * intensity, 0.0, 0.76);
 }
 
-// 3 depth-layered O(1) procedural bokeh/weather particles with contour-seeded hero bias & negative space.
+// 3 depth-layered luminous bokeh/dust/weather motes with smooth parallax drift (visible on DARK & BRIGHT, 3 extra taps).
 fn fx_living_particles_eval(
     uv: vec2<f32>,
     res: vec2<f32>,
@@ -2185,6 +2308,7 @@ fn fx_living_particles_eval(
     amp: f32,
     kind_in: f32,
     pal_id: i32,
+    c_here: vec3<f32>,
 ) -> vec3<f32> {
     let s0 = fx_sample(vec2<f32>(0.25, 0.35));
     let s1 = fx_sample(vec2<f32>(0.50, 0.50));
@@ -2192,51 +2316,41 @@ fn fx_living_particles_eval(
     let mean_c = (s0 + s1 + s2) * 0.3333333;
     let mean_lum = fx_luma(mean_c);
     let warmth = mean_c.r - mean_c.b;
-    let greenness = mean_c.g - max(mean_c.r, mean_c.b);
-
-    // Local contour cue so bright hero particles cling organically near silhouettes while keeping calm space.
-    let e_st = vec2<f32>(2.0 * fx_px_scale()) / res;
-    let c_here = fx_sample(uv);
     let l_here = fx_luma(c_here);
-    let l_dx = abs(fx_luma(fx_sample(uv + vec2<f32>(e_st.x, 0.0))) - l_here);
-    let l_dy = abs(fx_luma(fx_sample(uv + vec2<f32>(0.0, e_st.y))) - l_here);
-    let contour_bias = fx_sstep(0.03, 0.22, l_dx + l_dy);
 
-    // Resolve weather mode: 1=Snow, 2=Fireflies, 3=Rain, 4=Embers.
+    // Weather mode: 1=Sunlit/Snow Dust, 2=Fireflies/Bokeh, 3=Rain Streaks, 4=Warm Embers.
     var pkind = i32(floor(kind_in + 0.5));
     if (pkind <= 0 && pal_id >= 1 && pal_id <= 4) {
         pkind = pal_id;
     }
     if (pkind <= 0) {
-        if (warmth > 0.055 && mean_lum < 0.50) {
-            pkind = 4; // Embers on warm/dark scenes
-        } else if (mean_lum >= 0.48) {
-            pkind = 1; // Snow on cool/bright scenes
-        } else if (greenness > 0.04) {
-            pkind = 2; // Fireflies on lush dark forest scenes
+        if (warmth > 0.06 && mean_lum < 0.45) {
+            pkind = 4; // Warm embers on warm dark scenes
+        } else if (mean_lum < 0.42) {
+            pkind = 2; // Luminous bokeh/fireflies on dark scenes (crisp & visible!)
         } else {
-            pkind = 3; // Rain on cool/dark scenes
+            pkind = 1; // Golden/pearl sunlit bokeh dust motes on bright scenes
         }
     }
 
-    let aspect = res.x / res.y;
+    let aspect = res.x / max(res.y, 1.0);
     var acc = vec3<f32>(0.0);
 
     for (var layer = 0; layer < 3; layer = layer + 1) {
         let fl = f32(layer);
-        let depth_w = 0.38 + fl * 0.30; // fine dust -> mid -> sparse bright hero
-        let scale_g = select(select(20.0, 13.0, layer == 1), 7.8, layer == 2);
-        let drift_v = (0.55 + fl * 0.42) * speed;
+        let depth_w = 0.62 + fl * 0.32; // far fine dust -> mid orbs -> near luminous hero bokeh
+        let scale_g = select(select(16.0, 9.8, layer == 1), 5.4, layer == 2);
+        let drift_v = (0.68 + fl * 0.48) * speed;
 
         var p = vec2<f32>(uv.x * aspect, uv.y) * scale_g;
         if (pkind == 1) {
-            p = p + vec2<f32>(-wt * 0.35 * drift_v + sin(uv.y * 4.5 + wt * 0.7 * drift_v + fl) * 0.45, -wt * 0.78 * drift_v);
+            p = p + vec2<f32>(-wt * 0.42 * drift_v, -wt * 0.68 * drift_v);
         } else if (pkind == 2) {
-            p = p + vec2<f32>(sin(wt * 0.35 * drift_v + fl * 2.1) * 0.85, cos(wt * 0.28 * drift_v + fl * 1.3) * 0.85);
+            p = p + vec2<f32>(wt * 0.36 * drift_v, -wt * 0.42 * drift_v);
         } else if (pkind == 3) {
-            p = vec2<f32>(p.x * 1.75 + p.y * 0.28, p.y * 0.42 - wt * 4.2 * drift_v);
+            p = vec2<f32>(p.x * 1.65 + p.y * 0.26, p.y * 0.40 - wt * 4.4 * drift_v);
         } else {
-            p = p + vec2<f32>(sin(uv.y * 5.2 + wt * 0.9 * drift_v + fl * 1.7) * 0.55, wt * 1.15 * drift_v);
+            p = p + vec2<f32>(wt * 0.18 * drift_v, wt * 1.25 * drift_v);
         }
 
         let cell = floor(p);
@@ -2244,119 +2358,124 @@ fn fx_living_particles_eval(
         let h1 = fx_hash21(cell + vec2<f32>(13.7 + fl * 31.3, 47.1));
         let h2 = fx_hash21(cell + vec2<f32>(89.3, 21.7 + fl * 17.9));
         let h3 = fx_hash21(cell + vec2<f32>(37.9 + fl * 11.1, 63.3));
-        let base_thr = select(0.79, 0.70, pkind == 3);
-        let active_thr = clamp(base_thr - contour_bias * 0.08 * select(0.5, 1.0, layer == 2), 0.62, 0.90);
-        let vis = step(active_thr, h1);
-        let off = (vec2<f32>(h2, h3) - vec2<f32>(0.5)) * 0.54;
+        let thr = select(select(0.50, 0.54, layer == 1), 0.60, layer == 2);
+        let vis = step(thr, h1);
+        // Apply per-cell sinusoidal float inside cell space (keeps bokeh orbs 100% circular, zero shear!).
+        let float_off = vec2<f32>(
+            sin(wt * (0.85 + h2 * 0.9) * drift_v + h1 * 6.2831853),
+            cos(wt * (0.65 + h3 * 0.8) * drift_v + h2 * 6.2831853)
+        ) * 0.11;
+        let off = (vec2<f32>(h2, h3) - vec2<f32>(0.5)) * 0.30 + float_off;
         let q = f - off;
 
         if (pkind == 3) {
-            let d_streak = fx_seg_dist(q, vec2<f32>(0.0, -0.32), vec2<f32>(0.0, 0.32));
-            let streak = (1.0 - fx_sstep(0.015, 0.055, d_streak)) * vis;
-            let rain_c = mix(vec3<f32>(0.76, 0.88, 1.0), clamp(mean_c * 1.45 + vec3<f32>(0.25), vec3<f32>(0.0), vec3<f32>(1.0)), 0.45);
-            acc = acc + rain_c * (streak * depth_w * 0.44);
+            let d_streak = fx_seg_dist(q, vec2<f32>(0.0, -0.34), vec2<f32>(0.0, 0.34));
+            let streak = (1.0 - fx_sstep(0.018, 0.056, d_streak)) * vis;
+            let rain_c = mix(vec3<f32>(0.76, 0.90, 1.0), clamp(mean_c * 1.35 + vec3<f32>(0.28), vec3<f32>(0.0), vec3<f32>(1.0)), 0.35);
+            acc = acc + rain_c * (streak * depth_w * 0.74);
         } else {
             let d = length(q);
-            let rad = (0.042 + 0.052 * h3) * (0.72 + 0.44 * fl);
-            let soft = rad * select(0.95, 1.50, layer == 2);
-            let bokeh = (1.0 - fx_sstep(rad * 0.25, rad + soft, d)) * vis;
-            let core = exp(-d * (16.5 - fl * 3.5)) * vis;
-            let pulse = 0.50 + 0.50 * sin(wt * (1.8 + h2 * 2.6) * speed + h1 * 6.2831853);
-            var pcol = vec3<f32>(0.95, 0.97, 1.0);
+            let rad = (0.072 + 0.085 * h3) * (0.76 + 0.46 * fl);
+            let aa = clamp(0.028 + 0.036 * fl, 0.02, 0.12);
+            let cell_fade = 1.0 - fx_sstep(0.18, 0.27, d);
+            // Crisp optical bokeh disc + subtle lens edge ring + luminous pinpoint core
+            let disc = (1.0 - fx_sstep(rad - aa, rad + aa * 1.35, d)) * vis * cell_fade;
+            let ring = exp(-abs(d - rad * 0.84) * (22.0 - fl * 4.5)) * 0.42 * vis * cell_fade;
+            let core = exp(-d * d * (135.0 - fl * 38.0)) * vis * cell_fade;
+            let pulse = 0.58 + 0.42 * sin(wt * (2.1 + h2 * 2.8) * speed + h1 * 6.2831853);
+
+            var pcol = vec3<f32>(1.0, 0.94, 0.76);
             if (pkind == 2) {
-                pcol = mix(vec3<f32>(0.78, 0.98, 0.42), vec3<f32>(1.0, 0.88, 0.48), h2);
+                pcol = mix(vec3<f32>(0.42, 0.94, 1.0), vec3<f32>(1.0, 0.86, 0.40), h2);
             } else if (pkind == 4) {
-                pcol = mix(vec3<f32>(1.0, 0.42, 0.10), vec3<f32>(1.0, 0.86, 0.36), h3);
+                pcol = mix(vec3<f32>(1.0, 0.42, 0.12), vec3<f32>(1.0, 0.88, 0.40), h3);
             } else {
-                pcol = mix(vec3<f32>(0.92, 0.96, 1.0), clamp(mean_c * 0.4 + vec3<f32>(0.68), vec3<f32>(0.0), vec3<f32>(1.0)), 0.35);
+                pcol = mix(vec3<f32>(1.0, 0.90, 0.62), vec3<f32>(0.84, 0.95, 1.0), h2);
             }
-            let hi_guard = 1.0 - fx_sstep(0.76, 0.94, l_here) * 0.45;
-            let glow = select(bokeh * 0.58 + core * 0.52, (bokeh * 0.68 + core * 0.82) * pulse, pkind == 2 || pkind == 4);
-            acc = acc + pcol * (glow * depth_w * 0.50 * hi_guard);
+            let hi_guard = 1.0 - fx_sstep(0.86, 0.98, l_here) * 0.30;
+            let glow = (disc * 0.68 + ring + core * 0.92) * pulse;
+            acc = acc + pcol * (glow * depth_w * 0.84 * hi_guard);
         }
     }
 
-    return clamp(acc * amp, vec3<f32>(0.0), vec3<f32>(0.90));
+    return clamp(acc * amp, vec3<f32>(0.0), vec3<f32>(0.94));
 }
 
-// Thresholded high-contrast point-light scintillation + short 4-point diffraction star glints.
-fn fx_living_twinkle_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, amp: f32) -> vec3<f32> {
+// Crisp 4-point optical diffraction star glints on highlights + dynamic pinpoint stardust (8 extra taps, zero square blocks!).
+fn fx_living_twinkle_eval(uv: vec2<f32>, res: vec2<f32>, wt: f32, speed: f32, amp: f32, c: vec3<f32>) -> vec3<f32> {
     let pxs = fx_px_scale();
     let px = vec2<f32>(pxs, pxs) / res;
-    let c = fx_sample(uv);
     let clum = fx_luma(c);
-    var star_acc = vec3<f32>(0.0);
 
-    // Gather crisp short 4-point diffraction arms strictly from isolated local bright maxima
-    for (var s = 1; s <= 4; s = s + 1) {
-        let fs = f32(s);
-        let arm_w = exp(-fs * 0.64);
-        let off_x = vec2<f32>(fs * 1.8 * px.x, 0.0);
-        let off_y = vec2<f32>(0.0, fs * 1.8 * px.y);
+    // 8-tap optical 4-point diffraction star-glint gather (4 inner + 4 outer arms, continuous smooth scintillation)
+    let st1 = px * 2.6;
+    let st2 = px * 6.4;
+    let sxp1 = fx_sample(fx_mirror_uv(uv + vec2<f32>(st1.x, 0.0)));
+    let sxn1 = fx_sample(fx_mirror_uv(uv - vec2<f32>(st1.x, 0.0)));
+    let syp1 = fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, st1.y)));
+    let syn1 = fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, st1.y)));
+    let sxp2 = fx_sample(fx_mirror_uv(uv + vec2<f32>(st2.x, 0.0)));
+    let sxn2 = fx_sample(fx_mirror_uv(uv - vec2<f32>(st2.x, 0.0)));
+    let syp2 = fx_sample(fx_mirror_uv(uv + vec2<f32>(0.0, st2.y)));
+    let syn2 = fx_sample(fx_mirror_uv(uv - vec2<f32>(0.0, st2.y)));
 
-        let sxp = fx_sample(uv + off_x);
-        let sxn = fx_sample(uv - off_x);
-        let syp = fx_sample(uv + off_y);
-        let syn = fx_sample(uv - off_y);
+    let avg_nb = (fx_luma(sxp2) + fx_luma(sxn2) + fx_luma(syp2) + fx_luma(syn2)) * 0.25;
+    let hi_gate = 0.50 + 0.26 * fx_sstep(0.54, 0.86, avg_nb);
+    let sp1 = 0.5 + 0.5 * sin(wt * 3.4 * speed + uv.x * 27.0 + uv.y * 19.0);
+    let sp2 = 0.5 + 0.5 * cos(wt * 2.9 * speed - uv.x * 21.0 + uv.y * 29.0);
+    let smooth_ph = 0.12 + 0.88 * (sp1 * sp1);
+    let smooth_ph2 = 0.12 + 0.88 * (sp2 * sp2);
 
-        let cell_p = floor((uv + off_x) * res * 0.14);
-        let cell_n = floor((uv - off_x) * res * 0.14);
-        let cell_u = floor((uv + off_y) * res * 0.14);
-        let cell_d = floor((uv - off_y) * res * 0.14);
+    let g_xp1 = fx_sstep(hi_gate, 0.92, fx_luma(sxp1)) * fx_sstep(0.05, 0.22, fx_luma(sxp1) - avg_nb);
+    let g_xn1 = fx_sstep(hi_gate, 0.92, fx_luma(sxn1)) * fx_sstep(0.05, 0.22, fx_luma(sxn1) - avg_nb);
+    let g_yp1 = fx_sstep(hi_gate, 0.92, fx_luma(syp1)) * fx_sstep(0.05, 0.22, fx_luma(syp1) - avg_nb);
+    let g_yn1 = fx_sstep(hi_gate, 0.92, fx_luma(syn1)) * fx_sstep(0.05, 0.22, fx_luma(syn1) - avg_nb);
+    let g_xp2 = fx_sstep(hi_gate, 0.92, fx_luma(sxp2)) * fx_sstep(0.05, 0.22, fx_luma(sxp2) - avg_nb);
+    let g_xn2 = fx_sstep(hi_gate, 0.92, fx_luma(sxn2)) * fx_sstep(0.05, 0.22, fx_luma(sxn2) - avg_nb);
+    let g_yp2 = fx_sstep(hi_gate, 0.92, fx_luma(syp2)) * fx_sstep(0.05, 0.22, fx_luma(syp2) - avg_nb);
+    let g_yn2 = fx_sstep(hi_gate, 0.92, fx_luma(syn2)) * fx_sstep(0.05, 0.22, fx_luma(syn2) - avg_nb);
 
-        let sp = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_p) * 3.0) * speed + fx_hash21(cell_p + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let sn = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_n) * 3.0) * speed + fx_hash21(cell_n + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let su = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_u) * 3.0) * speed + fx_hash21(cell_u + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let sd = 0.5 + 0.5 * sin(wt * (2.4 + fx_hash21(cell_d) * 3.0) * speed + fx_hash21(cell_d + vec2<f32>(9.1, 3.7)) * 6.2831853);
-        let tp = 0.28 + 0.72 * (sp * sp);
-        let tn = 0.28 + 0.72 * (sn * sn);
-        let tu = 0.28 + 0.72 * (su * su);
-        let td = 0.28 + 0.72 * (sd * sd);
+    let arm1 = (sxp1 * g_xp1 + sxn1 * g_xn1) * smooth_ph + (syp1 * g_yp1 + syn1 * g_yn1) * smooth_ph2;
+    let arm2 = (sxp2 * g_xp2 + sxn2 * g_xn2) * smooth_ph + (syp2 * g_yp2 + syn2 * g_yn2) * smooth_ph2;
+    let peak_core = c * (fx_sstep(hi_gate - 0.04, 0.92, clum) * fx_sstep(0.05, 0.22, clum - avg_nb) * smooth_ph);
+    let star_acc = arm1 * 0.56 + arm2 * 0.34 + peak_core * 0.95;
 
-        let hp = fx_sstep(0.70, 0.94, fx_luma(sxp)) * fx_sstep(0.08, 0.26, fx_luma(sxp) - clum);
-        let hn = fx_sstep(0.70, 0.94, fx_luma(sxn)) * fx_sstep(0.08, 0.26, fx_luma(sxn) - clum);
-        let hu = fx_sstep(0.70, 0.94, fx_luma(syp)) * fx_sstep(0.08, 0.26, fx_luma(syp) - clum);
-        let hd = fx_sstep(0.70, 0.94, fx_luma(syn)) * fx_sstep(0.08, 0.26, fx_luma(syn) - clum);
-
-        star_acc = star_acc + (sxp * (hp * tp) + sxn * (hn * tn) + syp * (hu * tu) + syn * (hd * td)) * (arm_w * 0.30);
+    // 2 crisp procedural 4-point diffraction star-glint layers with optical star halo & lively twinkle (visible on DARK & BRIGHT)
+    let asp = vec2<f32>(res.x / max(res.y, 1.0), 1.0);
+    let dark_sky = (1.0 - fx_sstep(0.16, 0.48, clum)) * (1.0 - fx_sstep(0.58, 0.90, uv.y));
+    let bright_suppress = 1.0 - fx_sstep(0.88, 0.99, avg_nb) * 0.30;
+    var stardust = vec3<f32>(0.0);
+    for (var l = 0; l < 2; l = l + 1) {
+        let fl = f32(l);
+        let grid_n = select(7.5, 13.5, l == 1);
+        let sg = uv * asp * grid_n + vec2<f32>(fl * 3.7, fl * 7.1);
+        let scell = floor(sg);
+        let sf = (sg - scell) - vec2<f32>(0.5, 0.5);
+        let h1 = fx_hash21(scell + vec2<f32>(17.3 + fl * 23.0, 41.9));
+        let h2 = fx_hash21(scell + vec2<f32>(73.1, 11.7 + fl * 31.0));
+        let h3 = fx_hash21(scell + vec2<f32>(5.7 + fl * 19.0, 89.3));
+        let star_off = vec2<f32>(h1 - 0.5, h2 - 0.5) * 0.30;
+        let dstar = sf - star_off;
+        let present = step(select(0.40, 0.48, l == 1), h3);
+        let pulse = 0.5 + 0.5 * sin(wt * (2.8 + h1 * 4.2) * speed + h2 * 6.2831853);
+        let sparkle = pulse * pulse * pulse;
+        // Smooth radial envelope guarantees zero clipping at cell boundary (radius <= 0.34)
+        let r2s = dot(dstar, dstar);
+        let cell_fade = 1.0 - fx_sstep(0.22, 0.34, sqrt(max(r2s, 0.0)));
+        let halo = exp(-r2s * select(30.0, 48.0, l == 1)) * 0.55;
+        let core = exp(-r2s * select(85.0, 130.0, l == 1)) * 1.10;
+        let cross = (exp(-abs(dstar.x) * 24.0) * exp(-abs(dstar.y) * 4.6)
+            + exp(-abs(dstar.y) * 24.0) * exp(-abs(dstar.x) * 4.6)) * 1.05;
+        let tint_s = mix(
+            mix(vec3<f32>(1.0, 0.94, 0.78), vec3<f32>(0.68, 0.90, 1.0), h1),
+            vec3<f32>(1.0, 0.99, 0.96),
+            0.35
+        );
+        let lw = select(1.38, 0.92, l == 1) * (0.68 + 0.52 * dark_sky) * bright_suppress;
+        stardust = stardust + tint_s * ((halo + core + cross) * cell_fade * present * sparkle * lw);
     }
 
-    // Center point-light pulse strictly on isolated specular/star/streetlight cores (zero flat-sky noise)
-    let avg_nb = (
-        fx_luma(fx_sample(uv + vec2<f32>(px.x * 3.5, 0.0)))
-        + fx_luma(fx_sample(uv - vec2<f32>(px.x * 3.5, 0.0)))
-        + fx_luma(fx_sample(uv + vec2<f32>(0.0, px.y * 3.5)))
-        + fx_luma(fx_sample(uv - vec2<f32>(0.0, px.y * 3.5)))
-    ) * 0.25;
-    let peak_contrast = fx_sstep(0.08, 0.26, clum - avg_nb);
-    let peak_bright = fx_sstep(0.62, 0.94, clum);
-    let cid = floor(uv * res * 0.14);
-    let ph_c = fx_hash21(cid + vec2<f32>(3.3, 19.7));
-    let scin = 0.5 + 0.5 * sin(wt * (2.6 + ph_c * 3.2) * speed + ph_c * 6.2831853);
-    let core_boost = c * (peak_bright * peak_contrast * (0.35 + 0.65 * scin * scin) * 0.92);
-
-    // Sparse delicate 4-point star/bokeh glints with deterministic spacing & flat-bright-sky suppression
-    let dark_sky = (1.0 - fx_sstep(0.12, 0.38, clum)) * (1.0 - fx_sstep(0.45, 0.72, uv.y));
-    let bright_suppress = 1.0 - fx_sstep(0.74, 0.94, avg_nb) * 0.80;
-    let glint_weight = (0.34 + 0.58 * dark_sky) * bright_suppress;
-    let asp = vec2<f32>(res.x / max(res.y, 1.0), 1.0);
-    let sg = uv * asp * 14.0;
-    let scell = floor(sg);
-    let sf = (sg - scell) - vec2<f32>(0.5);
-    let h1 = fx_hash21(scell + vec2<f32>(17.3, 41.9));
-    let h2 = fx_hash21(scell + vec2<f32>(73.1, 11.7));
-    let star_off = vec2<f32>(h1 - 0.5, h2 - 0.5) * 0.54;
-    let dstar = sf - star_off;
-    let star_present = fx_sstep(0.80, 0.96, fx_hash21(scell + vec2<f32>(5.7, 89.3)));
-    let star_pulse = 0.5 + 0.5 * sin(wt * (1.8 + h1 * 2.8) * speed + h2 * 6.2831853);
-    let star_core = exp(-dot(dstar, dstar) * 260.0);
-    let star_cross = (exp(-abs(dstar.x) * 42.0) * exp(-abs(dstar.y) * 9.0)
-        + exp(-abs(dstar.y) * 42.0) * exp(-abs(dstar.x) * 9.0)) * 0.54;
-    let glint_col = mix(vec3<f32>(1.0, 0.98, 0.94), vec3<f32>(0.90, 0.96, 1.0), dark_sky);
-    let night_glint = glint_col
-        * ((star_core + star_cross) * star_present * (star_pulse * star_pulse) * glint_weight);
-
-    return clamp((star_acc + core_boost + night_glint) * amp, vec3<f32>(0.0), vec3<f32>(0.95));
+    return clamp((star_acc + stardust) * amp, vec3<f32>(0.0), vec3<f32>(0.98));
 }
 
 fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
@@ -2387,9 +2506,14 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     var glitch = select(legacy_glitch, clamp(fx.c4.y, 0.0, 1.0), has_v2);
     let vignette = select(0.0, clamp(fx.c4.z, 0.0, 1.0), has_v2);
     let speed = select(1.0, max(fx.c8.z, 0.1), has_v2);
+    let motion = select(0.65, clamp(fx.c10.w, 0.0, 1.0), has_v2);
+    let wt_anim = wt * select(0.0, 1.0, motion > 0.0001);
+    let param_a = select(0.5, clamp(fx.c14.w, 0.0, 1.0), has_v2);
+    let param_b = select(0.5, clamp(fx.c15.x, 0.0, 1.0), has_v2);
+    let param_c = select(0.5, clamp(fx.c15.y, 0.0, 1.0), has_v2);
 
     if (mode == 18) {
-        bloom = max(bloom, clamp(scale * 0.85, 0.50, 1.0));
+        bloom = max(bloom, clamp(scale * (0.45 + 0.90 * param_a), 0.35, 1.0));
     }
 
     var suv = uv;
@@ -2416,42 +2540,50 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
     let cuv = clamp(suv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
 
     if (mode == 1) {
-        // Continuous Photo-Preserving ASCII Overlay (5x7 counter-preserving AA glyphs + dual polarity, 5 mode taps)
-        let cell = max(4.0, res.x * scale / density);
+        // Razor-Sharp Photo-Preserving ASCII Matrix (peak-cell sampling + dual polarity, 7 taps total)
+        let eff_scale = scale * (0.65 + 0.70 * param_a);
+        let eff_dens = max(density * (0.65 + 0.70 * param_b), 16.0);
+        let cell = max(4.0, res.x * eff_scale / eff_dens);
         let g = cuv * res / cell;
         let cid = floor(g);
         let l = g - cid;
         let center = clamp((cid + vec2<f32>(0.5, 0.5)) * cell / res, vec2<f32>(0.0), vec2<f32>(1.0));
-        let src = fx_sample_rgb(center, chroma);
-        let probe = fx_probe4_stats(center, vec2<f32>(cell * 0.35) / res, src);
-        let mean_luma = probe.x;
-        let edge_e = fx_sstep(0.025, 0.16, probe.y);
+        let cell_uv = vec2<f32>(cell, cell) / res;
+        let src = fx_sample_peak_cell(center, cell_uv);
+        let edge_px = vec2<f32>(1.5 * pxs) / res;
+        let l_dx = abs(fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(edge_px.x, 0.0)))) - fx_luma(col));
+        let l_dy = abs(fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(0.0, edge_px.y)))) - fx_luma(col));
+        let edge_e = fx_sstep(0.02, 0.15, l_dx + l_dy);
 
+        let mean_luma = fx_luma(src);
         let cell_exp = fx_adaptive_exposure(src, mean_luma);
-        let src_exp = fx_adaptive_exposure(col, mix(fx_luma(col), mean_luma, 0.45));
+        let src_exp = fx_adaptive_exposure(col, mix(fx_luma(col), mean_luma, 0.35));
         let c_l = fx_luma(cell_exp);
         let c_p = max(cell_exp.r, max(cell_exp.g, cell_exp.b));
-        let k_drive = clamp(max(c_l, 0.62 * c_p) + 0.14 * edge_e, 0.0, 1.0);
-        let vis = fx_sstep(0.035, 0.22, k_drive + 0.08 * edge_e);
+        let k_drive = clamp(max(c_l, 0.68 * c_p) + 0.16 * edge_e, 0.0, 1.0);
+        let vis = fx_sstep(0.03, 0.20, k_drive + 0.08 * edge_e);
 
-        let hi_bg = fx_sstep(0.56, 0.84, fx_luma(src_exp));
-        let glyph_tone = mix(k_drive, clamp((1.0 - c_l) * 1.15 + edge_e * 0.45 + 0.12, 0.12, 0.96), hi_bg);
+        let hi_bg = fx_sstep(0.54, 0.82, fx_luma(src_exp));
+        let glyph_tone = mix(k_drive, clamp((1.0 - c_l) * 1.20 + edge_e * 0.45 + 0.14, 0.12, 0.96), hi_bg);
         let gi = clamp(i32(floor(glyph_tone * 9.999)), 1, 9);
         let gcov = fx_ascii_glyph_aa(l, gi, cell);
 
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
         let pos_ink = fx_soft_shoulder(mix(
-            tint * (0.55 + 0.65 * k_drive),
-            clamp(cell_exp * 1.24 + vec3<f32>(0.04), vec3<f32>(0.0), vec3<f32>(1.0)),
-            mixv
+            tint * (0.58 + 0.65 * k_drive),
+            clamp(cell_exp * 1.32 + vec3<f32>(0.04) * fx_dark_guard(c_p), vec3<f32>(0.0), vec3<f32>(1.0)),
+            eff_mix
         ));
-        let sparse_neg = fx_sstep(0.35, 0.72, fx_hash21(cid + vec2<f32>(11.3, 29.7)));
-        let neg_ink = clamp(mix(tint * 0.22, src_exp * 0.16, mixv), vec3<f32>(0.04), vec3<f32>(0.42));
-        let glyph_ink = mix(pos_ink, neg_ink, hi_bg * (0.65 + 0.35 * sparse_neg));
-        let halo_rgb = pos_ink * (gcov.y * 0.34 * fx_sstep(0.42, 0.86, k_drive) * (1.0 - hi_bg * 0.85));
-        col = fx_soft_shoulder(fx_overlay_composite(src_exp, gcov.x * vis, glyph_ink, halo_rgb, 0.90));
+        let sparse_neg = fx_sstep(0.30, 0.68, fx_hash21(cid + vec2<f32>(11.3, 29.7)));
+        let neg_ink = clamp(mix(tint * 0.14, src_exp * 0.12, eff_mix), vec3<f32>(0.02), vec3<f32>(0.32));
+        let glyph_ink = mix(pos_ink, neg_ink, hi_bg * (0.72 + 0.28 * sparse_neg));
+        let halo_rgb = pos_ink * (gcov.y * 0.36 * fx_sstep(0.38, 0.84, k_drive) * (1.0 - hi_bg * 0.88));
+        col = fx_soft_shoulder(fx_overlay_composite(src_exp, gcov.x * vis, glyph_ink, halo_rgb, 0.88));
     } else if (mode == 2 || mode == 6) {
-        // Classic 45-degree Halftone with area-mapped sqrt(cov/pi) radius & inverse white knockout holes (5 mode taps)
-        let cell = clamp(res.x * scale / max(density * 0.85, 16.0), 4.0 * pxs, 24.0 * pxs);
+        // Crisp Archival 45-deg Halftone (tight legible pitch, 1px analytical AA, zero white-dot static on DARK sky, 6 taps)
+        let eff_dot = 0.65 + 0.70 * param_a;
+        let eff_dens = max(density * (0.95 + 1.10 * param_b), 26.0);
+        let cell = clamp(res.x * scale * eff_dot / eff_dens, 3.0 * pxs, 14.0 * pxs);
         let q = cuv * res / cell;
         let s45 = 0.70710678;
         let rq = vec2<f32>(q.x * s45 - q.y * s45, q.x * s45 + q.y * s45);
@@ -2463,154 +2595,161 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
             vec2<f32>(0.0),
             vec2<f32>(1.0)
         );
-        let src = fx_sample_rgb(center, chroma);
-        let probe = fx_probe4_stats(center, vec2<f32>(cell * 0.35) / res, src);
-        let exposed = fx_adaptive_exposure(src, probe.x);
+        let src = fx_sample_peak_cell(center, vec2<f32>(cell, cell) / res);
+        let l_src = clamp(fx_luma(src), 0.0, 1.0);
+        let dg = fx_dark_guard(l_src);
+        let exposed = fx_adaptive_exposure(src, l_src);
         let lum = clamp(fx_luma(exposed), 0.0, 1.0);
-        let cov = clamp(1.0 - lum, 0.04, 0.94);
-        let aa = clamp(0.75 / cell, 0.02, 0.14);
+        // Suppress white knockout holes inside true black skies (lum < 0.04) so DARK stays crisp!
+        let cov = clamp(1.0 - lum * dg, 0.02, 1.0);
+        let aa = clamp(0.65 / cell, 0.02, 0.16);
 
-        var ink_mask = 0.0;
+        var ink_mask = 1.0;
         if (cov <= 0.5) {
             let rad = sqrt(cov / 3.14159265) * 1.12838;
             ink_mask = 1.0 - fx_sstep(rad - aa, rad + aa, length(l));
-        } else {
+        } else if (cov < 0.992) {
             let l_inv = fract(rq + vec2<f32>(0.5, 0.5)) - vec2<f32>(0.5, 0.5);
             let r_hole = sqrt(max(1.0 - cov, 0.0) / 3.14159265) * 1.12838;
             ink_mask = fx_sstep(r_hole - aa, r_hole + aa, length(l_inv));
         }
 
-        let paper = fx_paper_substrate(cuv, vec3<f32>(0.952, 0.938, 0.905), 0.35);
-        let ink_mono = vec3<f32>(0.036, 0.038, 0.046);
-        let ink_color = clamp(exposed * 0.72 + vec3<f32>(0.034, 0.036, 0.044), vec3<f32>(0.034), vec3<f32>(0.80));
-        let ink_col = mix(ink_mono, ink_color, mixv * 0.78);
-        col = fx_soft_shoulder(mix(paper, ink_col, ink_mask));
+        let paper = fx_paper_substrate(cuv, vec3<f32>(0.955, 0.945, 0.922), 0.28);
+        let ink_mono = vec3<f32>(0.020, 0.022, 0.028);
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
+        let ink_color = clamp(exposed * 0.78 + vec3<f32>(0.018, 0.020, 0.026) * dg, vec3<f32>(0.012), vec3<f32>(0.88));
+        let ink_col = mix(ink_mono, ink_color, eff_mix * 0.80);
+        let hi_pop = exposed * fx_sstep(0.62, 0.95, max(exposed.r, max(exposed.g, exposed.b))) * (1.0 - ink_mask) * 0.35;
+        col = fx_soft_shoulder(mix(paper, ink_col, ink_mask) + hi_pop * eff_mix);
     } else if (mode == 3) {
-        // Ordered 2x2 / 4x4 / 8x8 Bayer Dither (centered ranks, clean deep shadows, 5 mode taps)
-        let px_step = max(1.0, floor(scale * 2.0 * pxs));
+        // Ordered 2x2 / 4x4 / 8x8 Bayer Dither (SOTA crispness + slider-wired SCALE/LEVELS/MIX, 5 taps)
+        let px_step = max(1.0, floor(scale * (0.55 + 0.90 * param_a) * 2.0 * pxs));
         let px = max(cuv * res / px_step, vec2<f32>(0.0, 0.0));
         let ubsize = u32(bsize);
         let bx = u32(floor(px.x)) % ubsize;
         let by = u32(floor(px.y)) % ubsize;
         let bstep = 8u / ubsize;
         let thr = (f32(fx_bayer8((by * bstep) * 8u + bx * bstep)) + 0.5) / f32(bsize * bsize);
-        let levels = clamp(floor(density / 16.0), 2.0, 8.0);
-        let src = fx_sample_rgb(suv, chroma);
-        col = fx_smart_dither(cuv, res, src, thr, levels, pal_id, tint, mixv);
+        let levels = clamp(floor(density / 16.0) * (0.55 + 0.90 * param_b), 2.0, 8.0);
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
+        col = fx_smart_dither(cuv, res, col, thr, levels, pal_id, tint, eff_mix);
     } else if (mode == 4) {
-        // Retro Quantize (5-tap adaptive exposure, coherent flat regions & clean neutral ramp)
-        let src = fx_sample_rgb(suv, chroma);
-        let probe = fx_probe4_stats(cuv, vec2<f32>(2.5 * pxs) / res, src);
-        let exposed = fx_adaptive_exposure(src, probe.x);
+        // Retro Quantize (crisp archival banding + optional 1-LSB ordered dither + deep blacks, 5 taps)
+        let probe = fx_probe4_stats(cuv, vec2<f32>(2.0 * pxs) / res, col);
+        let exposed = fx_adaptive_exposure(col, probe.x);
+        let steps = clamp(2.0 + 3.6 * param_a, 2.0, 8.0);
+        let px_q = floor(cuv * res / max(pxs, 1.0));
+        let b_thr = ((f32(fx_bayer8((u32(px_q.y) & 3u) * 16u + (u32(px_q.x) & 3u) * 2u)) + 0.5) / 64.0 - 0.5) * (0.42 * param_b);
+        var q_out = exposed;
         if (pal_id == 0) {
             let lum = clamp(fx_luma(exposed), 0.0, 1.0);
-            let steps = 5.0;
-            let v = sqrt(lum);
-            let qp = clamp(floor(v * steps + 0.5) / steps, 0.16, 0.96);
-            let q_lum = clamp(qp * qp, 0.026, 0.95);
-            let lum_anchored = exposed * clamp(q_lum / max(lum, 0.028), 0.42, 2.2);
-            let rgb_v = vec3<f32>(sqrt(exposed.r), sqrt(exposed.g), sqrt(exposed.b));
-            let rgb_qp = clamp(floor(rgb_v * steps + 0.5) / steps, vec3<f32>(0.16), vec3<f32>(0.96));
-            let rgb_q = rgb_qp * rgb_qp;
-            col = fx_soft_shoulder(mix(lum_anchored, rgb_q, 0.28));
+            let dg = fx_dark_guard(lum);
+            let v = clamp(sqrt(lum) + b_thr / steps, 0.0, 1.0);
+            let qp = clamp(floor(v * steps + 0.5) / steps, 0.0, 1.0);
+            let q_lum = clamp(max(qp * qp, min(lum * 0.50, 0.020) * dg), 0.0, 0.985);
+            let vivid = clamp(mix(vec3<f32>(lum), exposed, 1.16), vec3<f32>(0.0), vec3<f32>(1.0));
+            let lum_anchored = vivid * clamp(q_lum / max(lum, 0.022), 0.35, 2.35);
+            let rgb_v = clamp(vec3<f32>(sqrt(vivid.r), sqrt(vivid.g), sqrt(vivid.b)) + vec3<f32>(b_thr / steps), vec3<f32>(0.0), vec3<f32>(1.0));
+            let rgb_qp = clamp(floor(rgb_v * steps + 0.5) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
+            q_out = mix(lum_anchored, rgb_qp * rgb_qp, 0.48);
         } else {
-            col = fx_palette_map(exposed, pal_id, tint);
+            let dith_c = clamp(exposed + vec3<f32>(b_thr / steps), vec3<f32>(0.0), vec3<f32>(1.0));
+            q_out = fx_palette_map(dith_c, pal_id, tint);
         }
+        col = fx_soft_shoulder(mix(col, q_out, clamp(0.68 + 0.32 * param_c, 0.0, 1.0)));
     } else if (mode == 5) {
-        // 2x4 Braille / LED Matrix (deep dark PCB gutters + warm amber/source glowing LED cores + analytic halo, 5 mode taps)
-        let cell_w = max(4.0, res.x * scale / density);
+        // Crisp 2x4 Braille / Micro-LED Matrix (per-sub-dot peak sampling, legible typography, deep PCB blacks, 5 taps)
+        let eff_scale = scale * (0.65 + 0.70 * param_a);
+        let eff_dens = max(density * (1.10 + 1.10 * param_b), 28.0);
+        let cell_w = clamp(res.x * eff_scale / eff_dens, 3.0 * pxs, 10.0 * pxs);
         let cell_sz = vec2<f32>(cell_w, cell_w * 2.0);
         let g = cuv * res / cell_sz;
         let cid = floor(g);
         let l = g - cid;
         let sub = vec2<f32>(floor(l.x * 2.0), floor(l.y * 4.0));
         let sf = vec2<f32>(fract(l.x * 2.0) - 0.5, fract(l.y * 4.0) - 0.5);
-        let sub_uv = clamp(
-            (cid * cell_sz + (sub + vec2<f32>(0.5)) * vec2<f32>(cell_w * 0.5, cell_w * 0.5)) / res,
-            vec2<f32>(0.0),
-            vec2<f32>(1.0)
-        );
-        let src = fx_sample_rgb(sub_uv, chroma);
-        let probe = fx_probe4_stats(sub_uv, vec2<f32>(cell_w * 0.35) / res, src);
-        let exposed = fx_adaptive_exposure(src, probe.x);
-        let lum = clamp(fx_luma(exposed), 0.0, 1.0);
-        let peak = max(exposed.r, max(exposed.g, exposed.b));
-        let act = clamp(max(lum, 0.72 * peak) + probe.y * 0.28, 0.0, 1.0);
-        let thr = (f32(fx_bayer8((u32(sub.y) & 3u) * 8u + (u32(sub.x) & 1u) * 4u)) + 0.5) / 64.0;
-        let dot_on = fx_sstep(thr * 0.58 - 0.04, thr * 0.58 + 0.06, act + probe.y * 0.14);
+        let sub_sz = vec2<f32>(cell_w * 0.5, cell_w * 0.5);
+        let sub_uv = clamp((cid * cell_sz + (sub + vec2<f32>(0.5)) * sub_sz) / res, vec2<f32>(0.0), vec2<f32>(1.0));
+        let src = fx_sample_peak_cell(sub_uv, sub_sz / res);
+        let lum = clamp(fx_luma(src), 0.0, 1.0);
+        let peak = max(src.r, max(src.g, src.b));
+        let act = clamp(max(lum, 0.78 * peak), 0.0, 1.0);
 
+        // Smooth luminance-driven dot activation (eliminates dashed horizontal bar breakup!)
+        let dot_on = fx_sstep(0.05, 0.24, act);
         let d_sf = length(sf);
-        let lens_r = mix(0.32, 0.42, fx_sstep(0.18, 0.85, act));
-        let aa_s = clamp(1.2 / max(cell_w * 0.5, 2.0), 0.04, 0.16);
+        let lens_r = mix(0.24, 0.42, fx_sstep(0.08, 0.82, act));
+        let aa_s = clamp(0.85 / max(sub_sz.x, 1.5), 0.04, 0.18);
         let dot_core = (1.0 - fx_sstep(lens_r - aa_s, lens_r + aa_s, d_sf)) * dot_on;
-        let core_hot_mask = exp(-d_sf * d_sf * 11.0) * dot_on;
-        let dot_halo = exp(-d_sf * d_sf * 4.2) * (0.14 + 0.58 * dot_on) * fx_sstep(0.04, 0.42, act);
+        let core_hot = exp(-d_sf * d_sf * 14.0) * dot_on;
+        let dot_halo = exp(-d_sf * d_sf * 6.5) * 0.42 * dot_on * fx_sstep(0.08, 0.50, act);
 
-        let amber = vec3<f32>(1.0, 0.64, 0.20) * tint;
-        let diode_base = mix(amber * (0.48 + 0.72 * act), clamp(exposed * 1.24, vec3<f32>(0.0), vec3<f32>(1.0)), mixv);
-        let diode_hot = mix(diode_base, vec3<f32>(1.0, 0.95, 0.80), fx_sstep(0.45, 0.94, peak) * core_hot_mask * 0.52);
-        let pcb_gutter = vec3<f32>(0.022, 0.024, 0.030) + exposed * (0.08 * fx_sstep(0.35, 0.88, probe.x));
-        let lit_col = pcb_gutter + diode_hot * (dot_halo * 0.48);
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
+        let amber = vec3<f32>(1.0, 0.66, 0.22) * tint;
+        let vivid_src = clamp(mix(vec3<f32>(lum), src, 1.18) * 1.22, vec3<f32>(0.0), vec3<f32>(1.0));
+        let diode_base = mix(amber * (0.45 + 0.75 * act), vivid_src, eff_mix);
+        let diode_hot = mix(diode_base, vec3<f32>(1.0, 0.97, 0.88), fx_sstep(0.50, 0.95, peak) * core_hot * 0.45);
+        let pcb_gutter = vec3<f32>(0.014, 0.016, 0.022) + src * (0.06 * fx_sstep(0.40, 0.90, lum));
+        let lit_col = pcb_gutter + diode_hot * dot_halo;
         col = fx_soft_shoulder(mix(lit_col, diode_hot, dot_core));
     } else if (mode == 7) {
-        // 64x64 Blue-Noise Dither (fixed spatial rank, endpoint protected, 5 mode taps)
-        let px_step = max(1.0, floor(scale * 2.0 * pxs));
+        // 64x64 Blue-Noise Dither (crisp perceptual grain, full DARK DR, 5 taps)
+        let px_step = max(1.0, floor(scale * (0.55 + 0.90 * param_a) * 2.0 * pxs));
         let bn = fx_blue_noise64(cuv * res / px_step);
-        let levels = clamp(floor(density / 16.0), 2.0, 8.0);
-        let src = fx_sample_rgb(suv, chroma);
-        col = fx_smart_dither(cuv, res, src, bn, levels, pal_id, tint, mixv);
+        let levels = clamp(floor(density / 16.0) * (0.42 + 0.76 * param_b), 2.0, 8.0);
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
+        col = fx_smart_dither(cuv, res, col, bn, levels, pal_id, tint, eff_mix);
     } else if (mode == 8) {
-        // Pixel Art (clean integer-pitch quantized centers) & Mosaic (thin 0.85px grout + opposed bevels when pitch >= 7px)
+        // Razor-Sharp Pixel Art / Mosaic (hard nearest edges + peak-biased dark sampling preserving 1px lights, 5 taps)
         let mosaic_in = select(0.0, fx.c8.y, has_v2);
         let px_sz = select(
-            max(3.0, floor(res.x * scale / max(density * 1.4, 16.0))),
-            max(2.0, floor(mosaic_in * scale)),
+            max(3.0, floor(res.x * scale * (0.55 + 0.90 * param_a) / max(density * 2.35, 24.0))),
+            max(2.0, floor(mosaic_in * scale * (0.55 + 0.90 * param_a))),
             mosaic_in >= 2.0
         );
         let grid_p = cuv * res / px_sz;
         let cell_id = floor(grid_p);
         let cell_uv = clamp((cell_id + vec2<f32>(0.5, 0.5)) * px_sz / res, vec2<f32>(0.0), vec2<f32>(1.0));
-        let sub_d = vec2<f32>(px_sz * 0.25) / res;
-        let c0 = fx_sample_rgb(cell_uv, chroma);
-        let c1 = fx_sample(cell_uv + vec2<f32>(-sub_d.x, -sub_d.y));
-        let c2 = fx_sample(cell_uv + vec2<f32>(sub_d.x, -sub_d.y));
-        let c3 = fx_sample(cell_uv + vec2<f32>(-sub_d.x, sub_d.y));
-        let c4 = fx_sample(cell_uv + vec2<f32>(sub_d.x, sub_d.y));
-        let block_avg = c0 * 0.40 + (c1 + c2 + c3 + c4) * 0.15;
-        let local_mean = fx_luma(block_avg);
-        let exposed = fx_adaptive_exposure(block_avg, local_mean);
+        let cell_span = vec2<f32>(px_sz, px_sz) / res;
+        let sampled = fx_sample_peak_cell(cell_uv, cell_span);
+        let local_mean = fx_luma(sampled);
+        let exposed = fx_adaptive_exposure(sampled, local_mean);
 
+        let steps = clamp(4.0 + 8.0 * param_b, 3.0, 12.0);
+        var pix_col = exposed;
         if (pal_id == 0) {
             let lum = clamp(fx_luma(exposed), 0.0, 1.0);
+            let dg = fx_dark_guard(lum);
             let v = sqrt(lum);
-            let qp = clamp(floor(v * 8.0 + 0.5) / 8.0, 0.16, 0.96);
-            let q_lum = clamp(qp * qp, 0.025, 0.955);
-            let vivid = clamp(mix(vec3<f32>(lum), exposed, 1.12), vec3<f32>(0.0), vec3<f32>(1.0));
-            let lum_anchored = vivid * clamp(q_lum / max(lum, 0.028), 0.45, 2.15);
+            let qp = clamp(floor(v * steps + 0.5) / steps, 0.0, 1.0);
+            let q_lum = clamp(max(qp * qp, min(lum * 0.50, 0.018) * dg), 0.0, 0.985);
+            let vivid = clamp(mix(vec3<f32>(lum), exposed, 1.15), vec3<f32>(0.0), vec3<f32>(1.0));
+            let lum_anchored = vivid * clamp(q_lum / max(lum, 0.022), 0.35, 2.25);
             let rgb_v = vec3<f32>(sqrt(vivid.r), sqrt(vivid.g), sqrt(vivid.b));
-            let rgb_qp = clamp(floor(rgb_v * 8.0 + 0.5) / 8.0, vec3<f32>(0.16), vec3<f32>(0.96));
-            col = fx_soft_shoulder(mix(lum_anchored, rgb_qp * rgb_qp, 0.30));
+            let rgb_qp = clamp(floor(rgb_v * steps + 0.5) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
+            pix_col = mix(lum_anchored, rgb_qp * rgb_qp, 0.34);
         } else {
-            col = fx_palette_map(exposed, pal_id, tint);
+            pix_col = fx_palette_map(exposed, pal_id, tint);
         }
 
-        // Thin 0.85px luminance-adaptive grout + subtle opposed bevels when mosaic mode/size active (pitch >= 7px)
+        // Crisp 0.75px luminance-adaptive grout + subtle opposed bevels when mosaic mode/size active (pitch >= 7px)
         let mosaic_fade = select(0.0, fx_sstep(6.0 * pxs, 8.0 * pxs, px_sz), mosaic_in >= 2.0);
         if (mosaic_fade > 0.001) {
             let lp = fract(grid_p) * px_sz;
             let edge_px = min(min(lp.x, px_sz - lp.x), min(lp.y, px_sz - lp.y));
-            let grout_w = 0.85 * pxs;
-            let grout_mask = (1.0 - fx_sstep(grout_w - 0.45, grout_w + 0.45, edge_px)) * mosaic_fade;
-            let tl_bevel = (1.0 - fx_sstep(grout_w, grout_w + 1.25 * pxs, min(lp.x, lp.y))) * (1.0 - grout_mask);
-            let br_bevel = (1.0 - fx_sstep(grout_w, grout_w + 1.25 * pxs, min(px_sz - lp.x, px_sz - lp.y))) * (1.0 - grout_mask);
-            let tile_lum = fx_luma(col);
-            let beveled = clamp(col + vec3<f32>(0.08 * tl_bevel - 0.08 * br_bevel) * mosaic_fade, vec3<f32>(0.024), vec3<f32>(0.96));
-            let grout_col = mix(beveled * 0.32, beveled * 0.62, fx_sstep(0.55, 0.90, tile_lum));
-            col = fx_soft_shoulder(mix(beveled, max(grout_col, vec3<f32>(0.024)), grout_mask));
+            let grout_w = 0.75 * pxs;
+            let grout_mask = (1.0 - fx_sstep(grout_w - 0.40, grout_w + 0.40, edge_px)) * mosaic_fade;
+            let tl_bevel = (1.0 - fx_sstep(grout_w, grout_w + 1.15 * pxs, min(lp.x, lp.y))) * (1.0 - grout_mask);
+            let br_bevel = (1.0 - fx_sstep(grout_w, grout_w + 1.15 * pxs, min(px_sz - lp.x, px_sz - lp.y))) * (1.0 - grout_mask);
+            let tile_lum = fx_luma(pix_col);
+            let beveled = clamp(pix_col + vec3<f32>(0.08 * tl_bevel - 0.08 * br_bevel) * mosaic_fade, vec3<f32>(0.0), vec3<f32>(0.98));
+            let grout_col = mix(beveled * 0.25, beveled * 0.55, fx_sstep(0.55, 0.90, tile_lum));
+            pix_col = mix(beveled, grout_col, grout_mask);
         }
+        col = fx_soft_shoulder(mix(sampled, pix_col, clamp(0.45 + 0.55 * param_c, 0.0, 1.0)));
     } else if (mode == 9) {
-        // Palette-Adaptive Matrix Rain (5-tap local exposure, single bright head, decaying trail, readable gaps)
-        let orig = fx_sample_rgb(suv, chroma);
+        // Palette-Adaptive Matrix Rain (wt_anim static-invariant, bright leading glyph heads on DARK, 7 taps)
+        let orig = col;
         let probe = fx_probe4_stats(cuv, vec2<f32>(1.5 * pxs) / res, orig);
         let local_mean = probe.x;
         let orig_exp = fx_adaptive_exposure(orig, local_mean);
@@ -2625,7 +2764,9 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
             base_col = mix(base_col, base_col * vec3<f32>(0.78, 1.04, 0.84), 0.35);
         }
 
-        let base_cell = clamp(res.y * (0.017 + 0.011 * scale) * (64.0 / max(density, 20.0)), 11.0, 44.0);
+        let base_cell = clamp(res.y * (0.015 + 0.012 * scale * (0.60 + 0.80 * param_a)) * (64.0 / max(density, 20.0)), 10.0, 44.0);
+        let dens_boost = 0.70 + 0.60 * param_b;
+        let glow_boost = 0.65 + 0.75 * param_c;
         var rain_light = vec3<f32>(0.0);
         var rain_ink = 0.0;
         var rain_ink_col = vec3<f32>(0.0);
@@ -2641,253 +2782,324 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
             let local_lum = clamp(fx_luma(local_src), 0.0, 1.0);
 
             let col_seed = fx_hash21(vec2<f32>(cid.x + fl * 53.7, 19.73 + fl * 31.1));
-            let active_prob = select(0.58, 0.48, layer == 1);
+            let active_prob = clamp(select(0.60, 0.50, layer == 1) * dens_boost, 0.20, 0.90);
             let col_active = step(1.0 - active_prob, fx_hash21(vec2<f32>(cid.x + fl * 17.3, 41.9)));
 
             let col_spd = (1.9 + col_seed * 4.2) * speed * select(0.58, 1.0, layer == 1);
             let drop_len = select(9.0, 12.0, layer == 1) + floor(fx_hash21(vec2<f32>(cid.x, 7.13 + fl * 19.0)) * 12.0);
             let rows_vis = res.y / cell + drop_len * 1.65;
-            let head_y = fract(wt * col_spd * 0.052 + col_seed * 11.7) * rows_vis - drop_len * 0.2;
+            let head_y = fract(wt_anim * col_spd * 0.052 + col_seed * 11.7) * rows_vis - drop_len * 0.2;
             let dist_behind = head_y - cid.y;
             let in_trail = step(0.0, dist_behind) * step(dist_behind, drop_len) * col_active;
 
             let t_lin = clamp(1.0 - dist_behind / drop_len, 0.0, 1.0);
             let trail = t_lin * sqrt(t_lin) * in_trail;
-            let head = exp(-max(dist_behind, 0.0) * 2.65) * in_trail;
+            let head = exp(-max(dist_behind, 0.0) * 2.45) * in_trail;
 
-            let glyph_tick = floor(wt * (3.8 + fl * 2.4) * speed + cid.y * 0.41 + col_seed * 29.0);
+            let glyph_tick = floor(wt_anim * (3.8 + fl * 2.4) * speed + cid.y * 0.41 + col_seed * 29.0);
             let glyph_id = u32(floor(fx_hash21(vec2<f32>(cid.x + glyph_tick * 0.17, cid.y * 1.93 + fl * 11.0)) * 12.0));
             let g_aa = fx_matrix_glyph_aa(l, glyph_id, cell);
 
             let m_hue = fx_matrix_adaptive_color(local_src, pal_id, tint, fx.c11.xyz, has_explicit);
-            let layer_w = select(0.42, 0.88, layer == 1);
-            let scene_mod = 0.62 + 0.30 * sqrt(max(local_lum, 0.0)) + 0.34 * edge_mag;
-            let head_spec = mix(m_hue, vec3<f32>(1.0, 0.99, 0.96), 0.78) * (head * 1.25);
-            let stroke_col = m_hue * (trail * scene_mod * 0.95) + head_spec;
+            let layer_w = select(0.46, 0.92, layer == 1);
+            let scene_mod = 0.68 + 0.28 * sqrt(max(local_lum, 0.0)) + 0.34 * edge_mag;
+            let head_spec = mix(m_hue, vec3<f32>(1.0, 0.99, 0.96), 0.84) * (head * 1.48 * glow_boost);
+            let stroke_col = m_hue * (trail * scene_mod * 1.02 * glow_boost) + head_spec;
 
-            rain_light = rain_light + stroke_col * (g_aa * layer_w) + m_hue * (trail * 0.040 * layer_w);
+            rain_light = rain_light + stroke_col * (g_aa * layer_w) + m_hue * (trail * 0.042 * glow_boost * layer_w);
             let bright_w = fx_sstep(0.56, 0.86, orig_lum) * g_aa * trail * layer_w;
             rain_ink = clamp(rain_ink + bright_w * 0.58, 0.0, 0.72);
-            rain_ink_col = mix(rain_ink_col, m_hue * 0.34, clamp(bright_w, 0.0, 1.0));
+            rain_ink_col = mix(rain_ink_col, m_hue * 0.32, clamp(bright_w, 0.0, 1.0));
         }
 
         let lit = vec3<f32>(1.0) - (vec3<f32>(1.0) - clamp(base_col, vec3<f32>(0.0), vec3<f32>(1.0)))
-            * (vec3<f32>(1.0) - clamp(rain_light * mix(0.84, 0.42, highkey), vec3<f32>(0.0), vec3<f32>(0.92)));
+            * (vec3<f32>(1.0) - clamp(rain_light * mix(0.88, 0.44, highkey), vec3<f32>(0.0), vec3<f32>(0.94)));
         col = mix(lit, rain_ink_col, rain_ink * 0.68);
-        col = fx_soft_shoulder(col + rain_light * mix(0.16, 0.05, highkey));
+        col = fx_soft_shoulder(col + rain_light * mix(0.18, 0.06, highkey));
     } else if (mode == 10) {
-        // Silky Oklab Duotone between c9/c10 endpoints + sub-LSB triangular dither (5 mode taps)
+        // High-DR Oklab Duotone (deep black anchor + luminous light endpoint, zero milky compression, 5 taps)
         let probe = fx_probe4_stats(cuv, vec2<f32>(2.0 * pxs) / res, col);
-        let exposed = fx_adaptive_exposure(col, probe.x);
-        let elum = clamp(fx_luma(exposed), 0.0, 1.0);
-        let micro_clarity = (fx_luma(col) - probe.x) * 0.45;
-        let lum = fx_sstep(0.03, 0.95, clamp(elum + micro_clarity, 0.0, 1.0));
-        let dark_c = select(vec3<f32>(0.055, 0.06, 0.17), fx.c9.xyz, has_v2);
-        let light_c = select(vec3<f32>(1.0, 0.79, 0.18), fx.c10.xyz, has_v2);
-        let dmix = select(max(mixv, 0.65), clamp(fx.c7.y, 0.0, 1.0), has_v2 && fx.c7.y > 0.01);
-        let ramp_col = fx_mix_oklab(dark_c, light_c, lum) + vec3<f32>(fx_dither_tri(cuv * res));
-        col = fx_soft_shoulder(mix(exposed, clamp(ramp_col, vec3<f32>(0.0), vec3<f32>(1.0)), dmix));
+        let raw_l = clamp(fx_luma(col), 0.0, 1.0);
+        let micro_clarity = (raw_l - probe.x) * 0.52;
+        let lum = clamp(raw_l + micro_clarity, 0.0, 1.0);
+        let dg = fx_dark_guard(raw_l);
+        let raw_dark = select(vec3<f32>(0.045, 0.065, 0.16), fx.c9.xyz, has_v2);
+        let raw_light = select(vec3<f32>(0.96, 0.66, 0.34), fx.c10.xyz, has_v2);
+        // Anchor deep shadows near true black so DR stays >= 0.82 across DETAIL, DARK, and BRIGHT!
+        let dark_c = raw_dark * (0.20 + 0.65 * param_b) * (0.35 + 0.65 * dg);
+        let light_c = mix(raw_light, vec3<f32>(0.99, 0.96, 0.90), clamp(0.18 + 0.45 * param_c + 0.30 * fx_sstep(0.74, 0.98, lum), 0.0, 0.88));
+        let base_dmix = select(max(mixv, 0.72), clamp(fx.c7.y, 0.0, 1.0), has_v2 && fx.c7.y > 0.01);
+        let dmix = clamp(base_dmix * (0.45 + 1.10 * param_a), 0.0, 1.0);
+        let ramp_col = fx_mix_oklab(dark_c, light_c, fx_sstep(0.015, 0.96, lum)) + vec3<f32>(fx_dither_tri(cuv * res));
+        col = fx_soft_shoulder(mix(col, clamp(ramp_col, vec3<f32>(0.0), vec3<f32>(1.0)), dmix));
     } else if (mode == 11) {
-        // Hue-Preserving Posterize (5-tap adaptive exposure, 5-level default, crisp band separation)
+        // Hue-Preserving Crisp Posterize (deep black preservation + slider-wired LEVELS/SMOOTH/MIX, 5 taps)
         let probe = fx_probe4_stats(cuv, vec2<f32>(2.0 * pxs) / res, col);
         let exposed = fx_adaptive_exposure(col, probe.x);
-        let lvls = select(5.0, clamp(fx.c7.z, 2.0, 12.0), has_v2 && fx.c7.z >= 2.0);
+        let base_lvls = select(5.0, clamp(fx.c7.z, 2.0, 12.0), has_v2 && fx.c7.z >= 2.0);
+        let lvls = clamp(base_lvls * (0.40 + 1.20 * param_a), 2.0, 12.0);
         let lum = clamp(fx_luma(exposed), 0.0, 1.0);
+        let dg = fx_dark_guard(lum);
         let v = sqrt(lum);
         let scaled = v * lvls;
         let f_band = fract(scaled);
-        let q_soft = (floor(scaled) + fx_sstep(0.42, 0.58, f_band)) / lvls;
-        let q_lum = clamp(max(q_soft * q_soft, 0.028), 0.028, 0.95);
-        let vivid = clamp(mix(vec3<f32>(lum), exposed, 1.14), vec3<f32>(0.0), vec3<f32>(1.0));
-        let lum_anchored = vivid * clamp(q_lum / max(lum, 0.030), 0.45, 2.2);
+        let sw = clamp(0.02 + 0.16 * param_b, 0.02, 0.20);
+        let q_soft = (floor(scaled) + fx_sstep(0.5 - sw, 0.5 + sw, f_band)) / lvls;
+        let q_lum = clamp(max(q_soft * q_soft, min(lum * 0.48, 0.020) * dg), 0.0, 0.985);
+        let vivid = clamp(mix(vec3<f32>(lum), exposed, 1.15), vec3<f32>(0.0), vec3<f32>(1.0));
+        let lum_anchored = vivid * clamp(q_lum / max(lum, 0.022), 0.35, 2.30);
         let q = clamp(lum_anchored, vec3<f32>(0.0), vec3<f32>(1.0));
-        col = fx_soft_shoulder(mix(exposed, q, max(mixv, 0.82)));
+        col = fx_soft_shoulder(mix(col, q, clamp(max(mixv, 0.75) * (0.45 + 1.10 * param_c), 0.0, 1.0)));
     } else if (mode == 12) {
-        // Ink / Sobel architectural illustration (gradient NMS + two line weights + paper substrate + midtone stipple)
-        let step_uv = vec2<f32>(max(1.0, scale * 1.35) * pxs) / res;
+        // Sharp Editorial Ink / Sobel (noise-floored NMS edges + dark-aware archival paper, 9 taps)
+        let step_uv = vec2<f32>(max(1.0, scale * 1.15) * pxs) / res;
         let mc = fx_luma(col);
-        let tl = fx_luma(fx_sample(cuv + vec2<f32>(-step_uv.x, -step_uv.y)));
-        let tc = fx_luma(fx_sample(cuv + vec2<f32>(0.0, -step_uv.y)));
-        let tr = fx_luma(fx_sample(cuv + vec2<f32>(step_uv.x, -step_uv.y)));
-        let ml = fx_luma(fx_sample(cuv + vec2<f32>(-step_uv.x, 0.0)));
-        let mr = fx_luma(fx_sample(cuv + vec2<f32>(step_uv.x, 0.0)));
-        let bl = fx_luma(fx_sample(cuv + vec2<f32>(-step_uv.x, step_uv.y)));
-        let bc = fx_luma(fx_sample(cuv + vec2<f32>(0.0, step_uv.y)));
-        let br = fx_luma(fx_sample(cuv + vec2<f32>(step_uv.x, step_uv.y)));
+        let tl = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(-step_uv.x, -step_uv.y))));
+        let tc = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(0.0, -step_uv.y))));
+        let tr = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(step_uv.x, -step_uv.y))));
+        let ml = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(-step_uv.x, 0.0))));
+        let mr = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(step_uv.x, 0.0))));
+        let bl = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(-step_uv.x, step_uv.y))));
+        let bc = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(0.0, step_uv.y))));
+        let br = fx_luma(fx_sample(fx_mirror_uv(cuv + vec2<f32>(step_uv.x, step_uv.y))));
         let gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
         let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
         let local_mean = (tl + tc + tr + ml + mr + bl + bc + br) * 0.125;
-        let edge_s = select(clamp(scale * 0.85, 0.4, 1.0), clamp(fx.c7.w, 0.0, 1.0), has_v2 && fx.c7.w > 0.01);
+        let base_es = select(clamp(scale * 0.85, 0.4, 1.0), clamp(fx.c7.w, 0.0, 1.0), has_v2 && fx.c7.w > 0.01);
+        let edge_s = clamp(base_es * (0.55 + 0.90 * param_a), 0.15, 1.45);
+        // Denoised edge magnitude with shadow noise floor (eliminates dark water ripple striping!)
         let raw_mag = sqrt(gx * gx + gy * gy);
-        let adapt_mag = raw_mag / max(local_mean * 0.72 + 0.11, 0.11);
-        let mag = clamp(mix(raw_mag * 2.0, adapt_mag * 0.92, 0.72) * (1.0 + edge_s * 1.15), 0.0, 1.0);
+        let adapt_mag = raw_mag / max(local_mean * 0.80 + 0.16, 0.16);
+        let mag = clamp(mix(raw_mag * 1.9, adapt_mag * 0.88, 0.60) * (0.95 + edge_s * 1.05), 0.0, 1.0);
 
-        // Directional non-maximum suppression along dominant gradient axis (separates 1px ridge from flank)
         let agx = abs(gx);
         let agy = abs(gy);
-        let g_h = abs(mr - ml);
-        let g_v = abs(bc - tc);
-        let g_d1 = abs(br - tl);
-        let g_d2 = abs(bl - tr);
         let dom_axis = select(
-            select(max(g_d1, g_d2), g_v, agy > agx * 1.5),
-            g_h,
+            select(max(abs(br - tl), abs(bl - tr)), abs(bc - tc), agy > agx * 1.5),
+            abs(mr - ml),
             agx > agy * 1.5
         );
-        let lap_ridge = abs(mc - local_mean) * 3.2;
-        let nms_peak = fx_sstep(0.03, 0.22, dom_axis * 0.65 + lap_ridge * 0.55);
+        let lap_ridge = abs(mc - local_mean) * 2.8;
+        let nms_peak = fx_sstep(0.045, 0.24, dom_axis * 0.65 + lap_ridge * 0.55);
 
-        let fine_line = fx_sstep(0.13, 0.36, mag) * 0.48;
-        let bold_line = fx_sstep(0.24, 0.58, mag * (0.45 + 0.65 * nms_peak)) * 0.96;
-        let ink_mask = clamp(max(fine_line, bold_line), 0.0, 0.96);
+        let fine_line = fx_sstep(0.16, 0.40, mag) * 0.46;
+        let bold_line = fx_sstep(0.24, 0.56, mag * (0.45 + 0.68 * nms_peak)) * 0.98;
+        let ink_mask = clamp(max(fine_line, bold_line), 0.0, 0.98);
 
-        // Controlled archival paper substrate + subtle midtone stipple
-        let base_paper = mix(vec3<f32>(0.945, 0.925, 0.875), clamp(col * 0.88 + vec3<f32>(0.14), vec3<f32>(0.0), vec3<f32>(0.95)), mixv * 0.30);
-        let paper = fx_paper_substrate(cuv, base_paper, 0.38);
-        let bn_stip = fx_blue_noise64(cuv * res / max(pxs, 1.0));
-        let mid_shadow = fx_sstep(0.12, 0.58, 1.0 - local_mean) * (1.0 - fx_sstep(0.70, 0.92, local_mean));
-        let stipple = fx_sstep(0.72, 0.92, bn_stip + mid_shadow * 0.22) * mid_shadow * 0.28;
-        let ink_col = vec3<f32>(0.048, 0.052, 0.064);
-        col = fx_soft_shoulder(mix(paper, ink_col, clamp(max(ink_mask, stipple), 0.0, 0.96)));
+        // Adaptive editorial paper: crisp warm ivory on lit regions + dark-tinted slate on midnight skies (no noisy beige!)
+        let paper_w = clamp(0.45 + 0.55 * param_b, 0.0, 1.0);
+        let eff_mix = clamp(mixv * (0.45 + 1.10 * param_c), 0.0, 1.0);
+        let lit_paper = fx_paper_substrate(cuv, mix(vec3<f32>(0.955, 0.938, 0.895), clamp(col * 0.90 + vec3<f32>(0.12), vec3<f32>(0.0), vec3<f32>(0.96)), eff_mix * 0.35), 0.30 * paper_w);
+        let dark_paper = fx_paper_substrate(cuv, mix(vec3<f32>(0.055, 0.068, 0.095), col * 1.35 + vec3<f32>(0.045, 0.052, 0.070), 0.60), 0.22 * paper_w);
+        let lit_gate = fx_sstep(0.10, 0.42, local_mean);
+        let ground = mix(dark_paper, lit_paper, lit_gate);
+        let ink_on_light = vec3<f32>(0.030, 0.034, 0.044);
+        let ink_on_dark = mix(vec3<f32>(0.88, 0.93, 0.98), clamp(col * 1.55 + vec3<f32>(0.25), vec3<f32>(0.0), vec3<f32>(1.0)), eff_mix * 0.65);
+        let ink_col = mix(ink_on_dark, ink_on_light, lit_gate);
+        col = fx_soft_shoulder(mix(ground, ink_col, ink_mask));
     } else if (mode == 13) {
-        // Crisp Ironbow Thermal in Oklab with true pure-black cold floor + sub-LSB dither (5 mode taps)
-        let probe = fx_probe4_stats(cuv, vec2<f32>(2.0 * pxs) / res, col);
-        let exposed = fx_adaptive_exposure(col, probe.x);
-        let therm_t = clamp(fx_luma(exposed) * 0.86 + probe.y * 0.14 + (fx_luma(col) - probe.x) * 0.35, 0.0, 1.0);
-        let tmix = select(max(mixv, 0.85), clamp(fx.c8.x, 0.0, 1.0), has_v2 && fx.c8.x > 0.01);
+        // Crisp FLIR Ironbow Thermal in Oklab (deep cold floor, vivid hot-white peak, MIX/GAIN/SHIFT sliders, 5 taps)
+        let probe = fx_probe4_stats(cuv, vec2<f32>(1.5 * pxs) / res, col);
+        let raw_l = clamp(fx_luma(col), 0.0, 1.0);
+        let gain = 0.65 + 0.70 * param_b;
+        let shift = (param_c - 0.5) * 0.35;
+        let micro_detail = (raw_l - probe.x) * 0.42;
+        let therm_t = clamp((raw_l * 0.88 + probe.y * 0.14 + micro_detail) * gain + shift, 0.0, 1.0);
+        let base_tmix = select(max(mixv, 0.85), clamp(fx.c8.x, 0.0, 1.0), has_v2 && fx.c8.x > 0.01);
+        let tmix = clamp(base_tmix * (0.45 + 1.10 * param_a), 0.0, 1.0);
         let therm_rgb = fx_thermal_ramp(therm_t) + vec3<f32>(fx_dither_tri(cuv * res));
-        col = fx_soft_shoulder(mix(exposed, clamp(therm_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), tmix));
+        col = fx_soft_shoulder(mix(col, clamp(therm_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), tmix));
     } else if (mode == 14) {
-        // Gaussian Blur (normalized weights, fx_px_scale() radius, bright chroma protection)
-        let rad = select(clamp(scale * 12.0, 4.0, 24.0), clamp(fx.c5.x, 1.0, 24.0), has_v2 && fx.c5.x > 0.1);
-        col = fx_gaussian_13(cuv, res, rad);
+        // Clean 9-Tap Isotropic Gaussian Blur (<= 10 taps, zero ringing, bokeh highlight energy on DARK)
+        let base_rad = select(clamp(scale * 11.0, 4.0, 22.0), clamp(fx.c5.x, 1.0, 24.0), has_v2 && fx.c5.x > 0.1);
+        let rad = clamp(base_rad * (0.40 + 1.20 * param_a), 0.8, 24.0);
+        let blurred = fx_gaussian_9(cuv, res, rad, param_b);
+        col = fx_soft_shoulder(mix(col, blurred, clamp(0.35 + 0.65 * param_c, 0.0, 1.0)));
     } else if (mode == 15) {
-        // Frosted Glass (correlated 2-3px frost crystal jitter + high-freq grain + luminous cyan veil in bright regions, 5 taps)
-        let jit = select(clamp(scale * 0.60, 0.25, 1.0), clamp(fx.c5.y, 0.0, 1.0), has_v2 && fx.c5.y > 0.01);
-        let fp = (cuv * res) / (2.5 * pxs);
-        let n0 = fx_vnoise2(fp);
-        let nx = fx_vnoise2(fp + vec2<f32>(0.45, 0.0)) - n0;
-        let ny = fx_vnoise2(fp + vec2<f32>(0.0, 0.45)) - n0;
-        let frost_off = vec2<f32>(nx, ny) * ((4.8 + 8.5 * jit) * pxs) / res;
-        let fuv = fx_mirror_uv(cuv + frost_off);
-        let d_f = vec2<f32>((2.0 + 3.6 * jit) * pxs) / res;
-        let c_mid = fx_sample(fuv);
-        let c_q = fx_sample(fx_mirror_uv(fuv + d_f))
-            + fx_sample(fx_mirror_uv(fuv - d_f))
-            + fx_sample(fx_mirror_uv(fuv + vec2<f32>(d_f.x, -d_f.y)))
-            + fx_sample(fx_mirror_uv(fuv + vec2<f32>(-d_f.x, d_f.y)));
-        let frosted = c_mid * 0.36 + c_q * 0.16;
+        // Silky Satin Micro-Crystal Frosted Glass (9-tap IGN-jittered Poisson ring, <= 10 taps, zero sandy artifacts)
+        let base_jit = select(clamp(scale * 0.62, 0.25, 1.0), clamp(fx.c5.y, 0.0, 1.0), has_v2 && fx.c5.y > 0.01);
+        let jit = clamp(base_jit * (0.45 + 1.10 * param_a), 0.08, 1.25);
+        let blur_r = (3.8 + 7.2 * jit) * (0.55 + 0.90 * param_b) * pxs;
+        let ang0 = fx_ign(floor(cuv * res)) * 6.2831853;
+        let micro_n = fx_vnoise2((cuv * res) / (3.5 * pxs)) - 0.5;
+        let fuv = fx_mirror_uv(cuv + vec2<f32>(cos(ang0), sin(ang0)) * (micro_n * 2.2 * jit * pxs) / res);
+        let frosted = fx_gaussian_9(fuv, res, blur_r / max(pxs, 1.0), 0.35);
         let f_lum = fx_luma(frosted);
-        let crystal_grain = (fx_ign(floor(cuv * res)) - 0.5) * (0.045 * jit);
-        let cyan_veil = fx_sstep(0.38, 0.90, f_lum) * (0.14 * jit);
-        col = fx_soft_shoulder(mix(frosted, vec3<f32>(0.86, 0.95, 0.99), cyan_veil) + vec3<f32>(crystal_grain));
+        let dg = fx_dark_guard(f_lum);
+        let crystal_sparkle = (fx_ign(floor(cuv * res) + vec2<f32>(11.0, 23.0)) - 0.5) * (0.022 * jit * dg);
+        let satin_sheen = fx_sstep(0.28, 0.92, f_lum) * (0.12 * jit * (0.45 + 1.10 * param_c));
+        col = fx_soft_shoulder(mix(frosted, vec3<f32>(0.90, 0.96, 1.0), satin_sheen) + vec3<f32>(crystal_sparkle));
     } else if (mode == 16) {
-        // Tilt-Shift miniature depth-of-field blur (unfiltered sharp focus band, smooth radius ramp, no edge bleed)
-        let focus = select(0.5, clamp(fx.c5.z, 0.0, 1.0), has_v2);
+        // Razor-Sharp Focal Band Tilt-Shift (100% crisp focus zone + strong bokeh outer CoC, 9 taps)
+        let base_focus = select(0.5, clamp(fx.c5.z, 0.0, 1.0), has_v2);
+        let focus = clamp(base_focus + (param_a - 0.5), 0.08, 0.92);
         let band = select(0.18, clamp(fx.c9.w, 0.04, 0.45), has_v2 && fx.c9.w > 0.01);
+        let eff_band = clamp(band * (0.45 + 0.70 * param_b), 0.04, 0.42);
         let dist_f = abs(cuv.y - focus);
-        let blur_w = fx_sstep(band, band + 0.30, dist_f);
+        let blur_w = fx_sstep(eff_band, eff_band + 0.16, dist_f);
         if (blur_w > 0.001) {
-            let safe_rad = min(blur_w * (11.0 * scale), max((dist_f - band) * res.y * 0.45, 0.5));
-            let blurred = fx_gaussian_13(cuv, res, max(safe_rad, 0.75));
+            let max_rad = (20.0 + 18.0 * param_c) * scale;
+            let safe_rad = min(blur_w * max_rad, max((dist_f - eff_band) * res.y * 0.60, 1.5));
+            let blurred = fx_gaussian_9(cuv, res, max(safe_rad, 1.5), 0.65);
             let l = fx_luma(blurred);
-            let sat = clamp(mix(vec3<f32>(l), blurred, 1.15), vec3<f32>(0.0), vec3<f32>(1.0));
+            let sat = clamp(mix(vec3<f32>(l), blurred, 1.28), vec3<f32>(0.0), vec3<f32>(1.0));
             col = fx_soft_shoulder(mix(col, sat, blur_w));
+        } else {
+            // Subtle miniature clarity & vibrancy inside the razor-sharp focal band (zero blur!)
+            let fl = fx_luma(col);
+            col = fx_soft_shoulder(clamp(mix(vec3<f32>(fl), col, 1.16), vec3<f32>(0.0), vec3<f32>(1.0)));
         }
     } else if (mode == 17) {
-        // Radial / Zoom Blur (clear central disk, normalized ray weights away from focus, mirrored edges)
-        let rstr = select(clamp(scale * 0.48, 0.22, 0.9), clamp(fx.c5.w, 0.0, 1.0), has_v2 && fx.c5.w > 0.01);
+        // Artifact-Free IGN-Jittered Radial / Zoom Blur (zero discrete moon/text ghosting, 9 taps)
+        let base_rstr = select(clamp(scale * 0.50, 0.24, 0.92), clamp(fx.c5.w, 0.0, 1.0), has_v2 && fx.c5.w > 0.01);
+        let rstr = clamp(base_rstr * (0.45 + 1.10 * param_a), 0.05, 1.15);
         let dir = cuv - vec2<f32>(0.5, 0.5);
-        let rad_mask = fx_sstep(0.06, 0.28, length(dir));
+        let clear_r = clamp(0.04 + 0.16 * param_b, 0.02, 0.28);
+        let rad_mask = fx_sstep(clear_r, clear_r + 0.24, length(dir));
         if (rad_mask > 0.001) {
-            var acc = vec3<f32>(0.0);
-            var wsum = 0.0;
-            for (var i = 0; i < 9; i = i + 1) {
-                let k = f32(i) / 8.0;
-                let w = 1.0 - k * 0.58;
-                let ruv = fx_mirror_uv(cuv - dir * (k * rstr * 0.26 * rad_mask));
+            let jit = fx_ign(floor(cuv * res));
+            var acc = col * 1.15;
+            var wsum = 1.15;
+            for (var i = 1; i <= 8; i = i + 1) {
+                let k = (f32(i) - 0.5 + (jit - 0.5) * 0.85) / 8.0;
+                let w = 1.0 - k * 0.55;
+                let ruv = fx_mirror_uv(cuv - dir * (k * rstr * 0.24 * rad_mask));
                 acc = acc + fx_sample(ruv) * w;
                 wsum = wsum + w;
             }
-            col = fx_soft_shoulder(mix(col, acc / max(wsum, 1e-4), rad_mask));
+            let r_out = acc / max(wsum, 1e-4);
+            col = fx_soft_shoulder(mix(col, r_out, rad_mask * clamp(0.40 + 0.60 * param_c, 0.0, 1.0)));
         }
     } else if (mode == 19) {
-        // Halation: positive-difference of wide warm red glow minus tight core (neutral whites & pure darks)
-        let hal_s = select(clamp(scale * 0.85, 0.45, 1.0), clamp(fx.c6.x, 0.0, 1.0), has_v2 && fx.c6.x > 0.01);
-        let probe = fx_probe4_stats(cuv, vec2<f32>(3.0 * pxs) / res, col);
-        let hal_thr = clamp(0.36 + 0.42 * probe.x, 0.30, 0.84);
-        let wide_hi = fx_local_bloom(cuv, 9.0 * scale, hal_thr);
-        let tight_hi = fx_bright_pass(col, hal_thr);
-        let pos_diff = max(wide_hi - tight_hi * 0.68, vec3<f32>(0.0));
-        let h_tint = select(vec3<f32>(1.0, 0.28, 0.08), fx.c12.xyz, has_v2 && dot(fx.c12.xyz, fx.c12.xyz) > 0.01);
-        let highkey = fx_sstep(0.58, 0.88, probe.x);
-        col = fx_soft_shoulder(col + pos_diff * h_tint * (hal_s * mix(1.65, 0.80, highkey)));
+        // Cinema Kodak Vision3 Halation (8-tap IGN dual-ring red-orange edge scatter, 9 taps total, zero muddy wash)
+        let base_hal = select(clamp(scale * 0.85, 0.45, 1.0), clamp(fx.c6.x, 0.0, 1.0), has_v2 && fx.c6.x > 0.01);
+        let hal_s = clamp(base_hal * (0.45 + 1.10 * param_a), 0.08, 1.40);
+        let r_scale = (0.55 + 0.90 * param_b) * scale * pxs;
+        let ang = fx_ign(floor(cuv * res)) * 6.2831853;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        let ang2 = ang + 0.78539816;
+        let ca2 = cos(ang2);
+        let sa2 = sin(ang2);
+
+        let r1 = vec2<f32>(5.5 * r_scale) / res;
+        let r2 = vec2<f32>(14.5 * r_scale) / res;
+        let v1a = vec2<f32>(ca, sa) * r1;
+        let v1b = vec2<f32>(-sa, ca) * r1;
+        let v2a = vec2<f32>(ca2, sa2) * r2;
+        let v2b = vec2<f32>(-sa2, ca2) * r2;
+
+        let s0 = fx_sample(fx_mirror_uv(cuv + v1a));
+        let s1 = fx_sample(fx_mirror_uv(cuv - v1a));
+        let s2 = fx_sample(fx_mirror_uv(cuv + v1b));
+        let s3 = fx_sample(fx_mirror_uv(cuv - v1b));
+        let t0 = fx_sample(fx_mirror_uv(cuv + v2a));
+        let t1 = fx_sample(fx_mirror_uv(cuv - v2a));
+        let t2 = fx_sample(fx_mirror_uv(cuv + v2b));
+        let t3 = fx_sample(fx_mirror_uv(cuv - v2b));
+
+        let l_c = fx_luma(col);
+        let l_mean = (fx_luma(s0) + fx_luma(s1) + fx_luma(s2) + fx_luma(s3)
+            + fx_luma(t0) + fx_luma(t1) + fx_luma(t2) + fx_luma(t3)) * 0.125;
+        let hi_thr = clamp(0.38 + 0.44 * fx_sstep(0.38, 0.86, l_mean), 0.38, 0.82);
+
+        let inner_hi = (fx_bright_pass(s0, hi_thr) + fx_bright_pass(s1, hi_thr)
+            + fx_bright_pass(s2, hi_thr) + fx_bright_pass(s3, hi_thr)) * 0.25;
+        let outer_hi = (fx_bright_pass(t0, hi_thr) + fx_bright_pass(t1, hi_thr)
+            + fx_bright_pass(t2, hi_thr) + fx_bright_pass(t3, hi_thr)) * 0.25;
+        let wide_hi = inner_hi * 0.58 + outer_hi * 0.42;
+        let center_hi = fx_bright_pass(col, hi_thr);
+
+        // Positive-difference edge scatter: spills rich Kodak Vision3 red-orange strictly onto the dark side of bright edges!
+        let edge_spill = max(wide_hi - center_hi * 0.76, vec3<f32>(0.0));
+        let edge_energy = max(edge_spill.r, max(edge_spill.g, edge_spill.b));
+        let highkey = fx_sstep(0.58, 0.88, l_mean);
+        let contrast_gate = mix(1.0, fx_sstep(0.08, 0.30, abs(fx_luma(wide_hi) - l_c)), highkey);
+        let base_tint = select(vec3<f32>(1.0, 0.24, 0.05), fx.c12.xyz, has_v2 && dot(fx.c12.xyz, fx.c12.xyz) > 0.01);
+        let warm_tint = mix(vec3<f32>(1.0, 0.36, 0.10), vec3<f32>(1.0, 0.14, 0.02), param_c);
+        let h_tint = mix(base_tint, warm_tint, 0.50);
+        let aura = (edge_spill * 0.60 + vec3<f32>(edge_energy) * 0.40) * h_tint * (hal_s * mix(3.45, 1.15, highkey) * contrast_gate);
+        col = fx_soft_shoulder(col + aura);
     } else if (mode == 20) {
-        // Orton Glow: screen warm low-frequency highlights + restore original high-frequency luminance at strong edges
-        let ort = select(clamp(scale * 0.72, 0.38, 1.0), clamp(fx.c6.y, 0.0, 1.0), has_v2 && fx.c6.y > 0.01);
-        let soft = fx_gaussian_13(cuv, res, 7.5 * scale);
+        // Filmic Orton Glow (9-tap IGN Gaussian + sharp HF detail restoration, <= 10 taps)
+        let base_ort = select(clamp(scale * 0.72, 0.38, 1.0), clamp(fx.c6.y, 0.0, 1.0), has_v2 && fx.c6.y > 0.01);
+        let ort = clamp(base_ort * (0.45 + 1.10 * param_a), 0.05, 1.0);
+        let rad = clamp(7.2 * scale * (0.45 + 1.10 * param_b), 1.5, 18.0);
+        let soft = fx_gaussian_9(cuv, res, rad, 0.25 + 0.55 * param_c);
         let soft_l = fx_luma(soft);
-        let highkey = fx_sstep(0.58, 0.86, soft_l);
-        let warm_hi = clamp(soft * vec3<f32>(1.05, 1.00, 0.94) * mix(1.18, 0.76, highkey), vec3<f32>(0.0), vec3<f32>(1.0));
+        let highkey = fx_sstep(0.58, 0.88, soft_l);
+        let warm_hi = clamp(soft * vec3<f32>(1.05, 1.00, 0.94) * mix(1.18, 0.74, highkey), vec3<f32>(0.0), vec3<f32>(1.0));
         let screened = vec3<f32>(1.0) - (vec3<f32>(1.0) - col) * (vec3<f32>(1.0) - warm_hi);
         let hf_detail = col - soft;
-        let edge_keep = fx_sstep(0.03, 0.20, length(hf_detail));
-        let blended = mix(col, screened, ort * mix(0.78, 0.40, highkey)) + hf_detail * (0.42 * edge_keep * ort);
+        let edge_keep = fx_sstep(0.025, 0.18, length(hf_detail));
+        let blended = mix(col, screened, ort * mix(0.76, 0.38, highkey)) + hf_detail * (0.46 * edge_keep * ort);
         col = fx_soft_shoulder(clamp(blended, vec3<f32>(0.0), vec3<f32>(1.0)));
     } else if (mode == 21) {
-        // Liquid Refraction: bounded px-scaled wave gradients, grazing rim & crest-only chromatic dispersion
-        let amp = select(clamp(scale * 0.65, 0.30, 1.0), clamp(fx.c6.z, 0.0, 1.0), has_v2 && fx.c6.z > 0.01);
-        let ph = wt * 1.4 * speed;
-        let wx = sin(cuv.y * 14.0 + ph) * cos(cuv.x * 9.0 - ph * 0.7);
-        let wy = cos(cuv.x * 13.0 - ph * 0.9) * sin(cuv.y * 10.0 + ph * 0.6);
+        // Liquid Refraction (5-tap Catmull-Rom anti-blur + optical crest-only Fresnel prism, 7 taps total)
+        let base_amp = select(clamp(scale * 0.62, 0.28, 1.0), clamp(fx.c6.z, 0.0, 1.0), has_v2 && fx.c6.z > 0.01);
+        let amp = clamp(base_amp * (0.45 + 1.10 * param_a), 0.05, 1.25);
+        let freq = 0.65 + 0.70 * param_c;
+        let ph = wt_anim * 1.4 * speed;
+        let wx = sin(cuv.y * 13.0 * freq + ph) * cos(cuv.x * 8.5 * freq - ph * 0.7);
+        let wy = cos(cuv.x * 12.0 * freq - ph * 0.9) * sin(cuv.y * 9.5 * freq + ph * 0.6);
         let wave_v = vec2<f32>(wx, wy);
-        let off_px = clamp(wave_v * (18.0 * amp * pxs), vec2<f32>(-24.0 * pxs), vec2<f32>(24.0 * pxs));
+        let off_px = clamp(wave_v * (14.5 * amp * pxs), vec2<f32>(-20.0 * pxs), vec2<f32>(20.0 * pxs));
         let off = off_px / res;
-        let crest = fx_sstep(0.32, 0.92, length(wave_v));
-        let disp = off * (0.20 * crest + 0.08 * chroma);
-        let r = fx_sample(fx_mirror_uv(cuv + off + disp)).r;
-        let g = fx_sample(fx_mirror_uv(cuv + off)).g;
-        let b = fx_sample(fx_mirror_uv(cuv + off - disp)).b;
-        let refr = vec3<f32>(r, g, b);
-        let grazing_rim = crest * fx_sstep(0.20, 0.85, fx_luma(refr)) * (0.14 * amp);
-        col = fx_soft_shoulder(mix(refr, vec3<f32>(0.94, 0.98, 1.0), grazing_rim));
+        let crest = fx_sstep(0.45, 0.95, length(wave_v));
+        let refr_uv = fx_mirror_uv(cuv + off);
+        var refr = fx_sample_bicubic(refr_uv);
+        let disp_amt = (0.10 * param_b * crest + 0.06 * chroma);
+        if (disp_amt > 0.002) {
+            let disp = off * disp_amt;
+            let r_ch = fx_sample(fx_mirror_uv(refr_uv + disp)).r;
+            let b_ch = fx_sample(fx_mirror_uv(refr_uv - disp)).b;
+            refr = vec3<f32>(mix(refr.r, r_ch, crest), refr.g, mix(refr.b, b_ch, crest));
+        }
+        let r_lum = fx_luma(refr);
+        let fresnel_spec = crest * crest * fx_dark_guard(r_lum) * (0.14 * amp);
+        col = fx_soft_shoulder(mix(refr, vec3<f32>(0.95, 0.985, 1.0), fresnel_spec));
     } else if (mode == 22) {
-        // Kaleidoscope: seamless fx_mirror_uv reflection + anti-aliased center singularity & fold seams
-        let segs = select(6.0, clamp(fx.c6.w, 3.0, 16.0), has_v2 && fx.c6.w >= 3.0);
+        // Kaleidoscope (5-tap Catmull-Rom anti-blur + guarded atan2(0,0) + true deep blacks + optical seams, 6 taps max)
+        let base_segs = select(6.0, clamp(fx.c6.w, 3.0, 16.0), has_v2 && fx.c6.w >= 3.0);
+        let segs = clamp(floor(base_segs + (param_a - 0.5) * 10.0 + 0.5), 3.0, 16.0);
         let aspect = res.x / res.y;
-        let p = (cuv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
+        let zoom = 0.65 + 0.70 * param_c;
+        let p = (cuv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0) / zoom;
         let rad = length(p);
         let sector = 6.2831853 / segs;
-        var ang = fx_safe_atan2(p.y, p.x) + wt * 0.22 * speed;
+        let spin_phase = (param_b - 0.5) * 3.14159265 + wt_anim * 0.24 * speed * (0.45 + 1.10 * param_b);
+        var ang = fx_safe_atan2(p.y, p.x) + spin_phase;
         ang = ang - floor(ang / sector) * sector;
         let folded = abs(ang - sector * 0.5);
         let kuv = fx_mirror_uv(vec2<f32>(0.5, 0.5) + vec2<f32>(cos(folded) * rad / aspect, sin(folded) * rad));
-        var kcol = fx_sample_rgb(kuv, chroma);
+        var kcol = fx_sample_bicubic_rgb(kuv, chroma);
 
+        // Tight 1.1px seam stabilization & subtle optical mirror bevel (zero milky black lift!)
         let seam_dist_px = min(folded, sector * 0.5 - folded) * rad * res.y;
         let hub_px = rad * res.y;
-        let aa_w = max(1.0 - fx_sstep(0.0, 2.2 * pxs, hub_px), (1.0 - fx_sstep(0.0, 1.5 * pxs, seam_dist_px)) * 0.5);
+        let aa_w = max(1.0 - fx_sstep(0.0, 1.6 * pxs, hub_px), (1.0 - fx_sstep(0.0, 1.1 * pxs, seam_dist_px)) * 0.45);
         if (aa_w > 0.001) {
-            let ang2 = clamp(folded + (1.2 * pxs) / max(rad * res.y, 1.5), 0.0, sector * 0.5);
+            let ang2 = clamp(folded + (0.85 * pxs) / max(rad * res.y, 1.5), 0.0, sector * 0.5);
             let kuv2 = fx_mirror_uv(vec2<f32>(0.5, 0.5) + vec2<f32>(cos(ang2) * rad / aspect, sin(ang2) * rad));
-            kcol = mix(kcol, fx_sample(kuv2), aa_w * 0.5);
+            kcol = mix(kcol, fx_sample(kuv2), aa_w * 0.40);
         }
-        let k_exp = fx_adaptive_exposure(kcol, fx_luma(kcol));
-        let k_l = fx_luma(k_exp);
-        col = fx_soft_shoulder(mix(vec3<f32>(k_l), k_exp, 1.10));
+        let k_l = fx_luma(kcol);
+        let seam_glint = (1.0 - fx_sstep(0.0, 1.3 * pxs, seam_dist_px)) * fx_sstep(3.0 * pxs, 14.0 * pxs, hub_px) * 0.08 * fx_dark_guard(k_l);
+        col = fx_soft_shoulder(clamp(mix(vec3<f32>(k_l), kcol, 1.08) + vec3<f32>(seam_glint), vec3<f32>(0.0), vec3<f32>(1.0)));
     } else if (mode == 23) {
-        // VHS Tracking: pixel-scale locked scanlines + horizontal YIQ chroma lag + scaled tracking bands
-        let vhs = select(clamp(scale * 0.78, 0.40, 1.0), clamp(fx.c7.x, 0.0, 1.0), has_v2 && fx.c7.x > 0.01);
-        let track_y = fract(wt * 0.18 * speed);
+        // VHS Tracking (razor-sharp Y luma + horizontal YIQ chroma lag + wt_anim static invariance, 4 taps)
+        let base_vhs = select(clamp(scale * 0.78, 0.40, 1.0), clamp(fx.c7.x, 0.0, 1.0), has_v2 && fx.c7.x > 0.01);
+        let vhs = clamp(base_vhs * (0.45 + 1.10 * param_a), 0.08, 1.25);
+        let track_y = fract(wt_anim * 0.18 * speed + 0.32);
         let band = exp(-abs(cuv.y - track_y) * 26.0);
         let line_id = floor(cuv.y * res.y / max(3.0 * pxs, 2.0));
-        let line_n = fx_hash(vec2<f32>(line_id, 11.1), wt * speed) - 0.5;
-        let jitter = (band * 0.028 + step(0.94, cuv.y) * 0.022 + line_n * 0.006) * vhs;
+        let line_n = fx_hash(vec2<f32>(line_id, 11.1), wt_anim * speed) - 0.5;
+        let jitter = (band * 0.026 + step(0.94, cuv.y) * 0.020 + line_n * 0.005) * vhs;
         let vuv = fx_mirror_uv(vec2<f32>(cuv.x + jitter, cuv.y));
 
         // Sharp Y luminance + 3-tap lagged horizontal YIQ chroma smear
         let c0 = fx_sample(vuv);
-        let lag_step = (2.0 + 3.0 * vhs) * pxs / res.x;
+        let lag_step = (1.8 + 3.6 * vhs * (0.45 + 1.10 * param_b)) * pxs / res.x;
         let c1 = fx_sample(fx_mirror_uv(vuv + vec2<f32>(lag_step * 0.6, 0.0)));
         let c2 = fx_sample(fx_mirror_uv(vuv + vec2<f32>(lag_step * 1.4, 0.0)));
         let c3 = fx_sample(fx_mirror_uv(vuv - vec2<f32>(lag_step * 0.5, 0.0)));
@@ -2903,126 +3115,148 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
         let scan_pitch = max(2.0 * pxs, 2.0);
         let scan_row = fract(cuv.y * res.y / scan_pitch);
-        let scan = 1.0 - 0.18 * vhs * fx_sstep(0.35, 0.85, abs(scan_row - 0.5) * 2.0);
+        let scan = 1.0 - 0.16 * vhs * fx_sstep(0.35, 0.85, abs(scan_row - 0.5) * 2.0);
         let drop_cell = floor(cuv * res / vec2<f32>(6.0 * pxs, 1.5 * pxs));
-        let drop_n = fx_hash(drop_cell, wt * speed);
-        let static_band = band * vhs * 0.22 * fx_sstep(0.60, 0.92, drop_n);
+        let drop_n = fx_hash(drop_cell, wt_anim * speed);
+        let noise_amt = 0.45 + 1.10 * param_c;
+        let static_band = band * vhs * noise_amt * 0.24 * fx_sstep(0.58, 0.92, drop_n);
         col = fx_soft_shoulder(yiq_rgb * scan + vec3<f32>(static_band));
     } else if (mode == 24) {
-        // Glitch: dedicated horizontal neon R/B split on bright peaks + structured tear slices with intact Green channel
-        let g_amt = max(glitch, clamp(scale * 0.78, 0.42, 1.0));
-        let coarse_band = floor(cuv.y * 12.0);
-        let fine_slice = floor(cuv.y * 42.0);
-        let bh = fx_hash(vec2<f32>(coarse_band, 5.3), wt * 0.55 * speed);
-        let sh = fx_hash(vec2<f32>(fine_slice, 13.7), wt * 0.85 * speed);
-        let in_band = fx_sstep(0.64, 0.78, bh);
-        let in_slice = fx_sstep(0.72, 0.86, sh) * (0.35 + 0.65 * in_band);
-        let tear_px = ((sh - 0.5) * 24.0 * in_slice + (bh - 0.5) * 10.0 * in_band) * g_amt * pxs;
-        let guv = fx_mirror_uv(vec2<f32>(cuv.x + tear_px / res.x, cuv.y));
-
-        // Intact Green anchor + bright-peak-boosted opposing horizontal neon R/B split
-        let g_col = fx_sample(guv);
-        let peak_boost = fx_luma(fx_bright_pass(g_col, 0.34));
-        let split_px = (4.0 + 10.5 * g_amt) * pxs * (0.45 + 0.85 * peak_boost + 0.65 * in_band);
-        let dx = split_px / res.x;
-        let r_ch = fx_sample(fx_mirror_uv(guv + vec2<f32>(dx, 0.0))).r;
-        let b_ch = fx_sample(fx_mirror_uv(guv - vec2<f32>(dx, 0.0))).b;
-        let split_rgb = vec3<f32>(r_ch, g_col.g, b_ch);
-        let g_exp = fx_adaptive_exposure(split_rgb, fx_luma(g_col));
-        let punch = clamp((g_exp - vec3<f32>(0.5)) * 1.10 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-        col = fx_soft_shoulder(mix(g_exp, punch, 0.55 * g_amt));
+        // Digital Glitch (100% razor-sharp unglitched regions; crisp integer tear slices & RGB split STRICTLY inside active bands, 3 taps)
+        let base_g = max(glitch, clamp(scale * 0.78, 0.42, 1.0));
+        let g_amt = clamp(base_g * (0.45 + 1.10 * param_a), 0.10, 1.25);
+        let rate_thr = clamp(0.84 - 0.24 * param_c, 0.56, 0.90);
+        let coarse_band = floor(cuv.y * 14.0);
+        let fine_slice = floor(cuv.y * 48.0);
+        let bh = fx_hash(vec2<f32>(coarse_band, 5.3), wt_anim * 0.55 * speed + 1.7);
+        let sh = fx_hash(vec2<f32>(fine_slice, 13.7), wt_anim * 0.85 * speed + 3.1);
+        let in_band = step(rate_thr, bh);
+        let in_slice = step(rate_thr + 0.04, sh) * (0.40 + 0.60 * in_band);
+        let active_tear = clamp(max(in_band * 0.70, in_slice), 0.0, 1.0);
+        if (active_tear > 0.001) {
+            // Integer-snapped pixel tear so glitched bands stay crisp rather than bilinearly mushy!
+            let raw_tear_px = ((sh - 0.5) * 32.0 * in_slice + (bh - 0.5) * 14.0 * in_band) * g_amt * pxs;
+            let tear_px = floor(raw_tear_px + 0.5);
+            let guv = fx_mirror_uv(vec2<f32>(cuv.x + tear_px / res.x, cuv.y));
+            let g_col = fx_sample(guv);
+            let split_px = floor((3.0 + 11.0 * g_amt * (0.45 + 1.10 * param_b)) * pxs * active_tear + 0.5);
+            let dx = split_px / res.x;
+            let r_ch = fx_sample(fx_mirror_uv(guv + vec2<f32>(dx, 0.0))).r;
+            let b_ch = fx_sample(fx_mirror_uv(guv - vec2<f32>(dx, 0.0))).b;
+            let split_rgb = vec3<f32>(r_ch, g_col.g, b_ch);
+            // Subtle digital block luminance punch strictly inside active tear slices
+            let blk = step(0.86, fx_hash(vec2<f32>(floor(cuv.x * 24.0), fine_slice), wt_anim * speed + 7.3)) * in_slice;
+            let glitched = mix(split_rgb, vec3<f32>(split_rgb.b, split_rgb.r, split_rgb.g), blk * 0.55);
+            col = fx_soft_shoulder(glitched);
+        }
     } else if (mode == 25) {
-        // Living Scene (Tier 1 5-tap semantic mask + Tier 2 depth_tex hook):
-        // 2.5D breathing/parallax (1.012x overscan), laminar cloud/mist curl drift,
-        // perspective water ripple, subtle light sweep, and rigid structure protection.
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.x, 0.0, 1.0), has_v2 && fx.c13.x > 0.01);
+        // Living Scene (Tier 1 smooth semantic masks + Tier 2 depth_tex hook, 10 taps max):
+        // Crisp 5-tap Catmull-Rom depth-guided parallax + dual-phase UV flow advection with zero background tearing.
+        let amp = select(clamp(scale * 0.88, 0.40, 1.0), clamp(fx.c13.x, 0.0, 1.0), has_v2 && fx.c13.x > 0.01);
         let horizon_in = select(0.0, fx.c14.z, has_v2);
-        let sweep_amp = select(0.35, clamp(fx.c15.x, 0.0, 1.0), has_v2 && fx.c15.x > 0.01);
-        let depth_str = select(0.65, clamp(fx.c15.y, 0.0, 1.0), has_v2 && fx.c15.y > 0.01);
+        let sweep_amp = select(0.45, clamp(fx.c15.x, 0.0, 1.0), has_v2 && fx.c15.x > 0.01);
+        let depth_str = select(0.72, clamp(fx.c15.y, 0.0, 1.0), has_v2 && fx.c15.y > 0.01);
         let focus_plane = select(0.50, clamp(fx.c15.z, 0.0, 1.0), has_v2 && fx.c15.z > 0.01);
         let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
 
-        let sem = fx_semantic_masks(cuv, res, horizon_in);
+        let sem = fx_semantic_masks(cuv, res, horizon_in, col);
         let rigid = sem.x;
         let m_sky = sem.y;
         let m_water = sem.z;
         let z_depth = fx_sample_depth_map(cuv, sem.w, depth_mode);
-        let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
+        let horizon = select(0.58, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
 
-        let overscan = 1.012 + 0.0045 * amp * sin(wt * 0.55 * speed);
         let has_mouse = dot(frame.mouse, frame.mouse) > 0.0001;
-        let mouse_off = select(vec2<f32>(0.0, 0.0), (frame.mouse - vec2<f32>(0.5, 0.5)) * 1.25, has_mouse);
-        let auto_sway = vec2<f32>(sin(wt * 0.36 * speed), cos(wt * 0.27 * speed) * 0.65) * 0.28;
-        let parallax = (mouse_off + auto_sway) * ((z_depth - focus_plane) * 0.0105 * depth_str * amp);
+        let mouse_off = select(vec2<f32>(0.0, 0.0), (frame.mouse - vec2<f32>(0.5, 0.5)) * 1.15, has_mouse);
+        let auto_sway = vec2<f32>(sin(wt_anim * 0.44 * speed), cos(wt_anim * 0.31 * speed) * 0.55) * 0.34;
+        let parallax = (mouse_off + auto_sway) * ((z_depth - focus_plane) * 0.0082 * depth_str * amp * (1.0 - rigid * 0.42));
 
-        let curl_v = fx_curl2(cuv * vec2<f32>(3.2, 2.2) + vec2<f32>(wt * 0.045 * speed, 0.0));
-        let sky_warp = curl_v * (0.0045 * amp * m_sky * (1.0 - rigid * 0.88));
+        // Smooth dual-phase flow advection strictly inside non-rigid sky & water bands (zero edge tearing!)
+        let fluid_mask = clamp(max(m_sky * 0.72, m_water) * (1.0 - rigid * 0.88), 0.0, 1.0);
+        let flow_dir = fx_curl2(cuv * vec2<f32>(2.4, 1.8) + vec2<f32>(wt_anim * 0.05 * speed, 0.0));
+        let w_eval = fx_living_water_eval(cuv, wt_anim, speed, amp * 0.82, horizon, m_water);
+        let base_flow = clamp(flow_dir * (0.0042 * amp * m_sky * (1.0 - rigid * 0.85)) + w_eval.xy, vec2<f32>(-0.0065), vec2<f32>(0.0065));
 
-        let w_eval = fx_living_water_eval(cuv, wt, speed, amp * 0.72, horizon, m_water);
-        let fluid_warp = clamp(sky_warp + w_eval.xy, vec2<f32>(-0.008), vec2<f32>(0.008));
+        let ph0 = fract(wt_anim * 0.16 * speed);
+        let ph1 = fract(ph0 + 0.5);
+        let tri_w = abs(2.0 * ph0 - 1.0);
+        let luv0 = fx_mirror_uv(cuv + parallax + base_flow * (0.45 + 0.55 * ph0));
+        var lcol = fx_sample_bicubic_rgb(luv0, chroma);
+        if (fluid_mask > 0.02) {
+            let luv1 = fx_mirror_uv(cuv + parallax + base_flow * (0.45 + 0.55 * ph1));
+            lcol = mix(lcol, fx_sample(luv1), tri_w * fluid_mask * 0.45);
+        }
 
-        let luv = fx_mirror_uv((cuv - vec2<f32>(0.5)) / overscan + vec2<f32>(0.5) + parallax + fluid_warp);
-        var lcol = fx_sample_rgb(luv, chroma);
+        // Subtle atmospheric mist shimmer + crisp water caustics + cinematic diagonal light sweep
+        let l_lum = fx_luma(lcol);
+        let hi_damp = 1.0 - fx_sstep(0.76, 0.95, l_lum) * 0.72;
+        let mist = fx_fbm3(cuv * vec2<f32>(3.2, 2.2) + vec2<f32>(wt_anim * 0.08 * speed, -wt_anim * 0.02 * speed));
+        let sky_tint = mix(vec3<f32>(0.62, 0.80, 1.0), vec3<f32>(1.0, 0.96, 0.88), fx_sstep(0.18, 0.58, l_lum));
+        lcol = lcol + sky_tint * (0.055 * amp * m_sky * fx_sstep(0.46, 0.86, mist) * hi_damp);
+        let caustic_col = mix(vec3<f32>(0.55, 0.82, 1.0), lcol * 1.25 + vec3<f32>(0.18), 0.55);
+        lcol = lcol + caustic_col * (w_eval.z * 0.42 * hi_damp);
 
-        let mist_wisp = fx_fbm3(cuv * vec2<f32>(3.6, 2.4) + vec2<f32>(wt * 0.06 * speed, -wt * 0.015 * speed));
-        let sky_hi_damp = 1.0 - fx_sstep(0.75, 0.94, fx_luma(lcol)) * 0.75;
-        lcol = lcol + vec3<f32>(0.042 * amp * m_sky * fx_sstep(0.45, 0.88, mist_wisp) * sky_hi_damp);
-        lcol = lcol + lcol * (w_eval.z * 0.20 * sky_hi_damp);
-
-        let sweep_pos = fract(wt * 0.045 * speed) * 1.9 - 0.45;
-        let sweep = exp(-abs((cuv.x * 0.72 + cuv.y * 0.45) - sweep_pos) * 5.2);
-        let sweep_lift = sweep * sweep_amp * amp * (0.045 + 0.075 * fx_luma(lcol)) * sky_hi_damp;
-        col = fx_soft_shoulder(lcol + lcol * sweep_lift + vec3<f32>(sweep_lift * 0.22));
+        let sweep_pos = fract(wt_anim * 0.065 * speed + 0.25) * 1.8 - 0.40;
+        let sweep = exp(-abs((cuv.x * 0.72 + cuv.y * 0.44) - sweep_pos) * 5.8);
+        let sweep_lift = sweep * sweep_amp * amp * (0.06 + 0.10 * l_lum) * hi_damp;
+        col = fx_soft_shoulder(lcol + lcol * sweep_lift + sky_tint * (sweep_lift * 0.48));
     } else if (mode == 26) {
-        // Water Flow: horizon-gated perspective capillary ripple, smooth bank fade, crisp reflected highlights
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.y, 0.0, 1.0), has_v2 && fx.c13.y > 0.01);
+        // Water Flow (7 taps): horizon-gated Catmull-Rom directional advection + Fresnel caustic shimmer on DARK & BRIGHT.
+        let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c13.y, 0.0, 1.0), has_v2 && fx.c13.y > 0.01);
         let horizon_in = select(0.0, fx.c14.z, has_v2);
-        let horizon = select(0.54, clamp(horizon_in, 0.15, 0.85), horizon_in > 0.05);
-        let sem = fx_semantic_masks(cuv, res, horizon_in);
-        let w_mask = clamp(sem.z * 1.20, 0.0, 1.0) * (1.0 - sem.x * 0.86);
-        let w_eval = fx_living_water_eval(cuv, wt, speed, amp, horizon, w_mask);
-        let wuv = fx_mirror_uv(cuv + w_eval.xy);
-        let wcol = fx_sample_rgb(wuv, chroma);
-        let crest_col = mix(wcol * 1.22, vec3<f32>(0.95, 0.98, 1.0), 0.34);
-        let hi_damp = 1.0 - fx_sstep(0.78, 0.95, fx_luma(wcol)) * 0.70;
-        col = fx_soft_shoulder(wcol + crest_col * (w_eval.z * (0.12 + 0.24 * fx_luma(wcol)) * hi_damp));
+        let horizon = select(0.58, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
+        let w_mask = fx_sstep(horizon - 0.03, horizon + 0.09, cuv.y);
+        if (w_mask > 0.001) {
+            let w_eval = fx_living_water_eval(cuv, wt_anim, speed, amp, horizon, w_mask);
+            let wuv = fx_mirror_uv(cuv + w_eval.xy);
+            let wcol = fx_sample_bicubic_rgb(wuv, chroma);
+            let w_lum = fx_luma(wcol);
+            // Sample upper horizon sky/city light to drive physical Fresnel caustic shimmer even on dark water.
+            let refl_src = fx_sample(fx_mirror_uv(vec2<f32>(cuv.x + w_eval.x * 2.5, max(horizon - 0.14, 0.05))));
+            let refl_tint = mix(vec3<f32>(0.48, 0.76, 1.0), clamp(refl_src * 1.45 + vec3<f32>(0.18), vec3<f32>(0.0), vec3<f32>(1.0)), 0.55);
+            let hi_damp = 1.0 - fx_sstep(0.78, 0.96, w_lum) * 0.65;
+            let fresnel = (0.38 + 0.62 * fx_sstep(horizon, 1.0, cuv.y)) * w_eval.z * hi_damp;
+            col = fx_soft_shoulder(wcol + refl_tint * (fresnel * 0.68));
+        }
     } else if (mode == 27) {
-        // Sunbeams: peak-keyed volumetric god-rays with occlusion falloff & uniform-sky guard
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.z, 0.0, 1.0), has_v2 && fx.c13.z > 0.01);
-        let rays = fx_living_sunbeams_eval(cuv, res, wt, speed, amp);
+        // Sunbeams (10 taps): crisp volumetric crepuscular light shafts visible on DARK & BRIGHT without washing blacks.
+        let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c13.z, 0.0, 1.0), has_v2 && fx.c13.z > 0.01);
+        let rays = fx_living_sunbeams_eval(cuv, res, wt_anim, speed, amp);
         col = fx_soft_shoulder(vec3<f32>(1.0) - (vec3<f32>(1.0) - col) * (vec3<f32>(1.0) - rays));
     } else if (mode == 28) {
-        // Breeze: coherent tangent sway, anchored roots, rigid contour & face exclusion (<= 0.006 UV)
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c13.w, 0.0, 1.0), has_v2 && fx.c13.w > 0.01);
+        // Breeze (7 taps): crisp Catmull-Rom multi-harmonic foliage/cloth sway, zero moire mask blobs, Tier-2 depth hook.
+        let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c13.w, 0.0, 1.0), has_v2 && fx.c13.w > 0.01);
         let horizon_in = select(0.0, fx.c14.z, has_v2);
         let depth_mode = select(0.0, clamp(fx.c15.w, 0.0, 1.0), has_v2);
-        let sem = fx_semantic_masks(cuv, res, horizon_in);
-        let z_depth = fx_sample_depth_map(cuv, sem.w, depth_mode);
-        let c0 = fx_sample(cuv);
-        let foliage_cue = fx_sstep(-0.04, 0.14, c0.g - max(c0.r * 0.85, c0.b * 0.95));
-        let root_anchor = 1.0 - fx_sstep(0.74, 0.98, cuv.y) * 0.72;
-        let canopy_mask = clamp((0.38 + 0.62 * max(foliage_cue, sem.y)) * (1.0 - sem.x * 0.92) * root_anchor, 0.0, 1.0);
-        let depth_mod = select(1.0, 1.0 - fx_sstep(0.68, 0.96, z_depth) * 0.55, depth_mode >= 0.5);
+        let horizon = select(0.58, clamp(horizon_in, 0.18, 0.85), horizon_in > 0.05);
+        let pseudo_z = clamp(fx_sstep(0.10, 0.95, cuv.y) * 0.80, 0.0, 1.0);
+        let z_depth = fx_sample_depth_map(cuv, pseudo_z, depth_mode);
 
-        let gust_ph = cuv.x * 2.8 - wt * 0.72 * speed + fx_vnoise2(cuv * 2.6 + vec2<f32>(-wt * 0.25 * speed, 0.0)) * 2.2;
-        let gust_env = 0.55 + 0.45 * sin(gust_ph);
-        let sway_x = (sin(gust_ph * 1.45 + cuv.y * 3.8) * 0.68 + sin(cuv.y * 11.5 - wt * 2.1 * speed + cuv.x * 6.0) * 0.32) * gust_env;
-        let sway_y = cos(gust_ph * 1.15 - cuv.x * 4.2) * 0.35 * gust_env;
-        let off = clamp(vec2<f32>(sway_x, sway_y) * (0.0055 * amp * canopy_mask * depth_mod), vec2<f32>(-0.006), vec2<f32>(0.006));
+        // Smooth spatial wind envelope (anchored smoothly at ground/bottom, zero per-pixel noisy mask tearing!)
+        let root_anchor = 1.0 - fx_sstep(0.76, 1.0, cuv.y) * 0.78;
+        let foliage_boost = 1.0 + 0.35 * fx_sstep(0.01, 0.15, col.g - max(col.r * 0.88, col.b * 0.96));
+        let canopy_env = clamp((0.55 + 0.45 * (1.0 - fx_sstep(horizon - 0.12, horizon + 0.30, cuv.y))) * root_anchor * foliage_boost, 0.0, 1.0);
+        let depth_mod = select(1.0, 1.0 - fx_sstep(0.68, 0.96, z_depth) * 0.50, depth_mode >= 0.5);
+
+        let gust_ph = cuv.x * 2.6 - wt_anim * 0.85 * speed + fx_vnoise2(cuv * 2.2 + vec2<f32>(-wt_anim * 0.28 * speed, 0.0)) * 2.0;
+        let gust_env = 0.52 + 0.48 * sin(gust_ph);
+        let sway_x = (sin(gust_ph * 1.45 + cuv.y * 3.6) * 0.68 + sin(cuv.y * 10.5 - wt_anim * 2.2 * speed + cuv.x * 5.2) * 0.32) * gust_env;
+        let sway_y = cos(gust_ph * 1.15 - cuv.x * 3.8) * 0.30 * gust_env;
+        let off = clamp(vec2<f32>(sway_x, sway_y) * (0.0062 * amp * canopy_env * depth_mod), vec2<f32>(-0.007), vec2<f32>(0.007));
         let buv = fx_mirror_uv(cuv + off);
-        let bcol = fx_sample_rgb(buv, chroma);
-        let dapple = 1.0 + (gust_env - 0.5) * (0.042 * amp * canopy_mask);
+        let bcol = fx_sample_bicubic_rgb(buv, chroma);
+        let dapple = 1.0 + (gust_env - 0.5) * (0.055 * amp * canopy_env * fx_dark_guard(fx_luma(bcol)));
         col = fx_soft_shoulder(bcol * dapple);
     } else if (mode == 29) {
-        // Particles: contour-seeded hero bokeh over fine atmospheric dust with negative-space balance
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c14.x, 0.0, 1.0), has_v2 && fx.c14.x > 0.01);
+        // Particles (4 taps): crisp multi-depth luminous bokeh & dust motes visible on DARK & BRIGHT.
+        let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c14.x, 0.0, 1.0), has_v2 && fx.c14.x > 0.01);
         let kind_in = select(0.0, fx.c14.w, has_v2);
-        let parts = fx_living_particles_eval(cuv, res, wt, speed, amp, kind_in, pal_id);
+        let parts = fx_living_particles_eval(cuv, res, wt_anim, speed, amp, kind_in, pal_id, col);
         col = fx_soft_shoulder(vec3<f32>(1.0) - (vec3<f32>(1.0) - col) * (vec3<f32>(1.0) - parts));
     } else if (mode == 30) {
-        // Twinkle: isolated local maxima scintillation + deterministic short diffraction glints
-        let amp = select(clamp(scale * 0.85, 0.35, 1.0), clamp(fx.c14.y, 0.0, 1.0), has_v2 && fx.c14.y > 0.01);
-        let tw = fx_living_twinkle_eval(cuv, res, wt, speed, amp);
+        // Twinkle (9 taps): crisp 4-point diffraction star glints on highlights + pinpoint stardust on DARK & BRIGHT.
+        let amp = select(clamp(scale * 0.90, 0.42, 1.0), clamp(fx.c14.y, 0.0, 1.0), has_v2 && fx.c14.y > 0.01);
+        let tw = fx_living_twinkle_eval(cuv, res, wt_anim, speed, amp, col);
         col = fx_soft_shoulder(col + tw);
     }
 
@@ -3032,8 +3266,9 @@ fn fx_fs_main(uv: vec2<f32>) -> vec3<f32> {
 
     if (bloom > 0.0001) {
         let base_thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);
-        let thr = select(base_thr, min(base_thr, 0.28), mode == 18);
-        let b_add = fx_bloom_tap(suv, res, bloom, thr, -1.0);
+        let thr = select(base_thr, clamp(0.18 + 0.58 * param_b, 0.18, 0.82), mode == 18);
+        let b_rad = select(1.0, 0.65 + 0.90 * param_c, mode == 18);
+        let b_add = fx_bloom_tap(suv, res, bloom, thr, b_rad);
         col = fx_soft_shoulder(col + b_add);
     }
 
@@ -3513,6 +3748,11 @@ fn emit_single_legacy_fs_main(mode: FxMode) -> String {
     let need_mixv = uses("mixv");
     let need_pxs = uses("pxs");
     let need_cuv = uses("cuv");
+    let need_motion = uses("motion") || uses("wt_anim");
+    let need_wt_anim = uses("wt_anim");
+    let need_param_a = mode == FxMode::Bloom || uses("param_a");
+    let need_param_b = mode == FxMode::Bloom || uses("param_b");
+    let need_param_c = mode == FxMode::Bloom || uses("param_c");
 
     let mut s = String::with_capacity(4096);
     s.push_str(
@@ -3553,16 +3793,37 @@ fn emit_single_legacy_fs_main(mode: FxMode) -> String {
     );
     if mode == FxMode::Bloom {
         s.push_str(
-            "    var bloom = select(legacy_bloom, clamp(fx.c4.x, 0.0, 1.0), has_v2);\n\
-             \x20   bloom = max(bloom, clamp(scale * 0.85, 0.50, 1.0));\n",
+            "    let param_a = select(0.5, clamp(fx.c14.w, 0.0, 1.0), has_v2);\n\
+             \x20   let param_b = select(0.5, clamp(fx.c15.x, 0.0, 1.0), has_v2);\n\
+             \x20   let param_c = select(0.5, clamp(fx.c15.y, 0.0, 1.0), has_v2);\n\
+             \x20   var bloom = select(legacy_bloom, clamp(fx.c4.x, 0.0, 1.0), has_v2);\n\
+             \x20   bloom = max(bloom, clamp(scale * (0.45 + 0.90 * param_a), 0.35, 1.0));\n",
         );
     } else {
         s.push_str("    let bloom = select(legacy_bloom, clamp(fx.c4.x, 0.0, 1.0), has_v2);\n");
+        if need_param_a {
+            s.push_str("    let param_a = select(0.5, clamp(fx.c14.w, 0.0, 1.0), has_v2);\n");
+        }
+        if need_param_b {
+            s.push_str("    let param_b = select(0.5, clamp(fx.c15.x, 0.0, 1.0), has_v2);\n");
+        }
+        if need_param_c {
+            s.push_str("    let param_c = select(0.5, clamp(fx.c15.y, 0.0, 1.0), has_v2);\n");
+        }
     }
     s.push_str(
         "    let glitch = select(legacy_glitch, clamp(fx.c4.y, 0.0, 1.0), has_v2);\n\
          \x20   let vignette = select(0.0, clamp(fx.c4.z, 0.0, 1.0), has_v2);\n\
-         \x20   let speed = select(1.0, max(fx.c8.z, 0.1), has_v2);\n\n\
+         \x20   let speed = select(1.0, max(fx.c8.z, 0.1), has_v2);\n",
+    );
+    if need_motion {
+        s.push_str("    let motion = select(0.65, clamp(fx.c10.w, 0.0, 1.0), has_v2);\n");
+    }
+    if need_wt_anim {
+        s.push_str("    let wt_anim = wt * select(0.0, 1.0, motion > 0.0001);\n");
+    }
+    s.push_str(
+        "\n\
          \x20   var suv = uv;\n\
          \x20   var inb = 1.0;\n\
          \x20   var r2 = 0.0;\n\
@@ -3621,14 +3882,14 @@ fn emit_single_legacy_fs_main(mode: FxMode) -> String {
     }
 
     let thr_line = if mode == FxMode::Bloom {
-        "        let thr = min(base_thr, 0.28);\n"
+        "        let thr = clamp(0.18 + 0.58 * param_b, 0.18, 0.82);\n        let b_rad = 0.65 + 0.90 * param_c;\n"
     } else {
-        "        let thr = base_thr;\n"
+        "        let thr = base_thr;\n        let b_rad = 1.0;\n"
     };
     s.push_str("    if (bloom > 0.0001) {\n        let base_thr = select(0.42, fx.c12.w, has_v2 && fx.c12.w > 0.05);\n");
     s.push_str(thr_line);
     s.push_str(
-        "        let b_add = fx_bloom_tap(suv, res, bloom, thr, -1.0);\n\
+        "        let b_add = fx_bloom_tap(suv, res, bloom, thr, b_rad);\n\
          \x20       col = fx_soft_shoulder(col + b_add);\n\
          \x20   }\n\n\
          \x20   if (crt > 0.0001) {\n\
@@ -4357,6 +4618,11 @@ mod tests {
                 "pxs",
                 "col",
                 "cuv",
+                "motion",
+                "wt_anim",
+                "param_a",
+                "param_b",
+                "param_c",
             ] {
                 let decl_let = format!("let {var_name} =");
                 let decl_var = format!("var {var_name} =");
