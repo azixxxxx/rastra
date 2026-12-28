@@ -2,12 +2,260 @@
 //! discovery/loading (`load_v2_or_v1`), lazy `details-*.lz4` resolution, and secret-free
 //! Wallhaven API key lookup (`ADR-0009`, `ADR-0010 D6`).
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// True when `meta` is a Windows reparse point (symlink, junction, mount point, etc.).
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// True when `meta` is a symlink or Windows reparse point.
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_reparse_point(meta)
+}
+
+/// True when `meta` is a regular file and neither a symlink nor a Windows reparse point.
+pub(crate) fn is_regular_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file() && !is_symlink_or_reparse(meta)
+}
+
+/// True when `path` exists as a regular file without following symlinks or Windows reparse points.
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| is_regular_meta(&m))
+        .unwrap_or(false)
+}
+
+/// Validate a managed directory is a real directory (not a symlink or Windows reparse point),
+/// creating it if missing.
+pub(crate) fn ensure_safe_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "managed directory {} must be a real directory (not symlink/reparse point)",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)
+                .map_err(|err| format!("create directory {} failed: {err}", path.display()))?;
+            let meta = fs::symlink_metadata(path)
+                .map_err(|err| format!("stat directory {} failed: {err}", path.display()))?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "managed directory {} must be a real directory (not symlink/reparse point)",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("stat directory {} failed: {e}", path.display())),
+    }
+}
+
+/// True if `err` is a transient Windows sharing/lock/access/exists error that may clear on retry
+/// (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`, `ERROR_LOCK_VIOLATION = 33`,
+/// `ERROR_ALREADY_EXISTS = 183`).
+#[cfg(windows)]
+pub(crate) fn is_win_transient_fs_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 183))
+}
+
+/// Retry `fs::remove_file` on transient Windows sharing/lock errors; `NotFound` is `Ok(())`.
+pub(crate) fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut cleared_readonly = false;
+        for attempt in 0..6u64 {
+            match fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if is_win_transient_fs_err(&e) && attempt < 5 => {
+                    if !cleared_readonly
+                        && let Ok(meta) = fs::symlink_metadata(path)
+                        && is_regular_meta(&meta)
+                        && meta.permissions().readonly()
+                    {
+                        let mut perms = meta.permissions();
+                        // Windows-only: clears FILE_ATTRIBUTE_READONLY on a regular non-reparse file.
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        if let Err(pe) = fs::set_permissions(path, perms) {
+                            eprintln!(
+                                "rastra: failed to clear readonly bit before remove on {}: {pe}",
+                                path.display()
+                            );
+                        }
+                        cleared_readonly = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("remove_file_retry returns on Ok or final Err")
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Atomic same-directory rename replacing `dest`, refusing to replace symlink/reparse targets
+/// (re-checked before every retry attempt) and retrying transient Windows sharing/lock/access
+/// errors with bounded backoff.
+pub(crate) fn rename_replace_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let check_dest_not_reparse = || -> std::io::Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && is_symlink_or_reparse(&meta)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to replace symlink/reparse target {}", dest.display()),
+            ));
+        }
+        Ok(())
+    };
+    #[cfg(windows)]
+    {
+        let mut cleared_readonly = false;
+        for attempt in 0..8u64 {
+            check_dest_not_reparse()?;
+            match fs::rename(src, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_win_transient_fs_err(&e) && attempt < 7 => {
+                    if !cleared_readonly
+                        && let Ok(meta) = fs::symlink_metadata(dest)
+                        && is_regular_meta(&meta)
+                        && meta.permissions().readonly()
+                    {
+                        let mut perms = meta.permissions();
+                        // Windows-only: clears FILE_ATTRIBUTE_READONLY on a regular non-reparse file.
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        if let Err(pe) = fs::set_permissions(dest, perms) {
+                            eprintln!(
+                                "rastra: failed to clear readonly bit on {}: {pe}",
+                                dest.display()
+                            );
+                        }
+                        cleared_readonly = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("rename_replace_retry returns on Ok or final Err")
+    }
+    #[cfg(not(windows))]
+    {
+        check_dest_not_reparse()?;
+        fs::rename(src, dest)
+    }
+}
+
+/// Publish `staged` to `dest` strictly WITHOUT overwriting an existing `dest`.
+/// Retries `hard_link` on transient Windows sharing/access errors; if hard links are unsupported
+/// by the filesystem (e.g. FAT32/exFAT), falls back to atomic `create_new(true)` copy.
+fn publish_no_overwrite(staged: &Path, dest: &Path) -> Result<(), CatalogError> {
+    #[cfg(windows)]
+    let link_res = {
+        let mut last = Err(io::Error::other("unreachable"));
+        for attempt in 0..6u64 {
+            match fs::hard_link(staged, dest) {
+                Ok(()) => {
+                    last = Ok(());
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last = Err(e);
+                    break;
+                }
+                Err(e)
+                    if (e.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+                        && attempt < 5 =>
+                {
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(e) => {
+                    last = Err(e);
+                    break;
+                }
+            }
+        }
+        last
+    };
+    #[cfg(not(windows))]
+    let link_res = fs::hard_link(staged, dest);
+
+    match link_res {
+        Ok(()) => {
+            cleanup_temp_file(staged);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            cleanup_temp_file(staged);
+            Err(CatalogError::Io(format!(
+                "refusing to overwrite existing destination file {}",
+                dest.display()
+            )))
+        }
+        Err(_) => {
+            // Filesystem without hard-link support (e.g. FAT32/exFAT): use atomic `create_new(true)`
+            // so a concurrently created `dest` is NEVER overwritten.
+            let copy_res = (|| -> io::Result<()> {
+                let mut reader = fs::File::open(staged)?;
+                let mut writer = OpenOptions::new().write(true).create_new(true).open(dest)?;
+                io::copy(&mut reader, &mut writer)?;
+                writer.sync_all()?;
+                Ok(())
+            })();
+            cleanup_temp_file(staged);
+            match copy_res {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(CatalogError::Io(
+                    format!(
+                        "refusing to overwrite existing destination file {}",
+                        dest.display()
+                    ),
+                )),
+                Err(e) => Err(CatalogError::Io(format!(
+                    "commit downloaded file {}: {e}",
+                    dest.display()
+                ))),
+            }
+        }
+    }
+}
 
 use bp_catalog::cache::{ManifestBucket, unix_now};
 use bp_catalog::connectors::{alphacoders, wallhaven};
@@ -39,6 +287,7 @@ use crate::commands::AppEnv;
 pub struct HostHttpFetcher<'a> {
     host: &'a dyn WallpaperHost,
     timeout_ms: u32,
+    last_rate_limit_retry_after: Option<Duration>,
 }
 
 impl<'a> HostHttpFetcher<'a> {
@@ -50,13 +299,20 @@ impl<'a> HostHttpFetcher<'a> {
         Self {
             host,
             timeout_ms: timeout_ms.max(1_000),
+            last_rate_limit_retry_after: None,
         }
+    }
+
+    /// Returns the most recent `Retry-After` delay observed on an HTTP 429/503 response.
+    pub(crate) fn last_rate_limit_retry_after(&self) -> Option<Duration> {
+        self.last_rate_limit_retry_after
     }
 
     fn fetch_ex(
         &mut self,
         req: &FetchRequest,
     ) -> Result<(FetchResponse, Option<Duration>), CatalogError> {
+        self.last_rate_limit_retry_after = None;
         static DL_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
@@ -95,9 +351,16 @@ impl<'a> HostHttpFetcher<'a> {
                 } else {
                     info.http_status
                 };
+                if status == 429 || status == 503 {
+                    self.last_rate_limit_retry_after = retry_after;
+                }
+                if info.err_code != BP_OK && (status == 0 || status == 200) {
+                    cleanup_temp_file(&tmp);
+                    return Err(map_host_http_error(info.err_code, req.max_bytes, &safe_url));
+                }
                 if status == 200 && info.err_code == BP_OK {
                     let is_regular = fs::symlink_metadata(&tmp)
-                        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                        .map(|m| is_regular_meta(&m))
                         .unwrap_or(false);
                     if !is_regular {
                         cleanup_temp_file(&tmp);
@@ -153,9 +416,7 @@ fn map_host_http_error(code: i32, max_bytes: u64, safe_url: &str) -> CatalogErro
 }
 
 fn cleanup_temp_file(path: &Path) {
-    if let Err(e) = fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(e) = remove_file_retry(path) {
         eprintln!(
             "rastra: failed to clean temporary HTTP buffer {}: {e}",
             path.display()
@@ -191,7 +452,26 @@ impl HttpFetcher for HostHttpFetcher<'_> {
                 dest.display()
             )));
         }
-        let dest_str = dest.to_string_lossy().into_owned();
+        let parent = dest.parent().ok_or_else(|| {
+            CatalogError::Io(format!("invalid destination path {}", dest.display()))
+        })?;
+        ensure_safe_dir(parent).map_err(CatalogError::Io)?;
+
+        static FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        let staged = parent.join(format!(
+            ".{name}.{}.{seq}.{nanos:x}.part",
+            std::process::id()
+        ));
+        let staged_str = staged.to_string_lossy().into_owned();
         let headers: Vec<HttpHeader> = req
             .headers
             .iter()
@@ -203,7 +483,7 @@ impl HttpFetcher for HostHttpFetcher<'_> {
         let safe_url = bp_catalog::url::redact_url_for_log(&req.url);
         match self.host.http_download_ex(
             &req.url,
-            &dest_str,
+            &staged_str,
             req.max_bytes,
             self.timeout_ms,
             None,
@@ -215,38 +495,43 @@ impl HttpFetcher for HostHttpFetcher<'_> {
                 } else {
                     info.http_status
                 };
+                if info.err_code != BP_OK && (status == 0 || status == 200) {
+                    cleanup_temp_file(&staged);
+                    return Err(map_host_http_error(info.err_code, req.max_bytes, &safe_url));
+                }
                 if status == 200 && info.err_code == BP_OK {
-                    let meta = match fs::symlink_metadata(dest) {
-                        Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => m,
+                    let meta = match fs::symlink_metadata(&staged) {
+                        Ok(m) if is_regular_meta(&m) => m,
                         Ok(_) => {
-                            cleanup_temp_file(dest);
+                            cleanup_temp_file(&staged);
                             return Err(CatalogError::Io(format!(
                                 "non-regular downloaded file {}",
-                                dest.display()
+                                staged.display()
                             )));
                         }
                         Err(e) => {
-                            cleanup_temp_file(dest);
+                            cleanup_temp_file(&staged);
                             return Err(CatalogError::Io(format!(
                                 "stat downloaded file {}: {e}",
-                                dest.display()
+                                staged.display()
                             )));
                         }
                     };
                     if meta.len() > req.max_bytes {
-                        cleanup_temp_file(dest);
+                        cleanup_temp_file(&staged);
                         return Err(CatalogError::SizeCap {
                             cap: req.max_bytes,
                             got: meta.len(),
                         });
                     }
+                    publish_no_overwrite(&staged, dest)?;
                     Ok(FetchFileResponse {
                         status: 200,
                         bytes: meta.len(),
                         final_url: req.url.clone(),
                     })
                 } else {
-                    cleanup_temp_file(dest);
+                    cleanup_temp_file(&staged);
                     Ok(FetchFileResponse {
                         status,
                         bytes: 0,
@@ -255,7 +540,7 @@ impl HttpFetcher for HostHttpFetcher<'_> {
                 }
             }
             Err(code) => {
-                cleanup_temp_file(dest);
+                cleanup_temp_file(&staged);
                 Err(map_host_http_error(code, req.max_bytes, &safe_url))
             }
         }
@@ -319,6 +604,106 @@ pub fn resolve_alphacoders_api_key(cfg: &WallpaperConfig, env: &AppEnv) -> Optio
     )
 }
 
+fn read_secret_file_no_follow(parent: &Path, key_file: &Path) -> Option<String> {
+    let parent_meta = fs::symlink_metadata(parent).ok()?;
+    if is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+        eprintln!(
+            "rastra: ignoring secret key inside non-regular or symlinked config dir {}",
+            parent.display()
+        );
+        return None;
+    }
+
+    let lmeta = fs::symlink_metadata(key_file).ok()?;
+    if !is_regular_meta(&lmeta) {
+        eprintln!(
+            "rastra: ignoring non-regular or symlinked secret key file {}",
+            key_file.display()
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lmeta.permissions().mode();
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "rastra: ignoring world/group-readable {} (mode {:o}); use chmod 600",
+                key_file.display(),
+                mode & 0o777
+            );
+            return None;
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open reparse point itself (no-follow) so handle metadata check closes TOCTOU.
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // macOS `<sys/fcntl.h>`: O_NOFOLLOW = 0x0100 (never follow symlinks or hang on symlinked FIFO).
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x2_0000);
+    }
+    let file = opts.open(key_file).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !is_regular_meta(&fmeta) {
+        eprintln!(
+            "rastra: ignoring non-regular or reparse-point secret key handle {}",
+            key_file.display()
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            eprintln!(
+                "rastra: ignoring secret key file changed between stat and open {}",
+                key_file.display()
+            );
+            return None;
+        }
+        if fmeta.permissions().mode() & 0o077 != 0 {
+            eprintln!(
+                "rastra: ignoring world/group-readable {} after open; use chmod 600",
+                key_file.display()
+            );
+            return None;
+        }
+    }
+    if fmeta.len() > 256 {
+        eprintln!(
+            "rastra: ignoring oversized secret key file {} ({} bytes)",
+            key_file.display(),
+            fmeta.len()
+        );
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len() as usize);
+    file.take(257).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn resolve_secret_key(
     env_var: &str,
     cfg_value: Option<&str>,
@@ -337,37 +722,7 @@ fn resolve_secret_key(
     let cfg_path = PathBuf::from(env.config_path());
     if let Some(parent) = cfg_path.parent() {
         let key_file = parent.join(key_filename);
-        let Ok(meta) = fs::symlink_metadata(&key_file) else {
-            return None;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            eprintln!(
-                "rastra: ignoring non-regular or symlinked secret key file {}",
-                key_file.display()
-            );
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode();
-            if mode & 0o077 != 0 {
-                eprintln!(
-                    "rastra: ignoring world/group-readable {} (mode {:o}); use chmod 600",
-                    key_file.display(),
-                    mode & 0o777
-                );
-                return None;
-            }
-        }
-        if let Ok(bytes) = read_file_capped(&key_file, 256)
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
+        return read_secret_file_no_follow(parent, &key_file);
     }
     None
 }
@@ -428,6 +783,9 @@ pub fn catalog_v2_search_dirs(env: &AppEnv) -> Vec<PathBuf> {
     // 3. Working-directory fallback is dev-only (never trusted in release builds).
     #[cfg(debug_assertions)]
     dirs.push(PathBuf::from("catalog").join("v2"));
+
+    let mut seen = HashSet::with_capacity(dirs.len());
+    dirs.retain(|d| seen.insert(d.clone()));
     dirs
 }
 
@@ -488,22 +846,33 @@ fn bucket_registry() -> &'static Mutex<HashMap<PathBuf, SharedBucket>> {
 }
 
 fn shared_manifest_bucket(root: &Path) -> Result<SharedBucket, CatalogError> {
-    fs::create_dir_all(root).map_err(|e| {
-        CatalogError::Io(format!("create manifest bucket dir {}: {e}", root.display()))
-    })?;
+    ensure_safe_dir(root).map_err(CatalogError::Io)?;
     let key = fs::canonicalize(root).map_err(|e| {
         CatalogError::Io(format!(
             "canonicalize manifest bucket dir {}: {e}",
             root.display()
         ))
     })?;
+    {
+        let map = bucket_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bucket) = map.get(&key) {
+            return Ok(Arc::clone(bucket));
+        }
+    }
+    // Open outside the global registry lock so slow file I/O never stalls unrelated buckets.
+    let bucket = ManifestBucket::open(&key)?;
     let mut map = bucket_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(bucket) = map.get(&key) {
-        return Ok(Arc::clone(bucket));
+    if let Some(existing) = map.get(&key) {
+        return Ok(Arc::clone(existing));
     }
-    let bucket = ManifestBucket::open(&key)?;
+    // Reclaim idle entries whose directories were removed so long sessions/tests never grow unbounded.
+    if map.len() >= 32 {
+        map.retain(|path, arc| Arc::strong_count(arc) > 1 || path.is_dir());
+    }
     let arc: SharedBucket = Arc::new(Mutex::new(bucket));
     map.insert(key, Arc::clone(&arc));
     Ok(arc)
@@ -585,9 +954,16 @@ fn load_builtin_v2_candidate() -> Option<LocalV2Candidate> {
 fn find_best_local_v2(env: &AppEnv) -> Option<LocalV2Candidate> {
     let mut best: Option<LocalV2Candidate> = load_builtin_v2_candidate();
     for dir in catalog_v2_search_dirs(env) {
+        if fs::symlink_metadata(&dir).is_ok_and(|m| is_symlink_or_reparse(&m) || !m.is_dir()) {
+            eprintln!(
+                "rastra: skipped symlinked/reparse catalog dir {}",
+                dir.display()
+            );
+            continue;
+        }
         let m_path = dir.join("manifest.json");
         let i_path = dir.join("index.lz4");
-        if !m_path.is_file() || !i_path.is_file() {
+        if !is_regular_file(&m_path) || !is_regular_file(&i_path) {
             continue;
         }
         let m_bytes = match read_file_capped(&m_path, MAX_V2_MANIFEST_BYTES) {
@@ -686,6 +1062,7 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
         }
     };
 
+    let mut upgrade_failed_cand = false;
     {
         let mut guard = lock_bucket(&bucket);
         let installed_rev = load_installed_v2(&mut guard, now)
@@ -700,16 +1077,30 @@ pub fn load_catalog(env: &AppEnv) -> LoadedCatalog {
                 now,
             )
         {
+            upgrade_failed_cand = true;
             let loc = cand
                 .dir
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_else(|| "<builtin-v2>".to_string());
-            eprintln!("rastra: skipped invalid local catalog/v2 at {loc}: {e}");
+            eprintln!("rastra: failed to persist newer catalog/v2 from {loc}: {e}");
         }
     }
 
-    let tier = {
+    let tier = if upgrade_failed_cand {
+        if let Some(cand) = best {
+            return LoadedCatalog {
+                tier: CatalogTier::V2(V2Loaded {
+                    manifest: cand.manifest,
+                    index: cand.index,
+                }),
+                local_v2_dir: cand.dir,
+                bucket_root,
+            };
+        }
+        let mut guard = lock_bucket(&bucket);
+        load_v2_or_v1(&mut guard, now, &offline_v1)
+    } else {
         let mut guard = lock_bucket(&bucket);
         load_v2_or_v1(&mut guard, now, &offline_v1)
     };
@@ -869,10 +1260,12 @@ pub fn resolve_v2_detail_with_timeout(
     // 2. Check local/installed `catalog/v2/details-XX.lz4` (offline zero-network path).
     if let Some(dir) = local_v2_dir {
         let local_path = dir.join(&shard.file);
-        if local_path.is_file() {
+        if is_regular_file(&local_path) {
             match read_file_capped(&local_path, MAX_DETAILS_LZ4_BYTES) {
                 Ok(bytes) => match decode_details(shard, &bytes) {
                     Ok(decoded) => {
+                        let arc = Arc::new(decoded);
+                        let out = pick(&arc)?;
                         if let Some(b) = &bucket {
                             let mut guard = lock_bucket(b);
                             if let Err(e) = guard.put(&key, &bytes, now) {
@@ -882,8 +1275,6 @@ pub fn resolve_v2_detail_with_timeout(
                                 );
                             }
                         }
-                        let arc = Arc::new(decoded);
-                        let out = pick(&arc)?;
                         shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
                         shard_cache.insert(lru_key, arc);
                         return Ok(out);
@@ -911,6 +1302,8 @@ pub fn resolve_v2_detail_with_timeout(
     if let Some(bytes) = builtin_v2_shard_bytes(shard_id)
         && let Ok(decoded) = decode_details(shard, bytes)
     {
+        let arc = Arc::new(decoded);
+        let out = pick(&arc)?;
         if let Some(b) = &bucket {
             let mut guard = lock_bucket(b);
             if let Err(e) = guard.put(&key, bytes, now) {
@@ -920,8 +1313,6 @@ pub fn resolve_v2_detail_with_timeout(
                 );
             }
         }
-        let arc = Arc::new(decoded);
-        let out = pick(&arc)?;
         shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
         shard_cache.insert(lru_key, arc);
         return Ok(out);
@@ -949,14 +1340,14 @@ pub fn resolve_v2_detail_with_timeout(
     }
     let decoded = decode_details(shard, &resp.body)
         .map_err(|e| format!("lazy details decode {}: {e}", shard.file))?;
+    let arc = Arc::new(decoded);
+    let out = pick(&arc)?;
     if let Some(b) = &bucket {
         let mut guard = lock_bucket(b);
         if let Err(e) = guard.put(&key, &resp.body, now) {
             eprintln!("rastra: failed to cache fetched details shard {}: {e}", shard.file);
         }
     }
-    let arc = Arc::new(decoded);
-    let out = pick(&arc)?;
     shard_lru_insert(lru_key.clone(), Arc::clone(&arc));
     shard_cache.insert(lru_key, arc);
     Ok(out)
@@ -1643,6 +2034,293 @@ mod tests {
             ),
             None
         );
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn host_http_fetcher_rejects_non_ok_err_code_with_http_200() {
+        struct BadErrCodeHost;
+        impl WallpaperHost for BadErrCodeHost {
+            fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 0 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn http_download_ex(
+                &self,
+                _: &str,
+                _: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[HttpHeader],
+            ) -> Result<HttpDownloadResult, BpErr> {
+                Ok(HttpDownloadResult {
+                    err_code: BP_ERR_TOO_LARGE,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: 0,
+                    sha256_hex: String::new(),
+                })
+            }
+        }
+
+        let host = BadErrCodeHost;
+        let mut fetcher = HostHttpFetcher::new(&host);
+        let req = FetchRequest::get("https://images.metmuseum.org/a.jpg", 1024);
+        assert!(matches!(
+            fetcher.fetch(&req),
+            Err(CatalogError::SizeCap { cap: 1024, .. })
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_errcode200_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("out.bin");
+        assert!(matches!(
+            fetcher.fetch_to_file(&req, &dest),
+            Err(CatalogError::SizeCap { cap: 1024, .. })
+        ));
+        assert!(!dest.exists());
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn host_http_fetcher_fetch_to_file_never_overwrites_or_deletes_concurrently_created_dest() {
+        struct RacingHost {
+            dest: PathBuf,
+        }
+        impl WallpaperHost for RacingHost {
+            fn host_caps(&self) -> u64 { BP_CAP_HTTP_STREAM }
+            fn platform_os(&self) -> i32 { 0 }
+            fn list_monitors(&self) -> Vec<MonitorInfo> { Vec::new() }
+            fn is_fullscreen_active(&self) -> bool { false }
+            fn is_on_battery(&self) -> bool { false }
+            fn is_low_power_mode(&self) -> bool { false }
+            fn current_exe_path(&self) -> String { String::new() }
+            fn render_shader_png(&self, _: &str, _: &[u8], _: i32, _: i32, _: f32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn save_rgba_png(&self, _: &[u8], _: i32, _: i32, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn render_image_fx_png(&self, _: &RenderImageFxOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn ipc_request(&self, _: &str, _: &str) -> Result<String, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn spawn_daemon(&self, _: &str, _: &str) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_daemon(&self, _: &str, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn force_stop(&self, _: i64, _: &str, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn spawn_detached(&self, _: &str, _: &[&str]) -> Result<i64, BpErr> { Err(BP_ERR_UNSUPPORTED) }
+            fn terminate_pid(&self, _: i64) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_video(&self, _: &RunVideoOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_shader(&self, _: &RunShaderOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_web(&self, _: &RunWebOpts<'_>) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn run_rgba_image(&self, _: &[u8], _: i32, _: i32, _: i32, _: i32, _: i32) -> BpErr { BP_ERR_UNSUPPORTED }
+            fn http_download_ex(
+                &self,
+                _: &str,
+                staged_path: &str,
+                _: u64,
+                _: u32,
+                _: Option<&[u8; 32]>,
+                _: &[HttpHeader],
+            ) -> Result<HttpDownloadResult, BpErr> {
+                // Simulate another process creating `dest` mid-download.
+                fs::write(&self.dest, b"OTHER_WRITER_DATA").map_err(|_| BP_ERR_IO)?;
+                fs::write(staged_path, b"MY_DOWNLOAD_DATA").map_err(|_| BP_ERR_IO)?;
+                Ok(HttpDownloadResult {
+                    err_code: BP_OK,
+                    http_status: 200,
+                    retry_after_sec: 0,
+                    bytes_written: 16,
+                    sha256_hex: sha256_hex(b"MY_DOWNLOAD_DATA"),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_fetch_race_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("target.bin");
+        let host = RacingHost { dest: dest.clone() };
+        let mut fetcher = HostHttpFetcher::new(&host);
+        let req = FetchRequest::get("https://images.metmuseum.org/a.jpg", 1024);
+        let err = fetcher.fetch_to_file(&req, &dest).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"OTHER_WRITER_DATA",
+            "concurrently created dest must remain intact"
+        );
+        cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn exe_ancestor_walk_handles_windows_verbatim_and_unc_paths() {
+        let verbatim = Path::new(r"\\?\C:\repo\target\debug\build\bp-app\abc123\out\rastra.exe");
+        let mut dirs = Vec::new();
+        push_exe_ancestor_catalog_v2_dirs(verbatim, &mut dirs);
+        assert!(
+            dirs.contains(&PathBuf::from(r"\\?\C:\repo\catalog\v2")),
+            "expected verbatim ancestor walk to reach repo catalog/v2, got: {dirs:?}"
+        );
+
+        let unc = Path::new(r"\\fileserver\share\repo\target\debug\rastra.exe");
+        let mut unc_dirs = Vec::new();
+        push_exe_ancestor_catalog_v2_dirs(unc, &mut unc_dirs);
+        assert!(
+            unc_dirs.contains(&PathBuf::from(r"\\fileserver\share\repo\catalog\v2")),
+            "expected UNC ancestor walk to reach repo catalog/v2, got: {unc_dirs:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_secret_key_rejects_windows_junction_parent_and_accepts_regular_file() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_win_junction_secret_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        let real_dir = root.join("real_secret_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(real_dir.join("wallhaven.key"), "wh_secret_through_junction\n").unwrap();
+
+        let fake_appdata = root.join("appdata");
+        fs::create_dir_all(&fake_appdata).unwrap();
+        let rastra_junction = fake_appdata.join("Rastra");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&rastra_junction)
+            .arg(&real_dir)
+            .output()
+            .expect("invoke mklink /J");
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let env = AppEnv {
+            os_tag: 2,
+            home: root.to_string_lossy().into_owned(),
+            appdata: fake_appdata.to_string_lossy().into_owned(),
+            local_appdata: root.to_string_lossy().into_owned(),
+            system_root: String::new(),
+        };
+        let cfg = WallpaperConfig::default();
+        assert_eq!(
+            resolve_secret_key(
+                "RASTRA_TEST_UNSET_WIN_KEY_VAR",
+                cfg.wallhaven_api_key.as_opt_str(),
+                "wallhaven.key",
+                &env
+            ),
+            None,
+            "junction parent directory must be rejected for secret key files"
+        );
+
+        // Regular directory + regular key file works and trims whitespace; >256 bytes rejected.
+        let clean_appdata = root.join("clean_appdata");
+        let clean_rastra = clean_appdata.join("Rastra");
+        fs::create_dir_all(&clean_rastra).unwrap();
+        fs::write(clean_rastra.join("wallhaven.key"), "  wh_valid_key_123 \r\n").unwrap();
+        let clean_env = AppEnv {
+            appdata: clean_appdata.to_string_lossy().into_owned(),
+            ..env
+        };
+        assert_eq!(
+            resolve_secret_key(
+                "RASTRA_TEST_UNSET_WIN_KEY_VAR",
+                None,
+                "wallhaven.key",
+                &clean_env
+            ),
+            Some("wh_valid_key_123".to_string())
+        );
+        fs::write(clean_rastra.join("wallhaven.key"), "x".repeat(300)).unwrap();
+        assert_eq!(
+            resolve_secret_key(
+                "RASTRA_TEST_UNSET_WIN_KEY_VAR",
+                None,
+                "wallhaven.key",
+                &clean_env
+            ),
+            None
+        );
+
+        let _ = fs::remove_dir(&rastra_junction);
+        cleanup_temp_dir(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_replace_retry_recovers_from_readonly_and_transient_sharing_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "rastra_win_rename_retry_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        cleanup_temp_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Overwriting a read-only regular file succeeds.
+        let dest = root.join("dest.jpg");
+        let src = root.join("src.tmp");
+        fs::write(&dest, b"old-bytes").unwrap();
+        let mut perms = fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms).unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        rename_replace_retry(&src, &dest).expect("rename over readonly target must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"new-bytes");
+
+        // 2. Transient exclusive lock held for 45 ms clears during retry backoff.
+        let src2 = root.join("src2.tmp");
+        fs::write(&src2, b"after-lock-bytes").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .expect("open dest exclusively");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(45));
+            drop(locked);
+        });
+        rename_replace_retry(&src2, &dest).expect("rename must retry past transient sharing lock");
+        releaser.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"after-lock-bytes");
+
+        // 3. `remove_file_retry` removes a read-only regular file cleanly.
+        let ro_file = root.join("readonly_delete.tmp");
+        fs::write(&ro_file, b"ro-data").unwrap();
+        let mut ro_perms = fs::metadata(&ro_file).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&ro_file, ro_perms).unwrap();
+        remove_file_retry(&ro_file).expect("remove_file_retry must clear readonly bit and delete");
+        assert!(!ro_file.exists());
+
         cleanup_temp_dir(&root);
     }
 }

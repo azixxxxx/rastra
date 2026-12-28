@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,7 +30,8 @@ use bp_ui::virtual_grid::AssetId;
 use crate::catalog_runtime::resolve_v2_detail;
 use crate::commands::{AppEnv, install_depth_model_verified};
 use crate::gui::apply_worker::{
-    download_extra_source_master, download_wallhaven_master, resolve_verified_catalog_entry,
+    download_extra_source_master_cancellable, download_wallhaven_master_cancellable,
+    resolve_verified_catalog_entry_cancellable,
 };
 use crate::gui::studio_preview::{
     FileMetaStamp, MAX_CUSTOM_WGSL_BYTES, compact_shader_err, decode_studio_image,
@@ -205,9 +206,19 @@ struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        if let Ok(mut done) = self.0.0.lock() {
-            *done = true;
-            self.0.1.notify_all();
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.1.notify_all();
+    }
+}
+
+fn bump_gen(atom: &AtomicU64) -> u64 {
+    let mut cur = atom.load(Ordering::SeqCst);
+    loop {
+        let next = cur.wrapping_add(1).max(1);
+        match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(obs) => cur = obs,
         }
     }
 }
@@ -248,6 +259,7 @@ pub(crate) struct MasterResolver {
     install_tx: Sender<(u64, ModelInstallOutcome)>,
     install_rx: Receiver<(u64, ModelInstallOutcome)>,
     install_gen: u64,
+    install_cancel: Arc<AtomicBool>,
     install_done: Arc<(Mutex<bool>, Condvar)>,
     install_handle: Option<JoinHandle<()>>,
     install_in_flight: bool,
@@ -380,6 +392,7 @@ impl MasterResolver {
             install_tx,
             install_rx,
             install_gen: 0,
+            install_cancel: Arc::new(AtomicBool::new(false)),
             install_done,
             install_handle: None,
             install_in_flight: false,
@@ -413,35 +426,29 @@ impl MasterResolver {
         {
             return Some(self.current_shader_generation());
         }
-        if let Ok(mut st) = self.shader_shared.0.lock() {
-            let generation = self
-                .shader_gen
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1);
-            self.active_shader_target = Some((asset_id, key.clone(), is_custom_path));
-            st.pending = Some(ShaderCompileJob {
-                generation,
-                asset_id,
-                key,
-                is_custom_path,
-                os_shader_tag,
-            });
-            self.shader_shared.1.notify_all();
-            Some(generation)
-        } else {
-            None
-        }
+        let mut st = self.shader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = bump_gen(&self.shader_gen);
+        self.active_shader_target = Some((asset_id, key.clone(), is_custom_path));
+        st.pending = Some(ShaderCompileJob {
+            generation,
+            asset_id,
+            key,
+            is_custom_path,
+            os_shader_tag,
+        });
+        self.shader_shared.1.notify_all();
+        Some(generation)
     }
 
-    /// Cancel any in-flight Studio shader compilation job.
+    /// Cancel any in-flight Studio shader compilation job and drain stale outcomes.
     pub(crate) fn cancel_shader(&mut self) {
         if self.active_shader_target.is_some() {
-            self.shader_gen.fetch_add(1, Ordering::SeqCst);
+            bump_gen(&self.shader_gen);
             self.active_shader_target = None;
-            if let Ok(mut st) = self.shader_shared.0.lock() {
-                st.pending = None;
-            }
+            let mut st = self.shader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending = None;
         }
+        while self.shader_rx.try_recv().is_ok() {}
     }
 
     /// Non-blocking drain of the latest completed shader compilation matching `shader_gen`.
@@ -460,7 +467,20 @@ impl MasterResolver {
         if let Some((aid, key, is_custom_path)) = self.active_shader_target.clone()
             && self.shader_handle.as_ref().is_none_or(|h| h.is_finished())
         {
+            if let Some(h) = self.shader_handle.take()
+                && h.join().is_err()
+            {
+                eprintln!("rastra: shader compiler worker panicked on exit");
+            }
+            while let Ok(out) = self.shader_rx.try_recv() {
+                if out.generation == cur {
+                    latest = Some(out);
+                }
+            }
             self.active_shader_target = None;
+            if latest.is_some() {
+                return latest;
+            }
             return Some(ShaderCompileOutcome {
                 generation: cur,
                 asset_id: aid,
@@ -491,35 +511,30 @@ impl MasterResolver {
         if in_failure_backoff(&self.failed_master, asset_id) {
             return false;
         }
-        if let Ok(mut st) = self.master_shared.0.lock() {
-            let generation = self
-                .master_gen
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1);
-            self.active_master_asset = Some(asset_id);
-            st.pending = Some(MasterJob {
-                generation,
-                asset_id,
-                source,
-                env,
-            });
-            self.master_shared.1.notify_all();
-            true
-        } else {
-            false
-        }
+        let mut st = self.master_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = bump_gen(&self.master_gen);
+        self.active_master_asset = Some(asset_id);
+        st.pending = Some(MasterJob {
+            generation,
+            asset_id,
+            source,
+            env,
+        });
+        self.master_shared.1.notify_all();
+        true
     }
 
-    /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card).
+    /// Cancel any in-flight 4K master job (e.g. when switching to a shader or local cached card)
+    /// and immediately release any buffered 4K RGBA outcome from `master_rx`.
     /// Preserves per-asset failure cooldowns so alternating offline cards does not bypass backoff.
     pub(crate) fn cancel_master(&mut self) {
         if self.active_master_asset.is_some() {
-            self.master_gen.fetch_add(1, Ordering::SeqCst);
+            bump_gen(&self.master_gen);
             self.active_master_asset = None;
-            if let Ok(mut st) = self.master_shared.0.lock() {
-                st.pending = None;
-            }
+            let mut st = self.master_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending = None;
         }
+        while self.master_rx.try_recv().is_ok() {}
     }
 
     /// Returns `true` when `asset_id` currently has an in-flight 4K master job.
@@ -554,7 +569,25 @@ impl MasterResolver {
         if let Some(aid) = self.active_master_asset
             && self.master_handle.as_ref().is_none_or(|h| h.is_finished())
         {
+            if let Some(h) = self.master_handle.take()
+                && h.join().is_err()
+            {
+                eprintln!("rastra: master resolver worker panicked on exit");
+            }
+            while let Ok(out) = self.master_rx.try_recv() {
+                if out.generation == cur {
+                    latest = Some(out);
+                }
+            }
             self.active_master_asset = None;
+            if let Some(ref out) = latest {
+                if out.result.is_err() {
+                    record_failure(&mut self.failed_master, out.asset_id);
+                } else {
+                    self.failed_master.remove(&out.asset_id);
+                }
+                return latest;
+            }
             record_failure(&mut self.failed_master, aid);
             return Some(MasterOutcome {
                 generation: cur,
@@ -565,13 +598,16 @@ impl MasterResolver {
         None
     }
 
-    /// Cancel any in-flight depth job (e.g., on 4K master upgrade, selection change, or Depth AI OFF).
+    /// Cancel any in-flight depth job (e.g., on 4K master upgrade, selection change, or Depth AI OFF)
+    /// and release any unread depth outcome immediately.
     pub(crate) fn cancel_depth(&mut self) {
-        self.depth_gen.fetch_add(1, Ordering::SeqCst);
+        bump_gen(&self.depth_gen);
         self.active_depth_asset = None;
-        if let Ok(mut st) = self.depth_shared.0.lock() {
+        {
+            let mut st = self.depth_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_depth = None;
         }
+        while self.depth_rx.try_recv().is_ok() {}
     }
 
     /// Record a depth failure (e.g. GPU upload failure) into per-asset exponential backoff.
@@ -604,23 +640,20 @@ impl MasterResolver {
         if in_failure_backoff(&self.failed_depth, asset_id) {
             return false;
         }
-        if let Ok(mut st) = self.depth_shared.0.lock() {
-            let generation = self.depth_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-            self.active_depth_asset = Some((asset_id, sample_fp));
-            st.pending_depth = Some(DepthJob {
-                generation,
-                asset_id,
-                cache_dir,
-                cache_key,
-                rgba,
-                width,
-                height,
-            });
-            self.depth_shared.1.notify_all();
-            true
-        } else {
-            false
-        }
+        let mut st = self.depth_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = bump_gen(&self.depth_gen);
+        self.active_depth_asset = Some((asset_id, sample_fp));
+        st.pending_depth = Some(DepthJob {
+            generation,
+            asset_id,
+            cache_dir,
+            cache_key,
+            rgba,
+            width,
+            height,
+        });
+        self.depth_shared.1.notify_all();
+        true
     }
 
     /// Non-blocking drain of the latest completed `512x288` R8 depth map.
@@ -645,7 +678,25 @@ impl MasterResolver {
         if let Some((aid, _)) = self.active_depth_asset
             && self.depth_handle.as_ref().is_none_or(|h| h.is_finished())
         {
+            if let Some(h) = self.depth_handle.take()
+                && h.join().is_err()
+            {
+                eprintln!("rastra: depth worker panicked on exit");
+            }
+            while let Ok(out) = self.depth_rx.try_recv() {
+                if out.generation == cur {
+                    latest = Some(out);
+                }
+            }
             self.active_depth_asset = None;
+            if let Some(ref out) = latest {
+                if out.result.is_err() {
+                    record_failure(&mut self.failed_depth, out.asset_id);
+                } else {
+                    self.failed_depth.remove(&out.asset_id);
+                }
+                return latest;
+            }
             record_failure(&mut self.failed_depth, aid);
             return Some(DepthOutcome {
                 generation: cur,
@@ -697,12 +748,16 @@ impl MasterResolver {
         let next_gen = self.install_gen.wrapping_add(1).max(1);
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_bg = Arc::clone(&done);
+        let cancel_bg = Arc::clone(&self.install_cancel);
         let tx = self.install_tx.clone();
         let wake_bg = self.wake.clone();
         match thread::Builder::new()
             .name("rastra-depth-installer".to_string())
             .spawn(move || {
                 let _guard = DoneGuard(done_bg);
+                if cancel_bg.load(Ordering::SeqCst) {
+                    return;
+                }
                 let outcome =
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
                         Ok(out) => out,
@@ -711,10 +766,12 @@ impl MasterResolver {
                             status_msg: "DEPTH AI ERR: INSTALLER PANICKED".to_string(),
                         },
                     };
-                if let Err(e) = tx.send((next_gen, outcome)) {
-                    eprintln!("rastra: depth install channel closed: {e}");
-                } else if let Some(w) = &wake_bg {
-                    w.notify();
+                if !cancel_bg.load(Ordering::SeqCst) {
+                    if let Err(e) = tx.send((next_gen, outcome)) {
+                        eprintln!("rastra: depth install channel closed: {e}");
+                    } else if let Some(w) = &wake_bg {
+                        w.notify();
+                    }
                 }
             }) {
             Ok(h) => {
@@ -740,6 +797,18 @@ impl MasterResolver {
                 latest = Some(out);
             }
         }
+        // Reap finished installer thread handle promptly even after `install_in_flight` cleared.
+        if !self.install_in_flight
+            && let Some(h) = self.install_handle.take()
+        {
+            if h.is_finished() {
+                if h.join().is_err() {
+                    eprintln!("rastra: depth installer thread panicked");
+                }
+            } else {
+                self.install_handle = Some(h);
+            }
+        }
         if latest.is_some() {
             self.install_in_flight = false;
             if let Some(h) = self.install_handle.take() {
@@ -754,6 +823,9 @@ impl MasterResolver {
             return latest;
         }
         // D04-P2-4: liveness recovery if installer thread exited without sending an outcome.
+        // Join first to establish happens-before with the thread's final `tx.send(...)`, then
+        // re-drain `install_rx` so a normal completion right after the initial `try_recv` is never
+        // misreported as `INSTALLER EXITED`.
         if self.install_in_flight
             && self.install_handle.as_ref().is_none_or(|h| h.is_finished())
         {
@@ -762,6 +834,14 @@ impl MasterResolver {
                 && h.join().is_err()
             {
                 eprintln!("rastra: depth installer thread panicked on exit");
+            }
+            while let Ok((g, out)) = self.install_rx.try_recv() {
+                if g == cur_gen {
+                    latest = Some(out);
+                }
+            }
+            if latest.is_some() {
+                return latest;
             }
             return Some(ModelInstallOutcome {
                 ui_state: DepthModelUiState::Error,
@@ -772,29 +852,33 @@ impl MasterResolver {
     }
 }
 
-fn wait_and_join(done: &Arc<(Mutex<bool>, Condvar)>, handle: Option<JoinHandle<()>>, label: &str) {
+fn wait_and_join_until(
+    done: &Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+    deadline: Instant,
+    label: &str,
+) {
     let Some(h) = handle else {
         return;
     };
-    let exited = if let Ok(mut finished) = done.0.lock() {
-        let mut left = RESOLVER_DROP_GRACE;
+    let exited = {
+        let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut ok = *finished;
-        while !ok && !left.is_zero() {
-            let t0 = Instant::now();
-            match done.1.wait_timeout(finished, left) {
-                Ok((next, _)) => {
-                    finished = next;
-                    ok = *finished;
-                    left = left.saturating_sub(t0.elapsed());
-                }
-                Err(_) => break,
+        while !ok {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
             }
+            let (next, _) = done
+                .1
+                .wait_timeout(finished, left)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = next;
+            ok = *finished;
         }
         ok
-    } else {
-        false
     };
-    if exited {
+    if exited || h.is_finished() {
         if h.join().is_err() {
             eprintln!("rastra: {label} panicked on shutdown");
         }
@@ -806,20 +890,24 @@ fn wait_and_join(done: &Arc<(Mutex<bool>, Condvar)>, handle: Option<JoinHandle<(
 
 impl Drop for MasterResolver {
     fn drop(&mut self) {
-        self.master_gen.fetch_add(1, Ordering::SeqCst);
-        self.shader_gen.fetch_add(1, Ordering::SeqCst);
-        self.depth_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut st) = self.master_shared.0.lock() {
+        bump_gen(&self.master_gen);
+        bump_gen(&self.shader_gen);
+        bump_gen(&self.depth_gen);
+        self.install_cancel.store(true, Ordering::SeqCst);
+        {
+            let mut st = self.master_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.pending = None;
             self.master_shared.1.notify_all();
         }
-        if let Ok(mut st) = self.shader_shared.0.lock() {
+        {
+            let mut st = self.shader_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.pending = None;
             self.shader_shared.1.notify_all();
         }
-        if let Ok(mut st) = self.depth_shared.0.lock() {
+        {
+            let mut st = self.depth_shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.pending_depth = None;
             self.depth_shared.1.notify_all();
@@ -828,10 +916,12 @@ impl Drop for MasterResolver {
         let sh = self.shader_handle.take();
         let dh = self.depth_handle.take();
         let ih = self.install_handle.take();
-        wait_and_join(&self.master_done, mh, "master resolver");
-        wait_and_join(&self.shader_done, sh, "shader compiler");
-        wait_and_join(&self.depth_done, dh, "depth worker");
-        wait_and_join(&self.install_done, ih, "depth installer");
+        // Share ONE bounded shutdown deadline across all 4 worker lanes (never 4 x 500 ms).
+        let deadline = Instant::now() + RESOLVER_DROP_GRACE;
+        wait_and_join_until(&self.master_done, mh, deadline, "master resolver");
+        wait_and_join_until(&self.shader_done, sh, deadline, "shader compiler");
+        wait_and_join_until(&self.depth_done, dh, deadline, "depth worker");
+        wait_and_join_until(&self.install_done, ih, deadline, "depth installer");
     }
 }
 
@@ -846,6 +936,7 @@ fn resolve_master_job(
     shard_cache: &mut HashMap<String, Arc<V2Details>>,
     shard_order: &mut std::collections::VecDeque<String>,
 ) -> Result<DecodedMaster, String> {
+    let cancel = Some((gen_atom, job.generation));
     let path_str = match &job.source {
         MasterSource::LocalFile(p) => p.to_string_lossy().into_owned(),
         MasterSource::VideoPoster { video_path } => {
@@ -855,7 +946,9 @@ fn resolve_master_job(
             })?;
             poster.to_string_lossy().into_owned()
         }
-        MasterSource::CatalogV1(entry) => resolve_verified_catalog_entry(entry, host, &job.env)?,
+        MasterSource::CatalogV1(entry) => {
+            resolve_verified_catalog_entry_cancellable(entry, host, &job.env, cancel)?
+        }
         MasterSource::CatalogV2 {
             bucket_root,
             local_v2_dir,
@@ -902,13 +995,13 @@ fn resolve_master_job(
                 attribution: detail.attribution,
                 default_fx: detail.default_fx,
             };
-            resolve_verified_catalog_entry(&entry, host, &job.env)?
+            resolve_verified_catalog_entry_cancellable(&entry, host, &job.env, cancel)?
         }
         MasterSource::Wallhaven { id, master_url } => {
-            download_wallhaven_master(id, master_url, host, &job.env)?
+            download_wallhaven_master_cancellable(id, master_url, host, &job.env, cancel)?
         }
         MasterSource::ExtraSource { id, master_url } => {
-            download_extra_source_master(id, master_url, host, &job.env)?
+            download_extra_source_master_cancellable(id, master_url, host, &job.env, cancel)?
         }
     };
 
@@ -938,13 +1031,11 @@ fn master_worker_loop(
     loop {
         let job = {
             let (lock, cv) = &*shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending.is_none() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
-                    return;
-                };
+                let (next, _) = cv
+                    .wait_timeout(st, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
                 st = next;
             }
             if st.shutdown {
@@ -987,13 +1078,11 @@ fn shader_worker_loop(
     loop {
         let job = {
             let (lock, cv) = &*shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending.is_none() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
-                    return;
-                };
+                let (next, _) = cv
+                    .wait_timeout(st, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
                 st = next;
             }
             if st.shutdown {
@@ -1011,9 +1100,15 @@ fn shader_worker_loop(
             let cur_stamp = file_meta_stamp(&job.key);
             match read_file_capped(&job.key, MAX_CUSTOM_WGSL_BYTES) {
                 Ok(bytes) => {
+                    if is_stale(&gen_atom, job.generation) {
+                        continue;
+                    }
                     let hash = fnv1a_64(&bytes);
                     match String::from_utf8(bytes) {
                         Ok(wgsl) => {
+                            if is_stale(&gen_atom, job.generation) {
+                                continue;
+                            }
                             let compiled =
                                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     compile_custom_shader_for_os(
@@ -1075,13 +1170,11 @@ fn depth_worker_loop(
     loop {
         let depth_job = {
             let (lock, cv) = &*shared;
-            let Ok(mut st) = lock.lock() else {
-                return;
-            };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending_depth.is_none() && !st.shutdown {
-                let Ok((next, _)) = cv.wait_timeout(st, Duration::from_millis(250)) else {
-                    return;
-                };
+                let (next, _) = cv
+                    .wait_timeout(st, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
                 st = next;
             }
             if st.shutdown {
@@ -1351,5 +1444,68 @@ mod tests {
         let out = outcome.expect("panic must surface an Error outcome");
         assert_eq!(out.ui_state, DepthModelUiState::Error);
         assert!(!resolver.install_in_flight);
+    }
+
+    #[test]
+    fn master_resolver_drop_shares_single_grace_budget_and_reaps_cleanly() {
+        let mut resolver = MasterResolver::spawn();
+        // Launch a slow installer task exceeding RESOLVER_DROP_GRACE; Drop must share ONE
+        // 500 ms deadline across all 4 lanes instead of waiting 4 x 500 ms = 2000 ms.
+        assert!(resolver.spawn_model_install_task(|| {
+            thread::sleep(Duration::from_millis(900));
+            ModelInstallOutcome {
+                ui_state: DepthModelUiState::Ready,
+                status_msg: "DONE".to_string(),
+            }
+        }));
+        let start = Instant::now();
+        drop(resolver);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "MasterResolver::drop exceeded shared grace deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn master_resolver_custom_shader_compile_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!(
+            "rastra_shader_cancel_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wgsl_path = dir.join("invalid.wgsl");
+        fs::write(&wgsl_path, "this is not valid wgsl").unwrap();
+
+        let mut resolver = MasterResolver::spawn();
+        let g1 = resolver
+            .schedule_shader(10, wgsl_path.to_string_lossy().into_owned(), true, "windows")
+            .expect("scheduled shader");
+        assert!(g1 >= 1);
+        resolver.cancel_shader();
+        assert!(
+            resolver.poll_shader().is_none(),
+            "cancelled shader outcome must not be delivered"
+        );
+
+        let g2 = resolver
+            .schedule_shader(11, "aurora".to_string(), false, "windows")
+            .expect("scheduled builtin shader");
+        assert!(g2 > g1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut compiled = None;
+        while Instant::now() < deadline {
+            if let Some(out) = resolver.poll_shader() {
+                compiled = Some(out);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let out = compiled.expect("builtin shader compiled off-thread");
+        assert_eq!(out.generation, g2);
+        assert_eq!(out.asset_id, 11);
+        assert!(out.result.is_ok(), "aurora HLSL compile failed: {:?}", out.result.err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
