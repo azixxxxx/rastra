@@ -21,10 +21,12 @@ static CONDITION_VARIABLE g_graphics_cv = CONDITION_VARIABLE_INIT;
 // A video upgrade or reset retires the current generation. Healthy zero-ref
 // devices remain reusable for RASTRA_GRAPHICS_GRACE_MS (default 2000ms) so
 // rapid shader/photo switches avoid recreating the Intel UMD pool.
+#define BP_GRAPHICS_MAX_REUSE 48u
 typedef struct BpGraphics {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     unsigned refs;
+    uint32_t uses;
     bool video;
     bool retiring;
     bool retired;
@@ -184,7 +186,7 @@ HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **contex
     *device = NULL; *context = NULL;
     AcquireSRWLockExclusive(&g_graphics_lock);
     bp_graphics_wait_retiring_locked();
-    if (g_current && (g_current->invalidated ||
+    if (g_current && (g_current->invalidated || g_current->uses >= BP_GRAPHICS_MAX_REUSE ||
         ID3D11Device_GetDeviceRemovedReason(g_current->device) != S_OK)) {
         g_current->invalidated = true;
         g_current = NULL;
@@ -192,7 +194,8 @@ HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **contex
     HRESULT hr = S_OK;
     if (!g_current || (video && !g_current->video)) {
         for (BpGraphics *it = g_generations; it; it = it->next) {
-            if (it->device && it->context && !it->invalidated && (!video || it->video) &&
+            if (it->device && it->context && !it->invalidated &&
+                it->uses < BP_GRAPHICS_MAX_REUSE && (!video || it->video) &&
                 ID3D11Device_GetDeviceRemovedReason(it->device) == S_OK) {
                 g_current = it;
                 break;
@@ -215,6 +218,7 @@ HRESULT bp_win_shared_device(ID3D11Device **device, ID3D11DeviceContext **contex
         ID3D11Device_AddRef(*device);
         ID3D11DeviceContext_AddRef(*context);
         g_current->refs++;
+        g_current->uses++;
     }
     ReleaseSRWLockExclusive(&g_graphics_lock);
     return hr;
@@ -231,7 +235,8 @@ void bp_win_shared_device_release(ID3D11Device *device) {
     BpGraphics *g = *link;
     if (g && g->refs > 0u && --g->refs == 0u) {
         uint64_t grace_ms = bp_graphics_grace_ms();
-        bool healthy = !g->invalidated && ID3D11Device_GetDeviceRemovedReason(g->device) == S_OK;
+        bool healthy = !g->invalidated && g->uses < BP_GRAPHICS_MAX_REUSE &&
+            ID3D11Device_GetDeviceRemovedReason(g->device) == S_OK;
         if (grace_ms > 0u && healthy) {
             g->retiring = true; retire_g = g;
             flush_dev = g->device; flush_ctx = g->context;
