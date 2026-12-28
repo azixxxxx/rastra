@@ -1,10 +1,10 @@
-# Content Sources, Catalog v1/v2 & Caching (`v2.3.2`)
+# Content Sources, Catalog v1/v2 & Caching (`v2.4.0`)
 
-> **Status: `v2.3.1` specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006b](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md), [ADR-0009](../adr/0009-catalog-v2-precision-search-and-virtualized-library.md), [ADR-0011](../adr/0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md), and [ADR-0012](../adr/0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md)). License: MIT.**
+> **Status: `v2.4.0` specification (locked by [ADR-0004](../adr/0004-product-vision-ascii-magic-effects-and-open-sources.md), [ADR-0006b](../adr/0006-rust-core-clay-ui-and-extreme-optimization.md), [ADR-0007](../adr/0007-we-2d-scenes-webview-sandbox-and-open-catalog.md), [ADR-0009](../adr/0009-catalog-v2-precision-search-and-virtualized-library.md), [ADR-0011](../adr/0011-rastra-v21-fullres-wallhaven-adaptive-matrix-and-dual-living-photo.md), [ADR-0012](../adr/0012-rastra-v231-hybrid-static-dib-fx-perf-and-library-hygiene.md), and [ADR-0013](../adr/0013-win11-30mt-hardening-sota-98fx-and-2h-stress.md)). License: MIT.**
 
 Rastra separates its built-in verified 4K/8K catalog (`catalog/v1/index.json` + LZ4 `catalog/v2/`) from optional local scanners and user-controlled community feeds. No copyrighted third-party packs, proprietary API keys, or restrictive-license assets ship inside the repository or release binaries.
 
-## 1. Source Matrix (`v2.3.1`)
+## 1. Source Matrix (`v2.4.0`)
 
 | Source | Integration & Access | Default State | License / Policy |
 |---|---|---|---|
@@ -139,7 +139,7 @@ bp-catalog gc --root <dir> --quota-mib <n>
 
 ## 7. Catalog v2 (`rastra.catalog.v2`, ADR-0009)
 
-`v2.3.1` keeps `catalog/v1/index.json` (`71,956 B`, `59` items, `>= 3840x2160`, ceiling `300 KB`) as the zero-network first-launch fallback alongside the compressed external two-tier catalog in `catalog/v2/` with no embedded Base64 JPEGs:
+`v2.4.0` keeps `catalog/v1/index.json` (`71,956 B`, `59` items, `>= 3840x2160`, ceiling `300 KB`) as the zero-network first-launch fallback alongside the compressed external two-tier catalog in `catalog/v2/` with no embedded Base64 JPEGs:
 
 | File | Role | Hard cap |
 |---|---|---|
@@ -157,18 +157,18 @@ bp-catalog gc --root <dir> --quota-mib <n>
 - **DiskCache buckets (`crates/bp-catalog/src/cache.rs` + `v2_cache.rs`)**: beyond `CachePut`, dedicated bounded LRU buckets live under `<cache_root>/buckets/<name>/`: `manifest` (`16 MiB`/`64` items, revision-pinned indexes + lazy shards, keys persisted for pruning), `search_response` (`15m` TTL, `4 MiB`/`128` items, raw queries never persisted), `tag_proof` (`24h` TTL, `8 MiB`/`4096` items), and `thumbnail` (`64 MiB`/`2048` items, `2 MiB` per 480px file; SHA-256 computed post-bounded-download, origin tracked separately from the hashed key, single-owner batched metadata save via `flush()`).
 - **Catalog host allowlist additions**: `images2.metmuseum.org` (Met image redirect target), `openaccess-cdn.clevelandart.org`, `api.nga.gov`, `iip.smk.dk`, `iiif.wellcomecollection.org`.
 
-## 8. Extra Sources, `WEBB/ESO` Hardening & Global `ContentPurity` (`v2.1 -> v2.3.2`)
+## 8. Extra Sources, `WEBB/ESO` Hardening & Global `ContentPurity` (`v2.1 -> v2.4.0`)
 
 Rastra provides live-verified connectors behind a unified discovery facade (`ExtraSourceKind`, `SourcePage`, `ExtraSourceDiscovery` in `crates/bp-catalog/src/lib.rs`). All connectors enforce `#![forbid(unsafe_code)]`, zero network/HTTP crates, strict HTTPS CDN host allowlists, non-blocking rate limiting with mutex poison recovery, and secret redaction.
 
-In **`v2.3.2`**:
+In **`v2.4.0`**:
 - **7 Transparent Library Tabs**: `ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS` (`CURATED` renamed to `GALLERY`, `SPACE` renamed to `WEBB/ESO`; `POLY` removed in `v2.3.1`, code `4` tombstoned in `crates/bp-ui/src/state.rs`).
-- **Bulletproof `WEBB/ESO` Astrophotography Filter (`space_feeds.rs`, cache `v2`)**: ESA/Webb, ESA/Hubble, and ESO RSS feeds require a positive celestial photography cue on every item and reject press-release banners, calendars, workshops, holiday cards, HR/career graphics, telescope hardware/engineer photos, constellation star charts, chemical-composition graphs, spectra plots, and diagrams. Legacy non-`v2` cached RSS files are purged automatically on startup.
-- **Global `ContentPurity` (`SFW | SKETCHY | NSFW`)**:
+- **Bulletproof `WEBB/ESO` Astrophotography Filter (`space_feeds.rs`, cache `v2`)**: ESA/Webb, ESA/Hubble, and ESO RSS feeds require a positive celestial photography cue on every item and reject press-release banners, calendars, workshops, holiday cards, HR/career graphics, telescope hardware/engineer photos, constellation star charts, chemical-composition graphs, spectra plots, and diagrams. Legacy non-`v2` cached RSS files are purged automatically on startup (bounded strictly inside canonical `cache_root`).
+- **Global `ContentPurity` (`SFW | SKETCHY | NSFW`) & Fail-Closed Ledger (`ADR-0013`)**:
   - Controlled via a 1-click Library purity pill synchronized with `FILTERS`.
   - Governs `ANIME` (`konachan.net` for `SFW`, `konachan.com` for `SKETCHY`/`NSFW`, zero-key), `WALLHAVEN` (`SKETCHY` works without a key; `NSFW` requires a personal API key, degrades to `SKETCHY` and shows a non-blocking `ADD KEY` hint when absent), and `ALPHA` (Alpha Coders BYOK).
-  - Enforces unconditional illegal-tag bans across every purity level.
-  - Downgrading purity triggers an **instant multi-layer purge** clearing grid rows, `filter_cache`, `GpuThumbLru`, on-disk thumbnails, in-flight worker generations, `ApplyWorker::cancel()`, and the Studio hero.
+  - Enforces unconditional illegal-tag bans (hardened with 32-pass fail-closed percent-decoding across all 6 security call sites: `percent_decode_fixpoint_checked` at 5 sites + 32-pass per-layer loop in `byok::marker_rating`).
+  - Downgrading purity cancels and synchronizes all download workers via `commit_gate` (`ApplyWorker`, `MasterResolver`, `ThumbWorker`) strictly before deleting cache-bounded disk files and updating the fail-closed persistent **`NonSfwLedger`** (`non_sfw_ratings.json`, `MAX_NON_SFW_LEDGER_ENTRIES = 2048`, `is_confirmed_not_found`, `corrupt_fail_closed`), while purging grid rows, `filter_cache`, `GpuThumbLru`, and the Studio hero.
 
 | Source | Module & Tier | Auth Model | Rate Limits & Headers | License & Policy | Verified Hosts |
 |---|---|---|---|---|---|
@@ -179,6 +179,6 @@ In **`v2.3.2`**:
 
 ### Security & Hygiene Guarantees
 
-- **Zero credential leakage**: Wallhaven and Alpha Coders keys are redacted by `url::redact_url_for_log`, `FetchRequest::fmt`, `AlphaCodersClient::fmt`, `ExtraSourceConfig::fmt`, and `alphacoders::sanitize_error_text` (including case-transformed and URL-encoded copies).
+- **Zero credential leakage**: Wallhaven and Alpha Coders keys are redacted by `url::redact_url_for_log`, `url::redact_urls_in_text` (preserving query redaction across parenthesized paths and IPv6 literals), `FetchRequest::fmt`, `AlphaCodersClient::fmt`, `ExtraSourceConfig::fmt`, and `alphacoders::sanitize_error_text` (including case-transformed and URL-encoded copies).
 - **Zero lock across I/O**: Rate-limiter mutexes in `alphacoders.rs` and `konachan.rs` are locked strictly for in-memory timestamp inspection/updates, released before any HTTP call, and recover cleanly from poison (`unwrap_or_else(|p| p.into_inner())`).
-- **SSRF & malformed input safety**: Every returned image/thumbnail/page URL is verified against strict per-source HTTPS allowlists (`url::is_alphacoders_asset_url`, `url::is_konachan_asset_url`, `url::is_space_cdn_url`; legacy `url::is_polyhaven_asset_url` retained for module tests); Konachan strips query/tag injection tokens and `rating:*` overrides; `space_feeds.rs` parses RSS 2.0 XML in bounded pure Rust (`<= 2 MiB`, entity decoding, CDATA support, zero panics on corrupt XML).
+- **SSRF & malformed input safety**: Every returned image/thumbnail/page URL is verified against strict per-source HTTPS allowlists (`url::is_alphacoders_asset_url`, `url::is_konachan_asset_url`, `url::is_space_cdn_url`; legacy `url::is_polyhaven_asset_url` retained for module tests); all 6 URL/query security call sites enforce 32-pass fail-closed percent-decoding (`percent_decode_fixpoint_checked` at 5 sites + 32-pass per-layer loop in `byok::marker_rating`); Konachan strips query/tag injection tokens and `rating:*` overrides; `space_feeds.rs` parses RSS 2.0 XML in bounded pure Rust (`<= 2 MiB`, entity decoding, CDATA support, zero panics on corrupt XML).

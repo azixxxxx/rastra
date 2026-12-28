@@ -1,4 +1,4 @@
-# Reproducible Builds & CI (`v2.3.1`)
+# Reproducible Builds & CI (`v2.4.0`)
 
 ## Cargo Workspace Determinism (`Cargo.toml` + `Cargo.lock`)
 
@@ -31,8 +31,8 @@ panic = "abort"
 strip = true
 ```
 
-- **macOS (`arm64`)**: `scripts/build-macos.sh` / `scripts/package-macos.sh` (`~3.4 MiB` binary, ad-hoc signed `.app`/`.dmg` + `.tar.gz`).
-- **Windows 11 (`x86_64`)**: `scripts/build-windows.ps1` / `scripts/package-windows.ps1` (`~3.93 MiB` binary, `/SUBSYSTEM:WINDOWS`, PerMonitorV2 `RT_MANIFEST #1`, 10 `/DELAYLOAD` DLLs, `0` MSVC `/W3` warnings).
+- **macOS (`arm64`)**: `scripts/build-macos.sh` / `scripts/package-macos.sh` (`3.61 MiB` binary, ad-hoc signed `.app`/`.dmg` + `.tar.gz`).
+- **Windows 11 (`x86_64`)**: `scripts/build-windows.ps1` / `scripts/package-windows.ps1` (`4.19 MiB` binary [MT #27 sweep], `/SUBSYSTEM:WINDOWS`, PerMonitorV2 `RT_MANIFEST #1`, 10 `/DELAYLOAD` DLLs, `0` MSVC `/W3` warnings).
 - **Packaging manifests**: `scripts/update-manifests.py` updates Homebrew Cask, Scoop, and WinGet 1.6.0 manifests deterministically from `SHA256SUMS.txt` and validates consistency (also enforced by `packaging_manifests_are_self_consistent_and_current` in `crates/bp-app/tests/v20_video_ci.rs`).
 
 ## CI Jobs (`.github/workflows/ci.yml` & `release.yml`)

@@ -1,6 +1,6 @@
 # Blood `v0.0.19` Quirks & Agent Cheat Sheet *(Archived)*
 
-> **Archived Reference**: Rastra migrated to the Rust + `naga` + `clay.h` workspace in `v1.0.0` (`ADR-0006b`). This document applies **only** to the permanently archived Blood `v0.0.19` baseline on git tag `v1.0.0-blood-rc1` and is not used by `v2.3.1`.
+> **Archived Reference**: Rastra migrated to the Rust + `naga` + `clay.h` workspace in `v1.0.0` (`ADR-0006b`). This document applies **only** to the permanently archived Blood `v0.0.19` baseline on git tag `v1.0.0-blood-rc1` and is not used by `v2.4.0`.
 
 ## Syntax & Semantics (Blood vs Rust)
 

@@ -1,4 +1,4 @@
-# Platforms, Shaders & 69-FX Pipeline (`v2.3.1`)
+# Platforms, Shaders & 98-FX Pipeline (`v2.4.0`)
 
 ## macOS 15+ (`host/native/macos/`, Apple Silicon `arm64`)
 
@@ -16,12 +16,12 @@ All macOS native files are split to `<= 350` LOC each and advertise `caps = 127`
 
 All Windows native files are split to `<= 350` LOC each, compile with `0` MSVC `/W3` warnings (`.warnings(false)` removed), link only inbox Windows SDK libraries (zero external DLLs), and advertise `caps = 111` (all `BP_CAP_*` bits except macOS-specific `BP_CAP_DISPLAY_LINK`). Windows ARM64 and Windows 10 are outside maintained scope.
 
-- **Hybrid `STATIC_DIB` & 10 `/DELAYLOAD` DLLs (`ADR-0012`)**:
+- **Hybrid `STATIC_WARP_DCOMP` / `STATIC_DIB` & 10 `/DELAYLOAD` DLLs (`ADR-0012`, `ADR-0013`)**:
   - `crates/bp-app/build.rs` places 10 DLLs in MSVC `DelayImportDir`: `d3d11.dll`, `dxgi.dll`, `mfplat.dll`, `winhttp.dll`, `ws2_32.dll`, `bcrypt.dll`, `DWrite.dll`, `SHELL32.dll`, `oleaut32.dll`, and `dwmapi.dll`.
   - `bp_win_delay.c` guards delay-loaded calls with an SEH-safe System32-pinned probe.
-  - `bp_win_static.c` + `bp_win_dcomp.c` render static photo wallpapers (no active GPU FX) via exact-size 32-bit RB-swizzle GDI `STATIC_DIB`, releasing D3D11/DXGI/DirectComposition completely: `BASELINE_IDLE` `3.79 MiB` Commit (`1.83 MiB` `WSPriv`, `38` DLLs) and `INITIAL_STATIC_DIB` **`23.77 MiB` Commit** (`-88.8%` vs `v2.3.0`), **`0.176 MiB` `WorkingSetPrivate`**, `0.359 MiB` `WorkingSet64`, `39` DLLs (`igc64.dll`, `d3d11.dll`, `dxgi.dll`, `dcomp.dll`, `mfplat.dll`, `dwrite.dll`, `d3dcompiler_47.dll` all unloaded).
-- **2s `ID3D11Device` Grace Reuse & Image Cache (`bp_win_graphics.c`, `bp_win_image_cache.c`)**:
-  - `bp_win_graphics.c` keeps `ID3D11Device` warm for a `2s` grace window (`RASTRA_GRAPHICS_GRACE_MS=2000`) when transitioning to static DIB, accelerating warm `aurora` switches to **`22.0 ms`** (`12.8×` faster than `281.2 ms` without grace).
+  - On Windows 11 `24H2/26H2+` raised `Progman` (`WS_EX_NOREDIRECTIONBITMAP`), `bp_win_static_dcomp.c` presents static images & static FX via a single-present `D3D_DRIVER_TYPE_WARP` DirectComposition swapchain (100% DWM-visible, `0.20–0.84 MiB` settled `WSPriv`, `igc64=False`); classic `WorkerW` retains `bp_win_static.c` `STATIC_DIB` (`23.77 MiB` Commit, `0.176 MiB` `WSPriv`, `39` DLLs).
+- **2s `ID3D11Device` Grace Reuse, Bounded Generation Rotation & Image Cache (`bp_win_graphics.c`, `bp_win_image_cache.c`)**:
+  - `bp_win_graphics.c` (`345` LOC `<= 350`) keeps `ID3D11Device` warm across a `2s` grace window (`RASTRA_GRAPHICS_GRACE_MS=2000`, `22.0 ms` warm `aurora` switch vs `281.2 ms` cold) and rotates generations after **`BP_GRAPHICS_MAX_REUSE = 48u`** acquisitions (`ADR-0013`), eliminating Intel Arc DX11 UMD commit growth (`1,049.7 -> 223.4 MiB`, flat OLS across 120.43 min of Win11 stress soaks).
   - `bp_win_image_cache.c` trims decoded RGBA image buffers after `2s` idle.
 - **Supervisor & Desktop Embedding (`bp_win_dcomp.c`, `bp_win_daemon.c`)**: hidden top-level supervisor HWND handling `TaskbarCreated` for Explorer-restart resilience; dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-`24H2` `WorkerW` fallback; DirectComposition (`CreateTargetForHwnd` + `CreateSwapChainForComposition`) for live shaders, FX, video, and 2D scenes.
 - **Shaders & `D3DCompile /O1` (`bp_win_d3d11.c`, `bp_win_image.c`, `bp_ui_d3d11_compiler.c`)**: D3D11 flip swapchain compiling HLSL SM 5.0 via dynamically loaded `d3dcompiler_47.dll` (`LoadLibraryExW`, never static import) with `BP_UI_D3DCOMPILE_OPT_L1 = 0u` (`/O1`), on-disk DXBC cache (`%LOCALAPPDATA%\Rastra\shader-cache\`), automatic D3D11 WARP fallback for headless CI, and `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
@@ -31,15 +31,15 @@ All Windows native files are split to `<= 350` LOC each, compile with `0` MSVC `
 - **Pause Policy & Process Hygiene (`bp_win_query.c`, `bp_win_process.c`)**: ignores `QUNS_BUSY` and desktop shell classes; `terminate_pid` with self-kill protection and `QueryFullProcessImageNameW` checks.
 - **ABI v3 additions**: `bp_host_render_preview_rgba` (`ID3D11Device` + `D3D11_USAGE_STAGING` ring), `bp_host_decode_scaled_rgba` (`IWICBitmapScaler`), `bp_host_http_download` (`WinHTTP` streaming + BCrypt SHA-256), `bp_host_open_file_dialog` (`IFileOpenDialog`), daemon-hosted `Shell_NotifyIconW` tray.
 
-## Shader Pipeline (WGSL -> MSL / HLSL SM 5.0 via `naga`, ADR-0006b .. ADR-0012)
+## Shader Pipeline (WGSL -> MSL / HLSL SM 5.0 via `naga`, ADR-0006b .. ADR-0013)
 
 All shader translation is performed by **`naga`** inside `crates/bp-core` and `crates/bp-importers`:
 
-- **Input**: WGSL source (**95** curated built-in/community shaders, **69** modular GPU FX in `shaders/fx/`, or converted ISF/Shadertoy imports).
+- **Input**: WGSL source (**95** curated built-in/community shaders, **98** active GPU FX = `29` single-mode legacy + `69` modular in `shaders/fx/`, or converted ISF/Shadertoy imports).
 - **Validation**: `naga::front::wgsl::parse_str` + `naga::valid::Validator` with `Capabilities::empty()` (minimal capability set).
-- **macOS output**: `naga::back::msl::write_string` -> MSL 2.0+ compiled with `MTLMathModeSafe`. `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (16 bytes) bound at `[[buffer(1)]]`.
-- **Windows output**: `naga::back::hlsl::Writer` with `ShaderModel::V5_0` -> HLSL SM 5.0 compiled with `D3DCompile /O1` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u`). `cbuffer Frame : register(b0)` (32 bytes), `cbuffer Params : register(b1)` (16 bytes). Entry points `shader_vs` -> `vs_5_0`, `shader_fs` -> `ps_5_0`.
-- **Size & spill hygiene (`v2.3.1`)**: zero local `array<...>` GPU stack-array spills across `shaders/fx/` and `transition.rs` (bitwise `tr_bayer8`); tree-shaken modular WGSL stdlib keeps `max_msl` at **`39,524 B`** (`-37.8%` from `63,516 B`) and `max_hlsl` at **`35,466 B`** (`-38.8%` from `57,920 B`).
+- **macOS output**: `naga::back::msl::write_string` -> MSL 2.0+ compiled with `MTLMathModeSafe` (`0` `xcrun metal -Wall -Werror` warnings across all 98 FX). `Frame` (32 bytes) bound at `[[buffer(0)]]`, `Params` (16 bytes) bound at `[[buffer(1)]]`.
+- **Windows output**: `naga::back::hlsl::Writer` with `ShaderModel::V5_0` -> HLSL SM 5.0 compiled with `D3DCompile /O1` (`BP_UI_D3DCOMPILE_OPT_L1 = 0u`, `0` FXC warnings across all 98 FX). `cbuffer Frame : register(b0)` (32 bytes), `cbuffer Params : register(b1)` (16 bytes). Entry points `shader_vs` -> `vs_5_0`, `shader_fs` -> `ps_5_0`.
+- **Size, compile speed & spill hygiene (`v2.4.0`, `ADR-0013`)**: single-mode legacy FX codegen + transitive WGSL helper pruning (`fx_pack::prune_wgsl_helpers`) cut Win11 cold FXC compile time from **`~10.6 s` to `~451–634 ms`** (`~30–213 ms` net FXC); zero local `array<...>` GPU stack-array spills across `shaders/fx/` and `transition.rs` (bitwise `tr_bayer8`); zero raw `pow(`/unsafe `smoothstep(`/`textureSample(`/`sin(dot(` hazards; `max_msl = 41,414 B` (`specimen`, avg `30,030 B`) and `max_hlsl = 37,610 B` (`specimen`, avg `26,370 B`, `<= 64,000 B`).
 
 ### Canonical `Frame` Uniform (32 bytes)
 
@@ -129,15 +129,16 @@ Part of the **95** curated shaders (`shader_catalog.rs`). Every `.wgsl` compiles
 | 11 | `orbital_arc_sweep.wgsl` | Orbital mechanics | Elliptical orbit SDFs, sweeping arc trails |
 | 12 | `smoked_slate_aurora.wgsl` | Smoked Slate | Vertical noise curtains, star field hash |
 
-## ASCII Magic-Style GPU Effects Studio (`v2.3.1`, ADR-0004 .. ADR-0012)
+## ASCII Magic-Style GPU Effects Studio (`v2.4.0`, ADR-0004 .. ADR-0013)
 
 Stackable real-time GPU post-processing over shaders, images, looping video, and 2D parallax scenes:
 
-1. **93 Studio FX (`+ 6` Live FX = 99 total, including 69 modular modes in `shaders/fx/`)**: organized into a `5×2` category matrix (`GRID | PRINT | GEO | GLASS | LIGHT` / `PAINT | GLITCH | WARP | LIVE | ALL`); legacy `CMYK` tombstoned (`6 -> Halftone`).
-2. **Modular FX pipeline (`fx_pack.rs`, `effects.rs`)**: LZ4-packed modular WGSL fragments stitched with tree-shaken `fx_std` / `fx_post`, validated via `fx-qa --all` (`69/69 PASS` on both macOS Metal and Windows 11 `D3DCompile /O1`, `0` warnings, `0` NaN, `0.0` `mae_static`).
-3. **256-byte `FxParams` v2 uniform**: carries mode, density, scale, bayer size, palette, CRT, chromatic, grain, bloom, glitch, color mix, contrast, RGB tint, header `[ A/B ]` split wipe, Living Photo / Tier-2 depth parameters, and modular per-effect sliders.
-4. **Contextual retro palettes**: `ORIG`, `1-BIT`, `GB`, `CGA`, `PICO-8`, plus custom imported palettes, surfaced only for palette-capable effects.
-5. **Live animation & Studio preview parity**: live built-in shaders continue animating when paired with static modular FX and during async FX compilation; Studio preview pause state is decoupled from desktop auto-pause (`manual_paused` vs `paused`).
+1. **98 Active SOTA FX (`29` single-mode legacy incl. `6` LIVE + `69` modular modes in `shaders/fx/`; `ORIGINAL` = clean pass-through)**: organized into a `5×2` category matrix (`GRID | PRINT | GEO | GLASS | LIGHT` / `PAINT | GLITCH | WARP | LIVE | ALL`); legacy `CMYK` tombstoned (`6 -> Halftone`).
+2. **SOTA anti-blur craft (`ADR-0013`)**: 5-tap Catmull-Rom bicubic sampling (`fx_sample_bicubic`, `fx_dark_guard`, and 4-tap highlight-preserving `fx_sample_peak_cell` in `effects.rs` for legacy/LIVE FX + per-mode Catmull-Rom/dark-guard helpers in `shaders/fx/modes/*.wgsl`), 1px analytical AA, circular optical bokeh, and `<= 10`-tap budgets across all 98 active FX (`0` CRUSHED / `0` CLIPPED / `0` NEAR_NOOP on legacy & LIVE renders).
+3. **Pruned FX pipeline (`fx_pack.rs`, `effects.rs`)**: LZ4-packed modular WGSL + single-mode legacy WGSL stitched with transitively pruned `fx_std` / `fx_post`, validated via `rastra fx-qa --all` (**`98/98 PASS`** on both macOS Metal and Windows 11 `D3DCompile /O1`, `0` warnings, `0` NaN, `87/87` static-invariant `mae_static = 0.0`).
+4. **256-byte `FxParams` v2 uniform**: carries mode, density, scale, bayer size, palette, CRT, chromatic, grain, bloom, glitch, color mix, contrast, RGB tint, header `[ A/B ]` split wipe, Living Photo / Tier-2 depth parameters, and modular/legacy `param_a/b/c` sliders. `FxParams::from_v2` keeps all `LIVE` (`25..=30`) and always-animated legacy modes animating when the GUI sends `motion = 0.0`.
+5. **Contextual retro palettes**: `ORIG`, `1-BIT`, `GB`, `CGA`, `PICO-8`, plus custom imported palettes, surfaced consistently for palette-capable effects (including inside `ALL`) and isolated from `LIVE`/`Particles` weather presets.
+6. **Live animation & Studio preview parity**: live built-in shaders continue animating when paired with static modular FX and during async FX compilation (16 ms wakeup while `preview_pending`); Studio preview pause state is decoupled from desktop auto-pause (`manual_paused` vs `paused`).
 
 ## Out of Scope
 

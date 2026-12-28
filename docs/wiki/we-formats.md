@@ -1,4 +1,4 @@
-# Wallpaper Engine Binary & JSON Formats (`v2.3.1`)
+# Wallpaper Engine Binary & JSON Formats (`v2.4.0`)
 
 Implemented in safe pure Rust (`crates/bp-core/src/{pkg,tex,project,scene}.rs`), zero `unsafe`, zero FFI, grounded in RePKG reader layouts.
 

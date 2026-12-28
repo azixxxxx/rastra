@@ -1,6 +1,6 @@
-# Rastra Design System (`v2.3.2`)
+# Rastra Design System (`v2.4.0`)
 
-Status: **Active** (updated 2026-12-28 for `v2.3.2`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
+Status: **Active** (updated 2026-12-28 for `v2.4.0`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
 
 ## 1. Visual Identity & Core Laws
 
@@ -40,10 +40,11 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
 | `blueprint_fog` | `04 BLUEPRINT FOG` | Light | `#DDE4EC` | `rgba(234,240,246,0.66)` | `#90A2B6 @ 0.78` | `#141D28` | `#4E6074` | `#2653B8` (Bauhaus Cobalt) |
 | `celadon_sage` | `05 CELADON SAGE` | Light | `#DFE5DF` | `rgba(239,243,239,0.68)` | `#92A094 @ 0.74` | `#18201B` | `#546258` | `#857218` (Muted Brass) |
 
-### Adaptive Contrast & WCAG AA Guardrails (`ensure_contrast_color`)
+### Adaptive Contrast & WCAG AA Guardrails (`ensure_contrast_color`, `v2.4.0` Hardened)
 
-- When `theme_auto_adapt == true`: compute average luminance `L` (downsampled frame proxy with hysteresis `0.48 / 0.56`) to switch polarity automatically between `twilight_slate` and the user's chosen light theme.
-- Across all 5 themes, `ensure_contrast_color` (`crates/bp-ui/src/theme.rs`) enforces minimum contrast ratios against active glass fills: **`>= 7.0:1`** for primary ink, **`>= 4.5:1`** for muted ink (WCAG AA normal text), and **`>= 3.0:1`** for accents and control borders (WCAG 1.4.11 non-text UI contrast).
+- When `theme_auto_adapt == true`: `auto_adapt_step(prev_dark, luma)` computes average luminance `L` (downsampled frame proxy with hysteresis `0.48 / 0.56`) to switch polarity automatically between `twilight_slate` and the user's chosen light theme.
+- Across all 5 themes, `resolve_theme_palette` and `ensure_contrast_color` (`crates/bp-ui/src/theme.rs`) enforce minimum contrast ratios against active glass fills: **`>= 7.0:1`** for primary ink, **`>= 4.5:1`** for muted ink (WCAG AA normal text), and **`>= 3.0:1`** for accents and control borders (WCAG 1.4.11 non-text UI contrast).
+- **`v2.4.0` Full Contrast & Hover Matrix**: hardened Twilight Slate `accent_text` over tinted fills, Command Blade Pause `control_border` and `OFFLINE` telemetry ink, `PAUSE OFF` hover ink, and light-theme `APPLIED` hover alpha — verified exhaustively across the full `(theme × auto_adapt × luma × prev_dark × hover)` matrix in `crates/bp-ui/src/theme.rs`.
 
 ## 4. Persistent Shell & Three Views (`crates/bp-ui/src/views.rs`)
 
@@ -56,34 +57,35 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
   2. Sharp nav tabs: `LIBRARY | STUDIO | DISPLAYS` (active tab carries a crisp `2px` bottom accent bar; keyboard shortcuts `Ctrl/Cmd+1`, `2`, `3`, `F` isolated from text inputs on both macOS and Win11).
   3. Monospace telemetry: active display & live daemon FPS.
   4. Sharp square Pause/Resume button `[ || ]` / `[ ▶ ]` (reflects explicit desktop pause; Studio preview remains decoupled via `manual_paused` vs `paused`).
-  5. Sharp solid accent action button with calm self-contained live feedback: `[ APPLY ]` -> `[ SAVING ]` (gentle breathing pulse + bottom ping-pong hairline strictly inside the `60px` button, never colliding with nav tab underline) -> `[ APPLIED ]`.
-  6. 5 sharp `11×11px` theme color swatches (active swatch framed with crisp `1px` ink border) for one-click theme switching.
+  5. Sharp solid accent action button with calm self-contained live feedback: `[ APPLY ]` -> `[ SAVING ]` (gentle breathing pulse + bottom ping-pong hairline strictly inside the `60px` button, never colliding with nav tab underline) -> `[ APPLIED ]`, backed by full `InFlightApply` signature tracking so mid-flight edits preserve `applied_dirty` accurately.
+  6. 5 sharp `11×11px` theme color swatches (active swatch framed with crisp `1px` ink border, hover disambiguated from the Displays theme list) for one-click theme switching.
+  7. Dismissible floating status toast (`[x]` / `Esc`) clamped clear of the Studio `SAVED` drawer toggle and Command Blade theme tooltips.
 
 ### View 1: `LIBRARY` (Default Start View, Full-Bleed Virtualized Masonry Wall)
 
 - **Layer 0**: Edge-to-edge virtualized 4-column masonry artwork grid (`gap: 10px`, `0px` sharp tile corners, zero sidebar) showing hardware-downscaled thumbnails of local imports, 95 curated shaders, built-in curated/space collections, and live community feeds.
-- **Selected / Hovered Tile**: Framed by 4 crisp `+` corner brackets and a centered floating sharp `0px` frosted glass badge `[ ▶ APPLY | FX ]` (`APPLY` applies immediately; `FX` switches directly to `STUDIO` with full-res async master upgrade).
+- **Selected / Hovered Tile**: Framed by 4 crisp `+` corner brackets, an `ACTIVE` badge on the applied item, and a centered floating sharp `0px` frosted glass badge `[ ▶ APPLY | FX ]` clipped/clamped strictly inside safe viewport bounds with inset hover feedback (`APPLY` applies immediately; `FX` switches directly to `STUDIO` with full-res async master upgrade). Card hover is suppressed while the `FILTERS` popover is open.
 - **Bottom-Center Floating Filter Blade**: `bottom: 24px`, `h: 40px`, `0px` corners, `+` corner ticks:
-  - **7 Transparent Source Tabs**: `ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS` (compact: `ALL | GAL | WH | ESA | ANIME | ALPHA | SHDR`).
-  - **Global `ContentPurity` Switcher**: 1-click `SFW | SKETCHY | NSFW` pill synchronized with `FILTERS`; downgrading purity triggers an immediate multi-layer purge across grid rows, `filter_cache`, `GpuThumbLru`, disk thumbs, worker generations, `ApplyWorker::cancel()`, and the Studio hero.
-  - **`FILTERS` Popover**: resolution, aspect ratio, luma/color, purity, and dynamic `KIND` row (automatically hidden when no imported videos or scenes exist).
-  - Live search input (187 RU/EN concepts) and `[ + IMPORT ]` native file dialog.
+  - **7 Transparent Source Tabs**: `ALL | GALLERY | WALLHAVEN | WEBB/ESO | ANIME | ALPHA | SHADERS` (compact: `ALL | GAL | WH | ESA | ANIME | ALPHA | SHDR`). Wallhaven topic chips toggle off cleanly on re-click; `ALPHA` without a key never force-opens `FILTERS`.
+  - **Global `ContentPurity` Switcher**: 1-click `SFW | SKETCHY | NSFW` pill synchronized with `FILTERS`; downgrading purity cancels & synchronizes download workers (`commit_gate`) strictly before deleting cache-bounded files and updating the fail-closed persistent `NonSfwLedger` (`non_sfw_ratings.json`), while purging grid rows, `filter_cache`, `GpuThumbLru`, and the Studio hero.
+  - **`FILTERS` Popover**: resolution, aspect ratio, luma/color, purity, compact BYOK API key fields (draft cleared on commit, ASCII-only, redacted in logs), `[x]` / outside-click / `Ctrl+F` dismissal with click-through hit blocking, and dynamic `KIND` row (automatically hidden when no imported videos or scenes exist).
+  - Live search input (187 RU/EN concepts) with `[x]` clear button, `CLEAR SEARCH` empty-state CTA preserving focus, and `[ + IMPORT ]` native file dialog.
 
 ### View 2: `STUDIO` (Live Full-Res Effects Workspace)
 
-- **Layer 0 (Full-Bleed Live Canvas)**: Real-time GPU preview of the active wallpaper (4K image, video, 95 WGSL shaders, or WE 2D scene) rendered with the active **93 Studio FX (+6 Live = 99 total, 69 modular modes)** stack. Live built-in shaders continue animating when paired with static modular FX and during async FX compilation.
-- **Collapsible Left `SAVED` Wallpaper Drawer (`v2.3.2`)**: Floating top-left toggle pill `[ ▸ SAVED · N ]` (`[` shortcut) expands a frosted `272pt` sharp `0px` drawer listing locally downloaded, cached, imported, and recently applied wallpapers (newest first, hardware-clipped scrollable rows with `64×40` thumbnails, 1-click Studio selection, and `[ ▶ ]` quick-apply). Automatically hides the bottom-left Swiss Index while open so zero elements overlap.
-- **Bottom-Left Unboxed Swiss Editorial Index**: Floating `left: 32px, bottom: 28px`, `w: 260px` (visible when `SAVED` drawer is collapsed). Zero opaque box — gentle contrast scrim + crisp `1px` horizontal hairline rows with a `5×5px` sharp accent square on the active row.
-- **Bottom-Right Sharp Frosted Effects Slab (`v2.3.1` decluttered)**:
-  - **Header**: Active FX name + compact range counter (`NN-MM/total`) + `[ RESET ]` + `[ A/B ]` (`BEFORE · % · AFTER` split wipe toggle, hidden when FX is `ORIGINAL`/`CLEAN`).
-  - **Category Matrix (`5×2`)**: `GRID | PRINT | GEO | GLASS | LIGHT` / `PAINT | GLITCH | WARP | LIVE | ALL`, with clear readable chip names (e.g. `ASC WAVE`).
-  - **Contextual Controls**: Zero no-op sliders when `ORIGINAL`/`CLEAN` is selected; contextual retro palettes (`ORIG | 1-BIT | GB | CGA | PICO-8` + custom) shown only for palette-capable FX; redundant bottom `CRT/CHROMA/GRAIN/SPLIT` bar removed.
+- **Layer 0 (Full-Bleed Live Canvas)**: Real-time GPU preview of the active wallpaper (4K image, video, 95 WGSL shaders, or WE 2D scene) rendered with the active **98 active FX (`29` legacy incl. `6` LIVE + `69` modular modes; `ORIGINAL` = clean pass-through)** stack. Live built-in shaders and all `LIVE` FX continue animating smoothly (16 ms wakeup while `preview_pending` even if the desktop daemon is paused).
+- **Collapsible Left `SAVED` Wallpaper Drawer (`v2.4.0` hardened)**: Floating top-left toggle pill `[ ▸ SAVED · N ]` (`[` shortcut) expands a frosted `272pt` sharp `0px` drawer listing locally downloaded, cached, imported, and recently applied wallpapers (filtered fail-closed through `NonSfwLedger`, refreshed on open, newest first, hardware-clipped scrollable rows with resident `64×40` thumbnails reused in preview, 1-click Studio selection, and `[ ▶ ]` quick-apply). Automatically hides the bottom-left Swiss Index while open and clamps the A/B split badge and status toast clear of the drawer.
+- **Bottom-Left Unboxed Swiss Editorial Index**: Floating `left: 32px, bottom: 28px`, `w: 260px` (visible when `SAVED` drawer is collapsed). Zero opaque box — stabilized contrast scrim + crisp `1px` horizontal hairline rows with a `5×5px` sharp accent square on the active row.
+- **Bottom-Right Sharp Frosted Effects Slab (`v2.4.0` hardened)**:
+  - **Header**: Active FX name + compact range counter (`NN-MM/total`) + `[ RESET ]` (clears all FX params, split wipe, drags, and detents cleanly) + `[ A/B ]` (`BEFORE · % · AFTER` split wipe aligned 0.0 px with `IMAGE_COVER` crop, hidden when FX is `ORIGINAL`/`CLEAN`).
+  - **Category Matrix (`5×2`)**: `GRID | PRINT | GEO | GLASS | LIGHT` / `PAINT | GLITCH | WARP | LIVE | ALL`, with de-aliased active chip state (`studio_fx_is_active`), full-track slider hitboxes with optical `BP_UI_FLAG_TEXT_VCENTER`, gutter-aligned chip scrollbar, and hover feedback on every control.
+  - **Contextual Controls**: Zero no-op sliders when `ORIGINAL`/`CLEAN` is selected; contextual retro palettes (`ORIG | 1-BIT | GB | CGA | PICO-8` + custom) shown consistently inside `ALL` and isolated from `LIVE`/`Particles` weather presets; `BAYER` bar keyed strictly to Bayer-capable modes (`{2, 4, 8}`); honest Depth AI status feedback; zero redundant bottom toggle clutter.
 
 ### View 3: `DISPLAYS` (Displays, Engine & Themes Overlay)
 
 - Centered pair of floating sharp `0px` frosted glass slabs over the live blurred canvas (`gap: 24px`, `+` corner ticks):
-  - **Left Slab (`DISPLAYS / TOPOLOGY`)**: Proportional architectural wireframe of connected monitors; segmented sharp `ON`/`OFF` controls for `TARGET: D1 | D2 | ALL`, `FIT: FILL | FIT | STRETCH`, `RENDER SCALE: 0.50 | 0.75 | 1.00` (default `1.00`), `FPS: 30 | 60`, `PAUSE FULLSCREEN`, `PAUSE BATTERY`, and **`LAUNCH AT LOGIN`** (`LaunchAgent` / `HKCU Run`), plus clean live daemon telemetry (`ENGINE ... · RSS MiB · GPU ms`, zero internal `IPC V1` or synthetic cold-start numbers).
-  - **Right Slab (`APPEARANCE / THEMES`)**: Vertical stack of all 5 themes with 3-swatch miniature Bauhaus strips, `ACTIVE` indicator, and unmistakable `ON`/`OFF` toggle for `AUTO ADAPT TO WALLPAPER`.
+  - **Left Slab (`DISPLAYS / TOPOLOGY`)**: Proportional architectural wireframe of connected monitors with idempotent targeting & `applied_dirty` guards; segmented sharp `ON`/`OFF` controls for `TARGET: D1 | D2 | ALL`, `FIT: FILL | FIT | STRETCH`, `RENDER SCALE: 0.50 | 0.75 | 1.00` (default `1.00`), `FPS: 30 | 60`, `PAUSE FULLSCREEN`, `PAUSE BATTERY`, and **`LAUNCH AT LOGIN`** (`LaunchAgent` / `HKCU Run`), plus clean live daemon telemetry (`ENGINE ... · RSS MiB · GPU ms`, zero internal `IPC V1` or synthetic cold-start numbers).
+  - **Right Slab (`APPEARANCE / THEMES`)**: Vertical stack of all 5 themes with 3-swatch miniature Bauhaus strips, optical cap-height row centering (`BP_UI_FLAG_TEXT_VCENTER`), disambiguated hover state, `ACTIVE` indicator, and unmistakable `ON`/`OFF` toggle for `AUTO ADAPT TO WALLPAPER`.
 
 ## 5. Typography, Motion & Architecture Modules
 
@@ -91,10 +93,10 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
 - **Motion (`crates/bp-ui/src/motion.rs`)**: `120Hz` critically-damped springs (`180ms` theme crossfade, smooth tab underline, magnetic detents, Drag-and-Drop drafting overlay). Respects `bp_host_prefers_reduced_motion`.
 - **Module separation**: `crates/bp-ui/src/{theme.rs,views.rs,state.rs,motion.rs,ffi.rs}` (pure Rust + `clay.h` layout) and `crates/bp-app/src/gui/*` (runtime workers, IPC, thumbnail LRU, master resolver), paired with thin native GPU presenters in `host/native/ui/{bp_ui_metal.m,bp_ui_d3d11.c,bp_ui_d3d11_compiler.c}`.
 
-## 6. Gate G7 Visual QA Checklist (Mandatory Before Merge)
+## 6. Gate G7 Visual & Live Interaction QA Checklist (Mandatory Before Merge)
 
-Every GUI PR must render headless screenshots (`--headless-render`) on **both macOS and Windows 11** across dark (`twilight_slate`) and light (`limestone_braun` or `celadon_sage`) themes and verify:
+Every GUI PR must render headless screenshots (`--headless-render`) on **both macOS and Windows 11** across dark (`twilight_slate`) and light (`limestone_braun` or `celadon_sage`) themes (plus `scripts/windows-ui-clickthrough.ps1` across all 6 suites / `59/59` checks on Windows 11) and verify:
 1. Zero docked sidebars or rounded card/modal corners anywhere in the viewport.
 2. Top Command Blade does not collide with macOS traffic lights or Windows 11 caption controls at `1280×760` and `1120×680`.
-3. Crisp `0px` corners, pixel-snapped `1px` hairlines, `+` corner ticks, and legible WCAG AA contrast (`>= 7:1` ink / `>= 4.5:1` muted / `>= 3:1` borders) over both bright and dark wallpapers.
+3. Crisp `0px` corners, pixel-snapped `1px` hairlines, `+` corner ticks, and legible WCAG AA contrast (`>= 7:1` ink / `>= 4.5:1` muted / `>= 3:1` borders) over both bright and dark wallpapers across all 5 themes and hover states.
 4. All 3 views (`LIBRARY`, `STUDIO`, `DISPLAYS`) render non-empty, unclipped text and live GPU/thumbnail artwork with zero black frames and Clay arena utilization comfortably below `384 KiB`.
