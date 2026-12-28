@@ -1059,8 +1059,10 @@ pub enum SourceFetchStatus {
 pub struct SavedWallpaperItem {
     pub id: AssetId,
     pub title: String,
+    pub source: ItemSource,
     pub source_label: String,
     pub kind: ItemKind,
+    pub rating: ContentRating,
     pub path: String,
     pub thumb_image_id: u32,
     pub mtime_sec: u64,
@@ -1328,6 +1330,7 @@ pub struct GuiState {
     // Interaction & motion
     pub active_drag: ActiveDrag,
     pub hovered_hit: Option<crate::clay::HitAction>,
+    pub hovered_hit_rect: Option<(f32, f32, f32, f32)>,
     pub applied_asset_id: Option<AssetId>,
     pub applied_dirty: bool,
     pub motion: GuiMotion,
@@ -1484,6 +1487,7 @@ impl GuiState {
             status_scope: None,
             active_drag: ActiveDrag::None,
             hovered_hit: None,
+            hovered_hit_rect: None,
             applied_asset_id: None,
             applied_dirty: false,
             motion: GuiMotion::new(pal, reduced_motion),
@@ -1993,6 +1997,7 @@ impl GuiState {
             }
             self.active_drag = ActiveDrag::None;
             self.hovered_hit = None;
+            self.hovered_hit_rect = None;
             if self.status_scope.is_some_and(|sc| sc != v) && self.status_kind != StatusKind::Error {
                 self.dismiss_status();
             }
@@ -2134,18 +2139,47 @@ impl GuiState {
         self.filter_cache.borrow_mut().clear();
     }
 
+    /// Returns `true` when `action` is currently hovered at the given control rect.
+    /// Disambiguates duplicate actions rendered at distinct rects (e.g. Filter Blade `FILTERS`
+    /// vs popover header `[ × ]`, or Filter Blade purity pill vs popover `CONTENT:` segments).
+    pub fn is_hit_hovered_at(
+        &self,
+        action: crate::clay::HitAction,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> bool {
+        if self.hovered_hit != Some(action) {
+            return false;
+        }
+        match self.hovered_hit_rect {
+            Some((hx, hy, hw, hh)) => {
+                let cx = x + w * 0.5;
+                let cy = y + h * 0.5;
+                cx >= hx - 1.0 && cx <= hx + hw + 1.0 && cy >= hy - 1.0 && cy <= hy + hh + 1.0
+            }
+            None => true,
+        }
+    }
+
     /// Strictly purge any resident items whose [`ContentRating`] exceeds `self.content_purity`,
     /// clear `filter_cache`, and reset selection to the theme default shader if the active item
     /// was purged. Returns the purged [`AssetId`]s so the host pipeline can free GPU slots and
     /// delete cached disk thumbnails.
     pub fn purge_disallowed_items(&mut self) -> Vec<AssetId> {
         let allowed = self.content_purity;
-        let purged: Vec<AssetId> = self
+        let mut purged: Vec<AssetId> = self
             .items
             .iter()
             .filter(|it| !allowed.allows(it.rating))
             .map(|it| it.id)
             .collect();
+        for sv in &self.saved_items {
+            if !allowed.allows(sv.rating) && !purged.contains(&sv.id) {
+                purged.push(sv.id);
+            }
+        }
         self.clear_filter_cache();
         if purged.is_empty() {
             return purged;
@@ -2167,6 +2201,62 @@ impl GuiState {
             self.applied_asset_id = None;
         }
         self.items.retain(|it| allowed.allows(it.rating));
+        self.saved_items
+            .retain(|sv| allowed.allows(sv.rating) && !purged.contains(&sv.id));
+        if sel_was_purged {
+            self.select_default_shader_fallback();
+        } else {
+            self.reconcile_selection();
+        }
+        self.mark_library_dirty();
+        self.sync_layout();
+        purged
+    }
+
+    /// Purge any resident `ItemSource::Wallhaven` items rated `ContentRating::Nsfw` (used when
+    /// the user clears their personal Wallhaven API key while `content_purity == Nsfw`, because
+    /// keyless Wallhaven is strictly capped to `Sketchy`).
+    pub fn purge_wallhaven_nsfw_items(&mut self) -> Vec<AssetId> {
+        let mut purged: Vec<AssetId> = self
+            .items
+            .iter()
+            .filter(|it| it.source == ItemSource::Wallhaven && it.rating == ContentRating::Nsfw)
+            .map(|it| it.id)
+            .collect();
+        for sv in &self.saved_items {
+            if sv.source == ItemSource::Wallhaven
+                && sv.rating == ContentRating::Nsfw
+                && !purged.contains(&sv.id)
+            {
+                purged.push(sv.id);
+            }
+        }
+        self.clear_filter_cache();
+        if purged.is_empty() {
+            return purged;
+        }
+        let sel_was_purged = self
+            .effective_selected_id()
+            .is_some_and(|aid| purged.contains(&aid));
+        if self
+            .hovered_asset_id
+            .is_some_and(|hid| purged.contains(&hid))
+        {
+            self.hovered_asset_id = None;
+            self.hovered_idx = None;
+        }
+        if self
+            .applied_asset_id
+            .is_some_and(|aid| purged.contains(&aid))
+        {
+            self.applied_asset_id = None;
+        }
+        self.items
+            .retain(|it| !(it.source == ItemSource::Wallhaven && it.rating == ContentRating::Nsfw));
+        self.saved_items.retain(|sv| {
+            !(sv.source == ItemSource::Wallhaven && sv.rating == ContentRating::Nsfw)
+                && !purged.contains(&sv.id)
+        });
         if sel_was_purged {
             self.select_default_shader_fallback();
         } else {
@@ -2352,6 +2442,7 @@ impl GuiState {
 
     pub fn focus_wallhaven_key_input(&mut self) {
         self.filters_open = true;
+        self.set_hovered_asset(None);
         self.start_wh_api_key_edit();
     }
 
@@ -2381,6 +2472,7 @@ impl GuiState {
     pub fn commit_wh_api_key(&mut self) -> bool {
         let next = self.wh_api_key_draft.trim().to_string();
         let changed = next != self.wh_api_key_input;
+        self.wh_api_key_draft.clear();
         self.wh_api_key_editing = false;
         self.wh_api_key_input = next;
         if changed {
@@ -2460,6 +2552,7 @@ impl GuiState {
     pub fn commit_ac_api_key(&mut self) -> bool {
         let next = self.ac_api_key_draft.trim().to_string();
         let changed = next != self.ac_api_key_input;
+        self.ac_api_key_draft.clear();
         self.ac_api_key_editing = false;
         self.ac_api_key_input = next;
         if changed {
@@ -2493,6 +2586,7 @@ impl GuiState {
 
     pub fn focus_alphacoders_key_input(&mut self) {
         self.filters_open = true;
+        self.set_hovered_asset(None);
         self.start_ac_api_key_edit();
     }
 
