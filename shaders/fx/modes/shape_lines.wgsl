@@ -1,6 +1,7 @@
-// MIT - Rastra v2.3.0 FX Mode 38: `shape_lines` (Architectural Hairline Ribbon Overlay)
-// Fine high-frequency variable-width hairline ribbons overlaid seamlessly over intact photography
-// via fx_adaptive_exposure + fx_overlay_composite, keeping bright clouds airy and moon luminous.
+// MIT - Rastra v2.4.0 FX Mode 38: `shape_lines` (Razor-Sharp Architectural Hairline Ribbon Overlay)
+// Fine variable-width engraved ribbons over intact photography with 1-pixel SDF AA,
+// airy crisp dark-slate hairlines on bright skies (zero grey venetian-blind washout!),
+// and luminous color-rich ribbons on dark/vibrant regions.
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let raw_pitch = ctx.res.x * ctx.scale / max(ctx.density, 12.0);
@@ -33,7 +34,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let c_lt = fx_sample(vec2<f32>(clamp(ctx.uv.x - dx_tap, 0.0, 1.0), line_y));
     let c_rt = fx_sample(vec2<f32>(clamp(ctx.uv.x + dx_tap, 0.0, 1.0), line_y));
 
-    let src = c_mid * 0.50 + (c_up + c_dn) * 0.25;
+    let src = c_mid * 0.56 + (c_up + c_dn) * 0.22;
     let l0 = fx_luma(c_mid);
     let l_up = fx_luma(c_up);
     let l_dn = fx_luma(c_dn);
@@ -42,14 +43,17 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let mean_luma = clamp(l0 * 0.36 + (l_up + l_dn + l_lt + l_rt) * 0.16, 0.0, 1.0);
     let edge = clamp(length(vec2<f32>(l_rt - l_lt, l_dn - l_up)) * 0.70710678, 0.0, 1.0);
 
-    let line_exp = fx_adaptive_exposure(src, mean_luma);
-    let src_exp = fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45));
+    let raw_line_peak = max(src.r, max(src.g, src.b));
+    let raw_px_peak = max(ctx.rgb.r, max(ctx.rgb.g, ctx.rgb.b));
+    let line_exp = mix(src, fx_adaptive_exposure(src, mean_luma), fx_sstep(0.04, 0.18, raw_line_peak) * 0.68);
+    let src_exp = mix(ctx.rgb, fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45)), fx_sstep(0.04, 0.18, raw_px_peak) * 0.54);
 
     let l_exp = fx_luma(line_exp);
     let p_exp = max(line_exp.r, max(line_exp.g, line_exp.b));
+    let vivid = clamp(p_exp - min(line_exp.r, min(line_exp.g, line_exp.b)), 0.0, 1.0);
     let e_gate = fx_sstep(0.025, 0.16, edge);
-    let drive = clamp(max(l_exp, 0.62 * p_exp) + 0.14 * e_gate, 0.0, 1.0);
-    let vis = fx_sstep(0.035, 0.20, drive + 0.06 * e_gate);
+    let drive = clamp(max(l_exp, 0.65 * p_exp) + 0.14 * e_gate, 0.0, 1.0);
+    let vis = fx_sstep(0.065, 0.24, max(raw_line_peak, l0) + 0.14 * e_gate);
 
     var pulse_w_px = 0.0;
     var pulse_glow = 0.0;
@@ -64,36 +68,39 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         pulse_glow = (0.42 * primary + 0.20 * shimmer) * ctx.motion;
     }
 
-    // Dual-polarity: keep bright clouds & walls airy with razor-thin negative hairlines (never gray fill!).
-    let hi_bg = fx_sstep(0.58, 0.84, fx_luma(src_exp)) * (1.0 - e_gate * 0.35);
-    let pure_peak = fx_sstep(0.86, 0.96, l0);
-    let neg_zone = hi_bg * (1.0 - pure_peak * 0.70);
-
-    let size_gain = 0.60 + 0.80 * ctx.param_a;
-    let raw_half_w = (0.55 * ctx.px_scale + 0.28 * pitch * fx_pow_safe(drive, 0.85) * size_gain) + pulse_w_px;
-    // Narrow lines cleanly into crisp 0.9px architectural hairlines on bright white plateaus.
-    let half_w_px = clamp(mix(raw_half_w, 0.95 * ctx.px_scale, neg_zone), 0.50 * ctx.px_scale, pitch * 0.36);
+    // Unified dual-polarity: crisp dark-slate engraved hairlines on bright skies, luminous ribbons on dark/mid.
+    let is_bright_bg = fx_sstep(0.54, 0.62, mean_luma) * (1.0 - fx_sstep(0.28, 0.48, vivid));
+    let size_gain = 0.60 + 0.76 * ctx.param_a;
+    let raw_half_w = (0.50 * ctx.px_scale + 0.24 * pitch * fx_pow_safe(drive, 0.90) * size_gain) + pulse_w_px;
+    // Keep bright skies & snow airy with razor-thin 0.65px architectural hairlines (never thick chunky stripes!).
+    let half_w_px = clamp(mix(raw_half_w, 0.68 * ctx.px_scale, is_bright_bg), 0.45 * ctx.px_scale, pitch * 0.34);
     let d_px = abs(local_y_px) - half_w_px;
-    let cov = (1.0 - fx_sstep(-0.65, 0.65, d_px)) * vis * mix(1.0, 0.38, neg_zone);
+    let cov = (1.0 - fx_sstep(-0.45, 0.45, d_px)) * vis;
 
-    let boost = 0.96 + 0.46 * ctx.param_b;
-    let chroma_pop = max(mix(vec3<f32>(l_exp), line_exp, 1.18), vec3<f32>(0.0));
+    let boost = 1.02 + 0.42 * ctx.param_b;
+    let chroma_pop = max(mix(vec3<f32>(l_exp), line_exp, 1.24), vec3<f32>(0.0));
     let pos_photo = clamp(chroma_pop * boost, vec3<f32>(0.0), vec3<f32>(1.0));
-    let pos_tint = clamp(ctx.tint * (0.38 + 0.82 * drive) * boost, vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_tint = clamp(ctx.tint * (0.42 + 0.80 * drive) * boost, vec3<f32>(0.0), vec3<f32>(1.0));
     var pos_ink = mix(pos_tint, pos_photo, ctx.color_mix);
     if (pulse_glow > 0.0001) {
         pos_ink = clamp(pos_ink + mix(pos_ink, vec3<f32>(1.0, 0.98, 0.94), 0.35) * pulse_glow, vec3<f32>(0.0), vec3<f32>(1.0));
     }
+    let neg_ink = clamp(mix(line_exp * 0.24, vec3<f32>(0.07, 0.11, 0.18), 0.48), vec3<f32>(0.04), vec3<f32>(0.32));
 
-    let ink_col = mix(pos_ink, src_exp * 0.16, neg_zone);
+    let bg_keep = mix(0.86, 0.95, ctx.param_c);
+    let base_photo = clamp(src_exp * mix(bg_keep, 0.98, is_bright_bg), vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_comp = clamp(mix(base_photo, max(base_photo, pos_ink), cov * 0.88), vec3<f32>(0.0), vec3<f32>(1.0));
+    let neg_alpha = cov * mix(0.36, 0.24, fx_sstep(0.76, 0.98, mean_luma));
+    let neg_comp = mix(base_photo, neg_ink, neg_alpha);
+    var col = mix(pos_comp, neg_comp, is_bright_bg);
 
     let d_out = max(d_px, 0.0);
     let halo = pos_ink
-        * (0.28 * fx_sstep(0.50, 0.88, drive) / (1.0 + 1.8 * d_out * d_out))
+        * (0.24 * fx_sstep(0.52, 0.88, drive) / (1.0 + 3.0 * d_out * d_out))
         * (0.55 + 0.65 * ctx.param_b)
-        * (1.0 - neg_zone * 0.85);
+        * (1.0 - is_bright_bg)
+        * (1.0 - cov * 0.85);
+    col = col + (vec3<f32>(1.0) - col) * clamp(halo, vec3<f32>(0.0), vec3<f32>(0.42));
 
-    let bg_keep = mix(0.82, 0.94, ctx.param_c);
-    let composed = fx_overlay_composite(src_exp, cov, ink_col, halo, bg_keep);
-    return fx_soft_shoulder(composed);
+    return fx_soft_shoulder(col);
 }

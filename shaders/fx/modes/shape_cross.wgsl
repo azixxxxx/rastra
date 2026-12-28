@@ -1,6 +1,6 @@
-// MIT - Rastra v2.3.0 FX Mode 35: `shape_cross` (Hairline Registration Cross Overlay)
-// Razor-thin luminous `+` registration crosses over intact photography via fx_overlay_composite,
-// dark drafting ink on bright skies, clean dark-space suppression, and gradient-wave rotation.
+// MIT - Rastra v2.4.0 FX Mode 35: `shape_cross` (Razor-Sharp Hairline Registration Cross Overlay)
+// Precision-etched `+` registration crosses over intact photography with 1-pixel SDF AA,
+// clean dark-void suppression, and unified zero-dead-zone dual-polarity across bright skies.
 
 fn fx_shape_cross_box_sdf(p: vec2<f32>, half_ext: vec2<f32>) -> f32 {
     let q = abs(p) - half_ext;
@@ -27,13 +27,16 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let grad = vec2<f32>(l_r - l_l, l_d - l_u);
     let edge = clamp(length(grad) * 0.70710678, 0.0, 1.0);
 
-    let cell_exp = fx_adaptive_exposure(src, mean_luma);
-    let src_exp = fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45));
+    let raw_cell_peak = max(src.r, max(src.g, src.b));
+    let raw_px_peak = max(ctx.rgb.r, max(ctx.rgb.g, ctx.rgb.b));
+    let cell_exp = mix(src, fx_adaptive_exposure(src, mean_luma), fx_sstep(0.04, 0.18, raw_cell_peak) * 0.72);
+    let src_exp = mix(ctx.rgb, fx_adaptive_exposure(ctx.rgb, mix(ctx.luma, mean_luma, 0.45)), fx_sstep(0.04, 0.18, raw_px_peak) * 0.58);
 
     let l_exp = fx_luma(cell_exp);
     let p_exp = max(cell_exp.r, max(cell_exp.g, cell_exp.b));
+    let vivid = clamp(p_exp - min(cell_exp.r, min(cell_exp.g, cell_exp.b)), 0.0, 1.0);
     let e_gate = fx_sstep(0.025, 0.16, edge);
-    let base_drive = clamp(max(l_exp, 0.62 * p_exp) + 0.14 * e_gate, 0.0, 1.0);
+    let base_drive = clamp(max(l_exp, 0.65 * p_exp) + 0.14 * e_gate, 0.0, 1.0);
 
     var p_px = p_raw_px;
     var drive = base_drive;
@@ -57,42 +60,50 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         glow_pulse = 1.0 + 0.55 * max(wave_b, 0.0) * ctx.motion;
     }
 
-    let vis = fx_sstep(0.04, 0.22, drive + 0.08 * e_gate);
+    // Clean void gate: pure black backdrops stay crisp black without faint noisy crosses.
+    let vis = fx_sstep(0.065, 0.24, max(raw_cell_peak, l0) + 0.16 * e_gate);
+    let is_bright_bg = fx_sstep(0.54, 0.62, mean_luma) * (1.0 - fx_sstep(0.28, 0.48, vivid));
+
     let size_ctrl = 0.76 + 0.48 * ctx.param_a;
-    let arm_hi = 0.45 * cell;
-    let arm_px = clamp((0.18 + 0.27 * sqrt(drive)) * size_ctrl * cell, min(2.2, arm_hi), arm_hi);
-    let hw_hi = min(1.90 * ctx.px_scale, arm_px * 0.24);
+    let arm_hi = 0.44 * cell;
+    let arm_px = clamp((0.18 + 0.25 * sqrt(drive)) * size_ctrl * cell, min(2.2, arm_hi), arm_hi);
+    let hw_hi = min(1.55 * ctx.px_scale, arm_px * 0.22);
     let half_w_px = clamp(
-        (0.62 + 0.48 * drive * (0.6 + 0.8 * ctx.param_a)) * ctx.px_scale * thick_pulse,
-        min(0.55, hw_hi),
+        (0.56 + 0.38 * drive * (0.6 + 0.8 * ctx.param_a)) * ctx.px_scale * thick_pulse,
+        min(0.48, hw_hi),
         hw_hi
     );
 
     let d_h = fx_shape_cross_box_sdf(p_px, vec2<f32>(arm_px, half_w_px));
     let d_v = fx_shape_cross_box_sdf(p_px, vec2<f32>(half_w_px, arm_px));
     let d_cross_px = min(d_h, d_v);
-    let cov = (1.0 - fx_sstep(-0.6, 0.6, d_cross_px)) * vis;
+    let cov = (1.0 - fx_sstep(-0.45, 0.45, d_cross_px)) * vis;
 
-    // Dual-polarity ink: luminous highlight crosses on dark, dark architectural ink on bright skies.
-    let mono_fg = ctx.tint * (0.42 + 0.78 * drive);
-    let color_fg = cell_exp * (1.12 + 0.28 * ctx.param_b);
-    let pos_base = mix(mono_fg, color_fg, ctx.color_mix);
-    let pos_ink = clamp(mix(pos_base, vec3<f32>(0.96, 0.99, 1.0), fx_sstep(0.58, 0.95, drive) * 0.38), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Dual-polarity drafting ink: luminous highlight crosses on dark, deep tinted architectural ink on bright skies.
+    let mono_fg = ctx.tint * (0.45 + 0.75 * drive);
+    let vivid_fg = clamp(mix(vec3<f32>(l_exp), cell_exp, 1.24), vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_base = mix(mono_fg, vivid_fg * (1.14 + 0.26 * ctx.param_b), ctx.color_mix);
+    let pos_ink = clamp(mix(pos_base, vec3<f32>(0.97, 0.99, 1.0), fx_sstep(0.58, 0.95, drive) * 0.36), vec3<f32>(0.0), vec3<f32>(1.0));
+    let neg_ink = clamp(mix(cell_exp * 0.22, vec3<f32>(0.06, 0.09, 0.15), 0.50), vec3<f32>(0.03), vec3<f32>(0.28));
 
-    let hi_bg = fx_sstep(0.55, 0.82, fx_luma(src_exp)) * (1.0 - e_gate * 0.35);
-    let ink_col = mix(pos_ink, src_exp * 0.14, hi_bg * 0.90);
+    let bg_keep = mix(0.87, 0.96, ctx.param_c);
+    let base_photo = clamp(src_exp * mix(bg_keep, 0.97, is_bright_bg), vec3<f32>(0.0), vec3<f32>(1.0));
+    let pos_comp = clamp(mix(base_photo, max(base_photo, pos_ink), cov * 0.92), vec3<f32>(0.0), vec3<f32>(1.0));
+    let neg_alpha = cov * mix(0.58, 0.44, fx_sstep(0.76, 0.98, mean_luma));
+    let neg_comp = mix(base_photo, neg_ink, neg_alpha);
+    var col = mix(pos_comp, neg_comp, is_bright_bg);
 
-    // Tight bounded analytic highlight glow.
+    // Tight bounded analytic highlight sparkle on dark/midtones only (zero bright-sky haze).
     let d_out = max(d_cross_px, 0.0);
-    let bound_fade = 1.0 - fx_sstep(0.34 * cell, 0.48 * cell, length(p_raw_px));
+    let bound_fade = 1.0 - fx_sstep(0.32 * cell, 0.47 * cell, length(p_raw_px));
     let halo = pos_ink
-        * (0.36 * fx_sstep(0.46, 0.86, drive) / (1.0 + 1.8 * d_out * d_out))
-        * (0.55 + 0.75 * ctx.param_b)
+        * (0.28 * fx_sstep(0.48, 0.88, drive) / (1.0 + 3.2 * d_out * d_out))
+        * (0.55 + 0.72 * ctx.param_b)
         * glow_pulse
         * bound_fade
-        * (1.0 - hi_bg * 0.85);
+        * (1.0 - is_bright_bg)
+        * (1.0 - cov * 0.85);
+    col = col + (vec3<f32>(1.0) - col) * clamp(halo, vec3<f32>(0.0), vec3<f32>(0.45));
 
-    let bg_keep = mix(0.85, 0.95, ctx.param_c);
-    let composed = fx_overlay_composite(src_exp, cov, ink_col, halo, bg_keep);
-    return fx_soft_shoulder(composed);
+    return fx_soft_shoulder(col);
 }
