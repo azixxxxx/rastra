@@ -3315,4 +3315,134 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         hs.set_theme(ThemeId::BlueprintFog);
         assert!(hs.auto_adapt_dark, "manual light theme must preserve prior auto_adapt_dark hysteresis");
     }
+
+    #[test]
+    fn v240_mt11_studio_fx_slab_all_99_fx_palettes_bayer_nan_and_scroll() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        // 1. All 93 primary Studio FX + 6 LIVE FX = 99 FX total; verify modular param labels,
+        //    zero no-op Bayer bar on BlueNoiseDither, and single active chip invariant.
+        assert_eq!(ALL_STUDIO_FX.len() + ALL_LIVE_FX.len(), 99);
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1280.0;
+        s.viewport_h = 800.0;
+        let photo_id = s
+            .items
+            .iter()
+            .find(|it| it.kind == ItemKind::Image)
+            .expect("photo item")
+            .id;
+        s.select_asset(photo_id);
+
+        for desc in ALL_STUDIO_FX {
+            s.select_studio_fx(desc.id);
+            let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+            let txt = String::from_utf8_lossy(frame.text_bytes());
+            let is_modular = desc.core_mode_code.is_some_and(|c| c >= 31);
+            if is_modular {
+                for lbl in desc.param_labels {
+                    assert!(
+                        txt.contains(lbl),
+                        "Modular FX {:?} missing param label '{lbl}'",
+                        desc.id
+                    );
+                }
+                for slot in 0..3u8 {
+                    assert!(
+                        hits.iter().any(|h| h.action == HitAction::DragFxParam(slot)),
+                        "Modular FX {:?} missing DragFxParam({slot})",
+                        desc.id
+                    );
+                }
+                assert!(hits.iter().any(|h| h.action == HitAction::DragFxMotion));
+                assert!(hits.iter().any(|h| h.action == HitAction::ToggleFxMotion));
+            }
+            let has_bayer = hits.iter().any(|h| matches!(h.action, HitAction::SetFxBayer(_)));
+            assert_eq!(
+                has_bayer,
+                desc.id == StudioFxId::BayerDither,
+                "BAYER matrix must render ONLY on BayerDither, failed on {:?}",
+                desc.id
+            );
+        }
+
+        // 2. Contextual palette inside ALL tab: shown for Grid/Print FX (Ascii, Lego, Comic),
+        //    hidden for Clean & optical FX (GaussianBlur) when fx_palette == Orig.
+        s.set_fx_category(FxCategory::All);
+        s.select_studio_fx(StudioFxId::Clean);
+        let (_, hits_all_clean) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(!hits_all_clean.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))));
+
+        for fx_id in [StudioFxId::Ascii, StudioFxId::BayerDither, StudioFxId::Lego, StudioFxId::Comic] {
+            s.select_studio_fx(fx_id);
+            assert_eq!(s.fx_state.active_category, FxCategory::All);
+            let (_, hits_all_pal) = ui.build_frame(&s, 1.0 / 60.0);
+            assert!(
+                hits_all_pal.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+                "ALL tab must show contextual palette bar when {:?} is selected",
+                fx_id
+            );
+        }
+        s.select_studio_fx(StudioFxId::GaussianBlur);
+        let (_, hits_all_glass) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(
+            !hits_all_glass.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+            "ALL tab must hide contextual palette bar when GaussianBlur is selected"
+        );
+
+        // 3. LIVE -> Particles weather selector isolation: leaving/entering Particles resets fx_palette to Orig
+        //    so SNOW/FLIES/RAIN/EMBER never leak as retro palettes onto Water/Blur/Ascii.
+        s.select_live_fx(LiveFxId::Particles);
+        s.fx_palette = FxPalette::Pico8; // EMBER
+        s.select_live_fx(LiveFxId::Water);
+        assert_eq!(s.fx_palette, FxPalette::Orig, "leaving Particles to Water must reset weather palette");
+        s.set_fx_category(FxCategory::Grid);
+        let (_, hits_water_on_grid) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(
+            !hits_water_on_grid.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))),
+            "browsing Grid tab while LIVE Water is active must not show retro palette bar"
+        );
+
+        s.select_studio_fx(StudioFxId::Ascii);
+        s.fx_palette = FxPalette::GameBoy;
+        s.select_live_fx(LiveFxId::Water);
+        assert_eq!(s.fx_palette, FxPalette::Orig, "entering non-Particles LIVE Water from Ascii(GB) must reset retro palette");
+        s.select_studio_fx(StudioFxId::Ascii);
+        s.fx_palette = FxPalette::GameBoy;
+        s.select_live_fx(LiveFxId::Particles);
+        assert_eq!(s.fx_palette, FxPalette::Orig, "entering Particles from Ascii(GB) must reset to AUTO");
+        s.fx_palette = FxPalette::OneBit; // SNOW
+        s.select_live_fx(LiveFxId::Particles);
+        assert_eq!(s.fx_palette, FxPalette::OneBit, "re-selecting active Particles preserves weather preset");
+        s.select_studio_fx(StudioFxId::GaussianBlur);
+        assert_eq!(s.fx_palette, FxPalette::Orig, "leaving Particles to GaussianBlur must reset weather palette");
+
+        // 4. NaN / non-finite FX values never produce NaN commands or "NaN" text across themes & sizes.
+        for &tid in &ALL_THEMES {
+            for &(vw, vh) in &[(1280.0f32, 800.0), (1120.0, 720.0)] {
+                let mut ns = GuiState::new(GuiView::Studio, tid, true);
+                ns.viewport_w = vw;
+                ns.viewport_h = vh;
+                ns.select_studio_fx(StudioFxId::Lego);
+                ns.fx_state.motion = f32::NAN;
+                ns.fx_state.param_a = f32::NAN;
+                ns.fx_state.param_b = f32::INFINITY;
+                ns.fx_state.param_c = f32::NEG_INFINITY;
+                ns.fx_scale = f32::NAN;
+                ns.fx_density = f32::NAN;
+                ns.fx_speed = f32::NAN;
+                ns.fx_grain = f32::NAN;
+                ns.fx_state.chip_scroll_y = f32::NAN;
+                let (frame, _) = ui.build_frame(&ns, 1.0 / 60.0);
+                let txt = String::from_utf8_lossy(frame.text_bytes());
+                assert!(!txt.contains("NaN") && !txt.contains("inf"), "non-finite text rendered: {txt}");
+                assert!(
+                    frame.cmds().iter().all(|c| c.x.is_finite() && c.y.is_finite() && c.w.is_finite() && c.h.is_finite()),
+                    "non-finite Clay cmd emitted on {} at {vw}x{vh}",
+                    tid.as_id()
+                );
+            }
+        }
+    }
 }

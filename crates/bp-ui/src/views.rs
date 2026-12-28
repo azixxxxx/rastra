@@ -4,7 +4,7 @@ use crate::clay::{elem_fill_w_hug_h, elem_fixed, elem_floating, HitAction, UiBui
 use crate::ffi::*;
 use crate::state::{
     live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter, ContentPurity,
-    DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
+    DepthModelUiState, FilterTab, FitMode, FxCategory, FxPalette, GuiState, GuiView,
     ItemKind, ItemSource, KindFilter, LibraryItem, LiveFxId, ResolutionFilter, SourceFetchStatus,
     StudioFxId, WallhavenCategory, WallhavenSorting, STUDIO_INDEX_ROW_H,
     STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES, ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX,
@@ -49,6 +49,11 @@ pub const AUTOSTART_DISABLE_SENTINEL: u8 = 255;
 fn snap_pt(v: f32, scale: f32) -> f32 {
     let s = scale.max(1.0);
     (v * s).round() / s
+}
+
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { default }
 }
 
 struct FrameAbortGuard(bool);
@@ -1104,12 +1109,18 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
         legacy_caps.count().max(1)
     };
     let palette_is_particles = state.fx_state.live_fx == Some(LiveFxId::Particles);
-    let want_bayer = state.fx_mode == FxMode::Dither && !is_live && !is_modular_fx;
+    let want_bayer = state.fx_state.live_fx.is_none()
+        && state.fx_state.selected_fx == StudioFxId::BayerDither;
+    let selected_is_palette_fx = state.fx_state.live_fx.is_none()
+        && state.fx_state.selected_fx != StudioFxId::Clean
+        && matches!(sel_desc.category, FxCategory::Grid | FxCategory::Print);
     let want_palette = palette_is_particles
-        || matches!(
-            state.fx_state.active_category,
-            FxCategory::Grid | FxCategory::Print
-        )
+        || (state.fx_state.live_fx.is_none()
+            && matches!(
+                state.fx_state.active_category,
+                FxCategory::Grid | FxCategory::Print
+            ))
+        || (state.fx_state.active_category == FxCategory::All && selected_is_palette_fx)
         || state.fx_palette != FxPalette::Orig;
 
     let compute_h = |compact_v: bool,
@@ -1187,18 +1198,7 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
 }
 
 fn studio_fx_is_active(state: &GuiState, id: StudioFxId) -> bool {
-    match id {
-        StudioFxId::Clean => {
-            state.fx_state.live_fx.is_none()
-                && state.fx_mode == FxMode::Clean
-                && state.fx_state.selected_fx == StudioFxId::Clean
-        }
-        StudioFxId::Ascii => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Ascii,
-        StudioFxId::Halftone => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Halftone,
-        StudioFxId::BayerDither => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Dither,
-        StudioFxId::Quantize => state.fx_state.live_fx.is_none() && state.fx_mode == FxMode::Quantize,
-        other => state.fx_state.live_fx.is_none() && state.fx_state.selected_fx == other,
-    }
+    state.fx_state.live_fx.is_none() && state.fx_state.selected_fx == id
 }
 
 fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32, w: f32, vh: f32, lw: f32) {
@@ -1256,7 +1256,8 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     let row_pitch = lay.chip_h + lay.chip_gap;
     let max_start_row = lay.total_rows.saturating_sub(lay.visible_rows);
     let start_row = if state.fx_state.chip_scroll_y.is_finite() {
-        ((state.fx_state.chip_scroll_y.max(0.0) / row_pitch.max(1.0)).floor() as usize).min(max_start_row)
+        ((state.fx_state.chip_scroll_y.max(0.0) / row_pitch.max(1.0)).round() as usize)
+            .min(max_start_row)
     } else {
         0
     };
@@ -1423,13 +1424,27 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     if lay.show_search_row {
         let sh = if lay.compact_v { 18.0 } else { 20.0 };
         let focused = state.fx_state.fx_search_focused;
+        let search_hov = state.hovered_hit == Some(HitAction::FocusFxSearch);
+        let clear_hov = state.hovered_hit == Some(HitAction::ClearFxSearch);
         b.raw_rect(
             ix,
             cy,
             iw,
             sh,
-            if focused { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() },
-            if focused { pal.accent } else { border_idle },
+            if focused {
+                pal.ink.with_alpha(0.08)
+            } else if search_hov {
+                pal.ink.with_alpha(0.04)
+            } else {
+                BpUiColor::clear()
+            },
+            if focused {
+                pal.accent
+            } else if search_hov {
+                pal.ink.with_alpha(0.45)
+            } else {
+                border_idle
+            },
             1.0,
         );
         let clear_w = if state.fx_state.fx_search.is_empty() { 0.0 } else { 18.0 };
@@ -1475,7 +1490,10 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         b.hit(HitAction::FocusFxSearch, ix, cy, iw - clear_w, sh);
         if clear_w > 0.0 {
             let cx_btn = ix + iw - clear_w;
-            b.raw_text("×", cx_btn, cy, clear_w, sh, BP_FONT_SANS_BOLD, 9.5, pal.ink, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            if clear_hov {
+                b.raw_rect(cx_btn, cy + 1.0, clear_w - 1.0, sh - 2.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
+            }
+            b.raw_text("×", cx_btn, cy, clear_w, sh, BP_FONT_SANS_BOLD, 9.5, if clear_hov { pal.accent_text } else { pal.ink }, 0.0, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.hit(HitAction::ClearFxSearch, cx_btn, cy, clear_w, sh);
         }
         cy += sh + if lay.compact_v { 3.0 } else { 4.0 };
@@ -1524,14 +1542,15 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 }
                 let lbl_x = cx + if active { 9.0 } else { 2.0 };
                 let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
-                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.6, 0.15);
+                let chip_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
+                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, chip_font, 7.6, 0.15);
                 b.raw_text(
                     &lbl,
                     lbl_x,
                     cy,
                     lbl_w,
                     lay.chip_h,
-                    if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+                    chip_font,
                     7.6,
                     if active || hovered { pal.ink } else { pal.muted },
                     0.15,
@@ -1670,14 +1689,15 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 }
                 let lbl_x = cx + if active { 9.0 } else { 2.0 };
                 let lbl_w = (cw - if active { 11.0 } else { 4.0 }).max(16.0);
-                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, BP_FONT_MONO_REG, 7.4, 0.15);
+                let chip_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
+                let lbl = truncate_with_ellipsis(desc.short_label, lbl_w, chip_font, 7.4, 0.15);
                 b.raw_text(
                     &lbl,
                     lbl_x,
                     cy,
                     lbl_w,
                     lay.chip_h,
-                    if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
+                    chip_font,
                     7.4,
                     if active || hovered { pal.ink } else { pal.muted },
                     0.15,
@@ -1690,6 +1710,8 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         if has_scroll {
             let track_h = (cy - grid_top_y).max(16.0);
             let track_x = ix + iw - 4.0;
+            let scroll_active = state.hovered_hit == Some(HitAction::DragFxChipScroll)
+                || state.active_drag == crate::state::ActiveDrag::FxChipScroll;
             b.raw_rect(track_x, grid_top_y, 2.0, track_h, pal.hairline, BpUiColor::clear(), 0.0);
             let thumb_h = (track_h * (lay.visible_rows as f32 / lay.total_rows as f32)).max(12.0).min(track_h);
             let ratio = if max_start_row > 0 {
@@ -1698,8 +1720,16 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 0.0
             };
             let thumb_y = grid_top_y + ratio * (track_h - thumb_h);
-            b.raw_rect(track_x - 1.0, thumb_y, 4.0, thumb_h, pal.ink, BpUiColor::clear(), 0.0);
-            b.hit(HitAction::DragFxChipScroll, ix + iw - 10.0, grid_top_y, 12.0, track_h);
+            b.raw_rect(
+                track_x - 1.0,
+                thumb_y,
+                4.0,
+                thumb_h,
+                if scroll_active { pal.accent } else { pal.ink },
+                BpUiColor::clear(),
+                0.0,
+            );
+            b.hit(HitAction::DragFxChipScroll, ix + iw - 8.0, grid_top_y, 10.0, track_h);
         }
     }
     cy += if lay.compact_v { 6.0 } else { 8.0 };
@@ -1712,72 +1742,108 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             return;
         }
         emitted_sliders += 1;
-        let lbl_col = if label_action.is_some() && ratio > 0.001 { pal.accent_text } else { pal.muted };
-        b.raw_text(label, ix, cy + 3.5, 58.0, 14.0, BP_FONT_MONO_REG, 8.8, lbl_col, 0.22, 0);
+        let r = finite_clamp(ratio, 0.0, 1.0, 0.0);
+        let d = finite_clamp(detent, 0.0, 1.0, 0.5);
+        let lbl_hov = label_action.is_some_and(|la| state.hovered_hit == Some(la));
+        let lbl_col = if label_action.is_some() && r > 0.001 {
+            pal.accent_text
+        } else if lbl_hov {
+            pal.ink
+        } else {
+            pal.muted
+        };
+        if lbl_hov {
+            b.raw_rect(ix - 2.0, cy + 2.0, 60.0, s_step - 4.0, pal.ink.with_alpha(0.07), BpUiColor::clear(), 0.0);
+        }
+        b.raw_text(label, ix, cy, 58.0, s_step, BP_FONT_MONO_REG, 8.8, lbl_col, 0.22, BP_UI_FLAG_TEXT_VCENTER);
         if let Some(lact) = label_action {
-            b.hit(lact, ix, cy, 58.0, s_step);
+            b.hit(lact, ix - 2.0, cy, 60.0, s_step);
         }
         let tx = ix + 62.0;
         let tw = (iw - 106.0).max(80.0);
-        let mid_y = cy + 9.0;
-        let r = ratio.clamp(0.0, 1.0);
-        let d = detent.clamp(0.0, 1.0);
+        let mid_y = snap_pt(cy + s_step * 0.5, b.scale);
         let thumb_w = 5.0;
         let thumb_h = 11.0;
         let travel = (tw - thumb_w).max(1.0);
         let thumb_x = tx + r * travel;
         let dx = tx + d * travel + thumb_w * 0.5;
+        let is_dragging = matches!(
+            (action, state.active_drag),
+            (HitAction::DragScale, crate::state::ActiveDrag::Scale)
+                | (HitAction::DragDensity, crate::state::ActiveDrag::Density)
+                | (HitAction::DragSpeed, crate::state::ActiveDrag::Speed)
+                | (HitAction::DragGrain, crate::state::ActiveDrag::Grain)
+                | (HitAction::DragFxMotion, crate::state::ActiveDrag::FxMotion)
+        ) || matches!(
+            (action, state.active_drag),
+            (HitAction::DragFxParam(a), crate::state::ActiveDrag::FxParam(b)) if a == b
+        );
+        let is_hovered = state.hovered_hit == Some(action) || is_dragging;
         b.raw_line(dx, mid_y - 3.5, dx, mid_y + 3.5, pal.hairline, lw, false, 0.0);
         b.raw_line(tx, mid_y, tx + tw, mid_y, pal.hairline, lw, false, 0.0);
-        b.raw_line(tx, mid_y, thumb_x, mid_y, pal.ink, lw, false, 0.0);
-        let th_fill = if pal.is_dark { BpUiColor::srgb(88, 96, 108, 0.92) } else { BpUiColor::srgb(252, 250, 246, 0.94) };
-        b.raw_rect(thumb_x, mid_y - thumb_h * 0.5, thumb_w, thumb_h, th_fill, pal.ink, 1.0);
-        b.raw_text(val_txt, ix + iw - 40.0, cy + 3.5, 40.0, 14.0, BP_FONT_MONO_REG, 9.0, pal.ink, 0.15, BP_UI_FLAG_TEXT_RIGHT);
-        b.hit(action, tx + thumb_w * 0.5, cy, travel, s_step);
+        b.raw_line(tx, mid_y, thumb_x, mid_y, if is_dragging { pal.accent } else { pal.ink }, lw, false, 0.0);
+        let th_fill = if is_dragging {
+            pal.accent
+        } else if pal.is_dark {
+            BpUiColor::srgb(88, 96, 108, 0.92)
+        } else {
+            BpUiColor::srgb(252, 250, 246, 0.94)
+        };
+        let th_border = if is_hovered { pal.accent } else { pal.ink };
+        b.raw_rect(thumb_x, mid_y - thumb_h * 0.5, thumb_w, thumb_h, th_fill, th_border, 1.0);
+        b.raw_text(val_txt, ix + iw - 40.0, cy, 40.0, s_step, BP_FONT_MONO_REG, 9.0, pal.ink, 0.15, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(action, tx, cy, tw, s_step);
         cy += s_step;
     };
 
     if lay.is_modular_fx {
-        let mot_lbl = if state.fx_state.motion > 0.001 {
+        let mot = finite_clamp(state.fx_state.motion, 0.0, 1.0, 0.0);
+        let pa = finite_clamp(state.fx_state.param_a, 0.0, 1.0, 0.5);
+        let pb = finite_clamp(state.fx_state.param_b, 0.0, 1.0, 0.5);
+        let pc = finite_clamp(state.fx_state.param_c, 0.0, 1.0, 0.5);
+        let mot_lbl = if mot > 0.001 {
             "▶ MOTION"
         } else {
             "■ MOTION"
         };
-        let mot_txt = if state.fx_state.motion <= 0.001 {
+        let mot_txt = if mot <= 0.001 {
             "STATIC".to_string()
         } else {
-            format!("{:.0}%", state.fx_state.motion * 100.0)
+            format!("{:.0}%", mot * 100.0)
         };
-        draw_slider(mot_lbl, &mot_txt, state.fx_state.motion, sel_desc.default_motion, HitAction::DragFxMotion, Some(HitAction::ToggleFxMotion));
-        draw_slider(sel_desc.param_labels[0], &format!("{:.0}%", state.fx_state.param_a * 100.0), state.fx_state.param_a, 0.5, HitAction::DragFxParam(0), None);
-        draw_slider(sel_desc.param_labels[1], &format!("{:.0}%", state.fx_state.param_b * 100.0), state.fx_state.param_b, 0.5, HitAction::DragFxParam(1), None);
-        draw_slider(sel_desc.param_labels[2], &format!("{:.0}%", state.fx_state.param_c * 100.0), state.fx_state.param_c, 0.5, HitAction::DragFxParam(2), None);
+        draw_slider(mot_lbl, &mot_txt, mot, sel_desc.default_motion, HitAction::DragFxMotion, Some(HitAction::ToggleFxMotion));
+        draw_slider(sel_desc.param_labels[0], &format!("{:.0}%", pa * 100.0), pa, 0.5, HitAction::DragFxParam(0), None);
+        draw_slider(sel_desc.param_labels[1], &format!("{:.0}%", pb * 100.0), pb, 0.5, HitAction::DragFxParam(1), None);
+        draw_slider(sel_desc.param_labels[2], &format!("{:.0}%", pc * 100.0), pc, 0.5, HitAction::DragFxParam(2), None);
         if lay.show_speed {
-            draw_slider("SPEED", &format!("{:.1}x", state.fx_speed.clamp(0.25, 2.0)), (state.fx_speed.clamp(0.25, 2.0) - 0.25) / 1.75, (1.0 - 0.25) / 1.75, HitAction::DragSpeed, None);
+            let spd = finite_clamp(state.fx_speed, 0.25, 2.0, 1.0);
+            draw_slider("SPEED", &format!("{spd:.1}x"), (spd - 0.25) / 1.75, (1.0 - 0.25) / 1.75, HitAction::DragSpeed, None);
         }
     } else {
         if let Some(lbl) = lay.legacy_caps.scale_label {
+            let sc = finite_clamp(state.fx_scale, 0.25, 2.0, 0.75);
             let val_txt = if lay.legacy_caps.scale_is_percent {
-                format!("{:.0}%", (state.fx_scale / 2.0 * 100.0).round())
+                format!("{:.0}%", (sc / 2.0 * 100.0).round())
             } else {
-                format!("{:.2}x", state.fx_scale)
+                format!("{sc:.2}x")
             };
-            draw_slider(lbl, &val_txt, (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
+            draw_slider(lbl, &val_txt, (sc - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
         }
         if let Some(lbl) = lay.legacy_caps.density_label {
+            let dns = finite_clamp(state.fx_density, 16.0, 128.0, 64.0);
             let val_txt = if lay.legacy_caps.density_is_levels {
-                format!("{:.0}", (state.fx_density / 16.0).floor().clamp(2.0, 8.0))
+                format!("{:.0}", (dns / 16.0).floor().clamp(2.0, 8.0))
             } else {
-                format!("{:.0}", state.fx_density)
+                format!("{dns:.0}")
             };
-            draw_slider(lbl, &val_txt, (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
+            draw_slider(lbl, &val_txt, (dns - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
         }
         if lay.legacy_caps.show_speed {
-            let spd = state.fx_speed.clamp(0.25, 2.0);
+            let spd = finite_clamp(state.fx_speed, 0.25, 2.0, 1.0);
             draw_slider("SPEED", &format!("{spd:.1}x"), (spd - 0.25) / 1.75, (1.0 - 0.25) / 1.75, HitAction::DragSpeed, None);
         }
         if lay.legacy_caps.show_grain {
-            let shown_grain = if state.post_grain { state.fx_grain.clamp(0.0, 40.0) } else { 0.0 };
+            let shown_grain = if state.post_grain { finite_clamp(state.fx_grain, 0.0, 40.0, 0.0) } else { 0.0 };
             let grain_txt = if shown_grain <= 0.001 {
                 "OFF".to_string()
             } else {
@@ -1804,6 +1870,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             };
             let ow = (nx - ox).max(1.0);
             let active = p == state.fx_palette;
+            let hovered = state.hovered_hit == Some(HitAction::SetFxPalette(pi as u8));
             if active {
                 let fill = if p == FxPalette::Orig {
                     pal.ink.with_alpha(0.14)
@@ -1811,13 +1878,15 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                     pal.accent
                 };
                 b.raw_rect(ox, sy, ow, ph, fill, BpUiColor::clear(), 0.0);
+            } else if hovered {
+                b.raw_rect(ox, sy, ow, ph, pal.ink.with_alpha(0.06), BpUiColor::clear(), 0.0);
             }
             if pi > 0 && !active && ALL_FX_PALETTES[pi - 1] != state.fx_palette {
                 b.raw_line(ox, sy + 4.0, ox, sy + ph - 4.0, border_idle, lw, false, 0.0);
             }
             let text_col = if active && p != FxPalette::Orig {
                 pal.accent_ink
-            } else if active {
+            } else if active || hovered {
                 pal.ink
             } else {
                 pal.muted
@@ -1860,14 +1929,17 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             };
             let ow = (nx - ox).max(1.0);
             let active = state.fx_bayer == sz;
+            let hovered = state.hovered_hit == Some(HitAction::SetFxBayer(sz));
             if active {
                 b.raw_rect(ox, sy, ow, sh, pal.ink.with_alpha(0.14), BpUiColor::clear(), 0.0);
+            } else if hovered {
+                b.raw_rect(ox, sy, ow, sh, pal.ink.with_alpha(0.06), BpUiColor::clear(), 0.0);
             }
             if bi > 0 && !active && bayers[bi - 1] != state.fx_bayer {
                 b.raw_line(ox, sy + 4.0, ox, sy + sh - 4.0, border_idle, lw, false, 0.0);
             }
             let txt = format!("BAYER {sz}x{sz}");
-            b.raw_text(&txt, ox, sy, ow, sh, if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, if active { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            b.raw_text(&txt, ox, sy, ow, sh, if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG }, 8.0, if active || hovered { pal.ink } else { pal.muted }, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
             b.hit(HitAction::SetFxBayer(sz), ox, sy, ow, sh);
         }
         b.raw_rect(sx, sy, sw, sh, BpUiColor::clear(), border_idle, lw);
@@ -5445,7 +5517,7 @@ mod tests {
         assert!(s.fx_is_modified());
 
         s.reset_studio_fx();
-        assert_eq!(s.fx_mode, FxMode::Clean);
+        assert_eq!(s.fx_mode, crate::state::FxMode::Clean);
         assert_eq!(s.fx_state.selected_fx, StudioFxId::Clean);
         assert!(s.fx_state.live_fx.is_none());
         assert_eq!(s.fx_palette, FxPalette::Orig);

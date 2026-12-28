@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('blade', 'library', 'filters', 'studio-saved')]
+    [ValidateSet('blade', 'library', 'filters', 'studio-saved', 'studio-fx')]
     [string]$Suite = 'blade',
     [string]$BinaryPath = 'target\release\rastra.exe',
     [string]$ScreenshotDir = '',
@@ -2679,6 +2679,443 @@ try {
     [void](Click-Action $snap 'ThemeSwatch:0')
     $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' }
     Record-Pass "Studio 5-theme readability (TWILIGHT SLATE, MORNING MIST, LIMESTONE BRAUN, BLUEPRINT FOG, CELADON SAGE) with SAVED drawer + FX + A/B split verified"
+
+    } elseif ($Suite -eq 'studio-fx') {
+
+    function Get-StudioDrawerBlockFx($s) {
+        $matches = @($s.hits | Where-Object {
+            $_.action -eq 'Block' -and [Math]::Abs([double]$_.x - 24.0) -lt 1.5 -and [Math]::Abs([double]$_.y - 84.0) -lt 1.5
+        })
+        if ($matches.Count -eq 0) { return $null }
+        return $matches[$matches.Count - 1]
+    }
+
+    function Get-FxSlabBlockFx($s) {
+        $matches = @($s.hits | Where-Object {
+            $_.action -eq 'Block' -and [double]$_.w -ge 310.0 -and [double]$_.h -ge 200.0 -and ([double]$_.x + [double]$_.w) -ge ([double]$s.viewport_w - 40.0)
+        })
+        if ($matches.Count -eq 0) {
+            throw "FX Slab Block rect not found at view=$($s.view) vp=$($s.viewport_w)x$($s.viewport_h)"
+        }
+        return $matches[$matches.Count - 1]
+    }
+
+    function Assert-FxSlabLayout($s, [string]$label) {
+        Assert-CommandBladeAndLayout $s $label
+        $fx = Get-FxSlabBlockFx $s
+        $drw = Get-StudioDrawerBlockFx $s
+        if ($null -ne $drw -and (Rects-Overlap $drw $fx)) {
+            throw "[$label] FX Slab overlaps SAVED drawer"
+        }
+        if ([double]$fx.y -lt 70.0) {
+            throw "[$label] FX Slab collided with Command Blade: fx.y=$($fx.y)"
+        }
+        if (([double]$fx.x + [double]$fx.w) -gt ([double]$s.viewport_w + 1.0) -or ([double]$fx.y + [double]$fx.h) -gt ([double]$s.viewport_h + 1.0)) {
+            throw "[$label] FX Slab overflows viewport $($s.viewport_w)x$($s.viewport_h): ($($fx.x),$($fx.y),$($fx.w)x$($fx.h))"
+        }
+        # Verify zero residual removed bottom CRT/CHROMA/GRAIN toggle clutter.
+        $legacyPostHits = @($s.hits | Where-Object { $_.action -in @('TogglePostCrt','TogglePostChroma','TogglePostGrain','DragCrt','DragChroma') })
+        if ($legacyPostHits.Count -gt 0) {
+            throw "[$label] Removed legacy post-FX toggle/slider leaked into hits: $($legacyPostHits[0].action)"
+        }
+        # Verify Swiss Index never overlaps FX Slab when drawer is collapsed.
+        if (-not $s.studio_drawer_open) {
+            foreach ($idxHit in @($s.hits | Where-Object { $_.action -match '^SelectItem:\d+$' })) {
+                if (Rects-Overlap $idxHit $fx) {
+                    throw "[$label] Swiss Index row $($idxHit.action) overlaps FX Slab"
+                }
+            }
+        }
+        # Verify all 10 FX category tabs sit cleanly inside FX Slab with zero mutual overlap.
+        $catHits = @($s.hits | Where-Object { $_.action -match '^SetFxCategory:[0-9]$' })
+        if ($catHits.Count -ne 10) {
+            throw "[$label] Expected 10 SetFxCategory tabs, got $($catHits.Count)"
+        }
+        for ($i = 0; $i -lt $catHits.Count; $i++) {
+            for ($j = $i + 1; $j -lt $catHits.Count; $j++) {
+                if (Rects-Overlap $catHits[$i] $catHits[$j]) {
+                    throw "[$label] Overlapping FX category tabs $($catHits[$i].action) and $($catHits[$j].action)"
+                }
+            }
+        }
+        # Verify contextual palette segments (when present) do not overlap each other and stay inside FX Slab.
+        $palHits = @($s.hits | Where-Object { $_.action -match '^SetFxPalette:[0-4]$' })
+        if ($palHits.Count -gt 0) {
+            if ($palHits.Count -ne 5) {
+                throw "[$label] Expected 5 palette segments when visible, got $($palHits.Count)"
+            }
+            for ($i = 0; $i -lt $palHits.Count; $i++) {
+                if ([double]$palHits[$i].w -lt 55.0) {
+                    throw "[$label] Palette segment $($palHits[$i].action) too narrow ($($palHits[$i].w)pt)"
+                }
+                for ($j = $i + 1; $j -lt $palHits.Count; $j++) {
+                    if (Rects-Overlap $palHits[$i] $palHits[$j]) {
+                        throw "[$label] Palette segments $($palHits[$i].action) and $($palHits[$j].action) overlap"
+                    }
+                }
+            }
+        }
+        if ($s.status_visible) {
+            $toast = Get-HitRect $s 'DismissStatus'
+            if (Rects-Overlap $fx $toast) {
+                throw "[$label] Status toast overlaps FX Slab"
+            }
+        }
+    }
+
+    # FX1. Seed a crisp local high-contrast PNG into isolated resolved cache, enter STUDIO at 1280x800, and select it.
+    $resolvedDir = Join-Path $testLocalAppData 'Rastra\catalog\resolved'
+    [void][System.IO.Directory]::CreateDirectory($resolvedDir)
+    $studioPhotoPath = Join-Path $resolvedDir 'bauhaus_atelier_fx_01.png'
+    [RastraWin32Driver]::WriteSolidPng($studioPhotoPath, 1280, 720, 184, 88, 62)
+
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Resize to 1280x800 for studio-fx" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'TabStudio')
+    $snap = Wait-InspectCondition "Enter STUDIO view" { param($s) $s.view -eq 'studio' }
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss startup toast" { param($s) -not $s.status_visible }
+    }
+
+    # Load seeded local photo via SAVED drawer so FX slab exercises static-photo slider visibility (zero no-op SPEED!).
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Open SAVED drawer with seeded photo" {
+        param($s) $s.studio_drawer_open -and ([int]$s.saved_count -ge 1)
+    } 5000
+    $seedRow = @($snap.hits | Where-Object { $_.action -match '^SelectSavedAsset:[0-9a-f]{16}$' })[0]
+    $seedAssetId = $seedRow.action.Substring('SelectSavedAsset:'.Length)
+    Click-Rect $snap $seedRow
+    $snap = Wait-InspectCondition "Select seeded photo onto Studio canvas" {
+        param($s) ($s.selected_id -eq $seedAssetId) -and (-not $s.selected_is_shader) -and ([int]$s.hero_image_id -gt 0)
+    } 6000
+    [void](Click-Action $snap 'ToggleStudioDrawer')
+    $snap = Wait-InspectCondition "Collapse SAVED drawer" { param($s) -not $s.studio_drawer_open }
+    Assert-FxSlabLayout $snap "fx-init-1280"
+    Record-Pass "Studio FX Slab baseline geometry at 1280x800 with seeded photo (zero clutter, 10 category tabs)"
+
+    # FX2. Walk ALL 10 categories (GRID, PRINT, GEO, GLASS, LIGHT, PAINT, GLITCH, WARP, LIVE, ALL), verify chip scroll & sample chips + param_labels 1:1.
+    # --- GRID (0): CLEAN (zero no-op sliders), ASCII (legacy), LEGO (modular), scroll -> LED GRID (row 4) ---
+    [void](Click-Action $snap 'SetFxCategory:0')
+    $snap = Wait-InspectCondition "Category GRID" { param($s) $s.fx_category -eq 'GRID' }
+    [void](Click-Action $snap 'SelectStudioFx:0') # CLEAN
+    $snap = Wait-InspectCondition "CLEAN selected with zero no-op sliders" {
+        param($s)
+        ([int]$s.selected_fx_id -eq 0) -and (-not $s.fx_is_active) -and
+        (@($s.hits | Where-Object { $_.action -in @('DragScale','DragDensity','DragSpeed','ToggleSplit') }).Count -eq 0) -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragGrain' }).Count -eq 1)
+    }
+    [void](Click-Action $snap 'SelectStudioFx:5') # LEGO (modular)
+    $snap = Wait-InspectCondition "LEGO modular FX shows STUD/BEVEL/SHINE + MOTION + palette" {
+        param($s)
+        ([int]$s.selected_fx_id -eq 5) -and (-not $s.preview_pending) -and
+        ($s.fx_param_labels[0] -eq 'STUD') -and ($s.fx_param_labels[1] -eq 'BEVEL') -and ($s.fx_param_labels[2] -eq 'SHINE') -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragFxParam:0' }).Count -eq 1) -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragFxParam:1' }).Count -eq 1) -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragFxParam:2' }).Count -eq 1) -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragFxMotion' }).Count -eq 1) -and
+        (@($s.hits | Where-Object { $_.action -eq 'DragSpeed' }).Count -eq 0) -and
+        (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:[0-4]$' }).Count -eq 5)
+    } 8000
+    Assert-FxSlabLayout $snap "fx-grid-lego"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "fx_01_grid_lego_1280.png")
+
+    # Scroll GRID chip viewport via DragFxChipScroll to expose row 4 chip LED MATRIX (id=15).
+    $scrollTrack = Get-HitRect $snap 'DragFxChipScroll'
+    [RastraWin32Driver]::DragClientLogical(
+        $guiHwnd,
+        ([double]$scrollTrack.x + [double]$scrollTrack.w * 0.5),
+        ([double]$scrollTrack.y + 4.0),
+        ([double]$scrollTrack.x + [double]$scrollTrack.w * 0.5),
+        ([double]$scrollTrack.y + [double]$scrollTrack.h - 2.0),
+        [double]$snap.ui_scale,
+        8,
+        $false
+    )
+    $snap = Wait-InspectCondition "GRID scrollbar drag exposes LED MATRIX (15)" {
+        param($s) ([double]$s.fx_chip_scroll_y -gt 10.0) -and (@($s.hits | Where-Object { $_.action -eq 'SelectStudioFx:15' }).Count -eq 1)
+    }
+    [void](Click-Action $snap 'SelectStudioFx:15') # LED MATRIX
+    $snap = Wait-InspectCondition "LED MATRIX selected with PITCH/BLOOM/MASK" {
+        param($s) ([int]$s.selected_fx_id -eq 15) -and ($s.fx_param_labels[0] -eq 'PITCH') -and ($s.fx_param_labels[1] -eq 'BLOOM') -and ($s.fx_param_labels[2] -eq 'MASK') -and (-not $s.preview_pending)
+    } 8000
+
+    # --- PRINT (1): BAYER DITHER (2x2/4x4/8x8 + palette) & BLUE NOISE (NO Bayer row!) & COMIC ---
+    [void](Click-Action $snap 'SetFxCategory:1')
+    $snap = Wait-InspectCondition "Category PRINT" { param($s) $s.fx_category -eq 'PRINT' }
+    [void](Click-Action $snap 'SelectStudioFx:17') # BAYER DITHER
+    $snap = Wait-InspectCondition "BAYER DITHER shows BAYER 2x2/4x4/8x8 + palette" {
+        param($s)
+        ([int]$s.selected_fx_id -eq 17) -and (-not $s.preview_pending) -and
+        (@($s.hits | Where-Object { $_.action -match '^SetFxBayer:(2|4|8)$' }).Count -eq 3) -and
+        (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:[0-4]$' }).Count -eq 5)
+    } 8000
+    [void](Click-Action $snap 'SetFxBayer:2')
+    $snap = Wait-InspectCondition "BAYER -> 2x2" { param($s) [int]$s.fx_bayer -eq 2 }
+    [void](Click-Action $snap 'SetFxBayer:8')
+    $snap = Wait-InspectCondition "BAYER -> 8x8" { param($s) [int]$s.fx_bayer -eq 8 }
+    [void](Click-Action $snap 'SetFxBayer:4')
+    $snap = Wait-InspectCondition "BAYER -> 4x4" { param($s) [int]$s.fx_bayer -eq 4 }
+    Assert-FxSlabLayout $snap "fx-print-bayer"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "fx_02_print_bayer_1280.png")
+
+    [void](Click-Action $snap 'SelectStudioFx:18') # BLUE NOISE
+    $snap = Wait-InspectCondition "BLUE NOISE hides no-op BAYER row" {
+        param($s) ([int]$s.selected_fx_id -eq 18) -and (@($s.hits | Where-Object { $_.action -match '^SetFxBayer:' }).Count -eq 0) -and (-not $s.preview_pending)
+    } 8000
+    [void](Click-Action $snap 'SelectStudioFx:21') # COMIC
+    $snap = Wait-InspectCondition "COMIC modular shows INK/BANDS/DOTS" {
+        param($s) ([int]$s.selected_fx_id -eq 21) -and ($s.fx_param_labels[0] -eq 'INK') -and ($s.fx_param_labels[1] -eq 'BANDS') -and ($s.fx_param_labels[2] -eq 'DOTS') -and (-not $s.preview_pending)
+    } 8000
+
+    # --- GEO (2), GLASS (3), LIGHT (4), PAINT (5), GLITCH (6), WARP (7): verify chips, param labels, and NO useless palette bar! ---
+    $opticalSamples = @(
+        @{ cat = 2; name = 'GEO';    fx = 36; p0 = 'HEIGHT'; p1 = 'GRID';   p2 = 'LIGHT' },
+        @{ cat = 3; name = 'GLASS';  fx = 49; p0 = 'RADIUS'; p1 = 'IOR';    p2 = 'FRESNEL' },
+        @{ cat = 4; name = 'LIGHT';  fx = 63; p0 = 'SPREAD'; p1 = 'FACET';  p2 = 'GLOW' },
+        @{ cat = 5; name = 'PAINT';  fx = 71; p0 = 'BRUSH';  p1 = 'RELIEF'; p2 = 'SAT' },
+        @{ cat = 6; name = 'GLITCH'; fx = 78; p0 = 'BLOCK';  p1 = 'DRIFT';  p2 = 'SMEAR' },
+        @{ cat = 7; name = 'WARP';   fx = 87; p0 = 'FREQ';   p1 = 'AMP';    p2 = 'PRISM' }
+    )
+    foreach ($os in $opticalSamples) {
+        [void](Click-Action $snap "SetFxCategory:$($os.cat)")
+        $wantName = $os.name
+        $snap = Wait-InspectCondition "Category $wantName" { param($s) $s.fx_category -eq $wantName }
+        [void](Click-Action $snap "SelectStudioFx:$($os.fx)")
+        $wantFx = $os.fx
+        $wp0 = $os.p0; $wp1 = $os.p1; $wp2 = $os.p2
+        $snap = Wait-InspectCondition "$wantName sample FX $wantFx settles with exact params and NO palette bar" {
+            param($s)
+            ([int]$s.selected_fx_id -eq $wantFx) -and (-not $s.preview_pending) -and
+            ($s.fx_param_labels[0] -eq $wp0) -and ($s.fx_param_labels[1] -eq $wp1) -and ($s.fx_param_labels[2] -eq $wp2) -and
+            (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:' }).Count -eq 0)
+        } 8000
+        Assert-FxSlabLayout $snap "fx-cat-$wantName"
+    }
+
+    # --- LIVE (8): walk ALL 6 LIVE chips + verify PARTICLES weather selector & zero palette leak on switch! ---
+    [void](Click-Action $snap 'SetFxCategory:8')
+    $snap = Wait-InspectCondition "Category LIVE" { param($s) $s.fx_category -eq 'LIVE' }
+    foreach ($lv in @(
+        @{ code = 25; lbl = 'LIVING' },
+        @{ code = 26; lbl = 'WATER' },
+        @{ code = 27; lbl = 'SUNBEAMS' },
+        @{ code = 28; lbl = 'BREEZE' },
+        @{ code = 30; lbl = 'TWINKLE' },
+        @{ code = 29; lbl = 'PARTICLES' }
+    )) {
+        [void](Click-Action $snap "SelectLiveFx:$($lv.code)")
+        $wl = $lv.lbl
+        $snap = Wait-InspectCondition "LIVE -> $wl" { param($s) ($s.live_fx -eq $wl) -and (-not $s.preview_pending) } 8000
+    }
+    # PARTICLES exposes weather selector (AUTO|SNOW|FLIES|RAIN|EMBER via SetFxPalette:0..4).
+    [void](Click-Action $snap 'SetFxPalette:4') # EMBER
+    $snap = Wait-InspectCondition "PARTICLES weather -> EMBER (PICO-8 slot)" { param($s) $s.fx_palette -eq 'PICO-8' }
+    Assert-FxSlabLayout $snap "fx-live-particles"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "fx_03_live_particles_1280.png")
+
+    # Switching from PARTICLES -> WATER MUST reset fx_palette back to ORIG (zero weather->palette leak!).
+    [void](Click-Action $snap 'SelectLiveFx:26')
+    $snap = Wait-InspectCondition "Leaving PARTICLES to WATER resets weather palette to ORIG" {
+        param($s) ($s.live_fx -eq 'WATER') -and ($s.fx_palette -eq 'ORIG') -and (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:' }).Count -eq 0)
+    } 6000
+    Record-Pass "All 10 FX categories (GRID..LIVE), chip scrollbar, modular param labels 1:1, BAYER gating, and PARTICLES palette isolation verified"
+
+    # FX3. ALL (9) category quick-search: '/' shortcut, typing filter, contextual palette INSIDE ALL for Grid/Print FX, empty state, and [x] clear.
+    [RastraWin32Driver]::SendUnicodeChar($guiHwnd, '/')
+    $snap = Wait-InspectCondition "'/' switches to ALL and focuses FX search" {
+        param($s) ($s.fx_category -eq 'ALL') -and $s.fx_search_focused
+    }
+    [RastraWin32Driver]::SendUnicodeText($guiHwnd, 'comic')
+    $snap = Wait-InspectCondition "ALL search filters down to COMIC (21)" {
+        param($s) ($s.fx_search -eq 'comic') -and (@($s.hits | Where-Object { $_.action -eq 'SelectStudioFx:21' }).Count -eq 1) -and (@($s.hits | Where-Object { $_.action -match '^SelectStudioFx:' }).Count -eq 1)
+    }
+    [void](Click-Action $snap 'SelectStudioFx:21')
+    $snap = Wait-InspectCondition "Selecting COMIC inside ALL shows contextual palette bar" {
+        param($s) ($s.fx_category -eq 'ALL') -and ([int]$s.selected_fx_id -eq 21) -and (@($s.hits | Where-Object { $_.action -match '^SetFxPalette:[0-4]$' }).Count -eq 5)
+    } 6000
+    Assert-FxSlabLayout $snap "fx-all-search-comic"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "fx_04_all_search_1280.png")
+
+    # Type non-matching query -> empty chips -> ClearFxSearch restores all 93 chips.
+    [void](Click-Action $snap 'FocusFxSearch')
+    $snap = Wait-InspectCondition "Re-focus ALL search" { param($s) $s.fx_search_focused }
+    [RastraWin32Driver]::SendUnicodeText($guiHwnd, 'zzzz')
+    $snap = Wait-InspectCondition "Unmatched ALL search hides all chips cleanly" {
+        param($s) ($s.fx_search -eq 'comiczzzz') -and (@($s.hits | Where-Object { $_.action -match '^SelectStudioFx:' }).Count -eq 0)
+    }
+    [void](Click-Action $snap 'ClearFxSearch')
+    $snap = Wait-InspectCondition "ClearFxSearch restores all 93 chips and scrollbar" {
+        param($s) ($s.fx_search -eq '') -and (-not $s.fx_search_focused) -and (@($s.hits | Where-Object { $_.action -match '^SelectStudioFx:' }).Count -ge 8) -and ([double]$s.fx_chip_max_scroll_y -gt 200.0)
+    }
+    Record-Pass "ALL category quick-search ('/', live filter, contextual palette inside ALL, empty match, ClearFxSearch) verified"
+
+    # FX4. Parameter Sliders (param_a, param_b, param_c), MOTION toggle/slider, SPEED dynamic visibility, magnetic 0.50 detent, and outside-window release!
+    [void](Click-Action $snap 'SetFxCategory:0')
+    $snap = Wait-InspectCondition "Return to GRID for slider tests" { param($s) $s.fx_category -eq 'GRID' }
+    [void](Click-Action $snap 'SelectStudioFx:5') # LEGO (static modular)
+    $snap = Wait-InspectCondition "Select LEGO for slider audit" {
+        param($s) ([int]$s.selected_fx_id -eq 5) -and (-not $s.preview_pending)
+    } 6000
+
+    # Drag param_a: 0.0 -> 0.50 (detent!) -> 1.0
+    $p0 = Get-HitRect $snap 'DragFxParam:0'
+    $p0y = [double]$p0.y + [double]$p0.h * 0.5
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p0.x + [double]$p0.w * 0.5), $p0y, ([double]$p0.x + 1.0), $p0y, [double]$snap.ui_scale, 8, $false)
+    $snap = Wait-InspectCondition "param_a drags to ~0.0" { param($s) ($s.active_drag -eq 'none') -and ([double]$s.fx_param_a -le 0.05) }
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p0.x + 2.0), $p0y, ([double]$p0.x + [double]$p0.w * 0.49), $p0y, [double]$snap.ui_scale, 10, $false)
+    $snap = Wait-InspectCondition "param_a snaps to exact 0.50 detent" { param($s) ($s.active_drag -eq 'none') -and ([Math]::Abs([double]$s.fx_param_a - 0.50) -le 0.01) }
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p0.x + [double]$p0.w * 0.5), $p0y, ([double]$p0.x + [double]$p0.w - 1.0), $p0y, [double]$snap.ui_scale, 10, $false)
+    $snap = Wait-InspectCondition "param_a drags to ~1.0" { param($s) ($s.active_drag -eq 'none') -and ([double]$s.fx_param_a -ge 0.95) }
+
+    # Drag param_b -> 0.25 and param_c -> 0.80
+    $p1 = Get-HitRect $snap 'DragFxParam:1'
+    $p1y = [double]$p1.y + [double]$p1.h * 0.5
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p1.x + [double]$p1.w * 0.5), $p1y, ([double]$p1.x + [double]$p1.w * 0.25), $p1y, [double]$snap.ui_scale, 8, $false)
+    $snap = Wait-InspectCondition "param_b drags to ~0.25" { param($s) ($s.active_drag -eq 'none') -and ([double]$s.fx_param_b -ge 0.18) -and ([double]$s.fx_param_b -le 0.33) }
+
+    $p2 = Get-HitRect $snap 'DragFxParam:2'
+    $p2y = [double]$p2.y + [double]$p2.h * 0.5
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p2.x + [double]$p2.w * 0.5), $p2y, ([double]$p2.x + [double]$p2.w * 0.80), $p2y, [double]$snap.ui_scale, 8, $false)
+    $snap = Wait-InspectCondition "param_c drags to ~0.80" { param($s) ($s.active_drag -eq 'none') -and ([double]$s.fx_param_c -ge 0.72) -and ([double]$s.fx_param_c -le 0.88) }
+
+    # Drag param_a OUTSIDE window bounds and release -> ZERO stuck drag!
+    [RastraWin32Driver]::DragClientLogical($guiHwnd, ([double]$p0.x + [double]$p0.w * 0.8), $p0y, ([double]$snap.viewport_w + 50.0), $p0y, [double]$snap.ui_scale, 10, $true)
+    $snap = Wait-InspectCondition "param_a mouse-up outside window clears active_drag" { param($s) $s.active_drag -eq 'none' }
+    $paAfterOutside = [double]$snap.fx_param_a
+    [RastraWin32Driver]::MoveClientLogical($guiHwnd, ([double]$p0.x + [double]$p0.w * 0.2), $p0y, [double]$snap.ui_scale)
+    Start-Sleep -Milliseconds 120
+    $snap = Read-InspectJson
+    if ([Math]::Abs([double]$snap.fx_param_a - $paAfterOutside) -gt 0.01 -or $snap.active_drag -ne 'none') {
+        throw "BUG: param_a slider stuck after outside-window mouse-up! before=$paAfterOutside now=$($snap.fx_param_a)"
+    }
+
+    # Toggle MOTION ON via ToggleFxMotion -> SPEED slider appears dynamically -> drag SPEED -> Toggle MOTION OFF -> SPEED hides!
+    [void](Click-Action $snap 'ToggleFxMotion')
+    $snap = Wait-InspectCondition "ToggleFxMotion ON enables motion and shows SPEED slider" {
+        param($s) ([double]$s.fx_motion -ge 0.15) -and (@($s.hits | Where-Object { $_.action -eq 'DragSpeed' }).Count -eq 1)
+    }
+    $spdHit = Get-HitRect $snap 'DragSpeed'
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, ([double]$spdHit.x + [double]$spdHit.w * 0.80), ([double]$spdHit.y + [double]$spdHit.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "DragSpeed updates fx_speed > 1.3" { param($s) [double]$s.fx_speed -ge 1.30 }
+    [void](Click-Action $snap 'ToggleFxMotion')
+    $snap = Wait-InspectCondition "ToggleFxMotion OFF sets motion=0 and hides SPEED on static photo" {
+        param($s) ([double]$s.fx_motion -le 0.001) -and (@($s.hits | Where-Object { $_.action -eq 'DragSpeed' }).Count -eq 0)
+    }
+    Record-Pass "Modular param_a/b/c sliders (0->0.50 detent->1.0, outside-window release) + MOTION/SPEED dynamic toggle verified"
+
+    # FX5. Contextual Palettes (ORIG|1-BIT|GB|CGA|PICO-8), [ A/B ] Split, and Calm [ APPLY ] from Studio -> verify config.json & daemon payload!
+    foreach ($pl in @(
+        @{ idx = 1; lbl = '1-BIT' },
+        @{ idx = 2; lbl = 'GB' },
+        @{ idx = 3; lbl = 'CGA' },
+        @{ idx = 4; lbl = 'PICO-8' },
+        @{ idx = 0; lbl = 'ORIG' },
+        @{ idx = 2; lbl = 'GB' }
+    )) {
+        [void](Click-Action $snap "SetFxPalette:$($pl.idx)")
+        $wl = $pl.lbl
+        $snap = Wait-InspectCondition "Palette -> $wl" { param($s) $s.fx_palette -eq $wl }
+    }
+    [void](Click-Action $snap 'ToggleSplit')
+    $snap = Wait-InspectCondition "Toggle [ A/B ] ON before Studio APPLY" {
+        param($s) $s.split_enabled -and $s.applied_dirty
+    }
+    [void](Click-Action $snap 'Apply')
+    $snap = Wait-InspectCondition "Calm [ APPLY ] from Studio completes cleanly" {
+        param($s) (-not $s.ipc_busy) -and (-not $s.applied_dirty) -and ($s.applied_id -eq $seedAssetId) -and $s.status_visible -and (-not $s.status_is_error)
+    } 12000
+
+    # Verify persisted config.json matches Studio FX state (mode=lego, palette=gameboy, param_a/b/c, split_enabled=true)!
+    $cfgPathFx = Join-Path $testAppData 'Rastra\config.json'
+    if (-not (Test-Path -LiteralPath $cfgPathFx)) {
+        throw "Studio APPLY did not write isolated config.json at $cfgPathFx"
+    }
+    $cfgObj = [System.IO.File]::ReadAllText($cfgPathFx) | ConvertFrom-Json
+    if ($cfgObj.fx.mode -ne 'lego' -or $cfgObj.fx.palette -ne 'gameboy' -or (-not [bool]$cfgObj.fx.split_enabled)) {
+        throw "Persisted config.json FX mismatch! mode=$($cfgObj.fx.mode) palette=$($cfgObj.fx.palette) split=$($cfgObj.fx.split_enabled)"
+    }
+    if ([Math]::Abs([double]$cfgObj.fx.param_a - [double]$snap.fx_param_a) -gt 0.03 -or
+        [Math]::Abs([double]$cfgObj.fx.param_b - [double]$snap.fx_param_b) -gt 0.03 -or
+        [Math]::Abs([double]$cfgObj.fx.param_c - [double]$snap.fx_param_c) -gt 0.03) {
+        throw "Persisted config.json param_a/b/c mismatch! cfg=($($cfgObj.fx.param_a),$($cfgObj.fx.param_b),$($cfgObj.fx.param_c)) ui=($($snap.fx_param_a),$($snap.fx_param_b),$($snap.fx_param_c))"
+    }
+    # Verify single-click on a slider immediately flips applied_dirty back to true!
+    $p1Click = Get-HitRect $snap 'DragFxParam:1'
+    [RastraWin32Driver]::ClickClientLogical($guiHwnd, ([double]$p1Click.x + [double]$p1Click.w * 0.65), ([double]$p1Click.y + [double]$p1Click.h * 0.5), [double]$snap.ui_scale)
+    $snap = Wait-InspectCondition "Single-click on slider marks applied_dirty=true" {
+        param($s) $s.applied_dirty -and ([double]$s.fx_param_b -ge 0.58)
+    }
+    Assert-FxSlabLayout $snap "fx-applied-lego-gb-1280"
+    Start-Sleep -Milliseconds 180
+    [void](Save-Shot "fx_05_applied_lego_gb_1280.png")
+    if ($snap.status_visible) {
+        [RastraWin32Driver]::SendKeyCombo($guiHwnd, $false, 0x1B)
+        $snap = Wait-InspectCondition "Dismiss apply toast" { param($s) -not $s.status_visible }
+    }
+    Record-Pass "Contextual palettes (ORIG..PICO-8), [ A/B ] split, Studio [ APPLY ] -> daemon/config.json parity, and single-click applied_dirty verified"
+
+    # FX6. Compact 1120x720 Layout (LEGO + BAYER DITHER max height) & ALL 5 Themes Visual Craft Pass at 1280x800!
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1120, 720, $false)
+    $snap = Wait-InspectCondition "Resize to 1120x720 for compact FX Slab check" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1120.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 720.0) -le 6.0)
+    } 4000
+    Assert-FxSlabLayout $snap "fx-lego-1120"
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "fx_06_lego_1120.png")
+
+    [void](Click-Action $snap 'SetFxCategory:1') # PRINT
+    $snap = Wait-InspectCondition "PRINT at 1120x720" { param($s) $s.fx_category -eq 'PRINT' }
+    [void](Click-Action $snap 'SelectStudioFx:17') # BAYER DITHER (max height: chips + 3 sliders + palette + bayer)
+    $snap = Wait-InspectCondition "BAYER DITHER at 1120x720" {
+        param($s) ([int]$s.selected_fx_id -eq 17) -and (-not $s.preview_pending) -and (@($s.hits | Where-Object { $_.action -match '^SetFxBayer:' }).Count -eq 3)
+    } 6000
+    Assert-FxSlabLayout $snap "fx-bayer-1120"
+    Start-Sleep -Milliseconds 200
+    [void](Save-Shot "fx_07_bayer_1120.png")
+
+    # Restore 1280x800, switch to LEGO + MOTION ON + GB palette + A/B split, and capture ALL 5 themes!
+    [void][RastraWin32Driver]::ResizeClientLogical($guiHwnd, 1280, 800, $false)
+    $snap = Wait-InspectCondition "Restore 1280x800 for 5-theme FX Slab pass" {
+        param($s)
+        ([Math]::Abs([double]$s.viewport_w - 1280.0) -le 6.0) -and
+        ([Math]::Abs([double]$s.viewport_h - 800.0) -le 6.0)
+    } 4000
+    [void](Click-Action $snap 'SetFxCategory:0')
+    $snap = Wait-InspectCondition "GRID for 5-theme pass" { param($s) $s.fx_category -eq 'GRID' }
+    [void](Click-Action $snap 'SelectStudioFx:5') # LEGO
+    $snap = Wait-InspectCondition "LEGO for 5-theme pass" { param($s) ([int]$s.selected_fx_id -eq 5) -and (-not $s.preview_pending) } 6000
+    [void](Click-Action $snap 'ToggleFxMotion')
+    $snap = Wait-InspectCondition "MOTION ON for 5-theme pass" { param($s) [double]$s.fx_motion -ge 0.15 }
+
+    $fxThemes = @(
+        @{ idx = 0; id = 'twilight_slate';  shot = 'fx_08_theme_twilight.png' },
+        @{ idx = 1; id = 'morning_mist';    shot = 'fx_09_theme_morning_mist.png' },
+        @{ idx = 2; id = 'limestone_braun'; shot = 'fx_10_theme_limestone.png' },
+        @{ idx = 3; id = 'blueprint_fog';   shot = 'fx_11_theme_blueprint.png' },
+        @{ idx = 4; id = 'celadon_sage';    shot = 'fx_12_theme_celadon.png' }
+    )
+    foreach ($ft in $fxThemes) {
+        [void](Click-Action $snap "ThemeSwatch:$($ft.idx)")
+        $wantTid = $ft.id
+        $snap = Wait-InspectCondition "FX Slab theme -> $wantTid" { param($s) $s.theme_id -eq $wantTid }
+        Assert-FxSlabLayout $snap "fx-theme-$wantTid"
+        Start-Sleep -Milliseconds 260
+        [void](Save-Shot $ft.shot)
+    }
+    [void](Click-Action $snap 'ThemeSwatch:0')
+    $snap = Wait-InspectCondition "Restore Twilight Slate" { param($s) $s.theme_id -eq 'twilight_slate' }
+    Record-Pass "Compact 1120x720 layout (LEGO + BAYER max height) and all 5 themes FX Slab visual craft verified"
 
     }
 

@@ -105,13 +105,21 @@ fn parse_view_arg(raw: &str) -> GuiView {
     }
 }
 
+fn normalize_ui_bayer(sz: i32) -> u8 {
+    match sz {
+        2 => 2,
+        8 => 8,
+        _ => 4,
+    }
+}
+
 fn core_fx_to_ui_mode(m: CoreFxMode) -> FxMode {
     match m {
         CoreFxMode::None => FxMode::Clean,
-        CoreFxMode::Ascii | CoreFxMode::BrailleLed => FxMode::Ascii,
+        CoreFxMode::Ascii => FxMode::Ascii,
         CoreFxMode::Halftone => FxMode::Halftone,
-        CoreFxMode::BayerDither | CoreFxMode::BlueNoiseDither => FxMode::Dither,
-        CoreFxMode::RetroQuantize | CoreFxMode::PixelArt => FxMode::Quantize,
+        CoreFxMode::BayerDither => FxMode::Dither,
+        CoreFxMode::RetroQuantize => FxMode::Quantize,
         _ => FxMode::Clean,
     }
 }
@@ -1013,7 +1021,7 @@ fn build_gui_state_and_sources(
         CoreFxPalette::Pico8 => FxPalette::Pico8,
         _ => FxPalette::Orig,
     };
-    state.fx_bayer = core_fx.bayer_size.clamp(2, 8) as u8;
+    state.fx_bayer = normalize_ui_bayer(core_fx.bayer_size);
     state.fx_scale = core_fx.scale.clamp(0.25, 2.0);
     state.fx_density = core_fx.density.clamp(16.0, 128.0);
     state.fx_speed = clamp_shader_speed(cfg.shader_speed);
@@ -1573,6 +1581,15 @@ fn hover_chrome_region(hits: &[HitRegion], px: f32, py: f32) -> Option<HitRegion
         | HitAction::ToggleSplit
         | HitAction::DragSplitWipe
         | HitAction::ToggleFxMotion
+        | HitAction::DragScale
+        | HitAction::DragDensity
+        | HitAction::DragSpeed
+        | HitAction::DragGrain
+        | HitAction::DragFxMotion
+        | HitAction::DragFxParam(_)
+        | HitAction::DragFxChipScroll
+        | HitAction::FocusFxSearch
+        | HitAction::ClearFxSearch
         | HitAction::ApplyAsset(_)
         | HitAction::OpenAssetStudio(_)
         | HitAction::SetFilter(_)
@@ -2473,7 +2490,7 @@ fn apply_base_config_to_gui_state(state: &mut GuiState, cfg: &WallpaperConfig, g
         CoreFxPalette::Pico8 => FxPalette::Pico8,
         _ => FxPalette::Orig,
     };
-    state.fx_bayer = core_fx.bayer_size.clamp(2, 8) as u8;
+    state.fx_bayer = normalize_ui_bayer(core_fx.bayer_size);
     state.fx_scale = core_fx.scale.clamp(0.25, 2.0);
     state.fx_density = core_fx.density.clamp(16.0, 128.0);
     state.fx_speed = clamp_shader_speed(cfg.shader_speed);
@@ -3298,6 +3315,7 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.fx_state.live_fx.map(|id| id as u8).hash(&mut h);
     state.fx_mode.short_label().hash(&mut h);
     state.fx_palette.label().hash(&mut h);
+    state.fx_bayer.hash(&mut h);
     state.fx_is_active().hash(&mut h);
     state.fx_is_modified().hash(&mut h);
     (round2_finite(state.fx_scale).to_bits()).hash(&mut h);
@@ -3318,6 +3336,7 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.depth_ai_enabled.hash(&mut h);
     state.depth_model_state.hash(&mut h);
     (round2_finite(state.fx_state.chip_scroll_y).to_bits()).hash(&mut h);
+    (round2_finite(bp_ui::views::fx_chip_max_scroll_y(state)).to_bits()).hash(&mut h);
     state.fx_state.fx_search.hash(&mut h);
     state.fx_state.fx_search_focused.hash(&mut h);
     state.hero_image_id.hash(&mut h);
@@ -3417,6 +3436,8 @@ fn build_ui_inspect_json(
         live_fx: Option<&'static str>,
         fx_mode: &'static str,
         fx_palette: &'static str,
+        fx_bayer: u8,
+        fx_param_labels: [&'static str; 3],
         fx_is_active: bool,
         fx_is_modified: bool,
         fx_scale: f64,
@@ -3438,6 +3459,7 @@ fn build_ui_inspect_json(
         depth_model_state: String,
         studio_max_scroll_y: f64,
         fx_chip_scroll_y: f64,
+        fx_chip_max_scroll_y: f64,
         fx_search: &'a str,
         fx_search_focused: bool,
         hero_image_id: u32,
@@ -3526,6 +3548,8 @@ fn build_ui_inspect_json(
             .map(|id| bp_ui::live_fx_desc(id).short_label),
         fx_mode: state.fx_mode.short_label(),
         fx_palette: state.fx_palette.label(),
+        fx_bayer: state.fx_bayer,
+        fx_param_labels: bp_ui::studio_fx_desc(state.fx_state.selected_fx).param_labels,
         fx_is_active: state.fx_is_active(),
         fx_is_modified: state.fx_is_modified(),
         fx_scale: round2_finite(state.fx_scale),
@@ -3547,6 +3571,7 @@ fn build_ui_inspect_json(
         depth_model_state: depth_model_state_inspect_name(state.depth_model_state),
         studio_max_scroll_y: round2_finite(studio_max_scroll),
         fx_chip_scroll_y: round2_finite(state.fx_state.chip_scroll_y),
+        fx_chip_max_scroll_y: round2_finite(bp_ui::views::fx_chip_max_scroll_y(state)),
         fx_search: &state.fx_state.fx_search,
         fx_search_focused: state.fx_state.fx_search_focused,
         hero_image_id: state.hero_image_id,
@@ -4357,7 +4382,10 @@ fn extra_source_cache_prefix(source: ExtraSourceKind) -> &'static str {
 /// Purge legacy unscreened `space_feeds_*` cached master files and any rejected observatory IDs
 /// on disk so stale junk never lingers in `<cache_root>/extra_sources/` or Studio's `SAVED` drawer.
 fn purge_stale_space_feed_cache(cache_root: &Path) {
-    let extra_dir = cache_root.join("extra_sources");
+    let Ok(cache_canon) = fs::canonicalize(cache_root) else {
+        return;
+    };
+    let extra_dir = cache_canon.join("extra_sources");
     let Ok(entries) = fs::read_dir(&extra_dir) else {
         return;
     };
@@ -4371,7 +4399,7 @@ fn purge_stale_space_feed_cache(cache_root: &Path) {
             continue;
         }
         let Some(v2_rest) = low.strip_prefix("space_feeds_v2_") else {
-            remove_cached_file_logged(&path);
+            remove_cache_bounded_file(&path, &cache_canon);
             continue;
         };
         let stem = Path::new(v2_rest)
@@ -4384,7 +4412,7 @@ fn purge_stale_space_feed_cache(cache_root: &Path) {
             .or_else(|| stem.strip_prefix("eso-"))
             .unwrap_or(stem);
         if is_rejected_space_image_id(raw_id) {
-            remove_cached_file_logged(&path);
+            remove_cache_bounded_file(&path, &cache_canon);
         }
     }
 }
@@ -4989,19 +5017,20 @@ fn refresh_saved_items_with_ledger(
             if !p.is_file() {
                 return None;
             }
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let canon = fs::canonicalize(p).ok();
             // Touch mtime on Rastra-owned cache files so recency order persists across restarts
             // without ever mutating timestamps on personal user files outside `catalog_cache_dir`.
-            let cache_canon =
-                fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
-            if canon.starts_with(&cache_canon)
-                && let Ok(f) = fs::OpenOptions::new().write(true).open(&canon)
+            if let (Some(c_file), Some(c_root)) =
+                (canon.as_deref(), fs::canonicalize(&cache_root).ok())
+                && c_file.starts_with(&c_root)
+                && let Ok(f) = fs::OpenOptions::new().write(true).open(c_file)
                 && let Err(e) = f.set_modified(std::time::SystemTime::now())
             {
                 eprintln!("rastra: set_modified on cached master skipped: {e}");
             }
+            let key_path = canon.as_deref().unwrap_or(p);
             Some(ascii_lower(&strip_windows_verbatim_prefix(
-                &canon.to_string_lossy(),
+                &key_path.to_string_lossy(),
             )))
         });
 
@@ -5037,52 +5066,52 @@ fn refresh_saved_items_with_ledger(
         };
 
     const MAX_SAVED_SCAN_PER_DIR: usize = 2048;
-    let cache_canon = fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
-
-    // 1. catalog_cache_dir/wallhaven/*
-    if let Ok(entries) = fs::read_dir(cache_root.join("wallhaven")) {
-        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
-            if let Some((p, kind, mtime)) =
-                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
-            {
-                push_candidate(p, ItemSource::Wallhaven, "WALLHAVEN", kind, mtime);
+    if let Ok(cache_canon) = fs::canonicalize(&cache_root) {
+        // 1. catalog_cache_dir/wallhaven/*
+        if let Ok(entries) = fs::read_dir(cache_canon.join("wallhaven")) {
+            for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+                if let Some((p, kind, mtime)) =
+                    inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+                {
+                    push_candidate(p, ItemSource::Wallhaven, "WALLHAVEN", kind, mtime);
+                }
             }
         }
-    }
 
-    // 2. catalog_cache_dir/extra_sources/*
-    if let Ok(entries) = fs::read_dir(cache_root.join("extra_sources")) {
-        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
-            let path = e.path();
-            let low_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(ascii_lower)
-                .unwrap_or_default();
-            let (src_kind, label) = if low_name.starts_with("space_feeds") {
-                (ItemSource::Space, "OBSERVATORY")
-            } else if low_name.starts_with("konachan") {
-                (ItemSource::Konachan, "ANIME")
-            } else if low_name.starts_with("alphacoders") {
-                (ItemSource::AlphaCoders, "ALPHA")
-            } else {
-                (ItemSource::Local, "DOWNLOADED")
-            };
-            if let Some((p, kind, mtime)) =
-                inspect_saved_candidate_file(&path, Some(&cache_canon))
-            {
-                push_candidate(p, src_kind, label, kind, mtime);
+        // 2. catalog_cache_dir/extra_sources/*
+        if let Ok(entries) = fs::read_dir(cache_canon.join("extra_sources")) {
+            for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+                let path = e.path();
+                let low_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ascii_lower)
+                    .unwrap_or_default();
+                let (src_kind, label) = if low_name.starts_with("space_feeds") {
+                    (ItemSource::Space, "OBSERVATORY")
+                } else if low_name.starts_with("konachan") {
+                    (ItemSource::Konachan, "ANIME")
+                } else if low_name.starts_with("alphacoders") {
+                    (ItemSource::AlphaCoders, "ALPHA")
+                } else {
+                    (ItemSource::Local, "DOWNLOADED")
+                };
+                if let Some((p, kind, mtime)) =
+                    inspect_saved_candidate_file(&path, Some(&cache_canon))
+                {
+                    push_candidate(p, src_kind, label, kind, mtime);
+                }
             }
         }
-    }
 
-    // 3. catalog_cache_dir/resolved/*
-    if let Ok(entries) = fs::read_dir(cache_root.join("resolved")) {
-        for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
-            if let Some((p, kind, mtime)) =
-                inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
-            {
-                push_candidate(p, ItemSource::Curated, "GALLERY", kind, mtime);
+        // 3. catalog_cache_dir/resolved/*
+        if let Ok(entries) = fs::read_dir(cache_canon.join("resolved")) {
+            for e in entries.flatten().take(MAX_SAVED_SCAN_PER_DIR) {
+                if let Some((p, kind, mtime)) =
+                    inspect_saved_candidate_file(&e.path(), Some(&cache_canon))
+                {
+                    push_candidate(p, ItemSource::Curated, "GALLERY", kind, mtime);
+                }
             }
         }
     }
@@ -5750,7 +5779,15 @@ fn handle_slider_drag(
     shift: bool,
     host: &dyn WallpaperHost,
 ) {
-    let ratio = ((px - hit_x) / hit_w.max(1.0)).clamp(0.0, 1.0);
+    let raw_ratio = if hit_x.is_finite() && hit_w.is_finite() && px.is_finite() {
+        (px - hit_x) / hit_w.max(1.0)
+    } else {
+        return;
+    };
+    if !raw_ratio.is_finite() {
+        return;
+    }
+    let ratio = raw_ratio.clamp(0.0, 1.0);
     let mut haptic = || {
         state.haptic_count += 1;
         host.haptic_tick();
@@ -5784,11 +5821,12 @@ fn handle_slider_drag(
             state.fx_chroma = ratio;
         }
         ActiveDrag::SplitWipe => {
-            let v = detents.snap_split(
-                (px / state.viewport_w.max(1.0)).clamp(0.05, 0.95),
-                shift,
-                &mut haptic,
-            );
+            let vw = if state.viewport_w.is_finite() {
+                state.viewport_w.max(1.0)
+            } else {
+                1280.0
+            };
+            let v = detents.snap_split((px / vw).clamp(0.05, 0.95), shift, &mut haptic);
             state.split_pos = v;
             // Lock UI hairline 1:1 with the GPU split shader during active drag (zero double-line lag).
             state.motion.split_pos.set_target(v, true);
@@ -6158,7 +6196,7 @@ fn apply_purity_step_down_purge(
     preview_dirty: &mut bool,
 ) {
     let mut all_purged: HashSet<AssetId> = purged_ids.iter().copied().collect();
-    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    let cache_canon = fs::canonicalize(cache_root).ok();
 
     // 1. Purge all tracked non-SFW records exceeding `next_purity`, including items that
     //    previously rotated out of `state.items` and were re-discovered in `saved_items` from disk.
@@ -6184,7 +6222,9 @@ fn apply_purity_step_down_purge(
             || purged_path_keys.contains(&low_p)
         {
             all_purged.insert(sv.id);
-            remove_cache_bounded_file(Path::new(&sv.path), &cache_canon);
+            if let Some(canon) = cache_canon.as_deref() {
+                remove_cache_bounded_file(Path::new(&sv.path), canon);
+            }
         }
     }
 
@@ -6275,7 +6315,7 @@ fn purge_wallhaven_nsfw_on_key_cleared(
     state.wallhaven_searching = false;
     state.wallhaven_loading_more = false;
 
-    let cache_canon = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    let cache_canon = fs::canonicalize(cache_root).ok();
     let mut hero_or_sel_purged = state
         .effective_selected_id()
         .and_then(|id| item_idx_by_id.get(&id))
@@ -6316,7 +6356,9 @@ fn purge_wallhaven_nsfw_on_key_cleared(
             || purged_path_keys.contains(&low_p)
         {
             all_purged.insert(sv.id);
-            remove_cache_bounded_file(Path::new(&sv.path), &cache_canon);
+            if let Some(canon) = cache_canon.as_deref() {
+                remove_cache_bounded_file(Path::new(&sv.path), canon);
+            }
         }
     }
 
@@ -7359,9 +7401,10 @@ pub fn run_gui(
                     ui_ctx.set_pointer(px, py, state.active_drag != ActiveDrag::None);
                     if state.active_drag == ActiveDrag::FxChipScroll {
                         let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
-                        let ratio = ((py - active_slider_rect.0) / active_slider_rect.1.max(1.0))
-                            .clamp(0.0, 1.0);
-                        state.fx_state.chip_scroll_y = ratio * max_chip;
+                        let raw_ratio = (py - active_slider_rect.0) / active_slider_rect.1.max(1.0);
+                        if raw_ratio.is_finite() {
+                            state.fx_state.chip_scroll_y = raw_ratio.clamp(0.0, 1.0) * max_chip;
+                        }
                     } else if state.active_drag != ActiveDrag::None {
                         if state.active_drag != ActiveDrag::Speed {
                             fx_touched = true;
@@ -8098,17 +8141,16 @@ pub fn run_gui(
                                     preview_engine.set_uploaded_depth(None);
                                     state.set_status_info("FX RESET TO ORIGINAL".to_string());
                                 } else {
-                                    state.fx_mode = match code {
+                                    let legacy_mode = match code {
                                         1 => FxMode::Ascii,
                                         2 => FxMode::Halftone,
                                         3 => FxMode::Dither,
                                         4 => FxMode::Quantize,
                                         _ => FxMode::Clean,
                                     };
-                                    state.fx_state.selected_fx =
-                                        legacy_ui_mode_to_studio_fx_id(state.fx_mode);
-                                    state.fx_state.live_fx = None;
-                                    state.fx_state.matrix_rain = false;
+                                    state.select_studio_fx(legacy_ui_mode_to_studio_fx_id(
+                                        legacy_mode,
+                                    ));
                                     state.sync_split_guard();
                                 }
                                 preview_dirty = true;
@@ -8141,7 +8183,7 @@ pub fn run_gui(
                             HitAction::SetFxBayer(sz) => {
                                 fx_touched = true;
                                 state.applied_dirty = true;
-                                state.fx_bayer = sz;
+                                state.fx_bayer = normalize_ui_bayer(i32::from(sz));
                                 preview_dirty = true;
                             }
                             HitAction::TogglePostCrt => {
@@ -8171,6 +8213,7 @@ pub fn run_gui(
                             }
                             HitAction::DragScale => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Scale;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8180,6 +8223,7 @@ pub fn run_gui(
                             }
                             HitAction::DragDensity => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Density;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8188,6 +8232,7 @@ pub fn run_gui(
                                 preview_dirty = true;
                             }
                             HitAction::DragSpeed => {
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Speed;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8197,6 +8242,7 @@ pub fn run_gui(
                             }
                             HitAction::DragGrain => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Grain;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8206,6 +8252,7 @@ pub fn run_gui(
                             }
                             HitAction::DragCrt => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Crt;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8215,6 +8262,7 @@ pub fn run_gui(
                             }
                             HitAction::DragChroma => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::Chroma;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8224,6 +8272,7 @@ pub fn run_gui(
                             }
                             HitAction::DragSplitWipe => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 let vw = state.viewport_w;
                                 state.active_drag = ActiveDrag::SplitWipe;
                                 active_slider_rect = (0.0, vw);
@@ -8234,11 +8283,13 @@ pub fn run_gui(
                             }
                             HitAction::ToggleFxMotion => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.toggle_fx_motion();
                                 preview_dirty = true;
                             }
                             HitAction::DragFxMotion => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::FxMotion;
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8248,6 +8299,7 @@ pub fn run_gui(
                             }
                             HitAction::DragFxParam(slot) => {
                                 fx_touched = true;
+                                state.applied_dirty = true;
                                 state.active_drag = ActiveDrag::FxParam(slot);
                                 active_slider_rect = (h.x, h.w);
                                 handle_slider_drag(
@@ -8259,8 +8311,11 @@ pub fn run_gui(
                                 state.active_drag = ActiveDrag::FxChipScroll;
                                 active_slider_rect = (h.y, h.h);
                                 let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
-                                let ratio = ((py - h.y) / h.h.max(1.0)).clamp(0.0, 1.0);
-                                state.fx_state.chip_scroll_y = ratio * max_chip;
+                                let raw_ratio = (py - h.y) / h.h.max(1.0);
+                                if raw_ratio.is_finite() {
+                                    state.fx_state.chip_scroll_y =
+                                        raw_ratio.clamp(0.0, 1.0) * max_chip;
+                                }
                             }
                             HitAction::FocusFxSearch => {
                                 state.fx_state.fx_search_focused = true;
@@ -13429,5 +13484,101 @@ mod tests {
         handle_toggle_depth_ai(&mut state, &mut resolver, &mut engine, &mut pres);
         assert!(!state.depth_ai_enabled);
         assert!(state.status.contains("OFF"));
+    }
+
+    #[test]
+    fn v240_mt11_purge_stale_space_feed_cache_bounded_and_fx_slider_guards() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt11_space_cache_bound_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_root = tmp.join("cache");
+        let extra_dir = cache_root.join("extra_sources");
+        fs::create_dir_all(&extra_dir).unwrap();
+
+        let legacy_file = extra_dir.join("space_feeds_old_001.jpg");
+        let rejected_v2 = extra_dir.join("space_feeds_v2_esawebb-ann2401a.jpg");
+        let valid_v2 = extra_dir.join("space_feeds_v2_esawebb-potm2412a.jpg");
+        let unrelated = extra_dir.join("wallhaven_keep.png");
+        fs::write(&legacy_file, b"legacy").unwrap();
+        fs::write(&rejected_v2, b"rejected").unwrap();
+        fs::write(&valid_v2, b"valid").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        purge_stale_space_feed_cache(&cache_root);
+        assert!(!legacy_file.exists(), "legacy space_feeds_* must be purged");
+        assert!(!rejected_v2.exists(), "rejected v2 observatory ID must be purged");
+        assert!(valid_v2.is_file(), "valid v2 space feed master must be preserved");
+        assert!(unrelated.is_file(), "unrelated cache files must be preserved");
+
+        // Non-existent cache_root must fail closed cleanly without panicking.
+        purge_stale_space_feed_cache(&tmp.join("does_not_exist_root"));
+
+        // normalize_ui_bayer constrains config/hit values strictly to {2, 4, 8} (default 4).
+        assert_eq!(normalize_ui_bayer(2), 2);
+        assert_eq!(normalize_ui_bayer(4), 4);
+        assert_eq!(normalize_ui_bayer(8), 8);
+        assert_eq!(normalize_ui_bayer(3), 4);
+        assert_eq!(normalize_ui_bayer(6), 4);
+        assert_eq!(normalize_ui_bayer(0), 4);
+
+        // core_fx_to_ui_mode must not alias BrailleLed/BlueNoiseDither/PixelArt onto Ascii/Dither/Quantize.
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::Ascii), FxMode::Ascii);
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::BayerDither), FxMode::Dither);
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::RetroQuantize), FxMode::Quantize);
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::BrailleLed), FxMode::Clean);
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::BlueNoiseDither), FxMode::Clean);
+        assert_eq!(core_fx_to_ui_mode(CoreFxMode::PixelArt), FxMode::Clean);
+
+        // handle_slider_drag must ignore NaN/Inf inputs and clamp finite drags strictly within bounds.
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let mut det = bp_ui::DetentTracker::default();
+        let host = bp_host::MockHost::default();
+        for drag in [
+            ActiveDrag::Scale,
+            ActiveDrag::Density,
+            ActiveDrag::Speed,
+            ActiveDrag::Grain,
+            ActiveDrag::FxMotion,
+            ActiveDrag::FxParam(0),
+            ActiveDrag::FxParam(1),
+            ActiveDrag::FxParam(2),
+            ActiveDrag::SplitWipe,
+        ] {
+            s.active_drag = drag;
+            handle_slider_drag(&mut s, &mut det, 100.0, 200.0, f32::NAN, false, &host);
+            handle_slider_drag(&mut s, &mut det, 100.0, 200.0, f32::INFINITY, false, &host);
+            handle_slider_drag(&mut s, &mut det, 100.0, 0.0, f32::NEG_INFINITY, false, &host);
+            assert!(s.fx_scale.is_finite() && (0.25..=2.0).contains(&s.fx_scale));
+            assert!(s.fx_density.is_finite() && (16.0..=128.0).contains(&s.fx_density));
+            assert!(s.fx_speed.is_finite() && (0.25..=2.0).contains(&s.fx_speed));
+            assert!(s.fx_grain.is_finite() && (0.0..=40.0).contains(&s.fx_grain));
+            assert!(s.fx_state.motion.is_finite() && (0.0..=1.0).contains(&s.fx_state.motion));
+            assert!(s.fx_state.param_a.is_finite() && (0.0..=1.0).contains(&s.fx_state.param_a));
+            assert!(s.fx_state.param_b.is_finite() && (0.0..=1.0).contains(&s.fx_state.param_b));
+            assert!(s.fx_state.param_c.is_finite() && (0.0..=1.0).contains(&s.fx_state.param_c));
+            assert!(s.split_pos.is_finite() && (0.05..=0.95).contains(&s.split_pos));
+        }
+
+        // Studio FX slider, chip scroll, and FX search controls must register chrome hover.
+        for action in [
+            HitAction::DragScale,
+            HitAction::DragDensity,
+            HitAction::DragSpeed,
+            HitAction::DragGrain,
+            HitAction::DragFxMotion,
+            HitAction::DragFxParam(0),
+            HitAction::DragFxParam(1),
+            HitAction::DragFxParam(2),
+            HitAction::DragFxChipScroll,
+            HitAction::FocusFxSearch,
+            HitAction::ClearFxSearch,
+        ] {
+            let hits = [HitRegion { action, x: 10.0, y: 10.0, w: 60.0, h: 20.0 }];
+            assert_eq!(hover_chrome_hit(&hits, 30.0, 18.0), Some(action));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
