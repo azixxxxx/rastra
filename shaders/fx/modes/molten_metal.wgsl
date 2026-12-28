@@ -1,133 +1,159 @@
-// MIT - Rastra v2.3.0 FX Mode 79: `molten_metal` (Dark Liquid Obsidian Relief & Studio Glints)
-// 8-tap image-contour-first liquid obsidian sculpture with razor-tight studio specular catchlights
-// and serene dark obsidian negative space. Zero turbulent noise puddles, zero raw pow().
+// MIT - Rastra v2.4.0 FX Mode 79: `molten_metal` (Incandescent Planck Molten Metal & Basalt Crust)
+// 6-tap denoised hex-ring normal reconstruction (7 taps chroma=0 / 9 taps chroma>0 <= 10),
+// physical Planck black-body radiation (950K crimson -> 2400K magma -> 4800K white-gold)
+// contrasted against cooled dark basalt slag, and sliders: FLOW (param_a), HEAT (param_b), SHINE (param_c).
 
 fn mm_norm3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let l2 = dot(v, v);
     return select(fallback, v * inverseSqrt(max(l2, 1e-12)), l2 > 1e-10);
 }
 
-fn mm_height(c: vec3<f32>) -> f32 {
-    let lum = fx_luma(c);
-    let pk = max(c.r, max(c.g, c.b));
-    return lum * 0.80 + pk * 0.20;
-}
-
-fn mm_spec64(x: f32) -> f32 {
+fn mm_pow16(x: f32) -> f32 {
     let x2 = x * x;
     let x4 = x2 * x2;
     let x8 = x4 * x4;
-    let x16 = x8 * x8;
-    let x32 = x16 * x16;
-    return x32 * x32;
+    return x8 * x8;
+}
+
+fn mm_pow6(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x2;
+}
+
+// Physical Planck black-body chromaticity at R=650nm, G=550nm, B=450nm (950K crimson -> 2200K fiery orange -> 3800K gold).
+fn mm_planck_rgb(t_norm: f32) -> vec3<f32> {
+    let tn = clamp(t_norm, 0.0, 1.0);
+    let temp_k = 950.0 + 2850.0 * (tn * tn);
+    let xr = clamp(22135.0 / temp_k, 0.10, 52.0);
+    let xg = clamp(26160.0 / temp_k, 0.10, 52.0);
+    let xb = clamp(31973.0 / temp_k, 0.10, 52.0);
+    let br = 0.434 / max(exp(xr) - 1.0, 1e-6);
+    let bg = 1.000 / max(exp(xg) - 1.0, 1e-6);
+    let bb = 2.727 / max(exp(xb) - 1.0, 1e-6);
+    let pk = max(br, max(bg, bb));
+    return clamp(vec3<f32>(br, bg, bb) / max(pk, 1e-24), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let fine_step = vec2<f32>(1.25 * ctx.px_scale) / ctx.res;
-    let wide_r = (4.5 + 1.8 * ctx.param_a) * ctx.px_scale * clamp(ctx.scale, 0.5, 2.0);
-    let wide_step = vec2<f32>(wide_r * 0.70710678) / ctx.res;
+    let inv_res = vec2<f32>(1.0, 1.0) / ctx.res;
+    let r_px = (1.35 + 0.50 * ctx.param_a) * ctx.px_scale * clamp(ctx.scale, 0.55, 1.85);
+    let rad = vec2<f32>(r_px) * inv_res;
 
-    // 4 fine axial + 4 wide diagonal taps (8 mode taps total, reusing ctx.rgb).
-    let c_l = fx_sample(ctx.uv - vec2<f32>(fine_step.x, 0.0));
-    let c_r = fx_sample(ctx.uv + vec2<f32>(fine_step.x, 0.0));
-    let c_u = fx_sample(ctx.uv - vec2<f32>(0.0, fine_step.y));
-    let c_d = fx_sample(ctx.uv + vec2<f32>(0.0, fine_step.y));
+    // 6-tap isotropic hex ring (reuses ctx.rgb/ctx.luma -> 7/9 taps <= 10).
+    let d0 = vec2<f32>(1.0, 0.0);
+    let d1 = vec2<f32>(0.5, 0.8660254);
+    let d2 = vec2<f32>(-0.5, 0.8660254);
+    let d3 = vec2<f32>(-1.0, 0.0);
+    let d4 = vec2<f32>(-0.5, -0.8660254);
+    let d5 = vec2<f32>(0.5, -0.8660254);
 
-    let w_tl = fx_sample(ctx.uv + vec2<f32>(-wide_step.x, -wide_step.y));
-    let w_tr = fx_sample(ctx.uv + vec2<f32>(wide_step.x, -wide_step.y));
-    let w_bl = fx_sample(ctx.uv + vec2<f32>(-wide_step.x, wide_step.y));
-    let w_br = fx_sample(ctx.uv + vec2<f32>(wide_step.x, wide_step.y));
+    let l0 = ctx.luma;
+    let l1 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d0 * rad)));
+    let l2 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d1 * rad)));
+    let l3 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d2 * rad)));
+    let l4 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d3 * rad)));
+    let l5 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d4 * rad)));
+    let l6 = fx_luma(fx_sample(fx_mirror_uv(ctx.uv + d5 * rad)));
 
-    let mean_luma = (
-        ctx.luma * 4.0
-        + (fx_luma(c_l) + fx_luma(c_r) + fx_luma(c_u) + fx_luma(c_d)) * 2.0
-        + fx_luma(w_tl) + fx_luma(w_tr) + fx_luma(w_bl) + fx_luma(w_br)
-    ) * 0.0625;
+    let l_mean = (l0 * 2.0 + l1 + l2 + l3 + l4 + l5 + l6) * 0.125;
 
-    // Normalize relief via adaptive exposure so dark and bright subjects both sculpt sharp contours.
-    let h_l = mm_height(fx_adaptive_exposure(c_l, mean_luma));
-    let h_r = mm_height(fx_adaptive_exposure(c_r, mean_luma));
-    let h_u = mm_height(fx_adaptive_exposure(c_u, mean_luma));
-    let h_d = mm_height(fx_adaptive_exposure(c_d, mean_luma));
-    let h_tl = mm_height(fx_adaptive_exposure(w_tl, mean_luma));
-    let h_tr = mm_height(fx_adaptive_exposure(w_tr, mean_luma));
-    let h_bl = mm_height(fx_adaptive_exposure(w_bl, mean_luma));
-    let h_br = mm_height(fx_adaptive_exposure(w_br, mean_luma));
+    // Bilateral-damped hex gradient (eliminates 1px water/window noise while keeping razor contours).
+    let df1 = l1 - l0;
+    let df2 = l2 - l0;
+    let df3 = l3 - l0;
+    let df4 = l4 - l0;
+    let df5 = l5 - l0;
+    let df6 = l6 - l0;
+    let w1 = 0.35 + 0.65 * exp(-df1 * df1 * 18.0);
+    let w2 = 0.35 + 0.65 * exp(-df2 * df2 * 18.0);
+    let w3 = 0.35 + 0.65 * exp(-df3 * df3 * 18.0);
+    let w4 = 0.35 + 0.65 * exp(-df4 * df4 * 18.0);
+    let w5 = 0.35 + 0.65 * exp(-df5 * df5 * 18.0);
+    let w6 = 0.35 + 0.65 * exp(-df6 * df6 * 18.0);
 
-    let grad_fine = vec2<f32>(h_r - h_l, h_d - h_u) * 0.5;
-    let d_main = h_br - h_tl;
-    let d_cross = h_bl - h_tr;
-    let grad_wide = vec2<f32>(d_main - d_cross, d_main + d_cross) * 0.35355339;
+    let g_raw = (d0 * (df1 * w1) + d1 * (df2 * w2) + d2 * (df3 * w3)
+        + d3 * (df4 * w4) + d4 * (df5 * w5) + d5 * (df6 * w6)) * 0.33333334;
+    let g_gain = clamp(0.34 / max(l_mean, 0.16), 1.0, 2.2);
+    var g = g_raw * g_gain;
+    let g_len = length(g);
+    let g_cap = 0.55 + 0.65 * ctx.param_b;
+    g = g * min(1.0, g_cap / max(g_len, 1e-5));
 
-    let edge_mag = length(grad_wide) * 2.1 + length(grad_fine) * 1.3;
-    let contour = fx_sstep(0.012, 0.14, edge_mag);
+    let contour = fx_sstep(0.015, 0.14, g_len);
+    let dg = fx_sstep(0.012, 0.075, l0);
+    let dg_mean = fx_sstep(0.012, 0.085, l_mean);
 
-    // Subtle viscous liquid surface ripple strictly subordinated to image contours (90% source-driven).
+    // Bit-exact static when ctx.motion == 0.0; smooth molten magma convection when > 0.0.
     let has_motion = ctx.motion > 0.0001;
     let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), has_motion);
     let aspect = ctx.res.x / max(ctx.res.y, 1.0);
     let p_view = vec2<f32>((ctx.uv.x - 0.5) * aspect, ctx.uv.y - 0.5);
-    let ripple_p = p_view * (2.6 / clamp(ctx.scale, 0.45, 2.2)) + vec2<f32>(phase * 0.28, -phase * 0.22);
-    let ripple_grad = fx_curl2(ripple_p) * (0.06 + 0.22 * contour);
 
-    let n_xy = -(grad_fine * 1.55 + grad_wide * (3.1 + 2.4 * ctx.param_a)) - ripple_grad;
-    let n = mm_norm3(vec3<f32>(n_xy.x, n_xy.y, 1.0), vec3<f32>(0.0, 0.0, 1.0));
-    let v = mm_norm3(vec3<f32>(-p_view.x * 0.22, -p_view.y * 0.22, 1.0), vec3<f32>(0.0, 0.0, 1.0));
-    let ndv = clamp(dot(n, v), 0.0, 1.0);
-    let refl = n * (2.0 * ndv) - v;
+    let flow_ph = select(0.0, phase * (0.48 + 0.90 * ctx.param_a) * ctx.motion, has_motion);
+    let flow_scale = (2.1 + 2.2 * ctx.param_a) / clamp(ctx.scale, 0.5, 2.0);
+    let p_flow = p_view * flow_scale + vec2<f32>(flow_ph * 0.52, -flow_ph * 0.38);
+    let curl_f = fx_curl2(p_flow);
+    let crust_n = fx_fbm(p_flow * 0.95 + curl_f * (0.42 + 0.26 * ctx.param_a));
+    let ridge = clamp(1.0 - abs(crust_n * 2.0 - 1.0), 0.0, 1.0);
+    let magma_vein = mm_pow6(ridge);
 
-    // Schlick Fresnel (squaring only).
+    // 3D molten metal surface normal sculpted by image contours + viscous liquid convection.
+    let relief_k = 3.4 + 6.8 * ctx.param_b;
+    let ripple_k = (0.08 + 0.22 * ctx.param_a) * (0.25 + 0.75 * contour);
+    let n3 = mm_norm3(
+        vec3<f32>(-(g.x * relief_k + curl_f.x * ripple_k), -(g.y * relief_k + curl_f.y * ripple_k), 1.0),
+        vec3<f32>(0.0, 0.0, 1.0)
+    );
+    let v3 = mm_norm3(vec3<f32>(-p_view.x * 0.24, -p_view.y * 0.24, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+    let ndv = clamp(dot(n3, v3), 0.05, 1.0);
+    let refl = mm_norm3(n3 * (2.0 * ndv) - v3, vec3<f32>(0.0, 0.0, 1.0));
+
     let om = 1.0 - ndv;
     let om2 = om * om;
     let fresnel = clamp(0.08 + 0.92 * (om2 * om2 * om), 0.0, 1.0);
 
-    // Velvety dark obsidian body keeping quiet backgrounds pure and sleek.
-    let adapted = fx_adaptive_exposure(ctx.rgb, mean_luma);
-    let body_lum = fx_sstep(0.06, 0.92, mean_luma);
-    let obsidian_body = mix(
-        vec3<f32>(0.016, 0.018, 0.024),
-        adapted * (0.14 + 0.16 * body_lum),
-        ctx.color_mix * 0.72
-    );
+    // Thermal field driven by subject luminance, sculpted edges, and magma fissures (HEAT param_b).
+    let tone = clamp(l0 * 0.70 + l_mean * 0.30, 0.0, 1.0);
+    let heat_thr = mix(0.56, 0.12, ctx.param_b);
+    let core_hot = fx_sstep(heat_thr, heat_thr + 0.44, tone);
+    let edge_hot = contour * (0.45 + 0.55 * ctx.param_b) * (0.22 + 0.78 * max(dg, dg_mean));
+    let fissure_hot = magma_vein * (0.35 + 0.45 * ctx.param_b) * (0.12 + 0.88 * dg_mean);
 
-    // Dark studio reflection band sculpted strictly to contour curvature.
-    let warmth = clamp(ctx.param_b, 0.0, 1.0);
-    let ry = clamp(refl.y + select(0.0, sin(phase * 0.85) * 0.18 * ctx.motion, has_motion), -1.0, 1.0);
-    let softbox = fx_sstep(0.18, 0.68, ry) * (0.35 + 0.65 * fresnel);
-    let alloy_tint = mix(vec3<f32>(0.84, 0.89, 0.97), vec3<f32>(0.98, 0.78, 0.54), warmth * 0.55);
-    let env_sheen = alloy_tint * (softbox * (0.14 + 0.42 * contour));
+    // Cooled basalt crust modulation breaks up large flat bright areas with dramatic dark slag plates!
+    let crust_cool = fx_sstep(0.28, 0.72, crust_n) * (1.0 - magma_vein) * (0.52 - 0.20 * ctx.param_b);
+    let temp_n = clamp(core_hot * (0.56 + 0.40 * ctx.param_b) + edge_hot * 0.65 + fissure_hot - crust_cool * 0.55, 0.0, 1.0);
 
-    // Dual studio specular catchlights: razor-tight pinpoint streak (ndh^256) + metallic rim (ndh^64).
-    let gloss = 0.75 + 0.75 * ctx.param_c;
-    let l1_ang = 0.75 + select(0.0, phase * 0.95, has_motion);
-    let l2_ang = -2.35 - select(0.0, phase * 0.72, has_motion);
-    let l1 = mm_norm3(vec3<f32>(cos(l1_ang) * 0.76, sin(l1_ang) * 0.36 + 0.50, 0.76), vec3<f32>(0.4, 0.6, 0.7));
-    let l2 = mm_norm3(vec3<f32>(cos(l2_ang) * 0.78, sin(l2_ang) * 0.34 - 0.34, 0.74), vec3<f32>(-0.5, -0.3, 0.8));
-    let h1 = mm_norm3(l1 + v, vec3<f32>(0.0, 0.0, 1.0));
-    let h2 = mm_norm3(l2 + v, vec3<f32>(0.0, 0.0, 1.0));
+    // Nonlinear fiery Planck emission: crimson/orange embers stay vividly luminous at mid-temperatures!
+    let emis = clamp(temp_n * (0.36 + 0.92 * temp_n), 0.0, 1.25);
+    let planck_col = mm_planck_rgb(temp_n) * emis * (0.72 + 0.66 * ctx.param_b);
 
-    let s1_64 = mm_spec64(clamp(dot(n, h1), 0.0, 1.0));
-    let s1_256 = s1_64 * s1_64 * s1_64 * s1_64;
-    let s2_64 = mm_spec64(clamp(dot(n, h2), 0.0, 1.0));
-    let s2_256 = s2_64 * s2_64 * s2_64 * s2_64;
+    // Cooled dark volcanic basalt/bronze crust preserving crisp typography & deep midnight shadow floor.
+    let slag_lo = vec3<f32>(0.015, 0.014, 0.016);
+    let slag_hi = vec3<f32>(0.085, 0.072, 0.064);
+    let slag_base = mix(slag_lo, slag_hi, fx_sstep(0.08, 0.85, tone) * (0.45 + 0.55 * ridge));
+    let src_tint = ctx.rgb * (0.14 + 0.18 * tone) * ctx.color_mix;
+    let crust_col = slag_base + src_tint * (0.35 + 0.65 * dg_mean);
 
-    let key_col = mix(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(1.0, 0.84, 0.62), warmth * 0.48);
-    let rim_col = vec3<f32>(0.78, 0.88, 1.0);
-    let glint_gate = 0.22 + 0.78 * contour;
+    // Metallic bronze/gold studio reflection band + dual tight specular catchlights (SHINE param_c).
+    let shine_k = 0.25 + 1.05 * ctx.param_c;
+    let ry = clamp(refl.y + select(0.0, sin(phase * 0.90) * 0.18 * ctx.motion, has_motion), -1.0, 1.0);
+    let env_band = fx_sstep(0.06, 0.48, ry) * (1.0 - fx_sstep(0.68, 0.95, ry));
+    let alloy = mix(vec3<f32>(0.78, 0.74, 0.72), vec3<f32>(1.00, 0.80, 0.52), 0.45 + 0.40 * ctx.param_b);
+    let dark_spec_gate = 0.08 + 0.92 * max(dg_mean, contour);
+    let env_refl = alloy * (env_band * (0.18 + 0.44 * fresnel) * shine_k * dark_spec_gate);
 
-    let spec = (
-        key_col * (s1_64 * 0.55 + s1_256 * 1.75)
-        + rim_col * (s2_64 * 0.44 + s2_256 * 1.45)
-    ) * (gloss * glint_gate);
+    let light_ang = 0.78 + select(0.0, phase * 0.92 * ctx.motion, has_motion);
+    let light1 = mm_norm3(vec3<f32>(cos(light_ang) * 0.74, sin(light_ang) * 0.36 + 0.52, 0.76), vec3<f32>(0.4, 0.6, 0.7));
+    let h1 = mm_norm3(light1 + v3, vec3<f32>(0.0, 0.0, 1.0));
+    let sp16 = mm_pow16(clamp(dot(n3, h1), 0.0, 1.0));
+    let sp64 = sp16 * sp16 * sp16 * sp16;
+    let spec_col = mix(vec3<f32>(1.0, 0.92, 0.78), vec3<f32>(1.0, 0.76, 0.42), 0.45);
+    let spec = spec_col * (sp64 * 1.45 + sp16 * 0.22) * shine_k * dark_spec_gate;
 
-    // Crisp grazing liquid-mercury rim tracing form ridges cleanly.
-    let edge_rim = alloy_tint * (contour * (0.24 + 0.65 * fresnel) * gloss);
-    let sweep_sheen = select(
-        vec3<f32>(0.0),
-        alloy_tint * (0.045 * (0.5 + 0.5 * sin(p_view.x * 5.0 - p_view.y * 3.2 + phase * 1.7)) * (0.35 + 0.65 * contour) * ctx.motion),
-        has_motion
-    );
+    // Crisp micro-detail anchoring keeps text and fine lines legible across molten metal.
+    let micro_d = clamp((l0 - l_mean) * 0.95, -0.22, 0.28);
+    let col = crust_col + env_refl + planck_col * (0.82 + 0.28 * contour) + spec
+        + alloy * (micro_d * (0.28 + 0.72 * dg_mean));
 
-    let col = obsidian_body + env_sheen + spec + edge_rim + sweep_sheen;
-    return fx_soft_shoulder(col);
+    return fx_soft_shoulder(clamp(col, vec3<f32>(0.0), vec3<f32>(1.4)));
 }

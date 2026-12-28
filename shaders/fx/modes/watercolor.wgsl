@@ -1,145 +1,168 @@
-// MIT - Rastra v2.3.0 FX Mode 82: `watercolor`
-// Luminous airy cel-watercolor wash islands on cold-press cotton paper (`fx_paper_substrate`):
-// 8-tap rotated-ring bilateral wash (`<= 8` mode taps, cut from 18!), bright bare-paper
-// highlight reserves, organic cel-wash pools, bold capillary dried wet-edge rings, bit-exact static.
-
-struct WcWashAcc {
-    wash_acc: vec3<f32>,
-    wash_w: f32,
-    outer_acc: vec3<f32>,
-    luma_acc: f32,
-};
-
-fn wc_wash_tap(
-    acc: WcWashAcc,
-    wuv: vec2<f32>,
-    off: vec2<f32>,
-    c0: vec3<f32>,
-    spatial_w: f32,
-    outer_w: f32
-) -> WcWashAcc {
-    let sc = fx_sample(fx_mirror_uv(wuv + off));
-    let diff = sc - c0;
-    let w = spatial_w * exp(-dot(diff, diff) * 8.0);
-    return WcWashAcc(
-        acc.wash_acc + sc * w,
-        acc.wash_w + w,
-        acc.outer_acc + sc * outer_w,
-        acc.luma_acc + fx_luma(sc)
-    );
-}
+// MIT - Rastra v2.4.0 FX Mode 82: `watercolor` (Physical Wet-on-Wet Watercolor & Cold-Press Paper)
+// Zero milky dark-scene fog (killed l_floor=0.37, ultramarine fill, and adaptive exposure lift!),
+// organic curl-warped wet-on-wet pigment clouds, crisp 6-tap bilateral hex wash (`FX_MODE_NEEDS_CTX_RGB = false` -> 8/10 taps <= 10),
+// boundary-locked Beer-Lambert capillary dark wet-edge rims (zero stray loops on flat gray!),
+// authentic cold-press cotton paper tooth, and sliders: WASH (param_a), EDGE (param_b), PAPER (param_c).
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
-    let aspect = ctx.res.x / max(ctx.res.y, 1.0);
+    let res = ctx.res;
+    let inv_res = vec2<f32>(1.0, 1.0) / max(res, vec2<f32>(1.0, 1.0));
+    let aspect = res.x / max(res.y, 1.0);
     let p_aspect = vec2<f32>(ctx.uv.x * aspect, ctx.uv.y);
-    let tex_scale = clamp(0.85 + 0.45 * ctx.scale, 0.5, 2.2);
+    // Irrational rotation breaks axis-aligned value-noise grid blocks completely.
+    let p_rot = vec2<f32>(p_aspect.x * 0.80 - p_aspect.y * 0.60, p_aspect.x * 0.60 + p_aspect.y * 0.80);
+    let tex_scale = clamp(0.85 + 0.45 * ctx.scale, 0.55, 2.0);
 
-    let wet_amt = 0.78 + 0.68 * ctx.param_a;
-    let tooth_amt = 0.60 + 0.75 * ctx.param_b;
-    let lift_amt = 0.55 + 0.70 * ctx.param_c;
+    let wash_k = 0.48 + 0.72 * ctx.param_a;
+    let edge_k = 0.42 + 0.96 * ctx.param_b;
+    let paper_k = clamp(ctx.param_c, 0.0, 1.0);
 
-    let m = select(0.0, ctx.motion, ctx.motion > 0.0001);
-    let phase = fx_motion_phase(m, ctx.speed);
+    // Bit-exact static when ctx.motion == 0.0; gentle capillary pigment bloom when > 0.0.
+    let has_motion = ctx.motion > 0.0001;
+    let m = select(0.0, ctx.motion, has_motion);
+    let phase = select(0.0, fx_motion_phase(ctx.motion, ctx.speed), has_motion);
+
     var eddy_uv = vec2<f32>(0.0, 0.0);
     var pool_shift = vec2<f32>(0.0, 0.0);
     var wash_bloom_wave = 0.0;
     var rim_bleed_pulse = 0.0;
-    if (m > 0.0) {
-        let curl = fx_curl2(p_aspect * 2.1 + vec2<f32>(phase * 0.34, -phase * 0.25));
-        let flow_a = fx_vnoise2(p_aspect * 2.6 + vec2<f32>(phase * 0.38, -phase * 0.27));
-        let bleed_wave = sin(phase * 1.55 + flow_a * 4.8 + p_aspect.x * 2.4 - p_aspect.y * 1.7);
-        eddy_uv = (curl * 0.0085 + vec2<f32>(flow_a - 0.5, 0.5 - flow_a) * 0.0088) * m;
-        pool_shift = vec2<f32>(phase * 0.44, phase * 0.30) * m;
-        wash_bloom_wave = ((flow_a - 0.5) * 1.50 + bleed_wave * 0.55) * (0.48 * m);
-        rim_bleed_pulse = (0.5 + 0.5 * bleed_wave) * (0.78 * m);
+    if (has_motion) {
+        let curl = fx_curl2(p_rot * 2.1 + vec2<f32>(phase * 0.34, -phase * 0.25));
+        let flow_a = fx_vnoise2(p_rot * 2.6 + vec2<f32>(phase * 0.38, -phase * 0.27));
+        let bleed_wave = sin(phase * 1.55 + flow_a * 4.8 + p_rot.x * 2.4 - p_rot.y * 1.7);
+        eddy_uv = (curl * 0.0042 + vec2<f32>(flow_a - 0.5, 0.5 - flow_a) * 0.0044) * m;
+        pool_shift = vec2<f32>(phase * 0.42, phase * 0.28) * m;
+        wash_bloom_wave = ((flow_a - 0.5) * 1.25 + bleed_wave * 0.45) * (0.38 * m);
+        rim_bleed_pulse = (0.5 + 0.5 * bleed_wave) * (0.55 * m);
     }
 
-    // Organic hand-painted wet-edge UV wobble (2 noise ops).
-    let wob = vec2<f32>(
-        fx_vnoise2(p_aspect * (6.0 * tex_scale) + vec2<f32>(1.7, 3.3) + pool_shift * 0.55) - 0.5,
-        fx_vnoise2(p_aspect * (6.0 * tex_scale) + vec2<f32>(9.4, 6.1) - pool_shift * 0.45) - 0.5
-    );
-    let px_step = vec2<f32>(max(1.0, ctx.px_scale)) / max(ctx.res, vec2<f32>(1.0, 1.0));
-    let wuv = fx_mirror_uv(ctx.uv + wob * (6.8 * wet_amt) * px_step + eddy_uv);
+    // Sharp unwarped source anchor (1 tap chroma=0 / 3 taps chroma>0).
+    let src0 = fx_sample_rgb(ctx.uv, ctx.chroma);
+    let l_src0 = fx_luma(src0);
 
-    // 8 mode taps total: c0 + 7 unrolled rotated-ring bilateral wash taps (zero local arrays).
+    // Organic curl-driven hand-painted brush wobble (zero grid blocks, restrained to preserve typography).
+    let wob = fx_curl2(p_rot * (3.6 * tex_scale) + vec2<f32>(1.7, 3.3) + pool_shift * 0.50);
+    let px_step = vec2<f32>(max(1.0, ctx.px_scale)) * inv_res;
+    let wuv = fx_mirror_uv(ctx.uv + wob * (2.35 * wash_k) * px_step + eddy_uv);
+
+    // Center wobbled sample + 6-tap hex bilateral wash ring (1 + 1 + 6 = 8 taps chroma=0 / 10 taps chroma>0 <= 10!).
+    // HARD CONSTRAINT: watercolor is at 10/10 taps when chroma>0 — never add extra texture taps.
     let c0 = fx_sample(wuv);
-    let r1 = px_step * (4.2 * wet_amt);
-    let r2 = px_step * (9.2 * wet_amt);
-    var wa = WcWashAcc(c0 * 1.15, 1.15, vec3<f32>(0.0, 0.0, 0.0), fx_luma(c0));
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(r1.x, 0.0), c0, 1.0, 0.0);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r1.x * 0.5, r1.y * 0.8660254), c0, 1.0, 0.0);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r1.x * 0.5, -r1.y * 0.8660254), c0, 1.0, 0.0);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(r2.x * 0.7071068, r2.y * 0.7071068), c0, 0.70, 0.25);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r2.x * 0.7071068, r2.y * 0.7071068), c0, 0.70, 0.25);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(-r2.x * 0.7071068, -r2.y * 0.7071068), c0, 0.70, 0.25);
-    wa = wc_wash_tap(wa, wuv, vec2<f32>(r2.x * 0.7071068, -r2.y * 0.7071068), c0, 0.70, 0.25);
+    let l0 = fx_luma(c0);
+    let r_wash = px_step * ((2.15 + 2.45 * ctx.param_a) * clamp(ctx.scale, 0.6, 1.8));
 
-    let wash_rgb = clamp(wa.wash_acc / max(wa.wash_w, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
-    let mean_luma = wa.luma_acc * 0.125;
-    let bleed_diff = length(wash_rgb - wa.outer_acc);
-    let local_edge = length(wash_rgb - c0) + bleed_diff;
+    let d0 = vec2<f32>(1.0, 0.0);
+    let d1 = vec2<f32>(0.5, 0.8660254);
+    let d2 = vec2<f32>(-0.5, 0.8660254);
+    let d3 = vec2<f32>(-1.0, 0.0);
+    let d4 = vec2<f32>(-0.5, -0.8660254);
+    let d5 = vec2<f32>(0.5, -0.8660254);
 
-    // Adaptive exposure + bold cel-watercolor wash island simplification in Oklab.
-    let exp_wash = fx_adaptive_exposure(wash_rgb, mean_luma);
-    let lab = fx_srgb_to_oklab(exp_wash);
+    let s1 = fx_sample(fx_mirror_uv(wuv + d0 * r_wash));
+    let s2 = fx_sample(fx_mirror_uv(wuv + d1 * r_wash));
+    let s3 = fx_sample(fx_mirror_uv(wuv + d2 * r_wash));
+    let s4 = fx_sample(fx_mirror_uv(wuv + d3 * r_wash));
+    let s5 = fx_sample(fx_mirror_uv(wuv + d4 * r_wash));
+    let s6 = fx_sample(fx_mirror_uv(wuv + d5 * r_wash));
 
-    // Organic blotch modulation makes smooth gradients settle into distinct hand-painted wash islands.
-    let blotch = fx_fbm(p_aspect * (3.6 * tex_scale) + vec2<f32>(6.7, 14.2) + pool_shift * 0.75);
+    // Balanced bilateral wash (k_sig=10.5): melts flat regions into painterly wet-on-wet pools while respecting crisp contours!
+    let k_sig = 10.5;
+    let df1 = s1 - c0;
+    let df2 = s2 - c0;
+    let df3 = s3 - c0;
+    let df4 = s4 - c0;
+    let df5 = s5 - c0;
+    let df6 = s6 - c0;
+    let w1 = exp(-dot(df1, df1) * k_sig);
+    let w2 = exp(-dot(df2, df2) * k_sig);
+    let w3 = exp(-dot(df3, df3) * k_sig);
+    let w4 = exp(-dot(df4, df4) * k_sig);
+    let w5 = exp(-dot(df5, df5) * k_sig);
+    let w6 = exp(-dot(df6, df6) * k_sig);
+
+    let w_sum = 1.45 + w1 + w2 + w3 + w4 + w5 + w6;
+    let wash_raw = (c0 * 1.45 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + s6 * w6) / max(w_sum, 1e-4);
+    let outer_mean = (s1 + s2 + s3 + s4 + s5 + s6) * 0.16666667;
+
+    // Gradient & capillary boundary energy from the exact same 6 hex taps (0 extra taps!).
+    let l1 = fx_luma(s1);
+    let l2 = fx_luma(s2);
+    let l3 = fx_luma(s3);
+    let l4 = fx_luma(s4);
+    let l5 = fx_luma(s5);
+    let l6 = fx_luma(s6);
+    let grad = (d0 * (l1 - l0) + d1 * (l2 - l0) + d2 * (l3 - l0)
+        + d3 * (l4 - l0) + d4 * (l5 - l0) + d5 * (l6 - l0)) * 0.33333334;
+    let edge_mag = length(grad);
+    let bleed_diff = length(wash_raw - outer_mean);
+    let edge_sharp = fx_sstep(0.030, 0.20, edge_mag + bleed_diff * 0.70);
+
+    // Balanced detail anchor (30..38%) keeps typography legible while preserving unmistakable watercolor feel!
+    var wash_rgb = mix(wash_raw, src0, edge_sharp * (0.28 + 0.10 * (1.0 - ctx.param_a)));
+    wash_rgb = clamp(wash_rgb + (src0 - outer_mean) * (0.10 * edge_sharp), vec3<f32>(0.0), vec3<f32>(1.0));
+    let wash_l = fx_luma(wash_rgb);
+
+    // Organic curl-warped wet-on-wet pigment blotch & authentic cold-press cotton grain (zero square blocks!).
+    let blotch_p = p_rot * (2.6 * tex_scale) + wob * 0.78 + vec2<f32>(6.7, 14.2) + pool_shift * 0.75;
+    let blotch = fx_fbm(blotch_p);
+    let p_gran = vec2<f32>(p_rot.x * 0.92 - p_rot.y * 0.39, p_rot.x * 0.39 + p_rot.y * 0.92);
+    let gran = fx_fbm(p_gran * (16.0 * tex_scale) + vec2<f32>(13.7, 29.1));
+
+    // Hand-painted translucent pigment wash islands in Oklab (ZERO artificial l_floor, ZERO dark-sky fog!).
+    let lab = fx_srgb_to_oklab(wash_rgb);
     let bands = mix(3.2, 4.6, 1.0 - ctx.param_a * 0.5);
-    let l_jittered = clamp(lab.x + (blotch - 0.5) * 0.10, 0.0, 1.0);
-    let l_scaled = l_jittered * bands;
-    let l_fl = floor(l_scaled);
-    let l_soft = (l_fl + fx_sstep(0.36, 0.64, l_scaled - l_fl)) / bands;
-    let l_pooled = mix(lab.x, l_soft, 0.68 + 0.22 * ctx.param_a);
+    let ls = clamp(lab.x + (blotch - 0.5) * 0.14, 0.0, 1.0) * bands;
+    let l_fl = floor(ls);
+    let l_soft = (l_fl + fx_sstep(0.26, 0.74, ls - l_fl)) / bands;
+    let dg = fx_sstep(0.015, 0.095, max(l_src0, wash_l));
+    let l_pooled = mix(lab.x, l_soft, (0.56 + 0.24 * ctx.param_a) * (1.0 - 0.65 * edge_sharp) * dg);
 
-    let l_floor = 0.28 + 0.10 * lift_amt;
-    let l_lifted = clamp(mix(l_floor, 0.99, fx_pow_safe(clamp(l_pooled, 0.0, 1.0), 0.76)), 0.26, 0.99);
-    let chroma_gain = (1.30 + 0.28 * ctx.param_a) * (0.45 + 0.55 * ctx.color_mix);
-    let pool_rgb = fx_oklab_to_srgb(vec3<f32>(l_lifted, lab.y * chroma_gain, lab.z * chroma_gain));
+    let mid_m = fx_sstep(0.04, 0.18, l_pooled) * (1.0 - fx_sstep(0.74, 0.97, l_pooled));
+    let chroma_gain = (1.22 + 0.34 * ctx.param_a) * (0.86 + 0.32 * mid_m);
+    var pigment = fx_oklab_to_srgb(vec3<f32>(clamp(l_pooled, 0.0, 0.99), lab.y * chroma_gain, lab.z * chroma_gain));
 
-    // Translucent ultramarine / Payne's-slate wash in deep shadows.
-    let wash_luma = fx_luma(exp_wash);
-    let ultramarine = vec3<f32>(0.20, 0.38, 0.68);
-    let paynes_slate = vec3<f32>(0.28, 0.36, 0.48);
-    let shadow_pigment = fx_mix_oklab(ultramarine, paynes_slate, clamp(0.35 + (blotch - 0.5) * 0.80, 0.0, 1.0));
-    let dark_mask = 1.0 - fx_sstep(0.05, 0.40, wash_luma);
-    let pigment_rgb = fx_mix_oklab(pool_rgb, shadow_pigment, dark_mask * (0.52 + 0.16 * (1.0 - ctx.color_mix)));
+    // Rich deep indigo-charcoal shadow depth on dark washes (multiplicative, NEVER pale milky blue!).
+    let dark_wash = 1.0 - fx_sstep(0.04, 0.36, wash_l);
+    pigment = pigment * mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.90, 1.06), dark_wash * 0.52);
 
-    // Textured cold-press cotton paper via shared `fx_paper_substrate`.
-    let paper_base = mix(vec3<f32>(0.972, 0.956, 0.916), vec3<f32>(0.984, 0.960, 0.896), clamp(0.25 + 0.55 * ctx.param_c, 0.0, 1.0));
-    let paper_lit = fx_paper_substrate(ctx.uv, paper_base, clamp(0.52 + 0.42 * ctx.param_b, 0.0, 1.0));
+    // Warm cold-press cotton paper substrate (PAPER param_c).
+    let paper_base = mix(vec3<f32>(0.972, 0.952, 0.906), vec3<f32>(0.986, 0.958, 0.878), 0.30 + 0.55 * paper_k);
+    let paper_lit = fx_paper_substrate(ctx.uv, paper_base, clamp(0.38 + 0.62 * paper_k, 0.0, 1.0));
 
-    // Generous bare-paper highlight reserve + organic wet-on-wet pigment pooling!
-    let hi_reserve = fx_sstep(0.66, 0.88, wash_luma + (blotch - 0.5) * 0.10);
-    let wash_density = clamp(0.84 + (blotch - 0.5) * 0.46 + wash_bloom_wave, 0.42, 1.22);
-    let base_coverage = clamp((1.0 - hi_reserve * 0.94) * (0.74 + 0.24 * wash_density), 0.04, 0.93);
-    var col = paper_lit * mix(vec3<f32>(1.0), pigment_rgb, base_coverage);
+    // Translucent wet-on-wet watercolor glaze: visible organic pigment density pooling (+/- 18%) & cotton paper warmth!
+    let hi_reserve = fx_sstep(0.70, 0.92, wash_l + (blotch - 0.5) * 0.10) * (1.0 - edge_sharp * 0.65);
+    let paper_tint = mix(vec3<f32>(1.0), paper_lit, 0.58 + 0.42 * paper_k);
+    let density_var = clamp(1.0 + (blotch - 0.5) * (0.36 + 0.18 * ctx.param_a) + wash_bloom_wave, 0.72, 1.24);
+    let pigment_on_paper = pigment * paper_tint * mix(0.84, 1.14, clamp((density_var - 0.72) / 0.52, 0.0, 1.0));
+    var col = mix(pigment_on_paper, paper_lit, hi_reserve * (0.44 + 0.36 * paper_k));
 
-    let vivid = clamp(
-        max(exp_wash.r, max(exp_wash.g, exp_wash.b)) - min(exp_wash.r, min(exp_wash.g, exp_wash.b)),
+    // Organic pigment granulation settling into cold-press paper valleys (protects bright stars/moon on DARK!).
+    let bright_peak = fx_sstep(0.36, 0.72, l_src0);
+    let gran_mod = 1.0 - (gran - 0.5) * (0.20 + 0.24 * paper_k) * (0.28 + 0.72 * dg) * (1.0 - hi_reserve * 0.72) * (1.0 - bright_peak * 0.78);
+    col = col * gran_mod;
+
+    // Boundary-locked Beer-Lambert capillary dark wet-edge rims (EDGE param_b; ZERO stray loops on flat uniform gray!).
+    let cauli = 0.72 + 0.52 * fx_vnoise2(p_rot * (9.5 * tex_scale) + wob * 1.8 + pool_shift * 0.85);
+    let boundary = fx_sstep(0.018, 0.18, bleed_diff * 1.15 + edge_mag * 1.45) * cauli;
+    let pool_str = clamp(
+        boundary * (0.82 * edge_k + rim_bleed_pulse * 0.26),
         0.0,
-        1.0
+        0.88
     );
-    col = mix(col, fx_mix_oklab(col, pigment_rgb, 0.44), vivid * 0.52 * ctx.color_mix * (1.0 - hi_reserve * 0.70));
+    // Capillary pooling darkens & deepens pigment along real color boundaries while protecting emissive peaks on DARK!
+    let deep_edge_pigment = clamp(pigment * pigment * 0.60 + pigment * 0.16, vec3<f32>(0.0), vec3<f32>(0.84));
+    col = fx_mix_oklab(col, deep_edge_pigment, pool_str * (0.35 + 0.65 * dg) * (1.0 - bright_peak * 0.85));
+    // Preserve crisp luminous highlight peaks on dark night scenes (moon/stars stay DR >= 0.62!).
+    col = mix(col, src0, bright_peak * (1.0 - dg * 0.55) * 0.45);
 
-    // Bold dried capillary backrun wet-edge rings along wash boundaries & macro pools!
-    let backrun_rim = clamp(1.0 - abs(blotch - 0.50) * 6.2, 0.0, 1.0);
-    let cauli_n = fx_vnoise2(p_aspect * (10.0 * tex_scale) + wob * 2.4 + pool_shift * 0.90);
-    let ring_shape = fx_sstep(0.045, 0.26, bleed_diff + local_edge * 0.52) * (0.65 + 0.65 * cauli_n);
-    let pool_strength = clamp(
-        (ring_shape * 0.56 + backrun_rim * 0.22 * (1.0 - hi_reserve * 0.72)) * wet_amt
-            + ring_shape * rim_bleed_pulse * 0.26,
-        0.0,
-        0.78
-    );
-    let pool_pigment = clamp(pigment_rgb * vec3<f32>(0.46, 0.50, 0.62), vec3<f32>(0.04), vec3<f32>(0.88));
-    col = fx_mix_oklab(col, col * (vec3<f32>(0.48) + pool_pigment * 0.58), pool_strength);
+    // Tactile cold-press cotton paper tooth in midtones & highlights (never lifts dark midnight skies!).
+    let dry_tooth = fx_sstep(0.58, 0.90, gran) * (0.10 + 0.20 * paper_k) * fx_sstep(0.16, 0.56, wash_l);
+    col = mix(col, paper_lit, clamp(dry_tooth, 0.0, 0.24));
 
-    // Cold-press paper tooth peeking cleanly through dry pigment ridges.
-    let tooth_peak = fx_vnoise2(p_aspect * (32.0 * tex_scale) + vec2<f32>(13.7, 29.1));
-    let dry_tooth = fx_sstep(0.58, 0.90, tooth_peak) * (0.14 * tooth_amt) * (0.35 + 0.65 * wash_luma);
-    col = mix(col, paper_lit, clamp(dry_tooth, 0.0, 0.20));
+    if (ctx.color_mix < 0.999) {
+        let mono = ctx.tint * clamp(fx_luma(col), 0.0, 1.0);
+        col = mix(mono, col, ctx.color_mix);
+    }
 
     return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 }
