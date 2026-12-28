@@ -132,7 +132,11 @@ fn decode_html_entity(entity: &str) -> Option<char> {
             } else {
                 num.parse::<u32>().ok()?
             };
-            if code == 0 {
+            if code == 0
+                || (code < 0x20 && !matches!(code, 0x09 | 0x0a | 0x0d))
+                || code == 0x7f
+                || (0x80..=0x9f).contains(&code)
+            {
                 return None;
             }
             char::from_u32(code)

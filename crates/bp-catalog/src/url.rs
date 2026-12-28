@@ -156,13 +156,16 @@ pub fn parse_https(url: &str) -> Option<(String, String)> {
 }
 
 fn path_has_traversal(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return true;
-    }
-    for seg in path.split('/') {
-        if seg == "." || seg == ".." || seg.contains('\\') {
+    let decoded = percent_decode_fixpoint(path);
+    for candidate in [path, decoded.as_str()] {
+        let lower = candidate.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
             return true;
+        }
+        for seg in candidate.split('/') {
+            if seg == "." || seg == ".." || seg.contains('\\') {
+                return true;
+            }
         }
     }
     false
@@ -303,10 +306,11 @@ pub fn validate_pack_tap_url(url: &str) -> bool {
     true
 }
 
-/// Strip credentials from query parameters (and fragment key=value pairs) before a URL is placed
-/// into logs or errors. Masks `key`, `apikey`, `api_key`, `api-key`, `token`, `access_token`,
-/// `sig`, `signature`, `secret`, `password`, `passwd`, and `auth` values (case-insensitive,
-/// including `[]` array suffixes and percent-encoded names) with `[REDACTED]`.
+/// Strip credentials from userinfo, query parameters, and fragment key=value pairs before a URL
+/// is placed into logs or errors. Masks userinfo (`user:pass@`) and `key`, `apikey`, `api_key`,
+/// `api-key`, `token`, `access_token`, `sig`, `signature`, `secret`, `password`, `passwd`,
+/// `credential`, `auth`, and signed-URL parameters (case-insensitive, including `[]` array
+/// suffixes, `;`-delimited pairs, and single/double percent-encoded names) with `[REDACTED]`.
 pub fn redact_url_for_log(url: &str) -> String {
     let (without_frag, frag) = match url.split_once('#') {
         Some((u, f)) => (u, Some(f)),
@@ -316,12 +320,14 @@ pub fn redact_url_for_log(url: &str) -> String {
         Some((b, q)) => (b, Some(q)),
         None => (without_frag, None),
     };
-    if query.is_none() && frag.is_none_or(|f| !f.contains('=')) {
+    let redacted_base = redact_userinfo(base);
+    let has_userinfo_redaction = redacted_base != base;
+    if !has_userinfo_redaction && query.is_none() && frag.is_none_or(|f| !f.contains('=')) {
         return url.to_string();
     }
     let sensitive = |name: &str| -> bool {
-        let decoded = percent_decode(name).to_ascii_lowercase();
-        let trimmed = decoded.trim_end_matches("[]");
+        let decoded = percent_decode_fixpoint(&name.replace('+', " ")).to_ascii_lowercase();
+        let trimmed = decoded.trim().trim_end_matches("[]");
         matches!(
             trimmed,
             "key"
@@ -338,17 +344,32 @@ pub fn redact_url_for_log(url: &str) -> String {
                 | "passwd"
                 | "auth"
                 | "authorization"
+                | "credential"
+                | "credentials"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "x-goog-signature"
+                | "x-goog-credential"
         ) || trimmed.contains("token")
             || trimmed.contains("secret")
             || trimmed.contains("passwd")
             || trimmed.contains("password")
+            || trimmed.contains("signature")
+            || trimmed.contains("credential")
             || trimmed.ends_with("key")
+            || trimmed.ends_with("auth")
     };
     let redact_pairs = |pairs: &str, out: &mut String| {
-        for (i, pair) in pairs.split('&').enumerate() {
-            if i > 0 {
-                out.push('&');
-            }
+        let mut start = 0usize;
+        let bytes = pairs.as_bytes();
+        while start <= bytes.len() {
+            let rel_end = bytes[start..]
+                .iter()
+                .position(|&b| b == b'&' || b == b';')
+                .unwrap_or(bytes.len() - start);
+            let end = start + rel_end;
+            let pair = &pairs[start..end];
             match pair.split_once('=') {
                 Some((name, _)) if sensitive(name) => {
                     out.push_str(name);
@@ -356,10 +377,20 @@ pub fn redact_url_for_log(url: &str) -> String {
                 }
                 _ => out.push_str(pair),
             }
+            if end < bytes.len() {
+                match bytes[end] {
+                    b'&' => out.push('&'),
+                    b';' => out.push(';'),
+                    _ => {}
+                }
+                start = end + 1;
+            } else {
+                break;
+            }
         }
     };
-    let mut out = String::with_capacity(url.len());
-    out.push_str(base);
+    let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(&redacted_base);
     if let Some(q) = query {
         out.push('?');
         redact_pairs(q, &mut out);
@@ -375,8 +406,62 @@ pub fn redact_url_for_log(url: &str) -> String {
     out
 }
 
-/// Percent-decode `%XX` escapes for query-parameter name matching (best effort).
-fn percent_decode(input: &str) -> String {
+fn redact_userinfo(base: &str) -> String {
+    let Some(scheme_end) = base.find("://") else {
+        return base.to_string();
+    };
+    let auth_start = scheme_end + 3;
+    let rest = &base[auth_start..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return base.to_string();
+    };
+    let mut out = String::with_capacity(base.len() + 12);
+    out.push_str(&base[..auth_start]);
+    out.push_str("[REDACTED]@");
+    out.push_str(&authority[at_pos + 1..]);
+    out.push_str(&rest[auth_end..]);
+    out
+}
+
+/// Find the earliest ASCII-case-insensitive occurrence of `http://` or `https://` in `text`.
+fn find_earliest_http_url(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 7 {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
+            return Some(i);
+        }
+        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Redact every inline `https://` or `http://` URL (case-insensitive, in order of appearance)
+/// inside arbitrary log/error text.
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = find_earliest_http_url(rest) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(after.len());
+        out.push_str(&redact_url_for_log(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Percent-decode `%XX` escapes (best effort, single pass).
+pub(crate) fn percent_decode_str(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -394,6 +479,23 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-decode `%XX` escapes iteratively until fixpoint (capped at 4 passes to defeat
+/// multi-layer percent-encoding obfuscation without unbounded work).
+pub(crate) fn percent_decode_fixpoint(input: &str) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..4 {
+        if !cur.contains('%') {
+            break;
+        }
+        let next = percent_decode_str(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved kept).
@@ -540,6 +642,36 @@ mod tests {
         assert!(!extra.contains("FRAG_SECRET"), "{extra}");
         assert!(extra.contains("keyword=nebula"), "{extra}");
         assert!(extra.contains("ok=1"), "{extra}");
+
+        // Userinfo, semicolon delimiters, double percent-encoding, and signed cloud URLs.
+        let hardened = redact_url_for_log(
+            "https://alice:hunter2@r2.example.org/v2/manifest.json?q=ok;key=SEMI_SECRET&%256bey=DBL_SECRET&X-Amz-Signature=SIG_SECRET&X-Amz-Credential=CRED_SECRET#token=FRAG2",
+        );
+        for leaked in [
+            "alice",
+            "hunter2",
+            "SEMI_SECRET",
+            "DBL_SECRET",
+            "SIG_SECRET",
+            "CRED_SECRET",
+            "FRAG2",
+        ] {
+            assert!(!hardened.contains(leaked), "leaked {leaked} in {hardened}");
+        }
+        assert!(hardened.contains("q=ok;"), "{hardened}");
+        assert!(hardened.contains("https://[REDACTED]@r2.example.org"), "{hardened}");
+
+        // Form-encoded space in param name (`key+=SECRET`), `http://` before `https://`, and uppercase schemes.
+        let form_key = redact_url_for_log("https://api.example.org/?key+=FORM_SECRET&ok=1");
+        assert!(!form_key.contains("FORM_SECRET"), "{form_key}");
+        let mixed = redact_urls_in_text(
+            "proxy http://alice:hunter2@proxy.local:8080/?key=HTTP_SECRET failed reaching HTTPS://bob:pw@wallhaven.cc/?apikey=HTTPS_SECRET",
+        );
+        for leaked in ["alice", "hunter2", "HTTP_SECRET", "bob", "pw", "HTTPS_SECRET"] {
+            assert!(!mixed.contains(leaked), "leaked {leaked} in {mixed}");
+        }
+        // Double-encoded path traversal is rejected.
+        assert!(parse_https("https://evil.com/a/%252e%252e/b").is_none());
     }
 
     #[test]

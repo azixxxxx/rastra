@@ -798,8 +798,8 @@ pub enum CatalogTier {
     V1(Index),
 }
 
-/// Validate and atomically install a manifest + index pair into the manifest bucket.
-/// The manifest pointer is replaced last, so a failed write leaves the previous install intact.
+/// Validate and atomically install a manifest + index pair into the manifest bucket under one
+/// bucket lock. The rollback revision guard, writes, and stale index pruning execute atomically.
 pub fn install_v2(
     bucket: &mut ManifestBucket,
     manifest_bytes: &[u8],
@@ -810,38 +810,20 @@ pub fn install_v2(
     manifest.verify(None)?;
     let index = decode_index(&manifest, index_lz4)?;
     let new_index_key = index_bucket_key(manifest.revision);
-    let prev_bytes = bucket.get(MANIFEST_BUCKET_KEY, now)?;
-    let prev_rev = prev_bytes.as_deref().and_then(|b| V2Manifest::parse(b).ok()).map(|m| m.revision);
-    // Defense-in-depth rollback guard: never downgrade an installed catalog revision.
-    if let Some(prev) = prev_rev {
-        if manifest.revision < prev {
-            return Err(CatalogError::Signature(format!(
-                "v2 manifest revision {} is older than installed revision {prev}",
-                manifest.revision
-            )));
-        }
-    }
-    bucket.put(&new_index_key, index_lz4, now)?;
-    if let Some(prev) = prev_bytes {
-        bucket.put(PREV_MANIFEST_BUCKET_KEY, &prev, now)?;
-    }
-    bucket.put(MANIFEST_BUCKET_KEY, manifest_bytes, now)?;
-    prune_index_versions(bucket, manifest.revision, prev_rev)?;
+    bucket.install_v2_atomic(
+        &crate::cache::buckets::V2InstallRequest {
+            manifest_key: MANIFEST_BUCKET_KEY,
+            prev_manifest_key: PREV_MANIFEST_BUCKET_KEY,
+            new_index_key: &new_index_key,
+            new_revision: manifest.revision,
+            manifest_bytes,
+            index_lz4,
+            now,
+        },
+        |b| V2Manifest::parse(b).ok().map(|m| m.revision),
+        index_bucket_key,
+    )?;
     Ok(V2Loaded { manifest, index })
-}
-
-fn prune_index_versions(bucket: &mut ManifestBucket, current: u64, prev: Option<u64>) -> Result<(), CatalogError> {
-    let keep_new = index_bucket_key(current);
-    let keep_old = prev.map(index_bucket_key);
-    let stale: Vec<String> = bucket
-        .keys()
-        .into_iter()
-        .filter(|k| k.starts_with("v2/index-") && *k != keep_new && keep_old.as_deref() != Some(k.as_str()))
-        .collect();
-    for k in stale {
-        bucket.remove(&k)?;
-    }
-    Ok(())
 }
 
 fn load_one(bucket: &mut ManifestBucket, manifest_key: &str, now: u64) -> Option<V2Loaded> {
@@ -916,20 +898,38 @@ pub fn base_url_of(manifest_url: &str) -> Option<String> {
     Some(base.to_string())
 }
 
+fn sanitize_v2_fetch_error(err: CatalogError) -> CatalogError {
+    match err {
+        CatalogError::Fetch(msg) => CatalogError::Fetch(crate::url::redact_urls_in_text(&msg)),
+        CatalogError::Url(msg) => CatalogError::Url(crate::url::redact_urls_in_text(&msg)),
+        other => other,
+    }
+}
+
 fn validate_final_url(expected_url: &str, final_url: &str) -> Result<(), CatalogError> {
     if final_url.is_empty() {
         return Err(CatalogError::Url(format!(
-            "v2 response missing final URL for {expected_url}"
+            "v2 response missing final URL for {}",
+            crate::url::redact_url_for_log(expected_url)
         )));
     }
     let Some((expected_host, _)) = crate::url::parse_https(expected_url) else {
-        return Err(CatalogError::Url(format!("invalid v2 request URL: {expected_url}")));
+        return Err(CatalogError::Url(format!(
+            "invalid v2 request URL: {}",
+            crate::url::redact_url_for_log(expected_url)
+        )));
     };
     if !crate::url::validate_pack_tap_url(final_url) {
-        return Err(CatalogError::Url(format!("v2 final URL rejected: {final_url}")));
+        return Err(CatalogError::Url(format!(
+            "v2 final URL rejected: {}",
+            crate::url::redact_url_for_log(final_url)
+        )));
     }
     let Some((final_host, _)) = crate::url::parse_https(final_url) else {
-        return Err(CatalogError::Url(format!("v2 final URL not HTTPS: {final_url}")));
+        return Err(CatalogError::Url(format!(
+            "v2 final URL not HTTPS: {}",
+            crate::url::redact_url_for_log(final_url)
+        )));
     };
     if final_host != expected_host {
         return Err(CatalogError::Url(format!(
@@ -957,18 +957,25 @@ pub fn update_v2(
     let mut last_err: Option<CatalogError> = None;
     for url in candidates {
         let Some(base) = base_url_of(url) else {
-            last_err = Some(CatalogError::Url(format!("v2 manifest endpoint rejected: {url}")));
+            last_err = Some(CatalogError::Url(format!(
+                "v2 manifest endpoint rejected: {}",
+                crate::url::redact_url_for_log(url)
+            )));
             continue;
         };
         let req = FetchRequest::get(url, MAX_V2_MANIFEST_BYTES);
         let manifest_resp = match fetcher.fetch(&req) {
             Ok(r) if r.status == 200 => r,
             Ok(r) => {
-                last_err = Some(CatalogError::Fetch(format!("{url}: HTTP {}", r.status)));
+                last_err = Some(CatalogError::Fetch(format!(
+                    "{}: HTTP {}",
+                    crate::url::redact_url_for_log(url),
+                    r.status
+                )));
                 continue;
             }
             Err(e) => {
-                last_err = Some(e);
+                last_err = Some(sanitize_v2_fetch_error(e));
                 continue;
             }
         };
@@ -979,7 +986,7 @@ pub fn update_v2(
         let manifest = match V2Manifest::parse(&manifest_resp.body).and_then(|m| m.verify(None).map(|_| m)) {
             Ok(m) => m,
             Err(e) => {
-                last_err = Some(e);
+                last_err = Some(sanitize_v2_fetch_error(e));
                 continue;
             }
         };
@@ -998,11 +1005,15 @@ pub fn update_v2(
         let index_resp = match fetcher.fetch(&index_req) {
             Ok(r) if r.status == 200 => r,
             Ok(r) => {
-                last_err = Some(CatalogError::Fetch(format!("{index_url}: HTTP {}", r.status)));
+                last_err = Some(CatalogError::Fetch(format!(
+                    "{}: HTTP {}",
+                    crate::url::redact_url_for_log(&index_url),
+                    r.status
+                )));
                 continue;
             }
             Err(e) => {
-                last_err = Some(e);
+                last_err = Some(sanitize_v2_fetch_error(e));
                 continue;
             }
         };
@@ -1015,7 +1026,7 @@ pub fn update_v2(
                 return Ok(UpdateOutcome::Updated {
                     revision: manifest.revision,
                     entry_count: manifest.entry_count,
-                    source: url.to_string(),
+                    source: crate::url::redact_url_for_log(url),
                 });
             }
             Err(e) => last_err = Some(e),
@@ -1046,13 +1057,20 @@ pub fn load_details_lazy(
         }
     }
     if !crate::url::validate_pack_tap_url(base_url) {
-        return Err(CatalogError::Url(format!("details base URL rejected: {base_url}")));
+        return Err(CatalogError::Url(format!(
+            "details base URL rejected: {}",
+            crate::url::redact_url_for_log(base_url)
+        )));
     }
     let url = format!("{}/{}", base_url.trim_end_matches('/'), shard.file);
     let req = FetchRequest::get(&url, MAX_DETAILS_LZ4_BYTES);
-    let resp = fetcher.fetch(&req)?;
+    let resp = fetcher.fetch(&req).map_err(sanitize_v2_fetch_error)?;
     if resp.status != 200 {
-        return Err(CatalogError::Fetch(format!("{url}: HTTP {}", resp.status)));
+        return Err(CatalogError::Fetch(format!(
+            "{}: HTTP {}",
+            crate::url::redact_url_for_log(&url),
+            resp.status
+        )));
     }
     validate_final_url(&url, &resp.final_url)?;
     let details = decode_details(shard, &resp.body)?;
@@ -1455,5 +1473,92 @@ mod tests {
             total_details += decoded.entries.len();
         }
         assert_eq!(total_details, manifest.entry_count as usize);
+    }
+
+    #[test]
+    fn v2_errors_redact_signed_endpoint_tokens() {
+        let root = temp_root("v2-redact");
+        let mut bucket = ManifestBucket::open(&root).unwrap();
+        let mut fetcher = MockFetcher {
+            responses: vec![(
+                "https://r2.example.org/v2/manifest.json?token=R2_TOP_SECRET".into(),
+                403,
+                Vec::new(),
+            )],
+            requests: Vec::new(),
+        };
+        let endpoints = V2Endpoints {
+            r2: Some("https://r2.example.org/v2/manifest.json?token=R2_TOP_SECRET".into()),
+            github_raw: "http://invalid-host.example/manifest.json?key=GH_SECRET".into(),
+        };
+        let err = update_v2(&mut bucket, &mut fetcher, &endpoints, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("R2_TOP_SECRET"), "leaked R2 token: {err}");
+        assert!(!err.contains("GH_SECRET"), "leaked GH key: {err}");
+        drop(bucket);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_v2_fails_closed_when_installed_manifest_blob_is_corrupt() {
+        let root = temp_root("v2-corrupt-guard");
+        let mut bucket = ManifestBucket::open(&root).unwrap();
+        let (manifest, index_lz4, _) = sample_bundle();
+        let manifest_bytes = manifest.to_json().into_bytes();
+        install_v2(&mut bucket, &manifest_bytes, &index_lz4, 100).unwrap();
+
+        // Tamper with the installed manifest blob on disk without removing it from meta.json.
+        let m_hash = sha256_hex(MANIFEST_BUCKET_KEY.as_bytes());
+        std::fs::write(root.join("buckets/manifest/files").join(&m_hash), b"corrupt!").unwrap();
+
+        // Attempting to install rev 1 (downgrade) or even rev 2 must fail closed rather than
+        // silently skipping the monotonic rollback guard.
+        let mut older = manifest.clone();
+        older.revision = 1;
+        older.signature = None;
+        let d = older.canonical_digest();
+        older.signature = Some(Signature { alg: "sha256-digest".into(), key_id: "catalog-v2".into(), value_hex: d });
+        let err = install_v2(&mut bucket, older.to_json().as_bytes(), &index_lz4, 200).unwrap_err();
+        assert!(matches!(err, CatalogError::Invalid(_)), "expected fail-closed Invalid, got {err:?}");
+        drop(bucket);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_v2_preserves_prior_manifest_when_meta_commit_fails_on_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = temp_root("v2-atomic-fail");
+        let mut bucket = ManifestBucket::open(&root).unwrap();
+        let (rev2, index_lz4, _) = sample_bundle();
+        let rev2_bytes = rev2.to_json().into_bytes();
+        install_v2(&mut bucket, &rev2_bytes, &index_lz4, 100).unwrap();
+
+        let mut rev3 = rev2.clone();
+        rev3.revision = 3;
+        rev3.signature = None;
+        let d = rev3.canonical_digest();
+        rev3.signature = Some(Signature { alg: "sha256-digest".into(), key_id: "catalog-v2".into(), value_hex: d });
+        let rev3_bytes = rev3.to_json().into_bytes();
+
+        // Hold an exclusive handle on meta.json so Stage 1 commit fails.
+        let meta_path = root.join("buckets/manifest/meta.json");
+        let excl = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&meta_path)
+            .unwrap();
+        let err = install_v2(&mut bucket, &rev3_bytes, &index_lz4, 200).unwrap_err();
+        assert!(matches!(err, CatalogError::Io(_)), "expected Io on locked meta.json, got {err:?}");
+        drop(excl);
+
+        // Installed rev 2 must remain completely intact and loadable after the failed upgrade.
+        let loaded = load_installed_v2(&mut bucket, 300).expect("rev 2 must survive failed upgrade");
+        assert_eq!(loaded.manifest.revision, 2);
+        drop(bucket);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

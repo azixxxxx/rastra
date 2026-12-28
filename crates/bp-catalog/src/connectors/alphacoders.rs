@@ -19,7 +19,7 @@ use crate::index::MAX_DIM;
 use crate::json::{self, Value};
 use crate::license::Origin;
 use crate::url::{
-    encode_query, is_allowed_host, is_alphacoders_asset_url, redact_url_for_log,
+    encode_query, is_allowed_host, is_alphacoders_asset_url, redact_urls_in_text,
     ALPHACODERS_API_HOSTS, ALPHACODERS_PAGE_HOSTS,
 };
 use crate::{ContentPurity, ContentRating, ExtraSourceKind, SourcePage};
@@ -496,7 +496,7 @@ pub fn build_url(api_key: &str, endpoint: &AlphaCodersEndpoint) -> Result<String
 
 /// Redact any secret token, encoded key, query credentials, or sensitive headers from error strings.
 pub fn sanitize_error_text(raw: &str, api_key: &str) -> String {
-    let mut detail = redact_urls_inline(raw);
+    let mut detail = redact_urls_in_text(raw);
     if !api_key.is_empty() {
         detail = replace_ascii_case_insensitive(&detail, api_key, "[REDACTED]");
         let encoded = encode_query(api_key);
@@ -561,22 +561,6 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     out
 }
 
-fn redact_urls_inline(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
-            .unwrap_or(after.len());
-        out.push_str(&redact_url_for_log(&after[..end]));
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Stateful Alpha Coders API v4.0 client. `Debug` always redacts `api_key`.
 pub struct AlphaCodersClient {
     api_key: String,
@@ -589,6 +573,7 @@ impl fmt::Debug for AlphaCodersClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AlphaCodersClient")
             .field("api_key", &"<redacted>")
+            .field("purity", &self.purity)
             .field("filter", &self.filter)
             .field("custom_limiter", &self.limiter.is_some())
             .finish()
@@ -757,6 +742,13 @@ impl AlphaCodersClient {
                 resp.status
             )));
         }
+        if !resp.final_url.is_empty()
+            && !is_allowed_host(&resp.final_url, &ALPHACODERS_API_HOSTS)
+        {
+            return Err(CatalogError::Url(
+                "Alpha Coders: redirect host rejected by allowlist".into(),
+            ));
+        }
         if resp.body.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(CatalogError::SizeCap {
                 cap: MAX_RESPONSE_BYTES,
@@ -883,7 +875,11 @@ fn item_rating(row: &Value) -> Option<ContentRating> {
         if let Some(text) = tags.as_str() {
             rating = rating.max(marker_rating(text)?);
         } else {
-            for tag in tags.as_array()? {
+            let arr = tags.as_array()?;
+            if arr.len() > 512 {
+                return None;
+            }
+            for tag in arr {
                 let name = tag.str_field("name").or_else(|| tag.as_str())?;
                 rating = rating.max(marker_rating(name)?);
             }

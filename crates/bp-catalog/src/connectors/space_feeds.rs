@@ -206,69 +206,10 @@ impl SpaceFeedItem {
 
 /// Single-pass XML entity unescaper supporting `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
 /// common typographic HTML entities, and decimal/hex numeric character references (`&#...;`).
-/// Never double-unescapes and never panics on malformed or truncated entities.
+/// Rejects C0/C1 control characters (except `\t`, `\n`, `\r`) and DEL, never double-unescapes,
+/// and never panics on malformed or truncated entities.
 pub fn unescape_xml(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(rel_semi) = bytes[i + 1..].iter().take(16).position(|&b| b == b';') {
-                let entity = &input[i + 1..i + 1 + rel_semi];
-                if let Some(decoded) = decode_entity(entity) {
-                    out.push(decoded);
-                    i += rel_semi + 2;
-                    continue;
-                }
-            }
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn decode_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some(' '),
-        "ndash" => Some('\u{2013}'),
-        "mdash" => Some('\u{2014}'),
-        "lsquo" => Some('\u{2018}'),
-        "rsquo" => Some('\u{2019}'),
-        "ldquo" => Some('\u{201c}'),
-        "rdquo" => Some('\u{201d}'),
-        "copy" => Some('\u{00a9}'),
-        _ => {
-            let num = entity.strip_prefix('#')?;
-            if num.is_empty() || num.len() > 8 {
-                return None;
-            }
-            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                if hex.is_empty() {
-                    return None;
-                }
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                num.parse::<u32>().ok()?
-            };
-            if code == 0 {
-                return None;
-            }
-            char::from_u32(code)
-        }
-    }
+    crate::connectors::decode_html_entities(input)
 }
 
 /// Pure-Rust minimal RSS 2.0 XML parser bounded to [`MAX_FEED_BYTES`] (`2 MiB`).
@@ -314,8 +255,10 @@ pub fn parse_rss_items(xml_bytes: &[u8]) -> Result<Vec<RssRawItem>, CatalogError
                 continue;
             }
             let content_start = open_end;
-            let (body, next_pos) = find_closing_tag(text, content_start, "item");
-            items.push(parse_single_item(body));
+            let (body, next_pos, closed) = find_closing_tag(text, content_start, "item");
+            if closed {
+                items.push(parse_single_item(body));
+            }
             pos = next_pos;
         } else {
             pos += 1;
@@ -365,12 +308,12 @@ fn match_open_tag(text: &str, pos: usize, tag_name: &str) -> Option<usize> {
     None
 }
 
-fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str, usize) {
+fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str, usize, bool) {
     let bytes = text.as_bytes();
     let mut i = start;
     while i < bytes.len() {
         let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
-            return (&text[start..], bytes.len());
+            return (&text[start..], bytes.len(), false);
         };
         i += rel;
         if text[i..].starts_with("<!--") {
@@ -379,7 +322,7 @@ fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str
                     i += 4 + end + 3;
                     continue;
                 }
-                None => return (&text[start..], bytes.len()),
+                None => return (&text[start..], bytes.len(), false),
             }
         }
         if text[i..].starts_with("<![CDATA[") {
@@ -388,7 +331,7 @@ fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str
                     i += 9 + end + 3;
                     continue;
                 }
-                None => return (&text[start..], bytes.len()),
+                None => return (&text[start..], bytes.len(), false),
             }
         }
         if bytes.get(i + 1) == Some(&b'/') {
@@ -407,13 +350,13 @@ fn find_closing_tag<'a>(text: &'a str, start: usize, tag_name: &str) -> (&'a str
                     j += 1;
                 }
                 if bytes.get(j) == Some(&b'>') {
-                    return (&text[start..i], j + 1);
+                    return (&text[start..i], j + 1, true);
                 }
             }
         }
         i += 1;
     }
-    (&text[start..], bytes.len())
+    (&text[start..], bytes.len(), false)
 }
 
 fn extract_tag_text(item_xml: &str, tag_name: &str) -> Option<String> {
@@ -438,7 +381,10 @@ fn extract_tag_text(item_xml: &str, tag_name: &str) -> Option<String> {
             if open_slice.trim_end().ends_with("/>") {
                 return Some(String::new());
             }
-            let (raw_body, _) = find_closing_tag(item_xml, open_end, tag_name);
+            let (raw_body, _, closed) = find_closing_tag(item_xml, open_end, tag_name);
+            if !closed {
+                return None;
+            }
             return Some(decode_xml_node_text(raw_body));
         }
         pos += 1;
@@ -588,14 +534,23 @@ pub enum SpaceImageClass {
 }
 
 // Pad word boundaries so "graph" cannot match "photographed" or "spectrograph".
-// All hyphens and other punctuation separate words, including Unicode variants.
+// Strips zero-width/soft-hyphen/combining format chars and folds fullwidth ASCII so
+// `dia\u{200b}gram`, `mir\u{00ad}ror`, and `ｃｈａｒｔ` cannot bypass classification.
 fn space_words(text: &str) -> String {
     let mut words = String::from(" ");
     for c in text.chars() {
-        if matches!(c, '\'' | '’' | '‘' | 'ʼ' | '＇') {
+        if crate::connectors::byok::is_ignorable_obfuscation_char(c) {
+            continue;
+        }
+        let folded = if (0xFF01..=0xFF5E).contains(&(c as u32)) {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        } else {
+            c
+        };
+        if matches!(folded, '\'' | '’' | '‘' | 'ʼ' | '＇') {
             words.push('\'');
-        } else if c.is_alphanumeric() {
-            words.push(c.to_ascii_lowercase());
+        } else if folded.is_alphanumeric() {
+            words.push(folded.to_ascii_lowercase());
         } else if !words.ends_with(' ') {
             words.push(' ');
         }
@@ -959,7 +914,7 @@ pub fn parse_observatory_feed(
             image_id,
             title,
             summary,
-            pub_date: truncate_utf8(raw.pub_date.trim(), 64),
+            pub_date: truncate_utf8(&strip_html(&raw.pub_date), 64),
             page_url,
             large_url,
             wallpaper5_url,
@@ -982,12 +937,10 @@ fn extract_id_from_cdn_url(url: &str) -> Option<String> {
     let (_, tail) = parse_https(url)?;
     let path = tail.split(['?', '#']).next().unwrap_or("");
     let file = path.rsplit('/').find(|s| !s.is_empty())?;
-    let stem = file
-        .strip_suffix(".jpg")
-        .or_else(|| file.strip_suffix(".jpeg"))
-        .or_else(|| file.strip_suffix(".png"))
-        .or_else(|| file.strip_suffix(".JPG"))
-        .or_else(|| file.strip_suffix(".PNG"))?;
+    let (stem, ext) = file.rsplit_once('.')?;
+    if !matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png") {
+        return None;
+    }
     if is_valid_image_id(stem) {
         Some(stem.to_string())
     } else {
@@ -1129,6 +1082,12 @@ impl SpaceFeedsClient {
                 "{} feed: HTTP {}",
                 observatory.display_name(),
                 resp.status
+            )));
+        }
+        if !resp.final_url.is_empty() && !is_allowed_host(&resp.final_url, &[observatory.page_host()]) {
+            return Err(CatalogError::Url(format!(
+                "{} feed: redirect host rejected by allowlist",
+                observatory.display_name()
             )));
         }
         let items = parse_observatory_feed(observatory, &resp.body)?;
@@ -1565,5 +1524,48 @@ mod tests {
         assert_eq!(eso[0].credit, SpaceObservatory::Eso.default_credit());
         assert_eq!(eso[1].credit, "ESO/L. Calçada");
         assert_eq!(eso[2].credit, SpaceObservatory::Eso.default_credit());
+    }
+
+    #[test]
+    fn drops_unclosed_items_rejects_control_entities_zwsp_classification_and_bad_redirects() {
+        // Unclosed <item> must not emit a truncated item.
+        let truncated = b"<rss><channel><item><title>Carina Nebula</title><link>https://esawebb.org/images/weic1a/</link>";
+        assert!(parse_rss_items(truncated).unwrap().is_empty());
+
+        // Control-character numeric entities are rejected; pub_date is scrubbed.
+        assert_eq!(unescape_xml("ok&#1;&#x1b;&#127;&#x85;end"), "ok&#1;&#x1b;&#127;&#x85;end");
+        let ctrl_xml = b"<rss><channel><item><title>Carina Nebula</title><link>https://esawebb.org/images/weic2a/</link><pubDate>Fri\x1b[2J 18 Dec 2026</pubDate></item></channel></rss>";
+        let parsed = parse_observatory_feed(SpaceObservatory::EsaWebb, ctrl_xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].pub_date.chars().any(char::is_control));
+
+        // ZWSP, soft-hyphen, and fullwidth bypasses are caught by classify_space_image.
+        for bypass in [
+            "dia\u{200b}gram of galaxy",
+            "mir\u{00ad}ror of star",
+            "\u{ff43}\u{ff48}\u{ff41}\u{ff52}\u{ff54} of nebula",
+        ] {
+            assert!(
+                matches!(classify_space_image("potw1", bypass, ""), Reject(_)),
+                "bypass should be rejected: {bypass:?}"
+            );
+        }
+
+        // Redirect to a foreign host is rejected.
+        struct RedirectFetcher;
+        impl HttpFetcher for RedirectFetcher {
+            fn fetch(&mut self, _req: &FetchRequest) -> Result<crate::fetcher::FetchResponse, CatalogError> {
+                Ok(crate::fetcher::FetchResponse {
+                    status: 200,
+                    body: b"<rss><channel></channel></rss>".to_vec(),
+                    final_url: "https://evil.example/feed".into(),
+                })
+            }
+        }
+        let mut client = SpaceFeedsClient::new();
+        assert!(matches!(
+            client.fetch_observatory(&mut RedirectFetcher, SpaceObservatory::EsaWebb),
+            Err(CatalogError::Url(_))
+        ));
     }
 }

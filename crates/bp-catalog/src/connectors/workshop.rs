@@ -91,13 +91,24 @@ pub fn scan_workshop_dir(root: &Path) -> Vec<WorkshopItem> {
     items
 }
 
-fn scan_item(id: u64, dir: &Path) -> Option<WorkshopItem> {
-    let project_path = dir.join("project.json");
-    let meta = fs::metadata(&project_path).ok()?;
-    if meta.len() > MAX_PROJECT_JSON {
+fn read_bounded_json(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > cap {
         return None;
     }
-    let bytes = fs::read(&project_path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > cap {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn scan_item(id: u64, dir: &Path) -> Option<WorkshopItem> {
+    let project_path = dir.join("project.json");
+    let bytes = read_bounded_json(&project_path, MAX_PROJECT_JSON)?;
     let root = json::parse(&bytes).ok()?;
     let title = sanitize_field(root.str_field("title").unwrap_or("Untitled Workshop Item"), 160);
     let kind = sanitize_field(root.str_field("type").unwrap_or("scene"), 32);
@@ -142,19 +153,15 @@ fn detect_scripted(dir: &Path, project: &Value, kind: &str) -> bool {
     if let Some(scene_file) = project.str_field("file") {
         if scene_file.ends_with(".json") && !scene_file.contains("..") && !scene_file.contains('/') && !scene_file.contains('\\') {
             let scene_path = dir.join(scene_file);
-            if let Ok(meta) = fs::metadata(&scene_path) {
-                if meta.len() <= MAX_PROJECT_JSON {
-                    if let Ok(bytes) = fs::read(&scene_path) {
-                        if let Ok(scene) = json::parse(&bytes) {
-                            if scene.get("scripts").is_some()
-                                || scene
-                                    .get("objects")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|objs| objs.iter().any(|o| o.get("scripts").is_some()))
-                            {
-                                return true;
-                            }
-                        }
+            if let Some(bytes) = read_bounded_json(&scene_path, MAX_PROJECT_JSON) {
+                if let Ok(scene) = json::parse(&bytes) {
+                    if scene.get("scripts").is_some()
+                        || scene
+                            .get("objects")
+                            .and_then(Value::as_array)
+                            .is_some_and(|objs| objs.iter().any(|o| o.get("scripts").is_some()))
+                    {
+                        return true;
                     }
                 }
             }

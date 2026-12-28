@@ -72,12 +72,24 @@ fn print_summary(index: &Index) -> Result<(), String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
+    use std::io::Read as _;
     let path = args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("catalog/v1/index.json"));
-    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len() > bp_catalog::json::MAX_JSON_BYTES as u64 {
+    let cap = bp_catalog::json::MAX_JSON_BYTES as u64;
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > cap {
         return Err(format!("{}: exceeds 4 MiB manifest cap", path.display()));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{}: exceeds 4 MiB manifest cap", path.display()));
+    }
     let index = Index::parse(&bytes).map_err(|e| e.to_string())?;
     print_summary(&index)
 }
