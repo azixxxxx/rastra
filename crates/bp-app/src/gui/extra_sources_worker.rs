@@ -519,6 +519,10 @@ pub(crate) fn extra_source_tags(source: ExtraSourceKind, item: &ByokItem) -> Vec
         ],
         ExtraSourceKind::SpaceFeeds => vec![
             "space".to_string(),
+            "webb".to_string(),
+            "hubble".to_string(),
+            "eso".to_string(),
+            "observatory".to_string(),
             "nebula".to_string(),
             "astronomy".to_string(),
             "cc-by-4.0".to_string(),

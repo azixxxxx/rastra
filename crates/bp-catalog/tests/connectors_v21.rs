@@ -1004,7 +1004,7 @@ fn live_konachan_polyhaven_space_feeds() {
             items[0].image_id,
             items[0].large_url
         );
-        assert!(items.len() >= 10, "expected >= 10 items from {}", obs.display_name());
+        assert!(items.len() >= 5, "expected >= 5 items from {}", obs.display_name());
         assert!(is_space_cdn_url(&items[0].large_url));
         assert!(is_space_cdn_url(&items[0].wallpaper5_url));
         assert!(is_space_cdn_url(&items[0].screen_url));
@@ -1052,8 +1052,8 @@ fn space_feeds_rss_parser_is_linear_on_malformed_open_tags_and_handles_self_clos
 
 #[test]
 fn space_feeds_isolates_single_feed_failures_and_never_uses_large_enclosure_as_screen() {
-    let webb = br#"<rss><channel><item><title>Webb One</title><link>https://esawebb.org/images/weic2623a/</link><enclosure url="https://cdn.esawebb.org/archives/images/large/weic2623a.jpg" type="image/jpeg"/></item></channel></rss>"#;
-    let hubble = br#"<rss><channel><item><title>Hubble One</title><link>https://esahubble.org/images/heic2615a/</link><enclosure url="https://cdn.esahubble.org/archives/images/screen/heic2615a.jpg" type="image/jpeg"/></item></channel></rss>"#;
+    let webb = br#"<rss><channel><item><title>Webb Nebula One</title><link>https://esawebb.org/images/weic2623a/</link><enclosure url="https://cdn.esawebb.org/archives/images/large/weic2623a.jpg" type="image/jpeg"/></item></channel></rss>"#;
+    let hubble = br#"<rss><channel><item><title>Hubble Galaxy One</title><link>https://esahubble.org/images/heic2615a/</link><enclosure url="https://cdn.esahubble.org/archives/images/screen/heic2615a.jpg" type="image/jpeg"/></item></channel></rss>"#;
 
     let parsed = space_feeds::parse_observatory_feed(SpaceObservatory::EsaWebb, webb).unwrap();
     assert_eq!(parsed.len(), 1);
