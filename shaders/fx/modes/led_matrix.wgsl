@@ -1,6 +1,7 @@
-// MIT - Rastra v2.3.0 FX Mode 41: `led_matrix` (Jet-Black PCB Incandescent LED Matrix)
-// Deep pure black unlit PCB stage (0.015 bezel), glowing warm incandescent/source LED cores,
-// optional RGB sub-diode triplets, tight cross-bezel bloom halo, and multiplexed refresh scan.
+// MIT - Rastra v2.4.0 FX Mode 41: `led_matrix` (Razor-Sharp Physical SMD LED Matrix)
+// Pure jet-black matte PCB pitch spacing (zero milky bright-sky haze!), crisp 1-pixel
+// circular SMD lens apertures, authentic RGB sub-diode mask, glass dome catchlight,
+// and peak-contrast-only optical bloom with multiplexed refresh scan when motion > 0.
 
 fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let cell = max(7.0 * ctx.px_scale, ctx.res.x * ctx.scale / max(ctx.density, 12.0));
@@ -10,7 +11,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let local = (grid_pos - cid) - vec2<f32>(0.5, 0.5);
     let center_uv = clamp((cid + vec2<f32>(0.5, 0.5)) * cell_uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    // 5-tap LED stencil (center chroma + 4 cardinal LED neighbors for local mean & cross-cell bloom).
+    // 5-tap LED stencil (center chroma + 4 cardinal LED neighbors for local mean & isolated peak bloom).
     let src = fx_sample_rgb(center_uv, ctx.chroma);
     let n_l = fx_sample(clamp(center_uv - vec2<f32>(cell_uv.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)));
     let n_r = fx_sample(clamp(center_uv + vec2<f32>(cell_uv.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)));
@@ -18,23 +19,25 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let n_d = fx_sample(clamp(center_uv + vec2<f32>(0.0, cell_uv.y), vec2<f32>(0.0), vec2<f32>(1.0)));
 
     let l0 = fx_luma(src);
+    let raw_peak = max(src.r, max(src.g, src.b));
     let local_mean = clamp(l0 * 0.36 + (fx_luma(n_l) + fx_luma(n_r) + fx_luma(n_u) + fx_luma(n_d)) * 0.16, 0.0, 1.0);
-    let exp_src = fx_adaptive_exposure(src, local_mean);
+
+    // Preserve pure unlit jet-black diodes on black backdrops (zero purple noise halo).
+    let dark_gate = fx_sstep(0.045, 0.18, raw_peak);
+    let exp_src = mix(src * 0.85, fx_adaptive_exposure(src, local_mean), dark_gate * 0.78);
 
     let peak = max(exp_src.r, max(exp_src.g, exp_src.b));
     let l_exp = fx_luma(exp_src);
-    // Clean black-stage diode gate: dark unlit voids stay pure jet-black PCB.
-    let diode_gate = fx_sstep(0.045, 0.20, max(peak, l_exp * 1.1));
+    let diode_gate = fx_sstep(0.055, 0.22, max(raw_peak, l0 * 1.08));
 
-    // Warm incandescent amber/gold bias when mono, vivid luminous source color when color_mix high.
-    let amber_warm = vec3<f32>(1.0, 0.64, 0.18);
-    let tint_use = mix(amber_warm, ctx.tint, 0.45);
-    let mono_rgb = tint_use * (0.15 + 1.15 * peak);
+    // Crisp vivid LED color (slight saturation boost for physical diode purity).
+    let amber_warm = vec3<f32>(1.0, 0.66, 0.20);
+    let tint_use = mix(amber_warm, ctx.tint, 0.48);
+    let mono_rgb = tint_use * (0.14 + 1.12 * peak);
     let sat_src = max(mix(vec3<f32>(l_exp), exp_src, 1.24), vec3<f32>(0.0));
-    let warm_src = mix(sat_src, sat_src * vec3<f32>(1.08, 0.94, 0.78), 0.24);
-    var diode_rgb = mix(mono_rgb, warm_src, ctx.color_mix) * diode_gate;
+    var diode_rgb = mix(mono_rgb, sat_src, ctx.color_mix) * diode_gate;
 
-    // Smart image-aware motion: bit-exact static when ctx.motion == 0.0.
+    // Smart image-aware motion: 100% bit-exact static when ctx.motion == 0.0.
     var pulse_gain = 1.0;
     var scan_boost = 0.0;
     var halo_pulse = 1.0;
@@ -68,44 +71,61 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
 
     diode_rgb = max(diode_rgb * pwm_rgb * pulse_gain + diode_rgb * scan_boost, vec3<f32>(0.0));
 
-    // Jet-black PCB housing & recessed circular LED lens aperture.
-    let aa = clamp(1.10 / max(cell, 4.0), 0.015, 0.11);
+    // Jet-black matte PCB housing & razor-sharp 1-pixel circular LED lens aperture.
+    let aa = clamp(0.58 / max(cell, 4.0), 0.009, 0.062);
     let r = length(local);
     let sq_dist = max(abs(local.x), abs(local.y));
 
-    let seam_mask = 1.0 - fx_sstep(0.455 - aa, 0.485 + aa, sq_dist);
-    let lens_r = mix(0.30, 0.40, ctx.param_a);
+    let seam_mask = 1.0 - fx_sstep(0.455 - aa, 0.482 + aa, sq_dist);
+    let lens_r = mix(0.29, 0.39, ctx.param_a);
     let aperture_mask = 1.0 - fx_sstep(lens_r - aa, lens_r + aa, r);
+    // Crisp dark chamfer bezel ring framing each LED lens.
+    let bezel_ring = (1.0 - fx_sstep(lens_r + 0.035 - aa, lens_r + 0.035 + aa, r)) * (1.0 - aperture_mask);
 
-    let pcb_gap = vec3<f32>(0.005, 0.006, 0.008);
-    let bezel_matte = vec3<f32>(0.013, 0.014, 0.017);
-    let housing = mix(pcb_gap, bezel_matte, seam_mask);
+    let pcb_gap = vec3<f32>(0.006, 0.007, 0.010);
+    let bezel_matte = vec3<f32>(0.016, 0.018, 0.022);
+    let housing = mix(pcb_gap, bezel_matte, seam_mask) + vec3<f32>(0.018, 0.020, 0.026) * bezel_ring;
 
-    // Hot incandescent diode core dome + optional RGB phosphor sub-triplets.
-    let core_falloff = exp(-(r * r) / max(lens_r * lens_r * 0.48, 0.008));
-    let hot_white = vec3<f32>(1.0, 0.94, 0.78);
-    let hot_core = mix(diode_rgb, hot_white, fx_sstep(0.52, 0.94, peak) * core_falloff * 0.56);
-    let core_dome = hot_core * (0.34 + 1.32 * core_falloff);
+    // Crisp physical flat-topped LED emitter dome (zero soft bokeh fuzz!) + epoxy lens catchlight.
+    let r_norm = clamp(r / max(lens_r, 0.05), 0.0, 1.0);
+    let emitter_profile = 0.94 + 0.38 * (1.0 - r_norm * r_norm);
+    let hot_center = 1.0 - fx_sstep(0.0, 0.62, r_norm);
+    let hot_white = vec3<f32>(1.0, 0.97, 0.90);
+    let emitter_col = mix(diode_rgb, hot_white, fx_sstep(0.60, 0.95, peak) * hot_center * 0.40);
+    let dome_emit = emitter_col * emitter_profile;
 
-    let triad_scale = lens_r * 0.42;
-    let sub_sigma2 = max(lens_r * lens_r * 0.14, 0.004);
-    let dr = local - vec2<f32>(-0.8660254, 0.5) * triad_scale;
-    let dg = local - vec2<f32>(0.0, -1.0) * triad_scale;
-    let db = local - vec2<f32>(0.8660254, 0.5) * triad_scale;
-    let phosphor_triad = vec3<f32>(
-        diode_rgb.r * (0.26 + 1.44 * exp(-dot(dr, dr) / sub_sigma2)),
-        diode_rgb.g * (0.26 + 1.44 * exp(-dot(dg, dg) / sub_sigma2)),
-        diode_rgb.b * (0.26 + 1.44 * exp(-dot(db, db) / sub_sigma2))
-    );
+    // Authentic crisp vertical RGB SMD sub-diode mask inside the circular aperture (param_c = MASK).
+    let sub_x = clamp((local.x / max(lens_r, 0.05)) * 0.5 + 0.5, 0.0, 0.9999) * 3.0;
+    let sub_i = floor(sub_x);
+    let sub_f = fract(sub_x);
+    let sub_aa = clamp(aa * 4.5, 0.04, 0.22);
+    let sub_bar = fx_sstep(0.06, 0.06 + sub_aa, sub_f) * (1.0 - fx_sstep(0.94 - sub_aa, 0.94, sub_f));
+    let sub_rgb_gate = vec3<f32>(
+        select(0.24, 1.82, sub_i < 0.5),
+        select(0.24, 1.82, sub_i >= 0.5 && sub_i < 1.5),
+        select(0.24, 1.82, sub_i >= 1.5)
+    ) * (0.32 + 0.68 * sub_bar);
+    let triad_emit = dome_emit * sub_rgb_gate;
 
-    let diode_emit = mix(core_dome, phosphor_triad, mix(0.14, 0.72, ctx.param_b));
-    var col = mix(housing, vec3<f32>(0.009, 0.009, 0.012) + diode_emit, aperture_mask);
+    // Tiny crisp top-left polycarbonate dome specular pinpoint (gives tactile physical LED craft).
+    let gl_d = length(local - vec2<f32>(-0.28, -0.28) * lens_r);
+    let lens_spec = (1.0 - fx_sstep(lens_r * 0.14 - aa, lens_r * 0.24 + aa, gl_d)) * (0.04 + 0.10 * diode_gate);
 
-    // Tight incandescent optical bloom spilling across dark bezels from self & lit neighbors.
-    let bloom_gain = mix(0.28, 0.68, ctx.param_c) * halo_pulse;
-    let self_hi = fx_sstep(0.28, 0.88, peak);
-    let self_halo = diode_rgb * (self_hi * exp(-(r * r) * 3.2) * (0.50 + 0.50 * (1.0 - aperture_mask * 0.6)));
+    let mask_amt = mix(0.12, 0.78, ctx.param_c);
+    let diode_emit = mix(dome_emit, triad_emit, mask_amt) + vec3<f32>(lens_spec);
+    let unlit_cavity = vec3<f32>(0.010, 0.011, 0.014);
+    var col = mix(housing, unlit_cavity + diode_emit, aperture_mask);
 
+    // Strictly bounded, peak-gated micro-bloom (param_b = BLOOM) that NEVER fogs uniform bright skies!
+    let bloom_gain = mix(0.06, 0.42, ctx.param_b) * halo_pulse;
+    let d_bezel = max(r - lens_r, 0.0);
+    let tight_rim = exp(-(d_bezel * d_bezel) * 38.0) * (1.0 - aperture_mask);
+    // Suppress diffuse fog on uniform bright plateaus while keeping sharp micro-glow around true peaks.
+    let plateau_suppress = 1.0 - fx_sstep(0.52, 0.82, local_mean) * 0.78;
+    let self_hi = fx_sstep(0.45, 0.94, peak) * plateau_suppress;
+    let self_halo = diode_rgb * (self_hi * tight_rim * 0.55);
+
+    // Neighbor bleed strictly for genuine isolated light peaks (bright > local_mean + 0.10).
     let pl = max(n_l.r, max(n_l.g, n_l.b));
     let pr = max(n_r.r, max(n_r.g, n_r.b));
     let pu = max(n_u.r, max(n_u.g, n_u.b));
@@ -116,12 +136,12 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let du = local + vec2<f32>(0.0, 1.0);
     let dd = local - vec2<f32>(0.0, 1.0);
 
-    let n_bloom = n_l * (fx_sstep(0.36, 0.90, pl) * exp(-dot(dl, dl) * 2.4))
-                + n_r * (fx_sstep(0.36, 0.90, pr) * exp(-dot(dr_n, dr_n) * 2.4))
-                + n_u * (fx_sstep(0.36, 0.90, pu) * exp(-dot(du, du) * 2.4))
-                + n_d * (fx_sstep(0.36, 0.90, pd) * exp(-dot(dd, dd) * 2.4));
+    let gl_n = fx_sstep(0.68, 0.96, pl) * fx_sstep(0.06, 0.24, pl - local_mean) * exp(-dot(dl, dl) * 5.2);
+    let gr_n = fx_sstep(0.68, 0.96, pr) * fx_sstep(0.06, 0.24, pr - local_mean) * exp(-dot(dr_n, dr_n) * 5.2);
+    let gu_n = fx_sstep(0.68, 0.96, pu) * fx_sstep(0.06, 0.24, pu - local_mean) * exp(-dot(du, du) * 5.2);
+    let gd_n = fx_sstep(0.68, 0.96, pd) * fx_sstep(0.06, 0.24, pd - local_mean) * exp(-dot(dd, dd) * 5.2);
+    let n_bloom = n_l * gl_n + n_r * gr_n + n_u * gu_n + n_d * gd_n;
 
-    let warm_n_bloom = mix(n_bloom, n_bloom * vec3<f32>(1.08, 0.92, 0.72), 0.30);
-    col = col + (self_halo + warm_n_bloom * 0.65) * bloom_gain;
+    col = col + (self_halo + n_bloom * 0.42) * bloom_gain;
     return fx_soft_shoulder(col);
 }
