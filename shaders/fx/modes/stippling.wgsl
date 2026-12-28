@@ -1,13 +1,14 @@
-// MIT - Rastra v2.3.0 FX Mode 51: `stippling`
-// Museum-grade archival pen-and-ink stippling on crisp bright cotton paper (`fx_paper_substrate`):
-// 5-tap local exposure stencil (`4` new taps — cut from 36!), ZERO texture fetches inside
-// stipple loops, dense near-black ink shadow packing, vibrant spot-color accent, bit-exact static.
+// MIT - Rastra v2.4.0 FX Mode 51: `stippling`
+// Museum-grade archival pen-and-ink stippling on spotless warm cotton rag (`fx_paper_substrate`):
+// 5-tap local exposure stencil (`4` new taps), ZERO texture fetches inside stipple loops,
+// razor-sharp 1 px analytical pure India-ink dots (zero muddy gray ghosts!), full-range
+// tonal progression, dense velvet shadow packing, and bit-exact static freeze.
 
 fn stipple_rot(p: vec2<f32>, c: f32, s: f32) -> vec2<f32> {
     return vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
 }
 
-// Purely analytic 3x3 jittered stipple lattice (ZERO texture taps inside loop!).
+// Purely analytic 3x3 jittered stipple lattice (ZERO texture taps inside loop, 1 px analytical AA!).
 fn stipple_layer_analytic(
     px: vec2<f32>,
     cell_px: f32,
@@ -26,8 +27,7 @@ fn stipple_layer_analytic(
     let g = rpx / cell_px;
     let cid = floor(g);
     let f = g - cid;
-    let aa = clamp(0.82 / max(cell_px, 2.5), 0.04, 0.22);
-    let effective_dark = clamp(darkness + edge_weight * 0.45, 0.0, 1.0);
+    let effective_dark = clamp(darkness + edge_weight * 0.48, 0.0, 1.0);
     var cov = 0.0;
 
     for (var j = -1; j <= 1; j = j + 1) {
@@ -38,7 +38,7 @@ fn stipple_layer_analytic(
             let h_thr = fx_hash21(nc + seed_off + vec2<f32>(37.1, 91.7));
             let h_sz = fx_hash21(nc + seed_off + vec2<f32>(73.9, 19.3));
 
-            var jitter = vec2<f32>(0.14, 0.14) + h2 * 0.72;
+            var jitter = vec2<f32>(0.15, 0.15) + h2 * 0.70;
             var thr_mod = 0.0;
             var rad_mod = 1.0;
 
@@ -55,16 +55,16 @@ fn stipple_layer_analytic(
             }
 
             let thr = thr_lo + h_thr * thr_span + thr_mod;
-            let dot_act = fx_sstep(thr - 0.05, thr + 0.12, effective_dark);
+            let dot_act = fx_sstep(thr - 0.03, thr + 0.09, effective_dark);
 
             if (dot_act > 0.005) {
                 let d_vec = ofs + jitter - f;
                 let dist = length(d_vec);
-                // Allow dense near-black packing in deep shadows (`r` up to 0.45 * cell).
-                let shadow_pack = fx_sstep(0.62, 0.96, effective_dark) * 0.12;
-                let organic_r = (0.16 + 0.25 * effective_dark + shadow_pack) * (0.82 + 0.34 * h_sz) * radius_mul * rad_mod;
-                let r = min(organic_r * dot_act, 0.45);
-                let dot_cov = (1.0 - fx_sstep(r - aa, r + aa, dist)) * (0.84 + 0.16 * dot_act);
+                // Dot radius grows smoothly with darkness; every dot prints at 100% pure crisp ink (no gray ghosts!).
+                let shadow_pack = fx_sstep(0.64, 0.96, effective_dark) * 0.14;
+                let organic_r = (0.14 + 0.25 * effective_dark + shadow_pack) * (0.84 + 0.32 * h_sz) * radius_mul * rad_mod;
+                let r = min(organic_r * sqrt(dot_act), 0.48);
+                let dot_cov = clamp(0.5 + (r - dist) * cell_px, 0.0, 1.0);
                 cov = max(cov, dot_cov);
             }
         }
@@ -78,7 +78,7 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let phase = fx_motion_phase(m, ctx.speed);
 
     // 5-tap local exposure & edge stencil (reuses ctx.rgb + 4 cardinal taps = 4 new taps!).
-    let st = vec2<f32>(1.5 * ctx.px_scale) / max(ctx.res, vec2<f32>(1.0, 1.0));
+    let st = vec2<f32>(1.35 * ctx.px_scale) / max(ctx.res, vec2<f32>(1.0, 1.0));
     let cl = fx_sample(ctx.uv - vec2<f32>(st.x, 0.0));
     let cr = fx_sample(ctx.uv + vec2<f32>(st.x, 0.0));
     let cu = fx_sample(ctx.uv - vec2<f32>(0.0, st.y));
@@ -90,24 +90,27 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
     let ld = fx_luma(cd);
     let mean_luma = ctx.luma * 0.36 + (ll + lr + lu + ld) * 0.16;
     let local_contrast = clamp(ctx.luma - mean_luma, -1.0, 1.0);
-    let edge = length(vec2<f32>(lr - ll, ld - lu)) * 0.85;
+    let edge = length(vec2<f32>(lr - ll, ld - lu)) * 0.90;
 
-    // Adaptive archival contrast: deep rich ink in shadows, pure open white paper in highlights.
-    let exposed = fx_adaptive_exposure(ctx.rgb, mean_luma);
-    let tone = clamp(fx_luma(exposed) + local_contrast * 0.30, 0.0, 1.0);
-    let darkness = clamp(1.0 - fx_sstep(0.05, 0.86, tone), 0.0, 1.0);
+    // Full-range archival tonal response: keeps light midtones (yellow sun, hills) finely stippled
+    // while keeping pure sunlit highlights spotless white cotton rag (zero stray dust specks!).
+    let raw_l = clamp(ctx.luma, 0.0, 1.0);
+    let exposed = mix(ctx.rgb, fx_adaptive_exposure(ctx.rgb, mean_luma), 0.45);
+    let tone = clamp(mix(raw_l, fx_luma(exposed), 0.55) + local_contrast * 0.28, 0.0, 1.0);
+    let hi_clean = 1.0 - fx_sstep(0.84, 0.93, raw_l);
+    let darkness = clamp((1.0 - fx_sstep(0.03, 0.92, tone)) * hi_clean, 0.0, 1.0);
 
-    // Clean bright archival cotton paper via `fx_paper_substrate`.
-    let paper = fx_paper_substrate(ctx.uv, vec3<f32>(0.965, 0.945, 0.905), 0.42 + 0.35 * ctx.param_c);
+    // Clean spotless bright archival cotton rag paper via `fx_paper_substrate`.
+    let paper = fx_paper_substrate(ctx.uv, vec3<f32>(0.975, 0.958, 0.922), 0.34 + 0.32 * ctx.param_c);
 
-    // Crisp multi-scale stipple spacing.
+    // Crisp archival stipple spacing.
     let base_cell = clamp(
-        (ctx.res.x / max(ctx.density * 2.05, 44.0)) * ctx.scale,
-        3.6 * ctx.px_scale,
-        15.0 * ctx.px_scale
+        (ctx.res.x / max(ctx.density * 2.15, 46.0)) * ctx.scale,
+        3.4 * ctx.px_scale,
+        14.0 * ctx.px_scale
     );
-    let weight_mul = 0.78 + 0.48 * ctx.param_a;
-    let edge_strength = fx_sstep(0.03, 0.20, edge) * (0.50 + 0.95 * ctx.param_b);
+    let weight_mul = 0.80 + 0.46 * ctx.param_a;
+    let edge_strength = fx_sstep(0.028, 0.16, edge) * (0.58 + 0.92 * ctx.param_b);
 
     // Layer 1: Primary archival stipple lattice (0 deg).
     let cov1 = stipple_layer_analytic(
@@ -117,17 +120,17 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         0.0,
         vec2<f32>(11.3, 23.7),
         darkness,
-        edge_strength * 0.35,
-        0.04,
-        0.72,
+        edge_strength * 0.38,
+        0.02,
+        0.78,
         weight_mul,
         m,
         phase
     );
 
-    // Layer 2: Secondary rotated shadow-packing stipple lattice (37 deg), skipped on bright areas.
+    // Layer 2: Secondary rotated shadow-packing stipple lattice (37 deg), skipped on spotless highlights.
     var cov2 = 0.0;
-    if (clamp(darkness + edge_strength * 0.65 * 0.45, 0.0, 1.0) > 0.15 - 0.18 * m) {
+    if (clamp(darkness + edge_strength * 0.65 * 0.48, 0.0, 1.0) > 0.14 - 0.18 * m) {
         cov2 = stipple_layer_analytic(
             px,
             base_cell * 0.72,
@@ -135,46 +138,49 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
             0.6018150,
             vec2<f32>(53.1, 17.9),
             darkness,
-            edge_strength * 0.65,
-            0.20,
-            0.66,
-            weight_mul * 0.94,
+            edge_strength * 0.68,
+            0.18,
+            0.68,
+            weight_mul * 0.96,
             m,
             phase
         );
     }
 
-    // Concentrated fine edge-contour stipple pass along silhouettes (zero texture taps).
+    // Concentrated razor-sharp fine edge-contour stipple pass along silhouettes (1 px analytical AA).
     var cov_edge = 0.0;
     if (edge_strength > 0.02) {
-        let edge_cell = max(base_cell * 0.48, 2.4 * ctx.px_scale);
+        let edge_cell = max(base_cell * 0.46, 2.4 * ctx.px_scale);
         let eg = stipple_rot(px, 0.5446390, -0.8386706) / edge_cell;
         let ecid = floor(eg);
         let ef = eg - ecid;
         let eh = fx_hash22(ecid + vec2<f32>(131.7, 67.3));
-        var ej = vec2<f32>(0.30, 0.30) + eh * 0.40;
+        var ej = vec2<f32>(0.28, 0.28) + eh * 0.44;
         if (m > 0.0001) {
             let e_ang = phase * 2.6 + fx_hash21(ecid + vec2<f32>(7.7, 13.1)) * FX_TAU;
-            ej = clamp(ej + vec2<f32>(cos(e_ang), sin(e_ang)) * (0.10 * m), vec2<f32>(0.22), vec2<f32>(0.78));
+            ej = clamp(ej + vec2<f32>(cos(e_ang), sin(e_ang)) * (0.10 * m), vec2<f32>(0.20), vec2<f32>(0.80));
         }
         let edist = length(ef - ej);
-        let er = clamp((0.18 + 0.18 * edge_strength) * weight_mul, 0.10, 0.34);
-        let eaa = clamp(0.85 / max(edge_cell, 2.0), 0.05, 0.24);
-        let ethr = fx_hash21(ecid + vec2<f32>(29.4, 103.8)) * 0.55;
-        let eact = fx_sstep(ethr, ethr + 0.24, edge_strength);
-        cov_edge = (1.0 - fx_sstep(er - eaa, er + eaa, edist)) * eact * (0.78 + 0.22 * edge_strength);
+        let er = clamp((0.18 + 0.20 * edge_strength) * weight_mul, 0.12, 0.38);
+        let ethr = fx_hash21(ecid + vec2<f32>(29.4, 103.8)) * 0.50;
+        let eact = fx_sstep(ethr, ethr + 0.20, edge_strength);
+        cov_edge = clamp(0.5 + (er * sqrt(eact) - edist) * edge_cell, 0.0, 1.0) * fx_sstep(0.02, 0.12, eact);
     }
 
-    let raw_ink = 1.0 - (1.0 - cov1 * 0.94) * (1.0 - cov2 * 0.90) * (1.0 - cov_edge * 0.92);
-    let ink_cov = clamp(raw_ink, 0.0, 0.98);
+    // Deep solid ink packing in absolute blacks + subtle silhouette rim relief on dark scenes.
+    let deep_solid = fx_sstep(0.92, 0.99, darkness) * 0.96;
+    let raw_ink = max(1.0 - (1.0 - cov1) * (1.0 - cov2) * (1.0 - cov_edge), deep_solid);
+    let dark_scene = 1.0 - fx_sstep(0.05, 0.24, mean_luma);
+    let rim_lift = fx_sstep(0.032, 0.095, edge) * fx_sstep(0.008, 0.045, local_contrast) * dark_scene;
+    let ink_cov = clamp(raw_ink * (1.0 - rim_lift * 0.78), 0.0, 0.99);
 
-    // Rich deep India ink + vivid spot-color accent on chromatic subjects (like Ref #61).
-    let base_ink = vec3<f32>(0.058, 0.056, 0.068);
+    // Rich deep archival India ink + clean spot-color accent on chromatic subjects.
+    let base_ink = vec3<f32>(0.032, 0.030, 0.038);
     let c_max = max(exposed.r, max(exposed.g, exposed.b));
     let c_min = min(exposed.r, min(exposed.g, exposed.b));
     let chroma_sat = fx_sstep(0.14, 0.45, c_max - c_min);
-    let spot_pigment = clamp((exposed / max(c_max, 0.12)) * (0.62 + 0.28 * fx_luma(exposed)), vec3<f32>(0.04), vec3<f32>(0.92));
-    let ink_col = mix(base_ink, spot_pigment, ctx.color_mix * chroma_sat * 0.85);
+    let spot_pigment = clamp((exposed / max(c_max, 0.12)) * (0.56 + 0.26 * fx_luma(exposed)), vec3<f32>(0.03), vec3<f32>(0.88));
+    let ink_col = mix(base_ink, spot_pigment, ctx.color_mix * chroma_sat * 0.80);
 
     return clamp(mix(paper, ink_col, ink_cov), vec3<f32>(0.0), vec3<f32>(1.0));
 }

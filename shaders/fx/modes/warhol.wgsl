@@ -1,7 +1,7 @@
-// MIT - Rastra v2.3.0 FX Mode 52: `warhol`
-// Andy Warhol 2x2 pop-art silkscreen grid with punchy flat ink layers, true jet-black
-// keyplate shadows, `fx_adaptive_exposure` tonal mapping, `fx_paper_substrate` margin,
-// and bit-exact static freeze (`9` mode taps static, `10` animated).
+// MIT - Rastra v2.4.0 FX Mode 52: `warhol`
+// Andy Warhol 2x2 pop-art silkscreen grid with evenly balanced 4-layer tonal separation
+// (zero bright-scene s3 collapse!), crisp flat silkscreen edges (zero salt-and-pepper noise),
+// jet-black keyplate outlines, `fx_paper_substrate` margin, and bit-exact static freeze (`9`/`10` taps).
 
 fn warhol_rot_oklab(c: vec3<f32>, angle: f32) -> vec3<f32> {
     if (abs(angle) < 1e-6) {
@@ -19,30 +19,30 @@ fn warhol_rot_oklab(c: vec3<f32>, angle: f32) -> vec3<f32> {
 }
 
 fn warhol_palette_sample(q_idx: i32, tone: f32, edge_soft: f32, hue_angle: f32) -> vec3<f32> {
-    // Deep jet-black Warhol keyplate anchor (`s0` luma < 0.035) + punchy flat pop-art layers.
-    var s0 = vec3<f32>(0.018, 0.020, 0.055);
-    var s1 = vec3<f32>(0.10, 0.28, 0.88);
-    var s2 = vec3<f32>(0.96, 0.12, 0.56);
-    var s3 = vec3<f32>(1.00, 0.94, 0.12);
+    // Deep jet-black Warhol keyplate anchor (`s0`) + 3 punchy flat pop-art silkscreen layers.
+    var s0 = vec3<f32>(0.016, 0.018, 0.048);
+    var s1 = vec3<f32>(0.08, 0.28, 0.90);
+    var s2 = vec3<f32>(0.97, 0.11, 0.56);
+    var s3 = vec3<f32>(1.00, 0.93, 0.10);
 
     if (q_idx == 1) {
         // Q1: jet-obsidian / electric-teal / coral / warm-cream
-        s0 = vec3<f32>(0.014, 0.032, 0.042);
-        s1 = vec3<f32>(0.02, 0.74, 0.78);
-        s2 = vec3<f32>(0.98, 0.32, 0.24);
+        s0 = vec3<f32>(0.014, 0.030, 0.040);
+        s1 = vec3<f32>(0.02, 0.72, 0.78);
+        s2 = vec3<f32>(0.98, 0.30, 0.22);
         s3 = vec3<f32>(0.99, 0.96, 0.82);
     } else if (q_idx == 2) {
         // Q2: jet-plum / violet / blazing-orange / electric-mint
-        s0 = vec3<f32>(0.032, 0.012, 0.048);
-        s1 = vec3<f32>(0.46, 0.10, 0.58);
-        s2 = vec3<f32>(1.00, 0.46, 0.06);
-        s3 = vec3<f32>(0.44, 0.99, 0.72);
+        s0 = vec3<f32>(0.030, 0.012, 0.046);
+        s1 = vec3<f32>(0.46, 0.09, 0.60);
+        s2 = vec3<f32>(1.00, 0.45, 0.05);
+        s3 = vec3<f32>(0.42, 0.99, 0.72);
     } else if (q_idx == 3) {
-        // Q3: jet-crimson / scarlet / canary-gold / cyan
-        s0 = vec3<f32>(0.040, 0.010, 0.020);
-        s1 = vec3<f32>(0.90, 0.08, 0.20);
-        s2 = vec3<f32>(1.00, 0.80, 0.08);
-        s3 = vec3<f32>(0.16, 0.95, 1.00);
+        // Q3: jet-crimson / scarlet / canary-gold / electric-cyan
+        s0 = vec3<f32>(0.038, 0.010, 0.020);
+        s1 = vec3<f32>(0.90, 0.07, 0.19);
+        s2 = vec3<f32>(1.00, 0.80, 0.06);
+        s3 = vec3<f32>(0.14, 0.95, 1.00);
     }
 
     let scaled = clamp(tone, 0.0, 0.9999) * 3.0;
@@ -65,13 +65,13 @@ fn warhol_palette_sample(q_idx: i32, tone: f32, edge_soft: f32, hue_angle: f32) 
 }
 
 fn warhol_ink_color(q_idx: i32, hue_angle: f32) -> vec3<f32> {
-    var ink = vec3<f32>(0.018, 0.020, 0.048);
+    var ink = vec3<f32>(0.016, 0.018, 0.044);
     if (q_idx == 1) {
-        ink = vec3<f32>(0.012, 0.032, 0.042);
+        ink = vec3<f32>(0.012, 0.030, 0.040);
     } else if (q_idx == 2) {
-        ink = vec3<f32>(0.032, 0.012, 0.046);
+        ink = vec3<f32>(0.030, 0.012, 0.044);
     } else if (q_idx == 3) {
-        ink = vec3<f32>(0.038, 0.010, 0.020);
+        ink = vec3<f32>(0.036, 0.010, 0.020);
     }
     return warhol_rot_oklab(ink, hue_angle * 0.45);
 }
@@ -129,42 +129,47 @@ fn fx_apply(ctx: FxContext) -> vec3<f32> {
         src_col = fx_sample(color_uv);
     }
 
-    let exposed = fx_adaptive_exposure(src_col, nb.mean_luma);
-    let cinfo = fx_color_info(exposed);
+    // Balanced 4-layer tonal separation: keeps pure darks (`raw_l <= 0.06`) anchored in jet-black `s0`
+    // while lifting dim nocturnal skies (`raw_l 0.07..0.22`) cleanly into vibrant `s1` pop color!
+    let raw_l = fx_luma(src_col);
+    let cinfo = fx_color_info(src_col);
+    let dark_w = 1.0 - fx_sstep(0.06, 0.24, nb.mean_luma);
+    let sky_pop = fx_sstep(0.058, 0.110, raw_l) * 0.17 * dark_w;
 
-    // Spatial silkscreen mesh tooth (100% static when motion == 0.0).
-    let grain_px = floor(ctx.uv * ctx.res / max(ctx.px_scale * 1.25, 1.0));
+    // Spatial silkscreen mesh tooth (2 px crisp screen grid, applied ONLY to ink fill, never fuzzing band edges!).
+    let grain_px = floor(ctx.uv * ctx.res / max(ctx.px_scale * 2.0, 1.0));
     let g1 = fx_hash21(grain_px + vec2<f32>(f32(q_idx) * 37.3, 19.7));
     let g2 = fx_hash21(floor(grain_px * 0.5) + vec2<f32>(71.1, f32(q_idx) * 23.9));
     let silk_grain = (g1 * 0.65 + g2 * 0.35) - 0.5;
 
-    // Punchy flat screenprint tone curve separating darks, chromatic midtones, and bright highlights cleanly.
-    let perc_l = cinfo.oklab.x;
-    let local_boost = clamp(nb.local_contrast * 0.48, -0.20, 0.24);
-    let chroma_sep = -cinfo.chroma * 0.18 * fx_sstep(0.45, 0.85, perc_l) + cinfo.chroma * 0.12 * (1.0 - fx_sstep(0.30, 0.65, perc_l));
-    let raw_tone = clamp(perc_l * 0.98 + local_boost + chroma_sep + silk_grain * 0.025, 0.0, 1.0);
-    let tone = fx_sstep(0.10, 0.94, raw_tone);
+    // Evenly distributed 4-band silkscreen tone across full 0..1 range (s0<0.167, s1<0.50, s2<0.833, s3).
+    let base_l = mix(raw_l, cinfo.oklab.x, 0.22) + sky_pop;
+    let local_boost = clamp(nb.local_contrast * 0.36, -0.16, 0.18);
+    // Subtle hue-contrast nudge separates saturated colorful shapes from neutral skies cleanly.
+    let chroma_sep = -cinfo.chroma * 0.14 * fx_sstep(0.38, 0.82, base_l) + cinfo.chroma * 0.10 * (1.0 - fx_sstep(0.18, 0.45, base_l));
+    let raw_tone = clamp(base_l + local_boost + chroma_sep, 0.0, 1.0);
+    let tone = mix(raw_tone, fx_sstep(0.04, 0.96, raw_tone), mix(0.85, 0.25, dark_w));
 
-    // Crisp flat silkscreen layer separation (`edge_soft` 0.11 -> 0.025).
-    let edge_soft = mix(0.11, 0.025, ctx.param_a);
+    // Razor-crisp flat silkscreen layer separation (`edge_soft` 0.045 -> 0.010, zero noisy salt-and-pepper edges!).
+    let edge_soft = mix(0.048, 0.010, ctx.param_a);
     var col = warhol_palette_sample(q_idx, tone, edge_soft, hue_angle);
 
-    // Bold black keyplate registration outlines + deep shadow reinforcement.
-    let ink_strength = mix(0.68, 0.98, ctx.param_b);
-    let contour = fx_sstep(0.036, 0.155, nb.edge) * (0.62 + 0.38 * nb.coherence);
-    let key_shadow = 1.0 - fx_sstep(0.04, 0.18, raw_tone);
+    // Bold jet-black keyplate registration outlines + deep shadow anchor (keeps dark buildings crisp s0).
+    let ink_strength = mix(0.72, 0.99, ctx.param_b);
+    let contour = fx_sstep(0.042, 0.112, nb.edge) * (0.68 + 0.32 * nb.coherence);
+    let key_shadow = 1.0 - fx_sstep(0.03, 0.11, raw_tone);
     let ink_col = warhol_ink_color(q_idx, hue_angle);
-    col = mix(col, ink_col, clamp(max(contour * ink_strength, key_shadow * 0.92), 0.0, 0.96));
+    col = mix(col, ink_col, clamp(max(contour * ink_strength, key_shadow * 0.94), 0.0, 0.97));
 
-    // Dry silkscreen mesh bite.
-    col = clamp(col * (1.0 + silk_grain * 0.055), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Cohesive dry silkscreen mesh tooth over flat ink fills.
+    col = clamp(col * (1.0 + silk_grain * 0.045), vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Archival paper border via `fx_paper_substrate` + crisp dark keyline.
-    let paper = fx_paper_substrate(ctx.uv, vec3<f32>(0.95, 0.93, 0.88), 0.45);
+    let paper = fx_paper_substrate(ctx.uv, vec3<f32>(0.96, 0.94, 0.89), 0.40);
     let keyline = fx_sstep(border_px - 1.2, border_px - 0.2, edge_px) * (1.0 - fx_sstep(border_px + 0.2, border_px + 1.4, edge_px));
     let inside = fx_sstep(border_px - 0.6, border_px + 0.6, edge_px);
     var out_col = mix(paper, col, inside);
-    out_col = mix(out_col, ink_col, keyline * 0.78);
+    out_col = mix(out_col, ink_col, keyline * 0.82);
 
     return clamp(out_col, vec3<f32>(0.0), vec3<f32>(1.0));
 }
