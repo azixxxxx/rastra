@@ -4057,7 +4057,7 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
             row_h,
             if on { BP_FONT_MONO_SEMI } else { BP_FONT_MONO_REG },
             8.2,
-            if on { pal.accent_text } else { pal.muted },
+            if on { pal.accent_text } else if hovered { pal.ink } else { pal.muted },
             0.25,
             BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -4130,7 +4130,7 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         let tp = theme_palette(tid);
         // Highlight selected user theme (`A03-12`) instead of effective auto-adapt polarity.
         let active = tid == state.theme_id;
-        let hovered = state.hovered_hit == Some(HitAction::ThemeSwatch(ti));
+        let hovered = state.is_hit_hovered_at(HitAction::ThemeSwatch(ti), tx, ty, tw, th_h);
         let row_fill = if active {
             pal.accent.with_alpha(if pal.is_dark { 0.16 } else { 0.10 })
         } else if hovered {
@@ -4161,14 +4161,13 @@ fn draw_displays_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         b.raw_rect(tx + 52.0, sw_y, 20.0, sw_h, tp.swatch_2, BpUiColor::clear(), 0.0);
         b.raw_rect(tx + 12.0, sw_y, 60.0, sw_h, BpUiColor::clear(), ctrl_border, lw_px);
 
-        let text_y = ty + (th_h - 12.0) * 0.5;
-        b.raw_text(tp.index_tag, tx + 84.0, text_y, 22.0, 14.0, BP_FONT_MONO_REG, 10.0, if active || hovered { pal.ink } else { pal.muted }, 0.25, 0);
+        b.raw_text(tp.index_tag, tx + 84.0, ty, 22.0, th_h, BP_FONT_MONO_REG, 10.0, if active || hovered { pal.ink } else { pal.muted }, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         let name_max = (tw - 110.0 - if active { 64.0 } else { 12.0 }).max(48.0);
         let name_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG };
         let fitted_name = truncate_with_ellipsis(tp.display_name, name_max, name_font, 10.0, 0.25);
-        b.raw_text(&fitted_name, tx + 110.0, text_y, name_max, 14.0, name_font, 10.0, pal.ink, 0.25, 0);
+        b.raw_text(&fitted_name, tx + 110.0, ty, name_max, th_h, name_font, 10.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
         if active {
-            b.raw_text("ACTIVE", tx + tw - 60.0, text_y + 0.5, 48.0, 12.0, BP_FONT_SANS_BOLD, 9.0, pal.accent_text, 0.35, BP_UI_FLAG_TEXT_RIGHT);
+            b.raw_text("ACTIVE", tx + tw - 60.0, ty, 48.0, th_h, BP_FONT_SANS_BOLD, 9.0, pal.accent_text, 0.35, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
         }
         b.hit(HitAction::ThemeSwatch(ti), tx, ty, tw, th_h);
         ty += th_step;
@@ -4554,7 +4553,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         let sy = by + 14.5;
         // Highlight user-selected theme (`A03-12`).
         let active = tid == state.theme_id;
-        let hovered = state.hovered_hit == Some(HitAction::ThemeSwatch(si));
+        let hovered = state.is_hit_hovered_at(HitAction::ThemeSwatch(si), sx - 2.0, sy - 6.0, 15.0, 24.0);
         let sw_col = if tid.is_dark() { tp.ground } else { tp.swatch_1 };
         if active {
             b.raw_rect(sx - 2.0, sy - 2.0, 15.0, 15.0, BpUiColor::clear(), pal.ink, 1.0);
@@ -4646,7 +4645,14 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
         );
         b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
     } else if is_applied {
-        let fill = pal.accent.with_alpha(if apply_hovered { 0.22 } else { 0.12 });
+        let fill_a = if apply_hovered {
+            if pal.is_dark { 0.22 } else { 0.14 }
+        } else if pal.is_dark {
+            0.12
+        } else {
+            0.09
+        };
+        let fill = pal.accent.with_alpha(fill_a);
         b.raw_rect(apply_x, by + 8.0, apply_w, 24.0, fill, pal.accent, lw);
         b.raw_text("APPLIED", apply_x, by + 8.0, apply_w, 24.0, BP_FONT_SANS_BOLD, 9.0, pal.accent_text, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
         b.hit(HitAction::Apply, apply_x, by + 6.0, apply_w, 28.0);
@@ -4678,7 +4684,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     } else {
         (
             pal.ink.with_alpha(if pause_hovered { 0.14 } else { 0.06 }),
-            if pause_hovered { pal.ink.with_alpha(0.45) } else { pal.hairline },
+            if pause_hovered { pal.ink.with_alpha(0.65) } else { pal.control_border },
             pal.ink,
             "||",
         )
@@ -4708,7 +4714,7 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
             format!("{disp_tag} · ACTIVE")
         };
         let tele_col = if !state.daemon_running {
-            pal.muted.with_alpha(0.75)
+            pal.muted
         } else if effectively_paused {
             pal.accent_text
         } else {
@@ -5598,6 +5604,135 @@ mod tests {
                 hits.iter().any(|h| h.action == want),
                 "Depth AI state {st:?} on photo must emit clickable hit {want:?}"
             );
+        }
+    }
+
+    #[test]
+    fn v240_mt12_displays_topology_controls_theme_hover_and_multi_monitor_targeting() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        for &(vw, vh) in &[(1280.0f32, 800.0f32), (1120.0, 720.0)] {
+            for &tid in &ALL_THEMES {
+                let mut s = GuiState::new(GuiView::Displays, tid, true);
+                s.viewport_w = vw;
+                s.viewport_h = vh;
+                s.daemon_running = true;
+                s.daemon_fps = Some(60);
+                s.autostart_supported = true;
+                s.autostart_enabled = true;
+                s.monitors = vec![
+                    crate::state::MonitorSpec {
+                        id: r"\\.\DISPLAY1".to_string(),
+                        label: "MAIN".to_string(),
+                        is_primary: true,
+                        x: 0,
+                        y: 0,
+                        width: 2880,
+                        height: 1800,
+                    },
+                    crate::state::MonitorSpec {
+                        id: r"\\.\DISPLAY2".to_string(),
+                        label: "EXT-2".to_string(),
+                        is_primary: false,
+                        x: 2880,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                ];
+                s.target_display = r"\\.\DISPLAY1".to_string();
+                s.set_status_info("AUTO ADAPT: OFF".to_string());
+
+                // Hovering D2 on dual-monitor wireframe surfaces "CLICK TO TARGET".
+                s.hovered_hit = Some(HitAction::SelectMonitor(1));
+                let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+                let txt = String::from_utf8_lossy(frame.text_bytes());
+                assert!(txt.contains("DISPLAYS / TOPOLOGY"));
+                assert!(txt.contains("APPEARANCE / THEMES"));
+                assert!(txt.contains("LAUNCH AT LOGIN:"));
+                assert!(txt.contains("AUTO ADAPT TO WALLPAPER:"));
+                assert!(txt.contains("CLICK TO TARGET"), "untargeted monitor hover must show CLICK TO TARGET");
+
+                // All Displays interactive hits must fit cleanly inside viewport with zero overlap on control rows.
+                let required = [
+                    HitAction::SelectMonitor(0),
+                    HitAction::SelectMonitor(1),
+                    HitAction::TargetAll,
+                    HitAction::SetFit(0),
+                    HitAction::SetFit(1),
+                    HitAction::SetFit(2),
+                    HitAction::SetRenderScale(0),
+                    HitAction::SetRenderScale(1),
+                    HitAction::SetRenderScale(2),
+                    HitAction::SetFps(30),
+                    HitAction::SetFps(60),
+                    HitAction::TogglePauseFs,
+                    HitAction::TogglePauseBat,
+                    HitAction::SetRenderScale(AUTOSTART_ENABLE_SENTINEL),
+                    HitAction::SetRenderScale(AUTOSTART_DISABLE_SENTINEL),
+                    HitAction::SetAutoAdapt(true),
+                    HitAction::SetAutoAdapt(false),
+                ];
+                for act in required {
+                    let h = hits
+                        .iter()
+                        .find(|r| r.action == act)
+                        .unwrap_or_else(|| panic!("missing Displays hit {act:?} at {vw}x{vh} theme={tid:?}"));
+                    assert!(
+                        h.x >= 0.0 && h.y >= 0.0 && h.x + h.w <= vw + 0.5 && h.y + h.h <= vh + 0.5,
+                        "Displays hit {act:?} clipped at {vw}x{vh}: {:?}",
+                        (h.x, h.y, h.w, h.h)
+                    );
+                }
+
+                // ThemeSwatch hover disambiguation: hovering theme row 2 in APPEARANCE / THEMES
+                // must NOT spawn the Command Blade's floating "03 LIMESTONE BRAUN" tooltip at y=70.
+                let slab_theme_hit = hits
+                    .iter()
+                    .find(|r| r.action == HitAction::ThemeSwatch(2) && r.y > 100.0)
+                    .copied()
+                    .expect("slab ThemeSwatch(2) hit");
+                let blade_theme_hit = hits
+                    .iter()
+                    .find(|r| r.action == HitAction::ThemeSwatch(2) && r.y < 100.0)
+                    .copied()
+                    .expect("blade ThemeSwatch(2) hit");
+
+                s.hovered_hit = Some(HitAction::ThemeSwatch(2));
+                s.hovered_hit_rect = Some((slab_theme_hit.x, slab_theme_hit.y, slab_theme_hit.w, slab_theme_hit.h));
+                let (f_slab_hov, _) = ui.build_frame(&s, 1.0 / 60.0);
+                let has_blade_tooltip_on_slab_hover = f_slab_hov.cmds().iter().any(|c| {
+                    c.kind == BP_UI_CMD_TEXT
+                        && (c.y - (CMD_BLADE_TOP + CMD_BLADE_H + 6.0)).abs() < 2.0
+                        && String::from_utf8_lossy(
+                            &f_slab_hov.text_bytes()[c.text_off as usize..(c.text_off + c.text_len) as usize],
+                        )
+                        .contains("03 LIMESTONE BRAUN")
+                });
+                assert!(
+                    !has_blade_tooltip_on_slab_hover,
+                    "hovering APPEARANCE/THEMES row must not pop Command Blade swatch tooltip"
+                );
+
+                // Hovering the Command Blade swatch itself MUST show the floating tooltip.
+                s.hovered_hit_rect = Some((blade_theme_hit.x, blade_theme_hit.y, blade_theme_hit.w, blade_theme_hit.h));
+                let (f_blade_hov, _) = ui.build_frame(&s, 1.0 / 60.0);
+                let has_blade_tooltip_on_blade_hover = f_blade_hov.cmds().iter().any(|c| {
+                    c.kind == BP_UI_CMD_TEXT
+                        && (c.y - (CMD_BLADE_TOP + CMD_BLADE_H + 6.0)).abs() < 2.0
+                        && String::from_utf8_lossy(
+                            &f_blade_hov.text_bytes()[c.text_off as usize..(c.text_off + c.text_len) as usize],
+                        )
+                        .contains("03 LIMESTONE BRAUN")
+                });
+                assert!(
+                    has_blade_tooltip_on_blade_hover,
+                    "hovering Command Blade swatch must show floating tooltip"
+                );
+            }
         }
     }
 }
