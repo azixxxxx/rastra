@@ -829,7 +829,7 @@ fn build_gui_state_and_sources(
     state.fx_grain = if state.post_grain {
         (core_fx.grain * 40.0).clamp(0.0, 40.0)
     } else {
-        16.0
+        0.0
     };
     state.split_enabled = core_fx.split_enabled;
     state.set_split_pos(core_fx.split_pos, true);
@@ -1389,6 +1389,9 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::Apply
         | HitAction::ThemeSwatch(_)
         | HitAction::DismissStatus => Some(top.action),
+        HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => {
+            Some(top.action)
+        }
         _ => None,
     }
 }
@@ -1895,7 +1898,7 @@ fn apply_base_config_to_gui_state(state: &mut GuiState, cfg: &WallpaperConfig, g
     state.fx_grain = if state.post_grain {
         (core_fx.grain * 40.0).clamp(0.0, 40.0)
     } else {
-        16.0
+        0.0
     };
     state.split_enabled = core_fx.split_enabled;
     state.set_split_pos(core_fx.split_pos, true);
@@ -2591,6 +2594,25 @@ fn handle_toggle_depth_ai(
     }
 }
 
+/// Cancel stale background Studio jobs and free the previous wallpaper's GPU depth texture
+/// whenever selection changes (keyboard Up/Down, Swiss Index click, or Library open).
+fn cancel_studio_selection_jobs(
+    master_resolver: &mut MasterResolver,
+    preview_engine: &mut StudioPreviewEngine,
+    pres: &mut Presenter,
+    next_asset: Option<AssetId>,
+) {
+    master_resolver.cancel_master();
+    master_resolver.cancel_shader();
+    master_resolver.cancel_depth();
+    if preview_engine.uploaded_depth_asset() != next_asset {
+        if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+            eprintln!("rastra: clear stale depth texture failed (code {rc})");
+        }
+        preview_engine.set_uploaded_depth(None);
+    }
+}
+
 fn persist_gui_config(
     state: &GuiState,
     base_fx: &PersistedFxConfig,
@@ -3259,11 +3281,19 @@ fn handle_slider_drag(
             state.fx_density = detents.snap_density(16.0 + ratio * 112.0, shift, &mut haptic);
         }
         ActiveDrag::Speed => {
-            state.fx_speed = detents.snap_speed(0.25 + ratio * 2.25, shift, &mut haptic);
+            state.fx_speed = detents
+                .snap_speed(0.25 + ratio * 1.75, shift, &mut haptic)
+                .clamp(0.25, 2.0);
         }
         ActiveDrag::Grain => {
-            state.fx_grain = (ratio * 40.0).clamp(0.0, 40.0);
-            state.post_grain = state.fx_grain > 0.001;
+            if ratio < 0.015 {
+                state.fx_grain = 0.0;
+                state.post_grain = false;
+                state.sync_split_guard();
+            } else {
+                state.fx_grain = (ratio * 40.0).clamp(0.0, 40.0);
+                state.post_grain = true;
+            }
         }
         ActiveDrag::Crt => {
             state.fx_crt = ratio;
@@ -3278,16 +3308,32 @@ fn handle_slider_drag(
                 &mut haptic,
             );
             state.split_pos = v;
-            state.motion.split_pos.set_target(v, state.motion.reduced_motion);
+            // Lock UI hairline 1:1 with the GPU split shader during active drag (zero double-line lag).
+            state.motion.split_pos.set_target(v, true);
         }
         ActiveDrag::FxMotion => {
             state.set_fx_motion(ratio);
         }
-        ActiveDrag::FxParam(slot) => match slot {
-            0 => state.fx_state.param_a = ratio,
-            1 => state.fx_state.param_b = ratio,
-            _ => state.fx_state.param_c = ratio,
-        },
+        ActiveDrag::FxParam(slot) => {
+            let prev = match slot {
+                0 => state.fx_state.param_a,
+                1 => state.fx_state.param_b,
+                _ => state.fx_state.param_c,
+            };
+            let snapped = if !shift && (ratio - 0.5).abs() <= 0.025 {
+                if (prev - 0.5).abs() > 0.001 {
+                    haptic();
+                }
+                0.5
+            } else {
+                ratio
+            };
+            match slot {
+                0 => state.fx_state.param_a = snapped,
+                1 => state.fx_state.param_b = snapped,
+                _ => state.fx_state.param_c = snapped,
+            }
+        }
         ActiveDrag::FxChipScroll | ActiveDrag::None => {}
     }
 }
@@ -3878,6 +3924,7 @@ pub fn run_gui(
     let mut last_tick = start_t;
     let mut last_preview_tick = start_t - Duration::from_secs(1);
     let mut last_ipc_poll = start_t;
+    let mut last_depth_dl_poll = start_t;
     let mut ipc_busy_since: Option<Instant> = None;
     let mut in_flight_apply_asset: Option<AssetId> = None;
     let mut pause_ipc_pending = false;
@@ -3938,10 +3985,14 @@ pub fn run_gui(
                 BP_EV_RESIZE => {
                     let (rw, rh, rs) = pres.window_size();
                     if rw > 0 && rh > 0 {
+                        state.active_drag = ActiveDrag::None;
                         state.viewport_w = rw.max(640) as f32;
                         state.viewport_h = rh.max(420) as f32;
                         state.ui_scale = sanitize_live_ui_scale(rs);
                         state.sync_layout();
+                        let max_chip = bp_ui::views::fx_chip_max_scroll_y(&state);
+                        state.fx_state.chip_scroll_y =
+                            state.fx_state.chip_scroll_y.clamp(0.0, max_chip);
                         preview_dirty = true;
                         maybe_trigger_wallhaven_infinite_scroll(
                             &mut state,
@@ -4069,7 +4120,12 @@ pub fn run_gui(
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
                         user_edits.touched_selection = true;
-                        master_resolver.cancel_depth();
+                        cancel_studio_selection_jobs(
+                            &mut master_resolver,
+                            &mut preview_engine,
+                            &mut pres,
+                            state.selected_asset_id,
+                        );
                         preview_dirty = true;
                     }
                     BP_KEY_DOWN
@@ -4080,7 +4136,12 @@ pub fn run_gui(
                         state.selected_asset_id = state.items.get(state.selected_idx).map(|i| i.id);
                         state.ensure_studio_selection_visible();
                         user_edits.touched_selection = true;
-                        master_resolver.cancel_depth();
+                        cancel_studio_selection_jobs(
+                            &mut master_resolver,
+                            &mut preview_engine,
+                            &mut pres,
+                            state.selected_asset_id,
+                        );
                         preview_dirty = true;
                     }
                     BP_KEY_BACKSP if state.view == GuiView::Library => {
@@ -4495,13 +4556,23 @@ pub fn run_gui(
                             HitAction::SelectAsset(aid) => {
                                 state.select_asset(aid);
                                 user_edits.touched_selection = true;
-                                master_resolver.cancel_depth();
+                                cancel_studio_selection_jobs(
+                                    &mut master_resolver,
+                                    &mut preview_engine,
+                                    &mut pres,
+                                    Some(aid),
+                                );
                                 preview_dirty = true;
                             }
                             HitAction::ApplyAsset(aid) => {
                                 if state.select_asset(aid).is_some() {
                                     user_edits.touched_selection = true;
-                                    master_resolver.cancel_depth();
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(aid),
+                                    );
                                     preview_dirty = true;
                                     if !(state.ipc_busy && in_flight_apply_asset == Some(aid))
                                         && submit_apply_async(
@@ -4527,7 +4598,12 @@ pub fn run_gui(
                             HitAction::OpenAssetStudio(aid) => {
                                 if state.select_asset(aid).is_some() {
                                     user_edits.touched_selection = true;
-                                    master_resolver.cancel_depth();
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(aid),
+                                    );
                                     switch_gui_view(
                                         GuiView::Studio,
                                         &mut state,
@@ -4560,10 +4636,16 @@ pub fn run_gui(
                                             if master_resolver.schedule_model_install(cache_root.clone()) {
                                                 user_edits.touched_depth = true;
                                                 state.depth_model_state =
-                                                    bp_ui::state::DepthModelUiState::Downloading(10);
+                                                    bp_ui::state::DepthModelUiState::Downloading(0);
+                                                last_depth_dl_poll = now;
                                                 state.set_status_busy(
-                                                    "DOWNLOADING DEPTH AI MODEL...".to_string(),
+                                                    "DOWNLOADING 3D DEPTH MODEL...".to_string(),
                                                     Some(StatusTag::DepthInstall),
+                                                );
+                                            } else {
+                                                state.set_status_info(
+                                                    "3D DEPTH MODEL DOWNLOAD ALREADY IN PROGRESS"
+                                                        .to_string(),
                                                 );
                                             }
                                         }
@@ -4787,11 +4869,17 @@ pub fn run_gui(
                                         }
                                     }
                                 } else if let Some(it) = state.items.get(i) {
+                                    let next_id = it.id;
                                     state.selected_idx = i;
-                                    state.selected_asset_id = Some(it.id);
+                                    state.selected_asset_id = Some(next_id);
                                     state.ensure_studio_selection_visible();
                                     user_edits.touched_selection = true;
-                                    master_resolver.cancel_depth();
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(next_id),
+                                    );
                                     preview_dirty = true;
                                 }
                             }
@@ -4801,7 +4889,12 @@ pub fn run_gui(
                                     state.selected_asset_id = Some(aid);
                                     state.ensure_studio_selection_visible();
                                     user_edits.touched_selection = true;
-                                    master_resolver.cancel_depth();
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(aid),
+                                    );
                                     preview_dirty = true;
                                     if !(state.ipc_busy && in_flight_apply_asset == Some(aid))
                                         && submit_apply_async(
@@ -4826,11 +4919,17 @@ pub fn run_gui(
                             }
                             HitAction::OpenItemStudio(i) => {
                                 if let Some(it) = state.items.get(i) {
+                                    let next_id = it.id;
                                     state.selected_idx = i;
-                                    state.selected_asset_id = Some(it.id);
+                                    state.selected_asset_id = Some(next_id);
                                     state.ensure_studio_selection_visible();
                                     user_edits.touched_selection = true;
-                                    master_resolver.cancel_depth();
+                                    cancel_studio_selection_jobs(
+                                        &mut master_resolver,
+                                        &mut preview_engine,
+                                        &mut pres,
+                                        Some(next_id),
+                                    );
                                     switch_gui_view(
                                         GuiView::Studio,
                                         &mut state,
@@ -4848,17 +4947,28 @@ pub fn run_gui(
                             HitAction::SetFxMode(code) => {
                                 fx_touched = true;
                                 state.applied_dirty = true;
-                                state.fx_mode = match code {
-                                    1 => FxMode::Ascii,
-                                    2 => FxMode::Halftone,
-                                    3 => FxMode::Dither,
-                                    4 => FxMode::Quantize,
-                                    _ => FxMode::Clean,
-                                };
-                                state.fx_state.selected_fx =
-                                    legacy_ui_mode_to_studio_fx_id(state.fx_mode);
-                                state.fx_state.live_fx = None;
-                                state.fx_state.matrix_rain = false;
+                                if code == bp_ui::views::FX_RESET_SENTINEL {
+                                    state.reset_studio_fx();
+                                    master_resolver.cancel_depth();
+                                    if let Err(rc) = pres.upload_depth_r8(None, 0, 0) {
+                                        eprintln!("rastra: clear depth texture on reset failed (code {rc})");
+                                    }
+                                    preview_engine.set_uploaded_depth(None);
+                                    state.set_status_info("FX RESET TO ORIGINAL".to_string());
+                                } else {
+                                    state.fx_mode = match code {
+                                        1 => FxMode::Ascii,
+                                        2 => FxMode::Halftone,
+                                        3 => FxMode::Dither,
+                                        4 => FxMode::Quantize,
+                                        _ => FxMode::Clean,
+                                    };
+                                    state.fx_state.selected_fx =
+                                        legacy_ui_mode_to_studio_fx_id(state.fx_mode);
+                                    state.fx_state.live_fx = None;
+                                    state.fx_state.matrix_rain = false;
+                                    state.sync_split_guard();
+                                }
                                 preview_dirty = true;
                             }
                             HitAction::SetFxCategory(cat) => {
@@ -4882,6 +4992,7 @@ pub fn run_gui(
                                     fx_touched = true;
                                     state.applied_dirty = true;
                                     state.fx_palette = p;
+                                    state.sync_split_guard();
                                     preview_dirty = true;
                                 }
                             }
@@ -4910,10 +5021,11 @@ pub fn run_gui(
                                 preview_dirty = true;
                             }
                             HitAction::ToggleSplit => {
-                                fx_touched = true;
-                                state.applied_dirty = true;
-                                state.split_enabled = !state.split_enabled;
-                                preview_dirty = true;
+                                if state.toggle_split_shortcut() {
+                                    fx_touched = true;
+                                    state.applied_dirty = true;
+                                    preview_dirty = true;
+                                }
                             }
                             HitAction::DragScale => {
                                 fx_touched = true;
@@ -5460,16 +5572,18 @@ pub fn run_gui(
         }
         if let Some(shader_out) = master_resolver.poll_shader() {
             let gen_ok = shader_out.generation == master_resolver.current_shader_generation();
+            let asset_matches = shader_out.asset_id == 0
+                || state.effective_selected_id() == Some(shader_out.asset_id);
+            let is_current = gen_ok && asset_matches;
             let err_toast = preview_engine.install_compiled_shader(
                 shader_out.key,
                 shader_out.is_custom_path,
                 shader_out.stamp,
                 shader_out.content_hash,
                 shader_out.result,
+                is_current,
             );
-            let asset_matches = shader_out.asset_id == 0
-                || state.effective_selected_id() == Some(shader_out.asset_id);
-            if gen_ok && asset_matches {
+            if is_current {
                 if let Some(msg) = err_toast {
                     set_human_error(&mut state, &msg);
                 }
@@ -5485,6 +5599,8 @@ pub fn run_gui(
                     if let Err(rc) = pres.upload_depth_r8(Some(&r8), dw, dh) {
                         eprintln!("rastra: upload_depth_r8 failed (code {rc})");
                         master_resolver.note_depth_failure(depth_out.asset_id);
+                        set_human_error(&mut state, "DEPTH ERR: GPU UPLOAD FAILED");
+                        frame_dirty = true;
                     } else {
                         preview_engine.set_uploaded_depth(Some(depth_out.asset_id));
                         preview_dirty = true;
@@ -5493,6 +5609,8 @@ pub fn run_gui(
                 }
                 Err(e) => {
                     eprintln!("rastra: depth map generation failed: {e}");
+                    set_human_error(&mut state, &format!("DEPTH ERR: {e}"));
+                    frame_dirty = true;
                 }
             }
         }
@@ -5510,6 +5628,21 @@ pub fn run_gui(
                 preview_dirty = true;
             }
             frame_dirty = true;
+        } else if matches!(
+            state.depth_model_state,
+            bp_ui::state::DepthModelUiState::Downloading(_)
+        ) && now.duration_since(last_depth_dl_poll) >= Duration::from_millis(250)
+        {
+            last_depth_dl_poll = now;
+            if let bp_core::depth_engine::DepthModelStatus::Downloading { progress_pct } =
+                bp_core::depth_engine::model_status_fast(&cache_root)
+            {
+                let next = bp_ui::state::DepthModelUiState::Downloading(progress_pct.min(99));
+                if state.depth_model_state != next {
+                    state.depth_model_state = next;
+                    frame_dirty = true;
+                }
+            }
         }
 
         // Schedule / cancel debounced live Wallhaven search on query, filter, sort, topic, purity, or color change.
@@ -5839,6 +5972,10 @@ pub fn run_gui(
                             "LOADING HD PREVIEW...".to_string(),
                             Some(StatusTag::LoadingHd),
                         );
+                        frame_dirty = true;
+                    } else if !master_resolver.is_master_active(aid)
+                        && state.clear_status_tag(StatusTag::LoadingHd)
+                    {
                         frame_dirty = true;
                     }
                 } else {
@@ -8079,5 +8216,58 @@ mod tests {
         assert!(!ok);
         assert!(state.status_is_error());
         assert!(state.status.contains("FILE NOT FOUND"));
+    }
+
+    #[test]
+    fn v231_mt12_studio_speed_parity_grain_detents_split_lock_and_selection_cancel() {
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let mut detents = DetentTracker::default();
+        let host = bp_host::MockHost::default();
+
+        // 1. SPEED slider stays strictly within [0.25, 2.0] matching clamp_shader_speed 1:1.
+        s.active_drag = ActiveDrag::Speed;
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 200.0, false, &host);
+        assert!((s.fx_speed - 2.0).abs() < 1e-4, "max speed must match APPLY clamp 2.0");
+        assert_eq!(s.fx_speed, clamp_shader_speed(s.fx_speed));
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 0.0, false, &host);
+        assert!((s.fx_speed - 0.25).abs() < 1e-4, "min speed must be 0.25");
+
+        // 2. GRAIN drag snaps cleanly to OFF (< 1.5%) and auto-disables split on CLEAN.
+        s.select_studio_fx(StudioFxId::Clean);
+        s.active_drag = ActiveDrag::Grain;
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 100.0, false, &host);
+        assert!(s.post_grain && s.fx_grain > 15.0);
+        assert!(s.toggle_split_shortcut() && s.split_enabled);
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 1.0, false, &host);
+        assert!(!s.post_grain && s.fx_grain == 0.0);
+        assert!(!s.split_enabled, "turning off grain on CLEAN must auto-disable A/B split");
+
+        // 3. Modular FX param sliders snap magnetically to 0.50 detent (unless Shift held).
+        s.fx_state.param_a = 0.2;
+        s.active_drag = ActiveDrag::FxParam(0);
+        let before_haptics = s.haptic_count;
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 103.0, false, &host);
+        assert_eq!(s.fx_state.param_a, 0.5, "within 2.5% of 0.5 must snap to 0.50 detent");
+        assert!(s.haptic_count > before_haptics, "entering 0.50 detent must trigger haptic tick");
+        handle_slider_drag(&mut s, &mut detents, 0.0, 200.0, 103.0, true, &host);
+        assert!((s.fx_state.param_a - 0.515).abs() < 1e-4, "Shift must bypass 0.50 detent");
+
+        // 4. SplitWipe drag locks motion.split_pos.value 1:1 with state.split_pos (zero double line).
+        s.viewport_w = 1000.0;
+        s.active_drag = ActiveDrag::SplitWipe;
+        handle_slider_drag(&mut s, &mut detents, 0.0, 1000.0, 320.0, false, &host);
+        assert!((s.split_pos - 0.32).abs() < 1e-4);
+        assert!(
+            (s.motion.split_pos.value - s.split_pos).abs() < 1e-4,
+            "UI split hairline must lock 1:1 with shader split_pos during drag"
+        );
+
+        // 5. Selection change cancels master/shader/depth and releases uploaded depth texture.
+        let mut resolver = MasterResolver::spawn();
+        let mut engine = StudioPreviewEngine::new(false);
+        let mut pres = Presenter::new_headless(640, 360, 1.0).expect("headless presenter");
+        engine.set_uploaded_depth(Some(101));
+        cancel_studio_selection_jobs(&mut resolver, &mut engine, &mut pres, Some(202));
+        assert_eq!(engine.uploaded_depth_asset(), None);
     }
 }

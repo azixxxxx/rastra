@@ -5,9 +5,9 @@ use crate::ffi::*;
 use crate::state::{
     live_fx_desc, studio_fx_desc, studio_fx_filtered, AspectFilter, ContentPurity,
     DepthModelUiState, FilterTab, FitMode, FxCategory, FxMode, FxPalette, GuiState, GuiView,
-    ItemSource, KindFilter, ResolutionFilter, StudioFxId, WallhavenCategory, WallhavenSorting,
-    STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES, ALL_FX_PALETTES,
-    ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
+    ItemSource, KindFilter, LiveFxId, ResolutionFilter, StudioFxId, WallhavenCategory,
+    WallhavenSorting, STUDIO_INDEX_ROW_H, STUDIO_INDEX_VISIBLE_ROWS, ALL_FX_CATEGORIES,
+    ALL_FX_PALETTES, ALL_LIVE_FX, ALL_STUDIO_FX, ALL_WALLHAVEN_SORTINGS, ALL_WALLHAVEN_TOPICS,
     ALL_WALLHAVEN_TOP_RANGES, WALLHAVEN_COLOR_SWATCHES,
 };
 use crate::text_fit::{tail_with_ellipsis, truncate_with_ellipsis};
@@ -32,6 +32,8 @@ pub const FILTER_POPOVER_W: f32 = 480.0;
 pub const FILTER_POPOVER_H: f32 = 348.0;
 pub const FX_SLAB_W: f32 = 384.0;
 pub const SWISS_INDEX_W: f32 = 264.0;
+/// Sentinel code carried via `HitAction::SetFxMode(FX_RESET_SENTINEL)` for the Studio `[ RESET ]` button.
+pub const FX_RESET_SENTINEL: u8 = 255;
 
 #[inline]
 fn snap_pt(v: f32, scale: f32) -> f32 {
@@ -336,17 +338,18 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
     let idx_h = max_rows as f32 * row_h;
     let idx_y = vh - 28.0 - idx_h;
 
-    // 1. Optional draggable on-canvas A/B Split Wipe hairline + badge (z=5..11, below slabs z=12)
+    // 1. Optional draggable on-canvas A/B Split Wipe hairline + badge + centered drag grip (z=5..11, below slabs z=12)
     if state.split_enabled {
         b.cur_z = 5;
-        let sx = (state.motion.split_pos.value.clamp(0.05, 0.95) * vw).round();
+        let split_ratio = state.motion.split_pos.value.clamp(0.05, 0.95);
+        let sx = (split_ratio * vw).round();
         let line_col = if pal.is_dark {
             BpUiColor::srgb(244, 246, 249, 0.90)
         } else {
             BpUiColor::srgb(24, 26, 30, 0.85)
         };
         b.raw_line(sx, 0.0, sx, vh, line_col, lw, false, 0.0);
-        let badge_w = 136.0;
+        let badge_w = 152.0;
         let badge_h = 24.0;
         let bx = (sx - badge_w * 0.5).clamp(16.0, vw - badge_w - 16.0);
         let by = if state.status_is_visible() {
@@ -373,11 +376,32 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
         } else {
             b.hit(HitAction::DragSplitWipe, strip_x, 0.0, strip_w, vh);
         }
+        // Centered sharp 10x26pt drag grip on the hairline when clear of Swiss Index & FX Slab.
+        let grip_w = 10.0;
+        let grip_h = 26.0;
+        let gx = snap_pt(sx - grip_w * 0.5, b.scale);
+        let gy = snap_pt(vh * 0.5 - grip_h * 0.5, b.scale);
+        let (_, slab_y, _, slab_h) = fx_slab_rect(state);
+        let grip_hits_idx = max_rows > 0
+            && gx < idx_x + idx_w
+            && idx_x < gx + grip_w
+            && gy < idx_y + idx_h
+            && idx_y < gy + grip_h;
+        let grip_hits_slab = gx < fx_x + fx_w
+            && fx_x < gx + grip_w
+            && gy < slab_y + slab_h
+            && slab_y < gy + grip_h;
+        if !grip_hits_idx && !grip_hits_slab && gy > by + badge_h + 10.0 {
+            b.raw_glass(gx, gy, grip_w, grip_h, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.80)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+            b.raw_line(snap_pt(gx + 3.5, b.scale), gy + 7.0, snap_pt(gx + 3.5, b.scale), gy + grip_h - 7.0, pal.ink, lw, false, 0.0);
+            b.raw_line(snap_pt(gx + 6.5, b.scale), gy + 7.0, snap_pt(gx + 6.5, b.scale), gy + grip_h - 7.0, pal.ink, lw, false, 0.0);
+            b.hit(HitAction::DragSplitWipe, gx - 6.0, gy - 4.0, grip_w + 12.0, grip_h + 8.0);
+        }
         // Clamped badge itself remains draggable even when the hairline runs under the Swiss Index.
         b.hit(HitAction::DragSplitWipe, bx, by, badge_w, badge_h);
-        let x_px = (state.motion.split_pos.value.clamp(0.0, 1.0) * vw).round() as u32;
-        let label = format!("RAW | X:{x_px:04} | FX");
-        b.raw_text(&label, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 9.5, pal.ink, 0.4, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let pct = (split_ratio * 100.0).round() as u32;
+        let label = format!("BEFORE · {pct:02}% · AFTER");
+        b.raw_text(&label, bx, by, badge_w, badge_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.35, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
     }
 
     // 2. Bottom-left unboxed Swiss Index with adaptive quadrant ink & smooth shader scrim
@@ -413,12 +437,21 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
             continue;
         };
         let active = i == sel_idx;
+        let hovered = state.hovered_hit == Some(HitAction::SelectItem(i));
         let ry = idx_y + row as f32 * row_h;
+        if hovered && !active {
+            let hover_fill = if state.bottom_left_luma > 0.54 {
+                BpUiColor::srgb(24, 24, 26, 0.07)
+            } else {
+                BpUiColor::srgb(234, 236, 239, 0.09)
+            };
+            b.raw_rect(idx_x - 4.0, ry + 2.0, idx_w + 8.0, row_h - 4.0, hover_fill, BpUiColor::clear(), 0.0);
+        }
         if active {
             b.raw_rect(idx_x, ry + 12.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         let num = format!("{:02}", i + 1);
-        let title_col = if active { idx_ink } else { idx_muted };
+        let title_col = if active || hovered { idx_ink } else { idx_muted };
         let title_font = if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_REG };
         let fitted_title = truncate_with_ellipsis(&item.title, title_w, title_font, 11.0, 0.35);
         b.raw_text(&num, idx_x + 13.0, ry + 9.0, 24.0, 14.0, BP_FONT_MONO_REG, 10.5, title_col, 0.3, 0);
@@ -431,7 +464,7 @@ fn draw_studio_overlays(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette,
             14.0,
             BP_FONT_MONO_REG,
             9.5,
-            if active { idx_ink } else { idx_muted },
+            if active || hovered { idx_ink } else { idx_muted },
             0.3,
             BP_UI_FLAG_TEXT_RIGHT,
         );
@@ -477,6 +510,64 @@ pub fn fx_chip_max_scroll_y(state: &GuiState) -> f32 {
     overflow_rows as f32 * (lay.chip_h + lay.chip_gap)
 }
 
+#[derive(Clone, Copy)]
+struct LegacySliderCaps {
+    scale_label: Option<&'static str>,
+    scale_is_percent: bool,
+    density_label: Option<&'static str>,
+    density_is_levels: bool,
+    show_speed: bool,
+    show_grain: bool,
+}
+
+impl LegacySliderCaps {
+    fn count(self) -> usize {
+        usize::from(self.scale_label.is_some())
+            + usize::from(self.density_label.is_some())
+            + usize::from(self.show_speed)
+            + usize::from(self.show_grain)
+    }
+}
+
+/// Exact shader-verified parameter visibility for non-modular FX (`mode 0..=30`),
+/// guaranteeing zero no-op sliders in `CLEAN`, `QUANTIZE`, `LIVE`, or static photo modes.
+fn legacy_slider_caps(state: &GuiState) -> LegacySliderCaps {
+    let code = if let Some(live) = state.fx_state.live_fx {
+        live as u8
+    } else {
+        studio_fx_desc(state.fx_state.selected_fx)
+            .core_mode_code
+            .unwrap_or(0)
+    };
+    let (scale_label, scale_is_percent) = match code {
+        0 | 4 | 10 | 11 | 13 | 22 => (None, false),
+        1 | 2 | 3 | 5 | 7 | 8 | 9 => (Some("SCALE"), false),
+        12 => (Some("EDGE"), true),
+        14 => (Some("RADIUS"), true),
+        15 => (Some("FROST"), true),
+        16 => (Some("BLUR"), true),
+        18 | 20 => (Some("GLOW"), true),
+        19 => (Some("AURA"), true),
+        17 | 21 | 23 | 24 | 25..=30 => (Some("AMOUNT"), true),
+        _ => (Some("SCALE"), false),
+    };
+    let (density_label, density_is_levels) = match code {
+        1 | 2 | 5 | 8 | 9 => (Some("DENSITY"), false),
+        3 | 7 => (Some("LEVELS"), true),
+        _ => (None, false),
+    };
+    let fx_uses_speed = matches!(code, 9 | 21..=30);
+    let show_speed = state.selected_item_is_shader() || fx_uses_speed;
+    LegacySliderCaps {
+        scale_label,
+        scale_is_percent,
+        density_label,
+        density_is_levels,
+        show_speed,
+        show_grain: true,
+    }
+}
+
 struct FxSlabLayout {
     h: f32,
     compact_v: bool,
@@ -489,9 +580,11 @@ struct FxSlabLayout {
     show_search_row: bool,
     show_depth_row: bool,
     show_palette: bool,
+    palette_is_particles: bool,
     show_bayer: bool,
     show_speed: bool,
     is_modular_fx: bool,
+    legacy_caps: LegacySliderCaps,
 }
 
 fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
@@ -510,17 +603,25 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
     let sel_desc = studio_fx_desc(state.fx_state.selected_fx);
     let is_modular_fx =
         state.fx_state.live_fx.is_none() && sel_desc.core_mode_code.is_some_and(|c| c >= 31);
-    let show_speed = state.selected_item_is_shader() || state.fx_state.motion > 0.001;
+    let legacy_caps = legacy_slider_caps(state);
+    let show_speed = if is_modular_fx {
+        state.selected_item_is_shader() || state.fx_state.motion > 0.001
+    } else {
+        legacy_caps.show_speed
+    };
     let base_sliders = if is_modular_fx {
         4 + usize::from(show_speed)
     } else {
-        4
+        legacy_caps.count().max(1)
     };
+    let palette_is_particles = state.fx_state.live_fx == Some(LiveFxId::Particles);
     let want_bayer = state.fx_mode == FxMode::Dither && !is_live && !is_modular_fx;
-    let want_palette = matches!(
-        state.fx_state.active_category,
-        FxCategory::Grid | FxCategory::Print
-    ) || state.fx_palette != FxPalette::Orig;
+    let want_palette = palette_is_particles
+        || matches!(
+            state.fx_state.active_category,
+            FxCategory::Grid | FxCategory::Print
+        )
+        || state.fx_palette != FxPalette::Orig;
 
     let compute_h = |compact_v: bool,
                      vis_rows: usize,
@@ -588,9 +689,11 @@ fn fx_slab_layout(state: &GuiState, vh: f32) -> FxSlabLayout {
         show_search_row,
         show_depth_row,
         show_palette,
+        palette_is_particles,
         show_bayer,
         show_speed,
         is_modular_fx,
+        legacy_caps,
     }
 }
 
@@ -671,53 +774,78 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
 
     let border_idle = pal.hairline.with_alpha((pal.hairline.a * 1.45).clamp(0.46, 0.85));
 
-    // Header: `<ACTIVE FX> / FX` + category counter + optional 38x16 `[ A/B ]` compare toggle.
+    // Header: `<ACTIVE FX>` + compact range counter + optional `[ RESET ]` & `[ A/B ]` controls.
     let hdr_raw = if let Some(live) = state.fx_state.live_fx {
-        format!("{} / LIVE FX", live_fx_desc(live).label)
-    } else {
-        let hdr_base = if sel_desc.legacy_mode.is_none() {
-            sel_desc.label
+        live_fx_desc(live).label.to_string()
+    } else if state.fx_state.selected_fx == StudioFxId::Clean {
+        if state.fx_is_active() {
+            "ORIGINAL + FX".to_string()
         } else {
-            state.fx_mode.header_label()
-        };
-        format!("{hdr_base} / FX")
+            "ORIGINAL".to_string()
+        }
+    } else if sel_desc.legacy_mode.is_none() {
+        sel_desc.label.to_string()
+    } else {
+        state.fx_mode.header_label().to_string()
     };
     let hdr_h = if lay.compact_v { 18.0 } else { 20.0 };
     let show_ab = state.fx_is_active() || state.split_enabled;
+    let show_reset = state.fx_is_modified();
     let ab_w = 38.0;
-    let ab_h = 16.0;
-    let right_end = if show_ab { iw - ab_w - 6.0 } else { iw };
-    let hdr_max_w = (right_end * 0.56).max(88.0);
+    let reset_w = 44.0;
+    let btn_h = 16.0;
+    let mut right_end = iw;
+    if show_ab {
+        right_end -= ab_w + 5.0;
+    }
+    if show_reset {
+        right_end -= reset_w + 5.0;
+    }
+    let show_counter = lay.total_rows > lay.visible_rows && !cat_fx.is_empty();
+    let counter_w = if show_counter { 52.0 } else { 0.0 };
+    let hdr_max_w = (right_end - counter_w - if show_counter { 6.0 } else { 0.0 }).max(88.0);
     let hdr = truncate_with_ellipsis(&hdr_raw, hdr_max_w, BP_FONT_SANS_SEMI, 10.4, 0.35);
     b.raw_text(&hdr, ix, cy, hdr_max_w + 4.0, hdr_h, BP_FONT_SANS_SEMI, 10.4, pal.ink, 0.35, BP_UI_FLAG_TEXT_VCENTER);
-    let right_badge = if state.fx_state.active_category == FxCategory::Live {
-        format!("LIVE · {} FX", ALL_LIVE_FX.len())
-    } else if lay.total_rows > lay.visible_rows && !cat_fx.is_empty() {
+    if show_counter {
         let first = (start_row * lay.chip_cols + 1).min(cat_fx.len());
         let last = ((start_row + lay.visible_rows) * lay.chip_cols).min(cat_fx.len());
-        format!("{} · {:02}-{:02}/{}", state.fx_state.active_category.label(), first, last, cat_fx.len())
-    } else {
-        format!("{} · {} FX", state.fx_state.active_category.label(), cat_fx.len())
-    };
-    let badge_x = ix + hdr_max_w + 6.0;
-    let badge_w = (right_end - hdr_max_w - 6.0).max(40.0);
-    let fitted_badge = truncate_with_ellipsis(&right_badge, badge_w, BP_FONT_MONO_REG, 8.2, 0.20);
-    b.raw_text(&fitted_badge, badge_x, cy, badge_w, hdr_h, BP_FONT_MONO_REG, 8.2, pal.muted, 0.20, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+        let right_badge = format!("{first:02}-{last:02}/{}", cat_fx.len());
+        let badge_x = ix + right_end - counter_w;
+        b.raw_text(&right_badge, badge_x, cy, counter_w, hdr_h, BP_FONT_MONO_REG, 8.0, pal.muted, 0.20, BP_UI_FLAG_TEXT_RIGHT | BP_UI_FLAG_TEXT_VCENTER);
+    }
+    if show_reset {
+        let rx = snap_pt(ix + iw - if show_ab { ab_w + 5.0 + reset_w } else { reset_w }, b.scale);
+        let ry = snap_pt(cy + (hdr_h - btn_h) * 0.5, b.scale);
+        b.raw_rect(rx, ry, reset_w, btn_h, BpUiColor::clear(), border_idle, lw);
+        b.raw_text(
+            "RESET",
+            rx,
+            ry,
+            reset_w,
+            btn_h,
+            BP_FONT_MONO_SEMI,
+            7.6,
+            pal.muted,
+            0.20,
+            BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+        );
+        b.hit(HitAction::SetFxMode(FX_RESET_SENTINEL), rx, cy, reset_w, hdr_h);
+    }
     if show_ab {
         let ab_x = snap_pt(ix + iw - ab_w, b.scale);
-        let ab_y = snap_pt(cy + (hdr_h - ab_h) * 0.5, b.scale);
+        let ab_y = snap_pt(cy + (hdr_h - btn_h) * 0.5, b.scale);
         let ab_on = state.split_enabled;
         b.raw_rect(
             ab_x,
             ab_y,
             ab_w,
-            ab_h,
+            btn_h,
             if ab_on { pal.ink.with_alpha(0.11) } else { BpUiColor::clear() },
             if ab_on { pal.accent } else { border_idle },
             lw,
         );
         if ab_on {
-            let dot_y = snap_pt(ab_y + (ab_h - 4.0) * 0.5, b.scale);
+            let dot_y = snap_pt(ab_y + (btn_h - 4.0) * 0.5, b.scale);
             b.raw_rect(snap_pt(ab_x + 4.0, b.scale), dot_y, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         let txt_x = ab_x + if ab_on { 7.0 } else { 0.0 };
@@ -727,7 +855,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             txt_x,
             ab_y,
             txt_w,
-            ab_h,
+            btn_h,
             if ab_on { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_SEMI },
             7.8,
             if ab_on { pal.ink } else { pal.muted },
@@ -759,7 +887,9 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         if active {
             b.raw_rect(tx + 1.0, ty + 1.0, tab_w - 2.0, tab_row_h - 2.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
             b.raw_rect(tx, ty + tab_row_h - 2.0, tab_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
-        } else if cat == active_owner_cat && state.fx_state.selected_fx != StudioFxId::Clean {
+        } else if cat == active_owner_cat
+            && (state.fx_state.live_fx.is_some() || state.fx_state.selected_fx != StudioFxId::Clean)
+        {
             b.raw_rect(tx + tab_w - 6.0, ty + 3.0, 3.0, 3.0, pal.accent, BpUiColor::clear(), 0.0);
         }
         b.raw_text(
@@ -887,28 +1017,41 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             }
             cy += lay.chip_h + if row + 1 < lay.visible_rows { lay.chip_gap } else { 0.0 };
         }
-        // Tier 2 AI 2.5D Depth toggle row cleanly below the 6 LIVE chips
+        // Tier 2 3D Depth Parallax row cleanly below the 6 LIVE chips
         if lay.show_depth_row {
             cy += if lay.compact_v { 4.0 } else { 6.0 };
             let dh = if lay.compact_v { 19.0 } else { 21.0 };
-            let ai_on = state.depth_ai_enabled && state.depth_model_state == DepthModelUiState::Ready;
+            let is_shader = state.selected_item_is_shader();
+            let ai_on = !is_shader
+                && state.depth_ai_enabled
+                && state.depth_model_state == DepthModelUiState::Ready;
             b.raw_rect(ix, cy, iw, dh, if ai_on { pal.ink.with_alpha(0.08) } else { BpUiColor::clear() }, border_idle, 1.0);
             if ai_on {
                 b.raw_rect(ix + 7.0, cy + (dh - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
             }
-            let btn_w = (iw * 0.44).clamp(112.0, 152.0);
+            let btn_w = (iw * 0.42).clamp(108.0, 148.0);
             let lbl_x = ix + if ai_on { 15.0 } else { 8.0 };
             let lbl_w = (iw - btn_w - if ai_on { 20.0 } else { 14.0 }).max(70.0);
-            let row_lbl = truncate_with_ellipsis("AI 2.5D DEPTH", lbl_w, BP_FONT_MONO_SEMI, 8.2, 0.25);
-            b.raw_text(&row_lbl, lbl_x, cy, lbl_w, dh, BP_FONT_MONO_SEMI, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_VCENTER);
+            let depth_title = match state.fx_state.live_fx {
+                Some(LiveFxId::Water | LiveFxId::Sunbeams | LiveFxId::Particles | LiveFxId::Twinkle) => {
+                    "3D DEPTH · LIVING"
+                }
+                _ => "3D DEPTH PARALLAX",
+            };
+            let row_lbl = truncate_with_ellipsis(depth_title, lbl_w, BP_FONT_MONO_SEMI, 8.0, 0.20);
+            b.raw_text(&row_lbl, lbl_x, cy, lbl_w, dh, BP_FONT_MONO_SEMI, 8.0, if is_shader { pal.muted } else { pal.ink }, 0.20, BP_UI_FLAG_TEXT_VCENTER);
 
             let bx = ix + iw - btn_w;
             match state.depth_model_state {
+                DepthModelUiState::Ready if is_shader => {
+                    b.raw_rect(bx, cy, btn_w, dh, BpUiColor::clear(), border_idle, 1.0);
+                    b.raw_text("PHOTOS ONLY", bx, cy, btn_w, dh, BP_FONT_MONO_REG, 7.6, pal.muted, 0.20, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                }
                 DepthModelUiState::Ready => {
                     let (fill, ink, cap) = if state.depth_ai_enabled {
-                        (pal.accent, pal.accent_ink, "ON · READY")
+                        (pal.accent, pal.accent_ink, "ON")
                     } else {
-                        (pal.ink.with_alpha(0.08), pal.ink, "OFF · READY")
+                        (pal.ink.with_alpha(0.08), pal.ink, "OFF")
                     };
                     b.raw_rect(bx, cy, btn_w, dh, fill, if state.depth_ai_enabled { BpUiColor::clear() } else { border_idle }, if state.depth_ai_enabled { 0.0 } else { 1.0 });
                     b.raw_text(cap, bx, cy, btn_w, dh, BP_FONT_SANS_BOLD, 8.0, ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
@@ -916,22 +1059,28 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
                 }
                 DepthModelUiState::NotInstalled => {
                     b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
-                    b.raw_text("INSTALL (~50M)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.raw_text("GET (50 MB)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                     b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
                 }
                 DepthModelUiState::Downloading(pct) => {
                     let p = pct.min(100);
-                    let prog_w = (btn_w * (p as f32 / 100.0)).clamp(0.0, btn_w);
                     b.raw_rect(bx, cy, btn_w, dh, BpUiColor::clear(), pal.accent, 1.0);
-                    if prog_w > 1.0 {
-                        b.raw_rect(bx, cy, prog_w, dh, pal.accent.with_alpha(0.32), BpUiColor::clear(), 0.0);
+                    if p >= 5 {
+                        let prog_w = (btn_w * (p as f32 / 100.0)).clamp(0.0, btn_w);
+                        if prog_w > 1.0 {
+                            b.raw_rect(bx, cy, prog_w, dh, pal.accent.with_alpha(0.32), BpUiColor::clear(), 0.0);
+                        }
                     }
-                    let cap = format!("DL {p}%...");
-                    b.raw_text(&cap, bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    let cap = if p >= 5 {
+                        format!("DL {p}%")
+                    } else {
+                        "DOWNLOADING...".to_string()
+                    };
+                    b.raw_text(&cap, bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                 }
                 DepthModelUiState::Error => {
                     b.raw_rect(bx, cy, btn_w, dh, pal.ink.with_alpha(0.08), pal.accent, 1.0);
-                    b.raw_text("RETRY INSTALL", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.accent_text, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                    b.raw_text("RETRY (50 MB)", bx, cy, btn_w, dh, BP_FONT_MONO_SEMI, 7.8, pal.accent_text, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
                     b.hit(HitAction::InstallDepthModel, ix, cy, iw, dh);
                 }
             }
@@ -1033,23 +1182,53 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
     };
 
     if lay.is_modular_fx {
+        let mot_lbl = if state.fx_state.motion > 0.001 {
+            "▶ MOTION"
+        } else {
+            "■ MOTION"
+        };
         let mot_txt = if state.fx_state.motion <= 0.001 {
             "STATIC".to_string()
         } else {
             format!("{:.0}%", state.fx_state.motion * 100.0)
         };
-        draw_slider("MOTION", &mot_txt, state.fx_state.motion, sel_desc.default_motion, HitAction::DragFxMotion, Some(HitAction::ToggleFxMotion));
+        draw_slider(mot_lbl, &mot_txt, state.fx_state.motion, sel_desc.default_motion, HitAction::DragFxMotion, Some(HitAction::ToggleFxMotion));
         draw_slider(sel_desc.param_labels[0], &format!("{:.0}%", state.fx_state.param_a * 100.0), state.fx_state.param_a, 0.5, HitAction::DragFxParam(0), None);
         draw_slider(sel_desc.param_labels[1], &format!("{:.0}%", state.fx_state.param_b * 100.0), state.fx_state.param_b, 0.5, HitAction::DragFxParam(1), None);
         draw_slider(sel_desc.param_labels[2], &format!("{:.0}%", state.fx_state.param_c * 100.0), state.fx_state.param_c, 0.5, HitAction::DragFxParam(2), None);
         if lay.show_speed {
-            draw_slider("SPEED", &format!("{:.1}x", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
+            draw_slider("SPEED", &format!("{:.1}x", state.fx_speed.clamp(0.25, 2.0)), (state.fx_speed.clamp(0.25, 2.0) - 0.25) / 1.75, (1.0 - 0.25) / 1.75, HitAction::DragSpeed, None);
         }
     } else {
-        draw_slider("SCALE", &format!("{:.2}", state.fx_scale), (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
-        draw_slider("DENSITY", &format!("{:.0}", state.fx_density), (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
-        draw_slider("SPEED", &format!("{:.1}", state.fx_speed), (state.fx_speed - 0.25) / 2.25, (1.0 - 0.25) / 2.25, HitAction::DragSpeed, None);
-        draw_slider("GRAIN", &format!("{:.0}", state.fx_grain), state.fx_grain / 40.0, 16.0 / 40.0, HitAction::DragGrain, None);
+        if let Some(lbl) = lay.legacy_caps.scale_label {
+            let val_txt = if lay.legacy_caps.scale_is_percent {
+                format!("{:.0}%", (state.fx_scale / 2.0 * 100.0).round())
+            } else {
+                format!("{:.2}x", state.fx_scale)
+            };
+            draw_slider(lbl, &val_txt, (state.fx_scale - 0.25) / 1.75, (0.75 - 0.25) / 1.75, HitAction::DragScale, None);
+        }
+        if let Some(lbl) = lay.legacy_caps.density_label {
+            let val_txt = if lay.legacy_caps.density_is_levels {
+                format!("{:.0}", (state.fx_density / 16.0).floor().clamp(2.0, 8.0))
+            } else {
+                format!("{:.0}", state.fx_density)
+            };
+            draw_slider(lbl, &val_txt, (state.fx_density - 16.0) / 112.0, (64.0 - 16.0) / 112.0, HitAction::DragDensity, None);
+        }
+        if lay.legacy_caps.show_speed {
+            let spd = state.fx_speed.clamp(0.25, 2.0);
+            draw_slider("SPEED", &format!("{spd:.1}x"), (spd - 0.25) / 1.75, (1.0 - 0.25) / 1.75, HitAction::DragSpeed, None);
+        }
+        if lay.legacy_caps.show_grain {
+            let shown_grain = if state.post_grain { state.fx_grain.clamp(0.0, 40.0) } else { 0.0 };
+            let grain_txt = if shown_grain <= 0.001 {
+                "OFF".to_string()
+            } else {
+                format!("{:.0}%", (shown_grain / 40.0 * 100.0).round())
+            };
+            draw_slider("GRAIN", &grain_txt, shown_grain / 40.0, 0.0, HitAction::DragGrain, None);
+        }
     }
     cy += 4.0;
 
@@ -1058,6 +1237,7 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
         let sx = snap_pt(ix, b.scale);
         let sy = snap_pt(cy, b.scale);
         let sw = snap_pt(ix + iw, b.scale) - sx;
+        let particle_labels = ["AUTO", "SNOW", "FLIES", "RAIN", "EMBER"];
         let n = ALL_FX_PALETTES.len();
         for (pi, &p) in ALL_FX_PALETTES.iter().enumerate() {
             let ox = snap_pt(sx + (pi as f32 * sw) / n as f32, b.scale);
@@ -1086,8 +1266,13 @@ fn draw_fx_slab(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalette, x: f32,
             } else {
                 pal.muted
             };
+            let seg_lbl = if lay.palette_is_particles {
+                particle_labels[pi]
+            } else {
+                p.label()
+            };
             b.raw_text(
-                p.label(),
+                seg_lbl,
                 ox,
                 sy,
                 ow,

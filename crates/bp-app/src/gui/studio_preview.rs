@@ -323,6 +323,8 @@ pub(crate) struct StudioPreviewEngine {
     shader_lru_order: VecDeque<String>,
     custom_shader_stamps: HashMap<String, (FileMetaStamp, u64)>,
     custom_shader_errors: HashMap<String, (Option<FileMetaStamp>, u64, String)>,
+    custom_shader_error_order: VecDeque<String>,
+    builtin_shader_errors: HashMap<String, String>,
     reported_shader_error: Option<(String, Option<FileMetaStamp>, u64)>,
     #[cfg(test)]
     pub(crate) custom_compile_attempts: usize,
@@ -346,6 +348,8 @@ impl StudioPreviewEngine {
             shader_lru_order: VecDeque::new(),
             custom_shader_stamps: HashMap::new(),
             custom_shader_errors: HashMap::new(),
+            custom_shader_error_order: VecDeque::new(),
+            builtin_shader_errors: HashMap::new(),
             reported_shader_error: None,
             #[cfg(test)]
             custom_compile_attempts: 0,
@@ -435,10 +439,42 @@ impl StudioPreviewEngine {
         }
     }
 
-    /// Returns `true` when `key` is already compiled (or has a current cached custom error) so
+    fn insert_custom_shader_error(
+        &mut self,
+        key: String,
+        stamp: Option<FileMetaStamp>,
+        content_hash: u64,
+        msg: String,
+    ) {
+        if let Some(pos) = self.custom_shader_error_order.iter().position(|k| k == &key) {
+            self.custom_shader_error_order.remove(pos);
+        }
+        self.custom_shader_error_order.push_back(key.clone());
+        self.custom_shader_errors
+            .insert(key, (stamp, content_hash, msg));
+        while self.custom_shader_errors.len() > SHADER_CACHE_CAP {
+            if let Some(oldest) = self.custom_shader_error_order.pop_front() {
+                self.custom_shader_errors.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_custom_shader_error(&mut self, key: &str) {
+        self.custom_shader_errors.remove(key);
+        if let Some(pos) = self.custom_shader_error_order.iter().position(|k| k == key) {
+            self.custom_shader_error_order.remove(pos);
+        }
+    }
+
+    /// Returns `true` when `key` is already compiled (or has a current cached compile error) so
     /// the UI thread does not need to schedule another background compile job.
     pub(crate) fn has_compiled_shader(&mut self, key: &str, is_custom_path: bool) -> bool {
         if !is_custom_path {
+            if self.builtin_shader_errors.contains_key(key) {
+                return true;
+            }
             let hit = self.shader_cache.contains_key(key);
             if hit {
                 self.touch_shader_lru(key);
@@ -465,7 +501,8 @@ impl StudioPreviewEngine {
     }
 
     /// Install an off-thread compiled shader payload or cached compile error (`O2.4`).
-    /// Returns `Some(status_msg)` if a new custom shader error should be surfaced in the toast.
+    /// Returns `Some(status_msg)` if a new compile error should be surfaced in the toast.
+    /// Pass `report_error = false` for stale results so future toasts are never suppressed.
     pub(crate) fn install_compiled_shader(
         &mut self,
         key: String,
@@ -473,21 +510,24 @@ impl StudioPreviewEngine {
         stamp: Option<FileMetaStamp>,
         content_hash: u64,
         result: Result<ShaderPayload, String>,
+        report_error: bool,
     ) -> Option<String> {
         match result {
             Ok(payload) => {
                 if is_custom_path {
-                    self.custom_shader_errors.remove(&key);
+                    self.remove_custom_shader_error(&key);
                     if let Some(st) = stamp {
                         self.custom_shader_stamps.insert(key.clone(), (st, content_hash));
                     }
-                    if self
-                        .reported_shader_error
-                        .as_ref()
-                        .is_some_and(|(p, _, _)| p == &key)
-                    {
-                        self.reported_shader_error = None;
-                    }
+                } else {
+                    self.builtin_shader_errors.remove(&key);
+                }
+                if self
+                    .reported_shader_error
+                    .as_ref()
+                    .is_some_and(|(p, _, _)| p == &key)
+                {
+                    self.reported_shader_error = None;
                 }
                 self.insert_shader_lru(key, payload);
                 self.last_sig = None;
@@ -495,8 +535,17 @@ impl StudioPreviewEngine {
             }
             Err(msg) => {
                 if is_custom_path {
-                    self.custom_shader_errors
-                        .insert(key.clone(), (stamp, content_hash, msg.clone()));
+                    self.insert_custom_shader_error(key.clone(), stamp, content_hash, msg.clone());
+                } else {
+                    if self.builtin_shader_errors.len() >= SHADER_CACHE_CAP
+                        && !self.builtin_shader_errors.contains_key(&key)
+                        && let Some(first) = self.builtin_shader_errors.keys().next().cloned()
+                    {
+                        self.builtin_shader_errors.remove(&first);
+                    }
+                    self.builtin_shader_errors.insert(key.clone(), msg.clone());
+                }
+                if report_error {
                     let err_key = (key, stamp, content_hash);
                     if self.reported_shader_error.as_ref() != Some(&err_key) {
                         self.reported_shader_error = Some(err_key);
@@ -909,15 +958,28 @@ impl StudioPreviewEngine {
                     Err(Some(err)) => {
                         // D04-P2-8: cache compile failure & halt 30 FPS recompile loop until
                         // the custom `.wgsl` file changes on disk.
+                        if state.hero_image_id == HERO_IMAGE_SLOT
+                            && self.uploaded_hero_id() != sel_id
+                        {
+                            state.hero_image_id = 0;
+                        }
                         let err_key = (path.clone(), err.stamp, err.content_hash);
                         if self.reported_shader_error.as_ref() != Some(&err_key) {
                             self.reported_shader_error = Some(err_key);
-                            state.set_status(format!("SHADER ERR: {}", err.message));
+                            state.set_status_error(format!(
+                                "SHADER FAILED TO COMPILE — {}",
+                                err.message
+                            ));
                         }
                         self.last_sig = Some(sig);
                         return false;
                     }
                     Err(None) => {
+                        if state.hero_image_id == HERO_IMAGE_SLOT
+                            && self.uploaded_hero_id() != sel_id
+                        {
+                            state.hero_image_id = 0;
+                        }
                         self.last_sig = Some(sig);
                         return false;
                     }
@@ -960,7 +1022,12 @@ impl StudioPreviewEngine {
                     }) {
                         self.preview_target_active = true;
                         state.hero_image_id = HERO_IMAGE_SLOT;
-                        state.set_wallpaper_luma(luma, luma);
+                        let est_bl = self
+                            .hero_luma
+                            .filter(|(id, _, _)| Some(*id) == sel_id)
+                            .map(|(_, full, bl)| (bl * (luma / full.max(0.05))).clamp(0.0, 1.0))
+                            .unwrap_or(luma);
+                        state.set_wallpaper_luma(luma, est_bl);
                         self.last_sig = Some(sig);
                     }
                 }
@@ -1130,8 +1197,12 @@ impl StudioPreviewEngine {
                     Ok(b) => b,
                     Err(e) => {
                         let msg = compact_shader_err(&e.to_string());
-                        self.custom_shader_errors
-                            .insert(key.to_string(), (cur_stamp, 0, msg.clone()));
+                        self.insert_custom_shader_error(
+                            key.to_string(),
+                            cur_stamp,
+                            0,
+                            msg.clone(),
+                        );
                         return Err(Some(CustomShaderError {
                             stamp: cur_stamp,
                             content_hash: 0,
@@ -1146,9 +1217,11 @@ impl StudioPreviewEngine {
                 {
                     let err_copy = cached_err.clone();
                     let updated_stamp = cur_stamp.or(*cached_stamp);
-                    self.custom_shader_errors.insert(
+                    self.insert_custom_shader_error(
                         key.to_string(),
-                        (updated_stamp, content_hash, err_copy.clone()),
+                        updated_stamp,
+                        content_hash,
+                        err_copy.clone(),
                     );
                     return Err(Some(CustomShaderError {
                         stamp: updated_stamp,
@@ -1160,9 +1233,11 @@ impl StudioPreviewEngine {
                     Ok(s) => s,
                     Err(e) => {
                         let msg = compact_shader_err(&format!("invalid UTF-8: {e}"));
-                        self.custom_shader_errors.insert(
+                        self.insert_custom_shader_error(
                             key.to_string(),
-                            (cur_stamp, content_hash, msg.clone()),
+                            cur_stamp,
+                            content_hash,
+                            msg.clone(),
                         );
                         return Err(Some(CustomShaderError {
                             stamp: cur_stamp,
@@ -1173,7 +1248,7 @@ impl StudioPreviewEngine {
                 };
                 match compile_custom_shader_for_os(key, &wgsl, env.os_shader_tag(), 1.0) {
                     Ok(compiled) => {
-                        self.custom_shader_errors.remove(key);
+                        self.remove_custom_shader_error(key);
                         if let Some(st) = cur_stamp {
                             self.custom_shader_stamps
                                 .insert(key.to_string(), (st, content_hash));
@@ -1182,9 +1257,11 @@ impl StudioPreviewEngine {
                     }
                     Err(e) => {
                         let msg = compact_shader_err(&e.to_string());
-                        self.custom_shader_errors.insert(
+                        self.insert_custom_shader_error(
                             key.to_string(),
-                            (cur_stamp, content_hash, msg.clone()),
+                            cur_stamp,
+                            content_hash,
+                            msg.clone(),
                         );
                         return Err(Some(CustomShaderError {
                             stamp: cur_stamp,
@@ -1352,16 +1429,28 @@ pub(crate) fn extract_video_poster_frame(video_path: &Path, cache_root: &Path) -
                     {
                         return Some(dest);
                     }
-                    let _ = fs::remove_file(&tmp);
+                    if let Err(e) = fs::remove_file(&tmp)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!("rastra: failed to remove temp video poster: {e}");
+                    }
                     break;
                 }
                 Ok(None) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(20));
                 }
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(&tmp);
+                    if let Err(e) = child.kill() {
+                        eprintln!("rastra: failed to kill timed-out ffmpeg poster process: {e}");
+                    }
+                    if let Err(e) = child.wait() {
+                        eprintln!("rastra: failed to reap ffmpeg poster process: {e}");
+                    }
+                    if let Err(e) = fs::remove_file(&tmp)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!("rastra: failed to remove timed-out video poster: {e}");
+                    }
                     return None;
                 }
             }
@@ -1995,8 +2084,8 @@ mod tests {
             "broken custom WGSL compile failure must be cached by stamp/hash"
         );
         assert!(
-            state.status.starts_with("SHADER ERR:"),
-            "expected SHADER ERR status, got '{}'",
+            state.status_is_error() && state.status.starts_with("SHADER FAILED TO COMPILE"),
+            "expected humanized shader compile error status, got '{}'",
             state.status
         );
 
@@ -2112,6 +2201,7 @@ mod tests {
                 None,
                 0,
                 Ok(dummy.clone()),
+                true,
             );
             assert!(
                 engine.shader_cache.len() <= SHADER_CACHE_CAP,
@@ -2124,9 +2214,35 @@ mod tests {
         assert!(!engine.has_compiled_shader("shader_3", false));
         // Touching shader_4 promotes it to MRU so adding shader_14 evicts shader_5 instead!
         assert!(engine.has_compiled_shader("shader_4", false));
-        let _ = engine.install_compiled_shader("shader_14".into(), false, None, 0, Ok(dummy));
+        let _ = engine.install_compiled_shader("shader_14".into(), false, None, 0, Ok(dummy), true);
         assert!(engine.has_compiled_shader("shader_4", false));
         assert!(!engine.has_compiled_shader("shader_5", false));
+
+        // Verify custom_shader_errors is bounded to SHADER_CACHE_CAP and stale results do not suppress future toasts.
+        for i in 0..16usize {
+            let toast = engine.install_compiled_shader(
+                format!("/tmp/broken_{i}.wgsl"),
+                true,
+                None,
+                i as u64,
+                Err("syntax error".to_string()),
+                false,
+            );
+            assert!(toast.is_none(), "stale compile result must not emit or suppress toast");
+            assert!(engine.custom_shader_errors.len() <= SHADER_CACHE_CAP);
+        }
+        let active_toast = engine.install_compiled_shader(
+            "/tmp/broken_15.wgsl".to_string(),
+            true,
+            None,
+            15,
+            Err("syntax error".to_string()),
+            true,
+        );
+        assert!(
+            active_toast.is_some(),
+            "current compile error must still emit toast after prior stale result"
+        );
 
         // Verify baker_loop_with_host calls preview_release() immediately when queue empties.
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -235,7 +235,7 @@ pub(crate) struct MasterResolver {
     shader_done: Arc<(Mutex<bool>, Condvar)>,
     shader_rx: Receiver<ShaderCompileOutcome>,
     shader_handle: Option<JoinHandle<()>>,
-    active_shader_target: Option<(AssetId, String)>,
+    active_shader_target: Option<(AssetId, String, bool)>,
 
     depth_gen: Arc<AtomicU64>,
     depth_shared: Arc<(Mutex<DepthShared>, Condvar)>,
@@ -409,7 +409,7 @@ impl MasterResolver {
         if self
             .active_shader_target
             .as_ref()
-            .is_some_and(|(aid, k)| *aid == asset_id && k == &key)
+            .is_some_and(|(aid, k, custom)| *aid == asset_id && k == &key && *custom == is_custom_path)
         {
             return Some(self.current_shader_generation());
         }
@@ -418,7 +418,7 @@ impl MasterResolver {
                 .shader_gen
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1);
-            self.active_shader_target = Some((asset_id, key.clone()));
+            self.active_shader_target = Some((asset_id, key.clone(), is_custom_path));
             st.pending = Some(ShaderCompileJob {
                 generation,
                 asset_id,
@@ -457,7 +457,7 @@ impl MasterResolver {
             self.active_shader_target = None;
             return latest;
         }
-        if let Some((aid, key)) = self.active_shader_target.clone()
+        if let Some((aid, key, is_custom_path)) = self.active_shader_target.clone()
             && self.shader_handle.as_ref().is_none_or(|h| h.is_finished())
         {
             self.active_shader_target = None;
@@ -465,7 +465,7 @@ impl MasterResolver {
                 generation: cur,
                 asset_id: aid,
                 key,
-                is_custom_path: false,
+                is_custom_path,
                 stamp: None,
                 content_hash: 0,
                 result: Err("shader compiler worker exited unexpectedly".to_string()),
@@ -520,6 +520,11 @@ impl MasterResolver {
                 st.pending = None;
             }
         }
+    }
+
+    /// Returns `true` when `asset_id` currently has an in-flight 4K master job.
+    pub(crate) fn is_master_active(&self, asset_id: AssetId) -> bool {
+        self.active_master_asset == Some(asset_id)
     }
 
     /// Record a master upload/install failure so the caller does not spin-retry every frame.
@@ -684,8 +689,9 @@ impl MasterResolver {
         }
         if let Some(prev) = self.install_handle.take()
             && prev.is_finished()
+            && prev.join().is_err()
         {
-            let _ = prev.join();
+            eprintln!("rastra: previous depth installer thread panicked");
         }
         while self.install_rx.try_recv().is_ok() {}
         let next_gen = self.install_gen.wrapping_add(1).max(1);
@@ -738,7 +744,9 @@ impl MasterResolver {
             self.install_in_flight = false;
             if let Some(h) = self.install_handle.take() {
                 if h.is_finished() {
-                    let _ = h.join();
+                    if h.join().is_err() {
+                        eprintln!("rastra: depth installer thread panicked");
+                    }
                 } else {
                     self.install_handle = Some(h);
                 }
@@ -750,8 +758,10 @@ impl MasterResolver {
             && self.install_handle.as_ref().is_none_or(|h| h.is_finished())
         {
             self.install_in_flight = false;
-            if let Some(h) = self.install_handle.take() {
-                let _ = h.join();
+            if let Some(h) = self.install_handle.take()
+                && h.join().is_err()
+            {
+                eprintln!("rastra: depth installer thread panicked on exit");
             }
             return Some(ModelInstallOutcome {
                 ui_state: DepthModelUiState::Error,

@@ -282,7 +282,7 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     fx_desc(StudioFxId::Mosaic, "PIXEL MOSAIC", "MOSAIC", FxCategory::Grid, false, None, Some(8), ["CELL", "LEVELS", "MIX"]),
     fx_desc(StudioFxId::Lego, "LEGO BRICKS", "LEGO", FxCategory::Grid, false, None, Some(31), ["STUD", "BEVEL", "SHINE"]),
     fx_desc(StudioFxId::Disco, "DISCO TILES", "DISCO", FxCategory::Grid, true, None, Some(32), ["GLINT", "SHIFT", "CELL"]),
-    fx_desc(StudioFxId::AnimatedAscii, "ANIM ASCII", "ANIM ASC", FxCategory::Grid, true, None, Some(33), ["WAVE", "GLOW", "CELL"]),
+    fx_desc(StudioFxId::AnimatedAscii, "ASCII WAVE", "ASC WAVE", FxCategory::Grid, true, None, Some(33), ["WAVE", "GLOW", "CELL"]),
     fx_desc(StudioFxId::ShapeDots, "SHAPE DOTS", "DOTS", FxCategory::Grid, false, None, Some(34), ["SIZE", "BOOST", "SOFT"]),
     fx_desc(StudioFxId::ShapeCross, "SHAPE CROSS", "CROSS", FxCategory::Grid, false, None, Some(35), ["SIZE", "BOOST", "SOFT"]),
     fx_desc(StudioFxId::ShapeDiagonal, "DIAGONAL", "DIAGONAL", FxCategory::Grid, false, None, Some(36), ["SIZE", "BOOST", "SOFT"]),
@@ -290,34 +290,34 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     fx_desc(StudioFxId::ShapeLines, "SHAPE LINES", "LINES", FxCategory::Grid, false, None, Some(38), ["SIZE", "BOOST", "SOFT"]),
     fx_desc(StudioFxId::ShapeMixed, "SHAPE MIXED", "MIXED", FxCategory::Grid, false, None, Some(39), ["SIZE", "BOOST", "SOFT"]),
     fx_desc(StudioFxId::HexMosaic, "HEX MOSAIC", "HEX", FxCategory::Grid, false, None, Some(40), ["CELL", "GROUT", "MIX"]),
-    fx_desc(StudioFxId::LedMatrix, "LED MATRIX", "LED MAT", FxCategory::Grid, false, None, Some(41), ["PITCH", "BLOOM", "MASK"]),
+    fx_desc(StudioFxId::LedMatrix, "LED MATRIX", "LED GRID", FxCategory::Grid, false, None, Some(41), ["PITCH", "BLOOM", "MASK"]),
     // PRINT (16)
     fx_desc(StudioFxId::Halftone, "HALFTONE", "HALFTONE", FxCategory::Print, false, Some(FxMode::Halftone), Some(2), ["DOT", "DENSITY", "MIX"]),
     fx_desc(StudioFxId::BayerDither, "BAYER DITHER", "DITHER", FxCategory::Print, false, Some(FxMode::Dither), Some(3), ["SCALE", "LEVELS", "MIX"]),
-    fx_desc(StudioFxId::BlueNoiseDither, "BLUE-NOISE", "B-NOISE", FxCategory::Print, false, None, Some(7), ["SCALE", "LEVELS", "MIX"]),
+    fx_desc(StudioFxId::BlueNoiseDither, "BLUE NOISE", "BLUE NSE", FxCategory::Print, false, None, Some(7), ["SCALE", "LEVELS", "MIX"]),
     fx_desc(StudioFxId::Quantize, "RETRO QUANTIZE", "QUANT", FxCategory::Print, false, Some(FxMode::Quantize), Some(4), ["LEVELS", "DITHER", "MIX"]),
-    fx_desc(StudioFxId::CmykDrops, "CMYK DROPS", "CMYK DRP", FxCategory::Print, false, None, Some(42), ["SCREEN", "INK", "PAPER"]),
+    fx_desc(StudioFxId::CmykDrops, "CMYK DROPS", "CMYK DOT", FxCategory::Print, false, None, Some(42), ["SCREEN", "INK", "PAPER"]),
     fx_desc(StudioFxId::Comic, "COMIC BOOK", "COMIC", FxCategory::Print, false, None, Some(43), ["INK", "BANDS", "DOTS"]),
-    fx_desc(StudioFxId::Crosshatch, "CROSSHATCH", "XHATCH", FxCategory::Print, false, None, Some(44), ["STROKE", "LAYERS", "PAPER"]),
+    fx_desc(StudioFxId::Crosshatch, "CROSSHATCH", "HATCHING", FxCategory::Print, false, None, Some(44), ["STROKE", "LAYERS", "PAPER"]),
     fx_desc(StudioFxId::Cyanotype, "CYANOTYPE", "CYANO", FxCategory::Print, false, None, Some(45), ["EXPOS", "PAPER", "DEEP"]),
     fx_desc(StudioFxId::Engraving, "ENGRAVING", "ENGRAVE", FxCategory::Print, false, None, Some(46), ["LINES", "WARP", "INK"]),
     fx_desc(StudioFxId::Mezzotint, "MEZZOTINT", "MEZZO", FxCategory::Print, false, None, Some(47), ["GRAIN", "DEPTH", "PAPER"]),
-    fx_desc(StudioFxId::Pointillize, "POINTILLIZE", "POINTIL", FxCategory::Print, false, None, Some(48), ["DAB", "JITTER", "COLOR"]),
+    fx_desc(StudioFxId::Pointillize, "POINTILLIZE", "POINTS", FxCategory::Print, false, None, Some(48), ["DAB", "JITTER", "COLOR"]),
     fx_desc(StudioFxId::Risograph, "RISOGRAPH", "RISO", FxCategory::Print, false, None, Some(49), ["OFFSET", "GRAIN", "INK"]),
     fx_desc(StudioFxId::Sketch, "PENCIL SKETCH", "SKETCH", FxCategory::Print, false, None, Some(50), ["EDGE", "SHADE", "PAPER"]),
     fx_desc(StudioFxId::Stippling, "STIPPLING", "STIPPLE", FxCategory::Print, false, None, Some(51), ["DOTS", "CONTRAST", "PAPER"]),
     fx_desc(StudioFxId::Warhol, "WARHOL POP", "WARHOL", FxCategory::Print, false, None, Some(52), ["BANDS", "SAT", "EDGE"]),
-    fx_desc(StudioFxId::Woodblock, "WOODBLOCK", "WOODBLK", FxCategory::Print, false, None, Some(53), ["CARVE", "GRAIN", "INK"]),
+    fx_desc(StudioFxId::Woodblock, "WOODBLOCK", "WOODCUT", FxCategory::Print, false, None, Some(53), ["CARVE", "GRAIN", "INK"]),
     // GEO (12)
     fx_desc(StudioFxId::Kaleidoscope, "KALEIDOSCOPE", "KALEIDO", FxCategory::Geo, true, None, Some(22), ["SEGS", "SPIN", "ZOOM"]),
     fx_desc(StudioFxId::Droste, "DROSTE SPIRAL", "DROSTE", FxCategory::Geo, true, None, Some(54), ["TWIST", "SCALE", "ZOOM"]),
     fx_desc(StudioFxId::FlowField, "FLOW FIELD", "FLOW", FxCategory::Geo, true, None, Some(55), ["CURL", "TRAIL", "MIX"]),
     fx_desc(StudioFxId::Forms, "BAUHAUS FORMS", "FORMS", FxCategory::Geo, false, None, Some(56), ["GRID", "SHARP", "MIX"]),
-    fx_desc(StudioFxId::IsoExtrude, "ISO EXTRUDE", "ISO EXT", FxCategory::Geo, false, None, Some(57), ["HEIGHT", "GRID", "LIGHT"]),
+    fx_desc(StudioFxId::IsoExtrude, "ISO EXTRUDE", "ISO 3D", FxCategory::Geo, false, None, Some(57), ["HEIGHT", "GRID", "LIGHT"]),
     fx_desc(StudioFxId::Lattice, "LATTICE MESH", "LATTICE", FxCategory::Geo, false, None, Some(58), ["WEAVE", "WIDTH", "DEPTH"]),
     fx_desc(StudioFxId::LowPoly, "LOW POLY", "LOWPOLY", FxCategory::Geo, false, None, Some(59), ["CELLS", "FACET", "EDGE"]),
-    fx_desc(StudioFxId::NeonGrid, "NEON GRID", "NEON GRD", FxCategory::Geo, true, None, Some(60), ["GRID", "GLOW", "HORIZ"]),
-    fx_desc(StudioFxId::Schematic, "SCHEMATIC", "SCHEM", FxCategory::Geo, false, None, Some(61), ["EDGE", "GRID", "BLUE"]),
+    fx_desc(StudioFxId::NeonGrid, "NEON GRID", "NEON", FxCategory::Geo, true, None, Some(60), ["GRID", "GLOW", "HORIZ"]),
+    fx_desc(StudioFxId::Schematic, "SCHEMATIC", "SCHEMA", FxCategory::Geo, false, None, Some(61), ["EDGE", "GRID", "BLUE"]),
     fx_desc(StudioFxId::Specimen, "SPECIMEN LAB", "SPECIMEN", FxCategory::Geo, false, None, Some(62), ["GRID", "MARKS", "TONE"]),
     fx_desc(StudioFxId::Topography, "TOPOGRAPHY", "TOPO", FxCategory::Geo, false, None, Some(63), ["BANDS", "WIDTH", "TINT"]),
     fx_desc(StudioFxId::Truchet, "TRUCHET TILES", "TRUCHET", FxCategory::Geo, false, None, Some(64), ["TILES", "WIDTH", "GLOW"]),
@@ -329,21 +329,21 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     fx_desc(StudioFxId::FlutedGlass, "FLUTED GLASS", "FLUTED", FxCategory::Glass, false, None, Some(65), ["RIBS", "REFRACT", "SPEC"]),
     fx_desc(StudioFxId::GlassOrb, "GLASS ORB", "ORB", FxCategory::Glass, false, None, Some(66), ["RADIUS", "IOR", "FRESNEL"]),
     fx_desc(StudioFxId::Vitrine, "VITRINE GLASS", "VITRINE", FxCategory::Glass, false, None, Some(67), ["PANES", "BEVEL", "GLARE"]),
-    fx_desc(StudioFxId::MotionBlur, "MOTION BLUR", "MOT BLUR", FxCategory::Glass, false, None, Some(91), ["LENGTH", "ANGLE", "DEPTH"]),
+    fx_desc(StudioFxId::MotionBlur, "MOTION BLUR", "MOT BLUR", FxCategory::Glass, false, None, Some(91), ["LENGTH", "ANGLE", "STREAK"]),
     // LIGHT (13)
     fx_desc(StudioFxId::Bloom, "BLOOM", "BLOOM", FxCategory::Light, false, None, Some(18), ["GLOW", "THRESH", "SOFT"]),
-    fx_desc(StudioFxId::Halation, "HALATION", "HALAT", FxCategory::Light, false, None, Some(19), ["AURA", "RADIUS", "WARM"]),
+    fx_desc(StudioFxId::Halation, "HALATION", "HALATION", FxCategory::Light, false, None, Some(19), ["AURA", "RADIUS", "WARM"]),
     fx_desc(StudioFxId::Orton, "ORTON GLOW", "ORTON", FxCategory::Light, false, None, Some(20), ["MIX", "RADIUS", "SOFT"]),
     fx_desc(StudioFxId::Duotone, "DUOTONE", "DUOTONE", FxCategory::Light, false, None, Some(10), ["MIX", "SHADOW", "LIGHT"]),
     fx_desc(StudioFxId::Posterize, "POSTERIZE", "POSTER", FxCategory::Light, false, None, Some(11), ["LEVELS", "SMOOTH", "MIX"]),
     fx_desc(StudioFxId::Thermal, "THERMAL", "THERMAL", FxCategory::Light, false, None, Some(13), ["MIX", "GAIN", "SHIFT"]),
     fx_desc(StudioFxId::Anaglyph3d, "ANAGLYPH 3D", "ANAGLYPH", FxCategory::Light, false, None, Some(68), ["SHIFT", "FOCUS", "MIX"]),
-    fx_desc(StudioFxId::Dreamdust, "DREAMDUST", "DRMDST", FxCategory::Light, true, None, Some(69), ["DUST", "HAZE", "SPARK"]),
-    fx_desc(StudioFxId::EdgeGlow, "EDGE GLOW", "EDGEGLW", FxCategory::Light, false, None, Some(70), ["EDGE", "AURA", "BASE"]),
-    fx_desc(StudioFxId::GradientMap, "GRADIENT MAP", "GRADMAP", FxCategory::Light, false, None, Some(71), ["CURVE", "SHIFT", "MIX"]),
-    fx_desc(StudioFxId::LightWind, "LIGHT WIND", "LT WIND", FxCategory::Light, true, None, Some(72), ["STREAK", "ANGLE", "GLOW"]),
+    fx_desc(StudioFxId::Dreamdust, "DREAMDUST", "DREAM", FxCategory::Light, true, None, Some(69), ["DUST", "HAZE", "SPARK"]),
+    fx_desc(StudioFxId::EdgeGlow, "EDGE GLOW", "EDGEGLOW", FxCategory::Light, false, None, Some(70), ["EDGE", "AURA", "BASE"]),
+    fx_desc(StudioFxId::GradientMap, "GRADIENT MAP", "GRADIENT", FxCategory::Light, false, None, Some(71), ["CURVE", "SHIFT", "MIX"]),
+    fx_desc(StudioFxId::LightWind, "LIGHT WIND", "WIND", FxCategory::Light, true, None, Some(72), ["STREAK", "ANGLE", "GLOW"]),
     fx_desc(StudioFxId::Prism, "PRISM SPECTRUM", "PRISM", FxCategory::Light, false, None, Some(73), ["SPREAD", "FACET", "GLOW"]),
-    fx_desc(StudioFxId::Warpbloom, "WARPBLOOM", "WRPBLM", FxCategory::Light, true, None, Some(74), ["WARP", "BLOOM", "PULSE"]),
+    fx_desc(StudioFxId::Warpbloom, "WARPBLOOM", "WARP BLM", FxCategory::Light, true, None, Some(74), ["WARP", "BLOOM", "PULSE"]),
     // PAINT (10)
     fx_desc(StudioFxId::InkSobel, "INK / SOBEL", "INK", FxCategory::Paint, false, None, Some(12), ["EDGE", "PAPER", "MIX"]),
     fx_desc(StudioFxId::Chrome, "LIQUID CHROME", "CHROME", FxCategory::Paint, false, None, Some(75), ["CYCLE", "RELIEF", "MIX"]),
@@ -351,7 +351,7 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     fx_desc(StudioFxId::Emboss, "METAL EMBOSS", "EMBOSS", FxCategory::Paint, false, None, Some(77), ["DEPTH", "ANGLE", "COLOR"]),
     fx_desc(StudioFxId::Marble, "VEINED MARBLE", "MARBLE", FxCategory::Paint, false, None, Some(78), ["VEINS", "WARP", "GLOSS"]),
     fx_desc(StudioFxId::MoltenMetal, "MOLTEN METAL", "MOLTEN", FxCategory::Paint, true, None, Some(79), ["FLOW", "HEAT", "SHINE"]),
-    fx_desc(StudioFxId::OilPaint, "OIL PAINT", "OIL PNT", FxCategory::Paint, false, None, Some(80), ["BRUSH", "RELIEF", "SAT"]),
+    fx_desc(StudioFxId::OilPaint, "OIL PAINT", "OIL", FxCategory::Paint, false, None, Some(80), ["BRUSH", "RELIEF", "SAT"]),
     fx_desc(StudioFxId::ThinFilm, "THIN-FILM", "THINFILM", FxCategory::Paint, true, None, Some(81), ["SHIFT", "SPEC", "MIX"]),
     fx_desc(StudioFxId::Watercolor, "WATERCOLOR", "WATERCLR", FxCategory::Paint, false, None, Some(82), ["WASH", "EDGE", "PAPER"]),
     fx_desc(StudioFxId::Waves, "SURFACE WAVES", "WAVES", FxCategory::Paint, true, None, Some(83), ["AMP", "FREQ", "CREST"]),
@@ -359,22 +359,22 @@ pub const ALL_STUDIO_FX: [StudioFxDesc; 93] = [
     fx_desc(StudioFxId::Vhs, "VHS TRACKING", "VHS", FxCategory::Glitch, true, None, Some(23), ["TRACK", "BLEED", "NOISE"]),
     fx_desc(StudioFxId::Glitch, "DIGITAL GLITCH", "GLITCH", FxCategory::Glitch, true, None, Some(24), ["TEAR", "SHIFT", "RATE"]),
     fx_desc(StudioFxId::Beacon, "RADAR BEACON", "BEACON", FxCategory::Glitch, true, None, Some(84), ["SWEEP", "EDGE", "DECAY"]),
-    fx_desc(StudioFxId::Datamosh, "DATAMOSH", "MOSH", FxCategory::Glitch, true, None, Some(85), ["BLOCK", "DRIFT", "SMEAR"]),
-    fx_desc(StudioFxId::DigitalDistortion, "DIGITAL DISTORT", "DIGI DST", FxCategory::Glitch, true, None, Some(86), ["CORRUPT", "RGB", "BANDS"]),
-    fx_desc(StudioFxId::Forensics, "FORENSICS ELA", "FORENSIC", FxCategory::Glitch, false, None, Some(87), ["GAIN", "GRID", "MIX"]),
+    fx_desc(StudioFxId::Datamosh, "DATAMOSH", "DATAMOSH", FxCategory::Glitch, true, None, Some(85), ["BLOCK", "DRIFT", "SMEAR"]),
+    fx_desc(StudioFxId::DigitalDistortion, "DIGITAL DISTORT", "DISTORT", FxCategory::Glitch, true, None, Some(86), ["CORRUPT", "RGB", "BANDS"]),
+    fx_desc(StudioFxId::Forensics, "FORENSICS", "FORENSIC", FxCategory::Glitch, false, None, Some(87), ["GAIN", "GRID", "MIX"]),
     fx_desc(StudioFxId::Lofi, "LOFI FILM", "LOFI", FxCategory::Glitch, false, None, Some(88), ["FADE", "WARM", "SOFT"]),
     fx_desc(StudioFxId::PixelSort, "PIXEL SORT", "PX SORT", FxCategory::Glitch, false, None, Some(89), ["THRESH", "SPAN", "ANGLE"]),
-    fx_desc(StudioFxId::Scanline, "SCANLINE MON", "SCANLINE", FxCategory::Glitch, false, None, Some(90), ["PITCH", "DEPTH", "GLOW"]),
+    fx_desc(StudioFxId::Scanline, "SCANLINE", "SCANLINE", FxCategory::Glitch, false, None, Some(90), ["PITCH", "DEPTH", "GLOW"]),
     // WARP (9)
     fx_desc(StudioFxId::Liquid, "LIQUID REFRACT", "LIQUID", FxCategory::Warp, true, None, Some(21), ["AMP", "DISP", "FLOW"]),
-    fx_desc(StudioFxId::Pinch, "RADIAL PINCH", "PINCH", FxCategory::Warp, false, None, Some(92), ["AMOUNT", "RADIUS", "SOFT"]),
-    fx_desc(StudioFxId::Polar, "POLAR COORDS", "POLAR", FxCategory::Warp, false, None, Some(93), ["ZOOM", "ROTATE", "SEAM"]),
-    fx_desc(StudioFxId::Ripple, "WATER RIPPLE", "RIPPLE", FxCategory::Warp, true, None, Some(94), ["AMP", "FREQ", "DECAY"]),
-    fx_desc(StudioFxId::Shear, "WAVE SHEAR", "SHEAR", FxCategory::Warp, false, None, Some(95), ["AMP", "FREQ", "ANGLE"]),
-    fx_desc(StudioFxId::Smudge, "PAINT SMUDGE", "SMUDGE", FxCategory::Warp, false, None, Some(96), ["LENGTH", "SCALE", "MIX"]),
-    fx_desc(StudioFxId::Spherize, "SPHERIZE LENS", "SPHERIZE", FxCategory::Warp, false, None, Some(97), ["POWER", "RADIUS", "SOFT"]),
+    fx_desc(StudioFxId::Pinch, "RADIAL PINCH", "PINCH", FxCategory::Warp, false, None, Some(92), ["AMOUNT", "RADIUS", "PRISM"]),
+    fx_desc(StudioFxId::Polar, "POLAR COORDS", "POLAR", FxCategory::Warp, false, None, Some(93), ["ZOOM", "CURVE", "ROTATE"]),
+    fx_desc(StudioFxId::Ripple, "WATER RIPPLE", "RIPPLE", FxCategory::Warp, true, None, Some(94), ["FREQ", "AMP", "PRISM"]),
+    fx_desc(StudioFxId::Shear, "WAVE SHEAR", "SHEAR", FxCategory::Warp, false, None, Some(95), ["SLANT", "WAVE", "PRISM"]),
+    fx_desc(StudioFxId::Smudge, "PAINT SMUDGE", "SMUDGE", FxCategory::Warp, false, None, Some(96), ["LENGTH", "SWAY", "ANGLE"]),
+    fx_desc(StudioFxId::Spherize, "SPHERIZE LENS", "SPHERIZE", FxCategory::Warp, false, None, Some(97), ["POWER", "RADIUS", "PRISM"]),
     fx_desc(StudioFxId::Twirl, "VORTEX TWIRL", "TWIRL", FxCategory::Warp, false, None, Some(98), ["ANGLE", "RADIUS", "FALL"]),
-    fx_desc(StudioFxId::ZigZag, "ZIGZAG WAVE", "ZIGZAG", FxCategory::Warp, false, None, Some(99), ["AMP", "FREQ", "ANGLE"]),
+    fx_desc(StudioFxId::ZigZag, "ZIGZAG WAVE", "ZIGZAG", FxCategory::Warp, false, None, Some(99), ["AMP", "FREQ", "PRISM"]),
 ];
 
 pub fn studio_fx_from_u8(v: u8) -> Option<StudioFxId> {
@@ -1413,7 +1413,7 @@ impl GuiState {
             post_chroma: false,
             fx_chroma: 0.25,
             post_grain: false,
-            fx_grain: 16.0,
+            fx_grain: 0.0,
             split_enabled: false,
             split_pos: 0.50,
             depth_ai_enabled: false,
@@ -1680,8 +1680,14 @@ impl GuiState {
 
     pub fn select_studio_fx(&mut self, id: StudioFxId) {
         let desc = studio_fx_desc(id);
+        let changed = self.fx_state.selected_fx != id || self.fx_state.live_fx.is_some();
         if self.fx_state.active_category != FxCategory::All {
             self.fx_state.active_category = desc.category;
+        }
+        if changed {
+            self.fx_state.param_a = 0.5;
+            self.fx_state.param_b = 0.5;
+            self.fx_state.param_c = 0.5;
         }
         match id {
             StudioFxId::MatrixRain => {
@@ -1701,7 +1707,12 @@ impl GuiState {
                 } else {
                     self.fx_mode = FxMode::Clean;
                 }
-                if id == StudioFxId::Clean && !self.fx_is_active() {
+                if id == StudioFxId::Clean {
+                    self.fx_palette = FxPalette::Orig;
+                    self.post_grain = false;
+                    self.fx_grain = 0.0;
+                    self.post_crt = false;
+                    self.post_chroma = false;
                     self.split_enabled = false;
                 }
             }
@@ -1718,6 +1729,48 @@ impl GuiState {
             || (self.post_chroma && self.fx_chroma > 0.001)
             || (self.post_grain && self.fx_grain > 0.001)
             || (self.depth_ai_enabled && self.depth_model_state == DepthModelUiState::Ready)
+    }
+
+    /// Returns `true` when any Studio FX control differs from its clean default (shows `[ RESET ]`).
+    pub fn fx_is_modified(&self) -> bool {
+        self.fx_is_active()
+            || self.split_enabled
+            || (self.fx_speed - 1.0).abs() > 0.01
+            || (self.fx_scale - 0.75).abs() > 0.01
+            || (self.fx_density - 64.0).abs() > 0.5
+            || (self.fx_state.param_a - 0.5).abs() > 0.01
+            || (self.fx_state.param_b - 0.5).abs() > 0.01
+            || (self.fx_state.param_c - 0.5).abs() > 0.01
+    }
+
+    /// Reset all Studio FX modes, sliders, palettes, split compare, and depth toggle to clean defaults.
+    pub fn reset_studio_fx(&mut self) {
+        self.fx_mode = FxMode::Clean;
+        self.fx_state.selected_fx = StudioFxId::Clean;
+        self.fx_state.live_fx = None;
+        self.fx_state.matrix_rain = false;
+        self.fx_state.motion = 0.0;
+        self.fx_state.param_a = 0.5;
+        self.fx_state.param_b = 0.5;
+        self.fx_state.param_c = 0.5;
+        self.fx_palette = FxPalette::Orig;
+        self.fx_bayer = 4;
+        self.fx_scale = 0.75;
+        self.fx_density = 64.0;
+        self.fx_speed = 1.0;
+        self.post_crt = false;
+        self.post_chroma = false;
+        self.post_grain = false;
+        self.fx_grain = 0.0;
+        self.split_enabled = false;
+        self.depth_ai_enabled = false;
+    }
+
+    /// Auto-disable `[ A/B ]` split wipe if turning off a slider/palette leaves zero active FX.
+    pub fn sync_split_guard(&mut self) {
+        if !self.fx_is_active() {
+            self.split_enabled = false;
+        }
     }
 
     /// Toggle `[ A/B ]` split compare via `\` keyboard shortcut (disabled on `Clean` when `!fx_active`).

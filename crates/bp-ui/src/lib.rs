@@ -972,7 +972,7 @@ mod tests {
             s.set_fx_category(FxCategory::Live);
             let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
             let txt = String::from_utf8_lossy(frame.text_bytes());
-            for lbl in ["LIVING", "WATER", "SUNBEAMS", "BREEZE", "PARTICLES", "TWINKLE", "AI 2.5D DEPTH"] {
+            for lbl in ["LIVING", "WATER", "SUNBEAMS", "BREEZE", "PARTICLES", "TWINKLE", "3D DEPTH PARALLAX"] {
                 assert!(txt.contains(lbl), "LIVE tab missing {lbl} at {vw}x{vh}");
             }
             assert!(
@@ -1012,11 +1012,24 @@ mod tests {
             }
         }
 
-        // Ready state emits ToggleDepthAi and toggles depth_ai_enabled cleanly.
+        // Ready state shows PHOTOS ONLY on Shaders (zero dead toggle), and emits ToggleDepthAi on Photos.
         let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
         s.set_fx_category(FxCategory::Live);
         s.depth_model_state = DepthModelUiState::Ready;
-        let (_frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+        let (f_sh, hits_sh) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_sh.text_bytes()).contains("PHOTOS ONLY"));
+        assert!(!hits_sh.iter().any(|h| h.action == HitAction::ToggleDepthAi));
+
+        // Select a photo item (default_items index 1 is a 4K Image): ToggleDepthAi activates cleanly.
+        let photo_id = s
+            .items
+            .iter()
+            .find(|it| it.kind == ItemKind::Image)
+            .expect("default photo item")
+            .id;
+        s.select_asset(photo_id);
+        let (f_img, hits) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(String::from_utf8_lossy(f_img.text_bytes()).contains("OFF"));
         assert!(hits.iter().any(|h| h.action == HitAction::ToggleDepthAi));
         assert!(s.apply_extended_action(HitAction::ToggleDepthAi.extended().unwrap()));
         assert!(s.depth_ai_enabled);
@@ -1752,7 +1765,7 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
             .iter()
             .find(|h| {
                 h.action == HitAction::DragSplitWipe
-                    && (h.w - 136.0).abs() < 0.5
+                    && (h.w - 152.0).abs() < 0.5
                     && (h.h - 24.0).abs() < 0.5
             })
             .expect("Split Wipe badge hit");
@@ -2906,5 +2919,103 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
         st.selected_asset_id = None;
         let (_, hits_empty) = ui.build_frame(&st, 1.0 / 60.0);
         assert!(!hits_empty.iter().any(|h| h.action == HitAction::Apply));
+    }
+
+    #[test]
+    fn v231_mt12_studio_zero_noop_controls_labels_reset_particles_and_ab() {
+        let _g = CLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        let shader_id = s.items.iter().find(|it| it.kind == ItemKind::Shader).unwrap().id;
+        let image_id = s.items.iter().find(|it| it.kind == ItemKind::Image).unwrap().id;
+
+        // 1. Default grain is 0.0 (OFF) when post_grain is false.
+        assert!(!s.post_grain);
+        assert_eq!(s.fx_grain, 0.0);
+
+        // 2. CLEAN on Image: hides no-op SCALE, DENSITY, and SPEED; shows only GRAIN + ORIGINAL header + no RESET/A/B.
+        s.select_asset(image_id);
+        s.select_studio_fx(StudioFxId::Clean);
+        let (f_clean_img, hits_clean_img) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_clean_img = String::from_utf8_lossy(f_clean_img.text_bytes());
+        assert!(txt_clean_img.contains("ORIGINAL"));
+        assert!(txt_clean_img.contains("GRAIN") && txt_clean_img.contains("OFF"));
+        assert!(!hits_clean_img.iter().any(|h| h.action == HitAction::DragScale));
+        assert!(!hits_clean_img.iter().any(|h| h.action == HitAction::DragDensity));
+        assert!(!hits_clean_img.iter().any(|h| h.action == HitAction::DragSpeed));
+        assert!(hits_clean_img.iter().any(|h| h.action == HitAction::DragGrain));
+        assert!(!hits_clean_img.iter().any(|h| h.action == HitAction::SetFxMode(views::FX_RESET_SENTINEL)));
+        assert!(!hits_clean_img.iter().any(|h| h.action == HitAction::ToggleSplit));
+
+        // 3. CLEAN on Shader: reveals SPEED (real for shaders) + GRAIN; still hides no-op SCALE & DENSITY.
+        s.select_asset(shader_id);
+        let (f_clean_sh, hits_clean_sh) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_clean_sh = String::from_utf8_lossy(f_clean_sh.text_bytes());
+        assert!(txt_clean_sh.contains("1.0x"));
+        assert!(!hits_clean_sh.iter().any(|h| h.action == HitAction::DragScale));
+        assert!(!hits_clean_sh.iter().any(|h| h.action == HitAction::DragDensity));
+        assert!(hits_clean_sh.iter().any(|h| h.action == HitAction::DragSpeed));
+
+        // 4. RETRO QUANTIZE on Image: hides no-op SCALE/DENSITY/SPEED; shows RESET + A/B.
+        s.select_asset(image_id);
+        s.select_studio_fx(StudioFxId::Quantize);
+        let (_, hits_q) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(!hits_q.iter().any(|h| h.action == HitAction::DragScale));
+        assert!(!hits_q.iter().any(|h| h.action == HitAction::DragDensity));
+        assert!(!hits_q.iter().any(|h| h.action == HitAction::DragSpeed));
+        assert!(hits_q.iter().any(|h| h.action == HitAction::SetFxMode(views::FX_RESET_SENTINEL)));
+        assert!(hits_q.iter().any(|h| h.action == HitAction::ToggleSplit));
+
+        // 5. BAYER DITHER on Image: labels DENSITY as LEVELS (2..8) and hides no-op SPEED.
+        s.select_studio_fx(StudioFxId::BayerDither);
+        let (f_bayer, hits_bayer) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_bayer = String::from_utf8_lossy(f_bayer.text_bytes());
+        assert!(txt_bayer.contains("LEVELS"));
+        assert!(hits_bayer.iter().any(|h| h.action == HitAction::DragScale));
+        assert!(hits_bayer.iter().any(|h| h.action == HitAction::DragDensity));
+        assert!(!hits_bayer.iter().any(|h| h.action == HitAction::DragSpeed));
+
+        // 6. LIVE -> PARTICLES: hides no-op DENSITY, shows AMOUNT/SPEED/GRAIN, and renders weather selector AUTO|SNOW|FLIES|RAIN|EMBER.
+        s.select_live_fx(LiveFxId::Particles);
+        let (f_part, hits_part) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_part = String::from_utf8_lossy(f_part.text_bytes());
+        assert!(txt_part.contains("AMOUNT") && txt_part.contains("SPEED"));
+        assert!(!hits_part.iter().any(|h| h.action == HitAction::DragDensity));
+        for weather in ["AUTO", "SNOW", "FLIES", "RAIN", "EMBER"] {
+            assert!(txt_part.contains(weather), "PARTICLES missing weather chip {weather}");
+        }
+        assert!(hits_part.iter().any(|h| matches!(h.action, HitAction::SetFxPalette(_))));
+
+        // 7. A/B Split badge uses user-friendly BEFORE · 50% · AFTER copy (no raw X:0640 jargon).
+        s.split_enabled = true;
+        s.set_split_pos(0.5, true);
+        let (f_ab, _) = ui.build_frame(&s, 1.0 / 60.0);
+        let txt_ab = String::from_utf8_lossy(f_ab.text_bytes());
+        assert!(txt_ab.contains("BEFORE · 50% · AFTER"));
+        assert!(!txt_ab.contains("X:0"));
+
+        // 8. Reset Studio FX restores every field back to clean defaults.
+        s.fx_speed = 1.8;
+        s.fx_palette = FxPalette::GameBoy;
+        s.post_grain = true;
+        s.fx_grain = 20.0;
+        s.reset_studio_fx();
+        assert!(!s.fx_is_active());
+        assert!(!s.fx_is_modified());
+        assert_eq!(s.fx_speed, 1.0);
+        assert_eq!(s.fx_grain, 0.0);
+        assert!(!s.post_grain);
+        assert!(!s.split_enabled);
+
+        // 9. Shader-verified param labels & de-jargoned chip labels.
+        assert_eq!(studio_fx_desc(StudioFxId::Ripple).param_labels, ["FREQ", "AMP", "PRISM"]);
+        assert_eq!(studio_fx_desc(StudioFxId::Shear).param_labels, ["SLANT", "WAVE", "PRISM"]);
+        assert_eq!(studio_fx_desc(StudioFxId::Polar).param_labels, ["ZOOM", "CURVE", "ROTATE"]);
+        assert_eq!(studio_fx_desc(StudioFxId::MotionBlur).param_labels, ["LENGTH", "ANGLE", "STREAK"]);
+        assert_eq!(studio_fx_desc(StudioFxId::Smudge).param_labels, ["LENGTH", "SWAY", "ANGLE"]);
+        assert_eq!(studio_fx_desc(StudioFxId::AnimatedAscii).short_label, "ASC WAVE");
+        assert_eq!(studio_fx_desc(StudioFxId::Halation).short_label, "HALATION");
+        assert_eq!(studio_fx_desc(StudioFxId::DigitalDistortion).short_label, "DISTORT");
     }
 }
