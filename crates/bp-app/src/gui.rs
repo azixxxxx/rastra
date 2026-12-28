@@ -1551,7 +1551,15 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::DismissStatus
         | HitAction::ToggleStudioDrawer
         | HitAction::SelectSavedAsset(_)
-        | HitAction::ApplySavedAsset(_) => Some(top.action),
+        | HitAction::ApplySavedAsset(_)
+        | HitAction::SelectMonitor(_)
+        | HitAction::TargetAll
+        | HitAction::SetFit(_)
+        | HitAction::SetRenderScale(_)
+        | HitAction::SetFps(_)
+        | HitAction::TogglePauseFs
+        | HitAction::TogglePauseBat
+        | HitAction::SetAutoAdapt(_) => Some(top.action),
         HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => {
             Some(top.action)
         }
@@ -2952,6 +2960,432 @@ impl Drop for MonitorProbeWorker {
         } else {
             drop(h);
         }
+    }
+}
+
+/// Debounce ceiling for unchanged-state inspection snapshots (`RASTRA_UI_TEST_INSPECT_FILE`).
+const UI_INSPECT_DEBOUNCE: Duration = Duration::from_millis(50);
+
+/// Opt-in, test-only deterministic live GUI state & hit-region inspector (`RASTRA_UI_TEST_INSPECT_FILE`).
+///
+/// 100% no-op when the env var is unset. Writes compact JSON atomically (temp sibling + replace)
+/// after `Present`, flushing immediately on any semantic state or hit-rect change and debouncing
+/// pure idle/animation ticks to keep disk I/O negligible. Never serializes API keys or secrets.
+struct UiTestInspector {
+    path: PathBuf,
+    seq: u64,
+    last_write_at: Option<Instant>,
+    last_state_sig: u64,
+    last_error_msg: Option<String>,
+}
+
+fn round2_finite(v: f32) -> f64 {
+    if v.is_finite() {
+        ((v as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn round3_finite(v: f32) -> f64 {
+    if v.is_finite() {
+        ((v as f64) * 1000.0).round() / 1000.0
+    } else {
+        1.0
+    }
+}
+
+fn gui_view_inspect_name(v: GuiView) -> &'static str {
+    match v {
+        GuiView::Library => "library",
+        GuiView::Studio => "studio",
+        GuiView::Displays => "displays",
+    }
+}
+
+fn filter_tab_inspect_name(f: FilterTab) -> &'static str {
+    match f {
+        FilterTab::All => "all",
+        FilterTab::Curated => "curated",
+        FilterTab::Wallhaven => "wallhaven",
+        FilterTab::Space => "space",
+        FilterTab::Konachan => "konachan",
+        FilterTab::AlphaCoders => "alphacoders",
+        FilterTab::Shaders => "shaders",
+    }
+}
+
+fn content_purity_inspect_name(p: ContentPurity) -> &'static str {
+    match p {
+        ContentPurity::Sfw => "sfw",
+        ContentPurity::Sketchy => "sketchy",
+        ContentPurity::Nsfw => "nsfw",
+    }
+}
+
+fn hit_action_inspect_name(action: HitAction) -> String {
+    if action.is_blocker() {
+        return "Block".to_string();
+    }
+    if let Some(ext) = action.extended() {
+        return match ext {
+            ExtendedHitAction::ToggleWallhavenKeyEdit => "ToggleWallhavenKeyEdit".to_string(),
+            ExtendedHitAction::ClearWallhavenKey => "ClearWallhavenKey".to_string(),
+            ExtendedHitAction::ToggleDepthAi => "ToggleDepthAi".to_string(),
+            ExtendedHitAction::InstallDepthModel => "InstallDepthModel".to_string(),
+            ExtendedHitAction::ToggleKonachanEnabled => "ToggleKonachanEnabled".to_string(),
+            ExtendedHitAction::ToggleAlphaCodersKeyEdit => "ToggleAlphaCodersKeyEdit".to_string(),
+            ExtendedHitAction::ClearAlphaCodersKey => "ClearAlphaCodersKey".to_string(),
+            ExtendedHitAction::FocusAlphaCodersKey => "FocusAlphaCodersKey".to_string(),
+            ExtendedHitAction::FocusWallhavenKey => "FocusWallhavenKey".to_string(),
+            ExtendedHitAction::SelectLiveFx(c) => format!("SelectLiveFx:{c}"),
+            ExtendedHitAction::SetWallhavenSorting(c) => format!("SetWallhavenSorting:{c}"),
+            ExtendedHitAction::SetWallhavenTopRange(c) => format!("SetWallhavenTopRange:{c}"),
+            ExtendedHitAction::SetWallhavenTopic(c) => format!("SetWallhavenTopic:{c}"),
+            ExtendedHitAction::SetContentPurity(c) => format!("SetContentPurity:{c}"),
+            ExtendedHitAction::SetColorFilter(None) => "SetColorFilter:none".to_string(),
+            ExtendedHitAction::SetColorFilter(Some(rgb)) => format!("SetColorFilter:{rgb:06x}"),
+        };
+    }
+    match action {
+        HitAction::TabLibrary => "TabLibrary".to_string(),
+        HitAction::TabStudio => "TabStudio".to_string(),
+        HitAction::TabDisplays => "TabDisplays".to_string(),
+        HitAction::TogglePause => "TogglePause".to_string(),
+        HitAction::Apply => "Apply".to_string(),
+        HitAction::ThemeSwatch(i) => format!("ThemeSwatch:{i}"),
+        HitAction::SelectItem(i) => format!("SelectItem:{i}"),
+        HitAction::ApplyItem(i) => format!("ApplyItem:{i}"),
+        HitAction::OpenItemStudio(i) => format!("OpenItemStudio:{i}"),
+        HitAction::SelectAsset(id) => format!("SelectAsset:{id:016x}"),
+        HitAction::ApplyAsset(id) => format!("ApplyAsset:{id:016x}"),
+        HitAction::OpenAssetStudio(id) => format!("OpenAssetStudio:{id:016x}"),
+        HitAction::ToggleStudioDrawer => "ToggleStudioDrawer".to_string(),
+        HitAction::SelectSavedAsset(id) => format!("SelectSavedAsset:{id:016x}"),
+        HitAction::ApplySavedAsset(id) => format!("ApplySavedAsset:{id:016x}"),
+        HitAction::SetFxMode(c) => format!("SetFxMode:{c}"),
+        HitAction::SetFxCategory(c) => format!("SetFxCategory:{c}"),
+        HitAction::SelectStudioFx(c) => format!("SelectStudioFx:{c}"),
+        HitAction::SetFxPalette(c) => format!("SetFxPalette:{c}"),
+        HitAction::SetFxBayer(c) => format!("SetFxBayer:{c}"),
+        HitAction::TogglePostCrt => "TogglePostCrt".to_string(),
+        HitAction::TogglePostChroma => "TogglePostChroma".to_string(),
+        HitAction::TogglePostGrain => "TogglePostGrain".to_string(),
+        HitAction::ToggleSplit => "ToggleSplit".to_string(),
+        HitAction::DismissStatus => "DismissStatus".to_string(),
+        HitAction::DragScale => "DragScale".to_string(),
+        HitAction::DragDensity => "DragDensity".to_string(),
+        HitAction::DragSpeed => "DragSpeed".to_string(),
+        HitAction::DragGrain => "DragGrain".to_string(),
+        HitAction::DragCrt => "DragCrt".to_string(),
+        HitAction::DragChroma => "DragChroma".to_string(),
+        HitAction::DragSplitWipe => "DragSplitWipe".to_string(),
+        HitAction::ToggleFxMotion => "ToggleFxMotion".to_string(),
+        HitAction::DragFxMotion => "DragFxMotion".to_string(),
+        HitAction::DragFxParam(i) => format!("DragFxParam:{i}"),
+        HitAction::DragFxChipScroll => "DragFxChipScroll".to_string(),
+        HitAction::FocusFxSearch => "FocusFxSearch".to_string(),
+        HitAction::ClearFxSearch => "ClearFxSearch".to_string(),
+        HitAction::SetFilter(c) => format!("SetFilter:{c}"),
+        HitAction::ToggleFilters => "ToggleFilters".to_string(),
+        HitAction::SetResolutionFilter(c) => format!("SetResolutionFilter:{c}"),
+        HitAction::SetAspectFilter(c) => format!("SetAspectFilter:{c}"),
+        HitAction::SetKindFilter(c) => format!("SetKindFilter:{c}"),
+        HitAction::SetWallhavenEnabled(on) => format!("SetWallhavenEnabled:{on}"),
+        HitAction::SetWallhavenCategory(c) => format!("SetWallhavenCategory:{c}"),
+        HitAction::EnableWallhaven => "EnableWallhaven".to_string(),
+        HitAction::ResetFilters => "ResetFilters".to_string(),
+        HitAction::ToggleSearch => "ToggleSearch".to_string(),
+        HitAction::ToggleImport => "ToggleImport".to_string(),
+        HitAction::FocusSearch => "FocusSearch".to_string(),
+        HitAction::FocusImport => "FocusImport".to_string(),
+        HitAction::SelectMonitor(i) => format!("SelectMonitor:{i}"),
+        HitAction::TargetAll => "TargetAll".to_string(),
+        HitAction::SetFit(c) => format!("SetFit:{c}"),
+        HitAction::SetRenderScale(c) => format!("SetRenderScale:{c}"),
+        HitAction::SetFps(f) => format!("SetFps:{f}"),
+        HitAction::TogglePauseFs => "TogglePauseFs".to_string(),
+        HitAction::TogglePauseBat => "TogglePauseBat".to_string(),
+        HitAction::SetAutoAdapt(on) => format!("SetAutoAdapt:{on}"),
+    }
+}
+
+fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegion]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    (round2_finite(state.viewport_w).to_bits()).hash(&mut h);
+    (round2_finite(state.viewport_h).to_bits()).hash(&mut h);
+    (round3_finite(state.ui_scale).to_bits()).hash(&mut h);
+    gui_view_inspect_name(state.view).hash(&mut h);
+    state.theme_id.as_id().hash(&mut h);
+    filter_tab_inspect_name(state.filter).hash(&mut h);
+    content_purity_inspect_name(state.content_purity).hash(&mut h);
+    state.effective_selected_id().hash(&mut h);
+    state.applied_asset_id.hash(&mut h);
+    state.applied_dirty.hash(&mut h);
+    state.ipc_busy.hash(&mut h);
+    preview_pending.hash(&mut h);
+    state.studio_drawer_open.hash(&mut h);
+    state.filters_open.hash(&mut h);
+    state.search_open.hash(&mut h);
+    state.query.hash(&mut h);
+    state.auto_adapt.hash(&mut h);
+    state.drag_over_window.hash(&mut h);
+    state.daemon_running.hash(&mut h);
+    state.daemon_paused.hash(&mut h);
+    state.daemon_auto_paused.hash(&mut h);
+    state.saved_items.len().hash(&mut h);
+    state.items.len().hash(&mut h);
+    state.status.hash(&mut h);
+    state.status_is_visible().hash(&mut h);
+    hits.len().hash(&mut h);
+    for hr in hits {
+        hit_action_inspect_name(hr.action).hash(&mut h);
+        (hr.x.round() as i32).hash(&mut h);
+        (hr.y.round() as i32).hash(&mut h);
+        (hr.w.round() as i32).hash(&mut h);
+        (hr.h.round() as i32).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_ui_inspect_json(
+    frame_id: u64,
+    present_id: u64,
+    state: &GuiState,
+    preview_pending: bool,
+    hits: &[HitRegion],
+) -> String {
+    let hits_json: Vec<serde_json::Value> = hits
+        .iter()
+        .map(|hr| {
+            serde_json::json!({
+                "action": hit_action_inspect_name(hr.action),
+                "x": round2_finite(hr.x),
+                "y": round2_finite(hr.y),
+                "w": round2_finite(hr.w),
+                "h": round2_finite(hr.h),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "frame_id": frame_id,
+        "present_id": present_id,
+        "viewport_w": round2_finite(state.viewport_w),
+        "viewport_h": round2_finite(state.viewport_h),
+        "ui_scale": round3_finite(state.ui_scale),
+        "view": gui_view_inspect_name(state.view),
+        "theme_id": state.theme_id.as_id(),
+        "filter": filter_tab_inspect_name(state.filter),
+        "purity": content_purity_inspect_name(state.content_purity),
+        "selected_id": state.effective_selected_id().map(|id| format!("{id:016x}")),
+        "applied_id": state.applied_asset_id.map(|id| format!("{id:016x}")),
+        "applied_dirty": state.applied_dirty,
+        "ipc_busy": state.ipc_busy,
+        "preview_pending": preview_pending,
+        "studio_drawer_open": state.studio_drawer_open,
+        "filters_open": state.filters_open,
+        "search_open": state.search_open,
+        "query": state.query,
+        "auto_adapt": state.auto_adapt,
+        "drag_over_window": state.drag_over_window,
+        "daemon_running": state.daemon_running,
+        "daemon_paused": state.daemon_paused,
+        "daemon_auto_paused": state.daemon_auto_paused,
+        "saved_count": state.saved_items.len(),
+        "items_count": state.items.len(),
+        "status": state.status,
+        "status_visible": state.status_is_visible(),
+        "hits": hits_json,
+    });
+    payload.to_string()
+}
+
+impl UiTestInspector {
+    fn from_env() -> Option<Self> {
+        let raw = std::env::var_os("RASTRA_UI_TEST_INSPECT_FILE")?;
+        if raw.is_empty() || raw.to_string_lossy().trim().is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        if path.file_name().is_none() {
+            eprintln!(
+                "rastra: ignoring RASTRA_UI_TEST_INSPECT_FILE without file name: {}",
+                path.display()
+            );
+            return None;
+        }
+        Some(Self::new(path))
+    }
+
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            seq: 0,
+            last_write_at: None,
+            last_state_sig: 0,
+            last_error_msg: None,
+        }
+    }
+
+    fn log_error_once(&mut self, msg: String) {
+        if self.last_error_msg.as_deref() != Some(msg.as_str()) {
+            eprintln!("{msg}");
+            self.last_error_msg = Some(msg);
+        }
+    }
+
+    fn cleanup_owned_tmp(&mut self, tmp_path: &Path) {
+        if let Err(e) = fs::remove_file(tmp_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.log_error_once(format!(
+                "rastra: ui inspect tmp cleanup failed ({}): {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+
+    fn is_transient_rename_err(e: &std::io::Error) -> bool {
+        #[cfg(windows)]
+        {
+            e.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        }
+        #[cfg(not(windows))]
+        {
+            e.kind() == std::io::ErrorKind::PermissionDenied
+        }
+    }
+
+    fn on_present(
+        &mut self,
+        frame_id: u64,
+        present_id: u64,
+        state: &GuiState,
+        preview_pending: bool,
+        hits: &[HitRegion],
+        now: Instant,
+    ) -> bool {
+        let sig = ui_inspect_state_sig(state, preview_pending, hits);
+        let due = match self.last_write_at {
+            None => true,
+            Some(prev) => {
+                let elapsed = now.duration_since(prev);
+                if self.last_error_msg.is_some() {
+                    // Rate-limit retries on persistent I/O errors so we never stall every frame.
+                    elapsed >= UI_INSPECT_DEBOUNCE
+                } else {
+                    sig != self.last_state_sig || elapsed >= UI_INSPECT_DEBOUNCE
+                }
+            }
+        };
+        if !due {
+            return false;
+        }
+        let Some(file_name_os) = self.path.file_name() else {
+            self.last_write_at = Some(now);
+            self.log_error_once(format!(
+                "rastra: ui inspect path missing file name: {}",
+                self.path.display()
+            ));
+            return false;
+        };
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                self.last_write_at = Some(now);
+                self.log_error_once(format!(
+                    "rastra: ui inspect refused non-regular target: {}",
+                    self.path.display()
+                ));
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                self.last_write_at = Some(now);
+                self.log_error_once(format!("rastra: ui inspect metadata check failed: {e}"));
+                return false;
+            }
+        }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            self.last_write_at = Some(now);
+            self.log_error_once(format!("rastra: ui inspect mkdir failed: {e}"));
+            return false;
+        }
+
+        let file_name = file_name_os.to_string_lossy().into_owned();
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for _ in 0..16u8 {
+            self.seq = self.seq.wrapping_add(1);
+            let tmp_name = format!("{file_name}.{}.{}.tmp", std::process::id(), self.seq);
+            let candidate = self.path.with_file_name(tmp_name);
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    self.last_write_at = Some(now);
+                    self.log_error_once(format!("rastra: ui inspect tmp create failed: {e}"));
+                    return false;
+                }
+            }
+        }
+        let Some((tmp_path, mut tmp_file)) = created else {
+            self.last_write_at = Some(now);
+            self.log_error_once("rastra: ui inspect could not allocate unique tmp file".to_string());
+            return false;
+        };
+
+        let json = build_ui_inspect_json(frame_id, present_id, state, preview_pending, hits);
+        if let Err(e) = tmp_file.write_all(json.as_bytes()) {
+            drop(tmp_file);
+            self.cleanup_owned_tmp(&tmp_path);
+            self.last_write_at = Some(now);
+            self.log_error_once(format!("rastra: ui inspect tmp write failed: {e}"));
+            return false;
+        }
+        drop(tmp_file);
+
+        let mut last_err = None;
+        for attempt in 0..6u8 {
+            match fs::rename(&tmp_path, &self.path) {
+                Ok(()) => {
+                    self.last_write_at = Some(now);
+                    self.last_state_sig = sig;
+                    self.last_error_msg = None;
+                    return true;
+                }
+                Err(e) if Self::is_transient_rename_err(&e) && attempt < 5 => {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        self.cleanup_owned_tmp(&tmp_path);
+        self.last_write_at = Some(now);
+        if let Some(e) = last_err {
+            self.log_error_once(format!("rastra: ui inspect atomic replace failed: {e}"));
+        }
+        false
     }
 }
 
@@ -5126,16 +5560,32 @@ pub fn run_gui(
     state.ui_scale = sanitize_live_ui_scale(ws);
     state.sync_layout();
 
+    let mut ui_inspector = UiTestInspector::from_env();
+    let mut frame_id: u64 = 0;
+    let mut present_id: u64 = 0;
+
     // Render and Present Frame 0 IMMEDIATELY (zero blocking `upload_initial_hero` / CPU synth).
     let (mut last_hits, mut last_window) = {
+        frame_id = frame_id.wrapping_add(1);
         let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, 1.0 / 60.0);
         if let Err(rc) = pres.present(&frame, state.ui_scale) {
             let _ = writeln!(err, "GUI initial present failed (code {rc})");
             host.preview_release();
             return 1;
         }
+        present_id = present_id.wrapping_add(1);
         (hits, window)
     };
+    if let Some(insp) = ui_inspector.as_mut() {
+        insp.on_present(
+            frame_id,
+            present_id,
+            &state,
+            pres.preview_pending(),
+            &last_hits,
+            Instant::now(),
+        );
+    }
     if std::env::var_os("RASTRA_PERF_LOG").is_some() {
         let _ = writeln!(
             out,
@@ -5770,6 +6220,7 @@ pub fn run_gui(
                                 }
                                 state.search_open = true;
                                 state.import_open = false;
+                                state.filters_open = false;
                                 state.cancel_wh_api_key_edit();
                                 state.cancel_ac_api_key_edit();
                             }
@@ -6879,6 +7330,7 @@ pub fn run_gui(
                                 state.search_open = !state.search_open;
                                 if state.search_open {
                                     state.import_open = false;
+                                    state.filters_open = false;
                                     state.cancel_wh_api_key_edit();
                                     state.cancel_ac_api_key_edit();
                                 }
@@ -6887,6 +7339,7 @@ pub fn run_gui(
                                 // A05-10: clicking an open Search input keeps it focused (never closes).
                                 state.search_open = true;
                                 state.import_open = false;
+                                state.filters_open = false;
                                 state.cancel_wh_api_key_edit();
                                 state.cancel_ac_api_key_edit();
                             }
@@ -7950,6 +8403,7 @@ pub fn run_gui(
             if state.view == GuiView::Library {
                 state.sync_layout();
             }
+            frame_id = frame_id.wrapping_add(1);
             let present_res = {
                 let (frame, hits, window) = ui_ctx.build_frame_with_window(&state, dt);
                 last_hits = hits;
@@ -7973,6 +8427,17 @@ pub fn run_gui(
                 let _ = writeln!(err, "GUI present failed (code {rc})");
                 exit_code = 1;
                 break;
+            }
+            present_id = present_id.wrapping_add(1);
+            if let Some(insp) = ui_inspector.as_mut() {
+                insp.on_present(
+                    frame_id,
+                    present_id,
+                    &state,
+                    pres.preview_pending(),
+                    &last_hits,
+                    now,
+                );
             }
             frame_dirty = motion_active
                 || fade_active
@@ -10846,5 +11311,175 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v240_mt07_ui_test_inspector_schema_no_secrets_debounce_and_atomic_write() {
+        let root = std::env::temp_dir().join(format!(
+            "rastra_mt07_ui_inspect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let inspect_path = root.join("nested").join("inspect.json");
+
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        state.viewport_w = 1280.0;
+        state.viewport_h = 760.0;
+        state.ui_scale = 2.0;
+        state.filter = FilterTab::Wallhaven;
+        state.content_purity = ContentPurity::Sfw;
+        state.wh_api_key_input = "SECRET_WH_KEY_1234567890".to_string();
+        state.ac_api_key_input = "SECRET_AC_KEY_0987654321".to_string();
+        state.set_status_info("THEME: TWILIGHT SLATE".to_string());
+
+        let hits = vec![
+            HitRegion {
+                action: HitAction::BLOCK,
+                x: 230.0,
+                y: 24.0,
+                w: 820.0,
+                h: 40.0,
+            },
+            HitRegion {
+                action: HitAction::TabLibrary,
+                x: 366.0,
+                y: 24.0,
+                w: 58.0,
+                h: 40.0,
+            },
+            HitRegion {
+                action: HitAction::ThemeSwatch(2),
+                x: 970.0,
+                y: 32.5,
+                w: 15.0,
+                h: 24.0,
+            },
+            HitRegion {
+                action: HitAction::set_content_purity(1),
+                x: 500.0,
+                y: 700.0,
+                w: 44.0,
+                h: 22.0,
+            },
+        ];
+
+        let mut insp = UiTestInspector::new(inspect_path.clone());
+        let t0 = Instant::now();
+        assert!(insp.on_present(1, 1, &state, false, &hits, t0));
+        let raw = fs::read_to_string(&inspect_path).expect("read inspect json");
+        assert!(
+            !raw.contains("SECRET_WH_KEY") && !raw.contains("SECRET_AC_KEY"),
+            "inspect json must never leak API keys: {raw}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid compact json");
+        assert_eq!(v["frame_id"], 1);
+        assert_eq!(v["present_id"], 1);
+        assert_eq!(v["viewport_w"], 1280.0);
+        assert_eq!(v["viewport_h"], 760.0);
+        assert_eq!(v["ui_scale"], 2.0);
+        assert_eq!(v["view"], "library");
+        assert_eq!(v["theme_id"], "twilight_slate");
+        assert_eq!(v["filter"], "wallhaven");
+        assert_eq!(v["purity"], "sfw");
+        assert_eq!(v["ipc_busy"], false);
+        assert_eq!(v["preview_pending"], false);
+        assert_eq!(v["studio_drawer_open"], false);
+        assert_eq!(v["filters_open"], false);
+        assert_eq!(v["status"], "THEME: TWILIGHT SLATE");
+        assert_eq!(v["status_visible"], true);
+        let arr = v["hits"].as_array().expect("hits array");
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["action"], "Block");
+        assert_eq!(arr[1]["action"], "TabLibrary");
+        assert_eq!(arr[2]["action"], "ThemeSwatch:2");
+        assert_eq!(arr[3]["action"], "SetContentPurity:1");
+
+        // Same state within debounce window -> skipped.
+        assert!(!insp.on_present(2, 2, &state, false, &hits, t0 + Duration::from_millis(10)));
+
+        // Semantic state change within debounce window -> flushed immediately.
+        state.ipc_busy = true;
+        state.set_view(GuiView::Studio);
+        state.studio_drawer_open = true;
+        assert!(insp.on_present(3, 3, &state, true, &hits, t0 + Duration::from_millis(15)));
+        let v2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&inspect_path).expect("read v2"))
+                .expect("valid v2 json");
+        assert_eq!(v2["frame_id"], 3);
+        assert_eq!(v2["present_id"], 3);
+        assert_eq!(v2["view"], "studio");
+        assert_eq!(v2["ipc_busy"], true);
+        assert_eq!(v2["preview_pending"], true);
+        assert_eq!(v2["studio_drawer_open"], true);
+
+        // Same state after debounce window -> flushed.
+        assert!(insp.on_present(4, 4, &state, true, &hits, t0 + Duration::from_millis(80)));
+
+        // Pre-existing sibling tmp collision must advance seq without deleting foreign file.
+        let colliding_tmp = inspect_path.with_file_name(format!(
+            "inspect.json.{}.{}.tmp",
+            std::process::id(),
+            insp.seq.wrapping_add(1)
+        ));
+        fs::write(&colliding_tmp, b"foreign").expect("seed colliding tmp");
+        assert!(insp.on_present(5, 5, &state, true, &hits, t0 + Duration::from_millis(150)));
+        assert_eq!(
+            fs::read(&colliding_tmp).expect("foreign file must survive"),
+            b"foreign"
+        );
+        fs::remove_file(&colliding_tmp).expect("clean foreign tmp");
+
+        // Directory destination must be refused cleanly without panic and throttle immediate retries.
+        let dir_target = root.join("dir_target");
+        fs::create_dir_all(&dir_target).expect("mkdir dir_target");
+        let mut dir_insp = UiTestInspector::new(dir_target.clone());
+        assert!(!dir_insp.on_present(1, 1, &state, false, &hits, t0));
+        assert!(dir_insp.last_error_msg.is_some());
+        assert!(!dir_insp.on_present(2, 2, &state, false, &hits, t0 + Duration::from_millis(5)));
+
+        // Zero leftover .tmp files in directory.
+        let leftover_tmp = fs::read_dir(inspect_path.parent().unwrap())
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "no leftover .tmp files after atomic replace");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v240_mt07_hover_chrome_hit_includes_displays_and_command_blade_controls() {
+        let actions = [
+            HitAction::TabLibrary,
+            HitAction::TabStudio,
+            HitAction::TabDisplays,
+            HitAction::TogglePause,
+            HitAction::Apply,
+            HitAction::ThemeSwatch(2),
+            HitAction::DismissStatus,
+            HitAction::ToggleStudioDrawer,
+            HitAction::SelectMonitor(0),
+            HitAction::TargetAll,
+            HitAction::SetFit(1),
+            HitAction::SetRenderScale(2),
+            HitAction::SetFps(60),
+            HitAction::TogglePauseFs,
+            HitAction::TogglePauseBat,
+            HitAction::SetAutoAdapt(true),
+        ];
+        for act in actions {
+            let hits = [HitRegion {
+                action: act,
+                x: 10.0,
+                y: 20.0,
+                w: 40.0,
+                h: 24.0,
+            }];
+            assert_eq!(
+                hover_chrome_hit(&hits, 25.0, 30.0),
+                Some(act),
+                "hover_chrome_hit must preserve {act:?}"
+            );
+        }
     }
 }

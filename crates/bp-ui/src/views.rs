@@ -226,6 +226,40 @@ pub fn build_frame_with_window<'a>(
     (Frame::from_raw(ctx, out), b.hits, lib_window)
 }
 
+fn status_toast_rect(state: &GuiState, vw: f32, vh: f32) -> Option<(f32, f32, f32, f32, f32)> {
+    let raw = state.status.trim();
+    if raw.is_empty() || !state.status_is_visible() {
+        return None;
+    }
+    let min_x = if state.view == GuiView::Studio && state.studio_drawer_open {
+        let (dx, _, dw, _) = studio_drawer_rect(state);
+        dx + dw + 12.0
+    } else {
+        32.0
+    };
+    let max_right = (vw - 24.0).max(min_x + 186.0);
+    let avail_w = (max_right - min_x).max(186.0);
+    let max_tw = (vw - 64.0).clamp(220.0, 560.0).min(avail_w);
+    let max_text_w = (max_tw - 56.0).max(110.0);
+    let msg = raw.to_uppercase();
+    let est_w = crate::text_fit::estimate_text_width(&msg, BP_FONT_MONO_SEMI, 8.8, 0.25);
+    let tw = (est_w + 56.0).clamp(186.0f32.min(max_tw), max_tw);
+    let actual_text_w = (tw - 56.0).min(max_text_w).max(80.0);
+    let th = 26.0;
+    let centered_x = (vw - tw) * 0.5;
+    let tx = if state.view == GuiView::Studio && state.studio_drawer_open {
+        centered_x.clamp(min_x, (max_right - tw).max(min_x))
+    } else {
+        centered_x
+    };
+    let ty = if state.view == GuiView::Displays {
+        if vh < 520.0 { vh - th - 4.0 } else { vh - th - 22.0 }
+    } else {
+        CMD_BLADE_TOP + CMD_BLADE_H + 10.0
+    };
+    Some((tx, ty, tw, th, actual_text_w))
+}
+
 fn draw_status_toast(
     state: &GuiState,
     b: &mut UiBuilder,
@@ -234,27 +268,15 @@ fn draw_status_toast(
     vh: f32,
     lw: f32,
 ) {
-    let raw = state.status.trim();
-    if raw.is_empty() {
+    let Some((tx, ty, tw, th, actual_text_w)) = status_toast_rect(state, vw, vh) else {
         return;
-    }
+    };
+    let raw = state.status.trim();
     b.cur_z = 20;
     let is_err = state.status_is_error();
     let is_busy = state.status_is_busy();
-    let max_tw = (vw - 64.0).clamp(220.0, 560.0);
-    let max_text_w = (max_tw - 56.0).max(110.0);
     let msg = raw.to_uppercase();
-    let est_w = crate::text_fit::estimate_text_width(&msg, BP_FONT_MONO_SEMI, 8.8, 0.25);
-    let tw = (est_w + 56.0).clamp(186.0, max_tw);
-    let actual_text_w = (tw - 56.0).min(max_text_w).max(80.0);
     let fitted = truncate_with_ellipsis(&msg, actual_text_w, BP_FONT_MONO_SEMI, 8.8, 0.25);
-    let th = 26.0;
-    let tx = (vw - tw) * 0.5;
-    let ty = if state.view == GuiView::Displays {
-        if vh < 520.0 { vh - th - 4.0 } else { vh - th - 22.0 }
-    } else {
-        CMD_BLADE_TOP + CMD_BLADE_H + 10.0
-    };
     let hovered = state.hovered_hit == Some(HitAction::DismissStatus);
     let border = if is_err {
         pal.accent
@@ -1842,21 +1864,23 @@ fn draw_library_masonry(
             ph.style.border_w = lw;
             b.open(&ph);
             b.close();
-            let title_max = (card.w - 24.0).max(16.0);
-            let clean_ph = clean_card_title(&item.title, item.source);
-            let title = truncate_with_ellipsis(&clean_ph, title_max, BP_FONT_SANS_SEMI, 10.5, 0.35);
-            b.raw_text(
-                &title,
-                card.x + 12.0,
-                card.y + card.h * 0.5 - 6.0,
-                title_max,
-                14.0,
-                BP_FONT_SANS_SEMI,
-                10.5,
-                pal.ink,
-                0.35,
-                BP_UI_FLAG_TEXT_CENTER,
-            );
+            if state.hovered_asset_id != Some(card.asset_id) {
+                let title_max = (card.w - 24.0).max(16.0);
+                let clean_ph = clean_card_title(&item.title, item.source);
+                let title = truncate_with_ellipsis(&clean_ph, title_max, BP_FONT_SANS_SEMI, 10.5, 0.35);
+                b.raw_text(
+                    &title,
+                    card.x + 12.0,
+                    card.y + card.h * 0.5 - 6.0,
+                    title_max,
+                    14.0,
+                    BP_FONT_SANS_SEMI,
+                    10.5,
+                    pal.ink,
+                    0.35,
+                    BP_UI_FLAG_TEXT_CENTER,
+                );
+            }
         }
         b.hit(HitAction::SelectAsset(card.asset_id), card.x, card.y, card.w, card.h);
     }
@@ -4085,15 +4109,33 @@ fn draw_top_command_blade(state: &GuiState, b: &mut UiBuilder, pal: &ThemePalett
     }
 
     // Crisp 0px floating theme tooltip when hovering a swatch in the Command Blade.
+    // Suppress when it would collide with a visible top status toast (or duplicate the just-clicked theme toast).
     if let Some((center_x, tp)) = hovered_swatch {
-        b.cur_z = 24;
         let tip = format!("{} {}", tp.index_tag, tp.display_name);
         let tip_w = (crate::text_fit::estimate_text_width(&tip, BP_FONT_MONO_SEMI, 8.2, 0.25) + 18.0).clamp(96.0, 180.0);
         let tip_h = 20.0;
         let tip_x = snap_pt((center_x - tip_w * 0.5).clamp(12.0, (vw - tip_w - 12.0).max(12.0)), b.scale);
         let tip_y = snap_pt(by + CMD_BLADE_H + 6.0, b.scale);
-        b.raw_glass(tip_x, tip_y, tip_w, tip_h, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.84)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
-        b.raw_text(&tip, tip_x, tip_y, tip_w, tip_h, BP_FONT_MONO_SEMI, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        let collides_toast = state.view != GuiView::Displays
+            && status_toast_rect(state, vw, state.viewport_h.max(MIN_VIEWPORT_H)).is_some_and(
+                |(tx, ty, tw, th, _)| {
+                    let same_theme_toast = state
+                        .status
+                        .trim()
+                        .to_ascii_uppercase()
+                        .starts_with(&format!("THEME: {}", tp.display_name));
+                    let rects_touch = tip_x < tx + tw + 8.0
+                        && tx < tip_x + tip_w + 8.0
+                        && tip_y < ty + th + 4.0
+                        && ty < tip_y + tip_h + 4.0;
+                    same_theme_toast || rects_touch
+                },
+            );
+        if !collides_toast {
+            b.cur_z = 24;
+            b.raw_glass(tip_x, tip_y, tip_w, tip_h, pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.84)), pal.hairline, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
+            b.raw_text(&tip, tip_x, tip_y, tip_w, tip_h, BP_FONT_MONO_SEMI, 8.2, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        }
     }
 }
 
@@ -4395,6 +4437,120 @@ mod tests {
                     "ApplySavedAsset hit leaked outside clipped list at {vw}x{vh}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn v240_mt07_toast_clears_studio_drawer_and_swatch_tooltip_at_1120() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1120.0, 680.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Studio, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1120.0;
+        s.viewport_h = 680.0;
+        s.studio_drawer_open = true;
+        s.set_status_info(
+            "APPLIED EXTRAORDINARILY LONG WALLPAPER TITLE THAT REACHES THE FULL MAXIMUM TOAST WIDTH"
+                .to_string(),
+        );
+        s.hovered_hit = Some(HitAction::ThemeSwatch(0));
+
+        let (dx, _, dw, _) = studio_drawer_rect(&s);
+        let (frame, hits) = ui.build_frame(&s, 1.0 / 60.0);
+        let toast_hit = hits
+            .iter()
+            .find(|h| h.action == HitAction::DismissStatus)
+            .copied()
+            .expect("DismissStatus hit");
+        assert!(
+            toast_hit.x >= dx + dw + 11.5,
+            "toast ({}) must clear open SAVED drawer ({}..{}) at 1120px",
+            toast_hit.x,
+            dx,
+            dx + dw
+        );
+        // Swatch 0 tooltip ("01 TWILIGHT SLATE") collides with the 560px wide toast at 1120px -> must be suppressed.
+        let txt = String::from_utf8_lossy(frame.text_bytes());
+        assert!(
+            !txt.contains("01 TWILIGHT SLATE"),
+            "colliding theme swatch tooltip must be suppressed while wide toast is visible"
+        );
+
+        // Non-colliding short toast must still allow unrelated theme swatch tooltip.
+        s.set_status_info("WALLPAPER PAUSED".to_string());
+        let (f_short, _) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_short = String::from_utf8_lossy(f_short.text_bytes());
+        assert!(
+            t_short.contains("01 TWILIGHT SLATE"),
+            "non-colliding theme swatch tooltip should remain visible"
+        );
+
+        // Also suppress redundant swatch tooltip duplicating the just-clicked theme toast.
+        s.studio_drawer_open = false;
+        s.viewport_w = 1280.0;
+        s.viewport_h = 760.0;
+        s.set_theme(ThemeId::LimestoneBraun);
+        s.set_status_info("THEME: LIMESTONE BRAUN".to_string());
+        s.hovered_hit = Some(HitAction::ThemeSwatch(2));
+        let (f2, _) = ui.build_frame(&s, 1.0 / 60.0);
+        let t2 = String::from_utf8_lossy(f2.text_bytes());
+        assert!(t2.contains("THEME: LIMESTONE BRAUN"));
+        assert!(
+            !t2.contains("03 LIMESTONE BRAUN"),
+            "redundant theme swatch tooltip must be suppressed when same theme toast is active"
+        );
+    }
+
+    #[test]
+    fn v240_mt07_hovered_unloaded_tile_hides_center_placeholder_text_and_dnd_overlay_blocks() {
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 760.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.sync_layout();
+        let first_id = s.items[0].id;
+        s.items[0].thumb_image_id = 0;
+        s.items[0].lqip_image_id = 0;
+        s.items[0].title = "UNIQUE_PLACEHOLDER_SENTINEL".to_string();
+        s.hovered_asset_id = Some(first_id);
+
+        let (frame, _) = ui.build_frame(&s, 1.0 / 60.0);
+        // Bottom hover metadata strip still renders the title, while the centered placeholder text
+        // (at y = card.y + card.h*0.5 - 6, BP_FONT_SANS_SEMI 10.5) must NOT render behind [ ▶ APPLY | FX ].
+        let centered_placeholder = frame.cmds().iter().any(|c| {
+            c.kind == BP_UI_CMD_TEXT
+                && c.font_id == BP_FONT_SANS_SEMI
+                && (c.p0 - 10.5).abs() < 0.1
+                && String::from_utf8_lossy(
+                    &frame.text_bytes()[c.text_off as usize..(c.text_off + c.text_len) as usize],
+                )
+                .contains("UNIQUE PLACEHOLDER")
+        });
+        assert!(
+            !centered_placeholder,
+            "hovered unloaded tile must not draw centered placeholder text behind [ ▶ APPLY | FX ]"
+        );
+
+        // DnD overlay across all 5 themes: emits full-viewport HitAction::BLOCK + text, dismissed by Esc.
+        for &tid in &ALL_THEMES {
+            s.set_theme(tid);
+            s.set_drag_over(true);
+            s.motion.step(0.25, false);
+            let (f_dnd, h_dnd) = ui.build_frame(&s, 1.0 / 60.0);
+            let t_dnd = String::from_utf8_lossy(f_dnd.text_bytes());
+            assert!(t_dnd.contains("+ DROP MEDIA TO IMPORT +"));
+            assert_eq!(
+                h_dnd.last().map(|h| h.action),
+                Some(HitAction::BLOCK),
+                "DnD overlay must sit on top as a full-viewport blocker"
+            );
+            s.handle_escape();
+            assert!(!s.drag_over_window, "Esc must dismiss DnD overlay");
+            assert!(!s.quit_requested, "Esc must never quit GUI");
         }
     }
 }
