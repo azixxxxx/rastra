@@ -35,6 +35,14 @@ HRESULT bp_ui_d3d_create_ui_shaders(
 );
 void bp_ui_d3d_compiler_trim(bool force);
 bool bp_ui_win_dll_ready(const wchar_t *name);
+uint64_t bp_ui_dxbc_hash(
+    const char *src,
+    size_t len,
+    const char *vs_entry,
+    const char *ps_entry,
+    const char *vs_profile,
+    const char *ps_profile
+);
 
 BpUiDxbcPool *bp_ui_dxbc_pool_create(void);
 void bp_ui_dxbc_pool_set_wake_hwnd(BpUiDxbcPool *pool, HWND hwnd);

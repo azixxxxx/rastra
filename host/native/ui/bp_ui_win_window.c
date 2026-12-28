@@ -29,7 +29,6 @@ static const IID BP_UI_IID_IDXGISwapChain2 = {0xa8be2ac4u, 0x199fu, 0x4946u, {0x
 void bp_ui_win_destroy_gpu(BpUiPresenter *p) {
     if (!p) return; bp_ui_d3d11_preview_destroy(p->preview); p->preview = NULL;
     for (uint32_t i = 0; i <= BP_UI_MAX_IMAGES; ++i) { REL(p->images[i].tex); REL(p->images[i].srv); }
-    if (p->dw) { bp_dw_destroy(p->dw); free(p->dw); p->dw = NULL; }
     REL(p->back); REL(p->target); REL(p->target_rt); REL(p->target_srv);
     REL(p->ba); REL(p->ba_rt); REL(p->ba_srv); REL(p->bb); REL(p->bb_rt); REL(p->bb_srv);
     REL(p->noise); REL(p->noise_srv); REL(p->atlas); REL(p->atlas_rt); REL(p->atlas_srv); REL(p->ui_vs); REL(p->blur_vs); REL(p->ui_ps); REL(p->blur_ps);
@@ -47,8 +46,7 @@ BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p) {
         fprintf(stderr, "rastra UI: hardware D3D11 unavailable, using WARP\n");
         hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, flags, levels, 2, D3D11_SDK_VERSION, &p->dev, &level, &p->ctx);
     }
-    if (SUCCEEDED(hr) && !p->dw) { p->dw = calloc(1, sizeof(*p->dw)); if (!p->dw) hr = E_OUTOFMEMORY; }
-    if (SUCCEEDED(hr)) hr = bp_dw_init(p->dw);
+    if (SUCCEEDED(hr) && !p->dw) { p->dw = calloc(1, sizeof(*p->dw)); hr = p->dw ? bp_dw_init(p->dw) : E_OUTOFMEMORY; }
     if (SUCCEEDED(hr)) hr = bp_ui_d3d_create_ui_shaders(p->dev, &p->ui_vs, &p->blur_vs, &p->ui_ps, &p->blur_ps);
     D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(p->dev, &bd, NULL, &p->frame_cb); bd.ByteWidth = (UINT)sizeof(BpDraw);
@@ -84,12 +82,9 @@ static BpUiErr bp_png(const uint8_t *rgba, UINT w, UINT h, const char *path) {
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(fr, &pf); uint8_t *conv = NULL; const uint8_t *src = rgba;
     if (SUCCEEDED(hr) && IsEqualGUID(&pf, &GUID_WICPixelFormat32bppRGBA)) {
         size_t bytes = (size_t)w * h * 4u; conv = (uint8_t *)malloc(bytes); if (!conv) hr = E_OUTOFMEMORY;
-        else {
-            for (size_t i = 0; i < bytes; i += 4u) {
-                conv[i] = rgba[i + 2]; conv[i + 1] = rgba[i + 1]; conv[i + 2] = rgba[i]; conv[i + 3] = rgba[i + 3];
-            }
-            src = conv;
-        }
+        else { for (size_t i = 0; i < bytes; i += 4u) {
+            conv[i] = rgba[i + 2]; conv[i + 1] = rgba[i + 1]; conv[i + 2] = rgba[i]; conv[i + 3] = rgba[i + 3];
+        } src = conv; }
     } else if (SUCCEEDED(hr) && !IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA)) hr = E_INVALIDARG;
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_WritePixels(fr, h, w * 4u, w * h * 4u, (BYTE *)src); free(conv);
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Commit(fr); if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Commit(enc); STATSTG st = {0}; HGLOBAL hg = NULL;
@@ -131,6 +126,7 @@ HRESULT bp_ui_win_back_resize(BpUiPresenter *p, UINT w, UINT h) {
     if (SUCCEEDED(hr)) bp_account(p); return hr;
 }
 static HRESULT bp_swap_create(BpUiPresenter *p) {
+    if (p->waitable) { CloseHandle(p->waitable); p->waitable = NULL; } REL(p->swap); REL(p->back);
     RECT r; GetClientRect(p->hwnd, &r); UINT w = (UINT)(r.right - r.left), h = (UINT)(r.bottom - r.top); if (!w) w = 1; if (!h) h = 1;
     IDXGIDevice *dx = NULL; IDXGIAdapter *ad = NULL; IDXGIFactory2 *fac = NULL;
     HRESULT hr = ID3D11Device_QueryInterface(p->dev, &BP_UI_IID_IDXGIDevice, (void **)&dx);
@@ -146,11 +142,14 @@ static HRESULT bp_swap_create(BpUiPresenter *p) {
     if (FAILED(hr)) { CloseHandle(p->waitable); p->waitable = NULL; REL(p->swap); } return hr;
 }
 bool bp_ui_win_recover_device(BpUiPresenter *p) {
+    if (!p || !p->hwnd || p->recovering) return false; p->recovering = true; ++p->dev_epoch;
     if (p->waitable) CloseHandle(p->waitable); p->waitable = NULL; REL(p->swap); REL(p->back); bp_ui_win_destroy_gpu(p);
-    if (bp_ui_win_init_gpu(p) != BP_UI_OK || FAILED(bp_swap_create(p))) return false;
-    RECT r; GetClientRect(p->hwnd, &r); UINT w = (UINT)(r.right - r.left), h = (UINT)(r.bottom - r.top); if (!w) w = 1; if (!h) h = 1;
-    if (bp_ensure(p, w, h) != BP_UI_OK) return false; p->cache_valid = false; p->frame_pending = false;
-    bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0); return true;
+    bool ok = bp_ui_win_init_gpu(p) == BP_UI_OK && SUCCEEDED(bp_swap_create(p));
+    if (ok) { RECT r; GetClientRect(p->hwnd, &r); ok = bp_ensure(p, r.right > r.left ? (UINT)(r.right - r.left) : 1,
+        r.bottom > r.top ? (UINT)(r.bottom - r.top) : 1) == BP_UI_OK; }
+    if (!ok) { if (p->waitable) CloseHandle(p->waitable); p->waitable = NULL; REL(p->swap); REL(p->back); bp_ui_win_destroy_gpu(p); }
+    p->recovering = false; if (!ok) return false;
+    p->cache_valid = false; p->frame_pending = false; bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0); return true;
 }
 static uint32_t bp_mods(void) {
     return (GetKeyState(VK_SHIFT) & 0x8000 ? BP_MOD_SHIFT : 0) | (GetKeyState(VK_CONTROL) & 0x8000 ? BP_MOD_CTRL : 0)
@@ -216,9 +215,12 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE:
         bp_push(p, BP_EV_MOUSE_MOVE, 0, x, y, p->has_last_pos ? x - p->last_x : 0, p->has_last_pos ? y - p->last_y : 0);
         p->last_x = (int32_t)x; p->last_y = (int32_t)y; p->has_last_pos = true; return 0;
-    case WM_LBUTTONDOWN: SetCapture(hwnd); bp_push(p, BP_EV_MOUSE_DOWN, 0, x, y, 0, 0); return 0;
-    case WM_LBUTTONUP: if (GetCapture() == hwnd) ReleaseCapture(); bp_push(p, BP_EV_MOUSE_UP, 0, x, y, 0, 0); return 0;
-    case WM_CAPTURECHANGED: if ((HWND)lp != hwnd) bp_push(p, BP_EV_MOUSE_UP, 0, (float)p->last_x, (float)p->last_y, 0, 0); return 0;
+    case WM_LBUTTONDOWN: p->last_x = (int32_t)x; p->last_y = (int32_t)y; p->has_last_pos = true;
+        p->mouse_captured = true; SetCapture(hwnd); bp_push(p, BP_EV_MOUSE_DOWN, 0, x, y, 0, 0); return 0;
+    case WM_LBUTTONUP: p->mouse_captured = false; if (GetCapture() == hwnd) ReleaseCapture(); bp_push(p, BP_EV_MOUSE_UP, 0, x, y, 0, 0); return 0;
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd && p->mouse_captured) { p->mouse_captured = false; bp_push(p, BP_EV_MOUSE_UP, 0, (float)p->last_x, (float)p->last_y, 0, 0); }
+        return 0;
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(hwnd, &pt); float d = (float)GET_WHEEL_DELTA_WPARAM(wp) / 120.0f;
         bp_push(p, BP_EV_SCROLL, 0, (float)pt.x, (float)pt.y, msg == WM_MOUSEHWHEEL ? d : 0, msg == WM_MOUSEWHEEL ? d : 0); return 0;
@@ -252,10 +254,8 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_EXITSIZEMOVE: if (p->resize_timer) KillTimer(hwnd, p->resize_timer); p->resize_timer = 0; bp_ui_win_present_cached(p); return 0;
     case WM_TIMER: if (wp == 2) { KillTimer(hwnd, 2); bp_ui_idle_trim(p); } else if (wp == 1) bp_ui_win_present_cached(p); return 0;
     case BP_UI_WM_DXBC_WAKE: return 0;
-    case WM_ERASEBKGND: return 1;
-    case WM_PAINT: ValidateRect(hwnd, NULL); return 0;
-    case WM_CLOSE: bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); return 0;
-    case WM_DESTROY: if (p->hwnd == hwnd) p->hwnd = NULL; return 0;
+    case WM_ERASEBKGND: return 1; case WM_PAINT: ValidateRect(hwnd, NULL); return 0;
+    case WM_CLOSE: bp_push(p, BP_EV_CLOSE, 0, 0, 0, 0, 0); return 0; case WM_DESTROY: if (p->hwnd == hwnd) p->hwnd = NULL; return 0;
     case WM_DROPFILES: {
         if (!bp_ui_win_dll_ready(L"shell32.dll")) return 0;
         HDROP drop = (HDROP)wp; UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0);
@@ -276,7 +276,7 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 static BpUiPresenter *bp_new(float scale) {
     BpUiPresenter *p = calloc(1, sizeof(*p)); if (!p) return NULL; p->scale = scale > 0 ? scale : 1.0f; p->headless = true;
-    if (bp_ui_win_init_gpu(p) != BP_UI_OK) { free(p); return NULL; } return p;
+    if (bp_ui_win_init_gpu(p) != BP_UI_OK) { bp_ui_presenter_destroy(p); return NULL; } return p;
 }
 BpUiPresenter *bp_ui_presenter_create_headless(uint32_t width_px, uint32_t height_px, float scale) {
     BpUiPresenter *p = bp_new(scale); if (!p) return NULL;
@@ -298,25 +298,23 @@ BpUiPresenter *bp_ui_presenter_create_window(uint32_t width_pt, uint32_t height_
     p->hwnd = CreateWindowExW(0, wc.lpszClassName, wide ? wide : L"Rastra", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, p);
     free(wide); if (!p->hwnd) { bp_ui_presenter_destroy(p); return NULL; }
-    p->scale = (float)GetDpiForWindow(p->hwnd) / 96.0f; BpUiErr se = bp_ui_win_set_scale(p, p->scale);
+    p->recovering = true; p->scale = (float)GetDpiForWindow(p->hwnd) / 96.0f; BpUiErr se = bp_ui_win_set_scale(p, p->scale);
     if (se != BP_UI_OK) { fprintf(stderr, "rastra UI: initial atlas resize failed: %d\n", (int)se); bp_ui_presenter_destroy(p); return NULL; }
     if (FAILED(bp_swap_create(p))) { fprintf(stderr, "rastra UI: swapchain creation failed\n"); bp_ui_presenter_destroy(p); return NULL; }
-    GetClientRect(p->hwnd, &r);
-    if (bp_ensure(p, (UINT)(r.right - r.left), (UINT)(r.bottom - r.top)) != BP_UI_OK) { bp_ui_presenter_destroy(p); return NULL; }
-    if (bp_ui_win_dll_ready(L"shell32.dll")) DragAcceptFiles(p->hwnd, TRUE); ShowWindow(p->hwnd, SW_SHOWNORMAL); return p;
+    GetClientRect(p->hwnd, &r); if (bp_ensure(p, (UINT)(r.right - r.left), (UINT)(r.bottom - r.top)) != BP_UI_OK) { bp_ui_presenter_destroy(p); return NULL; }
+    p->recovering = false; if (bp_ui_win_dll_ready(L"shell32.dll")) DragAcceptFiles(p->hwnd, TRUE); ShowWindow(p->hwnd, SW_SHOWNORMAL); return p;
 }
 void bp_ui_presenter_destroy(BpUiPresenter *p) {
     if (!p) return; p->cache_valid = false; bp_ui_d3d11_preview_set_wake_hwnd(p->preview, NULL); if (p->resize_timer) KillTimer(p->hwnd, p->resize_timer);
     if (p->hwnd && !DestroyWindow(p->hwnd)) {
-        fprintf(stderr, "rastra UI: DestroyWindow failed: %lu\n", (unsigned long)GetLastError());
-        SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);
+        fprintf(stderr, "rastra UI: DestroyWindow failed: %lu\n", (unsigned long)GetLastError()); SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);
     }
-    if (p->waitable) CloseHandle(p->waitable); REL(p->swap); bp_ui_win_destroy_gpu(p); free(p->cache_cmds); free(p->cache_text); free(p);
+    if (p->waitable) CloseHandle(p->waitable); REL(p->swap); bp_ui_win_destroy_gpu(p);
+    if (p->dw) { bp_dw_destroy(p->dw); free(p->dw); p->dw = NULL; } free(p->cache_cmds); free(p->cache_text); free(p);
 }
 BpUiErr bp_ui_win_present_cached(BpUiPresenter *p) {
     if (!p || !p->cache_valid || !p->cache_cmds) return BP_UI_OK; p->in_timer_repaint = true;
-    BpUiErr e = bp_ui_presenter_present(p, p->cache_cmds, p->cache_count, p->cache_text, p->cache_text_len, p->scale);
-    p->in_timer_repaint = false; return e;
+    BpUiErr e = bp_ui_presenter_present(p, p->cache_cmds, p->cache_count, p->cache_text, p->cache_text_len, p->scale); p->in_timer_repaint = false; return e;
 }
 uint32_t bp_ui_presenter_poll_events(BpUiPresenter *p, BpUiEvent *out, uint32_t cap) {
     if (!p || !out || !cap) return 0; if (p->hwnd) { MSG msg; for (uint32_t m = 0; m < 128u && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE); ++m) {
@@ -345,6 +343,6 @@ bool bp_ui_presenter_prefers_reduced_motion(void) {
 void bp_ui_presenter_set_title(BpUiPresenter *p, const char *title) {
     if (!p || !p->hwnd) return; const char *value = title ? title : "Rastra";
     int n = MultiByteToWideChar(CP_UTF8, 0, value, -1, NULL, 0); WCHAR *wide = n > 0 ? (WCHAR *)malloc((size_t)n * sizeof(WCHAR)) : NULL;
-    if (wide) { if (MultiByteToWideChar(CP_UTF8, 0, value, -1, wide, n)) SetWindowTextW(p->hwnd, wide); free(wide);
-    } else fprintf(stderr, "rastra UI: title allocation/conversion failed\n");
+    if (wide) { if (MultiByteToWideChar(CP_UTF8, 0, value, -1, wide, n)) SetWindowTextW(p->hwnd, wide); free(wide); }
+    else fprintf(stderr, "rastra UI: title allocation/conversion failed\n");
 }

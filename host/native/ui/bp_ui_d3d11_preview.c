@@ -1,12 +1,6 @@
-#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00u
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
 #define NOMINMAX
-#endif
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
@@ -60,11 +54,6 @@ static const char *bp_d3d_pv_helper_hlsl =
     "    sum += dot(src_tex.Sample(src_smp, uv).rgb, float3(0.2126, 0.7152, 0.0722));\n"
     "  }\n  return float4(sum / 16.0, 0.0, 0.0, 1.0);\n}\n";
 
-static uint64_t bp_d3d_pv_hash(const char *s, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; ++i) { h ^= (uint8_t)s[i]; h *= 1099511628211ULL; }
-    return h ^ (uint64_t)n;
-}
 static void bp_d3d_pv_release_targets(BpD3dPreview *pv) {
     REL(pv->base_tex); REL(pv->base_rtv); REL(pv->base_srv);
     REL(pv->out_tex); REL(pv->out_rtv); REL(pv->out_srv);
@@ -120,7 +109,7 @@ static HRESULT bp_d3d_pv_compile(ID3D11Device *dev, const char *src, size_t len,
 static BpD3dPvProg *bp_d3d_pv_prog(BpD3dPreview *pv, ID3D11Device *dev, bool is_fx, bool sync_mode,
     const char *src, size_t len, const char *vs_e, const char *ps_e, bool *out_pending) {
     if (out_pending) *out_pending = false;
-    uint64_t hash = bp_d3d_pv_hash(src, len);
+    uint64_t hash = bp_ui_dxbc_hash(src, len, vs_e, ps_e, "vs_5_0", "ps_5_0");
     BpD3dPvProg *tab = is_fx ? pv->fxs : pv->shaders;
     UINT cap = is_fx ? BP_D3D_PV_FX_CAP : BP_D3D_PV_SHADER_CAP;
     for (UINT i = 0; i < cap; ++i) {
@@ -141,12 +130,9 @@ static BpD3dPvProg *bp_d3d_pv_prog(BpD3dPreview *pv, ID3D11Device *dev, bool is_
     return &tab[slot];
 }
 static HRESULT bp_d3d_pv_cb_write(ID3D11DeviceContext *ctx, ID3D11Buffer *cb, const void *data, size_t len, size_t cap) {
-    D3D11_MAPPED_SUBRESOURCE m;
-    HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
-    if (FAILED(hr)) return hr;
-    memset(m.pData, 0, cap);
-    if (data && len) memcpy(m.pData, data, len <= cap ? len : cap);
-    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0); return S_OK;
+    D3D11_MAPPED_SUBRESOURCE m; HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+    if (FAILED(hr)) return hr; memset(m.pData, 0, cap);
+    if (data && len) memcpy(m.pData, data, len <= cap ? len : cap); ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0); return S_OK;
 }
 static HRESULT bp_d3d_pv_mk_r8(ID3D11Device *dev, const uint8_t *r8, UINT w, UINT h,
     ID3D11Texture2D **tex, ID3D11ShaderResourceView **srv) {
@@ -190,23 +176,32 @@ static BpUiErr bp_d3d_pv_ensure_common(BpD3dPreview *pv, ID3D11Device *dev) {
     return bp_hr(hr);
 }
 BpUiErr bp_ui_presenter_upload_depth_r8(BpUiPresenter *p, const uint8_t *r8, uint32_t width, uint32_t height) {
-    if (!p || !p->dev || !p->ctx) return BP_UI_ERR_INVALID_ARG;
+    if (!p) return BP_UI_ERR_INVALID_ARG;
     if (!r8) {
         BpD3dPreview *pv = (BpD3dPreview *)p->preview;
         if (pv) { REL(pv->depth_tex); REL(pv->depth_srv); pv->depth_w = pv->depth_h = 0; pv->depth_bytes = 0; bp_account(p); }
         return BP_UI_OK;
     }
     if (!width || !height || width > 4096u || height > 4096u) return BP_UI_ERR_INVALID_ARG;
-    BpD3dPreview *pv = bp_d3d_pv_get(p); if (!pv) return BP_UI_ERR_OOM;
-    BpUiErr e = bp_d3d_pv_ensure_common(pv, p->dev); if (e != BP_UI_OK) return e;
-    if (pv->depth_tex && pv->depth_w == width && pv->depth_h == height) {
-        D3D11_BOX box = {0, 0, 0, width, height, 1};
-        ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)pv->depth_tex, 0, &box, r8, width, width * height); return BP_UI_OK;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!p->dev || !p->ctx || ID3D11Device_GetDeviceRemovedReason(p->dev) != S_OK) {
+            if (attempt == 0 && bp_ui_win_check_device_lost(p, DXGI_ERROR_DEVICE_REMOVED)) continue;
+            return BP_UI_ERR_DEVICE;
+        }
+        BpD3dPreview *pv = bp_d3d_pv_get(p); if (!pv) return BP_UI_ERR_OOM;
+        BpUiErr e = bp_d3d_pv_ensure_common(pv, p->dev);
+        if (e != BP_UI_OK) { if (attempt == 0 && bp_ui_win_check_device_lost(p, S_OK)) continue; return e; }
+        if (pv->depth_tex && pv->depth_w == width && pv->depth_h == height) {
+            D3D11_BOX box = {0, 0, 0, width, height, 1};
+            ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)pv->depth_tex, 0, &box, r8, width, width * height); return BP_UI_OK;
+        }
+        ID3D11Texture2D *nt = NULL; ID3D11ShaderResourceView *ns = NULL;
+        HRESULT hr = bp_d3d_pv_mk_r8(p->dev, r8, width, height, &nt, &ns);
+        if (FAILED(hr)) { if (attempt == 0 && bp_ui_win_check_device_lost(p, hr)) continue; return bp_hr(hr); }
+        REL(pv->depth_tex); REL(pv->depth_srv); pv->depth_tex = nt; pv->depth_srv = ns; pv->depth_w = width; pv->depth_h = height;
+        pv->depth_bytes = (uint64_t)width * (uint64_t)height; bp_account(p); return BP_UI_OK;
     }
-    ID3D11Texture2D *nt = NULL; ID3D11ShaderResourceView *ns = NULL;
-    HRESULT hr = bp_d3d_pv_mk_r8(p->dev, r8, width, height, &nt, &ns); if (FAILED(hr)) return bp_hr(hr);
-    REL(pv->depth_tex); REL(pv->depth_srv); pv->depth_tex = nt; pv->depth_srv = ns; pv->depth_w = width; pv->depth_h = height;
-    pv->depth_bytes = (uint64_t)width * (uint64_t)height; bp_account(p); return BP_UI_OK;
+    return BP_UI_ERR_DEVICE;
 }
 static BpUiErr bp_d3d_pv_ensure_targets(BpUiPresenter *p, BpD3dPreview *pv, UINT w, UINT h, bool need_base) {
     if (pv->out_tex && pv->width == w && pv->height == h && (!need_base || pv->base_tex) && pv->luma_tex) return BP_UI_OK;
@@ -232,10 +227,7 @@ static bool bp_d3d_pv_try_read_luma(BpUiPresenter *p, BpD3dPreview *pv, UINT map
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ID3D11DeviceContext_Map(p->ctx, (ID3D11Resource *)pv->luma_stage, 0, D3D11_MAP_READ, map_flags, &m))) return false;
     uint32_t sum = 0;
-    for (UINT y = 0; y < 8u; ++y) {
-        const uint8_t *row = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
-        for (UINT x = 0; x < 8u; ++x) sum += row[x];
-    }
+    for (UINT y = 0; y < 8u; ++y) { const uint8_t *row = (const uint8_t *)m.pData + (size_t)y * m.RowPitch; for (UINT x = 0; x < 8u; ++x) sum += row[x]; }
     ID3D11DeviceContext_Unmap(p->ctx, (ID3D11Resource *)pv->luma_stage, 0);
     pv->luma = (float)sum / (64.0f * 255.0f); pv->has_luma = true; pv->luma_pending = false; return true;
 }
@@ -256,10 +248,19 @@ static void bp_d3d_pv_sample_luma(BpUiPresenter *p, BpD3dPreview *pv, bool sync_
     if (sync_mode) { if (bp_d3d_pv_try_read_luma(p, pv, 0u)) pv->last_luma_ms = now; }
     else { pv->luma_pending = true; if (bp_d3d_pv_try_read_luma(p, pv, D3D11_MAP_FLAG_DO_NOT_WAIT)) pv->last_luma_ms = now; }
 }
+static BpUiErr bp_d3d_pv_recover_or(BpUiPresenter *p, HRESULT hr, BpUiErr fallback, float *out_luma) {
+    if (bp_ui_win_check_device_lost(p, hr)) {
+        BpD3dPreview *npv = bp_d3d_pv_get(p); if (!npv) return BP_UI_ERR_OOM;
+        npv->compile_pending = true; if (out_luma) *out_luma = 0.0f; bp_ui_d3d_compiler_trim(false); return BP_UI_OK;
+    }
+    return fallback;
+}
 BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_src, size_t shader_len,
     const uint8_t *params, size_t params_len, uint32_t source_image_id, const char *fx_src, size_t fx_len,
     const uint8_t *fx_params, size_t fx_params_len, uint32_t width, uint32_t height, float time_sec, float *out_luma) {
-    if (!p || !p->dev || !p->ctx) return BP_UI_ERR_UNSUPPORTED;
+    if (!p) return BP_UI_ERR_UNSUPPORTED;
+    if (!p->dev || !p->ctx || ID3D11Device_GetDeviceRemovedReason(p->dev) != S_OK)
+        return bp_d3d_pv_recover_or(p, DXGI_ERROR_DEVICE_REMOVED, BP_UI_ERR_DEVICE, out_luma);
     bool has_sh = shader_src && shader_len > 0, has_fx = fx_src && fx_len > 0;
     bool ok_fxp = fx_params ? (fx_params_len == BP_D3D_PV_FX_V1 || fx_params_len == BP_D3D_PV_FX_V2) : (fx_params_len == 0u);
     if (source_image_id > BP_UI_MAX_IMAGES || (!has_sh && !source_image_id) || (shader_len && !shader_src)
@@ -271,14 +272,14 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
     if (source_image_id && !src_srv) return BP_UI_ERR_INVALID_ARG;
     BpD3dPreview *pv = bp_d3d_pv_get(p); if (!pv) return BP_UI_ERR_OOM;
     BpUiErr e = bp_d3d_pv_ensure_common(pv, p->dev);
-    if (e != BP_UI_OK) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return e; }
+    if (e != BP_UI_OK) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return bp_d3d_pv_recover_or(p, S_OK, e, out_luma); }
     bool sh_pend = false, fx_pend = false;
     BpD3dPvProg *sh_prog = has_sh
         ? bp_d3d_pv_prog(pv, p->dev, false, p->headless, shader_src, shader_len, "shader_vs", "shader_fs", &sh_pend) : NULL;
-    if (has_sh && !sh_prog && !sh_pend) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return BP_UI_ERR_COMPILE; }
+    if (has_sh && !sh_prog && !sh_pend) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return bp_d3d_pv_recover_or(p, S_OK, BP_UI_ERR_COMPILE, out_luma); }
     BpD3dPvProg *fx_prog = has_fx
         ? bp_d3d_pv_prog(pv, p->dev, true, p->headless, fx_src, fx_len, "fx_vs", "fx_fs", &fx_pend) : NULL;
-    if (has_fx && !fx_prog && !fx_pend) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return BP_UI_ERR_COMPILE; }
+    if (has_fx && !fx_prog && !fx_pend) { bp_ui_d3d11_preview_clear(pv); bp_account(p); return bp_d3d_pv_recover_or(p, S_OK, BP_UI_ERR_COMPILE, out_luma); }
     pv->compile_pending = sh_pend || fx_pend;
     bool copy_fb = fx_pend && !has_sh && src_srv && !pv->out_srv;
     if (!has_fx || !has_sh) pv->last_fx = NULL;
@@ -290,24 +291,24 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
         pv->bytes = (uint64_t)pv->width * pv->height * 4u + 128u; bp_account(p);
     }
     if (sh_pend || (fx_pend && !sh_prog && !copy_fb)) { if (out_luma) *out_luma = pv->luma; bp_ui_d3d_compiler_trim(false); return BP_UI_OK; }
-    e = bp_d3d_pv_ensure_targets(p, pv, width, height, need_base); if (e != BP_UI_OK) { bp_account(p); return e; }
+    e = bp_d3d_pv_ensure_targets(p, pv, width, height, need_base);
+    if (e != BP_UI_OK) { bp_account(p); return bp_d3d_pv_recover_or(p, S_OK, e, out_luma); }
     float dpr = p->scale > 0.0f ? p->scale : 1.0f;
     BpD3dPvFrame fr = { {(float)width, (float)height}, time_sec, dpr, {0.5f, 0.5f}, 0.0f, 0.0f };
-    if (FAILED(bp_d3d_pv_cb_write(p->ctx, pv->frame_cb, &fr, sizeof(fr), 32u))) return BP_UI_ERR_DEVICE;
+    HRESULT cb_hr = bp_d3d_pv_cb_write(p->ctx, pv->frame_cb, &fr, sizeof(fr), 32u);
+    if (FAILED(cb_hr)) return bp_d3d_pv_recover_or(p, cb_hr, BP_UI_ERR_DEVICE, out_luma);
     D3D11_VIEWPORT vp = { 0, 0, (float)width, (float)height, 0, 1 };
-    ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp);
-    ID3D11DeviceContext_RSSetState(p->ctx, pv->raster);
+    ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp); ID3D11DeviceContext_RSSetState(p->ctx, pv->raster);
     ID3D11DeviceContext_IASetPrimitiveTopology(p->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_OMSetBlendState(p->ctx, NULL, NULL, 0xFFFFFFFFu);
-    ID3D11ShaderResourceView *null2[2] = { NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 2, null2);
+    ID3D11ShaderResourceView *null2[2] = { NULL, NULL }; ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 2, null2);
     if (has_sh) {
-        if (FAILED(bp_d3d_pv_cb_write(p->ctx, pv->shader_cb, params, params_len, BP_HOST_MAX_PARAMS_BYTES))) return BP_UI_ERR_DEVICE;
+        cb_hr = bp_d3d_pv_cb_write(p->ctx, pv->shader_cb, params, params_len, BP_HOST_MAX_PARAMS_BYTES);
+        if (FAILED(cb_hr)) return bp_d3d_pv_recover_or(p, cb_hr, BP_UI_ERR_DEVICE, out_luma);
         ID3D11RenderTargetView *rtv = need_base ? pv->base_rtv : pv->out_rtv; float clr[4] = {0, 0, 0, 1};
         ID3D11DeviceContext_ClearRenderTargetView(p->ctx, rtv, clr);
         ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &rtv, NULL);
-        ID3D11DeviceContext_VSSetShader(p->ctx, sh_prog->vs, NULL, 0);
-        ID3D11DeviceContext_PSSetShader(p->ctx, sh_prog->ps, NULL, 0);
+        ID3D11DeviceContext_VSSetShader(p->ctx, sh_prog->vs, NULL, 0); ID3D11DeviceContext_PSSetShader(p->ctx, sh_prog->ps, NULL, 0);
         ID3D11Buffer *scb[2] = { pv->frame_cb, pv->shader_cb };
         ID3D11DeviceContext_VSSetConstantBuffers(p->ctx, 0, 2, scb); ID3D11DeviceContext_PSSetConstantBuffers(p->ctx, 0, 2, scb);
         ID3D11DeviceContext_Draw(p->ctx, 3, 0);
@@ -320,22 +321,22 @@ BpUiErr bp_ui_presenter_render_preview_ex(BpUiPresenter *p, const char *shader_s
             if (fx_pend) memcpy(fxp, pv->last_params, sizeof(fxp));
             else if (fx_params && fx_params_len) memcpy(fxp, fx_params, fx_params_len);
             else { const float d[16] = {0,64,0.75f,4,0,0,0,0,0,0.5f,0.85f,1,1,1,1,0}; memcpy(fxp, d, 64u); }
-            if (FAILED(bp_d3d_pv_cb_write(p->ctx, pv->fx_cb, fxp, BP_D3D_PV_FX_V2, BP_D3D_PV_FX_V2))) return BP_UI_ERR_DEVICE;
+            cb_hr = bp_d3d_pv_cb_write(p->ctx, pv->fx_cb, fxp, BP_D3D_PV_FX_V2, BP_D3D_PV_FX_V2);
+            if (FAILED(cb_hr)) {
+                ID3D11RenderTargetView *nrtv = NULL; ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &nrtv, NULL);
+                return bp_d3d_pv_recover_or(p, cb_hr, BP_UI_ERR_DEVICE, out_luma);
+            }
             if (has_sh && !fx_pend) { pv->last_fx = fx_prog; memcpy(pv->last_params, fxp, sizeof(fxp)); }
-            ID3D11DeviceContext_VSSetShader(p->ctx, fx_prog->vs, NULL, 0);
-            ID3D11DeviceContext_PSSetShader(p->ctx, fx_prog->ps, NULL, 0);
+            ID3D11DeviceContext_VSSetShader(p->ctx, fx_prog->vs, NULL, 0); ID3D11DeviceContext_PSSetShader(p->ctx, fx_prog->ps, NULL, 0);
             ID3D11Buffer *fcb[2] = { pv->frame_cb, pv->fx_cb };
             ID3D11DeviceContext_VSSetConstantBuffers(p->ctx, 0, 2, fcb); ID3D11DeviceContext_PSSetConstantBuffers(p->ctx, 0, 2, fcb);
             ID3D11ShaderResourceView *dsrv = pv->depth_srv ? pv->depth_srv : pv->def_depth_srv;
             ID3D11DeviceContext_PSSetShaderResources(p->ctx, 1, 1, &dsrv);
         } else {
-            ID3D11DeviceContext_VSSetShader(p->ctx, pv->helper_vs, NULL, 0);
-            ID3D11DeviceContext_PSSetShader(p->ctx, pv->copy_ps, NULL, 0);
+            ID3D11DeviceContext_VSSetShader(p->ctx, pv->helper_vs, NULL, 0); ID3D11DeviceContext_PSSetShader(p->ctx, pv->copy_ps, NULL, 0);
         }
-        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &p2_in);
-        ID3D11DeviceContext_PSSetSamplers(p->ctx, 0, 1, &pv->lin);
-        ID3D11DeviceContext_Draw(p->ctx, 3, 0);
-        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 2, null2);
+        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &p2_in); ID3D11DeviceContext_PSSetSamplers(p->ctx, 0, 1, &pv->lin);
+        ID3D11DeviceContext_Draw(p->ctx, 3, 0); ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 2, null2);
     }
     ID3D11RenderTargetView *null_rtv = NULL;
     ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &null_rtv, NULL);

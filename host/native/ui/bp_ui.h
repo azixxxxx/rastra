@@ -283,8 +283,8 @@ struct BpUiPresenter {
     BpUiEvent events[BP_UI_EV_SLOTS]; uint32_t ev_head, ev_count;
     char drops[BP_UI_MAX_DROP_PATHS][BP_UI_DROP_PATH_CAP]; uint32_t drop_count;
     HWND hwnd; HANDLE waitable; UINT_PTR resize_timer; UINT width, height, atlas_x, atlas_y, atlas_row, atlas_dim;
-    float scale; uint64_t bytes; bool headless, has_last_pos, fullscreen, cache_valid, in_timer_repaint, frame_pending;
-    WCHAR high_surrogate; int32_t last_x, last_y; RECT restore_rect; DWORD restore_style;
+    float scale; uint64_t bytes; bool headless, has_last_pos, fullscreen, cache_valid, in_timer_repaint, frame_pending, mouse_captured, recovering;
+    uint32_t dev_epoch; WCHAR high_surrogate; int32_t last_x, last_y; RECT restore_rect; DWORD restore_style;
     uint8_t glyph_scratch[256u * 256u];
     BpUiCmd *cache_cmds; uint32_t cache_count; char *cache_text; uint32_t cache_text_len;
     void *preview;
@@ -295,6 +295,7 @@ BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h);
 void bp_push(BpUiPresenter *p, uint32_t type, uint32_t key, float x, float y, float dx, float dy);
 HRESULT bp_ui_win_back_resize(BpUiPresenter *p, UINT w, UINT h);
 bool bp_ui_win_recover_device(BpUiPresenter *p);
+bool bp_ui_win_check_device_lost(BpUiPresenter *p, HRESULT hr);
 BpUiErr bp_ui_win_init_gpu(BpUiPresenter *p);
 BpUiErr bp_ui_win_reset_atlas(BpUiPresenter *p, UINT dim);
 BpUiErr bp_ui_win_cache_frame(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl);

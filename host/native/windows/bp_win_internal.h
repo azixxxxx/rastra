@@ -205,16 +205,11 @@ struct BpWinDaemon {
     char lock_path[BP_WIN_MAX_PATH];
 };
 
+typedef struct BpWinIpcState BpWinIpcState;
 struct BpWinIpcServer {
     BpWinDaemon *daemon;
-    SRWLOCK pipe_lock;
-    HANDLE pipe;
+    BpWinIpcState *state;
     HANDLE thread;
-    HANDLE stop_event;
-    HANDLE ready_event;
-    uint8_t *request;
-    size_t request_cap;
-    uint8_t *response;
     bool running;
 };
 

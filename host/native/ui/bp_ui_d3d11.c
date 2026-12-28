@@ -1,12 +1,6 @@
-#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00u
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
 #define NOMINMAX
-#endif
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
@@ -29,6 +23,7 @@ BpUiErr bp_hr(HRESULT hr) {
 }
 HRESULT bp_rt(BpUiPresenter *p, UINT w, UINT h, DXGI_FORMAT fmt, UINT bind,
                      ID3D11Texture2D **tex, ID3D11RenderTargetView **rtv, ID3D11ShaderResourceView **srv) {
+    if (!p || !p->dev) return E_POINTER;
     D3D11_TEXTURE2D_DESC d = {w, h, 1, 1, fmt, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0}; HRESULT hr = ID3D11Device_CreateTexture2D(p->dev, &d, NULL, tex);
     if (SUCCEEDED(hr) && (bind & D3D11_BIND_RENDER_TARGET)) hr = ID3D11Device_CreateRenderTargetView(p->dev, (ID3D11Resource *)*tex, NULL, rtv);
     if (SUCCEEDED(hr) && (bind & D3D11_BIND_SHADER_RESOURCE)) hr = ID3D11Device_CreateShaderResourceView(p->dev, (ID3D11Resource *)*tex, NULL, srv);
@@ -43,16 +38,17 @@ void bp_account(BpUiPresenter *p) {
 }
 BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h) {
     if (!w || !h || w > 16384u || h > 16384u || (uint64_t)w * h > 67108864u) return BP_UI_ERR_INVALID_ARG;
-    if (p->target && p->width == w && p->height == h) return BP_UI_OK; ID3D11Texture2D *t = NULL, *a = NULL, *b = NULL;
-    ID3D11RenderTargetView *tr = NULL, *ar = NULL, *br = NULL; ID3D11ShaderResourceView *ts = NULL, *as = NULL, *bs = NULL;
-    UINT bw = w / 4u > 16u ? w / 4u : 16u, bh = h / 4u > 16u ? h / 4u : 16u; HRESULT hr = bp_rt(p, w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &t, &tr, &ts);
-    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &a, &ar, &as);
-    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &b, &br, &bs);
+    if (!p->dev || !p->ctx) return BP_UI_ERR_DEVICE; if (p->target && p->width == w && p->height == h) return BP_UI_OK;
+    ID3D11Texture2D *t = NULL, *a = NULL, *b = NULL; ID3D11RenderTargetView *tr = NULL, *ar = NULL, *br = NULL;
+    ID3D11ShaderResourceView *ts = NULL, *as = NULL, *bs = NULL;
+    UINT bw = w / 4u > 16u ? w / 4u : 16u, bh = h / 4u > 16u ? h / 4u : 16u;
+    UINT bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = bp_rt(p, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, &t, &tr, &ts);
+    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM, bind, &a, &ar, &as);
+    if (SUCCEEDED(hr)) hr = bp_rt(p, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM, bind, &b, &br, &bs);
     if (FAILED(hr)) {
-        REL(t); REL(a); REL(b); REL(tr); REL(ar); REL(br); REL(ts); REL(as); REL(bs); return bp_hr(hr);
+        REL(t); REL(a); REL(b); REL(tr); REL(ar); REL(br); REL(ts); REL(as); REL(bs);
+        return bp_ui_win_check_device_lost(p, hr) ? BP_UI_OK : bp_hr(hr);
     }
     REL(p->target); REL(p->target_rt); REL(p->target_srv); REL(p->ba); REL(p->ba_rt); REL(p->ba_srv); REL(p->bb); REL(p->bb_rt); REL(p->bb_srv);
     p->target = t; p->target_rt = tr; p->target_srv = ts; p->ba = a; p->ba_rt = ar; p->ba_srv = as; p->bb = b; p->bb_rt = br; p->bb_srv = bs;
@@ -60,10 +56,11 @@ BpUiErr bp_ensure(BpUiPresenter *p, UINT w, UINT h) {
     ID3D11DeviceContext_ClearRenderTargetView(p->ctx, p->bb_rt, clear); bp_account(p); return BP_UI_OK;
 }
 BpUiErr bp_ui_win_reset_atlas(BpUiPresenter *p, UINT dim) {
-    if (dim != BP_UI_ATLAS_DIM && dim != BP_UI_ATLAS_DIM_HIDPI) return BP_UI_ERR_INVALID_ARG; if (p->atlas && p->atlas_dim == dim) return BP_UI_OK;
+    if (dim != BP_UI_ATLAS_DIM && dim != BP_UI_ATLAS_DIM_HIDPI) return BP_UI_ERR_INVALID_ARG;
+    if (!p->dev || !p->ctx) return BP_UI_ERR_DEVICE; if (p->atlas && p->atlas_dim == dim) return BP_UI_OK;
     ID3D11Texture2D *tex = NULL; ID3D11RenderTargetView *rtv = NULL; ID3D11ShaderResourceView *srv = NULL;
     HRESULT hr = bp_rt(p, dim, dim, DXGI_FORMAT_R8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &tex, &rtv, &srv);
-    if (FAILED(hr)) { REL(tex); REL(rtv); REL(srv); return bp_hr(hr); }
+    if (FAILED(hr)) { REL(tex); REL(rtv); REL(srv); return bp_ui_win_check_device_lost(p, hr) ? BP_UI_OK : bp_hr(hr); }
     ID3D11ShaderResourceView *null = NULL; ID3D11DeviceContext_PSSetShaderResources(p->ctx, 3, 1, &null); float zero[4] = {0, 0, 0, 0};
     ID3D11DeviceContext_ClearRenderTargetView(p->ctx, rtv, zero); REL(p->atlas); REL(p->atlas_rt); REL(p->atlas_srv);
     p->atlas = tex; p->atlas_rt = rtv; p->atlas_srv = srv; p->atlas_dim = dim; memset(p->glyphs, 0, sizeof(p->glyphs));
@@ -139,7 +136,8 @@ static BpUiErr bp_blur(BpUiPresenter *p) {
         float ox = (i % 3u == 0u) ? (i == 0u ? 1.0f / (float)p->width : dx) : ((i % 3u == 1u) ? dx : 0.0f);
         float oy = (i % 3u == 0u) ? (i == 0u ? 1.0f / (float)p->height : dy) : ((i % 3u == 2u) ? dy : 0.0f);
         float d[4] = {ox, oy, i < 3u ? 0.0f : 1.0f, 0.0f};
-        BpUiErr e = bp_cb(p, p->draw_cb, d, sizeof(d)); if (e) return e; ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null);
+        BpUiErr e = bp_cb(p, p->draw_cb, d, sizeof(d)); if (e) { ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null); return e; }
+        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null);
         ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &rts[i], NULL);
         D3D11_VIEWPORT vp = {0, 0, (float)bw, (float)bh, 0, 1}; ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp);
         ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &srcs[i]);
@@ -152,9 +150,7 @@ static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uin
     int px = (int)(c->p0 * scale + 0.5f); if (px < 1) px = 1; if (px > 254) px = 254;
     float spacing = c->p1 * scale, line = bp_dw_line_height(p->dw, c->font_id, c->p0) * scale;
     uint32_t end = c->text_off + c->text_len, line_start = c->text_off, n_lines = 1u;
-    if (c->flags & BP_UI_FLAG_TEXT_VCENTER) {
-        for (uint32_t q = c->text_off; q < end; ++q) if (text[q] == '\n') ++n_lines;
-    }
+    if (c->flags & BP_UI_FLAG_TEXT_VCENTER) for (uint32_t q = c->text_off; q < end; ++q) if (text[q] == '\n') ++n_lines;
     float cap_h = bp_dw_cap_height(p->dw, c->font_id, c->p0) * scale;
     float baseline = (c->flags & BP_UI_FLAG_TEXT_VCENTER)
         ? (c->y * scale + (c->h * scale - (float)(n_lines - 1u) * line + cap_h) * 0.5f)
@@ -163,26 +159,20 @@ static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uin
         float width = 0, min_ink = 1e9f, max_ink = -1e9f; uint32_t scan = line_start;
         while (scan < end) {
             uint32_t pos = scan, cp = bp_ui_utf8_decode(text, end, &pos); scan = pos;
-            if (cp == '\n') break;
-            if (cp == '\r' || cp == 0) continue;
+            if (cp == '\n') break; if (cp == '\r' || cp == 0) continue;
             BpGlyph *g = bp_glyph(p, cp, c->font_id, px);
             if (g) {
-                if (g->w > 2 && g->h > 2) {
-                    min_ink = fminf(min_ink, width + g->ax + 1.0f);
-                    max_ink = fmaxf(max_ink, width + g->ax + (float)g->w - 1.0f);
-                }
+                if (g->w > 2 && g->h > 2) { min_ink = fminf(min_ink, width + g->ax + 1.0f); max_ink = fmaxf(max_ink, width + g->ax + (float)g->w - 1.0f); }
                 width += g->adv + spacing;
             }
         }
         width = fmaxf(0, width - spacing);
         float pen = (c->flags & BP_UI_FLAG_TEXT_RIGHT) ? c->w * scale - width :
-            ((c->flags & BP_UI_FLAG_TEXT_CENTER)
-                ? (max_ink > min_ink ? (c->w * scale - (min_ink + max_ink)) * 0.5f : (c->w * scale - width) * 0.5f) : 0);
+            ((c->flags & BP_UI_FLAG_TEXT_CENTER) ? (max_ink > min_ink ? (c->w * scale - (min_ink + max_ink)) * 0.5f : (c->w * scale - width) * 0.5f) : 0);
         uint32_t cursor = line_start;
         while (cursor < end) {
             uint32_t pos = cursor, cp = bp_ui_utf8_decode(text, end, &pos); cursor = pos;
-            if (cp == '\n') break;
-            if (cp == '\r' || cp == 0) continue;
+            if (cp == '\n') break; if (cp == '\r' || cp == 0) continue;
             BpGlyph *g = bp_glyph(p, cp, c->font_id, px); if (!g) continue;
             if (g->w && g->h) {
                 float inv = 1.0f / (float)p->atlas_dim;
@@ -197,10 +187,15 @@ static BpUiErr bp_text(BpUiPresenter *p, const BpUiCmd *c, const char *text, uin
     }
     return BP_UI_OK;
 }
+static BpUiErr bp_render_err(BpUiPresenter *p, BpUiErr e) { return (e != BP_UI_OK && bp_ui_win_check_device_lost(p, S_OK)) ? BP_UI_OK : e; }
 BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl, float scale) {
     if ((!cmds && n) || (!text && tl) || !(scale > 0)) return BP_UI_ERR_INVALID_ARG;
-    if (n > BP_UI_MAX_CMDS || tl > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG; BpUiErr e = bp_ui_win_set_scale(p, scale); if (e) return e;
-    e = bp_ensure(p, p->width, p->height); if (e) return e;
+    if (n > BP_UI_MAX_CMDS || tl > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG;
+    if (!p->dev || !p->ctx || ID3D11Device_GetDeviceRemovedReason(p->dev) != S_OK)
+        return bp_ui_win_check_device_lost(p, DXGI_ERROR_DEVICE_REMOVED) ? BP_UI_OK : BP_UI_ERR_DEVICE;
+    uint32_t ep = p->dev_epoch;
+    BpUiErr e = bp_ui_win_set_scale(p, scale); if (p->dev_epoch != ep) return e; if (e) return bp_render_err(p, e);
+    e = bp_ensure(p, p->width, p->height); if (p->dev_epoch != ep) return e; if (e) return bp_render_err(p, e);
     float clear[4] = {0, 0, 0, 1}; ID3D11DeviceContext_ClearRenderTargetView(p->ctx, p->target_rt, clear);
     D3D11_RECT full = {0, 0, (LONG)p->width, (LONG)p->height}, cur = full, clips[16]; uint32_t depth = 0, raw_depth = 0; bp_bind_ui(p, scale, &cur);
     for (uint32_t i = 0; i < n; ++i) {
@@ -220,19 +215,14 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
                 cur = depth ? clips[depth - 1] : full; ID3D11DeviceContext_RSSetScissorRects(p->ctx, 1, &cur); } }
             continue;
         }
-        if (c->kind == BP_UI_CMD_BLUR_CAPTURE) {
-            e = bp_blur(p); if (e) return e; bp_bind_ui(p, scale, &cur); continue;
-        }
-        if (c->kind == BP_UI_CMD_TEXT) { e = bp_text(p, c, text, tl, scale); if (e) return e; continue; }
+        if (c->kind == BP_UI_CMD_BLUR_CAPTURE) { e = bp_blur(p); if (e) goto cleanup; bp_bind_ui(p, scale, &cur); continue; }
+        if (c->kind == BP_UI_CMD_TEXT) { e = bp_text(p, c, text, tl, scale); if (e) goto cleanup; continue; }
         float x = c->x * scale, y = c->y * scale, w = c->w * scale, h = c->h * scale; float sw = fmaxf(1.0f, roundf(c->p0 * scale));
         if (c->kind == BP_UI_CMD_LINE) {
-            if (w < 0.0f) { x += w; w = -w; }
-            if (h < 0.0f) { y += h; h = -h; }
+            if (w < 0.0f) { x += w; w = -w; } if (h < 0.0f) { y += h; h = -h; }
             x -= sw * 0.5f; y -= sw * 0.5f; w += sw; h += sw;
         }
-        if (c->kind == BP_UI_CMD_GLASS) {
-            float pad = 10.0f * scale; x -= pad; y -= pad; w += pad * 2.0f; h += pad * 2.0f + 3.0f * scale;
-        }
+        if (c->kind == BP_UI_CMD_GLASS) { float pad = 10.0f * scale; x -= pad; y -= pad; w += pad * 2.0f; h += pad * 2.0f + 3.0f * scale; }
         BpDraw d = {{x, y, w, h}, {c->color.r, c->color.g, c->color.b, c->color.a},
             {c->color2.r, c->color2.g, c->color2.b, c->color2.a}, {c->p0 * scale, c->p1 * scale, c->p2 * scale, c->p3}, c->kind, c->flags, 0, 0};
         if (c->kind == BP_UI_CMD_IMAGE) { d.params[0] = c->p0; d.params[1] = c->p1; }
@@ -244,20 +234,22 @@ BpUiErr bp_render(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char 
             d.rect[2] += tpad * 2; d.rect[3] += tpad * 2; d.params[0] = arm; d.params[1] = tk; d.params[2] = tpad;
         }
         if (c->kind == BP_UI_CMD_LINE) { d.params[0] = sw; d.params[1] = c->p2 * scale; }
-        ID3D11ShaderResourceView *img = NULL; if (c->kind == BP_UI_CMD_IMAGE) {
-            ID3D11ShaderResourceView *slot_srv = NULL;
-            if (c->image_id == 1u) slot_srv = bp_ui_d3d11_preview_srv(p->preview);
+        ID3D11ShaderResourceView *img = NULL;
+        if (c->kind == BP_UI_CMD_IMAGE) {
+            ID3D11ShaderResourceView *slot_srv = c->image_id == 1u ? bp_ui_d3d11_preview_srv(p->preview) : NULL;
             if (!slot_srv && c->image_id && c->image_id <= BP_UI_MAX_IMAGES) slot_srv = p->images[c->image_id].srv;
-            if (!(c->flags & BP_UI_FLAG_IMAGE_BLUR) && !slot_srv) {
-                fprintf(stderr, "rastra UI: missing image_id=%u\n", c->image_id); continue;
-            }
+            if (!(c->flags & BP_UI_FLAG_IMAGE_BLUR) && !slot_srv) { fprintf(stderr, "rastra UI: missing image_id=%u\n", c->image_id); continue; }
             img = (c->flags & BP_UI_FLAG_IMAGE_BLUR) ? p->bb_srv : slot_srv;
         }
-        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 2, 1, &img); e = bp_draw(p, &d); if (e) return e;
+        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 2, 1, &img); e = bp_draw(p, &d); if (e) goto cleanup;
     }
-    ID3D11ShaderResourceView *null4[4] = {0}; ID3D11RenderTargetView *null_rtv = NULL;
-    ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 4, null4);
-    ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &null_rtv, NULL); return BP_UI_OK;
+    e = BP_UI_OK;
+cleanup:
+    if (p->ctx) {
+        ID3D11ShaderResourceView *n4[4] = {0}; ID3D11RenderTargetView *nrtv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 4, n4); ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &nrtv, NULL);
+    }
+    return bp_render_err(p, e);
 }
 BpUiErr bp_ui_win_cache_frame(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n, const char *text, uint32_t tl) {
     if (cmds == p->cache_cmds && text == p->cache_text && n == p->cache_count && tl == p->cache_text_len) return BP_UI_OK;
@@ -270,6 +262,8 @@ BpUiErr bp_ui_win_cache_frame(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t n,
 BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p, uint32_t image_id, const uint8_t *rgba, uint32_t width, uint32_t height) {
     if (!p || !rgba || !image_id || image_id > BP_UI_MAX_IMAGES || !width || !height || width > 16384u || height > 16384u
         || (uint64_t)width * height > 16777216u) return BP_UI_ERR_INVALID_ARG;
+    if (!p->dev || !p->ctx || ID3D11Device_GetDeviceRemovedReason(p->dev) != S_OK)
+        if (!bp_ui_win_check_device_lost(p, DXGI_ERROR_DEVICE_REMOVED)) return BP_UI_ERR_DEVICE;
     if (p->images[image_id].tex && p->images[image_id].w == width && p->images[image_id].h == height) {
         D3D11_BOX box = {0, 0, 0, width, height, 1};
         ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)p->images[image_id].tex, 0, &box, rgba, width * 4u, width * 4u * height);
@@ -280,7 +274,12 @@ BpUiErr bp_ui_presenter_upload_image(BpUiPresenter *p, uint32_t image_id, const 
     D3D11_SUBRESOURCE_DATA init = {rgba, width * 4u, width * 4u * height}; ID3D11Texture2D *tex = NULL; ID3D11ShaderResourceView *srv = NULL;
     HRESULT hr = ID3D11Device_CreateTexture2D(p->dev, &d, &init, &tex);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(p->dev, (ID3D11Resource *)tex, NULL, &srv);
-    if (FAILED(hr)) { REL(tex); REL(srv); return bp_hr(hr); }
+    if (FAILED(hr)) {
+        REL(tex); REL(srv); if (!bp_ui_win_check_device_lost(p, hr) || !p->dev || !p->ctx) return bp_hr(hr);
+        hr = ID3D11Device_CreateTexture2D(p->dev, &d, &init, &tex);
+        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(p->dev, (ID3D11Resource *)tex, NULL, &srv);
+        if (FAILED(hr)) { REL(tex); REL(srv); return bp_hr(hr); }
+    }
     if (image_id == 1u) bp_ui_d3d11_preview_clear(p->preview);
     REL(p->images[image_id].tex); REL(p->images[image_id].srv); p->images[image_id] = (BpImage){tex, srv, width, height}; bp_account(p); return BP_UI_OK;
 }
@@ -292,7 +291,7 @@ void bp_ui_presenter_free_image(BpUiPresenter *p, uint32_t image_id) {
 }
 void bp_ui_presenter_measure_text(BpUiPresenter *p, const char *utf8, uint32_t len, uint16_t font_id, float font_size,
                                   float letter_spacing, float *out_w, float *out_h) {
-    if (!out_w || !out_h) return; *out_w = *out_h = 0; if (!p || font_id >= BP_FONT_COUNT || (!utf8 && len) || !(font_size > 0)) return;
+    if (!out_w || !out_h) return; *out_w = *out_h = 0; if (!p || !p->dw || font_id >= BP_FONT_COUNT || (!utf8 && len) || !(font_size > 0)) return;
     int px = (int)(font_size * p->scale + 0.5f); if (px < 1) px = 1; if (px > 254) px = 254;
     float maxw = 0, w = 0; uint32_t lines = 1; for (uint32_t off = 0; off < len;) {
         uint32_t pos = off, cp = bp_ui_utf8_decode(utf8, len, &pos); off = pos; if (cp == '\n') { if (w > maxw) maxw = w; w = 0; ++lines; }
@@ -305,42 +304,45 @@ static bool bp_dev_lost(HRESULT hr) {
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
         || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
+bool bp_ui_win_check_device_lost(BpUiPresenter *p, HRESULT hr) {
+    if (!p) return false;
+    HRESULT reason = p->dev ? ID3D11Device_GetDeviceRemovedReason(p->dev) : DXGI_ERROR_DEVICE_REMOVED;
+    if (!bp_dev_lost(hr) && reason == S_OK) return false;
+    if (!p->hwnd || p->recovering) return false;
+    fprintf(stderr, "rastra UI: D3D11 device lost (hr=0x%08lx reason=0x%08lx); recovering\n", (unsigned long)hr, (unsigned long)reason);
+    return bp_ui_win_recover_device(p);
+}
 BpUiErr bp_ui_presenter_present(BpUiPresenter *p, const BpUiCmd *cmds, uint32_t cmd_count, const char *text_buf,
                                 uint32_t text_len, float scale) {
     if (!p || !p->hwnd) return BP_UI_ERR_UNSUPPORTED;
-    if (!p->swap || !p->waitable) return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
+    if (!p->swap || !p->waitable || !p->dev || !p->ctx) return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
     if ((!cmds && cmd_count) || (!text_buf && text_len) || !(scale > 0.0f)
         || cmd_count > BP_UI_MAX_CMDS || text_len > BP_UI_MAX_TEXT_BYTES) return BP_UI_ERR_INVALID_ARG;
     RECT r; GetClientRect(p->hwnd, &r); UINT w = (UINT)(r.right - r.left), h = (UINT)(r.bottom - r.top);
     if (!w || !h || IsIconic(p->hwnd) || !IsWindowVisible(p->hwnd)) return BP_UI_OK;
     if (!SetTimer(p->hwnd, 2, 3000, NULL)) fprintf(stderr, "rastra UI: idle timer failed\n");
+    uint32_t ep = p->dev_epoch;
     HRESULT hr = bp_ui_win_back_resize(p, w, h);
-    if (bp_dev_lost(hr)) {
-        HRESULT reason = ID3D11Device_GetDeviceRemovedReason(p->dev);
-        fprintf(stderr, "rastra UI: D3D11 device removed/reset: 0x%08lx\n", (unsigned long)reason); if (bp_ui_win_recover_device(p)) return BP_UI_OK;
-        return BP_UI_ERR_DEVICE;
-    }
-    if (FAILED(hr)) return bp_hr(hr); BpUiErr e = bp_ensure(p, w, h); if (e) return e;
+    if (FAILED(hr)) return bp_ui_win_check_device_lost(p, hr) ? BP_UI_OK : (bp_dev_lost(hr) ? BP_UI_ERR_DEVICE : bp_hr(hr));
+    BpUiErr e = bp_ensure(p, w, h); if (e) return e; if (p->dev_epoch != ep) return BP_UI_OK;
     if (!p->in_timer_repaint) { e = bp_ui_win_cache_frame(p, cmds, cmd_count, text_buf, text_len); if (e) return e; }
-    // Non-blocking frame-slot check (0 ms): preserve dirty frame instead of stalling UI thread.
+    // Non-blocking frame-slot check (0 ms): distinguish WAIT_FAILED vs WAIT_TIMEOUT.
     DWORD wait = WaitForSingleObjectEx(p->waitable, 0, FALSE);
+    if (wait == WAIT_FAILED) {
+        fprintf(stderr, "rastra UI: swapchain wait failed: %lu\n", (unsigned long)GetLastError());
+        bp_ui_d3d_compiler_trim(false); return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
+    }
     if (wait != WAIT_OBJECT_0) { p->frame_pending = true; bp_ui_d3d_compiler_trim(false); return BP_UI_OK; }
-    p->frame_pending = false;
-    e = bp_render(p, cmds, cmd_count, text_buf, text_len, scale);
+    p->frame_pending = false; e = bp_render(p, cmds, cmd_count, text_buf, text_len, scale);
+    if (p->dev_epoch != ep || !p->swap || !p->ctx || !p->back || !p->target) {
+        bp_ui_d3d_compiler_trim(false); return (!p->swap || !p->ctx || !p->back || !p->target) ? BP_UI_ERR_DEVICE : BP_UI_OK;
+    }
     if (e != BP_UI_OK) {
-        // Pair consumed waitable permit with Present so DXGI latency semaphore never deadlocks.
-        HRESULT phr = IDXGISwapChain2_Present(p->swap, 0, 0);
-        bp_ui_d3d_compiler_trim(false);
-        if (bp_dev_lost(phr)) return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
-        return e;
+        HRESULT phr = IDXGISwapChain2_Present(p->swap, 0, DXGI_PRESENT_DO_NOT_SEQUENCE); bp_ui_d3d_compiler_trim(false);
+        return bp_ui_win_check_device_lost(p, phr) ? BP_UI_OK : (bp_dev_lost(phr) ? BP_UI_ERR_DEVICE : e);
     }
     ID3D11DeviceContext_CopyResource(p->ctx, (ID3D11Resource *)p->back, (ID3D11Resource *)p->target); hr = IDXGISwapChain2_Present(p->swap, 1, 0);
-    bp_ui_d3d_compiler_trim(false);
-    if (hr == DXGI_STATUS_OCCLUDED) return BP_UI_OK;
-    if (bp_dev_lost(hr)) {
-        fprintf(stderr, "rastra UI: Present device lost: 0x%08lx\n", (unsigned long)ID3D11Device_GetDeviceRemovedReason(p->dev));
-        return bp_ui_win_recover_device(p) ? BP_UI_OK : BP_UI_ERR_DEVICE;
-    }
-    return bp_hr(hr);
+    bp_ui_d3d_compiler_trim(false); if (hr == DXGI_STATUS_OCCLUDED) return BP_UI_OK;
+    return FAILED(hr) ? (bp_ui_win_check_device_lost(p, hr) ? BP_UI_OK : (bp_dev_lost(hr) ? BP_UI_ERR_DEVICE : bp_hr(hr))) : BP_UI_OK;
 }
 bool bp_ui_presenter_preview_pending(const BpUiPresenter *p) { return p && bp_ui_d3d11_preview_pending(p->preview); }

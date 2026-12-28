@@ -34,10 +34,7 @@ static void CALLBACK bp_http_status_cb(HINTERNET req, DWORD_PTR ctx_ptr, DWORD s
 
 static void bp_http_close_req(HINTERNET *req) {
     if (!req || !*req) return;
-    HINTERNET h = *req;
-    *req = NULL;
-    WinHttpSetStatusCallback(h, NULL, 0, 0);
-    WinHttpCloseHandle(h);
+    HINTERNET h = *req; *req = NULL; WinHttpSetStatusCallback(h, NULL, 0, 0); WinHttpCloseHandle(h);
 }
 
 static bool bp_http_query_content_length(HINTERNET request, uint64_t *out_len) {
@@ -67,9 +64,10 @@ static BpErr bp_http_map(DWORD err) {
 
 static BpErr bp_http_write(HANDLE file, const uint8_t *data, size_t len) {
     while (len) {
-        DWORD written = 0;
-        DWORD chunk = (DWORD)(len > 65536u ? 65536u : len);
-        if (!WriteFile(file, data, chunk, &written, NULL) || !written) return BP_ERR_IO;
+        DWORD written = 0, chunk = (DWORD)(len > 65536u ? 65536u : len);
+        if (!WriteFile(file, data, chunk, &written, NULL) || !written) {
+            fprintf(stderr, "rastra: http write failed: %lu\n", (unsigned long)GetLastError()); return BP_ERR_IO;
+        }
         data += written; len -= written;
     }
     return BP_OK;
@@ -190,14 +188,14 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
         }
     }
     if (sid) LocalFree(sid); free(user); if (token) CloseHandle(token);
-    if (!sd) { out_result->err_code = BP_ERR_PERMISSION; free(temp); free(dest); return BP_ERR_PERMISSION; }
+    if (!sd) {
+        fprintf(stderr, "rastra: http temp file SD failed: %lu\n", (unsigned long)GetLastError());
+        out_result->err_code = BP_ERR_PERMISSION; free(temp); free(dest); return BP_ERR_PERMISSION;
+    }
     SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
     HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
     LocalFree(sd);
-    if (file == INVALID_HANDLE_VALUE) {
-        BpErr open_error = bp_http_map(GetLastError());
-        out_result->err_code = open_error; free(temp); free(dest); return open_error;
-    }
+    if (file == INVALID_HANDLE_VALUE) { BpErr oe = bp_http_map(GetLastError()); out_result->err_code = oe; free(temp); free(dest); return oe; }
     BpErr err = BP_ERR_IO;
     HINTERNET session = WinHttpOpen(L"Rastra/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -305,31 +303,27 @@ int32_t bp_host_http_download_ex(const char *url, const char *dest_path, uint64_
     if (hash) BCryptDestroyHash(hash); if (alg) BCryptCloseAlgorithmProvider(alg, 0); free(object);
     bp_http_close_req(&request); if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
-    if (!CloseHandle(file) && err == BP_OK) err = BP_ERR_IO;
+    if (!CloseHandle(file)) { fprintf(stderr, "rastra: http file close failed: %lu\n", (unsigned long)GetLastError()); if (err == BP_OK) err = BP_ERR_IO; }
     if (err == BP_OK && !MoveFileExW(temp, dest, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) err = bp_http_map(GetLastError());
     if (err == BP_OK) {
         static const char hex[] = "0123456789abcdef";
-        for (uint32_t i = 0; i < 32u; i++) {
-            out_result->sha256_hex[i * 2u] = hex[digest[i] >> 4];
-            out_result->sha256_hex[i * 2u + 1u] = hex[digest[i] & 15u];
-        }
+        for (uint32_t i = 0; i < 32u; i++) { out_result->sha256_hex[i * 2u] = hex[digest[i] >> 4]; out_result->sha256_hex[i * 2u + 1u] = hex[digest[i] & 15u]; }
         out_result->bytes_written = total; out_result->err_code = BP_OK;
-    } else { out_result->err_code = err; DeleteFileW(temp); }
+    } else {
+        out_result->err_code = err;
+        if (!DeleteFileW(temp) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            fprintf(stderr, "rastra: http temp cleanup failed: %lu\n", (unsigned long)GetLastError());
+    }
     free(temp); free(dest); return err;
 }
-
 BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max_bytes,
     uint32_t timeout_ms, const uint8_t *expected_sha256, uint8_t out_sha256[32], uint64_t *out_downloaded) {
     if (out_downloaded) *out_downloaded = 0;
     if (out_sha256) ZeroMemory(out_sha256, 32);
     if (!out_sha256) return BP_ERR_INVALID_ARG;
-    static const char hex[] = "0123456789abcdef";
-    char expected[65];
+    static const char hex[] = "0123456789abcdef"; char expected[65];
     if (expected_sha256) {
-        for (uint32_t i = 0; i < 32u; i++) {
-            expected[i * 2u] = hex[expected_sha256[i] >> 4];
-            expected[i * 2u + 1u] = hex[expected_sha256[i] & 15u];
-        }
+        for (uint32_t i = 0; i < 32u; i++) { expected[i * 2u] = hex[expected_sha256[i] >> 4]; expected[i * 2u + 1u] = hex[expected_sha256[i] & 15u]; }
         expected[64] = 0;
     }
     BpHttpResult result = {0};
@@ -337,8 +331,7 @@ BpErr bp_host_http_download(const char *url, const char *dest_path, uint64_t max
         expected_sha256 ? expected : NULL, NULL, 0, &result);
     uint8_t digest[32];
     if (err == BP_OK && bp_http_sha256_hex(result.sha256_hex, digest)) {
-        memcpy(out_sha256, digest, 32u);
-        if (out_downloaded) *out_downloaded = result.bytes_written;
+        memcpy(out_sha256, digest, 32u); if (out_downloaded) *out_downloaded = result.bytes_written;
     } else if (err == BP_OK) err = BP_ERR_INTERNAL;
     return err;
 }

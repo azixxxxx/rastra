@@ -73,6 +73,16 @@ static wchar_t *bp_web_build_props_js(const char *json) {
     #undef BP_PUT
 }
 
+static const wchar_t *bp_web_pause_js(bool paused) {
+    return paused
+        ? L"(function(){window.__BP_PAUSED__=true;window.__RASTRA_PAUSED__=true;"
+          L"window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;"
+          L"if(l&&typeof l.setPaused==='function')l.setPaused(true);})();"
+        : L"(function(){window.__BP_PAUSED__=false;window.__RASTRA_PAUSED__=false;"
+          L"window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;"
+          L"if(l&&typeof l.setPaused==='function')l.setPaused(false);})();";
+}
+
 static bool bp_web_encode_file_uri(const wchar_t *full, char *out, size_t cap) {
     const wchar_t *src = !_wcsnicmp(full, L"\\\\?\\", 4) ? full + 4 : full;
     char utf8[BP_WIN_MAX_PATH];
@@ -116,9 +126,15 @@ static HANDLE bp_web_open_browser_proc(UINT32 pid) {
 static void bp_web_wait_browser_exit(HANDLE *proc) {
     if (!proc || !*proc) return;
     DWORD wr = WaitForSingleObject(*proc, 3000u);
-    if (wr == WAIT_TIMEOUT) {
+    if (wr == WAIT_FAILED) {
+        fprintf(stderr, "rastra: WebView2 browser wait failed: %lu\n", (unsigned long)GetLastError());
+    } else if (wr == WAIT_TIMEOUT) {
         fprintf(stderr, "rastra: WebView2 browser process lingered after Close; terminating\n");
-        if (TerminateProcess(*proc, 0)) (void)WaitForSingleObject(*proc, 1000u);
+        if (!TerminateProcess(*proc, 0)) {
+            fprintf(stderr, "rastra: WebView2 terminate failed: %lu\n", (unsigned long)GetLastError());
+        } else if (WaitForSingleObject(*proc, 1000u) != WAIT_OBJECT_0) {
+            fprintf(stderr, "rastra: WebView2 post-terminate wait failed: %lu\n", (unsigned long)GetLastError());
+        }
     }
     CloseHandle(*proc);
     *proc = NULL;

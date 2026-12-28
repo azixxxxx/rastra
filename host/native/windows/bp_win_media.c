@@ -13,10 +13,11 @@ struct BpWinMediaRenderer {
     UINT reset_token; int32_t scale_mode;
     bool mf_initialized, root_bound, frame_server;
     LONG fail_hr, ready, layout_dirty;
+    HANDLE ready_event;
     ID3D11Texture2D *video_tex; ID3D11ShaderResourceView *video_srv;
     UINT video_w, video_h; uint64_t last_draw_us;
 };
-static SRWLOCK g_mf_lock;
+static SRWLOCK g_mf_lock = SRWLOCK_INIT;
 static uint32_t g_mf_refs;
 static BpErr bp_media_hr(HRESULT hr) {
     if (SUCCEEDED(hr)) return BP_OK;
@@ -44,6 +45,7 @@ static HRESULT bp_media_mf_acquire(void) {
     HRESULT hr = S_OK;
     if (g_mf_refs == 0u) hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (SUCCEEDED(hr)) g_mf_refs++;
+    else fprintf(stderr, "rastra: MFStartup failed: 0x%08lx\n", (unsigned long)hr);
     ReleaseSRWLockExclusive(&g_mf_lock);
     return hr;
 }
@@ -75,11 +77,15 @@ static HRESULT STDMETHODCALLTYPE bp_media_event(IMFMediaEngineNotify *This, DWOR
     if (r) {
         if (event == MF_MEDIA_ENGINE_EVENT_ERROR) {
             InterlockedExchange(&r->fail_hr, (LONG)(param2 ? (HRESULT)param2 : E_FAIL));
+            if (r->ready_event) SetEvent(r->ready_event);
         } else if (event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE ||
                  event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA ||
                  event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) {
             InterlockedExchange(&r->layout_dirty, 1);
-            if (event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) InterlockedExchange(&r->ready, 1);
+            if (event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) {
+                InterlockedExchange(&r->ready, 1);
+                if (r->ready_event) SetEvent(r->ready_event);
+            }
         }
     }
     ReleaseSRWLockShared(&n->lock);
@@ -146,7 +152,7 @@ BpErr bp_win_media_update_layout(BpWinMediaRenderer *r, int32_t scale_mode) {
     MFARGB border = { 0, 0, 0, 255 };
     HRESULT hr = IMFMediaEngineEx_UpdateVideoStream(r->engine, &src, &dst, &border);
     if (SUCCEEDED(hr) && r->display->dcomp) hr = IDCompositionDevice_Commit(r->display->dcomp);
-    return bp_media_hr(hr);
+    return bp_media_err(r->display, hr);
 }
 void bp_win_media_on_tick(BpWinMediaRenderer *r) {
     if (!r) return;
@@ -156,6 +162,7 @@ void bp_win_media_on_tick(BpWinMediaRenderer *r) {
         if (err != BP_OK) {
             if (err == BP_ERR_DEVICE_LOST && r->display) r->display->device_lost = true;
             InterlockedExchange(&r->fail_hr, (LONG)(err == BP_ERR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL));
+            if (r->ready_event) SetEvent(r->ready_event);
         }
     }
 }
@@ -219,23 +226,27 @@ BpErr bp_win_media_draw(BpWinMediaRenderer *r, float time_sec, bool *out_drawn) 
 void bp_win_media_rebind(BpWinMediaRenderer *r, BpWinDisplay *display) { if (r) r->display = display; }
 BpErr bp_win_media_prime(BpWinMediaRenderer *r) {
     if (!r || !r->display) return BP_ERR_INVALID_ARG;
-    uint64_t deadline = GetTickCount64() + 5000;
-    do {
+    uint64_t deadline = GetTickCount64() + 5000u;
+    for (;;) {
         LONG fhr = InterlockedCompareExchange(&r->fail_hr, 0, 0);
-        if (fhr) return bp_media_hr((HRESULT)fhr);
+        if (fhr) return bp_media_err(r->display, (HRESULT)fhr);
         if (InterlockedCompareExchange(&r->ready, 0, 0)) {
             bp_win_media_on_tick(r);
             fhr = InterlockedCompareExchange(&r->fail_hr, 0, 0);
-            if (fhr) return bp_media_hr((HRESULT)fhr);
+            if (fhr) return bp_media_err(r->display, (HRESULT)fhr);
             if (!r->frame_server) return BP_OK;
-            bool drawn = false;
-            BpErr err = bp_win_media_draw(r, 0, &drawn);
+            bool drawn = false; BpErr err = bp_win_media_draw(r, 0, &drawn);
             if (err != BP_OK) return err;
             if (drawn) return bp_win_display_present(r->display);
+            uint64_t now = GetTickCount64(); if (now >= deadline) return BP_ERR_TIMEOUT;
+            Sleep((DWORD)(deadline - now < 5u ? deadline - now : 5u)); continue;
         }
-        Sleep(5);
-    } while (GetTickCount64() < deadline);
-    return BP_ERR_TIMEOUT;
+        uint64_t now = GetTickCount64(); if (now >= deadline) return BP_ERR_TIMEOUT;
+        DWORD rem = (DWORD)(deadline - now);
+        DWORD wr = r->ready_event ? WaitForSingleObject(r->ready_event, rem) : (Sleep(rem < 5u ? rem : 5u), WAIT_OBJECT_0);
+        if (wr == WAIT_FAILED) { fprintf(stderr, "rastra: media prime wait failed: %lu\n", (unsigned long)GetLastError()); return BP_ERR_IO; }
+        if (wr == WAIT_TIMEOUT) return BP_ERR_TIMEOUT;
+    }
 }
 void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (!r) return;
@@ -255,6 +266,8 @@ void bp_win_media_destroy(BpWinMediaRenderer *r) {
     if (r->video_tex) ID3D11Texture2D_Release(r->video_tex);
     if (r->visual) IDCompositionVisual_Release(r->visual);
     if (r->container) IDCompositionVisual_Release(r->container);
+    if (r->ready_event && !CloseHandle(r->ready_event))
+        fprintf(stderr, "rastra: media ready_event close failed: %lu\n", (unsigned long)GetLastError());
     if (r->mf_initialized) bp_media_mf_release();
     free(r);
 }
@@ -276,6 +289,10 @@ BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale
     notify->owner = r; notify->refs = 1;
     r->display = display; r->scale_mode = scale_mode; r->notify = notify; r->layout_dirty = 1;
     r->frame_server = display->fx != NULL && bp_win_fx_is_active(display->fx);
+    if (r->ready_event = CreateEventW(NULL, TRUE, FALSE, NULL), !r->ready_event) {
+        fprintf(stderr, "rastra: media ready_event create failed: %lu\n", (unsigned long)GetLastError());
+        SysFreeString(url); bp_win_media_destroy(r); return BP_ERR_INTERNAL;
+    }
     IMFAttributes *attrs = NULL; IMFMediaEngineClassFactory *factory = NULL; IMFMediaEngine *engine = NULL;
     HRESULT hr = bp_media_mf_acquire();
     if (SUCCEEDED(hr)) r->mf_initialized = true;
@@ -312,10 +329,8 @@ BpErr bp_win_media_attach(BpWinDisplay *display, const char *path, int32_t scale
     if (engine) IMFMediaEngine_Release(engine);
     if (attrs) IMFAttributes_Release(attrs);
     SysFreeString(url);
-    if (FAILED(hr)) { bp_win_media_destroy(r); return bp_media_hr(hr); }
-    display->media = r;
-    if (out) *out = r;
-    return BP_OK;
+    if (FAILED(hr)) { bp_win_media_destroy(r); return bp_media_err(display, hr); }
+    display->media = r; if (out) *out = r; return BP_OK;
 }
 BpErr bp_win_media_set_audio(BpWinMediaRenderer *renderer, int32_t volume, bool muted) {
     if (!renderer || !renderer->engine) return BP_ERR_INVALID_ARG;

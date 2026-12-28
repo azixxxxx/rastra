@@ -24,13 +24,15 @@ typedef struct BpWinWeb {
     wchar_t root[BP_WIN_MAX_PATH], init_scheme[12], init_host[256];
     int init_port;
     char init_url[BP_WIN_MAX_PATH], props[65537];
-    bool local, paused, failed;
+    bool local, paused, failed, pending_pause_set, pending_pause, update_posted;
+    SRWLOCK prop_lock; char *pending_props;
     BpWebHandler *nav_h, *win_h;
     BpWebToken nav_tok, frame_tok, win_tok;
 } BpWinWeb;
 
 static void bp_web_unref(BpWinWeb *w) {
     if (!w || InterlockedDecrement(&w->w_refs) > 0) return;
+    free(w->pending_props); w->pending_props = NULL;
     if (w->stop) CloseHandle(w->stop);
     if (w->step_ready) CloseHandle(w->step_ready);
     if (w->init_done) CloseHandle(w->init_done);
@@ -93,7 +95,6 @@ static HMODULE bp_web_load_module(const wchar_t *dll, const wchar_t *runtime,
     }
     return NULL;
 }
-
 static INIT_ONCE g_web_avail_once = INIT_ONCE_STATIC_INIT;
 static bool g_web_avail_val = false;
 static BOOL CALLBACK bp_web_avail_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
@@ -106,10 +107,7 @@ static BOOL CALLBACK bp_web_avail_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     }
     return TRUE;
 }
-bool bp_win_web_available(void) {
-    InitOnceExecuteOnce(&g_web_avail_once, bp_web_avail_init, NULL, NULL);
-    return g_web_avail_val;
-}
+bool bp_win_web_available(void) { InitOnceExecuteOnce(&g_web_avail_once, bp_web_avail_init, NULL, NULL); return g_web_avail_val; }
 
 static bool bp_web_allowed(BpWinWeb *w, const wchar_t *uri) {
     if (!uri || !*uri) return false;
@@ -163,7 +161,7 @@ static const BpWebCompletionVtbl g_ctrl_done = { { bp_web_qi, bp_web_addref, bp_
 static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms, bool defer_quit) {
     HANDLE hs[2] = { ev, stop }; DWORD cnt = stop ? 2u : 1u;
     uint64_t end = GetTickCount64() + timeout_ms; MSG msg;
-    bool saw_quit = false; int quit_code = 0; bool done = false;
+    bool saw_quit = false; int quit_code = 0;
     while (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) {
         if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) break;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -173,11 +171,14 @@ static bool bp_web_pump_wait(HANDLE ev, HANDLE stop, DWORD timeout_ms, bool defe
                 continue;
             }
             TranslateMessage(&msg); DispatchMessageW(&msg);
+            if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) break;
         }
         if (GetTickCount64() >= end) break;
-        MsgWaitForMultipleObjectsEx(cnt, hs, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (MsgWaitForMultipleObjectsEx(cnt, hs, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+            fprintf(stderr, "rastra: web pump wait failed: %lu\n", (unsigned long)GetLastError()); break;
+        }
     }
-    done = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
+    bool done = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
     if (saw_quit) PostQuitMessage(quit_code);
     return done;
 }
@@ -229,24 +230,21 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     SetEvent(w->init_done);
     MSG msg;
     while (!w->failed && WaitForSingleObject(w->stop, 0) != WAIT_OBJECT_0 && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message == BP_WEB_MSG && w->core) {
+        if (msg.message == BP_WEB_MSG && msg.wParam == BP_WEB_UPDATE && w->core) {
             const BpWebCoreVtbl *core = *(const BpWebCoreVtbl **)w->core;
-            if (msg.wParam == BP_WEB_UPDATE) {
-                wchar_t *js = bp_web_build_props_js((const char *)msg.lParam); free((void *)msg.lParam);
-                if (js) { core->ExecuteScript(w->core, js, NULL); free(js); }
-            } else if (msg.wParam == 2) {
-                core->ExecuteScript(w->core,
-                    L"(function(){window.__BP_PAUSED__=true;window.__RASTRA_PAUSED__=true;"
-                    L"window.__BLOODPAPER_PAUSED__=true;var l=window.wallpaperPropertyListener;"
-                    L"if(l&&typeof l.setPaused==='function')l.setPaused(true);})();", NULL);
-            } else if (msg.wParam == 3) {
-                core->ExecuteScript(w->core,
-                    L"(function(){window.__BP_PAUSED__=false;window.__RASTRA_PAUSED__=false;"
-                    L"window.__BLOODPAPER_PAUSED__=false;var l=window.wallpaperPropertyListener;"
-                    L"if(l&&typeof l.setPaused==='function')l.setPaused(false);})();", NULL);
-            }
+            AcquireSRWLockExclusive(&w->prop_lock);
+            char *pjs = w->pending_props; w->pending_props = NULL;
+            bool has_pause = w->pending_pause_set, do_pause = w->pending_pause;
+            w->pending_pause_set = false; w->update_posted = false;
+            ReleaseSRWLockExclusive(&w->prop_lock);
+            if (pjs) { wchar_t *js = bp_web_build_props_js(pjs); free(pjs); if (js) { core->ExecuteScript(w->core, js, NULL); free(js); } }
+            if (has_pause) core->ExecuteScript(w->core, bp_web_pause_js(do_pause), NULL);
         } else { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
+    AcquireSRWLockExclusive(&w->prop_lock);
+    char *leftover = w->pending_props; w->pending_props = NULL; w->pending_pause_set = false;
+    ReleaseSRWLockExclusive(&w->prop_lock);
+    free(leftover);
     if (w->core) {
         const BpWebCoreVtbl *core = *(const BpWebCoreVtbl **)w->core;
         if (w->nav_tok.value) core->remove_NavigationStarting(w->core, w->nav_tok);
@@ -259,13 +257,10 @@ static DWORD WINAPI bp_web_thread(void *arg) {
     if (w->core) IUnknown_Release((IUnknown *)w->core);
     if (w->controller) IUnknown_Release((IUnknown *)w->controller);
     if (w->env) IUnknown_Release((IUnknown *)w->env);
-    if (w->hwnd) DestroyWindow(w->hwnd);
-    if (w->host_hwnd) DestroyWindow(w->host_hwnd);
+    if (w->hwnd) DestroyWindow(w->hwnd); if (w->host_hwnd) DestroyWindow(w->host_hwnd);
     if (counted && InterlockedDecrement(&g_web_active) == 0) bp_web_wait_browser_exit(&browser_proc);
     if (browser_proc) CloseHandle(browser_proc);
-    CoUninitialize();
-    if (w->module) FreeLibrary(w->module);
-    bp_web_unref(w); return 0;
+    CoUninitialize(); if (w->module) FreeLibrary(w->module); bp_web_unref(w); return 0;
 }
 
 BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpWinWeb **out) {
@@ -294,6 +289,7 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
         free(wurl); if (!ok) return BP_ERR_INVALID_ARG;
     }
     BpWinWeb *w = (BpWinWeb *)calloc(1, sizeof(*w)); if (!w) return BP_ERR_INTERNAL;
+    InitializeSRWLock(&w->prop_lock);
     w->display = d; w->local = local; w->w_refs = 2;
     w->init_w = d->monitor.width; w->init_h = d->monitor.height; w->parent_hwnd = d->hwnd;
     if (local) {
@@ -311,18 +307,22 @@ BpErr bp_win_web_attach(BpWinDisplay *d, const char *url, const char *props, BpW
     if (!w->stop || !w->step_ready || !w->init_done) { w->w_refs = 1; bp_web_unref(w); return BP_ERR_INTERNAL; }
     w->thread = CreateThread(NULL, 0, bp_web_thread, w, 0, &w->tid);
     if (!w->thread) { w->w_refs = 1; bp_web_unref(w); return BP_ERR_IO; }
-    if (!bp_web_pump_wait(w->init_done, NULL, 12000, false) || w->failed || !w->core) {
-        bp_win_web_destroy(w); return BP_ERR_UNSUPPORTED;
-    }
+    if (!bp_web_pump_wait(w->init_done, NULL, 12000, false) || w->failed || !w->core) { bp_win_web_destroy(w); return BP_ERR_UNSUPPORTED; }
     *out = w; return BP_OK;
 }
-
 void bp_win_web_rebind(BpWinWeb *w, BpWinDisplay *d) { if (w) w->display = d; }
 void bp_win_web_destroy(BpWinWeb *w) {
     if (!w) return;
     if (w->thread) {
-        SetEvent(w->stop); PostThreadMessageW(w->tid, WM_QUIT, 0, 0);
-        (void)bp_web_pump_wait(w->thread, NULL, 10000, true); CloseHandle(w->thread); w->thread = NULL;
+        SetEvent(w->stop);
+        if (!PostThreadMessageW(w->tid, WM_QUIT, 0, 0) && GetLastError() != ERROR_INVALID_THREAD_ID)
+            fprintf(stderr, "rastra: web quit post failed: %lu\n", (unsigned long)GetLastError());
+        if (!bp_web_pump_wait(w->thread, NULL, 10000, true)) {
+            DWORD wr = WaitForSingleObject(w->thread, 0);
+            if (wr == WAIT_FAILED) fprintf(stderr, "rastra: web thread wait failed: %lu\n", (unsigned long)GetLastError());
+            else if (wr != WAIT_OBJECT_0) fprintf(stderr, "rastra: web thread shutdown timed out (%lu)\n", (unsigned long)wr);
+        }
+        CloseHandle(w->thread); w->thread = NULL;
     }
     bp_web_unref(w);
 }
@@ -330,14 +330,20 @@ BpErr bp_win_web_update(BpWinWeb *w, const char *props, bool paused) {
     if (!w || !props || strlen(props) > 65536u) return BP_ERR_INVALID_ARG;
     bool props_diff = strcmp(w->props, props) != 0, pause_diff = w->paused != paused;
     if (!props_diff && !pause_diff) return BP_OK;
-    if (props_diff) {
-        char *copy = _strdup(props); if (!copy) return BP_ERR_INTERNAL;
-        if (!PostThreadMessageW(w->tid, BP_WEB_MSG, BP_WEB_UPDATE, (LPARAM)copy)) { free(copy); return BP_ERR_IO; }
-        bp_win_copy_cstr(w->props, sizeof(w->props), props);
-    }
-    if (pause_diff) {
-        if (!PostThreadMessageW(w->tid, BP_WEB_MSG, paused ? 2 : 3, 0)) return BP_ERR_IO;
-        w->paused = paused;
-    }
+    char *copy = props_diff ? _strdup(props) : NULL;
+    if (props_diff && !copy) return BP_ERR_INTERNAL;
+    AcquireSRWLockExclusive(&w->prop_lock);
+    char *old_props = w->pending_props;
+    bool old_ps = w->pending_pause_set, old_p = w->pending_pause;
+    if (props_diff) w->pending_props = copy;
+    if (pause_diff) { w->pending_pause = paused; w->pending_pause_set = true; }
+    bool ok = w->update_posted || PostThreadMessageW(w->tid, BP_WEB_MSG, BP_WEB_UPDATE, 0) != FALSE;
+    DWORD err = ok ? 0u : GetLastError();
+    if (ok) w->update_posted = true;
+    else { w->pending_props = old_props; w->pending_pause_set = old_ps; w->pending_pause = old_p; }
+    ReleaseSRWLockExclusive(&w->prop_lock);
+    if (!ok) { free(copy); fprintf(stderr, "rastra: web update post failed: %lu\n", (unsigned long)err); return BP_ERR_IO; }
+    if (props_diff) { free(old_props); bp_win_copy_cstr(w->props, sizeof(w->props), props); }
+    if (pause_diff) w->paused = paused;
     return BP_OK;
 }

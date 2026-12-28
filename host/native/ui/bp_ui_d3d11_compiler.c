@@ -19,70 +19,52 @@
 #include "bp_ui_d3d11_compiler.h"
 #include "bp_ui_d3d11_dxbc_gen.h"
 #include "bp_ui_d3d11_shaders.h"
-
 // D3DCOMPILE_OPTIMIZATION_LEVEL1 == 0 in Windows SDK d3dcompiler.h ((1u << 14) is LEVEL0 / /O0).
 #define BP_UI_D3DCOMPILE_OPT_L1 0u
 #define BP_UI_D3D_MAX_DXBC_BYTES (16u * 1024u * 1024u)
 #define BP_UI_D3D_COMPILER_IDLE_MS 3000u
 #define BP_UI_DXBC_MAX_INFLIGHT 2u
-
 typedef HRESULT (WINAPI *BpUiD3DCompileFn)(
     LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
     LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
-
 static SRWLOCK g_ui_comp_lock = SRWLOCK_INIT;
 static HMODULE g_ui_comp_mod = NULL;
 static BpUiD3DCompileFn g_ui_comp_fn = NULL;
 static uint32_t g_ui_comp_active = 0u;
 static uint64_t g_ui_comp_last_ms = 0u;
-
 HRESULT bp_ui_d3d_compile_owned(const char *src, size_t len, const char *source_name,
     const char *entry, const char *profile, uint8_t **out_bytes, size_t *out_len) {
     if (!src || !len || !entry || !profile || !out_bytes || !out_len) return E_INVALIDARG;
     *out_bytes = NULL; *out_len = 0u;
-
     BpUiD3DCompileFn fn = NULL;
     AcquireSRWLockExclusive(&g_ui_comp_lock);
     if (!g_ui_comp_fn) {
-        if (!g_ui_comp_mod) {
-            g_ui_comp_mod = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-        if (g_ui_comp_mod) {
-            g_ui_comp_fn = (BpUiD3DCompileFn)(void *)GetProcAddress(g_ui_comp_mod, "D3DCompile");
-        }
+        if (!g_ui_comp_mod) g_ui_comp_mod = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (g_ui_comp_mod) g_ui_comp_fn = (BpUiD3DCompileFn)(void *)GetProcAddress(g_ui_comp_mod, "D3DCompile");
         if (!g_ui_comp_fn) {
             HMODULE bad = g_ui_comp_mod; g_ui_comp_mod = NULL;
-            ReleaseSRWLockExclusive(&g_ui_comp_lock);
-            if (bad) FreeLibrary(bad);
-            return E_FAIL;
+            ReleaseSRWLockExclusive(&g_ui_comp_lock); if (bad) FreeLibrary(bad); return E_FAIL;
         }
     }
     g_ui_comp_active += 1u; fn = g_ui_comp_fn;
     ReleaseSRWLockExclusive(&g_ui_comp_lock);
-
     ID3DBlob *blob = NULL, *err = NULL;
-    HRESULT hr = fn(src, len, source_name, NULL, NULL, entry, profile,
-        BP_UI_D3DCOMPILE_OPT_L1, 0u, &blob, &err);
-    if (FAILED(hr) && err) {
-        fprintf(stderr, "rastra UI HLSL (%s): %s\n", entry,
-            (const char *)err->lpVtbl->GetBufferPointer(err));
-    }
-    if (err) { IUnknown_Release((IUnknown *)err); err = NULL; }
-    if (SUCCEEDED(hr) && blob) {
-        SIZE_T sz = blob->lpVtbl->GetBufferSize(blob);
-        if (sz == 0u || sz > BP_UI_D3D_MAX_DXBC_BYTES) {
-            hr = E_FAIL;
-        } else {
-            uint8_t *copy = (uint8_t *)malloc(sz);
-            if (!copy) hr = E_OUTOFMEMORY;
-            else { memcpy(copy, blob->lpVtbl->GetBufferPointer(blob), sz); *out_bytes = copy; *out_len = (size_t)sz; }
+    HRESULT hr = fn(src, len, source_name, NULL, NULL, entry, profile, BP_UI_D3DCOMPILE_OPT_L1, 0u, &blob, &err);
+    if (err) {
+        const char *msg = (const char *)err->lpVtbl->GetBufferPointer(err); SIZE_T esz = err->lpVtbl->GetBufferSize(err);
+        if (msg && esz > 0u) {
+            size_t n = esz > 4096u ? 4096u : (size_t)esz;
+            while (n > 0u && (msg[n - 1u] == '\0' || msg[n - 1u] == '\n' || msg[n - 1u] == '\r')) --n;
+            if (n > 0u) fprintf(stderr, "rastra UI HLSL %s (%s/%s): %.*s\n", FAILED(hr) ? "error" : "warning", entry, profile, (int)n, msg);
         }
-    } else if (SUCCEEDED(hr)) {
-        hr = E_FAIL;
+        IUnknown_Release((IUnknown *)err); err = NULL;
     }
-    // Release compiler-owned ID3DBlob before decrementing active count.
+    if (SUCCEEDED(hr) && blob) {
+        const void *ptr = blob->lpVtbl->GetBufferPointer(blob); SIZE_T sz = blob->lpVtbl->GetBufferSize(blob);
+        if (!ptr || sz == 0u || sz > BP_UI_D3D_MAX_DXBC_BYTES) hr = E_FAIL;
+        else { uint8_t *copy = (uint8_t *)malloc(sz); if (!copy) hr = E_OUTOFMEMORY; else { memcpy(copy, ptr, sz); *out_bytes = copy; *out_len = (size_t)sz; } }
+    } else if (SUCCEEDED(hr)) hr = E_FAIL;
     if (blob) { IUnknown_Release((IUnknown *)blob); blob = NULL; }
-
     AcquireSRWLockExclusive(&g_ui_comp_lock);
     if (g_ui_comp_active > 0u) g_ui_comp_active -= 1u;
     g_ui_comp_last_ms = (uint64_t)GetTickCount64();
@@ -107,22 +89,17 @@ HRESULT bp_ui_d3d_create_ui_shaders(ID3D11Device *dev, ID3D11VertexShader **out_
     ID3D11VertexShader **out_blur_vs, ID3D11PixelShader **out_ui_ps, ID3D11PixelShader **out_blur_ps) {
     if (!dev || !out_ui_vs || !out_blur_vs || !out_ui_ps || !out_blur_ps) return E_INVALIDARG;
 #if BP_UI_HAS_UI_DXBC
-    HRESULT hr = bp_ui_d3d_mk_ui_shader(dev, "ui_vs", "vs_5_0",
-        bp_ui_dxbc_ui_vs, sizeof(bp_ui_dxbc_ui_vs), (IUnknown **)out_ui_vs, TRUE);
-    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_vs", "vs_5_0",
-        bp_ui_dxbc_blur_vs, sizeof(bp_ui_dxbc_blur_vs), (IUnknown **)out_blur_vs, TRUE);
-    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "ui_fs", "ps_5_0",
-        bp_ui_dxbc_ui_ps, sizeof(bp_ui_dxbc_ui_ps), (IUnknown **)out_ui_ps, FALSE);
-    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_fs", "ps_5_0",
-        bp_ui_dxbc_blur_ps, sizeof(bp_ui_dxbc_blur_ps), (IUnknown **)out_blur_ps, FALSE);
-    return hr;
+    HRESULT hr = bp_ui_d3d_mk_ui_shader(dev, "ui_vs", "vs_5_0", bp_ui_dxbc_ui_vs, sizeof(bp_ui_dxbc_ui_vs), (IUnknown **)out_ui_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_vs", "vs_5_0", bp_ui_dxbc_blur_vs, sizeof(bp_ui_dxbc_blur_vs), (IUnknown **)out_blur_vs, TRUE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "ui_fs", "ps_5_0", bp_ui_dxbc_ui_ps, sizeof(bp_ui_dxbc_ui_ps), (IUnknown **)out_ui_ps, FALSE);
+    if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_fs", "ps_5_0", bp_ui_dxbc_blur_ps, sizeof(bp_ui_dxbc_blur_ps), (IUnknown **)out_blur_ps, FALSE);
 #else
     HRESULT hr = bp_ui_d3d_mk_ui_shader(dev, "ui_vs", "vs_5_0", NULL, 0, (IUnknown **)out_ui_vs, TRUE);
     if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_vs", "vs_5_0", NULL, 0, (IUnknown **)out_blur_vs, TRUE);
     if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "ui_fs", "ps_5_0", NULL, 0, (IUnknown **)out_ui_ps, FALSE);
     if (SUCCEEDED(hr)) hr = bp_ui_d3d_mk_ui_shader(dev, "blur_fs", "ps_5_0", NULL, 0, (IUnknown **)out_blur_ps, FALSE);
-    return hr;
 #endif
+    return hr;
 }
 
 void bp_ui_d3d_compiler_trim(bool force) {
@@ -142,6 +119,30 @@ void bp_ui_d3d_compiler_trim(bool force) {
     if (to_free) FreeLibrary(to_free);
 }
 
+static uint64_t bp_fnv_bytes(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static uint64_t bp_fnv_str(uint64_t h, const char *s) {
+    uint8_t sep = 0xFFu; h = bp_fnv_bytes(h, &sep, 1u);
+    return s ? bp_fnv_bytes(h, s, strlen(s)) : h;
+}
+uint64_t bp_ui_dxbc_hash(const char *src, size_t len, const char *vs_entry,
+    const char *ps_entry, const char *vs_profile, const char *ps_profile) {
+    uint32_t flags = BP_UI_D3DCOMPILE_OPT_L1;
+    uint64_t h = bp_fnv_bytes(14695981039346656037ULL, src, len);
+    h = bp_fnv_str(h, vs_entry); h = bp_fnv_str(h, ps_entry);
+    h = bp_fnv_str(h, vs_profile); h = bp_fnv_str(h, ps_profile);
+    return bp_fnv_bytes(h, &flags, sizeof(flags)) ^ (uint64_t)len;
+}
+static uint64_t bp_ui_dxbc_mix_key(uint64_t hash, const char *vs_e, const char *ps_e) {
+    uint32_t flags = BP_UI_D3DCOMPILE_OPT_L1;
+    uint64_t h = bp_fnv_bytes(14695981039346656037ULL, &hash, sizeof(hash));
+    h = bp_fnv_str(h, vs_e); h = bp_fnv_str(h, ps_e);
+    h = bp_fnv_str(h, "vs_5_0"); h = bp_fnv_str(h, "ps_5_0");
+    return bp_fnv_bytes(h, &flags, sizeof(flags));
+}
 enum { BP_SLOT_EMPTY = 0, BP_SLOT_RUNNING = 1, BP_SLOT_READY = 2, BP_SLOT_FAILED = 3 };
 typedef struct BpUiDxbcSlot {
     uint64_t hash, gen; size_t len, vs_len, ps_len; HRESULT hr; uint8_t state; uint8_t *vs, *ps;
@@ -258,6 +259,7 @@ BpUiDxbcStatus bp_ui_dxbc_pool_poll_or_start(BpUiDxbcPool *pool, bool is_fx, uin
     if (!pool || !src || !len || !vs_entry || !ps_entry || !out_vs || !out_vs_len || !out_ps || !out_ps_len
         || strlen(vs_entry) >= 32u || strlen(ps_entry) >= 32u) return BP_UI_DXBC_FAILED;
     *out_vs = NULL; *out_vs_len = 0u; *out_ps = NULL; *out_ps_len = 0u;
+    hash = bp_ui_dxbc_mix_key(hash, vs_entry, ps_entry);
 
     AcquireSRWLockExclusive(&pool->lock);
     if (pool->destroyed) { ReleaseSRWLockExclusive(&pool->lock); return BP_UI_DXBC_FAILED; }
@@ -314,34 +316,22 @@ static BpUiDelaySlot g_ui_delay_slots[16];
 static size_t g_ui_delay_count;
 
 bool bp_ui_win_dll_ready(const wchar_t *name) {
-    if (!name || !*name) return false;
-    size_t len = wcslen(name);
-    if (len >= 32u) return false;
+    if (!name || !*name) return false; size_t len = wcslen(name); if (len >= 32u) return false;
     AcquireSRWLockShared(&g_ui_delay_lock);
-    for (size_t i = 0; i < g_ui_delay_count; ++i) {
-        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) {
-            bool ok = g_ui_delay_slots[i].mod != NULL;
-            ReleaseSRWLockShared(&g_ui_delay_lock); return ok;
-        }
-    }
+    for (size_t i = 0; i < g_ui_delay_count; ++i)
+        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) { bool ok = g_ui_delay_slots[i].mod != NULL; ReleaseSRWLockShared(&g_ui_delay_lock); return ok; }
     ReleaseSRWLockShared(&g_ui_delay_lock);
+    HMODULE mod = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name, &mod) || !mod) {
+        mod = LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) { fprintf(stderr, "rastra UI: delay-load %ls failed: %lu\n", name, (unsigned long)GetLastError()); return false; }
+        HMODULE pin = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)mod, &pin) && pin) mod = pin;
+        else fprintf(stderr, "rastra UI: pin %ls failed: %lu\n", name, (unsigned long)GetLastError());
+    }
     AcquireSRWLockExclusive(&g_ui_delay_lock);
-    for (size_t i = 0; i < g_ui_delay_count; ++i) {
-        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) {
-            bool ok = g_ui_delay_slots[i].mod != NULL;
-            ReleaseSRWLockExclusive(&g_ui_delay_lock); return ok;
-        }
-    }
-    HMODULE mod = GetModuleHandleW(name);
-    if (!mod) mod = LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (mod) {
-        HMODULE pinned = NULL;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name, &pinned) && pinned) mod = pinned;
-    }
-    if (mod && g_ui_delay_count < 16u) {
-        wmemcpy(g_ui_delay_slots[g_ui_delay_count].name, name, len + 1u);
-        g_ui_delay_slots[g_ui_delay_count++].mod = mod;
-    }
-    ReleaseSRWLockExclusive(&g_ui_delay_lock);
-    return mod != NULL;
+    for (size_t i = 0; i < g_ui_delay_count; ++i)
+        if (_wcsicmp(g_ui_delay_slots[i].name, name) == 0) { ReleaseSRWLockExclusive(&g_ui_delay_lock); return true; }
+    if (g_ui_delay_count < 16u) { wmemcpy(g_ui_delay_slots[g_ui_delay_count].name, name, len + 1u); g_ui_delay_slots[g_ui_delay_count++].mod = mod; }
+    ReleaseSRWLockExclusive(&g_ui_delay_lock); return true;
 }

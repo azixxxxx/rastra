@@ -76,6 +76,7 @@ static void bp_tray_open_wallpaper(BpWinDaemon *owner) {
     if (thread) {
         if (!CloseHandle(thread)) fprintf(stderr, "rastra: picker handle close failed: %lu\n", GetLastError());
     } else {
+        if (path) fprintf(stderr, "rastra: picker thread create failed: %lu\n", (unsigned long)GetLastError());
         free(path);
         InterlockedExchange(&g_picker_open, 0);
         MessageBoxW(owner->supervisor, L"Failed to start wallpaper picker.", L"Rastra", MB_OK | MB_ICONERROR);
@@ -122,7 +123,8 @@ static LRESULT CALLBACK bp_tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     if (g_taskbar_message && msg == g_taskbar_message) {
         if (owner && owner->tray_enabled && !bp_tray_add(hwnd)) {
             g_tray_retry_left = 10;
-            SetTimer(hwnd, BP_TRAY_RETRY_TIMER, 500u, NULL);
+            if (!SetTimer(hwnd, BP_TRAY_RETRY_TIMER, 500u, NULL))
+                fprintf(stderr, "rastra: tray retry timer failed: %lu\n", (unsigned long)GetLastError());
         }
         if (owner && owner->supervisor_proc) return CallWindowProcW(owner->supervisor_proc, hwnd, msg, wp, lp);
         return 0;
@@ -178,27 +180,30 @@ BpErr bp_win_tray_set(BpWinDaemon *daemon, bool enabled) {
         nid.cbSize = sizeof(nid);
         nid.hWnd = daemon->supervisor;
         nid.uID = BP_TRAY_ID;
-        if (!bp_tray_notify(NIM_DELETE, &nid)) return BP_ERR_IO;
+        bool del_ok = bp_tray_notify(NIM_DELETE, &nid);
         g_tray_icon_added = false;
         daemon->tray_enabled = false;
         if (daemon->supervisor_proc) {
             SetLastError(0);
             if (SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc) ||
-                GetLastError() == 0) {
-                daemon->supervisor_proc = NULL;
-            }
+                GetLastError() == 0) daemon->supervisor_proc = NULL;
+            else fprintf(stderr, "rastra: tray unsubclass failed: %lu\n", (unsigned long)GetLastError());
         }
-        return BP_OK;
+        return del_ok ? BP_OK : BP_ERR_IO;
     }
     if (daemon->tray_enabled) return BP_OK;
     g_taskbar_message = RegisterWindowMessageW(L"TaskbarCreated");
-    if (!g_taskbar_message) return BP_ERR_IO;
+    if (!g_taskbar_message) {
+        fprintf(stderr, "rastra: RegisterWindowMessage failed: %lu\n", (unsigned long)GetLastError());
+        return BP_ERR_IO;
+    }
     WNDPROC current = (WNDPROC)GetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC);
     if (!daemon->supervisor_proc && current != bp_tray_proc) daemon->supervisor_proc = current;
     if (current != bp_tray_proc) {
         SetLastError(0);
         if (!SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_tray_proc) &&
             GetLastError() != 0) {
+            fprintf(stderr, "rastra: tray subclass failed: %lu\n", (unsigned long)GetLastError());
             return BP_ERR_IO;
         }
     }
@@ -234,6 +239,7 @@ void bp_win_tray_destroy(BpWinDaemon *daemon) {
         SetLastError(0);
         if (SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)daemon->supervisor_proc) ||
             GetLastError() == 0) daemon->supervisor_proc = NULL;
+        else fprintf(stderr, "rastra: tray destroy unsubclass failed: %lu\n", (unsigned long)GetLastError());
     }
 }
 
@@ -247,6 +253,7 @@ BpErr bp_host_daemon_set_tray_enabled(int32_t enabled) {
         DWORD_PTR rc = (DWORD_PTR)BP_ERR_IPC_BUSY;
         if (!SendMessageTimeoutW(daemon->supervisor, BP_TRAY_SET_MSG,
             enabled ? 1u : 0u, 0, SMTO_NORMAL, 2000u, &rc)) {
+            fprintf(stderr, "rastra: tray set message failed: %lu\n", (unsigned long)GetLastError());
             return BP_ERR_IPC_BUSY;
         }
         return (BpErr)rc;
