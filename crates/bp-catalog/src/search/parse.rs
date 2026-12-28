@@ -23,9 +23,66 @@ const ENTITIES: &[(&str, Option<u32>)] = &[
     ("Zelda|зельда", None),
 ];
 
-/// Lowercase, fold Russian yo and separate punctuation without splitting ratios or hex colors.
+/// Pre-normalize Unicode text for bilingual RU/EN search: folds fullwidth ASCII (`４ｋ`,
+/// `１６：９`, `＃ｃｃ００００`), composes NFD Russian `и\u{0306}` -> `й` and folds `ё`/`е\u{0308}`
+/// -> `е`, strips zero-width/soft-hyphen format characters and combining diacritical marks so
+/// decomposed scripts never split tokens.
+fn prefold_search_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(raw) = chars.next() {
+        let cp = raw as u32;
+        if (0xFF01..=0xFF5E).contains(&cp) {
+            if let Some(ascii) = char::from_u32(cp - 0xFEE0) {
+                out.push(ascii.to_ascii_lowercase());
+                continue;
+            }
+        }
+        // Strip zero-width, soft-hyphen, and BiDi format chars before lowercasing.
+        if matches!(
+            cp,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+        ) {
+            continue;
+        }
+        // Compose NFD Cyrillic `и`/`И` + combining breve (U+0306) -> `й` before stripping marks.
+        if matches!(raw, 'и' | 'И') && chars.peek() == Some(&'\u{0306}') {
+            chars.next();
+            out.push('й');
+            continue;
+        }
+        // Compose NFD Cyrillic `е`/`Е` + combining diaeresis (U+0308) -> `е` (same as `ё` fold).
+        if matches!(raw, 'е' | 'Е') && chars.peek() == Some(&'\u{0308}') {
+            chars.next();
+            out.push('е');
+            continue;
+        }
+        // Skip combining diacritical marks without turning them into word separators.
+        if matches!(cp, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F) {
+            continue;
+        }
+        for lc in raw.to_lowercase() {
+            if lc == 'ё' {
+                out.push('е');
+            } else {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Lowercase, fold Russian yo/NFD/fullwidth, strip zero-width/combining marks, and separate
+/// punctuation without splitting ratios or hex colors.
 pub fn normalize(text: &str) -> String {
-    let lower = text.to_lowercase().replace('ё', "е");
+    let lower = prefold_search_text(text);
     let mut chars = lower.chars().peekable();
     let mut out = String::new();
     while let Some(c) = chars.next() {
@@ -57,8 +114,9 @@ pub fn transliterate(text: &str) -> String {
         "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
         "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya",
     ];
+    let folded = prefold_search_text(text);
     let mut out = String::new();
-    for c in text.to_lowercase().chars() {
+    for c in folded.chars() {
         match c {
             'а'..='я' => out.push_str(TABLE[c as usize - 'а' as usize]),
             'ё' => out.push('e'),
@@ -66,7 +124,7 @@ pub fn transliterate(text: &str) -> String {
         }
     }
     if out.is_empty() {
-        text.to_lowercase()
+        folded
     } else {
         out
     }
@@ -319,14 +377,15 @@ impl Query {
     }
 }
 
-/// Normalize `text` into `(word, negated)` pairs, preserving a leading `-` per raw token
-/// before punctuation stripping turns it into a separator.
+/// Normalize `text` into `(word, negated)` pairs, preserving a leading `-` (including fullwidth
+/// `\u{FF0D}`) per raw token before punctuation stripping turns it into a separator.
 fn normalized_tokens(text: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for raw in text.split_whitespace() {
-        let (negated, body) = match raw.strip_prefix('-') {
+        let folded = prefold_search_text(raw);
+        let (negated, body) = match folded.strip_prefix('-') {
             Some(rest) if !rest.is_empty() => (true, rest),
-            _ => (false, raw),
+            _ => (false, folded.as_str()),
         };
         for word in normalize(body).split_whitespace() {
             out.push((word.to_string(), negated));
@@ -341,10 +400,10 @@ fn normalized_tokens(text: &str) -> Vec<(String, bool)> {
 /// tokens (`2k`, `16:9`, colors, etc. that are sent as URL params), and preserves Wallhaven
 /// native syntax prefixes (`+tag`, `-tag`, `id:`, `like:`). Never blocks or rejects a query.
 pub fn wallhaven_translate(text: &str) -> String {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.len() > 4096 {
         return String::new();
     }
-    let lowered = text.to_lowercase().replace('ё', "е");
+    let lowered = prefold_search_text(text);
     let mut tokens: Vec<(String, String)> = Vec::new();
     for raw in lowered.split_whitespace() {
         if is_disallowed_selector_token(raw) {
@@ -436,7 +495,14 @@ pub fn wallhaven_translate(text: &str) -> String {
 }
 
 fn is_disallowed_selector_token(raw: &str) -> bool {
-    let normalized = raw.trim().replace("%3a", ":").replace("%3A", ":");
+    let decoded = crate::url::percent_decode_fixpoint(raw.trim());
+    let normalized: String = prefold_search_text(&decoded)
+        .chars()
+        .map(|c| match c {
+            '\u{FF1A}' | '\u{A789}' | '\u{2236}' => ':',
+            other => other,
+        })
+        .collect();
     let stripped = normalized.trim_start_matches(['+', '-', '~']);
     let Some((key, _)) = stripped.split_once(':') else {
         return false;
@@ -520,5 +586,35 @@ mod tests {
                 assert_eq!(q.terms()[0].name, forms.split('|').next().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn normalizes_nfd_cyrillic_combining_marks_fullwidth_zwsp_and_encoded_selectors() {
+        // NFD Russian й (и + U+0306) and ё (е + U+0308), Latin combining accent, fullwidth, ZWSP.
+        assert_eq!(normalize("синии\u{0306}"), "синий");
+        assert_eq!(normalize("те\u{0308}мные"), "темные");
+        assert_eq!(normalize("cafe\u{0301}"), "cafe");
+        assert_eq!(
+            normalize("\u{ff14}\u{ff4b} \u{ff11}\u{ff16}\u{ff1a}\u{ff19} \u{ff03}\u{ff43}\u{ff43}\u{ff10}\u{ff10}\u{ff10}\u{ff10}"),
+            "4k 16:9 #cc0000"
+        );
+        assert_eq!(normalize("го\u{200b}ку"), "гоку");
+
+        let q = Query::parse("го\u{200b}ку \u{ff14}\u{ff4b} \u{ff11}\u{ff16}\u{ff1a}\u{ff19} синии\u{0306}");
+        assert_eq!(q.resolution, Some(Resolution::FourK));
+        assert_eq!(q.aspect, Some(Aspect::Wide));
+        assert_eq!(q.color, Some(0x0066cc));
+        assert_eq!(q.terms().len(), 1);
+        assert_eq!(q.terms()[0].tag_id, Some(17286));
+
+        // Double/triple percent-encoded and fullwidth colon selectors are stripped; fullwidth
+        // minus matches ASCII negation consistently across `Query::parse` and `wallhaven_translate`.
+        assert_eq!(
+            wallhaven_translate("rating%253Aexplicit rating%25253Ansfw rating\u{ff1a}sfw горы"),
+            "mountains"
+        );
+        let fw_neg = Query::parse("\u{ff0d}blue");
+        assert_eq!(fw_neg.color, None);
+        assert_eq!(fw_neg.wallhaven_query(), "-blue");
     }
 }

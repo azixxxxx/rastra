@@ -34,7 +34,7 @@ pub struct FetchRequest {
     pub headers: Vec<(String, String)>,
 }
 
-fn header_is_sensitive(name: &str) -> bool {
+pub(crate) fn header_is_sensitive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -49,6 +49,14 @@ fn header_is_sensitive(name: &str) -> bool {
         || lower.contains("token")
         || lower.contains("secret")
         || lower.contains("auth")
+        || lower.contains("cookie")
+        || lower.contains("passwd")
+        || lower.contains("password")
+        || lower.contains("signature")
+        || lower.contains("credential")
+        || lower.contains("session")
+        || lower.starts_with("x-amz-")
+        || lower.starts_with("x-goog-")
 }
 
 impl std::fmt::Debug for FetchRequest {
@@ -324,7 +332,7 @@ pub fn download_verified(
         cleanup_file(&part)?;
         return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
     }
-    if let Err(e) = fs::rename(&part, dest) {
+    if let Err(e) = rename_atomic(&part, dest) {
         if let Err(cleanup) = cleanup_file(&part) {
             return Err(CatalogError::Io(format!("commit {}: {e}; {cleanup}", dest.display())));
         }
@@ -334,11 +342,154 @@ pub fn download_verified(
 }
 
 fn cleanup_file(path: &Path) -> Result<(), CatalogError> {
-    match fs::remove_file(path) {
+    match remove_file_retry(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(CatalogError::Io(format!("cleanup {}: {e}", path.display()))),
     }
+}
+
+/// True when `err` is a transient Windows sharing/lock violation (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33) or `Interrupted`.
+pub(crate) fn is_transient_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Retry transient Windows file-locking/AV sharing violations with bounded exponential backoff.
+pub(crate) fn retry_transient_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 160, 250];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient_io_error(&e) && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// True when `meta` is a Windows reparse point (junction, symlink, mount point).
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// True when `meta` describes a regular file (never a symlink or Windows reparse point).
+pub(crate) fn is_regular_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
+}
+
+/// Clear the read-only attribute on an existing regular non-reparse file (strictly Windows-only,
+/// where `FILE_ATTRIBUTE_READONLY` blocks `DeleteFileW`/`MoveFileExW` without touching Unix modes).
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_if_regular(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_regular_meta(&meta) && meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            if let Err(e) = fs::set_permissions(path, perms) {
+                eprintln!("rastra: failed to clear readonly attribute on {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_if_regular(_path: &Path) {}
+
+/// Remove a file with transient Windows sharing/access-denied retries.
+pub(crate) fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    let mut cleared_readonly = false;
+    retry_transient_io(|| {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if !cleared_readonly && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                cleared_readonly = true;
+                clear_readonly_if_regular(path);
+                fs::remove_file(path)
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+/// Atomically rename `src` over `dst` with transient Windows sharing/access-denied retries.
+pub(crate) fn rename_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut cleared_readonly = false;
+    retry_transient_io(|| {
+        match fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(e) if !cleared_readonly && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                cleared_readonly = true;
+                clear_readonly_if_regular(dst);
+                fs::rename(src, dst)
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+/// Configure `OpenOptions` to avoid following symlinks / Windows reparse points on open.
+pub(crate) fn configure_no_follow(opts: &mut OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x10000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+}
+
+/// Open an existing file for reading without following symlinks/reparse points, with transient
+/// Windows retry. Caller must still inspect `file.metadata()` via [`is_regular_meta`] (on Windows
+/// `FILE_FLAG_OPEN_REPARSE_POINT` opens the reparse point handle itself so the caller can reject it
+/// with zero TOCTOU).
+pub(crate) fn open_no_follow_read(path: &Path) -> std::io::Result<File> {
+    retry_transient_io(|| {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        configure_no_follow(&mut opts);
+        opts.open(path)
+    })
 }
 
 /// Deterministic `.part` path for a destination file.
@@ -348,11 +499,16 @@ pub fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Process-unique temporary tag (`<pid>.<seq>`) for atomic write-then-rename temp files.
+/// Process-unique temporary tag (`<pid>.<seq>.<nanos_hex>`) for atomic write-then-rename temp
+/// files, immune to Windows PID reuse across crashes.
 pub fn unique_temp_tag() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{}.{}", std::process::id(), seq)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{}.{}.{:x}", std::process::id(), seq, nanos)
 }
 
 /// Process-unique `.part` path next to `dest`, preventing cross-thread temp-file collisions.
@@ -364,7 +520,14 @@ pub fn unique_part_path(dest: &Path) -> PathBuf {
 
 /// Stream-hash a file on disk and return `(bytes, sha256_hex)`.
 pub fn hash_file(path: &Path) -> Result<(u64, String), CatalogError> {
-    let mut file = File::open(path)?;
+    let mut file = open_no_follow_read(path)?;
+    let meta = file.metadata()?;
+    if !is_regular_meta(&meta) {
+        return Err(CatalogError::Io(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     let mut total = 0u64;
@@ -379,17 +542,40 @@ pub fn hash_file(path: &Path) -> Result<(u64, String), CatalogError> {
     Ok((total, hasher.finalize_hex()))
 }
 
-/// Verify a file against an expected SHA-256 and byte size cap.
+/// Verify a file against an expected SHA-256 and byte size cap through a single open handle
+/// (no TOCTOU between metadata check and streaming hash).
 pub fn verify_file(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<u64, CatalogError> {
-    let meta = fs::metadata(path)?;
+    let file = open_no_follow_read(path)?;
+    let meta = file.metadata()?;
+    if !is_regular_meta(&meta) {
+        return Err(CatalogError::Io(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     if meta.len() > max_bytes {
         return Err(CatalogError::SizeCap { cap: max_bytes, got: meta.len() });
     }
-    let (bytes, actual) = hash_file(path)?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(CatalogError::SizeCap { cap: max_bytes, got: total });
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hasher.finalize_hex();
     if actual != expected_sha256 {
         return Err(CatalogError::HashMismatch { expected: expected_sha256.to_string(), actual });
     }
-    Ok(bytes)
+    Ok(total)
 }
 
 #[cfg(test)]

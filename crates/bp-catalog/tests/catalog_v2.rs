@@ -190,6 +190,7 @@ fn v2_install_load_and_lazy_details_work_with_real_catalog() {
     let d2 = load_details_lazy(&mut bucket, &mut fetcher, &manifest, 0, base, 310).unwrap();
     assert_eq!(d1, d2);
     assert_eq!(fetcher.requests.len(), 1, "cached shard must not refetch");
+    drop(bucket);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

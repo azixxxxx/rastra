@@ -79,21 +79,35 @@ pub fn scan_default() -> Result<Vec<AerialAsset>, CatalogError> {
     scan_at(Path::new(DEFAULT_ENTRIES_PATH), Path::new(DEFAULT_CUSTOMER_DIR))
 }
 
-/// Scan an explicit `entries.json` path read-only. Missing file yields `Ok(vec![])`.
+/// Scan an explicit `entries.json` path read-only through a single bounded file handle.
+/// Missing file yields `Ok(vec![])`.
 pub fn scan_at(entries_path: &Path, customer_dir: &Path) -> Result<Vec<AerialAsset>, CatalogError> {
-    let meta = match std::fs::metadata(entries_path) {
-        Ok(meta) => meta,
+    use std::io::Read as _;
+    let cap = json::MAX_JSON_BYTES as u64;
+    let file = match std::fs::File::open(entries_path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(CatalogError::Io(format!("{}: {e}", entries_path.display()))),
     };
-    if meta.len() > json::MAX_JSON_BYTES as u64 {
-        return Err(CatalogError::SizeCap {
-            cap: json::MAX_JSON_BYTES as u64,
-            got: meta.len(),
-        });
-    }
-    let bytes = std::fs::read(entries_path)
+    let meta = file
+        .metadata()
         .map_err(|e| CatalogError::Io(format!("{}: {e}", entries_path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(CatalogError::Io(format!(
+            "{} is not a regular file",
+            entries_path.display()
+        )));
+    }
+    if meta.len() > cap {
+        return Err(CatalogError::SizeCap { cap, got: meta.len() });
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CatalogError::Io(format!("{}: {e}", entries_path.display())))?;
+    if bytes.len() as u64 > cap {
+        return Err(CatalogError::SizeCap { cap, got: bytes.len() as u64 });
+    }
     parse_entries(&bytes, customer_dir)
 }
 

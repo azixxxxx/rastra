@@ -198,17 +198,29 @@ pub fn sanitize_user_tags(raw: &str) -> Vec<String> {
     sanitize_tags(raw, ContentPurity::Sfw)
 }
 
+fn contains_colon_or_encoded(token: &str) -> bool {
+    let decoded = crate::url::percent_decode_fixpoint(token);
+    [token, decoded.as_str()].iter().any(|s| {
+        s.chars()
+            .any(|c| matches!(c, ':' | '\u{FF1A}' | '\u{A789}' | '\u{2236}'))
+    })
+}
+
 fn sanitize_tags(raw: &str, purity: ContentPurity) -> Vec<String> {
     let mut out = Vec::new();
     if raw.trim().is_empty() {
         return out;
     }
+    // Fail closed on any unconditionally prohibited marker anywhere in the raw query.
+    if marker_rating(raw).is_none() {
+        return out;
+    }
     let translated;
     let source = if !raw.is_ascii() {
-        // Drop selectors before translation can split or normalize them.
+        // Drop selectors (including percent-encoded / fullwidth colons) before translation.
         let terms = raw
             .split_whitespace()
-            .filter(|t| !t.contains(':'))
+            .filter(|t| !contains_colon_or_encoded(t))
             .collect::<Vec<_>>();
         translated = crate::search::wallhaven_translate(&terms.join(" "));
         translated.as_str()
@@ -229,6 +241,13 @@ fn sanitize_tags(raw: &str, purity: ContentPurity) -> Vec<String> {
 }
 
 fn sanitize_ascii_tag(token: &str, purity: ContentPurity) -> Option<String> {
+    if contains_colon_or_encoded(token) {
+        return None;
+    }
+    // Inspect the raw token (including percent-encoded/hyphenated forms) before stripping `%`.
+    if !purity.allows(marker_rating(token)?) {
+        return None;
+    }
     // Keep printable non-delimiter booru tag characters only; prevents query/tag injection.
     let cleaned: String = token
         .chars()
@@ -433,6 +452,11 @@ impl KonachanClient {
                 "Konachan: HTTP {}",
                 resp.status
             )));
+        }
+        if !resp.final_url.is_empty() && !is_allowed_host(&resp.final_url, &KONACHAN_API_HOSTS) {
+            return Err(CatalogError::Url(
+                "Konachan: redirect host rejected by allowlist".into(),
+            ));
         }
         if resp.body.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(CatalogError::SizeCap {
@@ -691,5 +715,19 @@ mod tests {
             build_title("rating:s order:score night_sky &amp; stars", 42),
             "night sky, &, stars"
         );
+
+        // Homoglyph, separator, leetspeak, and percent-encoded bans + selectors must fail closed.
+        for bad in ["l\u{043e}li", "l-o-l-i", "l0l1", "%6c%6f%6c%69", "rating%3Aexplicit", "rating\u{ff1a}e"] {
+            let q = KonachanQuery::new_with_purity(bad, 1, ContentPurity::Nsfw);
+            assert!(q.unmatched_tags, "expected unmatched/blocked for {bad:?}");
+        }
+        let obfuscated_post = format!("[{}]", post(9, "s", "city l\u{043e}li"));
+        assert!(parse_posts(
+            obfuscated_post.as_bytes(),
+            &KonachanQuery::new_with_purity("city", 1, ContentPurity::Nsfw),
+        )
+        .unwrap()
+        .items
+        .is_empty());
     }
 }

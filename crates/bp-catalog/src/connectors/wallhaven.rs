@@ -572,8 +572,19 @@ impl Search {
     fn sanitize_q_terms(text: &str) -> String {
         let mut kept: Vec<&str> = Vec::new();
         for tok in text.split_whitespace() {
-            let lower = tok.to_ascii_lowercase().replace("%3a", ":");
-            let stripped = lower.trim_start_matches(['+', '-', '~']);
+            let decoded = crate::url::percent_decode_fixpoint(tok);
+            let normalized: String = decoded
+                .chars()
+                .filter(|&c| !super::byok::is_ignorable_obfuscation_char(c))
+                .map(|c| match c {
+                    '\u{FF1A}' | '\u{A789}' | '\u{2236}' => ':',
+                    '\u{FF01}'..='\u{FF5E}' => {
+                        char::from_u32(c as u32 - 0xFEE0).unwrap_or(c).to_ascii_lowercase()
+                    }
+                    other => other.to_ascii_lowercase(),
+                })
+                .collect();
+            let stripped = normalized.trim_start_matches(['+', '-', '~']);
             if let Some((key, _)) = stripped.split_once(':') {
                 if matches!(key, "rating" | "purity" | "score" | "order") {
                     continue;
@@ -807,7 +818,12 @@ impl Search {
         let mut tags = Vec::new();
         let purity_limit = ContentPurity::from(self.purity);
         if let Some(arr) = row.get("tags").and_then(Value::as_array) {
-            for tag in arr.iter().take(512) {
+            // Fail closed if a row carries an abnormally huge tag array (>512) instead of
+            // truncating and skipping purity/ban checks on tail tags.
+            if arr.len() > 512 {
+                return None;
+            }
+            for tag in arr {
                 if let Some(raw_name) = tag.str_field("name").filter(|n| n.len() <= 256) {
                     let clean = strip_html(raw_name);
                     let tag_rating = marker_rating(&clean)?;
@@ -1014,20 +1030,30 @@ fn redact_secret_ci(haystack: &str, secret: &str) -> String {
 }
 
 fn sanitize_transport_error(err: CatalogError, key: Option<&str>) -> CatalogError {
-    let mut detail = err.to_string();
+    let mut detail = crate::url::redact_urls_in_text(&err.to_string());
     if let Some(secret) = key.filter(|s| !s.is_empty()) {
         detail = redact_secret_ci(&detail, secret);
+        let encoded = encode_query(secret);
+        if encoded != secret {
+            detail = redact_secret_ci(&detail, &encoded);
+        }
     }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("x-api-key")
         || lower.contains("authorization")
+        || lower.contains("cookie:")
+        || lower.contains("set-cookie:")
         || detail.contains('\r')
         || detail.contains('\n')
     {
         let mut clean = String::with_capacity(detail.len());
         for line in detail.lines() {
             let ll = line.to_ascii_lowercase();
-            let piece = if ll.contains("x-api-key") || ll.contains("authorization") {
+            let piece = if ll.contains("x-api-key")
+                || ll.contains("authorization")
+                || ll.contains("cookie:")
+                || ll.contains("set-cookie:")
+            {
                 "[redacted header]"
             } else {
                 line.trim()
@@ -1832,5 +1858,35 @@ mod tests {
         .unwrap();
         let card = Search::new("", 1).card(&messy).unwrap();
         assert_eq!(card.tags, vec!["Sky & Stars [2J".to_string()]);
+
+        // >512 tags fail closed instead of silently skipping tail tags.
+        let mut many_tags = vec![r#"{"name":"nature"}"#; 512];
+        many_tags.push(r#"{"name":"loli"}"#);
+        let huge_tags_row = format!(
+            r#"{{"id":"abc126","category":"general","purity":"sfw","dimension_x":3840,"dimension_y":2160,"path":"https://w.wallhaven.cc/full/ab/wallhaven-abc126.jpg","tags":[{}]}}"#,
+            many_tags.join(",")
+        );
+        assert!(Search::new("", 1)
+            .card(&json::parse(huge_tags_row.as_bytes()).unwrap())
+            .is_none());
+
+        // Unicode homoglyph, separator, and double-encoded bans & selectors are rejected.
+        for bad in ["l\u{043e}li", "l-o-l-i", "%6c%6f%6c%69", "l0l1"] {
+            assert!(!Search::new(bad, 1).possible(), "expected impossible: {bad:?}");
+        }
+        let encoded_sel = Search::new("rating%253Ansfw rating\u{ff1a}explicit nebula", 1).url();
+        assert!(encoded_sel.contains("q=nebula&"), "{encoded_sel}");
+
+        // Transport errors redact inline URL secrets and Cookie headers.
+        let url_cookie_err = sanitize_transport_error(
+            CatalogError::Fetch(
+                "failed https://wallhaven.cc/api/v1/search?apikey=URL_SECRET_555\nCookie: sid=COOKIE_SECRET_999"
+                    .into(),
+            ),
+            Some("wh_key_1"),
+        )
+        .to_string();
+        assert!(!url_cookie_err.contains("URL_SECRET_555"), "{url_cookie_err}");
+        assert!(!url_cookie_err.contains("COOKIE_SECRET_999"), "{url_cookie_err}");
     }
 }
