@@ -119,10 +119,10 @@ fn ensure_safe_dir(path: &Path) -> Result<(), CatalogError> {
     }
 }
 
-/// True for an existing regular file (never follows symlinks).
+/// True for an existing regular file (never follows symlinks or Windows reparse points).
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink() && !is_reparse_point(&m))
         .unwrap_or(false)
 }
 

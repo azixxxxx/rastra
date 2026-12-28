@@ -140,12 +140,10 @@ impl BoundedBucket {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'-') {
             return Err(CatalogError::Invalid(format!("invalid bucket name '{name}'")));
         }
-        let buckets_root = cache_root.join("buckets");
-        fs::create_dir_all(&buckets_root)?;
         super::ensure_safe_dir(cache_root)?;
+        let buckets_root = cache_root.join("buckets");
         super::ensure_safe_dir(&buckets_root)?;
         let dir = buckets_root.join(name);
-        fs::create_dir_all(&dir)?;
         super::ensure_safe_dir(&dir)?;
         super::ensure_safe_dir(&dir.join("files"))?;
         let lock_path = dir.join(".bucket.lock");

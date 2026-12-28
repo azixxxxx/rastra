@@ -225,13 +225,16 @@ static LRESULT CALLBACK bp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN:
         if (wp == VK_F11) { bp_fullscreen(p); return 0; }
-        if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) { bp_paste(p); return 0; }
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (wp == 'V') { bp_paste(p); return 0; }
+            if (wp == '1' || wp == '2' || wp == '3' || wp == 'F') { bp_push_text_cp(p, (uint32_t)wp, bp_mods()); return 0; }
+        }
         { uint32_t k = BP_KEY_NONE;
           switch (wp) { case VK_ESCAPE:k=BP_KEY_ESCAPE;break;case VK_RETURN:k=BP_KEY_ENTER;break;case VK_TAB:k=BP_KEY_TAB;break;
             case VK_BACK:k=BP_KEY_BACKSP;break;case VK_UP:k=BP_KEY_UP;break;case VK_DOWN:k=BP_KEY_DOWN;break;
             case VK_LEFT:k=BP_KEY_LEFT;break;case VK_RIGHT:k=BP_KEY_RIGHT;break;case VK_SPACE:k=BP_KEY_SPACE;break; }
           bp_push(p, BP_EV_KEY_DOWN, k, 0, 0, 0, 0); return 0; }
-    case WM_CHAR: bp_char(p, (WCHAR)wp); return 0;
+    case WM_CHAR: if (wp >= 0x20u && wp != 0x7Fu) bp_char(p, (WCHAR)wp); return 0;
     case WM_SIZE: if (wp == SIZE_MINIMIZED) bp_ui_idle_trim(p); else bp_push(p, BP_EV_RESIZE, 0, 0, 0, 0, 0); return 0;
     case WM_DPICHANGED: {
         p->scale = (float)HIWORD(wp) / 96.0f; BpUiErr se = bp_ui_win_set_scale(p, p->scale);

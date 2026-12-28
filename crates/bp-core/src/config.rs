@@ -162,9 +162,18 @@ impl WallpaperConfig {
         info: crate::video_submission::VideoInfo,
         title: Option<&str>,
     ) -> io::Result<LocalVideoEntry> {
-        let path = canonical
+        let raw_path = canonical
             .to_str()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected UTF-8 path"))?;
+        let normalized_path;
+        let path = if let Some(unc) = raw_path.strip_prefix(r"\\?\UNC\") {
+            normalized_path = format!(r"\\{unc}");
+            normalized_path.as_str()
+        } else if let Some(stripped) = raw_path.strip_prefix(r"\\?\") {
+            stripped
+        } else {
+            raw_path
+        };
         let existing = self.local_videos.iter().find(|e| e.sha256 == info.sha256);
         let title = title
             .or_else(|| existing.map(|e| e.title.as_str()))
@@ -517,9 +526,15 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
                         last_err = None;
                         break;
                     }
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                    Err(e)
+                        if (e.kind() == ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+                            && attempt < 4 =>
+                    {
                         last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            15 * (attempt as u64 + 1),
+                        ));
                     }
                     Err(e) => return Err(e),
                 }
@@ -1029,7 +1044,11 @@ mod tests {
         fs::write(&path, [0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]).unwrap();
         let first = cfg.register_local_video(&path, None).unwrap();
         assert_eq!(first.title, "clip");
-        assert_eq!(Path::new(&first.path), path.canonicalize().unwrap());
+        assert!(!first.path.starts_with(r"\\?\"));
+        assert_eq!(
+            Path::new(&first.path).canonicalize().unwrap(),
+            path.canonicalize().unwrap()
+        );
         fs::copy(&path, &copy).unwrap();
         let second = cfg.register_local_video(&copy, Some("New")).unwrap();
         assert_eq!(first.id, second.id);

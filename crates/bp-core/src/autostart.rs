@@ -888,6 +888,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_autostart_disable_propagates_non_notfound_error() {
         let dir = std::env::temp_dir().join(format!("bp_auto_err_{}", std::process::id()));
@@ -901,6 +902,19 @@ mod tests {
             .expect_err("NotADirectory must not be misclassified as already disabled");
         assert_eq!(err.code, "BP_ERR_IO");
         assert!(err.msg.contains("failed to inspect LaunchAgent plist"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_autostart_disable_propagates_remove_error_on_directory() {
+        let dir = std::env::temp_dir().join(format!("bp_auto_dir_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_as_plist = dir.join("com.rastra.daemon.plist");
+        std::fs::create_dir_all(&dir_as_plist).unwrap();
+        let err = macos_autostart_disable_at(dir_as_plist.to_str().unwrap())
+            .expect_err("directory target must propagate remove_file IO error");
+        assert_eq!(err.code, "BP_ERR_IO");
+        assert!(err.msg.contains("failed to remove LaunchAgent plist"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

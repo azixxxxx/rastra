@@ -1358,7 +1358,7 @@ fn shortcut_action_from_text_event(mods: u32, utf8_char: u32) -> Option<GlobalSh
         '1' => Some(GlobalShortcut::ViewLibrary),
         '2' => Some(GlobalShortcut::ViewStudio),
         '3' => Some(GlobalShortcut::ViewDisplays),
-        'f' => Some(GlobalShortcut::ToggleSearch),
+        'f' | '\x06' => Some(GlobalShortcut::ToggleSearch),
         _ => None,
     }
 }
@@ -3819,6 +3819,16 @@ fn is_supported_image_ext(low: &str) -> bool {
         || low.ends_with(".tiff")
 }
 
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 fn import_dropped_or_picked_path(
     path_str: &str,
     state: &mut GuiState,
@@ -3861,7 +3871,7 @@ fn import_dropped_or_picked_path(
         state.set_status_error("FILE IS EMPTY".to_string());
         return false;
     }
-    let canon_str = canon.to_string_lossy().into_owned();
+    let canon_str = strip_windows_verbatim_prefix(&canon.to_string_lossy());
     let low = ascii_lower(&canon_str);
     let is_video = low.ends_with(".mp4")
         || low.ends_with(".mov")
@@ -9156,8 +9166,10 @@ mod tests {
         assert!(!state.status_is_error());
         assert_eq!(state.items.len(), before_len + 1);
         let canon = fs::canonicalize(&valid_png).unwrap();
+        let expected_target = strip_windows_verbatim_prefix(&canon.to_string_lossy());
         let added_id = state.selected_asset_id.unwrap();
-        assert_eq!(sources.get(&added_id).unwrap().target, canon.to_string_lossy());
+        assert_eq!(sources.get(&added_id).unwrap().target, expected_target);
+        assert!(!sources.get(&added_id).unwrap().target.starts_with(r"\\?\"));
         // Re-importing the exact same file via raw path deduplicates instead of duplicating.
         assert!(import_dropped_or_picked_path(
             valid_png.to_str().unwrap(),
@@ -9344,8 +9356,28 @@ mod tests {
             Some(GlobalShortcut::ToggleSearch)
         );
         assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_CTRL, 'F' as u32),
+            Some(GlobalShortcut::ToggleSearch)
+        );
+        assert_eq!(
+            shortcut_action_from_text_event(BP_MOD_CTRL, 0x06),
+            Some(GlobalShortcut::ToggleSearch)
+        );
+        assert_eq!(
             shortcut_action_from_text_event(BP_MOD_CTRL | BP_MOD_ALT, '1' as u32),
             None
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\Азим\wall.png"),
+            r"C:\Users\Азим\wall.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\wall.png"),
+            r"\\server\share\wall.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/demo/wall.png"),
+            "/Users/demo/wall.png"
         );
 
         // Invalid import path must fail with clear feedback instead of silently succeeding.
@@ -9517,19 +9549,37 @@ mod tests {
         let (changed3, _) = apply_monitor_snapshot(&mut s, &mut has_real, &[], "all", true);
         assert!(changed3 && !has_real && s.monitors.is_empty());
 
-        // 4. Autostart roundtrip + invalid HOME non-blocking error handling.
-        let (sup, en0) = query_os_autostart(&env);
-        assert!(sup && !en0);
+        // 4. Autostart roundtrip (POSIX LaunchAgent on Unix) + invalid HOME/Windows error handling.
         let host = bp_host::MockHost {
             exe_path: "/Applications/Rastra.app/Contents/MacOS/rastra".to_string(),
             ..bp_host::MockHost::default()
         };
-        assert!(apply_os_autostart(true, &env, &host).expect("enable"));
-        assert_eq!(query_os_autostart(&env), (true, true));
-        assert!(!apply_os_autostart(false, &env, &host).expect("disable"));
-        assert_eq!(query_os_autostart(&env), (true, false));
+        #[cfg(unix)]
+        {
+            let (sup, en0) = query_os_autostart(&env);
+            assert!(sup && !en0);
+            assert!(apply_os_autostart(true, &env, &host).expect("enable"));
+            assert_eq!(query_os_autostart(&env), (true, true));
+            assert!(!apply_os_autostart(false, &env, &host).expect("disable"));
+            assert_eq!(query_os_autostart(&env), (true, false));
+        }
         let bad_auto_env = AppEnv { os_tag: 1, home: "relative/home".into(), ..env.clone() };
         assert!(apply_os_autostart(true, &bad_auto_env, &host).is_err());
+        let bad_win_env = AppEnv {
+            os_tag: 2,
+            system_root: "relative\\windows".into(),
+            ..env.clone()
+        };
+        let win_host = bp_host::MockHost {
+            exe_path: r"C:\Users\Азим\AppData\Local\Rastra\rastra.exe".to_string(),
+            ..bp_host::MockHost::default()
+        };
+        assert!(apply_os_autostart(true, &bad_win_env, &win_host).is_err());
+        let bad_win_exe_host = bp_host::MockHost {
+            exe_path: r"relative\rastra.exe".to_string(),
+            ..bp_host::MockHost::default()
+        };
+        assert!(apply_os_autostart(true, &bad_win_env, &bad_win_exe_host).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
