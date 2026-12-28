@@ -2369,13 +2369,14 @@ fragment float4 fx_fs(float4 p [[position]], constant Frame &f [[buffer(0)]],
                     }
                     let txt = String::from_utf8_lossy(frame.text_bytes());
                     assert!(!txt.contains("POLY"), "POLY tab/note must be completely removed");
-                    for req in ["ALL", "CURATED", "SPACE", "ANIME", "ALPHA"] {
-                        assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
-                    }
                     if compact {
-                        assert!(txt.contains("WH") && txt.contains("SHDR"));
+                        for req in ["ALL", "GAL", "WH", "ESA", "ANIME", "ALPHA", "SHDR"] {
+                            assert!(txt.contains(req), "missing compact tab label {req} at {vw}x{vh}");
+                        }
                     } else {
-                        assert!(txt.contains("WALLHAVEN") && txt.contains("SHADERS"));
+                        for req in ["ALL", "GALLERY", "WALLHAVEN", "WEBB/ESO", "ANIME", "ALPHA", "SHADERS"] {
+                            assert!(txt.contains(req), "missing tab label {req} at {vw}x{vh}");
+                        }
                     }
                 }
             }
