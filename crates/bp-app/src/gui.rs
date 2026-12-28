@@ -360,6 +360,29 @@ fn unique_asset_id(key: &str, used: &mut HashSet<AssetId>) -> AssetId {
     id
 }
 
+/// Normalize catalog/feed titles without mid-word truncation (pixel-exact fitting runs in `bp-ui`).
+fn normalize_library_title(raw: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 96;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let up = collapsed.to_uppercase();
+    if up.chars().count() <= MAX_TITLE_CHARS {
+        return up;
+    }
+    let mut cut = 0usize;
+    let mut last_ws = 0usize;
+    for (idx, (b, ch)) in up.char_indices().enumerate() {
+        if idx >= MAX_TITLE_CHARS {
+            break;
+        }
+        if ch.is_whitespace() && b > 0 {
+            last_ws = b;
+        }
+        cut = b + ch.len_utf8();
+    }
+    let end = if last_ws > 0 { last_ws } else { cut };
+    up[..end].trim_end().to_string()
+}
+
 fn rebuild_item_index_map(items: &[LibraryItem]) -> HashMap<AssetId, usize> {
     items.iter().enumerate().map(|(i, it)| (it.id, i)).collect()
 }
@@ -1262,12 +1285,7 @@ fn build_gui_state_and_sources(
             items.reserve(v2.index.len());
             sources.reserve(v2.index.len());
             for entry in v2.index.iter() {
-                let title = entry
-                    .title
-                    .chars()
-                    .take(20)
-                    .collect::<String>()
-                    .to_ascii_uppercase();
+                let title = normalize_library_title(&entry.title);
                 let variant = items.len();
                 let ratio = if entry.width > 0 && entry.height > 0 {
                     (entry.height as f32 / entry.width as f32).clamp(0.58, 1.28)
@@ -1347,12 +1365,7 @@ fn build_gui_state_and_sources(
                 } else {
                     ItemKind::Image
                 };
-                let title = entry
-                    .title
-                    .chars()
-                    .take(20)
-                    .collect::<String>()
-                    .to_ascii_uppercase();
+                let title = normalize_library_title(&entry.title);
                 let variant = items.len();
                 let ratio = if entry.width > 0 && entry.height > 0 {
                     (entry.height as f32 / entry.width as f32).clamp(0.58, 1.28)
@@ -1552,6 +1565,14 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::ToggleStudioDrawer
         | HitAction::SelectSavedAsset(_)
         | HitAction::ApplySavedAsset(_)
+        | HitAction::ApplyAsset(_)
+        | HitAction::OpenAssetStudio(_)
+        | HitAction::SetFilter(_)
+        | HitAction::ToggleFilters
+        | HitAction::ToggleSearch
+        | HitAction::ToggleImport
+        | HitAction::ResetFilters
+        | HitAction::EnableWallhaven
         | HitAction::SelectMonitor(_)
         | HitAction::TargetAll
         | HitAction::SetFit(_)
@@ -1560,6 +1581,20 @@ fn hover_chrome_hit(hits: &[HitRegion], px: f32, py: f32) -> Option<HitAction> {
         | HitAction::TogglePauseFs
         | HitAction::TogglePauseBat
         | HitAction::SetAutoAdapt(_) => Some(top.action),
+        HitAction::SelectItem(_)
+            if matches!(
+                top.action.extended(),
+                Some(
+                    ExtendedHitAction::SetWallhavenTopic(_)
+                        | ExtendedHitAction::SetContentPurity(_)
+                        | ExtendedHitAction::FocusAlphaCodersKey
+                        | ExtendedHitAction::FocusWallhavenKey
+                        | ExtendedHitAction::ToggleKonachanEnabled
+                )
+            ) =>
+        {
+            Some(top.action)
+        }
         HitAction::SelectItem(i) if i < 100_000 && top.action.extended().is_none() => {
             Some(top.action)
         }
@@ -1572,6 +1607,7 @@ fn is_text_input_hit(action: HitAction) -> bool {
         action,
         HitAction::FocusSearch
             | HitAction::ToggleSearch
+            | HitAction::SetFilter(bp_ui::views::LIB_CLEAR_SEARCH_SENTINEL)
             | HitAction::FocusImport
             | HitAction::ToggleImport
             | HitAction::FocusFxSearch
@@ -3130,7 +3166,19 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.studio_drawer_open.hash(&mut h);
     state.filters_open.hash(&mut h);
     state.search_open.hash(&mut h);
+    state.import_open.hash(&mut h);
+    state.wh_api_key_editing.hash(&mut h);
+    state.ac_api_key_editing.hash(&mut h);
     state.query.hash(&mut h);
+    state.wallhaven_topic.label().hash(&mut h);
+    state.wallhaven_page.hash(&mut h);
+    state.wallhaven_loading_more.hash(&mut h);
+    state.wallhaven_searching.hash(&mut h);
+    (round2_finite(state.scroll_y).to_bits()).hash(&mut h);
+    (round2_finite(state.masonry.max_scroll_y()).to_bits()).hash(&mut h);
+    state.masonry.item_count().hash(&mut h);
+    state.hovered_asset_id.hash(&mut h);
+    state.hovered_hit.map(hit_action_inspect_name).hash(&mut h);
     state.auto_adapt.hash(&mut h);
     state.drag_over_window.hash(&mut h);
     state.daemon_running.hash(&mut h);
@@ -3140,6 +3188,7 @@ fn ui_inspect_state_sig(state: &GuiState, preview_pending: bool, hits: &[HitRegi
     state.items.len().hash(&mut h);
     state.status.hash(&mut h);
     state.status_is_visible().hash(&mut h);
+    state.status_is_error().hash(&mut h);
     hits.len().hash(&mut h);
     for hr in hits {
         hit_action_inspect_name(hr.action).hash(&mut h);
@@ -3188,7 +3237,19 @@ fn build_ui_inspect_json(
         "studio_drawer_open": state.studio_drawer_open,
         "filters_open": state.filters_open,
         "search_open": state.search_open,
+        "import_open": state.import_open,
+        "wh_key_editing": state.wh_api_key_editing,
+        "ac_key_editing": state.ac_api_key_editing,
         "query": state.query,
+        "wallhaven_topic": state.wallhaven_topic.label(),
+        "wallhaven_page": state.wallhaven_page,
+        "wallhaven_loading_more": state.wallhaven_loading_more,
+        "wallhaven_searching": state.wallhaven_searching,
+        "scroll_y": round2_finite(state.scroll_y),
+        "max_scroll_y": round2_finite(state.masonry.max_scroll_y()),
+        "filtered_count": state.masonry.item_count(),
+        "hovered_asset_id": state.hovered_asset_id.map(|id| format!("{id:016x}")),
+        "hovered_hit": state.hovered_hit.map(hit_action_inspect_name),
         "auto_adapt": state.auto_adapt,
         "drag_over_window": state.drag_over_window,
         "daemon_running": state.daemon_running,
@@ -3198,6 +3259,7 @@ fn build_ui_inspect_json(
         "items_count": state.items.len(),
         "status": state.status,
         "status_visible": state.status_is_visible(),
+        "status_is_error": state.status_is_error(),
         "hits": hits_json,
     });
     payload.to_string()
@@ -4594,12 +4656,7 @@ fn merge_extra_source_items(
         {
             tags.push(banner.to_string());
         }
-        let title = item
-            .title
-            .chars()
-            .take(24)
-            .collect::<String>()
-            .to_ascii_uppercase();
+        let title = normalize_library_title(&item.title);
         state.items.push(LibraryItem {
             id,
             title,
@@ -7089,6 +7146,13 @@ pub fn run_gui(
                                 state.fx_state.fx_search_focused = false;
                             }
                             HitAction::SetFilter(fi) => {
+                                if fi == bp_ui::views::LIB_CLEAR_SEARCH_SENTINEL {
+                                    state.clear_query();
+                                    state.search_open = true;
+                                    state.import_open = false;
+                                    state.filters_open = false;
+                                    continue;
+                                }
                                 if fi == bp_ui::views::LIB_RETRY_SENTINEL {
                                     wh_rate_limit_until = now;
                                     extra_backoff_until = [now; 4];
@@ -7207,30 +7271,24 @@ pub fn run_gui(
                                                 .is_some();
                                         }
                                     }
-                                    FilterTab::AlphaCoders => {
-                                        if !state.has_alphacoders_api_key() {
-                                            state.focus_alphacoders_key_input();
-                                            state.set_status(
-                                                "ADD ALPHA CODERS API KEY IN FILTERS TO BROWSE"
-                                                    .to_string(),
+                                    FilterTab::AlphaCoders
+                                        if state.has_alphacoders_api_key() =>
+                                    {
+                                        let has_ac_items = state
+                                            .items
+                                            .iter()
+                                            .any(|it| it.source == ItemSource::AlphaCoders);
+                                        if !has_ac_items && !state.extra_loading_alphacoders {
+                                            state.clear_source_fetch_status(
+                                                FilterTab::AlphaCoders,
                                             );
-                                        } else {
-                                            let has_ac_items = state
-                                                .items
-                                                .iter()
-                                                .any(|it| it.source == ItemSource::AlphaCoders);
-                                            if !has_ac_items && !state.extra_loading_alphacoders {
-                                                state.clear_source_fetch_status(
-                                                    FilterTab::AlphaCoders,
-                                                );
-                                                state.extra_loading_alphacoders = extra_worker
-                                                    .schedule_source_immediate(
-                                                        ExtraSourceKind::AlphaCoders,
-                                                        &q_now,
-                                                        1,
-                                                    )
-                                                    .is_some();
-                                            }
+                                            state.extra_loading_alphacoders = extra_worker
+                                                .schedule_source_immediate(
+                                                    ExtraSourceKind::AlphaCoders,
+                                                    &q_now,
+                                                    1,
+                                                )
+                                                .is_some();
                                         }
                                     }
                                     _ => {}
@@ -8058,8 +8116,11 @@ pub fn run_gui(
                 state.wh_fetch_status = SourceFetchStatus::Idle;
             }
             if !update.status.is_empty() {
-                if wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty() {
-                    eprintln!("rastra: offline Wallhaven startup preload: {}", update.status);
+                let wh_tab_visible = matches!(state.filter, FilterTab::Wallhaven | FilterTab::All);
+                if (wh_silent_startup && state.filter == FilterTab::All && state.query.trim().is_empty())
+                    || !wh_tab_visible
+                {
+                    eprintln!("rastra: background Wallhaven status: {}", update.status);
                 } else if is_error_status(&update.status) {
                     set_human_error(&mut state, &update.status);
                 } else {
@@ -11481,5 +11542,110 @@ mod tests {
                 "hover_chrome_hit must preserve {act:?}"
             );
         }
+    }
+
+    #[test]
+    fn v240_mt08_library_title_normalization_hover_clear_search_and_import_flow() {
+        // 1. normalize_library_title preserves full words (never mid-word 20/24-char chop) and is UTF-8 safe.
+        assert_eq!(
+            normalize_library_title("Westerlund 2 Star Cluster"),
+            "WESTERLUND 2 STAR CLUSTER"
+        );
+        assert_eq!(
+            normalize_library_title("  Galaxies   in a Cosmic   Hourglass  "),
+            "GALAXIES IN A COSMIC HOURGLASS"
+        );
+        assert_eq!(
+            normalize_library_title("Архитектура утренней росы"),
+            "АРХИТЕКТУРА УТРЕННЕЙ РОСЫ"
+        );
+        let very_long = "word ".repeat(30);
+        let capped = normalize_library_title(&very_long);
+        assert!(capped.chars().count() <= 96);
+        assert!(!capped.ends_with(' '));
+        assert!(capped.ends_with("WORD"));
+
+        // 2. Search clear [X] button keeps search focused (is_text_input_hit == true).
+        let clear_act = HitAction::SetFilter(bp_ui::views::LIB_CLEAR_SEARCH_SENTINEL);
+        assert!(is_text_input_hit(clear_act));
+
+        // 3. Library hover controls (APPLY/FX sub-buttons, tabs, topics, purity, + IMPORT) are tracked.
+        let lib_hover_actions = [
+            HitAction::ApplyAsset(42),
+            HitAction::OpenAssetStudio(42),
+            HitAction::SetFilter(0),
+            clear_act,
+            HitAction::ToggleFilters,
+            HitAction::ToggleSearch,
+            HitAction::ToggleImport,
+            HitAction::ResetFilters,
+            HitAction::set_wallhaven_topic(2),
+            HitAction::set_content_purity(1),
+            HitAction::FocusAlphaCodersKey,
+        ];
+        for act in lib_hover_actions {
+            let hits = [HitRegion {
+                action: act,
+                x: 10.0,
+                y: 20.0,
+                w: 40.0,
+                h: 24.0,
+            }];
+            assert_eq!(
+                hover_chrome_hit(&hits, 25.0, 30.0),
+                Some(act),
+                "hover_chrome_hit must include Library control {act:?}"
+            );
+        }
+
+        // 4. Local import flow: valid PNG adds to Library & selects it; missing path fails with clear status.
+        let tmp = std::env::temp_dir().join(format!(
+            "rastra_mt08_import_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let img_path = tmp.join("sunset_test.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 120, 60, 255]));
+        img.save(&img_path).expect("save test png");
+
+        let env = AppEnv {
+            os_tag: if cfg!(windows) { 2 } else { 1 },
+            home: tmp.to_string_lossy().into_owned(),
+            appdata: tmp.join("appdata").to_string_lossy().into_owned(),
+            local_appdata: tmp.join("localappdata").to_string_lossy().into_owned(),
+            system_root: String::new(),
+        };
+        let mut state = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        let mut sources_by_id: HashMap<AssetId, LibrarySource> = HashMap::new();
+        let mut item_idx_by_id = rebuild_item_index_map(&state.items);
+        let before_len = state.items.len();
+
+        assert!(import_dropped_or_picked_path(
+            &img_path.to_string_lossy(),
+            &mut state,
+            &mut sources_by_id,
+            &mut item_idx_by_id,
+            &env,
+        ));
+        assert_eq!(state.items.len(), before_len + 1);
+        let imported = state.items.last().expect("imported item");
+        assert_eq!(imported.source, ItemSource::Local);
+        assert_eq!(imported.kind, ItemKind::Image);
+        assert_eq!(state.effective_selected_id(), Some(imported.id));
+        assert!(!state.status_is_error(), "valid import must not show error status: {}", state.status);
+
+        // Missing file must return false and surface a non-empty error status cleanly.
+        let missing = tmp.join("does_not_exist_999.png");
+        assert!(!import_dropped_or_picked_path(
+            &missing.to_string_lossy(),
+            &mut state,
+            &mut sources_by_id,
+            &mut item_idx_by_id,
+            &env,
+        ));
+        assert!(state.status_is_error());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

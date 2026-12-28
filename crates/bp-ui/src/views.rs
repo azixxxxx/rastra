@@ -37,6 +37,8 @@ pub const STUDIO_DRAWER_HEADER_H: f32 = 34.0;
 pub const STUDIO_DRAWER_ROW_H: f32 = 54.0;
 /// Sentinel code carried via `HitAction::SetFxMode(FX_RESET_SENTINEL)` for the Studio `[ RESET ]` button.
 pub const FX_RESET_SENTINEL: u8 = 255;
+/// Sentinel code carried via `HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL)` for the Library Search `[ × ]` button.
+pub const LIB_CLEAR_SEARCH_SENTINEL: u8 = 254;
 /// Sentinel code carried via `HitAction::SetFilter(LIB_RETRY_SENTINEL)` for the Library `[ RETRY ]` button.
 pub const LIB_RETRY_SENTINEL: u8 = 255;
 /// Sentinel codes carried via `HitAction::SetRenderScale` for `LAUNCH AT LOGIN: ON | OFF`.
@@ -1866,19 +1868,19 @@ fn draw_library_masonry(
             b.close();
             if state.hovered_asset_id != Some(card.asset_id) {
                 let title_max = (card.w - 24.0).max(16.0);
-                let clean_ph = clean_card_title(&item.title, item.source);
-                let title = truncate_with_ellipsis(&clean_ph, title_max, BP_FONT_SANS_SEMI, 10.5, 0.35);
+                let ph_label = card_placeholder_label(item);
+                let title = truncate_with_ellipsis(&ph_label, title_max, BP_FONT_MONO_SEMI, 9.2, 0.30);
                 b.raw_text(
                     &title,
                     card.x + 12.0,
                     card.y + card.h * 0.5 - 6.0,
                     title_max,
                     14.0,
-                    BP_FONT_SANS_SEMI,
-                    10.5,
-                    pal.ink,
-                    0.35,
-                    BP_UI_FLAG_TEXT_CENTER,
+                    BP_FONT_MONO_SEMI,
+                    9.2,
+                    pal.muted,
+                    0.30,
+                    BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
                 );
             }
         }
@@ -1889,12 +1891,14 @@ fn draw_library_masonry(
 /// Strip internal source prefixes, raw IDs, and dev jargon from card titles shown in hover metadata.
 pub fn clean_card_title(raw: &str, source: ItemSource) -> String {
     let mut s = raw.trim().replace('_', " ");
+    let wh_prefixes = ["WALLHAVEN-", "WALLHAVEN:", "WALLHAVEN ", "WH-", "WH:", "WH "];
     let prefixes = [
         "WALLHAVEN-",
         "WALLHAVEN:",
         "WALLHAVEN ",
         "WH-",
         "WH:",
+        "WH ",
         "EXTRA:",
         "CATALOG:",
         "KONACHAN-",
@@ -1904,38 +1908,62 @@ pub fn clean_card_title(raw: &str, source: ItemSource) -> String {
         "UNVERIFIED ",
         "BYOK ",
     ];
+    let mut had_wh_prefix = false;
     loop {
         let up = s.to_ascii_uppercase();
         if let Some(p) = prefixes.iter().find(|&&p| up.starts_with(p)) {
+            if wh_prefixes.contains(p) {
+                had_wh_prefix = true;
+            }
             s = s[p.len()..].trim().to_string();
         } else {
             break;
         }
     }
     let tokens: Vec<&str> = s.split_whitespace().collect();
-    let kept: Vec<&str> = tokens
-        .into_iter()
-        .filter(|tok| {
-            let clean = tok.trim_matches(|c: char| matches!(c, '#' | '[' | ']' | '(' | ')' | ','));
-            if clean.is_empty() {
-                return false;
-            }
-            if tok.starts_with('#') && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return false;
-            }
-            let has_digit = clean.chars().any(|c| c.is_ascii_digit());
-            let all_digits = clean.chars().all(|c| c.is_ascii_digit());
-            // Drop raw numeric IDs (>= 4 digits) and opaque alphanumeric hashes (e.g. `9X2K1L`).
-            if all_digits && clean.len() >= 4 {
-                return false;
-            }
-            let looks_like_id = has_digit
-                && clean.len() >= 5
+    let single_wh_hash = source == ItemSource::Wallhaven
+        && tokens.len() == 1
+        && {
+            let clean = tokens[0].trim_matches(|c: char| matches!(c, '#' | '[' | ']' | '(' | ')' | ','));
+            clean.len() == 6
                 && clean.chars().all(|c| c.is_ascii_alphanumeric())
-                && clean.chars().filter(|c| c.is_ascii_digit()).count() >= 2;
-            !looks_like_id
-        })
-        .collect();
+                && (had_wh_prefix || clean.chars().any(|c| c.is_ascii_digit()))
+        };
+    let kept: Vec<&str> = if single_wh_hash {
+        Vec::new()
+    } else {
+        tokens
+            .into_iter()
+            .filter(|tok| {
+                let clean = tok.trim_matches(|c: char| matches!(c, '#' | '[' | ']' | '(' | ')' | ','));
+                if clean.is_empty() {
+                    return false;
+                }
+                if tok.starts_with('#') && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return false;
+                }
+                let has_digit = clean.chars().any(|c| c.is_ascii_digit());
+                let all_digits = clean.chars().all(|c| c.is_ascii_digit());
+                // Drop raw numeric post IDs (>= 5 digits) and opaque alphanumeric hashes (e.g. `9X2K1L`, `PO5XYJ`),
+                // while preserving 4-digit years and astronomy catalog IDs (e.g. `NGC 1672`, `2049`).
+                if all_digits && clean.len() >= 5 {
+                    return false;
+                }
+                if source == ItemSource::Wallhaven
+                    && has_digit
+                    && clean.len() == 6
+                    && clean.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    return false;
+                }
+                let looks_like_id = has_digit
+                    && clean.len() >= 5
+                    && clean.chars().all(|c| c.is_ascii_alphanumeric())
+                    && clean.chars().filter(|c| c.is_ascii_digit()).count() >= 2;
+                !looks_like_id
+            })
+            .collect()
+    };
     let joined = kept.join(" ").trim().to_string();
     if joined.is_empty() {
         match source {
@@ -1952,6 +1980,37 @@ pub fn clean_card_title(raw: &str, source: ItemSource) -> String {
     }
 }
 
+fn card_display_label(item: &LibraryItem) -> String {
+    let clean = clean_card_title(&item.title, item.source);
+    if item.source == ItemSource::Wallhaven && clean == "WALLHAVEN WALLPAPER" {
+        let mut tag_parts: Vec<String> = item
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty() && t.len() <= 20)
+            .take(2)
+            .map(|t| t.to_ascii_uppercase())
+            .collect();
+        if !tag_parts.is_empty() {
+            tag_parts.dedup();
+            return tag_parts.join(" · ");
+        }
+        if item.width > 0 && item.height > 0 {
+            return format!("{}×{}", item.width, item.height);
+        }
+    }
+    clean
+}
+
+fn card_placeholder_label(item: &LibraryItem) -> String {
+    let label = card_display_label(item);
+    if label == "WALLHAVEN WALLPAPER" {
+        "LOADING...".to_string()
+    } else {
+        label
+    }
+}
+
 fn card_meta_tag(item: &LibraryItem) -> String {
     match item.kind {
         ItemKind::Shader => "SHADER".to_string(),
@@ -1964,14 +2023,16 @@ fn card_meta_tag(item: &LibraryItem) -> String {
         }
         ItemKind::Scene => "SCENE".to_string(),
         ItemKind::Image => {
-            if item.width >= 3840 && item.height >= 2160 {
+            let lo = item.width.min(item.height);
+            let hi = item.width.max(item.height);
+            if hi >= 3840 && lo >= 2160 {
                 "4K".to_string()
-            } else if item.width >= 2560 && item.height >= 1440 {
+            } else if hi >= 2560 && lo >= 1440 {
                 "2K".to_string()
-            } else if item.width >= 1920 && item.height >= 1080 {
+            } else if hi >= 1920 && lo >= 1080 {
                 "1080P".to_string()
             } else if item.width > 0 && item.height > 0 {
-                format!("{}x{}", item.width, item.height)
+                format!("{}×{}", item.width, item.height)
             } else {
                 "IMAGE".to_string()
             }
@@ -1995,21 +2056,27 @@ fn draw_library_overlays(
     b.cur_z = 8;
     let active_sel_id = state.effective_selected_id();
     let hovered_id = state.hovered_asset_id;
-    let lib_safe_top = CMD_BLADE_TOP + CMD_BLADE_H + 8.0;
+    let lib_safe_top = CMD_BLADE_TOP + CMD_BLADE_H + if state.status_is_visible() { 42.0 } else { 8.0 };
     // Visible viewport safe area accounting for Filter Blade + Topic Strip / Search / Import overlays.
     let mut lib_safe_bottom = vh - 24.0 - FILTER_BLADE_H - 8.0;
     if state.filter == FilterTab::Wallhaven {
         lib_safe_bottom -= TOPIC_STRIP_H + 8.0;
     }
-    if state.search_open || state.import_open {
-        lib_safe_bottom -= 38.0 + 10.0;
+    let bar_h_safe = 38.0;
+    let both_bars = state.search_open && state.import_open;
+    let can_stack_safe = lib_safe_bottom - (bar_h_safe * 2.0 + 10.0) >= lib_safe_top + 4.0;
+    if both_bars && can_stack_safe {
+        lib_safe_bottom -= (bar_h_safe + 10.0) * 2.0;
+    } else if state.search_open || state.import_open {
+        lib_safe_bottom -= bar_h_safe + 10.0;
     }
     let card_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
     let badge_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.84));
     for card in &window.cards {
         let is_selected = active_sel_id == Some(card.asset_id);
+        let is_applied = state.applied_asset_id == Some(card.asset_id) && !state.applied_dirty;
         let is_hovered = hovered_id == Some(card.asset_id);
-        if !is_selected && !is_hovered {
+        if !is_selected && !is_applied && !is_hovered {
             continue;
         }
         let Some(item) = state.items.get(card.item_idx) else {
@@ -2018,7 +2085,11 @@ fn draw_library_overlays(
         if is_selected {
             b.raw_rect(card.x, card.y, card.w, card.h, BpUiColor::clear(), pal.accent, 1.5);
             b.raw_ticks(card.x, card.y, card.w, card.h, pal.accent, 6.5, lw, false);
-            b.raw_rect(card.x + card.w - 11.0, card.y + 6.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            if !is_applied {
+                b.raw_rect(card.x + card.w - 11.0, card.y + 6.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            }
+        } else if is_applied {
+            b.raw_rect(card.x, card.y, card.w, card.h, BpUiColor::clear(), pal.accent.with_alpha(0.72), 1.0);
         }
 
         let vis_top = card.y.max(lib_safe_top);
@@ -2028,26 +2099,42 @@ fn draw_library_overlays(
         let source_badge = match item.source {
             ItemSource::Wallhaven => Some("WALLHAVEN"),
             ItemSource::Space => Some("WEBB / ESO · CC-BY"),
-            ItemSource::Konachan => Some("KONACHAN"),
+            ItemSource::Konachan => Some("ANIME"),
             ItemSource::AlphaCoders => Some("ALPHA CODERS"),
             _ => None,
         };
         let mut content_top = vis_top;
+        let applied_w = 58.0;
+        let show_applied_badge =
+            is_applied && vis_h >= 28.0 && card.w >= applied_w + 16.0 && (!is_hovered || vis_h >= 82.0);
+        let act_x = snap_pt(card.x + card.w - applied_w - 8.0, b.scale);
+        let tag_x = card.x + 8.0;
+        let avail_tag_w = if show_applied_badge {
+            (act_x - tag_x - 6.0).max(0.0)
+        } else {
+            (card.w - 22.0).max(0.0)
+        };
         let show_source_badge =
-            source_badge.is_some() && vis_h >= 28.0 && (!is_hovered || vis_h >= 82.0);
+            source_badge.is_some() && vis_h >= 28.0 && avail_tag_w >= 40.0 && (!is_hovered || vis_h >= 82.0);
         if show_source_badge {
             if let Some(badge) = source_badge {
-                let max_tag_w = (card.w - 22.0).max(52.0);
                 let est_w = crate::text_fit::estimate_text_width(badge, BP_FONT_MONO_SEMI, 7.6, 0.2);
-                let tag_w = (est_w + 14.0).clamp(52.0, max_tag_w);
+                let tag_w = (est_w + 14.0).min(avail_tag_w).max(40.0f32.min(avail_tag_w));
                 let tag_h = 18.0;
-                let tag_x = card.x + 8.0;
                 let tag_y = vis_top + 6.0;
-                let tag_txt = truncate_with_ellipsis(badge, tag_w - 8.0, BP_FONT_MONO_SEMI, 7.6, 0.2);
+                let tag_txt = truncate_with_ellipsis(badge, (tag_w - 8.0).max(16.0), BP_FONT_MONO_SEMI, 7.6, 0.2);
                 b.raw_glass(tag_x, tag_y, tag_w, tag_h, badge_glass, pal.hairline, lw, pal.grain_alpha, 0.28, 0.14, false);
                 b.raw_text(&tag_txt, tag_x, tag_y, tag_w, tag_h, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-                content_top = tag_y + tag_h + 6.0;
+                content_top = content_top.max(tag_y + tag_h + 6.0);
             }
+        }
+        if show_applied_badge {
+            let act_h = 18.0;
+            let act_y = snap_pt(vis_top + 6.0, b.scale);
+            b.raw_glass(act_x, act_y, applied_w, act_h, badge_glass, pal.accent, lw, pal.grain_alpha, 0.28, 0.14, false);
+            b.raw_rect(act_x + 7.0, act_y + 7.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+            b.raw_text("ACTIVE", act_x + 14.0, act_y, applied_w - 18.0, act_h, BP_FONT_MONO_SEMI, 7.4, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            content_top = content_top.max(act_y + act_h + 6.0);
         }
 
         if is_hovered {
@@ -2069,9 +2156,13 @@ fn draw_library_overlays(
                 let meta_x = card.x + 8.0;
                 let meta_w = (card.w - 16.0).max(60.0);
                 let meta_y = vis_bot - meta_h - 6.0;
-                let clean_title = clean_card_title(&item.title, item.source);
+                let clean_title = card_display_label(item);
                 let kind_tag = card_meta_tag(item);
-                let meta_raw = format!("{clean_title} · {kind_tag}");
+                let meta_raw = if clean_title == kind_tag || clean_title.ends_with(&kind_tag) {
+                    clean_title
+                } else {
+                    format!("{clean_title} · {kind_tag}")
+                };
                 let meta_txt = truncate_with_ellipsis(&meta_raw, meta_w - 12.0, BP_FONT_MONO_SEMI, 7.6, 0.2);
                 b.raw_glass(meta_x, meta_y, meta_w, meta_h, badge_glass, pal.hairline, lw, pal.grain_alpha, 0.24, 0.14, false);
                 b.raw_text(&meta_txt, meta_x + 6.0, meta_y, meta_w - 12.0, meta_h, BP_FONT_MONO_SEMI, 7.6, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
@@ -2079,31 +2170,69 @@ fn draw_library_overlays(
             }
 
             // Centered sharp double-framed frosted badge `[ ▶ APPLY | FX ]` strictly between
-            // `content_top` (below source badge) and `content_bot` (above hover metadata).
-            let avail_h = (content_bot - content_top).max(40.0);
+            // `content_top` (below source/active badges) and `content_bot` (above hover metadata).
+            // Visually clip and clamp hit rects to the card's visible safe slice `[vis_top, vis_bot]`
+            // so short partially-scrolled slivers never spill onto adjacent cards or behind blades.
+            let raw_avail_h = (content_bot - content_top).max(0.0);
             let bw = 122.0f32.min(card.w - 16.0).max(96.0);
-            let bh = 104.0f32.min(avail_h).max(40.0);
+            let bh = if raw_avail_h >= 24.0 {
+                104.0f32.min(raw_avail_h)
+            } else {
+                24.0
+            };
             let bx = (card.x + (card.w - bw) * 0.5).clamp(8.0, (vw - bw - 8.0).max(8.0));
             let centered_y = card.y + (card.h - bh) * 0.5;
             let by = centered_y.clamp(content_top, (content_bot - bh).max(content_top));
             let split_x = (bx + bw * 0.64).round();
             let apply_w = (split_x - bx).max(48.0);
             let fx_w = (bx + bw - split_x).max(28.0);
+            let apply_hovered = state.hovered_hit == Some(HitAction::ApplyAsset(card.asset_id));
+            let fx_hovered = state.hovered_hit == Some(HitAction::OpenAssetStudio(card.asset_id));
             let badge_border = if pal.is_dark {
                 BpUiColor::srgb(234, 236, 239, 0.84)
             } else {
                 BpUiColor::srgb(255, 255, 255, 0.94)
             };
-            b.raw_glass(bx, by, bw, bh, card_glass, badge_border, lw, pal.grain_alpha, 0.45, 0.18, true);
-            if bh >= 56.0 {
-                b.raw_rect(bx + bw - 15.0, by + 10.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+            let needs_clip = vis_h > 0.5 && (by < vis_top - 0.1 || by + bh > vis_bot + 0.1);
+            if needs_clip {
+                b.raw_clip_push(card.x, vis_top, card.w, vis_h);
             }
-            b.raw_text("▶ APPLY", bx + 4.0, by, (apply_w - 6.0).max(24.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.raw_line(split_x, by + bh * 0.5 - 6.0, split_x, by + bh * 0.5 + 6.0, pal.ink.with_alpha(0.76), lw, false, 0.0);
-            b.raw_text("FX", split_x + 2.0, by, (fx_w - 4.0).max(16.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.blocker(bx, by, bw, bh);
-            b.hit(HitAction::ApplyAsset(card.asset_id), bx, by, apply_w, bh);
-            b.hit(HitAction::OpenAssetStudio(card.asset_id), split_x, by, fx_w, bh);
+            if vis_h > 0.5 {
+                b.raw_glass(bx, by, bw, bh, card_glass, badge_border, lw, pal.grain_alpha, 0.45, 0.18, true);
+                // Keep hover fills strictly inside the 4.0pt inner architectural double-frame (`BP_UI_FLAG_GLASS_DOUBLE`).
+                let inner_inset = snap_pt(4.0 + lw, b.scale);
+                let inner_h = (bh - inner_inset * 2.0).max(8.0);
+                if apply_hovered {
+                    let fill_x = bx + inner_inset;
+                    let fill_w = (split_x - fill_x).max(12.0);
+                    b.raw_rect(fill_x, by + inner_inset, fill_w, inner_h, pal.accent, BpUiColor::clear(), 0.0);
+                } else if fx_hovered {
+                    let fx_fill = pal.ink.with_alpha(if pal.is_dark { 0.16 } else { 0.12 });
+                    let fill_w = (bx + bw - inner_inset - split_x).max(12.0);
+                    b.raw_rect(split_x, by + inner_inset, fill_w, inner_h, fx_fill, BpUiColor::clear(), 0.0);
+                    b.raw_rect(split_x, by + bh - inner_inset - 2.0, fill_w, 2.0, pal.accent, BpUiColor::clear(), 0.0);
+                }
+                if bh >= 56.0 && !fx_hovered {
+                    b.raw_rect(bx + bw - 15.0, by + 10.0, 5.0, 5.0, pal.accent, BpUiColor::clear(), 0.0);
+                }
+                let apply_ink = if apply_hovered { pal.accent_ink } else { pal.ink };
+                b.raw_text("▶ APPLY", bx + 4.0, by, (apply_w - 6.0).max(24.0), bh, BP_FONT_SANS_SEMI, 9.2, apply_ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+                if !apply_hovered {
+                    b.raw_line(split_x, by + bh * 0.5 - 6.0, split_x, by + bh * 0.5 + 6.0, pal.ink.with_alpha(0.76), lw, false, 0.0);
+                }
+                b.raw_text("FX", split_x + 2.0, by, (fx_w - 4.0).max(16.0), bh, BP_FONT_SANS_SEMI, 9.2, pal.ink, 0.2, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+            }
+            if needs_clip {
+                b.raw_clip_pop();
+            }
+            let hit_y = by.max(vis_top);
+            let hit_bot = (by + bh).min(vis_bot);
+            let hit_h = if hit_bot > hit_y { hit_bot - hit_y } else { 0.0 };
+            if hit_h >= 1.0 {
+                b.blocker(bx, hit_y, bw, hit_h);
+                b.hit(HitAction::ApplyAsset(card.asset_id), bx, hit_y, apply_w, hit_h);
+                b.hit(HitAction::OpenAssetStudio(card.asset_id), split_x, hit_y, fx_w, hit_h);
+            }
         }
     }
 
@@ -2197,9 +2326,12 @@ fn draw_library_overlays(
 
     for (ti, &(lbl, ft, code, tw)) in tabs.iter().enumerate() {
         let active = state.filter == ft;
+        let hovered = state.hovered_hit == Some(HitAction::SetFilter(code));
         if active {
             b.raw_rect(tx, fy + 7.0, tw, 26.0, active_fill, pal.hairline, 1.0);
             b.raw_rect(tx + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
+        } else if hovered {
+            b.raw_rect(tx, fy + 7.0, tw, 26.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
         }
         let text_x = tx + if active { active_text_shift } else { 0.0 };
         let text_w = (tw - if active { active_text_shift } else { 0.0 }).max(14.0);
@@ -2212,7 +2344,7 @@ fn draw_library_overlays(
             26.0,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
             font_sz,
-            if active { pal.ink } else { inactive_ink },
+            if active || hovered { pal.ink } else { inactive_ink },
             font_ls,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -2222,9 +2354,12 @@ fn draw_library_overlays(
 
     b.raw_line(flt_div_x, fy + 10.0, flt_div_x, fy + 30.0, pal.hairline, lw, false, 0.0);
     let flt_active = state.filters_open || active_flt_count > 0;
+    let flt_hovered = state.hovered_hit == Some(HitAction::ToggleFilters);
     if flt_active {
-        b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, active_fill, if state.filters_open { pal.accent } else { pal.hairline }, 1.0);
+        b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, active_fill, if state.filters_open || flt_hovered { pal.accent } else { pal.hairline }, 1.0);
         b.raw_rect(flt_x + dot_off, fy + (FILTER_BLADE_H - dot_sz) * 0.5, dot_sz, dot_sz, pal.accent, BpUiColor::clear(), 0.0);
+    } else if flt_hovered {
+        b.raw_rect(flt_x, fy + 7.0, flt_w, 26.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
     }
     let flt_lbl = if !compact && active_flt_count > 0 {
         format!("FILTERS {active_flt_count}")
@@ -2239,7 +2374,7 @@ fn draw_library_overlays(
         26.0,
         if flt_active { BP_FONT_SANS_SEMI } else { BP_FONT_SANS_MED },
         font_sz,
-        if flt_active { pal.ink } else { inactive_ink },
+        if flt_active || flt_hovered { pal.ink } else { inactive_ink },
         font_ls,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
@@ -2249,20 +2384,39 @@ fn draw_library_overlays(
     // with distinct visual tiers synced 1:1 with the `FILTERS` drawer `CONTENT:` control.
     let pur_x = snap_pt(flt_x + flt_w + pur_gap, b.scale);
     let pur_y = snap_pt(fy + 7.0, b.scale);
+    let pur_act = HitAction::set_content_purity(state.content_purity.cycle_next() as u8);
+    let pur_hovered = state.hovered_hit == Some(pur_act);
     let (pur_fill, pur_border, pur_border_w, pur_ink) = match state.content_purity {
         ContentPurity::Sfw => (
-            pal.ink.with_alpha(if pal.is_dark { 0.08 } else { 0.05 }),
-            pal.hairline,
+            pal.ink.with_alpha(if pur_hovered {
+                if pal.is_dark { 0.16 } else { 0.11 }
+            } else if pal.is_dark {
+                0.08
+            } else {
+                0.05
+            }),
+            if pur_hovered { pal.accent } else { pal.hairline },
             lw,
             pal.ink,
         ),
         ContentPurity::Sketchy => (
-            pal.accent.with_alpha(if pal.is_dark { 0.28 } else { 0.20 }),
+            pal.accent.with_alpha(if pur_hovered {
+                if pal.is_dark { 0.38 } else { 0.28 }
+            } else if pal.is_dark {
+                0.28
+            } else {
+                0.20
+            }),
             pal.accent,
             1.5,
             pal.ink,
         ),
-        ContentPurity::Nsfw => (pal.accent, pal.accent, 1.5, pal.accent_ink),
+        ContentPurity::Nsfw => (
+            pal.accent,
+            if pur_hovered { pal.ink } else { pal.accent },
+            1.5,
+            pal.accent_ink,
+        ),
     };
     b.raw_rect(pur_x, pur_y, pur_w, 26.0, pur_fill, pur_border, pur_border_w);
     let pur_txt = if compact {
@@ -2288,24 +2442,21 @@ fn draw_library_overlays(
         0.18,
         BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
     );
-    b.hit(
-        HitAction::set_content_purity(state.content_purity.cycle_next() as u8),
-        pur_x,
-        fy,
-        pur_w,
-        FILTER_BLADE_H,
-    );
+    b.hit(pur_act, pur_x, fy, pur_w, FILTER_BLADE_H);
 
     let sr_div = pur_x + pur_w + if compact { 5.0 } else { 6.0 };
     b.raw_line(sr_div, fy + 10.0, sr_div, fy + 30.0, pal.hairline, lw, false, 0.0);
     let sr_x = sr_div + if compact { 5.0 } else { 6.0 };
     let sr_has_query = !state.query.trim().is_empty();
+    let sr_hovered = state.hovered_hit == Some(HitAction::ToggleSearch);
     if state.search_open || sr_has_query {
-        b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, active_fill, if state.search_open { pal.accent } else { pal.hairline }, 1.0);
+        b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, active_fill, if state.search_open || sr_hovered { pal.accent } else { pal.hairline }, 1.0);
+    } else if sr_hovered {
+        b.raw_rect(sr_x, fy + 7.0, sr_w, 26.0, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
     }
     let mag_x = sr_x + if compact { (sr_w - 11.0) * 0.5 } else { 8.0 };
     let mag_y = fy + (FILTER_BLADE_H - 11.0) * 0.5;
-    let mag_col = if state.search_open || sr_has_query { pal.ink } else { inactive_ink };
+    let mag_col = if state.search_open || sr_has_query || sr_hovered { pal.ink } else { inactive_ink };
     draw_search_loupe(b, mag_x, mag_y, mag_col);
     if sr_has_query {
         b.raw_rect(sr_x + sr_w - 7.0, fy + 10.0, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
@@ -2330,13 +2481,20 @@ fn draw_library_overlays(
     b.raw_line(imp_div, fy + 10.0, imp_div, fy + 30.0, pal.hairline, lw, false, 0.0);
     let imp_x = imp_div + if compact { 5.0 } else { 6.0 };
     let imp_w = (fx + fw - imp_x - right_pad).max(28.0);
+    let imp_hovered = state.hovered_hit == Some(HitAction::ToggleImport);
     b.raw_rect(
         imp_x,
         fy + 7.0,
         imp_w,
         26.0,
-        if pal.is_dark { BpUiColor::srgb(255, 255, 255, 0.10) } else { BpUiColor::srgb(255, 255, 255, 0.30) },
-        pal.hairline,
+        if imp_hovered {
+            pal.ink.with_alpha(if pal.is_dark { 0.16 } else { 0.12 })
+        } else if pal.is_dark {
+            BpUiColor::srgb(255, 255, 255, 0.10)
+        } else {
+            BpUiColor::srgb(255, 255, 255, 0.30)
+        },
+        if imp_hovered { pal.accent } else { pal.hairline },
         1.0,
     );
     b.raw_text(
@@ -2383,33 +2541,47 @@ fn draw_library_overlays(
         }
         FilterTab::Space => {
             let n = state.items.iter().filter(|it| it.source == ItemSource::Space).count() as u32;
-            let txt = if state.extra_loading_space {
+            let txt = if state.extra_loading_space && n == 0 {
+                "WEBB / ESO · LOADING...".to_string()
+            } else if state.extra_loading_space {
                 format!("WEBB / ESO · {} · LOADING...", format_thousands(n))
-            } else {
+            } else if n > 0 {
                 format!("WEBB / ESO · {}", format_thousands(n))
+            } else {
+                String::new()
             };
-            Some((txt, state.extra_loading_space))
+            (!txt.is_empty()).then_some((txt, state.extra_loading_space))
         }
         FilterTab::Konachan => {
             let n = state.items.iter().filter(|it| it.source == ItemSource::Konachan).count() as u32;
-            let pur_tag = state.content_purity.pill_label();
-            let txt = if state.extra_loading_konachan {
-                format!("KONACHAN {pur_tag} · {} · LOADING...", format_thousands(n))
+            let prefix = if state.content_purity == ContentPurity::Sfw {
+                "ANIME".to_string()
             } else {
-                format!("KONACHAN {pur_tag} · {}", format_thousands(n))
+                format!("ANIME {}", state.content_purity.pill_label())
             };
-            Some((txt, state.extra_loading_konachan))
+            let txt = if state.extra_loading_konachan && n == 0 {
+                format!("{prefix} · LOADING...")
+            } else if state.extra_loading_konachan {
+                format!("{prefix} · {} · LOADING...", format_thousands(n))
+            } else if n > 0 {
+                format!("{prefix} · {}", format_thousands(n))
+            } else {
+                String::new()
+            };
+            (!txt.is_empty()).then_some((txt, state.extra_loading_konachan))
         }
-        FilterTab::AlphaCoders => {
+        FilterTab::AlphaCoders if state.has_alphacoders_api_key() => {
             let n = state.items.iter().filter(|it| it.source == ItemSource::AlphaCoders).count() as u32;
-            let txt = if !state.has_alphacoders_api_key() {
-                "ALPHA CODERS · KEY REQUIRED".to_string()
+            let txt = if state.extra_loading_alphacoders && n == 0 {
+                "ALPHA · LOADING...".to_string()
             } else if state.extra_loading_alphacoders {
-                format!("ALPHA CODERS · {} · LOADING...", format_thousands(n))
+                format!("ALPHA · {} · LOADING...", format_thousands(n))
+            } else if n > 0 {
+                format!("ALPHA · {}", format_thousands(n))
             } else {
-                format!("ALPHA CODERS · {}", format_thousands(n))
+                String::new()
             };
-            Some((txt, state.extra_loading_alphacoders || !state.has_alphacoders_api_key()))
+            (!txt.is_empty()).then_some((txt, state.extra_loading_alphacoders))
         }
         _ => None,
     };
@@ -2486,11 +2658,22 @@ fn draw_library_overlays(
 
     b.cur_z = 16;
     let bar_glass = pal.glass_fill.with_alpha(pal.glass_fill.a.max(0.86));
-    let draw_bar = |b: &mut UiBuilder, x: f32, y: f32, w: f32, raw_text: &str, is_empty: bool, size: f32, ls: f32, act: HitAction| {
+    let draw_bar = |b: &mut UiBuilder,
+                    x: f32,
+                    y: f32,
+                    w: f32,
+                    raw_text: &str,
+                    is_empty: bool,
+                    size: f32,
+                    ls: f32,
+                    act: HitAction,
+                    clear_act: Option<HitAction>| {
         b.raw_glass(x, y, w, bar_h, bar_glass, pal.accent, lw, pal.grain_alpha, pal.rim_alpha, pal.shadow_alpha, false);
         b.raw_ticks(x, y, w, bar_h, pal.tick_ink, 5.0, lw, false);
         b.blocker(x, y, w, bar_h);
-        let text_max = (w - 30.0).max(16.0);
+        let has_clear = clear_act.is_some() && !is_empty;
+        let clr_w = if has_clear { 34.0 } else { 0.0 };
+        let text_max = (w - 30.0 - clr_w).max(16.0);
         let shown = if is_empty {
             truncate_with_ellipsis(raw_text, text_max, BP_FONT_MONO_REG, size, ls)
         } else {
@@ -2501,11 +2684,36 @@ fn draw_library_overlays(
             let caret_off = crate::text_fit::estimate_text_width(&shown, BP_FONT_MONO_REG, size, ls).min(text_max);
             b.raw_rect(x + 14.0 + caret_off + 1.5, y + 11.0, lw.max(1.0), 15.0, pal.accent, BpUiColor::clear(), 0.0);
         }
-        b.hit(act, x, y, w, bar_h);
+        let body_w = (w - clr_w).max(16.0);
+        b.hit(act, x, y, body_w, bar_h);
+        if has_clear {
+            if let Some(c_act) = clear_act {
+                let cx_btn = snap_pt(x + w - clr_w, b.scale);
+                let hovered = state.hovered_hit == Some(c_act);
+                if hovered {
+                    b.raw_rect(cx_btn, y + 1.0, (clr_w - 1.0).max(12.0), bar_h - 2.0, pal.ink.with_alpha(0.10), BpUiColor::clear(), 0.0);
+                }
+                b.raw_line(cx_btn, y + 8.0, cx_btn, y + bar_h - 8.0, pal.hairline, lw, false, 0.0);
+                b.raw_text(
+                    "\u{00D7}",
+                    cx_btn,
+                    y,
+                    clr_w,
+                    bar_h,
+                    BP_FONT_SANS_MED,
+                    12.0,
+                    if hovered { pal.ink } else { pal.muted },
+                    0.0,
+                    BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
+                );
+                b.hit(c_act, cx_btn, y, clr_w, bar_h);
+            }
+        }
     };
 
-    let q_txt = if state.query.is_empty() { "SEARCH WALLPAPERS... (ENTER SEARCH · ESC CLOSE)" } else { &state.query };
-    let p_txt = if state.import_path.is_empty() { "DROP MEDIA OR ENTER FILE PATH... (ENTER IMPORT · ESC)" } else { &state.import_path };
+    let q_txt = if state.query.is_empty() { "SEARCH WALLPAPERS · ENTER SEARCH · ESC CLOSE" } else { &state.query };
+    let p_txt = if state.import_path.is_empty() { "DROP MEDIA OR ENTER FILE PATH · ENTER IMPORT · ESC" } else { &state.import_path };
+    let search_clear_act = Some(HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL));
     let can_stack_two = next_overlay_bottom - (bar_h * 2.0 + 10.0) >= min_top;
 
     if state.search_open && state.import_open && !can_stack_two {
@@ -2514,21 +2722,21 @@ fn draw_library_overlays(
         let half_w = ((row_w - gap) * 0.5).max(120.0);
         let row_x = (vw - row_w) * 0.5;
         let row_y = (next_overlay_bottom - bar_h).max(min_top);
-        draw_bar(b, row_x, row_y, half_w, q_txt, state.query.is_empty(), 9.2, 0.22, HitAction::FocusSearch);
-        draw_bar(b, row_x + half_w + gap, row_y, half_w, p_txt, state.import_path.is_empty(), 9.2, 0.22, HitAction::FocusImport);
+        draw_bar(b, row_x, row_y, half_w, q_txt, state.query.is_empty(), 9.2, 0.22, HitAction::FocusSearch, search_clear_act);
+        draw_bar(b, row_x + half_w + gap, row_y, half_w, p_txt, state.import_path.is_empty(), 9.2, 0.22, HitAction::FocusImport, None);
     } else {
         if state.search_open && next_overlay_bottom - bar_h >= min_top {
             let sw = (fw - 120.0).clamp(280.0, 520.0);
             let sx = (vw - sw) * 0.5;
             let sy = next_overlay_bottom - bar_h;
-            draw_bar(b, sx, sy, sw, q_txt, state.query.is_empty(), 10.0, 0.3, HitAction::FocusSearch);
+            draw_bar(b, sx, sy, sw, q_txt, state.query.is_empty(), 10.0, 0.3, HitAction::FocusSearch, search_clear_act);
             next_overlay_bottom = sy - 10.0;
         }
         if state.import_open && next_overlay_bottom - bar_h >= min_top {
             let iw = fw.min(540.0);
             let ix = (vw - iw) * 0.5;
             let iy = next_overlay_bottom - bar_h;
-            draw_bar(b, ix, iy, iw, p_txt, state.import_path.is_empty(), 9.5, 0.25, HitAction::FocusImport);
+            draw_bar(b, ix, iy, iw, p_txt, state.import_path.is_empty(), 9.5, 0.25, HitAction::FocusImport, None);
         }
     }
 }
@@ -2572,9 +2780,12 @@ fn draw_wallhaven_topic_strip(
             break;
         }
         let active = state.wallhaven_topic == topic;
+        let hovered = state.hovered_hit == Some(HitAction::set_wallhaven_topic(ti as u8));
         if active {
-            b.raw_rect(cx, cy, chip_w, chip_h, active_fill, pal.hairline, 1.0);
+            b.raw_rect(cx, cy, chip_w, chip_h, active_fill, if hovered { pal.accent } else { pal.hairline }, 1.0);
             b.raw_rect(cx + 4.0, cy + (chip_h - 4.0) * 0.5, 4.0, 4.0, pal.accent, BpUiColor::clear(), 0.0);
+        } else if hovered {
+            b.raw_rect(cx, cy, chip_w, chip_h, pal.ink.with_alpha(0.08), BpUiColor::clear(), 0.0);
         }
         let lbl_x = cx + if active { 8.0 } else { 1.0 };
         let lbl_w = (chip_w - if active { 9.0 } else { 2.0 }).max(14.0);
@@ -2587,7 +2798,7 @@ fn draw_wallhaven_topic_strip(
             chip_h,
             if active { BP_FONT_SANS_SEMI } else { BP_FONT_MONO_REG },
             7.6,
-            if active { pal.ink } else { inactive_ink },
+            if active || hovered { pal.ink } else { inactive_ink },
             0.15,
             BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER,
         );
@@ -3083,30 +3294,41 @@ fn draw_library_empty_state(
                 "FETCHING MATCHING WALLPAPERS...".to_string(),
             )
         };
-        let clear = state
-            .has_any_filter()
-            .then_some(("CLEAR FILTERS", HitAction::ResetFilters));
+        let search_only_loading = state.filter == FilterTab::All
+            && !state.query.trim().is_empty()
+            && !state.has_active_popover_filters()
+            && state.wallhaven_topic == crate::state::WallhavenTopic::All;
+        let has_query_or_flt = !state.query.trim().is_empty() || state.has_active_popover_filters();
+        let clear = if search_only_loading {
+            Some(("CLEAR SEARCH", HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL)))
+        } else if has_query_or_flt {
+            Some(("CLEAR FILTERS", HitAction::ResetFilters))
+        } else if state.filter != FilterTab::All {
+            Some(("BROWSE ALL", HitAction::SetFilter(FilterTab::All.code())))
+        } else {
+            None
+        };
         (t, r, None, clear)
     } else if need_ac_key {
         (
             "ALPHA CODERS KEY REQUIRED",
             "ADD YOUR ALPHA CODERS API KEY IN FILTERS TO BROWSE".to_string(),
             Some(("ADD ALPHA KEY", HitAction::FocusAlphaCodersKey)),
-            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            Some(("BROWSE ALL", HitAction::SetFilter(FilterTab::All.code()))),
         )
     } else if need_konachan {
         (
             "ANIME FEED DISABLED",
             "ENABLE KONACHAN IN FILTERS TO BROWSE ANIME WALLPAPERS".to_string(),
             Some(("ENABLE ANIME", HitAction::ToggleKonachanEnabled)),
-            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            Some(("BROWSE ALL", HitAction::SetFilter(FilterTab::All.code()))),
         )
     } else if need_wallhaven {
         (
             "WALLHAVEN DISABLED",
             "ENABLE WALLHAVEN TO BROWSE ONLINE WALLPAPERS".to_string(),
             Some(("ENABLE WALLHAVEN", HitAction::EnableWallhaven)),
-            Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+            Some(("BROWSE ALL", HitAction::SetFilter(FilterTab::All.code()))),
         )
     } else {
         match fetch_status {
@@ -3165,11 +3387,20 @@ fn draw_library_empty_state(
                 } else {
                     "NO WALLPAPERS IN THIS VIEW YET".to_string()
                 };
+                let search_only = state.filter == FilterTab::All
+                    && !state.query.trim().is_empty()
+                    && !state.has_active_popover_filters()
+                    && state.wallhaven_topic == crate::state::WallhavenTopic::All;
                 if state.has_any_filter() {
+                    let (reset_lbl, reset_act) = if search_only {
+                        ("CLEAR SEARCH", HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL))
+                    } else {
+                        ("CLEAR FILTERS", HitAction::ResetFilters)
+                    };
                     (
                         "NO MATCHING WALLPAPERS",
                         r,
-                        Some(("CLEAR FILTERS", HitAction::ResetFilters)),
+                        Some((reset_lbl, reset_act)),
                         is_network_tab.then_some(("RETRY", HitAction::SetFilter(LIB_RETRY_SENTINEL))),
                     )
                 } else if is_network_tab {
@@ -3198,33 +3429,53 @@ fn draw_library_empty_state(
 
     let btn_y = cy + 84.0;
     let btn_h = 28.0;
+    let draw_primary_btn = |b: &mut UiBuilder, bx: f32, bw: f32, lbl: &str, act: HitAction| {
+        let hovered = state.hovered_hit == Some(act);
+        b.raw_rect(
+            bx,
+            btn_y,
+            bw,
+            btn_h,
+            pal.accent,
+            if hovered { pal.ink } else { BpUiColor::clear() },
+            if hovered { 1.5 } else { 0.0 },
+        );
+        b.raw_text(lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(act, bx, btn_y, bw, btn_h);
+    };
+    let draw_secondary_btn = |b: &mut UiBuilder, rx: f32, rw: f32, lbl: &str, act: HitAction, base_a: f32| {
+        let hovered = state.hovered_hit == Some(act);
+        b.raw_rect(
+            rx,
+            btn_y,
+            rw,
+            btn_h,
+            pal.ink.with_alpha(if hovered { (base_a + 0.08).min(0.20) } else { base_a }),
+            if hovered { pal.accent } else { pal.hairline },
+            1.0,
+        );
+        b.raw_text(lbl, rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
+        b.hit(act, rx, btn_y, rw, btn_h);
+    };
     match (primary_cta, secondary_cta) {
         (Some((p_lbl, p_act)), Some((s_lbl, s_act))) => {
             let bw = 176.0f32.min((cw - 48.0) * 0.54);
             let bx = cx + 18.0;
-            b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
-            b.raw_text(p_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(p_act, bx, btn_y, bw, btn_h);
+            draw_primary_btn(b, bx, bw, p_lbl, p_act);
 
             let rx = bx + bw + 10.0;
             let rw = (cx + cw - 18.0 - rx).max(88.0);
-            b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.06), pal.hairline, 1.0);
-            b.raw_text(s_lbl, rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(s_act, rx, btn_y, rw, btn_h);
+            draw_secondary_btn(b, rx, rw, s_lbl, s_act, 0.06);
         }
         (Some((p_lbl, p_act)), None) => {
             let bw = 168.0;
             let bx = cx + (cw - bw) * 0.5;
-            b.raw_rect(bx, btn_y, bw, btn_h, pal.accent, BpUiColor::clear(), 0.0);
-            b.raw_text(p_lbl, bx, btn_y, bw, btn_h, BP_FONT_SANS_BOLD, 9.2, pal.accent_ink, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(p_act, bx, btn_y, bw, btn_h);
+            draw_primary_btn(b, bx, bw, p_lbl, p_act);
         }
         (None, Some((s_lbl, s_act))) => {
             let rw = 156.0;
             let rx = cx + (cw - rw) * 0.5;
-            b.raw_rect(rx, btn_y, rw, btn_h, pal.ink.with_alpha(0.08), pal.hairline, 1.0);
-            b.raw_text(s_lbl, rx, btn_y, rw, btn_h, BP_FONT_MONO_SEMI, 9.0, pal.ink, 0.25, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
-            b.hit(s_act, rx, btn_y, rw, btn_h);
+            draw_secondary_btn(b, rx, rw, s_lbl, s_act, 0.08);
         }
         (None, None) => {
             b.raw_text("PLEASE WAIT...", cx + 18.0, btn_y, cw - 36.0, btn_h, BP_FONT_MONO_REG, 8.8, pal.muted, 0.3, BP_UI_FLAG_TEXT_CENTER | BP_UI_FLAG_TEXT_VCENTER);
@@ -4327,7 +4578,8 @@ mod tests {
         let (f_sp, _) = ui.build_frame(&sp, 1.0 / 60.0);
         let t_sp = String::from_utf8_lossy(f_sp.text_bytes());
         assert!(t_sp.contains("LOADING WEBB / ESO..."));
-        assert!(t_sp.contains("WEBB / ESO · 0 · LOADING..."));
+        assert!(t_sp.contains("WEBB / ESO · LOADING..."));
+        assert!(!t_sp.contains("WEBB / ESO · 0 ·"));
     }
 
     #[test]
@@ -4523,8 +4775,8 @@ mod tests {
         // (at y = card.y + card.h*0.5 - 6, BP_FONT_SANS_SEMI 10.5) must NOT render behind [ ▶ APPLY | FX ].
         let centered_placeholder = frame.cmds().iter().any(|c| {
             c.kind == BP_UI_CMD_TEXT
-                && c.font_id == BP_FONT_SANS_SEMI
-                && (c.p0 - 10.5).abs() < 0.1
+                && ((c.font_id == BP_FONT_SANS_SEMI && (c.p0 - 10.5).abs() < 0.1)
+                    || (c.font_id == BP_FONT_MONO_SEMI && (c.p0 - 9.2).abs() < 0.1))
                 && String::from_utf8_lossy(
                     &frame.text_bytes()[c.text_off as usize..(c.text_off + c.text_len) as usize],
                 )
@@ -4552,5 +4804,189 @@ mod tests {
             assert!(!s.drag_over_window, "Esc must dismiss DnD overlay");
             assert!(!s.quit_requested, "Esc must never quit GUI");
         }
+    }
+
+    #[test]
+    fn v240_mt08_library_clean_titles_search_clear_topic_toggle_and_active_badge() {
+        // 1. clean_card_title strips 6-char Wallhaven base36 IDs (0, 1, or 2+ digits) cleanly.
+        assert_eq!(
+            clean_card_title("WALLHAVEN PO5XYJ", ItemSource::Wallhaven),
+            "WALLHAVEN WALLPAPER"
+        );
+        assert_eq!(
+            clean_card_title("WH-JEROK5", ItemSource::Wallhaven),
+            "WALLHAVEN WALLPAPER"
+        );
+        assert_eq!(
+            clean_card_title("WH XEWXM3", ItemSource::Wallhaven),
+            "WALLHAVEN WALLPAPER"
+        );
+        assert_eq!(
+            clean_card_title("WALLHAVEN-XEWYVV", ItemSource::Wallhaven),
+            "WALLHAVEN WALLPAPER"
+        );
+        assert_eq!(
+            clean_card_title("WH: CYBERPUNK_CITY #482910", ItemSource::Wallhaven),
+            "CYBERPUNK CITY"
+        );
+        assert_eq!(
+            clean_card_title("WESTERLUND 2 STAR CLUSTER", ItemSource::Curated),
+            "WESTERLUND 2 STAR CLUSTER"
+        );
+        assert_eq!(
+            clean_card_title("SPIRAL GALAXY NGC 1672", ItemSource::Curated),
+            "SPIRAL GALAXY NGC 1672"
+        );
+
+        let _g = crate::tests::CLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ui = UiContext::init(1280.0, 800.0).expect("clay init");
+
+        let mut s = GuiState::new(GuiView::Library, ThemeId::TwilightSlate, true);
+        s.viewport_w = 1280.0;
+        s.viewport_h = 800.0;
+        s.sync_layout();
+
+        // 2. Search [ × ] clear button appears ONLY when query is non-empty and never overlaps FocusSearch.
+        s.search_open = true;
+        let (_, hits_empty_q) = ui.build_frame(&s, 1.0 / 60.0);
+        assert!(
+            !hits_empty_q
+                .iter()
+                .any(|h| h.action == HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL)),
+            "clear button must not appear when search query is empty"
+        );
+
+        s.set_query("aurora".to_string());
+        let (_, hits_with_q) = ui.build_frame(&s, 1.0 / 60.0);
+        let focus_hit = hits_with_q
+            .iter()
+            .find(|h| h.action == HitAction::FocusSearch)
+            .expect("FocusSearch hit");
+        let clear_hit = hits_with_q
+            .iter()
+            .find(|h| h.action == HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL))
+            .expect("Search clear [X] hit");
+        assert!(
+            focus_hit.x + focus_hit.w <= clear_hit.x + 0.5,
+            "FocusSearch ({}) and ClearSearch ({}) must not overlap",
+            focus_hit.x + focus_hit.w,
+            clear_hit.x
+        );
+
+        s.clear_query();
+        assert!(s.query.is_empty());
+        assert!(s.search_open, "clear_query must preserve search_open focus");
+
+        // 3. Gibberish empty search shows CLEAR SEARCH CTA wired to LIB_CLEAR_SEARCH_SENTINEL.
+        s.set_query("zzznomatch999".to_string());
+        let (f_empty, h_empty) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_empty = String::from_utf8_lossy(f_empty.text_bytes());
+        assert!(t_empty.contains("CLEAR SEARCH"), "expected CLEAR SEARCH CTA, got: {t_empty}");
+        assert!(
+            h_empty
+                .iter()
+                .any(|h| h.action == HitAction::SetFilter(LIB_CLEAR_SEARCH_SENTINEL) && h.y < 520.0),
+            "empty search CLEAR SEARCH CTA must emit LIB_CLEAR_SEARCH_SENTINEL"
+        );
+
+        // 4. Topic chip toggles ON then OFF back to ALL on second click.
+        s.reset_filters();
+        s.search_open = false;
+        s.set_filter(FilterTab::Wallhaven);
+        s.set_wallhaven_topic(crate::state::WallhavenTopic::Space);
+        assert_eq!(s.wallhaven_topic, crate::state::WallhavenTopic::Space);
+        s.set_wallhaven_topic(crate::state::WallhavenTopic::Space);
+        assert_eq!(
+            s.wallhaven_topic,
+            crate::state::WallhavenTopic::All,
+            "clicking active topic chip again must toggle OFF to ALL"
+        );
+
+        // 5. Applied wallpaper renders crisp ACTIVE badge on its Library tile, and at 640px
+        //    never overlaps a top-left source badge.
+        s.set_filter(FilterTab::All);
+        s.viewport_w = 640.0;
+        s.viewport_h = 480.0;
+        s.items[0].source = ItemSource::Wallhaven;
+        s.items[0].title = "WALLHAVEN PO5XYJ".to_string();
+        s.items[0].kind = ItemKind::Image;
+        s.items[0].width = 1080;
+        s.items[0].height = 1920;
+        s.items[0].tags.clear();
+        s.mark_library_dirty();
+        s.sync_layout();
+        let first_id = s.items[0].id;
+        s.applied_asset_id = Some(first_id);
+        s.applied_dirty = false;
+        s.hovered_asset_id = Some(first_id);
+        let (f_act, _) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_act = String::from_utf8_lossy(f_act.text_bytes());
+        assert!(t_act.contains("ACTIVE"), "applied tile must display ACTIVE badge");
+        assert!(
+            !t_act.contains("1080×1920 · 1080x1920"),
+            "portrait Wallhaven metadata must never duplicate resolution with mixed x/×"
+        );
+        // Verify zero overlap between top-left source badge and top-right ACTIVE badge at 640px.
+        let top_badges: Vec<_> = f_act
+            .cmds()
+            .iter()
+            .filter(|c| c.kind == BP_UI_CMD_GLASS && (c.h - 18.0).abs() < 0.5 && c.y < 120.0)
+            .collect();
+        for i in 0..top_badges.len() {
+            for j in (i + 1)..top_badges.len() {
+                let a = top_badges[i];
+                let b = top_badges[j];
+                let overlap_x = a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5;
+                let overlap_y = a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "top-left source badge ({:?}) overlaps ACTIVE badge ({:?}) at 640px",
+                    (a.x, a.y, a.w, a.h),
+                    (b.x, b.y, b.w, b.h)
+                );
+            }
+        }
+
+        // 5b. Partially clipped hovered card (vis_h < 40pt) must clamp ApplyAsset/OpenAssetStudio inside vis_top..vis_bot.
+        s.viewport_w = 1280.0;
+        s.viewport_h = 800.0;
+        s.sync_layout();
+        let safe_top = CMD_BLADE_TOP + CMD_BLADE_H + 8.0;
+        let card0 = s.masonry.find_card_by_asset_id(first_id, 0.0).expect("card0");
+        // Scroll so only ~20pt of card0 remains below safe_top.
+        let desired_scroll = (card0.y + card0.h - safe_top - 20.0).max(0.0);
+        if desired_scroll <= s.masonry.max_scroll_y() {
+            s.scroll_y = desired_scroll;
+            s.hovered_asset_id = Some(first_id);
+            let (_, hits_sliver) = ui.build_frame(&s, 1.0 / 60.0);
+            let card_after = s.masonry.find_card_by_asset_id(first_id, s.scroll_y).expect("card_after");
+            let vis_bot = card_after.y + card_after.h;
+            let apply_h = hits_sliver
+                .iter()
+                .find(|h| h.action == HitAction::ApplyAsset(first_id))
+                .expect("sliver ApplyAsset");
+            assert!(
+                apply_h.y >= safe_top - 0.5 && apply_h.y + apply_h.h <= vis_bot + 0.5,
+                "sliver hover hit ({}..{}) must stay inside card safe slice ({}..{})",
+                apply_h.y,
+                apply_h.y + apply_h.h,
+                safe_top,
+                vis_bot
+            );
+        }
+
+        // 6. ALPHA tab without API key renders clean prompt with ADD ALPHA KEY + BROWSE ALL (no redundant bottom-right pill).
+        s.scroll_y = 0.0;
+        s.hovered_asset_id = None;
+        s.set_filter(FilterTab::AlphaCoders);
+        let (f_ac, h_ac) = ui.build_frame(&s, 1.0 / 60.0);
+        let t_ac = String::from_utf8_lossy(f_ac.text_bytes());
+        assert!(t_ac.contains("ALPHA CODERS KEY REQUIRED"));
+        assert!(t_ac.contains("ADD ALPHA KEY"));
+        assert!(t_ac.contains("BROWSE ALL"));
+        assert!(h_ac.iter().any(|h| h.action == HitAction::FocusAlphaCodersKey));
+        assert!(!s.filters_open, "ALPHA tab must not auto-open FILTERS popover");
     }
 }
