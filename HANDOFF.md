@@ -1,36 +1,38 @@
-# HANDOFF - 2026-12-27 - Rastra v2.3.0 GA Released & Installed (macOS arm64 + Windows 11 x64)
+# HANDOFF - 2026-12-28 - Rastra v2.3.1 GA Released & Installed (macOS arm64 + Windows 11 x64)
 
-Target: `v2.3.0` GA (`main`, tag `v2.3.0`) | License: `MIT` | MSRV: `1.88` (verified on macOS arm64 & Predator Windows 11 x64).
+Target: `v2.3.1` GA (`main`, tag `v2.3.1`) | License: `MIT` | MSRV: `1.88` (verified on macOS arm64 & Predator Windows 11 x64).
 
-## Summary of Rastra v2.3.0 GA
+## Summary of Rastra v2.3.1 GA (20 Sequential Audit & Optimization Mega-Threads)
 
-- **98-FX Real-Time GPU Studio (29 Legacy + 69 ASCII Magic v2 Modular FX)**:
-  - Complete 98-mode library across 10 Studio categories (`GRID | PRINT | GEO | GLASS | LIGHT | PAINT | GLITCH | WARP | LIVE | ALL`) with 256 B `FxParams` ABI v2 (`motion`, `param_a/b/c`, `focus_plane`, `depth_mode`, bit-exact `motion == 0.0` freeze).
-  - Shared `fx_std.wgsl` + `fx_post.wgsl` primitives (`fx_adaptive_exposure`, `fx_bright_pass`, `fx_local_bloom`, `fx_overlay_composite`, `fx_paper_substrate`, `fx_voronoi_crisp`, `fx_glass_refract`, `fx_mirror_uv`).
-  - All 98/98 FX visually polished across Waves A-E against 92 reference screenshots (3 Gemini Neons + GPT-6.3 Astra council) and verified on DARK + BRIGHT + COLOR 3-photo kit (`<= 10` mode taps, zero black-crush, zero white blowout, zero NaN, `max_msl = 63,941 B <= 64,000 B`, `max_hlsl = 61,929 B <= 64,000 B`, `0` HLSL FXC `X4000` warnings).
-  - Legacy 29-FX upgraded (`effects.rs`): missing `mode == 24` Glitch implemented, continuous `fx_overlay_composite` ASCII, 45 deg Halftone, centered BayerDither, Oklab Duotone, true-black Thermal, FrostedGlass, per-tap Bloom, mirror Kaleidoscope.
-- **Library Sources UI (8 First-Class Tabs)**:
-  - `ALL | CURATED | WALLHAVEN | SPACE | POLY | ANIME | ALPHA | SHADERS` + `FILTERS` Konachan toggle & AlphaCoders BYOK key.
-- **Total Optimization (`O1 + O2 + O3`)**:
-  - `O1 + O3` (Windows 11 daemon RAM diet + unlink `d3dcompiler_47.dll`): idle `WorkingSet64 = 1.42 MiB`, `PrivateMemorySize64 = 57.57 MiB` (-76% / -185 MiB vs `v2.2.0` `242.96 MiB`), loaded DLLs `45` (vs `73`), `d3dcompiler_47.dll = NO`.
-  - `O2` (macOS/Win instant window open & event-driven input): median GUI open `~74 ms` (`< 120 ms`), `< 8 ms` input pacer, LRU search cache, async Studio shader compile, zero GPU UI stalls, macOS FX RAM trim.
-  - Canonical Win32 custom-pipe mutex (`CompareStringOrdinal` + `Local\RastraDaemon_<canonical_name>`) preserving `Local\RastraDaemon` for the default pipe.
-  - CLI `rastra fx-qa --all` + automated FXC hazard linter test covering `fx_std.wgsl`, `fx_post.wgsl`, and all 69 modular modes.
+- **Windows 11 Hybrid `STATIC_DIB` & `/DELAYLOAD` RAM Diet (`ADR-0012`, MT #01-#06)**:
+  - Hybrid GDI `STATIC_DIB` static-wallpaper path (`bp_win_static.c`) + 10 MSVC `/DELAYLOAD` DLLs (`d3d11`, `dxgi`, `mfplat`, `winhttp`, `ws2_32`, `bcrypt`, `DWrite`, `SHELL32`, `oleaut32`, `dwmapi`) with System32-pinned SEH guard (`bp_win_delay.c`) cut `2880x1800` static wallpaper Commit from **`211.86 MiB` -> `23.77-23.84 MiB` (-88.8%)**, **`WorkingSetPrivate = 0.176 MiB`**, **`BASELINE_IDLE = 3.79-3.90 MiB`**, and **0 GPU/Media/DWrite/Compiler DLLs** loaded.
+  - 2-second `ID3D11Device` grace reuse (`bp_win_graphics.c`) + 2s idle-trimmed RGBA cache (`bp_win_image_cache.c`) + 32-bit exact-size RB-swizzle accelerated warm `aurora` switch **12.8x** (`281.2 -> 22.0 ms`, `42 ms` native).
+  - Hardened Win11 24H2 WorkerW/Progman desktop safety, lock/unlock + sleep/wake recovery, TDR/device-lost recovery, 4 Hz DComp video wakeup, slow-client 2s IPC timeout + `EqualSid`, Explorer tray recovery, WebView2 teardown, and removed `.warnings(false)` (`/W3` 0 warnings).
+- **GPU Shader & 69-FX Performance (`Track 1A`, `MT #07-#09`)**:
+  - Fixed `BP_UI_D3DCOMPILE_OPT_L1` from `(1u << 14)` (`/O0`) to `0u` (`/O1`); eliminated ALL local `array<` GPU stack spills (`0` across `shaders/fx/` & `transition.rs`); tree-shook modular stdlib (`max_msl` `63.5 -> 39.5 KiB` `-37.8%`, `max_hlsl` `57.9 -> 35.5 KiB` `-38.8%`).
+  - Live sustained Predator Win11 `@ 2880x1800` playback: **`photo+animated_ascii` = `58.22 FPS` (`2.09-2.84 ms/frame`, `0.67%` CPU)**, **`photo+flow_field` = `58.25-58.41 FPS` (`3.81 ms/frame`, `0.51%` CPU)**.
+  - Hardened custom WGSL sandbox (`validate_custom_shader_module`), LZ4 4 MiB bomb cap, and macOS ObjC/Metal parity (27 files, all `<= 350` LOC, 0 Clang warnings).
+- **Complete UI/UX Release Polish & Library Hygiene (`Track 1B/2B`, `MT #10-#16`)**:
+  - Removed `POLY` tab; 7 Library tabs (`ALL | CURATED | WALLHAVEN | SPACE | ANIME | ALPHA | SHADERS`); hardened `SPACE`/NASA diagram & chart filtering; global `SFW | SKETCHY | NSFW` purity pill & instant multi-layer downgrade purge (grid, `GpuThumbLru`, disk thumbs, worker gens, `ApplyWorker::cancel()`, Studio hero); dynamically hide `KIND` when no local video/scenes exist.
+  - Studio FX Slab: removed duplicate bottom `CRT/CHROMA/GRAIN/SPLIT` bar, moved `[ A/B ]` (`BEFORE · % · AFTER`) to header, contextual retro palettes, zero no-op sliders in `ORIGINAL`, `RESET` button, clear chip labels (`ASC WAVE`), decoupled Studio preview from desktop auto-pause (`manual_paused`).
+  - Displays & Chrome: added `LAUNCH AT LOGIN` toggle, unmistakable `ON`/`OFF` states & 5-theme WCAG AA contrast, i64 multi-monitor topology, honest `ENGINE OFFLINE / ACTIVE` footer (removed `IPC V1` & fake cold-start metrics), `APPLY/SAVING/APPLIED`, Win11 `Ctrl+1/2/3/F` & `\\?\` canonicalize fixes, Clay arena `252 -> 384 KiB` (`64.6%` used).
+- **Documentation & Benchmarks (`MT #18-#20`)**:
+  - Added `ADR-0012`, synced `README.md`, `docs/DESIGN.md`, `crates/bp-catalog/README.md`, all 11 `docs/wiki/*.md` pages (`0` broken links), 5/5 `packaging/` manifests at `2.3.1`, and live-verified `scripts/windows-{memory,fx-perf}.ps1`.
 
-## Observed Gate Verification (`v2.3.0`)
+## Observed Gate Verification (`v2.3.1`)
 
 | Gate | macOS arm64 | Predator Windows 11 x64 |
 |---|---|---|
-| **G-LOC** (`native-hygiene`) | **PASS**: 64/64 `.c`/`.m` `<= 350` LOC (`bp_win_ipc.c` 335 LOC), 0 violations | Same HEAD |
-| **G0 / G2 (`clippy -D warnings`)** | **PASS**: **0 warnings** | **PASS**: **0 warnings** |
-| **G1 (`cargo test --workspace`)** | **PASS**: 0 failed (incl. `bp-core` 191, `bp-app` 111, `bp-ui` 53, `v20_video_ci` 7, `studio_fx_live` 2) | **PASS**: **619 passed, 0 failed, 7 ignored** |
-| **G3 / G4 Release Binary** | **`rastra 2.3.0` (`3.3 MiB <= 5.5 MiB`)**, installed `/Applications/Rastra.app` + `/opt/homebrew/bin/rastra` | **`rastra.exe 2.3.0` (`3.758 MiB <= 5.5 MiB`)**, installed on Predator |
-| **G3 / G4 69-FX GPU QA (`fx-qa --all`)** | **69/69 PASS** (`max_msl=63,941 B`, `mae_static=0.0`, `nan=0`) | **69/69 PASS** (`max_hlsl=61,929 B`, `mae_static=0.0`, `nan=0`, **`0` FXC warnings**) |
-| **G5 Win11 Live RAM Diet** | 50-min macOS soak flat `67.1-68.3 MiB` RSS, `12` FDs, `0` failures | **`WorkingSet64 = 1.42 MiB`**, **`PrivateMemorySize64 = 57.57 MiB`**, **`d3dcompiler_47.dll = NO`**, live IPC + alias mutex PASS |
-| **G6 Independent Audits** | Mistral 5 Flash `max` full (`973dc86`) + delta (`4467d09`): **`APPROVED`** (`0 P0 / 0 P1 / 0 P2`) | Verified on real Win11 hardware |
-| **G7 Visual QA** | Headless PNGs `Studio / Library / Displays` + 98-FX 3-photo contact sheets inspected via `read_file` | Headless D3D11 PNGs `Studio` (`2.46 MB`) & `Library` (`3.93 MB`) inspected via `read_file` |
+| **G-LOC & Hygiene** | **PASS**: all `.c`/`.m` `<= 350` LOC & `<= 160` cols; `bp_host.h` 0 diff; 0 AI trailers | Same HEAD (`v2.3.1`) |
+| **G0 / G2 (`clippy -D warnings`)** | **PASS**: **0 warnings** | **PASS**: **0 Rust + 0 MSVC `/W3` C warnings** |
+| **G1 (`cargo test --workspace`)** | **PASS**: **710 passed, 0 failed, 7 ignored** | **PASS**: **692+ passed, 0 failed** (incl. 5/5 manifest checks) |
+| **G3 / G4 Release Binary** | **`rastra 2.3.1` (`3.4 MiB <= 5.5 MiB`)**, installed `/Applications/Rastra.app` + `/opt/homebrew/bin/rastra` | **`rastra.exe 2.3.1` (`3.93 MiB <= 5.5 MiB`)**, installed `%LOCALAPPDATA%\Rastra` + `rastra-2.3.1-windows-x64.zip` |
+| **G3 / G4 69-FX GPU QA** | **69/69 PASS** (`27 s`, `max_msl=39,524 B`, `mae_static=0.0`, `nan=0`) | **69/69 PASS** (`27.19 s`, `max_hlsl=35,466 B`, `mae_static=0.0`, `nan=0`, **`0` FXC warnings**) |
+| **G5 Win11 Live Soak & Perf** | Headless GUI `25.4-38.3 MiB` GPU, Clay `62.5%` | **120/120 switches PASS**, `STATIC_DIB` **`23.77 MiB` Commit / `0.176 MiB` WSPriv**, `animated_ascii` **`58.22 FPS`**, `0` GDI/USER leaks, `10/10` GUI churn PASS |
+| **G6 Independent Audits** | MT #19 Swarm (Mistral 5 Flash `max` + DS + Step 5): **`APPROVED`** (`0 P0 / 0 P1`) | MT #16/#17 Swarm (Mistral `max` + DS): **`APPROVED`** (`0 P0 / 0 P1`) |
+| **G7 Visual QA** | Final `Studio / Library / Displays` PNGs across all 5 themes verified via `read_file` | 9 Win11 D3D11/DirectWrite PNGs (`Studio`, `Library`, all 5 `Displays` themes) verified via `read_file` |
 
 ## Process & Repo Hygiene
 
-- `pgrep -fl rastra` (macOS): empty (`0` processes). Predator test daemons cleaned up (`0` test processes).
-- MIT license preserved; zero AI trailers; `feat/v230-fx-foundation` merged into `main`, tagged `v2.3.0`, worktree and branch cleaned up.
+- `pgrep -x rastra` (macOS): empty (`0` processes). Predator: live user `v2.3.1` daemon running cleanly in Session 1 (`0` stray test processes, `explorer.exe Responding = True`).
+- MIT license preserved; `feat/v231-polish-ram-parity` merged into `main`, tagged `v2.3.1`, all temporary worktrees, branches, and audit threads cleaned & archived.
