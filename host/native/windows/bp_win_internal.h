@@ -158,7 +158,7 @@ struct BpWinDisplay {
     UINT width, height;
     int32_t scale_mode;
     float render_scale;
-    bool paused, device_lost, image_dirty, animated, static_dcomp;
+    bool paused, device_lost, image_dirty, animated, static_dcomp, dcomp_committed;
     BpWinShaderRenderer *shader;
     BpWinMediaRenderer *media;
     BpWinSceneRenderer *scene;
@@ -196,6 +196,7 @@ struct BpWinDaemon {
     BpWinIpcServer *ipc;
     BpWinIpcCall *pending_ipc;
     uint64_t start_us;
+    uint64_t sync_due_us;
     uint64_t frames;
     uint64_t display_epoch;
     uint64_t render_us;

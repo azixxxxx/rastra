@@ -16,8 +16,16 @@ static void bp_static_warp_trim(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     }
 }
 
+bool bp_win_static_dcomp_healthy(const BpWinDisplay *d) {
+    if (!d || !d->static_dcomp) return true;
+    if (d->device_lost || !d->device || !d->dcomp || !d->swapchain || !d->hwnd || !IsWindow(d->hwnd))
+        return false;
+    return ID3D11Device_GetDeviceRemovedReason(d->device) == S_OK;
+}
+
 BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
-    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu) {
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu,
+    HWND parent, HWND after, bool raised) {
     if (!d || !m || (!gpu && (!rgba || width <= 0 || height <= 0)) || m->width <= 0 || m->height <= 0)
         return BP_ERR_INVALID_ARG;
     if (scale_mode < BP_SCALE_FILL || scale_mode > BP_SCALE_STRETCH) return BP_ERR_INVALID_ARG;
@@ -31,7 +39,7 @@ BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_
     if (!gpu) bp_static_pixels(bgra, m->width, m->height, rgba, width, height, scale_mode);
     if (err != BP_OK) { free(bgra); return err; }
 
-    err = bp_win_display_window(d, m, 1.0f, scale_mode, false);
+    err = bp_win_display_window_target(d, m, 1.0f, scale_mode, false, parent, after, raised);
     if (err != BP_OK) { free(bgra); return err; }
     // Mark static_dcomp before WARP creation so any error path releases the local device directly.
     d->static_dcomp = true;
@@ -80,6 +88,7 @@ BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_
     if (SUCCEEDED(hr)) hr = IDXGISwapChain_Present(d->swapchain, 0, 0);
     if (SUCCEEDED(hr)) hr = IDCompositionDevice_Commit(d->dcomp);
     if (SUCCEEDED(hr)) hr = d->dcomp->lpVtbl->WaitForCommitCompletion(d->dcomp);
+    if (SUCCEEDED(hr)) d->dcomp_committed = true;
     if (factory) IDXGIFactory2_Release(factory);
     if (adapter) IDXGIAdapter_Release(adapter);
     if (dxgi) IDXGIDevice_Release(dxgi);

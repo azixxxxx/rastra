@@ -113,11 +113,13 @@ static void bp_win_release_graphics(BpWinDisplay *display) {
     display->rtv = NULL; display->rasterizer = NULL; display->image_srv = NULL;
     display->image = NULL; display->sampler = NULL; display->visual = NULL;
     display->dcomp_target = NULL; display->dcomp = NULL; display->swapchain = NULL;
-    display->context = NULL; display->device = NULL; display->static_dcomp = false;
+    display->context = NULL; display->device = NULL;
+    display->static_dcomp = false; display->dcomp_committed = false;
 }
 
 void bp_win_display_bind_swapchain_root(BpWinDisplay *display) {
     if (!display || !display->dcomp_target || !display->visual || !display->dcomp) return;
+    display->dcomp_committed = false;
     if (FAILED(IDCompositionTarget_SetRoot(display->dcomp_target, display->visual)) ||
         FAILED(IDCompositionDevice_Commit(display->dcomp))) {
         fprintf(stderr, "rastra: dcomp swapchain root bind failed\n");
@@ -160,6 +162,7 @@ BpErr bp_win_display_resize(BpWinDisplay *display, float render_scale) {
             .m11 = (float)display->monitor.width / (float)display->width,
             .m22 = (float)display->monitor.height / (float)display->height,
         };
+        display->dcomp_committed = false;
         if (FAILED(IDCompositionVisual_SetTransform(display->visual, &mat)) ||
             FAILED(IDCompositionDevice_Commit(display->dcomp))) return BP_ERR_IO;
     }
@@ -207,65 +210,6 @@ BpErr bp_win_display_present(BpWinDisplay *display) {
     return hr == S_OK ? BP_OK : SUCCEEDED(hr) ? BP_ERR_TIMEOUT : BP_ERR_DEVICE_LOST;
 }
 
-static BOOL CALLBACK bp_win_find_worker(HWND top, LPARAM param) {
-    HWND view = FindWindowExW(top, NULL, L"SHELLDLL_DefView", NULL);
-    if (!view) return TRUE;
-    HWND worker = FindWindowExW(NULL, top, L"WorkerW", NULL);
-    if (!worker) return TRUE;
-    *(HWND *)param = worker;
-    return FALSE;
-}
-
-bool bp_win_progman_is_raised(void) {
-    HWND progman = FindWindowW(L"Progman", NULL);
-    if (!progman) return false;
-    DWORD_PTR result = 0;
-    if (!SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, &result)) {
-        fprintf(stderr, "rastra: progman 0x052C probe failed: %lu\n", GetLastError());
-        return false;
-    }
-    HWND defview = FindWindowExW(progman, NULL, L"SHELLDLL_DefView", NULL);
-    return defview && (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
-}
-
-static bool bp_win_attach(HWND hwnd, const BpMonitorInfo *monitor) {
-    HWND progman = FindWindowW(L"Progman", NULL);
-    if (!progman) return false;
-    DWORD_PTR result = 0;
-    if (!SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, &result)) {
-        fprintf(stderr, "rastra: progman 0x052C failed: %lu\n", GetLastError());
-        return false;
-    }
-    HWND defview = FindWindowExW(progman, NULL, L"SHELLDLL_DefView", NULL);
-    bool raised = defview && (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP);
-    HWND parent = progman;
-    if (!raised) {
-        HWND worker = NULL;
-        EnumWindows(bp_win_find_worker, (LPARAM)&worker);
-        if (!worker) return false;
-        parent = worker;
-    }
-    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (raised && !(ex & WS_EX_NOREDIRECTIONBITMAP)) {
-        // Raised Progman has no redirection bitmap; GDI STATIC_DIB needs a layered child surface.
-        SetLastError(ERROR_SUCCESS);
-        if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (LONG_PTR)WS_EX_LAYERED) && GetLastError()) return false;
-        if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) return false;
-    }
-    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    SetLastError(ERROR_SUCCESS);
-    if (!SetWindowLongPtrW(hwnd, GWL_STYLE, (style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_CHILD) && GetLastError()) return false;
-    if (!SetParent(hwnd, parent) && GetAncestor(hwnd, GA_PARENT) != parent) return false;
-    POINT pt = { monitor->x, monitor->y };
-    if (!ScreenToClient(parent, &pt)) return false;
-    return SetWindowPos(hwnd, raised ? defview : HWND_TOP, pt.x, pt.y, monitor->width, monitor->height,
-        SWP_NOACTIVATE | SWP_FRAMECHANGED) != 0;
-}
-
-bool bp_win_display_attach_desktop(BpWinDisplay *display) {
-    return display && display->hwnd && IsWindow(display->hwnd) && bp_win_attach(display->hwnd, &display->monitor);
-}
-
 LRESULT CALLBACK bp_win_display_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpWinDisplay *display = (BpWinDisplay *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (msg == WM_ERASEBKGND) return 1;
@@ -279,9 +223,10 @@ LRESULT CALLBACK bp_win_display_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-BpErr bp_win_display_window(BpWinDisplay *display, const BpMonitorInfo *monitor,
-    float render_scale, int32_t scale_mode, bool dib) {
-    if (!display || !monitor || monitor->width <= 0 || monitor->height <= 0) return BP_ERR_INVALID_ARG;
+BpErr bp_win_display_window_target(BpWinDisplay *display, const BpMonitorInfo *monitor,
+    float render_scale, int32_t scale_mode, bool dib, HWND parent, HWND after, bool raised) {
+    if (!display || !monitor || monitor->width <= 0 || monitor->height <= 0 || !parent)
+        return BP_ERR_INVALID_ARG;
     ZeroMemory(display, sizeof(*display));
     display->monitor = *monitor;
     display->scale_mode = scale_mode;
@@ -297,17 +242,19 @@ BpErr bp_win_display_window(BpWinDisplay *display, const BpMonitorInfo *monitor,
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, BP_DISPLAY_CLASS, L"Rastra", WS_POPUP,
         monitor->x, monitor->y, monitor->width, monitor->height, NULL, NULL, wc.hInstance, NULL);
     if (!display->hwnd) return BP_ERR_IO;
-    SetLastError(ERROR_SUCCESS);
-    if (!SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, (LONG_PTR)display) && GetLastError()) {
+    if (!bp_win_display_set_userdata(display)) {
         bp_win_display_destroy(display); return BP_ERR_IO;
     }
-    if (!bp_win_display_attach_desktop(display)) { bp_win_display_destroy(display); return BP_ERR_IO; }
+    if (!bp_win_attach_to(display->hwnd, &display->monitor, parent, after, raised)) {
+        bp_win_display_destroy(display); return BP_ERR_IO;
+    }
     return BP_OK;
 }
 
-BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
-    float render_scale, int32_t scale_mode, bool video) {
-    BpErr rc = bp_win_display_window(display, monitor, render_scale, scale_mode, false);
+BpErr bp_win_display_create_target(BpWinDisplay *display, const BpMonitorInfo *monitor,
+    float render_scale, int32_t scale_mode, bool video, HWND parent, HWND after, bool raised) {
+    BpErr rc = bp_win_display_window_target(display, monitor, render_scale, scale_mode, false,
+        parent, after, raised);
     if (rc != BP_OK) return rc;
     HRESULT hr = bp_win_create_graphics(display, video);
     rc = FAILED(hr) ? bp_win_hr(hr) : bp_win_display_resize(display, display->render_scale);
@@ -315,8 +262,23 @@ BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
     return rc;
 }
 
+BpErr bp_win_display_create(BpWinDisplay *display, const BpMonitorInfo *monitor,
+    float render_scale, int32_t scale_mode, bool video) {
+    HWND parent = NULL, after = HWND_TOP;
+    bool raised = false;
+    if (!bp_win_desktop_target(&parent, &after, &raised)) return BP_ERR_IO;
+    return bp_win_display_create_target(display, monitor, render_scale, scale_mode, video,
+        parent, after, raised);
+}
+
 void bp_win_display_destroy(BpWinDisplay *display) {
     if (!display) return;
+    HWND hwnd = display->hwnd;
+    if (hwnd && IsWindow(hwnd)) {
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) && GetLastError())
+            fprintf(stderr, "rastra: display userdata clear failed: %lu\n", GetLastError());
+    }
     if (display->transition_snapshot) {
         ID3D11Texture2D_Release(display->transition_snapshot);
         display->transition_snapshot = NULL;
@@ -329,11 +291,10 @@ void bp_win_display_destroy(BpWinDisplay *display) {
     if (display->web) { bp_win_web_destroy(display->web); display->web = NULL; }
     bp_win_image_clear(display);
     bp_win_release_graphics(display);
-    if (display->hwnd && IsWindow(display->hwnd)) {
-        HWND parent = GetParent(display->hwnd);
-        SetWindowLongPtrW(display->hwnd, GWLP_USERDATA, 0);
-        if (!DestroyWindow(display->hwnd)) fprintf(stderr, "rastra: display destroy failed: %lu\n", GetLastError());
-        else if (parent && parent != GetDesktopWindow() && IsWindow(parent))
+    if (hwnd && IsWindow(hwnd)) {
+        HWND parent = GetParent(hwnd);
+        if (!DestroyWindow(hwnd)) fprintf(stderr, "rastra: display destroy failed: %lu\n", GetLastError());
+        else if (parent && parent != GetDesktopWindow() && IsWindow(parent) && IsWindowVisible(parent))
             RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
     display->hwnd = NULL;

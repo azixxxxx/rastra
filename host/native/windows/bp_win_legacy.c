@@ -103,6 +103,7 @@ BpErr bp_host_run_video(const char *path, int32_t monitor_idx, int32_t scale_mod
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_VIDEO, 0.0f, 60,
         pause_fs != 0, pause_bat != 0, duration_sec);
     bp_win_display_destroy(&display);
+    bp_win_offscreen_host_destroy();
     if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
@@ -126,6 +127,7 @@ BpErr bp_host_run_shader_msl(const char *source, size_t source_len, const uint8_
         pause_fs != 0, pause_bat != 0, duration_sec);
     free(text);
     bp_win_display_destroy(&display);
+    bp_win_offscreen_host_destroy();
     if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
@@ -146,6 +148,7 @@ BpErr bp_host_run_rgba_image(const uint8_t *rgba, size_t rgba_len, int32_t width
     err = bp_win_static_create(&display, &monitor, scale_mode, rgba, width, height, NULL);
     if (err == BP_OK) err = bp_win_direct_loop(&display, BP_MODE_IMAGE, 0.0f, 60, false, false, duration_sec);
     bp_win_display_destroy(&display);
+    bp_win_offscreen_host_destroy();
     if (com_init) CoUninitialize();
     if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
@@ -174,6 +177,7 @@ BpErr bp_host_run_web(const char *url, const char *props, int32_t monitor_idx,
     }
 done:
     bp_win_display_destroy(&display);
+    bp_win_offscreen_host_destroy();
     if (com_init) CoUninitialize(); if (prev_dpi) SetThreadDpiAwarenessContext(prev_dpi);
     return err;
 }

@@ -67,12 +67,29 @@ void bp_win_image_cache_put(const char *path, uint32_t target_w, uint32_t target
     const uint8_t *pixels, int32_t width, int32_t height);
 void bp_win_image_cache_trim(void);
 
-bool bp_win_progman_is_raised(void);
+#define BP_WIN_SYNC_DEBOUNCE_US 150000ULL
+
+bool bp_win_desktop_probe_readonly(HWND *out_parent, HWND *out_after, bool *out_raised);
+bool bp_win_desktop_target(HWND *out_parent, HWND *out_after, bool *out_raised);
+bool bp_win_attach_to(HWND hwnd, const BpMonitorInfo *monitor, HWND parent, HWND after, bool raised);
+void bp_win_offscreen_host_destroy(void);
+bool bp_win_display_set_userdata(BpWinDisplay *d);
+bool bp_win_static_dcomp_healthy(const BpWinDisplay *d);
+bool bp_win_daemon_check_static_health(BpWinDaemon *daemon);
+bool bp_win_daemon_targets_monitor(const BpWinDaemon *daemon, const BpMonitorInfo *monitor);
+bool bp_win_daemon_topology_healthy(BpWinDaemon *daemon);
 HRESULT bp_win_create_dcomp_device(IUnknown *dxgi, IDCompositionDevice **out);
-BpErr bp_win_display_window(BpWinDisplay *d, const BpMonitorInfo *m, float scale, int32_t scale_mode, bool dib);
+BpErr bp_win_display_window_target(BpWinDisplay *d, const BpMonitorInfo *m, float scale,
+    int32_t scale_mode, bool dib, HWND parent, HWND after, bool raised);
+BpErr bp_win_display_create_target(BpWinDisplay *d, const BpMonitorInfo *m, float scale,
+    int32_t scale_mode, bool video, HWND parent, HWND after, bool raised);
 BpErr bp_win_static_readback(BpWinDisplay *gpu, UINT w, UINT h, void *out_bgra);
 BpErr bp_win_static_dcomp_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
-    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu);
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu,
+    HWND parent, HWND after, bool raised);
+BpErr bp_win_static_create_target(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu,
+    HWND parent, HWND after, bool raised);
 BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
     const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu);
 void bp_win_static_paint(BpWinDisplay *d);

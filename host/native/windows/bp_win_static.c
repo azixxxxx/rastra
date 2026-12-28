@@ -56,13 +56,17 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
         APPBARDATA bar = { .cbSize = sizeof(bar) };
         if (bp_win_dll_ready(L"shell32.dll") && !SHAppBarMessage(ABM_GETTASKBARPOS, &bar))
             fprintf(stderr, "rastra: taskbar query failed: %lu\n", GetLastError());
+        if (!bp_win_daemon_check_static_health(daemon)) daemon->need_sync = true;
         daemon->need_reattach = true;
+        daemon->sync_due_us = 0;
         SetEvent(daemon->wake_event);
         return 0;
     }
     if (daemon && (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED || msg == BP_DISPLAY_SYNC_MSG)) {
+        bp_win_daemon_check_static_health(daemon);
         daemon->need_sync = true;
         daemon->need_reattach = true;
+        daemon->sync_due_us = bp_win_now_us() + BP_WIN_SYNC_DEBOUNCE_US;
         SetEvent(daemon->wake_event);
         return 0;
     }
@@ -70,8 +74,10 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
     if (daemon && msg == WM_POWERBROADCAST) {
         daemon->need_policy = true;
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+            bp_win_daemon_check_static_health(daemon);
             daemon->need_sync = true;
             daemon->need_reattach = true;
+            daemon->sync_due_us = bp_win_now_us() + BP_WIN_SYNC_DEBOUNCE_US;
         }
         SetEvent(daemon->wake_event);
         return TRUE;
@@ -80,7 +86,9 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
         if (wp == WTS_SESSION_LOCK) { g_session_locked = true; daemon->need_policy = true; SetEvent(daemon->wake_event); }
         else if (wp == WTS_SESSION_UNLOCK) {
             g_session_locked = false; daemon->need_policy = true;
+            bp_win_daemon_check_static_health(daemon);
             daemon->need_sync = true; daemon->need_reattach = true;
+            daemon->sync_due_us = bp_win_now_us() + BP_WIN_SYNC_DEBOUNCE_US;
             SetEvent(daemon->wake_event);
         }
         return 0;
@@ -179,15 +187,17 @@ void bp_win_static_paint(BpWinDisplay *d) {
     }
 }
 
-BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
-    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu) {
-    if (!d || !m || (!gpu && (!rgba || width <= 0 || height <= 0)) || m->width <= 0 || m->height <= 0)
+BpErr bp_win_static_create_target(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu,
+    HWND parent, HWND after, bool raised) {
+    if (!d || !m || (!gpu && (!rgba || width <= 0 || height <= 0)) || m->width <= 0 || m->height <= 0 || !parent)
         return BP_ERR_INVALID_ARG;
     if (scale_mode < BP_SCALE_FILL || scale_mode > BP_SCALE_STRETCH) return BP_ERR_INVALID_ARG;
     if ((uint64_t)m->width * (uint64_t)m->height > 67108864ULL) return BP_ERR_TOO_LARGE;
-    if (bp_win_progman_is_raised())
-        return bp_win_static_dcomp_create(d, m, scale_mode, rgba, width, height, gpu);
-    BpErr err = bp_win_display_window(d, m, 1.0f, scale_mode, true);
+    if (raised)
+        return bp_win_static_dcomp_create(d, m, scale_mode, rgba, width, height, gpu,
+            parent, after, true);
+    BpErr err = bp_win_display_window_target(d, m, 1.0f, scale_mode, true, parent, after, false);
     if (err != BP_OK) return err;
     BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = m->width,
         .biHeight = -m->height, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
@@ -207,9 +217,25 @@ fail:
     return err;
 }
 
+BpErr bp_win_static_create(BpWinDisplay *d, const BpMonitorInfo *m, int32_t scale_mode,
+    const uint8_t *rgba, int32_t width, int32_t height, BpWinDisplay *gpu) {
+    HWND parent = NULL, after = HWND_TOP;
+    bool raised = false;
+    if (!bp_win_desktop_target(&parent, &after, &raised)) return BP_ERR_IO;
+    return bp_win_static_create_target(d, m, scale_mode, rgba, width, height, gpu,
+        parent, after, raised);
+}
+
 BpErr bp_win_display_show(BpWinDisplay *d) {
-    if (!d || !d->hwnd) return BP_ERR_INVALID_ARG;
-    if (d->dcomp && FAILED(d->dcomp->lpVtbl->WaitForCommitCompletion(d->dcomp))) return BP_ERR_IO;
+    if (!d || !d->hwnd || !IsWindow(d->hwnd)) return BP_ERR_INVALID_ARG;
+    if (d->static_dcomp && !bp_win_static_dcomp_healthy(d)) {
+        d->device_lost = true;
+        return BP_ERR_DEVICE_LOST;
+    }
+    if (d->dcomp && !(d->static_dcomp && d->dcomp_committed)) {
+        if (FAILED(d->dcomp->lpVtbl->WaitForCommitCompletion(d->dcomp))) return BP_ERR_IO;
+        d->dcomp_committed = true;
+    }
     if (!SetWindowPos(d->hwnd, NULL, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER))
         return BP_ERR_IO;
     if (d->dib) {
@@ -220,20 +246,21 @@ BpErr bp_win_display_show(BpWinDisplay *d) {
     return BP_OK;
 }
 
-// The final pixels and hidden GDI window were prepared before committing
+// The final pixels and hidden GDI/WARP window were prepared before committing
 // the transition. A failed show keeps the rendered GPU frame available.
 void bp_win_static_finish(BpWinDisplay *d) {
     if (!d || !d->after_transition) return;
     BpWinDisplay *next = d->after_transition;
     d->after_transition = NULL;
-    if (bp_win_display_show(next) == BP_OK) {
+    if (bp_win_display_show(next) == BP_OK && next->hwnd && IsWindow(next->hwnd)) {
         next->paused = d->paused;
         bp_win_display_destroy(d);
         *d = *next;
-        SetLastError(ERROR_SUCCESS);
-        if (!SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d) && GetLastError()) {
+        ZeroMemory(next, sizeof(*next));
+        if (!bp_win_display_set_userdata(d)) {
             fprintf(stderr, "rastra: static handoff userdata failed: %lu\n", GetLastError());
             bp_win_display_destroy(d);
+            bp_win_supervisor_sync();
         }
     } else {
         fprintf(stderr, "rastra: keeping GPU display after static handoff failure\n");

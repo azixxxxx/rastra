@@ -121,6 +121,10 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         } else if (any_dirty) {
             bp_win_clamp_wait(&has_deadline, &wait_us, 0);
         }
+        if ((daemon->need_sync || daemon->need_reattach) && daemon->sync_due_us > 0) {
+            bp_win_clamp_wait(&has_deadline, &wait_us,
+                now_wait >= daemon->sync_due_us ? 0 : (daemon->sync_due_us - now_wait));
+        }
         if (daemon->transition.started_us && !any_unpaused) {
             uint64_t end = daemon->transition.started_us +
                 (daemon->transition.flywheel_ms + daemon->transition.duration_ms) * 1000ULL;
@@ -172,25 +176,35 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         }
         bp_win_daemon_drain_ipc(daemon);
         if (daemon->stopping) break;
-        if (daemon->need_reattach || daemon->need_sync) {
-            daemon->need_sync = false;
-            BpErr sync = bp_win_daemon_sync_displays(daemon);
-            if (sync != BP_OK) {
-                // Explorer may broadcast TaskbarCreated before WorkerW exists.
-                if ((daemon->need_reattach || daemon->active_target[0]) && !recover_at_us)
-                    recover_at_us = bp_win_now_us() + recover_backoff_us;
-                daemon->need_reattach = false;
-                fprintf(stderr, "rastra: display sync failed: %d\n", sync);
-            } else {
-                recover_at_us = 0;
-                recover_backoff_us = 100000ULL;
+        bool sync_failed = false;
+        if (recover_at_us == 0 && (daemon->need_reattach || daemon->need_sync)) {
+            uint64_t sync_now = bp_win_now_us();
+            if (daemon->sync_due_us == 0 || sync_now >= daemon->sync_due_us) {
+                bool force_reattach = daemon->need_reattach;
+                daemon->need_sync = false;
+                daemon->sync_due_us = 0;
+                BpErr sync = bp_win_daemon_sync_displays(daemon);
+                if (sync != BP_OK) {
+                    sync_failed = true;
+                    // Explorer may broadcast TaskbarCreated before WorkerW exists.
+                    if (force_reattach || daemon->active_target[0])
+                        recover_at_us = bp_win_now_us() + recover_backoff_us;
+                    daemon->need_sync = false;
+                    daemon->need_reattach = false;
+                    fprintf(stderr, "rastra: display sync failed: %d\n", sync);
+                } else {
+                    recover_at_us = 0;
+                    recover_backoff_us = 100000ULL;
+                }
             }
         }
         bool epoch_changed = display_epoch != daemon->display_epoch;
         if (epoch_changed) {
             display_epoch = daemon->display_epoch;
-            recover_at_us = 0;
-            recover_backoff_us = 100000ULL;
+            if (!sync_failed) {
+                recover_at_us = 0;
+                recover_backoff_us = 100000ULL;
+            }
             trimmed = false;
             trim_at_us = 0;
             memset(last_draw_err, 0, sizeof(last_draw_err));

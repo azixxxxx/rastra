@@ -21,10 +21,6 @@ static bool bp_ends_with(const char *s, size_t len, const char *suf) {
     size_t slen = strlen(suf);
     return len >= slen && strcmp(s + len - slen, suf) == 0;
 }
-static bool bp_win_targets(const BpWinDaemon *daemon, const BpMonitorInfo *monitor) {
-    return !strcmp(daemon->target_display, "all") || !strcmp(daemon->target_display, monitor->display_id)
-        || !_stricmp(monitor->name, daemon->target_display);
-}
 static BpErr bp_attach_content(BpWinDisplay *d, const BpWinDaemon *cfg, int32_t mode,
     int display_idx, const uint8_t *pixels, int32_t width, int32_t height) {
     if (cfg->fx_len && (mode != BP_MODE_IMAGE || bp_win_fx_bytes_active(cfg->fx_params, cfg->fx_params_len))) {
@@ -70,14 +66,16 @@ static BpErr bp_target_mode(const BpWinDaemon *daemon, int32_t *out) {
 }
 
 static BpErr bp_stage_display(BpWinDisplay *d, const BpMonitorInfo *m, const BpWinDisplay *old,
-    const BpWinDaemon *cfg, int32_t mode, int index, float time, const uint8_t *pixels, int width, int height) {
+    const BpWinDaemon *cfg, int32_t mode, int index, float time, const uint8_t *pixels, int width, int height,
+    HWND parent, HWND after, bool raised) {
     bool fx = cfg->fx_len && bp_win_fx_bytes_active(cfg->fx_params, cfg->fx_params_len);
     bool still = mode == BP_MODE_IMAGE && !(fx && bp_win_fx_bytes_animated(cfg->fx_params, cfg->fx_params_len));
     if (still && !fx && !old)
-        return bp_win_static_create(d, m, cfg->scale_mode, pixels, width, height, NULL);
+        return bp_win_static_create_target(d, m, cfg->scale_mode, pixels, width, height, NULL, parent, after, raised);
 
     float scale = cfg->auto_scale ? (mode == BP_MODE_SHADER && m->width >= 2560 ? 0.75f : 1.0f) : cfg->render_scale;
-    BpErr err = bp_win_display_create(d, m, still ? 1.0f : scale, cfg->scale_mode, mode == BP_MODE_VIDEO);
+    BpErr err = bp_win_display_create_target(d, m, still ? 1.0f : scale, cfg->scale_mode,
+        mode == BP_MODE_VIDEO, parent, after, raised);
     if (err != BP_OK) return err;
     err = bp_attach_content(d, cfg, mode, index, pixels, width, height);
     if (err != BP_OK || mode == BP_MODE_WEB || mode == BP_MODE_IDLE) return err;
@@ -91,13 +89,19 @@ static BpErr bp_stage_display(BpWinDisplay *d, const BpMonitorInfo *m, const BpW
         BpWinDisplay *final = calloc(1, sizeof(*final));
         if (!final) return BP_ERR_INTERNAL;
         d->after_transition = final;
-        err = bp_win_static_create(final, m, cfg->scale_mode, NULL, 0, 0, d);
+        err = bp_win_static_create_target(final, m, cfg->scale_mode, NULL, 0, 0, d, parent, after, raised);
         if (err != BP_OK) return err;
         if (!d->transition_snapshot) {
             d->after_transition = NULL;
             bp_win_display_destroy(d);
             *d = *final;
-            SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
+            ZeroMemory(final, sizeof(*final));
+            if (!bp_win_display_set_userdata(d)) {
+                fprintf(stderr, "rastra: static stage userdata failed: %lu\n", GetLastError());
+                bp_win_display_destroy(d);
+                free(final);
+                return BP_ERR_IO;
+            }
             free(final);
             return BP_OK;
         }
@@ -116,7 +120,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     bp_win_collect_monitors(&monitors);
     int count = 0;
     for (int i = 0; i < monitors.count; i++) {
-        if (bp_win_targets(cfg, &monitors.items[i])) monitors.items[count++] = monitors.items[i];
+        if (bp_win_daemon_targets_monitor(cfg, &monitors.items[i])) monitors.items[count++] = monitors.items[i];
     }
     if (!count) return BP_ERR_NOT_FOUND;
 
@@ -139,7 +143,11 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
         if (err != BP_OK) return err;
     }
 
-    BpWinDisplay next[BP_WIN_MAX_MONITORS] = {0};
+    HWND parent = NULL, after = HWND_TOP;
+    bool raised = false;
+    if (!bp_win_desktop_target(&parent, &after, &raised)) { free(pixels); return BP_ERR_IO; }
+    BpWinDisplay *next = (BpWinDisplay *)calloc((size_t)count, sizeof(*next));
+    if (!next) { free(pixels); return BP_ERR_INTERNAL; }
     bool transition = cfg != live && live->mode != BP_MODE_IDLE && live->mode != BP_MODE_WEB && live->mode != BP_MODE_VIDEO &&
         mode != BP_MODE_VIDEO && mode != BP_MODE_WEB && cfg->transition.kind != BP_TRANSITION_NONE &&
         cfg->transition.duration_ms && !bp_host_prefers_reduced_motion();
@@ -152,15 +160,19 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
             const BpWinDisplay *old = &live->displays[j];
             if (!old->paused && !old->device_lost && !old->static_dcomp && !strcmp(old->monitor.display_id, m->display_id)) { prior = old; break; }
         }
-        err = bp_stage_display(&next[i], m, prior, cfg, mode, i, time, pixels, width, height);
+        err = bp_stage_display(&next[i], m, prior, cfg, mode, i, time, pixels, width, height, parent, after, raised);
         if (err != BP_OK) break;
         if (next[i].transition_snapshot) captured = true;
     }
     free(pixels);
-    for (int i = 0; err == BP_OK && i < count; i++) err = bp_win_display_show(&next[i]);
+    for (int i = 0; err == BP_OK && i < count; i++) {
+        err = bp_win_display_show(&next[i]);
+        if (err == BP_OK && (!next[i].hwnd || !IsWindow(next[i].hwnd))) err = BP_ERR_IO;
+    }
     if (err == BP_OK && cfg->tray_enabled != live->tray_enabled) err = bp_win_tray_set(live, cfg->tray_enabled);
     if (err != BP_OK) {
         for (int i = 0; i < count; i++) bp_win_display_destroy(&next[i]);
+        free(next);
         return err;
     }
 
@@ -169,44 +181,33 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     live->transition.started_us = captured ? bp_win_now_us() : 0;
     for (int i = 0; i < live->display_count; i++) bp_win_display_destroy(&live->displays[i]);
     live->display_epoch++;
-    live->display_count = count;
     live->mode = mode;
+    int committed = 0;
     for (int i = 0; i < count; i++) {
-        BpWinDisplay *d = &live->displays[i];
+        BpWinDisplay *d = &live->displays[committed];
         *d = next[i];
+        ZeroMemory(&next[i], sizeof(next[i]));
+        if (!bp_win_display_set_userdata(d)) {
+            fprintf(stderr, "rastra: display userdata rebind failed: %lu\n", GetLastError());
+            bp_win_display_destroy(d);
+            continue;
+        }
         if (bp_win_display_is_static(d) || d->shader || d->scene || bp_win_media_frame_server(d->media)) live->frames++;
-        SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
         if (d->shader) bp_win_shader_rebind(d->shader, d);
         if (d->media) bp_win_media_rebind(d->media, d);
         if (d->scene) bp_win_scene_rebind(d->scene, d);
         if (d->web) bp_win_web_rebind(d->web, d);
         bp_win_display_set_animated(d, mode == BP_MODE_SHADER || mode == BP_MODE_VIDEO);
+        committed++;
     }
-    live->need_reattach = false;
-    return BP_OK;
+    free(next);
+    live->display_count = committed;
+    live->need_reattach = (committed != count);
+    if (committed == count) live->sync_due_us = 0;
+    else live->sync_due_us = bp_win_now_us() + BP_WIN_SYNC_DEBOUNCE_US;
+    return committed > 0 ? BP_OK : BP_ERR_IO;
 }
 
-BpErr bp_win_daemon_sync_displays(BpWinDaemon *daemon) {
-    if (!daemon) return BP_ERR_INVALID_ARG;
-    if (daemon->mode == BP_MODE_IDLE && !daemon->active_target[0]) {
-        for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
-        daemon->display_count = 0; daemon->need_reattach = false; return BP_OK;
-    }
-    BpErr err = bp_win_apply_candidate(daemon, daemon, "");
-    if (err == BP_OK) {
-        if (daemon->auto_scale) daemon->render_scale = daemon->displays[0].render_scale;
-        bp_win_daemon_refresh_pause(daemon);
-    }
-    return err;
-}
-
-BpErr bp_win_daemon_apply(BpWinDaemon *daemon) {
-    if (!daemon || !daemon->active_target[0]) return BP_ERR_INVALID_ARG;
-    return bp_win_daemon_sync_displays(daemon);
-}
-void bp_win_display_set_animated(BpWinDisplay *display, bool animated) {
-    if (display) display->animated = animated;
-}
 static bool bp_win_display_fullscreen(const BpWinDisplay *display) {
     if (!display || !display->hwnd) return false;
     HMONITOR mon = MonitorFromWindow(display->hwnd, MONITOR_DEFAULTTONEAREST);
@@ -328,6 +329,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     if (lock_written) bp_win_delete_lock(daemon->lock_path);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
+    bp_win_offscreen_host_destroy();
     bp_win_graphics_expire(true); bp_win_image_cache_trim();
     bp_win_transition_shutdown(); bp_win_tray_destroy(daemon);
     if (daemon->supervisor && g_base_supervisor_proc) {
