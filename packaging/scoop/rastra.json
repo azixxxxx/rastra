@@ -9,7 +9,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-windows-x64.zip",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "hash": "0828bb8eddd7296135550915b6aa1dfa9118281adb1361a827ced108290848f0",
             "bin": "rastra.exe"
         }
     },

@@ -2,7 +2,7 @@ cask "rastra" do
   version "2.4.2"
   # Placeholder SHA-256: inject the real DMG digest at release time via:
   #   python3 scripts/update-manifests.py --version 2.4.2 --checksums dist/release/SHA256SUMS.txt
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "f93fc9f93b4d523b8e9c0fa87d634e3a0ca85ac5d125e2fd6835c8b6ffe41cd4"
 
   url "https://github.com/azixxxxx/rastra/releases/download/v#{version}/Rastra-#{version}-macos-arm64.dmg"
   name "Rastra"

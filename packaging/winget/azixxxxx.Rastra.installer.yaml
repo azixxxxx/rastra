@@ -15,6 +15,6 @@ Installers:
     InstallerUrl: https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-windows-x64.zip
     # Placeholder SHA-256: inject the real ZIP digest at release time via:
     #   python3 scripts/update-manifests.py --version 2.4.2 --checksums dist/release/SHA256SUMS.txt
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 0828BB8EDDD7296135550915B6AA1DFA9118281ADB1361A827CED108290848F0
 ManifestType: installer
 ManifestVersion: 1.6.0
