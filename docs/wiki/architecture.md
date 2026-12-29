@@ -1,8 +1,8 @@
-# Architecture (`v2.4.1`)
+# Architecture (`v2.4.2`)
 
 ## Cargo Workspace (ADR-0006b .. ADR-0013)
 
-Rastra is a **single Cargo workspace** (`MSRV 1.88`) compiling to **one release binary** (`rastra` / `rastra.exe`: **`3.62 MiB`** on macOS arm64 `v2.4.1`, **`4.19 MiB`** on Windows 11 x64 [`v2.4.0` MT #27]; `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
+Rastra is a **single Cargo workspace** (`MSRV 1.88`) compiling to **one release binary** (`rastra` / `rastra.exe`: **`3.62 MiB`** on macOS arm64 `v2.4.2`, **`4.19 MiB`** on Windows 11 x64 [`v2.4.0` MT #27]; `<= 5.5 MiB` target, `<= 10 MiB` ceiling) with a `daemon` subcommand and daemon-hosted system tray (`0.0 MiB` GUI when closed).
 
 ```text
 rastra (bp-app, entry binary + gui/* workers + fx-qa / shader-qa)
@@ -14,7 +14,7 @@ rastra (bp-app, entry binary + gui/* workers + fx-qa / shader-qa)
   ├── bp-importers (ISF/Shadertoy -> WGSL converters, retro palette importer)
   ├── bp-host      (build.rs compiles host/native/* via cc; safe FFI over bp_host.h ABI v3)
   ├── bp-ui        (clay.h 384 KiB static arena, 120Hz springs, 5 WCAG AA themes, 3 views)
-  └── native: host/native/{macos,windows,ui}/* (69 C23/ObjC files, <= 350 LOC per file)
+  └── native: host/native/{macos,windows,ui}/* (70 C23/ObjC files, <= 350 LOC per file)
 ```
 
 Legacy Blood `v0.0.19` baseline is permanently archived on git tag `v1.0.0-blood-rc1` (`4603e53`).
@@ -37,7 +37,7 @@ flowchart LR
   A["Autostart (LaunchAgent / HKCU Run)"] --> D
 ```
 
-## File Map (`v2.4.1`)
+## File Map (`v2.4.2`)
 
 ### `crates/bp-core/` — Core parsers, FX, shaders & naga pipeline
 
@@ -79,7 +79,7 @@ flowchart LR
 
 - `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`
 - `/SUBSYSTEM:WINDOWS` + `AttachConsole(ATTACH_PARENT_PROCESS)` and 10 MSVC `/DELAYLOAD` DLL entries (`crates/bp-app/build.rs`) on Windows 11
-- `gui/*` async runtime (`wallhaven_worker`, `thumb_cache`, `thumb_worker`, `ApplyWorker`, `MasterResolver`) with `commit_gate` publish-after-purge barriers, persisted fail-closed `NonSfwLedger` (`non_sfw_ratings.json`), opt-in `RASTRA_UI_TEST_INSPECT_FILE` test hook, and decoupled Studio preview (`manual_paused` vs `paused`)
+- `gui/*` async runtime (`wallhaven_worker`, `thumb_cache`, `thumb_worker`, `ApplyWorker`, `MasterResolver`) with `commit_gate` publish-after-purge barriers, persisted fail-closed `NonSfwLedger` (`non_sfw_ratings.json`), opt-in `RASTRA_UI_TEST_INSPECT_FILE` test hook, and decoupled `TogglePause` / Studio preview (`manual_paused` toggled independently of read-only `daemon_auto_paused`)
 - Built-in QA runners: `fx-qa --all` (all **98** active FX: 29 legacy + 69 modular) and `shader-qa` (95 shader gallery verification)
 
 ### `shaders/community/` — 12 Curated Architectural WGSL Shaders
@@ -108,7 +108,7 @@ All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI chang
 - **macOS** (`host/native/macos/*.m`): `BpWallpaperWindow` at `kCGDesktopWindowLevel + 1`, `CAMetalDisplayLink`, `AVQueuePlayer`/`AVPlayerLooper`, Metal FX & scene compositor, hardened `WKWebView`, `NSStatusItem` tray, `NSOpenPanel`, `NSHapticFeedbackManager`.
 - **Windows 11** (`host/native/windows/*.c`):
   - **Hybrid `STATIC_WARP_DCOMP` / `STATIC_DIB` & `/DELAYLOAD`**: `bp_win_static_dcomp.c` presents static images & static FX via single-present WARP DirectComposition on `24H2/26H2` raised `Progman` (`0.20–0.84 MiB` settled `WSPriv`, `igc64=False`); `bp_win_static.c` retains exact-size RB-swizzle `STATIC_DIB` on classic `WorkerW` (`23.77 MiB` Commit, `0.176 MiB` `WSPriv`, `39` DLLs); `bp_win_delay.c` provides SEH-safe System32-pinned probes for 10 `/DELAYLOAD` DLLs.
-  - **Grace reuse, bounded generation rotation & image cache**: `bp_win_graphics.c` (`345` LOC) reuses `ID3D11Device` across a `2s` grace window (`22.0 ms` warm `aurora` switch vs `281.2 ms` cold) and rotates device generations at `BP_GRAPHICS_MAX_REUSE = 48u` (`ADR-0013`) to bound Intel Arc DX11 UMD commit permanently; `bp_win_image_cache.c` trims cached RGBA buffers after `2s` idle.
+  - **Grace reuse, bounded generation rotation, occlusion auto-pause & active-shader RAM diet (`v2.4.2`)**: `bp_win_graphics.c` (`346` LOC) reuses `ID3D11Device` across a `2s` grace window (`22.0 ms` warm `aurora` switch vs `281.2 ms` cold), rotates device generations at `BP_GRAPHICS_MAX_REUSE = 48u` (`ADR-0013`), and provides `bp_win_device_trim()` / video-safe `bp_win_device_trim_dxgi()`; `bp_win_loop.c` (`342` LOC) trims active-shader working set after `5s` settle (`BP_WIN_ACTIVE_TRIM_SETTLE_US`) and compiler unload (`152.7 MB -> 2.73–3.29 MB` active / `0.40–0.55 MB` paused on Predator Win11 `2880×1800` Intel Xe); `bp_win_occlusion.c` (`219` LOC) runs per-monitor Z-order maximized/fullscreen occlusion checks (`mi.rcWork`, `IsZoomed`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `Win+D` `SHELLDLL_DefView` stop, 5 `SetWinEventHook` ranges + `1s` active fallback); `bp_win_image_cache.c` trims cached RGBA buffers after `2s` idle.
   - **GPU / Video / Web / Shell**: supervisor HWND + `TaskbarCreated`, DirectComposition + D3D11 flip swapchain, `IMFMediaEngineEx`, dynamic `LoadLibraryExW` `d3dcompiler_47.dll` with `/O1` and DXBC cache, Named Pipe IPC with canonical mutex, zero-DLL WebView2, `Shell_NotifyIconW` tray, `IFileOpenDialog`.
 - **ABI v3 additions** (`host/native/bp_host.h`, frozen 0-diff vs `origin/main`): `bp_host_render_preview_rgba`, `bp_host_decode_scaled_rgba`, `bp_host_http_download`, `bp_host_open_file_dialog`, `bp_host_haptic_tick`, `bp_host_prefers_reduced_motion`, plus additive Studio depth upload `bp_ui_presenter_upload_depth_r8` (`bp_ui.h`).
 
@@ -116,4 +116,4 @@ All C/ObjC lives ONLY in `host/native/` (including `host/native/ui/`). ABI chang
 
 - `scripts/`: `build-macos.sh`, `build-windows.ps1`, `package-macos.sh`, `package-windows.ps1`, `windows-smoke.ps1`, `windows-memory.ps1`, `windows-fx-perf.ps1`, `windows-fx-quality.ps1`, `windows-ui-clickthrough.ps1`, `windows-stress-phase1..4.ps1`, `curate-catalog.py`, `update-manifests.py`.
 - `.github/workflows/`: `ci.yml` (`native-hygiene`, `macos-arm64`, `windows-2025`), `release.yml` (`version`, `verified-artifacts`, `release`).
-- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop manifests (`2.4.1`).
+- `packaging/`: Homebrew Cask, WinGet 1.6.0, and Scoop manifests (`2.4.2`).

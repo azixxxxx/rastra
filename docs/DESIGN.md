@@ -1,6 +1,6 @@
-# Rastra Design System (`v2.4.1`)
+# Rastra Design System (`v2.4.2`)
 
-Status: **Active** (updated 2026-12-28 for `v2.4.1`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
+Status: **Active** (updated 2026-12-29 for `v2.4.2`) | Scope: macOS 15+ Apple Silicon (`arm64`, Metal) & Windows 11 `22H2/24H2+` (`x86_64`, D3D11) | Engine: Rust `crates/bp-ui` + `clay.h` (`384 KiB` static arena)
 
 ## 1. Visual Identity & Core Laws
 
@@ -56,7 +56,7 @@ Token values verified against `crates/bp-ui/src/theme.rs`:
   1. `8×8px` sharp accent square + `RASTRA` bold grotesk wordmark.
   2. Sharp nav tabs: `LIBRARY | STUDIO | DISPLAYS` (active tab carries a crisp `2px` bottom accent bar; keyboard shortcuts `Ctrl/Cmd+1`, `2`, `3`, `F` isolated from text inputs on both macOS and Win11).
   3. Monospace telemetry: active display & live daemon FPS.
-  4. Sharp square Pause/Resume button `[ || ]` / `[ ▶ ]` (reflects explicit desktop pause; Studio preview remains decoupled via `manual_paused` vs `paused`).
+  4. Sharp square Pause/Resume button `[ || ]` / `[ ▶ ]` (toggles explicit `manual_paused` independently of read-only `daemon_auto_paused` occlusion/battery state; Studio preview remains decoupled).
   5. Sharp solid accent action button with calm self-contained live feedback: `[ APPLY ]` -> `[ SAVING ]` (gentle breathing pulse + bottom ping-pong hairline strictly inside the `60px` button, never colliding with nav tab underline) -> `[ APPLIED ]`, backed by full `InFlightApply` signature tracking so mid-flight edits preserve `applied_dirty` accurately.
   6. 5 sharp `11×11px` theme color swatches (active swatch framed with crisp `1px` ink border, hover disambiguated from the Displays theme list) for one-click theme switching.
   7. Dismissible floating status toast (`[x]` / `Esc`) clamped clear of the Studio `SAVED` drawer toggle and Command Blade theme tooltips.

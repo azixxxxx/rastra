@@ -1,4 +1,4 @@
-# Platforms, Shaders & 98-FX Pipeline (`v2.4.1`)
+# Platforms, Shaders & 98-FX Pipeline (`v2.4.2`)
 
 ## macOS 15+ (`host/native/macos/`, Apple Silicon `arm64`)
 
@@ -20,15 +20,16 @@ All Windows native files are split to `<= 350` LOC each, compile with `0` MSVC `
   - `crates/bp-app/build.rs` places 10 DLLs in MSVC `DelayImportDir`: `d3d11.dll`, `dxgi.dll`, `mfplat.dll`, `winhttp.dll`, `ws2_32.dll`, `bcrypt.dll`, `DWrite.dll`, `SHELL32.dll`, `oleaut32.dll`, and `dwmapi.dll`.
   - `bp_win_delay.c` guards delay-loaded calls with an SEH-safe System32-pinned probe.
   - On Windows 11 `24H2/26H2+` raised `Progman` (`WS_EX_NOREDIRECTIONBITMAP`), `bp_win_static_dcomp.c` presents static images & static FX via a single-present `D3D_DRIVER_TYPE_WARP` DirectComposition swapchain (100% DWM-visible, `0.20–0.84 MiB` settled `WSPriv`, `igc64=False`); classic `WorkerW` retains `bp_win_static.c` `STATIC_DIB` (`23.77 MiB` Commit, `0.176 MiB` `WSPriv`, `39` DLLs).
-- **2s `ID3D11Device` Grace Reuse, Bounded Generation Rotation & Image Cache (`bp_win_graphics.c`, `bp_win_image_cache.c`)**:
-  - `bp_win_graphics.c` (`345` LOC `<= 350`) keeps `ID3D11Device` warm across a `2s` grace window (`RASTRA_GRAPHICS_GRACE_MS=2000`, `22.0 ms` warm `aurora` switch vs `281.2 ms` cold) and rotates generations after **`BP_GRAPHICS_MAX_REUSE = 48u`** acquisitions (`ADR-0013`), eliminating Intel Arc DX11 UMD commit growth (`1,049.7 -> 223.4 MiB`, flat OLS across 120.43 min of Win11 stress soaks).
-  - `bp_win_image_cache.c` trims decoded RGBA image buffers after `2s` idle.
+- **2s `ID3D11Device` Grace Reuse, Bounded Generation Rotation, Active-Shader RAM Diet & Image Cache (`bp_win_graphics.c`, `bp_win_loop.c`, `bp_win_image_cache.c`, `v2.4.2`)**:
+  - `bp_win_graphics.c` (`346` LOC `<= 350`) keeps `ID3D11Device` warm across a `2s` grace window (`RASTRA_GRAPHICS_GRACE_MS=2000`, `22.0 ms` warm `aurora` switch vs `281.2 ms` cold), rotates generations after **`BP_GRAPHICS_MAX_REUSE = 48u`** acquisitions (`ADR-0013`) to eliminate Intel Arc DX11 UMD commit growth (`1,049.7 -> 223.4 MiB`, flat OLS across 120.43 min of Win11 stress soaks), and exposes `bp_win_device_trim()` alongside video-safe `bp_win_device_trim_dxgi()` (skipping `ClearState` for `IMFMediaEngineEx`).
+  - `bp_win_loop.c` (`342` LOC) executes an active-shader RAM trim after a `5s` settle (`BP_WIN_ACTIVE_TRIM_SETTLE_US`) or `d3dcompiler_47.dll` unload (`bp_win_image_cache_trim` + `bp_win_device_trim` / `bp_win_device_trim_dxgi` + `bp_win_trim_working_set`), reducing Predator Win11 `2880×1800` Intel Xe active-shader RAM from **`152.7 MB` to `2.73–3.29 MB`** active and **`0.40–0.55 MB`** when auto-paused.
+  - `bp_win_image_cache.c` trims decoded RGBA image buffers after `2s` idle and on mode switches away from `BP_MODE_IMAGE`.
 - **Supervisor & Desktop Embedding (`bp_win_dcomp.c`, `bp_win_daemon.c`)**: hidden top-level supervisor HWND handling `TaskbarCreated` for Explorer-restart resilience; dual-mode `24H2+` `Progman` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) + pre-`24H2` `WorkerW` fallback; DirectComposition (`CreateTargetForHwnd` + `CreateSwapChainForComposition`) for live shaders, FX, video, and 2D scenes.
 - **Shaders & `D3DCompile /O1` (`bp_win_d3d11.c`, `bp_win_image.c`, `bp_ui_d3d11_preview.c`, `bp_ui_d3d11_compiler.c`)**: D3D11 flip swapchain compiling HLSL SM 5.0 via dynamically loaded `d3dcompiler_47.dll` (`LoadLibraryExW`, never static import) with `BP_UI_D3DCOMPILE_OPT_L1 = 0u` (`/O1`), on-disk DXBC cache (`%LOCALAPPDATA%\Rastra\shader-cache\`), automatic D3D11 WARP fallback for headless CI, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, and `v2.4.1` `compile_pending` preservation across target reallocation in `bp_d3d_pv_release_targets` (matching macOS `bp_ui_metal_preview.m` so cold 1st FX click renders immediately without a second click).
 - **Video & Images (`bp_win_media.c`, `bp_win_image.c`, `bp_win_image_backend.c`)**: `IMFMediaEngineEx` looping video -> D3D11 texture with resize reset; true `Fill`/`Fit`/`Stretch` and multi-monitor (`-1`) coverage.
 - **2D Parallax Scenes (`bp_win_scene.c`)**: D3D11 layer compositor with WIC `GetSize` pre-decode caps (`SCENE_MAX_LAYERS = 64`, `SCENE_MAX_TEX_BYTES = 256 MiB`).
 - **Hardened WebView2 (`bp_win_web.c`)**: zero-external-DLL pure-C COM loader using `LoadLibraryExW` + inbox `EmbeddedBrowserWebView.dll`, dedicated STA thread, `GetFinalPathNameByHandleW` drive-letter root containment.
-- **Pause Policy & Process Hygiene (`bp_win_query.c`, `bp_win_process.c`)**: ignores `QUNS_BUSY` and desktop shell classes; `terminate_pid` with self-kill protection and `QueryFullProcessImageNameW` checks.
+- **Maximized/Fullscreen Occlusion Auto-Pause & Process Hygiene (`bp_win_occlusion.c`, `bp_win_query.c`, `bp_win_process.c`, `v2.4.2`)**: `bp_win_occlusion.c` (`219` LOC `<= 350`) detects per-monitor maximized and fullscreen occlusion via a multi-window top-down Z-order scan (stopping at `SHELLDLL_DefView` so `Win+D` Show Desktop resumes cleanly), evaluating `mi.rcMonitor`, `mi.rcWork` (`>= 95%` overlap or `4px` edge fit), `IsZoomed`, and `DWMWA_EXTENDED_FRAME_BOUNDS` (filtering out cloaked, tool, transparent layered, shell/desktop, and unzoomed `RastraUiWindow` windows), triggered by 5 `SetWinEventHook` ranges (`50 ms`/`150 ms` debounce) plus a `1s` active polling fallback (`BP_WIN_ACTIVE_POLICY_US`); `bp_win_query.c` ignores `QUNS_BUSY` and desktop shell classes; `bp_win_process.c` implements `terminate_pid` with self-kill protection and `QueryFullProcessImageNameW` checks.
 - **ABI v3 additions**: `bp_host_render_preview_rgba` (`ID3D11Device` + `D3D11_USAGE_STAGING` ring), `bp_host_decode_scaled_rgba` (`IWICBitmapScaler`), `bp_host_http_download` (`WinHTTP` streaming + BCrypt SHA-256), `bp_host_open_file_dialog` (`IFileOpenDialog`), daemon-hosted `Shell_NotifyIconW` tray.
 
 ## Shader Pipeline (WGSL -> MSL / HLSL SM 5.0 via `naga`, ADR-0006b .. ADR-0013)
@@ -129,7 +130,7 @@ Part of the **95** curated shaders (`shader_catalog.rs`). Every `.wgsl` compiles
 | 11 | `orbital_arc_sweep.wgsl` | Orbital mechanics | Elliptical orbit SDFs, sweeping arc trails |
 | 12 | `smoked_slate_aurora.wgsl` | Smoked Slate | Vertical noise curtains, star field hash |
 
-## ASCII Magic-Style GPU Effects Studio (`v2.4.1`, ADR-0004 .. ADR-0013)
+## ASCII Magic-Style GPU Effects Studio (`v2.4.2`, ADR-0004 .. ADR-0013)
 
 Stackable real-time GPU post-processing over shaders, images, looping video, and 2D parallax scenes:
 
@@ -138,7 +139,7 @@ Stackable real-time GPU post-processing over shaders, images, looping video, and
 3. **Pruned FX pipeline (`fx_pack.rs`, `effects.rs`)**: LZ4-packed modular WGSL + single-mode legacy WGSL stitched with transitively pruned `fx_std` / `fx_post`, validated via `rastra fx-qa --all` (**`98/98 PASS`** on both macOS Metal and Windows 11 `D3DCompile /O1`, `0` warnings, `0` NaN, `87/87` static-invariant `mae_static = 0.0`).
 4. **256-byte `FxParams` v2 uniform**: carries mode, density, scale, bayer size, palette, CRT, chromatic, grain, bloom, glitch, color mix, contrast, RGB tint, header `[ A/B ]` split wipe, Living Photo / Tier-2 depth parameters, and modular/legacy `param_a/b/c` sliders. `FxParams::from_v2` keeps all `LIVE` (`25..=30`) and always-animated legacy modes animating when the GUI sends `motion = 0.0`.
 5. **Contextual retro palettes**: `ORIG`, `1-BIT`, `GB`, `CGA`, `PICO-8`, plus custom imported palettes, surfaced consistently for palette-capable effects (including inside `ALL`) and isolated from `LIVE`/`Particles` weather presets.
-6. **Live animation & Studio preview parity (`v2.4.1`)**: live built-in shaders continue animating when paired with static modular FX and during async FX compilation (16 ms wakeup while `preview_pending`); both `bp_ui_metal_preview.m` (`350` LOC) and `bp_ui_d3d11_preview.c` preserve `compile_pending` across target allocation so cold 1st-click FX selection renders immediately without a second click; Studio preview pause state is decoupled from desktop auto-pause (`manual_paused` vs `paused`).
+6. **Live animation & Studio preview parity (`v2.4.1`–`v2.4.2`)**: live built-in shaders continue animating when paired with static modular FX and during async FX compilation (16 ms wakeup while `preview_pending`); both `bp_ui_metal_preview.m` (`350` LOC) and `bp_ui_d3d11_preview.c` preserve `compile_pending` across target allocation so cold 1st-click FX selection renders immediately without a second click; Studio preview and GUI `TogglePause` are decoupled from read-only desktop auto-pause (`manual_paused` vs `daemon_auto_paused`).
 
 ## Out of Scope
 

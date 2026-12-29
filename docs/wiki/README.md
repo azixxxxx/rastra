@@ -1,6 +1,6 @@
-# Rastra Wiki (`v2.4.1`)
+# Rastra Wiki (`v2.4.2`)
 
-Concise, agent-oriented engineering reference for Rastra (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) as of **`v2.4.1`**.
+Concise, agent-oriented engineering reference for Rastra (`bp-core`, `bp-catalog`, `bp-importers`, `bp-host`, `bp-ui`, `bp-app`) as of **`v2.4.2`**.
 Every file path reflects the verified Rust + `clay.h` + native C23/ObjC repository layout. Legacy Blood `v0.0.19` notes are archived for historical reference only.
 
 ## Reading Order by Task (Stable-First -> Volatile-Last for KV Cache)
@@ -15,16 +15,16 @@ Every file path reflects the verified Rust + `clay.h` + native C23/ObjC reposito
 
 | Page | Purpose |
 |---|---|
-| [architecture.md](architecture.md) | 6-crate Cargo workspace, single-binary daemon model, `v2.4.1` macOS & Windows 11 native file map |
+| [architecture.md](architecture.md) | 6-crate Cargo workspace, single-binary daemon model, `v2.4.2` macOS & Windows 11 native file map |
 | [ffi-and-ipc.md](ffi-and-ipc.md) | `bp_host.h` ABI v3 (`BP_CAP_*`, `BP_MODE_*`), `crates/bp-core/src/ipc.rs` JSON-lines v1, 256 B `FxParams` v2, Unix socket / Named Pipe ACLs |
 | [we-formats.md](we-formats.md) | Wallpaper Engine `.pkg`, `.tex`, `project.json`, `scene.json` Rust parsers (`crates/bp-core`), 2D parallax caps, hardening |
-| [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 `STATIC_WARP_DCOMP`/`STATIC_DIB` + `/DELAYLOAD` + `BP_GRAPHICS_MAX_REUSE=48u` + DComp/D3D11/MediaEngine/WebView2, naga WGSL->MSL/HLSL, 95 shaders & 98 SOTA FX |
-| [performance-and-qa.md](performance-and-qa.md) | `v2.4.1` verified macOS & Predator Win11 measurements, G5 budgets, gates G0-G7, 59/59 UI click-through & 120.43-min stress harnesses, hardware QA |
+| [platforms-and-shaders.md](platforms-and-shaders.md) | macOS Metal/AVFoundation/WKWebView, Win11 `STATIC_WARP_DCOMP`/`STATIC_DIB` + `/DELAYLOAD` + `bp_win_occlusion.c` + active-shader RAM diet + `BP_GRAPHICS_MAX_REUSE=48u` + DComp/D3D11/MediaEngine/WebView2, naga WGSL->MSL/HLSL, 95 shaders & 98 SOTA FX |
+| [performance-and-qa.md](performance-and-qa.md) | `v2.4.2` verified macOS & Predator Win11 measurements, G5 budgets, gates G0-G7, 59/59 UI click-through & 120.43-min stress harnesses, hardware QA |
 | [content-sources.md](content-sources.md) | Curated MIT 4K/8K `GALLERY`, hardened `WEBB/ESO` observatory feeds, fail-closed `ContentPurity`/`NonSfwLedger`, Workshop `431960`, LRU cache buckets |
 | [smart-search.md](smart-search.md) | Bilingual RU/EN 187-concept precision search, Wallhaven live worker, global `ContentPurity` & 32-pass URL hardening |
 | [community-videos.md](community-videos.md) | Community looping video submission (`submit-video` / `import-video`) workflow and validation gates |
 | [reproducible-builds.md](reproducible-builds.md) | Cargo `Cargo.lock` offline/locked builds, MSRV `1.88`, CI jobs, and historical Blood lock archive note |
-| [model-routing-release.md](model-routing-release.md) | Release milestones (`v0.1.1` -> `v2.4.1`), model routing matrix (StepFun off-peak policy), CI & release workflows |
+| [model-routing-release.md](model-routing-release.md) | Release milestones (`v0.1.1` -> `v2.4.2`), model routing matrix (StepFun off-peak policy), CI & release workflows |
 | [blood-v0.0.19-quirks.md](blood-v0.0.19-quirks.md) | *(Archived)* Historical Blood `v0.0.19` cheat sheet for tag `v1.0.0-blood-rc1` |
 
 ## Architecture Decision Records (`docs/adr/`)
