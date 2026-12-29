@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 176" width="1200" height="176" role="img" aria-label="Rastra 5 Built-in Bauhaus Architectural Themes">
+  <rect x="0" y="0" width="1200" height="176" fill="#1B1F26"/>
+  <rect x="1" y="1" width="1198" height="174" fill="none" stroke="#4E5662" stroke-width="1"/>
+
+  <!-- 5 Symmetrical 216px Columns with 20px Outer Margin & 20px Gap (20 + 5*216 + 4*20 = 1180, right margin 20) -->
+  <!-- 01 TWILIGHT SLATE -->
+  <g transform="translate(20,20)">
+    <rect x="0" y="0" width="216" height="136" fill="#262A30" stroke="#6A727E" stroke-width="1"/>
+    <rect x="0" y="0" width="216" height="8" fill="#D95F43"/>
+    <text x="14" y="34" fill="#EAECEF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">01 TWILIGHT SLATE</text>
+    <text x="14" y="52" fill="#A4ADBA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">DARK · CORAL-VERMILION</text>
+    <rect x="14" y="76" width="38" height="20" fill="#262A30" stroke="#6A727E"/>
+    <rect x="58" y="76" width="38" height="20" fill="#343A43" stroke="#6A727E"/>
+    <rect x="102" y="76" width="38" height="20" fill="#EAECEF"/>
+    <rect x="146" y="76" width="56" height="20" fill="#D95F43"/>
+    <text x="14" y="120" fill="#A4ADBA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">#262A30  ·  #D95F43</text>
+  </g>
+
+  <!-- 02 MORNING MIST -->
+  <g transform="translate(256,20)">
+    <rect x="0" y="0" width="216" height="136" fill="#ECEEF0" stroke="#A8B0B8" stroke-width="1"/>
+    <rect x="0" y="0" width="216" height="8" fill="#C83820"/>
+    <text x="14" y="34" fill="#16181A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">02 MORNING MIST</text>
+    <text x="14" y="52" fill="#5A626A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">LIGHT · VERMILION</text>
+    <rect x="14" y="76" width="38" height="20" fill="#ECEEF0" stroke="#A8B0B8"/>
+    <rect x="58" y="76" width="38" height="20" fill="#F7F9FA" stroke="#A8B0B8"/>
+    <rect x="102" y="76" width="38" height="20" fill="#16181A"/>
+    <rect x="146" y="76" width="56" height="20" fill="#C83820"/>
+    <text x="14" y="120" fill="#5A626A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">#ECEEF0  ·  #C83820</text>
+  </g>
+
+  <!-- 03 LIMESTONE BRAUN -->
+  <g transform="translate(492,20)">
+    <rect x="0" y="0" width="216" height="136" fill="#E8E3DA" stroke="#AEA596" stroke-width="1"/>
+    <rect x="0" y="0" width="216" height="8" fill="#AE5018"/>
+    <text x="14" y="34" fill="#1D1B18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">03 LIMESTONE BRAUN</text>
+    <text x="14" y="52" fill="#686056" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">WARM · BURNT OCHRE</text>
+    <rect x="14" y="76" width="38" height="20" fill="#E8E3DA" stroke="#AEA596"/>
+    <rect x="58" y="76" width="38" height="20" fill="#F4EFE6" stroke="#AEA596"/>
+    <rect x="102" y="76" width="38" height="20" fill="#1D1B18"/>
+    <rect x="146" y="76" width="56" height="20" fill="#AE5018"/>
+    <text x="14" y="120" fill="#686056" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">#E8E3DA  ·  #AE5018</text>
+  </g>
+
+  <!-- 04 BLUEPRINT FOG -->
+  <g transform="translate(728,20)">
+    <rect x="0" y="0" width="216" height="136" fill="#DDE4EC" stroke="#90A2B6" stroke-width="1"/>
+    <rect x="0" y="0" width="216" height="8" fill="#2653B8"/>
+    <text x="14" y="34" fill="#141D28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">04 BLUEPRINT FOG</text>
+    <text x="14" y="52" fill="#4E6074" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">COOL · BAUHAUS COBALT</text>
+    <rect x="14" y="76" width="38" height="20" fill="#DDE4EC" stroke="#90A2B6"/>
+    <rect x="58" y="76" width="38" height="20" fill="#EAF0F6" stroke="#90A2B6"/>
+    <rect x="102" y="76" width="38" height="20" fill="#141D28"/>
+    <rect x="146" y="76" width="56" height="20" fill="#2653B8"/>
+    <text x="14" y="120" fill="#4E6074" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">#DDE4EC  ·  #2653B8</text>
+  </g>
+
+  <!-- 05 CELADON SAGE -->
+  <g transform="translate(964,20)">
+    <rect x="0" y="0" width="216" height="136" fill="#DFE5DF" stroke="#92A094" stroke-width="1"/>
+    <rect x="0" y="0" width="216" height="8" fill="#857218"/>
+    <text x="14" y="34" fill="#18201B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">05 CELADON SAGE</text>
+    <text x="14" y="52" fill="#546258" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">BOTANICAL · MUTED BRASS</text>
+    <rect x="14" y="76" width="38" height="20" fill="#DFE5DF" stroke="#92A094"/>
+    <rect x="58" y="76" width="38" height="20" fill="#EFF3EF" stroke="#92A094"/>
+    <rect x="102" y="76" width="38" height="20" fill="#18201B"/>
+    <rect x="146" y="76" width="56" height="20" fill="#857218"/>
+    <text x="14" y="120" fill="#546258" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">#DFE5DF  ·  #857218</text>
+  </g>
+</svg>
