@@ -73,6 +73,7 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
     if (daemon && msg == BP_TRAY_SET_MSG) return (LRESULT)bp_win_tray_set(daemon, wp != 0);
     if (daemon && msg == WM_POWERBROADCAST) {
         daemon->need_policy = true;
+        daemon->policy_due_us = 0;
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
             bp_win_daemon_check_static_health(daemon);
             daemon->need_sync = true;
@@ -83,9 +84,9 @@ static LRESULT CALLBACK bp_win_supervisor_proc(HWND hwnd, UINT msg, WPARAM wp, L
         return TRUE;
     }
     if (daemon && msg == WM_WTSSESSION_CHANGE) {
-        if (wp == WTS_SESSION_LOCK) { g_session_locked = true; daemon->need_policy = true; SetEvent(daemon->wake_event); }
+        if (wp == WTS_SESSION_LOCK) { g_session_locked = true; daemon->need_policy = true; daemon->policy_due_us = 0; SetEvent(daemon->wake_event); }
         else if (wp == WTS_SESSION_UNLOCK) {
-            g_session_locked = false; daemon->need_policy = true;
+            g_session_locked = false; daemon->need_policy = true; daemon->policy_due_us = 0;
             bp_win_daemon_check_static_health(daemon);
             daemon->need_sync = true; daemon->need_reattach = true;
             daemon->sync_due_us = bp_win_now_us() + BP_WIN_SYNC_DEBOUNCE_US;

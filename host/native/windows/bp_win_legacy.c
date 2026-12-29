@@ -163,15 +163,20 @@ BpErr bp_host_run_web(const char *url, const char *props, int32_t monitor_idx,
     err = bp_win_web_attach(&display, url, props ? props : "{}", &display.web);
     if (err == BP_OK) err = bp_win_display_show(&display);
     if (err == BP_OK) {
-        uint64_t start = bp_win_now_us(); MSG msg;
+        uint64_t start = bp_win_now_us(), last_policy = 0; MSG msg;
         while (duration_sec <= 0 || bp_win_now_us() - start < (uint64_t)duration_sec * 1000000ULL) {
             while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) goto done;
                 TranslateMessage(&msg); DispatchMessageW(&msg);
             }
-            bool paused = (pause_fs && bp_host_is_fullscreen_active()) ||
-                (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
-            (void)bp_win_web_update(display.web, props ? props : "{}", paused);
+            uint64_t now = bp_win_now_us();
+            if (last_policy == 0 || now - last_policy >= 1000000ULL) {
+                last_policy = now;
+                bool paused = (pause_fs && bp_host_is_fullscreen_active()) ||
+                    (pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode()));
+                if (bp_win_web_update(display.web, props ? props : "{}", paused) != BP_OK)
+                    fprintf(stderr, "rastra: web pause update failed\n");
+            }
             Sleep(16);
         }
     }

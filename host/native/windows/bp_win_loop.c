@@ -4,6 +4,8 @@
 
 #define BP_WIN_COMPILER_IDLE_MS 2000ULL
 #define BP_WIN_TRIM_SETTLE_US 2000000ULL
+#define BP_WIN_ACTIVE_TRIM_SETTLE_US 5000000ULL
+#define BP_WIN_ACTIVE_POLICY_US 1000000ULL
 #define BP_WIN_VIDEO_HEALTH_US 250000ULL
 #define BP_WIN_MAX_WAIT_US 3600000000ULL
 
@@ -43,7 +45,7 @@ static void bp_win_mark_all_devices_lost(BpWinDaemon *daemon, ID3D11Device *dead
 
 static bool bp_win_loop_is_static_idle(const BpWinDaemon *daemon, uint64_t recover_at_us) {
     if (recover_at_us > 0 || daemon->transition.started_us || daemon->need_reattach ||
-        daemon->need_sync || daemon->need_policy) return false;
+        daemon->need_sync) return false;
     bool fx_anim = bp_win_daemon_fx_animated(daemon);
     bool scene_anim = false, any_unpaused = false;
     int n = bp_win_display_limit(daemon);
@@ -73,8 +75,8 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
     uint64_t last_frame = started;
     uint64_t recover_at_us = 0;
     uint64_t recover_backoff_us = 100000ULL;
-    uint64_t trim_at_us = 0, display_epoch = 0;
-    bool trimmed = false;
+    uint64_t trim_at_us = 0, active_trim_at_us = 0, last_policy_us = started, display_epoch = 0;
+    bool trimmed = false, active_trimmed = false;
     BpErr last_draw_err[BP_WIN_MAX_MONITORS] = {0};
     BpErr result = BP_OK;
     while (result == BP_OK && !daemon->stopping) {
@@ -109,8 +111,16 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             ? BP_WIN_VIDEO_HEALTH_US : (1000000ULL / (uint64_t)fps);
         uint64_t now_wait = bp_win_now_us();
         bool static_idle = bp_win_loop_is_static_idle(daemon, recover_at_us);
-        if (!static_idle) { trimmed = false; trim_at_us = 0; }
-        else if (!trimmed && trim_at_us == 0) { trim_at_us = now_wait + BP_WIN_TRIM_SETTLE_US; }
+        if (!static_idle) {
+            trimmed = false;
+            trim_at_us = 0;
+            if (render_frame && !daemon->transition.started_us && !active_trimmed && active_trim_at_us == 0) {
+                active_trim_at_us = now_wait + BP_WIN_ACTIVE_TRIM_SETTLE_US;
+            }
+        } else {
+            active_trim_at_us = 0;
+            if (!trimmed && trim_at_us == 0) trim_at_us = now_wait + BP_WIN_TRIM_SETTLE_US;
+        }
         bool has_deadline = false;
         uint64_t wait_us = 0;
         if (recover_at_us > 0) {
@@ -118,8 +128,18 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
         } else if (render_frame) {
             uint64_t elapsed_frame = now_wait >= last_frame ? now_wait - last_frame : 0;
             bp_win_clamp_wait(&has_deadline, &wait_us, elapsed_frame >= interval ? 0 : (interval - elapsed_frame));
+            if (daemon->pause_fs) {
+                uint64_t elapsed_pol = now_wait >= last_policy_us ? now_wait - last_policy_us : 0;
+                bp_win_clamp_wait(&has_deadline, &wait_us,
+                    elapsed_pol >= BP_WIN_ACTIVE_POLICY_US ? 0 : (BP_WIN_ACTIVE_POLICY_US - elapsed_pol));
+            }
         } else if (any_dirty) {
             bp_win_clamp_wait(&has_deadline, &wait_us, 0);
+        }
+        if (daemon->need_policy) {
+            uint64_t pol_wait = (daemon->policy_due_us == 0 || now_wait >= daemon->policy_due_us)
+                ? 0 : (daemon->policy_due_us - now_wait);
+            bp_win_clamp_wait(&has_deadline, &wait_us, pol_wait);
         }
         if ((daemon->need_sync || daemon->need_reattach) && daemon->sync_due_us > 0) {
             bp_win_clamp_wait(&has_deadline, &wait_us,
@@ -130,7 +150,7 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
                 (daemon->transition.flywheel_ms + daemon->transition.duration_ms) * 1000ULL;
             bp_win_clamp_wait(&has_deadline, &wait_us, end > now_wait ? end - now_wait : 0);
         }
-        if (trim_at_us > 0) {
+        if (trim_at_us > 0 && !daemon->need_policy) {
             bp_win_clamp_wait(&has_deadline, &wait_us, now_wait >= trim_at_us ? 0 : (trim_at_us - now_wait));
         }
         uint64_t comp_wait_ms = bp_win_compiler_unload_wait_ms(BP_WIN_COMPILER_IDLE_MS);
@@ -207,24 +227,47 @@ BpErr bp_win_daemon_run_loop(BpWinDaemon *daemon, uint64_t started, int32_t dura
             }
             trimmed = false;
             trim_at_us = 0;
+            active_trimmed = false;
+            active_trim_at_us = 0;
+            last_policy_us = bp_win_now_us();
             memset(last_draw_err, 0, sizeof(last_draw_err));
         }
         bool finished = daemon->transition.started_us && bp_win_transition_ready(daemon);
-        if (daemon->need_policy) { daemon->need_policy = false; bp_win_daemon_refresh_pause(daemon); }
+        if (finished) { active_trimmed = false; active_trim_at_us = 0; }
+        uint64_t pol_now = bp_win_now_us();
+        bool run_policy = false;
+        if (daemon->need_policy && (daemon->policy_due_us == 0 || pol_now >= daemon->policy_due_us)) {
+            daemon->need_policy = false;
+            daemon->policy_due_us = 0;
+            run_policy = true;
+        } else if (render_frame && daemon->pause_fs &&
+                   pol_now >= last_policy_us && pol_now - last_policy_us >= BP_WIN_ACTIVE_POLICY_US) {
+            run_policy = true;
+        }
+        if (run_policy) {
+            bp_win_daemon_refresh_pause(daemon);
+            last_policy_us = bp_win_now_us();
+        }
         uint64_t now = bp_win_now_us();
         if (duration_sec > 0 && now >= started && now - started >= (uint64_t)duration_sec * 1000000ULL) break;
         bool compiler_unloaded = bp_win_compiler_maybe_unload(BP_WIN_COMPILER_IDLE_MS);
         bool gfx_expired = bp_win_graphics_expire(false);
         if (!bp_win_loop_is_static_idle(daemon, recover_at_us)) {
-            trimmed = false;
-            trim_at_us = 0;
+            trimmed = false; trim_at_us = 0;
+            if (render_frame && !daemon->transition.started_us && recover_at_us == 0 &&
+                (compiler_unloaded || (!active_trimmed && active_trim_at_us > 0 && now >= active_trim_at_us))) {
+                if (daemon->mode != BP_MODE_IMAGE) bp_win_image_cache_trim();
+                if (daemon->mode == BP_MODE_VIDEO) bp_win_device_trim_dxgi(); else bp_win_device_trim();
+                bp_win_trim_working_set();
+                active_trimmed = true; active_trim_at_us = 0;
+            }
+        } else if (daemon->need_policy) {
+            if (compiler_unloaded || gfx_expired) { trimmed = false; if (trim_at_us == 0) trim_at_us = now; }
         } else if (compiler_unloaded || gfx_expired || (!trimmed && trim_at_us > 0 && now >= trim_at_us)) {
-            bp_win_graphics_expire(false);
-            bp_win_image_cache_trim();
-            bp_win_device_trim();
+            bp_win_graphics_expire(false); bp_win_image_cache_trim();
+            if (daemon->mode == BP_MODE_VIDEO) bp_win_device_trim_dxgi(); else bp_win_device_trim();
             bp_win_trim_working_set();
-            trimmed = true;
-            trim_at_us = 0;
+            trimmed = true; trim_at_us = 0;
         }
         if (daemon->mode == BP_MODE_IDLE) { recover_at_us = 0; continue; }
         if (recover_at_us > 0) {

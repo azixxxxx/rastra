@@ -224,11 +224,25 @@ static const char *bp_win_tr_name(uint32_t kind) {
         kind == BP_TRANSITION_BAYER ? "bayer" : "none";
 }
 
-void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap) {
-    bool paused = daemon->manual_paused ||
+static bool bp_win_daemon_is_paused(BpWinDaemon *daemon) {
+    if (daemon->need_policy && (daemon->policy_due_us == 0 || bp_win_now_us() >= daemon->policy_due_us)) {
+        daemon->need_policy = false;
+        daemon->policy_due_us = 0;
+        bp_win_daemon_refresh_pause(daemon);
+    }
+    if (daemon->display_count > 0) {
+        for (int i = 0; i < daemon->display_count; i++) {
+            if (!daemon->displays[i].paused) return false;
+        }
+        return true;
+    }
+    return daemon->manual_paused ||
         (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
         (daemon->pause_fs && bp_host_is_fullscreen_active());
-    for (int i = 0; i < daemon->display_count; i++) paused = paused || daemon->displays[i].paused;
+}
+
+void bp_win_format_status_json(BpWinDaemon *daemon, char *out, size_t cap) {
+    bool paused = bp_win_daemon_is_paused(daemon);
     uint64_t now_us = bp_win_now_us();
     uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
     BpWinMonitorList mons; bp_win_collect_monitors(&mons);
@@ -274,9 +288,7 @@ void bp_win_format_metrics_json(BpWinDaemon *daemon, char *out, size_t cap) {
     uint64_t now_us = bp_win_now_us();
     uint64_t up_ms = (daemon->start_us && now_us >= daemon->start_us) ? (now_us - daemon->start_us) / 1000ULL : 0ULL;
     uint64_t avg_us = daemon->frames ? daemon->render_us / daemon->frames : 0ULL;
-    bool paused = daemon->manual_paused ||
-        (daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode())) ||
-        (daemon->pause_fs && bp_host_is_fullscreen_active());
+    bool paused = bp_win_daemon_is_paused(daemon);
     snprintf(out, cap,
         "{\"uptime_ms\":%llu,\"frame_count\":%llu,\"gpu_frame_us\":%llu,\"frames\":%llu,\"render_us\":%llu,"
         "\"active_displays\":%d,\"paused\":%s,\"rss_bytes\":%llu,\"last_switch_ms\":%u}",

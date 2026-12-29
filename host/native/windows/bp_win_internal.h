@@ -90,6 +90,7 @@ HRESULT WINAPI DCompositionCreateDevice(IUnknown *dxgi_device, REFIID iid, void 
 #define IDCompositionDevice_Release(d) IUnknown_Release((IUnknown *)(d))
 
 #define BP_WIN_MAX_MONITORS 16
+#define BP_WIN_OCCLUSION_HOOK_COUNT 5
 #define BP_WIN_MAX_PATH 1024
 #define BP_WIN_IPC_TIMEOUT_MS 15000
 #define BP_WIN_MAX_TEXTURE_DIM 16384u
@@ -189,7 +190,7 @@ struct BpWinDaemon {
     WNDPROC supervisor_proc;
     HANDLE power_notify;
     HANDLE frame_timer;
-    HWINEVENTHOOK foreground_hook;
+    HWINEVENTHOOK occlusion_hooks[BP_WIN_OCCLUSION_HOOK_COUNT];
     BpWinTransitionState transition;
     HANDLE mutex;
     HANDLE wake_event;
@@ -197,6 +198,7 @@ struct BpWinDaemon {
     BpWinIpcCall *pending_ipc;
     uint64_t start_us;
     uint64_t sync_due_us;
+    uint64_t policy_due_us;
     uint64_t frames;
     uint64_t display_epoch;
     uint64_t render_us;

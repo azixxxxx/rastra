@@ -320,7 +320,7 @@ bool bp_win_graphics_expire(bool force) {
     return expired;
 }
 
-void bp_win_device_trim(void) {
+static void bp_win_device_trim_impl(bool clear_ctx) {
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     AcquireSRWLockShared(&g_graphics_lock);
     if (g_current && !g_current->invalidated && !g_current->retiring && !g_current->retired &&
@@ -330,13 +330,14 @@ void bp_win_device_trim(void) {
     }
     ReleaseSRWLockShared(&g_graphics_lock);
     if (dev && ctx) {
-        ID3D11DeviceContext_ClearState(ctx);
-        ID3D11DeviceContext_Flush(ctx);
+        if (clear_ctx) { ID3D11DeviceContext_ClearState(ctx); ID3D11DeviceContext_Flush(ctx); }
         bp_graphics_trim(dev);
     }
     if (ctx) ID3D11DeviceContext_Release(ctx);
     if (dev) ID3D11Device_Release(dev);
 }
+void bp_win_device_trim(void) { bp_win_device_trim_impl(true); }
+void bp_win_device_trim_dxgi(void) { bp_win_device_trim_impl(false); }
 
 void bp_win_trim_working_set(void) {
     if (!SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1)) {

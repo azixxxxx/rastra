@@ -27,32 +27,7 @@ static inline bool bp_win_is_shell_or_desktop_window(HWND hwnd) {
     return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") ||
         !wcscmp(cls, L"SHELLDLL_DefView") || !wcscmp(cls, L"Shell_TrayWnd") ||
         !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"RastraDisplayHost") ||
-        !wcscmp(cls, L"RastraSupervisor");
-}
-
-static inline bool bp_win_window_covers_monitor(HWND fg, HMONITOR target_mon, HWND ignore_hwnd) {
-    if (!fg || fg == ignore_hwnd || bp_win_is_shell_or_desktop_window(fg)) return false;
-    if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
-    int cloak = 0;
-    if (bp_win_dll_ready(L"dwmapi.dll") && SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak != 0) {
-        return false;
-    }
-    LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-    if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) return false;
-    if (ex & WS_EX_LAYERED) {
-        BYTE alpha = 255;
-        DWORD flags = 0;
-        if (GetLayeredWindowAttributes(fg, NULL, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) {
-            return false;
-        }
-    }
-    HMONITOR mon = target_mon ? target_mon : MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-    if (!mon) return false;
-    MONITORINFO mi = { .cbSize = sizeof(mi) };
-    RECT rc;
-    if (!GetMonitorInfoW(mon, &mi) || !GetWindowRect(fg, &rc)) return false;
-    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
-        rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+        !wcscmp(cls, L"RastraSupervisor") || !wcscmp(cls, L"RastraOffscreenHost");
 }
 
 static inline bool bp_win_exclusive_fullscreen_active(void) {

@@ -258,7 +258,7 @@ BpErr bp_host_monitor_info(int32_t index, BpMonitorInfo *out) {
 
 int32_t bp_host_is_fullscreen_active(void) {
     if (bp_win_exclusive_fullscreen_active()) return 1;
-    return bp_win_window_covers_monitor(GetForegroundWindow(), NULL, NULL) ? 1 : 0;
+    return bp_win_any_monitor_occluded(NULL) ? 1 : 0;
 }
 int32_t bp_host_is_on_battery(void) {
     SYSTEM_POWER_STATUS s;

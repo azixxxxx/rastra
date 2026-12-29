@@ -7425,7 +7425,8 @@ pub fn run_gui(
                             );
                         } else if !pause_ipc_pending {
                             pause_ipc_pending = true;
-                            let next_paused = !(state.daemon_paused || state.daemon_auto_paused);
+                            // Toggle manual pause only; auto-pause is read-only occlusion/battery state.
+                            let next_paused = !state.daemon_paused;
                             daemon_ipc.request_pause(next_paused);
                         }
                     }
@@ -8029,8 +8030,8 @@ pub fn run_gui(
                                     );
                                 } else if !pause_ipc_pending {
                                     pause_ipc_pending = true;
-                                    let next_paused =
-                                        !(state.daemon_paused || state.daemon_auto_paused);
+                                    // Toggle manual pause only; auto-pause is read-only occlusion/battery state.
+                                    let next_paused = !state.daemon_paused;
                                     daemon_ipc.request_pause(next_paused);
                                 }
                             }

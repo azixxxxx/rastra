@@ -54,6 +54,7 @@ bool bp_win_dll_ready(const wchar_t *name);
 bool bp_win_graphics_expire(bool force);
 uint64_t bp_win_graphics_expire_wait_ms(void);
 void bp_win_trim_working_set(void);
+void bp_win_device_trim_dxgi(void);
 bool bp_win_compiler_maybe_unload(uint64_t idle_ms);
 uint64_t bp_win_compiler_unload_wait_ms(uint64_t idle_ms);
 void bp_win_fx_release_rt(BpWinDisplay *d);
@@ -68,6 +69,12 @@ void bp_win_image_cache_put(const char *path, uint32_t target_w, uint32_t target
 void bp_win_image_cache_trim(void);
 
 #define BP_WIN_SYNC_DEBOUNCE_US 150000ULL
+#define BP_WIN_POLICY_DEBOUNCE_US 150000ULL
+
+bool bp_win_monitor_is_occluded(HMONITOR mon, HWND ignore_hwnd);
+bool bp_win_any_monitor_occluded(HWND ignore_hwnd);
+void bp_win_occlusion_hooks_install(BpWinDaemon *daemon);
+void bp_win_occlusion_hooks_uninstall(BpWinDaemon *daemon);
 
 bool bp_win_desktop_probe_readonly(HWND *out_parent, HWND *out_after, bool *out_raised);
 bool bp_win_desktop_target(HWND *out_parent, HWND *out_after, bool *out_raised);

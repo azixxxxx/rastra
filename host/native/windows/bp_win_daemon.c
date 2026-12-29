@@ -182,6 +182,7 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
     for (int i = 0; i < live->display_count; i++) bp_win_display_destroy(&live->displays[i]);
     live->display_epoch++;
     live->mode = mode;
+    if (mode != BP_MODE_IMAGE) bp_win_image_cache_trim();
     int committed = 0;
     for (int i = 0; i < count; i++) {
         BpWinDisplay *d = &live->displays[committed];
@@ -211,17 +212,21 @@ BpErr bp_win_apply_candidate(BpWinDaemon *live, const BpWinDaemon *cfg, const ch
 static bool bp_win_display_fullscreen(const BpWinDisplay *display) {
     if (!display || !display->hwnd) return false;
     HMONITOR mon = MonitorFromWindow(display->hwnd, MONITOR_DEFAULTTONEAREST);
-    return bp_win_window_covers_monitor(GetForegroundWindow(), mon, display->hwnd);
+    return bp_win_monitor_is_occluded(mon, display->hwnd);
 }
 void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
     bool power = daemon->pause_bat && (bp_host_is_on_battery() || bp_host_is_low_power_mode());
     bool global = daemon->manual_paused || power || (daemon->pause_fs && bp_win_exclusive_fullscreen_active());
     const char *web_props = daemon->params_len ? (const char *)daemon->params : "{}";
+    bool changed = false;
     for (int i = 0; i < daemon->display_count; i++) {
         BpWinDisplay *display = &daemon->displays[i];
+        bool prev = display->paused;
         display->paused = global || (daemon->pause_fs && bp_win_display_fullscreen(display));
+        bool flipped = display->paused != prev;
+        if (flipped) changed = true;
         if (display->shader) bp_win_shader_set_paused(display->shader, display->paused);
-        if (display->media && bp_win_media_set_paused(display->media, display->paused) != BP_OK)
+        if (display->media && flipped && bp_win_media_set_paused(display->media, display->paused) != BP_OK)
             fprintf(stderr, "rastra: video pause update failed on display %d\n", i);
         if (display->web && bp_win_web_update(display->web, web_props, display->paused) != BP_OK) {
             fprintf(stderr, "rastra: web pause update failed on display %d\n", i);
@@ -232,7 +237,9 @@ void bp_win_daemon_refresh_pause(BpWinDaemon *daemon) {
         if (!d->paused && !bp_win_display_is_static(d) && (d->animated || d->transition_snapshot || d->image_dirty ||
             bp_win_fx_has_grain(d->fx) || (d->scene && bp_win_scene_is_animated(d->scene)))) return;
     }
-    bp_win_device_trim();
+    if (changed) {
+        if (daemon->mode == BP_MODE_VIDEO) bp_win_device_trim_dxgi(); else bp_win_device_trim();
+    }
 }
 static bool bp_win_write_lock(BpWinDaemon *daemon) {
     wchar_t wexe[BP_WIN_MAX_PATH]; DWORD wlen = BP_WIN_MAX_PATH; char exe[BP_WIN_MAX_PATH] = "";
@@ -275,18 +282,6 @@ static LRESULT CALLBACK bp_win_daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, L
     return g_base_supervisor_proc ? CallWindowProcW(g_base_supervisor_proc, hwnd, msg, wp, lp)
         : DefWindowProcW(hwnd, msg, wp, lp);
 }
-static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param);
-static void CALLBACK bp_win_foreground_event(HWINEVENTHOOK h, DWORD e, HWND w, LONG o, LONG c, DWORD t, DWORD tm) {
-    (void)h; (void)e; (void)w; (void)o; (void)c; (void)t; (void)tm;
-    BpWinDaemon *daemon = NULL; EnumWindows(bp_win_supervisor_find, (LPARAM)&daemon);
-    if (daemon) { daemon->need_policy = true; SetEvent(daemon->wake_event); }
-}
-static BOOL CALLBACK bp_win_supervisor_find(HWND hwnd, LPARAM param) {
-    wchar_t name[64] = {0}; GetClassNameW(hwnd, name, 64);
-    DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId() || wcscmp(name, L"RastraSupervisor")) return TRUE;
-    *(BpWinDaemon **)param = (BpWinDaemon *)GetWindowLongPtrW(hwnd, GWLP_USERDATA); return FALSE;
-}
 BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     BpWinDaemon *daemon = (BpWinDaemon *)calloc(1, sizeof(*daemon));
     if (!daemon) return BP_ERR_INTERNAL;
@@ -316,8 +311,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         g_base_supervisor_proc = (WNDPROC)SetWindowLongPtrW(daemon->supervisor, GWLP_WNDPROC, (LONG_PTR)bp_win_daemon_wnd_proc);
         daemon->power_notify = RegisterPowerSettingNotification(daemon->supervisor, &BP_GUID_POWER_SAVING, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
-    daemon->foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-        NULL, bp_win_foreground_event, 0, 0, WINEVENT_OUTOFCONTEXT);
+    bp_win_occlusion_hooks_install(daemon);
     bp_win_transition_defaults(daemon);
     if (daemon->supervisor && bp_win_tray_should_enable()) daemon->tray_enabled = bp_win_tray_set(daemon, true) == BP_OK;
     uint64_t started = bp_win_now_us(); daemon->start_us = started;
@@ -326,6 +320,7 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
         bp_win_ipc_start(daemon->ipc, daemon) : BP_ERR_INTERNAL;
     if (result == BP_OK && !(lock_written = bp_win_write_lock(daemon))) result = BP_ERR_IO;
     if (result == BP_OK) result = bp_win_daemon_run_loop(daemon, started, duration_sec);
+    bp_win_occlusion_hooks_uninstall(daemon);
     if (lock_written) bp_win_delete_lock(daemon->lock_path);
     if (daemon->ipc) bp_win_ipc_stop(daemon->ipc);
     for (int i = 0; i < daemon->display_count; i++) bp_win_display_destroy(&daemon->displays[i]);
@@ -338,7 +333,6 @@ BpErr bp_host_run_daemon(const char *socket_path, int32_t duration_sec) {
     bp_win_supervisor_destroy(daemon->supervisor);
     if (ctrl_installed) SetConsoleCtrlHandler(bp_win_console_ctrl, FALSE);
     AcquireSRWLockExclusive(&g_ctrl_lock); if (g_ctrl_daemon == daemon) g_ctrl_daemon = NULL; ReleaseSRWLockExclusive(&g_ctrl_lock);
-    if (daemon->foreground_hook) UnhookWinEvent(daemon->foreground_hook);
     if (daemon->power_notify) UnregisterPowerSettingNotification(daemon->power_notify);
     if (daemon->frame_timer) CloseHandle(daemon->frame_timer);
     if (daemon->wake_event) CloseHandle(daemon->wake_event);
