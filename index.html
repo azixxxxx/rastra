@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rastra v2.4.2 — Multi-Model Bauhaus Website Bake-Off</title>
+  <meta name="description" content="Compare three independent websites for Rastra v2.4.2 crafted from one identical loop-prompt by Mistral 5 Flash, Step 5, and DeepSeek V4.1 Flash.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%231B1F26'/%3E%3Crect x='7' y='7' width='18' height='18' fill='%23D95F43'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./shell.css">
+</head>
+<body>
+  <header class="blade" id="blade" role="banner" aria-label="AI Model Website Switcher">
+    <span class="reg tl" aria-hidden="true">+</span>
+    <span class="reg tr" aria-hidden="true">+</span>
+    <span class="reg bl" aria-hidden="true">+</span>
+    <span class="reg br" aria-hidden="true">+</span>
+
+    <div class="blade-brand">
+      <span class="accent-sq" aria-hidden="true"></span>
+      <span class="brand-name">RASTRA</span>
+      <span class="brand-sub">BAKE-OFF</span>
+    </div>
+
+    <nav class="blade-tabs" aria-label="Model entries">
+      <button type="button" class="tab" data-model="mistral" aria-current="false">
+        <span class="tab-idx">01</span>
+        <span class="tab-label">MISTRAL 5 FLASH</span>
+      </button>
+      <button type="button" class="tab" data-model="step5" aria-current="false">
+        <span class="tab-idx">02</span>
+        <span class="tab-label">STEP 5</span>
+      </button>
+      <button type="button" class="tab" data-model="deepseek" aria-current="false">
+        <span class="tab-idx">03</span>
+        <span class="tab-label">DEEPSEEK V4.1 FLASH</span>
+      </button>
+    </nav>
+
+    <div class="blade-actions">
+      <a class="icon-btn" id="standalone-link" href="./mistral/" target="_blank" rel="noopener" title="Open standalone page" aria-label="Open standalone page">↗</a>
+      <button type="button" class="icon-btn" id="info-btn" aria-expanded="false" aria-controls="info-drawer" title="Experiment details (i)">i</button>
+      <button type="button" class="icon-btn" id="hide-btn" title="Hide switcher bar (h)" aria-label="Hide switcher bar">×</button>
+    </div>
+  </header>
+
+  <button type="button" class="blade-restore" id="restore-btn" hidden aria-label="Show model switcher">
+    <span class="accent-sq" aria-hidden="true"></span>
+    <span id="restore-label">MODELS</span>
+  </button>
+
+  <aside class="info-drawer" id="info-drawer" hidden role="dialog" aria-modal="false" aria-label="Website Bake-Off Details">
+    <span class="reg tl" aria-hidden="true">+</span>
+    <span class="reg tr" aria-hidden="true">+</span>
+    <span class="reg bl" aria-hidden="true">+</span>
+    <span class="reg br" aria-hidden="true">+</span>
+
+    <div class="info-head">
+      <span>00 / MULTI-MODEL WEBSITE BAKE-OFF · RASTRA v2.4.2</span>
+      <button type="button" class="icon-btn" id="info-close" aria-label="Close details">×</button>
+    </div>
+    <p class="info-copy">
+      Three independent product websites generated autonomously from one identical <strong>1-shot loop-prompt</strong>
+      (strict <code>0px</code> Bauhaus <code>DESIGN.md</code>, real WebGL2 GLSL ES 3.00 shader ports, 5 live themes,
+      verified <code>v2.4.2</code> telemetry, and mandatory multi-round headless Chrome visual self-critique).
+    </p>
+    <div class="info-meta">
+      <div><span class="k">ACTIVE ENTRY</span><span class="v" id="info-active">—</span></div>
+      <div><span class="k">HOTKEYS</span><span class="v">1 · 2 · 3 switch &nbsp;|&nbsp; i info &nbsp;|&nbsp; h hide &nbsp;|&nbsp; Esc close</span></div>
+    </div>
+    <div class="info-links">
+      <a id="info-direct" href="./mistral/" target="_blank" rel="noopener">OPEN STANDALONE ↗</a>
+      <a href="https://github.com/azixxxxx/rastra" target="_blank" rel="noopener">GITHUB REPO ↗</a>
+      <a href="https://github.com/azixxxxx/rastra/releases/tag/v2.4.2" target="_blank" rel="noopener">RELEASE v2.4.2 ↗</a>
+    </div>
+  </aside>
+
+  <main class="stage" id="stage">
+    <iframe
+      id="viewport"
+      class="viewport"
+      title="Rastra Website Entry"
+      src="about:blank"
+      allow="clipboard-write"
+      referrerpolicy="no-referrer"
+    ></iframe>
+  </main>
+
+  <script type="module" src="./shell.js"></script>
+</body>
+</html>

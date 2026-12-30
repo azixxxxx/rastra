@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="twilight">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rastra v2.4.2 — Live Wallpaper Engine &amp; Real-Time GPU Effects Studio</title>
+  <meta name="description" content="Rastra v2.4.2 — MIT-licensed live wallpaper engine and real-time GPU Effects Studio for macOS 15+ Apple Silicon and Windows 11. 98 GPU effects, 95 WGSL shaders, 3.62 MiB single binary.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./css/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#studio">Skip to content</a>
+
+  <!-- ===================== Top Command Blade ===================== -->
+  <header class="blade" id="blade" role="banner" aria-label="Rastra site command blade">
+    <span class="reg tl" aria-hidden="true">+</span>
+    <span class="reg tr" aria-hidden="true">+</span>
+    <span class="reg bl" aria-hidden="true">+</span>
+    <span class="reg br" aria-hidden="true">+</span>
+
+    <div class="blade-brand">
+      <span class="accent-sq" aria-hidden="true"></span>
+      <span class="brand-name">RASTRA</span>
+      <span class="brand-sub">v2.4.2</span>
+    </div>
+
+    <nav class="blade-tabs" aria-label="Sections">
+      <a class="tab" href="#studio" data-zone="studio"><span class="tab-idx">00</span><span class="tab-label">STUDIO</span></a>
+      <a class="tab" href="#themes" data-zone="themes"><span class="tab-idx">01</span><span class="tab-label">THEMES</span></a>
+      <a class="tab" href="#fx" data-zone="fx"><span class="tab-idx">02</span><span class="tab-label">FX</span></a>
+      <a class="tab" href="#library" data-zone="library"><span class="tab-idx">03</span><span class="tab-label">LIBRARY</span></a>
+      <a class="tab" href="#measure" data-zone="measure"><span class="tab-idx">04</span><span class="tab-label">MEASURE</span></a>
+      <a class="tab" href="#download" data-zone="download"><span class="tab-idx">05</span><span class="tab-label">DOWNLOAD</span></a>
+    </nav>
+
+    <div class="blade-telemetry" aria-label="Live lab telemetry">
+      <span class="tele-item"><span class="tele-k">LAB</span> <span class="tele-v" id="tele-fps">-- FPS</span></span>
+      <span class="tele-item tele-optional"><span class="tele-k">ENGINE</span> <span class="tele-v">WEBGL2 DEMO</span></span>
+    </div>
+
+    <div class="blade-actions">
+      <button type="button" class="icon-btn" id="blade-pause" aria-pressed="false" title="Pause / resume the live lab">&#10074;&#10074;</button>
+      <div class="swatches" role="group" aria-label="Theme">
+        <button type="button" class="swatch" data-theme-set="twilight" style="--sw:#262A30" title="01 Twilight Slate" aria-label="Theme 01 Twilight Slate" aria-pressed="true"></button>
+        <button type="button" class="swatch" data-theme-set="mist" style="--sw:#ECEEF0" title="02 Morning Mist" aria-label="Theme 02 Morning Mist" aria-pressed="false"></button>
+        <button type="button" class="swatch" data-theme-set="limestone" style="--sw:#E8E3DA" title="03 Limestone Braun" aria-label="Theme 03 Limestone Braun" aria-pressed="false"></button>
+        <button type="button" class="swatch" data-theme-set="blueprint" style="--sw:#DDE4EC" title="04 Blueprint Fog" aria-label="Theme 04 Blueprint Fog" aria-pressed="false"></button>
+        <button type="button" class="swatch" data-theme-set="celadon" style="--sw:#DFE5DF" title="05 Celadon Sage" aria-label="Theme 05 Celadon Sage" aria-pressed="false"></button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===================== Right zone rail ===================== -->
+  <nav class="zone-rail" aria-label="Zone index">
+    <a href="#studio" data-zone="studio"><span>00</span> STUDIO</a>
+    <a href="#themes" data-zone="themes"><span>01</span> THEMES</a>
+    <a href="#fx" data-zone="fx"><span>02</span> FX</a>
+    <a href="#library" data-zone="library"><span>03</span> LIBRARY</a>
+    <a href="#measure" data-zone="measure"><span>04</span> MEASURE</a>
+    <a href="#download" data-zone="download"><span>05</span> DOWNLOAD</a>
+  </nav>
+
+  <main id="main">
+    <!-- ===================== 00 / STUDIO — live WebGL2 hero ===================== -->
+    <section class="hero" id="studio" aria-label="Live shader lab">
+      <canvas id="gl" class="hero-canvas" aria-label="Live WebGL2 demonstration of Rastra WGSL shader math"></canvas>
+      <img class="hero-fallback" id="hero-fallback" src="../showcase/hero-bauhaus.svg" alt="Rastra v2.4.2 archival Bauhaus render (WebGL2 fallback)" hidden>
+      <div class="wipe-line" id="wipe-line" hidden aria-hidden="true"><span class="wipe-handle"></span></div>
+
+      <div class="hero-inner">
+        <div class="hero-copy">
+          <p class="kicker"><span class="accent-sq" aria-hidden="true"></span>RELEASE v2.4.2 · MIT LICENSE · macOS 15+ ARM64 · WINDOWS 11 x64</p>
+          <h1 class="wordmark">RASTRA</h1>
+          <p class="tagline">Live wallpaper engine &amp; real-time GPU Effects Studio.<br>Rust + naga WGSL &rarr; Metal / D3D11, <span class="mono">0px</span> Morning-Dew glass.</p>
+          <dl class="hero-telemetry">
+            <div><dt>SINGLE BINARY</dt><dd>3.62 <span>MiB</span></dd></div>
+            <div><dt>GPU EFFECTS</dt><dd>98 <span>FX</span></dd></div>
+            <div><dt>WGSL SHADERS</dt><dd>95 <span>curated</span></dd></div>
+            <div><dt>STATIC CPU/GPU</dt><dd>0.00<span>%</span></dd></div>
+          </dl>
+        </div>
+
+        <div class="fx-slab" id="fx-slab" role="group" aria-label="Live FX lab controls">
+          <span class="reg tl" aria-hidden="true">+</span>
+          <span class="reg tr" aria-hidden="true">+</span>
+          <span class="reg bl" aria-hidden="true">+</span>
+          <span class="reg br" aria-hidden="true">+</span>
+
+          <div class="slab-head">
+            <span class="slab-title" id="slab-title">SOLAR CORONA · FLUTED GLASS</span>
+            <span class="slab-count mono" id="slab-res">—</span>
+          </div>
+
+          <div class="slab-row" role="group" aria-label="Scene shader">
+            <span class="slab-k">SCENE</span>
+            <div class="seg" id="seg-scene">
+              <button type="button" class="seg-btn" data-scene="0" aria-pressed="true">SOLAR CORONA</button>
+              <button type="button" class="seg-btn" data-scene="1" aria-pressed="false">DESSAU PLANES</button>
+            </div>
+          </div>
+
+          <div class="slab-row" role="group" aria-label="FX mode">
+            <span class="slab-k">FX</span>
+            <div class="seg seg-wrap" id="seg-fx">
+              <button type="button" class="seg-btn" data-fx="0" aria-pressed="false">ORIGINAL</button>
+              <button type="button" class="seg-btn" data-fx="1" aria-pressed="false">ASCII</button>
+              <button type="button" class="seg-btn" data-fx="2" aria-pressed="false">ISO EXTRUDE</button>
+              <button type="button" class="seg-btn" data-fx="3" aria-pressed="true">FLUTED GLASS</button>
+              <button type="button" class="seg-btn" data-fx="4" aria-pressed="false">DOT MATRIX</button>
+            </div>
+          </div>
+
+          <div class="slab-row slab-sliders">
+            <label class="slider-row">
+              <span class="slab-k">DENSITY</span>
+              <input type="range" id="sl-density" min="16" max="96" step="1" value="64" aria-label="FX density">
+              <output class="mono" id="out-density" for="sl-density">64</output>
+            </label>
+            <label class="slider-row">
+              <span class="slab-k">SCALE</span>
+              <input type="range" id="sl-scale" min="60" max="180" step="1" value="100" aria-label="Scale">
+              <output class="mono" id="out-scale" for="sl-scale">1.00×</output>
+            </label>
+            <label class="slider-row">
+              <span class="slab-k">SPEED</span>
+              <input type="range" id="sl-speed" min="0" max="200" step="1" value="100" aria-label="Animation speed">
+              <output class="mono" id="out-speed" for="sl-speed">1.00×</output>
+            </label>
+          </div>
+
+          <div class="slab-row slab-buttons">
+            <button type="button" class="btn" id="btn-ab" aria-pressed="true">[ A/B ]</button>
+            <button type="button" class="btn" id="btn-pause" aria-pressed="false">[ PAUSE ]</button>
+            <button type="button" class="btn" id="btn-reset">[ RESET ]</button>
+            <span class="wipe-read mono" id="wipe-read">BEFORE · 42% · AFTER</span>
+          </div>
+
+          <p class="slab-note" id="slab-note">Browser WebGL2 demonstration of Rastra&rsquo;s WGSL math (GLSL ES 3.00 port). Drag the canvas to move the A/B wipe · arrow keys nudge · the desktop engine compiles original WGSL via naga.</p>
+          <p class="slab-note slab-fallback-note" id="slab-fallback-note" hidden></p>
+        </div>
+      </div>
+    </section>
+
+    <img class="divider" src="../showcase/divider-bauhaus.svg" alt="" aria-hidden="true">
+
+    <!-- ===================== 01 / THEMES ===================== -->
+    <section class="zone" id="themes" aria-labelledby="themes-h">
+      <header class="zone-head">
+        <p class="zone-index mono">01 / THEMES</p>
+        <h2 id="themes-h">Five architectural grounds.<br>One accent per theme.</h2>
+        <p class="zone-lede">Every floating surface composites Morning-Dew glass over the ground. Primary ink holds <span class="mono">&ge; 7:1</span>, muted ink <span class="mono">&ge; 4.5:1</span>, UI boundaries <span class="mono">&ge; 3:1</span> after compositing — measured live below, in this browser, against the actual composited colors.</p>
+      </header>
+
+      <div class="theme-grid" id="theme-grid"><!-- built by main.js --></div>
+
+      <figure class="plate">
+        <img src="../showcase/themes-bauhaus.svg" alt="Archival plate: the five built-in Bauhaus themes with ground, glass, ink and accent swatches" loading="lazy">
+        <figcaption class="mono">ARCHIVAL PLATE · 5 BUILT-IN THEMES · TOKENS VERIFIED AGAINST crates/bp-ui/src/theme.rs</figcaption>
+      </figure>
+    </section>
+
+    <img class="divider" src="../showcase/divider-bauhaus.svg" alt="" aria-hidden="true" loading="lazy">
+
+    <!-- ===================== 02 / FX ===================== -->
+    <section class="zone" id="fx" aria-labelledby="fx-h">
+      <header class="zone-head">
+        <p class="zone-index mono">02 / EFFECTS STUDIO</p>
+        <h2 id="fx-h">98 SOTA anti-blur GPU effects.<br>Zero NaN. Zero array spills.</h2>
+        <p class="zone-lede">Direct Metal / D3D11 renders from Rastra v2.4.2 over the Solar Corona shader. <span class="mono">98/98</span> automated <span class="mono">fx-qa</span> PASS on macOS Metal (<span class="mono">max_msl = 41,414 B</span>) and Win11 D3D11 (<span class="mono">max_hlsl = 37,610 B</span>).</p>
+      </header>
+
+      <figure class="plate plate-zoom">
+        <button type="button" class="zoom-btn" data-zoom="../showcase/fx-gallery-bauhaus.jpg" data-zoom-alt="Eight live Metal renders from the 98 SOTA GPU effects suite over the Solar Corona shader" aria-label="Zoom: FX gallery render">
+          <img src="../showcase/fx-gallery-bauhaus.jpg" alt="Eight live Metal renders from the 98 SOTA GPU effects suite: Original Solar Corona, ASCII Matrix, Iso Extrude, Halftone Print, Fluted Glass, Risograph, Pixel Sort, Topography" loading="lazy">
+        </button>
+        <figcaption class="mono">DIRECT METAL RENDER · ORIGINAL / ASCII / ISO EXTRUDE / HALFTONE / FLUTED GLASS / RISOGRAPH / PIXEL SORT / TOPOGRAPHY — CLICK TO INSPECT</figcaption>
+      </figure>
+
+      <div class="fx-explorer" id="fx-explorer">
+        <div class="explorer-bar" role="group" aria-label="FX category filter" id="fx-chips"><!-- built by main.js --></div>
+        <p class="explorer-count mono" id="fx-count" aria-live="polite"></p>
+        <ul class="fx-list" id="fx-list"><!-- built by main.js --></ul>
+        <div class="empty-state" id="fx-empty" hidden>
+          <p class="mono">NO MODES MATCH THIS FILTER.</p>
+          <button type="button" class="btn" id="fx-reset">[ CLEAR FILTER ]</button>
+        </div>
+      </div>
+
+      <figure class="plate plate-zoom">
+        <button type="button" class="zoom-btn" data-zoom="../showcase/shaders-strip-bauhaus.jpg" data-zoom-alt="Four built-in procedural WGSL shaders: Dessau Composition, Topo Blueprint CAD, Terracotta Dunes, Nebula" aria-label="Zoom: built-in WGSL shaders strip">
+          <img src="../showcase/shaders-strip-bauhaus.jpg" alt="Four built-in procedural WGSL shaders: Dessau Composition, Topo Blueprint CAD, Terracotta Dunes, Nebula" loading="lazy">
+        </button>
+        <figcaption class="mono">95 CURATED WGSL SHADERS · ZERO EXTERNAL MEDIA · COMPILED TO NATIVE METAL &amp; D3D11 · 2.73–3.29 MiB ACTIVE · 0.40–0.64 MiB AUTO-PAUSED · WIN11 INTEL Xe · 2880×1800 WORKING SET PRIVATE</figcaption>
+      </figure>
+    </section>
+
+    <img class="divider" src="../showcase/divider-bauhaus.svg" alt="" aria-hidden="true" loading="lazy">
+
+    <!-- ===================== 03 / LIBRARY ===================== -->
+    <section class="zone" id="library" aria-labelledby="library-h">
+      <header class="zone-head">
+        <p class="zone-index mono">03 / DISCOVERY LIBRARY</p>
+        <h2 id="library-h">Ninety-five curated shaders.<br>Seven discovery sources.</h2>
+        <p class="zone-lede">The desktop app aggregates <span class="mono">ALL · GALLERY · WALLHAVEN · WEBB/ESO · ANIME · ALPHA · SHADERS</span> behind one purity gate with a <span class="mono">2 GiB</span> LRU cache. This browser demo indexes the real local catalog — all 95 built-in WGSL specs extracted from <span class="mono">crates/bp-core/src/shader_catalog.rs</span>.</p>
+      </header>
+
+      <div class="lib-explorer" id="lib-explorer">
+        <div class="explorer-bar" role="group" aria-label="Source filter" id="lib-tabs"><!-- built by main.js --></div>
+        <div class="lib-controls">
+          <div class="explorer-bar" role="group" aria-label="Purity filter" id="lib-purity"><!-- built by main.js --></div>
+          <label class="search-row">
+            <span class="slab-k">SEARCH</span>
+            <input type="search" id="lib-search" placeholder="English shader names / schools · e.g. aurora, optics, dunes" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-small" id="lib-search-clear" aria-label="Clear search">[×]</button>
+          </label>
+        </div>
+        <div class="explorer-bar explorer-schools" role="group" aria-label="School filter" id="lib-schools"><!-- built by main.js --></div>
+        <p class="explorer-count mono" id="lib-count" aria-live="polite"></p>
+        <ul class="lib-list" id="lib-list"><!-- built by main.js --></ul>
+        <div class="empty-state" id="lib-empty" hidden>
+          <p class="mono" id="lib-empty-msg">NO ENTRIES MATCH.</p>
+          <button type="button" class="btn" id="lib-reset">[ CLEAR ALL FILTERS ]</button>
+        </div>
+        <aside class="lib-detail" id="lib-detail" aria-live="polite" hidden>
+          <p class="mono lib-detail-id" id="lib-detail-id"></p>
+          <p class="lib-detail-name" id="lib-detail-name"></p>
+          <p class="lib-detail-about" id="lib-detail-about"></p>
+        </aside>
+      </div>
+
+      <div class="shot-strip">
+        <figure class="plate plate-zoom">
+          <button type="button" class="zoom-btn" data-zoom="../showcase/screen-library-celadon.jpg" data-zoom-alt="Rastra Library view in Celadon Sage: full-bleed masonry wall, 7 source tabs, purity pill" aria-label="Zoom: Library view, Celadon Sage">
+            <img src="../showcase/screen-library-celadon.jpg" alt="Rastra Library view in Celadon Sage: full-bleed 4-column masonry artwork wall with 7 source tabs and SFW purity pill" loading="lazy">
+          </button>
+          <figcaption class="mono">LIBRARY · CELADON SAGE · 4-COLUMN VIRTUALIZED MASONRY · 7 SOURCE TABS · 1-CLICK PURITY PILL</figcaption>
+        </figure>
+        <figure class="plate plate-zoom">
+          <button type="button" class="zoom-btn" data-zoom="../showcase/screen-library-twilight.jpg" data-zoom-alt="Rastra Library view in Twilight Slate dark theme" aria-label="Zoom: Library view, Twilight Slate">
+            <img src="../showcase/screen-library-twilight.jpg" alt="Rastra Library view in Twilight Slate dark theme" loading="lazy">
+          </button>
+          <figcaption class="mono">LIBRARY · TWILIGHT SLATE · DARK ARCHITECTURAL DEFAULT</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <img class="divider" src="../showcase/divider-bauhaus.svg" alt="" aria-hidden="true" loading="lazy">
+
+    <!-- ===================== 04 / MEASURE ===================== -->
+    <section class="zone" id="measure" aria-labelledby="measure-h">
+      <header class="zone-head">
+        <p class="zone-index mono">04 / MEASURED PERFORMANCE</p>
+        <h2 id="measure-h">Every number measured.<br>Every condition stated.</h2>
+        <p class="zone-lede">Release gates <span class="mono">G0–G7</span>: strict clippy, zero MSVC / metal warnings, <span class="mono">98/98</span> fx-qa, <span class="mono">59/59</span> live Win32 UI click-through suites, and a multi-hour soak. Full reports in <span class="mono">docs/wiki/performance-and-qa.md</span>.</p>
+      </header>
+
+      <div class="score-cards">
+        <div class="score-card"><p class="score-v mono">3.62<span> MiB</span></p><p class="score-k mono">macOS arm64 BUILD · 3,797,408 B · PACKAGED CLI 3.60 MiB (3,775,456 B) · BUDGET &le; 5.5 MiB</p></div>
+        <div class="score-card"><p class="score-v mono">4.19<span> MiB</span></p><p class="score-k mono">WIN11 x64 BINARY · 4,397,056 B · BUDGET &le; 5.5 MiB</p></div>
+        <div class="score-card"><p class="score-v mono">2.73–3.29<span> MiB</span></p><p class="score-k mono">WIN11 ACTIVE SHADER RAM · 2880×1800 INTEL Xe · WS PRIVATE</p></div>
+        <div class="score-card"><p class="score-v mono">0.40–0.64<span> MiB</span></p><p class="score-k mono">WIN11 INTEL Xe · 2880×1800 · OCCLUSION AUTO-PAUSED · DOWN FROM 152.7 MB</p></div>
+        <div class="score-card"><p class="score-v mono">22.0<span> ms</span></p><p class="score-k mono">WARM AURORA SWITCH · COLD FXC ~451–634 ms WIN11</p></div>
+        <div class="score-card"><p class="score-v mono">57.17<span> FPS</span></p><p class="score-k mono">PHASE 4 · 30.12 MIN @ 2880×1800 · WITHIN 120.43 MIN 4-PHASE SOAK · 100,580 FRAMES</p></div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="score-table">
+          <caption class="mono">v2.4.2 VERIFICATION SCORECARD — MEASUREMENT CONDITIONS VISIBLE PER ROW</caption>
+          <thead>
+            <tr><th scope="col">Metric</th><th scope="col">Budget</th><th scope="col">Measured</th><th scope="col">Conditions</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Single release binary</td><td class="mono">&le; 5.5 MiB</td><td class="mono">3.62 MiB macOS build · 3.60 MiB packaged CLI · 4.19 MiB Win11</td><td>macOS build 3,797,408 B · packaged CLI 3,775,456 B · rastra / rastra.exe, release profile</td></tr>
+            <tr><td>Active shader RAM</td><td class="mono">&le; 28 MiB</td><td class="mono">2.73–3.29 MiB</td><td>Win11, 2880×1800, Intel Xe, Working Set Private</td></tr>
+            <tr><td>Occlusion auto-paused RAM</td><td class="mono">&lt; 1 MiB</td><td class="mono">0.40–0.64 MiB</td><td>Win11 v2.4.2, 2880×1800 Intel Xe, maximized / F11 / popup-safe; down from 152.7 MB</td></tr>
+            <tr><td>Static wallpaper CPU / GPU</td><td class="mono">0.00%</td><td class="mono">0.00% / 0.00%</td><td>Win11 26H2 raised Progman, STATIC_WARP_DCOMP, 100% DWM visible</td></tr>
+            <tr><td>GUI closed footprint</td><td class="mono">0.0 MiB</td><td class="mono">0.0 MiB</td><td>Daemon-hosted native tray, verified over 107 open/close cycles</td></tr>
+            <tr><td>Preview SSD writes</td><td class="mono">0 B/s</td><td class="mono">0 B/s</td><td>ABI v3 in-memory ring</td></tr>
+            <tr><td>Cold FXC compile / warm switch</td><td class="mono">&lt; 1 s / &lt; 35 ms</td><td class="mono">~451–634 ms / 22.0 ms</td><td>Win11, single-mode codegen (~20× faster than 10.6 s)</td></tr>
+            <tr><td>98-FX GPU quality</td><td class="mono">98/98 PASS</td><td class="mono">98/98 PASS, 0 NaN</td><td>rastra fx-qa --all, macOS Metal + Win11 D3D11</td></tr>
+            <tr><td>Sustained soak</td><td class="mono">0 crashes / leaks</td><td class="mono">120.43 min 4-phase soak</td><td>Phase 4: 30.12 min @ 2880×1800 · 57.17 FPS mean · 100,580 frames · 0 crashes / handle leaks</td></tr>
+            <tr><td>Tests &amp; live UI checks</td><td class="mono">0 failures</td><td class="mono">778 macOS / 762 Win11 + 59/59</td><td>Unit &amp; golden tests + live Win32 UI click-through suites</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="shot-strip">
+        <figure class="plate plate-zoom">
+          <button type="button" class="zoom-btn" data-zoom="../showcase/screen-studio-twilight.jpg" data-zoom-alt="Rastra Studio view in Twilight Slate: command blade, Swiss index, 5x2 FX matrix" aria-label="Zoom: Studio view, Twilight Slate">
+            <img src="../showcase/screen-studio-twilight.jpg" alt="Rastra Studio view in Twilight Slate: floating command blade, unboxed Swiss index, sharp 0px FX slab with 5×2 category matrix" loading="lazy">
+          </button>
+          <figcaption class="mono">STUDIO · TWILIGHT SLATE · UNBOXED SWISS INDEX · 5×2 FX MATRIX WITH PINNED CLEAR</figcaption>
+        </figure>
+        <figure class="plate plate-zoom">
+          <button type="button" class="zoom-btn" data-zoom="../showcase/screen-studio-limestone.jpg" data-zoom-alt="Rastra Studio view in Limestone Braun light theme" aria-label="Zoom: Studio view, Limestone Braun">
+            <img src="../showcase/screen-studio-limestone.jpg" alt="Rastra Studio view in Limestone Braun light theme over live halftone artwork" loading="lazy">
+          </button>
+          <figcaption class="mono">STUDIO · LIMESTONE BRAUN · 1-TO-1 LIGHT-THEME LAYOUT INVARIANCE</figcaption>
+        </figure>
+        <figure class="plate plate-zoom">
+          <button type="button" class="zoom-btn" data-zoom="../showcase/screen-displays-blueprint.jpg" data-zoom-alt="Rastra Displays view in Blueprint Fog: monitor topology and theme selector" aria-label="Zoom: Displays view, Blueprint Fog">
+            <img src="../showcase/screen-displays-blueprint.jpg" alt="Rastra Displays view in Blueprint Fog: architectural dual-monitor blueprint schematic, render scale controls, 5-theme selector" loading="lazy">
+          </button>
+          <figcaption class="mono">DISPLAYS · BLUEPRINT FOG · TOPOLOGY · RENDER SCALE · AUTO-PAUSE · 5 THEMES</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <img class="divider" src="../showcase/divider-bauhaus.svg" alt="" aria-hidden="true" loading="lazy">
+
+    <!-- ===================== 05 / DOWNLOAD ===================== -->
+    <section class="zone" id="download" aria-labelledby="download-h">
+      <header class="zone-head">
+        <p class="zone-index mono">05 / INSTALL &amp; VERIFICATION</p>
+        <h2 id="download-h">One binary. Open channels.<br>Verify every byte.</h2>
+        <p class="zone-lede">Rastra ships exclusively through open channels (<span class="mono">MIT</span>, no store, no paid signing). Download from <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/tag/v2.4.2">GitHub Releases v2.4.2</a> and verify against <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/SHA256SUMS.txt">SHA256SUMS.txt</a>.</p>
+      </header>
+
+      <div class="dl-grid">
+        <article class="dl-card" aria-labelledby="dl-macos">
+          <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+          <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+          <h3 id="dl-macos">macOS 15+ <span class="mono">Apple Silicon · arm64 · Metal</span></h3>
+          <ul class="dl-actions">
+            <li><a class="btn btn-solid" target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/Rastra-2.4.2-macos-arm64.dmg">DOWNLOAD DMG · 2.62 MiB</a></li>
+            <li><a class="btn" target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-macos-arm64.tar.gz">CLI tar.gz · 2.09 MiB</a></li>
+          </ul>
+          <div class="cmd-block">
+            <p class="cmd-k mono">VERIFY</p>
+            <pre class="cmd mono"><code id="cmd-mac-verify">shasum -a 256 -c SHA256SUMS.txt</code></pre>
+            <button type="button" class="btn btn-small copy-btn" data-copy="cmd-mac-verify">[ COPY ]</button>
+          </div>
+          <div class="cmd-block">
+            <p class="cmd-k mono">CLEAR QUARANTINE (AD-HOC SIGNED)</p>
+            <pre class="cmd mono"><code id="cmd-mac-quarantine">xattr -dr com.apple.quarantine /Applications/Rastra.app</code></pre>
+            <button type="button" class="btn btn-small copy-btn" data-copy="cmd-mac-quarantine">[ COPY ]</button>
+          </div>
+          <p class="dl-meta mono">PACKAGED CLI BINARY: 3.60 MiB (3,775,456 B) · APP BUILD: 3.62 MiB (3,797,408 B)</p>
+          <p class="dl-meta mono">HOMEBREW CASK MANIFEST: <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/blob/main/packaging/homebrew/rastra.rb">packaging/homebrew/rastra.rb</a></p>
+        </article>
+
+        <article class="dl-card" aria-labelledby="dl-win">
+          <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+          <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+          <h3 id="dl-win">Windows 11 <span class="mono">22H2/24H2/26H2+ · x64 · D3D11</span></h3>
+          <ul class="dl-actions">
+            <li><a class="btn btn-solid" target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-windows-x64.zip">DOWNLOAD ZIP · 2.09 MiB</a></li>
+            <li><a class="btn" target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/SHA256SUMS.txt">SHA256SUMS.txt</a></li>
+          </ul>
+          <div class="cmd-block">
+            <p class="cmd-k mono">VERIFY (POWERSHELL)</p>
+            <pre class="cmd mono"><code id="cmd-win-verify">Get-FileHash .\rastra-2.4.2-windows-x64.zip -Algorithm SHA256</code></pre>
+            <button type="button" class="btn btn-small copy-btn" data-copy="cmd-win-verify">[ COPY ]</button>
+          </div>
+          <div class="cmd-block">
+            <p class="cmd-k mono">LAUNCH</p>
+            <pre class="cmd mono"><code id="cmd-win-launch">.\rastra.exe gui
+.\rastra.exe autostart enable</code></pre>
+            <button type="button" class="btn btn-small copy-btn" data-copy="cmd-win-launch">[ COPY ]</button>
+          </div>
+          <p class="dl-meta mono">SCOOP + WINGET 1.6.0 MANIFESTS: <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/blob/main/packaging/scoop/rastra.json">scoop/rastra.json</a> · <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/tree/main/packaging/winget">packaging/winget/</a></p>
+        </article>
+      </div>
+
+      <p class="dl-note mono">WINDOWS ARM64 AND INTEL MAC ARE OUTSIDE THE MAINTAINED SCOPE (COMMUNITY PRS WELCOME). LEGACY BLOOD v0.0.19 IS ARCHIVED ON GIT TAG v1.0.0-blood-rc1. SOURCE: <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra">github.com/azixxxxx/rastra</a> · MSRV RUST 1.88.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-grid">
+      <p class="mono">RASTRA v2.4.2 · MIT LICENSE · SPDX-License-Identifier: MIT</p>
+      <p class="mono">RUST + naga WGSL&rarr;MSL/HLSL + clay.h (384 KiB STATIC ARENA) + NATIVE C23/ObjC HOST</p>
+      <p class="mono">THIS SITE IS AN INDEPENDENT BROWSER DEMONSTRATION. THE LAB RUNS GLSL ES 3.00 PORTS OF RASTRA&rsquo;S WGSL MATH IN WEBGL2 — THE DESKTOP ENGINE COMPILES THE ORIGINAL WGSL VIA naga.</p>
+      <nav class="footer-links" aria-label="External links">
+        <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra">REPO ↗</a>
+        <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/releases/tag/v2.4.2">RELEASE v2.4.2 ↗</a>
+        <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/blob/main/docs/DESIGN.md">DESIGN SYSTEM ↗</a>
+        <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/blob/main/docs/wiki/performance-and-qa.md">QA REPORTS ↗</a>
+        <a target="_blank" rel="noopener" href="https://github.com/azixxxxx/rastra/blob/main/LICENSE">LICENSE ↗</a>
+      </nav>
+    </div>
+  </footer>
+
+  <!-- ===================== Lightbox ===================== -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image inspection" hidden>
+    <div class="lightbox-bar">
+      <span class="mono" id="lightbox-caption"></span>
+      <button type="button" class="btn btn-small" id="lightbox-close" aria-label="Close inspection">[ ESC · CLOSE ]</button>
+    </div>
+    <img id="lightbox-img" alt="">
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

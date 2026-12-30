@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="twilight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rastra v2.4.2 — Live Wallpaper Engine &amp; Real-Time GPU Effects Studio</title>
+<meta name="description" content="Rastra v2.4.2 — MIT-licensed live wallpaper engine and real-time GPU Effects Studio. 98 SOTA effects, 95 curated WGSL shaders, five 0px Bauhaus themes, single release binary: 3.62 MiB (macOS arm64) / 4.19 MiB (Windows 11 x64).">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#262A30">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23262A30'/%3E%3Crect x='6' y='6' width='9' height='9' fill='%23D95F43'/%3E%3Crect x='17' y='17' width='9' height='9' fill='%23EAECEF'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./css/site.css">
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('rastra_site_theme');
+    if (t && /^(twilight|mist|limestone|blueprint|celadon)$/.test(t)) {
+      document.documentElement.setAttribute('data-theme', t);
+    }
+  } catch (e) { /* private mode: fall back to default theme */ }
+})();
+</script>
+</head>
+<body>
+
+<a class="skip" href="#lab">Skip to live shader lab</a>
+
+<!-- ══════════════ COMMAND BLADE ══════════════ -->
+<header class="blade" id="blade">
+  <span class="reg tl" aria-hidden="true">+</span>
+  <span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span>
+  <span class="reg br" aria-hidden="true">+</span>
+
+  <a class="brand" href="#lab" aria-label="Rastra v2.4.2 — back to top">
+    <span class="brand-sq" aria-hidden="true"></span>
+    <span class="brand-name">RASTRA</span>
+    <span class="brand-ver">v2.4.2</span>
+  </a>
+
+  <nav class="nav" id="nav" aria-label="Sections">
+    <a class="nav-a" href="#lab" data-nav="lab"><i>00</i><span>LAB</span></a>
+    <a class="nav-a" href="#themes" data-nav="themes"><i>01</i><span>THEMES</span></a>
+    <a class="nav-a" href="#fx" data-nav="fx"><i>02</i><span>FX</span></a>
+    <a class="nav-a" href="#library" data-nav="library"><i>03</i><span>LIBRARY</span></a>
+    <a class="nav-a" href="#screens" data-nav="screens"><i>04</i><span>SCREENS</span></a>
+    <a class="nav-a" href="#telemetry" data-nav="telemetry"><i>05</i><span>PERF</span></a>
+    <a class="nav-a" href="#install" data-nav="install"><i>06</i><span>INSTALL</span></a>
+  </nav>
+
+  <button type="button" class="nav-toggle" id="nav-toggle" aria-expanded="false" aria-controls="nav-drawer">INDEX</button>
+
+  <div class="swatches" id="swatches" role="group" aria-label="Theme">
+    <button type="button" class="sw" data-theme="twilight" aria-pressed="true" title="01 Twilight Slate"><span></span></button>
+    <button type="button" class="sw" data-theme="mist" aria-pressed="false" title="02 Morning Mist"><span></span></button>
+    <button type="button" class="sw" data-theme="limestone" aria-pressed="false" title="03 Limestone Braun"><span></span></button>
+    <button type="button" class="sw" data-theme="blueprint" aria-pressed="false" title="04 Blueprint Fog"><span></span></button>
+    <button type="button" class="sw" data-theme="celadon" aria-pressed="false" title="05 Celadon Sage"><span></span></button>
+  </div>
+</header>
+
+<div class="nav-drawer" id="nav-drawer" hidden>
+  <a href="#lab" data-nav="lab"><i>00</i> SHADER LAB</a>
+  <a href="#themes" data-nav="themes"><i>01</i> FIVE THEMES</a>
+  <a href="#fx" data-nav="fx"><i>02</i> 98 GPU EFFECTS</a>
+  <a href="#library" data-nav="library"><i>03</i> DISCOVERY LIBRARY</a>
+  <a href="#screens" data-nav="screens"><i>04</i> SCREENS</a>
+  <a href="#telemetry" data-nav="telemetry"><i>05</i> TELEMETRY</a>
+  <a href="#install" data-nav="install"><i>06</i> INSTALL &amp; VERIFY</a>
+</div>
+
+<!-- ══════════════ SHEET SPINE ══════════════ -->
+<aside class="spine" aria-hidden="true">
+  <span class="spine-mark">+</span>
+  <span class="spine-label" id="spine-label">00 / LAB</span>
+  <span class="spine-rail"><i id="spine-fill"></i></span>
+  <span class="spine-mark">+</span>
+</aside>
+
+<main>
+
+<!-- ══════════════ 00 · LIVE SHADER LAB ══════════════ -->
+<section class="hero" id="lab" aria-labelledby="hero-title">
+  <div class="hero-stage" id="hero-stage">
+    <span class="hreg tl" aria-hidden="true">+</span>
+    <span class="hreg tr" aria-hidden="true">+</span>
+    <span class="hreg bl" aria-hidden="true">+</span>
+    <span class="hreg br" aria-hidden="true">+</span>
+    <canvas id="lab-canvas" aria-hidden="true"></canvas>
+    <div class="lab-fallback" id="lab-fallback" aria-hidden="true" hidden></div>
+    <div class="hero-veil" aria-hidden="true"></div>
+    <div class="ab" id="ab" role="slider" tabindex="0" aria-label="A / B effect split wipe" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-valuetext="50 percent source, 50 percent effect">
+      <span class="ab-line" aria-hidden="true"></span>
+      <span class="ab-grip" aria-hidden="true"><b>◀</b><b>▶</b></span>
+    </div>
+    <div class="ab-tags" id="ab-tags" aria-hidden="true">
+      <span class="ab-tag ab-tag-a">A · SOURCE</span>
+      <span class="ab-tag ab-tag-b">B · <b id="ab-fx-name">ASCII</b></span>
+    </div>
+  </div>
+
+  <div class="hero-head">
+    <p class="kicker"><span class="sq" aria-hidden="true"></span>MIT LICENSE · RUST + NAGA + CLAY.H · RELEASE v2.4.2</p>
+    <h1 id="hero-title">RASTRA</h1>
+    <p class="dek">Live wallpaper engine and real-time <strong>GPU Effects Studio</strong>. 98 SOTA effects, 95 curated WGSL shaders and five <strong>0&nbsp;px</strong> Bauhaus themes — <strong>3.62&nbsp;MiB</strong> (macOS arm64) / <strong>4.19&nbsp;MiB</strong> (Windows&nbsp;11 x64).</p>
+    <p class="hero-cta">
+      <a class="btn btn-solid" href="#install">DOWNLOAD v2.4.2</a>
+      <a class="btn" href="#telemetry">MEASURED NUMBERS</a>
+    </p>
+    <ul class="hero-stats" aria-label="Key figures">
+      <li><b>3.62 MiB</b><span>ONE BINARY · ARM64</span></li>
+      <li><b>98/98</b><span>FX-QA PASS · 0 NaN</span></li>
+      <li><b>2.73–3.29 MiB</b><span>WIN11 ACTIVE WSPRIV</span></li>
+      <li><b>0.00%</b><span>STATIC CPU / GPU</span></li>
+    </ul>
+  </div>
+
+  <div class="hero-foot">
+    <nav class="plate-index" aria-label="Source shader plate">
+      <p class="index-title">SOURCE PLATE <span id="lab-src-meta">KERNEL 11</span></p>
+      <button type="button" class="index-row is-on" data-source="0" aria-pressed="true">
+        <i class="index-sq" aria-hidden="true"></i>
+        <span class="index-no">01</span>
+        <span class="index-name">Solar Corona</span>
+        <span class="index-tag">CELESTIAL</span>
+      </button>
+      <button type="button" class="index-row" data-source="1" aria-pressed="false">
+        <i class="index-sq" aria-hidden="true"></i>
+        <span class="index-no">02</span>
+        <span class="index-name">Dessau Composition</span>
+        <span class="index-tag">KINETIC</span>
+      </button>
+      <p class="index-note">Browser GLSL ES 3.00 port of Rastra's WGSL kernels — a demonstration, not the native Metal / D3D11 app.</p>
+    </nav>
+
+    <aside class="fxslab" aria-label="WebGL2 shader lab controls">
+      <header class="fxslab-head">
+        <span class="fxslab-title">GPU FX LAB <em>WEBGL2</em></span>
+        <span class="fxslab-actions">
+          <button type="button" class="mini" id="lab-pause" aria-pressed="false">PAUSE</button>
+          <button type="button" class="mini" id="lab-reset">RESET</button>
+        </span>
+      </header>
+
+      <div class="fxslab-row" role="group" aria-label="Effect mode">
+        <button type="button" class="chip" data-fx="0" aria-pressed="false">ORIGINAL</button>
+        <button type="button" class="chip is-on" data-fx="1" aria-pressed="true">ASCII</button>
+        <button type="button" class="chip" data-fx="2" aria-pressed="false">FLUTED GLASS</button>
+        <button type="button" class="chip" data-fx="3" aria-pressed="false">HALFTONE</button>
+      </div>
+
+      <div class="fxslab-sliders">
+        <label class="slider">
+          <span>SPEED</span>
+          <input type="range" id="s-speed" min="0" max="200" value="100" step="1" aria-label="Animation speed">
+          <output id="o-speed">1.00</output>
+        </label>
+        <label class="slider">
+          <span>SCALE</span>
+          <input type="range" id="s-scale" min="60" max="180" value="100" step="1" aria-label="Plate scale">
+          <output id="o-scale">1.00</output>
+        </label>
+        <label class="slider">
+          <span>DENSITY</span>
+          <input type="range" id="s-density" min="0" max="100" value="52" step="1" aria-label="Effect density">
+          <output id="o-density">0.52</output>
+        </label>
+      </div>
+
+      <footer class="fxslab-foot">
+        <span id="lab-frame">FRAME — ms</span>
+        <span id="lab-res">— × —</span>
+        <span id="lab-state">LIVE</span>
+      </footer>
+      <p class="fxslab-note" id="lab-note" role="status" aria-live="polite" hidden></p>
+    </aside>
+  </div>
+</section>
+
+<!-- ══════════════ 01 · THEMES ══════════════ -->
+<section class="plate" id="themes" aria-labelledby="themes-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">01</p>
+    <h2 id="themes-title">Five themes.<br>One <em>0 px</em> grid.</h2>
+    <p class="plate-meta">TAP A PLATE TO SWITCH · PERSISTED IN <code>localStorage</code></p>
+  </header>
+
+  <div class="plate-body themes-body">
+    <div class="themes-copy reveal">
+      <p class="lede">Every floating surface is composited by <code>clay.h</code> in a <code>384 KiB</code> static arena over the live canvas: quarter-resolution dual-Kawase blur, <code>64×64</code> blue-noise condensation grain, pixel-snapped <code>1 px</code> hairlines and <code>+</code> corner registration ticks. Corners stay at exactly <code>0 px</code>.</p>
+      <p><code>ensure_contrast_color()</code> enforces <strong>≥ 7:1</strong> primary ink, <strong>≥ 4.5:1</strong> muted ink and <strong>≥ 3:1</strong> control borders against the composited glass fill — in all five themes, over bright and dark wallpapers. <code>AUTO ADAPT TO WALLPAPER</code> swaps polarity by average frame luminance with <code>0.48 / 0.56</code> hysteresis.</p>
+      <p class="micro">Ratios below are measured in your browser from the composited glass fill over each theme's ground, using the exact tokens from <code>crates/bp-ui/src/theme.rs</code>.</p>
+    </div>
+
+    <div class="theme-rack" id="theme-rack" role="group" aria-label="Architectural themes">
+      <button type="button" class="tcard" data-theme="twilight" aria-pressed="true">
+        <span class="tcard-plate">
+          <span class="tcard-accent"></span>
+          <span class="tcard-sw" style="background:#262A30"></span>
+          <span class="tcard-sw" style="background:#343A43"></span>
+          <span class="tcard-sw" style="background:#EAECEF"></span>
+          <span class="tcard-sw" style="background:#A4ADBA"></span>
+          <span class="tcard-sw" style="background:#D95F43"></span>
+        </span>
+        <span class="tcard-name">01 · Twilight Slate</span>
+        <span class="tcard-pol">DARK · CORAL-VERMILION</span>
+        <span class="tcard-hex">#262A30 · #D95F43</span>
+        <span class="tcard-ratio" data-ratio="twilight">—</span>
+      </button>
+      <button type="button" class="tcard" data-theme="mist" aria-pressed="false">
+        <span class="tcard-plate">
+          <span class="tcard-accent"></span>
+          <span class="tcard-sw" style="background:#ECEEF0"></span>
+          <span class="tcard-sw" style="background:#F7F9FA"></span>
+          <span class="tcard-sw" style="background:#16181A"></span>
+          <span class="tcard-sw" style="background:#5A626A"></span>
+          <span class="tcard-sw" style="background:#C83820"></span>
+        </span>
+        <span class="tcard-name">02 · Morning Mist</span>
+        <span class="tcard-pol">LIGHT · BAUHAUS VERMILION</span>
+        <span class="tcard-hex">#ECEEF0 · #C83820</span>
+        <span class="tcard-ratio" data-ratio="mist">—</span>
+      </button>
+      <button type="button" class="tcard" data-theme="limestone" aria-pressed="false">
+        <span class="tcard-plate">
+          <span class="tcard-accent"></span>
+          <span class="tcard-sw" style="background:#E8E3DA"></span>
+          <span class="tcard-sw" style="background:#F4EFE6"></span>
+          <span class="tcard-sw" style="background:#1D1B18"></span>
+          <span class="tcard-sw" style="background:#686056"></span>
+          <span class="tcard-sw" style="background:#AE5018"></span>
+        </span>
+        <span class="tcard-name">03 · Limestone Braun</span>
+        <span class="tcard-pol">LIGHT · BURNT OCHRE</span>
+        <span class="tcard-hex">#E8E3DA · #AE5018</span>
+        <span class="tcard-ratio" data-ratio="limestone">—</span>
+      </button>
+      <button type="button" class="tcard" data-theme="blueprint" aria-pressed="false">
+        <span class="tcard-plate">
+          <span class="tcard-accent"></span>
+          <span class="tcard-sw" style="background:#DDE4EC"></span>
+          <span class="tcard-sw" style="background:#EAF0F6"></span>
+          <span class="tcard-sw" style="background:#141D28"></span>
+          <span class="tcard-sw" style="background:#4E6074"></span>
+          <span class="tcard-sw" style="background:#2653B8"></span>
+        </span>
+        <span class="tcard-name">04 · Blueprint Fog</span>
+        <span class="tcard-pol">LIGHT · BAUHAUS COBALT</span>
+        <span class="tcard-hex">#DDE4EC · #2653B8</span>
+        <span class="tcard-ratio" data-ratio="blueprint">—</span>
+      </button>
+      <button type="button" class="tcard" data-theme="celadon" aria-pressed="false">
+        <span class="tcard-plate">
+          <span class="tcard-accent"></span>
+          <span class="tcard-sw" style="background:#DFE5DF"></span>
+          <span class="tcard-sw" style="background:#EFF3EF"></span>
+          <span class="tcard-sw" style="background:#18201B"></span>
+          <span class="tcard-sw" style="background:#546258"></span>
+          <span class="tcard-sw" style="background:#857218"></span>
+        </span>
+        <span class="tcard-name">05 · Celadon Sage</span>
+        <span class="tcard-pol">LIGHT · MUTED BRASS</span>
+        <span class="tcard-hex">#DFE5DF · #857218</span>
+        <span class="tcard-ratio" data-ratio="celadon">—</span>
+      </button>
+    </div>
+  </div>
+</section>
+
+<!-- ══════════════ 02 · GPU EFFECTS ══════════════ -->
+<section class="plate" id="fx" aria-labelledby="fx-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">02</p>
+    <h2 id="fx-title">98 SOTA effects<br>on any source.</h2>
+    <p class="plate-meta">5-TAP CATMULL-ROM · 1 PX ANALYTICAL AA · 0 LOCAL ARRAY SPILLS</p>
+  </header>
+
+  <div class="plate-body">
+    <p class="lede reveal">Stack any of <strong>98 anti-blur GPU effects</strong> over a 4K or 8K image, a video, a 2D scene or a procedural shader. Every mode is transpiled by <code>naga</code> from one WGSL source to Metal Shading Language and HLSL SM 5.0, QA'd headlessly with <code>rastra fx-qa --all</code> — <strong>98/98 PASS</strong>, <strong>0 NaN</strong>, cold FXC compile in <code>~451–634 ms</code>, warm switch in <code>22.0 ms</code>.</p>
+
+    <figure class="bleed-fig reveal">
+      <div class="bleed-frame">
+        <img src="../showcase/fx-gallery-bauhaus.jpg" width="1920" height="798" loading="lazy" decoding="async" alt="Eight live Metal renders from Rastra's 98 SOTA GPU effects: original Solar Corona, ASCII matrix, iso extrude, halftone print, fluted glass, risograph, pixel sort and topography.">
+      </div>
+      <figcaption><b>FIG. 02.1</b> — Eight live Apple Metal renders from the 98-mode suite: <code>01 ORIGINAL (SOLAR CORONA)</code>, <code>02 ASCII MATRIX</code>, <code>03 ISO EXTRUDE</code>, <code>04 HALFTONE PRINT</code>, <code>05 FLUTED GLASS</code>, <code>06 RISOGRAPH</code>, <code>07 PIXEL SORT</code>, <code>08 TOPOGRAPHY</code>. Source: <code>shaders/fx/</code>, <code>v2.4.2</code>.</figcaption>
+    </figure>
+
+    <div class="explorer" id="fx-explorer">
+      <div class="explorer-bar">
+        <h3 class="explorer-title">EFFECT INDEX <span>98 ACTIVE MODES</span></h3>
+        <div class="chips" id="fx-cats" role="group" aria-label="Effect category">
+          <button type="button" class="chip is-on" data-cat="all" aria-pressed="true">ALL</button>
+          <button type="button" class="chip" data-cat="grid" aria-pressed="false">GRID</button>
+          <button type="button" class="chip" data-cat="print" aria-pressed="false">PRINT</button>
+          <button type="button" class="chip" data-cat="geo" aria-pressed="false">GEO</button>
+          <button type="button" class="chip" data-cat="glass" aria-pressed="false">GLASS</button>
+          <button type="button" class="chip" data-cat="light" aria-pressed="false">LIGHT</button>
+          <button type="button" class="chip" data-cat="paint" aria-pressed="false">PAINT</button>
+          <button type="button" class="chip" data-cat="glitch" aria-pressed="false">GLITCH</button>
+          <button type="button" class="chip" data-cat="warp" aria-pressed="false">WARP</button>
+          <button type="button" class="chip" data-cat="live" aria-pressed="false">LIVE</button>
+        </div>
+        <div class="explorer-search">
+          <label class="field">
+            <span class="field-k">SEARCH</span>
+            <input type="search" id="fx-q" placeholder="ascii, glass, glitch…" autocomplete="off" spellcheck="false" aria-label="Search effects">
+          </label>
+          <button type="button" class="mini mini-b" id="fx-clear">CLEAR</button>
+          <output class="count" id="fx-count">98 / 98</output>
+        </div>
+      </div>
+
+      <ol class="fx-list" id="fx-list" aria-live="polite"></ol>
+
+      <div class="empty" id="fx-empty" hidden>
+        <p class="empty-k">NO MATCH IN THE 98-MODE SUITE</p>
+        <p class="empty-c">Nothing in the active index matches that filter. Rastra's full pipeline also exposes <code>Rastra&nbsp;FX</code> legacy modes <code>01–30</code> and <code>69</code> modular modes <code>31–99</code>.</p>
+        <button type="button" class="mini" id="fx-empty-clear">RESET FILTER</button>
+      </div>
+
+      <p class="explorer-more"><button type="button" class="mini" id="fx-more">SHOW ALL 98 MODES</button></p>
+    </div>
+
+    <figure class="bleed-fig reveal">
+      <div class="bleed-frame">
+        <img src="../showcase/shaders-strip-bauhaus.jpg" width="1920" height="466" loading="lazy" decoding="async" alt="Four of Rastra's 95 built-in procedural WGSL shaders: Dessau Composition, Topo Blueprint CAD, Terracotta Dunes and Nebula.">
+      </div>
+      <figcaption><b>FIG. 02.2</b> — <code>95</code> curated built-in WGSL shaders (including <code>12</code> community entries) compile to native Metal and D3D11 with zero external media. <code>crates/bp-importers</code> (<code>#![forbid(unsafe_code)]</code>) also converts local <strong>ISF</strong> (<code>.fs</code>) and <strong>Shadertoy</strong> (<code>mainImage</code>) shaders, and imports Lospec <code>.hex</code> / GIMP <code>.gpl</code> / JASC <code>.pal</code> palettes.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ══════════════ 03 · DISCOVERY LIBRARY ══════════════ -->
+<section class="plate" id="library" aria-labelledby="library-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">03</p>
+    <h2 id="library-title">Discovery<br>without chrome.</h2>
+    <p class="plate-meta">7 SOURCE TABS · SFW | SKETCHY | NSFW · 2 GiB LRU CACHE</p>
+  </header>
+
+  <div class="plate-body">
+    <p class="lede reveal">A full-bleed virtualized 4-column <code>0 px</code> masonry wall fed by seven source tabs — <code>ALL · GALLERY · WALLHAVEN · WEBB/ESO · ANIME · ALPHA · SHADERS</code> — with resolution, purity and search filters. Downgrading purity resets <code>nsfw_only</code>, cancels and synchronizes download workers behind <code>commit_gate</code>, then updates the fail-closed <code>NonSfwLedger</code>. Wallhaven 18+ and AlphaCoders keys are optional and BYOK only.</p>
+
+    <div class="explorer" id="lib-explorer">
+      <div class="explorer-bar">
+        <h3 class="explorer-title">LIBRARY INDEX <span id="lib-scope">OFFLINE MIRROR</span></h3>
+        <div class="tabs" id="lib-tabs" role="tablist" aria-label="Discovery source">
+          <button type="button" class="tab is-on" role="tab" aria-selected="true" data-src="all">ALL</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="gallery">GALLERY</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="wallhaven">WALLHAVEN</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="webb">WEBB/ESO</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="anime">ANIME</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="alpha">ALPHA</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-src="shaders">SHADERS</button>
+        </div>
+
+        <div class="explorer-search">
+          <div class="seg" id="lib-res" role="group" aria-label="Minimum resolution">
+            <button type="button" class="seg-b is-on" data-res="any" aria-pressed="true">ANY</button>
+            <button type="button" class="seg-b" data-res="1080" aria-pressed="false">1080P+</button>
+            <button type="button" class="seg-b" data-res="2k" aria-pressed="false">2K+</button>
+            <button type="button" class="seg-b" data-res="4k" aria-pressed="false">4K+</button>
+          </div>
+          <div class="seg" id="lib-purity" role="group" aria-label="Content purity">
+            <button type="button" class="seg-b is-on" data-purity="sfw" aria-pressed="true">SFW</button>
+            <button type="button" class="seg-b" data-purity="sketchy" aria-pressed="false">SKETCHY</button>
+            <button type="button" class="seg-b" data-purity="nsfw" aria-pressed="false">NSFW</button>
+          </div>
+          <label class="field">
+            <span class="field-k">SEARCH</span>
+            <input type="search" id="lib-q" placeholder="aurora, cobalt, silk…" autocomplete="off" spellcheck="false" aria-label="Search library">
+          </label>
+          <button type="button" class="mini mini-b" id="lib-clear">CLEAR</button>
+          <output class="count" id="lib-count">96 / 96</output>
+        </div>
+      </div>
+
+      <ol class="lib-grid" id="lib-grid" aria-live="polite"></ol>
+
+      <div class="empty" id="lib-empty" hidden>
+        <p class="empty-k" id="lib-empty-k">EMPTY — NOTHING MATCHES</p>
+        <p class="empty-c" id="lib-empty-c"></p>
+        <button type="button" class="mini" id="lib-empty-clear">RESET FILTER</button>
+      </div>
+
+      <p class="explorer-more"><button type="button" class="mini" id="lib-more">SHOW MORE</button></p>
+    </div>
+
+    <p class="micro reveal">Static mirror of the filter model: the 95 built-in WGSL shaders and the bundled open-license catalog entry ship offline with the app. Remote feeds (<code>WALLHAVEN</code>, <code>WEBB/ESO</code>, <code>ANIME</code>, <code>ALPHA</code>) and non-SFW purity need the desktop app's live network stack, so they report an honest empty state here.</p>
+  </div>
+</section>
+
+<!-- ══════════════ 04 · SCREENS ══════════════ -->
+<section class="plate" id="screens" aria-labelledby="screens-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">04</p>
+    <h2 id="screens-title">Three views.<br>Zero docked chrome.</h2>
+    <p class="plate-meta">LIBRARY · STUDIO · DISPLAYS · 1:1 LIGHT / DARK LAYOUT PARITY</p>
+  </header>
+
+  <div class="plate-body">
+    <div class="screens-tabs reveal" id="screens-tabs" role="tablist" aria-label="Application screens">
+      <button type="button" class="tab is-on" role="tab" aria-selected="true" data-shot="0">01 STUDIO · TWILIGHT</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-shot="1">02 STUDIO · LIMESTONE</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-shot="2">03 LIBRARY · CELADON</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-shot="3">04 LIBRARY · TWILIGHT</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-shot="4">05 DISPLAYS · BLUEPRINT</button>
+    </div>
+
+    <figure class="shot reveal">
+      <div class="shot-frame">
+        <img id="shot-img" src="../showcase/screen-studio-twilight.jpg" width="1600" height="950" decoding="async" alt="Rastra Studio view in Twilight Slate: full-bleed Metal preview with a floating command blade, unboxed Swiss index and a sharp 0px effects slab.">
+        <button type="button" class="shot-zoom" id="shot-zoom">EXPAND <span aria-hidden="true">↗</span></button>
+      </div>
+      <figcaption id="shot-cap"><b>01 · STUDIO / TWILIGHT SLATE</b> — full-bleed Metal preview, unboxed Swiss index, collapsible <code>SAVED</code> drawer and the <code>5×2</code> FX matrix with pinned <code>CLEAR</code> at slot 0.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ══════════════ 05 · TELEMETRY ══════════════ -->
+<section class="plate" id="telemetry" aria-labelledby="telemetry-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">05</p>
+    <h2 id="telemetry-title">Measured, with<br>conditions attached.</h2>
+    <p class="plate-meta">EVERY NUMBER BELOW SHIPS WITH ITS MEASUREMENT CONTEXT</p>
+  </header>
+
+  <div class="plate-body">
+    <div class="score reveal">
+      <article class="score-card">
+        <p class="score-k">SINGLE RELEASE BINARY</p>
+        <p class="score-v">3.62 <small>MiB</small></p>
+        <p class="score-c">macOS arm64 · <code>3,797,408 B</code> — budget <code>≤ 5.5 MiB</code></p>
+        <div class="bar" aria-hidden="true"><i style="--v:65.8%"></i></div>
+        <p class="score-c">Windows 11 x64 · <strong>4.19 MiB</strong> (<code>4,397,056 B</code>)</p>
+        <div class="bar" aria-hidden="true"><i style="--v:76.2%"></i></div>
+        <p class="score-c">Packaged macOS CLI · <code>3.60 MiB</code> (<code>3,775,456 B</code>)</p>
+      </article>
+
+      <article class="score-card">
+        <p class="score-k">WINDOWS 11 RAM · 2880×1800 · INTEL XE</p>
+        <p class="score-v">2.73–3.29 <small>MiB</small></p>
+        <p class="score-c">Active SOTA shader Working Set Private — budget <code>≤ 28 MiB</code></p>
+        <div class="bar" aria-hidden="true"><i style="--v:11.7%"></i></div>
+        <p class="score-v score-v2">0.40–0.64 <small>MiB</small></p>
+        <p class="score-c">Occlusion auto-paused, <code>&lt; 1 MiB</code> — down from <code>152.7 MB</code></p>
+        <div class="bar" aria-hidden="true"><i style="--v:2.3%"></i></div>
+      </article>
+
+      <article class="score-card">
+        <p class="score-k">ZERO WASTE BUDGET</p>
+        <p class="score-v">0.00 <small>%</small></p>
+        <p class="score-c">CPU and GPU on static wallpapers with no active FX</p>
+        <p class="score-v score-v2">0.0 <small>MiB</small></p>
+        <p class="score-c">Closed GUI footprint — daemon-hosted native tray, verified over <code>107</code> open/close cycles</p>
+        <p class="score-v score-v2">0 <small>B/s</small></p>
+        <p class="score-c">Preview SSD writes — ABI v3 in-memory ring</p>
+      </article>
+
+      <article class="score-card">
+        <p class="score-k">SWITCH LATENCY · WINDOWS 11</p>
+        <p class="score-v">22.0 <small>ms</small></p>
+        <p class="score-c">Warm Aurora switch</p>
+        <p class="score-v score-v2">451–634 <small>ms</small></p>
+        <p class="score-c">Cold FXC compile of a single-mode effect — about <code>20×</code> faster than the <code>10.6 s</code> baseline</p>
+      </article>
+
+      <article class="score-card">
+        <p class="score-k">4-PHASE SOAK · 2880×1800</p>
+        <p class="score-v">120.43 <small>min</small></p>
+        <p class="score-c">Cumulative soak · <strong>57.17 FPS</strong> mean in the 30-minute Phase 4 (<code>100,580</code> frames), <code>0</code> crashes, <code>0</code> handle leaks</p>
+      </article>
+
+      <article class="score-card">
+        <p class="score-k">VERIFICATION</p>
+        <p class="score-v">98 / 98</p>
+        <p class="score-c"><code>fx-qa</code> PASS on macOS Metal (<code>max_msl = 41,414 B</code>) and Windows 11 D3D11 (<code>max_hlsl = 37,610 B</code>), <code>0</code> NaN</p>
+        <p class="score-c"><strong>778</strong> macOS / <strong>762</strong> Windows 11 unit &amp; golden tests · <strong>59/59</strong> live Win32 UI checks</p>
+      </article>
+    </div>
+
+    <dl class="spec-list reveal">
+      <div><dt>PLATFORMS</dt><dd>macOS 15+ Apple Silicon <code>arm64</code> (Metal) · Windows 11 <code>22H2 / 24H2 / 26H2+</code> <code>x86_64</code> (D3D11 + DirectComposition)</dd></div>
+      <div><dt>STACK</dt><dd>Rust <code>MSRV 1.88</code> · <code>naga</code> WGSL → MSL / HLSL · <code>clay.h</code> <code>384 KiB</code> static arena · native C23 / ObjC host</dd></div>
+      <div><dt>IMPORT &amp; PARSE</dt><dd><code>.pkg</code> · <code>.tex</code> · <code>project.json</code> · <code>scene.json</code> · ISF <code>.fs</code> · Shadertoy <code>mainImage</code> · <code>.hex</code> / <code>.gpl</code> / <code>.pal</code> — all untrusted inputs parsed in Rust with a <code>256 MiB</code> <code>.tex</code> cap</dd></div>
+      <div><dt>OUT OF SCOPE</dt><dd>Windows ARM64, Intel Mac, <code>SceneScript</code>/QuickJS, audio capture, desktop-click forwarding, Mac App Store and paid signing certificates</dd></div>
+    </dl>
+  </div>
+</section>
+
+<!-- ══════════════ 06 · INSTALL ══════════════ -->
+<section class="plate" id="install" aria-labelledby="install-title">
+  <span class="reg tl" aria-hidden="true">+</span><span class="reg tr" aria-hidden="true">+</span>
+  <span class="reg bl" aria-hidden="true">+</span><span class="reg br" aria-hidden="true">+</span>
+
+  <header class="plate-head reveal">
+    <p class="plate-no">06</p>
+    <h2 id="install-title">Download, verify,<br>install.</h2>
+    <p class="plate-meta">OPEN CHANNELS ONLY · MIT LICENSE · RELEASE v2.4.2</p>
+  </header>
+
+  <div class="plate-body">
+    <div class="dl-grid reveal">
+      <article class="dl-card">
+        <p class="dl-k">MACOS 15+ · APPLE SILICON ARM64</p>
+        <h3 class="dl-n">Rastra-2.4.2-macos-arm64.dmg</h3>
+        <p class="dl-s">2.62 MiB · Metal · ad-hoc signed bundle</p>
+        <a class="btn btn-solid btn-full" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/Rastra-2.4.2-macos-arm64.dmg" target="_blank" rel="noopener">DOWNLOAD DMG <span aria-hidden="true">↓</span></a>
+        <a class="btn btn-full" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-macos-arm64.tar.gz" target="_blank" rel="noopener">CLI TARBALL · 2.09 MiB <span aria-hidden="true">↓</span></a>
+      </article>
+
+      <article class="dl-card">
+        <p class="dl-k">WINDOWS 11 22H2 / 24H2 / 26H2+ · X86_64</p>
+        <h3 class="dl-n">rastra-2.4.2-windows-x64.zip</h3>
+        <p class="dl-s">2.09 MiB · D3D11 + DirectComposition</p>
+        <a class="btn btn-solid btn-full" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/rastra-2.4.2-windows-x64.zip" target="_blank" rel="noopener">DOWNLOAD ZIP <span aria-hidden="true">↓</span></a>
+        <a class="btn btn-full" href="https://github.com/azixxxxx/rastra/releases/tag/v2.4.2" target="_blank" rel="noopener">RELEASE NOTES v2.4.2 <span aria-hidden="true">↗</span></a>
+      </article>
+
+      <article class="dl-card">
+        <p class="dl-k">CHECKSUMS · ALL PLATFORMS</p>
+        <h3 class="dl-n">SHA256SUMS.txt</h3>
+        <p class="dl-s">Streaming SHA-256 over every release asset</p>
+        <a class="btn btn-full" href="https://github.com/azixxxxx/rastra/releases/download/v2.4.2/SHA256SUMS.txt" target="_blank" rel="noopener">DOWNLOAD CHECKSUMS <span aria-hidden="true">↓</span></a>
+        <a class="btn btn-full" href="https://github.com/azixxxxx/rastra" target="_blank" rel="noopener">SOURCE ON GITHUB <span aria-hidden="true">↗</span></a>
+      </article>
+    </div>
+
+    <div class="verify reveal">
+      <h3 class="verify-t">VERIFY &amp; INSTALL</h3>
+
+      <div class="verify-grid">
+        <div class="verify-col">
+          <p class="verify-os">MACOS 15+ ARM64</p>
+          <div class="cmd">
+            <pre><code>shasum -a 256 -c SHA256SUMS.txt</code></pre>
+            <button type="button" class="mini copy" data-copy="shasum -a 256 -c SHA256SUMS.txt">COPY</button>
+          </div>
+          <div class="cmd">
+            <pre><code>xattr -dr com.apple.quarantine /Applications/Rastra.app</code></pre>
+            <button type="button" class="mini copy" data-copy="xattr -dr com.apple.quarantine /Applications/Rastra.app">COPY</button>
+          </div>
+          <p class="verify-n">Drag <code>Rastra.app</code> into <code>/Applications</code> first, then clear quarantine on the ad-hoc signed bundle.</p>
+        </div>
+
+        <div class="verify-col">
+          <p class="verify-os">WINDOWS 11 X86_64</p>
+          <div class="cmd">
+            <pre><code>Get-FileHash .\rastra-2.4.2-windows-x64.zip -Algorithm SHA256</code></pre>
+            <button type="button" class="mini copy" data-copy="Get-FileHash .\rastra-2.4.2-windows-x64.zip -Algorithm SHA256">COPY</button>
+          </div>
+          <div class="cmd">
+            <pre><code>.\rastra.exe gui</code></pre>
+            <button type="button" class="mini copy" data-copy=".\rastra.exe gui">COPY</button>
+          </div>
+          <div class="cmd">
+            <pre><code>.\rastra.exe autostart enable</code></pre>
+            <button type="button" class="mini copy" data-copy=".\rastra.exe autostart enable">COPY</button>
+          </div>
+          <p class="verify-n">Extract the archive, then launch the Studio GUI or register the background daemon at login.</p>
+        </div>
+      </div>
+
+      <div class="pkg">
+        <div class="pkg-i"><b>HOMEBREW CASK</b><code>packaging/homebrew/rastra.rb</code></div>
+        <div class="pkg-i"><b>SCOOP</b><code>packaging/scoop/rastra.json</code></div>
+        <div class="pkg-i"><b>WINGET 1.6.0</b><code>packaging/winget/azixxxxx.Rastra.yaml</code></div>
+      </div>
+      <p class="micro">Manifests ship inside the repository for the same verified binaries. Rastra is distributed through open channels only — GitHub Releases, Homebrew Cask, WinGet and Scoop. No Mac App Store, no paid signing certificates.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="foot-in">
+    <div class="foot-brand">
+      <span class="brand-sq" aria-hidden="true"></span>
+      <span class="foot-name">RASTRA</span>
+      <span class="foot-ver">v2.4.2 · MIT LICENSE</span>
+    </div>
+    <p class="foot-copy">Live wallpaper engine and real-time GPU Effects Studio. Built with Rust, <code>naga</code>, <code>clay.h</code> and a native C23 / ObjC host. macOS 15+ Apple Silicon and Windows 11 x86_64 in strict feature parity.</p>
+    <nav class="foot-links" aria-label="Project links">
+      <a href="https://github.com/azixxxxx/rastra" target="_blank" rel="noopener">GITHUB REPO ↗</a>
+      <a href="https://github.com/azixxxxx/rastra/releases/tag/v2.4.2" target="_blank" rel="noopener">RELEASE v2.4.2 ↗</a>
+      <a href="https://github.com/azixxxxx/rastra/blob/main/docs/DESIGN.md" target="_blank" rel="noopener">DESIGN SYSTEM ↗</a>
+      <a href="https://github.com/azixxxxx/rastra/blob/main/LICENSE" target="_blank" rel="noopener">MIT LICENSE ↗</a>
+    </nav>
+  </div>
+  <p class="foot-fine">Legacy Blood <code>v0.0.19</code> is archived on git tag <code>v1.0.0-blood-rc1</code>. Every number on this page is quoted from Rastra's own measurement reports and shown with its conditions.</p>
+</footer>
+
+<dialog class="lightbox" id="lightbox" aria-label="Screenshot viewer">
+  <div class="lightbox-in">
+    <header class="lightbox-head">
+      <span id="lightbox-title">SCREEN</span>
+      <button type="button" class="mini" id="lightbox-close">CLOSE ×</button>
+    </header>
+    <img id="lightbox-img" src="../showcase/screen-studio-twilight.jpg" width="1600" height="950" alt="">
+    <p class="lightbox-cap" id="lightbox-cap"></p>
+  </div>
+</dialog>
+
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>
